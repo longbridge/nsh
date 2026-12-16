@@ -44,8 +44,8 @@ use std::{
 };
 
 use gpui::{
-    Font, FontFeatures, FontId, FontStyle, FontWeight, GlyphId, LineLayout, SharedString, TextRun,
-    TextSystem, WindowTextSystem, px,
+    Font, FontFeatureTag, FontFeatures, FontId, FontStyle, FontWeight, GlyphId, LineLayout,
+    SharedString, TextRun, TextSystem, WindowTextSystem, px,
 };
 use nsh_core::{
     ATTACHMENT_CHAR, Affinity, AttributedText, Bounds, Color, DecorationStyle, EllipsizeMode,
@@ -554,20 +554,19 @@ impl GpuiTextEngine {
             fallbacks.extend(platform.into_iter().flatten());
             Some(gpui::FontFallbacks::from_fonts(fallbacks))
         };
-        let features: Vec<(String, u32)> = style
+        // GPUI takes tags of letters and digits; nsh also accepts `_`, which
+        // no registered OpenType feature uses, so such a tag is left out.
+        let mut features = style
             .font_feature_settings
             .effective(style.font_variant)
-            .map(|(tag, value)| {
-                let tag = std::str::from_utf8(&tag).expect("validated ASCII tag");
-                (tag.to_owned(), value)
-            })
-            .collect();
+            .filter_map(|(tag, value)| Some((FontFeatureTag::new(tag)?, value)))
+            .peekable();
         let font = Font {
             family,
-            features: if features.is_empty() {
+            features: if features.peek().is_none() {
                 FontFeatures::default()
             } else {
-                FontFeatures(Arc::new(features))
+                FontFeatures::new(features)
             },
             fallbacks,
             weight: FontWeight(f32::from(style.font_weight)),
@@ -4552,13 +4551,19 @@ pub(crate) mod tests {
         assert_eq!(&*engine.face(&style).font.family, "Pacifico");
         let featured = ResolvedTextStyle {
             font_variant: nsh_core::FontVariant(nsh_core::FontVariant::TABULAR_NUMS),
-            font_feature_settings: nsh_core::FontFeatureSettings::parse("'tnum' 0, 'ss01' 3")
-                .unwrap(),
+            // `ss_1` is no tag GPUI takes: it is left out.
+            font_feature_settings: nsh_core::FontFeatureSettings::parse(
+                "'tnum' 0, 'ss01' 3, 'ss_1' 1",
+            )
+            .unwrap(),
             ..style
         };
         assert_eq!(
             engine.font(&featured).features.tag_value_list(),
-            &[("ss01".to_owned(), 3), ("tnum".to_owned(), 0)]
+            &[
+                (FontFeatureTag::expect_valid(*b"ss01"), 3),
+                (FontFeatureTag::expect_valid(*b"tnum"), 0)
+            ]
         );
         assert!(engine.font(&style).features.tag_value_list().is_empty());
         // Pacifico is tall: its lines are more than 1.5 ems.

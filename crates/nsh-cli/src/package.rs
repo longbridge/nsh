@@ -41,7 +41,8 @@ pub(crate) enum PackageTarget {
     /// Flatpak manifest (and bundle, with `flatpak-builder`), with
     /// `--format deb` or `rpm` a Debian or RPM package.
     Linux,
-    /// macOS (AppKit): a signed `.app` (ad hoc without `--sign`).
+    /// macOS (AppKit): a signed `.app` and its update archive (an
+    /// unsigned `.app` without `--sign`; `--sign -` signs it ad hoc).
     Macos,
     /// Windows: a directory with the runner as `<name>.exe` (the app's
     /// icon embedded) and the bundle, and the same as a `.zip`.
@@ -2952,9 +2953,8 @@ fn android_sounds(config: &AppConfig, built: &crate::build::Built) -> Vec<(Strin
 /// `Contents/Resources/nsh/` (where the runner looks), `nsh/app.json` (the
 /// window's title and the app's appearance, which the window opens in),
 /// the icon as `AppIcon.icns`, and any `macos.extensions` in
-/// `Contents/PlugIns/`; signed ad hoc by default (Apple silicon runs no
-/// unsigned code) or with `--sign` (Hardened Runtime and secure timestamp),
-/// then verified with `codesign --verify --deep --strict`.
+/// `Contents/PlugIns/`. Signed only with `--sign` (`seal_macos_app`), as
+/// an iOS package is; the update archive is made of a signed app only.
 fn package_macos(
     options: &PackageOptions<'_>,
     config: &AppConfig,
@@ -3034,47 +3034,15 @@ fn package_macos(
     plist::Value::Dictionary(plist)
         .to_file_xml(contents.join("Info.plist"))
         .context("write Info.plist")?;
-    let identity = options.sign.unwrap_or("-");
     let store = options.format == crate::android::Format::Pkg;
     let (profile, entitlements) = macos_signing(options, config, id)?;
-    for key in entitlements.keys() {
-        if profile.is_none() && crate::apple::needs_profile(key) {
-            if identity == "-" {
-                ui::warn(format!(
-                    "macOS launches an app signed with `{key}` (nsh.json macos.entitlements) only under a provisioning profile that grants it: \
-                     sign {} again with your Developer ID and such a profile before running it",
-                    ui::path(&app)
-                ));
-            } else {
-                ui::warn(format!(
-                    "macOS launches {} signed with `{key}` (nsh.json macos.entitlements) only under a provisioning profile that grants it: \
-                     pass such a profile with --profile <file.provisionprofile>",
-                    ui::path(&app)
-                ));
-            }
-        }
-    }
-    // The app's signature seals its extensions': sign them inside-out first.
-    crate::app_extensions::sign_macos(&extensions, identity, options.out)?;
-    if let Some(profile) = &profile {
-        // Embedded before signing: the signature seals it.
-        fs::copy(&profile.path, contents.join("embedded.provisionprofile"))
-            .with_context(|| format!("copy {}", profile.path.display()))?;
-    }
-    if store {
-        // App Store Connect refuses a package with a file still marked as
-        // downloaded (ITMS-91109), as a profile or an asset from a browser
-        // is: copies keep their extended attributes.
-        clear_extended_attributes(&app)?;
-    }
-    let mut entitlements_path = None;
-    if !entitlements.is_empty() {
-        let path = options.out.join(format!("{executable}.entitlements"));
-        plist::Value::Dictionary(entitlements).to_file_xml(&path)?;
-        entitlements_path = Some(path);
-    }
-    codesign_macos(&app, identity, entitlements_path.as_deref())?;
-    codesign_verify(&app)?;
+    let signing = MacosSigning {
+        extensions: &extensions,
+        profile: profile.as_ref(),
+        entitlements,
+        store,
+    };
+    seal_macos_app(&app, options.sign, signing, options.out, executable)?;
     if store {
         let installer = options
             .installer_sign
@@ -3087,13 +3055,30 @@ fn package_macos(
     // Named after what the executable holds: with no `--arch`, the runner
     // as it was built or came.
     let archs = lipo_archs(&macos.join(executable))?;
-    crate::updater::archive_macos_app(
-        config,
-        name,
-        &app,
-        options.out,
-        &macos_update_platforms(&archs),
-    )?;
+    let platforms = macos_update_platforms(&archs);
+    // An update archive is what installed apps replace themselves with:
+    // one of an unsigned bundle would install an app macOS does not trust,
+    // so a pipeline that signs the app itself archives it after signing.
+    if options.sign.is_some() {
+        crate::updater::archive_macos_app(config, name, &app, options.out, &platforms)?;
+    } else if config.updater.is_some() && !platforms.is_empty() {
+        let archives: Vec<String> = platforms
+            .iter()
+            .map(|platform| {
+                crate::updater::platform_archive_name(
+                    name,
+                    crate::updater::version(config),
+                    platform,
+                    "tar.gz",
+                )
+            })
+            .collect();
+        ui::note(format!(
+            "no update archive of the unsigned {}: sign it, then archive it as {}",
+            ui::path(&app),
+            archives.join(" and ")
+        ));
+    }
     step.done(format!("packaged {}", ui::path(&app)));
     if options.run {
         let status = Command::new("open")
@@ -3106,6 +3091,94 @@ fn package_macos(
         ui::done(format!("launched {name}"));
     }
     Ok(())
+}
+
+/// What a macOS app bundle is signed with, besides the identity.
+struct MacosSigning<'a> {
+    /// The embedded extensions, signed inside-out before the app.
+    extensions: &'a [crate::app_extensions::Embedded],
+    /// The app's provisioning profile, embedded before signing.
+    profile: Option<&'a Profile>,
+    /// The app's entitlements (`macos_signing`).
+    entitlements: plist::Dictionary,
+    /// A Mac App Store package (`--format pkg`).
+    store: bool,
+}
+
+/// Signs the assembled macOS `app` with `identity` (`-` is ad hoc; a
+/// certificate adds Hardened Runtime and a secure timestamp), its
+/// extensions first, and verifies it with `codesign --verify --deep
+/// --strict`. With no identity (no `--sign`) the bundle stays unsigned, as
+/// an iOS package without `--sign` does, for a pipeline that signs it
+/// elsewhere; its entitlements are written next to it for that signing.
+fn seal_macos_app(
+    app: &Path,
+    identity: Option<&str>,
+    signing: MacosSigning<'_>,
+    out: &Path,
+    executable: &str,
+) -> anyhow::Result<()> {
+    let MacosSigning {
+        extensions,
+        profile,
+        entitlements,
+        store,
+    } = signing;
+    let mut entitlements_path = None;
+    let path = out.join(format!("{executable}.entitlements"));
+    if entitlements.is_empty() {
+        // Not one an earlier package left: the signing would apply it.
+        let _ = fs::remove_file(&path);
+    } else {
+        plist::Value::Dictionary(entitlements.clone()).to_file_xml(&path)?;
+        entitlements_path = Some(path);
+    }
+    let Some(identity) = identity else {
+        // The extensions' entitlements files, for that signing.
+        crate::app_extensions::sign_macos(extensions, None, out)?;
+        let with = match &entitlements_path {
+            Some(path) => format!(" with the entitlements {}", ui::path(path)),
+            None => String::new(),
+        };
+        ui::warn(format!(
+            "{} is unsigned: sign it{with} before distributing it, or pass --sign <identity> (`--sign -` signs it ad hoc)",
+            ui::path(app)
+        ));
+        return Ok(());
+    };
+    for key in entitlements.keys() {
+        if profile.is_none() && crate::apple::needs_profile(key) {
+            if identity == "-" {
+                ui::warn(format!(
+                    "macOS launches an app signed with `{key}` (nsh.json macos.entitlements) only under a provisioning profile that grants it: \
+                     sign {} again with your Developer ID and such a profile before running it",
+                    ui::path(app)
+                ));
+            } else {
+                ui::warn(format!(
+                    "macOS launches {} signed with `{key}` (nsh.json macos.entitlements) only under a provisioning profile that grants it: \
+                     pass such a profile with --profile <file.provisionprofile>",
+                    ui::path(app)
+                ));
+            }
+        }
+    }
+    // The app's signature seals its extensions': sign them inside-out first.
+    crate::app_extensions::sign_macos(extensions, Some(identity), out)?;
+    let contents = app.join("Contents");
+    if let Some(profile) = profile {
+        // Embedded before signing: the signature seals it.
+        fs::copy(&profile.path, contents.join("embedded.provisionprofile"))
+            .with_context(|| format!("copy {}", profile.path.display()))?;
+    }
+    if store {
+        // App Store Connect refuses a package with a file still marked as
+        // downloaded (ITMS-91109), as a profile or an asset from a browser
+        // is: copies keep their extended attributes.
+        clear_extended_attributes(app)?;
+    }
+    codesign_macos(app, identity, entitlements_path.as_deref())?;
+    codesign_verify(app)
 }
 
 /// The macOS app's provisioning profile (`--profile`), read and checked,
@@ -3740,7 +3813,7 @@ pub(crate) fn desktop_entry_string(value: &str) -> String {
 
 /// Build metadata for device packages, from the active Xcode installation.
 /// Keep tool discovery outside `info_plist` so its defaults stay testable on every OS.
-fn ios_toolchain_info() -> anyhow::Result<plist::Dictionary> {
+pub(crate) fn ios_toolchain_info() -> anyhow::Result<plist::Dictionary> {
     fn read(program: &str, args: &[&str]) -> anyhow::Result<String> {
         let output = Command::new(program)
             .args(args)
@@ -5290,6 +5363,86 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A macOS package is signed only with `--sign`, as an iOS package is:
+    /// without it the bundle stays unsigned, its entitlements written next
+    /// to it for the signing that follows; `--sign -` signs it ad hoc and
+    /// verifies it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_apps_are_signed_only_with_an_identity() {
+        let dir = std::env::temp_dir().join(format!("nsh-macos-seal-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let bundle = |name: &str| {
+            let app = dir.join(format!("{name}.app"));
+            let macos = app.join("Contents/MacOS");
+            fs::create_dir_all(&macos).unwrap();
+            let executable = macos.join(name);
+            fs::write(&executable, "#!/bin/sh\nexit 0\n").unwrap();
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+            let mut plist = plist::Dictionary::new();
+            plist.insert("CFBundleExecutable".into(), name.into());
+            plist.insert(
+                "CFBundleIdentifier".into(),
+                format!("dev.nsh.{name}").into(),
+            );
+            plist.insert("CFBundlePackageType".into(), "APPL".into());
+            plist::Value::Dictionary(plist)
+                .to_file_xml(app.join("Contents/Info.plist"))
+                .unwrap();
+            app
+        };
+        let signature = |app: &Path| {
+            let output = Command::new("codesign")
+                .arg("-dv")
+                .arg(app)
+                .output()
+                .unwrap();
+            (
+                output.status.success(),
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            )
+        };
+        let signing = |entitlements| MacosSigning {
+            extensions: &[],
+            profile: None,
+            entitlements,
+            store: false,
+        };
+
+        let unsigned = bundle("Unsigned");
+        let mut entitlements = plist::Dictionary::new();
+        entitlements.insert("com.apple.security.app-sandbox".into(), true.into());
+        seal_macos_app(&unsigned, None, signing(entitlements), &dir, "Unsigned").unwrap();
+        let (signed, info) = signature(&unsigned);
+        assert!(!signed, "{info}");
+        assert!(info.contains("not signed"), "{info}");
+        let written = plist::Value::from_file(dir.join("Unsigned.entitlements")).unwrap();
+        assert_eq!(
+            written
+                .as_dictionary()
+                .and_then(|e| e.get("com.apple.security.app-sandbox"))
+                .and_then(plist::Value::as_boolean),
+            Some(true)
+        );
+
+        let ad_hoc = bundle("AdHoc");
+        seal_macos_app(
+            &ad_hoc,
+            Some("-"),
+            signing(plist::Dictionary::new()),
+            &dir,
+            "AdHoc",
+        )
+        .unwrap();
+        let (signed, info) = signature(&ad_hoc);
+        assert!(signed, "{info}");
+        assert!(info.contains("Signature=adhoc"), "{info}");
+        assert!(!dir.join("AdHoc.entitlements").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn codesign_macos_args_enables_hardened_runtime_for_certificates() {
         let app = Path::new("/tmp/Pulse.app");
@@ -5715,8 +5868,7 @@ mod tests {
         // links to `UrlScheme.on("open", ...)` only when app.json has them
         // (#5217).
         let config: AppConfig =
-            serde_json::from_str(r#"{ "schemes": ["nshrepro"], "singleInstance": true }"#)
-                .unwrap();
+            serde_json::from_str(r#"{ "schemes": ["nshrepro"], "singleInstance": true }"#).unwrap();
         let info = desktop_app_json(&config, "Repro", "com.example.repro", "1.0.0");
         assert_eq!(info["schemes"], serde_json::json!(["nshrepro"]));
         assert_eq!(info["singleInstance"], serde_json::json!(true));

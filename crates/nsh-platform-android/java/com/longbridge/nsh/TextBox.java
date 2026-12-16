@@ -23,8 +23,15 @@ final class TextBox extends android.view.ViewGroup implements Node {
         decor.drawClipped(canvas, this, () -> super.draw(canvas));
     }
 
+    /**
+     * `pointerEvents` (`Box`'s codes): none lets touches through to the views below, box-none to them and its
+     * inline views only, box-only keeps them from its inline views (#6144).
+     */
+    int pointerEvents;
+
     @Override
     public boolean dispatchTouchEvent(android.view.MotionEvent e) {
+        if (pointerEvents == 1) return false;
         // Under a sibling that takes touches there, the touch is that one's (Box.covered).
         if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN && Box.covered(this)) return false;
         if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN && decor.clipsOut(this, e.getX(), e.getY())) {
@@ -219,9 +226,22 @@ final class TextBox extends android.view.ViewGroup implements Node {
         }
     }
 
+    /** Hovers follow pointerEvents as touches do: none passes them to the views below (`Box`'s hover routing). */
+    @Override
+    protected boolean dispatchHoverEvent(android.view.MotionEvent e) {
+        return pointerEvents != 1 && super.dispatchHoverEvent(e);
+    }
+
+    @Override
+    public boolean onInterceptTouchEvent(android.view.MotionEvent e) {
+        return pointerEvents == 3 || super.onInterceptTouchEvent(e);
+    }
+
     @android.annotation.SuppressLint("ClickableViewAccessibility")
     @Override
     public boolean onTouchEvent(android.view.MotionEvent e) {
+        // box-none: only its inline views take touches, never the text.
+        if (pointerEvents == 2) return false;
         // In a selectable view, the area selects (across its texts), not the text.
         if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN) {
             areaGesture = excluded ? null : mounter.selectableViewOf(this);
@@ -626,7 +646,102 @@ final class TextBox extends android.view.ViewGroup implements Node {
         // Measured heights are exact (a fractional line height), the layout's
         // lines whole pixels: up to a pixel taller than the box is no cut.
         this.cut = shown < layout.getLineCount() || layout.getLineTop(layout.getLineCount()) > height + 1;
+        ink = measureInk(shown);
         invalidate();
+        // Directly, as `Box.reportInside` does: the invalidation of an empty text, or one out of a window, reaches no
+        // parent, which would go on clipping glyphs that now reach past the box.
+        if (getParent() instanceof Box) ((Box) getParent()).recheck(this);
+    }
+
+    /**
+     * Where its glyphs reach, in this view's pixels (left, top, right, bottom), measured as the layout is set; null
+     * when it is not measured (before API 29, a right-to-left run, a tab, an ellipsis, justified text, a text shadow,
+     * decorations or span backgrounds), and then it is not known to draw inside ({@link #drawsInside}).
+     */
+    private float[] ink;
+    private static final android.graphics.Rect INK = new android.graphics.Rect();
+    private static final android.text.TextPaint RUN = new android.text.TextPaint();
+
+    /**
+     * The glyphs' reach over the first {@code shown} lines: each run of one paint (its metric spans applied) measured
+     * by {@code Paint.getTextBounds}, which shapes as the layout did (Minikin's cache keeps what it shaped), at its
+     * position on its line.
+     */
+    private float[] measureInk(int shown) {
+        if (android.os.Build.VERSION.SDK_INT < 29) return null;
+        android.text.TextPaint base = layout.getPaint();
+        if (base.getShadowLayerRadius() > 0) return null;
+        CharSequence text = layout.getText();
+        android.text.Spanned spanned = text instanceof android.text.Spanned ? (android.text.Spanned) text : null;
+        int length = text.length();
+        if (spanned != null && (spanned.getSpans(0, length, TextLayouts.Decoration.class).length > 0
+                || spanned.getSpans(0, length, TextLayouts.Background.class).length > 0
+                || spanned.getSpans(0, length, android.text.style.ReplacementSpan.class).length > 0)) {
+            return null;
+        }
+        // Its lines spread past their runs' advances, to positions not measured here.
+        if (TextLayouts.justified(layout)) return null;
+        android.text.TextPaint tp = RUN;
+        float left = Float.MAX_VALUE, top = Float.MAX_VALUE, right = -Float.MAX_VALUE, bottom = -Float.MAX_VALUE;
+        for (int line = 0; line < shown; line++) {
+            if (layout.getParagraphDirection(line) != Layout.DIR_LEFT_TO_RIGHT || layout.getLineContainsTab(line)
+                    || layout.getEllipsisCount(line) > 0) {
+                return null;
+            }
+            int start = layout.getLineStart(line), end = layout.getLineVisibleEnd(line);
+            if (rightToLeft(text, start, end)) return null;
+            int baseline = layout.getLineBaseline(line);
+            for (int at = start; at < end; ) {
+                int next = spanned == null ? end
+                        : spanned.nextSpanTransition(at, end, android.text.style.MetricAffectingSpan.class);
+                tp.set(base);
+                if (spanned != null) {
+                    for (android.text.style.MetricAffectingSpan span
+                            : spanned.getSpans(at, next, android.text.style.MetricAffectingSpan.class)) {
+                        span.updateMeasureState(tp);
+                    }
+                }
+                tp.getTextBounds(text, at, next, INK);
+                if (!INK.isEmpty()) {
+                    float x = layout.getPrimaryHorizontal(at);
+                    float y = baseline + tp.baselineShift;
+                    left = Math.min(left, x + INK.left);
+                    right = Math.max(right, x + INK.right);
+                    top = Math.min(top, y + INK.top);
+                    bottom = Math.max(bottom, y + INK.bottom);
+                }
+                at = next;
+            }
+        }
+        if (left > right) return new float[] {0, 0, 0, 0};
+        return new float[] {contentX + left, contentY + top, contentX + right, contentY + bottom};
+    }
+
+    /** Whether {@code chars} has a right-to-left character in [{@code start}, {@code end}): its runs reorder. */
+    private static boolean rightToLeft(CharSequence chars, int start, int end) {
+        for (int i = start; i < end; i++) {
+            switch (Character.getDirectionality(chars.charAt(i))) {
+                case Character.DIRECTIONALITY_RIGHT_TO_LEFT:
+                case Character.DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC:
+                case Character.DIRECTIONALITY_RIGHT_TO_LEFT_EMBEDDING:
+                case Character.DIRECTIONALITY_RIGHT_TO_LEFT_OVERRIDE:
+                case Character.DIRECTIONALITY_RIGHT_TO_LEFT_ISOLATE:
+                case Character.DIRECTIONALITY_FIRST_STRONG_ISOLATE:
+                    return true;
+                default:
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether all it draws stays inside its bounds ({@code Box.drawsInside}): its glyphs as measured
+     * ({@link #ink}), its decor, no attachment, selection or highlighted area.
+     */
+    boolean drawsInside() {
+        float[] k = ink;
+        if (k == null || getChildCount() > 0 || selStart >= 0 || areaStart >= 0 || !decor.drawsInside()) return false;
+        return k[0] >= 0 && k[1] >= 0 && k[2] <= getWidth() && k[3] <= getHeight();
     }
 
     /**

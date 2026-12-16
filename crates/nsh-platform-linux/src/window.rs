@@ -33,9 +33,9 @@ use nsh_core::{
     Bounds, EdgeInsets, EventKind, EventPayload, NodeId, Points, ROOT_ID, Size,
     desktop::{
         CloseReason, DesktopCommand, Display, DisplayId, MainWindowOptions, OpenWindow, ResizeEdge,
-        SizeToContent, TitleBarOptions, TitleBarStyle, WindowAttributes, WindowCloseCause,
-        WindowControl, WindowEvent, WindowFrameStyle, WindowKind, WindowMode, WindowPlacement,
-        WindowPointerEvents, WindowProgress, WindowRequest, WindowState,
+        SizeToContent, TitleBarControls, TitleBarOptions, TitleBarStyle, WindowAttributes,
+        WindowCloseCause, WindowControl, WindowEvent, WindowFrameStyle, WindowKind, WindowMode,
+        WindowPlacement, WindowPointerEvents, WindowProgress, WindowRequest, WindowState,
     },
     geometry::{point, size},
 };
@@ -728,6 +728,7 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
         if let Some(surface) = weak.upgrade()
             && crate::navigation::go_back_in(&surface, id)
         {
+            crate::input::cancel_aux_surface_button(&surface, id, nsh_core::AuxClickButton::Back);
             gesture.set_state(gtk::EventSequenceState::Claimed);
         }
     });
@@ -760,6 +761,7 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
         if let Some(surface) = weak.upgrade()
             && !window.is_visible()
         {
+            crate::input::window_deactivated(&surface, id);
             lost_key(&surface, window);
         }
     });
@@ -769,6 +771,9 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
             // The user activated it: the one that would be active too.
             if in_background() && window.is_active() {
                 became_key(&surface, window);
+            }
+            if !window.is_active() {
+                crate::input::window_deactivated(&surface, id);
             }
             active_changed(&surface, id, is_focused(window));
             state_changed(&surface, id);
@@ -1284,7 +1289,10 @@ fn update_header(surface: &Rc<Surface>, id: NodeId) {
         );
         bar.set_decoration_layout(Some(&layout));
     }
-    let controls = if want == Header::Hidden {
+    // The app may draw its own buttons (`controls: "app"`): GTK's are not
+    // added, the hidden header still keeps the client-side frame.
+    let gtk_controls = want == Header::Hidden && title_bar.controls == TitleBarControls::System;
+    let controls = if gtk_controls {
         let layout = hidden_decoration_layout(
             &system,
             allowed.minimizable,
@@ -1333,7 +1341,7 @@ fn update_header(surface: &Rc<Surface>, id: NodeId) {
         }
         None
     };
-    let next_watch = if want == Header::Hidden {
+    let next_watch = if gtk_controls {
         let keep = surface.windows.borrow().get(&id).is_some_and(|w| {
             w.decoration_watch
                 .as_ref()
@@ -1356,7 +1364,7 @@ fn update_header(surface: &Rc<Surface>, id: NodeId) {
     if let Some(w) = surface.windows.borrow_mut().get_mut(&id) {
         w.header = want;
         w.controls = controls;
-        if want == Header::Hidden {
+        if gtk_controls {
             if let Some(watch) = next_watch {
                 old_watch = w.decoration_watch.replace(watch);
             }
@@ -1383,13 +1391,18 @@ fn title_bar_area(surface: &Surface, id: NodeId) -> EdgeInsets {
     let Some(w) = windows.get(&id) else {
         return EdgeInsets::default();
     };
-    let Some(controls) = w.controls.as_ref() else {
-        return EdgeInsets::default();
-    };
     if w.header != Header::Hidden || w.window.is_fullscreen() {
         return EdgeInsets::default();
     }
     let bar = w.attributes.title_bar.unwrap_or_default();
+    // The app draws its own buttons: the bar keeps its height, no buttons
+    // take its ends.
+    let Some(controls) = w.controls.as_ref() else {
+        return EdgeInsets {
+            top: Points(bar.height.map_or(HEADER_HEIGHT, |h| h.0)),
+            ..EdgeInsets::default()
+        };
+    };
     let width = |c: &gtk::WindowControls| {
         if !c.is_visible() || c.is_empty() {
             return 0.0;
@@ -2266,6 +2279,8 @@ pub(crate) fn watch_main(surface: &Rc<Surface>, window: &gtk::Window) {
                     became_key(&surface, window);
                 }
                 launcher_urgent(&surface, false);
+            } else {
+                crate::input::window_deactivated(&surface, nsh_core::ROOT_ID);
             }
             main_state_changed(&surface);
         }
@@ -3415,6 +3430,63 @@ mod tests {
                 Some("icon:maximize,close")
             );
             assert!(surface.windows.borrow()[&40].decoration_watch.is_none());
+
+            assert!(removed(&surface, &view));
+            drop(restore);
+        });
+    }
+
+    #[test]
+    fn app_drawn_controls_add_no_gtk_buttons_and_keep_the_frame() {
+        crate::gtk_test::run(|| {
+            let restore = RestoreDecorationLayout::set(":minimize,maximize,close");
+            let surface = crate::gtk_test::surface();
+            let view = NshView::new(41, nsh_core::ViewKind::View);
+            let mut open_opts = OpenWindow::default();
+            let mut bar = TitleBarOptions::default();
+            bar.style = TitleBarStyle::Hidden;
+            bar.height = Some(Points(51.0));
+            bar.controls = TitleBarControls::App;
+            open_opts.options.attributes.title_bar = Some(bar);
+            open(&surface, &view, &open_opts);
+            let window = gtk_window(&surface, 41).expect("window");
+            batch_applied(&surface);
+            batch_applied(&surface);
+            assert!(crate::gtk_test::wait_until(|| window.is_mapped()));
+
+            let app_area = EdgeInsets {
+                top: Points(51.0),
+                ..EdgeInsets::default()
+            };
+            assert_eq!(title_bar_area(&surface, 41), app_area);
+            {
+                let windows = surface.windows.borrow();
+                let w = &windows[&41];
+                assert_eq!(w.header, Header::Hidden);
+                assert!(w.controls.is_none());
+                assert!(w.decoration_watch.is_none());
+            }
+            // The hidden header keeps GTK's client-side frame: shadow,
+            // rounded corners and resize edges.
+            let header = window.titlebar().expect("hidden header");
+            assert!(!header.is_visible());
+            assert!(window.is_decorated());
+
+            // The system's buttons, then the app's again.
+            let mut diff = WindowAttributes::default();
+            let mut system = bar;
+            system.controls = TitleBarControls::System;
+            diff.title_bar = Some(system);
+            set_attributes(&surface, 41, &diff);
+            assert!(crate::gtk_test::wait_until(|| {
+                title_bar_area(&surface, 41).right > Points(0.0)
+            }));
+            assert!(surface.windows.borrow()[&41].controls.is_some());
+            diff.title_bar = Some(bar);
+            set_attributes(&surface, 41, &diff);
+            assert_eq!(title_bar_area(&surface, 41), app_area);
+            assert!(surface.windows.borrow()[&41].controls.is_none());
+            assert!(surface.windows.borrow()[&41].decoration_watch.is_none());
 
             assert!(removed(&surface, &view));
             drop(restore);

@@ -556,6 +556,7 @@ import { ContextMenu, MenuItem } from "nsh/base";
 | `popupClass`、`popupStyle` | `popup_class`、`popup_style` | `string`、`StyleProp<ViewStyle>` | 无 | 弹出层或 sheet，以及子菜单的弹出层。 |
 | `popupStartingClass`、`popupStartingStyle` | `popup_starting_class`、`popup_starting_style` | `string`、`StyleProp<ViewStyle>` | 无 | 以弹出层呈现时：弹出层第一帧的外观，叠加在它们自己的外观之上。 |
 | `popupEndingClass`、`popupEndingStyle` | `popup_ending_class`、`popup_ending_style` | `string`、`StyleProp<ViewStyle>` | 无 | 以弹出层呈现时：弹出层关闭后的外观，过渡播放期间保留。 |
+| `popupMacos`、`popupWindows` | `popup_macos`、`popup_windows` | `MacOSProps`、`WindowsProps` | 无 | 弹出层（或 sheet）在该平台的视图属性，写法同视图的 `macos` / `windows`：`backdrop` 给它系统材质，macOS 上如 `{ material: "menu", blending: "behindWindow" }`，Windows 11 上如 `{ material: "blur" }`。子菜单的弹出层也用它们。弹出层的背景要半透明或不设，材质才看得见。 |
 | `backdropClass`、`backdropStyle` | `backdrop_class`、`backdrop_style` | `string`、`StyleProp<ViewStyle>` | 无 | 以 sheet 呈现时：它后面的背景层。 |
 | `grabber` | `.grabber(..)` | `boolean` | `false` | 以 sheet 呈现时：在可滚动条目上方显示固定的抓手（grabber）。弹出层呈现时忽略。 |
 | `grabberClass`、`grabberStyle` | `grabber_class`、`grabber_style` | `string`、`StyleProp<ViewStyle>` | 无 | 以 sheet 呈现时：抓手的样式类与内联样式。 |
@@ -566,7 +567,7 @@ import { ContextMenu, MenuItem } from "nsh/base";
 
 ### ContextMenu
 
-`open`、`presentation`（传入 `items` 显示系统菜单时忽略）、`popupClass` / `popupStyle`、起始与结束外观、`backdropClass` / `backdropStyle`、`grabber` / `grabberClass` / `grabberStyle` / `grabberContent` / `grabberAccessibilityLabel`、`trigger` 和 `children` 与 `Menu` 相同，另外还有：
+`open`、`presentation`（传入 `items` 显示系统菜单时忽略）、`popupClass` / `popupStyle`、起始与结束外观、`popupMacos` / `popupWindows`、`backdropClass` / `backdropStyle`、`grabber` / `grabberClass` / `grabberStyle` / `grabberContent` / `grabberAccessibilityLabel`、`trigger` 和 `children` 与 `Menu` 相同，另外还有：
 
 | 属性 | Rust | 类型 | 默认值 | 说明 |
 |---|---|---|---|---|

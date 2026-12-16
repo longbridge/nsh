@@ -23,8 +23,8 @@
   `layout_eq`. macOS turns off the context's font smoothing while drawing an `antialiased` run's glyphs. The web
   encoder writes the run's `-webkit-font-smoothing` CSS, which affects rendering in browsers on macOS. Web inputs
   also inherit the setting.
-  Native macOS inputs use AppKit's font rendering. `adjustsFontSizeToFit` shrinks the fonts (down to
-  `minimumFontScale`, at least 0.1) until the text fits its box and lines (`Paragraph::fit`, a binary search in the core).
+  macOS inputs follow it too, for their text and placeholders ([macOS](macos.md)). `adjustsFontSizeToFit` shrinks
+  the fonts (down to `minimumFontScale`, at least 0.1) until the text fits its box and lines (`Paragraph::fit`, a binary search in the core).
   On iOS and macOS, a positive fixed-height box keeps its first line even when that line is taller than the box
   (Dynamic Type on iOS; on both, a box a fraction of a point shorter than the line's measured height).
   CoreText positions it from the same top edge as an unconstrained line; the view's drawing bounds clip the

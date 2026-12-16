@@ -78,11 +78,12 @@ Apps whose Rust crates depend on NSH through Git use the checkout Cargo resolves
 ## nsh run
 
 ```sh
-nsh run [ENTRY] [--target macos|linux|windows|ios|android|gpui|tui|web|catalyst] [--device <DEVICE>] [--port <PORT>] [--release] [--auto-reload] [--limits [<LIMITS>]] [--trace] [--fps] [--name <NAME>] [--points-per-cell <WIDTHxHEIGHT>] [--window-size <WIDTHxHEIGHT>] [--display <N>] [--background] [--sign <IDENTITY>] [--extension <ENTRY>]...
+nsh run [ENTRY] [--target macos|linux|windows|ios|android|gpui|tui|web|catalyst] [--device <DEVICE>] [--port <PORT>] [--release] [--auto-reload] [--limits [<LIMITS>]] [--trace] [--fps] [--name <NAME>] [--points-per-cell <WIDTHxHEIGHT>] [--window-size <WIDTHxHEIGHT>] [--display <N>] [--background] [--sign <IDENTITY>] [--extension <ENTRY>]... [-- <ARG>...]
 ```
 
 ```sh
 nsh run my-app                     # a Rust app's root, or a TSX app's App.tsx, on this machine's backend
+nsh run my-app -- ./project --new  # desktop: Application.launch().args is ["./project", "--new"]
 nsh run my-app --target ios        # in the iOS simulator
 nsh run my-app/App.tsx --target web
 ```
@@ -257,18 +258,18 @@ It writes:
 nsh package [ENTRY] --target ios|ios-simulator|android|macos|linux|windows|web|tui [-o <OUT>] [flags]
 ```
 
-Builds an installable app in release mode. A Rust app (`nsh.json` `"root"`) is packaged with its own runner, built with Cargo from your crates and NSH's, its root mounted with no QuickJS ([Building with Rust](./rust.md)); a TSX app with the prebuilt runtime. No Xcode project or Gradle build is involved: NSH assembles the app bundle itself and uses Xcode's `actool` and `codesign` (iOS) or the SDK's `aapt2`, `zipalign` and `apksigner` (Android); for macOS it assembles a `.app` signed ad hoc or with `--sign` via `codesign` (and `sips` for the icon); for Linux it copies the runner and writes a `.tar.gz` with `tar`; for Windows it copies the runner, embeds the icon and writes a `.zip`, with no tools; for the web it writes a static site, with no tools. Metadata comes from `nsh.json`, overridden by the flags.
+Builds an installable app in release mode. A Rust app (`nsh.json` `"root"`) is packaged with its own runner, built with Cargo from your crates and NSH's, its root mounted with no QuickJS ([Building with Rust](./rust.md)); a TSX app with the prebuilt runtime. No Xcode project or Gradle build is involved: NSH assembles the app bundle itself and uses Xcode's `actool` and `codesign` (iOS) or the SDK's `aapt2`, `zipalign` and `apksigner` (Android); for macOS it assembles a `.app`, signed with `--sign` via `codesign` (and `sips` for the icon); for Linux it copies the runner and writes a `.tar.gz` with `tar`; for Windows it copies the runner, embeds the icon and writes a `.zip`, with no tools; for the web it writes a static site, with no tools. Metadata comes from `nsh.json`, overridden by the flags.
 
 | Flag | Description |
 |---|---|
-| `--target <TARGET>` | Required. `ios`: iOS devices, a signed `.ipa` (or an unsigned `.app` without `--sign`). `ios-simulator`: an ad hoc signed `.app`. `android`: a signed `.apk`. `macos`: a signed `.app` (ad hoc without `--sign`) ([macOS](./macos.md#packaging)). `linux`: a directory `<Name>/` (the executable, `nsh/`, a `.desktop` file) and `<Name>.tar.gz` ([Linux](./linux.md#packaging)). `windows`: a directory `<Name>\` (`<Name>.exe`, `nsh\`), `<Name>.zip`, an Inno Setup script `<Name>.iss` and, with Inno Setup installed, the installer `<Name>-setup.exe` ([Windows](./windows.md#packaging)). `web`: a directory `<Name>/`, a static site (`index.html` and files named by their content) ([Web](./web.md#publish-an-app)). `tui`: a directory `<Name>/` (the terminal executable, `nsh/`) and `<Name>.tar.gz`, for this machine ([TUI](./tui.md#packaging)). Any other name packages for the platform of that name built outside NSH ([External targets](#external-targets)). |
+| `--target <TARGET>` | Required. `ios`: iOS devices, a signed `.ipa` (or an unsigned `.app` without `--sign`). `ios-simulator`: an ad hoc signed `.app`. `android`: a signed `.apk`. `macos`: a signed `.app` and its update archive (an unsigned `.app` without `--sign`; `--sign -` signs it ad hoc) ([macOS](./macos.md#packaging)). `linux`: a directory `<Name>/` (the executable, `nsh/`, a `.desktop` file) and `<Name>.tar.gz` ([Linux](./linux.md#packaging)). `windows`: a directory `<Name>\` (`<Name>.exe`, `nsh\`), `<Name>.zip`, an Inno Setup script `<Name>.iss` and, with Inno Setup installed, the installer `<Name>-setup.exe` ([Windows](./windows.md#packaging)). `web`: a directory `<Name>/`, a static site (`index.html` and files named by their content) ([Web](./web.md#publish-an-app)). `tui`: a directory `<Name>/` (the terminal executable, `nsh/`) and `<Name>.tar.gz`, for this machine ([TUI](./tui.md#packaging)). Any other name packages for the platform of that name built outside NSH ([External targets](#external-targets)). |
 | `-o, --out <OUT>` | Output directory (default `.nsh/out`). |
 | `--name <NAME>` | Display name. |
 | `--id <ID>` | Bundle identifier, e.g. `com.example.app`. |
 | `--app-version <VERSION>` | Version, e.g. `1.2.0`. |
 | `--build <BUILD>` | Build number. |
 | `--icon <ICON>` | App icon: a square PNG, ideally 1024×1024. |
-| `--sign <IDENTITY>` | iOS devices and macOS: code signing identity, e.g. `"Apple Development: …"` or `"Developer ID Application: …"`. On macOS, enables Hardened Runtime and secure timestamping. |
+| `--sign <IDENTITY>` | iOS devices and macOS: code signing identity, e.g. `"Apple Development: …"` or `"Developer ID Application: …"`. On macOS, enables Hardened Runtime and secure timestamping; `-` signs ad hoc. Without it iOS and macOS packages are unsigned ([Unsigned packages](./packaging.md#unsigned-packages)). |
 | `--profile <FILE>` | iOS devices: provisioning profile (`.mobileprovision`). Entitlements come from it. Repeat it to give each app extension (`nsh.json` `ios.extensions`) its own. macOS: the app's profile (`.provisionprofile`), embedded, granting the entitlements only a profile can and the app's identity; with `--format pkg` a Mac App Store profile ([Packaging](./packaging.md#the-mac-app-store)). |
 | `--installer-sign <IDENTITY>` | macOS `--format pkg`: the identity that signs the installer package, e.g. `"3rd Party Mac Developer Installer: …"`. |
 | `--keystore <FILE>` | Android: release keystore. Default: the debug key in `~/.android/debug.keystore` (created if missing). |
@@ -568,8 +569,8 @@ Signs a revocation list: release keys and packages that must not load any more.
 | `--root <ROOT>` | The root's secret key. |
 | `--extend <EXTEND>` | Keep the entries of this list (the last one published). |
 | `--sequence <N>` | The list's number, higher than any published before. Default with `--extend`: that list's plus one. |
-| `--key <ID>` | A release key id to revoke. Repeatable. |
-| `--package <SHA256>` | A package SHA-256 to revoke. Repeatable. |
+| `--key <ID>` | A release key id to revoke: the 16 hex digits `nsh keygen`, `nsh certify` and `nsh verify` print. Repeatable. |
+| `--package <SHA256>` | A package SHA-256 to revoke: the 64 hex digits `nsh verify` prints. Repeatable. |
 | `-o, --out <OUT>` | The list to write. |
 
 ## Environment variables

@@ -365,6 +365,11 @@ enum RouteWait {
 /// click: the platforms' default double-click time.
 const CLICK_INTERVAL: Duration = Duration::from_millis(500);
 
+/// How far a press may land from the last, along each axis, to count as
+/// its next click: GTK's default double-click distance, and the iOS
+/// backend's `CLICK_DISTANCE`.
+const CLICK_DISTANCE: f32 = 5.0;
+
 /// An app on a headless engine ([`start`]) and what it shows ([`Screen`]),
 /// driven by steps: press views, type into inputs, scroll, go back, wait
 /// for what it shows.
@@ -508,9 +513,10 @@ pub struct Headless {
     /// The embedding app's channel with the app (`EngineConfig::host`),
     /// which the test plays.
     host: nsh_engine::HostChannel,
-    /// The last press: its view and when, for counting a double press as
-    /// the platforms do ([`CLICK_INTERVAL`]).
-    last_press: Option<(NodeId, nsh_core::time::Instant, u32)>,
+    /// The last press: its view, when, where (in the root) and its click
+    /// count, for counting a double press as the platforms do
+    /// ([`CLICK_INTERVAL`], [`CLICK_DISTANCE`]).
+    last_press: Option<(NodeId, nsh_core::time::Instant, Point<Points>, u32)>,
     /// Where the app's `nsh/host` calls go (the web page's host).
     #[cfg(feature = "js")]
     host_calls: Option<HostCalls>,
@@ -1598,6 +1604,10 @@ impl Headless {
                     id,
                     command: Command::SelectAll,
                 } => self.select_all_in(*id),
+                MountItem::Command {
+                    id,
+                    command: Command::SetSelection { start, end },
+                } => self.set_selection_in(*id, *start, *end),
                 MountItem::Command {
                     id: ROOT_ID,
                     command: Command::SetAppUrl(url),
@@ -2928,8 +2938,9 @@ impl Headless {
 
     /// A press at `at` in `view` (else the view's center), in that view
     /// and in the root, with the modifier keys held (`keyboard.down`). Presses on one view within
-    /// [`CLICK_INTERVAL`] of each other count up (`clicks` 2 is a double
-    /// press), as the platforms count them. `None` when the view has no
+    /// [`CLICK_INTERVAL`] and [`CLICK_DISTANCE`] of each other count up (`clicks` 2 is a double
+    /// press), as the platforms count them: a press elsewhere on the same view (another cell of a
+    /// canvas) is a first click. `None` when the view has no
     /// bounds.
     fn press_payload(&mut self, view: NodeId, at: Option<Point<Points>>) -> EventPayload {
         // In a terminal a press gives the stop it is on (or in) the
@@ -2953,14 +2964,6 @@ impl Headless {
         let Some(bounds) = self.screen.bounds_in_root(view) else {
             return EventPayload::None;
         };
-        let now = self.clock.now();
-        let clicks = match self.last_press {
-            Some((last, at, clicks)) if last == view && now.duration_since(at) < CLICK_INTERVAL => {
-                clicks + 1
-            }
-            _ => 1,
-        };
-        self.last_press = Some((view, now, clicks));
         let position = at.unwrap_or_else(|| {
             point(
                 Points(bounds.size.width.0 / 2.0),
@@ -2973,6 +2976,19 @@ impl Headless {
             .screen
             .point_in_root(view, position)
             .unwrap_or(bounds.origin + position);
+        let now = self.clock.now();
+        let clicks = match self.last_press {
+            Some((last, at, from, clicks))
+                if last == view
+                    && now.duration_since(at) < CLICK_INTERVAL
+                    && (page_position.x - from.x).abs().0 <= CLICK_DISTANCE
+                    && (page_position.y - from.y).abs().0 <= CLICK_DISTANCE =>
+            {
+                clicks + 1
+            }
+            _ => 1,
+        };
+        self.last_press = Some((view, now, page_position, clicks));
         EventPayload::Press(PressEvent {
             position,
             page_position,
@@ -3156,23 +3172,19 @@ impl Headless {
             return;
         }
         let mut text = nsh_core::text_edit::pasted(text, input.config.multiline);
-        // A whole selected text is replaced.
-        let kept = if input.selected_all {
-            0
-        } else {
-            char_len(&input.text)
-        };
+        // The selection is replaced.
+        let range = input.edit_range();
+        let kept = char_len(&input.text) - char_len(&input.text[range.clone()]);
         if let Some(max) = input.config.max_length {
             let room = (max as usize).saturating_sub(kept);
             text.truncate(clip_chars(&text, room).len());
         }
-        if text.is_empty() {
+        // Inserting nothing over a selection deletes it, as the platforms
+        // do (a terminal empties its hidden input this way).
+        if text.is_empty() && range.is_empty() {
             return;
         }
-        if std::mem::take(&mut input.selected_all) {
-            input.text.clear();
-        }
-        input.text.push_str(&text);
+        input.replace(range, &text);
         input.count += 1;
         let payload = EventPayload::Text {
             text: input.text.clone(),
@@ -3194,7 +3206,8 @@ impl Headless {
             return;
         };
         if !input.valued_while_composing {
-            input.text.push_str(&composed);
+            let range = input.edit_range();
+            input.replace(range, &composed);
             input.count += 1;
             let payload = EventPayload::Text {
                 text: input.text.clone(),
@@ -3362,12 +3375,9 @@ impl Headless {
         let Some(input) = self.screen.input_mut(id) else {
             return;
         };
-        // A whole selected text is replaced.
-        let kept = if input.selected_all {
-            0
-        } else {
-            char_len(&input.text)
-        };
+        // The selection is replaced.
+        let range = input.edit_range();
+        let kept = char_len(&input.text) - char_len(&input.text[range.clone()]);
         if input
             .config
             .max_length
@@ -3375,10 +3385,7 @@ impl Headless {
         {
             return;
         }
-        if std::mem::take(&mut input.selected_all) {
-            input.text.clear();
-        }
-        input.text.push(c);
+        input.replace(range, c.encode_utf8(&mut [0; 4]));
         input.count += 1;
         let payload = EventPayload::Text {
             text: input.text.clone(),
@@ -3405,13 +3412,34 @@ impl Headless {
         let Some(input) = self.screen.input_mut(id) else {
             return;
         };
-        input.selected_all = true;
-        let end = input.text.encode_utf16().count() as f64;
+        input.select_all();
+        self.report_selected(id);
+    }
+
+    /// `setSelection(start, end)` on input `id`: UTF-16 offsets of its text
+    /// are selected, so the next edit replaces them, reported as the
+    /// platforms report a selection.
+    fn set_selection_in(&mut self, id: NodeId, start: u32, end: u32) {
+        let Some(input) = self.screen.input_mut(id) else {
+            return;
+        };
+        input.select_utf16(start, end);
+        self.report_selected(id);
+    }
+
+    /// `onSelectionChange` of input `id` with what is selected in it.
+    fn report_selected(&self, id: NodeId) {
+        let Some(input) = self.screen.input(id) else {
+            return;
+        };
+        let range = input.edit_range();
+        let start = input.text[..range.start].encode_utf16().count() as f64;
+        let end = input.text[..range.end].encode_utf16().count() as f64;
         self.send(
             id,
             EventKind::SelectionChange,
             EventPayload::Map(vec![
-                ("start", PayloadValue::Number(0.0)),
+                ("start", PayloadValue::Number(start)),
                 ("end", PayloadValue::Number(end)),
             ]),
         );
@@ -3446,7 +3474,7 @@ impl Headless {
         let Some(input) = self.screen.input(id) else {
             return;
         };
-        let end = PayloadValue::Number(input.text.encode_utf16().count() as f64);
+        let end = PayloadValue::Number(input.caret_utf16() as f64);
         self.send(
             id,
             EventKind::SelectionChange,
@@ -4083,6 +4111,40 @@ mod tests {
         app.wait_for("text:seen: at 10 12 in 10 22").unwrap();
         app.press("id:pad").unwrap();
         app.wait_for("text:seen: at 40 20 in 40 30").unwrap();
+    }
+
+    /// A pad that shows the click count of the last press on it.
+    #[component]
+    fn ClickCount() -> impl IntoElement {
+        let seen = signal(0_u32);
+        view()
+            .child(view().test_id("pad").w(px(200.0)).h(px(40.0)).on(
+                EventKind::Press,
+                move |p: &EventPayload| {
+                    if let EventPayload::Press(e) = p {
+                        seen.set(e.clicks);
+                    }
+                },
+            ))
+            .child(text(move || format!("clicks: {}", seen.get())))
+    }
+
+    /// Two quick presses on one view count as a double press only when the
+    /// second lands near the first, as the platforms count them (GTK's
+    /// double-click distance): a press on another part of the same view (a
+    /// canvas's other cell) is a first click.
+    #[test]
+    fn a_quick_press_far_from_the_last_is_a_first_click() {
+        let mut config = EngineConfig::new(Root::of::<ClickCount>());
+        config.clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app.press_at("id:pad", point(px(10.0), px(10.0))).unwrap();
+        app.wait_for("text:clicks: 1").unwrap();
+        app.press_at("id:pad", point(px(150.0), px(10.0))).unwrap();
+        assert!(app.shows("clicks: 1"), "{:?}", app.screen().texts());
+        app.press_at("id:pad", point(px(152.0), px(13.0))).unwrap();
+        assert!(app.shows("clicks: 2"), "{:?}", app.screen().texts());
     }
 
     #[component]
@@ -8376,6 +8438,21 @@ mod tests {
         app.wait_for("next true").unwrap();
     }
 
+    #[test]
+    fn shift_f10_opens_the_context_menu_on_windows() {
+        let mut config = EngineConfig::new(crate::windowed_root::<KeyDefaults>());
+        config.environment.os = nsh_core::platform::Os::Windows;
+        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app.press_key("tab").unwrap();
+        app.wait_for("menu false").unwrap();
+        // As the Windows host does, Shift+F10 asks the view around the
+        // focus for its context menu.
+        app.press_key("shift+f10").unwrap();
+        app.wait_for("menu true").unwrap();
+    }
+
     /// A pad that disables itself on Delete while it has the keyboard
     /// focus, and a button that enables it again.
     #[component]
@@ -8861,6 +8938,43 @@ mod tests {
         )
         .unwrap();
         app.wait_for("Ends 3@6 4@6").unwrap();
+    }
+
+    /// A line wrapped into two texts, the second continuing the first
+    /// (`continues_text`, DiffView's soft wrap), in a selectable view.
+    #[component]
+    fn WrappedLine() -> impl IntoElement {
+        let copied = signal(String::new());
+        let area = element_ref();
+        view()
+            .flex_1()
+            .items_start()
+            .child(text("Select all").on_press(move || area.select_all()))
+            .child(
+                view()
+                    .selectable(true)
+                    .element_ref(&area)
+                    .on_text_selection_change(move |e: &nsh_core::element::TextSelectionEvent| {
+                        copied.set(e.text.to_string());
+                    })
+                    .child(text("time zone "))
+                    .child(text("DEFAULT now()").continues_text(true)),
+            )
+            .child(text(move || format!("Copied [{}]", copied.get())))
+    }
+
+    /// The selected text joins a wrapped line's parts as the platforms'
+    /// copies do: with nothing between them, the space it wrapped at kept
+    /// (#6110).
+    #[test]
+    fn a_selection_joins_a_wrapped_lines_parts() {
+        let mut config = EngineConfig::new(crate::windowed_root::<WrappedLine>());
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app.press("Select all").unwrap();
+        app.wait_for("Copied [time zone DEFAULT now()]").unwrap();
     }
 
     /// A gate a stalled engine waits at until the test opens it (30 s at

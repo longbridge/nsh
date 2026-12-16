@@ -89,6 +89,24 @@ brew install longbridge/tap/nsh
 </details>
 
 <details>
+<summary>Scoop</summary>
+
+```powershell
+scoop install nsh
+```
+
+</details>
+
+<details>
+<summary>mise</summary>
+
+```sh
+mise use nsh
+```
+
+</details>
+
+<details>
 <summary>MacPorts</summary>
 
 ```sh

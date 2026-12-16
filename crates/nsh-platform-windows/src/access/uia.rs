@@ -16,9 +16,10 @@
 // UIA's constants (`UIA_NamePropertyId`, ...) are matched as patterns.
 #![allow(non_upper_case_globals)]
 
-use std::{mem::ManuallyDrop, rc::Rc};
+use std::{cell::RefCell, mem::ManuallyDrop, rc::Rc};
 
 use nsh_core::{AccessibilityCurrent, Checked, Command, NodeId, Points, ROOT_ID, ViewKind};
+use rustc_hash::FxHashMap;
 use windows::{
     Win32::{
         Foundation::{
@@ -46,7 +47,7 @@ use super::{Control, Exposed, Part, is_selected, part, toggled_as};
 use crate::{
     geom::Mat4,
     surface::Surface,
-    view::{NshView, ViewState},
+    view::{NshView, ViewState, WeakView},
 };
 
 mod text;
@@ -261,6 +262,105 @@ fn tree_of(surface: &Surface, view: &NshView) -> NodeId {
     }
 }
 
+/// Cache key for ordered accessible children during UIA tree navigation.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum SiblingKey {
+    Parent(usize),
+    Top(u64, NodeId),
+}
+
+struct CachedSiblings {
+    views: Vec<WeakView>,
+    positions: FxHashMap<usize, usize>,
+}
+
+impl CachedSiblings {
+    fn from_views(views: Vec<NshView>) -> Self {
+        let mut positions = FxHashMap::with_capacity_and_hasher(views.len(), Default::default());
+        let mut weak = Vec::with_capacity(views.len());
+        for (i, view) in views.into_iter().enumerate() {
+            positions.insert(view.ptr_id(), i);
+            weak.push(view.downgrade());
+        }
+        Self {
+            views: weak,
+            positions,
+        }
+    }
+
+    fn first(&self) -> Option<NshView> {
+        self.views.first().and_then(WeakView::upgrade)
+    }
+
+    fn last(&self) -> Option<NshView> {
+        self.views.last().and_then(WeakView::upgrade)
+    }
+
+    fn is_last(&self, view: &NshView) -> bool {
+        self.positions
+            .get(&view.ptr_id())
+            .is_some_and(|&i| i + 1 == self.views.len())
+    }
+
+    fn step(&self, view: &NshView, next: bool) -> Option<NshView> {
+        let i = *self.positions.get(&view.ptr_id())?;
+        let target = if next { i + 1 } else { i.checked_sub(1)? };
+        self.views.get(target).and_then(WeakView::upgrade)
+    }
+}
+
+#[derive(Default)]
+struct SiblingCache {
+    stamp: (u64, u64),
+    entries: FxHashMap<SiblingKey, CachedSiblings>,
+}
+
+thread_local! {
+    /// Ordered accessible children cached across consecutive UIA `Navigate`
+    /// calls on the same unchanged view tree, avoiding $O(N^2 \log N)$ sorts
+    /// and linear sibling scans during full-tree traversal.
+    static SIBLING_CACHE: RefCell<SiblingCache> = RefCell::default();
+}
+
+/// Drops cached sibling lists (e.g. after a mount batch or structural change).
+pub(super) fn clear_sibling_cache() {
+    SIBLING_CACHE.with(|c| c.borrow_mut().entries.clear());
+}
+
+fn with_cached_siblings<R>(
+    key: SiblingKey,
+    build: impl FnOnce() -> Vec<NshView>,
+    f: impl FnOnce(&CachedSiblings) -> R,
+) -> R {
+    let now = (crate::view::change_stamp(), crate::view::state_stamp());
+    let mut f = Some(f);
+    let hit = SIBLING_CACHE.with(|c| {
+        let cache = c.borrow();
+        if cache.stamp == now {
+            cache
+                .entries
+                .get(&key)
+                .map(|entry| f.take().expect("closure called once")(entry))
+        } else {
+            None
+        }
+    });
+    if let Some(res) = hit {
+        return res;
+    }
+    let entry = CachedSiblings::from_views(build());
+    let res = f.take().expect("closure called once")(&entry);
+    SIBLING_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.stamp != now {
+            cache.entries.clear();
+            cache.stamp = now;
+        }
+        cache.entries.insert(key, entry);
+    });
+    res
+}
+
 /// The elements at the top of tree `tree`: a window's root view's, but those
 /// an open popup exposes; an open popup's overlay, or the elements in it.
 fn top_elements(surface: &Surface, tree: NodeId) -> Vec<NshView> {
@@ -414,6 +514,7 @@ fn hit(view: &NshView, m: &Mat4, x: f32, y: f32) -> Option<NshView> {
 
 /// Views came or went: the tree under the root is read again.
 pub(super) fn structure_changed(surface: &Rc<Surface>) {
+    clear_sibling_cache();
     let mut windows = vec![ROOT_ID];
     windows.extend(crate::app_window::ids(surface));
     for window in windows {
@@ -769,12 +870,9 @@ impl IRawElementProviderSimple_Impl for Root_Impl {
 impl IRawElementProviderFragment_Impl for Root_Impl {
     fn Navigate(&self, direction: NavigateDirection) -> Result<IRawElementProviderFragment> {
         let (surface, _, _) = self.window()?;
-        let pick = match direction {
-            NavigateDirection_FirstChild => <[NshView]>::first,
-            NavigateDirection_LastChild => <[NshView]>::last,
-            _ => return none(),
-        };
-        let kids = top_elements(&surface, self.window);
+        if direction != NavigateDirection_FirstChild && direction != NavigateDirection_LastChild {
+            return none();
+        }
         // The dev host's update prompt comes after the app's elements.
         let prompt = prompt_fragment(self.key, self.window);
         if direction == NavigateDirection_LastChild
@@ -782,8 +880,19 @@ impl IRawElementProviderFragment_Impl for Root_Impl {
         {
             return Ok(prompt);
         }
-        match pick(&kids) {
-            Some(v) => Ok(element(self.key, v)),
+        let found = with_cached_siblings(
+            SiblingKey::Top(self.key, self.window),
+            || top_elements(&surface, self.window),
+            |kids| {
+                if direction == NavigateDirection_FirstChild {
+                    kids.first()
+                } else {
+                    kids.last()
+                }
+            },
+        );
+        match found {
+            Some(v) => Ok(element(self.key, &v)),
             None => prompt.map_or_else(none, Ok),
         }
     }
@@ -1087,9 +1196,9 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
             UIA_IsOffscreenPropertyId => {
                 Var::bool(!placement(view).is_some_and(|(_, shown)| shown))
             }
-            UIA_IsPasswordPropertyId => {
-                Var::bool(crate::text_input::accessible_value(view).is_some_and(|v| v.password))
-            }
+            UIA_IsPasswordPropertyId => Var::bool(
+                crate::text_input::accessible_flags(view).is_some_and(|(_, password)| password),
+            ),
             UIA_ItemStatusPropertyId if view.state().props.accessibility.state.busy => {
                 Var::str("busy")
             }
@@ -1164,34 +1273,41 @@ impl IRawElementProviderFragment_Impl for Element_Impl {
                     .into(),
                 });
             }
-            NavigateDirection_FirstChild => super::element_children(view, false).first().cloned(),
-            NavigateDirection_LastChild => super::element_children(view, false).last().cloned(),
+            NavigateDirection_FirstChild => with_cached_siblings(
+                SiblingKey::Parent(view.ptr_id()),
+                || super::element_children(view, false),
+                CachedSiblings::first,
+            ),
+            NavigateDirection_LastChild => with_cached_siblings(
+                SiblingKey::Parent(view.ptr_id()),
+                || super::element_children(view, false),
+                CachedSiblings::last,
+            ),
             NavigateDirection_NextSibling | NavigateDirection_PreviousSibling => {
                 let tree = tree_of(&t.surface, view);
                 let inner = |p: &NshView| {
                     tree_of(&t.surface, p) == tree && !behind_modal(&t.surface, tree, p)
                 };
-                let siblings = match super::parent_element(view) {
-                    Some(p) if inner(&p) => super::element_children(&p, false),
-                    _ => top_elements(&t.surface, tree),
+                let parent = super::parent_element(view).filter(inner);
+                let next = direction == NavigateDirection_NextSibling;
+                let (is_last, sibling) = match parent {
+                    Some(p) => with_cached_siblings(
+                        SiblingKey::Parent(p.ptr_id()),
+                        || super::element_children(&p, false),
+                        |kids| (false, kids.step(view, next)),
+                    ),
+                    None => with_cached_siblings(
+                        SiblingKey::Top(self.key, tree),
+                        || top_elements(&t.surface, tree),
+                        |kids| (next && kids.is_last(view), kids.step(view, next)),
+                    ),
                 };
-                let top = !super::parent_element(view).is_some_and(|p| inner(&p));
                 // The dev host's update prompt follows the last top
                 // element.
-                if top
-                    && direction == NavigateDirection_NextSibling
-                    && siblings.last() == Some(view)
-                    && let Some(prompt) = prompt_fragment(self.key, tree)
-                {
+                if is_last && let Some(prompt) = prompt_fragment(self.key, tree) {
                     return Ok(prompt);
                 }
-                siblings.iter().position(|v| v == view).and_then(|i| {
-                    if direction == NavigateDirection_NextSibling {
-                        siblings.get(i + 1).cloned()
-                    } else {
-                        i.checked_sub(1).and_then(|i| siblings.get(i).cloned())
-                    }
-                })
+                sibling
             }
             _ => None,
         };
@@ -1312,14 +1428,17 @@ impl IValueProvider_Impl for Element_Impl {
 
     fn Value(&self) -> Result<BSTR> {
         let t = self.target()?;
-        let v = crate::text_input::accessible_value(&t.view).unwrap_or_default();
-        Ok(BSTR::from(v.text))
+        let text = crate::text_input::accessible_utf16(&t.view)
+            .map(|(w, _)| BSTR::from_wide(&w))
+            .unwrap_or_default();
+        Ok(text)
     }
 
     fn IsReadOnly(&self) -> Result<BOOL> {
         let t = self.target()?;
-        let v = crate::text_input::accessible_value(&t.view);
-        Ok(v.is_none_or(|v| v.read_only).into())
+        let read_only =
+            crate::text_input::accessible_flags(&t.view).is_none_or(|(read_only, _)| read_only);
+        Ok(read_only.into())
     }
 }
 
@@ -1681,10 +1800,16 @@ impl IRawElementProviderFragment_Impl for Prompt_Impl {
                 window: e.window,
             }
             .into()),
-            NavigateDirection_PreviousSibling => match top_elements(&surface, e.window).last() {
-                Some(v) => Ok(element(self.key, v)),
-                None => none(),
-            },
+            NavigateDirection_PreviousSibling => {
+                match with_cached_siblings(
+                    SiblingKey::Top(self.key, e.window),
+                    || top_elements(&surface, e.window),
+                    CachedSiblings::last,
+                ) {
+                    Some(v) => Ok(element(self.key, &v)),
+                    None => none(),
+                }
+            }
             _ => none(),
         }
     }
@@ -2107,5 +2232,85 @@ mod tests {
             intersect((0.0, 0.0, 10.0, 10.0), (20.0, 0.0, 5.0, 5.0)).2,
             0.0
         );
+    }
+
+    #[test]
+    fn sibling_cache_reuses_order_and_invalidates_on_mutation() {
+        use nsh_core::{
+            Accessibility, AccessibilityRole as Role, Bounds, ViewProps,
+            geometry::{Point, Size},
+        };
+
+        let frame = |y: f32| {
+            Bounds::new(
+                Point::new(Points(0.0), Points(y)),
+                Size::new(Points(100.0), Points(24.0)),
+            )
+        };
+        let scroll = NshView::new(1, ViewKind::Scroll);
+        let mut items = Vec::new();
+        for i in 0..5u32 {
+            let child = NshView::new(10 + i, ViewKind::View);
+            {
+                let mut s = child.state_mut();
+                *s.props = ViewProps {
+                    accessibility: Accessibility {
+                        role: Role::Button,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                // Place out of tree order so reading_order sorts them.
+                s.frame = frame(((4 - i) * 30) as f32);
+            }
+            child.insert_before(&scroll, None);
+            items.push(child);
+        }
+
+        let mut builds = 0usize;
+        let key = SiblingKey::Parent(scroll.ptr_id());
+        let first = with_cached_siblings(
+            key,
+            || {
+                builds += 1;
+                crate::access::element_children(&scroll, false)
+            },
+            CachedSiblings::first,
+        )
+        .expect("first child");
+        assert_eq!(first.id(), 14);
+        assert_eq!(builds, 1);
+
+        // Full sibling walk reuses the cached sorted list without rebuilding.
+        let mut walked = vec![first.id()];
+        let mut cur = first;
+        while let Some(next) = with_cached_siblings(
+            key,
+            || {
+                builds += 1;
+                crate::access::element_children(&scroll, false)
+            },
+            |kids| kids.step(&cur, true),
+        ) {
+            walked.push(next.id());
+            cur = next;
+        }
+        assert_eq!(walked, vec![14, 13, 12, 11, 10]);
+        assert_eq!(builds, 1);
+
+        // Mutating a child's frame invalidates the cache immediately.
+        items[0].state_mut().frame = frame(0.0);
+        items[4].state_mut().frame = frame(200.0);
+        let new_first = with_cached_siblings(
+            key,
+            || {
+                builds += 1;
+                crate::access::element_children(&scroll, false)
+            },
+            CachedSiblings::first,
+        )
+        .expect("rebuilt first child");
+        assert_eq!(new_first.id(), 10);
+        assert_eq!(builds, 2);
     }
 }

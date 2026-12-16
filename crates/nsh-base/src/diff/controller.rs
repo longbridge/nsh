@@ -943,6 +943,10 @@ fn resolve_decorations(
         }
     }
     let whole = [(0, 0, side.lines())];
+    let bounds = |d: &DiffDecoration| {
+        let (a, b) = (d.range.start, d.range.end);
+        (a.min(b), a.max(b))
+    };
     let mut columns = Columns::default();
     let mut out = Vec::new();
     for (item, d) in items.iter().enumerate() {
@@ -961,10 +965,7 @@ fn resolve_decorations(
             },
             false => &whole,
         };
-        let (mut start, mut end) = (d.range.start, d.range.end);
-        if (end.line, end.column) < (start.line, start.column) {
-            std::mem::swap(&mut start, &mut end);
-        }
+        let (start, end) = bounds(d);
         let first = start.line as usize;
         // A range ending at a line's start covers the lines before it.
         let last = match end.column == 0 && end.line > start.line {
@@ -998,7 +999,17 @@ fn resolve_decorations(
             }
         }
     }
-    out.sort_unstable_by_key(|p| (p.line, p.start, std::cmp::Reverse(p.end), p.item));
+    // Clipping to a line can make nested ranges look identical. Keep the
+    // sweep in byte order, breaking ties by the original text positions.
+    let priority = |p: &Piece| {
+        let (start, end) = bounds(&items[p.item as usize]);
+        (start, std::cmp::Reverse(end), p.item)
+    };
+    out.sort_unstable_by(|a, b| {
+        (a.line, a.start)
+            .cmp(&(b.line, b.start))
+            .then_with(|| priority(a).cmp(&priority(b)))
+    });
     out
 }
 

@@ -95,8 +95,10 @@ script, and compiles it to `.nsh\out\<Name>-setup.exe` when Inno Setup 6 is inst
 JRSoftware.InnoSetup`). The installer needs no administrator rights: it installs for the current user in
 `%LOCALAPPDATA%\Programs\<Name>`, adds a Start menu shortcut (with the app id, which the taskbar and notifications use)
 and an entry in Installed apps that uninstalls it. Its AppId is the app id, so the installer of a newer version
-upgrades the installed one in place, closing the app first; the app's data is never touched, by upgrades or by the
-uninstaller, which removes the app's [login item](../modules/nsh-desktop.md#opening-at-login) when it starts the copy
+upgrades the installed one in place, closing the app first; the app's data is kept, by upgrades and by the
+uninstaller, except what `nsh.json` `windows.removeOnUninstall` names: paths in the app's data directory (`%APPDATA%\<id>`,
+or `"dataDir"`) that the uninstaller deletes, such as files the app unpacks or caches there
+(`"windows": { "removeOnUninstall": ["engine"] }`). The uninstaller removes the app's [login item](../modules/nsh-desktop.md#opening-at-login) when it starts the copy
 it uninstalls. The uninstaller also removes the app's notification registration (its AppUserModelID and the
 class that starts the app when a notification is pressed), so Settings stops listing the app and an old notification
 does not start the removed executable. With another installer (Velopack, MSIX tooling, your own), run the app with
@@ -180,6 +182,10 @@ top-level window and follow it.
 `AppView::set_locale(Some(locale))` and `AppView::set_font_scale(Some(scale))` give the app your app's language and
 text size in place of the system's (`None` follows the system's again): `locale()`, `Intl`, `fontScale()` and text
 follow at once ([Device and environment](./device-and-environment.md#in-an-embedding-app)).
+
+`AppView::set_ui_scale(scale)` is your app's interface zoom over the app (1 is the default, 0.5 to 3): text, spacing,
+sizes, borders and images grow together, and the app lays out in a window that many times smaller
+([Interface zoom](./device-and-environment.md#interface-zoom)).
 
 `AppView::set_theme_overrides(Some(json))` puts your app's brand over the app's [theme](./tailwind.md#theme-tokens): a theme file
 in the format of `nsh.json`'s `"theme"`, whose tokens win over the app's of the same names in light and dark mode

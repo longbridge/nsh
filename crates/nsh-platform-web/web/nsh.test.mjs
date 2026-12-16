@@ -76,6 +76,156 @@ test("an image's placeholder stays while a source that replaced a fading one loa
   assert.equal(ph.classList.contains("nsh-hidden"), true, "the placeholder fades out once the new source has loaded");
 });
 
+test("an image stays hidden while empty, loading, replaced, cleared, or failed, and shows once loaded", () => {
+  const savedDocument = globalThis.document;
+  const savedLocation = globalThis.location;
+  const savedSheet = globalThis.CSSStyleSheet;
+  class Sheet {
+    constructor() { this.cssRules = []; }
+    insertRule(text) {
+      this.cssRules.push({ text, style: {} });
+      return this.cssRules.length - 1;
+    }
+    replaceSync(text) { this.text = text; }
+  }
+  const makeEl = (tag) => {
+    const names = new Set();
+    const listeners = new Map();
+    const attrs = new Map();
+    return {
+      tagName: tag.toUpperCase(),
+      style: {},
+      children: [],
+      get className() { return [...names].join(" "); },
+      set className(v) {
+        names.clear();
+        for (const n of String(v).split(/\s+/).filter(Boolean)) names.add(n);
+      },
+      classList: {
+        add: (...xs) => xs.forEach((n) => names.add(n)),
+        remove: (...xs) => xs.forEach((n) => names.delete(n)),
+        contains: (n) => names.has(n),
+        toggle: (n, on) => ((on ?? !names.has(n)) ? names.add(n) : names.delete(n)),
+      },
+      addEventListener(type, fn) { (listeners.get(type) ?? listeners.set(type, []).get(type)).push(fn); },
+      dispatch(type) { for (const fn of listeners.get(type) ?? []) fn(); },
+      append(...nodes) { this.children.push(...nodes); },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      removeAttribute(k) { attrs.delete(k); if (k === "src") this.src = ""; },
+      src: "",
+      complete: false,
+      naturalWidth: 0,
+      naturalHeight: 0,
+    };
+  };
+  globalThis.CSSStyleSheet = Sheet;
+  globalThis.document = { createElement: makeEl, adoptedStyleSheets: [], head: { append() {} } };
+  globalThis.location = { href: "https://example.test/app/", origin: "https://example.test" };
+  try {
+    const { player, sent } = fakePlayer();
+    player.views = new Map();
+    player.op_c(["c", 1, "image"]);
+    const el = player.view(1);
+    const img = el._img;
+    el._events.add("onLoad");
+    el._events.add("onError");
+
+    // Created empty: hidden so no browser placeholder frame paints.
+    assert.equal(img.classList.contains("nsh-hidden"), true, "hidden when created");
+
+    // Pending load stays hidden across same-source style/mode and tint updates.
+    player.op_img([, 1, "https://a.test/1.jpg", "cover", null, 0, 0, ""]);
+    assert.equal(img.classList.contains("nsh-hidden"), true, "hidden while loading");
+    player.op_img([, 1, "https://a.test/1.jpg", "contain", null, 0, 0, ""]);
+    assert.equal(img.classList.contains("nsh-hidden"), true, "stays hidden on same-source prop update while loading");
+    player.applyTint(el);
+    assert.equal(img.classList.contains("nsh-hidden"), true, "stays hidden on applyTint while loading");
+
+    // Load completes: revealed.
+    img.complete = true;
+    img.naturalWidth = 100;
+    img.naturalHeight = 50;
+    img.dispatch("load");
+    assert.equal(img.classList.contains("nsh-hidden"), false, "visible once loaded");
+    assert.equal(sent.at(-1)[0], "onLoad");
+
+    // Replacing with a new pending source hides it again, and fading in restores visibility and transition.
+    img.complete = false;
+    img.naturalWidth = 0;
+    player.op_img([, 1, "https://a.test/2.jpg", "cover", null, 0, 200, ""]);
+    assert.equal(img.classList.contains("nsh-hidden"), true, "hidden again when source changes");
+    assert.equal(img.style.opacity, "0");
+    img.complete = true;
+    img.naturalWidth = 80;
+    img.naturalHeight = 40;
+    img.dispatch("load");
+    assert.equal(img.classList.contains("nsh-hidden"), false, "visible once faded replacement loads");
+    assert.equal(img.style.transition, "opacity 200ms linear");
+    assert.equal(img.style.opacity, "");
+
+    // Load failure hides it again; subsequent applyTint does not unhide it.
+    img.complete = false;
+    img.naturalWidth = 0;
+    player.op_img([, 1, "https://a.test/fail.jpg", "cover", null, 0, 0, ""]);
+    img.dispatch("error");
+    assert.equal(img.classList.contains("nsh-hidden"), true, "hidden on error");
+    player.applyTint(el);
+    assert.equal(img.classList.contains("nsh-hidden"), true, "stays hidden after error");
+
+    // Synchronously cached image (`complete && naturalWidth > 0`) reveals at once without fading.
+    const origSetSrc = player.setImageSource.bind(player);
+    player.setImageSource = (target, uri, src) => {
+      origSetSrc(target, uri, src);
+      target.complete = true;
+      target.naturalWidth = 64;
+      target.naturalHeight = 64;
+    };
+    player.op_img([, 1, "https://a.test/cached.jpg", "cover", null, 0, 200, ""]);
+    assert.equal(img.classList.contains("nsh-hidden"), false, "cached image visible immediately");
+    assert.equal(img.style.opacity, "", "cached image skips fade");
+
+    // Complete with zero naturalWidth stays hidden until `load`.
+    player.setImageSource = (target, uri, src) => {
+      origSetSrc(target, uri, src);
+      target.complete = true;
+      target.naturalWidth = 0;
+    };
+    player.op_img([, 1, "https://a.test/broken-sync.jpg", "cover", null, 0, 0, ""]);
+    assert.equal(img.classList.contains("nsh-hidden"), true, "complete image with zero naturalWidth stays hidden");
+
+    // Clearing source hides img and ignores late stale `load`/`error` events.
+    const beforeClear = sent.length;
+    player.op_img([, 1, null, "cover", null, 0, 0, ""]);
+    assert.equal(img.classList.contains("nsh-hidden"), true, "hidden when source cleared");
+    img.dispatch("load");
+    img.dispatch("error");
+    assert.equal(img.classList.contains("nsh-hidden"), true, "stale events after clear keep img hidden");
+    assert.equal(sent.length, beforeClear, "stale events after clear emit no event");
+
+    // Tinted image stays hidden on load, then reveals only when tint is cleared while loaded.
+    player.setImageSource = (target, uri, src) => {
+      origSetSrc(target, uri, src);
+      target.complete = false;
+      target.naturalWidth = 0;
+    };
+    el._tint = "rgb(255, 0, 0)";
+    player.op_img([, 1, "https://a.test/tinted.png", "contain", null, 0, 0, ""]);
+    assert.equal(img.classList.contains("nsh-hidden"), true);
+    img.complete = true;
+    img.naturalWidth = 24;
+    img.dispatch("load");
+    assert.equal(img.classList.contains("nsh-hidden"), true, "tinted image keeps underlying img hidden after load");
+    el._tint = null;
+    player.applyTint(el);
+    assert.equal(img.classList.contains("nsh-hidden"), false, "clearing tint reveals an already-loaded image");
+  } finally {
+    globalThis.document = savedDocument;
+    globalThis.location = savedLocation;
+    globalThis.CSSStyleSheet = savedSheet;
+  }
+});
+
 /** A player on a fake engine; `sent` holds `[name, payload]` of the events it got. */
 function fakePlayer(options = {}) {
   const sent = [];
@@ -1382,6 +1532,34 @@ test("events sent while a replacing app starts reach it once it has started", ()
   });
   assert.equal(during, 0);
   assert.deepEqual(events(sent), ["early"]);
+});
+
+test("stopping a player releases GPU canvases and ignores queued observer callbacks", (t) => {
+  const { document, ResizeObserver, IntersectionObserver, cancelAnimationFrame } = globalThis;
+  t.after(() => Object.assign(globalThis, { document, ResizeObserver, IntersectionObserver, cancelAnimationFrame }));
+  globalThis.cancelAnimationFrame = () => {};
+  const callbacks = [];
+  let disconnected = 0, removed = 0;
+  globalThis.document = { createElement: () => ({ dataset: {}, remove() { removed++; } }) };
+  globalThis.ResizeObserver = globalThis.IntersectionObserver = class {
+    constructor(callback) { callbacks.push(callback); }
+    observe() {}
+    disconnect() { disconnected++; }
+  };
+  const { player } = fakePlayer();
+  const el = { _id: 2, insertBefore() {} };
+  player.views = new Map([[2, el]]);
+  player.op_gpu(["gpu", 2, true]);
+  player.stop();
+  player.stop();
+  assert.equal(removed, 1);
+  assert.equal(disconnected, 2);
+  player.op_gpu(["gpu", 2, true]);
+  // Neither callback from the first run may reach the new engine.
+  for (const callback of callbacks.slice(0, 2)) callback([{ devicePixelContentBoxSize: [{ inlineSize: 40, blockSize: 20 }] }]);
+  player.op_gpu(["gpu", 2, false]);
+  assert.equal(removed, 2);
+  assert.equal(disconnected, 4);
 });
 
 test("events sent after the app stopped wait for the next app", () => {
@@ -4236,10 +4414,47 @@ function withCanvases(f) {
   }
 }
 
+test("two players can mount GPU canvases with the same view id", (t) => {
+  const { document, ResizeObserver } = globalThis;
+  t.after(() => Object.assign(globalThis, { document, ResizeObserver }));
+  globalThis.document = { createElement: () => ({ dataset: {}, remove() {} }) };
+  globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+  const mount = () => {
+    const { player } = fakePlayer();
+    const el = { _id: 2, insertBefore() {} };
+    player.views = new Map([[2, el]]);
+    player.op_gpu(["gpu", 2, true]);
+    return { player, canvas: el._gpuCanvas };
+  };
+  const a = mount(), b = mount();
+  // The renderer can ask for its canvas after the other player mounts.
+  const lookup = p => p.wasm.memory.__nshGpuCanvases?.get(2);
+  assert.equal(lookup(a.player), a.canvas);
+  assert.equal(lookup(b.player), b.canvas);
+  b.player.op_gpu(["gpu", 2, false]);
+  assert.equal(lookup(b.player), undefined);
+  assert.equal(lookup(a.player), a.canvas);
+  a.player.op_gpu(["gpu", 2, false]);
+});
+
 test("an effect hides its children under its canvas once its shader draws", () => {
   const { player, el } = shaderPlayer();
   withCanvases(() => player.op_sh(["sh", 2, shaderLayer(1)]));
   assert.ok(el.classList.contains("nsh-fx"));
+});
+
+test("animated uniform values sent before the shader mounts are written once it does (#6235)", (t) => {
+  const { requestAnimationFrame } = globalThis;
+  t.after(() => Object.assign(globalThis, { requestAnimationFrame }));
+  globalThis.requestAnimationFrame = () => 0;
+  const { player, el } = shaderPlayer();
+  el.isConnected = true;
+  // The animator writes the uniform before the lazy shader feature loads.
+  assert.doesNotThrow(() => player.op_a(["a", 2, "canvas:0", "0.75"]));
+  const layer = { ...shaderLayer(0), words: [0, 0], slots: [[1, 0]], progressSlot: -1 };
+  withCanvases(() => player.op_sh(["sh", 2, layer]));
+  assert.equal(new Float32Array(el._shader.words.buffer)[1], 0.75);
+  assert.equal(el._slots, undefined);
 });
 
 test("an effect without WebGL 2 shows its children as they are", () => {
@@ -4896,7 +5111,7 @@ test("a picture of an unchanged size draws into its canvas again without realloc
     set height(v) { sizes.push(["height", v]); this._h = v; },
     getContext: () => ({ setTransform: () => {}, clearRect: (...r) => drawn.push(r) }),
   };
-  const el = { _shader: { pictures: [canvas, null, null, null], fresh: [false, false, false, false] } };
+  const el = { _shader: { layer: {}, pictures: [canvas, null, null, null], fresh: [false, false, false, false] } };
   const saved = globalThis.devicePixelRatio;
   globalThis.devicePixelRatio = 2;
   try {
@@ -4908,6 +5123,10 @@ test("a picture of an unchanged size draws into its canvas again without realloc
     assert.deepEqual(drawn, [[0, 0, 200, 100]], "cleared instead");
     player.pictureCanvas(el, 0, [120, 50, 0]);
     assert.deepEqual(sizes.slice(2), [["width", 240], ["height", 100]]);
+    // A fill's `renderScale` scales its pictures too (#6236).
+    el._shader.layer.renderScale = 0.5;
+    player.pictureCanvas(el, 0, [120, 50, 0]);
+    assert.deepEqual(sizes.slice(4), [["width", 120], ["height", 50]]);
   } finally {
     globalThis.devicePixelRatio = saved;
   }
@@ -5258,9 +5477,9 @@ test("one painting stops at several views and gives each what painting up to it 
 
 test("backdrops close together on whole pixels share one painting", () => {
   const { player } = fakePlayer();
-  const d = (x, y, pw = 80, ph = 60) => ({ x, y, pw, ph });
+  const d = (x, y, pw = 80, ph = 60, ratio = 2) => ({ x, y, pw, ph, ratio });
   const due = [d(0, 0), d(50, 0), d(0, 500), d(100.25, 0), d(0, 520)];
-  const sets = player.backdropSets(due, 2);
+  const sets = player.backdropSets(due);
   assert.deepEqual(
     sets.map((s) => s.at.map(([m, at]) => [due.indexOf(m), at])),
     [
@@ -5270,11 +5489,14 @@ test("backdrops close together on whole pixels share one painting", () => {
   );
   assert.deepEqual([sets[0].x, sets[0].y, sets[0].w, sets[0].h], [0, 0, 180, 60]);
   const rtl = [d(50, 20), d(0, 0)];
-  const rtlSets = player.backdropSets(rtl, 2);
+  const rtlSets = player.backdropSets(rtl);
   assert.deepEqual(
     rtlSets.map((s) => [s.x, s.y, s.w, s.h, s.at.map(([m, at]) => [rtl.indexOf(m), at])]),
     [[0, 0, 180, 100, [[0, [100, 40]], [1, [0, 0]]]]],
   );
+  // A view at another `renderScale` paints at its own scale: never shared.
+  const mixed = [d(0, 0), d(50, 0, 40, 30, 1)];
+  assert.deepEqual(player.backdropSets(mixed), []);
 });
 
 test("a backdrop that meets another shader drawing this frame paints its own", () => {
@@ -11072,4 +11294,121 @@ test("single, batch, and metric probes share one contain:strict root and leave n
   } finally {
     globalThis.document = savedDocument;
   }
+});
+
+test("areaSelectionChanged avoids full-DOM scans and getComputedStyle per run", (t) => {
+  const saved = ["getComputedStyle", "document", "getSelection"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
+  t.after(() => {
+    for (const [k, d] of saved) d ? Object.defineProperty(globalThis, k, d) : delete globalThis[k];
+  });
+  let computedStyleCalls = 0;
+  globalThis.getComputedStyle = () => {
+    computedStyleCalls++;
+    return { visibility: "visible" };
+  };
+
+  const { player, sent } = fakePlayer();
+  let areaQueries = 0;
+  let rootQueries = 0;
+  let rectCalls = 0;
+
+  const paragraphs = [];
+  const allRuns = [];
+  const area = {
+    _id: 9,
+    _events: new Set(["onSelectionChange"]),
+    isConnected: true,
+    nodeType: 1,
+    offsetWidth: 400,
+    offsetHeight: 2000,
+    classList: { contains: (c) => c === "nsh-area" },
+    getBoundingClientRect() {
+      rectCalls++;
+      return { left: 0, top: 0, right: 400, bottom: 2000, width: 400, height: 2000 };
+    },
+    contains: (node) => node === area || paragraphs.includes(node) || allRuns.includes(node),
+    querySelectorAll(sel) {
+      if (sel === ".nsh-run") areaQueries++;
+      return allRuns;
+    },
+  };
+  for (let i = 0; i < 100; i++) {
+    const p = {
+      nodeType: 1,
+      parentElement: area,
+      parentNode: area,
+      classList: { contains: () => false },
+      style: {},
+      getBoundingClientRect() {
+        rectCalls++;
+        return { left: 20, top: i * 24, right: 380, bottom: i * 24 + 20, width: 360, height: 20 };
+      },
+      closest: (s) => (s === ".nsh-area" ? area : s === ".nsh-selectable" ? p : null),
+    };
+    const run = {
+      nodeType: 1,
+      _run: 0,
+      textContent: `Paragraph ${i}`,
+      parentNode: p,
+      parentElement: p,
+      style: i === 2 ? { visibility: "hidden" } : {},
+      classList: { contains: (c) => c === "nsh-run" },
+      contains: (n) => n === run,
+      closest: (s) => (s === ".nsh-run" ? run : s === ".nsh-selectable" ? p : s === ".nsh-area" ? area : null),
+    };
+    p.firstElementChild = run;
+    p.lastElementChild = run;
+    if (paragraphs.length) {
+      const prev = paragraphs.at(-1);
+      prev.nextElementSibling = p;
+      p.previousElementSibling = prev;
+    }
+    paragraphs.push(p);
+    allRuns.push(run);
+  }
+  area.childNodes = paragraphs;
+  area.firstElementChild = paragraphs[0];
+  area.lastElementChild = paragraphs.at(-1);
+
+  const root = {
+    contains: (n) => n === root || area.contains(n),
+    querySelectorAll(sel) {
+      if (sel === ".nsh-run") rootQueries++;
+      return allRuns;
+    },
+  };
+  player.root = root;
+
+  const targetRun = allRuns[5];
+  const at = (node, offset) => (node === area ? (offset === 0 ? -1 : Infinity) : allRuns.indexOf(node) * 1000 + offset);
+  class FakeRange {
+    constructor(sc, so, ec, eo) {
+      this.startContainer = sc;
+      this.startOffset = so;
+      this.endContainer = ec;
+      this.endOffset = eo;
+      this.commonAncestorContainer = sc === ec ? sc : area;
+    }
+    selectNodeContents(run) { this.run = run; }
+    setStart(n, o) { this.startContainer = n; this.startOffset = o; }
+    setEnd(n, o) { this.endContainer = n; this.endOffset = o; }
+    intersectsNode(run) {
+      const from = allRuns.indexOf(run) * 1000;
+      return from <= at(this.endContainer, this.endOffset) && from + run.textContent.length >= at(this.startContainer, this.startOffset);
+    }
+    toString() { return "x".repeat(this.endOffset); }
+    getClientRects() { return [{ left: 20, top: 120, right: 120, bottom: 140, width: 100, height: 20 }]; }
+  }
+  globalThis.document = { createRange: () => new FakeRange(null, 0, null, 0) };
+  const activeRange = new FakeRange(targetRun, 0, targetRun, targetRun.textContent.length);
+  globalThis.getSelection = () => ({ rangeCount: 1, isCollapsed: false, anchorNode: targetRun, getRangeAt: () => activeRange });
+
+  player.areaSelectionChanged();
+  const events = sent.filter(([name]) => name === "onSelectionChange").map(([, p]) => p);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].text, "Paragraph 5");
+  assert.equal(computedStyleCalls, 0, "selectionchange must not call getComputedStyle");
+  assert.equal(rootQueries, 0, "selectionchange must not scan this.root for list markers");
+  assert.equal(areaQueries, 1, "only selectionStart upTo should query area runs, stopping at lastRun");
+  assert.ok(rectCalls <= 10, `expected bounded rect queries (stopped at run 5), got ${rectCalls}`);
 });

@@ -134,7 +134,8 @@ pub(crate) fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-/// Builds `libnsh.so` for `abis` and `classes.dex` into
+/// Builds `libnsh.so` for `abis` (unless `dex_only`, for an app that
+/// builds its own library) and `classes.dex` into
 /// `target/android/<profile>[-dev]`, returning that directory.
 ///
 /// Release libraries go into `lib/<abi>` without their symbol tables and
@@ -143,7 +144,12 @@ pub(crate) fn root() -> PathBuf {
 /// table for the names in crash reports; `symbols/<abi>` keeps them whole,
 /// for `ndk-stack`, debuggers, Play Console and the AAR (Gradle strips what
 /// it packages and keeps the symbols itself).
-pub(crate) fn build(release: bool, dev: bool, abis: &[String]) -> anyhow::Result<PathBuf> {
+pub(crate) fn build(
+    release: bool,
+    dev: bool,
+    abis: &[String],
+    dex_only: bool,
+) -> anyhow::Result<PathBuf> {
     let sdk = Sdk::find()?;
     let profile = if release { "release" } else { "debug" };
     // The checkout's `target/`, wherever Cargo builds: a checkout's `nsh`
@@ -153,32 +159,34 @@ pub(crate) fn build(release: bool, dev: bool, abis: &[String]) -> anyhow::Result
     } else {
         profile.to_owned()
     });
-    for abi in abis {
-        let triple = triple(abi)?;
-        let so = cargo_lib(&sdk, triple, abi, release, dev)?;
-        check_elf(&sdk, &so)?;
-        let dest = out.join("lib").join(abi);
-        fs::create_dir_all(&dest)?;
-        // Unchanged files keep their times: `nsh run` rebuilds and
-        // reinstalls the development host when they change.
-        let dest = dest.join("libnsh.so");
-        let symbols = out.join("symbols").join(abi).join("libnsh.so");
-        if up_to_date(&dest, std::slice::from_ref(&so)) && symbols.exists() {
-            continue;
+    if !dex_only {
+        for abi in abis {
+            let triple = triple(abi)?;
+            let so = cargo_lib(&sdk, triple, abi, release, dev)?;
+            check_elf(&sdk, &so)?;
+            let dest = out.join("lib").join(abi);
+            fs::create_dir_all(&dest)?;
+            // Unchanged files keep their times: `nsh run` rebuilds and
+            // reinstalls the development host when they change.
+            let dest = dest.join("libnsh.so");
+            let symbols = out.join("symbols").join(abi).join("libnsh.so");
+            if up_to_date(&dest, std::slice::from_ref(&so)) && symbols.exists() {
+                continue;
+            }
+            fs::create_dir_all(symbols.parent().context("symbols directory")?)?;
+            fs::copy(&so, &symbols)?;
+            strip(
+                &sdk,
+                if release {
+                    "--strip-unneeded"
+                } else {
+                    "--strip-debug"
+                },
+                &so,
+                &dest,
+            )?;
+            check_elf(&sdk, &dest)?;
         }
-        fs::create_dir_all(symbols.parent().context("symbols directory")?)?;
-        fs::copy(&so, &symbols)?;
-        strip(
-            &sdk,
-            if release {
-                "--strip-unneeded"
-            } else {
-                "--strip-debug"
-            },
-            &so,
-            &dest,
-        )?;
-        check_elf(&sdk, &dest)?;
     }
     let java_dir = root().join("crates/nsh-platform-android/java");
     let mut sources = Vec::new();
@@ -549,7 +557,7 @@ pub(crate) fn embed(options: EmbedOptions) -> anyhow::Result<PathBuf> {
         &[(false, "nsh.aar"), (true, "nsh-dev.aar")]
     };
     for &(dev, name) in variants {
-        let built = build(true, dev, &abis)?;
+        let built = build(true, dev, &abis, false)?;
         let aar = out.join(name);
         make_aar(&built, &abis, dev, &aar)?;
         term::done(format!(

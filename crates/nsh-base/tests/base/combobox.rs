@@ -53,6 +53,12 @@ struct HarnessProps {
     /// Give the desktop popup an exit transition so tests can exercise the
     /// closing window.
     exit_transition: bool,
+    /// Built-in title filtering (`filterable`, default `true`).
+    filterable: bool,
+    /// Initial `loading` state, toggled by F8.
+    loading: bool,
+    /// Start with no items (`f7` loads a remote result `Zig`).
+    empty_items: bool,
 }
 
 fn props() -> HarnessProps {
@@ -70,6 +76,9 @@ fn props() -> HarnessProps {
         default_open: false,
         log_lifecycle: false,
         exit_transition: false,
+        filterable: true,
+        loading: false,
+        empty_items: false,
     }
 }
 
@@ -116,6 +125,16 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     let controlled = props.controlled && !props.keep_value;
     let open = signal(false);
     let disabled = signal(props.disabled);
+    let loading = signal(props.loading);
+    let items = signal(if props.empty_items {
+        Vec::new()
+    } else {
+        tags()
+    });
+    on_key("f7", move |_| {
+        items.set(vec![SelectItem::new("zig", "Zig")]);
+    });
+    on_key("f8", move |_| loading.update(|l| *l = !*l));
     on_key("f9", move |_| open.set(false));
     on_key("f10", move |_| disabled.update(|d| *d = !*d));
     on_key("f12", move |_| open.set(true));
@@ -123,8 +142,10 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     let controlled_open = props.controlled_open || refuse_press_outside;
     let log_lifecycle = props.log_lifecycle;
     let mut el = combobox()
-        .items(tags())
+        .items(items)
         .multiple(props.multiple)
+        .filterable(props.filterable)
+        .loading(loading)
         .disabled(disabled)
         .default_open(props.default_open)
         .placeholder("Search")
@@ -133,6 +154,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .cleanable(props.cleanable)
         .clear_button(text("Clear"))
         .clear_button_accessibility_label("Clear tags")
+        .empty(text("No results"))
         .footer(text("Done"))
         .trigger_button(text("Pick"))
         .item_class("focus:opacity-50")
@@ -505,12 +527,55 @@ fn the_clear_button_empties_the_value() {
         cleanable: true,
         ..multiple()
     });
+    let input = app.screen().id("role:combobox").unwrap();
     app.see("Clear");
+    app.clear_commands();
     app.press("text:Clear").unwrap();
     app.log_ends("change:none");
     app.see("Value: none");
     app.gone("text:Clear");
+    app.settle();
+    assert!(focused(&app, input));
     assert_eq!(app.screen().count("role:listbox").unwrap(), 0);
+}
+
+#[test]
+fn the_clear_button_on_a_phone_leaves_the_list_closed_and_unfocused() {
+    let mut app = start_on(
+        Os::Ios,
+        Idiom::Phone,
+        HarnessProps {
+            value: vec!["rust".into(), "swift".into()],
+            controlled: true,
+            cleanable: true,
+            ..multiple()
+        },
+    );
+    let input = app.screen().id("role:combobox").unwrap();
+    app.see("Clear");
+    app.clear_commands();
+    app.press("text:Clear").unwrap();
+    app.log_ends("change:none");
+    app.see("Value: none");
+    app.gone("text:Clear");
+    app.settle();
+    assert!(
+        !focused(&app, input),
+        "clearing on a touch screen must not focus the input or raise the keyboard"
+    );
+    assert_eq!(
+        app.screen().count("role:listbox").unwrap(),
+        0,
+        "clearing must leave the list closed"
+    );
+    assert!(
+        !app.log().contains("openChange"),
+        "unexpected openChange in log: {}",
+        app.log()
+    );
+    // Tapping the input afterwards still opens the list normally.
+    app.press("role:combobox").unwrap();
+    app.wait_for("role:listbox").unwrap();
 }
 
 #[test]
@@ -1480,4 +1545,98 @@ fn toggling_disabled_updates_root_and_affixes_and_restores_selection() {
     app.wait_for_gone("role:listbox", Duration::from_secs(5))
         .unwrap();
     app.wait_for("text:Value: ruby").unwrap();
+}
+
+#[test]
+fn without_filtering_every_item_shows_and_a_query_highlights_the_first() {
+    let mut app = start(HarnessProps {
+        filterable: false,
+        controlled: true,
+        ..multiple()
+    });
+    app.open_list();
+    app.key("down");
+    app.key("down");
+    app.see_row(">Ruby");
+    app.type_text("role:combobox", "zzz").unwrap();
+    app.log_ends("query:zzz");
+    app.see_row(">Rust");
+    assert_eq!(app.screen().count("role:option").unwrap(), 4);
+    assert!(!app.shows("No results"));
+    // Results the app supplies for the query show as given even when their
+    // titles do not contain the query, and can be chosen.
+    app.key("f7");
+    app.see_row(">Zig");
+    assert_eq!(app.screen().count("role:option").unwrap(), 1);
+    app.key("enter");
+    app.see("Value: zig");
+
+    let mut app = start(HarnessProps {
+        filterable: false,
+        controlled_query: true,
+        ..multiple()
+    });
+    app.open_list();
+    app.key("down");
+    app.key("down");
+    app.see_row(">Ruby");
+    app.type_text("role:combobox", "zzz").unwrap();
+    app.see("Query: zzz");
+    app.see_row(">Rust");
+    assert_eq!(app.screen().count("role:option").unwrap(), 4);
+    assert!(!app.shows("No results"));
+}
+
+#[test]
+fn empty_shows_while_nothing_matches_but_not_while_loading() {
+    let mut app = start(multiple());
+    app.open_list();
+    assert!(
+        !app.screen()
+            .accessibility_state("role:listbox")
+            .unwrap()
+            .busy
+    );
+    app.type_text("role:combobox", "zzz").unwrap();
+    app.see("No results");
+    assert_eq!(app.screen().count("role:option").unwrap(), 0);
+
+    let mut app = start(HarnessProps {
+        loading: true,
+        ..multiple()
+    });
+    app.open_list();
+    assert!(
+        app.screen()
+            .accessibility_state("role:listbox")
+            .unwrap()
+            .busy
+    );
+    app.type_text("role:combobox", "zzz").unwrap();
+    app.gone("role:option");
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(!app.shows("No results"));
+    // Once loading ends with nothing shown, `empty` appears.
+    app.key("f8");
+    app.see("No results");
+
+    // A remote search starting with no items hides `empty` while `loading`,
+    // shows it when loading ends empty, and hides it once results arrive.
+    let mut app = start(HarnessProps {
+        filterable: false,
+        loading: true,
+        empty_items: true,
+        ..multiple()
+    });
+    // With no rows the listbox itself is 0 points tall, so wait on the
+    // popup's footer instead of `role:listbox`.
+    app.press("text:Pick").unwrap();
+    app.see("Done");
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(!app.shows("No results"));
+    app.key("f8");
+    app.see("No results");
+    app.key("f7");
+    app.see("Zig");
+    assert!(!app.shows("No results"));
 }

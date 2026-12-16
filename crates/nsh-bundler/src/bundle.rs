@@ -1099,33 +1099,442 @@ fn ungranted_host<'a>(
     })
 }
 
-/// Whether `code` imports `host` from `nsh` (`import { host } from "nsh"`,
-/// renamed or not) and calls its `call` or `post` by the name it imports
-/// it as.
+/// Whether `code` imports or requires `host` from `nsh` (ESM named or
+/// namespace imports, minified or not, and CommonJS `require("nsh")`
+/// bindings including Rolldown's `__toESM` interop wrapper) and invokes
+/// its `call` or `post` method.
 fn calls_host(code: &str) -> bool {
-    code.match_indices("from \"nsh\"").any(|(at, _)| {
-        let head = &code[..at];
-        let Some(open) = head.rfind('{') else {
+    host_calls::calls_host(code)
+}
+
+mod host_calls {
+    use std::collections::HashSet;
+
+    use oxc::{
+        allocator::Allocator,
+        ast::ast::{
+            AssignmentExpression, AssignmentOperator, AssignmentTarget,
+            AssignmentTargetMaybeDefault, AssignmentTargetProperty, BindingPattern, CallExpression,
+            ChainElement, Expression, IdentifierReference, ImportDeclarationSpecifier,
+            ObjectAssignmentTarget, Program, PropertyKey, Statement, VariableDeclarator,
+        },
+        ast_visit::{Visit, walk},
+        parser::Parser,
+        semantic::{Scoping, SemanticBuilder},
+        span::SourceType,
+        syntax::symbol::SymbolId,
+    };
+
+    pub(super) fn calls_host(code: &str) -> bool {
+        // Fast path: any static call to `nsh`'s `host.call` / `host.post`
+        // spells `"nsh"`, `"host"`, and either `"call"` or `"post"`.
+        if !code.contains("nsh")
+            || !code.contains("host")
+            || (!code.contains("call") && !code.contains("post"))
+        {
             return false;
-        };
-        let Some(names) = head[open + 1..].trim_end().strip_suffix('}') else {
-            return false;
-        };
-        names.split(',').any(|n| {
-            let mut words = n.split_whitespace();
-            if words.next() != Some("host") {
-                return false;
+        }
+        let allocator = Allocator::default();
+        let parsed = Parser::new(&allocator, code, SourceType::mjs()).parse();
+        let scoping = SemanticBuilder::new()
+            .build(&parsed.program)
+            .semantic
+            .into_scoping();
+        let mut detector = Detector::new(&scoping);
+        detector.collect_imports(&parsed.program);
+        loop {
+            let before = detector.binding_count();
+            BindingPass(&mut detector).visit_program(&parsed.program);
+            if detector.binding_count() == before {
+                break;
             }
-            // `host as h` binds `h`.
-            let local = match (words.next(), words.next()) {
-                (Some("as"), Some(local)) => local,
-                _ => "host",
+        }
+        CallPass(&mut detector).visit_program(&parsed.program);
+        detector.found
+    }
+
+    struct Detector<'s> {
+        scoping: &'s Scoping,
+        /// Bindings holding the `"nsh"` module namespace object.
+        nsh_ns: HashSet<SymbolId>,
+        /// Bindings holding `"nsh"`'s exported `host` object.
+        host_syms: HashSet<SymbolId>,
+        /// Bindings holding `host.call` or `host.post`.
+        host_method_syms: HashSet<SymbolId>,
+        found: bool,
+    }
+
+    impl<'s> Detector<'s> {
+        fn new(scoping: &'s Scoping) -> Self {
+            Self {
+                scoping,
+                nsh_ns: HashSet::new(),
+                host_syms: HashSet::new(),
+                host_method_syms: HashSet::new(),
+                found: false,
+            }
+        }
+
+        fn binding_count(&self) -> usize {
+            self.nsh_ns.len() + self.host_syms.len() + self.host_method_syms.len()
+        }
+
+        fn resolved(&self, reference: &IdentifierReference<'_>) -> Option<SymbolId> {
+            reference
+                .reference_id
+                .get()
+                .and_then(|id| self.scoping.get_reference(id).symbol_id())
+        }
+
+        fn collect_imports(&mut self, program: &Program<'_>) {
+            for statement in &program.body {
+                let Statement::ImportDeclaration(import) = statement else {
+                    continue;
+                };
+                if import.source.value.as_str() != "nsh" {
+                    continue;
+                }
+                for specifier in import.specifiers.iter().flatten() {
+                    match specifier {
+                        ImportDeclarationSpecifier::ImportSpecifier(s)
+                            if s.imported.name().as_str() == "host" =>
+                        {
+                            if let Some(sym) = s.local.symbol_id.get() {
+                                self.host_syms.insert(sym);
+                            }
+                        }
+                        ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => {
+                            if let Some(sym) = s.local.symbol_id.get() {
+                                self.nsh_ns.insert(sym);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        fn is_nsh_call(&self, call: &CallExpression<'_>) -> bool {
+            // `require("nsh")` where `require` is not shadowed locally.
+            if let Expression::Identifier(id) = unwrap_expr(&call.callee)
+                && id.name == "require"
+                && self.resolved(id).is_none()
+            {
+                return call
+                    .arguments
+                    .first()
+                    .and_then(|arg| arg.as_expression())
+                    .and_then(spelled_str)
+                    == Some("nsh");
+            }
+            // Rolldown CJS interop wrapper: `__toESM(x, ...)` or `runtime.__toESM(x, ...)`.
+            let is_to_esm = match unwrap_expr(&call.callee) {
+                Expression::Identifier(id) => id.name == "__toESM",
+                callee => matches!(member_access(callee), Some((_, "__toESM"))),
             };
-            [".call(", ".post("]
-                .iter()
-                .any(|m| code.contains(&format!("{local}{m}")))
-        })
-    })
+            is_to_esm
+                && call
+                    .arguments
+                    .first()
+                    .and_then(|arg| arg.as_expression())
+                    .is_some_and(|arg| self.is_nsh_expr(arg))
+        }
+
+        fn is_nsh_expr(&self, expr: &Expression<'_>) -> bool {
+            match unwrap_expr(expr) {
+                Expression::Identifier(id) => {
+                    self.resolved(id).is_some_and(|s| self.nsh_ns.contains(&s))
+                }
+                Expression::CallExpression(call) => self.is_nsh_call(call),
+                Expression::ChainExpression(chain) => {
+                    matches!(&chain.expression, ChainElement::CallExpression(call) if self.is_nsh_call(call))
+                }
+                Expression::AwaitExpression(await_expr) => {
+                    matches!(
+                        unwrap_expr(&await_expr.argument),
+                        Expression::ImportExpression(imp) if spelled_str(&imp.source) == Some("nsh")
+                    )
+                }
+                _ => false,
+            }
+        }
+
+        fn is_host_expr(&self, expr: &Expression<'_>) -> bool {
+            if let Expression::Identifier(id) = unwrap_expr(expr)
+                && self
+                    .resolved(id)
+                    .is_some_and(|s| self.host_syms.contains(&s))
+            {
+                return true;
+            }
+            matches!(member_access(expr), Some((obj, "host")) if self.is_nsh_expr(obj))
+        }
+
+        fn is_host_method_expr(&self, expr: &Expression<'_>) -> bool {
+            if let Expression::Identifier(id) = unwrap_expr(expr)
+                && self
+                    .resolved(id)
+                    .is_some_and(|s| self.host_method_syms.contains(&s))
+            {
+                return true;
+            }
+            matches!(member_access(expr), Some((obj, "call" | "post")) if self.is_host_expr(obj))
+        }
+
+        fn bind_pattern(&mut self, pattern: &BindingPattern<'_>, value: &Expression<'_>) {
+            let pattern = unwrap_binding_pattern(pattern);
+            if self.is_nsh_expr(value) {
+                match pattern {
+                    BindingPattern::BindingIdentifier(id) => {
+                        if let Some(sym) = id.symbol_id.get() {
+                            self.nsh_ns.insert(sym);
+                        }
+                    }
+                    BindingPattern::ObjectPattern(obj) => {
+                        for prop in &obj.properties {
+                            if property_key_name(&prop.key) == Some("host") {
+                                self.bind_host_pattern(&prop.value);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            } else if self.is_host_expr(value) {
+                self.bind_host_pattern(pattern);
+            } else if self.is_host_method_expr(value)
+                && let BindingPattern::BindingIdentifier(id) = pattern
+                && let Some(sym) = id.symbol_id.get()
+            {
+                self.host_method_syms.insert(sym);
+            }
+        }
+
+        fn bind_host_pattern(&mut self, pattern: &BindingPattern<'_>) {
+            match unwrap_binding_pattern(pattern) {
+                BindingPattern::BindingIdentifier(id) => {
+                    if let Some(sym) = id.symbol_id.get() {
+                        self.host_syms.insert(sym);
+                    }
+                }
+                BindingPattern::ObjectPattern(obj) => {
+                    for prop in &obj.properties {
+                        if matches!(property_key_name(&prop.key), Some("call" | "post"))
+                            && let BindingPattern::BindingIdentifier(id) =
+                                unwrap_binding_pattern(&prop.value)
+                            && let Some(sym) = id.symbol_id.get()
+                        {
+                            self.host_method_syms.insert(sym);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        fn bind_assignment(&mut self, target: &AssignmentTarget<'_>, value: &Expression<'_>) {
+            if self.is_nsh_expr(value) {
+                match target {
+                    AssignmentTarget::AssignmentTargetIdentifier(id) => {
+                        if let Some(sym) = self.resolved(id) {
+                            self.nsh_ns.insert(sym);
+                        }
+                    }
+                    AssignmentTarget::ObjectAssignmentTarget(obj) => {
+                        for prop in &obj.properties {
+                            match prop {
+                                AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(p)
+                                    if p.binding.name == "host" =>
+                                {
+                                    if let Some(sym) = self.resolved(&p.binding) {
+                                        self.host_syms.insert(sym);
+                                    }
+                                }
+                                AssignmentTargetProperty::AssignmentTargetPropertyProperty(p)
+                                    if property_key_name(&p.name) == Some("host") =>
+                                {
+                                    self.bind_host_assignment_maybe_default(&p.binding);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            } else if self.is_host_expr(value) {
+                self.bind_host_assignment(target);
+            } else if self.is_host_method_expr(value)
+                && let AssignmentTarget::AssignmentTargetIdentifier(id) = target
+                && let Some(sym) = self.resolved(id)
+            {
+                self.host_method_syms.insert(sym);
+            }
+        }
+
+        fn bind_host_assignment(&mut self, target: &AssignmentTarget<'_>) {
+            match target {
+                AssignmentTarget::AssignmentTargetIdentifier(id) => {
+                    if let Some(sym) = self.resolved(id) {
+                        self.host_syms.insert(sym);
+                    }
+                }
+                AssignmentTarget::ObjectAssignmentTarget(obj) => {
+                    self.bind_host_object_assignment(obj);
+                }
+                _ => {}
+            }
+        }
+
+        fn bind_host_assignment_maybe_default(
+            &mut self,
+            target: &AssignmentTargetMaybeDefault<'_>,
+        ) {
+            match target {
+                AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) => {
+                    self.bind_host_assignment(&d.binding);
+                }
+                AssignmentTargetMaybeDefault::AssignmentTargetIdentifier(id) => {
+                    if let Some(sym) = self.resolved(id) {
+                        self.host_syms.insert(sym);
+                    }
+                }
+                AssignmentTargetMaybeDefault::ObjectAssignmentTarget(obj) => {
+                    self.bind_host_object_assignment(obj);
+                }
+                _ => {}
+            }
+        }
+
+        fn bind_host_object_assignment(&mut self, obj: &ObjectAssignmentTarget<'_>) {
+            for prop in &obj.properties {
+                match prop {
+                    AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(p)
+                        if matches!(p.binding.name.as_str(), "call" | "post") =>
+                    {
+                        if let Some(sym) = self.resolved(&p.binding) {
+                            self.host_method_syms.insert(sym);
+                        }
+                    }
+                    AssignmentTargetProperty::AssignmentTargetPropertyProperty(p)
+                        if matches!(property_key_name(&p.name), Some("call" | "post")) =>
+                    {
+                        if let Some(id) = assignment_ident(&p.binding)
+                            && let Some(sym) = self.resolved(id)
+                        {
+                            self.host_method_syms.insert(sym);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    struct BindingPass<'b, 's>(&'b mut Detector<'s>);
+
+    impl<'a> Visit<'a> for BindingPass<'_, '_> {
+        fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
+            if let Some(init) = &it.init {
+                self.0.bind_pattern(&it.id, init);
+            }
+            walk::walk_variable_declarator(self, it);
+        }
+
+        fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
+            if it.operator == AssignmentOperator::Assign {
+                self.0.bind_assignment(&it.left, &it.right);
+            }
+            walk::walk_assignment_expression(self, it);
+        }
+    }
+
+    struct CallPass<'b, 's>(&'b mut Detector<'s>);
+
+    impl<'a> Visit<'a> for CallPass<'_, '_> {
+        fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+            if self.0.found {
+                return;
+            }
+            if self.0.is_host_method_expr(&it.callee) {
+                self.0.found = true;
+                return;
+            }
+            walk::walk_call_expression(self, it);
+        }
+    }
+
+    fn unwrap_expr<'a, 'b>(mut expr: &'b Expression<'a>) -> &'b Expression<'a> {
+        loop {
+            match expr {
+                Expression::ParenthesizedExpression(p) => expr = &p.expression,
+                Expression::SequenceExpression(s) => {
+                    if let Some(last) = s.expressions.last() {
+                        expr = last;
+                    } else {
+                        return expr;
+                    }
+                }
+                _ => return expr,
+            }
+        }
+    }
+
+    fn unwrap_binding_pattern<'a, 'b>(
+        mut pattern: &'b BindingPattern<'a>,
+    ) -> &'b BindingPattern<'a> {
+        while let BindingPattern::AssignmentPattern(p) = pattern {
+            pattern = &p.left;
+        }
+        pattern
+    }
+
+    fn spelled_str<'a>(expr: &'a Expression<'a>) -> Option<&'a str> {
+        match unwrap_expr(expr) {
+            Expression::StringLiteral(s) => Some(s.value.as_str()),
+            Expression::TemplateLiteral(t) if t.expressions.is_empty() && t.quasis.len() == 1 => {
+                t.quasis[0].value.cooked.as_deref()
+            }
+            _ => None,
+        }
+    }
+
+    fn assignment_ident<'a>(
+        target: &'a AssignmentTargetMaybeDefault<'a>,
+    ) -> Option<&'a IdentifierReference<'a>> {
+        match target {
+            AssignmentTargetMaybeDefault::AssignmentTargetIdentifier(id) => Some(id),
+            AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) => match &d.binding {
+                AssignmentTarget::AssignmentTargetIdentifier(id) => Some(id),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn property_key_name<'a>(key: &'a PropertyKey<'a>) -> Option<&'a str> {
+        match key {
+            PropertyKey::StaticIdentifier(id) => Some(id.name.as_str()),
+            _ => key.as_expression().and_then(spelled_str),
+        }
+    }
+
+    fn member_access<'a, 'b>(expr: &'b Expression<'a>) -> Option<(&'b Expression<'a>, &'b str)> {
+        match unwrap_expr(expr) {
+            Expression::StaticMemberExpression(m) => Some((&m.object, m.property.name.as_str())),
+            Expression::ComputedMemberExpression(m) => {
+                Some((&m.object, spelled_str(&m.expression)?))
+            }
+            Expression::ChainExpression(chain) => match &chain.expression {
+                ChainElement::StaticMemberExpression(m) => {
+                    Some((&m.object, m.property.name.as_str()))
+                }
+                ChainElement::ComputedMemberExpression(m) => {
+                    Some((&m.object, spelled_str(&m.expression)?))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
 }
 
 /// The chunks of `imports` (the files a chunk imports statically; native
@@ -2199,6 +2608,198 @@ mod tests {
         assert!(super::ungranted_host(reads, None).is_none());
         let posts = ["import { host } from \"nsh\"; host.post(\"ready\");"];
         assert!(super::ungranted_host(posts, None).is_some());
+    }
+
+    #[test]
+    fn host_call_detection_covers_minified_esm_namespaces_and_cjs() {
+        for code in [
+            // Minified ESM and single quotes.
+            r#"import{host as h}from"nsh";h.call("save",1);"#,
+            r#"import{View as t,host as h}from"nsh";h.post(`ready`);"#,
+            "import { host } from 'nsh'; host.call('save', 1);",
+            "import { host as h } from 'nsh'; h.post('ready');",
+            r#"import { "host" as h } from "nsh"; h.call("save");"#,
+            // ESM namespace imports and destructuring.
+            r#"import * as n from "nsh"; n.host.call("save", 1);"#,
+            r#"import*as r from"nsh";r.host.post(`ready`);"#,
+            r#"import * as n from "nsh"; const { host } = n; host.post("ready");"#,
+            r#"import * as n from "nsh"; const { host: h } = n; h.call("save");"#,
+            r#"import * as n from "nsh"; const h = n.host; h.call("save");"#,
+            // CJS require("nsh") variants (including Rolldown's __toESM wrapper).
+            r#"const n = require("nsh"); n.host.call("save", 1);"#,
+            "const n = require('nsh'); n.host.post('ready');",
+            r#"const { host } = require("nsh"); host.post("x");"#,
+            r#"const { host: h } = require("nsh"); h.call("x");"#,
+            r#"require("nsh").host.call("save", 1);"#,
+            r#"const h = require("nsh").host; h.post("ready");"#,
+            r#"var n = __toESM(require("nsh")); n.host.call("save", 1);"#,
+            r#"let nsh = require("nsh"); nsh = require_runtime.__toESM(nsh); nsh.host.call("save");"#,
+            r#"let nsh = require("nsh"); nsh = require_runtime.__toESM(nsh)   ; const { host } = nsh; host.post("ready");"#,
+            // Optional chaining, computed properties, extracted methods, and hoisting.
+            r#"import { host } from "nsh"; host?.call("save");"#,
+            r#"import { host } from "nsh"; host.post?.("ready");"#,
+            r#"import * as n from "nsh"; n?.host?.["call"]?.("save");"#,
+            r#"import { host } from "nsh"; (0, host.call)("save");"#,
+            r#"import { host } from "nsh"; const { call } = host; call("save");"#,
+            r#"function run() { return h.call("save"); } var h = require("nsh").host;"#,
+            r#"let host; ({ host } = require("nsh")); host.call("save");"#,
+            r#"let h; ({ host: h = fallback } = require("nsh")); h.post("ready");"#,
+            r#"async function run() { const { host } = await import("nsh"); host.call("save"); }"#,
+        ] {
+            assert!(
+                super::ungranted_host([code], None).is_some(),
+                "expected warning for: {code}"
+            );
+        }
+
+        for code in [
+            // Non-calling uses of `host`.
+            r#"import { host } from "nsh"; host.params.demo; host.on("open", f); host.off("open", f);"#,
+            r#"import * as n from "nsh"; n.host.params.demo; n.host.on("open", f);"#,
+            r#"const n = require("nsh"); n.host.params.demo; n.host.on("open", f);"#,
+            r#"const { host } = require("nsh"); host.available();"#,
+            // String literals and comments must not trigger.
+            r#"const s = 'import { host } from "nsh"; host.call("save")';"#,
+            r#"const t = `require("nsh").host.post("ready")`;"#,
+            "// import { host } from \"nsh\"; host.call(\"save\");\n",
+            "/* const { host } = require(\"nsh\"); host.post(\"x\"); */\n",
+            // Unrelated modules, computed variable keys, or shadowed bindings must not trigger.
+            r#"import { host } from "./host"; host.call("save");"#,
+            r#"import { host } from "nsh/base"; host.call("save");"#,
+            r#"const { host } = require("./nsh"); host.call("save");"#,
+            r#"const host = "View"; const { [host]: v } = require("nsh"); v.call("save");"#,
+            r#"const host = { call() {} }; host.call("save");"#,
+            r#"import { host } from "nsh"; host.params; function f(host) { host.call("save"); }"#,
+            r#"import { host } from "nsh"; host.on("x", () => { const host = local(); host.post("y"); });"#,
+            r#"import * as n from "nsh"; n.View; function f(n) { n.host.call("save"); }"#,
+            r#"const n = require("nsh"); n.View; { const n = other; n.host.post("x"); }"#,
+            r#"function f(require) { require("nsh").host.call("save"); }"#,
+        ] {
+            assert!(
+                super::ungranted_host([code], None).is_none(),
+                "unexpected warning for: {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn ungranted_host_warns_for_real_minified_and_hot_bundles() {
+        let cases = [
+            (
+                "named-call",
+                "import { host, mount, View } from \"nsh\";\n\
+                 mount(() => <View onPress={() => host.call(\"save\", 1)} />);\n",
+                false,
+                true,
+            ),
+            (
+                "alias-post",
+                "import { host as h, mount, View } from \"nsh\";\n\
+                 mount(() => <View onPress={() => h.post(\"ready\")} />);\n",
+                false,
+                true,
+            ),
+            (
+                "namespace-call",
+                "import * as nsh from \"nsh\";\n\
+                 nsh.mount(() => <nsh.View onPress={() => nsh.host.call(\"save\", 1)} />);\n",
+                true,
+                true,
+            ),
+            (
+                "namespace-destructure-post",
+                "import * as nsh from \"nsh\";\n\
+                 const { host } = nsh;\n\
+                 nsh.mount(() => <nsh.View onPress={() => host.post(\"ready\")} />);\n",
+                false,
+                true,
+            ),
+            (
+                "read-only-host",
+                "import { host, mount, View } from \"nsh\";\n\
+                 mount(() => <View onPress={() => { host.params.demo; host.on(\"open\", () => {}); }} />);\n",
+                false,
+                false,
+            ),
+        ];
+
+        for (name, src, esm_pkg, expect_warning) in cases {
+            let dir = single(&format!("host-warn-{name}"), src);
+            if esm_pkg {
+                std::fs::write(dir.join("package.json"), r#"{"type":"module"}"#).unwrap();
+            }
+
+            let minified = bundle_app(&dir, false);
+            let min_codes = std::iter::once(minified.code.as_str())
+                .chain(minified.chunks.iter().map(|c| c.code.as_str()));
+            assert_eq!(
+                super::ungranted_host(min_codes, minified.capabilities.as_ref()).is_some(),
+                expect_warning,
+                "minified bundle mismatch for {name}: {}",
+                minified.code
+            );
+
+            let hot = bundle_hot(&dir.join("App.tsx"), &[]).unwrap();
+            assert_eq!(
+                super::ungranted_host(
+                    hot.modules.iter().map(|m| m.code.as_str()),
+                    hot.capabilities.as_ref(),
+                )
+                .is_some(),
+                expect_warning,
+                "hot bundle mismatch for {name}"
+            );
+
+            let mut hot_bundler = HotBundler::new(&dir.join("App.tsx"), &[]).unwrap();
+            let incremental = hot_bundler.rebuild().unwrap();
+            assert_eq!(
+                super::ungranted_host(
+                    incremental.modules.iter().map(|m| m.code.as_str()),
+                    incremental.capabilities.as_ref(),
+                )
+                .is_some(),
+                expect_warning,
+                "HotBundler mismatch for {name}"
+            );
+
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        // Split bundle: a lazy chunk calling `host.call` still warns when ungranted,
+        // and stops warning once `nsh.json` declares `capabilities.host`.
+        let dir = single(
+            "host-warn-split",
+            "import { mount, View } from \"nsh\";\n\
+             mount(() => <View onPress={() => import(\"./lazy\")} />);\n",
+        );
+        std::fs::write(
+            dir.join("lazy.ts"),
+            "import { host } from \"nsh\";\nexport const run = () => host.call(\"save\", 1);\n",
+        )
+        .unwrap();
+        let split = bundle_app(&dir, true);
+        let split_codes = std::iter::once(split.code.as_str())
+            .chain(split.chunks.iter().map(|c| c.code.as_str()));
+        assert!(super::ungranted_host(split_codes, split.capabilities.as_ref()).is_some());
+
+        std::fs::write(
+            dir.join("nsh.json"),
+            r#"{"capabilities":{"host":["save"]}}"#,
+        )
+        .unwrap();
+        let granted = bundle_app(&dir, true);
+        let granted_codes = std::iter::once(granted.code.as_str())
+            .chain(granted.chunks.iter().map(|c| c.code.as_str()));
+        assert!(super::ungranted_host(granted_codes, granted.capabilities.as_ref()).is_none());
+        let granted_hot = bundle_hot(&dir.join("App.tsx"), &[]).unwrap();
+        assert!(
+            super::ungranted_host(
+                granted_hot.modules.iter().map(|m| m.code.as_str()),
+                granted_hot.capabilities.as_ref(),
+            )
+            .is_none()
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     use super::*;
@@ -3756,6 +4357,33 @@ mod tests {
             Some(&crate::Imported::Names(names.into_iter().collect()))
         );
         assert!(!bundle.native_use.global_crypto && !bundle.native_use.computed_import);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A native module the app loads only with a literal `import()` stays
+    /// a dynamic import once bundled, split or not; the others are static.
+    #[test]
+    fn native_use_tells_static_imports_from_import_calls() {
+        let dir = single(
+            "dynamic",
+            "import { mount, Text } from \"nsh\";\n\
+             const zlib = () => import(\"zlib\");\n\
+             mount(() => <Text>{String(zlib)}</Text>);\n",
+        );
+        for split in [false, true] {
+            let bundle = bundle(&BundleOptions {
+                entry: dir.join("App.tsx"),
+                minify: true,
+                split,
+                ui_sets: Vec::new(),
+                ..Default::default()
+            })
+            .unwrap();
+            let uses = &bundle.native_use;
+            assert!(uses.imports.contains_key("zlib"), "{}", bundle.code);
+            assert!(uses.static_imports.contains("nsh"), "{}", bundle.code);
+            assert!(!uses.static_imports.contains("zlib"), "{}", bundle.code);
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

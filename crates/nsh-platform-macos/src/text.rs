@@ -494,6 +494,24 @@ impl CoreTextLayout {
     pub(super) fn tight_size(&self) -> Option<CGSize> {
         self.tight
     }
+
+    /// How far right of the box's left edge its lines reach with the
+    /// whitespace they end in: the box measures them without it
+    /// ([`Prepared::frame_size`]), so a line that wrapped at a space
+    /// hangs that space past the box.
+    pub(crate) fn hanging_reach(&self) -> CGFloat {
+        self.lines.iter().fold(0.0, |reach: CGFloat, line| {
+            // SAFETY: the line's own typographic bounds, no out pointers.
+            let width = unsafe {
+                line.line.typographic_bounds(
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            reach.max(line.origin.x + width)
+        })
+    }
 }
 
 impl std::ops::Deref for CoreTextLayout {
@@ -2125,6 +2143,17 @@ pub(crate) struct DrawnText {
     raster: std::cell::Cell<Option<raster::Raster>>,
 }
 
+impl DrawnText {
+    /// Some of it is selected: its own selection or a selectable view's.
+    fn shows_selection(&self) -> bool {
+        self.selection
+            .as_ref()
+            .and_then(|s| s.range.get())
+            .or(self.area_range.get())
+            .is_some_and(|(a, b)| a < b)
+    }
+}
+
 /// A text view got new text or a new layout, and the picture of it the
 /// engine thread painted, if it did ([`prerender`]).
 pub(crate) fn set(
@@ -2462,8 +2491,30 @@ pub(crate) fn draw(cx: &CGContext, state: &crate::view::ViewState, layer: CGSize
 /// `whitespace-nowrap` line the core laid out past the view's box
 /// (`content`) shows past it, as `overflow` is visible, unless the view
 /// clips.
+///
+/// A selected wrapping text's layer also takes in the whitespace its lines
+/// hang past the box, so the highlight of a space a line wrapped at shows
+/// (DiffView's soft-wrapped parts, #6110): unselected, that whitespace
+/// draws nothing.
 pub(crate) fn drawn_width(drawn: &DrawnText, width: CGFloat, clips: bool) -> CGFloat {
-    overflow_width(&drawn.text, drawn.content, width, clips)
+    let width = overflow_width(&drawn.text, drawn.content, width, clips);
+    if clips || drawn.text.no_wrap || !drawn.shows_selection() {
+        return width;
+    }
+    let Some(layout) = drawn.layout.downcast::<CoreTextLayout>() else {
+        return width;
+    };
+    hanging_width(drawn.content, layout.hanging_reach(), width)
+}
+
+/// The width of a layer `width` wide that takes in lines reaching `reach`
+/// past the left edge of the box `content`.
+fn hanging_width(
+    content: nsh_core::Bounds<nsh_core::Points>,
+    reach: CGFloat,
+    width: CGFloat,
+) -> CGFloat {
+    width.max((content.origin.x.0 as CGFloat + reach).ceil())
 }
 
 /// [`drawn_width`] of `text` in its box `content`.
@@ -7463,6 +7514,37 @@ mod overflow_regressions {
         assert_eq!(overflow_width(&text, content, 160.0, true), 160.0);
         // A box wider than the line keeps its own width.
         assert_eq!(overflow_width(&text, content, 300.0, false), 300.0);
+    }
+
+    #[test]
+    fn a_line_that_wrapped_at_a_space_hangs_it_past_its_box() {
+        use nsh_core::TextEngine;
+        // DiffView's first part of a soft-wrapped line (#6110): measured
+        // without its trailing space, the line reaches past the box.
+        let engine = super::CoreTextEngine::default();
+        let mut text = AttributedText::default();
+        text.push(
+            "time zone ",
+            ResolvedTextStyle {
+                font_size: Points(13.0),
+                ..Default::default()
+            },
+        );
+        let prepared = engine.prepare(&text);
+        let size = engine.measure(&prepared, None);
+        let layout = engine.layout(&prepared, size);
+        let laid = layout.downcast::<CoreTextLayout>().unwrap();
+        assert_eq!(laid.lines.len(), 1);
+        let reach = laid.hanging_reach();
+        assert!(reach > size.width.0 as CGFloat + 2.0, "{reach} in {size:?}");
+        let content = nsh_core::Bounds::new(nsh_core::Point::new(Points(4.0), Points(0.0)), size);
+        let box_width = (4.0 + size.width.0 as CGFloat).ceil();
+        // Its layer takes the space in; one wider already does.
+        assert_eq!(
+            hanging_width(content, reach, box_width),
+            (4.0 + reach).ceil()
+        );
+        assert_eq!(hanging_width(content, reach, 200.0), 200.0);
     }
 
     #[test]

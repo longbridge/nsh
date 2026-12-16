@@ -1201,6 +1201,7 @@ pub(crate) mod tests {
             .set(nsh_core::platform::HostEnvironment {
                 locale: zh,
                 font_scale: Some(1.5),
+                ui_scale: None,
             });
         // What the system reports goes under the host's settings.
         surface.set_environment(nsh_engine::Environment {

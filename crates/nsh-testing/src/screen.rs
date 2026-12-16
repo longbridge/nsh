@@ -380,8 +380,9 @@ struct View {
     /// A selectable view (a `View` with `selectable`): its texts share
     /// one selection.
     selectable_view: bool,
-    /// Whether its text continues the text before it
-    /// (`ViewProps::continues_text`).
+    /// A text that continues the text before it (`continuesText`: a
+    /// soft-wrapped line's later parts): a copy joins them with nothing
+    /// between.
     continues_text: bool,
     /// The interaction states it tracks (`TrackStates`: pressed, hovered).
     tracked: u16,
@@ -672,9 +673,56 @@ pub(crate) struct Input {
     /// Whether it was configured: only its first configuration asks for
     /// the focus.
     configured: bool,
-    /// Its whole text is selected (`selectTextOnFocus` focused it): the
-    /// next edit replaces it. Otherwise the caret is at the end.
-    pub(crate) selected_all: bool,
+    /// What is selected in its text, as a byte range (empty: a caret),
+    /// from Select All, `selectTextOnFocus` or the app's `setSelection`:
+    /// the next edit replaces it. `None`: the caret is at the end.
+    pub(crate) selection: Option<std::ops::Range<usize>>,
+}
+
+impl Input {
+    /// Selects its whole text.
+    pub(crate) fn select_all(&mut self) {
+        self.selection = Some(0..self.text.len());
+    }
+
+    /// Selects UTF-16 offsets `start..end` of its text, as the platforms'
+    /// fields take `setSelection` (reversed ends are put in order, past the
+    /// end clamps to it).
+    pub(crate) fn select_utf16(&mut self, start: u32, end: u32) {
+        let (start, end) = (start.min(end), start.max(end));
+        let byte = |at: u32| {
+            let mut units = 0u32;
+            for (i, c) in self.text.char_indices() {
+                if units >= at {
+                    return i;
+                }
+                units += c.len_utf16() as u32;
+            }
+            self.text.len()
+        };
+        self.selection = Some(byte(start)..byte(end));
+    }
+
+    /// The range the next edit replaces: the selection, or the caret at
+    /// the end.
+    pub(crate) fn edit_range(&self) -> std::ops::Range<usize> {
+        self.selection
+            .clone()
+            .filter(|r| r.end <= self.text.len())
+            .unwrap_or(self.text.len()..self.text.len())
+    }
+
+    /// Replaces `range` of its text with `with`, leaving the caret after it.
+    pub(crate) fn replace(&mut self, range: std::ops::Range<usize>, with: &str) {
+        self.text.replace_range(range.clone(), with);
+        let caret = range.start + with.len();
+        self.selection = (caret < self.text.len()).then_some(caret..caret);
+    }
+
+    /// The caret (or the selection's end) in UTF-16 units.
+    pub(crate) fn caret_utf16(&self) -> usize {
+        self.text[..self.edit_range().end].encode_utf16().count()
+    }
 }
 
 /// Where a scroll view is, as its platform view keeps it.
@@ -956,7 +1004,7 @@ impl Screen {
                 {
                     // A new value puts the caret at its end.
                     if input.text != *text {
-                        input.selected_all = false;
+                        input.selection = None;
                     }
                     input.text = text.clone();
                     input.valued_while_composing |= input.composition.is_some();
@@ -2648,6 +2696,12 @@ impl Screen {
         false
     }
 
+    /// Whether the text view `id` continues the text before it
+    /// (`continuesText`).
+    pub(crate) fn continues_text(&self, id: NodeId) -> bool {
+        self.nodes.get(&id).is_some_and(|v| v.continues_text)
+    }
+
     /// The texts of selectable view `area` that take part in its selection,
     /// in document order, as the backends list them
     /// (`selection::list_texts`): each text view, its text, its content box
@@ -2656,10 +2710,7 @@ impl Screen {
     pub(crate) fn area_texts(&self, area: NodeId) -> Vec<AreaText> {
         nsh_core::selection::list_texts(&AreaViews(self), &area)
             .into_iter()
-            .map(|t| {
-                let continues = self.nodes.get(&t.view).is_some_and(|v| v.continues_text);
-                (t.view, t.text, t.frame, t.marker, continues)
-            })
+            .map(|t| (t.view, t.text, t.frame, t.marker))
             .collect()
     }
 
@@ -3760,6 +3811,29 @@ impl Screen {
         targets
     }
 
+    /// Whether a desktop or web host shows its own native context menu on `id`
+    /// (an input field or a selectable view) instead of emitting `onAuxClick`.
+    pub(crate) fn native_context_menu_consumes(&self, id: NodeId) -> bool {
+        self.up_to(id, |v| v.input.is_some() || v.selectable_view)
+            .is_some()
+    }
+
+    /// The views that hear a non-primary mouse click on `id`: it and every
+    /// enabled view around it listening to `onAuxClick`, inside out.
+    pub(crate) fn aux_click_targets(&self, mut id: NodeId) -> Vec<NodeId> {
+        let mut targets = Vec::new();
+        while let Some(view) = self.nodes.get(&id) {
+            if view.events.contains(EventKind::AuxClick) {
+                targets.push(id);
+            }
+            let Some(parent) = view.parent else {
+                break;
+            };
+            id = parent;
+        }
+        targets
+    }
+
     /// The app's keyboard shortcuts (`nsh/keymap`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn keymap(&self) -> Option<&nsh_core::keymap::Keymap> {
@@ -4406,14 +4480,12 @@ pub(crate) fn protocol_accessibility(n: AccessibilityNode) -> nsh_dev::protocol:
 }
 
 /// One text of a selectable area: its view, text, content box in the
-/// area's points, the list marker it carries, if any, and whether it
-/// continues the text before it.
+/// area's points and the list marker it carries, if any.
 pub(crate) type AreaText = (
     NodeId,
     Arc<nsh_core::AttributedText>,
     Bounds<Points>,
     Option<String>,
-    bool,
 );
 
 /// The screen's views as `selection::list_texts` walks them: frames from

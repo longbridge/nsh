@@ -1355,6 +1355,16 @@ pub fn restart() {
     super::desktop_command(DesktopCommand::Restart);
 }
 
+/// The first launch of this desktop app (TS: `Application.launch()`), in
+/// the same form as [`super::next_second_instance`]. Empty in embedded
+/// views and on other platforms. Treat arguments as untrusted input.
+pub fn launch() -> crate::single_instance::SecondInstance {
+    super::engine_context::<crate::single_instance::SecondInstance>()
+        .as_deref()
+        .cloned()
+        .unwrap_or_default()
+}
+
 /// Whether the system opens the app when the user logs in (TS:
 /// `Application.launchAtLogin()`), as the system has it now: ask again when
 /// the app shows it, as the user may change it in the system's settings.
@@ -1985,6 +1995,63 @@ pub fn set_tray(tray: impl Into<Option<Tray>>) {
         }
     });
     super::desktop_command(DesktopCommand::SetTray(Some(command)));
+}
+
+/// Sets the menu of the app's Dock icon on macOS (TS: `Menu.setDockMenu`),
+/// shown above the items the system adds (Options, Show All Windows, Hide,
+/// Quit), or with `None` removes it. Items are those of the application
+/// menu: a chosen one runs its handler in the running app, as a menu bar
+/// item does. Other platforms have no such menu: it does nothing there.
+/// Call it again to change it; in an [`effect`] it follows the signals it
+/// reads. The items' handlers run while the current owner lives: the menu
+/// stays after it, inert, until it is set again.
+///
+/// ```no_run
+/// use nsh_core::element::desktop::{MenuItem, set_dock_menu};
+///
+/// set_dock_menu(vec![MenuItem::new("New Window").on_select(|| {})]);
+/// ```
+///
+/// [`effect`]: super::effect
+pub fn set_dock_menu(items: impl Into<Option<Vec<MenuItem>>>) {
+    if super::os() != Os::MacOs {
+        return;
+    }
+    let menus = super::view_menus();
+    let Some(items) = items.into() else {
+        let mut m = menus.borrow_mut();
+        m.dock_generation += 1;
+        let old = std::mem::take(&mut m.dock);
+        drop(m);
+        drop(old);
+        super::desktop_command(DesktopCommand::SetDockMenu(None));
+        return;
+    };
+    let owner = Owner::current();
+    let mut handlers = Vec::new();
+    let items =
+        desktop::MenuItem::with_inline_expanded(&decode(items, true, &owner, &mut handlers));
+    let generation = {
+        let mut m = menus.borrow_mut();
+        m.dock_generation += 1;
+        let old = std::mem::replace(&mut m.dock, handlers);
+        let generation = m.dock_generation;
+        drop(m);
+        drop(old);
+        generation
+    };
+    let weak = Rc::downgrade(&menus);
+    cleanup(move || {
+        if let Some(menus) = weak.upgrade() {
+            let mut m = menus.borrow_mut();
+            if m.dock_generation == generation {
+                let old = std::mem::take(&mut m.dock);
+                drop(m);
+                drop(old);
+            }
+        }
+    });
+    super::desktop_command(DesktopCommand::SetDockMenu(Some(items.into())));
 }
 
 /// Registers `keystroke` system-wide, heard whichever app has the keyboard

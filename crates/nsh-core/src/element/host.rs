@@ -1504,11 +1504,10 @@ impl Overlay {
         self.bind_prop(pass, |p| Prop::Overlay(OverlayProp::PassSecondaryPress(p)))
     }
 
-    /// Internal (components): while `closing` (a popup on its way out),
+    /// While `closing` (kept mounted while its exit animation runs),
     /// [`Self::on_cancel`] hears no Escape or back and
     /// [`Self::on_press_outside`] hears no presses outside: they go to
-    /// what is under it, as if it were gone.
-    #[doc(hidden)]
+    /// what is under it, as if it were gone. Default `false`.
     pub fn closing(self, closing: impl IntoReactive<bool>) -> Self {
         self.bind_prop(closing, |c| Prop::Overlay(OverlayProp::Closing(c)))
     }
@@ -3010,6 +3009,80 @@ impl IntoReactive<Option<crate::MacOsBackdrop>> for crate::MacOsBackdrop {
 impl IntoReactive<Option<crate::WindowsBackdrop>> for crate::WindowsBackdrop {
     fn into_reactive(self) -> super::Reactive<Option<crate::WindowsBackdrop>> {
         super::Reactive::Static(Some(self))
+    }
+}
+
+/// A platform's view props as a JS object: each key it knows decoded as a
+/// view's own prop of that name is (`HostValue`, whose warnings are
+/// logged), other keys left out; `undefined` and `null` none.
+fn platform_view_props<T>(
+    value: super::JsIn<'_>,
+    what: &str,
+    read: impl FnOnce(&crate::element::animated::JsonInput<'_>, &mut crate::js::host::HostCx) -> T,
+) -> Result<T, super::PropError>
+where
+    T: Default,
+{
+    if value.is_nullish() {
+        return Ok(T::default());
+    }
+    if value.kind() != super::JsKind::Object {
+        return Err(value.expected(what));
+    }
+    let json = value.to_json()?;
+    let mut cx = crate::js::host::HostCx::default();
+    let props = read(&crate::element::animated::JsonInput(Some(&json)), &mut cx);
+    for warning in cx.warnings {
+        log::warn!(target: "js", "{warning}");
+    }
+    Ok(props)
+}
+
+/// `popupMacos={{ backdrop }}`: a view's `macos={{…}}` (`MacOSProps`), for
+/// a component to pass on to a view it builds.
+impl super::JsValue for crate::MacOsViewProps {
+    fn ts_type(_types: &mut super::TsTypes) -> String {
+        "MacOSProps".into()
+    }
+
+    fn from_js(value: super::JsIn<'_>) -> Result<Self, super::PropError> {
+        platform_view_props(value, "macOS view props", |input, cx| Self {
+            backdrop: crate::js::host::field(input, "backdrop", cx),
+        })
+    }
+
+    /// Props are JS's to give, not to get back.
+    fn to_js<'a>(
+        &self,
+        _host: &'a dyn super::JsHost,
+    ) -> Result<super::JsOwned<'a>, super::PropError> {
+        Err(super::PropError(
+            "macOS view props do not convert back to JS".to_owned(),
+        ))
+    }
+}
+
+/// `popupWindows={{ backdrop }}`: a view's `windows={{…}}`
+/// (`WindowsProps`), for a component to pass on to a view it builds.
+impl super::JsValue for crate::WindowsViewProps {
+    fn ts_type(_types: &mut super::TsTypes) -> String {
+        "WindowsProps".into()
+    }
+
+    fn from_js(value: super::JsIn<'_>) -> Result<Self, super::PropError> {
+        platform_view_props(value, "Windows view props", |input, cx| Self {
+            backdrop: crate::js::host::field(input, "backdrop", cx),
+        })
+    }
+
+    /// Props are JS's to give, not to get back.
+    fn to_js<'a>(
+        &self,
+        _host: &'a dyn super::JsHost,
+    ) -> Result<super::JsOwned<'a>, super::PropError> {
+        Err(super::PropError(
+            "Windows view props do not convert back to JS".to_owned(),
+        ))
     }
 }
 

@@ -965,7 +965,7 @@ browsers' touches into what phones report:
   size, which hides nothing in a browser, so such a view is no stop (`tabindex=-1` where the browser would stop at it
   without one: a link's `<a href>`, a `web={{ element }}` button), nor is an input's field there (`fieldStop`:
   `tabindex=-1` while its view or its content box has no area), as on macOS (`NshView::seen_by_keys`). A view that is
-  shown but has no area (a pressable holding only an absolutely positioned child) is no stop either. So Tab and Shift+Tab reach them in DOM order, but for a shown overlay's content, which follows the view the core places it after (`tabAfter`, `overlayTab`, as `nsh_core::input::tab_order` does: a popover's content right after its trigger), and a scroll view's content and a list's cells in its parent's viewport (`ViewProps::screen_order`,
+  shown but has no area (a pressable holding only an absolutely positioned child) is no stop either. So Tab and Shift+Tab reach them in DOM order, but for a view a `zIndex` moved after its siblings in the DOM, which keeps its place in the core's tree order (`MountItem::TreeOrder`, `op_tord`, #6276), for a shown overlay's content, which follows the view the core places it after (`tabAfter`, `overlayTab`, as `nsh_core::input::tab_order` does: a popover's content right after its trigger), and a scroll view's content and a list's cells in its parent's viewport (`ViewProps::screen_order`,
   `screenOrder`): where the browser takes
   `reading-flow` (Chromium), it is read in the order it is on screen (`orderReading`: `reading-order` on its children,
   the DOM, which is also their paint order, left alone but in a selectable view as a selection starts, `orderSelecting`), as a list's recycled cells are not in their rows' order in it; `focus:` states follow the keyboard focus (`focus-visible:` while it shows, as the browser's `:focus-visible`), and
@@ -1295,7 +1295,8 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
   takes before the PNG, so a GIF read back keeps its frames. A write that fails is a console warning; `writeImage` has resolved already.
 - **Images**: `<img>` with `object-fit` (`center` is `scale-down`; SVG files too: the browser draws them, so the
   runtime links no SVG renderer and `tintColor`'s mask works on them as on bitmaps), `placeholder` as a second
-  image until the load (faded over `fadeDuration`), `blurRadius` as a CSS blur, a failed image hidden
+  image until the load (faded over `fadeDuration`), `blurRadius` as a CSS blur, and the `<img>` hidden until its
+  source loads (and when empty or failed; a new source hides the previous one until it loads, as on macOS)
   (`Image.getSize` / `prefetch`: under Networking). `onProgress` is not reported.
 - **Web views** are `<iframe>`s. HTML loads as `srcdoc` in a sandbox without `allow-same-origin` (an origin of its
   own: it cannot reach the player's page), after a bridge script (`webBridge`): the first message from the player

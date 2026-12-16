@@ -63,7 +63,7 @@ struct Text {
     lines: Vec<Vec<u32>>,
     /// The list marker beside it (`selection::marker_of`).
     marker: Option<String>,
-    /// It continues the text before it (`ViewProps::continues_text`).
+    /// It continues the text before it (`continuesText`).
     continues: bool,
 }
 
@@ -192,9 +192,9 @@ impl Headless {
             self.screen
                 .area_texts(area)
                 .into_iter()
-                .map(|(id, text, frame, marker, continues)| Text {
+                .map(|(id, text, frame, marker)| Text {
                     marker,
-                    continues,
+                    continues: self.screen.continues_text(id),
                     ..Text::new(id, text, frame)
                 })
                 .collect(),

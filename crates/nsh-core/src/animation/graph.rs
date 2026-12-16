@@ -183,6 +183,9 @@ impl Clone for DependsScratch {
 /// All animation nodes of one surface.
 #[derive(Debug, Default, Clone)]
 pub struct Graph {
+    /// The UI scale the platform's lengths are divided by before they set
+    /// values ([`AnimationOp::SetInputScale`]; `None`: 1.0).
+    input_scale: Option<f32>,
     /// The live nodes, each in a slot of its own: as many slots as nodes
     /// lived at once, not as ids were ever made (JS and the core each
     /// count theirs up and never reuse one).
@@ -1587,6 +1590,10 @@ impl Graph {
                 finished: true,
                 value: Some(self.eval(node).number()),
             }),
+            AnimationOp::SetInputScale { scale } => {
+                self.input_scale =
+                    (scale.is_finite() && scale > 0.0 && scale != 1.0).then_some(scale);
+            }
         }
     }
 
@@ -1887,6 +1894,17 @@ impl Graph {
             .max(self.index.capacity())
             .max(self.free.capacity())
             .max(self.pending_dependents.capacity())
+    }
+
+    /// `length`, measured by the platform in its own points (a scroll
+    /// offset, a pull, a drag's translation), as the value it sets: in the
+    /// app's points, divided by the UI scale
+    /// ([`AnimationOp::SetInputScale`]).
+    pub fn input_points(&self, length: crate::geometry::Points) -> f32 {
+        match self.input_scale {
+            Some(scale) => length.0 / scale,
+            None => length.0,
+        }
     }
 
     /// Sets a value directly (gestures, scroll offsets, JS `set`), stopping

@@ -20,8 +20,9 @@
   its trailing inset, clamped at the negative leading inset, and keeps the cross-axis offset.
 - **Scrolling**: `pagingEnabled`, `snapToInterval` / `snapToOffsets` / `snapToAlignment`, `disableIntervalMomentum`,
   `decelerationRate`, `scrollable`, `bounces`, `contentInset`, `scrollbarInset`, `contentOffset`, `keyboardShouldPersistTaps`
-  (`never` / `handled` / `always`), `onScroll` (+ `scrollEventThrottle`; at most once per engine turn), `onScrollDragStart` /
-  `EndDrag`, `onMomentumStart` / `End` (a glide caught by a new drag ends with `onMomentumEnd`). `scrollsToTop`
+  (`never` / `handled` / `always`), `onScroll` (+ `scrollEventThrottle`; coalesced per turn, with
+  pending movement flushed before the same view's subscribed drag, momentum and scroll-end events), `onScrollDragStart` /
+  `onScrollDragEnd`, `onMomentumStart` / `End` (a glide caught by a new drag ends with `onMomentumEnd`). `scrollsToTop`
   (default true) is UIKit's: a tap at the top of the window scrolls the scroll view under it to its top; `false` turns
   that off for it (a chat thread that keeps the reader's place). iOS and Mac Catalyst only. `scrollbarInset` keeps
   the indicator clear of bars floating over the view (`ScrollBehavior::scrollbar_inset`): iOS sets its indicator
@@ -95,6 +96,14 @@
   draws, hit tests and exposes to UI Automation through the same matrix (`ViewState::child_place`); two fingers, a
   precision touchpad's pinch and Ctrl + wheel zoom the innermost zoomable view around the pointer. Zoom
   reports go to the core (`EngineControl::zoom`).
+- **Nested horizontal scroll views on iOS** (a table's columns in a page of a pager, `scroll_handoff.rs`, the rules in
+  `nsh_core::scroll::handoff`): a drag on the inner view moves it while it can; one that reaches its edge moves the
+  nearest horizontal scroll view around by the rest, and turning back moves that one back to where it was first, then
+  the inner one again. Without room around, the inner view keeps the drag and rubber-bands. On release the outer view
+  animates to where its own fling would end (`ScrollBehavior::snap_target`: its page) and reports the drag as its own
+  (`onScrollDragStart` when it first moves, `onScrollDragEnd`, `onMomentumStart`, `onMomentumEnd`, `onScrollEnd`).
+  Android does the same in `ScrollBox.claim`, for vertical nesting too. iOS leaves vertical nesting to UIKit, and the
+  desktops and the web keep a gesture on the view it started on, as their systems do.
 - **List** props: `each`, `estimatedItemSize`, `numColumns` (both may change while the list shows: the first visible item keeps its place, `ListState::visible_anchor`; a change of columns remembers it in `columns_anchor`, so resizing back and forth does not drift), `inverted` (chat: item 0 at the bottom, starts at the end and keeps its
   distance from the end as content changes; with `onLoadMoreAtStart`, only while at it, the visible rows when scrolled away), `maintainVisibleContentPosition` (`autoscrollToBottomThreshold`: a list
   that is not inverted follows its end while within that distance of it, `ListState::anchor_end`; scrolled up, growth
@@ -163,15 +172,18 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   batch, so it never delays the frame that scrolled; the core knows nothing of images or text, the app warms them
   (`Image.prefetch`).
 - **Spare list cells** (recycled cells without an item) keep their last row. The core hides them (`Core::set_spare`:
-  `visibility: hidden` and `accessibilityElementsHidden`) when they lie in the render window, were never placed, were
-  laid out again while unbound (cross-axis resize or style/content changes inside a left-behind cell whose mounted frame
-  is no longer up to date), or the items changed, and shows them as it places them; the few untouched cells the window
-  leaves behind while scrolling stay shown (skipped by screen readers via `Core::set_left_behind`).
+  `visibility: hidden` and `accessibilityElementsHidden`) when they lie in the render window or overlap the bound
+  item window (including folded overscan near an end), were never placed, were laid out again while unbound
+  (cross-axis resize or style/content changes inside a left-behind cell whose mounted frame is no longer up to date),
+  belong to an inverted list whose content length changed (shifting inverted coordinates relative to mounted frames),
+  or the items changed, and shows them as it places them; the few untouched cells the window leaves behind while
+  scrolling stay shown (skipped by screen readers via `Core::set_left_behind`).
   A row coming back into the window takes back the spare cell that still shows it (the window shrank and grew back
   as a panel showed and went), so it is not made again; spare cells follow their rows through splices. A row shows
   in one cell at most, so its elements exist once: a cell whose row went shows the row now at its old index, unless
-  that row came there with its own cell; then a component's list lets its content go before it reads there, and it is
-  the first cell a new row takes.
+  that row came there with its own cell; then the list (a component's or the runtime's) lets its content go before it
+  reads there, and it is the first cell a new row takes. A TSX list's spare past the new end keeps its last row, unless
+  that row is still in the list at another index (the browser's lists, which change by splice): then it goes too.
 - **Hidden lists**: a list under `display: none`, on it or on any view above it, is not updated (`Core::update_list`
   returns at `Core::displays_none`): it keeps its window, its bound cells and its rows' sizes until it shows again.
   `displays_none` looks across layout roots, as a page of a navigation stack is one: tabs that keep their stacks

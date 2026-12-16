@@ -516,11 +516,32 @@ impl Ed {
             changes
         };
         if !changes.is_empty() {
-            self.end_snippet();
-            self.bump_text();
-            self.bump_selection();
-            self.schedule_highlight();
+            self.after_text_replaced(false);
         }
+    }
+
+    /// Resets transient sessions and publishes view revisions and derived
+    /// state after a programmatic full-text replacement (`set_text` or a
+    /// controlled `value` update).
+    fn after_text_replaced(&self, report_text: bool) {
+        {
+            let st = self.st.borrow();
+            self.sel_history.borrow_mut().reset(&st.selections);
+        }
+        self.hide_completions();
+        self.hide_inline_completion();
+        self.end_snippet();
+        self.empty_sink();
+        self.bump_text();
+        self.bump_selection();
+        self.marks_rev.update(|r| *r += 1);
+        if report_text {
+            self.report_text();
+        }
+        self.report_selections();
+        self.report_search();
+        self.report_folds();
+        self.schedule_highlight();
     }
 
     // Revisions.
@@ -1428,10 +1449,7 @@ impl Ed {
             changes
         };
         if !changes.is_empty() {
-            self.bump_text();
-            self.bump_selection();
-            self.report_text();
-            self.schedule_highlight();
+            self.after_text_replaced(true);
         }
     }
 

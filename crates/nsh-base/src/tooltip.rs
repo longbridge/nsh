@@ -182,6 +182,7 @@ pub fn Tooltip(props: TooltipProps, cx: Scope<TooltipEvent>) -> impl IntoElement
             starting_style: props.starting_style,
             ending_class: props.ending_class,
             ending_style: props.ending_style,
+            platform: None,
         },
         at_once,
     );

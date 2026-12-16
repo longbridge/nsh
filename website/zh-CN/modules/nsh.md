@@ -9,7 +9,7 @@ order: 2
 `nsh` 是核心模块：响应式 API（signal、computed、effect、context）、`mount`、`token`、`setTheme`、宿主元素 `View`、`Text`、`Scroll` 和 `Overlay`，[可选择的视图](#selectable-views)、[安全区域与键盘](#safe-area-and-keyboard)，[动画](#animation)、[设备与环境](#device)、[`PanResponder`](#panresponder)、[剪贴板](#clipboard)、[照片选择器](#picker)、[声音](#sound)、[存储](#storage)、[宿主通道](#host)、[键盘快捷键](#keymap)、[原生组件与模块](#nativecomponent-and-nativemodule)、[GPU 视图](#gpuview)、[无障碍](#accessibility)，以及元素、样式和事件的 TypeScript 类型。响应式图本身以 Rust 原生运行；读取一个 signal 是一次对运行时的调用，只需几纳秒，只有你自己写的闭包会在 JavaScript 解释器中执行。
 
 ```ts
-import { batch, cleanup, computed, context, effect, ErrorBoundary, mount, Overlay, Scroll, signal, split, Text, token, untracked, View } from "nsh";
+import { batch, cleanup, computed, context, effect, ErrorBoundary, linkedSignal, Loading, mount, Overlay, Scroll, signal, split, Text, token, untracked, View } from "nsh";
 import { Input } from "nsh/base";
 ```
 
@@ -79,6 +79,24 @@ full(); // "Ada Lovelace"
 ```
 
 派生计算开销较大或在多处读取时使用 `computed`。对于简单的表达式，普通函数（`const full = () => first() + " " + last()`）同样是响应式的。
+
+```ts
+function computed<T>(fn: (info: ResourceInfo) => Promise<T>, options?: ResourceOptions<T>): Resource<T>;
+```
+
+传入 `async` 函数时得到的是一个 [resource](../docs/reactivity.md#resource)：它在第一个 `await` 之前读取的内容就是 source，新的运行会中止上一次（`info.signal`），结果有 `loading`、`error`、`state`、`refetch` 和 `mutate`。只识别 `async` 函数；返回 promise 的普通函数仍是普通 memo。Rust：`async_computed(f) -> Resource<T, E>`（[异步 computed](../docs/reactivity.md#异步-computed)）。
+
+## linkedSignal
+
+```ts
+function linkedSignal<T>(fn: () => T, options?: SignalOptions<T>): Signal<T>;
+```
+
+值为 `fn()` 的 signal，`fn` 读取的内容变化时重新计算，也可以写入。写入的值一直保留到 `fn` 的来源变化，之后由 `fn` 的值取代。用它代替写入 signal 的 effect，例如选项变化时重置的选中项。Rust：`linked_signal(f) -> LinkedSignal<T>`（[linkedSignal](../docs/reactivity.md#linkedsignal)）。
+
+```ts
+const selected = linkedSignal(() => options()[0]);
+```
 
 ## effect
 
@@ -264,6 +282,23 @@ function Feed() {
     </ErrorBoundary>
   );
 }
+```
+
+## Loading
+
+```ts
+function Loading(props: {
+  fallback?: JSX.Element | (() => JSX.Element);
+  children?: JSX.Element;
+}): JSX.Element;
+```
+
+其子元素下创建的 resource 第一次加载进行中时渲染 `fallback`，之后渲染子元素。子元素会立即构建（隐藏），让加载开始；显示之后，resource 再次加载也不会隐藏它们。有初始值的 resource 不计入，没有加载的边界立即显示，resource 只计入其上方最近的 `<Loading>`。Rust：`loading(view, fallback)`（[加载边界](../docs/reactivity.md#加载边界)）。
+
+```tsx
+<Loading fallback={<Text>Loading…</Text>}>
+  <Posts />
+</Loading>
 ```
 
 ## token
@@ -1105,17 +1140,19 @@ interface LocaleSettings {
   readonly languages: readonly string[];
   readonly timeZone: string;
   readonly hourCycle: "h11" | "h12" | "h23" | "h24";
+  readonly shortDatePattern: string;
   readonly firstDayOfWeek: 1 | 2 | 3 | 4 | 5 | 6 | 7;
   readonly measurementSystem: "metric" | "us" | "uk";
   readonly temperatureUnit: "celsius" | "fahrenheit";
 }
 ```
 
-用户在区域设置之外的语言与地区设置：系统和语言、地区放在一起保存、一起改动的设置。响应式：其中任何一项变化时它都会变化；只想跟随其中一项时，在 `computed` 中读取它。Rust：`locale_settings() -> LocaleSettings`，字段相同，用蛇形命名（`languages`、`time_zone`、`hour_cycle`、`first_day_of_week`、`measurement_system`、`temperature_unit`）。名称和取值都是 `Intl` 的，可以直接传入它的选项（[设备与环境](../docs/device-and-environment.md#语言与地区设置)）：
+用户在区域设置之外的语言与地区设置：系统和语言、地区放在一起保存、一起改动的设置。响应式：其中任何一项变化时它都会变化；只想跟随其中一项时，在 `computed` 中读取它。Rust：`locale_settings() -> LocaleSettings`，字段相同，用蛇形命名（`languages`、`time_zone`、`hour_cycle`、`short_date_pattern`、`first_day_of_week`、`measurement_system`、`temperature_unit`）。名称和取值都是 `Intl` 的，可以直接传入它的选项（[设备与环境](../docs/device-and-environment.md#语言与地区设置)）：
 
 - `languages`：偏好语言，BCP 47 标签，按偏好从高到低排列（`["de-DE", "en-US"]`）：系统的列表；嵌入它的应用设置了自己的语言时，那个语言排在最前。从不为空。用其中第一个有翻译的语言显示应用的文字，其余是它的后备。`locale()` 是区域格式，可以不同（英文文字、德国日期）。Rust：`Languages`（`iter()`、`first()`、`as_slice()`，每项是一个 `Locale`）。
 - `timeZone`：设备的时区，即系统给它的名称：IANA 名称（`"Europe/Berlin"`、`"America/New_York"`）、`"UTC"`，或系统使用偏移量时区时的名称（Android 上的 `"GMT+01:00"`）。随系统设置变化，例如用户出行时。`Date` 的本地时间跟随系统时区，`Intl` 给出的名称与它相同（`Intl.DateTimeFormat().resolvedOptions().timeZone`）；读取这个名称来显示它、和日期一起保存，或交给时区库。Rust：`TimeZone`（`as_str()` 即名称）。
 - `hourCycle`：12 小时制或 24 小时制，用 `Intl` 对小时周期的命名：`"h12"`（`12:30 PM`）、`"h23"`（`00:30`），以及较少见的 `"h11"`（`0:30 PM`）和 `"h24"`（`24:30`）。是系统的设置，否则是所在地区的。`Intl` 按区域设置自己的小时周期书写时间：把它作为 `hourCycle` 选项传入，就能按用户的习惯书写。`TimeField` 和 `DatePicker` 的 `hourCycle` 在 `"h11"` 和 `"h12"` 时用 `"h12"`，其余用 `"h23"`。Rust：`HourCycle`（`twelve_hour()` 表示有上午和下午）。
+- `shortDatePattern`：用户书写短日期的方式，ICU / CLDR 日期模式（Unicode TR 35 的字段字母：`"M/d/yy"`、`"dd.MM.y"`、`"y-MM-dd"`；单引号中的文字原样输出）。在 macOS、iOS、Windows 和 Android 上是系统的短日期格式（含用户的修改）；其他平台是所在地区的（常见语言用 CLDR 的，否则是 `"y-MM-dd"`）。`Intl` 的 `dateStyle: "short"` 按区域设置自己的格式书写：要按用户设置的顺序和形式书写日期，读取这一项。Rust：`DatePattern`（`as_str()` 即模式）。
 - `firstDayOfWeek`：每周从哪一天开始，按 ISO 8601（以及 `Intl.Locale` 的 `firstDay`）给星期编号：1 是星期一，7 是星期日。即日历的第一列。是系统的设置，否则是所在地区的（美国是 7，德国是 1，埃及是 6）。`Calendar` 和 `DatePicker` 的 `firstDayOfWeek` 从 0（星期日）开始计数：传入 `firstDayOfWeek % 7`。Rust：`Weekday`（`number()`）。
 - `measurementSystem`：度量长度、重量和容积所用的单位：`"metric"`（公制）、`"us"`（英尺、英里、磅、加仑）或 `"uk"`（公制，但距离用英里、容量用品脱）。是系统的设置，否则是所在地区的。Rust：`MeasurementSystem`。
 - `temperatureUnit`：温度单位：`"celsius"`（摄氏度）或 `"fahrenheit"`（华氏度）。是系统的设置，否则是所在地区的（美国及少数几个地区是华氏度）。Rust：`TemperatureUnit`。
@@ -1980,6 +2017,7 @@ use nsh_core::prelude::*; // pick_images
 const Picker: {
   pickImages(options?: PickImagesOptions): Promise<PickedImage[]>;
   pickFiles(options?: PickFilesOptions): Promise<PickedFile[]>;
+  pickFolder(options?: PickFolderOptions): Promise<PickedFile[]>;
 };
 
 interface PickFilesOptions {
@@ -1989,9 +2027,15 @@ interface PickFilesOptions {
   maxSize?: number; // 读入的最大文件，单位字节（不给时 512 MiB，也是上限）
 }
 
+interface PickFolderOptions {
+  limit?: number; // 最多取文件夹中的几个文件（最多 100）
+  maxSize?: number; // 读入的最大文件，单位字节（不给时 512 MiB，也是上限）
+}
+
 interface PickedFile {
   file: File | null; // 名称、类型、字节大小和内容，都保持原样；没读入时为 null
   name: string;
+  relativePath: string; // 在所选文件夹中的路径（"skills/review/SKILL.md"）；pickFiles 时为 ""
   type: string;
   size: number; // 字节数，读没读都有
   status: "read" | "tooLarge"; // "tooLarge"：超过 maxSize，内容没有读入
@@ -2017,6 +2061,8 @@ interface PickedImage {
 | `await Picker.pickFiles(options)` | `pick_files(request).await -> Vec<PickedFile>` |
 | `maxSize` | `FilePickRequest::new(multiple, limit).max_size(10 << 20)` |
 | `picked.status`、`.size` | `file.status`（`PickedStatus::TooLarge`）、`file.len` |
+| `await Picker.pickFolder(options)` | `pick_files(FilePickRequest::folder(limit)).await`（`limit` 为 0 表示最多 100） |
+| `picked.relativePath` | `file.relative_path` |
 | `multiple`、`limit` | `PickRequest::new(multiple, limit)`（`limit` 为 0 表示最多 100） |
 | `maxDimension` | `request.max_dimension = Some(DevicePixels(2048))` |
 | `quality` | `request.quality = Some(Percentage(0.8))` |
@@ -2166,12 +2212,48 @@ for (const { file, name } of picked) {
 给了也不超过它）：更大的文件不读入，只带回名称、类型和大小（`file` 为 null，`status` 为 `"tooLarge"`），应用可以据此提示
 用户。过滤器只决定选择器提供什么，并不保证结果：请检查拿到的文件。
 
+### Picker.pickFolder
+
+```ts
+pickFolder(options?: PickFolderOptions): Promise<PickedFile[]>;
+```
+
+显示系统的文件夹选择器，resolve 为用户所选文件夹及其子文件夹中的文件；用户取消时 resolve 为 `[]`。每个文件与 `pickFiles`
+给出的相同，另带 `relativePath`：从文件夹自身名称开始的路径，各级以 `/` 分隔（文件夹名为 `skills` 时是
+`"skills/review/SKILL.md"`），与浏览器的 `File.webkitRelativePath` 相同。桌面上先按名称顺序给出文件夹里的文件，再按名称顺序
+给出各子文件夹的文件；浏览器按它自己的顺序给出。最多给出 `limit` 个文件（不给时 100，给了也不超过它）：文件夹里的文件更多时以 `RangeError`
+reject，而不是只给出一部分，应用不会把不完整的文件夹当成完整的（`.git/` 等隐藏文件也计入）。超过 `maxSize`
+的文件不读入，与 `pickFiles` 相同。reject 的情况与 `pickFiles` 相同（`limit: 0` 或负的 `maxSize` 以 `RangeError` reject，
+没有 `picker` 能力时以 `ERR_ACCESS_DENIED` reject），在 iOS 和 Android 上以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` reject。
+Rust：`pick_files(FilePickRequest::folder(limit))`，在 iOS 和 Android 上不返回文件，最多返回 `limit` 个文件；要判断文件夹是否更大，多请求一个即可。
+
+```tsx
+const picked = await Picker.pickFolder({ maxSize: 1024 * 1024 });
+for (const { file, relativePath } of picked) {
+  if (file && relativePath.endsWith("/SKILL.md")) {
+    await importSkill(relativePath, await file.text());
+  }
+}
+```
+
+| 平台 | 选择器 |
+|---|---|
+| macOS | 选择文件夹的 `NSOpenPanel`，显示方式与 `pickFiles` 相同 |
+| Windows | 选择文件夹的 `IFileOpenDialog` |
+| Linux | 选择文件夹的 `GtkFileDialog`（有 portal 时用 portal 的） |
+| Web | `<input type=file webkitdirectory>`，由浏览器提供 |
+| GPUI | GPUI 选择目录的打开对话框 |
+| iOS、Android | 无：`pickFolder` 以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` reject |
+
+所有平台都不需要权限。桌面上不跟随指向文件夹的符号链接，指向文件的链接按文件给出。
+
 ### 嵌入 NSH 的应用
 
 嵌入 NSH、并且有自己选择器（比如带有应用自己的相册）的应用可以自己回答选取：在 Rust 中，把 `PickerBackend`
 （`nsh_core::picker`）交给引擎（`EngineConfig::picker`，GPUI 和 GPUI Kit 应用用 `AppView::set_picker`），它会收到每次选取的
 `PickRequest` 并返回文件，系统的选择器不会出现。它返回的文件和平台给的一样会被补全：截到请求的数量上限，大小、类型和
-扩展名从字节中读出。`pick_files` 以同样的方式回答 `pickFiles`；没有实现它的 backend 会取消这些选取，系统的选择器同样不会出现。
+扩展名从字节中读出。`pick_files` 以同样的方式回答 `pickFiles` 和 `pickFolder`（选文件夹的请求 `folder` 为 true，返回的文件带
+`relative_path`）；没有实现它的 backend 会取消这些选取，系统的选择器同样不会出现。
 
 ### 测试
 
@@ -2343,7 +2425,7 @@ Activity，核心会丢弃应用没有声明的链接。和 scheme 一样，任�
 | 平台 | 应用如何声明链接 |
 | --- | --- |
 | iOS | `nsh package` 签名应用时使用的 `com.apple.developer.associated-domains` entitlement 中的 `applinks:<主机>`，排在 `ios.entitlements` 列出的条目之后；真机构建的描述文件必须授予 Associated Domains。包括启动应用的链接和运行中到达的链接 |
-| macOS | 同一个 entitlement，但 macOS 只在描述文件下承认它：`nsh package` 以 ad hoc 方式签名的应用不包含它，请在 `macos.entitlements` 中列出，并用授予它的描述文件签名应用。之后应用就会接收这些链接 |
+| macOS | 同一个 entitlement，但 macOS 只在描述文件下承认它：未签名或 ad hoc 签名的应用（`nsh package` 不带 `--sign`，或 `--sign -`）不包含它，请在 `macos.entitlements` 中列出，并用授予它的描述文件签名应用。之后应用就会接收这些链接 |
 | Android | 每个链接一个带 `android:autoVerify="true"` 的 `ACTION_VIEW` intent filter，主机作为 `https` 主机，每个路径作为 `android:path`（以 `*` 结尾的作为 `android:pathPrefix`），Android 在安装应用时验证；Activity 以 `singleTask` 运行，链接会交给正在运行的应用 |
 | Web | 页面本身就是链接：`nsh package` 略过 `links` 并给出警告 |
 | Windows、Linux | 没有应用链接：由浏览器打开，`nsh package` 略过 `links` 并给出警告 |
@@ -3677,7 +3759,7 @@ fn Saved() -> impl IntoElement {
 | `ViewProps`、`TextProps`、`ImageProps`、`ScrollProps`、`CommonProps`、`TouchProps` | 宿主元素的属性 |
 | `ViewStyle`、`TextStyle`、`InputStyle`、`ImageStyle`、`LayoutStyle`、`StyleProp<T>` | 样式对象；见[样式参考](./style-reference.md) |
 | `ColorValue`、`DimensionValue`、`LengthValue`、`TransformStep` | 样式中的值 |
-| `GestureResponderEvent`、`MouseEvent`、`MouseButton`、`ContextMenuEvent`、`PressEvent`、`ScrollEvent`、`PanEvent`、`TouchPoint` | 事件数据 |
+| `GestureResponderEvent`、`MouseEvent`、`MouseButton`、`AuxClickEvent`、`ContextMenuEvent`、`PressEvent`、`ScrollEvent`、`PanEvent`、`TouchPoint` | 事件数据 |
 | `Point`、`Size`、`Bounds`、`Edges`、`Modifiers` | 事件数据和属性所用的形状，字段与 GPUI 相同（`nsh_core::geometry`） |
 | `PixelSize` | 图片或视频自身的像素尺寸（`onLoad`、`Image.getSize`、剪贴板和照片选择器的图片）；`Size` 的单位是点 |
 | `ImageAsset` | 导入图片文件得到的对象（`{ url, size: Size, scales? }`；`scales` 列出它的[像素密度变体](../docs/images-and-assets.md#像素密度)） |

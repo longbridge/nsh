@@ -13,11 +13,11 @@ use std::{
 };
 
 use nsh_base::editor::{
-    Editor, EditorApi, EditorCommand, EditorEvent, EditorSearch, EditorSearchResult,
-    EditorSelection, editor,
+    Editor, EditorApi, EditorCommand, EditorEvent, EditorPosition, EditorSearch,
+    EditorSearchResult, EditorSelection, editor,
 };
 use nsh_core::{
-    MountItem, NodeId, PayloadValue, PointerEvents, Size,
+    AccessibilityValue, MountItem, NodeId, PayloadValue, PointerEvents, Size,
     platform::{Idiom, Os},
     prelude::*,
 };
@@ -185,7 +185,19 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
                         .w(px(20.0))
                         .h(px(20.0))
                         .on_press(move || wrap.update(|w| *w = !*w)),
-                ),
+                )
+                .child(button("set-bar", Box::new(|a| a.set_value("bar".into()))))
+                .child(
+                    view()
+                        .test_id("parent-bar")
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .on_press(move || value.set("bar".into())),
+                )
+                .child(button(
+                    "undo-sel",
+                    Box::new(|a| a.run(EditorCommand::UndoSelection)),
+                )),
         )
 }
 
@@ -2465,4 +2477,340 @@ fn turning_soft_wrap_on_after_a_sideways_scroll_keeps_the_text_boxes_on_the_text
     box_meets_row(&mut app, "line 0");
     app.press("id:wrap").unwrap();
     box_meets_row(&mut app, "line 0");
+}
+
+const ACCESSIBILITY_TEXT: &str = "aé中😀z";
+
+#[derive(Clone, PartialEq, Props)]
+struct AccessibilityProps {
+    text: String,
+}
+
+#[component]
+fn AccessibilityScreen(props: AccessibilityProps) -> impl IntoElement {
+    let ed = component_ref::<Editor>();
+    let button = move |id: &'static str, selections: Vec<EditorSelection>| {
+        view()
+            .test_id(id)
+            .w(px(20.0))
+            .h(px(20.0))
+            .on_press(move || {
+                if let Some(api) = ed.api::<EditorApi>() {
+                    api.set_selections(selections.clone());
+                }
+            })
+    };
+    let at = |column: u32| EditorPosition::new(0, column);
+    let range = |from: u32, to: u32| EditorSelection::new(at(from), at(to));
+    view()
+        .child(
+            view().test_id("editor").w(px(600.0)).h(px(400.0)).child(
+                editor()
+                    .component_ref(&ed)
+                    .default_value(props.text)
+                    .accessibility_label("Code")
+                    .size_full(),
+            ),
+        )
+        .child(
+            view()
+                .flex_row()
+                .child(button("select-ascii", vec![range(0, 1)]))
+                .child(button("select-latin", vec![range(1, 2)]))
+                .child(button("select-cjk", vec![range(2, 3)]))
+                .child(button("select-emoji", vec![range(3, 5)]))
+                .child(button("select-reversed", vec![range(5, 2)]))
+                .child(button(
+                    "select-multi",
+                    vec![range(0, 1), range(3, 5), range(1, 3)],
+                ))
+                .child(button(
+                    "caret-before-emoji",
+                    vec![EditorSelection::caret(at(3))],
+                )),
+        )
+}
+
+fn start_accessibility(text: &str) -> (Headless, Arc<Mutex<Option<AccessibilityValue>>>) {
+    let text = text.to_string();
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<AccessibilityScreen>(
+            move || AccessibilityProps { text: text.clone() },
+        ))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    let seen = Arc::new(Mutex::new(None));
+    let into = seen.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let MountItem::ViewProps { props, .. } = item
+                && props.accessibility.label.as_deref() == Some("Code")
+                && props.accessibility.value.is_some()
+            {
+                *into.lock().unwrap() = props.accessibility.value.clone();
+            }
+        }
+    });
+    app.first_render().unwrap();
+    (app, seen)
+}
+
+fn wait_for_text_selection(
+    app: &mut Headless,
+    seen: &Arc<Mutex<Option<AccessibilityValue>>>,
+    expected: (u32, u32),
+) -> AccessibilityValue {
+    let mut last = None;
+    for _ in 0..100 {
+        if let Some(value) = seen.lock().unwrap().clone()
+            && value.text_selection == Some(expected)
+        {
+            return value;
+        }
+        app.wait(Duration::from_millis(10)).unwrap();
+        last = seen.lock().unwrap().clone();
+    }
+    panic!("expected text_selection {expected:?}, last {last:?}");
+}
+
+#[test]
+fn editor_sink_accessibility_value_follows_primary_selection_in_utf16() {
+    let (mut app, seen) = start_accessibility(ACCESSIBILITY_TEXT);
+    let initial = seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the sink's accessibility value");
+    assert_eq!(initial.text.as_deref(), Some(ACCESSIBILITY_TEXT));
+    assert_eq!(initial.text_selection, Some((0, 0)));
+    assert_eq!(initial.text_selection_rects.len(), 1);
+    assert_eq!(initial.text_selection_rects[0].origin, Point::default());
+    assert_eq!(initial.text_selection_rects[0].size.width, px(0.0));
+    assert!(initial.text_selection_rects[0].size.height > px(0.0));
+
+    for (button, expected, caret_at_start) in [
+        ("select-ascii", (0, 1), Some(false)),
+        ("select-latin", (1, 2), Some(false)),
+        ("select-cjk", (2, 3), Some(false)),
+        ("select-emoji", (3, 5), Some(false)),
+        ("select-reversed", (2, 5), Some(true)),
+        ("select-multi", (1, 3), Some(false)),
+        ("caret-before-emoji", (3, 3), None),
+    ] {
+        app.press(&format!("id:{button}")).unwrap();
+        let value = wait_for_text_selection(&mut app, &seen, expected);
+        assert_eq!(
+            value.text.as_deref(),
+            Some(ACCESSIBILITY_TEXT),
+            "{button}: the document text"
+        );
+        assert_eq!(value.text_selection_rects.len(), 1, "{button}: one row");
+        let rect = value.text_selection_rects[0];
+        assert_eq!(rect.origin.y, px(0.0), "{button}: the first row");
+        assert!(rect.size.height > px(0.0), "{button}: row height");
+        match caret_at_start {
+            Some(true) => {
+                assert_eq!(rect.origin.x, px(0.0), "{button}: starts at the sink");
+                assert!(
+                    rect.size.width > px(0.0),
+                    "{button}: the selected text has width"
+                );
+            }
+            Some(false) => {
+                assert!(
+                    rect.origin.x < px(0.0),
+                    "{button}: ends at the sink, before the caret"
+                );
+                assert!(
+                    (rect.origin.x.0 + rect.size.width.0).abs() < 0.5,
+                    "{button}: the selection meets the caret"
+                );
+                assert!(
+                    rect.size.width > px(0.0),
+                    "{button}: the selected text has width"
+                );
+            }
+            None => {
+                assert_eq!(rect.origin, Point::default(), "{button}: the caret");
+                assert_eq!(rect.size.width, px(0.0), "{button}: a caret has no width");
+            }
+        }
+    }
+
+    focus(&mut app);
+    keys(&mut app, &["right"]);
+    let moved = wait_for_text_selection(&mut app, &seen, (5, 5));
+    assert_eq!(moved.text.as_deref(), Some(ACCESSIBILITY_TEXT));
+    assert_eq!(moved.text_selection_rects.len(), 1);
+    assert_eq!(moved.text_selection_rects[0].origin, Point::default());
+    assert_eq!(moved.text_selection_rects[0].size.width, px(0.0));
+}
+
+#[test]
+fn editor_sink_accessibility_value_accepts_an_empty_document() {
+    let (_app, seen) = start_accessibility("");
+    let value = seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the sink's accessibility value");
+    assert_eq!(value.text.as_deref(), Some(""));
+    assert_eq!(value.text_selection, Some((0, 0)));
+    assert_eq!(value.text_selection_rects.len(), 1);
+    assert_eq!(value.text_selection_rects[0].origin, Point::default());
+    assert_eq!(value.text_selection_rects[0].size.width, px(0.0));
+    assert!(value.text_selection_rects[0].size.height > px(0.0));
+}
+
+#[test]
+fn editor_sink_accessibility_selection_rects_cover_only_visible_rows() {
+    let line_count = 6_000;
+    let text = (0..line_count)
+        .map(|i| format!("line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let utf16_len = text.encode_utf16().count() as u32;
+    let (mut app, seen) = start_accessibility(&text);
+    focus(&mut app);
+    keys(&mut app, &["mod+a"]);
+    let value = wait_for_text_selection(&mut app, &seen, (0, utf16_len));
+    // The 600 × 400 editor has 20-point rows, so 20 rows show at a time.
+    let visible_rows = 20;
+    assert!(
+        (1..=visible_rows + 2).contains(&value.text_selection_rects.len()),
+        "{} rects for a {line_count}-row select-all",
+        value.text_selection_rects.len()
+    );
+}
+
+#[test]
+fn programmatic_text_replacement_updates_search_matches_selections_and_history() {
+    // 1. Imperative `set_value` replacement.
+    let mut app = start(props("foo bar foo"));
+    app.press("id:search").unwrap();
+    see(&mut app, "Matches 2 -");
+    app.press("id:find-next").unwrap();
+    see(&mut app, "Matches 2 0");
+    see(&mut app, "Sel 0:0-0:3");
+    app.press("id:find-next").unwrap();
+    see(&mut app, "Matches 2 1");
+    see(&mut app, "Sel 0:8-0:11");
+
+    app.press("id:set-bar").unwrap();
+    see(&mut app, &value("bar"));
+    see(&mut app, "Changes 1");
+    see(&mut app, "Matches 0 -");
+    see(&mut app, "Sel 0:3");
+
+    // Selection history from the replaced document must not be restored.
+    app.press("id:undo-sel").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(app.shows("Sel 0:3"));
+
+    // 2. Controlled `value` prop replacement (still does not emit `onChange`).
+    let mut app = start(HarnessProps {
+        controlled: true,
+        ..props("foo bar foo")
+    });
+    app.press("id:search").unwrap();
+    see(&mut app, "Matches 2 -");
+    app.press("id:find-next").unwrap();
+    see(&mut app, "Matches 2 0");
+    see(&mut app, "Sel 0:0-0:3");
+    app.press("id:find-next").unwrap();
+    see(&mut app, "Matches 2 1");
+    see(&mut app, "Sel 0:8-0:11");
+
+    app.press("id:parent-bar").unwrap();
+    see(&mut app, &value("bar"));
+    see(&mut app, "bar");
+    see(&mut app, "Matches 0 -");
+    see(&mut app, "Sel 0:3");
+    assert!(app.shows("Changes 0"));
+
+    // Selection history from the replaced document must not be restored.
+    app.press("id:undo-sel").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(app.shows("Sel 0:3"));
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct FoldReplaceProps {
+    controlled: bool,
+}
+
+#[component]
+fn FoldReplaceHarness(props: FoldReplaceProps) -> impl IntoElement {
+    let initial = "fn a() {\n    one\n    two\n}\nend";
+    let value = signal(initial.to_owned());
+    let folds = signal(String::from("-"));
+    let ed = component_ref::<Editor>();
+    let mut el = editor()
+        .on_change(move |text: &SharedString| value.set(text.to_string()))
+        .on_fold_change(move |all: &Vec<nsh_base::editor::EditorFoldRange>| {
+            let text = all
+                .iter()
+                .map(|r| format!("{}-{}", r.start_line, r.end_line))
+                .collect::<Vec<_>>()
+                .join(" ");
+            folds.set(if text.is_empty() { "-".into() } else { text });
+        })
+        .component_ref(&ed)
+        .size_full();
+    el = match props.controlled {
+        true => el.value(move || SharedString::from(value.get())),
+        false => el.default_value(initial),
+    };
+    view()
+        .child(view().test_id("editor").w(px(600.0)).h(px(400.0)).child(el))
+        .child(text(move || format!("Folds {}", folds.get())))
+        .child(
+            view()
+                .test_id("fold")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || {
+                    if let Some(api) = ed.api::<EditorApi>() {
+                        api.fold(0);
+                    }
+                }),
+        )
+        .child(
+            view()
+                .test_id("replace")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || {
+                    if props.controlled {
+                        value.set("bar".into());
+                    } else if let Some(api) = ed.api::<EditorApi>() {
+                        api.set_value("bar".into());
+                    }
+                }),
+        )
+}
+
+#[test]
+fn programmatic_text_replacement_reports_cleared_folds() {
+    for controlled in [false, true] {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(800.0), px(900.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root_with::<FoldReplaceHarness>(
+                move || FoldReplaceProps { controlled },
+            ))
+        };
+        config.environment.os = Os::Linux;
+        config.environment.idiom = Idiom::Desktop;
+        let mut app = Headless::start(config).expect("the engine starts");
+        see(&mut app, "Folds -");
+
+        app.press("id:fold").unwrap();
+        see(&mut app, "Folds 0-2");
+
+        app.press("id:replace").unwrap();
+        see(&mut app, "Folds -");
+    }
 }

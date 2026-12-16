@@ -43,7 +43,7 @@ use crate::{
         commands::base_keymap,
         extensions::{HistoryOptions, Keymap, KeymapOptions, history, link, starter},
         formats::{DomSerializer, slice_to_text},
-        js::{RichClipboardContent, SliceJson, paste_hooks},
+        js::{RichClipboardContent, SliceJson, paste_hooks, take_key_answer},
         model::{Fragment, Mark, Node, SchemaSpec, Slice, utf16_len, utf16_slice},
         state::{
             Affinity, ClickEvent, Decoration, DecorationSet, EditorState, EditorStateConfig,
@@ -1960,11 +1960,14 @@ impl Rv {
     // Keys.
 
     /// A key: the selected node's view, the plugins' `handle_key_down`
-    /// (keymaps), the base keymap, the clipboard keys, then the view's
-    /// caret movement.
+    /// (keymaps), then what the view does with it ([`Self::key_default`]).
     pub(crate) fn key(&self, event: &KeyEvent) {
         if self.sink.borrow().composing {
             return;
+        }
+        // An answer no press of this view took is not this press's.
+        for plugin in self.session.state().plugins() {
+            take_key_answer(plugin);
         }
         self.sync_state();
         self.key_inner(event);
@@ -2014,11 +2017,63 @@ impl Rv {
                 return;
             }
         }
-        if editable {
-            if self.some_hook(&state, |p, d| p.handle_key_down(&state, event, d)) {
-                self.after_key(event);
+        if editable && self.some_hook(&state, |p, d| p.handle_key_down(&state, event, d)) {
+            self.after_key(event);
+            self.hand_back_later(event);
+            return;
+        }
+        self.key_default(event);
+    }
+
+    /// A key a JS plugin's `captureKeys` took: its handler answers in a JS
+    /// turn, and one that returns `false` hands the key back
+    /// (ProseMirror's `handleKeyDown` returning `false`), so the view does
+    /// with it what it does with a key no plugin takes. The press itself
+    /// never waits for JS: a document or selection changed by then (a
+    /// key typed after it) drops the hand-back, which would act on a
+    /// place the user has left.
+    fn hand_back_later(&self, event: &KeyEvent) {
+        let state = self.session.state();
+        let answers: Vec<_> = state.plugins().iter().filter_map(take_key_answer).collect();
+        if answers.is_empty() {
+            return;
+        }
+        let rv = self.clone();
+        let event = event.clone();
+        spawn(async move {
+            let mut handed_back = false;
+            for answer in answers {
+                match answer.await {
+                    Ok(serde_json::Value::Bool(false)) => handed_back = true,
+                    Ok(_) => {}
+                    Err(e) => log::warn!("RichEditor: captureKeys' handler threw: {e}"),
+                }
+            }
+            let now = rv.session.state();
+            if !handed_back
+                || !now.doc().ptr_eq(state.doc())
+                || !now.selection().eq(state.selection())
+                || !rv.focused.get()
+                || rv.sink.borrow().composing
+                || !rv.editable()
+            {
                 return;
             }
+            rv.sync_state();
+            rv.key_default(&event);
+            rv.sync_state();
+        });
+    }
+
+    /// What the view does with a key no node view or plugin handled: the
+    /// base keymap, the clipboard keys, deleting, Escape, then the caret
+    /// movement. A key a JS plugin captured and handed back comes here
+    /// ([`Self::hand_back_later`]).
+    fn key_default(&self, event: &KeyEvent) {
+        let state = self.session.state();
+        let editable = self.editable();
+        let plain = !(event.mod_key || event.ctrl || event.alt || event.meta || event.shift);
+        if editable {
             let mut trs = Vec::new();
             if self
                 .base_keymap

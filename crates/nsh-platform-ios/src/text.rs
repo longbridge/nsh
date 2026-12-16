@@ -575,6 +575,24 @@ pub(crate) fn line_of(lines: &[LineBox], at: usize, affinity: Affinity) -> Optio
 }
 
 impl CoreTextLayout {
+    /// How far right of the box's left edge its lines reach with the
+    /// whitespace they end in: the box measures them without it
+    /// ([`Prepared::frame_size`]), so a line that wrapped at a space
+    /// hangs that space past the box.
+    pub(crate) fn hanging_reach(&self) -> CGFloat {
+        self.lines.iter().fold(0.0, |reach: CGFloat, line| {
+            // SAFETY: the line's own typographic bounds, no out pointers.
+            let width = unsafe {
+                line.line.typographic_bounds(
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            reach.max(line.origin.x + width)
+        })
+    }
+
     /// The lines in content coordinates.
     pub(crate) fn boxes(&self) -> Vec<LineBox<'_>> {
         self.lines
@@ -3092,5 +3110,49 @@ mod frame_measure {
              {before:?}; the measuring frame reused {after:?}",
             prepared.len()
         );
+    }
+}
+
+#[cfg(test)]
+mod hanging {
+
+    use super::*;
+
+    /// DiffView's first part of a soft-wrapped line (#6110): measured
+    /// without its trailing space, the line reaches past the box, which
+    /// the text view's overflow layer takes in while it is highlighted.
+    #[test]
+    fn a_line_that_wrapped_at_a_space_hangs_it_past_its_box() {
+        let engine = CoreTextEngine::default();
+        let mut text = AttributedText::default();
+        text.push(
+            "time zone ",
+            ResolvedTextStyle {
+                font_size: Points(13.0),
+                ..Default::default()
+            },
+        );
+        let prepared = engine.prepare(&text);
+        let size = engine.measure(&prepared, None);
+        let layout = engine.layout(&prepared, size);
+        let laid = layout.downcast::<CoreTextLayout>().unwrap();
+        assert_eq!(laid.lines.len(), 1);
+        let reach = laid.hanging_reach();
+        assert!(reach > size.width.0 as CGFloat + 2.0, "{reach} in {size:?}");
+
+        // Without trailing whitespace, it reaches the box's edge only.
+        let mut text = AttributedText::default();
+        text.push(
+            "time zone",
+            ResolvedTextStyle {
+                font_size: Points(13.0),
+                ..Default::default()
+            },
+        );
+        let prepared = engine.prepare(&text);
+        let size = engine.measure(&prepared, None);
+        let layout = engine.layout(&prepared, size);
+        let laid = layout.downcast::<CoreTextLayout>().unwrap();
+        assert!(laid.hanging_reach() <= size.width.0 as CGFloat + 0.5);
     }
 }

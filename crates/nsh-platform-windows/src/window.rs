@@ -817,6 +817,7 @@ pub(crate) fn set_foreground(hwnd: HWND) {
         return;
     }
     if let Some(surface) = surface_of(hwnd) {
+        let _root = app_window_root(hwnd).and_then(|id| crate::app_window::enter(&surface, id));
         crate::text_input::window_focus(&surface, true);
     }
     for h in old.into_iter().chain([hwnd]) {
@@ -840,17 +841,19 @@ pub(crate) fn set_foreground(hwnd: HWND) {
 }
 
 /// Window `hwnd` hides or goes: in a background app, when it was the
-/// window that would have the keyboard, the main window `main` becomes it
-/// while it shows, as the system gives the keyboard to the next window.
-fn lost_key(hwnd: HWND, main: HWND) {
+/// window that would have the keyboard, another visible focusable window
+/// of `surface` becomes it (falling back to the main window while it
+/// shows), as the system gives the keyboard to the next window.
+fn lost_key(surface: &Rc<Surface>, hwnd: HWND) {
     if !in_background() || BACKGROUND_KEY.get() != Some(hwnd) {
         return;
     }
     BACKGROUND_KEY.set(None);
-    // SAFETY: plain queries; a handle that is no window answers false.
-    if main != hwnd && unsafe { IsWindow(Some(main)).as_bool() && IsWindowVisible(main).as_bool() }
-    {
-        set_foreground(main);
+    if let Some(next) = crate::app_window::activation_target_except(surface, surface.hwnd(), hwnd) {
+        set_foreground(next);
+    } else {
+        let window = app_window_root(hwnd).unwrap_or(ROOT_ID);
+        crate::text_input::window_focus_for(surface, window, false);
     }
 }
 
@@ -1383,7 +1386,7 @@ unsafe extern "system" fn window_proc(
         && (msg == WM_DESTROY || (msg == WM_SHOWWINDOW && wparam.0 == 0))
         && let Some(surface) = &surface
     {
-        lost_key(hwnd, surface.hwnd());
+        lost_key(surface, hwnd);
     }
     if let Some(surface) = surface {
         let result = handle(&surface, &data, hwnd, msg, wparam, lparam);
@@ -2115,6 +2118,7 @@ fn window_api(
             if !active {
                 // The press on a drag region it held will see no release.
                 crate::chrome::press_lost(surface, hwnd);
+                crate::input::window_deactivated(surface, data.window.unwrap_or(ROOT_ID));
             }
             match data.window {
                 Some(id) => {

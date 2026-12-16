@@ -861,6 +861,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "compat-generic-maps"
+version = "0.9.0"
+dependencies = [
+ "nsh-core",
+ "serde_json",
+]
+
+[[package]]
 name = "compat-tagged-enum"
 version = "0.9.0"
 dependencies = [
@@ -4164,6 +4172,7 @@ dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
  "flate2",
+ "log",
  "nsh-package",
  "semver",
  "serde",

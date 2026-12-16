@@ -654,6 +654,14 @@ final class TextLayouts {
         return Math.min(count, owner[0].prepared.maxLines);
     }
 
+    /** Whether a final layout {@code l} is of justified text: its lines spread past their runs' advances. */
+    static boolean justified(Layout l) {
+        CharSequence text = l.getText();
+        if (!(text instanceof Spanned)) return false;
+        Owner[] owner = ((Spanned) text).getSpans(0, text.length(), Owner.class);
+        return owner.length > 0 && owner[0].prepared != null && owner[0].prepared.justify;
+    }
+
     /**
      * The layout to ask where characters are in a final layout {@code l}: the
      * same text, spans and width laid out without the {@code PrecomputedText},

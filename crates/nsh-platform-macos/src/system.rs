@@ -822,8 +822,8 @@ fn preferred_languages(locale: Locale) -> Languages {
 
 /// The user's locale settings (`localeSettings()`): the preferred languages
 /// (`locale` alone when the list names none), the time zone, and System
-/// Settings' time format, first day of the week, measurement system and
-/// temperature unit, over the region's.
+/// Settings' time format, short date format, first day of the week,
+/// measurement system and temperature unit, over the region's.
 fn locale_settings(user_locale: Locale) -> LocaleSettings {
     let locale = NSLocale::currentLocale();
     let mut preferences = LocaleSettings::parse(&locale.localeIdentifier().to_string());
@@ -841,6 +841,9 @@ fn locale_settings(user_locale: Locale) -> LocaleSettings {
         && !preferences.hour_cycle.twelve_hour()
     {
         preferences.hour_cycle = HourCycle::H12;
+    }
+    if let Some(pattern) = nsh_platform_apple::locale::short_date_pattern(&locale) {
+        preferences.short_date_pattern = pattern;
     }
     // From 1 for Sunday to 7 for Saturday.
     let first = match NSCalendar::currentCalendar().firstWeekday() {

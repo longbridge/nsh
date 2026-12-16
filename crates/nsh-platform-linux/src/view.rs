@@ -30,6 +30,7 @@ use nsh_core::{
     animation::AnimValues,
     geometry::{AbsoluteLength, DefiniteLength, REM_SIZE},
 };
+use rustc_hash::FxHashMap;
 
 /// Safety margin (points) around the active clip rectangle when culling
 /// offscreen children in [`NshView::snapshot_children`], covering descendant
@@ -573,6 +574,36 @@ fn surface_scale(widget: &impl IsA<gtk::Widget>) -> f32 {
 /// beyond. Damage that follows the bounds misses those pixels.
 const TEXT_OVERHANG: f32 = 2.0;
 
+struct OrderedReadingChildren {
+    ordered: Vec<glib::WeakRef<gtk::Widget>>,
+    positions: FxHashMap<usize, usize>,
+}
+
+/// Cached accessible reading-order children of a scroll or `screen_order` view.
+pub(crate) struct ReadingOrderCache {
+    epoch: u64,
+    first_child: usize,
+    last_child: usize,
+    /// `None` when a non-`NshView` child forces fallback to GTK's default order.
+    order: Option<OrderedReadingChildren>,
+}
+
+thread_local! {
+    /// Monotonic epoch bumped whenever any view state or parent link changes,
+    /// invalidating cached [`ReadingOrderCache`] entries in O(1).
+    static READING_ORDER_EPOCH: Cell<u64> = const { Cell::new(0) };
+}
+
+fn reading_order_epoch() -> u64 {
+    READING_ORDER_EPOCH.with(Cell::get)
+}
+
+/// Invalidates cached accessible reading-order lists (e.g. after in-place child
+/// reordering).
+pub(crate) fn bump_reading_order_epoch() {
+    READING_ORDER_EPOCH.with(|e| e.set(e.get().wrapping_add(1)));
+}
+
 /// A resize callback ([`NshView::on_resize`]).
 type Resized = Box<dyn Fn(f32, f32)>;
 
@@ -601,6 +632,8 @@ mod imp {
         /// Last integer size given to `size_allocate`, to detect direct GTK
         /// resizes that invalidate culled descendants.
         pub(crate) last_size: Cell<(i32, i32)>,
+        /// Cached screen-order children for `AccessibleImpl` traversal.
+        pub(crate) reading_order: RefCell<Option<ReadingOrderCache>>,
     }
 
     impl Default for NshView {
@@ -612,6 +645,7 @@ mod imp {
                 reader_focus: Default::default(),
                 culled_descendants: RefCell::new(Vec::new()),
                 last_size: Cell::new((0, 0)),
+                reading_order: RefCell::new(None),
             }
         }
     }
@@ -650,25 +684,22 @@ mod imp {
         }
 
         fn first_accessible_child(&self) -> Option<gtk::Accessible> {
-            match self.obj().reading_children() {
-                Some(kids) => kids.first().map(|w| w.clone().upcast()),
+            match self.obj().first_reading_child() {
+                Some(child) => child.map(|w| w.upcast()),
                 None => self.parent_first_accessible_child(),
             }
         }
 
         fn next_accessible_sibling(&self) -> Option<gtk::Accessible> {
             let obj = self.obj();
-            let kids = obj
+            let next = obj
                 .parent()
                 .and_downcast::<super::NshView>()
-                .and_then(|parent| parent.reading_children());
-            let Some(kids) = kids else {
-                return self.parent_next_accessible_sibling();
-            };
-            let at = kids
-                .iter()
-                .position(|w| w == obj.upcast_ref::<gtk::Widget>())?;
-            kids.get(at + 1).map(|w| w.clone().upcast())
+                .and_then(|parent| parent.next_reading_sibling(obj.upcast_ref::<gtk::Widget>()));
+            match next {
+                Some(sibling) => sibling.map(|w| w.upcast()),
+                None => self.parent_next_accessible_sibling(),
+            }
         }
     }
 
@@ -846,7 +877,15 @@ mod imp {
     }
 
     impl ObjectImpl for NshView {
+        fn notify(&self, pspec: &glib::ParamSpec) {
+            if pspec.name() == "parent" {
+                bump_reading_order_epoch();
+            }
+            self.parent_notify(pspec);
+        }
+
         fn dispose(&self) {
+            self.reading_order.borrow_mut().take();
             while let Some(child) = self.obj().first_child() {
                 child.unparent();
             }
@@ -859,6 +898,11 @@ mod imp {
             if crate::key_focus::skips_subtree(&view) || crate::key_focus::refuses_traversal(&view)
             {
                 return false;
+            }
+            match crate::native::traverse(&view, direction) {
+                crate::native::Traversal::Default => {}
+                crate::native::Traversal::Within => return self.parent_focus(direction),
+                crate::native::Traversal::Done(moved) => return moved,
             }
             crate::key_focus::offer(&view);
             let moved = self.parent_focus(direction);
@@ -1075,6 +1119,7 @@ impl NshView {
     /// Its state, to change. Call [`NshView::changed`] or
     /// [`NshView::moved`] afterwards.
     pub(crate) fn state_mut(&self) -> RefMut<'_, ViewState> {
+        bump_reading_order_epoch();
         self.imp().state.borrow_mut()
     }
 
@@ -1088,31 +1133,97 @@ impl NshView {
         self.state().kind
     }
 
+    fn reading_axis(&self) -> Option<nsh_core::geometry::Axis> {
+        let s = self.state();
+        match &s.scroll {
+            Some(scroll) if scroll.horizontal => Some(nsh_core::geometry::Axis::Horizontal),
+            Some(_) => Some(nsh_core::geometry::Axis::Vertical),
+            None => s.props.screen_order,
+        }
+    }
+
+    /// Runs `f` on the cached reading-order `(ordered, positions)` for this
+    /// view, rebuilding at most once per [`READING_ORDER_EPOCH`]. Returns
+    /// `None` when this view uses GTK's default child order.
+    fn with_reading_order<R>(&self, f: impl FnOnce(&OrderedReadingChildren) -> R) -> Option<R> {
+        let axis = self.reading_axis()?;
+        let epoch = reading_order_epoch();
+        let first_child = self.first_child().map_or(0, |w| w.as_ptr() as usize);
+        let last_child = self.last_child().map_or(0, |w| w.as_ptr() as usize);
+        {
+            let cache = self.imp().reading_order.borrow();
+            if let Some(entry) = cache.as_ref()
+                && entry.epoch == epoch
+                && entry.first_child == first_child
+                && entry.last_child == last_child
+            {
+                return entry.order.as_ref().map(f);
+            }
+        }
+        let mut kids = Vec::new();
+        let mut child = self.first_child();
+        let mut all_views = true;
+        while let Some(widget) = child {
+            child = widget.next_sibling();
+            let Ok(view) = widget.clone().downcast::<NshView>() else {
+                all_views = false;
+                break;
+            };
+            let origin = view.state().frame.origin;
+            kids.push((origin, widget));
+        }
+        let order = if all_views {
+            nsh_core::scroll::reading_order(axis, &mut kids, |(origin, _)| *origin);
+            let mut ordered = Vec::with_capacity(kids.len());
+            let mut positions = FxHashMap::with_capacity_and_hasher(kids.len(), Default::default());
+            for (i, (_, widget)) in kids.into_iter().enumerate() {
+                positions.insert(widget.as_ptr() as usize, i);
+                ordered.push(widget.downgrade());
+            }
+            Some(OrderedReadingChildren { ordered, positions })
+        } else {
+            None
+        };
+        let result = order.as_ref().map(f);
+        *self.imp().reading_order.borrow_mut() = Some(ReadingOrderCache {
+            epoch,
+            first_child,
+            last_child,
+            order,
+        });
+        result
+    }
+
+    /// The first accessible child in reading order, or `None` if this view
+    /// uses GTK's default tree order.
+    fn first_reading_child(&self) -> Option<Option<gtk::Widget>> {
+        self.with_reading_order(|c| c.ordered.first().and_then(glib::WeakRef::upgrade))
+    }
+
+    /// The next accessible sibling after `widget` in reading order, or `None`
+    /// if this view uses GTK's default tree order.
+    fn next_reading_sibling(&self, widget: &gtk::Widget) -> Option<Option<gtk::Widget>> {
+        let ptr = widget.as_ptr() as usize;
+        self.with_reading_order(|c| {
+            let at = *c.positions.get(&ptr)?;
+            c.ordered.get(at + 1).and_then(glib::WeakRef::upgrade)
+        })
+    }
+
     /// Its child widgets in the order screen readers go through them, when
     /// that is not the tree's: a scroll view's, and a list's in its parent's
     /// viewport (`ViewProps::screen_order`), as they are on screen, along
     /// its axis, then across it ([`nsh_core::scroll::reading_order`]: a
     /// list's recycled cells are not in their rows' order); `None` for any
     /// other view, or one holding a widget that is not a view.
+    #[allow(dead_code)]
     pub(crate) fn reading_children(&self) -> Option<Vec<gtk::Widget>> {
-        let axis = {
-            let s = self.state();
-            match &s.scroll {
-                Some(scroll) if scroll.horizontal => nsh_core::geometry::Axis::Horizontal,
-                Some(_) => nsh_core::geometry::Axis::Vertical,
-                None => s.props.screen_order?,
-            }
-        };
-        let mut kids = Vec::new();
-        let mut child = self.first_child();
-        while let Some(widget) = child {
-            child = widget.next_sibling();
-            let view = widget.clone().downcast::<NshView>().ok()?;
-            let origin = view.state().frame.origin;
-            kids.push((origin, widget));
-        }
-        nsh_core::scroll::reading_order(axis, &mut kids, |(origin, _)| *origin);
-        Some(kids.into_iter().map(|(_, widget)| widget).collect())
+        self.with_reading_order(|c| {
+            c.ordered
+                .iter()
+                .filter_map(glib::WeakRef::upgrade)
+                .collect::<Vec<_>>()
+        })
     }
 
     /// Something it draws changed.
@@ -1131,6 +1242,7 @@ impl NshView {
 
     /// Its frame, transform or shift changed: the parent places it again.
     pub(crate) fn moved(&self) {
+        bump_reading_order_epoch();
         self.invalidate_culled();
         if let Some(parent) = self.parent() {
             parent.queue_allocate();
@@ -1399,6 +1511,109 @@ mod tests {
                 };
                 assert_eq!(read(&list), expected, "{kind:?} {screen_order:?}");
             }
+        });
+    }
+
+    #[test]
+    fn reading_order_cache_invalidates_on_frame_and_tree_changes() {
+        crate::gtk_test::run(|| {
+            let read = |view: &NshView| {
+                let mut ids = Vec::new();
+                let mut at = view.first_accessible_child();
+                while let Some(next) = at {
+                    let cell = next.downcast::<NshView>().expect("a view");
+                    ids.push(cell.id());
+                    at = cell.next_accessible_sibling();
+                }
+                ids
+            };
+            let list = NshView::new(2, ViewKind::Scroll);
+            let a = NshView::new(4, ViewKind::View);
+            let b = NshView::new(6, ViewKind::View);
+            let c = NshView::new(8, ViewKind::View);
+            a.state_mut().frame = bounds(point(px(0.0), px(120.0)), size(px(100.0), px(40.0)));
+            b.state_mut().frame = bounds(point(px(0.0), px(40.0)), size(px(100.0), px(40.0)));
+            c.state_mut().frame = bounds(point(px(0.0), px(80.0)), size(px(100.0), px(40.0)));
+            a.insert_before(&list, None::<&gtk::Widget>);
+            b.insert_before(&list, None::<&gtk::Widget>);
+            c.insert_before(&list, None::<&gtk::Widget>);
+            assert_eq!(read(&list), [6, 8, 4]);
+
+            // Moving a child updates reading order.
+            a.state_mut().frame = bounds(point(px(0.0), px(0.0)), size(px(100.0), px(40.0)));
+            assert_eq!(read(&list), [4, 6, 8]);
+
+            // Removing a child updates reading order.
+            c.unparent();
+            assert_eq!(read(&list), [4, 6]);
+
+            // Adding a child updates reading order.
+            let d = NshView::new(10, ViewKind::View);
+            d.state_mut().frame = bounds(point(px(0.0), px(20.0)), size(px(100.0), px(40.0)));
+            d.insert_before(&list, None::<&gtk::Widget>);
+            assert_eq!(read(&list), [4, 10, 6]);
+        });
+    }
+
+    #[test]
+    #[ignore = "micro-benchmark; run with --ignored --nocapture"]
+    fn bench_reading_order_traversal() {
+        crate::gtk_test::run(|| {
+            let n = 1_000u32;
+            let list = NshView::new(1, ViewKind::Scroll);
+            for i in 0..n {
+                let cell = NshView::new(10 + i, ViewKind::View);
+                // Pseudo-shuffled positions simulating recycled list cells.
+                let row = (i.wrapping_mul(2654435761) >> 16) % n;
+                cell.state_mut().frame = bounds(
+                    point(px(0.0), px((row * 32) as f32)),
+                    size(px(200.0), px(32.0)),
+                );
+                cell.insert_before(&list, None::<&gtk::Widget>);
+            }
+
+            // BEFORE: uncached full collect + sort + linear scan per step.
+            let uncached_collect = |parent: &NshView| -> Vec<gtk::Widget> {
+                let mut kids = Vec::new();
+                let mut child = parent.first_child();
+                while let Some(widget) = child {
+                    child = widget.next_sibling();
+                    let view = widget.clone().downcast::<NshView>().unwrap();
+                    let origin = view.state().frame.origin;
+                    kids.push((origin, widget));
+                }
+                nsh_core::scroll::reading_order(Axis::Vertical, &mut kids, |(origin, _)| *origin);
+                kids.into_iter().map(|(_, w)| w).collect()
+            };
+            let t0 = std::time::Instant::now();
+            let mut before_count = 0usize;
+            let mut cur = uncached_collect(&list).into_iter().next();
+            while let Some(w) = cur {
+                before_count += 1;
+                let kids = uncached_collect(&list);
+                let pos = kids.iter().position(|x| x == &w).unwrap();
+                cur = kids.get(pos + 1).cloned();
+            }
+            let before = t0.elapsed();
+
+            // AFTER: cached AccessibleImpl traversal.
+            super::bump_reading_order_epoch();
+            let t1 = std::time::Instant::now();
+            let mut after_count = 0usize;
+            let mut at = list.first_accessible_child();
+            while let Some(next) = at {
+                after_count += 1;
+                let cell = next.downcast::<NshView>().unwrap();
+                at = cell.next_accessible_sibling();
+            }
+            let after = t1.elapsed();
+
+            assert_eq!(before_count, n as usize);
+            assert_eq!(after_count, n as usize);
+            println!(
+                "Linux GTK reading-order traversal (N={n}): before={before:?}, after={after:?}, speedup={:.1}x",
+                before.as_secs_f64() / after.as_secs_f64()
+            );
         });
     }
 

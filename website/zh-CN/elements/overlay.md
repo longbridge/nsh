@@ -113,6 +113,14 @@ fn more_button() -> impl IntoElement {
 
 要挡住弹出层后面的屏幕，在它下面再放一个 `class="inset-0"`、带有关闭两者的 `onPress` 的浮层：[Sheet](./sheet.md) 和 [Popover](./popover.md) 在手机上的呈现方式就是这样实现的。
 
+要给弹出层做退出动画，就在退出动画运行期间保留浮层，并在移除它之前把 `closing` 设为 true。正在关闭的浮层仍会绘制，但不再收到 `onPressOutside` 和 `onCancel`：外部的按下、Escape 和返回键会交给它下面的内容，就像它已经消失一样。
+
+```tsx
+<Overlay anchor={anchor} closing={leaving} onPressOutside={close} onCancel={close}>
+  …
+</Overlay>
+```
+
 <a id="props"></a>
 
 ## 属性
@@ -124,6 +132,7 @@ fn more_button() -> impl IntoElement {
 | `align` | `.align(..)` | `"start" \| "center" \| "end"` | `"center"` | 它沿这一侧如何与锚点对齐。 |
 | `offset` | `.offset(px(..))` | `number` | `0` | 锚点与浮层之间的间距。 |
 | `margin` | `.margin(px(..))` | `number` | `0` | 它与安全区边缘保持的距离（在桌面平台上是屏幕工作区的边缘）。 |
+| `closing` | `.closing(..)` | `boolean` | `false` | 它正在关闭：外部的按下、Escape 和返回键交给它下面的内容。 |
 | `children` | `.child(..)` | `JSX.Element` | 无 | 它显示的内容。 |
 | `class`、`style` | 样式方法 | `string`、`StyleProp<ViewStyle>` | 无 | 它的外观，以及没有锚点时它的位置。 |
 

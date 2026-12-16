@@ -116,6 +116,8 @@ final class Native {
     static final int DRAG_OVER = 103;
     static final int DRAG_LEAVE = 104;
     static final int DROP = 105;
+    static final int SHARE_TEXT = 106;
+    static final int AUX_CLICK = 107;
 
     /**
      * Draws the SVG {@code bytes} for a view {@code maxPx} pixels on its longer side, with its shorter side that long
@@ -309,6 +311,12 @@ final class Native {
     /** Destroys a Rust component instance when its element or app stops. */
     static native void componentDestroy(long handle, int id);
 
+    /** NSH's keyboard focus landed on a Rust component ({@link NshComponent#focus}): whether it took it. */
+    static native boolean componentFocus(long handle, int id, int direction);
+
+    /** NSH's keyboard focus left a Rust component ({@link NshComponent#blur}). */
+    static native void componentBlur(long handle, int id);
+
     /** The launch parameters (a JSON object; null: none) of the apps loaded next; false if it is not one. */
     static native boolean setHostParams(long handle, String json);
 
@@ -341,11 +349,12 @@ final class Native {
      * languages: the preferred languages' tags, most preferred first, comma-separated.
      * regional: the system's format locale's tag, with Android 14's regional
      * preferences as its Unicode extension (`en-US-u-fw-mon-mu-celsius`).
+     * shortDate: the user's short date format as a pattern (`M/d/yy`), or empty.
      * accent: the system's accent color in light and in dark (ARGB), or null
      * without one (before Android 12).
      */
     static native void environment(long handle, float[] values, boolean dark, String locale, String timeZone,
-            String languages, String regional, int[] accent);
+            String languages, String regional, String shortDate, int[] accent);
 
     static native void event(long handle, int id, int kind, String text, int count, float x, float y);
 

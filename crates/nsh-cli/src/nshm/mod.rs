@@ -193,6 +193,44 @@ pub(crate) fn left_out(entry: &Path, target: Option<Os>) -> anyhow::Result<Vec<S
         .collect())
 }
 
+/// A Rust nshm the lock of an app pins ([`locked_rust`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LockedRust {
+    /// Its package (crate) name.
+    pub name: String,
+    /// The version the lock pins.
+    pub version: String,
+    /// Where it comes from as the lock says (`crates.io`, `git+<url>`);
+    /// `None` for a local directory.
+    pub source: Option<String>,
+    /// Its `#[native_module]` specifier; its submodules are under it.
+    pub module: String,
+}
+
+/// The Rust nshm the lock of the app in `dir` pins, by name: what a
+/// package built from the app may call into. Nothing without an
+/// `nsh.json`.
+pub(crate) fn locked_rust(dir: &Path) -> anyhow::Result<Vec<LockedRust>> {
+    if nsh_bundler::app_dir::read_optional(&dir.join("nsh.json"))
+        .with_context(|| format!("read {}", dir.join("nsh.json").display()))?
+        .is_none()
+    {
+        return Ok(Vec::new());
+    }
+    Ok(Lock::read(dir)?
+        .packages
+        .into_iter()
+        .filter_map(|p| {
+            Some(LockedRust {
+                module: p.module?,
+                name: p.name,
+                version: p.version,
+                source: p.source,
+            })
+        })
+        .collect())
+}
+
 /// Refuses `"targets"` on an entry whose nshm has no Rust: its TSX is in
 /// the bundle, which is the same on every target.
 fn check_targets(resolved: &[Resolved], deps: &[Dep]) -> anyhow::Result<()> {

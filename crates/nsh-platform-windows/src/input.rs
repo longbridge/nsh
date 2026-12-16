@@ -63,13 +63,15 @@ use std::{
 };
 
 use nsh_core::{
-    Command, EventKind, EventPayload, GestureValues, MouseButton, NodeId, PayloadValue,
-    PointerEvents, Points, ROOT_ID, TouchEvent, TouchPhase, TouchPoint, ViewKind,
+    AuxClickButton, AuxClickEvent, Command, EventKind, EventPayload, GestureValues, MouseButton,
+    NodeId, PayloadValue, PointerEvents, Points, ROOT_ID, TouchEvent, TouchPhase, TouchPoint,
+    ViewKind,
     geometry::point,
     input::{
-        self, Candidate, Gate, Grab, GrabOptions, HitArea, Link, PAN_SLOP, PRESS_SLOP, Pinch,
-        SCROLL_PRESS_DELAY, TOUCHPAD_IDLE, VelocityTracker, WheelLatch, WheelStep, ZOOM_IDLE,
-        ZOOM_NOTCH, has_press, laid_out, latch_holds, touchpad_wait, transforms,
+        self, AuxClickTracker, Candidate, Gate, Grab, GrabOptions, HitArea, Link, PAN_SLOP,
+        PRESS_SLOP, Pinch, SCROLL_PRESS_DELAY, TOUCHPAD_IDLE, VelocityTracker, WheelLatch,
+        WheelStep, ZOOM_IDLE, ZOOM_NOTCH, has_press, laid_out, latch_holds, touchpad_wait,
+        transforms,
     },
     platform::InputModality,
     tailwind::state::{HOVERED, PRESSED},
@@ -296,6 +298,8 @@ pub(crate) struct Input {
     /// ([`PointerEvent::buttons`]): presses of the right, middle and side
     /// buttons hold no pointer.
     mouse_buttons: Cell<u8>,
+    /// Non-primary mouse button presses tracked for `onAuxClick`.
+    aux_clicks: RefCell<AuxClickTracker<NshView, NodeId, Key>>,
     /// Two fingers pinching / rotating on the touchscreen.
     two: RefCell<Option<TwoFinger>>,
     /// A pinch by Ctrl + wheel (or a precision touchpad's pinch), with the
@@ -596,6 +600,7 @@ pub(crate) fn reset(surface: &Surface) {
     let input = &surface.input;
     crate::chrome::reset_hover(surface);
     input.pointers.borrow_mut().clear();
+    input.aux_clicks.borrow_mut().cancel_all();
     input.two.borrow_mut().take();
     input.zoom.borrow_mut().take();
     input.wheel.borrow_mut().take();
@@ -764,6 +769,7 @@ pub(crate) fn text_changed(surface: &Rc<Surface>, view: &NshView) {
 fn clear_removed_captures(surface: &Rc<Surface>, view: &NshView) {
     let input = &surface.input;
     let inside = |candidate: &NshView| holds(view, candidate);
+    input.aux_clicks.borrow_mut().cancel_removed(&inside);
     let item_inside = |item: &Item| {
         inside(item.view()) || matches!(item, Item::Area(_, target) if inside(target))
     };
@@ -1468,8 +1474,29 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
         surface.input.mouse_buttons.set(event.buttons);
     }
     if raw_pointer(surface, key, &event) {
+        if event.kind == PointerKind::Cancel {
+            surface
+                .input
+                .aux_clicks
+                .borrow_mut()
+                .cancel_pointer(&surface.input_root().id(), &key);
+        } else if event.kind == PointerKind::Down
+            && let Some(aux) =
+                released_button(event.button).and_then(AuxClickButton::from_mouse_button)
+        {
+            surface.input.aux_clicks.borrow_mut().cancel_button(
+                &surface.input_root().id(),
+                &key,
+                aux,
+            );
+        }
         // A drag in a web view still moves over the views around it.
         if mouse_move {
+            surface.input.aux_clicks.borrow_mut().move_pointer(
+                &surface.input_root().id(),
+                &key,
+                point(Points(event.x), Points(event.y)),
+            );
             mouse_moved(surface, event.x, event.y, event.modifiers, button);
         }
         return;
@@ -1480,7 +1507,15 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
     match event.kind {
         PointerKind::Down => {
             if mouse && event.button == 1 {
-                context_menu(surface, x, y, event.modifiers);
+                if !context_menu(surface, x, y, event.modifiers) {
+                    aux_click_down(surface, key, x, y, AuxClickButton::Right);
+                } else {
+                    surface.input.aux_clicks.borrow_mut().cancel_button(
+                        &surface.input_root().id(),
+                        &key,
+                        AuxClickButton::Right,
+                    );
+                }
                 return;
             }
             // Any press elsewhere clears a text selection.
@@ -1492,10 +1527,25 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
                     0 => {}
                     // The mouse's back button goes back, as in browsers.
                     3 => {
-                        crate::navigation::go_back(surface);
+                        if !crate::navigation::go_back(surface) {
+                            aux_click_down(surface, key, x, y, AuxClickButton::Back);
+                        } else {
+                            surface.input.aux_clicks.borrow_mut().cancel_button(
+                                &surface.input_root().id(),
+                                &key,
+                                AuxClickButton::Back,
+                            );
+                        }
                         return;
                     }
-                    _ => return,
+                    other => {
+                        if let Some(aux) =
+                            released_button(other).and_then(AuxClickButton::from_mouse_button)
+                        {
+                            aux_click_down(surface, key, x, y, aux);
+                        }
+                        return;
+                    }
                 }
             }
             down(surface, key, x, y, time, event.clicks, event.modifiers);
@@ -1503,6 +1553,11 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
         PointerKind::Move => {
             if mouse {
                 surface.input.last.set(Some((x, y)));
+                surface.input.aux_clicks.borrow_mut().move_pointer(
+                    &surface.input_root().id(),
+                    &key,
+                    point(Points(x), Points(y)),
+                );
                 // The move that brings the mouse over a view enters it
                 // first, as in the DOM.
                 hover(surface, x, y, event.modifiers, button);
@@ -1515,6 +1570,9 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
                 surface.input.last.set(Some((x, y)));
                 if let Some(released) = released_button(event.button) {
                     mouse_up(surface, x, y, event.modifiers, released);
+                    if let Some(aux) = AuxClickButton::from_mouse_button(released) {
+                        aux_click_up(surface, key, x, y, event.modifiers, aux);
+                    }
                 }
                 if event.button != 0 {
                     return;
@@ -1524,7 +1582,14 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
         }
         // Where a cancel happens means nothing: the pointer stays where it
         // last was.
-        PointerKind::Cancel => up(surface, key, None, time, true),
+        PointerKind::Cancel => {
+            surface
+                .input
+                .aux_clicks
+                .borrow_mut()
+                .cancel_pointer(&surface.input_root().id(), &key);
+            up(surface, key, None, time, true);
+        }
         PointerKind::Leave => {
             // Leaving the window has no position of its own: the views
             // hear where the mouse last was.
@@ -1849,21 +1914,37 @@ pub(crate) fn tab(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     if event.vk != VK_TAB || m.ctrl || m.alt || m.meta {
         return false;
     }
+    tab_from(surface, None, m.shift)
+}
+
+/// Moves the keyboard focus to the stop after (before, with `back`) `from`,
+/// or the focused stop when `None`, as Tab does: a native component hands
+/// the focus back with it ([`crate::ComponentContext::focus_next`]). True
+/// when there was a stop to move to.
+pub(crate) fn tab_from(surface: &Rc<Surface>, from: Option<&NshView>, back: bool) -> bool {
     let mut stops = Vec::new();
-    collect_stops(&crate::navigation::focus_scope(surface), &mut stops);
-    let current = crate::keyboard::focused_in(surface, surface.input_root().id())
-        .and_then(|f| stops.iter().position(|v| *v == f))
-        .or_else(|| {
-            crate::text_input::focused(surface).and_then(|f| stops.iter().position(|v| *v == f))
-        });
-    let Some(next) = input::tab_stop(current, stops.len(), m.shift, true) else {
+    collect_stops(&crate::navigation::focus_scope(surface), from, &mut stops);
+    let current = match from {
+        Some(from) => stops.iter().position(|v| v == from),
+        None => crate::keyboard::focused_in(surface, surface.input_root().id())
+            .and_then(|f| stops.iter().position(|v| *v == f))
+            .or_else(|| {
+                crate::text_input::focused(surface).and_then(|f| stops.iter().position(|v| *v == f))
+            }),
+    };
+    let Some(next) = input::tab_stop(current, stops.len(), back, true) else {
         return false;
     };
     let target = &stops[next];
     if target.kind() == ViewKind::Input {
         crate::text_input::tab_to(target);
     } else {
-        crate::keyboard::focus_control(surface, target);
+        let direction = if back {
+            nsh_core::FocusDirection::Backward
+        } else {
+            nsh_core::FocusDirection::Forward
+        };
+        crate::keyboard::focus_control_toward(surface, target, direction);
     }
     true
 }
@@ -1871,7 +1952,9 @@ pub(crate) fn tab(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
 /// The enabled focus stops shown under `view`, in tree order (a scroll
 /// view's content as it is on screen; a shown overlay's content after the
 /// view it follows, [`input::tab_order`]).
-fn collect_stops(view: &NshView, out: &mut Vec<NshView>) {
+/// `from`, when it is shown, is among them where it is in the order (a
+/// component that is no stop hands the focus on from its place).
+fn collect_stops(view: &NshView, from: Option<&NshView>, out: &mut Vec<NshView>) {
     let skipped = |view: &NshView| {
         let s = view.state();
         // A disabled view takes everything in it out of the order, as a
@@ -1895,6 +1978,9 @@ fn collect_stops(view: &NshView, out: &mut Vec<NshView>) {
     out.extend(order.into_iter().filter(|view| {
         if skipped(view) {
             return false;
+        }
+        if from == Some(view) {
+            return true;
         }
         let field = view.state().kind == ViewKind::Input;
         // A field in a `display: none` view has no area, as a custom stop
@@ -3234,6 +3320,80 @@ fn mouse_up(surface: &Surface, x: f32, y: f32, modifiers: Modifiers, button: Mou
             button,
         ));
         surface.event(id, EventKind::MouseUp, payload);
+    }
+}
+
+/// Cancels tracked non-primary presses in `root` when its window loses
+/// activation (`WM_ACTIVATE` with `WA_INACTIVE`).
+pub(crate) fn window_deactivated(surface: &Surface, root: NodeId) {
+    surface.input.aux_clicks.borrow_mut().cancel_surface(&root);
+}
+
+fn aux_click_down(surface: &Surface, key: Key, x: f32, y: f32, button: AuxClickButton) {
+    let root = surface.input_root();
+    let Some(hit) = pick(&root, x, y, true) else {
+        surface
+            .input
+            .aux_clicks
+            .borrow_mut()
+            .cancel_button(&root.id(), &key, button);
+        return;
+    };
+    surface.input.aux_clicks.borrow_mut().press(
+        root.id(),
+        key,
+        button,
+        point(Points(x), Points(y)),
+        chain(&hit.view),
+    );
+}
+
+fn aux_click_up(
+    surface: &Surface,
+    key: Key,
+    x: f32,
+    y: f32,
+    modifiers: Modifiers,
+    button: AuxClickButton,
+) {
+    let root = surface.input_root();
+    let release_chain = pick(&root, x, y, true)
+        .map(|hit| chain(&hit.view))
+        .unwrap_or_default();
+    let Some(release) = surface.input.aux_clicks.borrow_mut().release(
+        &root.id(),
+        &key,
+        button,
+        point(Points(x), Points(y)),
+        &release_chain,
+        |view| holds(&root, view),
+        |view| view.state().events.contains(EventKind::AuxClick),
+    ) else {
+        return;
+    };
+    let target_id = release.target.id();
+    for view in release.listeners {
+        if !holds(&root, &view) {
+            continue;
+        }
+        let id = {
+            let state = view.state();
+            if !state.events.contains(EventKind::AuxClick) {
+                continue;
+            }
+            state.id
+        };
+        let (location_x, location_y) = local(&view, x, y);
+        let payload = EventPayload::AuxClick(
+            AuxClickEvent::new(
+                point(Points(location_x), Points(location_y)),
+                point(Points(x), Points(y)),
+                modifiers.core(),
+                button,
+            )
+            .with_press_target(release.sequence, target_id),
+        );
+        surface.event(id, EventKind::AuxClick, payload);
     }
 }
 
@@ -5204,5 +5364,161 @@ mod tests {
             take_kinds(&surface),
             vec![EventKind::PressDown, EventKind::PressUp]
         );
+    }
+
+    #[test]
+    fn aux_click_dispatches_after_mouse_up_bubbles_from_common_ancestor_and_cancels() {
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        surface.root.state_mut().frame = rect(0.0, 0.0, 300.0, 300.0);
+        let strip = view(
+            &surface.root,
+            40,
+            ViewKind::View,
+            rect(0.0, 0.0, 200.0, 60.0),
+        );
+        strip.state_mut().events.set(EventKind::MouseUp, true);
+        strip.state_mut().events.set(EventKind::AuxClick, true);
+        let tab_a = view(&strip, 41, ViewKind::View, rect(0.0, 0.0, 50.0, 40.0));
+        tab_a.state_mut().events.set(EventKind::Press, true);
+        tab_a.state_mut().events.set(EventKind::MouseUp, true);
+        tab_a.state_mut().events.set(EventKind::AuxClick, true);
+        let tab_b = view(&strip, 42, ViewKind::View, rect(50.0, 0.0, 50.0, 40.0));
+        tab_b.state_mut().events.set(EventKind::MouseUp, true);
+        tab_b.state_mut().events.set(EventKind::AuxClick, true);
+
+        let send = |kind: PointerKind, x: f32, y: f32, button: u8, buttons: u8| {
+            pointer(
+                &surface,
+                PointerEvent {
+                    kind,
+                    x,
+                    y,
+                    button,
+                    buttons,
+                    pointer: 1,
+                    touch: false,
+                    pen: false,
+                    time: 0.0,
+                    modifiers: Modifiers::default(),
+                    clicks: 1,
+                },
+            );
+        };
+        let summary = |surface: &Surface| -> Vec<(NodeId, EventKind, Option<AuxClickButton>)> {
+            surface
+                .take_events()
+                .into_iter()
+                .filter(|(_, k, _)| {
+                    matches!(
+                        k,
+                        EventKind::Press
+                            | EventKind::ContextMenu
+                            | EventKind::MouseUp
+                            | EventKind::AuxClick
+                    )
+                })
+                .map(|(id, k, p)| {
+                    let btn = match p {
+                        EventPayload::AuxClick(e) => Some(e.button),
+                        _ => None,
+                    };
+                    (id, k, btn)
+                })
+                .collect()
+        };
+
+        // 1. Middle click on tab_a: MouseUp inner->outer, then AuxClick inner->outer, no Press.
+        send(PointerKind::Down, 20.0, 20.0, 2, 1 << 2);
+        send(PointerKind::Up, 20.0, 20.0, 2, 0);
+        assert_eq!(
+            summary(&surface),
+            vec![
+                (41, EventKind::MouseUp, None),
+                (40, EventKind::MouseUp, None),
+                (41, EventKind::AuxClick, Some(AuxClickButton::Middle)),
+                (40, EventKind::AuxClick, Some(AuxClickButton::Middle)),
+            ]
+        );
+
+        // 2. Press middle on tab_a (46, 20), release on tab_b (54, 26) within 10pt slop (hypot(8, 6) == 10):
+        // only shared parent strip (40) receives AuxClick.
+        send(PointerKind::Down, 46.0, 20.0, 2, 1 << 2);
+        send(PointerKind::Up, 54.0, 26.0, 2, 0);
+        assert_eq!(
+            summary(&surface),
+            vec![
+                (42, EventKind::MouseUp, None),
+                (40, EventKind::MouseUp, None),
+                (40, EventKind::AuxClick, Some(AuxClickButton::Middle)),
+            ]
+        );
+
+        // 3. Moving past 10pt slop and returning irreversibly cancels AuxClick.
+        send(PointerKind::Down, 20.0, 20.0, 2, 1 << 2);
+        send(PointerKind::Move, 31.0, 20.0, 0, 1 << 2);
+        send(PointerKind::Move, 20.0, 20.0, 0, 1 << 2);
+        send(PointerKind::Up, 20.0, 20.0, 2, 0);
+        assert_eq!(
+            summary(&surface),
+            vec![
+                (41, EventKind::MouseUp, None),
+                (40, EventKind::MouseUp, None),
+            ]
+        );
+
+        // 4. Right click: unconsumed emits AuxClick(Right); consumed by ContextMenu does not.
+        send(PointerKind::Down, 20.0, 20.0, 1, 1 << 1);
+        send(PointerKind::Up, 20.0, 20.0, 1, 0);
+        assert_eq!(
+            summary(&surface),
+            vec![
+                (41, EventKind::MouseUp, None),
+                (40, EventKind::MouseUp, None),
+                (41, EventKind::AuxClick, Some(AuxClickButton::Right)),
+                (40, EventKind::AuxClick, Some(AuxClickButton::Right)),
+            ]
+        );
+        strip.state_mut().events.set(EventKind::ContextMenu, true);
+        send(PointerKind::Down, 20.0, 20.0, 1, 1 << 1);
+        send(PointerKind::Up, 20.0, 20.0, 1, 0);
+        assert_eq!(
+            summary(&surface),
+            vec![
+                (40, EventKind::ContextMenu, None),
+                (41, EventKind::MouseUp, None),
+                (40, EventKind::MouseUp, None),
+            ]
+        );
+        strip.state_mut().events.set(EventKind::ContextMenu, false);
+
+        // 5. Capture loss (Cancel), window deactivation, and target removal cancel AuxClick.
+        send(PointerKind::Down, 20.0, 20.0, 4, 1 << 4);
+        send(PointerKind::Cancel, -1.0, -1.0, 0, 0);
+        send(PointerKind::Up, 20.0, 20.0, 4, 0);
+        assert_eq!(
+            summary(&surface),
+            vec![
+                (41, EventKind::MouseUp, None),
+                (40, EventKind::MouseUp, None),
+            ]
+        );
+
+        send(PointerKind::Down, 20.0, 20.0, 4, 1 << 4);
+        window_deactivated(&surface, ROOT_ID);
+        send(PointerKind::Up, 20.0, 20.0, 4, 0);
+        assert_eq!(
+            summary(&surface),
+            vec![
+                (41, EventKind::MouseUp, None),
+                (40, EventKind::MouseUp, None),
+            ]
+        );
+
+        send(PointerKind::Down, 20.0, 20.0, 2, 1 << 2);
+        removed(&surface, &tab_a);
+        tab_a.unparent();
+        send(PointerKind::Up, 20.0, 20.0, 2, 0);
+        assert_eq!(summary(&surface), vec![(40, EventKind::MouseUp, None)]);
     }
 }

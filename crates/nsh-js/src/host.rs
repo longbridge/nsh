@@ -47,6 +47,7 @@ pub(crate) struct Shared {
     /// Native nodes collected since the last [`Host::take_ops`] (their
     /// finalizers queue here: the op queue may be borrowed meanwhile).
     pub(crate) releases: RefCell<Vec<NodeId>>,
+    pub(crate) menu_releases: std::cell::OnceCell<crate::desktop::MenuReleases>,
     /// Native animation nodes and composites collected meanwhile.
     pub(crate) animation_releases: RefCell<Vec<nsh_core::animation::AnimationOp>>,
     timers: RefCell<Timers>,
@@ -733,7 +734,17 @@ impl Host {
                 };
                 let result = payload.and_then(|payload| {
                     grant_user_files(raw, event, payload_in);
-                    f.call::<_, ()>((payload,))
+                    // One batch per event, as for Rust listeners (a component
+                    // method it calls runs the effects first, `call_method`).
+                    let called = nsh_core::reactive::handler_batch(crate::reactive::Js(raw), || {
+                        f.call::<_, ()>((payload,))
+                    });
+                    // Its effects ran at the batch's end: what they threw
+                    // reaches error boundaries (or this listener) now.
+                    if crate::reactive::finish_listener(raw) && called.is_ok() {
+                        return Err(rquickjs::Error::Exception);
+                    }
+                    called
                 });
                 // A listener made under an error boundary fails into it.
                 let result = match result {
@@ -945,10 +956,19 @@ impl Host {
         *self.shared.system_wake.borrow_mut() = Some(wake);
     }
 
-    /// Drains pending promise jobs (the runtime modules' work runs as core
-    /// tasks, whose results arrive through the core).
+    /// Retires released header menus on the VM thread and drains pending
+    /// promise jobs (the runtime modules' work runs as core tasks, whose
+    /// results arrive through the core).
     pub fn run_system(&self) {
-        self.guarded(Phase::Call, || self.run_jobs());
+        self.guarded(Phase::Call, || {
+            if let Some(queue) = self.shared.menu_releases.get() {
+                for screen in queue.screens.try_iter() {
+                    self.cx
+                        .with(|cx| crate::desktop::release_menus(cx.as_raw().as_ptr(), screen));
+                }
+            }
+            self.run_jobs();
+        });
     }
 
     /// Whether JS work is still pending in this VM: evaluations, timers or
@@ -1621,6 +1641,15 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
             obj.set("pressure", e.pressure)?;
             obj.set("tiltX", e.tilt_x)?;
             obj.set("tiltY", e.tilt_y)?;
+        }
+        EventPayload::AuxClick(e) => {
+            obj.set("position", point_object(cx, e.position)?)?;
+            obj.set("pagePosition", point_object(cx, e.page_position)?)?;
+            obj.set("modifiers", modifiers_object(cx, &e.modifiers)?)?;
+            obj.set("button", e.button.name())?;
+            if let Some(native_button) = e.button.native_button() {
+                obj.set("nativeButton", native_button)?;
+            }
         }
         EventPayload::Key(event) => {
             obj.set("key", event.key.as_str())?;
@@ -2460,6 +2489,80 @@ report(`${{loading()}} ${{state()}}`);"#
     }
 
     #[test]
+    fn linked_signals_follow_their_source_until_set() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+import {{ effect, linkedSignal, signal }} from "nsh";
+const options = signal(["a", "b"]);
+globalThis.options = options;
+const selected = linkedSignal(() => options()[0]);
+globalThis.selected = selected;
+globalThis.report = report;
+effect(() => report(selected()));"#
+        ))
+        .unwrap();
+        assert_eq!(reported(&host), ["a"]);
+        let step = |code: &str| {
+            host.eval_source(code).unwrap();
+            reported(&host)
+        };
+        // Set here: visible on return, and holds.
+        assert_eq!(
+            step(r#"selected.set("b"); report(`read ${selected()}`);"#),
+            ["b", "read b"]
+        );
+        assert_eq!(step(r#"selected.update((v) => v + "!");"#), ["b!"]);
+        // The source changes: the derived value again, even when equal to before.
+        assert_eq!(step(r#"options.set(["a", "c"]);"#), ["a"]);
+        assert_eq!(step(r#"selected.set("c"); options.set(["c"]);"#), ["c"]);
+        assert!(step(r#"selected.set("c");"#).is_empty());
+    }
+
+    #[test]
+    fn async_computeds_are_resources_tracking_their_reads() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+import {{ computed, effect, signal }} from "nsh";
+const id = signal(1);
+const loads = [];
+globalThis.id = id;
+globalThis.loads = loads;
+globalThis.user = computed(async (info) => {{
+  const n = id();
+  report(`load ${{n}} ${{info.refetching}}`);
+  info.signal.addEventListener("abort", () => report(`aborted ${{n}}`));
+  return await new Promise((resolve) => loads.push(resolve));
+}});
+// Chained: what it reads after an await is not tracked; a resource read before is.
+globalThis.greeting = computed(async () => `hi ${{user() ?? "-"}}`);
+effect(() => report(`${{user.state()}}|${{user() ?? ""}}|${{greeting()}}`));"#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            ["load 1 false", "pending||undefined", "pending||hi -"]
+        );
+        let step = |code: &str| {
+            host.eval_source(code).unwrap();
+            reported(&host)
+        };
+        // A new read value supersedes the running load; the old one ending changes nothing.
+        assert_eq!(step("id.set(2);"), ["aborted 1", "load 2 false"]);
+        assert!(step(r#"loads[0]("one");"#).is_empty());
+        assert_eq!(
+            step(r#"loads[1]("two");"#),
+            ["ready|two|hi -", "ready|two|hi two"]
+        );
+        // Loading again keeps the value.
+        assert_eq!(
+            step("user.refetch();"),
+            ["load 2 true", "refreshing|two|hi two"]
+        );
+    }
+
+    #[test]
     fn a_resource_going_with_its_owner_aborts_its_load() {
         let host = Host::new().unwrap();
         host.eval_source(&format!(
@@ -2906,6 +3009,39 @@ const report = (v) => text(String(v));
             assert_eq!(obj.get::<_, String>("button").unwrap(), "right");
             let pressed: Value = obj.get("pressedButton").unwrap();
             assert!(pressed.is_null());
+        });
+    }
+
+    #[test]
+    fn aux_click_payload_omits_native_button_for_named_buttons_and_includes_it_for_other() {
+        let host = Host::new().unwrap();
+        let named = nsh_core::AuxClickEvent::new(
+            point(px(3.0), px(4.5)),
+            point(px(30.0), px(40.5)),
+            nsh_core::keymap::Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+            nsh_core::AuxClickButton::Middle,
+        );
+        let extra = nsh_core::AuxClickEvent::new(
+            point(px(7.0), px(8.0)),
+            point(px(70.0), px(80.0)),
+            Default::default(),
+            nsh_core::AuxClickButton::Other(5),
+        );
+        host.cx.with(|cx| {
+            let named_val = payload_object(&cx, &EventPayload::AuxClick(named)).unwrap();
+            let named_obj = named_val.as_object().unwrap();
+            assert_eq!(named_obj.get::<_, String>("button").unwrap(), "middle");
+            assert!(!named_obj.contains_key("nativeButton").unwrap());
+            let modifiers: rquickjs::Object = named_obj.get("modifiers").unwrap();
+            assert!(modifiers.get::<_, bool>("alt").unwrap());
+
+            let extra_val = payload_object(&cx, &EventPayload::AuxClick(extra)).unwrap();
+            let extra_obj = extra_val.as_object().unwrap();
+            assert_eq!(extra_obj.get::<_, String>("button").unwrap(), "other");
+            assert_eq!(extra_obj.get::<_, u32>("nativeButton").unwrap(), 5);
         });
     }
 

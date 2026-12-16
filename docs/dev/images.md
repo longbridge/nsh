@@ -19,7 +19,10 @@
   On macOS the keyframe animation uses ImageIO's total play count for GIF and WebP. For finite playback the model layer
   holds the last frame so removing the animation leaves it visible. Android
   (API 28+) uses `ImageDecoder` → `AnimatedImageDrawable`, not cached (each view plays its own copy; no blur); a GIF below
-  API 30 (from API 26) plays from a `Movie` of its own (see the pitfall in `pitfalls.md`). Windows, Linux and GPUI decode
+  API 30 (from API 26) plays from a `Movie` of its own (see the pitfall in `pitfalls.md`). Out of sight (its parent not
+  shown or wholly off screen) an Android animated image pauses at the frame it reached when it asks for the next, and
+  plays on from it once it comes into sight (`ImageBox.invalidateDrawable`, `Mounter.heldImages`): hwui draws a window
+  frame for any view invalidated, seen or not. Windows, Linux and GPUI decode
   GIF and WebP with `nsh_core::image::animation` at the view's size bucket: frames over 48 MiB stream on Windows and
   Linux (the encoded file kept, a worker decoding two frames ahead of the one showing while the view is drawn, streams
   sharing 128 MiB of working memory, four at once), so an enlarged screen recording keeps its detail; GPUI, which draws
@@ -244,6 +247,15 @@
   `<input type=file>` without a canvas. The bytes and the name stay as they are (`finish_files`: no `fill_in`, whose
   renames serve images); a file larger than the request reads (at most `MAX_PICKED_FILE_BYTES`, 512 MiB, since its
   bytes must all fit in memory) answers with its name and size only (`PickedStatus::TooLarge`).
+- **Picked folders** (`Picker.pickFolder`, `FilePickRequest::folder`): the same `Command::PickFiles`, `folder` set. The
+  desktops show `OpenDialog::folders()` (`FilePickRequest::dialog`) and `read_picked_files` walks the folder
+  (`folder_files`: depth first, each folder's entries in name order, links to folders not followed, at most the limit
+  plus one to tell a cut) and sets each file's `relative_path` from the folder's own name, `/`-separated as the web's
+  `webkitRelativePath`; GPUI asks `prompt_for_paths` for directories. Web: the input with `webkitdirectory`, each
+  file's `webkitRelativePath` sent after it (`nsh_picked_relative_path`). iOS and Android pick no folder here: the
+  core answers a folder pick with no files there (no command sent), and `pickFolder` rejects with
+  `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` in the call, before the core. Both platforms' open dialogs can pick folders as
+  app-owned copies (`pick_paths`); reading those copies for `pickFolder` is not wired.
 - **Pixel-density variants**: an `ImageSource` carries `scales` (`ImageScales`, a `Copy` bitmask over `IMAGE_SCALES`,
   `[1, 1.5, 2, 3, 4]`) when a bundled asset ships `@Nx` siblings (of a JS `scales` list, the first `SCALES_READ`
   entries). The core picks the variant when it emits `MountItem::Image` (`ImageSource::uri_for`, for the source and the

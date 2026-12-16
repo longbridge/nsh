@@ -130,8 +130,8 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .child(text(move || format!("Ends {}", ends.get().join(", "))))
 }
 
-/// The harness of `props` on a headless macOS surface (Tab stops at the
-/// thumbs there).
+/// The harness of `props` on a headless Linux surface (Tab stops at the
+/// thumbs there, and a key's release reaches the focused thumb).
 fn start(props: HarnessProps) -> Headless {
     start_in(props, false)
 }
@@ -144,7 +144,7 @@ fn start_in(props: HarnessProps, rtl: bool) -> Headless {
             props.clone()
         }))
     };
-    config.environment.os = Os::MacOs;
+    config.environment.os = Os::Linux;
     config.environment.rtl = rtl;
     let mut app = Headless::start(config).expect("the engine starts");
     app.wait_for("text:Ends").unwrap();
@@ -318,6 +318,25 @@ fn keys_move_the_focused_thumb_and_each_is_a_whole_change() {
     app.press_key("home").unwrap();
     app.wait_for("text:Value 0-0").unwrap();
     assert!(app.shows("Ends 25-60, 30-60, 25-60, 20-60, 30-60, 20-60, 60-60, 0-60, 0-100, 0-0"));
+}
+
+#[test]
+fn a_held_key_is_one_change_that_ends_on_its_release() {
+    let mut app = start(controlled(20.0));
+    app.press_key("tab").unwrap();
+    // Each auto-repeat steps the thumb; the release ends the change once.
+    app.hold_key("right", 9).unwrap();
+    app.wait_for("text:Value 70").unwrap();
+    assert!(app.shows("Changes 25, 30, 35, 40, 45, 50, 55, 60, 65, 70"));
+    assert!(app.shows("Ends 70"));
+    // Held past the maximum: the end is the last value it set.
+    app.hold_key("pageup", 5).unwrap();
+    app.wait_for("text:Value 100").unwrap();
+    assert!(app.shows("Ends 70, 100"));
+    // A key that does not repeat (Home) fires once however long it is held.
+    app.hold_key("home", 4).unwrap();
+    app.wait_for("text:Value 0").unwrap();
+    assert!(app.shows("Ends 70, 100, 0"));
 }
 
 #[test]

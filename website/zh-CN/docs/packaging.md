@@ -8,7 +8,7 @@ group: publishing
 # 打包
 
 `nsh package` 把应用变成可以安装的产物：用于 iOS 模拟器的 `.app`、用于 iOS 真机的已签名 `.ipa`、用于 Android 的已签名
-`.apk` 或 `.aab`（Android App Bundle，用于 Google Play）、用于 macOS 的已签名 `.app`（不带 `--sign` 时为 ad hoc 签名）、用于 Linux 的目录和 `.tar.gz`、用于 Windows 的目录、`.zip` 和安装程序（`<Name>-setup.exe`，需 Inno Setup），或用于 Web 的静态站点。它不需要 Xcode 项目，也不需要 Gradle。
+`.apk` 或 `.aab`（Android App Bundle，用于 Google Play）、用于 macOS 的 `.app`（传 `--sign` 时签名，不传时不签名）、用于 Linux 的目录和 `.tar.gz`、用于 Windows 的目录、`.zip` 和安装程序（`<Name>-setup.exe`，需 Inno Setup），或用于 Web 的静态站点。它不需要 Xcode 项目，也不需要 Gradle。
 
 Android、Linux、Windows 和 Web 的文件和目录名在任何机器上打包都相同：应用名去掉 Windows 文件名禁止字符后的形式（末尾的点和空格也会去掉，`NUL` 这类设备名会加上 `_` 前缀）；原始名称仍是应用的显示名。
 
@@ -471,7 +471,7 @@ nsh package --target macos --run
 ```
 
 写出 `.nsh/out/<Name>.app`：可执行文件位于 `Contents/MacOS/`，`nsh/assets/…`、`nsh/app.json`（窗口标题、应用的外观、激活策略和 nsh.json 中的窗口设置）以及
-TSX 应用的 `nsh/bundle.nshc` 位于 `Contents/Resources/`。不传 `--sign` 时应用使用 ad hoc 签名，要求 macOS 14 及以上，或应用指定的更高版本（见[最低系统版本](#最低系统版本)）。见
+TSX 应用的 `nsh/bundle.nshc` 位于 `Contents/Resources/`。不传 `--sign` 时应用不签名，与 iOS 包一致，留给在别处签名的流程（见[未签名的包](#未签名的包)）；`--sign -` 用 ad hoc 签名，足够在本机运行。应用要求 macOS 14 及以上，或应用指定的更高版本（见[最低系统版本](#最低系统版本)）。见
 [macOS](./macos.md#打包)。
 
 要为分发签名，传入 `--sign <identity>`（例如 `"Developer ID Application: …"` 或 `"Apple Development: …"`）：
@@ -481,6 +481,22 @@ nsh package --target macos --sign "Developer ID Application: Example Inc (ABCDE1
 ```
 
 使用证书签名时，NSH 会按公证要求启用 Hardened Runtime（`--options runtime`）和安全时间戳（`--timestamp`），先由内向外签名所有嵌套扩展及其内嵌框架/动态库，再签名 `.app`，并用 `codesign --verify --deep --strict` 校验结果。
+
+### 未签名的包
+
+不传 `--sign` 时，`nsh package --target macos` 只组装 `.app`：不运行 `codesign`、不校验签名，也不生成更新压缩包。适合没有签名密钥的构建机，之后由签名机给 `.app` 签名：
+
+- 应用的 `macos.entitlements` 写在它旁边，即 `.nsh/out/<executable>.entitlements`（去掉空格和标点的名字），每个扩展的写成 `<扩展 id>.entitlements`，供签名使用。
+- 可执行文件保留链接器的 ad hoc 签名，所以未签名的 `.app` 仍能在构建它的 Mac 上打开。
+- [应用更新](./app-updates.md)需要签名后的应用压缩包，否则已安装的应用会把自己更新成 macOS 不信任的包。签名后按 `nsh package` 打印的名字打包（`tar -czf <Name>-<version>-<platform>.tar.gz <Name>.app`）。
+
+```sh
+nsh package --target macos -o build          # 构建机：build/Notes.app，未签名
+codesign --force --options runtime --timestamp --sign "Developer ID Application: …" \
+  --entitlements build/Notes.entitlements build/Notes.app
+```
+
+先带各自的 entitlements 签名 `Contents/PlugIns/` 里的扩展，再签名应用。`--sign -` 用 ad hoc 签名并生成更新压缩包。
 
 应用运行在本机的处理器上。`--arch` 可以换成别的：`x86_64` 面向 Intel Mac，`arm64` 面向 Apple 芯片，`universal` 把两者合在一个可执行文件里。为另一种处理器编 runner
 需要它的 Rust target：
@@ -515,7 +531,7 @@ nsh package --target macos --arch universal
 | `path` | macOS `.appex` bundle 目录，包含 `Contents/Info.plist` 和 `Contents/MacOS/<executable>`。 |
 | `entitlements` | 扩展的 entitlements，和应用的 `macos.entitlements` 一样（见[下文](#infoplist-键与-entitlements)）。 |
 
-打包时会把扩展复制进 `Contents/PlugIns/`，并将它们的 `CFBundleShortVersionString` 和 `CFBundleVersion` 同步为应用的 `version` 和 `build`。每个扩展的 bundle identifier 必须以应用的开头（`<app_id>.`），且若存在 `CFBundleSupportedPlatforms` 必须包含 `MacOSX`。在签名 `.app` 之前，NSH 会用本次打包的签名身份（ad hoc 或 `--sign`）由内向外签名每个扩展：先无 entitlements 签名 `Contents/Frameworks/` 下的 `.framework` 和 `.dylib`，再带扩展自身的 entitlements 签名 `.appex`。
+打包时会把扩展复制进 `Contents/PlugIns/`，并将它们的 `CFBundleShortVersionString` 和 `CFBundleVersion` 同步为应用的 `version` 和 `build`。每个扩展的 bundle identifier 必须以应用的开头（`<app_id>.`），且若存在 `CFBundleSupportedPlatforms` 必须包含 `MacOSX`。在签名 `.app` 之前，NSH 会用本次打包的签名身份（`--sign`；未签名的包不签扩展）由内向外签名每个扩展：先无 entitlements 签名 `Contents/Frameworks/` 下的 `.framework` 和 `.dylib`，再带扩展自身的 entitlements 签名 `.appex`。
 
 ### 签名、公证与分发
 
@@ -559,7 +575,7 @@ nsh package --target macos --arch universal \
   --sign "Developer ID Application: Example Inc (ABCDE12345)"
 ```
 
-这会写出 `.nsh/out/<Name>.app`。有证书时，NSH 先签名内嵌的 framework 和扩展，再签名应用，并按公证的要求启用 Hardened Runtime（`--options runtime`）和安全时间戳（`--timestamp`），最后用 `codesign --verify --deep --strict` 验证结果。`--arch universal` 能同时在 Apple 芯片和 Intel Mac 上运行（Rust 应用需要 `rustup target add x86_64-apple-darwin`）；省略它则只面向本机的处理器。不带 `--sign` 时应用使用 ad hoc 签名，能在构建它的 Mac 上运行，但在其他 Mac 上会被 Gatekeeper 拦下。
+这会写出 `.nsh/out/<Name>.app`。有证书时，NSH 先签名内嵌的 framework 和扩展，再签名应用，并按公证的要求启用 Hardened Runtime（`--options runtime`）和安全时间戳（`--timestamp`），最后用 `codesign --verify --deep --strict` 验证结果。`--arch universal` 能同时在 Apple 芯片和 Intel Mac 上运行（Rust 应用需要 `rustup target add x86_64-apple-darwin`）；省略它则只面向本机的处理器。不带 `--sign` 时应用不签名，`--sign -` 时用 ad hoc 签名，两者都能在构建它的 Mac 上运行，但在其他 Mac 上会被 Gatekeeper 拦下。
 
 #### 公证并装订
 
@@ -598,7 +614,7 @@ nsh update-manifest *.tar.gz --notes CHANGES.md --key keys/update.secret
 |---|---|
 | `codesign` 找不到签名身份 | 证书不在构建使用的钥匙串中，或缺少私钥：导入连同私钥一起导出的 `.p12`。 |
 | 在 CI 上签名时出现 `errSecInternalComponent` | 钥匙串已锁定：解锁它（`security unlock-keychain`），并允许 `codesign` 使用该密钥（`security set-key-partition-list`）。 |
-| 公证 `Invalid`：未使用有效的 Developer ID 证书签名 | 应用使用了 ad hoc 签名或 Apple Development 证书：用 `--sign "Developer ID Application: …"` 打包。 |
+| 公证 `Invalid`：未使用有效的 Developer ID 证书签名 | 应用未签名、使用了 ad hoc 签名或 Apple Development 证书：用 `--sign "Developer ID Application: …"` 打包。 |
 | 公证 `Invalid`：签名不包含安全时间戳 | 通过会自动添加时间戳的 `nsh package --sign` 签名；不要在不带 `--timestamp` 的情况下手动重新签名。 |
 | 下载后提示“Notes 已损坏，无法打开” | 归档丢失了签名（用会丢弃属性的工具压缩，或签名后被修改）：装订之后用 `ditto` 或 `tar` 归档。 |
 | 公证成功了 Gatekeeper 仍然警告 | 票据没有装订而 Mac 处于离线状态，或下载的应用不是经过公证的那个：先装订，再重新归档。 |
@@ -866,7 +882,7 @@ nsh package --target windows
 .nsh\out\<Name>-setup.exe  the installer, when Inno Setup 6 is installed
 ```
 
-安装程序不需要管理员权限：它为当前用户安装到 `%LOCALAPPDATA%\Programs\<Name>`，添加开始菜单快捷方式和可用于卸载的“已安装的应用”条目，并在原位升级已安装的副本（会先关闭应用）。无论升级还是卸载，都不会动应用的数据。详情见[打包：Windows](./packaging.md#windows)。
+安装程序不需要管理员权限：它为当前用户安装到 `%LOCALAPPDATA%\Programs\<Name>`，添加开始菜单快捷方式和可用于卸载的“已安装的应用”条目，并在原位升级已安装的副本（会先关闭应用）。无论升级还是卸载，应用的数据都会保留，只有 `nsh.json` `windows.removeOnUninstall` 列出的路径会被卸载程序删掉。详情见[打包：Windows](./packaging.md#windows)。
 
 #### 签名
 
@@ -1061,7 +1077,7 @@ entitlements：
   且值在其范围内（描述文件把 Associated Domains 授予为 `*`，把钥匙串分组授予为 `TEAMID.*`）；否则 `nsh package` 停下并指出是哪一项，
   这时为应用的标识符启用对应的 capability，再重新下载描述文件。
 - **iOS 模拟器**包直接用应用写的 entitlements 签名。
-- **macOS** 包用应用的 entitlements 签名（默认 ad hoc，传入 `--sign <identity>` 时启用 Hardened Runtime）。带
+- **macOS** 包在传入 `--sign <identity>` 时用应用的 entitlements 签名（启用 Hardened Runtime；`-` 为 ad hoc）；不传 `--sign` 时不签名，entitlements 写在应用旁边。带
   `com.apple.developer.*` entitlements 或钥匙串分组的应用，macOS 只在授予它们的描述文件下启动：用 `--profile <file.provisionprofile>` 传入该描述文件，`nsh package` 会把它嵌入为 `Contents/embedded.provisionprofile`，将这些 entitlements 与它核对，并以其中的身份为应用签名（不传时只对这些项给出警告）。Mac App Store 安装包总是需要描述文件（见 [Mac App Store](#the-mac-app-store)）。
 
 ### 其他语言的 Info.plist 文字

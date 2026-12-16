@@ -770,7 +770,8 @@ impl AppView {
                     tree: &self.tree,
                 };
                 if self.selection.handle(mouse, scene, self.pointer.clicks()) {
-                    self.pointer.cancel(&mut self.tree, Some(&engine.control()));
+                    self.pointer
+                        .cancel_primary(&mut self.tree, Some(&engine.control()));
                     self.keyboard.focus(None, &mut self.tree, &engine.control());
                     self.surface.wake.notify();
                     return Handled::Yes;
@@ -787,6 +788,7 @@ impl AppView {
                     control: &engine.control(),
                 };
                 self.pointer.mouse_up(mouse, &cx);
+                self.pointer.aux_click(mouse, &cx);
                 let handled = if matches!(
                     mouse.kind,
                     crate::MouseKind::Down(crate::MouseButton::Right)
@@ -795,7 +797,7 @@ impl AppView {
                 } else if matches!(mouse.kind, crate::MouseKind::Wheel { .. }) {
                     let handled = self.keyboard.wheel(mouse, &mut cx);
                     if handled == Handled::Yes {
-                        self.pointer.cancel(cx.tree, Some(cx.control));
+                        self.pointer.cancel_primary(cx.tree, Some(cx.control));
                     }
                     handled
                 } else {

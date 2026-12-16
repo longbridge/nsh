@@ -185,9 +185,10 @@ unsafe fn show(dialog: &IFileDialog, owner: HWND) -> windows::core::Result<bool>
     }
 }
 
-/// `Picker.pickFiles`: the shell's open dialog for `request`, on a thread of
-/// its own as every request's; the files picked are read there and answer
-/// pick `id` as a root `Pick` event.
+/// `Picker.pickFiles` and `Picker.pickFolder`: the shell's open dialog for
+/// `request`, on a thread of its own as every request's; the files picked,
+/// or those in the folder picked, are read there and answer pick `id` as a
+/// root `Pick` event.
 pub(crate) fn pick_files(surface: &Rc<Surface>, id: u32, request: &FilePickRequest) {
     let mut control = None;
     surface.control(|c| control = Some(c.clone()));

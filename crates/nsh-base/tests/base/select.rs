@@ -159,6 +159,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     let follow = props.follow;
     let refuse_press_outside = props.refuse_press_outside;
     let mut el = select()
+        .test_id("sel")
         .items(items)
         .searchable(searchable)
         .disabled(disabled)
@@ -167,9 +168,11 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .search_accessibility_label("Search food")
         .search_test_id("food-search")
         .accessibility_label("Food")
+        .app_class("disabled:opacity-50")
         .trigger(
             view()
                 .test_id("trigger")
+                .app_class("disabled:opacity-50")
                 .accessibility_state(move || AccessibilityState {
                     invalid: invalid.get(),
                     busy,
@@ -183,6 +186,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .cleanable(props.cleanable)
         .clear_button(text("Clear"))
         .clear_button_accessibility_label("Clear food")
+        .clear_button_class("disabled:opacity-50")
         .item_class("focus:opacity-50")
         .render_item(|e: &SelectEntry| text(e.title.clone()))
         .on_change(move |v: &Option<SharedString>| {
@@ -2297,4 +2301,63 @@ fn render_item_content_is_held_to_its_row() {
             "{id}: {inner:?} in {row:?}"
         );
     }
+}
+
+fn assert_select_disabled(app: &mut App, disabled: bool, with_clear: bool) {
+    let expected_opacity = if disabled { 0.5 } else { 1.0 };
+    let selectors: &[&str] = if with_clear {
+        &["id:sel", "id:trigger", "role:button[Clear food]"]
+    } else {
+        &["id:sel", "id:trigger"]
+    };
+    for sel in selectors {
+        let opacity = app.screen().view_style(sel).unwrap().unwrap().opacity;
+        assert!(
+            (opacity - expected_opacity).abs() < 0.01,
+            "{sel}: opacity {opacity}"
+        );
+        assert_eq!(app.screen().enabled(sel).unwrap(), !disabled, "{sel}");
+    }
+    if disabled {
+        for sel in selectors {
+            assert!(
+                app.press(sel).is_err(),
+                "{sel} should reject press while disabled"
+            );
+        }
+        assert_eq!(app.screen().count("role:listbox").unwrap(), 0);
+    }
+}
+
+#[test]
+fn a_disabled_select_disables_its_root_and_parts() {
+    let mut app = desktop(HarnessProps {
+        disabled: true,
+        cleanable: true,
+        value: Some("apple".into()),
+        ..props(fruits())
+    });
+    assert_select_disabled(&mut app, true, true);
+    app.wait(Duration::from_millis(50)).unwrap();
+    app.see("Value: apple");
+}
+
+#[test]
+fn toggling_disabled_updates_select_root_and_restores_selection() {
+    let mut app = desktop(props(fruits()));
+    assert_select_disabled(&mut app, false, false);
+
+    app.key("f10");
+    app.settle();
+    assert_select_disabled(&mut app, true, false);
+
+    app.key("f10");
+    app.settle();
+    assert_select_disabled(&mut app, false, false);
+
+    app.press("id:sel").unwrap();
+    app.wait_for("role:listbox").unwrap();
+    app.press("role:option[Carrot]").unwrap();
+    app.gone("role:listbox");
+    app.see("Value: carrot");
 }
