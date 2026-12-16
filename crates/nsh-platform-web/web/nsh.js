@@ -4295,7 +4295,9 @@ class Player {
     if (!el) return;
     el._handoff?.cancel();
     el._handoff = null;
-    if (!ms || !keyframes || !el.animate) return;
+    // A screen or modal motion moving the view's transform inline
+    // (`setTransientTransform`) is not overridden.
+    if (!ms || !keyframes || !el.animate || el._transientTransform) return;
     const a = el.animate(keyframes, { duration: ms, fill: "none" });
     // Aligned with the frame the samples start at, not the next one.
     const t = document.timeline?.currentTime;

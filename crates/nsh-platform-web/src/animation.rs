@@ -7,7 +7,9 @@
 
 use nsh_core::{
     Color, GestureValues, MAX_TRANSFORMS, MountItem, Transform,
-    animation::{AnimationProp, AnimationValue, Finished, Graph, NodeId, ReachScratch},
+    animation::{
+        AnimationOp, AnimationProp, AnimationValue, Finished, Graph, NodeId, ReachScratch,
+    },
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -106,6 +108,9 @@ pub(crate) struct UiAnimation {
     /// [`Graph::drivers_epoch`] the compositor hand-off ([`UiAnimation::handoff`])
     /// last sampled at.
     handoff_epoch: Option<u64>,
+    /// [`Graph::drivers_epoch`] at the last drawn frame: a hand-off waits
+    /// for the driver set to hold still for one frame.
+    seen_epoch: Option<u64>,
     /// Views playing a sampled Web Animation (`op_w`).
     handed: FxHashSet<u32>,
     reach: ReachScratch,
@@ -133,6 +138,7 @@ impl Default for UiAnimation {
             scratch_nodes: Vec::new(),
             scratch_views: Vec::new(),
             handoff_epoch: None,
+            seen_epoch: None,
             handed: FxHashSet::default(),
             reach: ReachScratch::default(),
         }
@@ -241,6 +247,16 @@ impl UiAnimation {
             if matches!(item, MountItem::Delete { .. }) {
                 self.handed.remove(id);
             }
+            self.handoff_epoch = None;
+        }
+        // A value set from JS (which no sample knows) or a re-inserted
+        // subtree: the hand-offs are cancelled ([`UiAnimation::outputs`]).
+        if !self.handed.is_empty()
+            && matches!(
+                item,
+                MountItem::Animation(AnimationOp::Set { .. }) | MountItem::Insert { .. }
+            )
+        {
             self.handoff_epoch = None;
         }
         match item {
@@ -527,6 +543,14 @@ impl UiAnimation {
     /// re-inserted) are emitted.
     pub(crate) fn outputs(&mut self, out: &mut Out, all: bool) {
         self.sync_dirty();
+        // Hand-offs whose samples no longer hold (the driver set changed
+        // outside a frame, a value was set, a view rebound): the inline
+        // values take over now, not at the next frame, which may not come
+        // when nothing animates any more.
+        if !self.handed.is_empty() && self.handoff_epoch != Some(self.graph.drivers_epoch()) {
+            self.handoff_epoch = None;
+            self.cancel_handoff(out);
+        }
         for (view, css) in self.unbound.drain(..) {
             out.animation(view, css, "");
         }
@@ -598,6 +622,9 @@ const HANDOFF_STEP: f64 = 1.0 / 60.0;
 /// Animations ending later than this (s) are not handed off: the samples
 /// would cost more than the stall they save.
 const HANDOFF_MAX: f64 = 4.0;
+/// More views than this moving at once stay on the per-frame writes: the
+/// samples would hold the thread longer than a frame.
+const HANDOFF_VIEWS: usize = 64;
 
 impl UiAnimation {
     /// Hands the bound opacity and transform of views that move with an
@@ -614,6 +641,14 @@ impl UiAnimation {
         if self.handoff_epoch == Some(epoch) {
             return;
         }
+        // The driver set changed in this frame: the per-frame writes carry
+        // it until it holds still for a frame, so staggered starts (a new
+        // driver every frame) and a start's first frame cost no samples.
+        if self.seen_epoch != Some(epoch) {
+            self.seen_epoch = Some(epoch);
+            self.cancel_handoff(out);
+            return;
+        }
         let now = now_ms / 1000.0;
         let end = self
             .graph
@@ -621,12 +656,8 @@ impl UiAnimation {
             .filter(|&end| end - now <= HANDOFF_MAX);
         // One that starts on its first frame has its deadline at `now`:
         // sample on the next frame, when it runs.
-        if end.is_some_and(|end| end - now < HANDOFF_STEP) {
-            self.cancel_handoff(out);
-            return;
-        }
         self.handoff_epoch = Some(epoch);
-        let Some(end) = end else {
+        let Some(end) = end.filter(|&end| end - now >= 2.0 * HANDOFF_STEP) else {
             self.cancel_handoff(out);
             return;
         };
@@ -668,6 +699,10 @@ impl UiAnimation {
                 (!b.is_empty() && !reads_input).then_some((view, b))
             })
             .collect();
+        if views.len() > HANDOFF_VIEWS {
+            self.cancel_handoff(out);
+            return;
+        }
         views.sort_unstable_by_key(|v| v.0);
         let mut frames: Vec<Vec<(Option<f32>, Option<String>)>> = vec![Vec::new(); views.len()];
         let sample = |graph: &Graph, frames: &mut Vec<Vec<(Option<f32>, Option<String>)>>| {
@@ -679,15 +714,19 @@ impl UiAnimation {
         let mut copy = self.graph.clone();
         let mut ignored = Vec::new();
         let mut t = now;
+        let mut offsets = vec![0.0];
         while t < end {
             t = (t + HANDOFF_STEP).min(end);
             copy.tick_frame(t, &mut ignored);
             sample(&copy, &mut frames);
+            offsets.push((t - now) / (end - now));
         }
         let ms = (end - now) * 1000.0;
         let mut handed = FxHashSet::default();
         for ((view, _), f) in views.iter().zip(frames) {
-            if f.windows(2).all(|w| w[0] == w[1]) {
+            if f.windows(2).all(|w| w[0] == w[1])
+                || f.iter().any(|(o, _)| o.is_some_and(|o| !o.is_finite()))
+            {
                 continue;
             }
             let mut keys = String::from("[");
@@ -705,7 +744,9 @@ impl UiAnimation {
                     keys.push_str(sep);
                     keys.push_str("\"transform\":");
                     crate::encode::push_str(&mut keys, tr);
+                    sep = ",";
                 }
+                keys.push_str(&format!("{sep}\"offset\":{}", offsets[i]));
                 keys.push('}');
             }
             keys.push(']');
@@ -837,7 +878,7 @@ fn emit_view(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nsh_core::animation::{AnimationOp, Driver, Easing};
+    use nsh_core::animation::{Driver, Easing};
 
     fn fade(ms: f32) -> UiAnimation {
         let mut a = UiAnimation::default();
@@ -878,12 +919,30 @@ mod tests {
             sent = handoff(&mut a, 1016.0);
         }
         assert!(sent.contains("[\"w\",7,"), "{sent}");
-        assert!(sent.contains("{\"opacity\":1}]"), "ends at 1: {sent}");
+        assert!(
+            sent.contains("{\"opacity\":1,\"offset\":1}]"),
+            "ends at 1: {sent}"
+        );
         // Steady frames send nothing more.
         assert!(!handoff(&mut a, 1100.0).contains("[\"w\""));
         // The end cancels it.
         let ended = handoff(&mut a, 1400.0);
         assert!(ended.contains("[\"w\",7,0,0,null]"), "{ended}");
+    }
+
+    #[test]
+    fn a_value_set_outside_a_frame_cancels_the_hand_off_at_once() {
+        let mut a = fade(300.0);
+        handoff(&mut a, 1000.0);
+        assert!(handoff(&mut a, 1016.0).contains("[\"w\",7,"));
+        a.apply(&MountItem::Animation(AnimationOp::Set {
+            node: 1,
+            value: 0.5,
+        }));
+        let mut out = Out::new();
+        a.outputs(&mut out, false);
+        let sent = out.finish();
+        assert!(sent.contains("[\"w\",7,0,0,null]"), "{sent}");
     }
 
     #[test]
@@ -907,7 +966,7 @@ mod tests {
         let runs = 200;
         for _ in 0..runs {
             let mut a = fade(300.0);
-            a.tick(1.0, true);
+            handoff(&mut a, 1000.0);
             a.tick(1.016, true);
             let mut out = Out::new();
             let t = std::time::Instant::now();
