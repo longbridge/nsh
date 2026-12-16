@@ -12,6 +12,7 @@ package com.longbridge.nsh;
  * javac -d target/java-tests \
  *   -classpath "$ANDROID_HOME/platforms/android-35/android.jar" \
  *   crates/nsh-platform-android/java/com/longbridge/nsh/WindowSetup.java \
+ *   crates/nsh-platform-android/java/com/longbridge/nsh/LegacySystemBars.java \
  *   crates/nsh-platform-android/tests/java/com/longbridge/nsh/WindowSetupTest.java
  * java -cp target/java-tests com.longbridge.nsh.WindowSetupTest
  * </pre>
