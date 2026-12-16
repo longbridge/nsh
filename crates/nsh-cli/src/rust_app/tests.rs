@@ -1601,6 +1601,7 @@ fn app(dir: &Path, crates: &[(&str, PathBuf)], root: Option<RootConfig>) -> Rust
         .map(|(package, dir)| AppCrate::new((*package).into(), dir.clone()))
         .collect();
     RustApp {
+        dir: dir.to_owned(),
         workspace: dir.join(".nsh/rust"),
         nsh: Nsh::Source(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")),
         watched: crates.iter().map(|c| c.dir.clone()).collect(),

@@ -178,7 +178,8 @@ pub(crate) fn publish(options: PublishOptions<'_>) -> anyhow::Result<()> {
     if let Some(args) = &options.extension {
         let host = crate::extension::host_of(args)?;
         // An extension's native modules are its host's: the host app's
-        // lock names the nshm they come from.
+        // lock and its crates' Cargo dependencies name the nshm they come
+        // from (`requires::linked`).
         let host_dir = match &args.app {
             Some(dir) => Some(nsh_bundler::app_dir::app_dir_of(&crate::entry::resolve(
                 dir,

@@ -72,13 +72,13 @@ impl Needs {
 
 /// The Rust nshm the app in `dir` links: its `nsh.lock`'s
 /// ([`crate::nshm::locked_rust`]), then those its crates link through
-/// Cargo alone ([`crate::rust_app::nshm_linked_through_cargo`], as the app was described
-/// for this command). A host reports both kinds alike (each set records
-/// its crate), so a package lists both.
+/// Cargo alone ([`crate::rust_app::nshm_linked_through_cargo`], from the
+/// description of the app in `dir`). A host reports both kinds alike (each
+/// set records its crate), so a package lists both.
 pub(crate) fn linked(dir: &Path) -> anyhow::Result<Vec<LockedRust>> {
     Ok(with_cargo(
         crate::nshm::locked_rust(dir)?,
-        crate::rust_app::nshm_linked_through_cargo(),
+        crate::rust_app::nshm_linked_through_cargo(dir)?,
     ))
 }
 
@@ -364,8 +364,68 @@ mod tests {
         assert_eq!(names(&n), ["acme-charts", "acme-ui"]);
         assert_eq!(n.requires["acme-charts"], NshmRequirement::new("2.0.1"));
         assert_eq!(n.requires["acme-ui"], NshmRequirement::new("0.3.4"));
-        // Before the app is described, only the lock's.
+        // An app whose crates link none through Cargo: the lock's alone.
         assert_eq!(with_cargo(app(), Vec::new()), app());
+    }
+
+    /// `linked` takes the nshm an app's crates link through Cargo from the
+    /// description of the app in the directory it is given: an extension's
+    /// host (`nsh publish --extension --app <dir>`), not another app this
+    /// process described, which may have been described after it. An app
+    /// without crates of its own links none and is not described.
+    #[test]
+    fn nshm_linked_through_cargo_are_those_of_the_app_in_dir() {
+        let root = std::env::temp_dir().join(format!("nsh-requires-cargo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let app = |name: &str, config: serde_json::Value| {
+            let dir = root.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("nsh.json"), config.to_string()).unwrap();
+            dir
+        };
+        let cargo = |name: &str, version: &str, module: &str| LockedRust {
+            name: name.into(),
+            version: version.into(),
+            source: None,
+            module: module.into(),
+        };
+        // The host's crate depends on `acme-charts` in its `Cargo.toml`
+        // alone (no `nsh.lock`); another app, described after it, on
+        // `acme-ui`. Each is recorded as describing it records it.
+        let host = app(
+            "host",
+            serde_json::json!({
+                "id": "com.example.host",
+                "rust": "native",
+                "extensions": { "api": "1.0", "roots": [] }
+            }),
+        );
+        let other = app("other", serde_json::json!({ "rust": "native" }));
+        crate::rust_app::set_cargo_nshm(
+            &dunce::canonicalize(&host).unwrap(),
+            vec![cargo("acme-charts", "2.0.1", "acme/charts")],
+        );
+        crate::rust_app::set_cargo_nshm(
+            &dunce::canonicalize(&other).unwrap(),
+            vec![cargo("acme-ui", "0.3.9", "acme/ui")],
+        );
+        let host_linked = linked(&host).unwrap();
+        assert_eq!(host_linked, [cargo("acme-charts", "2.0.1", "acme/charts")]);
+        assert_eq!(
+            linked(&other).unwrap(),
+            [cargo("acme-ui", "0.3.9", "acme/ui")]
+        );
+        // The extension's import of the host's Cargo-linked nshm is a
+        // requirement at the version its set records.
+        let uses = bundle("import { Chart } from 'acme/charts'; Chart;");
+        let n = needs(Some(&uses), &host_linked);
+        assert_eq!(names(&n), ["acme-charts"]);
+        assert_eq!(n.requires["acme-charts"], NshmRequirement::new("2.0.1"));
+        // No crates of its own, or no app: none, with nothing to describe.
+        let plain = app("plain", serde_json::json!({ "id": "com.example.plain" }));
+        assert!(linked(&plain).unwrap().is_empty());
+        assert!(linked(&root.join("missing")).unwrap().is_empty());
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// NSH's own nshm go with the runtime's version: never required, and

@@ -39,8 +39,9 @@ For code an app downloads (first-party updates, third-party mini apps): `nsh_pac
   `module` or a path under it): those of `nsh.lock`, at the locked version, and those the app's crates link through
   their `Cargo.toml` alone, at the version their set records (`requires::linked`, from the crate each set of the
   describe program's output carries, as a host reports it), or at most the prebuilt runner's for an nshm that
-  runner serves (`runtime_nshm::runner_links`, `nsh-icon`); an extension uses its host's lock (`--app`), and without
-  it `nsh publish` warns when the extension imports modules other than NSH's. Optional when the bundle reaches the
+  runner serves (`runtime_nshm::runner_links`, `nsh-icon`); an extension uses its host app's, both kinds
+  (`requires::linked` of the `--app` directory), and without it `nsh publish` warns when the extension imports modules
+  other than NSH's. Optional when the bundle reaches the
   nshm only through a literal `import()` (`NativeUse::static_imports` does not have it): that rejects where the nshm
   is not linked, while a static import, in any chunk, fails the load. NSH's own nshm (`rust_app::OWN_NSHM`) are never in `requires`: their version is
   the runtime's, which `minRuntime` and its lowering cover. `parts` is

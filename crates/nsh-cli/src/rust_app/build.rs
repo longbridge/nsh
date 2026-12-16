@@ -720,6 +720,10 @@ pub(super) fn linked_through_cargo(
     sets: &[SetDescription],
     defined: &[nsh_core::element::description::SetCrateDescription],
 ) -> Vec<crate::nshm::LockedRust> {
+    // The describe program writes one top-level set per crate, in the
+    // crates' order, and `read_description` refuses any other count: set
+    // `i` is crate `i`'s.
+    debug_assert_eq!(crates.len(), sets.len());
     crates
         .iter()
         .zip(sets)
