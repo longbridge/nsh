@@ -4677,6 +4677,16 @@ fn end_momentum(surface: &Rc<Surface>) {
 /// nearer.
 pub(crate) fn window_drag(surface: &Surface, x: f32, y: f32) -> bool {
     let root = event_root(surface);
+    // A full screen window does not move: a press there is the app's, and
+    // one that moved a little would otherwise go to
+    // `performWindowDragWithEvent:` and be lost (#6359).
+    if root
+        .ns()
+        .window()
+        .is_some_and(|window| crate::chrome::full_screen(&window))
+    {
+        return false;
+    }
     let Some(hit) = pick(&root, x, y) else {
         return false;
     };
