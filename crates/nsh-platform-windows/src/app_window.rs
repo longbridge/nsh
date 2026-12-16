@@ -351,6 +351,22 @@ pub(crate) fn window_showing(surface: &Surface, view: &NshView) -> (HWND, f32) {
     }
 }
 
+/// The scale of the window `view` shows in, or `None` when its root view's
+/// state is currently borrowed (for example during a nested message loop).
+/// Kept separate from [`window_showing`] because `gpu_view::sync` cannot borrow
+/// view state unconditionally while walking parent views.
+pub(crate) fn try_scale_showing(surface: &Surface, view: &NshView) -> Option<f32> {
+    let mut top = view.clone();
+    while let Some(p) = top.parent_view() {
+        top = p;
+    }
+    if top == surface.root {
+        return Some(surface.scale());
+    }
+    let id = top.try_state()?.id;
+    Some(get(surface, id).map_or_else(|| surface.scale(), |w| w.scale.get()))
+}
+
 /// The native window `view` shows in (the main window's when it is in
 /// none of the app's own).
 pub(crate) fn hwnd_showing(surface: &Surface, view: &NshView) -> HWND {
@@ -986,11 +1002,11 @@ fn resize_to(surface: &Rc<Surface>, window: &AppWindow, pixels: (u32, u32)) {
     }
     let scale = crate::window::dpi(window.hwnd) as f32 / 96.0;
     window.pixels.set(pixels);
-    window.scale.set(scale);
     // Minimized: the root keeps its size.
     if pixels.0 == 0 || pixels.1 == 0 {
         return;
     }
+    let scale_changed = (window.scale.replace(scale) - scale).abs() > f32::EPSILON;
     let size = Size::new(
         Points(pixels.0 as f32 / scale),
         Points(pixels.1 as f32 / scale),
@@ -998,6 +1014,10 @@ fn resize_to(surface: &Rc<Surface>, window: &AppWindow, pixels: (u32, u32)) {
     let frame = Bounds::new(Default::default(), size);
     if std::mem::replace(&mut window.view.state_mut().frame, frame) != frame {
         window.view.moved();
+    }
+    if scale_changed {
+        crate::shader::scale_changed(&window.view);
+        crate::gpu_view::scale_changed(surface);
     }
     if window.reported.replace(Some(size)) != Some(size) {
         surface.control(|c| c.set_root_size(window.id, size, EdgeInsets::default()));
