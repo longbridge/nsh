@@ -1338,6 +1338,10 @@ impl<M: TextEngine> Core<M> {
         if classes.is_none() && inline.is_none() {
             return None;
         }
+        // Read `node.rtl` (not `resolved_rtl`) so a detached node stays in
+        // step with `update_direction`: if its final parent differs from
+        // `node.rtl`, `flip_direction` refreshes its parts on insert.
+        let rtl = node.rtl;
         let mut style = Style::default();
         let current = inline.and_then(|i| inline_color(i)).unwrap_or(Color::BLACK);
         if let Some(i) = inline {
@@ -1355,7 +1359,7 @@ impl<M: TextEngine> Core<M> {
                 let cx = Context {
                     env: self.class_env,
                     window: self.class_window(),
-                    rtl: node.rtl,
+                    rtl,
                     states: 0,
                     position: 0,
                     group: &group,
@@ -1365,7 +1369,40 @@ impl<M: TextEngine> Core<M> {
             }
             None => apply(&mut style),
         }
+        crate::style::apply_direction(
+            &mut style.layout,
+            &mut style.view,
+            &style.logical,
+            &style.pending.logical_overrides,
+            None,
+            rtl,
+        );
         Some(style)
+    }
+
+    /// Re-applies `key`'s non-state parts (`Header`, `Content`) after its
+    /// layout direction changed. `Header` only reads colors (so it depends on
+    /// direction only through `rtl:` / `ltr:` variants), while `Content` also
+    /// reads logical padding utilities that do not set `deps::RTL`.
+    pub(super) fn parts_direction_changed(&mut self, key: Key) {
+        let Some(parts) = self.nodes[key as usize].parts.as_deref() else {
+            return;
+        };
+        let mut header = false;
+        let mut content = false;
+        for (part, classes) in &parts.classes {
+            match part {
+                Part::Header if classes.deps() & deps::RTL != 0 => header = true,
+                Part::Content => content = true,
+                _ => {}
+            }
+        }
+        if header {
+            self.part_changed(key, Part::Header);
+        }
+        if content {
+            self.part_changed(key, Part::Content);
+        }
     }
 
     /// The parts whose classes resolve again when the environment changes
@@ -2598,7 +2635,10 @@ impl<M: TextEngine> Core<M> {
         let node = &self.nodes[key as usize];
         let positional = pos != 0 && node.parent != NO_KEY;
         let inherited_color = node.inherits.color;
-        let rtl = self.resolved_rtl(key);
+        // Read `node.rtl` (not `resolved_rtl`) so a detached node stays in
+        // step with `update_direction`: if its final parent differs from
+        // `node.rtl`, `flip_direction` refreshes its parts on insert.
+        let rtl = node.rtl;
         let cache_key = ResolvedKey::new(
             &classes,
             &self.class_env,
@@ -3299,5 +3339,310 @@ impl<M: TextEngine> Core<M> {
             bottom_left: inner(radii.bottom_left, bottom, left),
         };
         (corners, continuous)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Color, MountBatch, MountItem, Op, Prop, ROOT_ID, StylePatch, StyleValue, Tag,
+        geometry::{px, size},
+        style::Style,
+        text::ApproxTextEngine,
+    };
+
+    fn test_core() -> Core<ApproxTextEngine> {
+        Core::new(ApproxTextEngine, size(px(400.0), px(600.0)))
+    }
+
+    fn apply_ops(c: &mut Core<ApproxTextEngine>, ops: Vec<Op>) {
+        for op in ops {
+            c.apply(op).unwrap();
+        }
+    }
+
+    fn set_direction(id: NodeId, dir: StyleValue<'_>) -> Op {
+        let mut style = Style::default();
+        let mut patch = StylePatch::default();
+        patch.set(&mut style, "direction", dir).unwrap();
+        Op::SetStyle {
+            id,
+            style: Box::new(style),
+            patch,
+        }
+    }
+
+    #[test]
+    fn list_content_class_applies_logical_padding_and_updates_on_direction_flip() {
+        let mut c = test_core();
+        apply_ops(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::List,
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::ListContentClass("ps-4 pe-2".into()),
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        c.commit();
+
+        let padding = |c: &Core<ApproxTextEngine>, id: NodeId| {
+            let key = c.key(id).unwrap();
+            let p = c.nodes[key as usize].list.as_ref().unwrap().content.padding;
+            (p.left, p.right)
+        };
+
+        // 1. Plain LTR: ps-4 -> left 16pt, pe-2 -> right 8pt.
+        assert_eq!(padding(&c, 2), (px(16.0), px(8.0)));
+
+        // 2. Flip root direction to RTL and back to LTR.
+        apply_ops(
+            &mut c,
+            vec![Op::SetProp {
+                id: ROOT_ID,
+                prop: Prop::LayoutDirection(true),
+            }],
+        );
+        c.commit();
+        assert_eq!(padding(&c, 2), (px(8.0), px(16.0)));
+
+        apply_ops(
+            &mut c,
+            vec![Op::SetProp {
+                id: ROOT_ID,
+                prop: Prop::LayoutDirection(false),
+            }],
+        );
+        c.commit();
+        assert_eq!(padding(&c, 2), (px(16.0), px(8.0)));
+
+        // 3. List's own direction style flips its contentClass padding.
+        apply_ops(&mut c, vec![set_direction(2, StyleValue::Str("rtl"))]);
+        c.commit();
+        assert_eq!(padding(&c, 2), (px(8.0), px(16.0)));
+
+        apply_ops(&mut c, vec![set_direction(2, StyleValue::Null)]);
+        c.commit();
+        assert_eq!(padding(&c, 2), (px(16.0), px(8.0)));
+
+        // 4. List created with contentClass before insertion into an RTL parent.
+        apply_ops(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 3,
+                    tag: Tag::View,
+                },
+                set_direction(3, StyleValue::Str("rtl")),
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 3,
+                    before: None,
+                },
+                Op::Create {
+                    id: 4,
+                    tag: Tag::List,
+                },
+                Op::SetProp {
+                    id: 4,
+                    prop: Prop::ListContentClass("ps-4 pl-2".into()),
+                },
+                Op::Insert {
+                    parent: 3,
+                    child: 4,
+                    before: None,
+                },
+            ],
+        );
+        c.commit();
+        assert_eq!(padding(&c, 4), (px(8.0), px(16.0)));
+
+        // Declaration order between logical and physical sides in LTR vs RTL.
+        apply_ops(
+            &mut c,
+            vec![
+                set_direction(3, StyleValue::Str("ltr")),
+                Op::Create {
+                    id: 5,
+                    tag: Tag::List,
+                },
+                Op::SetProp {
+                    id: 5,
+                    prop: Prop::ListContentClass("pl-2 ps-4".into()),
+                },
+                Op::Insert {
+                    parent: 3,
+                    child: 5,
+                    before: None,
+                },
+            ],
+        );
+        c.commit();
+        assert_eq!(padding(&c, 4), (px(8.0), px(0.0)));
+        assert_eq!(padding(&c, 5), (px(16.0), px(0.0)));
+
+        // 5. Direction variants (`ltr:` / `rtl:`) in contentClass follow flips too.
+        apply_ops(
+            &mut c,
+            vec![Op::SetProp {
+                id: 5,
+                prop: Prop::ListContentClass("ltr:pl-2 rtl:pl-6".into()),
+            }],
+        );
+        c.commit();
+        assert_eq!(padding(&c, 5), (px(8.0), px(0.0)));
+
+        apply_ops(&mut c, vec![set_direction(3, StyleValue::Str("rtl"))]);
+        c.commit();
+        assert_eq!(padding(&c, 5), (px(24.0), px(0.0)));
+
+        // 6. Detached lists given contentClass while root is RTL, then inserted
+        //    into an explicit LTR container, must resolve as LTR (not stay stuck
+        //    on the detached root's RTL).
+        apply_ops(
+            &mut c,
+            vec![
+                Op::SetProp {
+                    id: ROOT_ID,
+                    prop: Prop::LayoutDirection(true),
+                },
+                Op::Create {
+                    id: 6,
+                    tag: Tag::View,
+                },
+                set_direction(6, StyleValue::Str("ltr")),
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 6,
+                    before: None,
+                },
+                Op::Create {
+                    id: 7,
+                    tag: Tag::List,
+                },
+                Op::SetProp {
+                    id: 7,
+                    prop: Prop::ListContentClass("ps-4".into()),
+                },
+                Op::Create {
+                    id: 8,
+                    tag: Tag::List,
+                },
+                Op::SetProp {
+                    id: 8,
+                    prop: Prop::ListContentClass("ltr:pl-2 rtl:pl-6".into()),
+                },
+                Op::Insert {
+                    parent: 6,
+                    child: 7,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: 6,
+                    child: 8,
+                    before: None,
+                },
+            ],
+        );
+        c.commit();
+        assert_eq!(padding(&c, 7), (px(16.0), px(0.0)));
+        assert_eq!(padding(&c, 8), (px(8.0), px(0.0)));
+
+        // 7. Horizontal RTL list: ps-4 maps to physical right, which mirrored
+        //    layout places at the main-axis start (`blocks().body`).
+        apply_ops(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 9,
+                    tag: Tag::List,
+                },
+                Op::SetProp {
+                    id: 9,
+                    prop: Prop::Horizontal(true),
+                },
+                Op::SetProp {
+                    id: 9,
+                    prop: Prop::ListContentClass("ps-4 pe-2".into()),
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 9,
+                    before: None,
+                },
+            ],
+        );
+        c.commit();
+        assert_eq!(padding(&c, 9), (px(8.0), px(16.0)));
+        let key9 = c.key(9).unwrap();
+        let list9 = c.nodes[key9 as usize].list.as_ref().unwrap();
+        assert_eq!(list9.blocks().body, 16.0);
+    }
+
+    #[test]
+    fn screen_header_class_updates_on_direction_flip() {
+        let mut c = test_core();
+        apply_ops(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::Stack,
+                },
+                Op::Create {
+                    id: 3,
+                    tag: Tag::Screen,
+                },
+                Op::SetProp {
+                    id: 3,
+                    prop: Prop::HeaderClass("ltr:bg-[#0000ff] rtl:bg-[#ff0000]".into()),
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: 3,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        let header_bg = |batch: Option<MountBatch>| {
+            batch.and_then(|b| {
+                b.items.into_iter().rev().find_map(|item| match item {
+                    MountItem::ScreenConfig { id: 3, config } => config.background_color,
+                    _ => None,
+                })
+            })
+        };
+        let batch = c.commit();
+        assert_eq!(header_bg(batch), Some(Color::rgba(0, 0, 255, 255)));
+
+        apply_ops(
+            &mut c,
+            vec![Op::SetProp {
+                id: ROOT_ID,
+                prop: Prop::LayoutDirection(true),
+            }],
+        );
+        let batch = c.commit();
+        assert_eq!(header_bg(batch), Some(Color::rgba(255, 0, 0, 255)));
+
+        // The screen's own direction override flips its headerClass back to LTR.
+        apply_ops(&mut c, vec![set_direction(3, StyleValue::Str("ltr"))]);
+        let batch = c.commit();
+        assert_eq!(header_bg(batch), Some(Color::rgba(0, 0, 255, 255)));
     }
 }
