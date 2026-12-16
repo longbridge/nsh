@@ -888,7 +888,7 @@ mod tests {
         }));
         a.apply(&MountItem::AnimationBindings {
             id: 7,
-            bindings: vec![(AnimationProp::Opacity, 1)].into(),
+            bindings: vec![(AnimationProp::Opacity, 1)],
         });
         a.apply(&MountItem::Animation(AnimationOp::Start {
             node: 1,
