@@ -1559,10 +1559,36 @@ pub(super) fn draw_content_inner(
 }
 
 /// Draws the children of `view` (drawn at `world`); each leaves itself
-/// out when it is out of sight ([`draw_view`]).
+/// out when it is out of sight ([`draw_view`]). A scroll view's content
+/// fades at its fading edges ([`crate::scroll::content_fade`]), its
+/// built-in bar does not: the mask is pushed around the content only,
+/// inside the view's own `maskImage` when it has one.
 fn draw_children(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4) {
+    let fade = {
+        let state = view.state();
+        crate::scroll::content_fade(&state)
+            .map(|fade| (fade, (state.frame.size.width.0, state.frame.size.height.0)))
+    };
+    let brush = fade
+        .as_ref()
+        .and_then(|(fade, _)| crate::decor::fade_brush(cx, fade));
+    // Whether the fade's layer is open: around each run of content, closed
+    // before chrome pinned over the viewport so it draws in order, unfaded.
+    let mut fading = false;
     view.with_children(|children| {
         for child in children {
+            if let (Some(brush), Some((_, (w, h)))) = (&brush, &fade) {
+                let chrome = crate::scroll::pinned_to_viewport(&view.state(), child.id());
+                if chrome && fading {
+                    cx.set_transform(world);
+                    cx.pop();
+                    fading = false;
+                } else if !chrome && !fading {
+                    cx.set_transform(world);
+                    cx.push_mask(brush, None, rect_f(0.0, 0.0, *w, *h));
+                    fading = true;
+                }
+            }
             let place = {
                 let s = child.state();
                 // An overlay shown beyond its root view is its popup
@@ -1579,6 +1605,10 @@ fn draw_children(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4) {
             draw_view(cx, child, world, place);
         }
     });
+    if fading {
+        cx.set_transform(world);
+        cx.pop();
+    }
 }
 
 /// Most pixels along a side of a 3D-transformed view's bitmap.
@@ -3702,6 +3732,86 @@ mod tests {
         );
         assert!(px(98)[1] > 240, "clear at the end: {:?}", px(98));
         assert_eq!(px(110), [255; 3], "the overflowing child is cut");
+    }
+
+    /// A scroll view's fading edges fade its content at the end with
+    /// content beyond it, not at the end it has reached, and leave the
+    /// built-in bar (pinned over the viewport) as it is.
+    #[test]
+    fn fading_edges_fade_the_content_and_not_the_pinned_bar() {
+        let Ok(gfx) = gfx::get() else {
+            // No Direct3D device, not even WARP.
+            return;
+        };
+        let size = (60, 100);
+        let surface = Surface::new(Default::default());
+        surface.resized(size, 1.0);
+        surface.root.state_mut().style.background_color = Color::rgba(255, 255, 255, 255);
+        let scroller = view(
+            Some(&surface.root),
+            2,
+            ViewKind::Scroll,
+            rect(0.0, 0.0, 60.0, 100.0),
+        );
+        crate::scroll::config(&surface, &scroller, false, false, false, false);
+        crate::scroll::content(
+            &surface,
+            &scroller,
+            nsh_core::Size::new(Points(60.0), Points(300.0)),
+        );
+        let content = view(
+            Some(&scroller),
+            4,
+            ViewKind::View,
+            rect(0.0, 0.0, 40.0, 300.0),
+        );
+        content.state_mut().style.background_color = Color::rgba(255, 0, 0, 255);
+        let bar = view(
+            Some(&scroller),
+            6,
+            ViewKind::View,
+            rect(40.0, 0.0, 20.0, 100.0),
+        );
+        bar.state_mut().style.background_color = Color::rgba(0, 0, 255, 255);
+        let behavior = nsh_core::ScrollBehavior {
+            fading_edge: nsh_core::FadingEdge::both(Points(20.0)),
+            ..Default::default()
+        };
+        crate::scroll::behavior(&surface, &scroller, &behavior);
+        let mut pinned = nsh_core::StickyCell::default();
+        pinned.cell = 6;
+        pinned.pinned = true;
+        crate::scroll::sticky(&surface, &scroller, vec![pinned]);
+
+        let into = target(&gfx, size);
+        draw_into(&surface, &gfx, &into, 1.0, false, None, None, None).unwrap();
+        let pixels = read(&gfx, &into, size);
+        // BGRA over white: red keeps a low green channel, faded red a high one.
+        let px = |x: u32, y: u32| {
+            let i = ((y * size.0 + x) * 4) as usize;
+            [pixels[i], pixels[i + 1], pixels[i + 2]]
+        };
+        assert!(
+            px(20, 1)[1] < 16,
+            "nothing above: the top is not faded: {:?}",
+            px(20, 1)
+        );
+        assert!(
+            px(20, 50)[1] < 16,
+            "the middle is not faded: {:?}",
+            px(20, 50)
+        );
+        assert!(
+            px(20, 99)[1] > 200,
+            "content below: the bottom fades: {:?}",
+            px(20, 99)
+        );
+        assert!(
+            (64..192).contains(&px(20, 90)[1]),
+            "half way into the fade: {:?}",
+            px(20, 90)
+        );
+        assert_eq!(px(50, 99), [255, 0, 0], "the pinned bar is not faded");
     }
 
     /// Damage that meets a parent's own decoration repaints it and the

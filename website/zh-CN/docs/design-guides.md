@@ -348,6 +348,33 @@ Elevation 用于解释叠放关系，而不是表达重要程度。基础表面�
 
 同类 surface 必须采用同一种处理。让弹出层家族共用一种主题化表面（`popover` token、边框、`radius` 和一种阴影），这样 `Popover`、`Menu`、`ContextMenu` 和 `Tooltip` 不会逐渐漂移。应用新增 anchored surface 时应复用该处理，而不是用无关的 border/shadow 字面量近似。
 
+### 透明与材质
+
+看得见背后的表面必须带模糊。只有半透明填充时，下面的内容会清晰地透上来，笔画和上层文字混在一起。凡是内容会从下面经过的半透明表面（timeline 上方的 composer、浮动 toolbar、列表上的 pill、照片上的控件），都要模糊背后的内容：`backdropFilter`（`"blur(20px)"`），绘制 Liquid Glass 的平台加 `glassEffect`，并以模糊作为它的回退（[滤镜与混合](./styling.md#滤镜与混合)）。纯 alpha 只用于表面内部的 wash（hover、选中、着色），不能用于内容会从下面经过的表面。平台不绘制 backdrop 时，表面保持不透明，而不是半透明。
+
+窗口通过系统材质透出桌面（`backdrop`：macOS 上是 AppKit 材质；Windows 11 上是 Mica、Mica Alt 或 Acrylic）。把它写在 `nsh.json` 的 `window` 里，让窗口从第一帧就带着它：Windows 只有在创建窗口时就有 backdrop，才会让窗口透明。Mica 用壁纸给窗口着色，适合长期停留的主窗口；Acrylic（`popover`、`hud`）模糊窗口背后的一切，适合希望透出桌面的应用。Linux 不绘制窗口材质。
+
+- 材质与内容之间不能有任何不透明层：根 view 不设背景，需要透出材质的 `NavPage` 设 `contentBackground={false}`（它默认用窗口颜色填充）。
+- 半透明层会相乘。窗口的透明度只在一层决定，即材质上方的着色层；其上的面板只叠一层很薄的自身颜色，让相邻区域看起来同样通透。面板自带厚重填充、叠在已着色的底层上，就会显得比旁边的 sidebar 实得多。
+- 直接放在材质上的表面不需要再加模糊：材质本身已经是模糊的。
+- 透明表面上的 hover 和选中 wash 要比不透明表面上的淡；用全强度时，选中行会像一块压在材质上的灰板。
+- 检查时让窗口处于激活状态（Windows 在非激活窗口里把 Mica 和 Acrylic 画成实色），放在花哨的壁纸上，两种外观都看。某个区域显得发平时，从截图取色：本该透出壁纸色调的地方是中性灰，说明还有不透明层挡着。
+
+### 滚动边缘
+
+滚动视图的边缘与旁边元素之间没有 separator 时（没有边框的 header、列表上方的搜索框、列表下方的 footer 行），用 `fadingEdgeLength` 让内容在该边缘渐隐，而不是在一条硬线上被切断。有 hairline 的边缘不需要渐隐：线已经标出了它。
+
+- 全应用使用同一个渐隐长度，并保持短（约 12pt）。渐隐太长就是一条模糊带，一屏里不应有太多。
+- 只给需要的边缘加渐隐：没有边框的 header 下面用 `fadingEdgeLength={{ start: 12 }}`，footer 上面用 `{{ end: 12 }}`，两端都要时写一个数。
+- 渐隐之后的元素紧跟其后，不留空隙：footer 行直接位于列表渐隐的下方。
+- 不要在滚动视图上用 `maskImage` 自己做渐隐：遮罩会连滚动条一起淡掉，而且没有更多内容可滚时也照样画着。`fadingEdgeLength` 只淡内容，并且只在那一侧还有内容时出现，所以首行和末行在静止时完整显示，不需要额外 padding。
+
+```tsx
+<Scroll fadingEdgeLength={12} style={{ flex: 1 }}>
+  {rows}
+</Scroll>
+```
+
 ### 字体与图标
 
 界面文字使用平台 UI 字体；代码、标识符、快捷键和对齐数字才使用等宽字体。正文必须易读，避免过度大写或字距，尤其不能把拉丁文字的 tracking 直接套给 CJK。

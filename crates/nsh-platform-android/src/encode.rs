@@ -476,6 +476,8 @@ pub(crate) fn encode(
                 e.float(i.right.0);
                 e.float(i.bottom.0);
                 e.float(i.left.0);
+                e.float(b.fading_edge.start.0);
+                e.float(b.fading_edge.end.0);
             }
             MountItem::ScrollBy { id, dx, dy } => {
                 e.int(SCROLL_BY);

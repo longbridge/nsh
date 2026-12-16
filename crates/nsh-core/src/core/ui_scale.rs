@@ -358,6 +358,8 @@ fn scroll_behavior(b: &mut ScrollBehavior, s: f32) {
     b.wheel_line_height *= s;
     b.content_inset = edges(b.content_inset, s);
     b.scrollbar_inset = edges(b.scrollbar_inset, s);
+    b.fading_edge.start *= s;
+    b.fading_edge.end *= s;
     b.refresh_indicator = b.refresh_indicator.map(|r| r * s);
 }
 

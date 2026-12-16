@@ -71,6 +71,7 @@ const FORWARDED: &[&str] = &[
     "wheelLineHeight",
     "contentInset",
     "scrollbarInset",
+    "fadingEdgeLength",
     "contentOffset",
     "keyboardShouldPersistTaps",
     "scrollEventThrottle",
