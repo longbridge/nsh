@@ -657,6 +657,7 @@ pub(crate) fn for_crate(
     let watched = watched(&crates, nsh.source());
     let retargeted = retargeted(&crates, &nsh)?;
     let app = RustApp {
+        dir: dir.to_owned(),
         workspace: dir.join(".nsh/rust-describe"),
         nsh,
         crates,
