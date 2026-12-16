@@ -172,7 +172,7 @@ Markdown），以及按 schema 的 `renderHTML` 写出的 HTML，邮件、文档
 
 ### 粘贴和拖入的文件
 
-文件交给应用，由应用决定它们变成什么（图片节点、附件、指向上传副本的链接）；编辑器不为它们插入任何内容，选区保持不变，应用在选区处插入自己生成的内容。粘贴图片或在文件管理器中复制的文件时调用 `onPasteFiles`，参数为 `{ paste: { files, tooLarge, uris, text, html } }`：`files` 是带字节的图片（`{ name, mime, data }`），`uris` 是被复制文件的 `file:` URL，`text` 和 `html` 是随文件一起复制的文字（从 Office 复制时会同时带上选区截图和文字），应用可改为插入文字。`pasteMaxSize` 指定读取每个文件的字节上限。超过上限的文件以 `{ name, mime, size }` 列在 `tooLarge` 中，即使所有文件都超过了上限。在桌面平台上，从其他应用拖到编辑器上的文件或网页链接调用它的 `onFileDrop`，参数为 `{ uris, mimeTypes, links }`，与[视图的文件拖放](./view.md#桌面文件拖放)相同；`onFileDragEnter` / `onFileDragLeave` 跟随拖动，可用于显示「松开以添加附件」之类的提示。没有 `onFileDrop` 时，拖入的文件和链接交给外层监听的视图。
+文件交给应用，由应用决定它们变成什么（图片节点、附件、指向上传副本的链接）；编辑器不为它们插入任何内容，选区保持不变，应用在选区处插入自己生成的内容。粘贴图片或在文件管理器中复制的文件时调用 `onPasteFiles`，参数为 `{ paste: { files, tooLarge, uris, text, html } }`：`files` 是带字节的图片（`{ name, mime, data }`），`uris` 是被复制文件的 `file:` URL，`text` 和 `html` 是随文件一起复制的文字（从 Office 复制时会同时带上选区截图和文字），应用可改为插入文字。在原生平台上，收到事件的应用可以读取这些 URL 对应的文件，范围与粘贴到 `Input` 时相同。`pasteMaxSize` 指定读取每个文件的字节上限。超过上限的文件以 `{ name, mime, size }` 列在 `tooLarge` 中，即使所有文件都超过了上限。在桌面平台上，从其他应用拖到编辑器上的文件或网页链接调用它的 `onFileDrop`，参数为 `{ uris, mimeTypes, links }`，与[视图的文件拖放](./view.md#桌面文件拖放)相同；`onFileDragEnter` / `onFileDragLeave` 跟随拖动，可用于显示「松开以添加附件」之类的提示。没有 `onFileDrop` 时，拖入的文件和链接交给外层监听的视图。
 
 从其他应用或其他视图拖到编辑器上的文字插在松手的位置：光标移到那里，文字像粘贴一样插入（拖动带 HTML 时一并使用，经过 `transformPasted` 和 `handlePaste`），算一步撤销。目前 iOS 会派发文字拖放；桌面平台和 Android 上文字拖动仍由平台处理。
 
@@ -398,7 +398,7 @@ suggestions.capturing = true;
 editor.setDecorations("suggestions", [{ from: 5, to: 9, kind: "inline", attrs: { class: "bg-accent" } }]);
 ```
 
-- `captureKeys(keys, handler)`：`capturing` 为 true 时，编辑器消费这些按键，并随即告诉 `handler` 按下的是哪一个；键盘响应与没有插件时一样快。
+- `captureKeys(keys, handler)`：`capturing` 为 true 时，编辑器消费这些按键，并随即告诉 `handler` 按下的是哪一个；键盘响应与没有插件时一样快。handler 返回 `false` 时把按键交回（对应 ProseMirror 的 `handleKeyDown` 返回 `false`）：编辑器随后像没有捕获这个键一样移动光标或删除。返回值在下一个 JS 轮次才到，期间文档或选区变了（先输入了别的键），这次交回就会丢弃。
 - `editor.setDecorations(key, decorations)`：视图绘制在文档之上、不改变文档的行内属性、节点属性和小部件。它们随每次修改移动，直到再次设置。
 - `filterTransaction(hook)` 和 `appendTransaction(hook)` 在应用自己的调用（`run`、`dispatch`、`setContent`……）中看到这些调用产生的事务：`filterTransaction` 可以丢弃一个事务，`appendTransaction` 可以返回一个与之一起应用的事务。`on("revision", …)` 收到每次修改，包括输入。
 
@@ -613,3 +613,7 @@ Tab 与 Shift-Tab 在单元格之间移动，在最后一个单元格按 Tab 会
 - `moveTableRow({ from, to, select })` 与 `moveTableColumn({ from, to, select })` 移动一行或一列，连同其合并单元格跨越的行或列；`setColumnWidth({ col, width })` 与 `setRowHeight({ row, height })` 设置尺寸（`null` 表示随内容）。这些命令接受 `table`（表格之前的位置），以作用于选区所在表格之外的表格。
 
 表格可读写 HTML（`<table>` 与 `<th>` / `<td>`、`colspan`、`rowspan` 和 `data-colwidth`）和 Markdown：带表头行且每个单元格只有一个段落的表格写成 GFM 管道表格，其他表格写成其 HTML，读回后保持不变。纯文本中，一行是用制表符分隔的单元格组成的一行文字。
+
+## 无障碍
+
+屏幕阅读器把编辑器读作一个多行文本框，以它的 `accessibilityLabel` 称呼（没有设置时用它的 `placeholder`），内容是文档显示出来的样子：行内节点读作它显示的文字（它的 `renderText`，提及读作 `@Alice`），行内图片读作它的 `alt`，换行另起一行，每个文本块（段落、标题、列表项）各占一行。光标和选区按它们在这段文字中的位置报告给屏幕阅读器。编辑器画在文字行里的内容只在这段文字里读，行内节点视图自身的元素也是如此：它读作什么由节点的 `renderText` 决定。编辑器绘制的控件可以单独到达：任务项的复选框，以及 `details` 块的折叠标记（以摘要称呼，并报告是否展开）；块级节点视图也可以单独到达。

@@ -11,16 +11,20 @@
 //! A manifest may also offer a signed package (`.nshpkg`) of the app's TSX
 //! ([`PackageAsset`]): an app whose `nsh.json` trusts package roots
 //! ([`Packages`]) runs a newer build of its code without a new app
-//! ([`Config::check_package`]; verifying and running it is `nsh-engine`'s
-//! `updates`).
+//! ([`Config::check_package`]; verifying and running it is
+//! `nsh-engine`'s `updates`). Its entry states what it needs of the host as
+//! its header does (minimum runtime, nshm, runtime parts), so the client and
+//! any service distributing packages decide with the same
+//! [`HostProfile::check`] which hosts it runs on.
 //!
 //! No network here: the caller brings the bytes (the JS module `nsh/updater`
 //! over the platform's HTTP stack, or a Rust app over its own), and no UI.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
+pub use nsh_package::{HostProfile, LinkedNshm, NshmRequirement, Requirements, Unmet, Unsatisfied};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -504,16 +508,21 @@ impl Config {
 
     /// The package the manifest offers, if the app takes packages, its
     /// build is newer than `running_build` (the running package's, or the
-    /// shipped bundle's) and `runtime` (this runtime's version) runs it.
-    /// Fails as [`Config::check`] does, and on a package entry without a
-    /// SHA-256. The package itself is not trusted from this: whoever
-    /// downloads it verifies its signature against [`Packages::roots`].
+    /// shipped bundle's) and `host` meets everything its entry needs
+    /// ([`PackageAsset::requirements`], compared by [`HostProfile::check`],
+    /// as the runtime compares the package's header before running it). An
+    /// entry the host cannot run is not offered, and the reason is logged.
+    /// A host that links no nshm and has no runtime parts passes
+    /// [`HostProfile::new`] with its runtime version. Fails as
+    /// [`Config::check`] does, and on a package entry without a SHA-256. The
+    /// package itself is not trusted from this: whoever downloads it
+    /// verifies its signature against [`Packages::roots`].
     pub fn check_package(
         &self,
         manifest: &[u8],
         signature: Option<&[u8]>,
         running_build: u64,
-        runtime: &str,
+        host: &HostProfile,
     ) -> Result<Option<AvailablePackage>, Error> {
         if self.package_roots().is_empty() {
             return Ok(None);
@@ -522,7 +531,7 @@ impl Config {
         let parsed = self.open(manifest, signature)?;
         let allow_http = self.runtime_http == Some(RuntimeHttp::Package)
             || self.packages.as_ref().is_some_and(|p| p.allow_http);
-        self.offered_package(parsed, running_build, runtime, allow_http)
+        self.offered_package(parsed, running_build, host, allow_http)
     }
 
     /// This configuration with `url` as the feed of an extension's newer
@@ -546,18 +555,19 @@ impl Config {
 
     /// The build of extension `id` the manifest offers (its `package`), if
     /// the app runs extensions, the manifest is that extension's, its build
-    /// is newer than `installed_build` and `runtime` runs it. Fails as
+    /// is newer than `installed_build` and `host` meets its entry's needs,
+    /// compared as [`Config::check_package`] compares a package. Fails as
     /// [`Config::check_package`] does, and on a manifest of another id. The
     /// package itself is not trusted from this: whoever downloads it
-    /// verifies its signature against [`Extensions::roots`], and its host and
-    /// API against the app's.
+    /// verifies its signature against [`Extensions::roots`], and its host
+    /// and API against the app's.
     pub fn check_extension(
         &self,
         id: &str,
         manifest: &[u8],
         signature: Option<&[u8]>,
         installed_build: u64,
-        runtime: &str,
+        host: &HostProfile,
     ) -> Result<Option<AvailablePackage>, Error> {
         if self.extension_roots().is_empty() {
             return Ok(None);
@@ -571,22 +581,32 @@ impl Config {
             )));
         }
         let allow_http = self.runtime_http == Some(RuntimeHttp::Package);
-        self.offered_package(parsed, installed_build, runtime, allow_http)
+        self.offered_package(parsed, installed_build, host, allow_http)
     }
 
     /// The package `parsed` offers, if it is newer than `running_build` and
-    /// `runtime` runs it, its URLs checked.
+    /// `host` runs it, its URLs checked.
     fn offered_package(
         &self,
         parsed: Manifest,
         running_build: u64,
-        runtime: &str,
+        host: &HostProfile,
         allow_http: bool,
     ) -> Result<Option<AvailablePackage>, Error> {
         let Some(package) = parsed.package else {
             return Ok(None);
         };
-        if package.build <= running_build || !version_at_least(runtime, &package.min_runtime) {
+        if package.build <= running_build {
+            return Ok(None);
+        }
+        if let Err(why) = host.check(&package.requirements()) {
+            // A feed offers one package: when this host cannot run it there
+            // is nothing to offer, and the reason is all a developer gets.
+            log::warn!(
+                "updates: not offering {} build {}: {why}",
+                parsed.id,
+                package.build
+            );
             return Ok(None);
         }
         if package.sha256.is_empty() {
@@ -678,16 +698,9 @@ impl Config {
 /// Whether semver-like `have` (`1.2.3`) is at least `needs`, as packages
 /// compare their minimum runtime: missing parts count as 0, pre-release
 /// and build suffixes are ignored.
+/// Returns `false` if either version cannot be read as one to three `u64` parts.
 pub fn version_at_least(have: &str, needs: &str) -> bool {
-    let parse = |v: &str| -> [u64; 3] {
-        let mut parts = [0; 3];
-        let core = v.split(['-', '+']).next().unwrap_or_default();
-        for (part, text) in parts.iter_mut().zip(core.split('.')) {
-            *part = text.parse().unwrap_or(0);
-        }
-        parts
-    };
-    parse(have) >= parse(needs)
+    nsh_package::version_at_least(have, needs)
 }
 
 /// `latest.json`.
@@ -740,6 +753,26 @@ pub struct PackageAsset {
     /// The lowest runtime that runs it (`MAJOR.MINOR.PATCH`), as its
     /// header says.
     pub min_runtime: String,
+    /// The Rust nshm it calls into, by crate name, as its header says.
+    /// Omitted when empty; an entry without it needs none (older feeds).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub requires: BTreeMap<String, NshmRequirement>,
+    /// The optional runtime parts it does not load without, as its header
+    /// says. Omitted when empty; an entry without it needs none.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub parts: BTreeSet<String>,
+}
+
+impl PackageAsset {
+    /// Its requirements of a host, for [`HostProfile::check`]: what a
+    /// client compares before offering it, and what a service distributing
+    /// packages compares with the profile a host sends it.
+    pub fn requirements(&self) -> Requirements {
+        let mut needs = Requirements::new(self.min_runtime.clone());
+        needs.requires = self.requires.clone();
+        needs.parts = self.parts.clone();
+        needs
+    }
 }
 
 /// A newer package of the app's code ([`Config::check_package`]).
@@ -774,20 +807,27 @@ pub struct NotesFile {
     pub sha256: String,
 }
 
-/// The notes of `locale` (a BCP 47 tag) among `notes`: its own tag, else
-/// its language's (`zh` for `zh-TW`), compared without case; `None`: show
-/// the manifest's `notes`.
+/// The notes of `locale` (a BCP 47 tag, `_` read as `-`) among `notes`:
+/// its own tag, else each shorter one in turn (`zh-Hant` then `zh` for
+/// `zh-Hant-TW`), as the app's translations fall back; compared without
+/// case. `None`: show the manifest's `notes`.
 pub fn notes_for<'a>(
     notes: &'a BTreeMap<String, NotesFile>,
     locale: &str,
 ) -> Option<&'a NotesFile> {
-    let find = |tag: &str| {
-        notes
+    let locale = locale.replace('_', "-");
+    let mut tag = Some(locale.as_str());
+    while let Some(have) = tag {
+        let found = notes
             .iter()
-            .find(|(have, _)| have.eq_ignore_ascii_case(tag))
-            .map(|(_, file)| file)
-    };
-    find(locale).or_else(|| find(locale.split(['-', '_']).next()?))
+            .find(|(name, _)| name.replace('_', "-").eq_ignore_ascii_case(have))
+            .map(|(_, file)| file);
+        if found.is_some() {
+            return found;
+        }
+        tag = have.rfind('-').map(|end| &have[..end]);
+    }
+    None
 }
 
 /// The notes in `bytes`, downloaded for `file`: its text when the hash
@@ -922,8 +962,16 @@ fn check_url(url: &str) -> Result<(), String> {
     let loopback = ["http://127.0.0.1", "http://localhost", "http://[::1]"]
         .iter()
         .any(|prefix| {
-            url.strip_prefix(prefix)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '/']))
+            url.strip_prefix(prefix).is_some_and(|rest| {
+                // A `:` is a port only when digits end the authority: in
+                // `http://localhost:80@evil.dev` it starts the user info.
+                rest.is_empty()
+                    || rest.starts_with('/')
+                    || rest.strip_prefix(':').is_some_and(|port| {
+                        let end = port.find(['/', '?', '#']).unwrap_or(port.len());
+                        port[..end].bytes().all(|b| b.is_ascii_digit())
+                    })
+            })
         });
     if url.starts_with("https://") || loopback {
         Ok(())
@@ -1057,6 +1105,17 @@ mod tests {
     use super::*;
 
     const SECRET: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+    const UNREADABLE_VERSIONS: [&str; 9] = [
+        "abc",
+        "",
+        "v2.0.0",
+        "99999999999999999999.0.0",
+        "0.5.0.1",
+        "-1.0.0",
+        "0.5.",
+        ".5.0",
+        "+1.0.0",
+    ];
 
     fn public() -> String {
         let seed = decode32(SECRET, "").unwrap();
@@ -1079,6 +1138,44 @@ mod tests {
             "platforms": { "linux-x86_64": { "url": url, "sha256": "ab", "size": 2 } },
         }))
         .unwrap()
+    }
+
+    /// A locale falls back one subtag at a time, as the app's own
+    /// translations do (`zh-Hant-TW`, `zh-Hant`, `zh`), with `_` read as
+    /// `-`.
+    #[test]
+    fn notes_fall_back_one_subtag_at_a_time() {
+        let notes: BTreeMap<String, NotesFile> = ["zh-TW", "zh-Hant", "zh", "ja"]
+            .into_iter()
+            .map(|tag| {
+                let file = NotesFile {
+                    url: format!("notes.{tag}.md"),
+                    sha256: "ab".into(),
+                };
+                (tag.to_owned(), file)
+            })
+            .collect();
+        let pick = |locale| notes_for(&notes, locale).map(|file| file.url.as_str());
+        assert_eq!(pick("zh-TW"), Some("notes.zh-TW.md"));
+        assert_eq!(pick("zh_TW"), Some("notes.zh-TW.md"));
+        assert_eq!(pick("zh-Hant-TW"), Some("notes.zh-Hant.md"));
+        assert_eq!(pick("zh_Hant_HK"), Some("notes.zh-Hant.md"));
+        assert_eq!(pick("zh-Hans-CN"), Some("notes.zh.md"));
+        assert_eq!(pick("ja-JP"), Some("notes.ja.md"));
+        assert_eq!(pick("en-US"), None);
+        assert_eq!(pick(""), None);
+        // A hand-written manifest's `zh_HK` still matches.
+        let hk = BTreeMap::from([(
+            "zh_HK".to_owned(),
+            NotesFile {
+                url: "notes.zh_HK.md".into(),
+                sha256: "ab".into(),
+            },
+        )]);
+        assert_eq!(
+            notes_for(&hk, "zh-HK").map(|file| file.url.as_str()),
+            Some("notes.zh_HK.md")
+        );
     }
 
     #[test]
@@ -1194,6 +1291,27 @@ mod tests {
                 .validate()
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn plain_http_is_for_this_machine_not_its_user_info() {
+        // The host of these is evil.dev: "localhost:80" is a user name and
+        // password.
+        for url in [
+            "http://localhost:80@evil.dev/latest.json",
+            "http://127.0.0.1:x@evil.dev/a.tar.gz",
+            "http://[::1]:80@evil.dev/",
+        ] {
+            assert!(check_url(url).is_err(), "{url}");
+        }
+        for url in [
+            "http://localhost",
+            "http://localhost:8080/latest.json",
+            "http://127.0.0.1/a",
+            "http://[::1]:3000/a",
+        ] {
+            assert!(check_url(url).is_ok(), "{url}");
+        }
     }
 
     fn with_channels(channels: &[(&str, &str)]) -> Config {
@@ -1493,7 +1611,12 @@ mod tests {
     fn only_a_newer_package_this_runtime_runs_is_offered() {
         let check = |config: &Config, build, min: &str, running| {
             config
-                .check_package(&package_manifest(build, min), None, running, "0.5.0")
+                .check_package(
+                    &package_manifest(build, min),
+                    None,
+                    running,
+                    &runtime_only(),
+                )
                 .unwrap()
         };
         let available = check(&takes_packages(), 5, "0.5.0", 3).unwrap();
@@ -1513,7 +1636,7 @@ mod tests {
         let plain = manifest("1.3.0", "a.tar.gz");
         assert!(
             takes_packages()
-                .check_package(&plain, None, 3, "0.5.0")
+                .check_package(&plain, None, 3, &runtime_only())
                 .unwrap()
                 .is_none()
         );
@@ -1525,6 +1648,249 @@ mod tests {
         );
     }
 
+    /// A package entry that needs `requires` and `parts` beside its
+    /// minimum runtime, as `nsh update-manifest` writes it.
+    fn needy_manifest(build: u64, requires: serde_json::Value, parts: &[&str]) -> Vec<u8> {
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&package_manifest(build, "0.5.0")).unwrap();
+        manifest["package"]["requires"] = requires;
+        manifest["package"]["parts"] = serde_json::json!(parts);
+        serde_json::to_vec(&manifest).unwrap()
+    }
+
+    /// A host on runtime 0.5.0 that links no nshm and has no parts.
+    fn runtime_only() -> HostProfile {
+        HostProfile::new("0.5.0")
+    }
+
+    /// A host on runtime 0.5.0 linking `acme-ui` 0.3.2 with part `plot`.
+    fn acme_host() -> HostProfile {
+        HostProfile::new("0.5.0")
+            .link(LinkedNshm::new("acme-ui", "0.3.2"))
+            .part("plot")
+    }
+
+    #[test]
+    fn only_a_package_the_host_runs_is_offered() {
+        let check = |manifest: &[u8], host: &HostProfile| {
+            takes_packages()
+                .check_package(manifest, None, 3, host)
+                .unwrap()
+        };
+        let host = acme_host();
+        // Met: an older compatible nshm version and a part the host has.
+        let fits = needy_manifest(
+            5,
+            serde_json::json!({ "acme-ui": { "version": "0.3.0" } }),
+            &["plot"],
+        );
+        assert_eq!(check(&fits, &host).unwrap().build, 5);
+        // An optional nshm the host does not link.
+        let optional = needy_manifest(
+            5,
+            serde_json::json!({ "acme-charts": { "version": "1.0.0", "optional": true } }),
+            &[],
+        );
+        assert!(check(&optional, &host).is_some());
+        // Not met: a newer nshm, another compatibility range, an nshm or a
+        // part the host lacks, a newer runtime.
+        for (requires, parts) in [
+            (
+                serde_json::json!({ "acme-ui": { "version": "0.3.5" } }),
+                &[][..],
+            ),
+            (
+                serde_json::json!({ "acme-ui": { "version": "0.4.0" } }),
+                &[],
+            ),
+            (
+                serde_json::json!({ "acme-charts": { "version": "1.0.0" } }),
+                &[],
+            ),
+            (serde_json::json!({}), &["rich-editor"]),
+        ] {
+            let manifest = needy_manifest(5, requires.clone(), parts);
+            assert!(check(&manifest, &host).is_none(), "{requires} {parts:?}");
+        }
+        assert!(check(&package_manifest(5, "0.6.0"), &host).is_none());
+        // Only a newer build is offered, as without needs.
+        assert!(
+            takes_packages()
+                .check_package(&fits, None, 5, &host)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn entries_without_needs_are_offered_as_before() {
+        // A feed written before entries carried needs: only the minimum
+        // runtime counts, whatever the host links.
+        let old = package_manifest(5, "0.5.0");
+        for host in [runtime_only(), acme_host()] {
+            assert_eq!(
+                takes_packages()
+                    .check_package(&old, None, 3, &host)
+                    .unwrap()
+                    .unwrap()
+                    .build,
+                5
+            );
+        }
+        assert!(
+            takes_packages()
+                .check_package(&package_manifest(5, "0.6.0"), None, 3, &acme_host())
+                .unwrap()
+                .is_none()
+        );
+        // A host that knows only its runtime links no nshm and has no parts:
+        // an entry needing either is not offered, an optional nshm still is.
+        let check = |requires: serde_json::Value, parts: &[&str]| {
+            takes_packages()
+                .check_package(
+                    &needy_manifest(5, requires, parts),
+                    None,
+                    3,
+                    &runtime_only(),
+                )
+                .unwrap()
+        };
+        assert!(
+            check(
+                serde_json::json!({ "acme-ui": { "version": "0.3.0" } }),
+                &[]
+            )
+            .is_none()
+        );
+        assert!(check(serde_json::json!({}), &["plot"]).is_none());
+        let optional = serde_json::json!({ "acme-ui": { "version": "0.3.0", "optional": true } });
+        assert!(check(optional, &[]).is_some());
+    }
+
+    #[test]
+    fn package_entries_carry_their_needs_only_when_there_are_some() {
+        let mut asset = PackageAsset {
+            version: "1.2.1".into(),
+            build: 5,
+            url: "app-5.nshpkg".into(),
+            sha256: "ab".into(),
+            min_runtime: "0.5.0".into(),
+            ..PackageAsset::default()
+        };
+        let json = serde_json::to_value(&asset).unwrap();
+        assert!(json.get("requires").is_none() && json.get("parts").is_none());
+        assert_eq!(asset.requirements(), Requirements::new("0.5.0"));
+
+        let needs = Requirements::new("0.5.0")
+            .require("acme-ui", NshmRequirement::new("0.3.0"))
+            .require("acme-charts", NshmRequirement::new("1.0.0").optional(true))
+            .part("plot");
+        asset.requires = needs.requires.clone();
+        asset.parts = needs.parts.clone();
+        let json = serde_json::to_value(&asset).unwrap();
+        // The same shape as the package header's fields.
+        let header = serde_json::to_value(&needs).unwrap();
+        for field in ["minRuntime", "requires", "parts"] {
+            assert_eq!(json[field], header[field], "{field}");
+        }
+        let back: PackageAsset = serde_json::from_value(json).unwrap();
+        assert_eq!(back.requirements(), needs);
+        assert!(acme_host().check(&back.requirements()).is_ok());
+    }
+
+    #[test]
+    fn an_extension_the_host_cannot_run_is_not_offered() {
+        let feed = takes_extensions(Some(PackageSource::Runtime))
+            .extension_feed("https://x.dev/tools/latest.json")
+            .unwrap();
+        let entry = |requires: serde_json::Value| {
+            let mut manifest: serde_json::Value =
+                serde_json::from_slice(&extension_at("com.example.tools", 5, "tools-5.nshpkg"))
+                    .unwrap();
+            manifest["package"]["requires"] = requires;
+            serde_json::to_vec(&manifest).unwrap()
+        };
+        let check = |bytes: &[u8]| {
+            let signature = signed(bytes);
+            feed.check_extension(
+                "com.example.tools",
+                bytes,
+                Some(signature.as_bytes()),
+                3,
+                &acme_host(),
+            )
+            .unwrap()
+        };
+        assert!(
+            check(&entry(
+                serde_json::json!({ "acme-ui": { "version": "0.3.0" } })
+            ))
+            .is_some()
+        );
+        assert!(
+            check(&entry(
+                serde_json::json!({ "acme-ui": { "version": "0.4.0" } })
+            ))
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn versions_compare_by_their_numbers_or_are_not_met() {
+        assert!(version_at_least("0.2.0", "0.2.0"));
+        assert!(version_at_least("0.10.0", "0.9.9"));
+        assert!(!version_at_least("0.1.9", "0.2.0"));
+        assert!(version_at_least("1", "0.9.9"));
+        assert!(version_at_least("1.2", "1.2.0"));
+        assert!(version_at_least("0.2.0-beta.1", "0.2.0"));
+        assert!(version_at_least("0.2.0", "0.2.0+abc"));
+        assert!(version_at_least("0.2.0-beta.1+abc", "0.2.0"));
+        for needs in UNREADABLE_VERSIONS {
+            assert!(!version_at_least("999.0.0", needs), "needs {needs:?}");
+        }
+        for have in UNREADABLE_VERSIONS {
+            assert!(!version_at_least(have, "0.0.0"), "have {have:?}");
+        }
+    }
+
+    #[test]
+    fn a_minimum_runtime_the_runtime_cannot_read_is_not_offered() {
+        for min in UNREADABLE_VERSIONS {
+            assert!(
+                takes_packages()
+                    .check_package(&package_manifest(5, min), None, 3, &runtime_only())
+                    .unwrap()
+                    .is_none(),
+                "{min:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn valid_minimum_runtime_forms_compare_as_before() {
+        for (base, offered) in [
+            ("0", true),
+            ("0.4", true),
+            ("0.5", true),
+            ("0.5.0", true),
+            ("0.5.1", false),
+            ("0.6", false),
+            ("1", false),
+        ] {
+            for suffix in ["", "-beta.1", "+build.1", "-beta.1+build.1"] {
+                let min = format!("{base}{suffix}");
+                assert_eq!(
+                    takes_packages()
+                        .check_package(&package_manifest(5, &min), None, 3, &runtime_only())
+                        .unwrap()
+                        .is_some(),
+                    offered,
+                    "{min:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn package_manifests_are_checked_as_others() {
         let signed = Config {
@@ -1532,11 +1898,15 @@ mod tests {
             ..takes_packages()
         };
         let bytes = package_manifest(5, "0.1.0");
-        assert!(signed.check_package(&bytes, None, 3, "0.5.0").is_err());
+        assert!(
+            signed
+                .check_package(&bytes, None, 3, &runtime_only())
+                .is_err()
+        );
         let signature = sign(SECRET, &bytes).unwrap();
         assert!(
             signed
-                .check_package(&bytes, Some(signature.as_bytes()), 3, "0.5.0")
+                .check_package(&bytes, Some(signature.as_bytes()), 3, &runtime_only())
                 .unwrap()
                 .is_some()
         );
@@ -1548,7 +1918,7 @@ mod tests {
         .unwrap();
         assert!(
             takes_packages()
-                .check_package(&plain, None, 3, "0.5.0")
+                .check_package(&plain, None, 3, &runtime_only())
                 .is_err()
         );
     }
@@ -1616,7 +1986,7 @@ mod tests {
                 &manifest,
                 Some(signature.as_bytes()),
                 installed,
-                "0.5.0",
+                &runtime_only(),
             )
         };
         let found = check(extension_at("com.example.tools", 5, "tools-5.nshpkg"), 3)
@@ -1635,7 +2005,7 @@ mod tests {
         assert!(check(extension_at("com.example.other", 5, "t.nshpkg"), 3).is_err());
         let manifest = extension_at("com.example.tools", 5, "t.nshpkg");
         assert!(
-            feed.check_extension("com.example.tools", &manifest, None, 3, "0.5.0")
+            feed.check_extension("com.example.tools", &manifest, None, 3, &runtime_only())
                 .is_err()
         );
         assert!(
@@ -1656,11 +2026,38 @@ mod tests {
                 &manifest,
                 Some(signature.as_bytes()),
                 3,
-                "0.5.0"
+                &runtime_only()
             )
             .unwrap()
             .is_none()
         );
+    }
+
+    #[test]
+    fn an_extension_minimum_runtime_the_runtime_cannot_read_is_not_offered() {
+        let feed = takes_extensions(Some(PackageSource::Runtime))
+            .extension_feed("https://x.dev/tools/latest.json")
+            .unwrap();
+        for min in UNREADABLE_VERSIONS {
+            let mut manifest: serde_json::Value =
+                serde_json::from_slice(&extension_at("com.example.tools", 5, "tools-5.nshpkg"))
+                    .unwrap();
+            manifest["package"]["minRuntime"] = min.into();
+            let bytes = serde_json::to_vec(&manifest).unwrap();
+            let signature = signed(&bytes);
+            assert!(
+                feed.check_extension(
+                    "com.example.tools",
+                    &bytes,
+                    Some(signature.as_bytes()),
+                    3,
+                    &runtime_only(),
+                )
+                .unwrap()
+                .is_none(),
+                "{min:?}"
+            );
+        }
     }
 
     #[test]
@@ -1748,7 +2145,7 @@ mod tests {
                 .is_err()
         );
         assert!(
-            only.check_package(&package_manifest(5, "0.1.0"), None, 3, "0.5.0")
+            only.check_package(&package_manifest(5, "0.1.0"), None, 3, &runtime_only())
                 .is_err()
         );
     }
@@ -1794,7 +2191,7 @@ mod tests {
         let manifest = serde_json::to_vec(&bytes).unwrap();
         let signature = signed(&manifest);
         let available = package
-            .check_package(&manifest, Some(signature.as_bytes()), 3, "0.5.0")
+            .check_package(&manifest, Some(signature.as_bytes()), 3, &runtime_only())
             .unwrap()
             .unwrap();
         assert_eq!(available.url, "http://10.0.0.2:8080/updates/app.nshpkg");
@@ -1849,7 +2246,7 @@ mod tests {
             .unwrap();
         let check = |manifest: Vec<u8>| {
             let signature = signed(&manifest);
-            feed.check_package(&manifest, Some(signature.as_bytes()), 3, "0.5.0")
+            feed.check_package(&manifest, Some(signature.as_bytes()), 3, &runtime_only())
         };
         let found = check(package_at(5, "app-5.nshpkg", Some("notes.ja.md")))
             .unwrap()
@@ -1880,7 +2277,7 @@ mod tests {
         let signature = signed(&manifest);
         assert!(
             secure
-                .check_package(&manifest, Some(signature.as_bytes()), 3, "0.5.0")
+                .check_package(&manifest, Some(signature.as_bytes()), 3, &runtime_only())
                 .is_err()
         );
     }
@@ -1895,12 +2292,15 @@ mod tests {
             .unwrap();
         let newer = package_at(7, "app-7.nshpkg", None);
         let signature = signed(&newer);
-        assert!(feed.check_package(&newer, None, 5, "0.5.0").is_err());
+        assert!(
+            feed.check_package(&newer, None, 5, &runtime_only())
+                .is_err()
+        );
         let mut forged = newer.clone();
         let at = forged.len() - 2;
         forged[at] = b' ';
         assert!(
-            feed.check_package(&forged, Some(signature.as_bytes()), 5, "0.5.0")
+            feed.check_package(&forged, Some(signature.as_bytes()), 5, &runtime_only())
                 .is_err()
         );
         // A replay of the running build's manifest, or an older one.
@@ -1908,14 +2308,14 @@ mod tests {
             let old = package_at(build, "app.nshpkg", None);
             let signature = signed(&old);
             assert!(
-                feed.check_package(&old, Some(signature.as_bytes()), 5, "0.5.0")
+                feed.check_package(&old, Some(signature.as_bytes()), 5, &runtime_only())
                     .unwrap()
                     .is_none(),
                 "build {build}"
             );
         }
         assert!(
-            feed.check_package(&newer, Some(signature.as_bytes()), 5, "0.5.0")
+            feed.check_package(&newer, Some(signature.as_bytes()), 5, &runtime_only())
                 .unwrap()
                 .is_some()
         );

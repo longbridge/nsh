@@ -44,6 +44,12 @@ struct Data {
     /// The running load's `AbortSignal` (`undefined`: none).
     abort: JsValue,
     refetching: bool,
+    /// Whether the fetcher's own reads are tracked (`computed(async fn)`):
+    /// what it reads before its first `await` loads again when it changes.
+    tracked: bool,
+    /// The count signal of the `<Loading>` boundary this resource's first
+    /// load holds (`undefined`: none, or the first load ended).
+    boundary: JsValue,
 }
 
 impl Data {
@@ -55,6 +61,7 @@ impl Data {
             self.trigger,
             self.fetcher,
             self.abort,
+            self.boundary,
         ]
         .into_iter()
         .chain(self.source)
@@ -246,13 +253,51 @@ pub(crate) unsafe extern "C" fn resource(
         reactive::arg(argc, argv, 1),
         reactive::arg(argc, argv, 2),
     );
+    // SAFETY: an inline check of a live argument.
+    let (raw_source, fetcher, options) = if unsafe { qjs::JS_IsFunction(cx, a1) } {
+        (Some(a0), a1, a2)
+    } else {
+        (None, a0, a1)
+    };
+    make(cx, raw_source, fetcher, options, false)
+}
+
+/// `computed(async fn, options?)`: a resource whose fetcher (`fn`, called
+/// with the load's info) is tracked: what it reads before its first
+/// `await` loads it again when it changes, the latest load counting.
+pub(crate) fn async_computed(cx: *mut JsContext, fetcher: JsValue, options: JsValue) -> JsValue {
+    make(cx, None, fetcher, options, true)
+}
+
+/// Whether `f` (borrowed) is an `async` function.
+pub(crate) fn is_async_function(cx: *mut JsContext, f: JsValue) -> bool {
+    // SAFETY: property reads of a live value; what is got is freed.
+    unsafe {
+        if !qjs::JS_IsFunction(cx, f) {
+            return false;
+        }
+        // `AsyncFunction.prototype[Symbol.toStringTag]`: the constructor's
+        // `name` can be empty in a packaged app's engine.
+        let tag = qjs::JS_GetProperty(cx, f, qjs::JS_ATOM_Symbol_toStringTag as _);
+        let yes = is_string(cx, tag, "AsyncFunction");
+        qjs::JS_FreeValue(cx, tag);
+        if qjs::JS_HasException(cx) {
+            qjs::JS_FreeValue(cx, qjs::JS_GetException(cx));
+        }
+        yes
+    }
+}
+
+/// A resource of `fetcher` (all borrowed).
+fn make(
+    cx: *mut JsContext,
+    raw_source: Option<JsValue>,
+    fetcher: JsValue,
+    options: JsValue,
+    tracked: bool,
+) -> JsValue {
     // SAFETY: inline checks of live arguments; what is kept is dup'd.
     unsafe {
-        let (raw_source, fetcher, options) = if qjs::JS_IsFunction(cx, a1) {
-            (Some(a0), a1, a2)
-        } else {
-            (None, a0, a1)
-        };
         if !qjs::JS_IsFunction(cx, fetcher) {
             return qjs::JS_ThrowTypeError(cx, c"resource: the fetcher is not a function".as_ptr());
         }
@@ -284,6 +329,7 @@ pub(crate) unsafe extern "C" fn resource(
             value
         });
         let initial = initial.flatten();
+        let first_load = initial.is_none();
         let runs = if initial.is_some() {
             Runs::with_value()
         } else {
@@ -301,6 +347,8 @@ pub(crate) unsafe extern "C" fn resource(
             fetcher: qjs::JS_DupValue(cx, fetcher),
             abort: UNDEFINED,
             refetching: false,
+            tracked,
+            boundary: UNDEFINED,
         });
         qjs::JS_FreeValue(cx, name);
         if let Some(v) = initial {
@@ -318,6 +366,11 @@ pub(crate) unsafe extern "C" fn resource(
         ] {
             let func = bound(cx, f, length, &mut [obj]);
             qjs::JS_SetPropertyStr(cx, obj, name.as_ptr(), func);
+        }
+        // A first load holds the nearest `<Loading>` until it ends, or
+        // until the resource goes.
+        if first_load {
+            hold_boundary(cx, obj);
         }
         let run = bound(cx, load, 0, &mut [obj]);
         let r = reactive::render_effect(cx, run);
@@ -394,7 +447,60 @@ unsafe extern "C" fn load(
     // The load no longer counts once this runs again or goes.
     let stop = bound_value(cx, stop, obj);
     reactive::add_cleanup(cx, stop);
-    reactive::untracked_with(cx, || start(cx, obj, source))
+    if data(cx, obj).is_some_and(|d| d.tracked) {
+        start(cx, obj, source)
+    } else {
+        reactive::untracked_with(cx, || start(cx, obj, source))
+    }
+}
+
+/// Counts resource `obj`'s first load in the nearest `<Loading>`, if any,
+/// and lets it go when the resource's owner goes.
+fn hold_boundary(cx: *mut JsContext, obj: JsValue) {
+    let Some(count) = reactive::lookup(cx, reactive::loading_key(cx)) else {
+        return;
+    };
+    let n = reactive::peek_number(cx, count).unwrap_or(0.0);
+    reactive::set_signal(cx, count, qjs::JS_NewFloat64(n + 1.0));
+    if let Some(d) = data(cx, obj) {
+        d.boundary = count;
+    } else {
+        // SAFETY: owned.
+        unsafe { qjs::JS_FreeValue(cx, count) };
+        return;
+    }
+    let release = bound_value(cx, release_boundary, obj);
+    reactive::add_cleanup(cx, release);
+}
+
+/// Lets the `<Loading>` resource `obj`'s first load holds go (once).
+fn release(cx: *mut JsContext, obj: JsValue) {
+    let Some(d) = data(cx, obj) else {
+        return;
+    };
+    let count = std::mem::replace(&mut d.boundary, UNDEFINED);
+    // SAFETY: an inline check of an owned value.
+    if unsafe { qjs::JS_IsUndefined(count) } {
+        return;
+    }
+    let n = reactive::peek_number(cx, count).unwrap_or(1.0);
+    reactive::set_signal(cx, count, qjs::JS_NewFloat64((n - 1.0).max(0.0)));
+    // SAFETY: the data's value, now ours.
+    unsafe { qjs::JS_FreeValue(cx, count) };
+}
+
+/// The cleanup of a resource holding a `<Loading>`: its owner went.
+unsafe extern "C" fn release_boundary(
+    cx: *mut JsContext,
+    _this: JsValue,
+    _argc: c_int,
+    _argv: *mut JsValue,
+    _magic: c_int,
+    bound: *mut JsValue,
+) -> JsValue {
+    // SAFETY: one data value (`hold_boundary`).
+    release(cx, unsafe { *bound });
+    UNDEFINED
 }
 
 fn bound_value(cx: *mut JsContext, f: Bound, obj: JsValue) -> JsValue {
@@ -419,6 +525,8 @@ fn start(cx: *mut JsContext, obj: JsValue, source: Option<JsValue>) -> JsValue {
         let state = d.runs.skip();
         free_opt(cx, source);
         write(cx, obj, |d| d.state, state_name(cx, state));
+        // Nothing loads: no longer a first load to wait for.
+        release(cx, obj);
         return UNDEFINED;
     }
     let (run, state) = d.runs.start();
@@ -569,6 +677,7 @@ fn settle(cx: *mut JsContext, obj: JsValue, run: Run, outcome: Result<JsValue, J
             Err(error) => write(cx, obj, |d| d.error, error),
         }
         write(cx, obj, |d| d.state, state_name(cx, state));
+        release(cx, obj);
     });
 }
 
@@ -664,6 +773,7 @@ unsafe extern "C" fn mutate(
         write(cx, obj, |d| d.value, unsafe { qjs::JS_DupValue(cx, value) });
         write(cx, obj, |d| d.error, UNDEFINED);
         write(cx, obj, |d| d.state, state_name(cx, state));
+        release(cx, obj);
     });
     reactive::finish_value(cx, unsafe { qjs::JS_DupValue(cx, value) })
 }

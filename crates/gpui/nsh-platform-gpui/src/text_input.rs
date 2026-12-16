@@ -509,11 +509,13 @@ impl Hosted for InputState {
             let (s, e) = model.selection();
             let (s, e) = (model.to_display(s, secure), model.to_display(e, secure));
             // iOS tints the selection with the system blue when there is
-            // no `selectionColor`.
-            let tint = config
-                .selection_color
-                .unwrap_or(Color::rgba(0x00, 0x7a, 0xff, 0xff))
-                .with_alpha(0.3);
+            // no `selectionColor`; a translucent one is drawn as written.
+            let tint = nsh_core::selection::highlight_color(
+                config
+                    .selection_color
+                    .unwrap_or(Color::rgba(0x00, 0x7a, 0xff, 0xff)),
+                nsh_core::geometry::percentage(0.3),
+            );
             for (x, y, rw, rh) in layout.rects(s, e) {
                 // An empty line of the selection still shows a sliver.
                 cx.fill_rect(
@@ -807,6 +809,9 @@ const HOLD: f64 = 3.0;
 /// up focused, ahead of text it receives later.
 fn set_focus(surface: &Rc<Surface>, view: Option<&NshView>) {
     let old = focused(surface);
+    // Drop a queue whose wait already ended. The `arm` below starts a new
+    // wait, and `armed` skips the deadline while `changing` is set.
+    armed(surface);
     set_changing(surface, true);
     if old.as_ref() != view {
         move_focus(surface, view, old.as_ref());
@@ -1728,8 +1733,17 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
             input.scroll.set(0.0);
         }
     }
-    let editable_changed = input.config.borrow().editable != config.editable;
+    let (editable_changed, secure_changed) = {
+        let prev = input.config.borrow();
+        (
+            prev.editable != config.editable,
+            prev.secure != config.secure,
+        )
+    };
     *input.config.borrow_mut() = config.clone();
+    if editable_changed || secure_changed {
+        crate::view::bump_a11y_epoch();
+    }
     if editable_changed && input.focused.get() {
         // The input handler comes or goes with the next frame.
         surface.invalidate();
@@ -3218,5 +3232,38 @@ mod tests {
         // the text.
         assert_eq!(m.text_at(2, false), 1);
         assert_eq!(m.text_at(4, false), 2);
+    }
+
+    /// Focusing a field after the hold window expired drops the stale
+    /// typed-ahead queue instead of re-arming and delivering it; text
+    /// queued within the window still lands in the new field.
+    #[test]
+    fn expired_typed_ahead_queue_is_dropped_on_focus() {
+        let surface = Surface::new(nsh_engine::Environment::default());
+        let first = NshView::new(2, nsh_core::ViewKind::Input);
+        create(&surface, &first);
+        first.insert_before(&surface.root, None);
+        FOCUS.with(|f| {
+            let mut map = f.borrow_mut();
+            let focus = map.entry(surface.key()).or_default();
+            focus.pending.push_back(Held::Text("stale".into()));
+            focus.until = Some(surface.clock() - 1.0);
+        });
+        set_focus(&surface, Some(&first));
+        assert_eq!(input_of(&first).unwrap().model.borrow().text(), "");
+        assert!(FOCUS.with(|f| f.borrow()[&surface.key()].pending.is_empty()));
+
+        let second = NshView::new(3, nsh_core::ViewKind::Input);
+        create(&surface, &second);
+        second.insert_before(&surface.root, None);
+        FOCUS.with(|f| {
+            let mut map = f.borrow_mut();
+            let focus = map.entry(surface.key()).or_default();
+            focus.pending.push_back(Held::Text("fresh".into()));
+            focus.until = Some(surface.clock() + HOLD);
+        });
+        set_focus(&surface, Some(&second));
+        assert_eq!(input_of(&second).unwrap().model.borrow().text(), "fresh");
+        surface_stopped(surface.key());
     }
 }

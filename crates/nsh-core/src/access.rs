@@ -434,20 +434,47 @@ pub(crate) fn resolved(path: &Path) -> Result<PathBuf, String> {
     }
 }
 
+fn same_component(left: Component<'_>, right: Component<'_>) -> bool {
+    #[cfg(windows)]
+    if let (Component::Prefix(a), Component::Prefix(b)) = (left, right) {
+        use std::path::Prefix;
+        return match (a.kind(), b.kind()) {
+            (
+                Prefix::Disk(x) | Prefix::VerbatimDisk(x),
+                Prefix::Disk(y) | Prefix::VerbatimDisk(y),
+            ) => x.eq_ignore_ascii_case(&y),
+            (
+                Prefix::UNC(sx, shx) | Prefix::VerbatimUNC(sx, shx),
+                Prefix::UNC(sy, shy) | Prefix::VerbatimUNC(sy, shy),
+            ) => {
+                sx.to_string_lossy()
+                    .eq_ignore_ascii_case(&sy.to_string_lossy())
+                    && shx
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&shy.to_string_lossy())
+            }
+            _ => a
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy()),
+        };
+    }
+    if cfg!(windows) {
+        left.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&right.as_os_str().to_string_lossy())
+    } else {
+        left == right
+    }
+}
+
 /// The rest of `path` past `root`, when `path` is in it (component by
 /// component; ignoring ASCII case on Windows, as its file systems do).
 pub(crate) fn inside(path: &Path, root: &Path) -> Option<PathBuf> {
     let mut rest = path.components();
     for part in root.components() {
         let next = rest.next()?;
-        let same = if cfg!(windows) {
-            next.as_os_str()
-                .to_string_lossy()
-                .eq_ignore_ascii_case(&part.as_os_str().to_string_lossy())
-        } else {
-            next == part
-        };
-        if !same {
+        if !same_component(next, part) {
             return None;
         }
     }
@@ -536,31 +563,24 @@ impl MediaFiles {
         }
         let refused = || std::io::Error::new(std::io::ErrorKind::PermissionDenied, "not granted");
         let path = lexical(path);
-        if !self
+        // A host grant may contain the declared root or narrow it. Open
+        // through the inner root in either case, so a link cannot escape it.
+        let grants = self.granted.as_deref();
+        let covers = |roots: &[(PathBuf, PathBuf)], inner: &Path| {
+            roots
+                .iter()
+                .any(|root| in_root(&path, root).is_some() && inside(inner, &root.1).is_some())
+        };
+        let declared = self
             .declared
             .iter()
-            .any(|root| in_root(&path, root).is_some())
-        {
-            return Some(Err(refused()));
-        }
-        // Opened under the narrowest root that grants it: the host's grant
-        // when there is one (inside a declared root), so a link in it cannot
-        // reach the rest of a wider declared root.
-        let granted: Vec<&(PathBuf, PathBuf)> = match &self.granted {
-            Some(roots) => roots
-                .iter()
-                .filter(|(_, canonical)| {
-                    self.declared
-                        .iter()
-                        .any(|(_, declared)| inside(canonical, declared).is_some())
-                })
-                .collect(),
-            None => self.declared.iter().collect(),
-        };
-        // The innermost root holding it (a nested root may be reached
-        // through a link in its parent's).
-        let Some(((_, canonical), relative)) = granted
-            .into_iter()
+            .filter(|(_, root)| grants.is_none_or(|roots| covers(roots, root)));
+        let granted = grants
+            .unwrap_or_default()
+            .iter()
+            .filter(|(_, root)| covers(&self.declared, root));
+        let Some(((_, canonical), relative)) = declared
+            .chain(granted)
             .filter_map(|root| Some((root, in_root(&path, root)?)))
             .max_by_key(|((_, canonical), _)| canonical.components().count())
         else {
@@ -1140,10 +1160,17 @@ fn read_url(url: &str) -> Result<UrlParts<'_>, Unread> {
     let (authority, path) = rest.split_at(end);
     // User info ends at the last `@`: `https://good.com@evil.com/` is evil.com.
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let host = if let Some(v6) = host_port.strip_prefix('[') {
-        format!("[{}]", v6.split_once(']').ok_or(Unread::NotUrl)?.0)
+    let (host, v6_tail) = if let Some(v6) = host_port.strip_prefix('[') {
+        let (inner, tail) = v6.split_once(']').ok_or(Unread::NotUrl)?;
+        if inner.is_empty() {
+            return Err(Unread::NotUrl);
+        }
+        (format!("[{inner}]"), Some(tail))
     } else {
-        host_port.split(':').next().unwrap_or_default().to_owned()
+        (
+            host_port.split(':').next().unwrap_or_default().to_owned(),
+            None,
+        )
     };
     if host.is_empty() {
         return Err(Unread::NotUrl);
@@ -1155,19 +1182,20 @@ fn read_url(url: &str) -> Result<UrlParts<'_>, Unread> {
     {
         return Err(Unread::Ambiguous(scheme));
     }
-    let port = if host_port.starts_with('[') {
-        host_port
-            .split_once(']')
-            .and_then(|(_, rest)| rest.strip_prefix(':'))
-            .map(str::parse::<u16>)
-            .transpose()
-    } else {
-        host_port
+    let port = match v6_tail {
+        Some("") => None,
+        Some(tail) => Some(
+            tail.strip_prefix(':')
+                .ok_or(Unread::NotUrl)?
+                .parse::<u16>()
+                .map_err(|_| Unread::NotUrl)?,
+        ),
+        None => host_port
             .split_once(':')
             .map(|(_, port)| port.parse::<u16>())
             .transpose()
-    }
-    .map_err(|_| Unread::NotUrl)?;
+            .map_err(|_| Unread::NotUrl)?,
+    };
     Ok(UrlParts {
         scheme,
         host: host.to_ascii_lowercase().trim_end_matches('.').to_owned(),
@@ -2147,9 +2175,9 @@ fn without_verbatim_prefix(path: &str) -> Option<String> {
             .iter()
             .any(|d| stem.eq_ignore_ascii_case(d))
             || (stem.len() == 4
-                && ["COM", "LPT"]
+                && [b"COM", b"LPT"]
                     .iter()
-                    .any(|d| stem[..3].eq_ignore_ascii_case(d))
+                    .any(|d| stem.as_bytes()[..3].eq_ignore_ascii_case(*d))
                 && matches!(stem.as_bytes()[3], b'1'..=b'9'))
     };
     let plain_component = |c: &str| {
@@ -3038,10 +3066,71 @@ mod tests {
         assert_eq!(got.last().map(String::as_str), Some("${homeDir}/docs"));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn inside_matches_plain_and_verbatim_windows_prefixes() {
+        use super::inside;
+        // Disk vs VerbatimDisk (case-insensitive drive letter).
+        assert_eq!(
+            inside(
+                Path::new(r"\\?\c:\Users\a\docs\note.txt"),
+                Path::new(r"C:\Users\a"),
+            ),
+            Some(PathBuf::from(r"docs\note.txt")),
+        );
+        assert_eq!(
+            inside(
+                Path::new(r"C:\Users\a\docs\note.txt"),
+                Path::new(r"\\?\C:\Users\a"),
+            ),
+            Some(PathBuf::from(r"docs\note.txt")),
+        );
+        assert_eq!(
+            inside(
+                Path::new(r"\\?\D:\Users\a\docs\note.txt"),
+                Path::new(r"C:\Users\a"),
+            ),
+            None,
+        );
+        // UNC vs VerbatimUNC (case-insensitive server and share).
+        assert_eq!(
+            inside(
+                Path::new(r"\\?\UNC\SERVER\Share\root\docs\note.txt"),
+                Path::new(r"\\server\share\root"),
+            ),
+            Some(PathBuf::from(r"docs\note.txt")),
+        );
+        assert_eq!(
+            inside(
+                Path::new(r"\\server\share\root\docs\note.txt"),
+                Path::new(r"\\?\UNC\server\share\root"),
+            ),
+            Some(PathBuf::from(r"docs\note.txt")),
+        );
+        assert_eq!(
+            inside(
+                Path::new(r"\\?\UNC\other\share\root\docs\note.txt"),
+                Path::new(r"\\server\share\root"),
+            ),
+            None,
+        );
+        assert_eq!(
+            inside(
+                Path::new(r"\\?\UNC\server\other\root\docs\note.txt"),
+                Path::new(r"\\server\share\root"),
+            ),
+            None,
+        );
+    }
+
     #[test]
     fn verbatim_windows_paths_compare_in_their_plain_form() {
         use super::without_verbatim_prefix as plain;
         assert_eq!(plain(r"\\?\C:\Users\a").as_deref(), Some(r"C:\Users\a"));
+        assert_eq!(
+            plain(r"\\?\C:\Users\a李\data").as_deref(),
+            Some(r"C:\Users\a李\data")
+        );
         assert_eq!(plain(r"\\?\d:\").as_deref(), Some(r"d:\"));
         assert_eq!(plain(r"\\?\C:\app\").as_deref(), Some(r"C:\app\"));
         assert_eq!(
@@ -4043,6 +4132,47 @@ mod tests {
         assert!(a.allows_http("GET", "https://user:pw@api.example.org:8443/"));
     }
 
+    #[test]
+    fn ipv6_hosts_end_at_their_closing_bracket() {
+        fn not_url(url: &str) -> bool {
+            matches!(read_url(url), Err(Unread::NotUrl)) && parse_url(url).is_none()
+        }
+        let wrongly_read: Vec<_> = [
+            "http://[::1]evil.com/a",
+            "https://[::1]evil.com/a",
+            "http://[]/a",
+            "http://[::1]80/a",
+            "http://[::1]:/a",
+            "http://[::1]:80:90/a",
+        ]
+        .into_iter()
+        .filter(|url| !not_url(url))
+        .collect();
+        assert!(wrongly_read.is_empty(), "{wrongly_read:?}");
+        for url in ["http://[::1]", "http://[::1]?q=1", "http://[::1]#frag"] {
+            assert!(read_url(url).is_ok(), "{url}");
+            assert!(parse_url(url).is_some(), "{url}");
+        }
+        for (url, scheme, host, path, port) in [
+            ("http://[::1]/a", "http", "[::1]", "/a", None),
+            ("http://[::1]:8080/a", "http", "[::1]", "/a", Some(8080)),
+            (
+                "https://[2001:db8::1]:443/path",
+                "https",
+                "[2001:db8::1]",
+                "/path",
+                Some(443),
+            ),
+        ] {
+            assert!(read_url(url).is_ok(), "{url}");
+            let parts = parse_url(url).unwrap();
+            assert_eq!(parts.scheme, scheme);
+            assert_eq!(parts.host, host);
+            assert_eq!(parts.path, path);
+            assert_eq!(parts.port, port);
+        }
+    }
+
     /// URLs that parsers read differently: WHATWG's (the web views') ends the
     /// host at a backslash, reads one in the path as `/` and drops tab, LF
     /// and CR, Foundation's `NSURL` keeps a backslash in the user info,
@@ -4807,6 +4937,22 @@ mod tests {
             Some(Err(_))
         ));
         assert!(matches!(files.open(&path), Some(Err(_))));
+        // A host grant broader than the declaration still confines opens
+        // to the declared subdirectory, even after a symlink swap.
+        let broader = Access {
+            declared: narrowed.granted.clone().unwrap(),
+            granted: Some(narrowed.declared.clone()),
+        };
+        let broad = MediaFiles::new(&broader, None, &TrustedPaths::default(), true);
+        assert!(matches!(
+            broad.open(&allowed.join("sub/ok.png")),
+            Some(Ok(_))
+        ));
+        assert!(matches!(
+            broad.open(&allowed.join("sub/link.png")),
+            Some(Err(_))
+        ));
+        assert!(matches!(broad.open(&path), Some(Err(_))));
         // `file://localhost/` names the same local file, and is refused the same.
         let localhost = format!("file://localhost{}", allowed.join("sub/link.png").display());
         assert_eq!(narrowed.media_url(&localhost, None, Some(&files)), None);

@@ -235,17 +235,19 @@ fn start(
     }
     if target == Target::Windows {
         // The window and its notifications show the app's name and icon.
-        command.args(crate::windows::host_args(&entry, &dir.join(".nsh")));
+        command.args(
+            crate::windows::host_args(&entry, &dir.join(".nsh")).map_err(|e| format!("{e:#}"))?,
+        );
     }
     if target == Target::Macos {
         // A window AppKit restored from an earlier run would not be this one.
         command.args(["-ApplePersistenceIgnoreState", "YES"]);
         // As the app runs (`--background` takes precedence): a menu bar app
-        // run `--foreground` has no Dock icon either. As `nsh run` does, a
-        // test runs as a regular app when `nsh.json` does not read (the
+        // run `--foreground` has no Dock icon either. As `nsh run` does (the
         // keys only packages use are checked there too).
-        let config = crate::package::read_config(&entry).unwrap_or_default();
-        command.args(config.macos_host_args());
+        let config = crate::package::read_config_or_default_on_parse_error(&entry)
+            .map_err(|e| format!("{e:#}"))?;
+        command.args(config.macos_host_args(&dir.join(".nsh")));
     }
     if opens_on_a_display(target) {
         // Off the main screen, which the user works on: the display
@@ -321,6 +323,24 @@ pub(crate) fn serve(
     release: bool,
     target: Target,
 ) -> Result<DevServer, String> {
+    serve_on(
+        "127.0.0.1:0".parse().expect("an address"),
+        entry,
+        options,
+        release,
+        target,
+    )
+}
+
+/// [`serve`] listening on `addr`: every interface for a physical iOS
+/// device, which reaches this machine over the local network.
+pub(crate) fn serve_on(
+    addr: std::net::SocketAddr,
+    entry: &Path,
+    options: &HostOptions,
+    release: bool,
+    target: Target,
+) -> Result<DevServer, String> {
     let entry = &resolve(entry)?;
     let android_id = if target == Target::Android {
         let config = crate::package::read_config(entry).map_err(|e| format!("{e:#}"))?;
@@ -347,7 +367,7 @@ pub(crate) fn serve(
         .unwrap_or_else(|| nsh_bundler::app_dir::app_dir_of(entry));
     let trace = options.trace.clone();
     let server = DevServer::start(
-        "127.0.0.1:0".parse().expect("an address"),
+        addr,
         nsh_js::BYTECODE_VERSION,
         Some(dir),
         move |event| match event {
@@ -400,6 +420,8 @@ pub(crate) fn serve(
         AppInfo {
             capabilities,
             url_schemes: built.url_schemes,
+            // The test build has already read the manifest; this id is only
+            // the app info the dev server carries.
             id: android_id.or_else(|| crate::package::app_id(entry).ok()),
             window: crate::package::window_json(entry),
             application: crate::package::application_json(entry),

@@ -412,7 +412,7 @@ impl<M: TextEngine> Core<M> {
     ) -> u32 {
         let id = self.components.next_region;
         self.components.next_region += 1;
-        inst.regions.push(id);
+        inst.regions.insert(id);
         self.components.regions.insert(
             id,
             RegionState {
@@ -580,7 +580,11 @@ impl<M: TextEngine> Core<M> {
             for (host, event) in emits {
                 self.route_emit(host, event);
             }
-            for patch in patches {
+            let superseded = superseded_region_patches(&patches);
+            for (i, patch) in patches.into_iter().enumerate() {
+                if superseded.contains(&i) {
+                    continue;
+                }
                 self.apply_patch(patch);
             }
             // No event or next round of bindings can observe the released
@@ -597,7 +601,7 @@ impl<M: TextEngine> Core<M> {
         if let Patch::Text { host, id, .. }
         | Patch::Attrs { host, id, .. }
         | Patch::Style { host, id, .. } = &patch
-            && self.components.released_hosts.contains(host)
+            && self.components.released_hosts.contains_key(host)
             && !self.keeps_view_node(*host, *id)
         {
             return;
@@ -792,8 +796,7 @@ impl<M: TextEngine> Core<M> {
             })
             .count();
         let mut children = state.children;
-        let before = self.components.release_generation;
-        let (out, placeholder) = if stay == children.len() && stay == elements.len() {
+        let (mut out, placeholder) = if stay == children.len() && stay == elements.len() {
             (children, None)
         } else {
             // What a run made goes with it unapplied once a later run
@@ -820,12 +823,6 @@ impl<M: TextEngine> Core<M> {
         {
             self.components.cleanup_work.regions += 1;
         }
-        // Initial population, keyed retention and reordering release
-        // nothing. In particular, do not scan the growing host-wide maps
-        // once for every region a large view initially populates.
-        if self.components.release_generation != before {
-            self.components.released_hosts.insert(host);
-        }
         // The JS children's place went with what the region released.
         let gone = match inst.children_at {
             Placement::At(at, _) => at != host && !self.components.owners.contains_key(&at),
@@ -850,7 +847,7 @@ impl<M: TextEngine> Core<M> {
         if let Some(at) = placeholder {
             inst.children_at = place(self.anchor_after(&out[at + 1..], &inst, state.anchor));
         }
-        self.place_filled(&out, &mut inst, state.anchor, place);
+        self.place_filled(&mut out, &mut inst, state.anchor, place);
         // In place: from the last, each before the next, from the anchor.
         let mut nodes: Vec<NodeId> = Vec::with_capacity(out.len());
         for e in &out {
@@ -1032,7 +1029,6 @@ impl<M: TextEngine> Core<M> {
         let nested = parent != host && self.is_host(parent);
         let fill = state.fill;
         let old_place = inst.children_at;
-        let before_release = self.components.release_generation;
         let mut refilled = false;
 
         for rep in replacements {
@@ -1071,8 +1067,8 @@ impl<M: TextEngine> Core<M> {
                 let new_id = out[0].id;
                 debug_assert!(inst.handlers.of(old_id).is_empty());
                 debug_assert!(!inst.bound.contains_key(&old_id));
-                debug_assert!(!inst.event_handlers.iter().any(|(id, _)| *id == old_id));
-                debug_assert!(!inst.responders.iter().any(|(id, _)| *id == old_id));
+                debug_assert!(inst.event_handlers.of(old_id).is_empty());
+                debug_assert!(inst.responders.get(old_id).is_none());
                 if self.replace_placeholder_node_in_place(
                     parent,
                     old_id,
@@ -1110,7 +1106,7 @@ impl<M: TextEngine> Core<M> {
             if let Some(at) = placeholder_at {
                 inst.children_at = place(self.anchor_after(&out[at + 1..], &inst, tail_anchor));
             }
-            self.place_filled(&out, &mut inst, tail_anchor, place);
+            self.place_filled(&mut out, &mut inst, tail_anchor, place);
             let mut nodes: Vec<NodeId> = Vec::with_capacity(out.len());
             for e in &out {
                 match e.part {
@@ -1170,9 +1166,6 @@ impl<M: TextEngine> Core<M> {
             }
         }
 
-        if self.components.release_generation != before_release {
-            self.components.released_hosts.insert(host);
-        }
         if inst.children_at != old_place {
             self.children_placed(host, &mut inst, old_place);
         }
@@ -1252,13 +1245,17 @@ impl<M: TextEngine> Core<M> {
         self.place_fill(nested, name);
     }
 
-    /// Forgets what `host`'s view knew of the nodes released since: their
-    /// handlers, responders and bindings.
+    /// Forgets what each affected host's view knew of the nodes and regions
+    /// released since: their handlers, event handlers, responders, bindings
+    /// and region memberships.
     fn forget_released_hosts(&mut self) {
-        let hosts: Vec<_> = self.components.released_hosts.drain().collect();
-        for host in hosts {
+        if self.components.released_hosts.is_empty() {
+            return;
+        }
+        let hosts = std::mem::take(&mut self.components.released_hosts);
+        for (host, released) in hosts {
             if let Some(mut inst) = self.components.instances.remove(&host) {
-                self.forget_released(host, &mut inst);
+                self.forget_released(host, &mut inst, &released);
                 self.components.instances.insert(host, inst);
             }
         }
@@ -1271,29 +1268,44 @@ impl<M: TextEngine> Core<M> {
             || self.adopted_host(id) == Some(host)
     }
 
-    fn forget_released(&mut self, host: NodeId, inst: &mut Instance) {
+    fn forget_released(
+        &mut self,
+        host: NodeId,
+        inst: &mut Instance,
+        released: &super::components::ReleasedHost,
+    ) {
         #[cfg(test)]
         {
             self.components.cleanup_work.scans += 1;
-            self.components.cleanup_work.entries += inst.handlers.len()
-                + inst.event_handlers.len()
-                + inst.responders.len()
-                + inst.bound.len();
+            self.components.cleanup_work.entries += released.nodes.len() + released.regions.len();
         }
         // The app's slot nodes are JS's, not the view's: they keep what the
         // view gave them while they are its slots (and so do the app's
-        // elements in them that take the slots' props).
-        let live = |id: &NodeId| self.keeps_view_node(host, *id);
-        inst.handlers.retain_nodes(live);
-        inst.event_handlers.retain(|(id, _)| live(id));
-        inst.responders.retain(|(id, _)| live(id));
-        inst.bound.retain(|id, _| live(id));
-        inst.regions
-            .retain(|id| self.components.regions.contains_key(id));
+        // elements in them that take the slots' props). Re-check liveness
+        // because another region in the same batch may have re-adopted a slot
+        // target before this boundary ran.
+        for &id in &released.nodes {
+            if !self.keeps_view_node(host, id) {
+                inst.handlers.remove(id);
+                self.remove_event_handlers(inst, id);
+                inst.responders.remove(id);
+                inst.bound.remove(&id);
+            } else if self.components.slot_hosts.get(&id) == Some(&host)
+                && !self.components.slot_targets.contains_key(&id)
+            {
+                inst.handlers.remove(id);
+                inst.responders.remove(id);
+            }
+        }
+        for &region in &released.regions {
+            if !self.components.regions.contains_key(&region) {
+                inst.regions.remove(&region);
+            }
+        }
     }
 
     /// Releases the regions owned by a host's view (the host goes).
-    pub(super) fn release_regions(&mut self, regions: Vec<u32>) {
+    pub(super) fn release_regions(&mut self, regions: rustc_hash::FxHashSet<u32>) {
         // Their nodes go too (a region inside another is released with it).
         for region in regions {
             #[cfg(test)]
@@ -1307,6 +1319,7 @@ impl<M: TextEngine> Core<M> {
     /// Releases region `region`'s nodes (its placeholder goes).
     pub(super) fn release_region(&mut self, region: u32) {
         if let Some(state) = self.components.regions.remove(&region) {
+            self.components.record_released_region(state.host, region);
             for e in state.children {
                 self.release_expanded(e);
             }
@@ -1319,6 +1332,32 @@ pub(super) fn region_placeholder(region: u32) -> Expanded {
     let mut e = Expanded::js(0, Part::Region(region));
     e.tag = Tag::View;
     e
+}
+
+/// The region patches in a batch that a later run of the same region
+/// replaced before the core applied them: everything they made went with
+/// their run, so reconciling them would match the region's nodes against
+/// nothing and release them all, and the later run would make every node
+/// again (a scroll view in a `dynamic` read twice in one turn went back to
+/// its start, #6188). One that still holds something applicable (an
+/// `each` row made then and kept by the later run) is applied as before.
+fn superseded_region_patches(patches: &[Patch]) -> rustc_hash::FxHashSet<usize> {
+    let mut later = rustc_hash::FxHashSet::default();
+    let mut skip = rustc_hash::FxHashSet::default();
+    for (i, patch) in patches.iter().enumerate().rev() {
+        let Patch::Region { region, elements } = patch else {
+            continue;
+        };
+        if !later.insert(*region)
+            && !elements.is_empty()
+            && elements
+                .iter()
+                .all(|element| matches!(element, RegionElement::Made { .. }) && !element.applies())
+        {
+            skip.insert(i);
+        }
+    }
+    skip
 }
 
 #[cfg(test)]

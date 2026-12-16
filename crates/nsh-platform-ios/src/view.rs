@@ -218,6 +218,20 @@ impl AppView {
         }
     }
 
+    /// The embedding app's appearance, which stands in for the system's:
+    /// [`Appearance::Light`] or [`Appearance::Dark`] (the host's own light
+    /// or dark mode), or [`Appearance::System`] to follow the system's
+    /// again, at once and for every app loaded later. An appearance the app
+    /// sets itself (`nsh.json` `"appearance"`, `setColorScheme`) still wins,
+    /// as it does over the system's.
+    ///
+    /// [`Appearance::Light`]: nsh_core::platform::Appearance::Light
+    /// [`Appearance::Dark`]: nsh_core::platform::Appearance::Dark
+    /// [`Appearance::System`]: nsh_core::platform::Appearance::System
+    pub fn set_appearance(&self, appearance: nsh_core::platform::Appearance) {
+        crate::system::set_host_appearance(appearance, &self.inner.container);
+    }
+
     /// The embedding app's locale, which stands in for the user's: what
     /// `Intl` formats for by default and what `locale()` (`nsh/device`) and
     /// Rust components' `locale()` read, at once and for every app loaded
@@ -234,6 +248,21 @@ impl AppView {
     /// system's again.
     pub fn set_font_scale(&self, scale: Option<f32>) {
         self.set_host(|host| host.font_scale = scale);
+    }
+
+    /// Draws the app `scale` times as large as the platform's points (1.0,
+    /// the default: as large), as an app's interface zoom does: text,
+    /// spacing, sizes, radii, borders, shadows, images and icons grow
+    /// together, on whole device pixels. The app keeps laying out in its
+    /// own points, in a window `scale` times smaller: `windowSize()` and
+    /// breakpoints follow, as a browser's do under its zoom, and with
+    /// [`AppView::set_font_scale`] text grows by both. Held to 0.5–3; a
+    /// value that is not finite and positive is 1.0. Views keep their
+    /// state, focus and scroll positions; it applies at once and to every
+    /// app loaded later. System UI (menus, alerts, pickers) keeps the
+    /// system's size.
+    pub fn set_ui_scale(&self, scale: f32) {
+        self.set_host(|host| host.ui_scale = Some(scale));
     }
 
     /// The embedding app's theme overrides: a theme file of shadcn/ui's

@@ -250,6 +250,7 @@ export function createBrowserHost(player) {
           createHost, createStandard, createResource, createLists, configureAPIs, createHot } = scope;
         values = new Values();
         values.trace = () => player.wasm.nsh_browser_trace();
+        values.attachReactive(player.wasm, values.trace);
         values.report = report;
         current.values = values;
         current.imports = values.imports(() => player.wasm.memory);
@@ -313,11 +314,14 @@ export function createBrowserHost(player) {
         // A UI set a later gate registers fills this namespace in place.
         for (const specifier of Object.keys(nativeExports)) if (!modules.exports.has(specifier)) modules.exports.set(specifier, Object.create(null));
         dom.setMeasure((node, what) => modules.measure(node, what));
-        animation = createAnimation(call, active, requestPump, env);
+        animation = createAnimation(call, active, requestPump, env, done => player.afterLayout(done));
         const nsh = modules.exports.get("nsh") ?? {};
         const canvas = createCanvas(call, reactive, dom, active, requestPump, (op, receiver, args) => modules.request(op, receiver, args));
         Object.assign(nsh, animation.api, canvas, { PanResponder: gestures.PanResponder });
-        Object.assign(nsh, reactive, env.api, { List: lists.render, mount: dom.mount, resource: createResource(call, reactive, active, requestPump), keymap: createKeymap(call, reactive, dom, env.api.platform, requestPump, hot) });
+        const resource = createResource(call, reactive, active, requestPump);
+        // An `async` function makes a resource (`computed(async fn)`), as in nsh-js.
+        const computed = (fn, options) => typeof fn === "function" && fn[Symbol.toStringTag] === "AsyncFunction" ? resource.tracked(fn, options) : reactive.computed(fn, options);
+        Object.assign(nsh, reactive, env.api, { computed, List: lists.render, mount: dom.mount, resource, keymap: createKeymap(call, reactive, dom, env.api.platform, requestPump, hot) });
         host = createHost(call, reactive, dom, env, active, nsh.host);
         nsh.host = host.host;
         configureAPIs(nsh, modules, dom, active, env, {

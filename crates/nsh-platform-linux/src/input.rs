@@ -60,15 +60,16 @@ use std::{
 
 use gtk4::{self as gtk, gdk, gio, glib, glib::translate::ToGlibPtr, graphene, prelude::*};
 use nsh_core::{
-    Command, Cursor, EventKind, EventPayload, GestureValues, MouseButton, NodeId, PayloadValue,
-    PointerEvents, ROOT_ID, TouchEvent, TouchPhase, TouchPoint, ViewKind,
+    AuxClickButton, AuxClickEvent, Command, Cursor, EventKind, EventPayload, GestureValues,
+    MouseButton, NodeId, PayloadValue, PointerEvents, ROOT_ID, TouchEvent, TouchPhase, TouchPoint,
+    ViewKind,
     desktop::{ResizeEdge, WindowControl},
     element::PropEnum,
     geometry::{Points, point},
     input::{
-        self, Candidate, ContextMenuTarget, Gate, Grab, GrabOptions, HitArea, Link, PAN_SLOP,
-        PRESS_SLOP, Pinch, SCROLL_PRESS_DELAY, VelocityTracker, WheelLatch, WheelStep, ZOOM_IDLE,
-        has_press, laid_out, latch_holds, transforms,
+        self, AuxClickTracker, Candidate, ContextMenuTarget, Gate, Grab, GrabOptions, HitArea,
+        Link, PAN_SLOP, PRESS_SLOP, Pinch, SCROLL_PRESS_DELAY, VelocityTracker, WheelLatch,
+        WheelStep, ZOOM_IDLE, has_press, laid_out, latch_holds, transforms,
     },
     tailwind::state::{HOVERED, PRESSED},
 };
@@ -129,6 +130,11 @@ pub(crate) struct Input {
     control_press: RefCell<Option<(NshView, WindowControl)>>,
     /// The pointers that are down.
     pointers: RefCell<Vec<Pointer>>,
+    /// Non-primary mouse button presses tracked for `onAuxClick`.
+    aux_clicks: RefCell<AuxClickTracker<NshView, NodeId, u32>>,
+    /// The views shown with the arrow while the mouse is on a scroll bar
+    /// thumb or drags one, whatever their own cursor ([`thumb_cursor`]).
+    thumb_arrow: RefCell<Vec<NshView>>,
     /// Two fingers pinching / rotating on the touchscreen.
     two: RefCell<Option<TwoFinger>>,
     /// A touchpad pinch.
@@ -394,6 +400,7 @@ pub(crate) fn reset(surface: &Surface) {
     input.window_press.borrow_mut().take();
     input.control_press.borrow_mut().take();
     input.pointers.borrow_mut().clear();
+    input.aux_clicks.borrow_mut().cancel_all();
     input.two.borrow_mut().take();
     input.pinch.borrow_mut().take();
     input.zoom.borrow_mut().take();
@@ -774,6 +781,11 @@ fn dispatch(surface: &Rc<Surface>, event: &gdk::Event, hit: Option<Hit>) -> glib
         // Window menus and double clicks keep their native handling.
         T::ButtonPress if crate::chrome::press(surface, event, x, y) => {
             // Native window actions may keep the release.
+            surface
+                .input
+                .aux_clicks
+                .borrow_mut()
+                .cancel_surface(&event_root(surface).state().id);
             release_buttons(surface);
             return glib::Propagation::Stop;
         }
@@ -804,11 +816,32 @@ fn dispatch(surface: &Rc<Surface>, event: &gdk::Event, hit: Option<Hit>) -> glib
             *surface.input.control_press.borrow_mut() = window_control(surface, x, y);
             down(surface, Key::Mouse, x, y, time, event.modifier_state())
         }
-        T::ButtonPress
-            if button() == Some(gdk::BUTTON_SECONDARY)
-                && context_menu(surface, x, y, event.modifier_state()) =>
-        {
-            return glib::Propagation::Stop;
+        T::ButtonPress if button() == Some(gdk::BUTTON_SECONDARY) => {
+            match context_menu(surface, x, y, event.modifier_state()) {
+                SecondaryMenu::Taken => {
+                    surface.input.aux_clicks.borrow_mut().cancel_button(
+                        &event_root(surface).state().id,
+                        &0,
+                        AuxClickButton::Right,
+                    );
+                    return glib::Propagation::Stop;
+                }
+                SecondaryMenu::NativeField => {
+                    surface.input.aux_clicks.borrow_mut().cancel_button(
+                        &event_root(surface).state().id,
+                        &0,
+                        AuxClickButton::Right,
+                    );
+                }
+                SecondaryMenu::Unused => {
+                    aux_click_down(surface, x, y, AuxClickButton::Right);
+                }
+            }
+        }
+        T::ButtonPress => {
+            if let Some(aux) = button().and_then(aux_button) {
+                aux_click_down(surface, x, y, aux);
+            }
         }
         T::ButtonRelease if button() == Some(gdk::BUTTON_PRIMARY) => {
             mouse_up(surface, x, y, event.modifier_state(), MouseButton::Left);
@@ -848,8 +881,14 @@ fn dispatch(surface: &Rc<Surface>, event: &gdk::Event, hit: Option<Hit>) -> glib
             }
         }
         T::ButtonRelease => {
-            if let Some(button) = button().and_then(mouse_button) {
-                mouse_up(surface, x, y, event.modifier_state(), button);
+            if let Some(raw) = button() {
+                let state = event.modifier_state();
+                if let Some(button) = mouse_button(raw) {
+                    mouse_up(surface, x, y, state, button);
+                }
+                if let Some(aux) = aux_button(raw) {
+                    aux_click_up(surface, x, y, state, aux);
+                }
             }
         }
         T::MotionNotify => {
@@ -870,6 +909,11 @@ fn dispatch(surface: &Rc<Surface>, event: &gdk::Event, hit: Option<Hit>) -> glib
             }
             let state = event.modifier_state();
             surface.input.last_state.set(Some(state));
+            surface.input.aux_clicks.borrow_mut().move_pointer(
+                &event_root(surface).state().id,
+                &0,
+                nsh_core::geometry::point(Points(x), Points(y)),
+            );
             // `onMouseEnter` / `onMouseLeave` first, the links' too, as in
             // browsers; `onMouseMove` then goes to the views hovered.
             hover(surface, x, y, hit);
@@ -920,19 +964,68 @@ fn dispatch(surface: &Rc<Surface>, event: &gdk::Event, hit: Option<Hit>) -> glib
     glib::Propagation::Proceed
 }
 
+/// Outcome of routing a secondary mouse press through [`context_menu`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SecondaryMenu {
+    /// An NSH `onContextMenu` listener, selection edit menu or overlay dismiss
+    /// handled the press (stop GTK propagation).
+    Taken,
+    /// A hosted text field owns the press so GTK can show its native edit menu
+    /// (let GTK propagate, but do not emit `onAuxClick`).
+    NativeField,
+    /// Nothing took the context menu.
+    Unused,
+}
+
 /// A secondary click at `(x, y)` (root coordinates): the nearest view
-/// around the one under it that listens to `onContextMenu` hears it (true:
-/// the click is taken), unless selectable text is nearer: that shows its
-/// edit menu, but where its selectable view, or a view between them,
-/// listens ([`nsh_core::input::context_menu_target`], as on macOS and
-/// Windows). Text fields are GTK's widgets, which show their own menu.
-fn context_menu(surface: &Rc<Surface>, x: f32, y: f32, state: gdk::ModifierType) -> bool {
+/// around the one under it that listens to `onContextMenu` hears it
+/// ([`SecondaryMenu::Taken`]: the click is taken), unless selectable text is
+/// nearer: that shows its edit menu, but where its selectable view, or a view
+/// between them, listens ([`nsh_core::input::context_menu_target`], as on
+/// macOS and Windows). Text fields are GTK's widgets, which show their own
+/// menu ([`SecondaryMenu::NativeField`]).
+fn context_menu(surface: &Rc<Surface>, x: f32, y: f32, state: gdk::ModifierType) -> SecondaryMenu {
     let Some(hit) = pick(&event_root(surface), x, y) else {
-        return false;
+        return SecondaryMenu::Unused;
     };
     let views = chain(&hit.view);
     let hops: Vec<_> = views.iter().map(|v| context_menu_hop(&v.state())).collect();
-    match input::context_menu_target(&hops) {
+    let target = input::context_menu_target(&hops);
+    if hit.native.is_none() && !matches!(target, Some(ContextMenuTarget::Dismiss(_))) {
+        let has_links = hit
+            .view
+            .state()
+            .text
+            .as_ref()
+            .is_some_and(|text| !text.text.links.is_empty());
+        if has_links {
+            let (lx, ly) = local(surface, &hit.view, x, y);
+            let span = {
+                let state = hit.view.state();
+                crate::text::char_at(&state, lx, ly).and_then(|at| {
+                    state
+                        .text
+                        .as_ref()
+                        .and_then(|text| input::context_menu_link(&text.text.links, at))
+                })
+            };
+            if let Some(link) = span {
+                let event = nsh_core::ContextMenuEvent::new(
+                    point(Points(lx), Points(ly)),
+                    point(Points(x), Points(y)),
+                    modifiers(state),
+                    Some(nsh_core::PointerType::Mouse),
+                );
+                surface.event(
+                    link.node,
+                    EventKind::ContextMenu,
+                    EventPayload::ContextMenu(event),
+                );
+                return SecondaryMenu::Taken;
+            }
+        }
+    }
+    match target {
         Some(ContextMenuTarget::Listener(i)) => {
             let v = &views[i];
             let (location_x, location_y) = local(surface, v, x, y);
@@ -947,13 +1040,17 @@ fn context_menu(surface: &Rc<Surface>, x: f32, y: f32, state: gdk::ModifierType)
                 EventKind::ContextMenu,
                 EventPayload::ContextMenu(event),
             );
-            true
+            SecondaryMenu::Taken
         }
         Some(ContextMenuTarget::EditMenu(i)) => {
             // Text in a selectable view has the area's menu.
             let v = &views[i];
             let target = crate::selectable_view::area_of(v).unwrap_or_else(|| v.clone());
-            edit_menu(surface, &target, x, y)
+            if edit_menu(surface, &target, x, y) {
+                SecondaryMenu::Taken
+            } else {
+                SecondaryMenu::Unused
+            }
         }
         Some(ContextMenuTarget::Dismiss(i)) => {
             // Outside the open overlays: it only closes them.
@@ -969,9 +1066,10 @@ fn context_menu(surface: &Rc<Surface>, x: f32, y: f32, state: gdk::ModifierType)
                 EventKind::ContextMenu,
                 EventPayload::ContextMenu(event),
             );
-            true
+            SecondaryMenu::Taken
         }
-        Some(ContextMenuTarget::Field(_)) | None => false,
+        Some(ContextMenuTarget::Field(_)) => SecondaryMenu::NativeField,
+        None => SecondaryMenu::Unused,
     }
 }
 
@@ -1566,6 +1664,11 @@ pub(crate) fn simulate(surface: &Rc<Surface>, action: Simulated) {
                 .input
                 .last_state
                 .set(Some(gdk::ModifierType::empty()));
+            surface.input.aux_clicks.borrow_mut().move_pointer(
+                &event_root(surface).state().id,
+                &0,
+                nsh_core::geometry::point(Points(x), Points(y)),
+            );
             hover(surface, x, y, None);
             motion(surface, Key::Mouse, x, y, time);
             mouse_moved(surface, x, y, gdk::ModifierType::empty());
@@ -1589,8 +1692,20 @@ pub(crate) fn simulate(surface: &Rc<Surface>, action: Simulated) {
         // A right click: the press opens the menu, the release follows,
         // as a real one's does.
         Simulated::ContextMenu(x, y) => {
-            context_menu(surface, x, y, held);
+            let unused = context_menu(surface, x, y, held) == SecondaryMenu::Unused;
+            if unused {
+                aux_click_down(surface, x, y, AuxClickButton::Right);
+            } else {
+                surface.input.aux_clicks.borrow_mut().cancel_button(
+                    &event_root(surface).state().id,
+                    &0,
+                    AuxClickButton::Right,
+                );
+            }
             mouse_up(surface, x, y, held, MouseButton::Right);
+            if unused {
+                aux_click_up(surface, x, y, held, AuxClickButton::Right);
+            }
         }
     }
 }
@@ -2144,6 +2259,18 @@ fn down(surface: &Rc<Surface>, key: Key, x: f32, y: f32, time: f64, modifiers: g
         crate::text_input::blur_in(event_root(surface).upcast_ref());
     } else if !native {
         crate::text_input::flush_in(event_root(surface).upcast_ref());
+        // A press in an input's padding or border misses its hosted GTK
+        // editor (`native` is false); focus the editor so clicking anywhere
+        // inside the field's box edits it, as on the other desktops.
+        if hit.view.state().kind == ViewKind::Input {
+            let focusable = {
+                let state = hit.view.state();
+                !state.props.accessibility.state.disabled && state.props.focusable != Some(false)
+            };
+            if focusable && hit.view.is_sensitive() {
+                crate::text_input::focus(&hit.view);
+            }
+        }
     }
     // The gate follows the first pointer only, as on the other platforms.
     let first = input.pointers.borrow().is_empty();
@@ -2176,7 +2303,7 @@ fn down(surface: &Rc<Surface>, key: Key, x: f32, y: f32, time: f64, modifiers: g
     // A text field takes its own clicks, and GTK still gets them; the
     // `Input` itself hears them as a press, after the focus GTK gives it
     // (a combobox opens its list), but no view around it does.
-    let input_view = native && hit.view.state().kind == ViewKind::Input;
+    let input_view = hit.view.state().kind == ViewKind::Input;
     let press = if native && !input_view {
         None
     } else {
@@ -2388,16 +2515,25 @@ fn finish(surface: &Rc<Surface>, mut p: Pointer, cancelled: bool) {
             let (vx, vy) = p.velocity.velocity();
             crate::scroll::drag_end(surface, &view, vx, vy);
         }
-        Mode::Thumb(view, _) => crate::scroll::thumb_end(surface, &view),
+        Mode::Thumb(view, _) => {
+            crate::scroll::thumb_end(surface, &view);
+            // The next move shows the arrow again if still on the thumb.
+            for v in surface.input.thumb_arrow.borrow_mut().drain(..) {
+                update_cursor(&v);
+            }
+        }
         Mode::Idle | Mode::Free => {
             if let Some(mut press) = p.press.take() {
                 let at = (p.x, p.y);
                 if cancelled {
                     press_out(surface, &mut press, false, at);
                 } else {
-                    // A quick tap inside a scroll view: the press in now.
-                    press_in(surface, &mut press, at);
-                    let inside = released_inside(surface, &press.view, p.x, p.y);
+                    let can_release = can_release_press(surface, &press.view);
+                    if can_release {
+                        // A quick tap inside a scroll view: the press in now.
+                        press_in(surface, &mut press, at);
+                    }
+                    let inside = can_release && released_inside(surface, &press.view, p.x, p.y);
                     press_out(surface, &mut press, inside, at);
                 }
             }
@@ -2407,6 +2543,7 @@ fn finish(surface: &Rc<Surface>, mut p: Pointer, cancelled: bool) {
 
 /// Cancels every pointer (the grab broke).
 fn cancel_all(surface: &Rc<Surface>) {
+    surface.input.aux_clicks.borrow_mut().cancel_all();
     let pointers = std::mem::take(&mut *surface.input.pointers.borrow_mut());
     for p in pointers {
         // Each with the others gone: JS hears one cancel per finger.
@@ -2703,6 +2840,35 @@ fn click_count(input: &Input, x: f32, y: f32, time: f64) -> u32 {
     };
     input.click.set(Some((time, x, y, count)));
     count
+}
+
+/// Whether `view` is still eligible to complete a press at pointer release:
+/// enabled, attached under the active event root, and neither itself nor any
+/// ancestor hidden or blocking pointer events.
+fn can_release_press(surface: &Surface, view: &NshView) -> bool {
+    if view.state().props.accessibility.state.disabled {
+        return false;
+    }
+    let root = event_root(surface);
+    let mut at = Some(view.clone());
+    while let Some(v) = at {
+        if !takes_pointer(v.upcast_ref()) {
+            return false;
+        }
+        let s = v.state();
+        if s.style.hidden || s.props.pointer_events == PointerEvents::None {
+            return false;
+        }
+        if v != *view && s.props.pointer_events == PointerEvents::BoxOnly {
+            return false;
+        }
+        drop(s);
+        if v == root {
+            return true;
+        }
+        at = v.parent_view();
+    }
+    false
 }
 
 /// Whether a release at `(x, y)` (root coordinates) is on `view`, its hit
@@ -3124,12 +3290,55 @@ fn hover(surface: &Rc<Surface>, x: f32, y: f32, hit: Option<Hit>) {
         let (lx, ly) = local(surface, v, x, y);
         crate::scroll::hovered(surface, v, lx, ly);
     }
+    let on_thumb = hit.as_ref().is_some_and(|hit| hit.native.is_none())
+        && views.iter().any(|v| {
+            let (lx, ly) = local(surface, v, x, y);
+            crate::scroll::grabs_thumb(v, lx, ly)
+        });
     if !input.hover_tracked.borrow().is_empty() || !input.hovered.borrow().is_empty() {
         let views = views.into_iter().filter(hoverable).collect();
         set_hovered(surface, views, x, y);
     }
     // The same pick says which link of a text the mouse is over.
     link_cursor(surface, hit.as_ref().map(|hit| &hit.view), x, y);
+    thumb_cursor(surface, hit.as_ref().map(|hit| &hit.view), on_thumb);
+}
+
+/// A scroll bar is the window's chrome, not the content's: over a thumb
+/// the mouse would grab (`on_thumb`, a press there drags it) and while it
+/// drags one, the arrow shows, not the I-beam of text under it (#6001).
+/// GTK takes the cursor of the widget under the pointer (or the one a
+/// press grabbed), so `view`, the one under it, shows the arrow until the
+/// mouse leaves the thumb and no thumb is dragged.
+fn thumb_cursor(surface: &Surface, view: Option<&NshView>, on_thumb: bool) {
+    let dragging = surface
+        .input
+        .pointers
+        .borrow()
+        .iter()
+        .any(|p| !p.touch && matches!(p.mode, Mode::Thumb(..)));
+    let mut arrow = surface.input.thumb_arrow.borrow_mut();
+    if on_thumb || dragging {
+        if let Some(view) = view {
+            if view.cursor().and_then(|c| c.name()).as_deref() != Some("default") {
+                view.set_cursor_from_name(Some("default"));
+            }
+            if !arrow.contains(view) {
+                arrow.push(view.clone());
+            }
+        }
+        if !dragging {
+            // Off the thumb's old widget the arrow goes with the mouse.
+            let keep = view.cloned();
+            for v in arrow.extract_if(.., |v| Some(&*v) != keep.as_ref()) {
+                update_cursor(&v);
+            }
+        }
+    } else {
+        for v in arrow.drain(..) {
+            update_cursor(&v);
+        }
+    }
 }
 
 /// The views under the mouse at `(x, y)` (root coordinates) are `views`
@@ -3163,6 +3372,7 @@ pub(crate) fn removed(surface: &Surface, view: &NshView) {
     crate::navigation::drop_focus(view);
     let input = &surface.input;
     let inside = |v: &NshView| v == view || v.is_ancestor(view);
+    input.aux_clicks.borrow_mut().cancel_removed(inside);
     if input
         .link_hovered
         .borrow()
@@ -3229,6 +3439,92 @@ fn mouse_up(surface: &Surface, x: f32, y: f32, state: gdk::ModifierType, button:
             button,
         );
         surface.event(id, EventKind::MouseUp, EventPayload::Mouse(with_pen(event)));
+    }
+}
+
+/// Cancels tracked non-primary mouse presses in `root` when its window loses
+/// activation or hides.
+pub(crate) fn window_deactivated(surface: &Surface, root: NodeId) {
+    surface.input.aux_clicks.borrow_mut().cancel_surface(&root);
+}
+
+/// Cancels tracked presses of `button` in `root` when a bubble-phase gesture
+/// claims navigation (such as button 8's `go_back`).
+pub(crate) fn cancel_aux_surface_button(surface: &Surface, root: NodeId, button: AuxClickButton) {
+    surface
+        .input
+        .aux_clicks
+        .borrow_mut()
+        .cancel_surface_button(&root, button);
+}
+
+fn aux_click_down(surface: &Surface, x: f32, y: f32, button: AuxClickButton) {
+    let root = event_root(surface);
+    let root_id = root.state().id;
+    let Some(hit) = pick(&root, x, y).filter(|hit| hit.native.is_none()) else {
+        surface
+            .input
+            .aux_clicks
+            .borrow_mut()
+            .cancel_button(&root_id, &0, button);
+        return;
+    };
+    surface.input.aux_clicks.borrow_mut().press(
+        root_id,
+        0,
+        button,
+        point(Points(x), Points(y)),
+        chain(&hit.view),
+    );
+}
+
+fn aux_click_up(
+    surface: &Surface,
+    x: f32,
+    y: f32,
+    state: gdk::ModifierType,
+    button: AuxClickButton,
+) {
+    let root = event_root(surface);
+    let root_id = root.state().id;
+    let release_chain = pick(&root, x, y)
+        .filter(|hit| hit.native.is_none())
+        .map(|hit| chain(&hit.view))
+        .unwrap_or_default();
+    let live = |view: &NshView| view == &root || view.is_ancestor(&root);
+    let Some(release) = surface.input.aux_clicks.borrow_mut().release(
+        &root_id,
+        &0,
+        button,
+        point(Points(x), Points(y)),
+        &release_chain,
+        live,
+        |view| view.state().events.contains(EventKind::AuxClick),
+    ) else {
+        return;
+    };
+    let target_id = release.target.state().id;
+    let mods = modifiers(state);
+    for view in release.listeners {
+        if !live(&view) {
+            continue;
+        }
+        let id = {
+            let s = view.state();
+            if !s.events.contains(EventKind::AuxClick) {
+                continue;
+            }
+            s.id
+        };
+        let (location_x, location_y) = local(surface, &view, x, y);
+        let event = AuxClickEvent::new(
+            point(Points(location_x), Points(location_y)),
+            point(Points(x), Points(y)),
+            mods,
+            button,
+        )
+        .with_press_target(release.sequence, target_id);
+        surface.event(id, EventKind::AuxClick, EventPayload::AuxClick(event));
     }
 }
 
@@ -3313,6 +3609,20 @@ fn mouse_button(button: u32) -> Option<MouseButton> {
         gdk::BUTTON_SECONDARY => MouseButton::Right,
         8 => MouseButton::Back,
         9 => MouseButton::Forward,
+        _ => return None,
+    })
+}
+
+/// GDK's non-primary mouse button `button` for `onAuxClick`: 2 middle,
+/// 3 right, 8 back, 9 forward and 10+ `Other(button)` (1 is left; 4 to 7 are
+/// wheel steps on X11 and must be ignored).
+fn aux_button(button: u32) -> Option<AuxClickButton> {
+    Some(match button {
+        gdk::BUTTON_MIDDLE => AuxClickButton::Middle,
+        gdk::BUTTON_SECONDARY => AuxClickButton::Right,
+        8 => AuxClickButton::Back,
+        9 => AuxClickButton::Forward,
+        n if n >= 10 => AuxClickButton::Other(n),
         _ => return None,
     })
 }
@@ -3777,6 +4087,83 @@ mod tests {
     }
 
     #[test]
+    fn a_scroll_bar_thumb_shows_the_arrow_over_text_content() {
+        // #6001: content with an I-beam must not lend it to the thumb,
+        // neither under the mouse nor while dragging it off the bar.
+        use nsh_core::{MountItem, ROOT_ID, geometry::size};
+
+        use crate::gtk_test::{apply, frame, run, surface, view};
+
+        run(|| {
+            let surface = surface();
+            apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::Scroll,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 2,
+                        frame: frame(0.0, 0.0, 200.0, 200.0),
+                    },
+                    MountItem::ScrollContent {
+                        id: 2,
+                        size: size(Points(200.0), Points(1000.0)),
+                    },
+                    MountItem::Create {
+                        id: 4,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: 2,
+                        child: 4,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 4,
+                        frame: frame(0.0, 0.0, 200.0, 1000.0),
+                    },
+                ],
+            );
+            surface.root.state_mut().frame = frame(0.0, 0.0, 200.0, 200.0);
+            let scroll = view(&surface, 2);
+            scroll.state_mut().scroll.as_mut().unwrap().indicator = true;
+            let text = view(&surface, 4);
+            text.state_mut().style.cursor = Cursor::Text;
+            update_cursor(&text);
+            let name = || text.cursor().and_then(|c| c.name()).map(|n| n.to_string());
+            assert!(crate::scroll::grabs_thumb(&scroll, 197.0, 10.0));
+
+            let none = gdk::ModifierType::empty();
+            hover(&surface, 50.0, 10.0, None);
+            assert_eq!(name().as_deref(), Some("text"));
+            hover(&surface, 197.0, 10.0, None);
+            assert_eq!(name().as_deref(), Some("default"));
+            hover(&surface, 50.0, 10.0, None);
+            assert_eq!(name().as_deref(), Some("text"));
+
+            // Dragging the thumb off the bar keeps the arrow.
+            hover(&surface, 197.0, 10.0, None);
+            down(&surface, Key::Mouse, 197.0, 10.0, 0.0, none);
+            assert!(matches!(
+                surface.input.pointers.borrow()[0].mode,
+                Mode::Thumb(..)
+            ));
+            hover(&surface, 50.0, 100.0, None);
+            motion(&surface, Key::Mouse, 50.0, 100.0, 0.05);
+            assert_eq!(name().as_deref(), Some("default"));
+            up(&surface, Key::Mouse, 50.0, 100.0, 0.1, false);
+            assert_eq!(name().as_deref(), Some("text"));
+        });
+    }
+
+    #[test]
     fn cursors() {
         assert_eq!(cursor_name(Cursor::Auto), None);
         assert_eq!(cursor_name(Cursor::Default), Some("default"));
@@ -3826,6 +4213,17 @@ mod tests {
         assert_eq!(mouse_button(7), None);
         assert_eq!(mouse_button(8), Some(MouseButton::Back));
         assert_eq!(mouse_button(9), Some(MouseButton::Forward));
+
+        assert_eq!(aux_button(1), None);
+        assert_eq!(aux_button(2), Some(AuxClickButton::Middle));
+        assert_eq!(aux_button(3), Some(AuxClickButton::Right));
+        for wheel in 4..=7 {
+            assert_eq!(aux_button(wheel), None);
+        }
+        assert_eq!(aux_button(8), Some(AuxClickButton::Back));
+        assert_eq!(aux_button(9), Some(AuxClickButton::Forward));
+        assert_eq!(aux_button(10), Some(AuxClickButton::Other(10)));
+        assert_eq!(aux_button(12), Some(AuxClickButton::Other(12)));
     }
 
     #[test]
@@ -4152,6 +4550,175 @@ mod tests {
             assert_eq!(hidden, Some(v(2)), "hidden, the page under it does");
             assert!(!dragged_hidden, "and the press is not a window drag");
             assert_eq!(rects_hidden, 1, "only the shown page takes the pointer");
+        });
+    }
+
+    /// Clicking inside an `Input`'s padding or border misses its hosted GTK
+    /// editor (`hit.native` is `None`); the press still focuses the field so
+    /// typing goes into it, unless the field is disabled.
+    #[test]
+    fn a_press_in_an_inputs_padding_focuses_it() {
+        use nsh_core::{InputConfig, MountItem};
+
+        use crate::gtk_test::{apply, frame, run, show, surface, view, wait_until};
+
+        run(|| {
+            let surface = surface();
+            let mut items = Vec::new();
+            for (id, y, disabled) in [(2, 10.0, false), (4, 60.0, true)] {
+                items.push(MountItem::Create {
+                    id,
+                    kind: ViewKind::Input,
+                });
+                items.push(MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: id,
+                    before: None,
+                });
+                items.push(MountItem::Frame {
+                    id,
+                    frame: frame(10.0, y, 200.0, 34.0),
+                });
+                items.push(MountItem::Input {
+                    id,
+                    config: Box::new(InputConfig {
+                        editable: !disabled,
+                        ..Default::default()
+                    }),
+                });
+                // 14 pt horizontal padding around the hosted editor.
+                items.push(MountItem::InputContent {
+                    id,
+                    content: frame(14.0, 2.0, 172.0, 30.0),
+                });
+            }
+            apply(&surface, &items);
+            let enabled = view(&surface, 2);
+            let disabled = view(&surface, 4);
+            disabled.state_mut().props.accessibility.state.disabled = true;
+            disabled.state_mut().props.focusable = Some(false);
+            let window = show(&surface);
+            let editor = crate::text_input::editor(&enabled).expect("enabled editor");
+            assert!(wait_until(|| {
+                enabled.is_mapped() && enabled.width() > 0 && editor.width() > 0
+            }));
+            // Point (14, 27) is 4 pt into the enabled input's 14 pt left
+            // padding: inside the Input view, outside the hosted GTK editor.
+            let hit = pick(&surface.root, 14.0, 27.0).expect("hit padding");
+            assert_eq!(hit.view, enabled);
+            assert!(hit.native.is_none(), "click is in the padding, not editor");
+
+            down(
+                &surface,
+                Key::Mouse,
+                14.0,
+                27.0,
+                1.0,
+                gdk::ModifierType::empty(),
+            );
+            up(&surface, Key::Mouse, 14.0, 27.0, 2.0, false);
+            let focused_after_enabled = RootExt::focus(&window);
+
+            // Clicking the disabled input's padding must not focus it.
+            crate::text_input::blur(&enabled);
+            down(
+                &surface,
+                Key::Mouse,
+                14.0,
+                77.0,
+                3.0,
+                gdk::ModifierType::empty(),
+            );
+            up(&surface, Key::Mouse, 14.0, 77.0, 4.0, false);
+            let focused_after_disabled = RootExt::focus(&window);
+
+            window.destroy();
+            assert_eq!(
+                focused_after_enabled,
+                Some(editor),
+                "a press in an enabled Input's padding focuses its editor"
+            );
+            assert!(
+                focused_after_disabled.is_none(),
+                "a press in a disabled Input's padding does not focus it"
+            );
+        });
+    }
+
+    #[test]
+    fn release_suppresses_press_when_target_becomes_disabled_hidden_non_interactive_or_detached() {
+        use nsh_core::MountItem;
+
+        use crate::gtk_test::{apply, frame, run, surface, view};
+
+        run(|| {
+            let surface = surface();
+            apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: 40,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Create {
+                        id: 50,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 40,
+                        before: None,
+                    },
+                    MountItem::Insert {
+                        parent: 40,
+                        child: 50,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 40,
+                        frame: frame(0.0, 0.0, 200.0, 200.0),
+                    },
+                    MountItem::Frame {
+                        id: 50,
+                        frame: frame(10.0, 10.0, 80.0, 40.0),
+                    },
+                ],
+            );
+            let container = view(&surface, 40);
+            let button = view(&surface, 50);
+
+            assert!(can_release_press(&surface, &button));
+
+            // pointerEvents="box-none" on the pressed container itself remains eligible.
+            button.state_mut().props.pointer_events = PointerEvents::BoxNone;
+            assert!(can_release_press(&surface, &button));
+            button.state_mut().props.pointer_events = PointerEvents::Auto;
+
+            // Disabled blocks release.
+            button.state_mut().props.accessibility.state.disabled = true;
+            assert!(!can_release_press(&surface, &button));
+            button.state_mut().props.accessibility.state.disabled = false;
+
+            // Hidden style or GTK child-visible off on an ancestor blocks release.
+            container.state_mut().style.hidden = true;
+            assert!(!can_release_press(&surface, &button));
+            container.state_mut().style.hidden = false;
+            container.set_child_visible(false);
+            assert!(!can_release_press(&surface, &button));
+            container.set_child_visible(true);
+
+            // pointerEvents="none" on self or "box-only" on ancestor blocks release.
+            button.state_mut().props.pointer_events = PointerEvents::None;
+            assert!(!can_release_press(&surface, &button));
+            button.state_mut().props.pointer_events = PointerEvents::Auto;
+            container.state_mut().props.pointer_events = PointerEvents::BoxOnly;
+            assert!(!can_release_press(&surface, &button));
+            container.state_mut().props.pointer_events = PointerEvents::Auto;
+            assert!(can_release_press(&surface, &button));
+
+            // Detaching before release blocks release.
+            apply(&surface, &[MountItem::Remove { id: 50 }]);
+            assert!(!can_release_press(&surface, &button));
         });
     }
 }

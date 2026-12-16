@@ -566,8 +566,8 @@ fn toplevel_state(native: &gtk::Native) -> Option<gdk::ToplevelState> {
     Some(surface.downcast_ref::<gdk::Toplevel>()?.state())
 }
 
-/// The embedding app set its locale or text size
-/// ([`crate::AppView::set_locale`]): the system's settings are read again,
+/// The embedding app set its appearance, locale or text size
+/// ([`crate::AppView::set_appearance`], [`crate::AppView::set_locale`]): the system's settings are read again,
 /// with the host's over them.
 pub(crate) fn host_environment_changed(surface: &Surface) {
     update(surface, appearance());
@@ -577,7 +577,8 @@ pub(crate) fn host_environment_changed(surface: &Surface) {
 /// current system state (before host overrides).
 fn build_environment(surface: &Surface, appearance: Appearance) -> Environment {
     let mut env: Environment = surface.environment.get();
-    let system = if appearance.dark {
+    // An embedding app's appearance stands in for the system's.
+    let system = if surface.host_dark.get().unwrap_or(appearance.dark) {
         ColorScheme::Dark
     } else {
         ColorScheme::Light
@@ -1454,6 +1455,20 @@ fn dialog_label(text: &str, class: &str, sheet: bool) -> gtk::Label {
         label.set_margin_end(12);
     }
     label
+}
+
+/// The alerts and action sheets shown over `root`, oldest first: they stay
+/// over the app's modals ([`crate::navigation`] raises them with those).
+pub(crate) fn overlays_on(root: &NshView) -> Vec<gtk::Widget> {
+    SYSTEM.with(|system| {
+        system
+            .borrow()
+            .overlays
+            .iter()
+            .filter(|o| &o.root == root)
+            .map(|o| o.widget.clone())
+            .collect()
+    })
 }
 
 /// Native dialog controls own input over this NSH subtree until dismissal.
@@ -2337,6 +2352,7 @@ mod tests {
         let host_override = nsh_core::platform::HostEnvironment {
             locale: Locale::parse("ja-JP"),
             font_scale: Some(1.25),
+            ui_scale: None,
         };
         let mut current = base;
         host_override.apply(&mut current);

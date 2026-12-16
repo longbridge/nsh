@@ -22,6 +22,7 @@ import CoreReactive from "./core-reactive";
 import CoreClearSelection from "./core-clear-selection";
 import CoreSelectAll from "./core-select-all";
 import CoreRef from "./core-ref";
+import CoreLoading from "./core-loading";
 import CoreResource from "./core-resource";
 import CoreReveal from "./core-reveal";
 import CoreGpuView from "./core-gpu-view";
@@ -56,6 +57,7 @@ const cases: Record<string, () => JSX.Element> = {
   "core-clear-selection": CoreClearSelection,
   "core-select-all": CoreSelectAll,
   "core-ref": CoreRef,
+  "core-loading": CoreLoading,
   "core-resource": CoreResource,
   "core-reveal": CoreReveal,
   "core-gpu-view": CoreGpuView,

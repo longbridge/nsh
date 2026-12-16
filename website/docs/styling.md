@@ -578,7 +578,7 @@ These keys and classes carry what native platforms do beyond CSS:
 | Key | Class | What it does |
 |---|---|---|
 | `placeholderColor` | `placeholder:text-*` | An `<Input>`'s placeholder color |
-| `selectionColor` | `selection:bg-*` | The selection highlight of an `<Input>` or a selectable `<Text>` |
+| `selectionColor` | `selection:bg-*` | The selection highlight of an `<Input>` or a selectable `<Text>`: an opaque color is a tint drawn at the opacity of the system's own highlight, a translucent one the highlight as written (`selection:bg-primary/20`) |
 | `tintColor` | `tint-*` | Recolors an `<Image>`'s opaque pixels (template images, icons) |
 | `borderCurve` | | `"continuous"`: corners that ease into the edges, as the system's own (Apple's continuous corners) |
 | `glassEffect` | | Apple's Liquid Glass behind the view on iOS 26 and macOS 26, a matching material on Android 13, the `backdropFilter` elsewhere |

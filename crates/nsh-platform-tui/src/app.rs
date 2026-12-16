@@ -8,7 +8,7 @@ mod dev;
 use std::{
     io,
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, RwLock},
     time::{Duration, Instant},
 };
 
@@ -34,6 +34,32 @@ pub(crate) const OS: nsh_core::platform::Os = if cfg!(target_os = "macos") {
 } else {
     nsh_core::platform::Os::Linux
 };
+
+/// The app's native components ([`set_components`]). Process-wide, as on
+/// the desktop backends: only the host nsh generates for an app's crate
+/// sets it, so in an embedding app it stays `None` and each view holds only
+/// what was registered on it.
+static COMPONENTS: RwLock<Option<fn(&crate::Components)>> = RwLock::new(None);
+
+/// Sets what registers the app's own native components (`nsh.json`
+/// `"rust"`, `#[native_components(tui)]`): every [`AppView`] calls it when
+/// it is made, so the app's elements find them as an embedding app's. It
+/// runs before the code holding the view can register: a name registered
+/// on the view afterwards ([`AppView::register_component`]) replaces the
+/// crate's. The terminal host nsh generates for such an app calls this
+/// before it runs.
+pub fn set_components(register: fn(&crate::Components)) {
+    *COMPONENTS.write().unwrap_or_else(|e| e.into_inner()) = Some(register);
+}
+
+/// Registers the app's native components ([`set_components`]) on
+/// `components`.
+fn register_app_components(components: &crate::Components) {
+    let register = *COMPONENTS.read().unwrap_or_else(|e| e.into_inner());
+    if let Some(register) = register {
+        register(components);
+    }
+}
 
 /// Called from the engine thread to schedule a render on the embedding thread.
 pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
@@ -278,6 +304,7 @@ impl AppView {
         let output = crate::perf::SharedOutput::default();
         output.enabled.set(fps);
         let mut tree = Mounter::default();
+        register_app_components(&tree.components);
         tree.menus.ctrl_for_command = environment.ctrl_for_command;
         tree.images.configure(
             options.capabilities.graphics,
@@ -517,7 +544,9 @@ impl AppView {
         self.options.host.clone()
     }
 
-    /// Registers an embedding app's component for subsequent mounts.
+    /// Registers an embedding app's component for subsequent mounts,
+    /// replacing one of the same name (also the app's crate's,
+    /// [`set_components`]).
     pub fn register_component(
         &mut self,
         name: impl Into<String>,
@@ -527,7 +556,7 @@ impl AppView {
         if nsh_core::platform::is_reserved_component(&name) {
             return Err("component names under nsh/ are reserved".into());
         }
-        self.tree.components.insert(name, factory);
+        self.tree.components.register(&name, factory);
         Ok(())
     }
 
@@ -637,7 +666,16 @@ impl AppView {
             Input::Mouse(mouse) if matches!(mouse.kind, crate::MouseKind::Down(_)) => {
                 Some(nsh_core::platform::InputModality::Pointer)
             }
-            Input::Key { release: false, .. } | Input::KeyRepeat { .. } => {
+            // A shortcut (held with Control, Alt or Super) is no keyboard
+            // input for `focus-visible:`.
+            Input::Key {
+                release: false,
+                modifiers,
+                ..
+            }
+            | Input::KeyRepeat { modifiers, .. }
+                if !modifiers.holds_shortcut() =>
+            {
                 Some(nsh_core::platform::InputModality::Keyboard)
             }
             _ => None,
@@ -761,7 +799,8 @@ impl AppView {
                     tree: &self.tree,
                 };
                 if self.selection.handle(mouse, scene, self.pointer.clicks()) {
-                    self.pointer.cancel(&mut self.tree, Some(&engine.control()));
+                    self.pointer
+                        .cancel_primary(&mut self.tree, Some(&engine.control()));
                     self.keyboard.focus(None, &mut self.tree, &engine.control());
                     self.surface.wake.notify();
                     return Handled::Yes;
@@ -769,57 +808,29 @@ impl AppView {
                 if matches!(mouse.kind, crate::MouseKind::Down(crate::MouseButton::Left)) {
                     self.surface.wake.notify();
                 }
-                self.pointer.mouse_up(
-                    mouse,
-                    &crate::input::PointerContext {
-                        area: self.area,
-                        cells: self.options.cells,
-                        hits: &self.hits,
-                        geometry: &self.geometry,
-                        tree: &mut self.tree,
-                        control: &engine.control(),
-                    },
-                );
+                let mut cx = crate::input::PointerContext {
+                    area: self.area,
+                    cells: self.options.cells,
+                    hits: &self.hits,
+                    geometry: &self.geometry,
+                    tree: &mut self.tree,
+                    control: &engine.control(),
+                };
+                self.pointer.mouse_up(mouse, &cx);
+                self.pointer.aux_click(mouse, &cx);
                 let handled = if matches!(
                     mouse.kind,
                     crate::MouseKind::Down(crate::MouseButton::Right)
                 ) {
-                    self.pointer.context_menu(
-                        mouse,
-                        &mut crate::input::PointerContext {
-                            area: self.area,
-                            cells: self.options.cells,
-                            hits: &self.hits,
-                            geometry: &self.geometry,
-                            tree: &mut self.tree,
-                            control: &engine.control(),
-                        },
-                    )
+                    self.pointer.context_menu(mouse, &mut cx)
                 } else if matches!(mouse.kind, crate::MouseKind::Wheel { .. }) {
-                    let handled = self.keyboard.wheel(
-                        mouse,
-                        self.area,
-                        self.options.cells,
-                        &self.hits,
-                        &mut self.tree,
-                        &self.geometry,
-                    );
+                    let handled = self.keyboard.wheel(mouse, &mut cx);
                     if handled == Handled::Yes {
-                        self.pointer.cancel(&mut self.tree, Some(&engine.control()));
+                        self.pointer.cancel_primary(cx.tree, Some(cx.control));
                     }
                     handled
                 } else {
-                    self.pointer.handle(
-                        mouse,
-                        crate::input::PointerContext {
-                            area: self.area,
-                            cells: self.options.cells,
-                            hits: &self.hits,
-                            geometry: &self.geometry,
-                            tree: &mut self.tree,
-                            control: &engine.control(),
-                        },
-                    )
+                    self.pointer.handle(mouse, cx)
                 };
                 if handled == Handled::Yes {
                     self.surface.wake.notify();
@@ -1170,11 +1181,28 @@ impl AppView {
         self.catch_up_with_focus();
         let command_key = self.options.capabilities.command_key;
         let selecting = self.selection.is_active();
-        // The app's shortcuts and its menus' come first.
+        // Bare Ctrl+C with a non-empty native selection copies before app
+        // shortcuts (such as terminal interrupt), and Escape / Ctrl+G cancels
+        // a page selection while an unselected input holds focus. Other Copy
+        // aliases check explicit app shortcuts first, then copy if unhandled.
+        let editing_field = self.editing_field();
+        let field_selected = editing_field
+            .and_then(|id| self.tree.get(id)?.field.as_ref())
+            .is_some_and(|f| f.model.has_selection());
         if let Some(stroke) = stroke
-            && (self
-                .keyboard
-                .shortcut(&self.tree, stroke, repeat, command_key, &control)
+            && ((field_selected && self.handle_field_copy(stroke, &control))
+                || (!field_selected
+                    && self.selection.pre_shortcut_key(
+                        key,
+                        modifiers,
+                        editing_field.is_some(),
+                        &self.tree,
+                        &self.geometry,
+                        self.clipboard.as_ref(),
+                    ))
+                || self
+                    .keyboard
+                    .shortcut(&self.tree, stroke, repeat, command_key, &control)
                 || self.menu_shortcut(stroke, repeat, false))
         {
             self.surface.wake.notify();
@@ -1209,7 +1237,15 @@ impl AppView {
             }
         }
         let handled = if let Some(stroke) = stroke
-            && (self.handle_field_key(key, stroke, &control)
+            && ((!field_selected
+                && self.selection.copy_key(
+                    key,
+                    modifiers,
+                    &self.tree,
+                    &self.geometry,
+                    self.clipboard.as_ref(),
+                ))
+                || self.handle_field_key(key, stroke, &control)
                 || self.selection.key(
                     key,
                     modifiers,
@@ -1351,6 +1387,45 @@ impl AppView {
         (view.input.as_ref().is_some_and(|config| config.editable)
             && !view.props.accessibility.state.disabled)
             .then_some(id)
+    }
+
+    fn handle_field_copy(
+        &mut self,
+        stroke: nsh_core::keymap::Keystroke,
+        control: &nsh_engine::EngineControl,
+    ) -> bool {
+        // Only bare Ctrl+C preempts app shortcuts (so active selections copy
+        // before terminal interrupt). Explicit bindings like Ctrl+Shift+C on an
+        // embedded PTY still run before native editing copy aliases.
+        let ctrl_c = stroke.key == nsh_core::keymap::Key::Char('c')
+            && stroke.modifiers.ctrl
+            && !stroke.modifiers.alt
+            && !stroke.modifiers.shift
+            && !stroke.modifiers.cmd;
+        if !ctrl_c {
+            return false;
+        }
+        let Some(id) = self.editing_field() else {
+            return false;
+        };
+        let view = self.tree.get_mut(id).unwrap();
+        let config = view.input.as_ref().unwrap();
+        let field = view.field.as_mut().unwrap();
+        if !field.model.has_selection() {
+            return false;
+        }
+        field.edit(
+            crate::key_scheme::EditAction::Copy,
+            false,
+            crate::text_input::EditContext {
+                config,
+                kill: &mut self.kill,
+                clipboard: self.clipboard.as_ref(),
+                id,
+                control,
+            },
+        );
+        true
     }
 
     fn handle_field_key(

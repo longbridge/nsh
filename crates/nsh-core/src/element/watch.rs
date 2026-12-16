@@ -43,7 +43,7 @@ use std::{cell::Cell, rc::Rc};
 
 use crate::{
     Measurement, NodeId,
-    element::{ElementRef, events::ScrollEvent},
+    element::{ElementRef, Signal, element_ref::RefTarget, events::ScrollEvent},
     geometry::{Points, Size},
 };
 
@@ -116,6 +116,13 @@ pub(crate) struct MeasureWatch {
     pub(crate) last: Option<(Measurement, Size<Points>)>,
 }
 
+/// The resolved layout direction of the node carrying an element ref.
+pub(crate) struct DirectionWatch {
+    pub(crate) id: u32,
+    pub(crate) target: RefTarget,
+    pub(crate) rtl: Signal<Option<bool>>,
+}
+
 /// The views' watches, oldest first.
 #[derive(Default)]
 pub(crate) struct Watches {
@@ -124,6 +131,8 @@ pub(crate) struct Watches {
     pub(crate) orders: Vec<Order>,
     pub(crate) focus: Vec<FocusWatch>,
     pub(crate) measures: Vec<MeasureWatch>,
+    pub(crate) directions: Vec<DirectionWatch>,
+    pub(crate) directions_dirty: bool,
 }
 
 impl Watches {
@@ -233,6 +242,14 @@ impl Watches {
     pub(crate) fn remove_measure(&mut self, id: u32) -> Option<MeasureWatch> {
         let i = self.measures.iter().position(|w| w.id == id)?;
         Some(self.measures.remove(i))
+    }
+
+    pub(crate) fn add_direction(&mut self, target: RefTarget, rtl: Signal<Option<bool>>) -> u32 {
+        let id = self.next;
+        self.next += 1;
+        self.directions.push(DirectionWatch { id, target, rtl });
+        self.directions_dirty = true;
+        id
     }
 }
 

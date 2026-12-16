@@ -65,8 +65,8 @@ use std::{
 };
 
 use nsh_core::{
-    Bounds, Command, Cursor, EventKind, EventPayload, NativeProps, NodeId, PayloadValue, Points,
-    Size, geometry::Point,
+    Bounds, Command, Cursor, EventKind, EventPayload, FocusDirection, NativeProps, NodeId,
+    PayloadValue, Points, Size, geometry::Point,
 };
 use nsh_engine::{Access, EngineControl};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -80,8 +80,9 @@ use windows::{
                 CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, RGN_AND, SetWindowRgn,
             },
         },
+        UI::Input::KeyboardAndMouse::{GetFocus, SetFocus},
         UI::WindowsAndMessaging::{
-            GWL_STYLE, GetWindowLongPtrW, HWND_TOP, SW_HIDE, SWP_NOACTIVATE, SWP_NOZORDER,
+            GWL_STYLE, GetWindowLongPtrW, HWND_TOP, IsChild, SW_HIDE, SWP_NOACTIVATE, SWP_NOZORDER,
             SWP_SHOWWINDOW, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_CHILD,
             WS_CLIPSIBLINGS, WS_POPUP,
         },
@@ -250,6 +251,26 @@ pub trait NativeComponent {
         let _ = (x, y);
         None
     }
+
+    /// NSH's keyboard focus came to the component's view, a Tab stop when
+    /// its element is `focusable` (components are not stops by default):
+    /// Tab reached it ([`FocusDirection::Forward`]), Shift + Tab
+    /// ([`FocusDirection::Backward`]), or `ref.focus()` or a press
+    /// ([`FocusDirection::Programmatic`]). A component with a window of its
+    /// own ([`Self::window`]) gives the matching control in it the focus
+    /// (`SetFocus`), as WinUI's `NavigateFocus` does for an island, and
+    /// returns true; keys then go to that window, so the component moves
+    /// on with [`ComponentContext::focus_next`] when Tab leaves its last
+    /// control. By default it takes none: keys go to its view's handlers.
+    fn focus(&mut self, direction: FocusDirection) -> bool {
+        let _ = direction;
+        false
+    }
+
+    /// NSH's keyboard focus left the component's view. If its window still
+    /// has the focus, nsh gives it back to the window the view is in after
+    /// this returns.
+    fn blur(&mut self) {}
 }
 
 /// What a pointer did ([`Pointer::kind`]).
@@ -376,6 +397,36 @@ impl ComponentContext {
     pub fn set_size(&self, width: f32, height: f32) {
         self.control
             .set_component_size(self.id, Size::new(Points(width), Points(height)));
+    }
+
+    /// Moves NSH's keyboard focus to the stop after the component's view,
+    /// as Tab from it would (from any thread): the component's own window
+    /// calls it when Tab leaves its last control, as a WinUI island raises
+    /// `TakeFocusRequested`. The focus wraps around to the first stop.
+    pub fn focus_next(&self) {
+        self.move_focus(false);
+    }
+
+    /// Moves NSH's keyboard focus to the stop before the component's view,
+    /// as Shift + Tab from it would: Shift + Tab left its first control.
+    pub fn focus_previous(&self) {
+        self.move_focus(true);
+    }
+
+    fn move_focus(&self, back: bool) {
+        let (key, id) = (self.surface, self.id);
+        self.ui.invoke(move || {
+            if let Some(surface) = Surface::by_key(key)
+                && let Some(view) = surface.view(id)
+            {
+                // Outside the window's own events the input root is the
+                // surface's: Tab moves among the stops of the window the
+                // view is in, as it does from a key in it.
+                let window = crate::app_window::window_of(&surface, &view);
+                let _root = crate::app_window::enter(&surface, window);
+                crate::input::tab_from(&surface, Some(&view), back);
+            }
+        });
     }
 
     /// What the component draws changed: the window draws again (from any
@@ -971,6 +1022,41 @@ impl ComponentItem {
 }
 
 impl Hosted for ComponentItem {
+    fn focus(&self, direction: FocusDirection) -> bool {
+        let Ok(mut slot) = self.component.try_borrow_mut() else {
+            return false;
+        };
+        let Some(mut component) = slot.take() else {
+            return false;
+        };
+        drop(slot);
+        let took = component.focus(direction);
+        *self.component.borrow_mut() = Some(component);
+        took
+    }
+
+    fn blur(&self) {
+        if let Ok(mut slot) = self.component.try_borrow_mut()
+            && let Some(mut component) = slot.take()
+        {
+            drop(slot);
+            component.blur();
+            *self.component.borrow_mut() = Some(component);
+        }
+        // Keys come back to the window the view is in, as when Tab leaves
+        // a web view's page: a field focused next is windowless.
+        let (Some(own), Some(parent)) = (self.window.get(), self.parent.get()) else {
+            return;
+        };
+        // SAFETY: plain calls on this thread's windows.
+        unsafe {
+            let focus = GetFocus();
+            if !focus.is_invalid() && (focus == own || IsChild(own, focus).as_bool()) {
+                let _ = SetFocus(Some(parent));
+            }
+        }
+    }
+
     fn draw(&self, cx: &mut DrawCx<'_>, size: (f32, f32)) {
         let Ok(component) = self.component.try_borrow() else {
             return;
@@ -1710,6 +1796,37 @@ mod tests {
         let _running = busy.component.borrow_mut();
         assert!(!busy.hit(12.0, 12.0, (100.0, 100.0)));
         assert!(!busy.pointer(&event(crate::input::PointerKind::Down, 12.0)));
+    }
+
+    #[test]
+    fn components_hear_the_keyboard_focus() {
+        struct Plain;
+        impl NativeComponent for Plain {
+            fn set_prop(&mut self, _: &str, _: Option<&JsonValue>) {}
+        }
+        /// Takes the focus and records what it heard.
+        struct Field(Rc<RefCell<Vec<Option<FocusDirection>>>>);
+        impl NativeComponent for Field {
+            fn set_prop(&mut self, _: &str, _: Option<&JsonValue>) {}
+            fn focus(&mut self, direction: FocusDirection) -> bool {
+                self.0.borrow_mut().push(Some(direction));
+                true
+            }
+            fn blur(&mut self) {
+                self.0.borrow_mut().push(None);
+            }
+        }
+        // By default a component declines it.
+        assert!(!item(Some(Box::new(Plain))).focus(FocusDirection::Forward));
+        item(Some(Box::new(Plain))).blur();
+        let heard = Rc::new(RefCell::new(Vec::new()));
+        let it = item(Some(Box::new(Field(heard.clone()))));
+        assert!(it.focus(FocusDirection::Backward));
+        it.blur();
+        assert_eq!(*heard.borrow(), [Some(FocusDirection::Backward), None]);
+        // Not while its own code runs.
+        let _running = it.component.borrow_mut();
+        assert!(!it.focus(FocusDirection::Forward));
     }
 
     #[test]

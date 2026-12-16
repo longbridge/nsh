@@ -178,8 +178,10 @@
   `TextColors`); on Android the `TEXT` item carries the text's one color (`uniform_color`) and `TextBox.recolor`
   runs a `ValueAnimator` on the view's transition (reduced motion: animators off, at once).
   Infinite style keyframes on Android views pause while the view, an ancestor, or its window is hidden, and
-  resume from the held position when shown again. Finite keyframes keep their timing, and scroll clipping
-  does not pause a keyframe.
+  resume from the held position when shown again. They pause out of sight too (the view's parent not shown or
+  wholly off screen, as a scroll view clips it: `Mounter.inSight`) at the frame they reached, and play on from it
+  before the frame they come into sight in (`Mounter.heldKeyframes`, the held looks' pre-draw listener): hwui draws a
+  window frame for any view invalidated, seen or not. Finite keyframes keep their timing.
 - **Web**: animated values run in Rust as elsewhere; layout animations, transitions, keyframes and screen transitions
   are Web Animations and CSS made to match the Linux backend (`web.md` "Animation"); a text's color is a CSS
   transition of its element's `color`, which its runs inherit.
@@ -190,8 +192,19 @@
   highest rate; `None` as soon as one runs uncapped; a composite asks for the highest of its steps while it runs),
   `transition::Live::frame_rate` a view's keyframes while they run alone. Platforms that can lower their frame rate
   honor it while nothing else wants frames (macOS: `macos.md` "Frames"; iOS: the graph's display link and Core
-  Animation's keyframes; Android: `Native.tick` skips intermediate `Choreographer` frames without touching views);
+  Animation's keyframes; Android: `Native.tick` skips intermediate `Choreographer` frames without touching views, and
+  a style keyframe animation's `ValueAnimator` sets its view once a period of the animation clock, `Mounter.keyframes`);
   the others run at the screen's rate.
+
+## Page transitions
+
+A page comes and goes with its `animation`. `"shared"` is a fade around the page's shared elements (heroes):
+`core/shared.rs` pairs each one keyed in the commit that pushes the page on top with `shared_source` on the page
+below, noted as leaving without leaving, and on the pop that source with the leaving hero, as same-commit pairs
+(`pair_heroes`). The backends only fade the page. The pages hear `onTransitionStart` / `onTransitionEnd` /
+`onGestureCancel` (payload `navigation::transition_payload`) from the backend that runs the motion: `Nav::start` /
+`end` on the desktops, `moveScreens` on the web, `StackBox` on Android, the navigation delegate's `willShow` and its
+coordinator on iOS; a change at once sends start and end together.
 
 ## Pointer-driven motion follows the pointer
 

@@ -68,7 +68,11 @@ unsafe impl r::Host for Host {
         }
     }
     fn same(self, a: &Value, b: &Value) -> bool {
-        invoke(32, a.0, b.0, 0, 0.0) != 0.0
+        if a.0 < 4 || b.0 < 4 {
+            a.0 == b.0
+        } else {
+            invoke(32, a.0, b.0, 0, 0.0) != 0.0
+        }
     }
     fn truthy(self, value: &Value) -> bool {
         value.truthy()
@@ -219,6 +223,33 @@ impl Runtime {
     }
     pub(super) fn dispose(&self, owner: u32) {
         r::dispose_owner(self.host(), owner);
+    }
+    pub(super) fn read_direct(&self, id: u32, generation: u32) -> Result<Value, PropError> {
+        let h = self.host();
+        if !unsafe { h.graph() }.live(id, generation, u32::MAX) {
+            return Err(PropError("the reactive owner was disposed".into()));
+        }
+        let value = r::read(h, id);
+        if let Some(error) = unsafe { h.graph() }.data.error.take() {
+            return Err(PropError(error));
+        }
+        Ok(value)
+    }
+    pub(super) fn write_direct(
+        &self,
+        id: u32,
+        generation: u32,
+        value: Value,
+    ) -> Result<(), PropError> {
+        let h = self.host();
+        if !unsafe { h.graph() }.live(id, generation, u32::MAX) {
+            return Err(PropError("the reactive owner was disposed".into()));
+        }
+        r::write(h, id, value);
+        if let Some(error) = unsafe { h.graph() }.data.error.take() {
+            return Err(PropError(error));
+        }
+        Ok(())
     }
     pub(super) fn call(&self, op: u32, args: &Value) -> Result<Value, PropError> {
         let h = self.host();

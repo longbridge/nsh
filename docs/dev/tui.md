@@ -136,6 +136,12 @@ the HUD when it is part of an app frame. An uninstrumented transport displays `-
 terminal phase history includes every app frame. The budget and baseline are in [Performance](performance.md#terminal-frame-budget).
 Changes to terminal rendering, input or layout include before / after benchmark numbers and trace counts.
 
+To check a small change in scroll time, build both revisions in release mode and run
+`bench_terminal_scroll` in pairs on the same machine. Run each revision first in half the pairs
+to limit the effect of run order. For each workload, record the apply + draw median and p95 from
+each run. Report the median and range of each metric across runs, along with the number of pairs
+and any runs that missed the frame budget.
+
 For a full-terminal embedder, enable `AppOptions::fps` or call `AppView::set_fps_monitor(bool)`, wrap the
 writer with `view.measure_writer(writer)` and the backend with `view.measure_backend(backend)`, then draw with
 `view.draw_terminal(&mut terminal)` (as `run_app` does). The adapters remain pass-through while the monitor is
@@ -296,9 +302,12 @@ compared side by side with the others. Its layout and colors' meanings are the g
   `mount.rs` applies a whole batch before callbacks, drawing or input can observe it. Replacing or stopping an
   app drops its engine and inbox, so messages from the previous app cannot reach the next one.
 - **One retained view per node.** `view.rs` stores tree links, point frames, styles, props, events and laid-out
-  text, indexed by node id. `render.rs` walks children in paint order, propagating clipping, visibility, opacity
-  and pointer policy, and paints each view's fill, borders, text and content into the buffer Cell by Cell,
-  keeping every Cell's resolved colors so translucent layers blend (Drawing below).
+  text. Component ids keep increasing across replacements. `mount.rs` keeps boxed views in the core's
+  `IdTable` for direct lookup and traversal in id order. `Remove` detaches a view for reinsertion.
+  `Delete` drops the view and lets the table reclaim empty pages. `render.rs` walks children in paint order,
+  propagating clipping, visibility, opacity and pointer policy, and paints each view's fill, borders, text and
+  content into the buffer Cell by Cell, keeping every Cell's resolved colors so translucent layers blend
+  (Drawing below).
 - **Input belongs to the embedder.** `Input` is independent of a terminal backend. Mouse positions are absolute
   terminal Cells; `handle` localizes them against the last rendered area, follows the painted hit regions and
   uses the core's `input::Press` to deliver PressDown, PressUp and Press. Releasing outside the area cancels the
@@ -327,8 +336,10 @@ placeholders (`TERM` naming kitty or Ghostty, `TERM_PROGRAM=ghostty`, `KITTY_WIN
 pass the query through: they get half blocks. Without a `CSI 16 t` answer the Cell's pixels come from the window's
 size (`TIOCGWINSZ`), else they are guessed from the Cell's proportion. Embedding defaults to bounded limits; the Development host explicitly selects standalone limits.
 `register_component` creates per-node widgets with ordered property updates, commands and buffer rendering;
-reserved `nsh/` names are rejected. Native component input, sizing and richer context belong to the native
-component ticket. The Release runner is a separate slice.
+reserved `nsh/` names are rejected. The view's registry is a `Components`: an app's crate registers into it with
+`#[native_components(tui)]`, whose entry the generated `tui-host` passes to `set_components`, and `AppView::new` calls
+that before the code holding the view can register, so a name registered on the view afterwards replaces the crate's.
+Native component input, sizing and richer context belong to the native component ticket. The Release runner is a separate slice.
 
 The surface reports the Terminal idiom (`Idiom::Terminal`, `platform.idiom` `"terminal"`) and the machine's
 operating system (macOS, Windows or Linux), as the desktop development hosts report theirs, so `fs/promises` and
@@ -804,7 +815,13 @@ scroll, to the content endpoints for Home/End. Page selection uses the next comp
 never presses an off-screen control. These user-driven offsets keep the applied count unchanged; only core
 ScrollBy and ScrollTo increment it.
 
-Each wheel step moves three rows vertically, or six columns horizontally (three columns times two). Shift sends
+The nearest enabled `onWheel` on the hit path receives raw notches as `WheelDelta::Lines`, with the
+pointer at the center of its Cell. The painter records each view's index in the frame's geometry.
+If the listener has no matching entry in this frame, the wheel falls through to native scrolling.
+The core's `input::wheel_listener` and `input::wheel_along` decide whether the listener takes the wheel.
+A listener on or around a Scroll observes the event and lets the Scroll move.
+
+Each native scroll step moves three rows vertically, or six columns horizontally (three columns times two). Shift sends
 vertical wheel steps horizontally. The core's
 `input::scroll_target` selects the innermost Scroll under the pointer that can move; at an edge the same-axis
 parent can take the event. This search stays inside the newest modal. A vertical wheel uses a horizontal view

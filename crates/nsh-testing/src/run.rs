@@ -820,6 +820,7 @@ impl Session {
                 reserved_regions: nsh_core::platform::ReservedRegions::new(
                     launch.reserved_regions.iter().flatten().copied(),
                 ),
+                keyboard_height: launch.keyboard_height.unwrap_or_default(),
                 color_scheme: launch.color_scheme.unwrap_or_default().into(),
                 locale: locale.unwrap_or(Locale::EN_US),
                 // The locale's (it alone as the languages, its region's
@@ -827,6 +828,7 @@ impl Session {
                 locale_settings: LocaleSettings::of(locale.unwrap_or(Locale::EN_US)),
                 reduce_motion: launch.reduced_motion.unwrap_or(false),
                 font_scale: launch.font_scale.unwrap_or(1.0) as f32,
+                ui_scale: launch.ui_scale.unwrap_or(1.0) as f32,
                 os: match platform {
                     Platform::Ios => Os::Ios,
                     Platform::Android => Os::Android,
@@ -939,6 +941,7 @@ impl Session {
         // text size setting would change the layout from machine to machine.
         let attached = self.run.target.as_ref().is_some_and(|t| t.attached);
         environment.font_scale = (!attached).then(|| launch.font_scale.unwrap_or(1.0));
+        environment.ui_scale = launch.ui_scale;
         environment.safe_area = launch.safe_area.map(|safe_area| {
             [
                 safe_area.top.0,
@@ -1140,6 +1143,12 @@ fn check_launch(entry: &str, launch: &Launch, target: Option<&HostTarget>) -> Re
             "the device reports the regions it reserves: run the test without --target",
         );
     }
+    if launch.keyboard_height.is_some_and(|height| height.0 != 0.0) {
+        return unsupported(
+            "keyboardHeight",
+            "the device shows its own software keyboard: run the test without --target",
+        );
+    }
     let Some(target) = target else {
         return Ok(());
     };
@@ -1159,6 +1168,7 @@ fn check_launch(entry: &str, launch: &Launch, target: Option<&HostTarget>) -> Re
             ),
             ("reducedMotion", launch.reduced_motion.is_some()),
             ("fontScale", launch.font_scale.is_some()),
+            ("uiScale", launch.ui_scale.is_some()),
             ("platform", launch.platform.is_some()),
             ("clock", launch.clock.is_some()),
             ("host.params", !launch.host.params().is_empty()),
@@ -1556,12 +1566,14 @@ mod tests {
             height: None,
             safe_area: None,
             reserved_regions: None,
+            keyboard_height: None,
             clipboard: None,
             color_scheme: None,
             locale: None,
             locale_settings: Default::default(),
             reduced_motion: None,
             font_scale: None,
+            ui_scale: None,
             platform: None,
             clock: None,
             host: nsh_engine::HostChannel::new(),
@@ -1637,6 +1649,20 @@ mod tests {
             "{error}"
         );
         assert_eq!(code_of(&error), Some(UNSUPPORTED));
+
+        // The software keyboard: the device shows its own, the test's is
+        // headless only. A height of 0 asks for none, which a device has.
+        let mut typing = launch();
+        typing.keyboard_height = Some(Points(336.0));
+        let error = check(&typing, &ios).unwrap_err();
+        assert!(
+            error.contains("`keyboardHeight` is unsupported on --target ios"),
+            "{error}"
+        );
+        assert_eq!(code_of(&error), Some(UNSUPPORTED));
+        let mut no_keyboard = launch();
+        no_keyboard.keyboard_height = Some(Points(0.0));
+        assert_eq!(check(&no_keyboard, &ios), Ok(()));
 
         // A size: a desktop's window takes it, a device's screen does not.
         let mut sized = launch();

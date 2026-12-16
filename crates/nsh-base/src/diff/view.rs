@@ -17,7 +17,7 @@ use nsh_core::{
 use super::{
     DiffAnnotation, DiffExpand, DiffIndicators, DiffLayout, DiffSeparator, DiffSide, DiffViewPart,
     DiffViewProps,
-    controller::{Dv, RowCell, Span, Tint},
+    controller::{Dv, Look, RowCell, Span, Tint},
     geometry,
     layout::Row,
     review::HoverPart,
@@ -84,13 +84,12 @@ pub(crate) fn render(dv: Dv) -> impl IntoElement {
         let dv = dv.clone();
         move || dv.rows_height()
     };
-    let spacer_dv = dv.clone();
     let rows = visible_rows(dv.clone());
     let split_dv = dv.clone();
     let unified_dv = dv.clone();
-    view()
-        .relative()
-        .overflow_hidden()
+    // The component ref must name the vertical scroller for floating scroll-edge controls.
+    scroll()
+        .element_ref(&dv.vscroll)
         .text_color(move || theme().foreground)
         // The app's own font: the core grows it by the user's text size, as the
         // controller's `drawn_font` measures it.
@@ -99,80 +98,65 @@ pub(crate) fn render(dv: Dv) -> impl IntoElement {
         .line_height(move || {
             nsh_core::LineHeight::from(crate::terminal::row_height(props.line_height.get()))
         })
-        // The one child in the flow gives the view the height of its rows
-        // (and the content inset around them) when the app gives it none,
-        // up to its `max-h-*`, as a multiline `Input` grows. The scroll
-        // fills the view, so any height the app gives (`h-*`, `flex-1`,
-        // stretching in a row) sizes it as before.
-        .child(view().w(px(0.0)).flex_shrink_0().h(move || {
-            let inset = super::controller::clamp_inset(props.content_inset.get());
-            Length::from(inset.top + spacer_dv.rows_height() + inset.bottom)
-        }))
+        .on_scroll(move |e: &ScrollEvent| {
+            let y = e.offset.y;
+            scroll_dv.content_scroll_y.set(y);
+            scroll_dv.viewport.set(e.size);
+            // Lines scrolled into view far past the parse are guessed.
+            scroll_dv.schedule_highlight();
+            scroll_dv.scrolled_to(y);
+            scroll_dv.jump_pending();
+        })
+        .on_layout(move |b: &Bounds<Points>| {
+            layout_dv.viewport.set(b.size);
+            layout_dv.jump_pending();
+        })
         .child(
-            scroll()
-                .element_ref(&dv.vscroll)
-                .absolute()
-                .inset_0()
-                .on_scroll(move |e: &ScrollEvent| {
-                    let y = e.offset.y;
-                    scroll_dv.content_scroll_y.set(y);
-                    scroll_dv.viewport.set(e.size);
-                    // Lines scrolled into view far past the parse are guessed.
-                    scroll_dv.schedule_highlight();
-                    scroll_dv.scrolled_to(y);
-                    scroll_dv.jump_pending();
-                })
-                .on_layout(move |b: &Bounds<Points>| {
-                    layout_dv.viewport.set(b.size);
-                    layout_dv.jump_pending();
-                })
+            view()
+                .flex_shrink_0()
+                .h(move || super::controller::clamp_inset(props.content_inset.get()).top),
+        )
+        .child(
+            view()
+                .relative()
+                .flex_shrink_0()
+                .ml(move || super::controller::clamp_inset(props.content_inset.get()).left)
+                .mr(move || super::controller::clamp_inset(props.content_inset.get()).right)
+                .h(move || Length::from(height()))
                 .child(
-                    view()
-                        .flex_shrink_0()
-                        .h(move || super::controller::clamp_inset(props.content_inset.get()).top),
-                )
-                .child(
-                    view()
-                        .relative()
-                        .flex_shrink_0()
-                        .ml(move || super::controller::clamp_inset(props.content_inset.get()).left)
-                        .mr(move || super::controller::clamp_inset(props.content_inset.get()).right)
-                        .h(move || Length::from(height()))
-                        .child(
-                            when(
-                                move || props.layout.get() == DiffLayout::Split,
-                                move || {
-                                    view()
-                                        .absolute()
-                                        .inset_0()
-                                        .flex_row()
-                                        .child(
-                                            side(split_dv.clone(), Column::Old, rows)
-                                                .border_r_1()
-                                                .border_color(move || theme().border),
-                                        )
-                                        .child(side(split_dv.clone(), Column::New, rows))
-                                },
-                            )
-                            .otherwise(move || {
-                                view().absolute().inset_0().flex_row().child(side(
-                                    unified_dv.clone(),
-                                    Column::Both,
-                                    rows,
-                                ))
-                            }),
-                        )
-                        .child(separators(dv.clone(), rows))
-                        .child(super::files::headers(dv.clone(), rows))
-                        .child(hunk_actions(dv.clone(), rows))
-                        .child(annotations(dv.clone()))
-                        .child(add_controls(dv.clone())),
-                )
-                .child(
-                    view().flex_shrink_0().h(move || {
-                        super::controller::clamp_inset(props.content_inset.get()).bottom
+                    when(
+                        move || props.layout.get() == DiffLayout::Split,
+                        move || {
+                            view()
+                                .absolute()
+                                .inset_0()
+                                .flex_row()
+                                .child(
+                                    side(split_dv.clone(), Column::Old, rows)
+                                        .border_r_1()
+                                        .border_color(move || theme().border),
+                                )
+                                .child(side(split_dv.clone(), Column::New, rows))
+                        },
+                    )
+                    .otherwise(move || {
+                        view().absolute().inset_0().flex_row().child(side(
+                            unified_dv.clone(),
+                            Column::Both,
+                            rows,
+                        ))
                     }),
-                ),
+                )
+                .child(separators(dv.clone(), rows))
+                .child(super::files::headers(dv.clone(), rows))
+                .child(hunk_actions(dv.clone(), rows))
+                .child(annotations(dv.clone()))
+                .child(add_controls(dv.clone())),
+        )
+        .child(
+            view()
+                .flex_shrink_0()
+                .h(move || super::controller::clamp_inset(props.content_inset.get()).bottom),
         )
 }
 
@@ -204,31 +188,14 @@ fn side(dv: Dv, column: Column, rows: Memo<Vec<usize>>) -> View {
     .child(content(dv, column, rows))
 }
 
-/// What a row shows in `column`: its cell, `None` for a separator.
-fn row_cell(dv: &Dv, row: usize, column: Column) -> Option<(RowCell, Option<usize>)> {
-    let inline = dv.props.inline.get();
-    let (old, new) = dv.st.borrow_mut().cells(row, inline)?;
-    Some(match column {
-        Column::Old => (old, None),
-        Column::New => (new, None),
-        Column::Both => {
-            let old_number = old.number;
-            if new.kind == Tint::Filler {
-                (old, old_number)
-            } else {
-                (new, old_number)
-            }
-        }
-    })
-}
-
 /// A cell's row, kept up to date.
-fn cell_memo(dv: &Dv, row: usize, column: Column) -> Memo<Option<(RowCell, Option<usize>)>> {
+fn cell_memo(dv: &Dv, row: usize, column: Column) -> Memo<Option<RowCell>> {
     let dv = dv.clone();
     computed(move || {
         dv.rev.get();
         dv.hl_rev.get();
-        row_cell(&dv, row, column)
+        let inline = dv.props.inline.get();
+        dv.st.borrow_mut().cell(row, column.side(), inline)
     })
 }
 
@@ -368,7 +335,7 @@ fn row_place(dv: &Dv, row: usize, column: Column, part: HoverPart) -> View {
 }
 
 /// The tint of selected lines over row `row` of `column`, while they are.
-fn selected_tint(dv: &Dv, row: usize, column: Column) -> impl IntoElement {
+fn selected_tint(dv: &Dv, row: usize, column: Column) -> impl IntoElement + use<> {
     let props = dv.props;
     let selected = {
         let dv = dv.clone();
@@ -401,7 +368,19 @@ fn gutter_row(
     sign_width: impl Fn() -> Points + Clone + 'static,
 ) -> impl IntoElement {
     let props = dv.props;
-    let cell = cell_memo(&dv, row, column);
+    let gutter_cell = {
+        let dv = dv.clone();
+        computed(move || {
+            dv.rev.get();
+            let [old, new] = dv.st.borrow().gutter_cells(row)?;
+            Some(match column {
+                Column::Old => (old, None),
+                Column::New => (new, None),
+                Column::Both if new.0 == Tint::Filler => (old, old.1),
+                Column::Both => (new, old.1),
+            })
+        })
+    };
     // A stable view per row: `each` keeps it while the row stays in view,
     // whatever the row shows.
     let place = row_place(&dv, row, column, HoverPart::Gutter);
@@ -409,8 +388,7 @@ fn gutter_row(
     let press_dv = dv.clone();
     place
         .child(dynamic(move || {
-            let (cell, old_number) = cell.get()?;
-            let tint = cell.kind;
+            let ((tint, number), old_number) = gutter_cell.get()?;
             let mut el = view()
                 .absolute()
                 .inset_0()
@@ -419,8 +397,8 @@ fn gutter_row(
             // text is ambiguous when an old and a new line share it.
             let named = match (column, tint) {
                 (_, Tint::Filler) => None,
-                (Column::Old, _) | (Column::Both, Tint::Deleted) => Some(("old", cell.number)),
-                _ => Some(("new", cell.number)),
+                (Column::Old, _) | (Column::Both, Tint::Deleted) => Some(("old", number)),
+                _ => Some(("new", number)),
             };
             if let Some((side, Some(number))) = named {
                 el = el.test_id(&format!("diff-line:{side}:{number}"));
@@ -437,12 +415,12 @@ fn gutter_row(
                 .items_center();
             if props.line_numbers.get() {
                 let numbers: Vec<Option<usize>> = match column {
-                    Column::Old | Column::New => vec![cell.number],
+                    Column::Old | Column::New => vec![number],
                     Column::Both => {
                         let (old, new) = match tint {
-                            Tint::Deleted => (cell.number, None),
-                            Tint::Added => (None, cell.number),
-                            _ => (old_number, cell.number),
+                            Tint::Deleted => (number, None),
+                            Tint::Added => (None, number),
+                            _ => (old_number, number),
                         };
                         vec![old, new]
                     }
@@ -455,6 +433,7 @@ fn gutter_row(
                 for (number, side) in numbers.into_iter().zip(sides) {
                     let label = number.map(|n| n.to_string()).unwrap_or_default();
                     let pressed = number.and(side).map(|side| (press_dv.clone(), side));
+                    let number_width = number_width.clone();
                     let mut list = vec![DiffViewPart::LineNumber];
                     match tint {
                         Tint::Added => list.push(DiffViewPart::LineNumberAdded),
@@ -463,7 +442,7 @@ fn gutter_row(
                     }
                     first = first.child(parts(
                         text(label)
-                            .w(Length::from(number_width()))
+                            .w(move || Length::from(number_width()))
                             .ml(px(PAD))
                             .text_right()
                             .text_color(move || theme().muted_foreground)
@@ -486,9 +465,10 @@ fn gutter_row(
                     Tint::Deleted => ("−", Some(DiffViewPart::IndicatorDeleted)),
                     _ => ("", None),
                 };
+                let sign_width = sign_width.clone();
                 let sign = text(sign)
                     .ml(px(PAD))
-                    .w(Length::from(sign_width()))
+                    .w(move || Length::from(sign_width()))
                     .text_color(move || match tint {
                         Tint::Added => ADDED,
                         Tint::Deleted => DELETED,
@@ -562,6 +542,13 @@ fn content(dv: Dv, column: Column, rows: Memo<Vec<usize>>) -> impl IntoElement {
         let dv = dv.clone();
         move || dv.rows_height()
     };
+    let columns = {
+        let dv = dv.clone();
+        computed(move || {
+            dv.rev.get();
+            dv.st.borrow().wrap_columns
+        })
+    };
     let lh = line_height(&dv);
     let (scrolled, laid_out) = (dv.clone(), dv.clone());
     let mut el = scroll().horizontal().flex_1();
@@ -597,7 +584,7 @@ fn content(dv: Dv, column: Column, rows: Memo<Vec<usize>>) -> impl IntoElement {
         .child(each(
             rows,
             |row: &usize| *row,
-            move |row, _| line_row(dv.clone(), row.get_untracked(), column, lh.clone()),
+            move |row, _| line_row(dv.clone(), row.get_untracked(), column, columns, lh.clone()),
         )),
     )
 }
@@ -606,17 +593,18 @@ fn line_row(
     dv: Dv,
     row: usize,
     column: Column,
+    columns: Memo<Option<usize>>,
     lh: impl Fn() -> Points + Clone + 'static,
 ) -> impl IntoElement {
     let props = dv.props;
     let cell = cell_memo(&dv, row, column);
     let place = row_place(&dv, row, column, HoverPart::Text);
     let tint_el = selected_tint(&dv, row, column);
-    let wrap = dv.clone();
     place
         .child(dynamic(move || {
-            let (cell, _) = cell.get()?;
+            let cell = cell.get()?;
             let tint = cell.kind;
+            let line_look = cell.line;
             let mut list = vec![DiffViewPart::Line];
             match tint {
                 Tint::Added => list.push(DiffViewPart::LineAdded),
@@ -624,11 +612,9 @@ fn line_row(
                 Tint::Filler => list.push(DiffViewPart::Filler),
                 Tint::Context => {}
             }
-            // The columns lines wrap at change with the box's width (`rev`),
-            // the cell staying as it was.
-            wrap.rev.get();
-            let wrapped = wrap.st.borrow().wrap_columns.is_some();
-            let lines = match wrap.st.borrow().wrap_columns {
+            let columns = columns.get();
+            let wrapped = columns.is_some();
+            let lines = match columns {
                 Some(columns) => {
                     let joined: String = cell.spans.iter().map(|s| s.text.as_str()).collect();
                     let starts = geometry::wrap_starts(&joined, columns);
@@ -645,13 +631,24 @@ fn line_row(
                 list,
             );
             if tint != Tint::Filler && props.select_line_on_press.get() {
-                let dv = wrap.clone();
+                let dv = dv.clone();
                 let side = column.side().unwrap_or(if tint == Tint::Deleted {
                     DiffSide::Old
                 } else {
                     DiffSide::New
                 });
                 el = el.on_press(move || dv.number_press(row, side));
+            }
+            // The app's decorations' look of the row, over its tint and
+            // under its text.
+            if !line_look.is_empty() {
+                el = el.child(look(
+                    view()
+                        .absolute()
+                        .inset_0()
+                        .pointer_events(PointerEvents::None),
+                    line_look,
+                ));
             }
             for (index, spans) in lines.into_iter().enumerate() {
                 let spans = spans
@@ -704,9 +701,45 @@ fn span_view(props: DiffViewProps, span: Span, tint: Tint) -> AnyElement {
             Tint::Deleted => (DELETED, DiffViewPart::WordDeleted),
             _ => (ADDED, DiffViewPart::WordAdded),
         };
-        el = part(el.bg(color.opacity(0.3)), props, which);
+        el = el.bg(color.opacity(0.3));
+        if span.look.is_empty() {
+            el = part(el, props, which);
+        } else {
+            // The word's part, then the app's decorations over it.
+            let Look { class, style } = span.look;
+            el = el
+                .app_class(move || {
+                    props.classes.with(|c| {
+                        let joined: Vec<&str> = c
+                            .get(which)
+                            .map(|s| s.as_str())
+                            .into_iter()
+                            .chain(class.as_deref())
+                            .collect();
+                        (!joined.is_empty()).then(|| SharedString::from(joined.join(" ")))
+                    })
+                })
+                .inline_style(move || {
+                    props
+                        .styles
+                        .with(|s| merge_styles(s.get(which).into_iter().chain(style.as_ref())))
+                });
+        }
+    } else {
+        el = look(el, span.look);
     }
     el.into_element()
+}
+
+/// `el` with the classes and style the app's decorations give it.
+fn look<E: Element>(mut el: E, look: Look) -> E {
+    if let Some(class) = look.class {
+        el = el.app_class(Some(class));
+    }
+    if let Some(style) = look.style {
+        el = el.inline_style(style);
+    }
+    el
 }
 
 /// The separators in view, across the view.
@@ -808,7 +841,6 @@ fn hunk_actions(dv: Dv, rows: Memo<Vec<usize>>) -> impl IntoElement {
                 return Vec::new();
             }
             let st = dv.st.borrow();
-            let hunks = st.hunks();
             rows.get()
                 .into_iter()
                 .filter_map(|row| {
@@ -827,8 +859,8 @@ fn hunk_actions(dv: Dv, rows: Memo<Vec<usize>>) -> impl IntoElement {
                         _ => true,
                     };
                     starts
-                        .then(|| (row, hunks.get(*h).copied()))
-                        .and_then(|(r, h)| Some((r, h?)))
+                        .then(|| st.hunk(*h).map(|hunk| (row, hunk)))
+                        .flatten()
                 })
                 .collect::<Vec<_>>()
         })

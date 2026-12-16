@@ -254,6 +254,13 @@ pub struct TestEnvironment {
         deserialize_with = "float::option_f64"
     )]
     pub font_scale: Option<f64>,
+    /// The embedding app's interface zoom (`Core::set_ui_scale`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "float::option_f64"
+    )]
+    pub ui_scale: Option<f64>,
     /// The safe area insets in points: top, right, bottom, left.
     #[serde(
         default,
@@ -353,6 +360,13 @@ pub enum ServerMessage {
         /// session, and leaves the app as it runs (no test's setup).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         attach: bool,
+        /// The developer asked for automatic reloads (`nsh run
+        /// --auto-reload`): a host that asks before reloading
+        /// ([`ClientMessage::Hello`]'s `reload_prompt`) applies each build
+        /// as it comes instead, and the server starts the session again
+        /// after a change to the app's Rust code without waiting for it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        auto_reload: bool,
     },
     /// What a test session's app starts with (after [`ServerMessage::Hello`],
     /// before the first bundle): the storage it finds, in place of its
@@ -543,6 +557,27 @@ pub struct ViewStyle {
     /// Its border colors, `0xRRGGBBAA`: top, right, bottom, left.
     #[serde(default)]
     pub border_colors: [u32; 4],
+    /// Its resolved shadow layers in CSS order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub box_shadow: Vec<ViewBoxShadow>,
+}
+
+/// A resolved layer of a view's `boxShadow`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+#[non_exhaustive]
+pub struct ViewBoxShadow {
+    /// Horizontal offset in points.
+    pub x: f32,
+    /// Vertical offset in points.
+    pub y: f32,
+    /// Blur radius in points.
+    pub blur: f32,
+    /// Spread in points.
+    pub spread: f32,
+    /// Color as `0xRRGGBBAA`.
+    pub color: u32,
+    /// Whether it is drawn inside the box.
+    pub inset: bool,
 }
 
 impl Default for ViewStyle {
@@ -554,6 +589,7 @@ impl Default for ViewStyle {
             corner_radii: [0.0; 4],
             border_widths: [0.0; 4],
             border_colors: [0; 4],
+            box_shadow: Vec::new(),
         }
     }
 }
@@ -1485,6 +1521,27 @@ mod tests {
             serde_json::to_string(&ServerMessage::RestartReady).unwrap(),
             r#"{"type":"restart_ready"}"#
         );
+        // A server that does not say keeps the prompt; one that does
+        // (`nsh run --auto-reload`) turns it off.
+        let hello: ServerMessage =
+            serde_json::from_str(r#"{"type":"hello","protocol":2,"session":1}"#).unwrap();
+        assert!(matches!(
+            hello,
+            ServerMessage::Hello {
+                auto_reload: false,
+                ..
+            }
+        ));
+        let hello: ServerMessage =
+            serde_json::from_str(r#"{"type":"hello","protocol":2,"session":1,"auto_reload":true}"#)
+                .unwrap();
+        assert!(matches!(
+            hello,
+            ServerMessage::Hello {
+                auto_reload: true,
+                ..
+            }
+        ));
     }
 
     #[test]

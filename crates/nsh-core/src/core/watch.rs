@@ -63,7 +63,37 @@ impl<M: TextEngine> Core<M> {
         let ordered = self.sync_orders();
         let focused = self.sync_focus_watches();
         let measured = self.sync_measure_watches();
-        self.sync_scroll_watches() || ordered || focused || measured
+        let directed = self.sync_direction_watches();
+        self.sync_scroll_watches() || ordered || focused || measured || directed
+    }
+
+    /// A changed signal requests another commit round, which applies the
+    /// dependent component bindings before this mount batch is sent.
+    fn sync_direction_watches(&mut self) -> bool {
+        let mut watches = self.components.executor.watches.borrow_mut();
+        if !std::mem::take(&mut watches.directions_dirty) || watches.directions.is_empty() {
+            return false;
+        }
+        let _entered = self.components.runtime.enter();
+        let updates: Vec<_> = watches
+            .directions
+            .iter()
+            .filter_map(|watch| {
+                let rtl = watch
+                    .target
+                    .node()
+                    .and_then(|id| self.key(id).ok())
+                    .map(|key| self.nodes[key as usize].rtl);
+                let before = untracked(|| watch.rtl.try_get())?;
+                (before != rtl).then_some((watch.rtl, rtl))
+            })
+            .collect();
+        drop(watches);
+        let changed = !updates.is_empty();
+        for (signal, rtl) in updates {
+            signal.try_set(rtl);
+        }
+        changed
     }
 
     /// Measures the measure watches' elements and tells the handlers of
@@ -198,7 +228,9 @@ impl<M: TextEngine> Core<M> {
             .collect();
         let _entered = self.components.runtime.enter();
         let mut ran = false;
-        for w in seen {
+        let leaving = seen.iter().filter(|watch| watch.last == Some(true));
+        let entering = seen.iter().filter(|watch| watch.last != Some(true));
+        for w in leaving.chain(entering) {
             // An element gone from the tree (removed, or the ref on none)
             // holds no focus: one gone with the focus inside is left, and
             // the ref's next element starts from outside, so the focus

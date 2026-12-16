@@ -453,7 +453,7 @@ view()
 
 | Rust | TSX | 说明 |
 |---|---|---|
-| `.on_responder_grant(..)` | `onResponderGrant` | 该视图现在是响应者。Rust 默认阻止原生滚动视图接管触摸，在 iOS 上也阻止其外层导航栈的滑动返回（`TouchClaim::block_native(false)` 则允许）；TSX 中返回 `true` 达到同样效果。 |
+| `.on_responder_grant(..)` | `onResponderGrant` | 该视图现在是响应者。Rust 默认阻止原生滚动视图和外层的拖动手势（如底部弹层的下拉关闭）接管触摸，在 iOS 上也阻止其外层导航栈的滑动返回（`TouchClaim::block_native(false)` 则允许）；TSX 中返回 `true` 达到同样效果。 |
 | `.on_responder_reject(..)` | `onResponderReject` | 另一个视图是响应者且不肯放手。 |
 | `.on_responder_start(..)` | `onResponderStart` | 又有一根手指按下。 |
 | `.on_responder_move(..)` | `onResponderMove` | 手指移动。 |
@@ -538,7 +538,7 @@ fn sketch() -> impl IntoElement {
 
 运行方式：带有任何触摸或响应者处理函数的视图会在原生端监听触摸；平台把发生在它上面（及其内部）的触摸连同沿途正在监听的视图路径一起上报，协商过程在 NSH 的 Rust 核心中进行，按顺序询问接管声明并调用你的处理函数：先从最外层视图向内处理捕获阶段，再从目标向外处理其他的。由此有两个结果：
 
-- **原生滚动视图与响应者相互竞争。** 响应者阻止滚动视图时，外层的滚动视图会停止接管触摸，直到手势结束。如果原生滚动视图先开始拖动，则滚动视图获胜：响应者收到 terminate 处理函数，触摸处理函数收到 cancel。
+- **原生滚动视图与响应者相互竞争。** 响应者阻止滚动视图时，外层的滚动视图和拖动手势会停止接管触摸，直到手势结束：在列表索引上拖动不会拖动它所在的底部弹层。先开始的拖动手势则会被取消，直到手指抬起前都不会再开始。如果原生滚动视图先开始拖动，则滚动视图获胜：响应者收到 terminate 处理函数，触摸处理函数收到 cancel。
 - **每次移动都是一次发往你的代码的事件。** 由响应者驱动的拖动，流畅程度取决于你的代码的速度；只是移动视图的拖动，优先使用[绑定的值](#原生手势拖动捏合与旋转)。
 
 ## PanResponder
@@ -616,7 +616,7 @@ fn ball() -> impl IntoElement {
 | `vx`、`vy` | `vx`、`vy` | 速度，单位为每秒的点数。 |
 | `active_touches` | `numberActiveTouches` | 按下的手指数。 |
 
-在 Rust 中，`PanGesture::begin` 和 `PanGesture::update` 根据原始触摸（`.on_touch`）跟踪手势。TSX 回调参数为 `(event, gestureState)`：`onStartShouldSetPanResponder(Capture)`、`onMoveShouldSetPanResponder(Capture)`、`onPanResponderGrant`、`onPanResponderReject`、`onPanResponderStart`、`onPanResponderMove`、`onPanResponderEnd`、`onPanResponderRelease`、`onPanResponderTerminate`、`onPanResponderTerminationRequest` 和 `onShouldBlockNativeResponder`。最后一个默认为 `true`：成为响应者的 PanResponder 会阻止原生滚动视图接管它的触摸。
+在 Rust 中，`PanGesture::begin` 和 `PanGesture::update` 根据原始触摸（`.on_touch`）跟踪手势。TSX 回调参数为 `(event, gestureState)`：`onStartShouldSetPanResponder(Capture)`、`onMoveShouldSetPanResponder(Capture)`、`onPanResponderGrant`、`onPanResponderReject`、`onPanResponderStart`、`onPanResponderMove`、`onPanResponderEnd`、`onPanResponderRelease`、`onPanResponderTerminate`、`onPanResponderTerminationRequest` 和 `onShouldBlockNativeResponder`。最后一个默认为 `true`：成为响应者的 PanResponder 会阻止原生滚动视图和外层的拖动手势接管它的触摸。
 
 ## 滚动视图里的拖动：panActivation
 

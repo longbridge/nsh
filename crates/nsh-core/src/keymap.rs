@@ -40,6 +40,21 @@ pub struct Modifiers {
     pub alt_graph: bool,
 }
 
+impl Modifiers {
+    /// Whether a key pressed with these modifiers is a shortcut rather
+    /// than the keyboard navigating or typing: Command (Super), Control or
+    /// Alt (Option) is held, and the key does not type from the layout's
+    /// AltGr level. Such a key does not report
+    /// [`crate::platform::InputModality::Keyboard`], so a shortcut (Copy, a
+    /// command palette's binding) leaves `focus-visible:` as the last
+    /// pointer or key decided, as CSS's `:focus-visible` does in
+    /// browsers. Shift alone is navigation (Shift+Tab, a selection's
+    /// Shift+arrows).
+    pub fn holds_shortcut(&self) -> bool {
+        (self.cmd || self.ctrl || self.alt) && !self.alt_graph
+    }
+}
+
 /// A key, by what it is on the US layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Key {

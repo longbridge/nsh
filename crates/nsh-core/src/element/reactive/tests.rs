@@ -960,3 +960,78 @@ fn dropping_replaced_signal_value_that_disposes_owner_skips_notification() {
         }
     }
 }
+
+/// A handler's batch runs its effects once at its end; `flush` (what a
+/// component API read does) runs what it queued so far, and the batch goes
+/// on for the writes after it. Outside a handler's batch, or in an effect,
+/// `flush` does nothing.
+#[test]
+fn a_flush_in_a_handler_batch_runs_its_effects_so_far() {
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let log = seen.clone();
+    run(
+        move || {
+            let n = signal(0);
+            effect(move || log.borrow_mut().push(n.get()));
+            n
+        },
+        |n| {
+            crate::reactive::handler_batch(Rust, || {
+                n.set(1);
+                n.set(2);
+                assert_eq!(*seen.borrow(), [0]);
+                crate::reactive::flush(Rust);
+                assert_eq!(*seen.borrow(), [0, 2]);
+                // Nothing queued: nothing runs.
+                crate::reactive::flush(Rust);
+                n.set(3);
+                assert_eq!(*seen.borrow(), [0, 2]);
+            });
+            assert_eq!(*seen.borrow(), [0, 2, 3]);
+            // A plain batch is not brought forward.
+            batch(|| {
+                n.set(4);
+                crate::reactive::flush(Rust);
+                assert_eq!(*seen.borrow(), [0, 2, 3]);
+            });
+            assert_eq!(*seen.borrow(), [0, 2, 3, 4]);
+        },
+    );
+}
+
+#[test]
+fn owner_parent_after_compact_returns_none_without_panicking() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (placeholder, ()) = create_root(|| ());
+    let (parent, ()) = create_root(|| ());
+    placeholder.dispose();
+    let (child, ()) = parent.run(|| create_root(|| ()));
+    let parent_id = parent.0.expect("parent handle").id;
+    let child_id = child.0.expect("child handle").id;
+    assert!(child_id < parent_id, "child reused lower slot");
+
+    parent.dispose();
+    graph().compact();
+    assert!(
+        graph().slots().1 <= parent_id as usize,
+        "parent slot was popped by compact()"
+    );
+
+    assert!(
+        child.parent().is_none(),
+        "compacted parent returns None without panicking"
+    );
+    assert!(boundary_of(child).is_none());
+
+    // Growing the arena back past `parent_id` must not resurrect a stale parent link.
+    let (recreated, ()) = create_root(|| ());
+    assert_eq!(recreated.0.expect("recreated handle").id, parent_id);
+    assert!(
+        child.parent().is_none(),
+        "reused parent slot with a newer generation still returns None"
+    );
+
+    recreated.dispose();
+    child.dispose();
+}

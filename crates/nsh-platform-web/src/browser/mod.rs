@@ -291,6 +291,22 @@ impl Runtime {
                 ));
                 Ok(Value(0))
             }
+            // `setFontScale(scale | "system")`, checked by `environment.js`
+            // (`"system"` comes as `null`): the engine shows the app's text
+            // at it and sends the environment again.
+            410 => {
+                let scale = args.index(0)?.as_number().map(|scale| scale as f32);
+                self.bindings.ops.borrow_mut().push(nsh_core::Op::Rust(
+                    nsh_core::element::RustOp {
+                        call: 0,
+                        run: nsh_core::element::RustCall::Op(Box::new(move |_| {
+                            nsh_core::element::set_font_scale(scale);
+                            Ok(Box::new(()))
+                        })),
+                    },
+                ));
+                Ok(Value(0))
+            }
             // `addTranslations(json)`, checked by `i18n.js`: merges runtime
             // translations into the core's dictionary too.
             409 => {
@@ -544,14 +560,41 @@ pub(crate) extern "C" fn nsh_browser_call(op: u32, args: u32) -> u32 {
         .ok_or_else(|| nsh_core::element::PropError("the app was disposed".into()))
         .and_then(|runtime| runtime.call(op, &Value::borrowed(args)));
     match result {
-        Ok(value) => {
-            if values::invoke(45, 0, 0, 0, 0.0) != 0.0 {
-                drop(value);
-                EXCEPTION
-            } else {
-                value.into_raw()
-            }
+        Ok(value) => value.into_raw(),
+        Err(error) => {
+            values::invoke(31, 0, error.0.as_ptr() as u32, error.0.len() as u32, 0.0);
+            EXCEPTION
         }
+    }
+}
+
+/// Direct signal/memo read passing `(id, generation)` as register arguments
+/// instead of boxing a JS handle array across the value bridge.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn nsh_browser_read(id: u32, generation: u32) -> u32 {
+    let runtime = REACTIVE.with(|slot| slot.borrow().clone());
+    let result = runtime
+        .ok_or_else(|| nsh_core::element::PropError("the app was disposed".into()))
+        .and_then(|runtime| runtime.reactive.read_direct(id, generation));
+    match result {
+        Ok(value) => value.into_raw(),
+        Err(error) => {
+            values::invoke(31, 0, error.0.as_ptr() as u32, error.0.len() as u32, 0.0);
+            EXCEPTION
+        }
+    }
+}
+
+/// Direct signal write taking ownership of the value handle `value`.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn nsh_browser_write(id: u32, generation: u32, value: u32) -> u32 {
+    let value = Value(value);
+    let runtime = REACTIVE.with(|slot| slot.borrow().clone());
+    let result = runtime
+        .ok_or_else(|| nsh_core::element::PropError("the app was disposed".into()))
+        .and_then(|runtime| runtime.reactive.write_direct(id, generation, value));
+    match result {
+        Ok(()) => 0,
         Err(error) => {
             values::invoke(31, 0, error.0.as_ptr() as u32, error.0.len() as u32, 0.0);
             EXCEPTION

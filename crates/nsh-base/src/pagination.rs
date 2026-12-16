@@ -456,6 +456,9 @@ fn place(pager: Pager, at: usize, cx: Scope<PaginationEvent>) -> Vec<AnyElement>
         }
     });
     let ellipsis = place_view(props, ellipsis_shown)
+        // Ellipsis is not an interactive button, so project `disabled:`
+        // styling without adding button/accessibility disabled semantics.
+        .project_disabled(props.disabled)
         // Its `…` a word of the row in a terminal: a blank Cell on each
         // side besides the row's gap (what the app draws there is the
         // app's).

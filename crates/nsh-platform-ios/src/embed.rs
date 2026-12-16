@@ -393,6 +393,26 @@ pub unsafe extern "C" fn nsh_app_set_locale(app: *mut NshApp, tag: *const c_char
     status(locale.map(|locale| app.view.set_locale(locale)))
 }
 
+/// The embedding app's appearance, which stands in for the system's: 1
+/// light, 2 dark, anything else follows the system's again (UIKit's
+/// `UIUserInterfaceStyle` values). An appearance the app sets itself still
+/// wins. Applies at once and to every app loaded later.
+///
+/// # Safety
+///
+/// `app` must come from [`nsh_app_create`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsh_app_set_appearance(app: *mut NshApp, appearance: u32) {
+    use nsh_core::platform::Appearance;
+    // SAFETY: guaranteed by the caller.
+    let app = unsafe { &*app };
+    app.view.set_appearance(match appearance {
+        1 => Appearance::Light,
+        2 => Appearance::Dark,
+        _ => Appearance::System,
+    });
+}
+
 /// The embedding app's text size relative to the default (1.0), which
 /// stands in for Dynamic Type's; 0 (or less) follows the system's again.
 /// Applies at once and to every app loaded later.
@@ -406,6 +426,22 @@ pub unsafe extern "C" fn nsh_app_set_font_scale(app: *mut NshApp, scale: f32) {
     let app = unsafe { &*app };
     app.view
         .set_font_scale((scale.is_finite() && scale > 0.0).then_some(scale));
+}
+
+/// Draws the app `scale` times as large as the platform's points (1.0, the
+/// default), as an app's interface zoom does: lengths and text grow
+/// together and the app lays out in a window `scale` times smaller. Held
+/// to 0.5–3; a value that is not finite and positive is 1.0. Applies at
+/// once and to every app loaded later.
+///
+/// # Safety
+///
+/// `app` must come from [`nsh_app_create`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsh_app_set_ui_scale(app: *mut NshApp, scale: f32) {
+    // SAFETY: guaranteed by the caller.
+    let app = unsafe { &*app };
+    app.view.set_ui_scale(scale);
 }
 
 /// Registers a font file (TrueType, OpenType, WOFF or WOFF2) the host
@@ -735,8 +771,9 @@ pub unsafe extern "C" fn nsh_trust_open_package(
         let bytes =
             std::fs::read(path).map_err(|err| format!("cannot read package {path}: {err}"))?;
         let mut store = trust.store.lock().expect("trust");
-        let loaded = nsh_engine::load_package(&mut store, &bytes, &trust.packages)
-            .map_err(|err| format!("refused package: {err}"))?;
+        let loaded =
+            nsh_engine::load_package(&mut store, &bytes, &trust.packages, &crate::host_profile())
+                .map_err(|err| format!("refused package: {err}"))?;
         let app = loaded.app;
         let c = |s: String| CString::new(s).unwrap_or_default();
         Ok(NshPackage {

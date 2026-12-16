@@ -486,6 +486,7 @@ Once per app:
 | `build` | `versionCode` | Must be higher than every version code uploaded for the app, on any track. |
 | `icon` | The launcher icon | One PNG, or an adaptive icon with a monochrome layer for themed icons ([Icons](./packaging.md#icons)). |
 | `android.targetSdk` | `targetSdkVersion` | Default 35. Google Play requires a recent level for new apps and updates ([Target API level](./packaging.md#target-api-level)). |
+| `android.minSdk` | `minSdkVersion` | Default 26. Google Play does not offer the app to devices below it ([Minimum API level](./packaging.md#minimum-api-level)). |
 | `android.permissions` | `<uses-permission>` | Declared permissions; Play Console asks for a declaration for some of them ([Permissions](./packaging.md#permissions)). |
 
 ### Build the bundle

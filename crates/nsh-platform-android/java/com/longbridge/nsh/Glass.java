@@ -90,6 +90,10 @@ final class Glass implements View.OnAttachStateChangeListener {
             + "const float PRESS_CURVE = 3.69;\n"
             + "const float PRESS_HUE = 0.15;\n"
             + "const float PRESS_WARM = 0.75;\n"
+            // How deep (pt) the edge terms reach: the refraction band (`EDGE`), the thickness shade,
+            // the rim and the inner highlight all vanish past it, so deeper pixels are the body only.
+            // Keep it at least `EDGE` and past the rim and highlight (under 2 pt).
+            + "const float FLAT = 22.0;\n"
             + "const float3 LUMA = float3(0.2126, 0.7152, 0.0722);\n"
             + "\n"
             // The rounded box's signed distance (pt), each quadrant with its corner's radius (a
@@ -120,24 +124,10 @@ final class Glass implements View.OnAttachStateChangeListener {
             + "  return c.a > 0.0 ? float3(c.rgb) / float(c.a) : float3(0.0);\n"
             + "}\n"
             + "\n"
-            + "half4 main(float2 fragCoord) {\n"
-            + "  float2 pt = fragCoord / density;\n"
-            + "  float d = sdf(pt);\n"
-            + "  float aa = 1.0 / density;\n"
-            + "  float inside = 1.0 - smoothstep(-aa, aa, d);\n"
-            + "  if (inside <= 0.0) return half4(0.0);\n"
-            + "  float2 n = normalAt(pt);\n"
-            + "  float depth = -d;\n"
-            + "  float2 center = size / density * 0.5;\n"
-            // The edge band gathers what is behind towards the center and bends it inwards, more
-            // towards the outline; the middle is unmagnified.
-            + "  float band = 1.0 - clamp(depth / EDGE, 0.0, 1.0);\n"
-            + "  float bend = band * band * REFRACT;\n"
-            + "  float pull = band * band * band;\n"
-            + "  float2 base = center + (pt - center) * (1.0 - MAG * pull) - n * bend;\n"
-            + "  float3 col = behind(base);\n"
-            // The body: regular mixes towards a near white and resaturates what is left; clear
-            // brightens what is behind.
+            // The body at a point (pt): regular mixes towards a near white and resaturates what is left;
+            // clear brightens what is behind. `glassTintColor`: the tint, shaded by the body's
+            // lightness, over the body by its alpha. Held, a faint glow under the finger.
+            + "float3 body(float3 col, float2 pt) {\n"
             + "  float3 regular = mix(col, float3(REGULAR_WHITE), REGULAR_TINT);\n"
             + "  float bl = dot(col, LUMA);\n"
             + "  float blue = max(col.b - (col.r + col.g) * 0.5, 0.0);\n"
@@ -149,20 +139,39 @@ final class Glass implements View.OnAttachStateChangeListener {
             + "  regular = clamp(float3(rl) + (regular - float3(rl)) * saturation, 0.0, 1.0);\n"
             + "  float3 clear = clamp(col * CLEAR_GAIN + CLEAR_LIFT, 0.0, 1.0);\n"
             + "  col = mix(regular, clear, clearStyle);\n"
-            // `glassTintColor`: the tint, shaded by the body's lightness, over the body by its alpha.
             + "  float3 tinted = tint.rgb * (0.4 + 0.6 * dot(col, LUMA));\n"
             + "  col = mix(col, tinted, tint.a);\n"
-            // Held: a faint glow under the finger, and regular's warm band inside the top edge.
             + "  float sigma = max(size.x / density * 0.45, 8.0);\n"
             + "  float2 dg = pt - glow;\n"
-            + "  col += press * 0.004 * exp(-dot(dg, dg) / (2.0 * sigma * sigma));\n"
+            + "  return col + press * 0.004 * exp(-dot(dg, dg) / (2.0 * sigma * sigma));\n"
+            + "}\n"
+            + "\n"
+            + "half4 main(float2 fragCoord) {\n"
+            + "  float2 pt = fragCoord / density;\n"
+            + "  float d = sdf(pt);\n"
+            + "  float aa = 1.0 / density;\n"
+            + "  float inside = 1.0 - smoothstep(-aa, aa, d);\n"
+            + "  if (inside <= 0.0) return half4(0.0);\n"
+            + "  float depth = -d;\n"
+            // Most of a large surface: one sample, no normal (four fewer `sdf` calls).
+            + "  if (depth >= FLAT) return half4(half3(clamp(body(behind(pt), pt), 0.0, 1.0)), 1.0);\n"
+            + "  float2 n = normalAt(pt);\n"
+            + "  float2 center = size / density * 0.5;\n"
+            // The edge band gathers what is behind towards the center and bends it inwards, more
+            // towards the outline; the middle is unmagnified.
+            + "  float band = 1.0 - clamp(depth / EDGE, 0.0, 1.0);\n"
+            + "  float bend = band * band * REFRACT;\n"
+            + "  float pull = band * band * band;\n"
+            + "  float2 base = center + (pt - center) * (1.0 - MAG * pull) - n * bend;\n"
+            + "  float3 col = body(behind(base), pt);\n"
             + "  float3 raw = behind(pt);\n"
             + "  float rawLuma = dot(raw, LUMA);\n"
+            // Held: regular's warm band inside the top edge.
             + "  float warm = smoothstep(3.5, 8.0, depth) * (1.0 - smoothstep(12.0, 18.0, depth)) * sqrt(max(-n.y, 0.0));\n"
             + "  float yellow = max((raw.r + raw.g) * 0.5 - raw.b, 0.0);\n"
             + "  col.b -= press * (1.0 - clearStyle) * PRESS_WARM * warm * rawLuma * rawLuma * yellow;\n"
             // Thickness: a faint shade inside the top edge and the ends, gone while held.
-            + "  float dip = smoothstep(2.0, 4.0, depth) * (1.0 - smoothstep(5.0, 22.0, depth))\n"
+            + "  float dip = smoothstep(2.0, 4.0, depth) * (1.0 - smoothstep(5.0, FLAT, depth))\n"
             + "      * max(max(-n.y, 0.0), 0.5 * abs(n.x));\n"
             + "  col *= 1.0 - 0.025 * dip * (1.0 - press);\n"
             // The rim: the backdrop at the pixel, slightly desaturated and darkened, darker and

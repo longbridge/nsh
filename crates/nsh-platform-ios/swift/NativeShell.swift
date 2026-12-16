@@ -259,6 +259,16 @@ public final class NshAppView: UIView {
         }
     }
 
+    /// The host app's appearance, standing in for the system's: `.light` or
+    /// `.dark` (the host's own mode), `.unspecified` to follow the system's
+    /// again, at once and for every app loaded later. An appearance the app
+    /// sets itself (`nsh.json` `"appearance"`, `setColorScheme`) still wins.
+    public var appearance: UIUserInterfaceStyle = .unspecified {
+        didSet {
+            nsh_app_set_appearance(app, UInt32(appearance.rawValue))
+        }
+    }
+
     /// The host app's text size relative to the default (1), standing in for
     /// Dynamic Type's: texts and inputs are laid out again at it and
     /// `fontScale()` reads it, at once and for every app loaded later; lengths
@@ -266,6 +276,18 @@ public final class NshAppView: UIView {
     public var fontScale: CGFloat? {
         didSet {
             nsh_app_set_font_scale(app, Float(fontScale ?? 0))
+        }
+    }
+
+    /// How many times as large as UIKit's points the apps are drawn (1, the
+    /// default), as an interface zoom does: text, spacing, sizes, radii,
+    /// borders, images and icons grow together, and the app lays out in a
+    /// window that many times smaller (its breakpoints follow). With
+    /// `fontScale` text grows by both. Held to 0.5–3; applies at once and to
+    /// every app loaded later.
+    public var uiScale: CGFloat = 1 {
+        didSet {
+            nsh_app_set_ui_scale(app, Float(uiScale))
         }
     }
 

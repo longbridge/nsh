@@ -1059,6 +1059,50 @@ pub struct WindowsBackdrop {
     pub material: WindowsBackdropMaterial,
 }
 
+/// The macOS-only props of a view a component builds for the app
+/// (`popupMacos={{ backdrop }}` on `nsh/base`'s popups), in TypeScript
+/// the `MacOSProps` a view's `macos={{…}}` takes: what the component
+/// passes on to that view.
+///
+/// Fields may be added as views take more macOS props: start with
+/// [`Self::default`] and set what it needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct MacOsViewProps {
+    /// The view's material (`backdrop`): [`MacOsBackdrop`].
+    pub backdrop: Option<MacOsBackdrop>,
+}
+
+impl MacOsViewProps {
+    /// These props with the view's material.
+    pub fn backdrop(mut self, backdrop: MacOsBackdrop) -> Self {
+        self.backdrop = Some(backdrop);
+        self
+    }
+}
+
+/// The Windows-only props of a view a component builds for the app
+/// (`popupWindows={{ backdrop }}` on `nsh/base`'s popups), in TypeScript
+/// the `WindowsProps` a view's `windows={{…}}` takes: what the component
+/// passes on to that view.
+///
+/// Fields may be added as views take more Windows props: start with
+/// [`Self::default`] and set what it needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct WindowsViewProps {
+    /// The system backdrop under the view (`backdrop`): [`WindowsBackdrop`].
+    pub backdrop: Option<WindowsBackdrop>,
+}
+
+impl WindowsViewProps {
+    /// These props with the system backdrop under the view.
+    pub fn backdrop(mut self, backdrop: WindowsBackdrop) -> Self {
+        self.backdrop = Some(backdrop);
+        self
+    }
+}
+
 /// The material of a [`WindowsBackdrop`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, crate::element::PropEnum)]
 #[non_exhaustive]

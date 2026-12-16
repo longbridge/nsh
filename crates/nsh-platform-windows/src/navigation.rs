@@ -52,13 +52,22 @@ use nsh_core::{
     navigation::{
         Back, Reported, Stack, Tick, Transitions, back_target, dim, innermost, insets_payload,
         modal_in_offset, modal_motion, modal_out_offset, pop_offsets, push_offsets, screen_motion,
+        transition_payload,
     },
 };
 use rustc_hash::FxHashMap;
-use windows::Win32::Graphics::Direct2D::{
-    Common::D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_INTERPOLATION_MODE_LINEAR, ID2D1CommandList,
+use windows::Win32::Graphics::{
+    Direct2D::{
+        Common::{
+            D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COMPOSITE_MODE_SOURCE_OVER,
+            D2D1_PIXEL_FORMAT,
+        },
+        D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_INTERPOLATION_MODE_LINEAR,
+        D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, ID2D1Bitmap1, ID2D1CommandList,
+    },
+    Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
 };
-use windows_numerics::Matrix3x2;
+use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::{
     geom::{Mat4, rect},
@@ -105,6 +114,32 @@ fn set_frame(view: &NshView, frame: Bounds<Points>) {
     let changed = std::mem::replace(&mut view.state_mut().frame, frame) != frame;
     if changed {
         view.moved();
+    }
+}
+
+/// Tells the page a [`Motion::Push`] or [`Motion::Pop`] moves that its
+/// transition started or ended (`kind`), when it listens.
+fn page_event(surface: &Surface, motion: &Motion, kind: EventKind) {
+    let (page, closing) = match motion {
+        Motion::Push { entering, .. } => (entering, false),
+        Motion::Pop {
+            leaving: Leaving::View(v),
+            ..
+        } => (v, true),
+        _ => return,
+    };
+    if page.state().events.contains(kind) {
+        surface.event(page.id(), kind, transition_payload(closing));
+    }
+}
+
+/// A page that came or went at once: its transition starts and ends
+/// together.
+fn page_events_at_once(surface: &Surface, page: &NshView, closing: bool) {
+    for kind in [EventKind::TransitionStart, EventKind::TransitionEnd] {
+        if page.state().events.contains(kind) {
+            surface.event(page.id(), kind, transition_payload(closing));
+        }
     }
 }
 
@@ -233,23 +268,30 @@ fn is_back_key(vk: u16, m: Modifiers) -> bool {
 
 /// Draws `view`'s subtree, as it shows now at its origin, into a command
 /// list: the image a screen or modal leaves as once the app tore its views
-/// down.
-fn record(surface: &Surface, view: &NshView) -> Option<Picture> {
+/// down. Also rasterizes it into a bitmap at the window's scale, which is
+/// what [`Picture`] draws: replaying a command list's glyph runs is not
+/// always the live text (at 125%, 14pt glyphs came back thinner and up to
+/// 2 px shorter, #6138). `rasterize: false` keeps only the command list
+/// (for a shader, which reads it).
+fn record(surface: &Surface, view: &NshView, rasterize: bool) -> Option<Picture> {
     let gfx = crate::gfx::get().ok()?;
-    let scale = surface.scale();
+    let (hwnd, scale) = crate::app_window::window_showing(surface, view);
     let dark = crate::system::dark(surface);
+    let params = crate::text::rendering_params(hwnd, scale);
     let dc = &gfx.dc;
-    // SAFETY: COM calls on the live context, outside any other drawing (a
-    // batch is applied between frames); `EndDraw` follows `BeginDraw` and
-    // the previous target is restored.
-    unsafe {
-        let list: ID2D1CommandList = dc.CreateCommandList().ok()?;
-        let previous = dc.GetTarget().ok();
-        dc.SetTarget(&list);
-        dc.SetDpi(96.0 * scale, 96.0 * scale);
-        dc.SetTextRenderingParams(crate::text::rendering_params(surface.hwnd()).as_ref());
-        dc.BeginDraw();
-        dc.SetTransform(&Matrix3x2::identity());
+    // Draws the subtree on `dc`'s current target, under `transform`.
+    let draw = |transform: &Matrix3x2, clear: bool| -> bool {
+        // SAFETY: COM calls on the live context, between `BeginDraw` and
+        // `EndDraw` (below).
+        unsafe {
+            dc.SetDpi(96.0 * scale, 96.0 * scale);
+            dc.SetTextRenderingParams(params.as_ref());
+            dc.BeginDraw();
+            if clear {
+                dc.Clear(None);
+            }
+            dc.SetTransform(transform);
+        }
         let drawn = match DrawCx::new(&gfx, scale, dark, surface.now()) {
             Ok(mut cx) => {
                 cx.offscreen = true;
@@ -262,19 +304,119 @@ fn record(surface: &Surface, view: &NshView) -> Option<Picture> {
             }
             Err(_) => false,
         };
-        let ended = dc.EndDraw(None, None);
+        // SAFETY: closes the `BeginDraw` above.
+        let ended = unsafe { dc.EndDraw(None, None) };
+        drawn && ended.is_ok()
+    };
+    // SAFETY: COM calls on the live context, outside any other drawing (a
+    // batch is applied between frames); the previous target is restored.
+    unsafe {
+        let list: ID2D1CommandList = dc.CreateCommandList().ok()?;
+        let previous = dc.GetTarget().ok();
+        dc.SetTarget(&list);
+        let drawn = draw(&Matrix3x2::identity(), false);
+        dc.SetTarget(None);
+        let closed = drawn && list.Close().is_ok();
+        let raster = if closed && rasterize {
+            raster(&gfx, &list, scale, &draw)
+        } else {
+            None
+        };
         dc.SetTarget(previous.as_ref());
-        list.Close().ok()?;
-        (drawn && ended.is_ok()).then(|| Picture {
+        closed.then(|| Picture {
             list,
+            raster,
             generation: crate::gfx::generation(),
         })
     }
 }
 
+/// The largest raster of a recorded subtree, in bytes (larger ones draw
+/// the command list).
+const RASTER_BUDGET: u64 = 64 << 20;
+
+/// Draws the subtree `list` recorded straight into a bitmap covering its
+/// bounds in whole device pixels, and returns it with its origin (in
+/// points) and recording scale. `None` when it is empty or over
+/// [`RASTER_BUDGET`].
+///
+/// # Safety
+///
+/// Called outside any other drawing on the live context; leaves its target
+/// set to the bitmap.
+unsafe fn raster(
+    gfx: &crate::gfx::Gfx,
+    list: &ID2D1CommandList,
+    scale: f32,
+    draw: &dyn Fn(&Matrix3x2, bool) -> bool,
+) -> Option<Raster> {
+    let dc = &gfx.dc;
+    // SAFETY: as the caller's; a closed command list of this device.
+    unsafe {
+        dc.SetDpi(96.0 * scale, 96.0 * scale);
+        dc.SetTransform(&Matrix3x2::identity());
+        let bounds = dc.GetImageLocalBounds(list).ok()?;
+        let x0 = (bounds.left * scale).floor();
+        let y0 = (bounds.top * scale).floor();
+        let x1 = (bounds.right * scale).ceil();
+        let y1 = (bounds.bottom * scale).ceil();
+        if !(x1 > x0 && y1 > y0) || !(x0.is_finite() && y0.is_finite()) {
+            return None;
+        }
+        let (w, h) = ((x1 - x0) as u32, (y1 - y0) as u32);
+        if u64::from(w) * u64::from(h) * 4 > RASTER_BUDGET {
+            return None;
+        }
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0 * scale,
+            dpiY: 96.0 * scale,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+            colorContext: std::mem::ManuallyDrop::new(None),
+        };
+        let bitmap = dc
+            .CreateBitmap(
+                D2D_SIZE_U {
+                    width: w,
+                    height: h,
+                },
+                None,
+                0,
+                &props,
+            )
+            .ok()?;
+        dc.SetTarget(&bitmap);
+        let origin = Vector2 {
+            X: x0 / scale,
+            Y: y0 / scale,
+        };
+        let shift = Matrix3x2::translation(-origin.X, -origin.Y);
+        draw(&shift, true).then_some(Raster {
+            bitmap,
+            origin,
+            scale,
+        })
+    }
+}
+
+/// A recorded subtree rasterized at the window's scale, and where its
+/// pixels sit in the item's coordinates.
+struct Raster {
+    bitmap: ID2D1Bitmap1,
+    origin: Vector2,
+    scale: f32,
+}
+
 /// A recorded image of a view's subtree, drawn at the item's origin.
 struct Picture {
     list: ID2D1CommandList,
+    /// The subtree rasterized at the window's scale and its origin, drawn
+    /// in place of `list` when the context draws it on whole pixels at that
+    /// scale.
+    raster: Option<Raster>,
     /// The device generation it was recorded in (its resources die with
     /// the device).
     generation: u64,
@@ -285,16 +427,45 @@ impl Hosted for Picture {
         if self.generation != crate::gfx::generation() {
             return;
         }
-        // SAFETY: a COM call between BeginDraw and EndDraw, with a closed
-        // command list of the same device.
+        // SAFETY: COM calls between BeginDraw and EndDraw, with a closed
+        // command list and a bitmap of the same device; the transform is
+        // restored.
         unsafe {
-            cx.dc.DrawImage(
-                &self.list,
-                None,
-                None,
-                D2D1_INTERPOLATION_MODE_LINEAR,
-                D2D1_COMPOSITE_MODE_SOURCE_OVER,
-            );
+            let mut t = Matrix3x2::default();
+            cx.dc.GetTransform(&mut t);
+            // Only a translation at the recorded scale keeps the raster's
+            // pixels on the target's (the translation snapped to whole
+            // pixels); anything else replays the drawing.
+            let plain = (t.M11 - 1.0).abs() < 1e-4
+                && (t.M22 - 1.0).abs() < 1e-4
+                && t.M12.abs() < 1e-4
+                && t.M21.abs() < 1e-4;
+            match &self.raster {
+                Some(raster) if plain && (raster.scale - cx.scale).abs() < 1e-4 => {
+                    let s = cx.scale;
+                    let snapped = Matrix3x2 {
+                        M31: ((t.M31 + raster.origin.X) * s).round() / s,
+                        M32: ((t.M32 + raster.origin.Y) * s).round() / s,
+                        ..t
+                    };
+                    cx.dc.SetTransform(&snapped);
+                    cx.dc.DrawImage(
+                        &raster.bitmap,
+                        None,
+                        None,
+                        D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                        D2D1_COMPOSITE_MODE_SOURCE_OVER,
+                    );
+                    cx.dc.SetTransform(&t);
+                }
+                _ => cx.dc.DrawImage(
+                    &self.list,
+                    None,
+                    None,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    D2D1_COMPOSITE_MODE_SOURCE_OVER,
+                ),
+            }
         }
     }
 
@@ -647,9 +818,9 @@ impl Motion {
         };
         let concealed = upper.state().concealed;
         set_concealed(surface, &upper, true);
-        let lower = record(surface, &host);
+        let lower = record(surface, &host, false);
         set_concealed(surface, &upper, concealed);
-        let (Some(lower), Some(top)) = (lower, record(surface, &host)) else {
+        let (Some(lower), Some(top)) = (lower, record(surface, &host, false)) else {
             return;
         };
         use windows::core::Interface;
@@ -842,6 +1013,7 @@ impl Nav {
 
     fn end(&mut self, surface: &Surface, motion: Motion) {
         Self::apply(surface, &motion, 1.0);
+        page_event(surface, &motion, EventKind::TransitionEnd);
         match motion {
             Motion::Push { stack, dim, .. } => {
                 if let Some(dim) = dim {
@@ -923,6 +1095,7 @@ impl Nav {
         mut motion: Motion,
         shader: Option<&nsh_core::NavShader>,
     ) {
+        page_event(surface, &motion, EventKind::TransitionStart);
         Self::apply(surface, &motion, 0.0);
         if let Some(shader) = shader {
             motion.add_overlay(surface, shader);
@@ -1029,6 +1202,11 @@ impl Nav {
         // does not (`"none"`: at once).
         let own = screen_motion(animation, reduce_motion(surface));
         if own.is_none() && shader.is_none() {
+            // At once: the page still hears it came or went.
+            let page = if pushing { find(new) } else { find(old) };
+            if let Some(page) = page {
+                page_events_at_once(surface, &page, !pushing);
+            }
             return;
         }
         let fade = own.is_some_and(|(_, fade)| fade);
@@ -1138,7 +1316,11 @@ impl Nav {
                 };
                 self.start(surface, own.map(|(d, _)| d), motion, shader.as_ref());
             }
-            _ => {
+            (_, leaving) => {
+                // At once: the page still hears it went.
+                if let Some(leaving) = &leaving {
+                    page_events_at_once(surface, leaving, true);
+                }
                 self.settle(surface, stack_id);
                 surface.event(top, EventKind::Dismiss, EventPayload::None);
             }
@@ -1182,22 +1364,26 @@ impl Nav {
         let Some(view) = m.view.take() else { return };
         let restore = m.restore.take();
         let restore_focus = m.restore_focus.take();
-        let host = m.host.take().unwrap_or_else(|| surface.root.clone());
+        let host_window = m.host.take();
+        let host = host_window.clone().unwrap_or_else(|| surface.root.clone());
         let own = modal_motion(m.config.animation, reduce_motion(surface));
         let shader = self.shader(surface, id);
         let frame = view.state().frame;
         // Recorded when the batch began tearing it down, or now (the user
         // closed it: it is whole).
         let image = match own.is_some() || shader.is_some() {
-            true if frame.size.width.0 > 0.0 => {
-                recorded.or_else(|| is_shown(&view).then(|| record(surface, &view)).flatten())
-            }
+            true if frame.size.width.0 > 0.0 => recorded.or_else(|| {
+                is_shown(&view)
+                    .then(|| record(surface, &view, true))
+                    .flatten()
+            }),
             _ => None,
         };
         drop_focus(surface, &view);
         view.unparent();
         set_shift(&view, (0.0, 0.0));
         set_fade(&view, 1.0);
+        let scope = self.focus_scope_in(surface, host_window);
         let mut restored = false;
         // A field hidden meanwhile (`display: none` around it) is not given
         // the focus back, as a custom view that is no stop is not.
@@ -1205,7 +1391,7 @@ impl Nav {
             && field.attached()
             && crate::keyboard::seen(&field)
             && crate::text_input::focused(surface).is_none()
-            && is_ancestor(&self.focus_scope(surface), &field)
+            && is_ancestor(&scope, &field)
         {
             // Not while another modal still covers it.
             crate::text_input::focus(&field);
@@ -1218,10 +1404,11 @@ impl Nav {
             && let Some(focus) = restore_focus
             && focus.attached()
             && crate::keyboard::is_stop(&focus)
-            && crate::text_input::focused(surface).is_none()
-            && is_ancestor(&self.focus_scope(surface), &focus)
+            && crate::text_input::focused_in(surface, crate::app_window::window_of(surface, &focus))
+                .is_none()
+            && is_ancestor(&scope, &focus)
         {
-            crate::keyboard::focus_control(surface, &focus);
+            crate::keyboard::restore_control(surface, &focus);
         }
         match image {
             Some(picture) => {
@@ -1335,7 +1522,12 @@ impl Nav {
     /// Where the keyboard focus may go: the newest modal of the window the
     /// input is in, else that whole window.
     fn focus_scope(&self, surface: &Surface) -> NshView {
-        let window = Self::input_window(surface);
+        self.focus_scope_in(surface, Self::input_window(surface))
+    }
+
+    /// The focus scope of `window` (a window of the app's own, by its root;
+    /// `None` for the main window).
+    fn focus_scope_in(&self, surface: &Surface, window: Option<NshView>) -> NshView {
         self.newest(window.as_ref().map(NshView::id))
             .and_then(|id| self.modals.get(&id))
             .and_then(|m| m.view.clone())
@@ -1424,7 +1616,7 @@ impl Nav {
         if !animated || self.images.iter().any(|(i, _)| *i == id) {
             return;
         }
-        if let Some(picture) = record(surface, view) {
+        if let Some(picture) = record(surface, view, true) {
             self.images.push((id, picture));
         }
     }
@@ -1462,7 +1654,7 @@ pub(crate) fn key_pressed(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
         return false;
     }
     if event.vk == VK_ESCAPE
-        && let Some(field) = crate::text_input::focused(surface)
+        && let Some(field) = crate::text_input::focused_in(surface, surface.input_root().id())
     {
         crate::text_input::blur(&field);
         return true;
@@ -1629,9 +1821,10 @@ pub(crate) fn present(surface: &Rc<Surface>, view: &NshView) {
     if m.view.is_some() {
         return;
     }
+    let window = m.config.window;
     // The field being typed in under the modal leaves it (until the modal
-    // closes); one of the modal's own keeps it.
-    let field = crate::text_input::focused(surface).filter(|f| !is_ancestor(view, f));
+    // closes); one of the modal's own, or of another window, keeps it.
+    let field = crate::text_input::focused_in(surface, window).filter(|f| !is_ancestor(view, f));
     if let Some(field) = &field {
         crate::text_input::blur(field);
     }
@@ -1639,7 +1832,6 @@ pub(crate) fn present(surface: &Rc<Surface>, view: &NshView) {
     // (the modal's own stops take the focus as Tab reaches them). It gets
     // the focus back when the modal closes, as the field does; another
     // window keeps its own focus throughout.
-    let window = m.config.window;
     let focus = crate::keyboard::focused_in(surface, window);
     crate::keyboard::blur_window(surface, window);
     m.restore = field;
@@ -1655,19 +1847,44 @@ pub(crate) fn present(surface: &Rc<Surface>, view: &NshView) {
         m.host = host;
     }
     nav.order.push(id);
+    nav.presenting.push(id);
     nav.size_modal(surface, id);
     // Animated in at the end of the batch, with the options it brings
     // (until then it does not show).
     if nav.modals[&id].config.animation != ModalAnimation::None {
         set_fade(view, 0.0);
     }
-    nav.presenting.push(id);
 }
 
 /// Where the keyboard focus may go (Tab): the newest modal, else the whole
 /// surface.
 pub(crate) fn focus_scope(surface: &Surface) -> NshView {
     surface.nav.borrow().focus_scope(surface)
+}
+
+/// The newest modal presented in window `window` (`ROOT_ID`: the main
+/// one): what the window's accessibility tree is limited to while it is
+/// open, as its keyboard focus is.
+pub(crate) fn modal_of(surface: &Surface, window: NodeId) -> Option<NshView> {
+    let host = if window == ROOT_ID {
+        None
+    } else {
+        Some(crate::app_window::root_view(surface, window)?.id())
+    };
+    let nav = surface.nav.try_borrow().ok()?;
+    let id = nav.newest(host)?;
+    nav.modals.get(&id)?.view.clone()
+}
+
+/// Whether `view` is within the active modal scope of the window it is in
+/// (or no modal is active). Focus also comes from outside an event in that
+/// window (`focus()`, `autoFocus`), where the input root is the main window.
+pub(crate) fn in_focus_scope(surface: &Surface, view: &NshView) -> bool {
+    let window = crate::app_window::window_of(surface, view);
+    let window = crate::app_window::root_view(surface, window);
+    surface.nav.try_borrow().map_or(true, |nav| {
+        is_ancestor(&nav.focus_scope_in(surface, window), view)
+    })
 }
 
 /// Window `window` of the app's own opened: the modals presented for it
@@ -1728,9 +1945,10 @@ pub(crate) fn release(surface: &Rc<Surface>, view: &NshView) {
     if let Some(focus) = restore_focus
         && focus.attached()
         && crate::keyboard::is_stop(&focus)
-        && crate::text_input::focused(surface).is_none()
+        && crate::text_input::focused_in(surface, crate::app_window::window_of(surface, &focus))
+            .is_none()
     {
-        crate::keyboard::focus_control(surface, &focus);
+        crate::keyboard::restore_control(surface, &focus);
     }
 }
 
@@ -2105,5 +2323,482 @@ mod tests {
             1.0,
             "sliding modal must not stay invisible after late ModalConfig"
         );
+    }
+
+    #[test]
+    fn record_closes_the_command_list_without_rasterizing() {
+        let Ok(gfx) = crate::gfx::get() else {
+            return;
+        };
+        let surface = Surface::new(Default::default());
+        let view = child(&surface.root, 50, ViewKind::View);
+        view.state_mut().frame = rect(0.0, 0.0, 24.0, 16.0);
+        view.state_mut().style.background_color = Color::rgba(200, 40, 40, 255);
+
+        let picture = record(&surface, &view, false).expect("recorded picture");
+        assert!(picture.raster.is_none());
+
+        // An unclosed `ID2D1CommandList` rejects `GetImageLocalBounds` and
+        // `DrawImage` with `D2DERR_WRONG_STATE` (as `shader::NavItem` reads it).
+        // SAFETY: `gfx.dc` is live on this thread; `picture.list` belongs to
+        // the same device.
+        let bounds = unsafe {
+            gfx.dc.SetDpi(96.0, 96.0);
+            gfx.dc.SetTransform(&Matrix3x2::identity());
+            gfx.dc.GetImageLocalBounds(&picture.list)
+        }
+        .expect("closed command list reports its bounds");
+        assert_eq!(
+            (bounds.left, bounds.top, bounds.right, bounds.bottom),
+            (0.0, 0.0, 24.0, 16.0)
+        );
+
+        let target = crate::render::target_bitmap(&gfx.dc, (24, 16), 1.0).unwrap();
+        // SAFETY: offscreen replay on this thread's live context; previous
+        // target is restored before returning.
+        let replayed = unsafe {
+            let previous = gfx.dc.GetTarget().ok();
+            gfx.dc.SetTarget(&target);
+            gfx.dc.SetDpi(96.0, 96.0);
+            gfx.dc.BeginDraw();
+            gfx.dc.SetTransform(&Matrix3x2::identity());
+            gfx.dc.Clear(None);
+            gfx.dc.DrawImage(
+                &picture.list,
+                None,
+                None,
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                D2D1_COMPOSITE_MODE_SOURCE_OVER,
+            );
+            let ended = gfx.dc.EndDraw(None, None);
+            gfx.dc.SetTarget(previous.as_ref());
+            ended
+        };
+        replayed.expect("closed command list replays onto a target bitmap");
+
+        let pixels = crate::render::read_back(
+            &gfx.dc,
+            &target,
+            windows::Win32::Graphics::Direct2D::Common::D2D_RECT_U {
+                left: 0,
+                top: 0,
+                right: 24,
+                bottom: 16,
+            },
+        )
+        .unwrap();
+        let center = (8 * 24 + 12) * 4;
+        assert_eq!(&pixels.data[center..center + 4], &[40, 40, 200, 255]);
+
+        let rasterized = record(&surface, &view, true).expect("rasterized picture");
+        assert!(rasterized.raster.is_some());
+    }
+
+    #[test]
+    fn record_uses_the_owning_app_windows_scale() {
+        let Ok(_gfx) = crate::gfx::get() else {
+            return;
+        };
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let _ = crate::app_window::tests::open_test_window(surface, 7, None);
+        let host_scale = surface.scale();
+        let window_scale = if (host_scale - 1.25).abs() > 0.01 {
+            1.25
+        } else {
+            2.0
+        };
+        crate::app_window::tests::set_test_scale(surface, 7, window_scale);
+
+        let window_root = crate::app_window::root_view(surface, 7).unwrap();
+        let modal = child(&window_root, 51, ViewKind::Modal);
+        modal.state_mut().frame = rect(0.0, 0.0, 24.0, 16.0);
+        modal.state_mut().style.background_color = Color::rgba(200, 40, 40, 255);
+
+        let main_view = child(&surface.root, 52, ViewKind::Modal);
+        main_view.state_mut().frame = rect(0.0, 0.0, 24.0, 16.0);
+        main_view.state_mut().style.background_color = Color::rgba(40, 200, 40, 255);
+
+        let app_pic = record(surface, &modal, true).expect("app window picture");
+        let main_pic = record(surface, &main_view, true).expect("main window picture");
+
+        crate::app_window::close_all(surface);
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+
+        let app_raster = app_pic.raster.expect("app window raster");
+        assert_eq!(app_raster.scale, window_scale);
+        // SAFETY: COM queries on a live bitmap of this thread's device.
+        let (app_px, app_dpi) = unsafe {
+            let mut dx = 0.0;
+            let mut dy = 0.0;
+            app_raster.bitmap.GetDpi(&mut dx, &mut dy);
+            (app_raster.bitmap.GetPixelSize(), (dx, dy))
+        };
+        assert_eq!(
+            (app_px.width, app_px.height),
+            (
+                (24.0 * window_scale).ceil() as u32,
+                (16.0 * window_scale).ceil() as u32
+            )
+        );
+        assert_eq!(app_dpi, (96.0 * window_scale, 96.0 * window_scale));
+
+        let main_raster = main_pic.raster.expect("main window raster");
+        assert_eq!(main_raster.scale, host_scale);
+        // SAFETY: COM queries on a live bitmap of this thread's device.
+        let main_px = unsafe { main_raster.bitmap.GetPixelSize() };
+        assert_eq!(
+            (main_px.width, main_px.height),
+            (
+                (24.0 * host_scale).ceil() as u32,
+                (16.0 * host_scale).ceil() as u32
+            )
+        );
+    }
+
+    #[test]
+    fn picture_replays_command_list_when_target_scale_differs() {
+        let Ok(gfx) = crate::gfx::get() else {
+            return;
+        };
+        let surface = Surface::new(Default::default());
+
+        let red = child(&surface.root, 60, ViewKind::View);
+        red.state_mut().frame = rect(0.0, 0.0, 24.0, 16.0);
+        red.state_mut().style.background_color = Color::rgba(200, 40, 40, 255);
+        let red_pic = record(&surface, &red, false).expect("red command list");
+
+        let blue = child(&surface.root, 61, ViewKind::View);
+        blue.state_mut().frame = rect(0.0, 0.0, 24.0, 16.0);
+        blue.state_mut().style.background_color = Color::rgba(40, 40, 200, 255);
+        let blue_pic = record(&surface, &blue, true).expect("blue raster");
+
+        // Combine a 1.0x blue raster with a red command list so we can observe
+        // which source `Picture::draw` picks at 1.0x vs 1.5x.
+        let pic = Picture {
+            list: red_pic.list,
+            raster: blue_pic.raster,
+            generation: crate::gfx::generation(),
+        };
+
+        let draw_at = |scale: f32| -> [u8; 4] {
+            let w = (24.0 * scale).round() as u32;
+            let h = (16.0 * scale).round() as u32;
+            let target = crate::render::target_bitmap(&gfx.dc, (w, h), scale).unwrap();
+            // SAFETY: offscreen draw on this thread's live context; previous
+            // target is restored before returning.
+            unsafe {
+                let previous = gfx.dc.GetTarget().ok();
+                gfx.dc.SetTarget(&target);
+                gfx.dc.SetDpi(96.0 * scale, 96.0 * scale);
+                gfx.dc.BeginDraw();
+                gfx.dc.SetTransform(&Matrix3x2::identity());
+                gfx.dc.Clear(None);
+                let mut cx = DrawCx::new(&gfx, scale, false, surface.now()).unwrap();
+                pic.draw(&mut cx, (24.0, 16.0));
+                let ended = gfx.dc.EndDraw(None, None);
+                gfx.dc.SetTarget(previous.as_ref());
+                ended.unwrap();
+            }
+            let pixels = crate::render::read_back(
+                &gfx.dc,
+                &target,
+                windows::Win32::Graphics::Direct2D::Common::D2D_RECT_U {
+                    left: 0,
+                    top: 0,
+                    right: w,
+                    bottom: h,
+                },
+            )
+            .unwrap();
+            let center = ((h / 2) * w + (w / 2)) as usize * 4;
+            pixels.data[center..center + 4].try_into().unwrap()
+        };
+
+        // Matching scale (1.0x): blits the blue raster.
+        assert_eq!(draw_at(1.0), [200, 40, 40, 255]);
+        // Different scale (1.5x): skips nearest-neighbor blit and replays the red command list.
+        assert_eq!(draw_at(1.5), [40, 40, 200, 255]);
+    }
+
+    #[test]
+    fn closing_a_modal_in_an_app_window_restores_that_windows_focus() {
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let _ = crate::app_window::tests::open_test_window(surface, 7, None);
+        let _ = crate::app_window::tests::open_test_window(surface, 8, None);
+        let win7 = crate::app_window::root_view(surface, 7).unwrap();
+
+        let make_button = |parent: &NshView, id: NodeId| {
+            let v = child(parent, id, ViewKind::View);
+            v.state_mut().frame = rect(0.0, 0.0, 80.0, 32.0);
+            v.state_mut().props.focusable = Some(true);
+            v
+        };
+        let make_modal = |id: NodeId, window: NodeId| {
+            let v = NshView::new(id, ViewKind::Modal);
+            v.state_mut().frame = rect(0.0, 0.0, 400.0, 300.0);
+            modal_config(
+                surface,
+                &v,
+                &ModalConfig {
+                    window,
+                    animation: ModalAnimation::None,
+                    ..Default::default()
+                },
+            );
+            v
+        };
+
+        // 1. Custom focusable view in app window 7 restores when its modal
+        //    dismisses during a batch (`surface.input_root()` is `surface.root`).
+        assert_eq!(surface.input_root(), surface.root);
+        let button = make_button(&win7, 70);
+        assert!(crate::keyboard::focus_control(surface, &button));
+        let modal1 = make_modal(71, 7);
+        present(surface, &modal1);
+        assert!(crate::keyboard::focused_in(surface, 7).is_none());
+        dismiss(surface, &modal1);
+        assert_eq!(
+            crate::keyboard::focused_in(surface, 7),
+            Some(button.clone()),
+            "custom focus in app window should restore after its modal closes"
+        );
+
+        // 2. Nested modals in app window 7: closing the upper modal restores
+        //    focus inside the lower modal; closing the lower modal while an
+        //    upper modal still covers window 7 must not restore behind it.
+        let lower = make_modal(72, 7);
+        let lower_btn = make_button(&lower, 73);
+        present(surface, &lower);
+        assert!(crate::keyboard::focus_control(surface, &lower_btn));
+        let upper = make_modal(74, 7);
+        present(surface, &upper);
+        assert!(crate::keyboard::focused_in(surface, 7).is_none());
+        dismiss(surface, &upper);
+        assert_eq!(
+            crate::keyboard::focused_in(surface, 7),
+            Some(lower_btn),
+            "closing upper modal should restore focus inside lower modal"
+        );
+        let covering = make_modal(75, 7);
+        present(surface, &covering);
+        dismiss(surface, &lower);
+        assert!(
+            crate::keyboard::focused_in(surface, 7).is_none(),
+            "closing covered lower modal must not restore focus behind covering modal"
+        );
+        dismiss(surface, &covering);
+
+        // 3. Text input in app window 7: another window's modal leaves it alone;
+        //    window 7's own modal blurs it and restores it on dismiss.
+        let field = child(&win7, 76, ViewKind::Input);
+        field.state_mut().frame = rect(0.0, 0.0, 120.0, 32.0);
+        crate::text_input::create(surface, &field);
+        crate::text_input::config(surface, &field, &nsh_core::InputConfig::default());
+        crate::text_input::focus(&field);
+        assert_eq!(crate::text_input::focused(surface), Some(field.clone()));
+
+        let other_modal = make_modal(77, 8);
+        present(surface, &other_modal);
+        assert_eq!(
+            crate::text_input::focused(surface),
+            Some(field.clone()),
+            "a modal in another window must not blur window 7's focused field"
+        );
+        dismiss(surface, &other_modal);
+
+        let win7_modal = make_modal(78, 7);
+        present(surface, &win7_modal);
+        assert!(crate::text_input::focused(surface).is_none());
+        dismiss(surface, &win7_modal);
+        assert_eq!(
+            crate::text_input::focused(surface),
+            Some(field),
+            "field in app window should restore focus after its modal closes"
+        );
+
+        crate::text_input::stopped(surface);
+        crate::app_window::close_all(surface);
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn escape_and_custom_focus_restore_ignore_another_windows_text_field() {
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        surface.record_events();
+        let _ = crate::app_window::tests::open_test_window(surface, 7, None);
+        let _ = crate::app_window::tests::open_test_window(surface, 8, None);
+        let win7 = crate::app_window::root_view(surface, 7).unwrap();
+        let win8 = crate::app_window::root_view(surface, 8).unwrap();
+
+        let make_button = |parent: &NshView, id: NodeId| {
+            let v = child(parent, id, ViewKind::View);
+            v.state_mut().frame = rect(0.0, 0.0, 80.0, 32.0);
+            v.state_mut().props.focusable = Some(true);
+            v
+        };
+        let make_field = |parent: &NshView, id: NodeId| {
+            let v = child(parent, id, ViewKind::Input);
+            v.state_mut().frame = rect(0.0, 0.0, 120.0, 32.0);
+            crate::text_input::create(surface, &v);
+            crate::text_input::config(surface, &v, &nsh_core::InputConfig::default());
+            v
+        };
+        let make_modal = |id: NodeId, window: NodeId, close_on_escape: bool| {
+            let v = NshView::new(id, ViewKind::Modal);
+            v.state_mut().frame = rect(0.0, 0.0, 400.0, 300.0);
+            modal_config(
+                surface,
+                &v,
+                &ModalConfig {
+                    window,
+                    close_on_escape,
+                    animation: ModalAnimation::None,
+                    ..Default::default()
+                },
+            );
+            v
+        };
+
+        // 1. Escape in window 8 closes window 8's modal without blurring
+        //    window 7's focused text field.
+        let field7 = make_field(&win7, 70);
+        crate::text_input::focus(&field7);
+        assert_eq!(
+            crate::text_input::focused_in(surface, 7),
+            Some(field7.clone())
+        );
+
+        let modal8 = make_modal(81, 8, true);
+        present(surface, &modal8);
+        let _ = surface.take_events();
+
+        let escape = KeyEvent {
+            vk: VK_ESCAPE,
+            scan: 0,
+            extended: false,
+            down: true,
+            repeat: false,
+            sys: false,
+            modifiers: Default::default(),
+            translated: false,
+            time: None,
+        };
+        {
+            let _guard = crate::app_window::enter(surface, 8).unwrap();
+            assert!(key_pressed(surface, &escape));
+        }
+        assert_eq!(
+            crate::text_input::focused_in(surface, 7),
+            Some(field7.clone()),
+            "Escape in window 8 must not blur window 7's focused text field"
+        );
+        let events = surface.take_events();
+        assert!(
+            events
+                .iter()
+                .any(|(id, kind, _)| *id == 81 && *kind == EventKind::Dismiss),
+            "Escape in window 8 should dismiss window 8's modal, got {events:?}"
+        );
+
+        // Escape in window 7 itself still blurs window 7's text field.
+        {
+            let _guard = crate::app_window::enter(surface, 7).unwrap();
+            assert!(key_pressed(surface, &escape));
+        }
+        assert!(crate::text_input::focused_in(surface, 7).is_none());
+
+        // 2. Closing window 7's modal while window 8 is active with a focused
+        //    text field records window 7's custom control focus without
+        //    activating window 7 (or focusing its hosted child), and leaves
+        //    window 8's text field active.
+        #[derive(Default)]
+        struct FocusProbe(std::cell::Cell<usize>);
+        impl Hosted for FocusProbe {
+            fn draw(&self, _: &mut crate::render::DrawCx<'_>, _: (f32, f32)) {}
+            fn focus(&self, _: nsh_core::FocusDirection) -> bool {
+                self.0.set(self.0.get() + 1);
+                true
+            }
+        }
+        let btn7 = make_button(&win7, 72);
+        let probe = Rc::new(FocusProbe::default());
+        let item: Rc<dyn Hosted> = probe.clone();
+        btn7.set_native(&item, rect(0.0, 0.0, 80.0, 32.0));
+        assert!(crate::keyboard::focus_control(surface, &btn7));
+        assert_eq!(probe.0.get(), 1);
+        probe.0.set(0);
+
+        let modal7 = make_modal(73, 7, false);
+        present(surface, &modal7);
+        assert!(crate::keyboard::focused_in(surface, 7).is_none());
+
+        let field8 = make_field(&win8, 82);
+        crate::text_input::focus(&field8);
+        {
+            let _guard = crate::app_window::enter(surface, 8).unwrap();
+            crate::text_input::window_focus(surface, true);
+        }
+        assert!(crate::text_input::window_active_in(surface, 8));
+        assert!(!crate::text_input::window_active_in(surface, 7));
+        assert_eq!(
+            crate::text_input::focused_in(surface, 8),
+            Some(field8.clone())
+        );
+
+        dismiss(surface, &modal7);
+        assert_eq!(
+            crate::keyboard::focused_in(surface, 7),
+            Some(btn7.clone()),
+            "window 7's custom control should restore focus despite window 8's text field"
+        );
+        assert_eq!(
+            crate::text_input::focused_in(surface, 8),
+            Some(field8.clone()),
+            "restoring window 7's custom control must leave window 8's text field focused"
+        );
+        assert!(
+            crate::text_input::window_active_in(surface, 8),
+            "restoring window 7's custom control must not steal active-window state from window 8"
+        );
+        assert_eq!(
+            probe.0.get(),
+            0,
+            "restoring focus in an inactive window must not invoke native/hosted focus"
+        );
+
+        // When window 7 itself is active, dismissing its modal restores native/hosted focus.
+        {
+            let _guard = crate::app_window::enter(surface, 7).unwrap();
+            crate::text_input::window_focus(surface, true);
+        }
+        let modal7a = make_modal(75, 7, false);
+        present(surface, &modal7a);
+        dismiss(surface, &modal7a);
+        assert_eq!(crate::keyboard::focused_in(surface, 7), Some(btn7));
+        assert_eq!(probe.0.get(), 1);
+
+        // 3. Closing window 7's modal must NOT steal surface-wide text input
+        //    focus from window 8's active text field to restore window 7's old field.
+        crate::text_input::blur(&field8);
+        crate::text_input::focus(&field7);
+        let modal7b = make_modal(74, 7, false);
+        present(surface, &modal7b);
+        crate::text_input::focus(&field8);
+        dismiss(surface, &modal7b);
+        assert_eq!(
+            crate::text_input::focused(surface),
+            Some(field8),
+            "restoring a background window's text field must not steal another window's active field"
+        );
+
+        crate::text_input::destroyed(surface);
+        crate::app_window::close_all(surface);
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
     }
 }

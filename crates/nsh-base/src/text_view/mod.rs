@@ -12,6 +12,7 @@ mod markdown;
 #[cfg(feature = "math")]
 mod math;
 mod parts;
+mod search;
 mod selection;
 mod tex_text;
 mod view;
@@ -33,6 +34,7 @@ pub use self::{
     },
     markdown::MarkdownStream,
     parts::{PartStyle, TextViewClasses, TextViewPart, TextViewParts, TextViewStyles},
+    search::TextViewRange,
     selection::{TextSelectionFormat, TextSelectionOptions},
     view::{
         CodeHighlighter, TextView, TextViewApi, TextViewCodeAction, TextViewCodeActionEvent,

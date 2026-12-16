@@ -74,7 +74,7 @@ interface AppUpdate {
 | 字段 | 含义 |
 | --- | --- |
 | `version` | 新版本号，semver |
-| `notes` | 更新说明，即清单的 `--notes` 文件内容；传了 `locale` 且清单有该语言（或其基础语言，如 `zh-TW` 的 `zh`）时为该语言的说明，只下载这一个文件 |
+| `notes` | 更新说明，即清单的 `--notes` 文件内容；传了 `locale` 且清单有该语言（或更短的标签，如 `zh-Hant-TW` 依次找 `zh-Hant`、`zh`）时为该语言的说明，只下载这一个文件 |
 | `url` | 用户手动获取的地址：压缩包，或 iOS、Android 上的商店页面。`canInstall` 为 false 时交给 [`openUrl`](./nsh.md#openurl) |
 | `canInstall` | 本次运行中 `downloadUpdate`、`installAndRestart` 和 `installOnQuit` 是否可用：装在用户可写位置的桌面打包应用为 true。iOS、Android 上为 false，装在只有系统可写的目录（系统包）时也为 false |
 | `shell` | 是否只有已安装的应用落后：本次运行的[包](#checkforpackage)已是该版本或更高，更新带来的是更新的运行时和原生外壳，而不是新代码。用包更新的应用可以把它作为更安静的可选步骤提供 |
@@ -86,7 +86,7 @@ interface AppUpdate {
 打包时设置了 `"updater": { "source": "runtime" }` 的应用可用 `url` 检查[运行时更新源](../docs/app-updates.md#运行时指定的更新源)。
 传入 `url` 时省略 `channel`。没有打包时配置的默认来源或频道时，每次检查都要传入运行时 URL。
 
-`locale` 是应用显示的语言，BCP 47 标签，例如 `zh-TW`，可以和系统语言不同。清单里有该语言（`nsh update-manifest --notes zh-TW=<文件>`）或其基础语言（`zh`）的说明时，`notes` 就是它：只下载这一个文件，并按签名清单里的 SHA-256 校验。否则，或者这个文件取不到时，`notes` 是清单的默认说明。`checkForPackage` 也接受 `locale`。
+`locale` 是应用显示的语言，BCP 47 标签，例如 `zh-TW`，可以和系统语言不同。清单里有该语言（`nsh update-manifest --notes zh-TW=<文件>`）的说明，或者有它更短的标签的说明时（和应用的翻译一样逐级去掉最后一段，如 `zh-Hant-TW` 依次找 `zh-Hant`、`zh`；`_` 视同 `-`），`notes` 就是它：只下载这一个文件，并按签名清单里的 SHA-256 校验。否则，或者这个文件取不到时，`notes` 是清单的默认说明。标签只会退到更短的标签，不会换成别的地区或书写体系：`zh-TW` 找不到 `zh-Hant`，`zh-Hant-TW` 也找不到 `zh-TW`。要让繁体中文用户看到繁体说明，就按应用实际报出的标签提供文件，例如同时提供 `zh-Hant` 和 `zh-TW`，否则会退到 `zh`。`checkForPackage` 也接受 `locale`。
 
 ### 频道
 
@@ -177,7 +177,7 @@ interface PackageUpdate {
 }
 ```
 
-像 `checkForUpdate` 一样获取清单，当其中的包构建号比当前运行的更新（正在运行的包的构建号，否则是应用自带的构建号），并且当前运行时能运行它时，返回这个包。没有新包、应用没有信任任何包根密钥，或运行在不更新的环境（Web、`nsh run`）时返回 `null`。出错时与 `checkForUpdate` 一样拒绝。
+像 `checkForUpdate` 一样获取清单，当其中的包构建号比当前运行的更新（正在运行的包的构建号，否则是应用自带的构建号），并且应用能运行它时，返回这个包：应用的运行时、链接的 Rust nshm 和运行时部件满足清单条目写明的包的需要。没有新包（应用无法运行的条目会在日志里写明原因）、应用没有信任任何包根密钥，或运行在不更新的环境（Web、`nsh run`）时返回 `null`。出错时与 `checkForUpdate` 一样拒绝。
 
 传入 `url` 时改为检查这个清单，前提是应用构建时将 `updater.source` 或 `updater.packages.source` 设为 `"runtime"`（见[运行时指定的更新源](../docs/ota-updates.md#运行时指定的更新源)）。签名仍按 `nsh.json` 里的密钥校验，和其他来源一样；`downloadPackage` 下载的是这次检查找到的包。应用没有 `"source": "runtime"`、URL 不是 HTTPS（配了 `"allowHttp": true` 时可以是明文 HTTP），或 URL 带用户名或密码时拒绝。配了 `"source": "runtime"` 又没有 `github` 或 `url` 的应用必须传 `url`。
 
@@ -268,7 +268,7 @@ interface ExtensionUpdate {
 ```
 
 获取扩展的清单（`url`，用于 `nsh.json` 设置了 `"extensions": { "source": "runtime" }` 的应用），当其中的包比已安装的版本新
-（未安装时任何版本都算）且本运行时能运行时，返回这个包。清单用应用的 `publicKey` 签名，且必须写明扩展的 `id`。
+（未安装时任何版本都算）且应用能运行它时（与 `checkForPackage` 相同），返回这个包。清单用应用的 `publicKey` 签名，且必须写明扩展的 `id`。
 没有新版本、应用不运行扩展，或在应用不更新的地方（Web、`nsh run`）时返回 `null`；`id` 不是单个路径段、没有传 `url`，
 以及 `checkForPackage` 会拒绝的情况下拒绝。
 

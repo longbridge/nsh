@@ -62,6 +62,13 @@ fn show(items: &[MountItem]) -> Vec<String> {
                 format!("frame {id} {} {}", frame.origin.x.0, frame.origin.y.0)
             }
             MountItem::Events { id, .. } => format!("events {id}"),
+            MountItem::Overflow { id, extent } => match extent {
+                Some(e) => format!(
+                    "overflow {id} {} {} {} {}",
+                    e.origin.x.0, e.origin.y.0, e.size.width.0, e.size.height.0
+                ),
+                None => format!("overflow {id} none"),
+            },
             MountItem::TreeOrder(order) => format!("order {order:?}"),
             _ => "other".into(),
         })
@@ -200,6 +207,142 @@ fn a_later_style_promotes_the_flat_node_in_place() {
             "frame 4 1 2",
             "insert 5 in 3",
             "frame 5 3 4",
+            "events 3",
+        ]
+    );
+    assert!(!f.is_flat(3));
+}
+
+fn overflow(id: NodeId, extent: Option<Bounds<Points>>) -> MountItem {
+    MountItem::Overflow { id, extent }
+}
+
+/// #5929: a child mounting outside a flat node (a button overhanging the
+/// box around a focused field) moves no view: the flat node keeps its area
+/// and stays flat, so the field is not taken out of its parent.
+#[test]
+fn a_child_overhanging_a_flat_node_keeps_it_flat() {
+    let mut f = Flattener::new();
+    mount_row(&mut f);
+    let out = show(&run(
+        &mut f,
+        vec![
+            create(6, ViewKind::View),
+            insert(3, 6, None),
+            MountItem::Frame {
+                id: 6,
+                frame: frame(-12.0, 0.0, 44.0, 44.0),
+            },
+            MountItem::Events {
+                id: 6,
+                events: EventMask::default(),
+            },
+            overflow(3, Some(frame(-12.0, 0.0, 44.0, 44.0))),
+        ],
+    ));
+    assert_eq!(
+        out,
+        ["create 6", "insert 6 in 2", "frame 6 8 30", "events 6"]
+    );
+    assert!(f.is_flat(3));
+    // Back inside: still no item about 3.
+    let out = show(&run(&mut f, vec![overflow(3, None)]));
+    assert!(out.is_empty(), "{out:?}");
+    assert!(f.is_flat(3));
+}
+
+#[test]
+fn an_area_in_the_creating_batch_keeps_a_new_node_flat() {
+    let mut f = Flattener::new();
+    let mut items = vec![
+        create(2, ViewKind::View),
+        create(3, ViewKind::View),
+        create(4, ViewKind::Text),
+        insert(3, 4, None),
+        insert(2, 3, None),
+        insert(ROOT_ID, 2, None),
+        place(2, 0.0, 0.0),
+        place(3, 20.0, 30.0),
+        place(4, -5.0, 2.0),
+    ];
+    items.push(overflow(3, Some(frame(-5.0, 0.0, 15.0, 12.0))));
+    items.push(overflow(2, Some(frame(15.0, 0.0, 15.0, 42.0))));
+    let out = show(&run(&mut f, items));
+    assert!(f.is_flat(3));
+    assert!(!out.iter().any(|i| i.starts_with("overflow 3")), "{out:?}");
+    assert!(
+        out.contains(&"overflow 2 15 0 15 42".to_string()),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn a_promoted_node_gets_the_area_it_kept() {
+    let mut f = Flattener::new();
+    mount_row(&mut f);
+    run(
+        &mut f,
+        vec![overflow(3, Some(frame(-4.0, 0.0, 14.0, 10.0)))],
+    );
+    let out = show(&run(
+        &mut f,
+        vec![MountItem::Events {
+            id: 3,
+            events: EventMask::default(),
+        }],
+    ));
+    assert_eq!(
+        out,
+        [
+            "create 3",
+            "insert 3 in 2",
+            "frame 3 20 30",
+            "overflow 3 -4 0 14 10",
+            "insert 4 in 3",
+            "frame 4 1 2",
+            "insert 5 in 3",
+            "frame 5 3 4",
+            "events 3",
+        ]
+    );
+    // Real now: its areas go through.
+    let out = show(&run(&mut f, vec![overflow(3, None)]));
+    assert_eq!(out, ["overflow 3 none"]);
+}
+
+#[test]
+fn a_promotion_comes_before_the_frames_a_layout_animation_moves() {
+    let mut f = Flattener::new();
+    mount_row(&mut f);
+    // The photo (4) moves and its row (3) takes events after that frame:
+    // the row is promoted first, its views at the frames they had, so the
+    // platform animates 4 once, in its new host.
+    let out = show(&run(
+        &mut f,
+        vec![
+            MountItem::LayoutAnimation(Default::default()),
+            MountItem::Frame {
+                id: 4,
+                frame: frame(1.0, 2.0, 40.0, 10.0),
+            },
+            MountItem::Events {
+                id: 3,
+                events: EventMask::default(),
+            },
+        ],
+    ));
+    assert_eq!(
+        out,
+        [
+            "create 3",
+            "insert 3 in 2",
+            "frame 3 20 30",
+            "insert 4 in 3",
+            "frame 4 1 2",
+            "insert 5 in 3",
+            "frame 5 3 4",
+            "other",
+            "frame 4 1 2",
             "events 3",
         ]
     );
@@ -372,4 +515,39 @@ fn a_released_subtree_deletes_children_before_the_parent() {
         ["delete 4", "delete 5", "delete 2"]
     );
     assert!(f.nodes.is_empty());
+}
+
+#[test]
+fn a_modal_under_a_flat_node_keeps_its_window_frame() {
+    // A Sheet declared inside a row (a flat node at 20, 30): its modal root is
+    // placed against the window, not the host, so the row's offset is not
+    // added to it (#5904).
+    let mut f = Flattener::new();
+    mount_row(&mut f);
+    assert_eq!(
+        show(&run(
+            &mut f,
+            vec![
+                create(6, ViewKind::Modal),
+                create(7, ViewKind::Text),
+                insert(6, 7, None),
+                insert(3, 6, None),
+                place(6, 0.0, 0.0),
+                place(7, 1.0, 2.0),
+            ],
+        )),
+        [
+            "create 6",
+            "create 7",
+            "insert 7 in 6",
+            "insert 6 in 2",
+            "frame 6 0 0",
+            "frame 7 1 2",
+        ]
+    );
+    // The row moving leaves the modal where it is.
+    assert_eq!(
+        show(&run(&mut f, vec![place(3, 0.0, 100.0)])),
+        ["frame 4 1 102", "frame 5 3 104"]
+    );
 }

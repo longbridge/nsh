@@ -2,7 +2,7 @@ name: macOS
 
 # The smoke set (`examples/gallery/tests/smoke.test.tsx`: typing, the focus a
 # press gives, the keymap's shortcuts) in AppKit windows with the platform's
-# own input, and the default keymap (`keymap-defaults.test.tsx`)
+# own input, the default keymap and Tab navigation across popover panels
 # (`nsh test --target macos`, docs/dev/macos.md). The other jobs
 # build and unit-test the macOS backend but drive no window, so regressions
 # only that platform has (#3244, #3245) reached a release. macOS runners are
@@ -29,6 +29,8 @@ on:
       - "crates/nsh-js/src/keymap.rs"
       - "examples/gallery/tests/keymap-defaults.test.tsx"
       - "examples/gallery/tests/fixtures/keymap-defaults.tsx"
+      - "examples/gallery/tests/popover-tab-order.test.tsx"
+      - "examples/gallery/tests/fixtures/popover-tab-order.tsx"
       - ".github/workflows/macos.yml"
   schedule:
     - cron: "30 */3 * * *"
@@ -94,3 +96,5 @@ jobs:
       # examples jobs).
       - name: Run the default keymap in AppKit windows
         run: ./target/debug/nsh test examples/gallery/tests/keymap-defaults.test.tsx --target macos
+      - name: Check Tab order between a window and its popover panel
+        run: ./target/debug/nsh test examples/gallery/tests/popover-tab-order.test.tsx --target macos

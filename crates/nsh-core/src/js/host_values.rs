@@ -78,7 +78,9 @@ impl HostValue for ImageSource {
             .as_ref()
             .map(|e| (number(e, "width"), number(e, "height")))
         {
-            Some((Some(w), Some(h))) => Some(size(Points(w), Points(h))),
+            Some((Some(w), Some(h))) if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 => {
+                Some(size(Points(w), Points(h)))
+            }
             _ => None,
         };
         Some(ImageSource {
@@ -651,6 +653,7 @@ impl HostValue for HeaderItem {
             disabled: flag("disabled"),
             press_id: 0,
             menu,
+            menu_lifetime: None,
             shares_background: input
                 .field("sharesBackground")
                 .and_then(|v| v.as_bool())
@@ -733,6 +736,7 @@ fn decode_menu_item<I: HostInput>(input: &I, cx: &mut HostCx) -> Option<crate::d
         icon,
         symbol,
         destructive: flag("destructive").unwrap_or(false),
+        subtitle: None,
     }))
 }
 
@@ -892,6 +896,42 @@ pub(crate) fn tooltip<I: HostInput>(input: &I, _: &mut HostCx) -> Option<Prop> {
         .node()
         .map_or(TooltipContent::None, TooltipContent::Node);
     Some(Prop::Tooltip(content))
+}
+
+/// `dragValue`: any value but `null` and `undefined`, kept as its JSON
+/// value.
+pub(crate) fn drag_value<I: HostInput>(input: &I, cx: &mut HostCx) -> Option<Prop> {
+    if input.is_nullish() {
+        return Some(Prop::DragValue(None));
+    }
+    match input.json() {
+        Some(json) => Some(Prop::DragValue(Some(crate::drag::DragValue::new(json)))),
+        None => {
+            cx.warn("`dragValue` takes a value JSON can hold".to_owned());
+            Some(Prop::DragValue(None))
+        }
+    }
+}
+
+/// `dragPreview`: an element (a node JS made), or nothing.
+pub(crate) fn drag_preview<I: HostInput>(input: &I, _: &mut HostCx) -> Option<Prop> {
+    Some(Prop::DragPreview(input.node()))
+}
+
+/// `canDrop`: a function of the value, or nothing (it takes every value).
+pub(crate) fn can_drop<I: HostInput>(input: &I, cx: &mut HostCx) -> Option<Prop> {
+    if input.is_nullish() {
+        return Some(Prop::CanDrop(None));
+    }
+    match input.callback() {
+        Some(handle) => Some(Prop::CanDrop(Some(crate::drag::CanDrop::js(
+            crate::element::Callback::from_handle(handle),
+        )))),
+        None => {
+            cx.warn("`canDrop` takes a function".to_owned());
+            Some(Prop::CanDrop(None))
+        }
+    }
 }
 
 /// `rotation`: `{ angle }`.
