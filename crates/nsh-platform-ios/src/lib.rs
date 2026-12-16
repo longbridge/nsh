@@ -94,9 +94,9 @@ mod shader;
 mod sight;
 mod split;
 mod state_words;
-// Sound (`Sound`, `AudioPlayer`) and the notification center, shared with
-// macOS.
-use nsh_platform_apple::{audio, notifications};
+// Sound (`Sound`, `AudioPlayer`), system media controls and the notification
+// center, shared with macOS.
+use nsh_platform_apple::{audio, media_session, notifications};
 mod surface;
 #[cfg(feature = "dev")]
 mod synth;
@@ -216,6 +216,8 @@ fn default_ui_sets() -> Vec<nsh_core::element::Registry> {
     ])]
 }
 
+pub use nsh_core::FocusDirection;
+
 pub use crate::{
     app::{AppOptions, AppSource, in_app_bundle, run_app},
     application::{
@@ -229,4 +231,3 @@ pub use crate::{
     text::CoreTextEngine,
     view::AppView,
 };
-pub use nsh_core::FocusDirection;

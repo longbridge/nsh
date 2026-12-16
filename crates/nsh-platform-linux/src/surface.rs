@@ -721,6 +721,7 @@ impl Surface {
         // the view is alive. The mounter unparenting it under the overlay
         // and dropping it left the overlay a freed child (#4690).
         crate::system::clear(self);
+        crate::media_session::clear(self);
         crate::window::clear(self);
         self.mounter.borrow_mut().clear();
         self.native.clear();
@@ -1547,6 +1548,7 @@ impl Drop for Surface {
     fn drop(&mut self) {
         crate::global_shortcut::clear(self);
         crate::tray::clear(self);
+        crate::media_session::clear(self);
         let key = self.key;
         let _ = SURFACES.try_with(|s| s.borrow_mut().remove(&key));
     }

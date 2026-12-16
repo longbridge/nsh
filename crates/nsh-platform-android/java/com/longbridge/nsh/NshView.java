@@ -311,6 +311,19 @@ public class NshView extends FrameLayout {
     }
 
     /**
+     * Whether the apps this view loads may claim a system media session and its playback notification
+     * ({@code MediaSession} of {@code nsh}, when granted {@code mediaSession} in {@code nsh.json}). Off by default so
+     * an embedded view leaves its host app's media session alone; standalone activities turn it on. Applies at once
+     * and to every app loaded later. UI thread.
+     *
+     * @param enabled true to let loaded apps publish a media session
+     */
+    void setMediaSessionEnabled(boolean enabled) {
+        if (!enabled) mounter.clearMediaSession();
+        Native.setMediaSession(handle, enabled);
+    }
+
+    /**
      * The directory the storage ({@code nsh/storage}) of the apps this view
      * loads from now on is kept in ({@code storage.json} in it). {@code null}
      * (the default): each app's own, {@code nsh/<app id>} in the Context's

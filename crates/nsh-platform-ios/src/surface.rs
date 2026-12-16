@@ -668,6 +668,9 @@ impl RootView {
             notifications: true,
             // AVAudioEngine and AVPlayer.
             audio: true,
+            // Now Playing info and remote commands: standalone apps only, so
+            // an embedded view never claims its host app's media session.
+            media_session: crate::app::RootController::for_surface(self).is_some(),
             web_evaluate: true,
             // Download decisions and cancellations reach the web view
             // (`nsh_platform_apple::web_download`).

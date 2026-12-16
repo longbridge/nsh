@@ -1702,7 +1702,7 @@ impl Registry {
                 && m.spec
                     .functions
                     .iter()
-                    .any(|f| !f.getter && f.name == function)
+                    .any(|f| !f.getter && !f.setter && f.name == function)
         });
         exported
             .then(|| {
@@ -1755,7 +1755,16 @@ impl Registry {
             if m.doc.is_empty() && !merged && !m.flat {
                 out.push(m.name.to_owned());
             }
-            for f in m.functions.iter().filter(|f| f.doc.is_empty()) {
+            let documented_getter = |name: &str| {
+                m.functions
+                    .iter()
+                    .any(|f| f.getter && f.name == name && !f.doc.is_empty())
+            };
+            for f in m
+                .functions
+                .iter()
+                .filter(|f| f.doc.is_empty() && !(f.setter && documented_getter(f.name)))
+            {
                 out.push(if m.flat {
                     f.name.to_owned()
                 } else {
@@ -1906,12 +1915,25 @@ pub fn declarations(registry: &Registry, omit: &[&str]) -> String {
     };
     // A module's object type.
     let module_object = |out: &mut String, m: &ModuleSpec| {
+        let has_getter = |name| m.functions.iter().any(|g| g.getter && g.name == name);
+        let has_setter = |name| m.functions.iter().any(|s| s.setter && s.name == name);
         out.push_str("{\n");
         for f in &m.functions {
+            if f.setter && has_getter(f.name) {
+                continue;
+            }
             for (params, returns) in signatures(f) {
                 doc(out, "  ", f.doc);
+                if f.setter {
+                    let _ = writeln!(out, "  set {}({params});", f.name);
+                    continue;
+                }
                 if f.getter {
-                    let _ = writeln!(out, "  readonly {}: {returns};", f.name);
+                    if has_setter(f.name) {
+                        let _ = writeln!(out, "  {}: {returns};", f.name);
+                    } else {
+                        let _ = writeln!(out, "  readonly {}: {returns};", f.name);
+                    }
                     continue;
                 }
                 let _ = writeln!(out, "  {}({params}): {returns};", f.name);
@@ -2034,7 +2056,7 @@ pub fn declarations(registry: &Registry, omit: &[&str]) -> String {
             for f in m
                 .functions
                 .iter()
-                .filter(|f| !f.getter && !omit.contains(&f.name))
+                .filter(|f| !f.getter && !f.setter && !omit.contains(&f.name))
             {
                 for (params, returns) in signatures(f) {
                     doc(&mut out, "", f.doc);
@@ -2046,12 +2068,22 @@ pub fn declarations(registry: &Registry, omit: &[&str]) -> String {
                 }
                 // A module of its name: its functions on the function.
                 if let Some(members) = registry.function_members(f.name) {
+                    let has_setter =
+                        |name| members.functions.iter().any(|s| s.setter && s.name == name);
                     let _ = writeln!(out, "export declare namespace {} {{", f.name);
                     for member in &members.functions {
+                        if member.setter {
+                            continue;
+                        }
                         for (params, returns) in signatures(member) {
                             doc(&mut out, "  ", member.doc);
                             let _ = if member.getter {
-                                writeln!(out, "  const {}: {returns};", member.name)
+                                let keyword = if has_setter(member.name) {
+                                    "let"
+                                } else {
+                                    "const"
+                                };
+                                writeln!(out, "  {keyword} {}: {returns};", member.name)
                             } else {
                                 writeln!(out, "  function {}({params}): {returns};", member.name)
                             };

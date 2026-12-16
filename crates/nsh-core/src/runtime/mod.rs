@@ -29,6 +29,7 @@ pub(crate) mod fs;
 mod haptics;
 mod host;
 mod image;
+mod media_session;
 mod net;
 mod notifications;
 mod os;
@@ -92,6 +93,8 @@ pub fn registries() -> &'static [Registry] {
             .reexport(&["safeArea", "safeAreaInsets", "keyboardFrame"], &[]);
         #[cfg(not(feature = "audio-gate"))]
         nsh.class::<audio::Sound>().class::<audio::AudioPlayer>();
+        #[cfg(not(feature = "media-session-gate"))]
+        nsh.module::<media_session::MediaSession>();
         let mut mobile = Registry::runtime("nsh/mobile");
         mobile
             .register::<crate::mobile::TabBar>()
@@ -128,6 +131,16 @@ pub fn registries() -> &'static [Registry] {
 pub fn audio_registry() -> Registry {
     let mut nsh = Registry::runtime("nsh");
     nsh.class::<audio::Sound>().class::<audio::AudioPlayer>();
+    nsh
+}
+
+/// The `nsh` runtime's `MediaSession` module as its own registry, installed
+/// by the web runtime's `nsh_feature_media_session` gate when
+/// `media-session-gate` leaves it out of [`registries`].
+#[doc(hidden)]
+pub fn media_session_registry() -> Registry {
+    let mut nsh = Registry::runtime("nsh");
+    nsh.module::<media_session::MediaSession>();
     nsh
 }
 

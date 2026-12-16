@@ -246,6 +246,7 @@ impl Script {
             .with_refuse_connections(system.refuse_connections)
             .with_filesystem(system.filesystem)
             .with_app_url(system.app_url)
+            .with_media_session(system.media_session)
             .with_base_url(bundle.base_url.clone())
             .with_os(environment.os)
             .with_clipboard_images(environment.clipboard_images);

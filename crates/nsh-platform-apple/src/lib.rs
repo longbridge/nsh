@@ -45,6 +45,8 @@ pub mod layer_reach;
 // hidden from the docs, so it stays out of what NSH keeps compatible.
 #[doc(hidden)]
 pub mod locale;
+#[doc(hidden)]
+pub mod media_session;
 // The path monitor and the cellular data permission behind `network()`,
 // read by the backends' environments, no API of apps': hidden from the
 // docs, so it stays out of what NSH keeps compatible.

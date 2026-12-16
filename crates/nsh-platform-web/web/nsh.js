@@ -1822,6 +1822,11 @@ class Player {
     // default only when the app is the page (in an iframe each push would
     // be an entry of the embedding page's history too).
     this.history = options.history ?? window.top === window;
+    // `navigator.mediaSession`: off when embedded so an embedded player never
+    // claims its host page's media controls.
+    this.mediaSession = !embedded
+      && typeof navigator !== "undefined"
+      && navigator.mediaSession != null;
     // `Dialog` and `AlertDialog` over the whole window rather than over the
     // container: popovers in the top layer, which every browser engine has
     // had since 2024 (Firefox 125).
@@ -3057,6 +3062,7 @@ class Player {
     if (this.storageListener) window.removeEventListener("storage", this.storageListener);
     this.storageListener = null;
     this.wasm?.nsh_stop();
+    this.mediaSessionDispose();
     this.releaseClasses();
     } finally { this.stopping = false; }
   }
@@ -3363,6 +3369,7 @@ class Player {
       // `writeClipboard` reports each write's result.
       clipboardWriteResult: true,
       notifications: typeof window.Notification === "function",
+      mediaSession: Boolean(this.mediaSession),
       audio: typeof (window.AudioContext ?? window.webkitAudioContext) === "function",
       // Shader views draw until the first one finds no WebGL 2 (`shaderGl`).
       shaders: this._shaderGl !== null,
@@ -10397,6 +10404,9 @@ class Player {
         for (const notification of this.notifications?.values() ?? []) notification.close();
         this.notifications?.clear();
         break;
+      case "mediaSessionMetadata": this.setMediaSessionMetadata(args[0], args[1], args[2]); break;
+      case "mediaSessionPlaybackState": this.setMediaSessionPlaybackState(args[0]); break;
+      case "mediaSessionActions": this.setMediaSessionActions(args[0], args[1], args[2]); break;
       case "audioLoad": this.audioLoad(args[0], () => this.audioBytesFromBase64(args[1]), args[3]); break;
       case "audioLoadUrl": this.audioLoad(args[0], () => this.audioFetch(args[1], args[2]), args[3]); break;
       case "audioPlay": this.audioPlay(args[0], args[1], args[2]); break;
@@ -11046,6 +11056,64 @@ class Player {
   setBadge(count) {
     const set = count > 0 ? navigator.setAppBadge?.(count) : navigator.clearAppBadge?.();
     set?.catch?.((err) => console.warn(`[nsh] setBadge: ${err}`));
+  }
+
+  // `MediaSession` (`navigator.mediaSession`): metadata, playbackState and
+  // transport action handlers (`play`, `pause`, `stop`).
+  setMediaSessionMetadata(title, artist, album) {
+    if (!this.mediaSession || !navigator?.mediaSession) return;
+    this.mediaSessionDirty = true;
+    try {
+      if (title == null) {
+        navigator.mediaSession.metadata = null;
+        return;
+      }
+      const init = { title };
+      if (artist != null) init.artist = artist;
+      if (album != null) init.album = album;
+      navigator.mediaSession.metadata = typeof MediaMetadata === "function"
+        ? new MediaMetadata(init)
+        : init;
+    } catch (err) {
+      console.warn(`[nsh] mediaSession: ${err}`);
+    }
+  }
+
+  setMediaSessionPlaybackState(state) {
+    if (!this.mediaSession || !navigator?.mediaSession) return;
+    this.mediaSessionDirty = true;
+    try {
+      navigator.mediaSession.playbackState = state;
+    } catch (err) {
+      console.warn(`[nsh] mediaSession: ${err}`);
+    }
+  }
+
+  setMediaSessionActions(play, pause, stop) {
+    if (!this.mediaSession || !navigator?.mediaSession) return;
+    this.mediaSessionDirty = true;
+    const app = this.app;
+    for (const [action, enabled] of [["play", play], ["pause", pause], ["stop", stop]]) {
+      try {
+        navigator.mediaSession.setActionHandler(
+          action,
+          enabled ? () => { if (app === this.app) this.event(ROOT_ID, "onMediaSession", { action }); } : null,
+        );
+      } catch {
+        // Browsers throw TypeError for an action they do not support.
+      }
+    }
+  }
+
+  mediaSessionDispose() {
+    if (!this.mediaSessionDirty) return;
+    this.mediaSessionDirty = false;
+    if (typeof navigator === "undefined" || !navigator?.mediaSession) return;
+    try { navigator.mediaSession.metadata = null; } catch {}
+    try { navigator.mediaSession.playbackState = "none"; } catch {}
+    for (const action of ["play", "pause", "stop"]) {
+      try { navigator.mediaSession.setActionHandler(action, null); } catch {}
+    }
   }
 
   // `openUrl` (the URL passed nsh_core::open_url's check): a web page in a

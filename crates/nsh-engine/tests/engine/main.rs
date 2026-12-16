@@ -45,6 +45,7 @@ mod list;
 mod list_bench;
 mod login_item;
 mod logs;
+mod media_session;
 mod menu_hold;
 mod native;
 mod net;

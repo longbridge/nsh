@@ -1174,6 +1174,9 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
             let base = surface.asset_base.borrow().clone();
             crate::notifications::command(c, surface, command, base.as_ref());
         }),
+        Command::MediaSession(command) => {
+            surface.control(|c| crate::media_session::command(c, surface, command));
+        }
         Command::Back => crate::navigation::default_back(surface),
         Command::Tokens(tokens) => set_menu_tokens(tokens),
         Command::ExitApp => {

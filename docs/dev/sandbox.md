@@ -75,7 +75,7 @@ trusted: every limit and check is enforced in Rust, never in JS.
   system notifications and the badge; denied, each function rejects or throws. Also `nsh-extra`'s `Push`, checked in
   each call of its JS face but `available` (`push/mod.rs` `granted`): its token, its hub of deliveries, the
   presentation settings and the delivered notifications are the process's, so a VM without the grant must not reach
-  them, and the system's permission is the whole app's, with none asked for registering or background deliveries), `host`
+  them, and the system's permission is the whole app's, with none asked for registering or background deliveries), `mediaSession` (`nsh`'s `MediaSession`: publishing Now Playing metadata and playback state and receiving `play` / `pause` / `stop` transport actions; denied, setting `metadata` or `playbackState` or calling `setActionHandler` throws `ERR_ACCESS_DENIED`, while reads still return `null` / `"none"`, and the core also checks `Access::allows_media_session` and `Environment::media_session` before emitting `Command::MediaSession`), `host`
   (`nsh`'s `host`: the embedding app's functions `host.call` may call, names or prefixes ending in `*`, `true` for all;
   names and grants are 1 to 128 of `[A-Za-z0-9_.:-]` without `..` (`access::valid_host_name`), and the core refuses
   the call of any other name before it reads the grants, since hosts may put names in paths or URLs;

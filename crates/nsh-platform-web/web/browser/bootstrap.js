@@ -3671,11 +3671,14 @@
 							return call(201, [spec.id], this, args, spec.promise);
 						};
 						Object.defineProperty(fn, "name", { value: spec.name });
-						Object.defineProperty(object, spec.name, spec.getter ? {
-							get: fn,
-							enumerable: true,
-							configurable: true
-						} : {
+						if (spec.getter || spec.setter) {
+							const descriptor = Object.getOwnPropertyDescriptor(object, spec.name) ?? {
+								enumerable: true,
+								configurable: true
+							};
+							descriptor[spec.getter ? "get" : "set"] = fn;
+							Object.defineProperty(object, spec.name, descriptor);
+						} else Object.defineProperty(object, spec.name, {
 							value: fn,
 							writable: true,
 							enumerable: true,

@@ -83,8 +83,8 @@ use gpui::{
     WindowAppearance, px,
 };
 use nsh_core::{
-    Color, Command, AlertDialogRequest, DialogButtonStyle, EventKind, EventPayload, NodeId, PayloadValue,
-    Points, ROOT_ID,
+    AlertDialogRequest, Color, Command, DialogButtonStyle, EventKind, EventPayload, NodeId,
+    PayloadValue, Points, ROOT_ID,
     platform::{Appearance, clipboard},
 };
 use nsh_engine::{
@@ -1594,7 +1594,8 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
         | Command::CancelPress
         // The app's address: this platform keeps none.
         | Command::SetAppUrl(_)
-        | Command::PushAppUrl(_) => {}
+        | Command::PushAppUrl(_)
+        | Command::MediaSession(_) => {}
         // The app's design tokens, for the platform's own controls: the
         // dialogs drawn here keep the Windows backend's colors and the
         // system's accent (`Palette`), the menus and title row their own

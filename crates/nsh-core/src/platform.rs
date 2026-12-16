@@ -578,6 +578,11 @@ pub struct Environment {
     /// [`crate::audio`]); without it, sounds and players fail at once
     /// (`unavailable`) unless the core has a [`crate::audio::AudioBackend`].
     pub audio: bool,
+    /// The platform exposes system media controls
+    /// ([`crate::Command::MediaSession`], [`crate::media_session`]); without
+    /// it, `MediaSession` updates stay in the engine and never claim the
+    /// host's media session.
+    pub media_session: bool,
     /// The platform shows the system's tab bar on iOS and Android
     /// (`nsh/mobile`'s `TabBar`: it registers [`TAB_BAR_COMPONENT`]). On by
     /// default, as NSH's own iOS and Android backends do; a platform built
@@ -713,6 +718,7 @@ impl Default for Environment {
             file_requests: false,
             notifications: false,
             audio: false,
+            media_session: false,
             tab_bar: true,
             clipboard_images: None,
             cell: None,

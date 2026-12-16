@@ -45,6 +45,7 @@ pub mod keymap;
 pub mod list_diff;
 pub mod log_file;
 pub mod main_thread;
+pub mod media_session;
 pub mod mobile;
 mod mount;
 pub mod navigation;

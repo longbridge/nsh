@@ -66,6 +66,7 @@ public final class DevActivity extends Activity {
         // An app on its own, not a module embedded in another app: no limits.
         view.useStandaloneLimits();
         view.ownSystemBars();
+        view.setMediaSessionEnabled(true);
         setContentView(view);
         // The CLI's launch (its `url` or `package`) is no notification's press: its extras are the CLI's.
         if (!getIntent().hasExtra("url") && !getIntent().hasExtra("package")) {
