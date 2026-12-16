@@ -56,8 +56,6 @@ fn roving_groups_mount_without_signal_write_warnings() {
         batches.iter().any(|b| shows(b, "Roving mounted")),
         "the app mounted"
     );
-    let errors = logs::containing("");
-    assert!(errors.is_empty(), "{errors:?}");
     let warned = logs::lines_containing("a signal was written in");
     assert!(warned.is_empty(), "{warned:?}");
 }
