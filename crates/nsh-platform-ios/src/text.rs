@@ -738,8 +738,13 @@ pub(crate) struct CoreTextLayout {
     pub(crate) height: CGFloat,
     /// Fixed paragraph `lineHeight` (`0.0`: none).
     line_height: CGFloat,
-    /// Some run carries a strikethrough.
+    /// Some run carries a strikethrough or an underline.
     pub(crate) strikethrough: bool,
+    /// How far below the box's top its underlines reach (0: none): moved
+    /// below the descenders (`TextDecoration::underline_top`), the last
+    /// line's go under a box sized to its text, and its view draws them
+    /// there ([`crate::text_view::TextView`]'s overflow layer).
+    pub(crate) underline_bottom: CGFloat,
     /// Top left of each attachment's placeholder (y down), if shown.
     attachments: Vec<Option<(f32, f32)>>,
 }
@@ -1871,8 +1876,23 @@ impl TextEngine for CoreTextEngine {
         } else {
             attachment_points(&lines, &prepared.attachments, height)
         };
+        let strikethrough = has_strikethrough(prepared);
+        // How far down from the box's top its underlines reach.
+        let underline_bottom = if strikethrough {
+            lines.iter().fold(0.0, |most: CGFloat, line| {
+                let reach = nsh_platform_apple::core_text::line_underline_reach(&line.line);
+                if reach > 0.0 {
+                    most.max(height - line.origin.y + reach)
+                } else {
+                    most
+                }
+            })
+        } else {
+            0.0
+        };
         TextLayout(std::sync::Arc::new(CoreTextLayout {
-            strikethrough: has_strikethrough(prepared),
+            strikethrough,
+            underline_bottom,
             lines,
             height,
             line_height: prepared.line_height,

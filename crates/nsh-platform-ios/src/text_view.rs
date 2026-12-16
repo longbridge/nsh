@@ -5,8 +5,8 @@ use nsh_core::{
     transition::{Recolor, TextColor},
 };
 use nsh_platform_apple::core_text::{
-    decoration_key, is_attachment_run, run_visual_span, strikethrough_key, stroke_decoration,
-    underline_below, underline_key,
+    decoration_key, is_attachment_run, line_underlines, run_visual_span, strikethrough_key,
+    stroke_decoration, underline_key,
 };
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
@@ -49,6 +49,7 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine) {
     // SAFETY: the line's own run array (of CTRuns) and their attribute
     // dictionaries, whose values have the types set by the text engine.
     unsafe {
+        let underlines = line_underlines(&line.line);
         let runs = line.line.glyph_runs();
         for i in 0..runs.count() {
             let run = &*runs.value_at_index(i).cast::<CTRun>();
@@ -72,7 +73,9 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine) {
             else {
                 continue;
             };
-            let (mut style, mut thickness, mut offset) = (0, 0.0, CGFloat::NAN);
+            // The strikethrough's style and thickness; an underline's
+            // come with it.
+            let (mut style, mut thickness) = (0, 0.0);
             if let Some(d) = attributes
                 .get(decoration_key())
                 .and_then(|d| d.downcast::<CFArray>().ok())
@@ -84,7 +87,6 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine) {
                 };
                 style = n(0) as i32;
                 thickness = n(1);
-                offset = n(2);
             }
             if thickness <= 0.0 {
                 thickness = font.underline_thickness().max(1.0);
@@ -103,22 +105,17 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine) {
                 let y = line.origin.y + shift + font.x_height() / 2.0;
                 stroke_decoration(cx, &color, style, x, y, width, thickness);
             }
-            if let Some(color) = under {
-                // Below the baseline: under the font's descenders, or the
-                // offset.
-                let below = if offset.is_nan() {
-                    underline_below(&font, thickness)
-                } else {
-                    offset + thickness / 2.0
-                };
+            // Below the baseline: under the font's descenders, or the
+            // offset (`line_underlines`).
+            if let Some((color, u)) = under.zip(underlines.get(i as usize).copied().flatten()) {
                 stroke_decoration(
                     cx,
                     &color,
-                    style,
+                    u.style,
                     x,
-                    line.origin.y + shift - below,
-                    width,
-                    thickness,
+                    line.origin.y + u.shift - u.below,
+                    width + u.extend,
+                    u.thickness,
                 );
             }
         }
@@ -702,7 +699,25 @@ impl TextView {
             }
         };
         let size = self.bounds().size;
-        let Some((width, height)) = reach.filter(|(w, _)| w.ceil() > size.width) else {
+        // Underlines moved below the descenders reach under a box sized
+        // to its text: drawn there too, as a browser draws decorations
+        // outside the box (`overflow-hidden` still clips them).
+        let under = {
+            let layout = self.ivars().layout.borrow();
+            layout.as_ref().map_or(0.0, |(layout, content)| {
+                layout
+                    .downcast::<CoreTextLayout>()
+                    .filter(|l| l.underline_bottom > 0.0)
+                    .map_or(0.0, |l| content.origin.y.0 as CGFloat + l.underline_bottom)
+            })
+        };
+        let tall = under.ceil() > size.height;
+        let reach = match reach {
+            Some((w, h)) => Some((w, h.max(under))),
+            None if tall => Some((size.width, under)),
+            None => None,
+        };
+        let Some((width, height)) = reach.filter(|(w, _)| w.ceil() > size.width || tall) else {
             if let Some((layer, _)) = self.ivars().overflow.borrow_mut().take() {
                 layer.removeFromSuperlayer();
             }
@@ -710,7 +725,7 @@ impl TextView {
         };
         let frame = CGRect::new(
             CGPoint::new(0.0, 0.0),
-            CGSize::new(width.ceil(), size.height.max(height.ceil())),
+            CGSize::new(width.ceil().max(size.width), size.height.max(height.ceil())),
         );
         let mut overflow = self.ivars().overflow.borrow_mut();
         let (layer, _) = overflow.get_or_insert_with(|| {
