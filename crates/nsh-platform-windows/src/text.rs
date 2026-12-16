@@ -2139,10 +2139,11 @@ impl DWriteTextEngine {
             size,
             underline: (
                 -nsh_core::TextDecoration::underline_top(
-                    -f32::from(m.underlinePosition) * scale,
-                    f32::from(m.underlineThickness) * scale,
-                    descender_depth(face) * scale,
-                ),
+                    Points(-f32::from(m.underlinePosition) * scale),
+                    Points(f32::from(m.underlineThickness) * scale),
+                    Points(descender_depth(face) * scale),
+                )
+                .0,
                 f32::from(m.underlineThickness) * scale,
             ),
             strikethrough: (

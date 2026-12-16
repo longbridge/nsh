@@ -21,10 +21,10 @@ use nsh_platform_apple::{
     core_text::{
         TruncationGrowthCache, background_key, decoration_key, ellipsis_key,
         ellipsis_reaching_past, ellipsis_token, ends_paragraph, fixed_line_tops, flush_factor,
-        is_near_natural_line_height, line_ends_paragraph, measure_last_line_deficit,
-        placed_line_ascent, reaches_past, run_visual_span, slant_fallbacks, starts_rtl,
-        strikethrough_key, stroke_decoration, styled_face, truncated_line_growth, underline_below,
-        underline_key,
+        is_near_natural_line_height, line_ends_paragraph, line_underlines,
+        measure_last_line_deficit, placed_line_ascent, reaches_past, run_visual_span,
+        slant_fallbacks, starts_rtl, strikethrough_key, stroke_decoration, styled_face,
+        truncated_line_growth, underline_key,
     },
     generations::Generations,
 };
@@ -395,6 +395,9 @@ pub struct Prepared {
     /// Whether the text has at most one non-italic span and no attachments,
     /// making [`TruncationGrowthCache`] valid across widths.
     uniform_style: bool,
+    /// How far its underlines reach below a baseline (0: none), which its
+    /// view's content draws below its frame ([`underline_overflow`]).
+    underline_reach: CGFloat,
 }
 
 #[derive(Default)]
@@ -486,6 +489,8 @@ pub(crate) struct CoreTextLayout {
     /// forcing `lay_out`). Used by off-thread rasterization to pack only the
     /// painted region of wide flex-stretched text views.
     tight: Option<CGSize>,
+    /// [`Prepared::underline_reach`].
+    underline_reach: CGFloat,
 }
 
 impl CoreTextLayout {
@@ -838,13 +843,7 @@ impl CoreTextEngine {
                 || style.decoration_thickness.is_some()
                 || style.underline_offset.is_some();
             if custom && !style.decoration.is_none() {
-                let code = match style.decoration_style {
-                    nsh_core::DecorationStyle::Solid => 0,
-                    nsh_core::DecorationStyle::Double => 1,
-                    nsh_core::DecorationStyle::Dotted => 2,
-                    nsh_core::DecorationStyle::Dashed => 3,
-                    nsh_core::DecorationStyle::Wavy => 4,
-                };
+                let code = decoration_code(style.decoration_style);
                 let numbers = [
                     CFNumber::new_i32(code),
                     CFNumber::new_cgfloat(
@@ -1475,7 +1474,64 @@ fn prepare_options(
         uniform_style: text.spans.len() <= 1
             && !text.spans.iter().any(|s| s.style.italic)
             && text.attachments.is_empty(),
+        underline_reach: underline_reach(engine, text),
     }
+}
+
+/// How far the underlines of `text` reach below a baseline (0 without
+/// any), in each span's font (`core_text::underline_reach`), lower by a
+/// span's downward `verticalAlign`. A run in a fallback font (CJK in a
+/// Latin span) puts its line at most a point or two lower, within the
+/// slack this leaves: a frame's bottom is a line's descent below its last
+/// baseline, not at it.
+fn underline_reach(engine: &CoreTextEngine, text: &AttributedText) -> CGFloat {
+    // Neighbors share one line at the lowest of their positions in the
+    // thickest of their thicknesses (`line_underlines`): the lowest top
+    // and the thickest line, of any of them, bound it.
+    let (mut top, mut thickest) = (CGFloat::MIN, 0.0 as CGFloat);
+    for span in text.spans.iter().filter(|s| s.style.decoration.underline) {
+        let style = &span.style;
+        let font = engine.fonts.get(style);
+        let mut u = nsh_platform_apple::core_text::run_underline(
+            &font,
+            decoration_code(style.decoration_style),
+            style.decoration_thickness.map_or(0.0, |t| t.0 as CGFloat),
+            style
+                .underline_offset
+                .map_or(CGFloat::NAN, |o| o.0 as CGFloat),
+        );
+        u.shift = style.baseline_shift.0 as CGFloat;
+        top = top.max(u.reach() - u.thickness);
+        thickest = thickest.max(u.thickness);
+    }
+    if thickest == 0.0 {
+        return 0.0;
+    }
+    top + thickest
+}
+
+/// A decoration style as the text engine encodes it (`decoration_key`).
+fn decoration_code(style: nsh_core::DecorationStyle) -> i32 {
+    match style {
+        nsh_core::DecorationStyle::Solid => 0,
+        nsh_core::DecorationStyle::Double => 1,
+        nsh_core::DecorationStyle::Dotted => 2,
+        nsh_core::DecorationStyle::Dashed => 3,
+        nsh_core::DecorationStyle::Wavy => 4,
+    }
+}
+
+/// How far below the bottom of its frame the content of a text view may
+/// draw (points; 0 without underlines): an underline moved below the
+/// descenders (`TextDecoration::underline_top`) reaches under the line's
+/// descent, and so under the frame of a box sized to its text. Its content
+/// layer is this much taller than the view, as a browser draws decorations
+/// outside the box (`overflow: hidden` still cuts them); layout is
+/// unchanged.
+pub(crate) fn underline_overflow(layout: &nsh_core::TextLayout) -> CGFloat {
+    layout
+        .downcast::<CoreTextLayout>()
+        .map_or(0.0, |l| l.underline_reach.ceil())
 }
 
 impl TextEngine for CoreTextEngine {
@@ -1667,6 +1723,7 @@ impl TextEngine for CoreTextEngine {
             indent: prepared.indent,
             flush_left: prepared.flush_left,
             uniform_style: prepared.uniform_style,
+            underline_reach: prepared.underline_reach,
         };
         let tight = if prepared.flush_left {
             prepared.typesetting.lock().ok().and_then(|g| {
@@ -1684,6 +1741,7 @@ impl TextEngine for CoreTextEngine {
             source: std::sync::Mutex::new(Some(source)),
             size,
             tight,
+            underline_reach: prepared.underline_reach,
         };
         if !prepared.attachments.is_empty() {
             let _ = layout.lines.len();
@@ -4082,9 +4140,19 @@ struct DecorationPiece {
     color: CFRetained<CGColor>,
     style: i32,
     thickness: CGFloat,
-    /// Where its strikethrough and its underline go (y-up), if drawn.
+    /// Where its strikethrough goes (y-up), if drawn.
     strike: Option<CGFloat>,
-    under: Option<CGFloat>,
+    under: Option<PieceUnderline>,
+}
+
+/// A [`DecorationPiece`]'s underline, as [`line_underlines`] has it.
+struct PieceUnderline {
+    /// Where it goes (y-up).
+    y: CGFloat,
+    style: i32,
+    thickness: CGFloat,
+    /// How much longer it is drawn than the piece (`RunUnderline::extend`).
+    extend: CGFloat,
 }
 
 /// Draws the decoration lines (y-up text space): strikethroughs and
@@ -4095,14 +4163,15 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine, stretches: &mut Stretches<'
     // dictionaries, whose values have the types set by the text engine;
     // glyph ranges within each run and buffers as long.
     unsafe {
+        let underlines = line_underlines(&line.line);
         let runs = line.line.glyph_runs();
         for i in 0..runs.count() {
             let run = &*runs.value_at_index(i).cast::<CTRun>();
             let attributes = run.attributes();
             let attributes: &CFDictionary<CFString, CFType> = attributes.cast_unchecked();
             let strike = attributes.get(strikethrough_key()).is_some();
-            let under = attributes.get(underline_key()).is_some();
-            if !strike && !under {
+            let under = underlines.get(i as usize).copied().flatten();
+            if !strike && under.is_none() {
                 continue;
             }
             let Some(font) = attributes
@@ -4111,7 +4180,9 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine, stretches: &mut Stretches<'
             else {
                 continue;
             };
-            let (mut style, mut thickness, mut offset) = (0, 0.0, CGFloat::NAN);
+            // The strikethrough's style and thickness; an underline's
+            // come with it.
+            let (mut style, mut thickness) = (0, 0.0);
             if let Some(d) = attributes
                 .get(decoration_key())
                 .and_then(|d| d.downcast::<CFArray>().ok())
@@ -4123,7 +4194,6 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine, stretches: &mut Stretches<'
                 };
                 style = n(0) as i32;
                 thickness = n(1);
-                offset = n(2);
             }
             if thickness <= 0.0 {
                 thickness = font.underline_thickness().max(1.0);
@@ -4134,16 +4204,17 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine, stretches: &mut Stretches<'
                 .and_then(|n| n.downcast::<CFNumber>().ok())
                 .and_then(|n| n.as_cgfloat())
                 .unwrap_or(0.0);
-            // Below the baseline: under the font's descenders, or the
-            // offset.
-            let below = if !under {
-                0.0
-            } else if offset.is_nan() {
-                underline_below(&font, thickness)
-            } else {
-                offset + thickness / 2.0
-            };
             let mut positions = Vec::new();
+            // The run's right edge: the stretch that ends there draws its
+            // underline on to the next run's (`RunUnderline::extend`).
+            let whole = CFRange {
+                location: 0,
+                length: 0,
+            };
+            let right = under
+                .filter(|u| u.extend > 0.0)
+                .and_then(|_| run_visual_span(run, whole, &mut positions))
+                .map_or(CGFloat::MAX, |(left, width)| left + width);
             stretches.each(run, |range, span| {
                 if span.hidden {
                     return;
@@ -4164,19 +4235,38 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine, stretches: &mut Stretches<'
                 if strike {
                     piece.strike = Some(line.origin.y + shift + font.x_height() / 2.0);
                 }
-                if under {
-                    piece.under = Some(line.origin.y + shift - below);
+                // Below the baseline: under the font's descenders, or the
+                // offset (`line_underlines`).
+                if let Some(u) = under {
+                    let ends = left + width >= right - 0.5;
+                    piece.under = Some(PieceUnderline {
+                        y: line.origin.y + u.shift - u.below,
+                        style: u.style,
+                        thickness: u.thickness,
+                        extend: if ends { u.extend } else { 0.0 },
+                    });
                 }
                 pieces.push(piece);
             });
         }
     }
-    let edges = |p: &DecorationPiece| (p.span, Points(p.x as f32), Points((p.x + p.width) as f32));
+    let edges = |p: &DecorationPiece| {
+        let extend = p.under.as_ref().map_or(0.0, |u| u.extend);
+        (
+            p.span,
+            Points(p.x as f32),
+            Points((p.x + p.width + extend) as f32),
+        )
+    };
     nsh_core::decoration_strokes(&pieces, edges, |run, left, right| {
         let extent = (CGFloat::from(left.0), CGFloat::from((right - left).0));
         for p in run {
-            for y in [p.strike, p.under].into_iter().flatten() {
+            if let Some(y) = p.strike {
                 stroke_decoration(cx, &p.color, p.style, p.x, y, p.width, p.thickness, extent);
+            }
+            if let Some(u) = &p.under {
+                let width = p.width + u.extend;
+                stroke_decoration(cx, &p.color, u.style, p.x, u.y, width, u.thickness, extent);
             }
         }
     });
@@ -4951,6 +5041,141 @@ mod tests {
         both.push("Hamburgefonstiv", style(FontSmoothing::Antialiased));
         both.push("Hamburgefonstiv", style(FontSmoothing::Antialiased));
         assert!(draw(&mixed).0 > draw(&both).0);
+    }
+
+    /// The alpha of `text` painted at 2x into a content layer as its view
+    /// draws it: as wide as the text, as tall as its box and
+    /// `underline_overflow` more, top down, row by row; and the box's
+    /// bottom (pixels).
+    fn painted(text: &AttributedText) -> (Vec<Vec<u8>>, usize) {
+        use objc2_core_foundation::{CGAffineTransform, CGFloat};
+        use objc2_core_graphics::{
+            CGBitmapContextCreate, CGBitmapContextGetBytesPerRow, CGBitmapContextGetData,
+            CGColorSpace, CGContext, CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB,
+        };
+        let engine = CoreTextEngine::default();
+        let prepared = engine.prepare(text);
+        let size = engine.measure(&prepared, None);
+        let layout = engine.layout(&prepared, size);
+        let below = super::underline_overflow(&layout);
+        let laid = layout
+            .downcast::<super::CoreTextLayout>()
+            .expect("CoreText");
+        let scale = 2.0;
+        let (w, frame) = (size.width.0.ceil() as CGFloat, size.height.0 as CGFloat);
+        let (pw, ph) = (
+            (w * scale) as usize,
+            ((frame + below) * scale).ceil() as usize,
+        );
+        // SAFETY: a constant of CoreGraphics; CoreGraphics allocates the
+        // pixels (null data) and frees them with the context.
+        let cx = unsafe {
+            let space = CGColorSpace::with_name(Some(kCGColorSpaceSRGB)).expect("sRGB");
+            CGBitmapContextCreate(
+                std::ptr::null_mut(),
+                pw,
+                ph,
+                8,
+                pw * 4,
+                Some(&space),
+                CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0,
+            )
+        }
+        .expect("a bitmap context");
+        // Top down in points, as `drawLayer:inContext:` hands it.
+        let c = Some(&*cx);
+        CGContext::translate_ctm(c, 0.0, ph as CGFloat);
+        CGContext::scale_ctm(c, scale, -scale);
+        CGContext::set_text_matrix(
+            c,
+            CGAffineTransform {
+                a: 1.0,
+                b: 0.0,
+                c: 0.0,
+                d: 1.0,
+                tx: 0.0,
+                ty: 0.0,
+            },
+        );
+        let content = nsh_core::Bounds::new(nsh_core::Point::default(), size);
+        super::paint(&cx, text, laid, content, None, None);
+        let stride = CGBitmapContextGetBytesPerRow(c);
+        // SAFETY: the context's `stride * ph` bytes, which it keeps.
+        let pixels = unsafe {
+            std::slice::from_raw_parts(CGBitmapContextGetData(c).cast::<u8>(), stride * ph)
+        };
+        // The bitmap's first row is its top.
+        let rows = (0..ph)
+            .map(|y| (0..pw).map(|x| pixels[y * stride + x * 4 + 3]).collect())
+            .collect();
+        (rows, (frame * scale).ceil() as usize)
+    }
+
+    fn underlined(text: &str, size: f32, underline: bool) -> AttributedText {
+        let mut attributed = AttributedText::default();
+        attributed.push(
+            text,
+            ResolvedTextStyle {
+                font_size: Points(size),
+                color: nsh_core::Color(0x0000_00ff),
+                decoration: nsh_core::TextDecoration {
+                    underline,
+                    line_through: false,
+                },
+                ..ResolvedTextStyle::default()
+            },
+        );
+        attributed
+    }
+
+    /// The rows of `rows` inked across most of the text: an underline's.
+    fn line_rows(rows: &[Vec<u8>]) -> Vec<usize> {
+        (0..rows.len())
+            .filter(|&y| rows[y].iter().filter(|&&a| a > 128).count() > rows[y].len() * 3 / 4)
+            .collect()
+    }
+
+    /// An underline moved below the descenders goes under a box sized to
+    /// its text (13 pt: 3.4–4.4 pt below the baseline, the box's bottom
+    /// 2.7): drawn into a content layer as tall as the view and
+    /// `underline_overflow` more, as the view draws it, all of it shows,
+    /// below the frame and above the layer's bottom.
+    #[test]
+    fn an_underline_below_the_descenders_draws_under_the_frame() {
+        for size in [13.0, 28.0] {
+            let (plain, frame) = painted(&underlined("github.com/longbridge", size, false));
+            assert_eq!(plain.len(), frame, "no room without underlines");
+            let (rows, frame) = painted(&underlined("github.com/longbridge", size, true));
+            assert!(rows.len() > frame, "{size}: room under the frame");
+            let line = line_rows(&rows);
+            assert!(!line.is_empty(), "{size}: an underline is drawn");
+            assert!(
+                line.iter().all(|&y| y >= frame),
+                "{size}: {line:?} below {frame}"
+            );
+            let last = rows.last().expect("rows");
+            assert!(last.iter().all(|&a| a == 0), "{size}: not cut by the layer");
+        }
+    }
+
+    /// `中文 gypsy` in English: CoreText draws `中文 ` in a fallback font
+    /// and leaves room before `gypsy` that no run's bounds hold; the
+    /// underline runs through it, one line at one height.
+    #[test]
+    fn an_underline_runs_on_across_a_fallback_font() {
+        let mut text = underlined("中文 gypsy", 20.0, true);
+        text.locale = nsh_core::platform::Locale::parse("en-US");
+        let (rows, _) = painted(&text);
+        let line = line_rows(&rows);
+        assert!(!line.is_empty(), "an underline is drawn");
+        // Every column under the text is inked on the line's rows, from
+        // the first inked column to the last.
+        let inked = |x: usize| line.iter().any(|&y| rows[y][x] > 128);
+        let first = (0..rows[0].len()).find(|&x| inked(x)).expect("inked");
+        let last = (0..rows[0].len()).rfind(|&x| inked(x)).expect("inked");
+        let gaps: Vec<usize> = (first..=last).filter(|&x| !inked(x)).collect();
+        assert!(gaps.is_empty(), "gaps at {gaps:?}");
+        assert!(last - first > rows[0].len() * 9 / 10, "{first}..{last}");
     }
 
     /// A layout typeset for one text draws another that differs only in

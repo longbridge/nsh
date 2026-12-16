@@ -490,11 +490,11 @@ impl TextDecoration {
     /// Every backend that draws underlines itself follows this; apps do
     /// not call it.
     #[doc(hidden)]
-    pub fn underline_top(font_top: f32, thickness: f32, descender: f32) -> f32 {
-        if descender <= 0.0 {
+    pub fn underline_top(font_top: Points, thickness: Points, descender: Points) -> Points {
+        if descender <= Points::ZERO {
             return font_top;
         }
-        font_top.max(descender + thickness.max(1.0))
+        font_top.max(descender + thickness.max(Points(1.0)))
     }
 }
 
@@ -4898,16 +4898,19 @@ impl Style {
 mod tests {
     #[test]
     fn an_underline_sits_below_the_descenders() {
-        use super::TextDecoration;
+        use super::{Points, TextDecoration};
+        let top = |font_top, thickness, descender| {
+            TextDecoration::underline_top(Points(font_top), Points(thickness), Points(descender)).0
+        };
         // SF at 14 pt: its underline (top 1.7 pt below the baseline) is
         // above the bottom of `g` (2.5 pt): moved a thickness (0.8, at
         // least a point) under it.
-        assert_eq!(TextDecoration::underline_top(1.7, 0.8, 2.5), 3.5);
-        assert_eq!(TextDecoration::underline_top(1.7, 1.5, 2.5), 4.0);
+        assert_eq!(top(1.7, 0.8, 2.5), 3.5);
+        assert_eq!(top(1.7, 1.5, 2.5), 4.0);
         // A font whose underline is already clear of its descenders, or
         // one without them (emoji), keeps its own.
-        assert_eq!(TextDecoration::underline_top(5.0, 1.0, 2.5), 5.0);
-        assert_eq!(TextDecoration::underline_top(1.7, 1.0, 0.0), 1.7);
+        assert_eq!(top(5.0, 1.0, 2.5), 5.0);
+        assert_eq!(top(1.7, 1.0, 0.0), 1.7);
     }
 
     #[test]

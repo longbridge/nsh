@@ -3324,9 +3324,15 @@ impl NshView {
         }
         if let Some(drawn) = &state.text {
             let width = crate::text::drawn_width(drawn, size.width, state.clips());
+            // Underlines moved below the descenders reach under the box.
+            let below = if state.clips() {
+                0.0
+            } else {
+                crate::text::underline_overflow(&drawn.layout)
+            };
             return Some(CGRect::new(
                 CGPoint::new(0.0, 0.0),
-                CGSize::new(width, size.height),
+                CGSize::new(width, size.height + below),
             ));
         }
         state.canvas.as_ref()?.content_bounds(size)
