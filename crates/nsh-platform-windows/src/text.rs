@@ -50,12 +50,12 @@ use windows::{
                 CLSID_D2D1Shadow,
                 Common::{D2D1_COLOR_F, D2D1_COMPOSITE_MODE_SOURCE_OVER},
                 D2D1_ANTIALIAS_MODE_ALIASED, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND,
-                D2D1_DASH_STYLE_CUSTOM, D2D1_DASH_STYLE_SOLID, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-                D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LINE_JOIN_ROUND, D2D1_PROPERTY_TYPE_FLOAT,
-                D2D1_PROPERTY_TYPE_VECTOR4, D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION,
-                D2D1_SHADOW_PROP_COLOR, D2D1_STROKE_STYLE_PROPERTIES1,
-                D2D1_STROKE_TRANSFORM_TYPE_NORMAL, ID2D1DeviceContext, ID2D1Effect,
-                ID2D1SolidColorBrush, ID2D1StrokeStyle1,
+                D2D1_COMBINE_MODE_INTERSECT, D2D1_DASH_STYLE_CUSTOM, D2D1_DASH_STYLE_SOLID,
+                D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_INTERPOLATION_MODE_LINEAR,
+                D2D1_LINE_JOIN_ROUND, D2D1_PROPERTY_TYPE_FLOAT, D2D1_PROPERTY_TYPE_VECTOR4,
+                D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, D2D1_SHADOW_PROP_COLOR,
+                D2D1_STROKE_STYLE_PROPERTIES1, D2D1_STROKE_TRANSFORM_TYPE_NORMAL,
+                ID2D1DeviceContext, ID2D1Effect, ID2D1SolidColorBrush, ID2D1StrokeStyle1,
             },
             DirectWrite::{
                 DWRITE_BREAK_CONDITION, DWRITE_BREAK_CONDITION_NEUTRAL, DWRITE_FONT_FEATURE,
@@ -3545,6 +3545,7 @@ impl Painter<'_> {
                             run.width(),
                             baseline,
                             None,
+                            None,
                         );
                         continue;
                     }
@@ -3574,7 +3575,7 @@ impl Painter<'_> {
                             draw_layers(s);
                             // SAFETY: as above.
                             unsafe { self.dc.PopAxisAlignedClip() };
-                            self.decorate(s, &run.font, line_ox + left, w, baseline, None);
+                            self.decorate(s, &run.font, line_ox + left, w, baseline, None, None);
                         }
                         pen += w;
                         i = j;
@@ -3611,7 +3612,16 @@ impl Painter<'_> {
                         over.unwrap_or(s.color),
                     );
                     let left = if rtl { origin - w } else { origin };
-                    self.decorate(s, &run.font, line_ox + left, w, baseline, over);
+                    let ink = UnderInk {
+                        face: &run.font.face.0,
+                        size: run.font.size,
+                        glyphs: &run.glyphs[i..j],
+                        advances: &run.advances[i..j],
+                        offsets: &run.offsets[i..j],
+                        rtl,
+                        x: line_ox + origin,
+                    };
+                    self.decorate(s, &run.font, line_ox + left, w, baseline, over, Some(ink));
                     pen += w;
                     i = j;
                 }
@@ -3625,6 +3635,12 @@ impl Painter<'_> {
     /// Thicknesses, gaps and offsets are whole device pixels (at least
     /// one): a font's sub-pixel underline would otherwise blur the two
     /// lines of `double` into one, and dots and waves into a smudge.
+    ///
+    /// A solid underline under `ink` (the glyphs drawn over it) breaks where
+    /// their ink crosses it, as CoreText and browsers draw one
+    /// (`text-decoration-skip-ink: auto`): descenders such as `g`, `p` and
+    /// `y` stay clear of it instead of running through it.
+    #[allow(clippy::too_many_arguments)]
     fn decorate(
         &self,
         style: &ResolvedTextStyle,
@@ -3633,6 +3649,7 @@ impl Painter<'_> {
         width: f32,
         baseline: f32,
         over: Option<Color>,
+        ink: Option<UnderInk<'_>>,
     ) {
         let d = style.decoration;
         if !d.underline && !d.line_through || width <= 0.0 {
@@ -3644,7 +3661,7 @@ impl Painter<'_> {
         if color.is_transparent() {
             return;
         }
-        let line = |top: f32, thickness: f32| {
+        let line = |top: f32, thickness: f32, ink: Option<&UnderInk<'_>>| {
             let t = pixels(style.decoration_thickness.map_or(thickness, |t| t.0));
             let top = self.snap_y(top);
             let mid = top + t / 2.0;
@@ -3666,8 +3683,13 @@ impl Painter<'_> {
             };
             match style.decoration_style {
                 DecorationStyle::Solid => {
-                    // SAFETY: as above.
-                    unsafe { self.dc.FillRectangle(&rect_f(x, top, width, t), brush) };
+                    let gaps = ink
+                        .map(|ink| ink_gaps(ink, top - baseline, t))
+                        .unwrap_or_default();
+                    for (l, r) in skip_ink(x, x + width, &gaps) {
+                        // SAFETY: as above.
+                        unsafe { self.dc.FillRectangle(&rect_f(l, top, r - l, t), brush) };
+                    }
                 }
                 DecorationStyle::Double => {
                     // Two lines of the thickness, as far apart (as CSS),
@@ -3714,12 +3736,154 @@ impl Painter<'_> {
                 Some(offset) => baseline + offset.0,
                 None => baseline - font.underline.0,
             };
-            line(top, font.underline.1);
+            line(top, font.underline.1, ink.as_ref());
         }
         if d.line_through {
-            line(baseline - font.strikethrough.0, font.strikethrough.1);
+            line(baseline - font.strikethrough.0, font.strikethrough.1, None);
         }
     }
+}
+
+/// Glyphs an underline runs under: a stretch of a run, drawn from its pen
+/// position `x` (leftwards when `rtl`).
+struct UnderInk<'a> {
+    face: &'a IDWriteFontFace,
+    size: f32,
+    glyphs: &'a [u16],
+    advances: &'a [f32],
+    offsets: &'a [DWRITE_GLYPH_OFFSET],
+    rtl: bool,
+    x: f32,
+}
+
+/// Clearance between an underline and the ink it skips, in ems (Chrome and
+/// CoreText leave about this much).
+const SKIP_INK_PAD: f32 = 0.08;
+
+/// Face, glyph, size, direction, band top and height (bits).
+type InkKey = (usize, u16, u32, bool, u32, u32);
+
+thread_local! {
+    /// Each glyph's ink across an underline band, relative to its origin:
+    /// keyed by face, glyph, size, direction and the band (bits).
+    static INK: RefCell<FxHashMap<InkKey, Option<(f32, f32)>>> =
+        RefCell::new(FxHashMap::default());
+}
+
+/// Where `ink`'s glyphs cross the band `top..top + thickness` (relative to
+/// the baseline, y down), padded: left and right edges, in no order.
+fn ink_gaps(ink: &UnderInk<'_>, top: f32, thickness: f32) -> Vec<(f32, f32)> {
+    let pad = ink.size * SKIP_INK_PAD;
+    let mut gaps = Vec::new();
+    let mut pen = 0.0;
+    for (k, &glyph) in ink.glyphs.iter().enumerate() {
+        let origin = if ink.rtl { ink.x - pen } else { ink.x + pen };
+        let advance = ink.advances.get(k).copied().unwrap_or(0.0);
+        pen += advance;
+        let offset = ink.offsets.get(k).copied().unwrap_or_default();
+        let key = (
+            windows::core::Interface::as_raw(ink.face) as usize,
+            glyph,
+            ink.size.to_bits(),
+            ink.rtl,
+            top.to_bits(),
+            thickness.to_bits(),
+        );
+        let span = INK.with_borrow_mut(|cache| {
+            if let Some(&span) = cache.get(&key) {
+                return span;
+            }
+            if cache.len() > 4096 {
+                cache.clear();
+            }
+            let span = glyph_band(
+                ink.face,
+                ink.size,
+                glyph,
+                advance,
+                offset,
+                ink.rtl,
+                top - pad / 2.0,
+                thickness + pad,
+            );
+            cache.insert(key, span);
+            span
+        });
+        if let Some((l, r)) = span {
+            gaps.push((origin + l - pad, origin + r + pad));
+        }
+    }
+    gaps
+}
+
+/// The left and right edges (relative to its origin) of where `glyph`'s
+/// outline crosses the band `top..top + height` below the baseline.
+#[allow(clippy::too_many_arguments)]
+fn glyph_band(
+    face: &IDWriteFontFace,
+    size: f32,
+    glyph: u16,
+    advance: f32,
+    offset: DWRITE_GLYPH_OFFSET,
+    rtl: bool,
+    top: f32,
+    height: f32,
+) -> Option<(f32, f32)> {
+    let gfx = crate::gfx::get().ok()?;
+    // SAFETY: COM calls on live objects; each sink is closed before its
+    // geometry is read.
+    unsafe {
+        let outline = gfx.factory.CreatePathGeometry().ok()?;
+        let sink = outline.Open().ok()?;
+        face.GetGlyphRunOutline(
+            size,
+            &glyph,
+            Some(&advance),
+            Some(&offset),
+            1,
+            false,
+            rtl,
+            &sink,
+        )
+        .ok()?;
+        sink.Close().ok()?;
+        let band = gfx
+            .factory
+            .CreateRectangleGeometry(&rect_f(-4.0 * size, top, 8.0 * size, height))
+            .ok()?;
+        let crossed = gfx.factory.CreatePathGeometry().ok()?;
+        let sink = crossed.Open().ok()?;
+        outline
+            .CombineWithGeometry(&band, D2D1_COMBINE_MODE_INTERSECT, None, 0.05, &sink)
+            .ok()?;
+        sink.Close().ok()?;
+        let bounds = crossed.GetBounds(None).ok()?;
+        (bounds.right > bounds.left).then_some((bounds.left, bounds.right))
+    }
+}
+
+/// What is left of the line `left..right` outside `gaps`; pieces thinner
+/// than a hairline are dropped.
+fn skip_ink(left: f32, right: f32, gaps: &[(f32, f32)]) -> Vec<(f32, f32)> {
+    let mut gaps: Vec<_> = gaps
+        .iter()
+        .copied()
+        .filter(|g| g.1 > left && g.0 < right)
+        .collect();
+    gaps.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut pieces = Vec::new();
+    let mut at = left;
+    for (l, r) in gaps {
+        if l > at {
+            pieces.push((at, l));
+        }
+        at = at.max(r);
+    }
+    if right > at {
+        pieces.push((at, right));
+    }
+    pieces.retain(|p| p.1 - p.0 >= 0.5);
+    pieces
 }
 
 /// The selection highlight's color: `selectionColor` or the system's
@@ -4675,6 +4839,25 @@ fn font_family_names<'a>(font: &skrifa::FontRef<'a>) -> impl Iterator<Item = Str
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_underline_breaks_around_the_ink_it_crosses() {
+        use super::skip_ink;
+        // No ink: one line.
+        assert_eq!(skip_ink(0.0, 100.0, &[]), vec![(0.0, 100.0)]);
+        // Two descenders, given out of order, one overlapping the start.
+        assert_eq!(
+            skip_ink(0.0, 100.0, &[(60.0, 70.0), (-5.0, 10.0)]),
+            vec![(10.0, 60.0), (70.0, 100.0)]
+        );
+        // Overlapping gaps merge; a sliver between them is dropped.
+        assert_eq!(
+            skip_ink(0.0, 100.0, &[(20.0, 40.0), (30.0, 50.0), (50.2, 60.0)]),
+            vec![(0.0, 20.0), (60.0, 100.0)]
+        );
+        // Ink outside the line does not matter.
+        assert_eq!(skip_ink(0.0, 10.0, &[(20.0, 30.0)]), vec![(0.0, 10.0)]);
+    }
+
     use super::*;
 
     #[test]
