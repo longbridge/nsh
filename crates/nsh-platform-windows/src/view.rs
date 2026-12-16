@@ -30,6 +30,7 @@ use nsh_core::{
     animation::AnimValues,
     geometry::{AbsoluteLength, DefiniteLength, REM_SIZE},
 };
+use rustc_hash::FxHashSet;
 
 use crate::{geom::Mat4, render::DrawCx};
 
@@ -1205,6 +1206,105 @@ impl NshView {
         }
     }
 
+    /// Takes `children` out of `self` in a single pass ($O(N + K)$ instead of
+    /// $O(K \cdot N)$), coalescing ancestor stamping and root invalidation into
+    /// one walk up to the root.
+    pub(crate) fn unparent_children(&self, children: &[NshView]) {
+        if children.is_empty() {
+            return;
+        }
+        if children.len() == 1 {
+            if children[0].parent_view().as_ref() == Some(self) {
+                children[0].unparent();
+            }
+            return;
+        }
+        let mut removed_ids =
+            FxHashSet::with_capacity_and_hasher(children.len(), Default::default());
+        let mut attached = Vec::with_capacity(children.len());
+        for child in children {
+            if child.parent_view().as_ref() == Some(self) && removed_ids.insert(child.ptr_id()) {
+                attached.push(child);
+            }
+        }
+        if attached.is_empty() {
+            return;
+        }
+        let mut old_painted = None;
+        let mut has_natives = false;
+        for child in &attached {
+            if let Some(area) = child.painted_subtree() {
+                old_painted = Some(match old_painted {
+                    Some(acc) => union(&acc, &area),
+                    None => area,
+                });
+            }
+            if !has_natives && child.subtree_has_natives() {
+                has_natives = true;
+            }
+        }
+        let stamp = next_change_stamp();
+        let mut shader_ancestors = Vec::new();
+        let mut node = self.0.clone();
+        loop {
+            node.changes.set(stamp);
+            node.content_changes.set(stamp);
+            if let Some(area) = node.cached_painted.get() {
+                old_painted = Some(match old_painted {
+                    Some(own) => union(&own, &area),
+                    None => area,
+                });
+            }
+            if node.state.borrow().shader.is_some() {
+                shader_ancestors.push(NshView(node.clone()));
+            }
+            let parent = node.parent.borrow().upgrade();
+            match parent {
+                Some(p) => node = p,
+                None => break,
+            }
+        }
+        let invalidate = node.invalidate.borrow().clone();
+        let old_root_id = invalidate.is_some().then(|| node.state.borrow().id);
+        for child in &attached {
+            child.0.changes.set(stamp);
+            child.0.content_changes.set(stamp);
+            child.forget_painted();
+            if let Some(root_id) = old_root_id {
+                child.0.detached_from.set(Some(root_id));
+                if child.0.queued_in.get() == Some(root_id) {
+                    child.0.queued_in.set(None);
+                }
+            }
+            crate::render::clear_subtree_motion_caches(child);
+            child.0.parent.replace(Weak::new());
+        }
+        if let Some(f) = invalidate {
+            if has_natives {
+                f(InvalidateTarget::All);
+            } else if let Some(rect) = old_painted {
+                f(InvalidateTarget::DetachedRect(rect));
+            }
+            for ancestor in &shader_ancestors {
+                f(InvalidateTarget::View(ancestor));
+            }
+        }
+        self.0
+            .children
+            .borrow_mut()
+            .retain(|c| !removed_ids.contains(&c.ptr_id()));
+    }
+
+    /// Drops parent/child links and motion caches on a view that is already
+    /// detached from any live root (used by `Mounter::clear` in $O(1)$ per view).
+    pub(crate) fn clear_detached_links(&self) {
+        if self.has_motion_cache() {
+            crate::render::drop_view_motion_cache(self);
+        }
+        self.0.parent.replace(Weak::new());
+        self.0.children.borrow_mut().clear();
+    }
+
     fn subtree_has_natives(&self) -> bool {
         if !self.0.state.borrow().natives.is_empty() {
             return true;
@@ -1338,5 +1438,55 @@ impl NshView {
 
     fn attached_root(&self, root: &NshView) -> bool {
         root.0.invalidate.borrow().is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unparent_children_detaches_in_one_pass_and_unions_damage() {
+        let root = NshView::new(0, ViewKind::View);
+        let parent = NshView::new(1, ViewKind::View);
+        parent.insert_before(&root, None);
+
+        let detached_rects: Rc<RefCell<Vec<WindowRect>>> = Rc::default();
+        let rects_ref = detached_rects.clone();
+        root.set_invalidate(Rc::new(move |target| {
+            if let InvalidateTarget::DetachedRect(r) = target {
+                rects_ref.borrow_mut().push(r);
+            }
+        }));
+
+        let mut kids = Vec::new();
+        for i in 0..10u32 {
+            let child = NshView::new(10 + i, ViewKind::View);
+            child.insert_before(&parent, None);
+            child.set_painted(Some(WindowRect {
+                left: (i * 10) as f32,
+                top: 0.0,
+                right: (i * 10 + 10) as f32,
+                bottom: 20.0,
+            }));
+            kids.push(child);
+        }
+        let kept = NshView::new(99, ViewKind::View);
+        kept.insert_before(&parent, None);
+        detached_rects.borrow_mut().clear();
+
+        parent.unparent_children(&kids);
+
+        assert_eq!(parent.child_views(), vec![kept.clone()]);
+        for child in &kids {
+            assert!(child.parent_view().is_none());
+            assert_eq!(child.0.detached_from.get(), Some(0));
+        }
+        let rects = detached_rects.borrow();
+        assert_eq!(rects.len(), 1);
+        assert_eq!(rects[0].left, 0.0);
+        assert_eq!(rects[0].top, 0.0);
+        assert_eq!(rects[0].right, 100.0);
+        assert_eq!(rects[0].bottom, 20.0);
     }
 }
