@@ -3279,6 +3279,95 @@ fn loading_shows_the_fallback_until_the_first_load_and_linked_signals_follow() {
     );
 }
 
+thread_local! {
+    static GOING_RESOURCES: Cell<Option<GoingResources>> = const { Cell::new(None) };
+}
+
+/// What [`ResourcesThatGo`] lets a test take away.
+#[derive(Clone, Copy)]
+struct GoingResources {
+    /// The resource with no loading boundary.
+    plain: Signal<bool>,
+    /// The resources under the boundary.
+    loads: Signal<bool>,
+    /// The boundary, with what is under it.
+    boundary: Signal<bool>,
+}
+
+/// Resources disposed with their owners: one loaded with no boundary,
+/// and under a loading boundary one whose first load never ends beside
+/// one that loaded.
+#[component]
+fn ResourcesThatGo() -> impl IntoElement {
+    let going = GoingResources {
+        plain: signal(true),
+        loads: signal(true),
+        boundary: signal(true),
+    };
+    GOING_RESOURCES.with(|g| g.set(Some(going)));
+    view()
+        .child(when(going.plain, || {
+            let loaded = resource(|| Some(1u32), |v, _| async move { Ok::<_, ()>(v) });
+            text(move || format!("plain {:?}", loaded.get()))
+        }))
+        .child(when(going.boundary, move || {
+            crate::element::loading(
+                move || {
+                    view().child(text("content")).child(when(going.loads, || {
+                        let slow = resource(
+                            || Some(()),
+                            |(), _| std::future::pending::<Result<u32, ()>>(),
+                        );
+                        let quick = resource(|| Some(2u32), |v, _| async move { Ok::<_, ()>(v) });
+                        text(move || format!("loads {:?} {:?}", slow.get(), quick.get()))
+                    }))
+                },
+                || text("wait"),
+            )
+        }))
+}
+
+#[test]
+fn resources_go_with_their_owners_and_give_back_their_loading_boundary() {
+    let mut c = core();
+    c.mount_root(&crate::element::Root::new::<ResourcesThatGo>(|| ()));
+    c.commit();
+    c.run_component_tasks();
+    c.commit();
+    let shown = texts_shown(&c);
+    assert!(shown.contains(&"plain Some(1)"), "{shown:?}");
+    assert!(shown.contains(&"loads None Some(2)"), "{shown:?}");
+    // The slow first load holds the boundary.
+    assert!(shown.contains(&"wait"), "{shown:?}");
+    let going = GOING_RESOURCES.with(Cell::get).unwrap();
+    let take = |c: &mut Core<FakeEngine>, what: Signal<bool>| {
+        {
+            let _entered = c.components.runtime.enter();
+            what.set(false);
+        }
+        c.commit();
+    };
+    take(&mut c, going.plain);
+    assert!(!texts_shown(&c).iter().any(|t| t.starts_with("plain")));
+    // The slow load went with its resource: nothing holds the boundary.
+    take(&mut c, going.loads);
+    let shown = texts_shown(&c);
+    assert!(!shown.contains(&"wait"), "{shown:?}");
+    assert!(shown.contains(&"content"), "{shown:?}");
+    // The boundary goes with a resource whose first load still runs.
+    {
+        let _entered = c.components.runtime.enter();
+        going.loads.set(true);
+    }
+    c.commit();
+    c.run_component_tasks();
+    c.commit();
+    assert!(texts_shown(&c).contains(&"loads None Some(2)"));
+    take(&mut c, going.boundary);
+    assert!(!texts_shown(&c).contains(&"content"));
+    assert_eq!(c.components.executor.task_count(), 0);
+}
+
 /// Runs the tasks and commits until `done` holds of what was shown.
 fn run_until(c: &mut Core<FakeEngine>, done: impl Fn(&[String]) -> bool) -> Vec<String> {
     let mut shown = Vec::new();
