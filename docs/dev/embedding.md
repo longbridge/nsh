@@ -356,8 +356,9 @@
   positions, screens' and modals' `onInsets`, scroll offsets, sizes the platform reports, overlay areas, reapplying
   those stored lengths and `onInsets` when the scale changes), and `Core::scale_mount` converts each batch
   as it leaves (frames with their edges on device pixels, borders and outlines on whole device pixels and never under
-  one, radii, shadows, transforms' translations, scroll content, insets and snaps, canvases under a scale, headers and
-  sheet heights, inputs' text styles, scroll, edit-menu and popup-menu commands). Text is typeset by the platform's
+  one, radii, shadows, transforms' translations, scroll content, insets and snaps, canvases under a scale, view props'
+  hit slop, overlay anchors, pan offsets and ripple radii, headers and sheet heights, inputs' text styles, scroll,
+  edit-menu and popup-menu commands). Text is typeset by the platform's
   engine at the size it is drawn at (`UiScaled` wraps the engine: lengths go in times the scale, measurements come back
   divided), so glyphs are sharp and lines break as they show. Animated lengths (translations, sticky offsets) are bound
   through a node of the core's that multiplies the app's value by the scale (odd ids, released with the app's), and the
