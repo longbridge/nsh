@@ -231,6 +231,18 @@ impl UiAnimation {
     /// Takes the animation items of a batch; true if the item was one
     /// (only animation items are consumed; the others are also looked at).
     pub(crate) fn apply(&mut self, item: &MountItem) {
+        // A handed-off view rebound, restyled or deleted: its Web Animation
+        // samples no longer hold, so the next frame samples again.
+        if let MountItem::AnimationBindings { id, .. }
+        | MountItem::ViewStyle { id, .. }
+        | MountItem::Delete { id } = item
+            && self.handed.contains(id)
+        {
+            if matches!(item, MountItem::Delete { .. }) {
+                self.handed.remove(id);
+            }
+            self.handoff_epoch = None;
+        }
         match item {
             MountItem::Animation(op) => self.graph.apply(op.clone(), &mut self.finished),
             MountItem::AnimationBindings { id, bindings } => {
