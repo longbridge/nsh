@@ -116,6 +116,12 @@ char *_Nullable nsh_app_set_cache(NshApp *app, const NshCacheOptions *options);
 /// no locale, or NULL.
 char *_Nullable nsh_app_set_locale(NshApp *app, const char *_Nullable tag);
 
+/// The embedding app's appearance, standing in for the system's: 1 light,
+/// 2 dark, anything else follows the system's again (`UIUserInterfaceStyle`'s
+/// values). An appearance the app sets itself still wins. Applies at once and
+/// to every app loaded later.
+void nsh_app_set_appearance(NshApp *app, uint32_t appearance);
+
 /// The embedding app's text size relative to the default (1.0), standing in
 /// for Dynamic Type's; 0 follows the system's again.
 void nsh_app_set_font_scale(NshApp *app, float scale);

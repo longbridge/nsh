@@ -328,6 +328,17 @@
   sets them: the engine keeps them (`Core::take_locale_request`, `Core::take_font_scale_request`) and writes them
   over the environment the platform reports, the host's values already in it, with `HostEnvironment::apply`, so they
   hold through later reports until the app clears them.
+- **The host's appearance** (not part of `HostEnvironment`: the app's own appearance must still win, which only the
+  platform's resolution knows): Rust `AppView::set_appearance(Appearance)` on every platform (GPUI's takes `cx`),
+  Swift `NshAppView.appearance` (C `nsh_app_set_appearance`). `Light` / `Dark` stand in for the system's mode and
+  `System` follows it again; the app's appearance (`nsh.json`, `setColorScheme`) is resolved over it as over the
+  system's. GPUI, Win32 and GTK keep the host's flag on the surface (`Surface::host_dark`) and read it in place of the
+  system's dark flag where they build the environment (GTK's widgets and dialogs follow the environment's scheme).
+  AppKit keeps it on the surface too, but gives it to AppKit as the root view's `NSAppearance` when the app has none
+  (`system::appearance`), so the hosted AppKit views, the app's windows and popup panels follow it, and the scheme
+  is read back from the root's effective appearance. UIKit sets it as the container's
+  `overrideUserInterfaceStyle`, which the surface's view inherits unless the app's own style overrides it there,
+  and modals the app shows under `System` take it (`system::HOST_APPEARANCE`).
 - **The host's UI scale** (`HostEnvironment::ui_scale`, `Environment::ui_scale`): a desktop host with an interface
   zoom setting (as a code editor's or a browser's zoom) draws the app larger or smaller as a whole: Rust
   `AppView::set_ui_scale(f32)` (GPUI, AppKit, GTK, Win32; GPUI's takes `cx`), Swift `NshAppView.uiScale` (C
@@ -526,6 +537,9 @@ NSH draws (`src/layers.rs`).
   key. The embedding app's `on_error` keeps hearing the app's errors next to the overlay; connecting again replaces
   the session. `dev` keeps the optional parts the app's build chose ([features.md](features.md)), so an app
   importing a part its release leaves out fails here as it would there. `crates/gpui/nsh-platform-gpui/examples/embed.rs` takes a dev server's URL.
+  AppKit, Win32 and GTK have the same `AppView::connect_dev_server(url)` (taking `self: &Rc<Self>`), over the
+  `dev::start` their host binaries (`nsh-*-host`) use: the surface's error handler becomes the overlay's (these
+  views have no `on_error`), and logs reach the terminal once the embedding app called `dev::init_logging`.
 - **Errors.** `AppView::on_app_error` hears every error of the app (also logged) as an `AppError` (`nsh_engine`,
   re-exported): its `kind` (`Load`: the bundle did not start; `Uncaught`: an exception escaped a callback, the app goes
   on; `Stopped`: the VM was stopped, reported once; `HotUpdate`; `Asset`), `is_fatal()` (`Load` or `Stopped`: no JS
