@@ -3447,13 +3447,13 @@ impl Headless {
 
     /// The user's edit of input `id`: `onChangeText` with `payload` and
     /// the caret it leaves ([`Self::report_selection`]), in the order the
-    /// platform reports them. AppKit tells of the selection
-    /// (`textViewDidChangeSelection:`) before the text (`textDidChange:`),
-    /// so an app reads the caret against the text it set last, not against
-    /// the value it sets for this edit; GTK and Win32 report the text
-    /// first.
+    /// platform reports them. AppKit and UIKit tell of the selection
+    /// (`textViewDidChangeSelection:`) before the text (`textDidChange:`,
+    /// `textViewDidChange:`), so an app reads the caret against the text it
+    /// set last, not against the value it sets for this edit; Android, GTK
+    /// and Win32 report the text first.
     pub(crate) fn report_edit(&self, id: NodeId, payload: EventPayload) {
-        let selection_first = self.environment.os == Os::MacOs;
+        let selection_first = matches!(self.environment.os, Os::MacOs | Os::Ios);
         if selection_first {
             self.report_selection(id);
         }
