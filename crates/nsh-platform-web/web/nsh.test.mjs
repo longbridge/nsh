@@ -11412,3 +11412,32 @@ test("areaSelectionChanged avoids full-DOM scans and getComputedStyle per run", 
   assert.equal(areaQueries, 1, "only selectionStart upTo should query area runs, stopping at lastRun");
   assert.ok(rectCalls <= 10, `expected bounded rect queries (stopped at run 5), got ${rectCalls}`);
 });
+
+test("a sampled motion plays as a Web Animation from its frame and a new one replaces it (#6333)", (t) => {
+  const { player } = fakePlayer();
+  const played = [];
+  const el = {
+    animate(keyframes, options) {
+      const a = { keyframes, options, cancelled: false, cancel() { this.cancelled = true; } };
+      played.push(a);
+      return a;
+    },
+  };
+  player.view = (id) => (id === 2 ? el : null);
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "document");
+  globalThis.document = { timeline: { currentTime: 1020 } };
+  t.after(() => (saved ? Object.defineProperty(globalThis, "document", saved) : delete globalThis.document));
+  const keys = [{ opacity: 0.25 }, { opacity: 1 }];
+  player.op_w(["w", 2, 1000, 300, keys]);
+  assert.equal(played.length, 1);
+  assert.deepEqual(played[0].keyframes, keys);
+  assert.equal(played[0].options.duration, 300);
+  assert.equal(played[0].startTime, 1000);
+  player.op_w(["w", 2, 1100, 200, keys]);
+  assert.ok(played[0].cancelled);
+  assert.equal(played[1].startTime, 1020, "never starts after the timeline's time");
+  player.op_w(["w", 2, 0, 0, null]);
+  assert.ok(played[1].cancelled);
+  assert.equal(played.length, 2);
+  assert.equal(el._handoff, null);
+});

@@ -4284,6 +4284,29 @@ class Player {
     if (el._border) swapClass(el._border, "_cornerClass", name);
   }
 
+  /**
+   * A view's bound opacity and transform, sampled by the animator from
+   * frame time `start` for `ms` (#6333): played as a Web Animation, which
+   * the compositor keeps moving while the main thread is held. The inline
+   * values `op_a` writes stay underneath it. `ms` 0 cancels it.
+   */
+  op_w([, id, start, ms, keyframes]) {
+    const el = this.view(id);
+    if (!el) return;
+    el._handoff?.cancel();
+    el._handoff = null;
+    if (!ms || !keyframes || !el.animate) return;
+    const a = el.animate(keyframes, { duration: ms, fill: "none" });
+    // Aligned with the frame the samples start at, not the next one.
+    const t = document.timeline?.currentTime;
+    if (t != null && start > 0) a.startTime = Math.min(start, t);
+    a.onfinish = () => {
+      if (el._handoff === a) el._handoff = null;
+      a.cancel();
+    };
+    el._handoff = a;
+  }
+
   op_a([, id, prop, value]) {
     const el = this.view(id);
     if (!el) return;

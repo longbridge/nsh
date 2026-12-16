@@ -115,6 +115,20 @@ impl Out {
     pub(crate) fn animation(&mut self, id: u32, prop: &str, value: &str) {
         self.item("a").num(id).str(prop).str(value).end();
     }
+
+    /// A view's bound opacity and transform handed to the compositor:
+    /// `["w", id, start, ms, keyframes]`, sampled from `start` (the frame
+    /// time, ms) for `ms`; `ms` 0 cancels it.
+    pub(crate) fn handoff(&mut self, id: u32, start: f64, ms: f64, keyframes: &str) {
+        self.item("w").num(id).num(start).num(ms);
+        self.s.push(',');
+        self.s.push_str(if keyframes.is_empty() {
+            "null"
+        } else {
+            keyframes
+        });
+        self.end();
+    }
 }
 
 /// New classes a view may define before its styles get rules of their own,
@@ -467,7 +481,7 @@ fn push_events(s: &mut String, events: EventMask) {
     s.push(']');
 }
 
-fn push_str(out: &mut String, v: &str) {
+pub(crate) fn push_str(out: &mut String, v: &str) {
     out.push('"');
     for c in v.chars() {
         match c {

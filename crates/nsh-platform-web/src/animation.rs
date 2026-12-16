@@ -7,7 +7,7 @@
 
 use nsh_core::{
     Color, GestureValues, MAX_TRANSFORMS, MountItem, Transform,
-    animation::{AnimationProp, AnimationValue, Finished, Graph, NodeId},
+    animation::{AnimationProp, AnimationValue, Finished, Graph, NodeId, ReachScratch},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -103,6 +103,12 @@ pub(crate) struct UiAnimation {
     /// views/sticky cells without allocating on hot paths.
     scratch_nodes: Vec<NodeId>,
     scratch_views: Vec<u32>,
+    /// [`Graph::drivers_epoch`] the compositor hand-off ([`UiAnimation::handoff`])
+    /// last sampled at.
+    handoff_epoch: Option<u64>,
+    /// Views playing a sampled Web Animation (`op_w`).
+    handed: FxHashSet<u32>,
+    reach: ReachScratch,
 }
 
 impl Default for UiAnimation {
@@ -126,6 +132,9 @@ impl Default for UiAnimation {
             detached: FxHashSet::default(),
             scratch_nodes: Vec::new(),
             scratch_views: Vec::new(),
+            handoff_epoch: None,
+            handed: FxHashSet::default(),
+            reach: ReachScratch::default(),
         }
     }
 }
@@ -572,6 +581,170 @@ impl UiAnimation {
     }
 }
 
+/// The step [`UiAnimation::handoff`] samples the graph at (s): a 60 Hz frame.
+const HANDOFF_STEP: f64 = 1.0 / 60.0;
+/// Animations ending later than this (s) are not handed off: the samples
+/// would cost more than the stall they save.
+const HANDOFF_MAX: f64 = 4.0;
+
+impl UiAnimation {
+    /// Hands the bound opacity and transform of views that move with an
+    /// animation that ends by itself to the browser's compositor
+    /// (#6333): when the graph's driver set changed, a copy of the graph is
+    /// stepped at 60 Hz to the next deadline and each such view's values
+    /// go out as a Web Animation's keyframes (`["w", view, start, ms,
+    /// keyframes]`), which keeps moving while the main thread is held. The
+    /// per-frame inline writes stay underneath it as the fallback and the
+    /// end value. A change to the drivers (a start, a retarget, an end, a
+    /// grab) cancels and resamples. `now` is the frame time in ms.
+    pub(crate) fn handoff(&mut self, now_ms: f64, out: &mut Out) {
+        let epoch = self.graph.drivers_epoch();
+        if self.handoff_epoch == Some(epoch) {
+            return;
+        }
+        let now = now_ms / 1000.0;
+        let end = self
+            .graph
+            .deadline(now)
+            .filter(|&end| end - now <= HANDOFF_MAX);
+        // One that starts on its first frame has its deadline at `now`:
+        // sample on the next frame, when it runs.
+        if end.is_some_and(|end| end - now < HANDOFF_STEP) {
+            self.cancel_handoff(out);
+            return;
+        }
+        self.handoff_epoch = Some(epoch);
+        let Some(end) = end else {
+            self.cancel_handoff(out);
+            return;
+        };
+        // The views whose opacity or transform reads an animating node,
+        // and no scroll, pull or gesture value (inputs no sample can know).
+        let mut moving = FxHashSet::default();
+        let node_views = &self.node_views;
+        self.graph.any_animating_reachable(&mut self.reach, |node| {
+            if let Some(views) = node_views.get(&node) {
+                moving.extend(views.iter().copied());
+            }
+            false
+        });
+        let mut inputs: Vec<NodeId> = self.scrolls.values().map(|&(n, _)| n).collect();
+        inputs.extend(self.pulls.values().copied());
+        for g in self.gestures.values() {
+            let v = &g.values;
+            inputs.extend(
+                [v.pan_x, v.pan_y, v.pinch, v.rotation]
+                    .into_iter()
+                    .flatten(),
+            );
+        }
+        let mut views: Vec<(u32, Vec<(AnimationProp, NodeId)>)> = moving
+            .into_iter()
+            .filter_map(|view| {
+                let b: Vec<_> = self
+                    .bindings
+                    .get(&view)?
+                    .iter()
+                    .copied()
+                    .filter(|(p, _)| {
+                        matches!(p, AnimationProp::Opacity | AnimationProp::Transform(_))
+                    })
+                    .collect();
+                let reads_input = b
+                    .iter()
+                    .any(|&(_, n)| inputs.iter().any(|&i| i == n || self.graph.depends(n, i)));
+                (!b.is_empty() && !reads_input).then_some((view, b))
+            })
+            .collect();
+        views.sort_unstable_by_key(|v| v.0);
+        let mut frames: Vec<Vec<(Option<f32>, Option<String>)>> = vec![Vec::new(); views.len()];
+        let sample = |graph: &Graph, frames: &mut Vec<Vec<(Option<f32>, Option<String>)>>| {
+            for ((view, b), f) in views.iter().zip(frames.iter_mut()) {
+                f.push(sample_view(graph, &self.statics, *view, b));
+            }
+        };
+        sample(&self.graph, &mut frames);
+        let mut copy = self.graph.clone();
+        let mut ignored = Vec::new();
+        let mut t = now;
+        while t < end {
+            t = (t + HANDOFF_STEP).min(end);
+            copy.tick_frame(t, &mut ignored);
+            sample(&copy, &mut frames);
+        }
+        let ms = (end - now) * 1000.0;
+        let mut handed = FxHashSet::default();
+        for ((view, _), f) in views.iter().zip(frames) {
+            if f.windows(2).all(|w| w[0] == w[1]) {
+                continue;
+            }
+            let mut keys = String::from("[");
+            for (i, (opacity, transform)) in f.iter().enumerate() {
+                if i > 0 {
+                    keys.push(',');
+                }
+                keys.push('{');
+                let mut sep = "";
+                if let Some(o) = opacity {
+                    keys.push_str(&format!("\"opacity\":{o}"));
+                    sep = ",";
+                }
+                if let Some(tr) = transform {
+                    keys.push_str(sep);
+                    keys.push_str("\"transform\":");
+                    crate::encode::push_str(&mut keys, tr);
+                }
+                keys.push('}');
+            }
+            keys.push(']');
+            out.handoff(*view, now_ms, ms, &keys);
+            handed.insert(*view);
+        }
+        for &view in self.handed.difference(&handed) {
+            out.handoff(view, now_ms, 0.0, "");
+        }
+        self.handed = handed;
+    }
+
+    fn cancel_handoff(&mut self, out: &mut Out) {
+        for view in self.handed.drain() {
+            out.handoff(view, 0.0, 0.0, "");
+        }
+    }
+}
+
+/// A view's bound opacity and transform (its CSS, the static transform
+/// merged in) in `graph`.
+fn sample_view(
+    graph: &Graph,
+    statics: &FxHashMap<u32, Transform>,
+    view: u32,
+    bindings: &[(AnimationProp, NodeId)],
+) -> (Option<f32>, Option<String>) {
+    let mut opacity = None;
+    let mut overrides = [None; MAX_TRANSFORMS];
+    let mut transformed = false;
+    for &(prop, node) in bindings {
+        match prop {
+            AnimationProp::Opacity => opacity = Some(graph.eval(node).number()),
+            AnimationProp::Transform(i) => {
+                if let Some(o) = overrides.get_mut(i as usize) {
+                    *o = Some(graph.eval(node).number());
+                    transformed = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    let transform = transformed.then(|| {
+        let statics = statics.get(&view).copied().unwrap_or(Transform::IDENTITY);
+        css_transform(&statics, |i| overrides[i])
+            .trim_end()
+            .to_string()
+    });
+    (opacity, transform)
+}
+
 fn emit_view(
     graph: &Graph,
     statics: &FxHashMap<u32, Transform>,
@@ -646,5 +819,92 @@ fn emit_view(
             let css = css_transform(&statics, |i| overrides[i]);
             out.animation(view, "transform", css.trim_end());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nsh_core::animation::{AnimationOp, Driver, Easing};
+
+    fn fade(ms: f32) -> UiAnimation {
+        let mut a = UiAnimation::default();
+        a.apply(&MountItem::Animation(AnimationOp::CreateValue {
+            node: 1,
+            value: 0.0,
+        }));
+        a.apply(&MountItem::AnimationBindings {
+            id: 7,
+            bindings: vec![(AnimationProp::Opacity, 1)].into(),
+        });
+        a.apply(&MountItem::Animation(AnimationOp::Start {
+            node: 1,
+            animation: 1,
+            driver: Driver::Timing {
+                to: 1.0,
+                duration_ms: ms,
+                easing: Easing::Linear,
+                delay_ms: 0.0,
+                frame_rate: None,
+            },
+        }));
+        a
+    }
+
+    fn handoff(a: &mut UiAnimation, now_ms: f64) -> String {
+        a.tick(now_ms / 1000.0, true);
+        let mut out = Out::new();
+        a.handoff(now_ms, &mut out);
+        out.finish()
+    }
+
+    #[test]
+    fn a_running_fade_goes_to_the_compositor_once_and_is_cancelled_when_it_ends() {
+        let mut a = fade(300.0);
+        let mut sent = handoff(&mut a, 1000.0);
+        if !sent.contains("[\"w\"") {
+            sent = handoff(&mut a, 1016.0);
+        }
+        assert!(sent.contains("[\"w\",7,"), "{sent}");
+        assert!(sent.contains("{\"opacity\":1}]"), "ends at 1: {sent}");
+        // Steady frames send nothing more.
+        assert!(!handoff(&mut a, 1100.0).contains("[\"w\""));
+        // The end cancels it.
+        let ended = handoff(&mut a, 1400.0);
+        assert!(ended.contains("[\"w\",7,0,0,null]"), "{ended}");
+    }
+
+    #[test]
+    fn a_view_read_by_a_drag_stays_on_the_main_thread() {
+        let mut a = fade(300.0);
+        a.apply(&MountItem::Gestures {
+            id: 9,
+            values: GestureValues {
+                pan_x: Some(1),
+                ..Default::default()
+            },
+        });
+        handoff(&mut a, 1000.0);
+        assert!(!handoff(&mut a, 1016.0).contains("[\"w\""));
+    }
+
+    /// The cost of one hand-off: a graph copy stepped through a 300 ms fade.
+    #[test]
+    fn handoff_cost() {
+        let mut total = 0.0;
+        let runs = 200;
+        for _ in 0..runs {
+            let mut a = fade(300.0);
+            a.tick(1.0, true);
+            a.tick(1.016, true);
+            let mut out = Out::new();
+            let t = std::time::Instant::now();
+            a.handoff(1016.0, &mut out);
+            total += t.elapsed().as_secs_f64();
+        }
+        println!(
+            "handoff of a 300 ms fade: {:.1} us",
+            total / runs as f64 * 1e6
+        );
     }
 }
