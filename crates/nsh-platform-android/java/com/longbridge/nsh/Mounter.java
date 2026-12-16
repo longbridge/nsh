@@ -294,21 +294,53 @@ final class Mounter {
     private boolean tapEndsSelection;
     private float tapX, tapY;
 
+    /**
+     * Interactive glass held by a touch that neither it nor a view inside it took ({@link #holdGlass}): no further
+     * event of the touch reaches those views, so the root's touch tracker ends the hold.
+     */
+    private final java.util.ArrayList<Glass> heldGlass = new java.util.ArrayList<>();
+
+    /**
+     * Holds interactive {@code glass} for a touch that went down at ({@code x}, {@code y}) of its view and that it
+     * leaves to other views, until the touch ends, moves past the slop (a drag is for the views around the glass)
+     * or scrolls.
+     */
+    void holdGlass(Glass glass, float x, float y) {
+        heldGlass.add(glass);
+        glass.hold(x, y);
+    }
+
+    /** Whether a touch holds glass that left it to other views: the root then hears the rest of it. */
+    boolean holdsGlass() {
+        return !heldGlass.isEmpty();
+    }
+
+    private void letGlassGo() {
+        if (heldGlass.isEmpty()) return;
+        for (Glass glass : heldGlass) glass.letGo();
+        heldGlass.clear();
+    }
+
     /** A finger went down at the screen point: a tap away from the selection will end it ({@link #touchUp}). */
     void touchDown(float rawX, float rawY) {
+        letGlassGo();
         tapEndsSelection = (selectedText != null && !selectedText.selectionContains(rawX, rawY))
                 || (selectedArea != null && !selectedArea.selectionContains(rawX, rawY));
         tapX = rawX;
         tapY = rawY;
     }
 
-    /** The finger moved: past the slop it is no tap, and the selection stays. */
+    /** The finger moved: past the slop it is no tap, the selection stays and {@link #holdGlass} ends. */
     void touchMoved(float rawX, float rawY, float slop) {
-        if (tapEndsSelection && Math.hypot(rawX - tapX, rawY - tapY) > slop) tapEndsSelection = false;
+        if (!tapEndsSelection && heldGlass.isEmpty()) return;
+        if (Math.hypot(rawX - tapX, rawY - tapY) <= slop) return;
+        tapEndsSelection = false;
+        letGlassGo();
     }
 
     /** The gesture ended ({@code tap}: lifted, not cancelled): a tap ends the selection. */
     void touchUp(boolean tap) {
+        letGlassGo();
         if (!tapEndsSelection) return;
         tapEndsSelection = false;
         if (!tap) return;
@@ -4654,6 +4686,7 @@ final class Mounter {
 
     /** A native scroll view took the touches over. */
     void cancelTouches() {
+        letGlassGo();
         for (TouchTracker t : touchTrackers) t.cancelAll();
     }
 

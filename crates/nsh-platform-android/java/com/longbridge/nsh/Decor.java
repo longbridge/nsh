@@ -591,7 +591,7 @@ final class Decor extends Drawable {
         setBlur(view, glassy ? Glass.blurRadius(fx.glass, density) : fx.backdrop.blur);
     }
 
-    /** Whether the glass reacts to presses (`interactive`): the view takes touches and clips to its shape. */
+    /** Whether the glass reacts to presses (`interactive`): the view clips its content to its shape. */
     boolean pressesGlass() {
         return glass != null && glass.interactive();
     }

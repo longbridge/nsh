@@ -27,8 +27,10 @@ import android.view.View;
  * only when its size changes: a new recording of the backdrop shows through
  * the reference, as the plain backdrop's does through the view's display list.
  *
- * Interactive glass (`"regular interactive"`) reacts to the touches the view
- * or a view inside it takes ({@link #touch}): held, the view swells, its
+ * Interactive glass (`"regular interactive"`) reacts to the touches that go
+ * down on it, and never changes which view takes them: {@link #touch} follows
+ * a touch the view or a view inside it took, and {@link Mounter#holdGlass}
+ * holds the glass for one it left to others. Held, the view swells, its
  * longest side by {@link #SWELL} (through its animation matrix, which leaves
  * its transform properties to the style), the body brightens and the rim
  * moves in, with a faint glow under the finger. Springs run on the UI thread,
@@ -293,7 +295,7 @@ final class Glass implements View.OnAttachStateChangeListener {
         canvas.restore();
     }
 
-    /** Whether the glass reacts to presses: the view then takes the touches no view inside it takes. */
+    /** Whether the glass reacts to presses. */
     boolean interactive() {
         return interactive;
     }
@@ -307,14 +309,7 @@ final class Glass implements View.OnAttachStateChangeListener {
         if (!interactive) return;
         switch (e.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
-                if (!taken) return;
-                held = true;
-                glowX.jump(e.getX() / density);
-                glowY.jump(e.getY() / density);
-                float longest = Math.max(view.getWidth(), view.getHeight()) / density;
-                scale.target = longest > 0 ? 1 + SWELL / longest : 1;
-                press.target = 1;
-                animate();
+                if (taken) hold(e.getX(), e.getY());
                 break;
             case MotionEvent.ACTION_MOVE:
                 if (!held) return;
@@ -324,14 +319,30 @@ final class Glass implements View.OnAttachStateChangeListener {
                 break;
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL:
-                if (!held) return;
-                held = false;
-                scale.target = 1;
-                press.target = 0;
-                animate();
+                letGo();
                 break;
             default:
         }
+    }
+
+    /** Held from now on, by a finger at ({@code x}, {@code y}) of the view, until {@link #letGo}. */
+    void hold(float x, float y) {
+        held = true;
+        glowX.jump(x / density);
+        glowY.jump(y / density);
+        float longest = Math.max(view.getWidth(), view.getHeight()) / density;
+        scale.target = longest > 0 ? 1 + SWELL / longest : 1;
+        press.target = 1;
+        animate();
+    }
+
+    /** No longer held: the springs bring the glass back to rest. */
+    void letGo() {
+        if (!held) return;
+        held = false;
+        scale.target = 1;
+        press.target = 0;
+        animate();
     }
 
     private void animate() {

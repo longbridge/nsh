@@ -109,9 +109,9 @@ public class NshView extends FrameLayout {
     public boolean dispatchTouchEvent(android.view.MotionEvent e) {
         android.view.MotionEvent t = mounter.keyboardTap(e);
         boolean tracking = touches.onTouch(t);
-        // A tracked finger went down: hear the rest of the gesture even if
-        // no view takes it.
-        boolean handled = super.dispatchTouchEvent(t) || tracking;
+        // A tracked finger went down, or one that holds glass: hear the rest
+        // of the gesture even if no view takes it.
+        boolean handled = super.dispatchTouchEvent(t) || tracking || mounter.holdsGlass();
         if (t != e) t.recycle();
         return handled;
     }

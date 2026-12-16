@@ -657,14 +657,17 @@ an effect copies the shader's uniforms when it is made, so it is made again when
 style, tint, density). The outline is the view's box, since nothing is drawn outside it. Below API 33 the view draws
 `backdropFilter`'s blur as before.
 
-With `interactive`, `Box.dispatchTouchEvent` hands every touch event to `Glass.touch`, with whether the box or a view
-inside it took the touch's DOWN; a box with interactive glass and no handler of its own takes the touches that land on
-it (`Box.onTouchEvent`), as UIKit's interactive glass does, and clips its children to its shape whatever `overflow`
-says. Held, springs stepped on the UI thread (`postOnAnimation`, stopped once settled; at once with animations off)
-swell the view so its longest side grows by 16 pt, its shape kept, and move the shader's `press` (0 to 1) and `glow`
-(the finger, pt). The swell is the view's animation matrix, around its center as its transform places it, so the
-style's transform properties stay its own; the backdrop is not recorded again for it, so what shows through grows
-with the view. `press` mixes regular's body towards the held curve (nearly white over light content), drops the
-resaturation and the thickness shade, moves the rim in and adds a warm band inside the top edge; clear only swells and
-moves its rim. The springs and the curve come from recordings of iOS's interactive glass. Content on the glass is not
-softened while held, as it is on iOS.
+`interactive` never changes which view takes a touch. A touch the box or a view inside it took goes to `Glass.touch`
+(`Box.dispatchTouchEvent`), which holds the glass until its UP or CANCEL. One that none of them takes is left to the
+views around the glass, as with any box, so a drag that starts on a decorative header in a list scrolls the list (a
+list that is a sibling under the glass never gets it: `Box.covered`); no more of it reaches the box, so
+`Mounter.holdGlass` holds the glass and the root's `TouchTracker` ends the hold on UP or CANCEL, past the touch slop,
+or once a scroll view takes the touch. UIKit's interactive glass takes such touches instead. The box clips its
+children to its shape whatever `overflow` says. Held, springs stepped on the UI thread (`postOnAnimation`, stopped
+once settled; at once with animations off) swell the view so its longest side grows by 16 pt, its shape kept, and move
+the shader's `press` (0 to 1) and `glow` (the finger, pt). The swell is the view's animation matrix, around its center
+as its transform places it, so the style's transform properties stay its own; the backdrop is not recorded again for
+it, so what shows through grows with the view. `press` mixes regular's body towards the held curve (nearly white over
+light content), drops the resaturation and the thickness shade, moves the rim in and adds a warm band inside the top
+edge; clear only swells and moves its rim. The springs and the curve come from recordings of iOS's interactive glass.
+Content on the glass is not softened while held, as it is on iOS.
