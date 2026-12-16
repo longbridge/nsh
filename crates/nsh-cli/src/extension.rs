@@ -226,7 +226,7 @@ pub(crate) fn contents(
     check_config(config)?;
     let built = compile(entry, &app.id, true, strip).map_err(|e| e.into_error(entry))?;
     let linked = match host_dir {
-        Some(dir) => crate::nshm::locked_rust(dir)?,
+        Some(dir) => crate::requires::linked(dir)?,
         None => {
             let foreign = crate::requires::foreign_modules(&built.native_use);
             if !foreign.is_empty() {

@@ -5162,3 +5162,61 @@ fn an_nshm_links_with_the_features_the_app_turns_on() {
         r#"app_nsh_extra = { package = "nsh-extra", path = "/cache/nsh-extra", features = ["camera", "push"] }"#
     );
 }
+
+/// The nshm the app's crates link through Cargo alone are listed at the
+/// version their sets record; listed crates (the app's own, `nsh.lock`'s)
+/// and nsh's own are not, nor a set that records no crate.
+#[test]
+fn nshm_linked_through_cargo_are_listed_by_their_sets_crates() {
+    let krate = |package: &str, link: Link| {
+        let mut c = AppCrate::new(package.into(), PathBuf::from("/crates").join(package));
+        c.link = link;
+        c
+    };
+    let crates = [
+        krate("app-native", Link::Listed),
+        krate(
+            "acme-charts",
+            Link::Cargo(Some("version = \"2.0.0\"".into())),
+        ),
+        krate("acme-local", Link::Cargo(None)),
+        krate("acme-bare", Link::Cargo(None)),
+        krate("nsh-extra", Link::Nsh("version = \"0.10.0\"".into())),
+    ];
+    let set = |specifier: &'static str| -> nsh_core::element::description::SetDescription {
+        nsh_core::element::Registry::ui_set(specifier).into()
+    };
+    let sets = [
+        set("app/native"),
+        set("acme/charts"),
+        set("acme/local"),
+        set("acme/bare"),
+        set("nsh-extra"),
+    ];
+    let defined = |specifier: &str, name: &str, version: &str| {
+        let mut c = nsh_core::element::description::SetCrateDescription::default();
+        c.specifier = specifier.into();
+        c.name = name.into();
+        c.version = version.into();
+        c
+    };
+    let defined = [
+        defined("app/native", "app-native", "0.1.0"),
+        defined("acme/charts", "acme-charts", "2.0.1"),
+        defined("acme/local", "acme-local", "0.4.0"),
+        defined("nsh-extra", "nsh-extra", "0.10.0"),
+    ];
+    let listed = super::linked_through_cargo(&crates, &sets, &defined);
+    let found: Vec<(&str, &str, &str)> = listed
+        .iter()
+        .map(|n| (n.name.as_str(), n.version.as_str(), n.module.as_str()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("acme-charts", "2.0.1", "acme/charts"),
+            ("acme-local", "0.4.0", "acme/local")
+        ]
+    );
+    assert!(listed.iter().all(|n| n.source.is_none()));
+}

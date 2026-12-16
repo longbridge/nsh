@@ -35,13 +35,14 @@ For code an app downloads (first-party updates, third-party mini apps): `nsh_pac
   consumer; it returns `Unsatisfied` with every unmet requirement. `build` checks crate names, part names and versions
   before signing; `resign` keeps both fields as written.
 - **Filling them** (`nsh-cli` `requires.rs`, called by `nsh publish` for apps and extensions): `requires` maps the
-  specifiers the bundle imports (`NativeUse`, all chunks) to the Rust nshm of `nsh.lock` that registers them (the
-  locked `module` or a path under it), at the locked version, or at most the prebuilt runner's for an nshm that
+  specifiers the bundle imports (`NativeUse`, all chunks) to the Rust nshm the app links that registers them (its
+  `module` or a path under it): those of `nsh.lock`, at the locked version, and those the app's crates link through
+  their `Cargo.toml` alone, at the version their set records (`requires::linked`, from the crate each set of the
+  describe program's output carries, as a host reports it), or at most the prebuilt runner's for an nshm that
   runner serves (`runtime_nshm::runner_links`, `nsh-icon`); an extension uses its host's lock (`--app`), and without
   it `nsh publish` warns when the extension imports modules other than NSH's. Optional when the bundle reaches the
   nshm only through a literal `import()` (`NativeUse::static_imports` does not have it): that rejects where the nshm
-  is not linked, while a static import, in any chunk, fails the load. Only the nshm of `nsh.lock` are covered so far: one linked through the app crate's
-  `Cargo.toml` alone is not listed. NSH's own nshm (`rust_app::OWN_NSHM`) are never in `requires`: their version is
+  is not linked, while a static import, in any chunk, fails the load. NSH's own nshm (`rust_app::OWN_NSHM`) are never in `requires`: their version is
   the runtime's, which `minRuntime` and its lowering cover. `parts` is
   `native_features::imported_parts`: the `HOST_PARTS` whose gates the bundle links by named imports (`nsh/base`'s parts
   one by one) and `extra-<module>` for the `nsh-extra` exports it imports (`runtime_nshm::EXTRA_EXPORTS`), never a

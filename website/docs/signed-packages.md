@@ -155,12 +155,12 @@ minimum runtime still applies).
 
 `nsh publish` fills both from what the bundle imports, in every chunk:
 
-- `requires` lists each Rust nshm of `nsh.lock` whose modules the bundle imports, at the version the lock pins: the
-  one the bundle was compiled against. An nshm the prebuilt runtime serves, such as `nsh-icon`, is listed at most at
+- `requires` lists each Rust nshm the app links whose modules the bundle imports, at the version the bundle was
+  compiled against: the one `nsh.lock` pins, or for an nshm the app's crate depends on in its `Cargo.toml` alone, the
+  one Cargo resolved. An nshm the prebuilt runtime serves, such as `nsh-icon`, is listed at most at
   the version that runtime links, so the app's builds from it run the package. An nshm the bundle loads only with
   `import()` is marked optional: on a host without it, the `import()` rejects and the package
-  [handles that](./nshm.md#using-an-nshm). One it imports statically (`import … from`) is required. Only the nshm of
-  `nsh.lock` are listed. NSH's own nshm, such as `nsh-extra`, are not: they are released with the runtime at its
+  [handles that](./nshm.md#using-an-nshm). One it imports statically (`import … from`) is required. NSH's own nshm, such as `nsh-extra`, are not: they are released with the runtime at its
   version, which the minimum runtime already covers.
 - `parts` lists the parts whose modules the bundle imports: `editor` for an `Editor`, `diff` for a `DiffView`,
   `rich-editor`, `plot`, `term`, `emoji-picker`, the `zlib` and `crypto` modules, and `extra-<module>` for each module

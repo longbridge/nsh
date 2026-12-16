@@ -211,7 +211,7 @@ pub(crate) fn publish(options: PublishOptions<'_>) -> anyhow::Result<()> {
         crate::ui::path(&entry),
         built.summary("")
     ));
-    let linked = crate::nshm::locked_rust(&nsh_bundler::app_dir::app_dir_of(&entry))?;
+    let linked = crate::requires::linked(&nsh_bundler::app_dir::app_dir_of(&entry))?;
     let needs = crate::requires::needs(built.native_use.as_ref(), &linked);
     needs.warn();
     let mut assets = Vec::with_capacity(built.assets.len());

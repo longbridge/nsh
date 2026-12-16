@@ -126,6 +126,18 @@ static RUNTIMES: std::sync::Mutex<Vec<(crate::runtime::Platform, bool, Option<St
 /// the app ships at ([`RustApp::host`]).
 static RELEASE_HOSTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The Rust nshm the app's crates link through Cargo alone, as their sets
+/// last described them ([`RustApp::describe`], [`nshm_linked_through_cargo`]).
+static CARGO_NSHM: std::sync::Mutex<Vec<crate::nshm::LockedRust>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The Rust nshm the app's crates link through their `Cargo.toml` alone
+/// (not `nsh.lock`), each at the version its set records, the one its hosts
+/// report: none before the app is described.
+pub(crate) fn nshm_linked_through_cargo() -> Vec<crate::nshm::LockedRust> {
+    CARGO_NSHM.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 impl RustApp {
     /// The generated workspace (`<app>/.nsh/rust`).
     pub(crate) fn workspace(&self) -> &Path {
@@ -466,6 +478,10 @@ impl RustApp {
             }
         };
         let (sets, mut splits) = read_description(&text, &self.crates, &what)?;
+        let defined = nsh_core::element::description::crates_from_json(&text)
+            .map_err(|e| anyhow::anyhow!("the description of {what}: {e}"))?;
+        *CARGO_NSHM.lock().unwrap_or_else(|e| e.into_inner()) =
+            linked_through_cargo(&self.crates, &sets, &defined);
         for (split, krate) in splits.iter_mut().zip(&self.crates) {
             split.foreign = self.shared
                 || !krate.is_listed()
