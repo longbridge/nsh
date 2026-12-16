@@ -706,7 +706,7 @@ final class ModalHost {
         public boolean dispatchTouchEvent(android.view.MotionEvent e) {
             android.view.MotionEvent t = mounter.keyboardTap(e);
             boolean tracking = touches.onTouch(t);
-            boolean handled = super.dispatchTouchEvent(t) || tracking;
+            boolean handled = super.dispatchTouchEvent(t) || tracking || mounter.holdsGlass();
             if (t != e) t.recycle();
             return handled;
         }

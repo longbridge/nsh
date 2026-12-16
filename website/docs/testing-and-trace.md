@@ -85,7 +85,7 @@ module per demo; `examples/rust-exports` tests its TSX entry from Rust.
 
 `nsh test` runs these tests too: given the directory of an app with Rust crates (`nsh.json` `"rust"`), it runs
 `cargo test` for each crate in it before the test files, and shows and counts the Rust tests with the TypeScript ones
-(`✓ src/lib.rs › tests::adds`), in its summary and its `--junit` report. So `nsh test` is the one command for a Rust app,
+(`✓ Src/lib.rs › tests::adds`), in its summary and its `--junit` report. So `nsh test` is the one command for a Rust app,
 a TSX app with a crate and a TSX app alike, and `nsh check` likewise runs `cargo check --all-targets` on the crates
 before it type checks the TypeScript.
 
@@ -886,7 +886,7 @@ Here is the counter example with one press (`echo 'await app.press("+1")' | nsh 
 --trace`), shortened:
 
 ```text
-✓ bundled App.tsx (3255 B in 6.2 ms)
+✓ Bundled App.tsx (3255 B in 6.2 ms)
 perf commit: 56 ops, 271µs (list js 5µs), 50 mount items, 15 nodes
 perf first frame: eval 187µs, total 820µs
 ── open(App.tsx): 49 items
@@ -938,7 +938,7 @@ event mask; unchanged frames are not sent. A frame of scrolling that reveals no 
 
 | Line | Meaning |
 |---|---|
-| `✓ bundled App.tsx (3255 B in 14.3 ms)` | Bundling time and bundle size (development settings). |
+| `✓ Bundled App.tsx (3255 B in 14.3 ms)` | Bundling time and bundle size (development settings). |
 | `commit: 56 ops, 395µs (list js 6µs), 49 mount items, 21 nodes` | One commit: the operations JS queued, the time the core spent (rendering components, laying out, diffing), JS time spent binding list rows, the mount items produced, and the nodes alive. |
 | `turn: 2640µs (timers and tasks 1964µs)` | A turn that committed: its whole time, and what its JS timers and Rust component tasks took before the commit (a Rust component renders in the commit). |
 | `first frame: eval 271µs, total 1235µs` | Time to evaluate the bundle, and from start to the first batch. |

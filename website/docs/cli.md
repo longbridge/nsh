@@ -34,12 +34,12 @@ nsh <COMMAND>
 Every command prints one line per step, and the details only when something fails:
 
 ```text
-✓ built the Rust crate gallery-native (5.0s)
-✓ built App.tsx (500 B js, 809 B bytecode, 21ms)
-✓ built the development host for the iOS simulator (12.7s)
+✓ Built the Rust crate gallery-native (5.0s)
+✓ Built App.tsx (500 B js, 809 B bytecode, 21ms)
+✓ Built the development host for the iOS simulator (12.7s)
 • iOS Simulator (iPhone 16 Plus) connected, build 1
 warn iOS Simulator: image failed: An SSL error has occurred and a secure connection to the server cannot be made.
-✓ rebuilt App.tsx (18ms), 1 device
+✓ Rebuilt App.tsx (18ms), 1 device
 ```
 
 `✓` is a finished step, `→` where to connect, `•` what a device did; `warn` and `error` lines are problems, and
@@ -126,7 +126,7 @@ nsh dev [ENTRY] [--target macos|linux|windows|ios|android|gpui|tui|web|catalyst]
 Starts the dev server and opens this system’s native host: AppKit on macOS, GTK on Linux, Win32 on Windows. Choose `--target ios` or `--target android` explicitly for mobile development. `--server-only` serves hosts you start yourself. The server builds the app, watches the entry’s directory and the app’s `nsh.json`, theme and translations, and pushes every rebuild to connected hosts. With `--server-only`, it prints the URL for hosts on this machine and, unless bound to loopback, one per LAN address for devices, and, when the web runtime is there, the page browsers open to run the app ([Web](./web.md#develop-in-the-browser)):
 
 ```text
-✓ built App.tsx (3.2 KB js, 9.8 KB bytecode, 21ms)
+✓ Built App.tsx (3.2 KB js, 9.8 KB bytecode, 21ms)
 → dev server ws://127.0.0.1:8790/ws
   browsers: http://127.0.0.1:8790/
   devices on this network: ws://192.168.1.20:8790/ws

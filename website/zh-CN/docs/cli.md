@@ -34,12 +34,12 @@ nsh <COMMAND>
 每个命令每个步骤打印一行，只在出错时打印细节：
 
 ```text
-✓ built the Rust crate gallery-native (5.0s)
-✓ built App.tsx (500 B js, 809 B bytecode, 21ms)
-✓ built the development host for the iOS simulator (12.7s)
+✓ Built the Rust crate gallery-native (5.0s)
+✓ Built App.tsx (500 B js, 809 B bytecode, 21ms)
+✓ Built the development host for the iOS simulator (12.7s)
 • iOS Simulator (iPhone 16 Plus) connected, build 1
 warn iOS Simulator: image failed: An SSL error has occurred and a secure connection to the server cannot be made.
-✓ rebuilt App.tsx (18ms), 1 device
+✓ Rebuilt App.tsx (18ms), 1 device
 ```
 
 `✓` 表示完成的步骤，`→` 是连接地址，`•` 是设备的动态；`warn` 和 `error` 行是问题，不带符号的行是应用自己的输出
@@ -125,7 +125,7 @@ nsh dev [ENTRY] [--target macos|linux|windows|ios|android|gpui|tui|web|catalyst]
 启动开发服务器并打开当前系统的原生宿主：macOS 使用 AppKit，Linux 使用 GTK，Windows 使用 Win32。开发 iOS 或 Android 应用时显式指定 `--target ios` 或 `--target android`。用 `--server-only` 为自己启动的宿主提供服务。服务器构建应用、监视入口所在目录以及应用的 `nsh.json`、主题和翻译文件，并把每次重新构建推送给连接到它的宿主。使用 `--server-only` 时，它会打印本机宿主使用的 URL，未绑定回环地址时还会打印每个局域网地址对应的设备 URL，以及在 Web 运行时存在时，浏览器运行应用要打开的页面（[Web](./web.md#在浏览器里开发)）：
 
 ```text
-✓ built App.tsx (3.2 KB js, 9.8 KB bytecode, 21ms)
+✓ Built App.tsx (3.2 KB js, 9.8 KB bytecode, 21ms)
 → dev server ws://127.0.0.1:8790/ws
   browsers: http://127.0.0.1:8790/
   devices on this network: ws://192.168.1.20:8790/ws

@@ -1639,6 +1639,8 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
             tookDown = handled ? e.getDownTime() : -1;
         }
+        // Interactive glass follows the touches this view or a view inside it took.
+        if (decor.glass != null) decor.glass.touch(e, handled);
         return handled;
     }
 
@@ -2143,9 +2145,15 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         if (!pressable && !pannable && !twoFinger) {
             // A pan gate keeps the touches that go down on it, as UIKit's hit test gives them to it: left untaken, the
             // down falls through to a scroll view under it (a chat's composer over its messages), which then scrolls.
-            if (mounter.panActivation(id) == null) return false;
-            forwardTap(e);
-            return true;
+            if (mounter.panActivation(id) != null) {
+                forwardTap(e);
+                return true;
+            }
+            // Interactive glass shows the press and leaves the touch to the views around it, as any box does.
+            if (e.getActionMasked() == MotionEvent.ACTION_DOWN && decor.pressesGlass()) {
+                mounter.holdGlass(decor.glass, e.getX(), e.getY());
+            }
+            return false;
         }
         float density = mounter.density;
         if (pressable) at.track(e);

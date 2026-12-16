@@ -396,7 +396,7 @@ nsh publish App.tsx --key keys/release.secret --cert keys/release.cert --source-
 ```
 
 ```text
-✓ wrote the source map to .nsh/out/com.example.counter-2.nshpkg.map (6.1 KB)
+✓ Wrote the source map to .nsh/out/com.example.counter-2.nshpkg.map (6.1 KB)
 ```
 
 Devices then report the bundle's positions (`at n (bundle.js:1:80)`). Keep the map with the package it belongs to,

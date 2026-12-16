@@ -1009,7 +1009,8 @@ final class TextBox extends android.view.ViewGroup implements Node {
                     decorationPaint.setStrokeCap(android.graphics.Paint.Cap.ROUND);
                     break;
                 case 3:
-                    decorationPaint.setPathEffect(new android.graphics.DashPathEffect(new float[] {thickness * 3, thickness * 2}, 0));
+                    // Its dashes go by each line's length (`line`).
+                    decorationPaint.setPathEffect(null);
                     decorationPaint.setStrokeCap(android.graphics.Paint.Cap.BUTT);
                     break;
                 default:
@@ -1141,6 +1142,14 @@ final class TextBox extends android.view.ViewGroup implements Node {
                     decorationPath.lineTo(x1 + t, y + amplitude * (float) Math.sin(t / period * Math.PI * 2));
                 }
                 canvas.drawPath(decorationPath, decorationPaint);
+                break;
+            }
+            case 3: {
+                // Whole dashes at both ends.
+                float gap = TextLayouts.Decoration.dashGap(x2 - x1, thickness);
+                decorationPaint.setPathEffect(
+                        gap > 0 ? new android.graphics.DashPathEffect(new float[] {thickness * 3, gap}, 0) : null);
+                canvas.drawLine(x1, y, x2, y, decorationPaint);
                 break;
             }
             default:

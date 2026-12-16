@@ -490,11 +490,11 @@ impl TextDecoration {
     /// Every backend that draws underlines itself follows this; apps do
     /// not call it.
     #[doc(hidden)]
-    pub fn underline_top(font_top: f32, thickness: f32, descender: f32) -> f32 {
-        if descender <= 0.0 {
+    pub fn underline_top(font_top: Points, thickness: Points, descender: Points) -> Points {
+        if descender <= Points::ZERO {
             return font_top;
         }
-        font_top.max(descender + thickness.max(1.0))
+        font_top.max(descender + thickness.max(Points(1.0)))
     }
 }
 
@@ -512,6 +512,124 @@ pub enum DecorationStyle {
     Dashed,
     /// A wavy line.
     Wavy,
+}
+
+/// Where the dashes of a dashed decoration line go: dashes three times the
+/// line's thickness long, with gaps near twice it, widened or narrowed so
+/// that the line starts and ends with a whole dash, as browsers draw
+/// `text-decoration-style: dashed`. A line too short for two dashes is
+/// drawn whole.
+///
+/// Every backend that draws decoration lines itself lays its dashes out
+/// with this, over each line [`decoration_strokes`] finds; apps do not use
+/// it.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct DecorationDashes {
+    /// The length of a dash.
+    pub dash: Points,
+    /// The room between two dashes (0 for a line drawn whole).
+    pub gap: Points,
+    /// How many dashes there are (1 for a line drawn whole).
+    pub count: u32,
+}
+
+impl DecorationDashes {
+    /// The dashes of a line `length` long and `thickness` thick.
+    pub fn new(length: Points, thickness: Points) -> Self {
+        let (length, thickness) = (length.0, thickness.0);
+        let (dash, gap) = (3.0 * thickness, 2.0 * thickness);
+        // Also a line of no length or thickness, or NaN.
+        if !(dash > 0.0 && length > 2.0 * dash) {
+            return Self {
+                dash: Points(length.max(0.0)),
+                gap: Points::ZERO,
+                count: 1,
+            };
+        }
+        // As many dashes as fit with gaps of at least `gap`, or one more
+        // with narrower gaps: whichever gaps are nearer `gap`, the narrower
+        // on a tie (Chromium's `SelectBestDashGap`). The line starting and
+        // ending with a dash has one gap fewer than dashes.
+        let fewer = ((length + gap) / (dash + gap)).floor();
+        let wider = if fewer > 1.0 {
+            (length - fewer * dash) / (fewer - 1.0)
+        } else {
+            f32::INFINITY
+        };
+        let narrower = (length - (fewer + 1.0) * dash) / fewer;
+        let (count, gap) = if narrower <= 0.0 || (wider - gap).abs() < (narrower - gap).abs() {
+            (fewer, wider)
+        } else {
+            (fewer + 1.0, narrower)
+        };
+        Self {
+            dash: Points(dash),
+            gap: Points(gap),
+            count: count as u32,
+        }
+    }
+
+    /// The dashes, from the line's start, cut to `from..to`: all of them
+    /// for `0.0..length`, or those of a stretch of the line drawn by
+    /// itself, as the text of one font in a span of several, so that the
+    /// dashes run on across the stretches.
+    pub fn within(self, from: Points, to: Points) -> impl Iterator<Item = (Points, Points)> {
+        let (from, to, dash) = (from.0, to.0, self.dash.0);
+        let pitch = dash + self.gap.0;
+        // The first dash ending past `from`.
+        let first = if pitch > 0.0 {
+            ((from - dash) / pitch).ceil().max(0.0) as u32
+        } else {
+            0
+        };
+        (first..self.count)
+            .map(move |i| {
+                let start = i as f32 * pitch;
+                (start.max(from), (start + dash).min(to))
+            })
+            .take_while(move |&(start, _)| start < to)
+            .filter(|&(start, end)| end > start)
+            .map(|(start, end)| (Points(start), Points(end)))
+    }
+}
+
+/// Calls `stroke` with each run of `pieces` (in drawing order) that makes
+/// one decoration line, with the line's left and right edges: pieces of the
+/// same key side by side, as the runs a span's text is drawn in when it
+/// takes several fonts, make one line, so that its dashes run on across
+/// them ([`DecorationDashes::within`]). `key` gives a piece's key (its
+/// span, and its line if pieces of several lines are drawn together) and
+/// its left and right edges.
+///
+/// Backends that draw a span's decorations a run at a time use this; apps
+/// do not.
+#[doc(hidden)]
+pub fn decoration_strokes<'a, T, K: PartialEq>(
+    pieces: &'a [T],
+    key: impl Fn(&'a T) -> (K, Points, Points),
+    mut stroke: impl FnMut(&'a [T], Points, Points),
+) {
+    // Runs are laid side by side; a little room for rounding.
+    const TOUCH: f32 = 0.5;
+    let mut i = 0;
+    while let Some(piece) = pieces.get(i) {
+        let (k, mut left, mut right) = key(piece);
+        let mut j = i + 1;
+        while let Some(next) = pieces.get(j) {
+            let (next_key, l, r) = key(next);
+            // After it or, right to left, before it.
+            if next_key != k || ((l - right).0.abs() > TOUCH && (r - left).0.abs() > TOUCH) {
+                break;
+            }
+            left = Points(left.0.min(l.0));
+            right = Points(right.0.max(r.0));
+            j += 1;
+        }
+        stroke(&pieces[i..j], left, right);
+        i = j;
+    }
 }
 
 /// How glyph edges are smoothed (`fontSmoothing`, CSS's
@@ -2222,7 +2340,7 @@ style_keys! {
     BackdropFilter = "backdropFilter": View "string" "CSS filters of what is behind the view (`blur(10px)`).",
     MaskImage = "maskImage": View "string" "A CSS gradient whose alpha decides how much of the view is drawn, fully where opaque and not at all where transparent: `linear-gradient(...)`, `radial-gradient(...)`, `conic-gradient(...)`. Masks everything the view draws, its backdrop filter included, whose blur then draws without the system material's tint. It transitions (`transitionProperty: \"mask-image\"`, or `all`) between gradients of the same kind and number of stops, each stop's color and position on its own, so a fade can grow in from an edge; any other change, and to or from `none`, applies at once, as in CSS. Not drawn on GPUI.",
     ClipPath = "clipPath": View "string" "CSS's `clip-path` with an `inset()` shape: `\"inset(8px 0 0 50% round 12px)\"` moves each edge in (one to four lengths or percentages of the width or height, as `margin`) and rounds the corners (`round`, one to four radii in points), or `\"none\"`. Everything the view draws, the views in it included, shows only inside the shape, and only there does a press reach the view or the views in it. It transitions (`transitionProperty: \"clip-path\"`, or `all`), each edge and radius on its own, so a panel can open out of a corner; to or from `none` it changes at once, as in CSS.",
-    GlassEffect = "glassEffect": View "\"none\" | \"regular\" | \"clear\" | \"regular interactive\" | \"clear interactive\"" "A glass material behind the view's content (Apple's Liquid Glass). Drawn on iOS 26 and macOS 26 and later, and as a matching glass material on Android 13 and later; elsewhere the view's `backdropFilter` is drawn as before, so give a glass view a blur to fall back to. `interactive` after the material lets the glass react to presses on iOS 26 and macOS 27 and later (it swells and highlights under the finger or pointer, and clips its content to the glass shape regardless of `overflow`); elsewhere it is the plain material.",
+    GlassEffect = "glassEffect": View "\"none\" | \"regular\" | \"clear\" | \"regular interactive\" | \"clear interactive\"" "A glass material behind the view's content (Apple's Liquid Glass). Drawn on iOS 26 and macOS 26 and later, and as a matching glass material on Android 13 and later; elsewhere the view's `backdropFilter` is drawn as before, so give a glass view a blur to fall back to. `interactive` after the material lets the glass react to presses on iOS 26, macOS 27 and Android 13 and later (it swells and highlights under the finger or pointer, and clips its content to the glass shape regardless of `overflow`); elsewhere it is the plain material.",
     GlassTintColor = "glassTintColor": View "ColorValue" "A tint of the glass material (`glassEffect`; iOS 26, macOS 26 and Android 13 and later): the color the glass takes on, or `null` for the system default. A transparent color is an explicit tint, not a reset. Has no effect without glass; the blur fallback on earlier systems stays unchanged.",
     MixBlendMode = "mixBlendMode": View "\"normal\" | \"multiply\" | \"screen\" | \"overlay\" | \"darken\" | \"lighten\" | \"color-dodge\" | \"color-burn\" | \"hard-light\" | \"soft-light\" | \"difference\" | \"exclusion\" | \"hue\" | \"saturation\" | \"color\" | \"luminosity\" | \"plus-darker\" | \"plus-lighter\"" "How the view blends with what is behind it.",
     OutlineWidth = "outlineWidth": View "number" "A line outside the border that takes no space.",
@@ -4780,16 +4898,153 @@ impl Style {
 mod tests {
     #[test]
     fn an_underline_sits_below_the_descenders() {
-        use super::TextDecoration;
+        use super::{Points, TextDecoration};
+        let top = |font_top, thickness, descender| {
+            TextDecoration::underline_top(Points(font_top), Points(thickness), Points(descender)).0
+        };
         // SF at 14 pt: its underline (top 1.7 pt below the baseline) is
         // above the bottom of `g` (2.5 pt): moved a thickness (0.8, at
         // least a point) under it.
-        assert_eq!(TextDecoration::underline_top(1.7, 0.8, 2.5), 3.5);
-        assert_eq!(TextDecoration::underline_top(1.7, 1.5, 2.5), 4.0);
+        assert_eq!(top(1.7, 0.8, 2.5), 3.5);
+        assert_eq!(top(1.7, 1.5, 2.5), 4.0);
         // A font whose underline is already clear of its descenders, or
         // one without them (emoji), keeps its own.
-        assert_eq!(TextDecoration::underline_top(5.0, 1.0, 2.5), 5.0);
-        assert_eq!(TextDecoration::underline_top(1.7, 1.0, 0.0), 1.7);
+        assert_eq!(top(5.0, 1.0, 2.5), 5.0);
+        assert_eq!(top(1.7, 1.0, 0.0), 1.7);
+    }
+
+    #[test]
+    fn dashed_lines_start_and_end_with_whole_dashes() {
+        use super::DecorationDashes;
+        let new =
+            |length: f32, thickness: f32| DecorationDashes::new(Points(length), Points(thickness));
+        let within = |d: DecorationDashes, from: f32, to: f32| -> Vec<(f32, f32)> {
+            d.within(Points(from), Points(to))
+                .map(|(start, end)| (start.0, end.0))
+                .collect()
+        };
+        // Chrome's dashed underlines 2 px thick at one device pixel a
+        // px (`underline decoration-dashed decoration-2` on 32 to 87 px of
+        // text), measured on its screenshots: their dash counts and gaps.
+        for (length, count, gap) in [
+            (32.0, 4, 8.0 / 3.0),
+            (36.0, 4, 4.0),
+            (64.0, 7, 22.0 / 6.0),
+            (72.0, 8, 24.0 / 7.0),
+            (74.0, 8, 26.0 / 7.0),
+            (87.0, 9, 33.0 / 8.0),
+        ] {
+            let d = new(length, 2.0);
+            assert_eq!((d.dash, d.count), (Points(6.0), count), "{length}");
+            assert!((d.gap.0 - gap).abs() < 1e-4, "{length}: gap {:?}", d.gap);
+        }
+        // Any length: whole dashes at both ends, with the gap nearest two
+        // thicknesses that one dash more or fewer would give.
+        for t in [1.0f32, 1.5, 2.0, 3.0] {
+            let dash = 3.0 * t;
+            let mut length = 2.0 * dash + 0.25;
+            while length < 300.0 {
+                let d = new(length, t);
+                let dashes = within(d, 0.0, length);
+                assert_eq!(dashes.len() as u32, d.count, "{t} {length}");
+                assert!(d.count >= 2 && d.gap.0 > 0.0, "{t} {length}: {d:?}");
+                assert_eq!(dashes[0].0, 0.0);
+                let end = dashes[dashes.len() - 1].1;
+                assert!((end - length).abs() < 1e-3, "{t} {length}: ends at {end}");
+                for (start, end) in &dashes {
+                    assert!(
+                        (end - start - dash).abs() < 1e-3,
+                        "{t} {length}: {dashes:?}"
+                    );
+                }
+                for n in [d.count - 1, d.count + 1] {
+                    let other = (length - n as f32 * dash) / (n as f32 - 1.0);
+                    if n >= 2 && other > 0.0 {
+                        assert!(
+                            (d.gap.0 - 2.0 * t).abs() <= (other - 2.0 * t).abs() + 1e-4,
+                            "{t} {length}: gap {:?} rather than {other}",
+                            d.gap
+                        );
+                    }
+                }
+                length += 0.25;
+            }
+        }
+        // Too short for two dashes: one, the whole line, as Chrome draws it.
+        let short = new(12.0, 2.0);
+        assert_eq!(
+            (short.dash, short.gap, short.count),
+            (Points(12.0), Points(0.0), 1)
+        );
+        assert_eq!(within(short, 0.0, 12.0), [(0.0, 12.0)]);
+        assert_eq!(within(new(0.0, 2.0), 0.0, 0.0), []);
+        assert_eq!(within(new(f32::NAN, 2.0), 0.0, 9.0), []);
+        assert_eq!(new(30.0, 0.0).count, 1);
+    }
+
+    #[test]
+    fn a_dashed_line_drawn_in_pieces_has_the_dashes_of_the_whole() {
+        use super::DecorationDashes;
+        let d = DecorationDashes::new(Points(64.0), Points(2.0));
+        let within = |from: f32, to: f32| -> Vec<(f32, f32)> {
+            d.within(Points(from), Points(to))
+                .map(|(start, end)| (start.0, end.0))
+                .collect()
+        };
+        let whole = within(0.0, 64.0);
+        // Cut inside the third and the fourth dash.
+        let mut joined: Vec<(f32, f32)> = Vec::new();
+        for (from, to) in [(0.0, 20.5), (20.5, 33.0), (33.0, 64.0)] {
+            for (start, end) in within(from, to) {
+                assert!(start >= from && end <= to, "{from}..{to}: {start}..{end}");
+                match joined.last_mut() {
+                    Some(last) if last.1 == start => last.1 = end,
+                    _ => joined.push((start, end)),
+                }
+            }
+        }
+        assert_eq!(joined.len(), whole.len(), "{joined:?}");
+        for (a, b) in joined.iter().zip(&whole) {
+            assert!(
+                (a.0 - b.0).abs() < 1e-4 && (a.1 - b.1).abs() < 1e-4,
+                "{joined:?}"
+            );
+        }
+        // A piece between two dashes has none.
+        assert_eq!(within(6.5, 9.5), []);
+    }
+
+    #[test]
+    fn a_span_drawn_in_several_fonts_makes_one_decoration_line() {
+        use super::decoration_strokes;
+        let strokes = |pieces: &[(u32, f32, f32)]| {
+            let mut out = Vec::new();
+            decoration_strokes(
+                pieces,
+                |&(span, left, right)| (span, Points(left), Points(right)),
+                |run, left, right| out.push((run.len(), left.0, right.0)),
+            );
+            out
+        };
+        // Span 1 in two fonts, span 2, then span 1 again past a gap (on
+        // the other side of a right-to-left word) in two runs a rounding
+        // apart.
+        assert_eq!(
+            strokes(&[
+                (1, 0.0, 20.0),
+                (1, 20.0, 35.5),
+                (2, 35.5, 50.0),
+                (1, 60.0, 70.0),
+                (1, 70.2, 80.0),
+            ]),
+            [(2, 0.0, 35.5), (1, 35.5, 50.0), (2, 60.0, 80.0)]
+        );
+        // Right to left: the runs come from the right.
+        assert_eq!(
+            strokes(&[(1, 30.0, 50.0), (1, 10.0, 30.0), (1, 0.0, 9.0)]),
+            [(2, 10.0, 50.0), (1, 0.0, 9.0)]
+        );
+        assert_eq!(strokes(&[]), []);
     }
 
     #[test]

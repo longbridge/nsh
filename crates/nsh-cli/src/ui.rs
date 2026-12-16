@@ -433,7 +433,7 @@ impl Out {
         }
         // "⠋ label…" then the dim rest, cut to the terminal's width (a line
         // that wraps could not be cleared).
-        let label: String = format!("{}…", spinner.label)
+        let label: String = format!("{}…", sentence(&spinner.label))
             .chars()
             .take(columns.saturating_sub(2))
             .collect();
@@ -536,7 +536,22 @@ fn wrap(tag: &str, message: &str, room: Option<usize>) -> String {
 
 /// `✓ message`: a step finished.
 pub(crate) fn done(message: impl Display) {
-    print(&format!("{} {message}", green("✓")));
+    print(&format!(
+        "{} {}",
+        green("✓"),
+        sentence(&message.to_string())
+    ));
+}
+
+/// `message` with its first letter capitalized, as a line starts
+/// ("downloading nsh" → "Downloading nsh"); a line starting with a path,
+/// a code span or a number stays as it is.
+fn sentence(message: &str) -> String {
+    let mut chars = message.chars();
+    match chars.next() {
+        Some(first) if first.is_lowercase() => first.to_uppercase().chain(chars).collect(),
+        _ => message.to_owned(),
+    }
 }
 
 /// `→ message`: where to find something.
@@ -1058,5 +1073,19 @@ mod tests {
         assert_eq!(duration(Duration::from_millis(21)), "21ms");
         assert_eq!(duration(Duration::from_millis(12_640)), "12.6s");
         assert_eq!(duration(Duration::from_secs(63)), "1m 3s");
+    }
+}
+
+#[cfg(test)]
+mod sentence_tests {
+    #[test]
+    fn capitalizes_the_first_letter_only() {
+        assert_eq!(
+            super::sentence("downloading nsh 0.9.0"),
+            "Downloading nsh 0.9.0"
+        );
+        assert_eq!(super::sentence("Built app"), "Built app");
+        assert_eq!(super::sentence("`nsh` added"), "`nsh` added");
+        assert_eq!(super::sentence(""), "");
     }
 }

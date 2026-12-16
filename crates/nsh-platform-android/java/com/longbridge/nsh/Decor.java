@@ -582,13 +582,18 @@ final class Decor extends Drawable {
         boolean glassy = fx.glass != 0 && android.os.Build.VERSION.SDK_INT >= 33;
         if (glassy) {
             if (glass == null) glass = new Glass(view);
-            glass.set(fx.glass, fx.hasGlassTint ? fx.glassTint : 0, density);
+            glass.set(fx.glass, fx.hasGlassTint ? fx.glassTint : 0, fx.glassInteractive, density);
         } else if (glass != null) {
             glass.release();
             glass = null;
             invalidateSelf();
         }
         setBlur(view, glassy ? Glass.blurRadius(fx.glass, density) : fx.backdrop.blur);
+    }
+
+    /** Whether the glass reacts to presses (`interactive`): the view clips its content to its shape. */
+    boolean pressesGlass() {
+        return glass != null && glass.interactive();
     }
 
     /** Blurs what is behind `view` by `px` (0: no longer), without glass. */

@@ -1067,10 +1067,11 @@ impl PangoTextEngine {
             // Below the font's descenders (`TextDecoration::underline_top`).
             underline: (
                 -nsh_core::TextDecoration::underline_top(
-                    -from_pango(metrics.underline_position()),
-                    from_pango(metrics.underline_thickness()),
-                    latin_descender(font, size),
-                ),
+                    Points(-from_pango(metrics.underline_position())),
+                    Points(from_pango(metrics.underline_thickness())),
+                    Points(latin_descender(font, size)),
+                )
+                .0,
                 from_pango(metrics.underline_thickness()),
             ),
             strikethrough: (
@@ -2726,6 +2727,7 @@ fn build(
         let thickness = runs.iter().map(|r| r.font.underline.1).fold(0.0, f32::max);
         underlines[line.runs.clone()].fill((top, thickness));
     }
+    let mut pieces = Vec::new();
     for (index, run) in layout.runs.iter().enumerate() {
         let Some(font) = main_font(&run.font.desc) else {
             continue;
@@ -2785,11 +2787,32 @@ fn build(
             ) {
                 snapshot.append_node(node);
             }
-            decorate(&snapshot, style, &run.font, underline, x, width, baseline);
+            if !style.decoration.is_none() {
+                pieces.push(DecorationPiece {
+                    span,
+                    style,
+                    font: &run.font,
+                    underline,
+                    x,
+                    width,
+                    baseline,
+                });
+            }
             x += width;
             i = j;
         }
     }
+    // The pieces of one span side by side (its text in several fonts) make
+    // one line, whose dashes run on across them.
+    nsh_core::decoration_strokes(
+        &pieces,
+        |p| ((p.span, p.baseline), Points(p.x), Points(p.x + p.width)),
+        |run, left, right| {
+            for piece in run {
+                decorate(&snapshot, piece, (left.0, (right - left).0));
+            }
+        },
+    );
     if text.shadow.is_some() {
         snapshot.pop();
     }
@@ -2817,21 +2840,36 @@ fn device_pixel() -> f32 {
     }
 }
 
-/// Draws the underline / strikethrough of `width` points of text at
-/// `(x, baseline)`.
-///
-/// Thicknesses, gaps and offsets are whole device pixels (at least one):
-/// a font's sub-pixel underline would otherwise blur the two lines of
-/// `double` into one, and dots and waves into a smudge.
-fn decorate(
-    snapshot: &gtk::Snapshot,
-    style: &ResolvedTextStyle,
-    font: &FontInfo,
+/// A run's stretch of one span, whose decoration lines `build` draws once it
+/// has them all.
+struct DecorationPiece<'a> {
+    span: usize,
+    style: &'a ResolvedTextStyle,
+    font: &'a FontInfo,
+    /// The top of the line's underline above the baseline, and its
+    /// thickness.
     underline: (f32, f32),
     x: f32,
     width: f32,
     baseline: f32,
-) {
+}
+
+/// Draws the underline / strikethrough of `piece`, part of a line `extent`
+/// (left edge and width) its dashes are laid out over.
+///
+/// Thicknesses, gaps and offsets are whole device pixels (at least one):
+/// a font's sub-pixel underline would otherwise blur the two lines of
+/// `double` into one, and dots and waves into a smudge.
+fn decorate(snapshot: &gtk::Snapshot, piece: &DecorationPiece<'_>, extent: (f32, f32)) {
+    let &DecorationPiece {
+        style,
+        font,
+        underline,
+        x,
+        width,
+        baseline,
+        ..
+    } = piece;
     let d = style.decoration;
     if !d.underline && !d.line_through || width <= 0.0 {
         return;
@@ -2855,7 +2893,22 @@ fn decorate(
                     snapshot.append_color(&color, &graphene::Rect::new(x, y, width, thickness));
                 }
             }
-            DecorationStyle::Dotted | DecorationStyle::Dashed | DecorationStyle::Wavy => {
+            DecorationStyle::Dashed => {
+                // Whole dashes at both ends of the whole line; this piece
+                // draws its part of them, their edges on whole device
+                // pixels.
+                let (left, length) = extent;
+                let edge = |v: f32| (v / px).round() * px;
+                let dashes = nsh_core::DecorationDashes::new(Points(length), Points(thickness));
+                for (start, end) in dashes.within(Points(x - left), Points(x + width - left)) {
+                    let (start, end) = (edge(left + start.0), edge(left + end.0));
+                    if end > start {
+                        let dash = graphene::Rect::new(start, top, end - start, thickness);
+                        snapshot.append_color(&color, &dash);
+                    }
+                }
+            }
+            DecorationStyle::Dotted | DecorationStyle::Wavy => {
                 let path = gsk::PathBuilder::new();
                 path.move_to(x, mid);
                 let stroke = gsk::Stroke::new(thickness);
@@ -2873,9 +2926,7 @@ fn decorate(
                     }
                 } else {
                     path.line_to(x + width, mid);
-                    let dash = if style.decoration_style == DecorationStyle::Dashed {
-                        [thickness * 3.0, thickness * 2.0]
-                    } else if thickness >= 3.0 * px {
+                    let dash = if thickness >= 3.0 * px {
                         // Round dots, a dot apart.
                         stroke.set_line_cap(gsk::LineCap::Round);
                         [0.0, thickness * 2.0]
