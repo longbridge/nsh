@@ -363,7 +363,7 @@
   divided), so glyphs are sharp and lines break as they show. Animated lengths (translations, sticky offsets) are bound
   through a node of the core's that multiplies the app's value by the scale (odd ids, released with the app's), and the
   values the platform feeds (scroll, pull, pan) are divided by it (`AnimationOp::SetInputScale`, `Graph::input_points`).
-  At 1.0 nothing is converted: the batches are byte for byte the ones without a scale (`core/ui_scale_tests.rs`).
+  At 1.0 nothing is converted: the batches are byte for byte the ones without a scale (`core/tests/ui_scale.rs`).
 
   A change lays the surface out again as `Core::remount` does (views, their state and focus stay) and scrolls each
   scroll view to the offset it had in the app's points, so the content at its start stays there. The app reads its
