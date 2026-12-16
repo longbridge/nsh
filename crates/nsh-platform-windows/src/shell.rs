@@ -223,6 +223,20 @@ pub(crate) fn styles(kind: WindowKind, attrs: &Attrs, owned: bool) -> (u32, u32)
     };
     if attrs.resizable {
         style |= WS_THICKFRAME.0;
+    } else if attrs.frameless()
+        && attrs.shadow
+        && !attrs.transparent
+        && matches!(
+            kind,
+            WindowKind::Normal | WindowKind::Dialog | WindowKind::Panel
+        )
+    {
+        // DWM gives a window without a frame style no shadow, rounded
+        // corners or border. `WS_CAPTION` (not `WS_THICKFRAME`, which
+        // would let Snap resize it) keeps them; `WM_NCCALCSIZE` still
+        // makes the whole window client area, and the hit test and
+        // `SC_SIZE` keep it from being resized.
+        style |= WS_CAPTION.0;
     }
     if attrs.minimizable {
         style |= WS_MINIMIZEBOX.0;
@@ -1155,6 +1169,66 @@ mod tests {
 
     use super::*;
 
+    /// A frameless window that cannot be resized keeps DWM's shadow,
+    /// corners and border (#6329): a frame style, yet all client area and
+    /// no resize border.
+    #[test]
+    fn a_frameless_fixed_window_keeps_its_shadow_and_stays_fixed() {
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{
+                GetClientRect, GetWindowRect, HTCLIENT, SW_SHOWNOACTIVATE, SendMessageW,
+                ShowWindow, WM_NCHITTEST,
+            },
+        };
+        let surface = Surface::new(Default::default());
+        let hwnd = crate::window::create(&surface, "NSH #6329", (360, 240), None, false).unwrap();
+        let mut diff = WindowAttributes::default();
+        diff.frame = Some(WindowFrameStyle::None);
+        diff.resizable = Some(false);
+        diff.shadow = Some(true);
+        apply(&surface, hwnd, &diff);
+        // SAFETY: plain calls and queries on the test's own window.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            // Kept open a while to look at (`NSH_TEST_HOLD_MS`).
+            if let Ok(ms) = std::env::var("NSH_TEST_HOLD_MS") {
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
+                };
+                let end = std::time::Instant::now()
+                    + std::time::Duration::from_millis(ms.parse().unwrap());
+                while std::time::Instant::now() < end {
+                    let mut msg = MSG::default();
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&msg);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            assert_ne!(style & WS_CAPTION.0, 0, "a frame style for the shadow");
+            assert_eq!(style & WS_THICKFRAME.0, 0, "no resize border");
+            let (mut outer, mut inner) = (RECT::default(), RECT::default());
+            let _ = GetWindowRect(hwnd, &mut outer);
+            let _ = GetClientRect(hwnd, &mut inner);
+            assert_eq!(outer.right - outer.left, inner.right, "no frame width");
+            assert_eq!(outer.bottom - outer.top, inner.bottom, "no caption");
+            // The edges and corners answer the client area: nothing resizes.
+            for (x, y) in [
+                (outer.left, outer.top),
+                (outer.right - 1, outer.bottom - 1),
+                (outer.left, (outer.top + outer.bottom) / 2),
+                ((outer.left + outer.right) / 2, outer.bottom - 1),
+            ] {
+                let at = LPARAM(((y as u16 as isize) << 16) | x as u16 as isize);
+                let code = SendMessageW(hwnd, WM_NCHITTEST, Some(WPARAM(0)), Some(at)).0 as u32;
+                assert_eq!(code, HTCLIENT, "({x}, {y})");
+            }
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
     #[test]
     fn a_hidden_window_takes_and_leaves_the_topmost_levels() {
         let surface = Surface::new(Default::default());
@@ -1227,6 +1301,20 @@ mod tests {
         let (style, _) = styles(WindowKind::Normal, &attrs, false);
         assert_eq!(style & (WS_THICKFRAME.0 | WS_MAXIMIZEBOX.0), 0);
         assert_ne!(style & WS_MINIMIZEBOX.0, 0);
+
+        // Frameless and not resizable, with a shadow: a frame style for
+        // DWM's shadow, corners and border, but no resize border.
+        let mut diff = WindowAttributes::default();
+        diff.frame = Some(WindowFrameStyle::None);
+        attrs.merge(&diff);
+        let (style, _) = styles(WindowKind::Normal, &attrs, false);
+        assert_ne!(style & WS_CAPTION.0, 0, "keeps the shadow");
+        assert_eq!(style & WS_THICKFRAME.0, 0, "not resizable");
+        let mut diff = WindowAttributes::default();
+        diff.shadow = Some(false);
+        attrs.merge(&diff);
+        let (style, _) = styles(WindowKind::Normal, &attrs, false);
+        assert_eq!(style & (WS_CAPTION.0 | WS_THICKFRAME.0), 0, "bare");
 
         // An owned window asked into the taskbar.
         let mut dialog = Attrs::of_kind(WindowKind::Dialog);
