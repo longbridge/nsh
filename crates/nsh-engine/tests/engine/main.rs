@@ -57,6 +57,7 @@ mod process;
 mod pump_bench;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod rich_editor_paste;
+mod roving;
 mod runtime;
 mod rust_animation;
 mod rust_app;
