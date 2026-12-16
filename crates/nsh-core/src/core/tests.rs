@@ -13533,6 +13533,358 @@ fn inline_styles_resolve_longhands_whatever_their_order() {
 }
 
 #[test]
+fn logical_and_physical_sides_follow_declaration_order_in_ltr_and_rtl() {
+    use crate::{element::env::Environment, style::Color};
+    let red = Color::parse("red").unwrap();
+    let blue = Color::parse("blue").unwrap();
+    let green = Color::parse("green").unwrap();
+
+    // 1. Tailwind `ps-4 pl-2`: in LTR the later `pl-2` (8) overrides `ps-4` (16);
+    //    in RTL `ps-4` moves to the right side so both `pl-2` (left=8) and
+    //    `ps-4` (right=16) apply.
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            class_op(2, "w-[200px] h-[40px] ps-4 pl-2"),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            class_op(3, "w-full h-full"),
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let f = frame_of(&batch, 3).unwrap();
+    assert_eq!((f.origin.x.0, f.size.width.0), (8.0, 192.0));
+
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: ROOT_ID,
+            prop: Prop::LayoutDirection(true),
+        }],
+    );
+    let batch = c.commit().unwrap();
+    let f = frame_of(&batch, 3).unwrap();
+    assert_eq!((f.origin.x.0, f.size.width.0), (8.0, 176.0));
+
+    // 2. Inline physical properties override logical classes on the colliding
+    //    side in LTR, while keeping the logical value on the opposite side in RTL.
+    let mut c = core();
+    view_with_classes(&mut c, 2, "border-s-4 border-s-[#ff0000] rounded-ss-[12px]");
+    c.apply(style_op(
+        2,
+        &[
+            ("borderLeftWidth", StyleValue::Number(2.0)),
+            ("borderLeftColor", StyleValue::Str("blue")),
+            ("borderTopLeftRadius", StyleValue::Number(3.0)),
+        ],
+    ))
+    .unwrap();
+    let v = view_style_of(&c.commit().unwrap(), 2).unwrap();
+    assert_eq!(
+        v.borders.widths.to_array().map(|w| w.0),
+        [0.0, 0.0, 0.0, 2.0]
+    );
+    assert_eq!(v.borders.colors[3], blue);
+    assert_eq!(v.radii().top_left, px(3.0));
+    assert_eq!(v.radii().top_right, px(0.0));
+
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: ROOT_ID,
+            prop: Prop::LayoutDirection(true),
+        }],
+    );
+    let v = view_style_of(&c.commit().unwrap(), 2).unwrap();
+    assert_eq!(
+        v.borders.widths.to_array().map(|w| w.0),
+        [0.0, 4.0, 0.0, 2.0]
+    );
+    assert_eq!(v.borders.colors[1], red);
+    assert_eq!(v.borders.colors[3], blue);
+    assert_eq!(v.radii().top_left, px(3.0));
+    assert_eq!(v.radii().top_right, px(12.0));
+
+    // 3. `border-s-current border-[#0000ff]` clears BorderStartColor's currentColor bit,
+    //    and `border-[#0000ff]` + inline `borderStartWidth: 2` keeps blue instead of black.
+    let mut c = core();
+    view_with_classes(
+        &mut c,
+        2,
+        "text-[#008000] border-s-2 border-s-current border-[#0000ff]",
+    );
+    let v = view_style_of(&c.commit().unwrap(), 2).unwrap();
+    assert_eq!(v.borders.colors, [blue; 4]);
+
+    let mut c = core();
+    view_with_classes(&mut c, 2, "text-[#008000] border-[#0000ff]");
+    c.apply(style_op(
+        2,
+        &[("borderStartWidth", StyleValue::Number(2.0))],
+    ))
+    .unwrap();
+    let v = view_style_of(&c.commit().unwrap(), 2).unwrap();
+    assert_eq!(v.borders.widths.left, px(2.0));
+    assert_eq!(v.borders.colors[3], blue);
+
+    // 4. `border-l-[#ff0000] border-s-current` lets currentColor win on start side
+    //    in LTR and apply to right side in RTL.
+    let mut c = core();
+    view_with_classes(
+        &mut c,
+        2,
+        "text-[#008000] border-2 border-l-[#ff0000] border-s-current",
+    );
+    let v = view_style_of(&c.commit().unwrap(), 2).unwrap();
+    assert_eq!(v.borders.colors[3], green);
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: ROOT_ID,
+            prop: Prop::LayoutDirection(true),
+        }],
+    );
+    let v = view_style_of(&c.commit().unwrap(), 2).unwrap();
+    assert_eq!(v.borders.colors[1], green);
+    assert_eq!(v.borders.colors[3], red);
+
+    // 5. In one inline style object, logical longhands win over shorthands regardless of order.
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(
+                2,
+                &[
+                    ("width", StyleValue::Number(200.0)),
+                    ("height", StyleValue::Number(40.0)),
+                    ("paddingStart", StyleValue::Number(24.0)),
+                    ("padding", StyleValue::Number(8.0)),
+                ],
+            ),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            style_op(
+                3,
+                &[
+                    ("width", StyleValue::Str("100%")),
+                    ("height", StyleValue::Str("100%")),
+                ],
+            ),
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let f = frame_of(&batch, 3).unwrap();
+    assert_eq!((f.origin.x.0, f.size.width.0), (24.0, 168.0));
+
+    // 6. A later logical padding overrides an earlier physical `env()` padding on the
+    //    colliding side without dropping `env()` in RTL.
+    let mut c = core();
+    let mut env = Environment::default();
+    env.safe_area.left = px(20.0);
+    c.set_environment(env);
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(
+                2,
+                &[
+                    ("width", StyleValue::Number(200.0)),
+                    ("height", StyleValue::Number(40.0)),
+                    ("paddingLeft", StyleValue::Str("env(safe-area-inset-left)")),
+                    ("paddingStart", StyleValue::Number(12.0)),
+                ],
+            ),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            style_op(
+                3,
+                &[
+                    ("width", StyleValue::Str("100%")),
+                    ("height", StyleValue::Str("100%")),
+                ],
+            ),
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let f = frame_of(&batch, 3).unwrap();
+    assert_eq!((f.origin.x.0, f.size.width.0), (12.0, 188.0));
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: ROOT_ID,
+            prop: Prop::LayoutDirection(true),
+        }],
+    );
+    let batch = c.commit().unwrap();
+    let f = frame_of(&batch, 3).unwrap();
+    assert_eq!((f.origin.x.0, f.size.width.0), (20.0, 168.0));
+
+    // 7. Tailwind `ps-4 p-2`, `!important` `pl-2!` over inline `paddingStart`, and
+    //    inline `paddingLeft: null` over class `ps-4`.
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            class_op(2, "w-[200px] h-[40px] ps-4 p-2"),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            class_op(3, "w-full h-full"),
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let f = frame_of(&batch, 3).unwrap();
+    assert_eq!((f.origin.x.0, f.size.width.0), (8.0, 184.0));
+
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            class_op(2, "w-[200px] h-[40px] pl-2!"),
+            style_op(2, &[("paddingStart", StyleValue::Number(24.0))]),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            class_op(3, "w-full h-full"),
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let f = frame_of(&batch, 3).unwrap();
+    assert_eq!((f.origin.x.0, f.size.width.0), (8.0, 192.0));
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: ROOT_ID,
+            prop: Prop::LayoutDirection(true),
+        }],
+    );
+    let batch = c.commit().unwrap();
+    let f = frame_of(&batch, 3).unwrap();
+    assert_eq!((f.origin.x.0, f.size.width.0), (8.0, 168.0));
+
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            class_op(2, "w-[200px] h-[40px] ps-4"),
+            style_op(2, &[("paddingLeft", StyleValue::Null)]),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            class_op(3, "w-full h-full"),
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let f = frame_of(&batch, 3).unwrap();
+    assert_eq!((f.origin.x.0, f.size.width.0), (0.0, 200.0));
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: ROOT_ID,
+            prop: Prop::LayoutDirection(true),
+        }],
+    );
+    let batch = c.commit().unwrap();
+    let f = frame_of(&batch, 3).unwrap();
+    assert_eq!((f.origin.x.0, f.size.width.0), (0.0, 184.0));
+}
+
+#[test]
 fn the_apps_appearance_wins_over_the_systems() {
     use crate::platform::Appearance;
     let mut c = core();
