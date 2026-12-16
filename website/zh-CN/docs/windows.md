@@ -83,7 +83,9 @@ nsh package App.tsx --target windows [--run]   # TSX 应用
 `.nsh\out\<Name>.iss`，一个 [Inno Setup](https://jrsoftware.org/isinfo.php) 脚本；装有 Inno Setup 6 时（`winget install
 JRSoftware.InnoSetup`）会把它编译成 `.nsh\out\<Name>-setup.exe`。安装程序不需要管理员权限：它为当前用户安装到
 `%LOCALAPPDATA%\Programs\<Name>`，添加开始菜单快捷方式（带应用 id，任务栏和通知都用它），并在“已安装的应用”中添加可卸载它的条目。
-它的 AppId 就是应用 id，所以新版本的安装程序会先关闭应用，再原地升级已安装的版本；升级和卸载都不会动应用的数据。卸载程序会删除
+它的 AppId 就是应用 id，所以新版本的安装程序会先关闭应用，再原地升级已安装的版本；升级和卸载都会保留应用的数据，只有 `nsh.json` `windows.removeOnUninstall` 列出的除外：它们是应用数据目录
+（`%APPDATA%\<id>`，或 `"dataDir"`）里的路径，卸载程序会删掉，比如应用解压或缓存在那里的文件
+（`"windows": { "removeOnUninstall": ["engine"] }`）。卸载程序会删除
 应用的[登录项](../modules/nsh-desktop.md#登录时打开)，前提是它启动的正是被卸载的这个副本。卸载程序还会删除应用的通知注册（AppUserModelID，以及点通知时启动应用的类），设置里不再列出应用，点旧通知也不会去启动已删除的
 可执行文件。用其他安装器（Velopack、MSIX 工具或自己的安装器）时，在卸载步骤里用 `--nsh-unregister` 运行应用：它会删除同样的注册，然后退出，不打开窗口。`nsh.json`
 中的图标会直接嵌入可执行文件（资源管理器和任务栏都会显示它），不需要额外的工具；在其他系统上打包则保留默认图标。应用 id
