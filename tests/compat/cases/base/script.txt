@@ -5782,6 +5782,14 @@ expect Size truextrue
 # What the user types goes to the app as data.
 type label:Shell ls
 expect Typed [ls]
+style id:terminal-cursor backgroundColor #00ff00ff
+style id:terminal-cursor opacity 0.5
+# With blinking off the cursor stays visible past the first blink.
+wait 600
+nostyle id:terminal-cursor visibility
+covers [props] Terminal.cursorBlink
+covers [props] Terminal.cursorClass
+covers [props] Terminal.cursorStyle
 # The ref's text, then a reset clears it.
 tap id:read
 expect Typed [red lide]
@@ -5792,6 +5800,24 @@ covers [props] accessibilityLabel
 covers [events] Terminal.onData
 covers [events] Terminal.onResize
 covers [events] Terminal.onTitleChange
+
+# base-terminal-options
+tap id:case-base-terminal-options
+type label:Console t
+key left
+expect Sent [t<ESC>[D]
+# Output still uses the palette. Inverse text takes the background color.
+tap id:term-lock
+expect Read-only output
+style text:"Read-only output" color #ddddddff
+style text:Inverse color #112233ff
+# A read-only terminal ignores focus and sends no further keys.
+tap id:term-focus
+key left
+absent [t<ESC>[D<ESC>[D]
+expect Sent [t<ESC>[D]
+covers [props] Terminal.readOnly
+covers [props] Terminal.palette
 
 # base-terminal-props
 tap id:case-base-terminal-props
