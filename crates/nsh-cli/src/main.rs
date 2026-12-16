@@ -10,6 +10,7 @@ mod bindgen;
 mod build;
 mod cdp;
 mod check;
+mod compat;
 mod component;
 mod dev;
 mod dev_port;
@@ -554,6 +555,13 @@ enum Command {
         #[command(subcommand)]
         action: ComponentAction,
     },
+    /// Keep a Rust nshm's API compatible across its releases: `record`
+    /// writes its API record (`nsh-api/`), which it commits and publishes
+    /// with the crate.
+    Compat {
+        #[command(subcommand)]
+        action: CompatAction,
+    },
     /// Write an app's update manifest (`latest.json`, signed with `--key`)
     /// from the archives `nsh package` made for each platform; publish them
     /// together.
@@ -919,6 +927,23 @@ struct PackageArgs {
     shared_runtime: bool,
 }
 
+/// `nsh compat`'s actions.
+#[derive(Subcommand, Clone)]
+enum CompatAction {
+    /// Write the API record of the Rust nshm in `dir` (`nsh-api/`): the
+    /// TypeScript declarations apps build against, and the version that
+    /// first offered each declaration and member (`nsh-api/since.txt`).
+    Record {
+        /// The nshm's crate (default: the current directory).
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+        /// The Cargo features to describe it with, comma separated
+        /// (default: all of its features, the API any app can link).
+        #[arg(long, value_delimiter = ',')]
+        features: Option<Vec<String>>,
+    },
+}
+
 /// `nsh component`'s actions.
 #[derive(Subcommand, Clone)]
 enum ComponentAction {
@@ -977,6 +1002,7 @@ impl Command {
             | Command::Upgrade { .. }
             | Command::Update { .. }
             | Command::Component { .. }
+            | Command::Compat { .. }
             | Command::Add { .. }
             | Command::Prebuild { .. }
             | Command::Remove { .. }
@@ -1717,6 +1743,9 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             ComponentAction::Add { names } => component::add_named(&names),
             ComponentAction::Remove { names } => component::remove_named(&names),
             ComponentAction::Pack { out } => component::pack(&out),
+        },
+        Command::Compat { action } => match action {
+            CompatAction::Record { dir, features } => compat::record(&dir, features),
         },
         Command::UpdateManifest {
             archives,

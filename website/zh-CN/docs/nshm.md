@@ -702,6 +702,25 @@ nshm 兼容的 NSH 版本就是它自己对 `nsh-core` 的版本要求（`nsh-co
 
 应用按每个 `#[native_module]` set 所在的 crate 报告它链接的 Rust nshm：crate 的包名和版本。连同运行时版本和它提供的可选部件（`plot`、`rich-editor`、`zlib` 模块、`nsh-extra` 的 `extra-camera`……），这就是应用的宿主描述（`nsh_engine::host_profile`）；包在运行前会对照它检查自己的需要（[签名包](./signed-packages.md)）。发布 nshm 时像发布任何 crate 一样用版本号说明改了什么：链接 `0.3.4` 的应用能运行针对 `0.3.0` 到 `0.3.4` 构建的包；不兼容的改动发布 `0.4.0`。`nsh-extra` 等 NSH 自己的 nshm 跟随运行时的版本，包的 `minRuntime` 已经覆盖它们。
 
+### 记录它的 API
+
+宿主链接某个 nshm 的一个版本，却要运行针对其他版本构建的包，所以 Rust nshm 的每个版本都要说明自己提供了什么。在 nshm 的 crate 里运行 `nsh compat record`，写出它的 API 记录：
+
+```text
+nsh-api/
+  types/my-gauge.d.ts   应用据以构建的声明
+  since.txt             每个声明和成员首次出现的版本
+```
+
+```text
+my-gauge.d.ts: Gauge 0.1.0
+my-gauge.d.ts: GaugeProps 0.1.0
+my-gauge.d.ts: GaugeProps.size 0.2.0
+my-gauge.d.ts: GaugeProps.value 0.1.0
+```
+
+在设定好一次发布的版本号之后记录，并和 crate 一起提交：已记录的声明保留首次记录时的版本，新的声明取 crate 当前的版本。记录随 crate 一起发布，所以 `Cargo.toml` 的 `include` 列表要包含 `nsh-api/`。记录默认用 crate 的全部 feature 描述它，也就是任何应用都能链接到的 API；`--features` 可改为只描述指定的 feature。描述 crate 的程序生成在它的 `.nsh/` 里，和应用一样不纳入版本控制。
+
 ### 打包的应用需要什么
 
 用到系统功能的 nshm 在 `Cargo.toml` 里声明打包的应用需要什么：写在 `[package.metadata.nsh]` 下；只有某个 feature 需要时，写在 `[package.metadata.nsh.features.<feature>]` 下。`nsh` 构建安装包时，会把应用链接的每个 crate 的条目（按 Cargo 实际开启的 feature）加进去；开发宿主拿到其中的 iOS `Info.plist` 键和 Android 条目：

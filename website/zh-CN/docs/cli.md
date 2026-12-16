@@ -364,6 +364,14 @@ nsh component remove <NAME>...
 
 组件下载停滞时，命令会报告超时和下载 URL。
 
+## nsh compat record
+
+把 Rust nshm 的 API 记录写进它的 crate 的 `nsh-api/`：应用据以构建的 TypeScript 声明，以及每个声明和成员首次出现的版本（[记录它的 API](./nshm.md#recording-its-api)）。默认启用 crate 的全部 feature 来描述它，`--features` 可指定其中一些（`--features ""`：只用默认 feature）。
+
+```sh
+nsh compat record [DIR] [--features <FEATURE>,...]
+```
+
 ## 签名命令
 
 这些命令用于生成和校验签名包（`.nshpkg`）：嵌入 NSH 的应用会下载这些应用包，并在运行前进行校验。[签名包](./signed-packages.md)介绍了整个模型（由离线保存的根密钥为某些应用 id 认证 release 密钥）。
