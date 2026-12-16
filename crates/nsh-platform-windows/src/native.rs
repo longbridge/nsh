@@ -1469,7 +1469,11 @@ fn clip(surface: &Surface, owner: HWND, view: &NshView, rect: RECT) -> Option<(R
     }
     let radius = view.try_state().map_or(0.0, |s| {
         if s.clips() {
-            s.radii().into_iter().fold(0.0f32, f32::max)
+            s.radii()
+                .to_array()
+                .map(|r| r.0)
+                .into_iter()
+                .fold(0.0f32, f32::max)
         } else {
             0.0
         }
