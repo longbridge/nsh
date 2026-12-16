@@ -61,6 +61,11 @@ pub(crate) struct JsData {
     caught: Vec<(JsValue, JsValue)>,
     /// How many computations run now (nested).
     running: u32,
+    /// The trampoline listeners run through and its native end (owned),
+    /// made on the first event ([`call_listener`]).
+    listener_call: Option<(JsValue, JsValue)>,
+    /// The batches of the listeners running now, innermost last.
+    listener_batches: Vec<Option<(bool, bool)>>,
 }
 
 /// A context value set by a provider.
@@ -973,6 +978,8 @@ pub(crate) fn new_graph(raw: *mut JsContext) -> Graph {
             loading_key: qjs::JS_NewObject(raw),
             caught: Vec::new(),
             running: 0,
+            listener_call: None,
+            listener_batches: Vec::new(),
         })
     }
 }
@@ -984,6 +991,13 @@ pub(crate) fn free_all(graph: &mut Graph, raw: *mut JsContext) {
     if let Some(e) = graph.data.error.take() {
         // SAFETY: the graph's own value; no JS runs from here on.
         unsafe { qjs::JS_FreeValue(raw, e) };
+    }
+    if let Some((call, end)) = graph.data.listener_call.take() {
+        // SAFETY: the graph's own values.
+        unsafe {
+            qjs::JS_FreeValue(raw, call);
+            qjs::JS_FreeValue(raw, end);
+        }
     }
     for (boundary, error) in std::mem::take(&mut graph.data.caught) {
         // SAFETY: the graph's own values.
@@ -2229,4 +2243,79 @@ mod tests {
             "[0,1,2]"
         );
     }
+}
+
+unsafe extern "C" fn end_listener_batch(
+    cx: *mut JsContext,
+    _this: JsValue,
+    _argc: c_int,
+    _argv: *mut JsValue,
+) -> JsValue {
+    // SAFETY: a short borrow of the graph.
+    if let Some(Some(batch)) = unsafe { graph(cx) }.data.listener_batches.pop() {
+        r::end_handler_batch(Js(cx), batch);
+    }
+    UNDEFINED
+}
+
+/// Calls listener `f` with `payload` (both borrowed) in one handler batch.
+/// The batch's effects run inside a JS frame (a small trampoline): QuickJS
+/// calls made with JS on the stack are cheaper, so effects run there cost
+/// what they did when a listener's write ran them. `true` when the
+/// listener threw (exception pending).
+pub(crate) fn call_listener(cx: *mut JsContext, f: JsValue, payload: JsValue) -> bool {
+    let batch = r::begin_handler_batch(Js(cx));
+    let mut args = [payload];
+    // SAFETY: borrowed live values.
+    let called = unsafe { qjs::JS_Call(cx, f, UNDEFINED, 1, args.as_mut_ptr()) };
+    let threw = unsafe { qjs::JS_IsException(called) };
+    let Some(batch) = batch else {
+        if !threw {
+            unsafe { qjs::JS_FreeValue(cx, called) }
+        };
+        return threw;
+    };
+    if !threw {
+        unsafe { qjs::JS_FreeValue(cx, called) };
+    }
+    if !r::has_queued(Js(cx)) {
+        r::end_handler_batch(Js(cx), batch);
+        return threw;
+    }
+    let exception = if threw {
+        Some(unsafe { qjs::JS_GetException(cx) })
+    } else {
+        None
+    };
+    let (call, end) = match unsafe { graph(cx) }.data.listener_call {
+        Some(v) => v,
+        None => unsafe {
+            let src = c"(function (end) { end() })";
+            let call = qjs::JS_Eval(
+                cx,
+                src.as_ptr(),
+                src.to_bytes().len() as _,
+                c"<listener>".as_ptr(),
+                0,
+            );
+            let end = qjs::JS_NewCFunction2(
+                cx,
+                Some(end_listener_batch),
+                c"end".as_ptr(),
+                0,
+                qjs::JSCFunctionEnum_JS_CFUNC_generic,
+                0,
+            );
+            graph(cx).data.listener_call = Some((call, end));
+            (call, end)
+        },
+    };
+    unsafe { graph(cx) }.data.listener_batches.push(Some(batch));
+    let mut args = [end];
+    let r = unsafe { qjs::JS_Call(cx, call, UNDEFINED, 1, args.as_mut_ptr()) };
+    unsafe { qjs::JS_FreeValue(cx, r) };
+    if let Some(e) = exception {
+        unsafe { qjs::JS_Throw(cx, e) };
+    }
+    threw
 }
