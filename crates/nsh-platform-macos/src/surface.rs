@@ -295,6 +295,10 @@ pub(crate) struct Surface {
     /// The app's appearance (`nsh.json`, `setColorScheme`): the color
     /// scheme is the system's resolved with it ([`crate::system`]).
     pub(crate) appearance: Cell<nsh_core::platform::Appearance>,
+    /// The embedding app's light or dark mode
+    /// ([`crate::AppView::set_appearance`]), which stands in for the
+    /// system's (`None`: the system's).
+    pub(crate) host_dark: Cell<Option<bool>>,
     /// The directory `import()` chunks load from ([`crate::AppOptions::chunks`]).
     pub(crate) chunks: RefCell<Option<PathBuf>>,
     /// The embedding app's locale and text size, standing in for the
@@ -502,6 +506,7 @@ impl Surface {
             pending: RefCell::new(Arc::new(AtomicBool::new(false))),
             environment: Cell::new(environment),
             appearance: Cell::default(),
+            host_dark: Cell::new(None),
             chunks: RefCell::new(None),
             host_environment: Cell::default(),
             host_tokens: RefCell::new(None),

@@ -604,6 +604,33 @@ impl AppView {
         self.fps.borrow().as_ref().map(|h| h.monitor().clone())
     }
 
+    /// The embedding app's appearance, which stands in for the system's:
+    /// [`Appearance::Light`] or [`Appearance::Dark`] (the host's own light
+    /// or dark mode), or [`Appearance::System`] to follow the system's
+    /// again, at once and for every app loaded later. An appearance the app
+    /// sets itself (`nsh.json` `"appearance"`, `setColorScheme`) still wins,
+    /// as it does over the system's.
+    pub fn set_appearance(&self, appearance: Appearance) {
+        self.surface.host_dark.set(match appearance {
+            Appearance::Light => Some(false),
+            Appearance::Dark => Some(true),
+            Appearance::System => None,
+        });
+        crate::system::host_appearance_changed(&self.surface);
+    }
+
+    /// Development: loads the app from a `nsh dev` server (`ws://host:port/ws`)
+    /// and loads it again on every rebuild (in place when it can: hot
+    /// updates), with the dev server's assets, and build and runtime errors
+    /// shown over the app (Cmd+R loads the latest build again). Its
+    /// logs reach the developer's terminal once the embedding app installed
+    /// [`crate::dev::init_logging`]. Connecting again replaces the session;
+    /// dropping the view ends it.
+    #[cfg(feature = "dev")]
+    pub fn connect_dev_server(self: &Rc<Self>, url: impl Into<String>) {
+        crate::dev::start(self, url.into());
+    }
+
     /// The embedding app's locale, which stands in for the user's: what
     /// `Intl` formats for by default and what `locale()` (`nsh/device`) and
     /// Rust components' `locale()` read, at once and for every app loaded

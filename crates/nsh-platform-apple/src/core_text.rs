@@ -319,6 +319,50 @@ pub unsafe fn run_visual_span(
     (width > 0.0 && left.is_finite()).then_some((left, width))
 }
 
+/// How far below the baseline the center of a solid underline of
+/// `thickness` goes in `font` when no offset is set: the font's position,
+/// moved below its descenders (`TextDecoration::underline_top`). CoreText
+/// would break the line around them instead.
+pub fn underline_below(font: &CTFont, thickness: CGFloat) -> CGFloat {
+    // SAFETY: a metric of a live font.
+    let top = -unsafe { font.underline_position() } - thickness / 2.0;
+    let top = nsh_core::TextDecoration::underline_top(
+        top as f32,
+        thickness as f32,
+        latin_descender(font) as f32,
+    );
+    CGFloat::from(top) + thickness / 2.0
+}
+
+/// How far the ink of `g j p q y` in `font` reaches below the baseline (0
+/// when it has none of them, as an emoji font).
+fn latin_descender(font: &CTFont) -> CGFloat {
+    let mut chars: [u16; 5] = [b'g', b'j', b'p', b'q', b'y'].map(u16::from);
+    let mut glyphs = [0u16; 5];
+    let mut rects = [CGRect::default(); 5];
+    // SAFETY: local buffers of the count given. A character the font
+    // lacks maps to glyph 0, whose rect is skipped.
+    unsafe {
+        font.glyphs_for_characters(
+            NonNull::from(&mut chars).cast(),
+            NonNull::from(&mut glyphs).cast(),
+            5,
+        );
+        font.bounding_rects_for_glyphs(
+            objc2_core_text::CTFontOrientation::Horizontal,
+            NonNull::from(&mut glyphs).cast(),
+            rects.as_mut_ptr(),
+            5,
+        );
+    }
+    glyphs
+        .iter()
+        .zip(&rects)
+        .filter(|(g, _)| **g != 0)
+        .map(|(_, r)| -r.origin.y)
+        .fold(0.0, CGFloat::max)
+}
+
 /// One decoration line centered on `y` (y-up), `style` as encoded by the
 /// text engine: solid, double, dotted, dashed, wavy.
 pub fn stroke_decoration(
@@ -1516,6 +1560,35 @@ mod tests {
     };
 
     use super::*;
+
+    /// Fonts put their underline within their descenders (Helvetica's
+    /// 1.2 pt below the baseline at 16 pt, its `g` 3.5 pt): the line goes
+    /// below them, a point clear; a font without them keeps its own.
+    #[test]
+    fn an_underline_goes_below_the_descenders() {
+        for family in ["Helvetica", "PingFang SC", "Times New Roman"] {
+            let name = CFString::from_str(family);
+            // SAFETY: a font by name; no matrix.
+            let font = unsafe { CTFont::with_name(&name, 16.0, std::ptr::null()) };
+            // SAFETY: metrics of a live font.
+            let (own, thickness) =
+                unsafe { (-font.underline_position(), font.underline_thickness()) };
+            let descender = latin_descender(&font);
+            assert!(descender > own, "{family}: {descender} {own}");
+            let center = underline_below(&font, thickness);
+            assert!(
+                center - thickness / 2.0 >= descender + 1.0,
+                "{family}: {center} {descender}"
+            );
+        }
+        let name = CFString::from_static_str("Apple Color Emoji");
+        // SAFETY: as above.
+        let emoji = unsafe { CTFont::with_name(&name, 16.0, std::ptr::null()) };
+        assert_eq!(latin_descender(&emoji), 0.0);
+        // SAFETY: as above.
+        let own = -unsafe { emoji.underline_position() };
+        assert!((underline_below(&emoji, 1.0) - own).abs() < 1e-3);
+    }
 
     fn test_font() -> CFRetained<CTFont> {
         let name = CFString::from_static_str("Helvetica");

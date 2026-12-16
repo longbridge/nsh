@@ -5337,12 +5337,15 @@ opt-level = \"s\"
             ),
             None => ("", String::new()),
         };
+        // `nsh run`, `nsh test` and `nsh package --target tui` all run this
+        // host, so the app's terminal components are registered here alone.
         write(
             &dir.join("main.rs"),
             &format!(
-                "//! The terminal development host with the app's UI sets.\nfn main() -> std::io::Result<()> {{\n    let mut options = nsh_platform_tui::AppOptions::default();\n    options.ui_sets = {};\n{root}    nsh_tui_host::main_with_options(options)\n}}\n{}{root_fn}",
+                "//! The terminal development host with the app's UI sets.\nfn main() -> std::io::Result<()> {{\n    let mut options = nsh_platform_tui::AppOptions::default();\n    options.ui_sets = {};\n    nsh_platform_tui::set_components(app_components);\n{root}    nsh_tui_host::main_with_options(options)\n}}\n{}{}{root_fn}",
                 self.sets(),
                 self.app_sets(""),
+                self.app_components("", "nsh_platform_tui", "tui"),
             ),
         )
     }
@@ -11791,6 +11794,7 @@ panic = \"abort\"
         app.gpui_workspace().unwrap();
         app.write_web_lib(&app.workspace, &[]).unwrap();
         app.write_rust_web_lib(&app.workspace, &[]).unwrap();
+        app.tui_workspace().unwrap();
         let read = |file: &str| std::fs::read_to_string(app.workspace.join(file)).unwrap();
         let sets = "vec![nsh_base::registry(), set_app_charts(), set_app_app_storage()]";
         for dir in [
@@ -11804,6 +11808,7 @@ panic = \"abort\"
             "windows-host",
             "windows-app",
             "gpui/gpui-host",
+            "tui/tui-host",
             "android",
             "web",
             "rust-linux",
@@ -11814,7 +11819,11 @@ panic = \"abort\"
             "rust-web",
             "rust-app",
         ] {
-            let cargo = read(&format!("{dir}/Cargo.toml"));
+            let mut cargo = read(&format!("{dir}/Cargo.toml"));
+            // The terminal host's ends with its last dependency.
+            if !cargo.ends_with('\n') {
+                cargo.push('\n');
+            }
             for (name, package, path) in [
                 ("app_charts", "charts", "native/charts"),
                 ("app_app_storage", "app-storage", "native/storage"),
@@ -11871,10 +11880,14 @@ panic = \"abort\"
                     "{dir}: {code}"
                 );
             }
-            // The desktops' standalone backends and iOS register each
-            // crate's native components, over one stand-in that registers
-            // nothing.
-            match super::components_platform(dir) {
+            // The desktops' standalone backends, iOS and the terminal
+            // register each crate's native components, over one stand-in
+            // that registers nothing.
+            let key = match dir {
+                "tui/tui-host" => Some("tui"),
+                _ => super::components_platform(dir),
+            };
+            match key {
                 Some(key) => {
                     let platform = format!("nsh_platform_{key}");
                     let set = format!("{platform}::set_components(app_components);");

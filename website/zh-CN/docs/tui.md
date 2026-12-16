@@ -348,7 +348,8 @@ let due = view.next_frame_deadline();
 
 `load` 也接受 `Bundle`（`Bundle::read(path)`，即 `nsh build` 写出的 TSX 应用）。`AppView::set_wake_callback` 让引擎线程通知
 应用的循环有一帧要绘制；`set_focused` 给予或收回键盘焦点；`set_appearance` 设置浅色或深色模式；`register_component` 添加应用
-自己的原生组件，绘制在它们的 Cell 中。`AppOptions` 设置 Cell 尺寸（`cells`）、终端的颜色与色深（`capabilities`）、限制、
+自己的原生组件，绘制在它们的 Cell 中（应用的 Rust crate 用 `#[native_components(tui)]` 注册它们，见
+[从应用的 crate 注册](./native-components.md#从应用的-crate-注册)）。`AppOptions` 设置 Cell 尺寸（`cells`）、终端的颜色与色深（`capabilities`）、限制、
 存储、资源和剪贴板。启用 feature `run-app` 后，`run_app(&mut terminal, &mut view, poll)` 是一个现成的循环，适合像开发宿主那样
 把整个终端交给一个视图的应用。
 

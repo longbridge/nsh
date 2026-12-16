@@ -8307,6 +8307,7 @@ impl<M: TextEngine> Core<M> {
                                 self.needs_layout = true;
                             }
                         }
+                        ScrollProp::FadingEdge(f) => b.fading_edge = f,
                         ScrollProp::KeyboardTaps(t) => b.keyboard_taps = t,
                         ScrollProp::DisableIntervalMomentum(on) => b.one_step = on,
                         ScrollProp::MinZoom(v) => b.min_zoom = v.max(0.01),
@@ -15745,7 +15746,7 @@ impl<M: TextEngine> Core<M> {
         ready.extend(
             list.slots
                 .iter()
-                .filter_map(|s| s.ready().map(|i| (i, s.cell))),
+                .filter_map(|s| list.item_to_measure(s).map(|i| (i, s.cell))),
         );
         let extras = list.extras;
         // An inverted list that loads at its start keeps its rows in

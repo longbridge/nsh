@@ -285,7 +285,8 @@ impl ViewState {
                 -m,
                 -m,
                 self.frame.size.width.0 + 2.0 * m,
-                self.frame.size.height.0 + 2.0 * m,
+                // Underlines moved below the descenders reach under it.
+                self.frame.size.height.0 + 2.0 * m + crate::text::underline_overflow(self),
             ),
         );
     }
@@ -779,11 +780,13 @@ mod imp {
             // drawing stays in its backing store: a cell the core has not
             // placed yet (no frame) draws nothing.
             if !clip {
+                // Underlines moved below the descenders may reach under it.
+                let below = crate::text::underline_overflow(&state);
                 snapshot.push_clip(&graphene::Rect::new(
                     0.0,
                     0.0,
                     state.frame.size.width.0,
-                    state.frame.size.height.0,
+                    state.frame.size.height.0 + below,
                 ));
             }
             crate::shader::draw(snapshot, &state);
@@ -1255,8 +1258,20 @@ impl NshView {
     /// picture of what is behind a view is taken ([`crate::shader`]), its
     /// child views draw anew (GTK's render nodes of the last frame have the
     /// view in them), and the widgets it hosts draw GTK's nodes until the
-    /// picture reaches that view ([`crate::shader::past`]).
+    /// picture reaches that view ([`crate::shader::past`]). A scroll view's
+    /// content fades at its fading edges ([`crate::scroll::content_fade`]),
+    /// its built-in bar does not: the mask is pushed around the content
+    /// only, inside the view's own `maskImage` when it has one.
     pub(crate) fn snapshot_children(&self, snapshot: &gtk::Snapshot) {
+        let fade = {
+            let state = self.state();
+            crate::scroll::content_fade(&state)
+                .map(|fade| (fade, (state.frame.size.width.0, state.frame.size.height.0)))
+        };
+        // Whether the fade's mask is open: around each run of content,
+        // closed before chrome pinned over the viewport so it draws in
+        // order, unfaded.
+        let mut fading = false;
         let tracing = crate::shader::tracing();
         let active_clip = if tracing {
             None
@@ -1285,6 +1300,18 @@ impl NshView {
         let mut child = self.first_child();
         while let Some(widget) = child {
             child = widget.next_sibling();
+            if let Some((stops, size)) = fade {
+                let chrome = widget.downcast_ref::<NshView>().is_some_and(|view| {
+                    crate::scroll::pinned_to_viewport(&self.state(), view.id())
+                });
+                if chrome && fading {
+                    snapshot.pop();
+                    fading = false;
+                } else if !chrome && !fading {
+                    crate::scroll::push_fade(snapshot, stops, size);
+                    fading = true;
+                }
+            }
             // A view inserted (or given a size) by a batch applied since
             // the last layout has no allocation until the next frame's;
             // snapshots taken in between (images of a screen the app
@@ -1333,6 +1360,9 @@ impl NshView {
                     self.snapshot_child(&widget, snapshot);
                 }
             }
+        }
+        if fading {
+            snapshot.pop();
         }
         if culled_any {
             self.register_culled();

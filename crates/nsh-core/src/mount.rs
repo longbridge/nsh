@@ -238,6 +238,10 @@ pub struct ScrollBehavior {
     /// the right (bottom) one. Platforms add the room they keep for the
     /// keyboard to the bottom.
     pub scrollbar_inset: EdgeInsets,
+    /// How far the content fades out at each end of the axis
+    /// (`fadingEdgeLength`); the indicator is not faded. Each end fades by
+    /// [`crate::scroll::fading_edge_strength`] of the content beyond it.
+    pub fading_edge: crate::FadingEdge,
     /// Whether taps dismiss the keyboard.
     pub keyboard_taps: KeyboardTaps,
     /// A fling moves one snap point at most (`disableIntervalMomentum`).
@@ -281,6 +285,7 @@ impl Default for ScrollBehavior {
             wheel_line_height: Points::ZERO,
             content_inset: EdgeInsets::default(),
             scrollbar_inset: EdgeInsets::default(),
+            fading_edge: crate::FadingEdge::default(),
             keyboard_taps: KeyboardTaps::Never,
             one_step: false,
             min_zoom: 1.0,

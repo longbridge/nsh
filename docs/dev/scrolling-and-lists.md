@@ -19,7 +19,7 @@
 - **Programmatic end scrolls**: `scrollToEnd` resolves in the core to the end of the content's zoomed extent plus
   its trailing inset, clamped at the negative leading inset, and keeps the cross-axis offset.
 - **Scrolling**: `pagingEnabled`, `snapToInterval` / `snapToOffsets` / `snapToAlignment`, `disableIntervalMomentum`,
-  `decelerationRate`, `scrollable`, `bounces`, `contentInset`, `scrollbarInset`, `contentOffset`, `keyboardShouldPersistTaps`
+  `decelerationRate`, `scrollable`, `bounces`, `contentInset`, `scrollbarInset`, `fadingEdgeLength`, `contentOffset`, `keyboardShouldPersistTaps`
   (`never` / `handled` / `always`), `onScroll` (+ `scrollEventThrottle`; coalesced per turn, with
   pending movement flushed before the same view's subscribed drag, momentum and scroll-end events), `onScrollDragStart` /
   `onScrollDragEnd`, `onMomentumStart` / `End` (a glide caught by a new drag ends with `onMomentumEnd`). `scrollsToTop`
@@ -28,7 +28,10 @@
   the indicator clear of bars floating over the view (`ScrollBehavior::scrollbar_inset`): iOS sets its indicator
   insets, the other platforms and the built-in bars keep their track within it, and the keyboard's room is added at
   the bottom where the platform avoids the keyboard. On Android an all-zero inset keeps the earlier track (within
-  `contentInset`), since the bridge cannot tell it from an unset one. Snapping is decided
+  `contentInset`), since the bridge cannot tell it from an unset one. `fadingEdgeLength`
+  (`ScrollBehavior::fading_edge`) fades the content, never the indicator or the built-in bar, at the ends of the
+  scroll axis: every platform draws `nsh_core::scroll::fading_edges` (the strength grows with the content beyond an
+  edge, as Android's fading edges do, and a length is held to half the viewport). Snapping is decided
   by `ScrollBehavior::snap_target` (core) on iOS and its Java port on Android, from the release offset, the projected glide and
   the velocity. Lists report committed content-size changes through `onContentSizeChange` (`{ size }`, Rust
   `List::on_content_size_change(|size: &Size<Points>| ..)`), raised at most once per commit from
@@ -178,6 +181,8 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   belong to an inverted list whose content length changed (shifting inverted coordinates relative to mounted frames),
   or the items changed, and shows them as it places them; the few untouched cells the window leaves behind while
   scrolling stay shown (skipped by screen readers via `Core::set_left_behind`).
+  If a spare cell still shows a previously measured row, the list measures it with the bound rows before
+  anchoring, resolving scroll commands and choosing the window.
   A row coming back into the window takes back the spare cell that still shows it (the window shrank and grew back
   as a panel showed and went), so it is not made again; spare cells follow their rows through splices. A row shows
   in one cell at most, so its elements exist once: a cell whose row went shows the row now at its old index, unless

@@ -1452,6 +1452,17 @@ final class TextLayouts {
             this.offsetPx = offsetPx;
             this.shiftPx = shiftPx;
         }
+
+        /**
+         * {@code nsh_core::TextDecoration::underline_top} in px ({@code point}
+         * px a point): the top of a solid underline below the baseline, moved
+         * from {@code fontTop} to below the {@code descender} ink with a gap
+         * of its {@code thickness}, at least a point.
+         */
+        static float underlineTop(float fontTop, float thickness, float descender, float point) {
+            if (descender <= 0) return fontTop;
+            return Math.max(fontTop, descender + Math.max(thickness, point));
+        }
     }
 
     /**

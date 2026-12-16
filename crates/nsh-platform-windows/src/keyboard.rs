@@ -254,7 +254,8 @@ pub(crate) fn focused_in(surface: &Surface, window: NodeId) -> Option<NshView> {
 }
 
 /// The focused custom view of the input window (or of any window when that
-/// one has none): UI Automation's focus, per window.
+/// one has none): fallback for the dev host's update prompt.
+#[cfg(feature = "dev")]
 pub(crate) fn focused_any(surface: &Surface) -> Option<NshView> {
     let windows: Vec<NodeId> = surface.keyboard.focus.borrow().keys().copied().collect();
     let input = surface.input_root().id();
@@ -320,8 +321,46 @@ pub(crate) fn focus_control_toward(
     if view.kind() == ViewKind::Input || view.id() == nsh_core::ROOT_ID || !is_stop(view) {
         return false;
     }
-    focus_view(surface, view, true, direction);
+    focus_view(surface, view, true, direction, true);
     true
+}
+
+/// Restores custom-control focus after a modal leaves. When `view`'s window is
+/// not active (for example, the user is typing in another window), records the
+/// NSH focus and `FOCUSED` state without calling `SetFocus`, focusing a hosted
+/// child window, or raising a UIA focus event on it.
+pub(crate) fn restore_control(surface: &std::rc::Rc<Surface>, view: &NshView) -> bool {
+    if !is_stop(view) {
+        return false;
+    }
+    let window = window_of(surface, view);
+    let active = crate::text_input::window_active_in(surface, window)
+        || (!crate::text_input::another_window_active(surface, window)
+            && window_is_active_hwnd(surface, view));
+    focus_view(surface, view, true, FocusDirection::Programmatic, active);
+    true
+}
+
+/// True when `view`'s window is the thread's active window, or owns the
+/// currently focused child HWND (for example, a WebView or hosted component
+/// inside a modal that sent `WM_KILLFOCUS` to its top-level window).
+fn window_is_active_hwnd(surface: &Surface, view: &NshView) -> bool {
+    use windows::Win32::UI::{
+        Input::KeyboardAndMouse::GetActiveWindow, WindowsAndMessaging::IsChild,
+    };
+    let hwnd = crate::app_window::hwnd_showing(surface, view);
+    if hwnd.is_invalid() {
+        return false;
+    }
+    // SAFETY: plain queries on windows of this thread.
+    unsafe {
+        let active = GetActiveWindow();
+        if !active.is_invalid() && active == hwnd {
+            return true;
+        }
+        let focus = GetFocus();
+        !focus.is_invalid() && IsChild(hwnd, focus).as_bool()
+    }
 }
 
 /// A press at `view`: the focus stop it belongs to is the view itself or
@@ -345,17 +384,20 @@ pub(crate) fn focus_target(surface: &Surface, view: &NshView) -> Option<NshView>
 /// view (the pointer is on it).
 pub(crate) fn focus_pointer(surface: &std::rc::Rc<Surface>, view: &NshView) {
     if is_stop(view) {
-        focus_view(surface, view, false, FocusDirection::Programmatic);
+        focus_view(surface, view, false, FocusDirection::Programmatic, true);
     }
 }
 
 /// Moves the keyboard focus to `view` in its window, reporting the blur of
-/// the view that had it and the focus of the new one.
+/// the view that had it and the focus of the new one. When `activate` is
+/// false, the window is in the background, so native `SetFocus`, hosted child
+/// focus, and UIA focus events are skipped.
 fn focus_view(
     surface: &std::rc::Rc<Surface>,
     view: &NshView,
     reveal: bool,
     direction: FocusDirection,
+    activate: bool,
 ) {
     let window = window_of(surface, view);
     if surface
@@ -375,7 +417,9 @@ fn focus_view(
         crate::text_input::blur(&field);
     }
     clear(surface, window);
-    take_keyboard(surface, view);
+    if activate {
+        take_keyboard(surface, view);
+    }
     surface
         .keyboard
         .focus
@@ -383,12 +427,18 @@ fn focus_view(
         .insert(window, view.clone());
     crate::input::set_state(surface, view, nsh_core::tailwind::state::FOCUSED, true);
     surface.event(view.id(), EventKind::Focus, EventPayload::None);
-    // Focused stops report it to assistive technologies, as fields do.
-    crate::access::focus_changed(surface, view);
-    // A native component's child window takes the keys from here on (after
-    // `take_keyboard` gave them to the window).
-    for item in hosted(view) {
-        item.focus(direction);
+    // Focused stops report it to assistive technologies, as fields do, when
+    // their window is active; otherwise only clear stale explicit UIA focus in
+    // that window.
+    if activate {
+        crate::access::focus_changed(surface, view);
+        // A native component's child window takes the keys from here on (after
+        // `take_keyboard` gave them to the window).
+        for item in hosted(view) {
+            item.focus(direction);
+        }
+    } else {
+        crate::access::clear_focus(surface, window);
     }
     if reveal {
         crate::scroll::reveal(surface, view);

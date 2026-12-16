@@ -186,6 +186,23 @@ pub(crate) fn mask_brush(cx: &DrawCx<'_>, state: &ViewState) -> Option<ID2D1Brus
     }
 }
 
+/// The brush whose alpha fades a scroll view's content at the ends of its
+/// axis ([`crate::scroll::ContentFade`]), in the view's coordinates.
+pub(crate) fn fade_brush(cx: &DrawCx<'_>, fade: &crate::scroll::ContentFade) -> Option<ID2D1Brush> {
+    let to = if fade.horizontal {
+        (fade.length, 0.0)
+    } else {
+        (0.0, fade.length)
+    };
+    let stops = fade.stops.map(|(opacity, at)| {
+        (
+            Color::rgba(0, 0, 0, (opacity.clamp(0.0, 1.0) * 255.0).round() as u8),
+            at,
+        )
+    });
+    gradient::linear_brush(cx, (0.0, 0.0), to, &stops)
+}
+
 /// True if the view is drawn offscreen and composited as one image
 /// ([`draw_layered`]): it has filters or a blend mode.
 pub(crate) fn layered(state: &ViewState) -> bool {

@@ -1444,7 +1444,8 @@ fn initial_size(open: &OpenWindow) -> (f32, f32) {
 fn root_resized(surface: &Surface, w: &AppWindow, width: f32, height: f32) {
     let size = Size::new(Points(width), Points(height));
     let frame = nsh_core::Bounds::new(Default::default(), size);
-    if std::mem::replace(&mut w.view.state_mut().frame, frame) != frame {
+    if w.view.state().frame != frame {
+        w.view.state_mut().frame = frame;
         w.view.moved();
     }
     if w.reported.replace(Some(size)) != Some(size) {

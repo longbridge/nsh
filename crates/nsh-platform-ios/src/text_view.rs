@@ -6,7 +6,7 @@ use nsh_core::{
 };
 use nsh_platform_apple::core_text::{
     decoration_key, is_attachment_run, run_visual_span, strikethrough_key, stroke_decoration,
-    underline_key,
+    underline_below, underline_key,
 };
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
@@ -38,8 +38,8 @@ use crate::{
     text_selection::{self, Selection},
 };
 
-/// Draws the decoration lines CoreText does not: strikethroughs, and
-/// underlines with a style, thickness or offset (y-up text space).
+/// Draws the decoration lines: strikethroughs and underlines (y-up text
+/// space).
 fn draw_decorations(cx: &CGContext, line: &LaidLine) {
     let mut positions = Vec::new();
     let whole = CFRange {
@@ -104,9 +104,10 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine) {
                 stroke_decoration(cx, &color, style, x, y, width, thickness);
             }
             if let Some(color) = under {
-                // Below the baseline: the font's position, or the offset.
+                // Below the baseline: under the font's descenders, or the
+                // offset.
                 let below = if offset.is_nan() {
-                    -font.underline_position()
+                    underline_below(&font, thickness)
                 } else {
                     offset + thickness / 2.0
                 };

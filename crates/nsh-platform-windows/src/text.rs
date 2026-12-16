@@ -61,7 +61,7 @@ use windows::{
                 DWRITE_BREAK_CONDITION, DWRITE_BREAK_CONDITION_NEUTRAL, DWRITE_FONT_FEATURE,
                 DWRITE_FONT_FEATURE_TAG, DWRITE_FONT_METRICS, DWRITE_FONT_STRETCH_NORMAL,
                 DWRITE_FONT_STYLE, DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_WEIGHT, DWRITE_GLYPH_OFFSET, DWRITE_GLYPH_RUN,
+                DWRITE_FONT_WEIGHT, DWRITE_GLYPH_METRICS, DWRITE_GLYPH_OFFSET, DWRITE_GLYPH_RUN,
                 DWRITE_GLYPH_RUN_DESCRIPTION, DWRITE_GRID_FIT_MODE_DEFAULT,
                 DWRITE_HIT_TEST_METRICS, DWRITE_INFORMATIONAL_STRING_WIN32_FAMILY_NAMES,
                 DWRITE_INLINE_OBJECT_METRICS, DWRITE_LINE_METRICS,
@@ -2138,7 +2138,11 @@ impl DWriteTextEngine {
             face: Shared(face.clone()),
             size,
             underline: (
-                f32::from(m.underlinePosition) * scale,
+                -nsh_core::TextDecoration::underline_top(
+                    -f32::from(m.underlinePosition) * scale,
+                    f32::from(m.underlineThickness) * scale,
+                    descender_depth(face) * scale,
+                ),
                 f32::from(m.underlineThickness) * scale,
             ),
             strikethrough: (
@@ -3722,6 +3726,37 @@ impl Painter<'_> {
     }
 }
 
+/// How far the Latin descenders of `face` (`g j p q y`) reach below the
+/// baseline, in design units (0 when it has none of them).
+fn descender_depth(face: &IDWriteFontFace) -> f32 {
+    const CHARS: [u32; 5] = ['g' as u32, 'j' as u32, 'p' as u32, 'q' as u32, 'y' as u32];
+    let mut glyphs = [0u16; 5];
+    let mut metrics = [DWRITE_GLYPH_METRICS::default(); 5];
+    // SAFETY: COM calls on a live face with local buffers of the given
+    // lengths.
+    let ok = unsafe {
+        face.GetGlyphIndices(CHARS.as_ptr(), 5, glyphs.as_mut_ptr())
+            .is_ok()
+            && face
+                .GetDesignGlyphMetrics(glyphs.as_ptr(), 5, metrics.as_mut_ptr(), false)
+                .is_ok()
+    };
+    if !ok {
+        return 0.0;
+    }
+    glyphs
+        .iter()
+        .zip(&metrics)
+        // Glyph 0 is the font's missing glyph, not a descender.
+        .filter(|(g, _)| **g != 0)
+        .map(|(_, m)| {
+            // Bottom of the ink below the baseline: the advance box's
+            // height less the bearing under the ink, from the origin.
+            m.advanceHeight as f32 - m.bottomSideBearing as f32 - m.verticalOriginY as f32
+        })
+        .fold(0.0, f32::max)
+}
+
 /// The selection highlight's color: `selectionColor` or the system's
 /// highlight, a translucent color as written and an opaque one at about
 /// 30% (`nsh_core::selection::highlight_color`).
@@ -3733,6 +3768,43 @@ fn selection_tint(text: &AttributedText) -> Color {
         Color::rgba(c as u8, (c >> 8) as u8, (c >> 16) as u8, 255)
     });
     nsh_core::selection::highlight_color(base, nsh_core::geometry::percentage(0.3))
+}
+
+/// How far below the bottom of its frame a text's underlines may reach
+/// (points; 0 without underlines): an underline is moved below the
+/// descenders, under the line's own descent
+/// (`TextDecoration::underline_top`), and its
+/// view widens the clip of its content by this much, as a browser draws
+/// decorations outside the box (`overflow: hidden` still cuts them).
+pub(crate) fn underline_overflow(state: &ViewState) -> f32 {
+    let Some(drawn) = &state.text else { return 0.0 };
+    let underlined = || {
+        drawn
+            .text
+            .spans
+            .iter()
+            .filter(|s| s.style.decoration.underline)
+    };
+    if underlined().next().is_none() {
+        return 0.0;
+    }
+    let Some(layout) = drawn.layout.downcast::<WinLayout>() else {
+        return 0.0;
+    };
+    // The font's line: its bottom below the baseline, a point more for the
+    // thickness rounded to pixels (more than it can pass the frame by).
+    let font = layout
+        .runs
+        .iter()
+        .map(|run| run.font.underline.1 - run.font.underline.0 + 1.0)
+        .fold(0.0, f32::max);
+    // An explicit `underlineOffset` or `decorationThickness` (as
+    // `Painter::decorate` draws them) may reach further.
+    underlined().fold(font, |most, s| {
+        let thickness = s.style.decoration_thickness.map_or(font, |t| t.0 + 1.0);
+        let offset = s.style.underline_offset.map_or(font, |o| o.0);
+        most.max(offset.max(0.0) + thickness)
+    })
 }
 
 /// Draws a text view's text.

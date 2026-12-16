@@ -490,8 +490,8 @@ fn foreground_is_ours() -> bool {
     }
 }
 
-/// The embedding app set its locale or text size
-/// ([`crate::AppView::set_locale`]): the system's settings are read again,
+/// The embedding app set its appearance, locale or text size
+/// ([`crate::AppView::set_appearance`], [`crate::AppView::set_locale`]): the system's settings are read again,
 /// with the host's over them.
 pub(crate) fn host_environment_changed(surface: &Surface) {
     update(surface, settings());
@@ -500,7 +500,8 @@ pub(crate) fn host_environment_changed(surface: &Surface) {
 /// Writes `settings` and the surface's own values into its environment.
 fn update(surface: &Surface, settings: Settings) {
     let mut env: Environment = surface.environment.get();
-    let system = if settings.dark {
+    // An embedding app's appearance stands in for the system's.
+    let system = if surface.host_dark.get().unwrap_or(settings.dark) {
         ColorScheme::Dark
     } else {
         ColorScheme::Light

@@ -146,9 +146,36 @@ final class ScrollBox extends FrameLayout implements Node {
     /** The scrolled content, sized by the core (`ScrollContent`). */
     static final class Content extends Box {
         int contentWidth, contentHeight;
+        /**
+         * Children the scroll view draws itself, after the content and its fading edges: the built-in scroll bar
+         * (the pinned sticky cell), which `fadingEdgeLength` leaves whole. Empty without fading edges.
+         */
+        View[] lifted = NONE;
+        private boolean drawingLifted;
+        static final View[] NONE = new View[0];
 
         Content(Context context, Mounter mounter, int id) {
             super(context, mounter, id);
+        }
+
+        @Override
+        protected boolean drawChild(Canvas canvas, View child, long drawingTime) {
+            if (!drawingLifted) {
+                for (View v : lifted) if (v == child) return false;
+            }
+            return super.drawChild(canvas, child, drawingTime);
+        }
+
+        /** Draws the {@link #lifted} children, on a canvas in this view's coordinates. */
+        void drawLifted(Canvas canvas, long drawingTime) {
+            drawingLifted = true;
+            try {
+                for (View v : lifted) {
+                    if (v.getParent() == this && v.getVisibility() == VISIBLE) drawChild(canvas, v, drawingTime);
+                }
+            } finally {
+                drawingLifted = false;
+            }
         }
 
         @Override
@@ -177,7 +204,12 @@ final class ScrollBox extends FrameLayout implements Node {
         // Raised above the content (drawn and touched over it), as Material's indicator is.
         spinner.setElevation(DISC_ELEVATION * d);
         addView(spinner, new LayoutParams(size, size, android.view.Gravity.CENTER_HORIZONTAL | android.view.Gravity.TOP));
-        content.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> payOwed());
+        content.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            payOwed();
+            // The scroll range changed: the fades follow. A child laid out
+            // again does not draw its parent again by itself.
+            if (fading) scroller.invalidate();
+        });
         build();
     }
 
@@ -216,7 +248,10 @@ final class ScrollBox extends FrameLayout implements Node {
         scroller.setHorizontalScrollBarEnabled(horizontal);
         scroller.addView(content, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         // The view or its content changed size: scroll what was clamped.
-        scroller.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> payOwed());
+        scroller.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            payOwed();
+            if (fading) v.invalidate();
+        });
         scroller.setOnScrollChangeListener((v, x, y, ox, oy) -> {
             // Layout may clamp against a mixture of old and new pixel
             // sizes. Report only after restoring the logical offset.
@@ -314,6 +349,7 @@ final class ScrollBox extends FrameLayout implements Node {
         stickyStart = start;
         stickyEnd = end;
         stickyPinned = pinned;
+        lift();
         pinSticky();
     }
 
@@ -385,6 +421,7 @@ final class ScrollBox extends FrameLayout implements Node {
     void setContentPaddingBottom(int px) {
         keyboardPadding = px;
         scroller.setPadding(insetLeft, insetTop, insetRight, insetBottom + keyboardPadding);
+        if (fading) scroller.invalidate();
     }
 
     /** `ScrollBehavior` (lengths in dp). */
@@ -407,7 +444,127 @@ final class ScrollBox extends FrameLayout implements Node {
         insetLeft = Math.round(left * d);
         scroller.setOverScrollMode(bounces ? OVER_SCROLL_IF_CONTENT_SCROLLS : OVER_SCROLL_NEVER);
         scroller.setPadding(insetLeft, insetTop, insetRight, insetBottom + keyboardPadding);
+        if (fading) scroller.invalidate();
         if (stickyCells.length > 0) pinSticky();
+    }
+
+    // `fadingEdgeLength` (px), along the axis: start at the top (left), end at the bottom (right).
+    private float fadeStart, fadeEnd;
+    private boolean fading;
+    /** The fades being drawn ({@link FadingEdges#edges}). */
+    private final float[] fades = new float[4];
+    /**
+     * Fades the content out towards an edge, as the platform's fading edges do: drawn over it with DST_OUT, so the
+     * content keeps {@code 1 - alpha}. A unit gradient from opaque to clear, placed by its matrix at each edge.
+     */
+    private final android.graphics.Paint fadePaint = new android.graphics.Paint();
+    private final android.graphics.Matrix fadeMatrix = new android.graphics.Matrix();
+    private final float[] fadeValues = new float[9];
+
+    /** `fadingEdgeLength` (dp). */
+    void setFadingEdge(float start, float end) {
+        float d = mounter.density;
+        float s = Math.max(0, start * d), e = Math.max(0, end * d);
+        if (s == fadeStart && e == fadeEnd) return;
+        fadeStart = s;
+        fadeEnd = e;
+        boolean was = fading;
+        fading = s > 0 || e > 0;
+        if (fading && fadePaint.getShader() == null) {
+            fadePaint.setShader(new android.graphics.LinearGradient(0, 0, 0, 1, 0xFF000000, 0,
+                    android.graphics.Shader.TileMode.CLAMP));
+            fadePaint.setXfermode(new android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.DST_OUT));
+        }
+        if (fading != was) lift();
+        scroller.invalidate();
+    }
+
+    /**
+     * Takes the built-in scroll bar out of the content's own drawing while the content fades
+     * ({@link Content#lifted}): the core pins it as a sticky cell, a child of the content, and the fade is for the
+     * content only.
+     */
+    private void lift() {
+        View[] lifted = Content.NONE;
+        if (fading && stickyCells.length > 0) {
+            int n = 0;
+            View[] found = new View[stickyCells.length];
+            for (int i = 0; i < stickyCells.length; i++) {
+                View v = stickyPinned[i] ? mounter.view(stickyCells[i]) : null;
+                if (v != null && v.getParent() == content) found[n++] = v;
+            }
+            lifted = java.util.Arrays.copyOf(found, n);
+        }
+        if (java.util.Arrays.equals(lifted, content.lifted)) return;
+        content.lifted = lifted;
+        // Its display list is drawn again without them (or with them).
+        content.invalidate();
+        scroller.invalidate();
+    }
+
+    /**
+     * Draws the children of scroll view {@code v} (its content: {@code children}) faded towards the ends of its
+     * axis that have content beyond them, by {@code range} (px) the furthest it scrolls. The fades sit at the
+     * view's own edges, not at the paddings that hold `contentInset`, and the canvas is in its scrolled
+     * coordinates. The scroll bars and the edge effect are drawn after this, unfaded, and so is the built-in bar,
+     * drawn here after the fade.
+     */
+    private void drawFaded(View v, Canvas canvas, int range, Runnable children) {
+        if (!fading) {
+            children.run();
+            return;
+        }
+        int x = v.getScrollX(), y = v.getScrollY(), w = v.getWidth(), h = v.getHeight();
+        FadingEdges.edges(fadeStart, fadeEnd, horizontal ? w : h, range, horizontal ? x : y, fades);
+        boolean start = FadingEdges.visible(fades, FadingEdges.START_LENGTH);
+        boolean end = FadingEdges.visible(fades, FadingEdges.END_LENGTH);
+        if (start || end) {
+            int save = canvas.saveLayer(x, y, x + w, y + h, null);
+            children.run();
+            if (start) drawFade(canvas, x, y, w, h, fades[FadingEdges.START_LENGTH], fades[FadingEdges.START_STRENGTH], false);
+            if (end) drawFade(canvas, x, y, w, h, fades[FadingEdges.END_LENGTH], fades[FadingEdges.END_STRENGTH], true);
+            canvas.restoreToCount(save);
+        } else {
+            children.run();
+        }
+        if (content.lifted.length > 0 && content.getParent() == v) {
+            int save = canvas.save();
+            canvas.translate(content.getLeft(), content.getTop());
+            android.graphics.Matrix m = content.getMatrix();
+            if (!m.isIdentity()) canvas.concat(m);
+            content.drawLifted(canvas, v.getDrawingTime());
+            canvas.restoreToCount(save);
+        }
+    }
+
+    /** One fade, {@code length} long at the start or the end of the viewport {@code (x, y, w, h)}. */
+    private void drawFade(Canvas canvas, int x, int y, int w, int h, float length, float strength, boolean atEnd) {
+        // The gradient runs from opaque at 0 to clear at 1 along its y; the matrix puts 0 at the edge and 1
+        // `length` in (across, for a horizontal view).
+        float edge = horizontal ? (atEnd ? x + w : x) : (atEnd ? y + h : y);
+        float along = atEnd ? -length : length;
+        java.util.Arrays.fill(fadeValues, 0);
+        if (horizontal) {
+            fadeValues[android.graphics.Matrix.MSKEW_X] = along;
+            fadeValues[android.graphics.Matrix.MTRANS_X] = edge;
+            fadeValues[android.graphics.Matrix.MSKEW_Y] = 1;
+        } else {
+            fadeValues[android.graphics.Matrix.MSCALE_X] = 1;
+            fadeValues[android.graphics.Matrix.MSCALE_Y] = along;
+            fadeValues[android.graphics.Matrix.MTRANS_Y] = edge;
+        }
+        fadeValues[android.graphics.Matrix.MPERSP_2] = 1;
+        fadeMatrix.setValues(fadeValues);
+        fadePaint.getShader().setLocalMatrix(fadeMatrix);
+        // The content keeps `1 - strength` at the edge, growing to whole `length` in.
+        fadePaint.setAlpha(Math.round(strength * 255));
+        if (horizontal) {
+            float from = atEnd ? x + w - length : x;
+            canvas.drawRect(from, y, from + length, y + h, fadePaint);
+        } else {
+            float from = atEnd ? y + h - length : y;
+            canvas.drawRect(x, from, x + w, from + length, fadePaint);
+        }
     }
 
     /** `scrollbarInset` (dp). */
@@ -752,6 +909,13 @@ final class ScrollBox extends FrameLayout implements Node {
         }
 
         @Override
+        protected void dispatchDraw(Canvas canvas) {
+            int range = getChildCount() == 0 ? 0
+                    : Math.max(0, getChildAt(0).getHeight() - (getHeight() - getPaddingTop() - getPaddingBottom()));
+            drawFaded(this, canvas, range, () -> super.dispatchDraw(canvas));
+        }
+
+        @Override
         public void onDrawForeground(Canvas canvas) {
             int save = insetBars(this, canvas, false);
             super.onDrawForeground(canvas);
@@ -847,6 +1011,13 @@ final class ScrollBox extends FrameLayout implements Node {
         public void draw(Canvas canvas) {
             super.draw(canvas);
             frames++;
+        }
+
+        @Override
+        protected void dispatchDraw(Canvas canvas) {
+            int range = getChildCount() == 0 ? 0
+                    : Math.max(0, getChildAt(0).getWidth() - (getWidth() - getPaddingLeft() - getPaddingRight()));
+            drawFaded(this, canvas, range, () -> super.dispatchDraw(canvas));
         }
 
         @Override
@@ -1574,6 +1745,12 @@ final class ScrollBox extends FrameLayout implements Node {
             return (int) Math.max(0, getPaddingTop() + contentHeight() + getPaddingBottom() - getHeight());
         }
 
+        /** No platform fading edges here: the same fade as the other scroll views, along `horizontal`. */
+        @Override
+        protected void dispatchDraw(Canvas canvas) {
+            drawFaded(this, canvas, horizontal ? maxX() : maxY(), () -> super.dispatchDraw(canvas));
+        }
+
         @Override
         protected void onMeasure(int widthSpec, int heightSpec) {
             setMeasuredDimension(MeasureSpec.getSize(widthSpec), MeasureSpec.getSize(heightSpec));
@@ -1611,6 +1788,8 @@ final class ScrollBox extends FrameLayout implements Node {
             content.setScaleY(scale);
             content.setTranslationX(offsetX(scale));
             content.setTranslationY(offsetY(scale));
+            // The zoom changes the range: scaling the content alone does not draw the fades again.
+            if (fading) invalidate();
         }
 
         /** Zooms to {@code s} keeping the content under ({@code fx}, {@code fy}) (view px) in place. */

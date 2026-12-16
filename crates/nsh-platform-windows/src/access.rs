@@ -679,8 +679,8 @@ struct Pending {
 thread_local! {
     static PENDING: RefCell<Pending> = RefCell::default();
     /// The element given the accessibility focus (`AccessibilityFocus`,
-    /// UIA's `SetFocus`), by surface key.
-    static FOCUS: RefCell<FxHashMap<u64, NodeId>> = RefCell::default();
+    /// UIA's `SetFocus`), by `(surface key, window root id)`.
+    static FOCUS: RefCell<FxHashMap<(u64, NodeId), NodeId>> = RefCell::default();
 }
 
 /// True when an assistive technology listens to UIA events.
@@ -955,16 +955,24 @@ pub(crate) fn focus(surface: &Rc<Surface>, view: &NshView) {
         _ => return,
     };
     let id = element.id();
-    FOCUS.with_borrow_mut(|f| f.insert(surface.key(), id));
+    let window = crate::app_window::window_of(surface, &element);
+    FOCUS.with_borrow_mut(|f| f.insert((surface.key(), window), id));
     if clients_listening() {
         uia::focus_changed(surface, &element);
     }
 }
 
-/// The keyboard focus moved to `view` (a text field): tells assistive
-/// technologies. Called by the modules that move it.
+/// Clears any explicit accessibility focus recorded for `window` without
+/// raising a UIA focus event (used when restoring focus in an inactive window).
+pub(crate) fn clear_focus(surface: &Surface, window: NodeId) {
+    FOCUS.with_borrow_mut(|f| f.remove(&(surface.key(), window)));
+}
+
+/// The keyboard focus moved to `view` (a text field or custom control): tells
+/// assistive technologies. Called by the modules that move it.
 pub(crate) fn focus_changed(surface: &Rc<Surface>, view: &NshView) {
-    FOCUS.with_borrow_mut(|f| f.remove(&surface.key()));
+    let window = crate::app_window::window_of(surface, view);
+    FOCUS.with_borrow_mut(|f| f.remove(&(surface.key(), window)));
     if clients_listening()
         && let Ok(Some(element)) = exposed(view)
     {
@@ -972,22 +980,53 @@ pub(crate) fn focus_changed(surface: &Rc<Surface>, view: &NshView) {
     }
 }
 
-/// The element with the accessibility focus.
-pub(crate) fn focused(surface: &Surface) -> Option<NshView> {
-    if let Some(field) = crate::text_input::focused(surface) {
+/// The element with the accessibility focus in `window` (`ROOT_ID` for the
+/// main window, or an app window's root id).
+pub(crate) fn focused_in(surface: &Surface, window: NodeId) -> Option<NshView> {
+    if let Some(field) = crate::text_input::focused_in(surface, window) {
         return Some(field);
     }
     // A focusable custom view with the keyboard focus is the focused
     // element too, in its own window.
+    if let Some(view) = crate::keyboard::focused_in(surface, window) {
+        return Some(view);
+    }
+    let id = FOCUS.with_borrow(|f| f.get(&(surface.key(), window)).copied())?;
+    let view = surface.view(id)?;
+    let element = match exposed(&view) {
+        Ok(Some(e)) => e,
+        _ => return None,
+    };
+    (crate::app_window::window_of(surface, &element) == window).then_some(element)
+}
+
+/// The element with the accessibility focus (the input window's first, else
+/// any window's).
+#[cfg(feature = "dev")]
+pub(crate) fn focused(surface: &Surface) -> Option<NshView> {
+    if let Some(view) = focused_in(surface, surface.input_root().id()) {
+        return Some(view);
+    }
+    if let Some(field) = crate::text_input::focused(surface) {
+        return Some(field);
+    }
     if let Some(view) = crate::keyboard::focused_any(surface) {
         return Some(view);
     }
-    let id = FOCUS.with_borrow(|f| f.get(&surface.key()).copied())?;
-    let view = surface.view(id)?;
-    match exposed(&view) {
-        Ok(Some(e)) => Some(e),
-        _ => None,
+    let ids: Vec<NodeId> = FOCUS.with_borrow(|f| {
+        f.iter()
+            .filter(|((k, _), _)| *k == surface.key())
+            .map(|(_, &id)| id)
+            .collect()
+    });
+    for id in ids {
+        if let Some(view) = surface.view(id)
+            && let Ok(Some(element)) = exposed(&view)
+        {
+            return Some(element);
+        }
     }
+    None
 }
 
 /// Has assistive technologies read `text` (`announce`).

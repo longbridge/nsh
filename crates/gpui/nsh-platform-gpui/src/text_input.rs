@@ -1733,8 +1733,17 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
             input.scroll.set(0.0);
         }
     }
-    let editable_changed = input.config.borrow().editable != config.editable;
+    let (editable_changed, secure_changed) = {
+        let prev = input.config.borrow();
+        (
+            prev.editable != config.editable,
+            prev.secure != config.secure,
+        )
+    };
     *input.config.borrow_mut() = config.clone();
+    if editable_changed || secure_changed {
+        crate::view::bump_a11y_epoch();
+    }
     if editable_changed && input.focused.get() {
         // The input handler comes or goes with the next frame.
         surface.invalidate();

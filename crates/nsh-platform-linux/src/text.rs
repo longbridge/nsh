@@ -85,6 +85,39 @@ fn from_pango(units: i32) -> f32 {
 unsafe extern "C" {
     fn hb_ot_metrics_get_position(font: *mut c_void, tag: u32, position: *mut i32) -> i32;
     fn hb_font_get_scale(font: *mut c_void, x: *mut i32, y: *mut i32);
+    fn hb_font_get_nominal_glyph(font: *mut c_void, unicode: u32, glyph: *mut u32) -> i32;
+    fn hb_font_get_glyph_extents(font: *mut c_void, glyph: u32, extents: *mut [i32; 4]) -> i32;
+}
+
+/// How far the ink of `g j p q y` in `font` at `size` points reaches below
+/// the baseline (0 when it has none of them, as an emoji font).
+fn latin_descender(font: &pango::Font, size: f32) -> f32 {
+    // SAFETY: as in `cap_and_x_height`.
+    let hb = unsafe { pango::ffi::pango_font_get_hb_font(font.to_glib_none().0) } as *mut c_void;
+    if hb.is_null() {
+        return 0.0;
+    }
+    let (mut sx, mut sy) = (0, 0);
+    // SAFETY: `hb` is a valid `hb_font_t`; both out pointers are locals.
+    unsafe { hb_font_get_scale(hb, &mut sx, &mut sy) };
+    if sy == 0 {
+        return 0.0;
+    }
+    let mut deepest = 0;
+    for c in ['g', 'j', 'p', 'q', 'y'] {
+        let mut glyph = 0;
+        // x bearing, y bearing (top, y-up), width, height (negative).
+        let mut extents = [0; 4];
+        // SAFETY: as above; the out pointers are locals.
+        let found = unsafe {
+            hb_font_get_nominal_glyph(hb, c as u32, &mut glyph) != 0
+                && hb_font_get_glyph_extents(hb, glyph, &mut extents) != 0
+        };
+        if found {
+            deepest = deepest.max(-(extents[1] + extents[3]));
+        }
+    }
+    deepest as f32 / sy as f32 * size
 }
 
 /// The cap height and x height (points) of `font` at `size` points, from
@@ -1031,8 +1064,13 @@ impl PangoTextEngine {
         let info = Arc::new(FontInfo {
             desc: desc.into(),
             size,
+            // Below the font's descenders (`TextDecoration::underline_top`).
             underline: (
-                from_pango(metrics.underline_position()),
+                -nsh_core::TextDecoration::underline_top(
+                    -from_pango(metrics.underline_position()),
+                    from_pango(metrics.underline_thickness()),
+                    latin_descender(font, size),
+                ),
                 from_pango(metrics.underline_thickness()),
             ),
             strikethrough: (
@@ -2537,6 +2575,42 @@ pub(crate) fn selectable(state: &ViewState) -> bool {
 }
 
 /// Draws a text view's text.
+/// How far below the bottom of its frame a text's underlines may reach
+/// (points; 0 without underlines): an underline is moved below the
+/// descenders, under the line's own descent, and its view widens the clip
+/// and damage of its content by this much, as a browser draws decorations
+/// outside the box (`overflow: hidden` still cuts them).
+pub(crate) fn underline_overflow(state: &ViewState) -> f32 {
+    let Some(drawn) = &state.text else { return 0.0 };
+    let underlined = || {
+        drawn
+            .text
+            .spans
+            .iter()
+            .filter(|s| s.style.decoration.underline)
+    };
+    if underlined().next().is_none() {
+        return 0.0;
+    }
+    let Some(layout) = drawn.layout.downcast::<LinuxLayout>() else {
+        return 0.0;
+    };
+    // The font's line: its bottom below the baseline, a point more for the
+    // thickness rounded to pixels (more than it can pass the frame by).
+    let font = layout
+        .runs
+        .iter()
+        .map(|run| run.font.underline.1 - run.font.underline.0 + 1.0)
+        .fold(0.0, f32::max);
+    // An explicit `underlineOffset` or `decorationThickness` may reach
+    // further.
+    underlined().fold(font, |most, s| {
+        let thickness = s.style.decoration_thickness.map_or(font, |t| t.0 + 1.0);
+        let offset = s.style.underline_offset.map_or(font, |o| o.0);
+        most.max(offset.max(0.0) + thickness)
+    })
+}
+
 pub(crate) fn draw(snapshot: &gtk::Snapshot, state: &ViewState) {
     let Some(drawn) = &state.text else { return };
     if drawn.text.has_backgrounds()
@@ -2639,9 +2713,26 @@ fn build(
     }
     let default = ResolvedTextStyle::default();
     let px = device_pixel();
-    for run in &layout.runs {
+    // One underline per line: a line set in several fonts (a CJK fallback
+    // beside Latin) draws it at its lowest top and thickest, as one
+    // continuous line rather than steps at each font change.
+    let mut underlines = vec![(0.0f32, 0.0f32); layout.runs.len()];
+    for line in &layout.lines {
+        let runs = &layout.runs[line.runs.clone()];
+        let top = runs
+            .iter()
+            .map(|r| r.font.underline.0)
+            .fold(f32::INFINITY, f32::min);
+        let thickness = runs.iter().map(|r| r.font.underline.1).fold(0.0, f32::max);
+        underlines[line.runs.clone()].fill((top, thickness));
+    }
+    for (index, run) in layout.runs.iter().enumerate() {
         let Some(font) = main_font(&run.font.desc) else {
             continue;
+        };
+        let underline = match underlines[index] {
+            (top, _) if top.is_finite() => underlines[index],
+            _ => run.font.underline,
         };
         let baseline = content.origin.y.0 + run.baseline;
         let mut x = content.origin.x.0 + run.x;
@@ -2694,7 +2785,7 @@ fn build(
             ) {
                 snapshot.append_node(node);
             }
-            decorate(&snapshot, style, &run.font, x, width, baseline);
+            decorate(&snapshot, style, &run.font, underline, x, width, baseline);
             x += width;
             i = j;
         }
@@ -2736,6 +2827,7 @@ fn decorate(
     snapshot: &gtk::Snapshot,
     style: &ResolvedTextStyle,
     font: &FontInfo,
+    underline: (f32, f32),
     x: f32,
     width: f32,
     baseline: f32,
@@ -2801,9 +2893,9 @@ fn decorate(
     if d.underline {
         let top = match style.underline_offset {
             Some(offset) => baseline + offset.0,
-            None => baseline - font.underline.0,
+            None => baseline - underline.0,
         };
-        line(top, font.underline.1);
+        line(top, underline.1);
     }
     if d.line_through {
         line(baseline - font.strikethrough.0, font.strikethrough.1);
