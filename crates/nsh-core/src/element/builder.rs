@@ -227,6 +227,11 @@ pub(crate) struct RareAttrs {
     /// What the ref the view put on the element names (not a prop): held
     /// while the element is, however long the ref's owner lives.
     pub(crate) element_ref: Option<super::element_ref::RefTarget>,
+    /// What the component ref put on a component's element names
+    /// ([`ComponentElement::component_ref`]): kept beside its element ref,
+    /// as a ref in TS gives both the node and the methods; both name the
+    /// component's node.
+    pub(crate) component_ref: Option<super::element_ref::RefTarget>,
     /// Style properties bound to native animation nodes (held while
     /// bound).
     pub(crate) animated: Vec<(crate::StyleDecl, super::LiveNode)>,
@@ -274,6 +279,7 @@ impl RareAttrs {
             && self.inset_margin.is_none()
             && self.drawing.is_none()
             && self.element_ref.is_none()
+            && self.component_ref.is_none()
             && self.animated.is_empty()
             && self.bound.is_empty()
             && !self.selectable_view
@@ -364,6 +370,23 @@ impl Attrs {
     #[inline]
     pub(crate) fn take_element_ref(&mut self) -> Option<super::element_ref::RefTarget> {
         self.rare.as_mut().and_then(|r| r.element_ref.take())
+    }
+
+    #[inline]
+    pub(crate) fn component_ref(&self) -> Option<&super::element_ref::RefTarget> {
+        self.rare.as_ref().and_then(|r| r.component_ref.as_ref())
+    }
+
+    #[inline]
+    pub(crate) fn set_component_ref(&mut self, target: Option<super::element_ref::RefTarget>) {
+        if target.is_some() || self.rare.is_some() {
+            self.rare_mut().component_ref = target;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn take_component_ref(&mut self) -> Option<super::element_ref::RefTarget> {
+        self.rare.as_mut().and_then(|r| r.component_ref.take())
     }
 
     #[inline]
@@ -3632,7 +3655,7 @@ impl<C: Component> ComponentElement<C> {
 
     /// Puts `handle` on this component: its updates go to it.
     pub fn component_ref(mut self, handle: &super::ComponentRef<C>) -> Self {
-        self.node.attrs.set_element_ref(handle.element().target());
+        self.node.attrs.set_component_ref(handle.element().target());
         self
     }
 
@@ -3970,7 +3993,7 @@ pub trait ComponentBuilder: Element {
         self.__element()
             .node
             .attrs
-            .set_element_ref(handle.element().target());
+            .set_component_ref(handle.element().target());
         self
     }
 }
