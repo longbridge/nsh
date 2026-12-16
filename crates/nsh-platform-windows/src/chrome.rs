@@ -2998,6 +2998,8 @@ pub(crate) fn shortcut_key(vk: u16) -> Option<Key> {
     Some(match vk {
         0x30..=0x39 | 0x41..=0x5A => Key::Char((vk as u8 as char).to_ascii_lowercase()),
         _ if (VK_F1.0..=VK_F24.0).contains(&vk) => Key::F((vk - VK_F1.0 + 1) as u8),
+        // VK_SNAPSHOT.
+        0x2C => Key::PrintScreen,
         _ => match k {
             VK_RETURN => Key::Enter,
             VK_ESCAPE => Key::Escape,
