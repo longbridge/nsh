@@ -2893,10 +2893,10 @@ fn a_tsx_app_has_no_rust_runners() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// An app crate on `nsh-platform-linux` (a native entry of its own), in
-/// a workspace whose Linux host turns on the platform's `webview`:
-/// `nsh test` builds the describing program and the headless runner
-/// with the hack, and neither may need WebKitGTK.
+/// A Linux host that turns on the platform's `webview`: `nsh test` and
+/// the host share the hack, so it names the platform's other features and
+/// their dependencies, and never WebKitGTK's crates, which the host alone
+/// needs.
 #[test]
 fn the_hack_leaves_the_hosts_web_views_out() {
     let crates_io = "registry+https://github.com/rust-lang/crates.io-index";
@@ -2946,12 +2946,9 @@ fn the_hack_leaves_the_hosts_web_views_out() {
     });
     let hack = super::hack_dependencies(
         &metadata,
-        "app-describe",
+        &["app-linux-host"],
         "app-hack",
         "x86_64-unknown-linux-gnu",
-        &super::parse_tree_packages(
-            "app-native v0.1.0\nnsh-platform-linux v0.5.0\ngtk4 v0.11.5\ngstreamer v0.24.0\n",
-        ),
     );
     // The platform's other features and dependencies stay shared.
     assert!(
@@ -2974,9 +2971,9 @@ fn the_hack_leaves_the_hosts_web_views_out() {
 fn the_hack_keeps_what_another_feature_needs() {
     let crates_io = "registry+https://github.com/rust-lang/crates.io-index";
     let metadata = serde_json::json!({
-        "workspace_members": ["describe", "hack"],
+        "workspace_members": ["linux-host", "hack"],
         "packages": [
-            { "id": "describe", "name": "app-describe", "version": "0.0.0", "source": null, "manifest_path": "/ws/describe/Cargo.toml" },
+            { "id": "linux-host", "name": "app-linux-host", "version": "0.0.0", "source": null, "manifest_path": "/ws/linux-host/Cargo.toml" },
             { "id": "hack", "name": "app-hack", "version": "0.0.0", "source": null, "manifest_path": "/ws/hack/Cargo.toml" },
             {
                 "id": "linux", "name": "nsh-platform-linux", "version": "0.5.0", "source": null,
@@ -2987,7 +2984,7 @@ fn the_hack_keeps_what_another_feature_needs() {
             { "id": "webkit", "name": "webkit6", "version": "0.6.1", "source": crates_io, "manifest_path": "/r/Cargo.toml" }
         ],
         "resolve": { "nodes": [
-            { "id": "describe", "features": [], "deps": [{ "pkg": "linux", "dep_kinds": [{ "kind": null }] }] },
+            { "id": "linux-host", "features": [], "deps": [{ "pkg": "linux", "dep_kinds": [{ "kind": null }] }] },
             { "id": "hack", "features": [], "deps": [] },
             { "id": "linux", "features": ["pages", "webview"], "deps": [
                 { "pkg": "webkit", "dep_kinds": [{ "kind": null }] }
@@ -2997,24 +2994,26 @@ fn the_hack_keeps_what_another_feature_needs() {
     });
     let hack = super::hack_dependencies(
         &metadata,
-        "app-describe",
+        &["app-linux-host"],
         "app-hack",
         "x86_64-unknown-linux-gnu",
-        &super::parse_tree_packages("nsh-platform-linux v0.5.0\nwebkit6 v0.6.1\n"),
     );
     assert!(hack.contains("features = [\"pages\"] }"), "{hack}");
     assert!(hack.contains("package = \"webkit6\""), "{hack}");
 }
 
-/// A workspace whose describing program builds `nsh-core` and what it
-/// depends on; the test runner alone builds `wgpu`.
+/// A workspace whose shared programs (`test` and `linux-host`) build
+/// `nsh-core` and what it depends on; the test runner alone builds
+/// `wgpu`, and only the host builds `host-only`; the describing
+/// program is not a hack dependent.
 fn hack_metadata() -> serde_json::Value {
     serde_json::json!({
-        "workspace_members": ["describe", "hack", "test"],
+        "workspace_members": ["describe", "hack", "test", "linux-host"],
         "packages": [
             { "id": "describe", "name": "app-describe", "version": "0.0.0", "source": null, "manifest_path": "/ws/describe/Cargo.toml" },
             { "id": "hack", "name": "app-hack", "version": "0.0.0", "source": null, "manifest_path": "/ws/hack/Cargo.toml" },
             { "id": "test", "name": "app-test", "version": "0.0.0", "source": null, "manifest_path": "/ws/test/Cargo.toml" },
+            { "id": "linux-host", "name": "app-linux-host", "version": "0.0.0", "source": null, "manifest_path": "/ws/linux-host/Cargo.toml" },
             { "id": "core", "name": "nsh-core", "version": "0.5.0", "source": null, "manifest_path": "/nsh/crates/nsh-core/Cargo.toml" },
             { "id": "sv1", "name": "smallvec", "version": "1.15.1", "source": "registry+https://github.com/rust-lang/crates.io-index", "manifest_path": "/r/Cargo.toml" },
             { "id": "sv2", "name": "smallvec", "version": "2.0.0", "source": "sparse+https://index.crates.io/", "manifest_path": "/r/Cargo.toml" },
@@ -3022,16 +3021,25 @@ fn hack_metadata() -> serde_json::Value {
             { "id": "cc", "name": "cc", "version": "1.2.0", "source": "registry+https://github.com/rust-lang/crates.io-index", "manifest_path": "/r/Cargo.toml" },
             { "id": "other", "name": "private", "version": "1.0.0", "source": "registry+https://example.com/index", "manifest_path": "/r/Cargo.toml" },
             { "id": "dev", "name": "pretty", "version": "1.0.0", "source": "registry+https://github.com/rust-lang/crates.io-index", "manifest_path": "/r/Cargo.toml" },
-            { "id": "only-test", "name": "wgpu", "version": "27.0.0", "source": "registry+https://github.com/rust-lang/crates.io-index", "manifest_path": "/r/Cargo.toml" }
+            { "id": "only-test", "name": "wgpu", "version": "27.0.0", "source": "registry+https://github.com/rust-lang/crates.io-index", "manifest_path": "/r/Cargo.toml" },
+            { "id": "only-host", "name": "host-only", "version": "1.0.0", "source": "registry+https://github.com/rust-lang/crates.io-index", "manifest_path": "/r/Cargo.toml" }
         ],
         "resolve": { "nodes": [
             { "id": "describe", "features": [], "deps": [
                 { "pkg": "core", "dep_kinds": [{ "kind": null }] },
-                { "pkg": "hack", "dep_kinds": [{ "kind": null }] },
                 { "pkg": "dev", "dep_kinds": [{ "kind": "dev" }] }
             ] },
             { "id": "hack", "features": [], "deps": [{ "pkg": "only-test", "dep_kinds": [{ "kind": null }] }] },
-            { "id": "test", "features": [], "deps": [{ "pkg": "only-test", "dep_kinds": [{ "kind": null }] }] },
+            { "id": "test", "features": [], "deps": [
+                { "pkg": "hack", "dep_kinds": [{ "kind": null }] },
+                { "pkg": "core", "dep_kinds": [{ "kind": null }] },
+                { "pkg": "only-test", "dep_kinds": [{ "kind": null }] }
+            ] },
+            { "id": "linux-host", "features": [], "deps": [
+                { "pkg": "hack", "dep_kinds": [{ "kind": null }] },
+                { "pkg": "core", "dep_kinds": [{ "kind": null }] },
+                { "pkg": "only-host", "dep_kinds": [{ "kind": null }] }
+            ] },
             { "id": "core", "features": ["declarations", "shader", "svg"], "deps": [
                 { "pkg": "sv1", "dep_kinds": [{ "kind": null }] },
                 { "pkg": "sv2", "dep_kinds": [{ "kind": null }] },
@@ -3045,34 +3053,24 @@ fn hack_metadata() -> serde_json::Value {
             { "id": "cc", "features": [], "deps": [] },
             { "id": "other", "features": [], "deps": [] },
             { "id": "dev", "features": [], "deps": [] },
-            { "id": "only-test", "features": [], "deps": [] }
+            { "id": "only-test", "features": [], "deps": [] },
+            { "id": "only-host", "features": [], "deps": [] }
         ] }
     })
 }
 
-/// `cargo tree -p app-describe` of [`hack_metadata`].
-const DESCRIBE_TREE: &str = "app-describe v0.0.0 (/ws/describe)\n\
-     nsh-core v0.5.0 (/nsh/crates/nsh-core)\n\
-     smallvec v1.15.1\n\
-     smallvec v2.0.0\n\
-     taffy v0.9.0 (https://github.com/x/taffy?branch=main#abc)\n\
-     private v1.0.0 (registry `example`)\n\
-     cc v1.2.0\n\
-     nsh-core v0.5.0 (/nsh/crates/nsh-core) (*)\n";
-
-fn hack_of(metadata: &serde_json::Value, tree: &str) -> String {
+fn hack_of(metadata: &serde_json::Value) -> String {
     super::hack_dependencies(
         metadata,
-        "app-describe",
+        &["app-test", "app-linux-host"],
         "app-hack",
         "x86_64-unknown-linux-gnu",
-        &super::parse_tree_packages(tree),
     )
 }
 
 #[test]
-fn the_hack_names_what_describe_builds_with_its_resolved_features() {
-    let hack = hack_of(&hack_metadata(), DESCRIBE_TREE);
+fn the_hack_names_what_the_shared_programs_build_with_resolved_features() {
+    let hack = hack_of(&hack_metadata());
     let (normal, build) = hack
         .split_once("[target.\"x86_64-unknown-linux-gnu\".build-dependencies]")
         .unwrap();
@@ -3088,26 +3086,39 @@ fn the_hack_names_what_describe_builds_with_its_resolved_features() {
         build.trim(),
         "cc-1-2-0 = { package = \"cc\", version = \"1.2.0\", default-features = false, features = [] }"
     );
+    // Packages only one shared program builds stay out of the hack.
+    assert!(!hack.contains("wgpu"), "{hack}");
+    assert!(!hack.contains("host-only"), "{hack}");
 }
 
-/// Another program's features add a package to the workspace's graph
-/// (`nsh-engine`'s `js` turning QuickJS on): the hack stays empty
-/// rather than make the describing program build it.
+/// A package only one of the shared programs builds (`nsh-engine`'s
+/// `js` turning QuickJS on for the test runner alone) stays out of the
+/// hack: the other programs never build it.
 #[test]
-fn the_hack_is_empty_when_the_workspace_adds_to_describes_packages() {
-    let tree = DESCRIBE_TREE.replace("smallvec v2.0.0\n", "");
-    assert_eq!(hack_of(&hack_metadata(), &tree), "");
+fn the_hack_leaves_out_what_only_one_program_builds() {
+    let mut metadata = hack_metadata();
+    metadata["resolve"]["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|n| n["id"] == "linux-host")
+        .unwrap()["deps"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({ "pkg": "only-test", "dep_kinds": [{ "kind": null }] }));
+    let hack = hack_of(&metadata);
+    assert!(hack.contains("package = \"wgpu\""), "{hack}");
 }
 
 /// `cargo tree` names packages by name and version: when two sources
-/// supply one of describe's, the hack stays empty.
+/// supply one of the shared programs', the hack stays empty.
 #[test]
-fn the_hack_is_empty_when_describes_packages_are_ambiguous() {
+fn the_hack_is_empty_when_packages_are_ambiguous() {
     let mut metadata = hack_metadata();
     metadata["packages"].as_array_mut().unwrap().push(serde_json::json!(
         { "id": "sv1-git", "name": "smallvec", "version": "1.15.1", "source": "git+https://example.com/smallvec#abc", "manifest_path": "/g/Cargo.toml" }
     ));
-    assert_eq!(hack_of(&metadata, DESCRIBE_TREE), "");
+    assert_eq!(hack_of(&metadata), "");
 }
 
 #[test]
@@ -3315,8 +3326,7 @@ fn the_app_s_crates_say_where_nsh_comes_from() {
 #[cfg(unix)]
 #[test]
 fn generated_hosts_spell_a_symlinked_checkout_as_the_app_does() {
-    let dir =
-        std::env::temp_dir().join(format!("nsh-symlink-checkout-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("nsh-symlink-checkout-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let dir = dunce::canonicalize(&dir).unwrap();

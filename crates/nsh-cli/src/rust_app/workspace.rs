@@ -296,7 +296,7 @@ incremental = false
             &ws.join("describe/Cargo.toml"),
             &format!(
                 "[package]\nname = {:?}\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n\
-                 [[bin]]\nname = {:?}\npath = \"main.rs\"\n\n[dependencies]\nnsh-core = {}\n{}\n{}\n",
+                 [[bin]]\nname = {:?}\npath = \"main.rs\"\n\n[dependencies]\nnsh-core = {}\n{}\n",
                 self.bin("describe"),
                 self.bin("describe"),
                 // The sets' declarations make `.nsh/types`; an SVG asset of
@@ -311,7 +311,6 @@ incremental = false
                     }
                 ),
                 self.dependencies(),
-                self.hack_dependency(),
             ),
         )?;
         let calls: Vec<String> = self.crates.iter().map(set_fn).collect();
@@ -338,7 +337,7 @@ incremental = false
                  //! output (nsh-core `ui::description`). A set `#[native_module]` split\n\
                  //! is made both ways, and its parts kept only when it registers the same.\n\n\
                  fn main() {{\n    \
-                 println!(\"{{}}\", nsh_core::element::description::describe_split(&[{}], &[{}]));\n}}\n{}{split_fns}{HACK_USE}",
+                 println!(\"{{}}\", nsh_core::element::description::describe_split(&[{}], &[{}]));\n}}\n{}{split_fns}",
                 calls.join(", "),
                 splits.join(", "),
                 self.app_sets("")
