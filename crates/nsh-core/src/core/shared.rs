@@ -52,7 +52,7 @@ use crate::{
 
 /// The `zIndex` a moving shared element and the views it is in take: above
 /// any an app gives, below the built-in scroll bars (`stack_rank`).
-const LIFTED: i32 = i32::MAX - 1;
+pub(super) const LIFTED: i32 = i32::MAX - 1;
 
 /// What a view that is a shared element holds.
 #[derive(Debug, Default)]

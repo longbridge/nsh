@@ -1885,8 +1885,20 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
         // draw their own content).
         // A GPU view's animated props, by slot (`crate::gpu::set_animated`).
         MountItem::ComponentPropSlots { id, names } => crate::gpu::set_slots(*id, names),
+        // Tab's order where `zIndex` changed the DOM's (`op_tord`, #6276).
+        MountItem::TreeOrder(nodes) => {
+            out.item("tord");
+            out.s.push_str(",[");
+            for (i, id) in nodes.iter().enumerate() {
+                if i > 0 {
+                    out.s.push(',');
+                }
+                let _ = write!(out.s, "{id}");
+            }
+            out.s.push(']');
+            out.end();
+        }
         MountItem::Keymap(_)
-        | MountItem::TreeOrder(_)
         | MountItem::ProjectStates { .. }
         | MountItem::Overflow { .. }
         | MountItem::AnimationBindings { .. }

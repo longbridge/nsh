@@ -9146,6 +9146,39 @@ fn z_index_orders_native_views() {
     assert_eq!(insert_items(&batch), vec![(1, 4, Some(2))]);
 }
 
+/// A platform whose native order is the tree's unless a `zIndex` restacks
+/// a view gets no tree order until one does, then on every change (#6276).
+#[test]
+fn tree_order_on_restack_waits_for_a_z_index() {
+    let mut c = core();
+    c.set_tree_order_on_restack(true);
+    let order = |batch: &MountBatch| {
+        batch.items.iter().find_map(|item| match item {
+            MountItem::TreeOrder(nodes) => Some(nodes.clone()),
+            _ => None,
+        })
+    };
+    let create = |id| Op::Create { id, tag: Tag::View };
+    let insert = |child| Op::Insert {
+        parent: ROOT_ID,
+        child,
+        before: None,
+    };
+    apply(&mut c, vec![create(2), create(3), insert(2), insert(3)]);
+    assert_eq!(order(&c.commit().unwrap()), None, "no zIndex: no order");
+    apply(&mut c, vec![create(4), insert(4)]);
+    assert_eq!(order(&c.commit().unwrap()), None);
+    c.apply(Op::SetStyle {
+        id: 2,
+        style: style(&[("zIndex", StyleValue::Number(5.0))]),
+        patch: StylePatch::default(),
+    })
+    .unwrap();
+    assert_eq!(order(&c.commit().unwrap()), Some(vec![ROOT_ID, 2, 3, 4]));
+    apply(&mut c, vec![create(5), insert(5)]);
+    assert_eq!(order(&c.commit().unwrap()), Some(vec![ROOT_ID, 2, 3, 4, 5]));
+}
+
 #[test]
 fn tracked_tree_order_follows_logical_moves_without_following_stacking() {
     let mut c = core();
@@ -9204,7 +9237,9 @@ fn tracked_tree_order_follows_logical_moves_without_following_stacking() {
     .unwrap();
     let batch = c.commit().unwrap();
     assert_eq!(insert_items(&batch), vec![(ROOT_ID, 3, None)]);
-    assert_eq!(order(&batch), None, "restacking preserves logical order");
+    // Restacking keeps the logical order, and sends it again for a backend
+    // whose Tab follows its native order to correct that (#6276).
+    assert_eq!(order(&batch), Some(vec![ROOT_ID, 2, 4, 3]));
     for (op, expected) in [
         (
             Op::Insert {
@@ -85021,8 +85056,14 @@ fn an_overlay_closing_from_js_passes_escape_back_and_presses_outside_through() {
 
     apply(&mut c, vec![Op::SetProp { id: 4, prop: on }]);
     c.commit();
-    assert!(!c.closes_on_press_outside(4), "presses outside pass through");
-    assert!(!c.overlay_cancel(ROOT_ID, true), "Escape and back pass through");
+    assert!(
+        !c.closes_on_press_outside(4),
+        "presses outside pass through"
+    );
+    assert!(
+        !c.overlay_cancel(ROOT_ID, true),
+        "Escape and back pass through"
+    );
     assert!(js_events(&mut c).is_empty());
 
     apply(&mut c, vec![Op::SetProp { id: 4, prop: off }]);

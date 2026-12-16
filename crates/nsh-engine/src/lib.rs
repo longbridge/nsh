@@ -1070,6 +1070,12 @@ pub trait MountSink: Send + 'static {
         false
     }
 
+    /// [`Self::needs_tree_order`] only once a `zIndex` restacks a view: for
+    /// a platform whose native order is the tree's otherwise.
+    fn needs_tree_order_on_restack(&self) -> bool {
+        false
+    }
+
     /// Include the states views show as parts of a control
     /// ([`nsh_core::MountItem::ProjectStates`]): for a platform that marks
     /// a list's highlighted option itself, as a terminal does.
@@ -3265,7 +3271,11 @@ impl<M: TextEngine + 'static> Driver<M> {
             core.set_quit_mode(mode);
         }
         core.set_content_culling(config.content_culling);
-        core.set_tree_order_tracking(sink.needs_tree_order());
+        if sink.needs_tree_order() {
+            core.set_tree_order_tracking(true);
+        } else {
+            core.set_tree_order_on_restack(sink.needs_tree_order_on_restack());
+        }
         core.set_projected_state_mounting(sink.needs_projected_states());
         // The runtime's JS-facing modules (`nsh/mobile`'s `TabBar`, `fs`,
         // `process`, `net`, ...) and the UI sets the host serves. Pure Rust

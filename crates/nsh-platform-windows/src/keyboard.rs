@@ -1945,6 +1945,35 @@ mod tests {
         assert_eq!(focused_in(&surface, ROOT_ID).as_ref(), Some(&first));
     }
 
+    /// A `zIndex` that raises a view moves it among its siblings' paint
+    /// order only: Tab and Shift+Tab keep the tree order (#6276).
+    #[test]
+    fn tab_keeps_tree_order_when_a_view_is_raised() {
+        let surface = surface();
+        let start = focusable(&surface, 2);
+        let rail = focusable(&surface, 3);
+        let page = focusable(&surface, 4);
+        // `rail` raised: drawn last.
+        apply(
+            &surface,
+            &[
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 3,
+                    before: None,
+                },
+                MountItem::TreeOrder(vec![ROOT_ID, 2, 3, 4]),
+            ],
+        );
+        assert!(focus_control(&surface, &start));
+        crate::input::tab(&surface, &key(0x09));
+        assert_eq!(focused_in(&surface, ROOT_ID).as_ref(), Some(&rail));
+        crate::input::tab(&surface, &key(0x09));
+        assert_eq!(focused_in(&surface, ROOT_ID).as_ref(), Some(&page));
+        crate::input::tab_from(&surface, Some(&page), true);
+        assert_eq!(focused_in(&surface, ROOT_ID).as_ref(), Some(&rail));
+    }
+
     /// A stop `display: none` holds (laid out at no size) is passed by Tab,
     /// and a focused stop that hides so gives up the focus once the batch
     /// that hid it is applied, as on macOS.

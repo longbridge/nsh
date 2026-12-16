@@ -2186,6 +2186,12 @@ pub struct Core<M: TextEngine> {
     reorder_batch: Option<ReorderBatch>,
     track_tree_order: bool,
     tree_order_changed: bool,
+    /// Tree order only once a `zIndex` restacks a view
+    /// ([`Core::set_tree_order_on_restack`]).
+    tree_order_on_restack: bool,
+    /// A view got a `zIndex` since tracking began: its native siblings'
+    /// order may differ from the tree's from then on.
+    z_restacked: bool,
     /// The tree changed: the shown overlays' places in the Tab order are
     /// found again ([`Core::order_overlays_for_tab`]).
     tab_places_stale: bool,
@@ -2641,6 +2647,8 @@ impl<M: TextEngine> Core<M> {
             reorder_batch: None,
             track_tree_order: false,
             tree_order_changed: false,
+            tree_order_on_restack: false,
+            z_restacked: false,
             tab_places_stale: false,
             key_ancestry_dirty: false,
             mount_projected: false,
@@ -4981,7 +4989,9 @@ impl<M: TextEngine> Core<M> {
         {
             self.order_overlays_for_tab();
         }
-        if std::mem::take(&mut self.tree_order_changed) {
+        if std::mem::take(&mut self.tree_order_changed)
+            && (!self.tree_order_on_restack || self.z_restacked)
+        {
             let mut order = Vec::new();
             let mut pending = vec![self.root];
             let mut cells = Vec::new();
@@ -5035,6 +5045,17 @@ impl<M: TextEngine> Core<M> {
     pub fn set_tree_order_tracking(&mut self, enabled: bool) {
         self.track_tree_order = enabled;
         self.tree_order_changed = enabled;
+        self.tree_order_on_restack = false;
+    }
+
+    /// [`Self::set_tree_order_tracking`] for a platform that keeps native
+    /// views in tree order unless a `zIndex` restacks one (its Tab follows
+    /// the native order): the order goes out only once a view has a
+    /// `zIndex`, so apps without one never pay for rebuilding it (#6276).
+    pub fn set_tree_order_on_restack(&mut self, enabled: bool) {
+        self.track_tree_order = enabled;
+        self.tree_order_changed = enabled;
+        self.tree_order_on_restack = enabled;
     }
 
     /// Mount the states views show as parts of a control
@@ -11491,6 +11512,16 @@ impl<M: TextEngine> Core<M> {
         }
         let ranked = node.stack_rank() != (0, false);
         let created = node.created;
+        if self.track_tree_order
+            && !self.z_restacked
+            && node.z_index != 0
+            && node.z_index != shared::LIFTED
+            && !node.decoration
+        {
+            // From now on the native order may differ from the tree's.
+            self.z_restacked = true;
+            self.tree_order_changed = true;
+        }
         if ranked {
             let children_len = self.nodes[parent as usize].children.len();
             let at_tail = hint_pos.is_some_and(|p| p + 1 == children_len)
@@ -11565,6 +11596,9 @@ impl<M: TextEngine> Core<M> {
         }
         let parent_id = p.id;
         let before = self.native_before(parent, key);
+        // Paint order changes, the tree's does not: a backend that takes Tab
+        // in its native order needs the tree's again to correct it (#6276).
+        self.tree_order_changed |= self.track_tree_order;
         self.mount.push(MountItem::Insert {
             parent: parent_id,
             child: id,

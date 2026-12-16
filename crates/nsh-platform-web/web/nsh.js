@@ -5164,6 +5164,32 @@ class Player {
     }
   }
 
+  /** The views in the core's logical tree order (`MountItem::TreeOrder`),
+   * which `zIndex` leaves alone where it moves a view after its siblings
+   * in the DOM: Tab follows it (`overlayTab`, `tabStops`, #6276).
+   * `restacked` while some view comes after a sibling it precedes. */
+  op_tord([, ids]) {
+    let restacked = false;
+    // Views no longer in the tree keep no place in it.
+    for (const el of this.ordered ?? []) el._order = undefined;
+    const ordered = [];
+    for (let i = 0; i < ids.length; i++) {
+      const el = this.view(ids[i]);
+      if (el) {
+        el._order = i;
+        ordered.push(el);
+      }
+    }
+    this.ordered = ordered;
+    for (let i = 0; i < ids.length && !restacked; i++) {
+      const el = this.view(ids[i]);
+      let prev = el?.previousElementSibling;
+      while (prev && prev._order == null) prev = prev.previousElementSibling;
+      if (prev && prev._order > i) restacked = true;
+    }
+    this.restacked = restacked;
+  }
+
   op_dir([, rtl]) {
     this.root.dir = rtl ? "rtl" : "ltr";
     for (const el of this.views?.values() ?? []) {
@@ -12539,12 +12565,13 @@ class Player {
    * last stop, with those overlays passed over. True when it moved the
    * focus. */
   overlayTab(back, focus) {
-    if (!this.tabAfters?.size || this.dialogs?.length) return false;
-    for (const el of this.tabAfters) if (!el.isConnected) this.tabAfters.delete(el);
+    if ((!this.tabAfters?.size && !this.restacked) || this.dialogs?.length) return false;
+    const tabAfters = this.tabAfters ?? new Set();
+    for (const el of tabAfters) if (!el.isConnected) tabAfters.delete(el);
     const modal = this.topModal();
     const scope = modal ?? this.root;
-    const overlays = [...this.tabAfters].filter((el) => scope.contains(el));
-    if (!overlays.length) return false;
+    const overlays = [...tabAfters].filter((el) => scope.contains(el));
+    if (!overlays.length && !this.restacked) return false;
     const order = this.tabStops(scope, true);
     if (!scope.contains(focus)) {
       // From outside the modal: to the stop at its end the key goes to.
@@ -12564,6 +12591,13 @@ class Player {
       // (they came before it), until the browser has moved the focus.
       if (!near) return false;
       const passed = overlays.filter((el) => !el.inert && !el.contains(stop));
+      // And the stops before it in the tree a `zIndex` put after it in the
+      // DOM (#6276).
+      if (this.restacked) {
+        for (const el of back ? order.slice(at + 1) : order.slice(0, at)) {
+          if (!el.inert && !el.contains(stop)) passed.push(el);
+        }
+      }
       for (const el of passed) el.inert = true;
       setTimeout(() => {
         for (const el of passed) el.inert = false;
@@ -12591,6 +12625,19 @@ class Player {
       let children = [...el.children];
       if (el.style?.readingFlow === "source-order") {
         children.sort((a, b) => (Number(a.style?.readingOrder) || 0) - (Number(b.style?.readingOrder) || 0));
+      } else if (placed && this.restacked) {
+        // Views a `zIndex` moved after their siblings go back to their
+        // place in the tree (`op_tord`); other elements keep theirs.
+        const slots = [];
+        const views = [];
+        children.forEach((child, i) => {
+          if (child._order != null) {
+            slots.push(i);
+            views.push(child);
+          }
+        });
+        views.sort((a, b) => a._order - b._order);
+        slots.forEach((slot, i) => (children[slot] = views[i]));
       }
       const rest = [];
       const overlays = [];
