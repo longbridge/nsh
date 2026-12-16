@@ -3663,6 +3663,9 @@ impl Painter<'_> {
         }
         let line = |top: f32, thickness: f32, ink: Option<&UnderInk<'_>>| {
             let t = pixels(style.decoration_thickness.map_or(thickness, |t| t.0));
+            // The band relative to the baseline before snapping: the same
+            // on every line, so glyphs' ink is looked up once.
+            let band = top - baseline;
             let top = self.snap_y(top);
             let mid = top + t / 2.0;
             let brush = self.color(color);
@@ -3683,9 +3686,7 @@ impl Painter<'_> {
             };
             match style.decoration_style {
                 DecorationStyle::Solid => {
-                    let gaps = ink
-                        .map(|ink| ink_gaps(ink, top - baseline, t))
-                        .unwrap_or_default();
+                    let gaps = ink.map(|ink| ink_gaps(ink, band, t)).unwrap_or_default();
                     for (l, r) in skip_ink(x, x + width, &gaps) {
                         // SAFETY: as above.
                         unsafe { self.dc.FillRectangle(&rect_f(l, top, r - l, t), brush) };
@@ -3760,8 +3761,8 @@ struct UnderInk<'a> {
 /// CoreText leave about this much).
 const SKIP_INK_PAD: f32 = 0.08;
 
-/// Face, glyph, size, direction, band top and height (bits).
-type InkKey = (usize, u16, u32, bool, u32, u32);
+/// Face, glyph, size, band top and height (bits).
+type InkKey = (usize, u16, u32, u32, u32);
 
 thread_local! {
     /// Each glyph's ink across an underline band, relative to its origin:
@@ -3780,12 +3781,18 @@ fn ink_gaps(ink: &UnderInk<'_>, top: f32, thickness: f32) -> Vec<(f32, f32)> {
         let origin = if ink.rtl { ink.x - pen } else { ink.x + pen };
         let advance = ink.advances.get(k).copied().unwrap_or(0.0);
         pen += advance;
-        let offset = ink.offsets.get(k).copied().unwrap_or_default();
+        let offset = ink.offsets.get(k).map_or(0.0, |o| o.advanceOffset);
+        // The glyph's left edge: an RTL glyph is drawn leftwards of its pen
+        // position, and its offset moves it further left.
+        let origin = if ink.rtl {
+            origin - advance - offset
+        } else {
+            origin + offset
+        };
         let key = (
             windows::core::Interface::as_raw(ink.face) as usize,
             glyph,
             ink.size.to_bits(),
-            ink.rtl,
             top.to_bits(),
             thickness.to_bits(),
         );
@@ -3796,16 +3803,7 @@ fn ink_gaps(ink: &UnderInk<'_>, top: f32, thickness: f32) -> Vec<(f32, f32)> {
             if cache.len() > 4096 {
                 cache.clear();
             }
-            let span = glyph_band(
-                ink.face,
-                ink.size,
-                glyph,
-                advance,
-                offset,
-                ink.rtl,
-                top - pad / 2.0,
-                thickness + pad,
-            );
+            let span = glyph_band(ink.face, ink.size, glyph, top - pad / 2.0, thickness + pad);
             cache.insert(key, span);
             span
         });
@@ -3816,16 +3814,14 @@ fn ink_gaps(ink: &UnderInk<'_>, top: f32, thickness: f32) -> Vec<(f32, f32)> {
     gaps
 }
 
-/// The left and right edges (relative to its origin) of where `glyph`'s
-/// outline crosses the band `top..top + height` below the baseline.
-#[allow(clippy::too_many_arguments)]
+/// The left and right edges (relative to its left edge, drawn left to
+/// right) of where `glyph`'s outline crosses the band `top..top + height`
+/// below the baseline. A glyph's vertical offset (rare: marks) is not
+/// followed.
 fn glyph_band(
     face: &IDWriteFontFace,
     size: f32,
     glyph: u16,
-    advance: f32,
-    offset: DWRITE_GLYPH_OFFSET,
-    rtl: bool,
     top: f32,
     height: f32,
 ) -> Option<(f32, f32)> {
@@ -3835,17 +3831,8 @@ fn glyph_band(
     unsafe {
         let outline = gfx.factory.CreatePathGeometry().ok()?;
         let sink = outline.Open().ok()?;
-        face.GetGlyphRunOutline(
-            size,
-            &glyph,
-            Some(&advance),
-            Some(&offset),
-            1,
-            false,
-            rtl,
-            &sink,
-        )
-        .ok()?;
+        face.GetGlyphRunOutline(size, &glyph, None, None, 1, false, false, &sink)
+            .ok()?;
         sink.Close().ok()?;
         let band = gfx
             .factory
