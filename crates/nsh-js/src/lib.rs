@@ -53,6 +53,8 @@ mod resource;
 mod sandbox;
 mod standard;
 mod state;
+#[doc(hidden)]
+pub mod surface;
 mod timers;
 mod touch;
 mod web;

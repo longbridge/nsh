@@ -855,6 +855,25 @@ what changed, as for any crate: an app linking `0.3.4` runs packages built again
 `0.4.0` for a breaking change.
 `nsh-extra` and NSH's other own nshm go with the runtime's version, so a package's `minRuntime` covers them.
 
+### Recording its API
+
+A host links one version of an nshm and runs packages built against others, so each version of a Rust nshm says what it offers. `nsh compat record`, run in the nshm's crate, writes its API record:
+
+```text
+nsh-api/
+  types/my-gauge.d.ts   the declarations apps build against
+  since.txt             the version that first offered each declaration and member
+```
+
+```text
+my-gauge.d.ts: Gauge 0.1.0
+my-gauge.d.ts: GaugeProps 0.1.0
+my-gauge.d.ts: GaugeProps.size 0.2.0
+my-gauge.d.ts: GaugeProps.value 0.1.0
+```
+
+Record it after setting the version of a release, and commit it with the crate: a declaration keeps the version it was first recorded with, and a new one takes the crate's version. The record is part of the published crate, so a `Cargo.toml` `include` list names `nsh-api/`. The record describes the crate with all of its features, the API any app can link; `--features` names the ones to describe instead. The program that describes the crate is generated in its `.nsh/`, which stays out of version control as in an app.
+
 ### What the packaged app needs
 
 An nshm that uses a system feature declares what the packaged app needs in its `Cargo.toml`, under

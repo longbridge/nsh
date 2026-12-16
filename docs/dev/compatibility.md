@@ -227,6 +227,16 @@ and removes:
 NSH_COMPAT_APP=paint NSH_COMPAT_DUMP=1 cargo xtask compat -v
 ```
 
+## Rust nshm
+
+A host links one version of each Rust nshm and runs packages built against others, so an nshm keeps the same
+kind of record of its own API, in its crate: `nsh compat record` writes `nsh-api/` (the declarations apps build
+against, and the version that first offered each declaration and member, by the names the checks above report
+breaks by). It is committed and published with the crate, so every released version carries the record of what it
+offered. The rules are the ones `nsh-compat` holds NSH to, in one place both use (`nsh_js::surface`), applied within
+a compatible version line: an nshm follows the caret its hosts enforce (`nsh_package::HostProfile`), so a breaking
+version may remove what an earlier line offered.
+
 ## What the checks do not see
 
 They hold the names, the declarations, the Tailwind classes and what the scripts check. They cannot prove that a
