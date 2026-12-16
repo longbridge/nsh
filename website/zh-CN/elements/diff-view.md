@@ -285,13 +285,14 @@ function Proposal(props: { file: string; current: string; proposed: string; onAp
 
 ## 方法
 
-`ref={diff}` 提供视图的方法（`DiffViewRef`）。返回值的方法（`hunks()`、`stats()`）在 JS 中返回一个 `Promise`，所以要 `await` 它们：`const changes = await diff.hunks()`。要在界面上显示的统计数字，由 `onStatsChange` 在变化时报告。方法收到差异中没有的改动、分隔处或文件时什么也不改变，并在日志中记一条警告，写明方法和那个值。在视图首次布局之前（例如挂载时对 ref 的 effect 里）调用 `goToHunk` 和 `scrollToFile`，会在视图有了尺寸后直接滚动过去（不带动画）；以最后一次调用为准，`setScrollOffset` 会取消尚未执行的那次。
+`ref={diff}` 提供视图的方法（`DiffViewRef`）。返回值的方法（`hunks()`、`stats()`）在 JS 中返回一个 `Promise`，所以要 `await` 它们：`const changes = await diff.hunks()`。要在界面上显示的统计数字，由 `onStatsChange` 在变化时报告。方法收到差异中没有的改动、分隔处或文件时什么也不改变，并在日志中记一条警告，写明方法和那个值。在视图首次布局之前（例如挂载时对 ref 的 effect 里）调用 `goToHunk`、`scrollToFile` 和 `revealLine`，会在视图有了尺寸后直接滚动过去（不带动画）；以最后一次调用为准，`setScrollOffset` 会取消尚未执行的那次。
 
 | 方法 | 说明 |
 |---|---|
 | `hunks()` | `Promise<DiffHunk[]>`：所有改动，按顺序。 |
 | `stats()` | `Promise<DiffStats>`：`{ added, deleted, hunks }`，新增和删除的行数，以及改动的数量。 |
 | `goToHunk(index)` | 把第 `index` 处改动滚动到视野中，它的第一行在顶部。 |
+| `revealLine(side, line, options?)` | 把一侧第 `line` 行（从 0 开始）滚动到视野中，先展开遮住它的部分（见[显示某一行](#revealing-a-line)）。 |
 | `revertHunk(index)` | 把第 `index` 处改动的旧行放回新文本，并报告两段文本（`onChange`）。 |
 | `acceptHunk(index)` | 让第 `index` 处改动的新行成为旧文本的内容，并报告两段文本（`onChange`）。 |
 | `expand(gap, direction?, lines?)` | 显示分隔行 `gap` 隐藏的行：`"all"`（默认），或者 `lines` 行（默认 20 行），`"up"` 或 `"down"`。 |
@@ -327,6 +328,44 @@ const stats = signal<DiffStats>({ added: 0, deleted: 0, hunks: 0 });
   <Button onPress={() => diff.nextHunk()}><Text>Next</Text></Button>
 </View>
 <DiffView ref={diff} oldValue={before()} newValue={after()} onStatsChange={(e) => stats.set(e.stats)} class="flex-1" />
+```
+
+<a id="revealing-a-line"></a>
+
+### 显示某一行
+
+`revealLine(side, line, options?)`（Rust 为 `reveal_line(side, line, Some(options))`）把旧文本或新文本的某一行带到视野中，就像应用的查找功能跳到各个匹配处那样。`line` 从 0 开始计数，与装饰的范围相同。`options` 是一个 `DiffRevealOptions`：
+
+- `vertical` 决定这一行在视口中的位置：`"nearest"`（默认）只在这一行没有完整显示时才滚动，并把它带到它越过的那一边；`"start"`、`"center"` 和 `"end"` 把它放在顶部、中间或底部，最多滚到行的尽头。这些值与视图的 `reveal` 相同。
+- `animated`（默认 `true`）让滚动带动画，与 `goToHunk` 一样。
+- `path` 指明这一行所在的 `patch` 文件（`files()` 给出的 `path`）。这时行号在该文件中计数：第 `n` 行就是编号为 `n + 1` 的那一行。补丁只显示各个 hunk 中的行，所以该文件的其他行不会被显示，没有 `path` 的行也不会。两段文本时不读取 `path`。
+
+这一行按照它布局后的位置放置：折行和它上方的批注都计算在内，它下方的批注不算作这一行的一部分。位于折叠的未改动行中的行会先显示出来：它所在的分隔行从较近的一端展开（第一处改动上方的分隔行向上展开，最后一处改动下方的分隔行向下展开，与按下它们时的展开方向相同），直到这一行连同它之外的 `contextLines` 行都显示出来。补丁中已折叠文件里的行会展开该文件（由 `onFileToggle` 报告）。超出该侧最后一行的行，或补丁中没有显示的行，什么也不改变，并在日志中记一条警告。
+
+```tsx tabs
+// 应用的查找：新文本一侧每个匹配所在的行，从 0 开始。
+let diff!: DiffViewRef;
+const matches = signal<number[]>([]);
+const current = signal(0);
+
+function show(index: number) {
+  current.set(index);
+  diff.revealLine("new", matches()[index], { vertical: "center" });
+}
+
+<DiffView ref={diff} oldValue={before()} newValue={after()} class="flex-1" />
+```
+
+```rust tabs
+use nsh_base::{DiffRevealOptions, DiffSide, DiffView, DiffViewApi};
+use nsh_core::prelude::*;
+
+fn show(diff: ComponentRef<DiffView>, line: u32) {
+    if let Some(api) = diff.api::<DiffViewApi>() {
+        let options = DiffRevealOptions::default().vertical(ScrollAlignment::Center);
+        api.reveal_line(DiffSide::New, line, Some(options));
+    }
+}
 ```
 
 ### 不挂载视图直接统计

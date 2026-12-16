@@ -140,6 +140,7 @@ import type {
   DiffFile,
   DiffHunk,
   DiffLineRange,
+  DiffRevealOptions,
   DiffSeparator,
   DiffStats,
   DiffViewProps,
