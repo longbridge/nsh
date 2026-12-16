@@ -1183,6 +1183,15 @@ impl Host {
         });
     }
 
+    /// Whether JS committed ops nothing has taken yet ([`Host::take_ops`]):
+    /// what a host callback queued while the platform applied a batch, after
+    /// the pump that produced it returned.
+    pub fn has_pending_ops(&self) -> bool {
+        !self.shared.ops.borrow().is_empty()
+            || !self.shared.releases.borrow().is_empty()
+            || !self.shared.animation_releases.borrow().is_empty()
+    }
+
     /// Whether calls Rust queued wait for [`Host::run_posted`].
     pub fn has_posted(&self) -> bool {
         if !self.cx.is_live() {
@@ -2321,8 +2330,10 @@ mod tests {
             insert(view, Array.from({ length: 400 }, (_, i) => text(String(i))), after);"#,
         )
         .unwrap();
+        assert!(host.has_pending_ops());
         let mut ops = Vec::new();
         host.take_ops(&mut ops);
+        assert!(!host.has_pending_ops());
         let mut children = Vec::new();
         let mut texts = std::collections::HashMap::new();
         for op in ops {

@@ -1653,11 +1653,32 @@ fn request_frames() {
 
 /// Runs the engine; the delay (ms) until it is due again, or -1.
 fn pump() -> f64 {
-    let deadline = APP.with(|a| {
+    let mut deadline = APP.with(|a| {
         let mut app = a.borrow_mut();
         app.as_mut().map(|app| app.engine.pump())
     });
     flush();
+    // Applying the batch can queue JS ops (a host callback into the app
+    // during the apply): this platform applies after the pump returns, so
+    // the engine could not see them as leftover work, and they waited for
+    // the next scheduled wake — the engine's deadline, which can be the
+    // idle-GC deadline seconds away. Pump again while they remain, bounded
+    // like the engine's own rounds; what is left then waits for a frame.
+    for _ in 0..8 {
+        let pending = APP.with(|a| {
+            let mut app = a.borrow_mut();
+            app.as_mut()
+                .is_some_and(|app| app.engine.has_pending_ops())
+        });
+        if !pending {
+            break;
+        }
+        deadline = APP.with(|a| {
+            let mut app = a.borrow_mut();
+            app.as_mut().map(|app| app.engine.pump())
+        });
+        flush();
+    }
     match deadline.flatten() {
         Some(at) => {
             at.saturating_duration_since(nsh_core::time::Instant::now())
