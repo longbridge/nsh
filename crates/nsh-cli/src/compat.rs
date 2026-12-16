@@ -64,7 +64,7 @@ pub(crate) fn record(dir: &Path, features: Option<Vec<String>>) -> anyhow::Resul
         files,
     } = describe(dir, "record", features)?;
     let out = dir.join(DIR);
-    let previous = match fs::read_to_string(out.join(SINCE)) {
+    let previous = match read_text(&out.join(SINCE)) {
         Ok(text) => Some(text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e).with_context(|| format!("read {}", out.join(SINCE).display())),
@@ -584,7 +584,7 @@ struct Record {
 
 /// The record in `dir` (an `nsh-api/`), `None` without a `since.txt`.
 fn read_record(dir: &Path) -> anyhow::Result<Option<Record>> {
-    let since = match fs::read_to_string(dir.join(SINCE)) {
+    let since = match read_text(&dir.join(SINCE)) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("read {}", dir.join(SINCE).display())),
@@ -598,6 +598,13 @@ fn read_record(dir: &Path) -> anyhow::Result<Option<Record>> {
     Ok(Some(Record { files, since }))
 }
 
+/// The text of the committed record file `path`, with `\n` line ends: a
+/// checkout with `core.autocrlf` (the Windows default) has `\r\n`, which
+/// `record` never writes.
+fn read_text(path: &Path) -> std::io::Result<String> {
+    Ok(fs::read_to_string(path)?.replace("\r\n", "\n"))
+}
+
 /// The files below `dir` into `out`, by their paths relative to `types/`
 /// with `/` (`prefix` is `dir`'s).
 fn read_types(dir: &Path, prefix: &str, out: &mut Vec<(String, String)>) -> anyhow::Result<()> {
@@ -608,7 +615,7 @@ fn read_types(dir: &Path, prefix: &str, out: &mut Vec<(String, String)>) -> anyh
         if entry.file_type()?.is_dir() {
             read_types(&entry.path(), &format!("{path}/"), out)?;
         } else {
-            let text = fs::read_to_string(entry.path())
+            let text = read_text(&entry.path())
                 .with_context(|| format!("read {}", entry.path().display()))?;
             out.push((path, text));
         }
@@ -635,7 +642,7 @@ fn examine(
         files,
         &package.version,
     )?;
-    let closed = match fs::read_to_string(out.join(CLOSED)) {
+    let closed = match read_text(&out.join(CLOSED)) {
         Ok(text) => Some(
             nsh_js::surface::closed(&text).map_err(|e| anyhow::anyhow!("{DIR}/{CLOSED}: {e}"))?,
         ),
@@ -1173,6 +1180,32 @@ mod tests {
             fs::read_to_string(dir.join("since.txt")).unwrap(),
             "since\n"
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_record_checked_out_with_crlf_is_still_fresh() {
+        let dir = std::env::temp_dir().join(format!("nsh-compat-crlf-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let files = vec![
+            ("my-gauge.d.ts".to_owned(), GAUGE.to_owned()),
+            ("my-gauge/charts.d.ts".to_owned(), "export {};\n".to_owned()),
+        ];
+        let since = "my-gauge 0.1.0\nGaugeProps 0.1.0\n";
+        write(&dir, &files, since).unwrap();
+        // What `core.autocrlf` (the Windows default) checks out.
+        for path in [
+            "types/my-gauge.d.ts",
+            "types/my-gauge/charts.d.ts",
+            "since.txt",
+        ] {
+            let path = dir.join(path);
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(text.contains('\n') && !text.contains('\r'));
+            fs::write(&path, text.replace('\n', "\r\n")).unwrap();
+        }
+        let committed = read_record(&dir).unwrap().unwrap();
+        assert_eq!(fresh(Some(&committed), &files, since), []);
         fs::remove_dir_all(&dir).unwrap();
     }
 
