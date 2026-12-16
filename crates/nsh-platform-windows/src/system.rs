@@ -1210,11 +1210,15 @@ fn remove_overlay(surface: &Rc<Surface>, serial: u64) {
         return;
     };
     let OverlayKind::Dialog(d) = &kind;
+    let window = d.window;
     d.closing.set(true);
     if surface.environment.get().reduce_motion {
         drop_overlay(surface, serial);
     } else {
         fade(surface, serial, 0.0, FADE_OUT, true);
+    }
+    if crate::text_input::window_active_in(surface, window) {
+        crate::keyboard::complete_activation(surface, window);
     }
 }
 
@@ -2274,12 +2278,8 @@ pub(crate) fn dialog_point(
     }
 }
 
-/// Whether a dialog shows over the app: it owns the keyboard, so a view
-/// under it hears no key releases either.
-pub(crate) fn dialog_shown(surface: &Surface) -> bool {
-    // The dialog is modal over the window that showed it, not the app:
-    // another window's keyboard is its own.
-    let window = surface.input_root().id();
+/// Whether a dialog shows over `window` (and is not already closing).
+pub(crate) fn dialog_shown_in(surface: &Surface, window: NodeId) -> bool {
     OVERLAYS.with(|overlays| {
         overlays.borrow().iter().any(|overlay| {
             overlay.key == surface.key()
@@ -2287,6 +2287,14 @@ pub(crate) fn dialog_shown(surface: &Surface) -> bool {
                     if d.window == window && !d.closing.get())
         })
     })
+}
+
+/// Whether a dialog shows over the app: it owns the keyboard, so a view
+/// under it hears no key releases either.
+pub(crate) fn dialog_shown(surface: &Surface) -> bool {
+    // The dialog is modal over the window that showed it, not the app:
+    // another window's keyboard is its own.
+    dialog_shown_in(surface, surface.input_root().id())
 }
 
 /// Keys while a dialog shows over the app (it is modal: every key goes to
