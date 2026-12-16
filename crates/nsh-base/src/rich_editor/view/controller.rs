@@ -294,6 +294,23 @@ struct Sink {
     /// (`sink_selection`). Cleared once a report reads at the end of the
     /// text the sink holds, or the sink's text is reported.
     pointer_ends: Vec<usize>,
+    /// Where the last edit left the caret (UTF-16), while the platform has
+    /// yet to report it: some report it after the edit's text (Android,
+    /// GPUI). The app may answer the edit meanwhile (a listener that puts a
+    /// space before an "@") and the sink be set to another text: read in
+    /// that one, the edit's caret would be a move (`sink_selection`). `None`
+    /// once the platform reports a caret, whichever it is, or the user moves
+    /// the editor's, and for an edit whose caret came before its text
+    /// (UIKit, AppKit: [`Sink::caret_seen`]): one at the same place after
+    /// that is a move the user made.
+    edited_caret: Option<usize>,
+    /// The caret (UTF-16) the platform reported since the sink's text was
+    /// last reported, other than that edit's own. Where the platform reports
+    /// the caret after the text, a caret the user put before the edit at the
+    /// place the edit leaves it (a correction of the same length before the
+    /// caret) reads as the edit's own reported first, and the edit's late
+    /// caret is read as a move.
+    caret_seen: Option<usize>,
     /// The range of its text (UTF-16) the platform said it is about to
     /// replace with text, and that text, read with the text it reports next
     /// (`sink_edited`): iOS says so for a correction (autocorrect, a picked
@@ -318,6 +335,13 @@ impl Sink {
         let before = &self.text[..self.caret.unwrap_or(self.text.len())];
         (before.ends_with(context) && (before.is_empty() || !context.is_empty()))
             || (!before.is_empty() && context.ends_with(before))
+    }
+
+    /// The platform's edit left the caret at `at` (UTF-16): its report is
+    /// still to come, unless it came before the edit's text.
+    fn expect_caret(&mut self, at: usize) {
+        let seen = self.caret_seen.take() == Some(at);
+        self.edited_caret = (!seen).then_some(at);
     }
 
     /// Records a prior sink text that may still be live on the platform until
@@ -1403,6 +1427,7 @@ impl Rv {
             if let Some((edit, aligned)) = exact {
                 sink.reported = None;
                 sink.text = text.to_owned();
+                sink.expect_caret(utf16_len(&text[..edit.caret]));
                 sink.caret = (edit.caret < text.len()).then_some(edit.caret);
                 sink.editing = holds_context;
                 (edit, None, sink.composition.is_some(), !aligned)
@@ -1447,6 +1472,7 @@ impl Rv {
                     });
                 sink.reported = None;
                 sink.text = text.to_owned();
+                sink.expect_caret(utf16_len(&text[..edit.caret]));
                 sink.caret = (edit.caret < text.len()).then_some(edit.caret);
                 sink.editing = holds_context;
                 (edit, replaced, sink.composition.is_some(), false)
@@ -1595,6 +1621,8 @@ impl Rv {
         let wait = {
             let mut sink = self.sink.borrow_mut();
             sink.reported = None;
+            let late = sink.edited_caret.take() == Some(selection.end as usize);
+            sink.caret_seen = (!late).then_some(selection.end as usize);
             if sink.composing || selection.start != selection.end {
                 return;
             }
@@ -1639,6 +1667,11 @@ impl Rv {
             }
             let from = sink.caret.unwrap_or(sink.text.len());
             if to == from {
+                return;
+            }
+            // The caret of the edit last reported, come after the sink was
+            // set to another text: not a move.
+            if late && !sink.emptied.is_empty() {
                 return;
             }
             sink.reported = Some(selection.end);
@@ -2638,7 +2671,11 @@ impl Rv {
         if pointer {
             tr.set_meta(POINTER_META, Value::Bool(true));
         }
-        let mut ends = std::mem::take(&mut self.sink.borrow_mut().pointer_ends);
+        let mut ends = {
+            let mut sink = self.sink.borrow_mut();
+            sink.edited_caret = None;
+            std::mem::take(&mut sink.pointer_ends)
+        };
         self.dispatch(tr);
         self.empty_sink();
         if pointer {
