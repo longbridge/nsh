@@ -5228,6 +5228,55 @@ fn the_api_of_a_component_rooted_in_another_is_its_refs() {
     }
 }
 
+thread_local! {
+    static DIAL_ELEMENT: Cell<Option<crate::element::ElementRef>> = const { Cell::new(None) };
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct DialRefsProps {
+    element_first: bool,
+}
+
+/// A dial carrying an element ref and its component ref, in either order.
+#[component]
+fn DialRefs(props: DialRefsProps) -> impl IntoElement {
+    let handle = component_ref::<Dial>();
+    let element = element_ref();
+    DIAL.with(|d| d.set(Some(handle)));
+    DIAL_ELEMENT.with(|d| d.set(Some(element)));
+    let dial = Dial::element(());
+    if props.element_first {
+        dial.element_ref(&element).component_ref(&handle)
+    } else {
+        dial.component_ref(&handle).element_ref(&element)
+    }
+}
+
+/// A component's element carries an element ref (to measure it, to watch
+/// its focus) and its component ref (its methods) at once: neither
+/// replaces the other, as a ref in TS gives both.
+#[test]
+fn an_element_ref_and_a_component_ref_both_name_the_component() {
+    for element_first in [false, true] {
+        let mut c = core();
+        c.mount_root(&Root::new::<DialRefs>(move || DialRefsProps {
+            element_first,
+        }));
+        let _ = c.commit().unwrap();
+        let dial = DIAL.with(Cell::get).unwrap();
+        let element = DIAL_ELEMENT.with(Cell::get).unwrap();
+        let _entered = c.components.runtime.enter();
+        let at = dial.api::<DialApi>().map(|api| api.at());
+        assert_eq!(at, Some(7), "element_first: {element_first}");
+        assert!(element.node().is_some(), "element_first: {element_first}");
+        assert_eq!(
+            element.node(),
+            dial.node(),
+            "element_first: {element_first}"
+        );
+    }
+}
+
 /// A view passing content to nested components: a pocket's lazy
 /// children and a region in a holder's; a press opens and closes.
 #[derive(Default)]
