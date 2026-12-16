@@ -13973,7 +13973,7 @@ class Player {
       clearTimeout(leaveTimer);
       leaveTimer = 0;
       current = null;
-      if (target && target !== el && target._events.has("onFileDragLeave")) this.event(target._id, "onFileDragLeave");
+      if (target && (target !== el || !el?._events.has("onFileDrop")) && target._events.has("onFileDragLeave")) this.event(target._id, "onFileDragLeave");
       if (!el?._events.has("onFileDrop")) return;
       e.preventDefault();
       if (!hasFiles(e)) {
