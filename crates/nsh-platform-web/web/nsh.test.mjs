@@ -11435,7 +11435,7 @@ test("a sampled motion plays as a Web Animation from its frame and a new one rep
   assert.equal(played[0].startTime, 1000);
   player.op_w(["w", 2, 1100, 200, keys]);
   assert.ok(played[0].cancelled);
-  assert.equal(played[1].startTime, 1020, "never starts after the timeline's time");
+  assert.equal(played[1].startTime, 1100, "starts at the sample clock, not clamped to the timeline (#6419)");
   player.op_w(["w", 2, 0, 0, null]);
   assert.ok(played[1].cancelled);
   assert.equal(played.length, 2);
