@@ -14409,10 +14409,33 @@ impl<M: TextEngine> Core<M> {
                 if resized || self.layout.dirty(cell_layout) {
                     self.layout_root(cell_layout, available(c));
                     self.nodes[cell as usize].relaid = true;
+                    // What its row costs sets the list's overscan.
+                    if let Some(CellSlot::Item(slot)) = self.nodes[cell as usize].slot {
+                        let views = self.views_in(cell);
+                        let list = self.nodes[key as usize].list.as_mut().expect("list");
+                        list.cell_laid_out(slot, views);
+                    }
                 }
             }
             self.nodes[key as usize].children = cells;
         }
+    }
+
+    /// The native views at `key` and under it: the nodes with a layout
+    /// node. Walked only for a cell just laid out, whose layout walked the
+    /// same subtree. A list in it counts as one view: its cells are layout
+    /// roots of their own, costed by that list.
+    fn views_in(&self, key: Key) -> u32 {
+        let node = &self.nodes[key as usize];
+        let own = u32::from(node.layout.is_some());
+        node.children.iter().fold(own, |n, &c| {
+            let views = if self.nodes[c as usize].list.is_some() {
+                1
+            } else {
+                self.views_in(c)
+            };
+            n.saturating_add(views)
+        })
     }
 
     /// Prepares the texts under `roots` that are about to be measured for
@@ -15963,11 +15986,13 @@ impl<M: TextEngine> Core<M> {
             self.commands.push((id, command));
         }
 
-        // The components' own lists bind in the core, at once; the
-        // runtime's pace their overscan.
+        // The components' own lists bind in the core, at once (their first
+        // window's overscan a round of this commit later, within the cap
+        // their viewport's rows set); the runtime's pace their overscan.
         let paced = !self.components.is_virtual_list(id);
         let list = self.nodes[key as usize].list.as_mut().expect("list");
         list.paced = paced;
+        list.cost_first = !paced;
         let mut binds = Vec::new();
         let edges = list.update_window(&mut binds);
         if edges.end {
