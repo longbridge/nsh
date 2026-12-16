@@ -337,7 +337,7 @@ pub fn underline_below(font: &CTFont, thickness: CGFloat) -> CGFloat {
 /// How far the ink of `g j p q y` in `font` reaches below the baseline (0
 /// when it has none of them, as an emoji font).
 fn latin_descender(font: &CTFont) -> CGFloat {
-    let mut chars: [u16; 5] = [b'g', b'j', b'p', b'q', b'y'].map(u16::from);
+    let mut chars: [u16; 5] = (*b"gjpqy").map(u16::from);
     let mut glyphs = [0u16; 5];
     let mut rects = [CGRect::default(); 5];
     // SAFETY: local buffers of the count given. A character the font
