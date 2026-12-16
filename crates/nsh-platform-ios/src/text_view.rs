@@ -670,15 +670,33 @@ impl TextView {
     /// (`content` wider than the view) in a layer as wide as it, so it shows
     /// past the box as `overflow` is visible; back in the view's own
     /// backing store once it fits.
+    ///
+    /// A wrapping text a selectable view highlights draws there too when
+    /// its lines hang whitespace past the box, so the highlight of a space
+    /// a line wrapped at shows (DiffView's soft-wrapped parts, #6110):
+    /// unhighlighted, that whitespace draws nothing.
     fn sync_overflow(&self) {
         let reach = {
             let text = self.ivars().text.borrow();
             let layout = self.ivars().layout.borrow();
+            let highlighted = self
+                .ivars()
+                .area_highlight
+                .get()
+                .is_some_and(|((a, b), _)| a < b);
             match (text.as_ref(), layout.as_ref()) {
                 (Some(t), Some((_, content))) if t.no_wrap => Some((
                     (content.origin.x.0 + content.size.width.0) as CGFloat,
                     (content.origin.y.0 + content.size.height.0) as CGFloat,
                 )),
+                (Some(_), Some((layout, content))) if highlighted => {
+                    layout.downcast::<CoreTextLayout>().map(|l| {
+                        (
+                            content.origin.x.0 as CGFloat + l.hanging_reach(),
+                            (content.origin.y.0 + content.size.height.0) as CGFloat,
+                        )
+                    })
+                }
                 _ => None,
             }
         };
@@ -766,6 +784,7 @@ impl TextView {
     /// selectable view's selection), or nothing.
     pub(crate) fn set_area_highlight(&self, highlight: Option<((usize, usize), nsh_core::Color)>) {
         if self.ivars().area_highlight.replace(highlight) != highlight {
+            self.sync_overflow();
             self.setNeedsDisplay();
         }
     }

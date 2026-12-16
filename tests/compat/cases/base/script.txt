@@ -552,6 +552,12 @@ prop id:home title Header items
 tap id:case-base-nav-stack-change
 # onChange: not for the first routes, then once per change with the routes after it.
 expect Changes: 0 none
+tap text:Pop
+expect Changes: 0 none
+tap text:Root
+expect Changes: 0 none
+tap text:Remove missing
+expect Changes: 0 none
 tap text:Push
 expect Changes: 1 home>p1
 tap text:Push
@@ -2464,6 +2470,15 @@ prop label:ClearOwn role button
 frame label:ClearOwn 154 0 20 20
 tap label:ClearOwn
 expect Own: 0
+# A search the app answers: its query filters nothing, and while it is
+# `loading` the list is busy and `empty` waits.
+tap id:server
+expect Server A
+expect Server B
+absent NoServerFood
+prop scroll:label:"Server A" accessibilityState busy=true
+event label:"Server A" onCancel
+absent Server A
 covers [props] Combobox.open
 covers [props] Combobox.defaultOpen
 covers [props] Combobox.popupClass
@@ -2483,6 +2498,8 @@ covers [props] Combobox.suffix
 covers [props] Combobox.renderItem
 covers [props] Combobox.renderGroup
 covers [props] Combobox.defaultQuery
+covers [props] Combobox.filterable
+covers [props] Combobox.loading
 covers [props] Combobox.empty
 covers [props] Combobox.cleanable
 covers [props] Combobox.clearButton
@@ -4451,6 +4468,58 @@ style id:themed borderRadius 10
 style id:themed-calc borderRadius 5
 covers [nsh] setTheme
 
+# base-token-steps
+# `rounded-<step>` and `text-<step>` read the theme's `radius-<step>` and
+# `text-<step>`; without them, Tailwind's steps.
+tap id:case-base-token-steps
+expect A step's size
+style id:step-md borderRadius 6
+style id:step-bare borderRadius 4
+style id:step-top borderTopLeftRadius 6
+style id:step-lg borderRadius 8
+style id:step-text fontSize 14
+style id:step-text-line fontSize 14
+# A theme that sets them (shadcn's, from `radius`): the steps it names
+# follow, the others stay Tailwind's.
+tap id:set-steps
+style id:step-md borderRadius 8
+style id:step-bare borderRadius 6
+style id:step-top borderTopLeftRadius 8
+style id:step-lg borderRadius 8
+style id:step-text fontSize 13
+style id:step-text-line fontSize 13
+tap id:unset-steps
+style id:step-md borderRadius 6
+style id:step-text fontSize 14
+
+# base-token-line-heights
+# `text-<step>` takes the theme's `text-<step>--line-height`: a length, or
+# a multiple of the size when written without a unit; without it, the
+# step's line height.
+tap id:case-base-token-line-heights
+expect A step's line height
+style id:line-step lineHeight 20
+style id:line-large lineHeight 28
+style id:line-modifier lineHeight 24
+style id:line-leading lineHeight 17.5
+# Lengths, in `px` and `rem`; the modifier and `leading-*` keep theirs.
+tap id:set-lengths
+style id:line-step lineHeight 22
+style id:line-large lineHeight 32
+style id:line-modifier lineHeight 24
+style id:line-leading lineHeight 17.5
+# Multiples of the size, one through `calc()` and `var()`.
+tap id:set-multiples
+style id:line-step fontSize 12
+style id:line-step lineHeight 18
+style id:line-large lineHeight 54
+style id:line-modifier lineHeight 24
+style id:line-leading lineHeight 15
+tap id:unset-line-heights
+style id:line-step fontSize 14
+style id:line-step lineHeight 20
+style id:line-large lineHeight 28
+
 # base-resizable
 tap id:case-base-resizable
 # The sidebar starts at its `size`, the main panel takes the rest; the
@@ -5768,6 +5837,22 @@ covers [props] DiffView.lineHeight
 covers [props] contentInset
 covers [props] DiffView.selectLineOnPress
 
+# base-diff-decorations
+tap id:case-base-diff-decorations
+expect let more = 2;
+# The app's decorations: the old side's style, the new side's class and a
+# number token, in the unified layout.
+style span:stale color #ff0000ff
+style span:fresh color #00ff00ff
+style span:more color #953800ff
+# The built-in highlighting is off: once the syntaxes could have loaded,
+# Rust's `let` is still the plain foreground (#8250dfff, the keyword color,
+# with it on).
+wait 1000
+style span:"let more" color #0a0a0aff
+covers [props] DiffView.decorations
+covers [props] DiffView.highlighting
+
 # base-rich-editor-content-size
 # The extent excludes the viewport's minimum height and follows width.
 tap id:case-base-rich-editor-content-size
@@ -5968,6 +6053,35 @@ covers [props] ContextMenu.grabberClass
 covers [props] ContextMenu.grabberStyle
 covers [props] ContextMenu.grabberContent
 covers [props] ContextMenu.grabberAccessibilityLabel
+# base-dropdown-presentation
+tap id:case-base-dropdown-presentation
+expect Presentation: popover
+# "popover" on a phone: the select's list is a popup under its trigger and
+# as wide as it (100 points tall: its popupStyle), not the phone's sheet.
+tap id:dp-select
+expect DpApple
+frame parent:scroll:label:DpApple 20 99 120 100
+tap text:DpApple
+absent DpApple
+# "sheet": the sheet at the bottom of the screen, as wide as it.
+tap id:toggle-presentation
+expect Presentation: sheet
+tap id:dp-select
+expect DpApple
+frame parent:scroll:label:DpApple 0 744 390 100
+tap text:DpApple
+absent DpApple
+# A combobox's list and a date picker's calendar take it too.
+tap id:dp-combobox
+expect DpRust
+frame parent:scroll:label:DpRust 20 133 370 100
+tap id:dp-combobox
+absent DpRust
+tap id:dp-date
+expect DpDateHeader
+frame parent:parent:text:DpDateHeader 20 167 120 100
+tap id:dp-date
+absent DpDateHeader
 # base-text-view-search
 tap id:case-base-text-view-search
 # The plain text the ranges are of: the filler paragraph (40 times 34

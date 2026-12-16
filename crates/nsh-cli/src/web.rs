@@ -2,7 +2,7 @@
 //! (as a frontend build does), and the dev server serves a web host page
 //! (`nsh run --target web`).
 //!
-//! A packaged site, `<out>/<name>/`:
+//! A packaged site, `<out>/<stem>/` ([`crate::package::output_stem`]):
 //!
 //! ```text
 //! index.html                       the app's page (the only file that changes in place)
@@ -83,8 +83,9 @@ const DIGEST_LEN: usize = 10;
 /// Ports `--run` tries first (the next free one is used).
 const PORT: u16 = 4173;
 
-/// Writes the site `<out>/<name>/` and, with `--run`, serves it on this
-/// machine (the address is printed for the user to open).
+/// Writes the site `<out>/<stem>/` ([`crate::package::output_stem`])
+/// and, with `--run`, serves it on this machine (the address is printed
+/// for the user to open).
 pub(crate) fn package(
     options: &PackageOptions<'_>,
     config: &AppConfig,
@@ -129,7 +130,7 @@ pub(crate) fn package(
             "--shared-runtime needs nsh's own runtime: an app with Rust components or wasm-bindgen glue has a runtime of its own"
         );
     }
-    let dir = options.out.join(name);
+    let dir = crate::package::output_dir(options.out, name);
     let step = ui::Step::start(format!("packaging {}", ui::path(&dir)));
 
     if dir.exists() {
@@ -1289,6 +1290,12 @@ impl GatePlan {
     /// that names one otherwise. A font the app registers while it runs
     /// ([`registers_fonts`]) loads the gate on demand ([`GatePlan::lazy`]).
     /// An app that does neither leaves the decoder out.
+    ///
+    /// A Rust app's runtime (`rust_root`) has every gate in `main`, its
+    /// code's use not being known, but only the fonts it ships need the
+    /// decoder as it starts: any of its code may register one while it
+    /// runs, as a UI set's Rust code may, so the gate loads on demand
+    /// otherwise.
     fn place_woff(
         &mut self,
         built: &Built,
@@ -1296,6 +1303,9 @@ impl GatePlan {
         app_sets: &[AppSet],
         per_chunk: bool,
     ) {
+        if built.rust_root {
+            self.main.retain(|g| g != WOFF_GATE);
+        }
         if self.main.iter().any(|g| g == WOFF_GATE) {
             return;
         }
@@ -1319,7 +1329,7 @@ impl GatePlan {
                 gates.push(WOFF_GATE.to_owned());
             }
         }
-        self.woff_later = uses.iter().any(|u| registers_fonts(u, app_sets));
+        self.woff_later = built.rust_root || uses.iter().any(|u| registers_fonts(u, app_sets));
     }
 
     /// Every gate some chunk loads later, each once, sorted.
@@ -1713,6 +1723,10 @@ fn linked_gates_of(uses: Option<&nsh_bundler::NativeUse>, app_sets: &[AppSet]) -
                     add(IMAGESIZE_GATE.into());
                     // The app's own Rust components may call `nsh_core::element`'s audio API.
                     add(AUDIO_GATE.into());
+                    // They may also mount a shader view of their own, which the
+                    // bundle's code never spells: without the gate its layer
+                    // encodes as `null` and the view draws nothing.
+                    add("nsh_feature_shader".into());
                 }
             }
         }
@@ -2892,6 +2906,27 @@ mod tests {
         built.entry_native_use = None;
         built.native_use = None;
         assert_eq!(split(&built), linked);
+
+        // A Rust app, whose use is not known either: its code may register
+        // a font while it runs, so the runtime asks for the decoder with the
+        // first WOFF font, and the page does not load it before the start.
+        let mut rust_app = crate::build::rust_root();
+        rust_app.assets.clear();
+        let plan = GatePlan::of(&rust_app);
+        assert!(!plan.main.iter().any(|g| g == WOFF_GATE));
+        assert!(plan.lazy().contains(&WOFF_GATE));
+        assert_eq!(split(&rust_app), on_demand);
+        assert!(plan.entry_sides(&published, true).is_empty());
+        // A TrueType font of its own changes nothing.
+        rust_app.assets.push(asset("fonts/Body.ttf", &ttf));
+        assert_eq!(split(&rust_app), on_demand);
+        // One that ships a WOFF2 font registers it as it starts: the decoder
+        // is in the main module.
+        rust_app.assets.push(asset("fonts/Brand.woff2", &woff2));
+        let plan = GatePlan::of(&rust_app);
+        assert!(plan.main.iter().any(|g| g == WOFF_GATE));
+        assert!(!plan.lazy().contains(&WOFF_GATE));
+        assert_eq!(split(&rust_app), linked);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -3324,6 +3359,8 @@ mod tests {
         );
         assert!(gates.contains(&"nsh_ui_set_app_charts".to_owned()));
         assert!(!gates.contains(&"nsh_ui_set_app_storage".to_owned()));
+        // The set's Rust components may mount a shader view the bundle never spells.
+        assert!(gates.contains(&"nsh_feature_shader".to_owned()));
         // Not known: every set.
         let all = linked_gates_of(None, &sets);
         assert!(all.contains(&"nsh_ui_set_app_charts".to_owned()));

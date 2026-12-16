@@ -103,15 +103,21 @@ pub(super) fn retain_highlighters(before: &mut [Segment], after: &mut [Segment])
     }
 }
 
+/// The segment joined line `line` belongs to.
+pub(crate) fn segment_at(segments: &[Segment], line: usize) -> Option<usize> {
+    let index = segments
+        .partition_point(|s| s.first <= line)
+        .checked_sub(1)?;
+    let segment = &segments[index];
+    (line < segment.first + segment.lines).then_some(index)
+}
+
 /// The tokens of joined line `line`, empty while it is not highlighted.
 pub(crate) fn tokens(segments: &[Segment], line: usize) -> Vec<(Range<usize>, Token)> {
-    let at = segments.partition_point(|s| s.first <= line);
-    let Some(segment) = at.checked_sub(1).map(|i| &segments[i]) else {
+    let Some(index) = segment_at(segments, line) else {
         return Vec::new();
     };
-    if line >= segment.first + segment.lines {
-        return Vec::new();
-    }
+    let segment = &segments[index];
     segment
         .highlighter
         .as_ref()
@@ -120,15 +126,22 @@ pub(crate) fn tokens(segments: &[Segment], line: usize) -> Vec<(Range<usize>, To
         .unwrap_or_default()
 }
 
-/// The parse (and a guess, for lines far past it) of each segment with
-/// lines in `lines`, up to the last of them and on past it, by segment
-/// index: the work [`finish`] takes back.
+/// The parse (and a guess, for lines far past it) of each `(segment, lines)`
+/// of `lines`, up to the lines' last one and on past it within the segment:
+/// the work [`finish`] takes back. The joined-line ranges are separate so a
+/// collapsed file between two visible ones is not parsed with them.
 pub(crate) fn work(
     segments: &mut [Segment],
-    lines: Range<usize>,
+    lines: &[(usize, Range<usize>)],
 ) -> Vec<(usize, Option<Guess>, Option<Job>)> {
     let mut work = Vec::new();
-    for (index, segment) in segments.iter_mut().enumerate() {
+    for &(index, ref lines) in lines {
+        if lines.start >= lines.end {
+            continue;
+        }
+        let Some(segment) = segments.get_mut(index) else {
+            continue;
+        };
         if !(segment.first < lines.end && lines.start < segment.first + segment.lines) {
             continue;
         }
@@ -348,6 +361,26 @@ impl Files {
         after
             .checked_sub(1)
             .map(|at| self.sections[at].file.index as usize)
+    }
+
+    /// Each file's path and its lines in `side`'s joined text of `total`
+    /// lines, in order.
+    pub(crate) fn lines(
+        &self,
+        side: DiffSide,
+        total: usize,
+    ) -> impl Iterator<Item = (&str, Range<usize>)> {
+        let at = move |section: &FileSection| match side {
+            DiffSide::Old => section.old_at,
+            DiffSide::New => section.new_at,
+        };
+        self.sections.iter().enumerate().map(move |(i, section)| {
+            let end = self.sections.get(i + 1).map_or(total, at);
+            (
+                section.file.path.as_str(),
+                at(section)..end.max(at(section)),
+            )
+        })
     }
 
     /// How many files there are.

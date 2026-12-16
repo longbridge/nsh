@@ -654,7 +654,7 @@ function toggle() {
 - `start` returns the session at once. It reports, in this order: `start` when the microphone is on and the recognizer
   listens, `result` each time the transcript changes (`text` is always the whole transcript so far, so the app shows
   it as it is), and one `end`, after which nothing comes. `stop()` stops listening and lets the recognizer finish
-  what it heard: a last result with `isFinal: true`, then `end`. `abort()` ends the session at once, without an
+  what it heard: on success, a last result with `isFinal: true`, then `end`. `abort()` ends the session at once, without an
   error. One session runs at a time, as there is one microphone: starting another ends the one running. A new
   session of the same app in the same view ends it as `abort()` does, without an error; one that another app or
   view of the process starts (an embedding app's other `AppView`) ends it with `"audio-capture"`, as the microphone
@@ -669,6 +669,9 @@ function toggle() {
   dictation language and a microphone, in browsers with the Web Speech API (Chromium-based browsers such as Chrome
   and Edge, and Safari), and wherever the app gave the module a recognizer of its own. It is `false` on Linux and in
   terminal apps.
+- On iOS, an interruption or a change of audio device ends capture with `"audio-capture"`.
+  If recognition fails or `stop()` times out, check `end.error`: `end.text` can still contain interim text.
+  Only a `result` with `isFinal: true` confirms the transcript.
 - On the web the page needs a secure context (HTTPS, or `localhost` while developing) for the microphone, and a page
   that embeds the app in an iframe allows it (`allow="microphone"`). Chrome recognizes with its online service, so
   `"network"` reports a lost connection.
@@ -695,7 +698,7 @@ async fn dictate() -> String {
     let mut text = String::new();
     while let Some(event) = recognition.next().await {
         match event {
-            SpeechEvent::Result { text: heard, .. } => text = heard,
+            SpeechEvent::Result { text: heard, is_final: true } => text = heard,
             SpeechEvent::End { .. } => break,
             _ => {}
         }
@@ -843,6 +846,14 @@ pub fn Gauge(props: GaugeProps) -> impl IntoElement {
 The NSH versions an nshm builds with are its own `nsh-core` requirement (`nsh-core = "0.6"`, or its workspace's with `nsh-core.workspace = true`), which `nsh add` checks against the running `nsh` before anything compiles. An nshm developed in a Cargo workspace takes its version and this requirement from the workspace as Cargo does, its own manifest's when it is the workspace's root package. Its TypeScript declarations are generated from its Rust types, so apps check their TSX against it as they do against their own crate.
 
 [nsh-omarchy's `src/lib.rs`](https://github.com/native-shell/nsh-omarchy/blob/main/src/lib.rs) is a complete one: its components, exported to TSX by `#[native_module("nsh-omarchy")]`, with the `Omarchy` theme module.
+
+An app reports the Rust nshm it links by the crate each `#[native_module]` set comes from: its package name and
+version. Together with the runtime's version and the optional parts it serves (`plot`,
+`rich-editor`, the `zlib` module, `nsh-extra`'s `extra-camera`…), this is the app's host profile (`nsh_engine::host_profile`), which a package's needs
+are checked against before it runs ([Signed packages](./signed-packages.md)). Publish an nshm with a version that says
+what changed, as for any crate: an app linking `0.3.4` runs packages built against `0.3.0` up to `0.3.4`; publish
+`0.4.0` for a breaking change.
+`nsh-extra` and NSH's other own nshm go with the runtime's version, so a package's `minRuntime` covers them.
 
 ### What the packaged app needs
 
@@ -993,6 +1004,47 @@ A Rust nshm can export TSX as well, by the same `"exports"` in an `nsh.json` bes
 ### Dependencies
 
 An nshm lists the nshm it needs in its `nsh.json` `"dependencies"`, in the app's form: from crates.io or Git, with a version requirement as wide as it works with, so that apps and the other nshm they use can agree on one version. A published nshm cannot depend on a directory, nor name `"targets"`: the app chooses where what it links goes ([Using an nshm](#using-an-nshm)). The app's own entry for a package decides where it comes from: an app can take an nshm its nshm depend on from a fork or a local directory while their version requirements still apply.
+
+### Build scripts
+
+When an app's crate, or an nshm it uses, asks for another NSH version than the `nsh` building it, nsh builds it
+*retargeted*: from a generated copy of its manifest in the build's own workspace, with the same sources, build script
+and features, and its NSH dependencies at this version. Cargo then gives the build script that generated folder as
+`CARGO_MANIFEST_DIR`, not the crate's, and no setting of Cargo's can change that. A build script that reads files
+relative to its crate (a file next to its `Cargo.toml`, the workspace's root manifest for the version) finds its folder
+in the file `nsh-source-dir` next to the generated manifest: its absolute path, as UTF-8. The file is there only in a
+retargeted build, so the script falls back to `CARGO_MANIFEST_DIR`:
+
+```rust
+// build.rs
+use std::path::PathBuf;
+
+/// The crate's own folder, also when nsh builds it retargeted.
+fn crate_dir() -> PathBuf {
+    let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    match std::fs::read_to_string(format!("{manifest}/nsh-source-dir")) {
+        Ok(dir) => {
+            println!("cargo:rerun-if-changed=nsh-source-dir");
+            PathBuf::from(dir.trim())
+        }
+        Err(_) => PathBuf::from(manifest),
+    }
+}
+
+fn main() {
+    let root = crate_dir().join("../../Cargo.toml");
+    println!("cargo:rerun-if-changed={}", root.display());
+    let version = std::fs::read_to_string(&root).unwrap();
+    // …
+}
+```
+
+The script watches `nsh-source-dir` only when it is there: Cargo counts a watched file that does not exist as changed,
+and would run the script and rebuild the crate on every build. Once a build script prints any `cargo:rerun-if-changed`,
+Cargo no longer runs it again whenever a file in the package changes, only when a listed file does: list every file the
+script reads. Paths given to `cargo:rerun-if-changed` relative to the crate resolve against `CARGO_MANIFEST_DIR` too:
+give them as absolute paths, from `crate_dir()`. `include_str!` and `include_bytes!` in the crate's sources are
+relative to the source file and need nothing.
 
 ## Platform nshm
 

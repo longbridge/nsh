@@ -133,8 +133,20 @@ const NSH: &[Item] = &[
         "computed",
         Export::Function(reactive::computed, 2),
         Ts::function(
-            "A value derived from signals, computed again when they change (and read).",
-            &["<T>(fn: (previous: T | undefined) => T, options?: SignalOptions<T>): Accessor<T>"],
+            "A value derived from signals, computed again when they change (and read). An `async`\n`fn` makes a resource: what it reads before its first `await` loads it again when it\nchanges, only the latest run counts (the one it supersedes is aborted, `info.signal`),\nand the value stays while loading again, as `resource` does.",
+            &[
+                "<T>(fn: (info: ResourceInfo) => Promise<T>, options: ResourceOptions<T> & { initialValue: T }): InitializedResource<T>",
+                "<T>(fn: (info: ResourceInfo) => Promise<T>, options?: ResourceOptions<T>): Resource<T>",
+                "<T>(fn: (previous: T | undefined) => T, options?: SignalOptions<T>): Accessor<T>",
+            ],
+        ),
+    ),
+    (
+        "linkedSignal",
+        Export::Value(reactive::linked_signal_export),
+        Ts::function(
+            "A signal whose value is `fn()`, computed again when what `fn` reads changes, that can\nalso be set: a value set holds until the source changes again.",
+            &["<T>(fn: () => T, options?: SignalOptions<T>): Signal<T>"],
         ),
     ),
     (
@@ -215,6 +227,16 @@ const NSH: &[Item] = &[
             "Its children, or `fallback` once something under them threw (a component's body, a\nbinding, an effect, a listener): what failed goes, and `fallback(error, reset)` shows the\nthrown value; `reset()` renders the children again. A function fallback is always\ncalled so; an element is shown as is. What throws in the fallback goes to\nthe boundary above.",
             &[
                 "(props: { fallback: JSX.Element | ((error: unknown, reset: () => void) => JSX.Element); children?: JSX.Element }): JSX.Element",
+            ],
+        ),
+    ),
+    (
+        "Loading",
+        Export::Function(dom::loading, 1),
+        Ts::function(
+            "Its children, or `fallback` while a resource made under them loads its first value.\nThe children are built at once (their resources start loading) and shown once every\nfirst load ended (loaded or failed); loading again later keeps them shown. A resource\nwaits for the nearest `<Loading>` above it.",
+            &[
+                "(props: { fallback?: JSX.Element | (() => JSX.Element); children?: JSX.Element }): JSX.Element",
             ],
         ),
     ),
@@ -646,6 +668,10 @@ pub(crate) struct ChunkCodes {
     pub(crate) code: HashMap<String, ChunkCode>,
     /// Compiled (QuickJS has the modules).
     pub(crate) loaded: HashSet<String>,
+    /// Compiled module pointers owned by the context's loaded-module list,
+    /// populated by [`load`] so `compile_chunk_bytecode` can serialize chunks
+    /// that were already compiled transitively when another chunk imported them.
+    pub(crate) compiled_modules: HashMap<String, *mut qjs::JSModuleDef>,
 }
 
 impl ChunkCodes {
@@ -1027,6 +1053,50 @@ pub(crate) fn load_module<'js>(cx: &Ctx<'js>, name: &str) -> rquickjs::Result<Mo
     rquickjs::loader::Loader::load(&mut Loader, cx, name, None)
 }
 
+/// Returns a `Module` handle for chunk `id` if the loader already compiled it
+/// in this context (when another chunk imported it during `compile_chunk_bytecode`).
+pub(crate) fn compiled_chunk_module<'js>(cx: &Ctx<'js>, id: &str) -> Option<Module<'js>> {
+    let exists = cx.userdata::<ModuleTablePtr>().is_some_and(|table| {
+        // SAFETY: `install`'s owner keeps the table alive while compiling.
+        unsafe {
+            (&*table.0)
+                .chunks
+                .borrow()
+                .compiled_modules
+                .contains_key(id)
+        }
+    });
+    if !exists {
+        return None;
+    }
+    // SAFETY: `lookup_compiled_chunk` returns a non-null `JSModuleDef` owned
+    // by `cx`'s loaded-module list.
+    unsafe { Module::from_load_fn(cx.clone(), id, lookup_compiled_chunk) }.ok()
+}
+
+unsafe extern "C" fn lookup_compiled_chunk(
+    raw: *mut JsContext,
+    name: *const c_char,
+) -> *mut qjs::JSModuleDef {
+    // SAFETY: called by `Module::from_load_fn` while `raw` is locked; `name` is NUL-terminated.
+    let cx = unsafe { Ctx::from_raw(std::ptr::NonNull::new_unchecked(raw)) };
+    let Some(table) = cx.userdata::<ModuleTablePtr>().map(|table| table.0) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: `name` is NUL-terminated; `table` is kept alive by `install`'s owner.
+    let Ok(id) = unsafe { CStr::from_ptr(name) }.to_str() else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: `table` is alive for the duration of this context.
+    unsafe { &*table }
+        .chunks
+        .borrow()
+        .compiled_modules
+        .get(id)
+        .copied()
+        .unwrap_or(std::ptr::null_mut())
+}
+
 unsafe extern "C" fn load_native(
     raw: *mut JsContext,
     name: *const c_char,
@@ -1068,7 +1138,9 @@ unsafe extern "C" fn load(
         // requires.
         let m = unsafe { compile_chunk(cx, name, code) };
         if !m.is_null() {
-            table.chunks.borrow_mut().loaded.insert(id.to_owned());
+            let mut chunks = table.chunks.borrow_mut();
+            chunks.loaded.insert(id.to_owned());
+            chunks.compiled_modules.insert(id.to_owned(), m);
         }
         return m;
     }

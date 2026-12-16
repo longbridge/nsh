@@ -355,6 +355,28 @@ fn context_passes_to_what_is_made_under_its_owner() {
 }
 
 #[test]
+fn a_root_keeps_updating_after_its_parent_slot_is_reused() {
+    let value = signal(0);
+    let (parent, (root, ())) = with_root(Test, || with_root(Test, || ()));
+    dispose_owner(Test, parent);
+
+    let seen = Rc::new(Cell::new(0));
+    let output = seen.clone();
+    let effect = with_owner(Test, root, || render_effect(move || output.set(get(value))));
+    assert_eq!(
+        effect, parent,
+        "the effect must reuse the original parent slot"
+    );
+    // Looking up the root's parent must stop here, before following a cycle
+    // would hang the update below.
+    assert_eq!(graph().parent(root), NONE);
+
+    set(value, 42);
+    assert_eq!(seen.get(), 42);
+    dispose_owner(Test, root);
+}
+
+#[test]
 fn an_effect_that_keeps_writing_what_it_reads_runs_away() {
     let a = signal(0);
     render_effect(move || {
@@ -971,6 +993,44 @@ fn a_root_whose_owner_went_does_not_loop_through_its_reused_slot() {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     panic!("runTop looped through the root's stale owner");
+}
+
+/// A root whose owner sat in the last slot: `compact` pops the slot, and a
+/// write that reruns a computation under the root must not index past the
+/// end while walking owners (#6012).
+#[test]
+fn a_root_whose_owner_was_compacted_away_still_runs() {
+    let tick = signal(0);
+    // Two low free slots, for the root and the computation under it.
+    let low = [signal(0), signal(0)];
+    // The owner takes the last slot.
+    let owner = render_effect(|| {});
+    for id in low {
+        if let Some(held) = graph().drop_handle(id) {
+            held.free(Test);
+        }
+    }
+    let mut root = NONE;
+    with_owner(Test, owner, || {
+        root = with_root(Test, || ()).0;
+    });
+    let runs = Rc::new(std::cell::Cell::new(0));
+    let counted = runs.clone();
+    with_owner(Test, root, || {
+        render_effect(move || {
+            get(tick);
+            counted.set(counted.get() + 1);
+        })
+    });
+    assert!(root < owner);
+    dispose(Test, owner);
+    graph().compact();
+    assert!(
+        graph().slots().1 <= owner as usize,
+        "the owner's slot is gone"
+    );
+    set(tick, 1);
+    assert_eq!(runs.get(), 2);
 }
 
 /// A memo whose function fails, as an effect's: what reads it hears of the

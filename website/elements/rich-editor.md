@@ -562,7 +562,10 @@ editor.setDecorations("suggestions", [{ from: 5, to: 9, kind: "inline", attrs: {
 ```
 
 - `captureKeys(keys, handler)`: while `capturing` is true the editor consumes these keys and tells `handler` which
-  one was pressed, right after; the keyboard stays as quick as with no plugin.
+  one was pressed, right after; the keyboard stays as quick as with no plugin. A handler that returns `false` hands the key back
+  (ProseMirror's `handleKeyDown` returning `false`): the editor then moves the caret or deletes as if the key had not
+  been captured. The answer comes a JS turn later, so a hand-back is dropped when the document or selection changed
+  meanwhile (another key typed first).
 - `editor.setDecorations(key, decorations)`: inline attributes, node attributes and widgets the view draws over the
   document without changing it. They follow every change until set again.
 - `filterTransaction(hook)` and `appendTransaction(hook)` see the transactions the app's own calls make (`run`,
@@ -877,3 +880,13 @@ The commands, each a helper of `nsh/base`:
 Tables read from and write to HTML (`<table>` with `<th>` / `<td>`, `colspan`, `rowspan` and `data-colwidth`) and
 Markdown: a table with a header row whose cells are each one paragraph is a GFM pipe table, and any other table is
 written as its HTML, which reads back the same. In plain text a row is a line of its cells separated by tabs.
+
+## Accessibility
+
+Screen readers read the editor as a multi-line text box named by its `accessibilityLabel`, or by its `placeholder`
+when it has none, with the document as it shows: an inline node reads as the text it is drawn as (its `renderText`, so
+a mention reads `@Alice`), an inline image as its `alt`, a line break starts a new line, and each block of text, a
+paragraph, a heading or a list item, is a line of its own. The caret and the selection are reported as places in that
+text. What the editor draws in a line of text is read in that text alone, an inline node view's own elements too: its
+node's `renderText` says what it reads as. The controls the editor draws are reached on their own, a task item's
+checkbox and a `details` block's marker, named by its summary, with whether it is open, and so are block node views.

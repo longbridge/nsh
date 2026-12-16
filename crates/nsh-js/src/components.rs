@@ -1185,6 +1185,15 @@ fn render_component(
                 props,
             },
         );
+        // The core's presence record (Scope::has_listeners) must see TSX
+        // handlers too, not only Rust-parent registrations.
+        crate::dom::shared(cx)
+            .ops
+            .borrow_mut()
+            .push(nsh_core::Op::SetListened {
+                host: id,
+                listened: true,
+            });
         let mut cdata = [qjs::JS_NewFloat64(id as f64)];
         // SAFETY: the function keeps a dup of `cdata`; the owner takes it.
         let cleanup = unsafe {
@@ -1467,6 +1476,10 @@ unsafe extern "C" fn call_method(
     // SAFETY: QuickJS passes `argc` live arguments.
     let args = unsafe { crate::web::js::Args::new(argc, argv) };
     let make = method.call;
+    // What the running listener wrote reaches the component first: its
+    // props follow the app's signals through effects, which a listener's
+    // batch runs only at its end.
+    nsh_core::reactive::flush(crate::reactive::Js(cx));
     // A wrong argument's error names the component (`Stepper.setValue`).
     crate::classes::send(cx, this, args, method.promises(), |host| {
         make(host)
@@ -1769,6 +1782,14 @@ unsafe extern "C" fn forget_handled(
         .handled
         .borrow_mut()
         .remove(&(id as nsh_core::NodeId));
+    // Best effort from a cleanup: the op queue may be borrowed meanwhile,
+    // and a stale `true` only keeps the component reporting (the safe side).
+    if let Ok(mut ops) = crate::dom::shared(ctx).ops.try_borrow_mut() {
+        ops.push(nsh_core::Op::SetListened {
+            host: id as nsh_core::NodeId,
+            listened: false,
+        });
+    }
     UNDEFINED
 }
 

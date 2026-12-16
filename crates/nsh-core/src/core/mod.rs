@@ -2,6 +2,7 @@ mod canvas_render;
 mod classes;
 mod components;
 mod cull;
+mod drag;
 mod edge_pin;
 mod focus_ring;
 mod follow;
@@ -28,6 +29,7 @@ mod terminal_layout;
 #[cfg(test)]
 mod tests;
 mod touch;
+mod ui_scale;
 mod views;
 mod watch;
 mod web_evaluation;
@@ -40,7 +42,7 @@ const CANVAS_IMAGES: usize = 1024;
 /// capability that would grant it follows (`network`, `fs`).
 pub(crate) const SOURCE_NOT_GRANTED: &str = "the source is not granted by capabilities.";
 
-use std::{rc::Rc, sync::Arc};
+use std::{cmp::Reverse, collections::BinaryHeap, rc::Rc, sync::Arc};
 
 use taffy::{AvailableSpace, NodeId as LayoutId, Overflow, Position};
 
@@ -514,6 +516,54 @@ impl Default for ScrollState {
     }
 }
 
+/// The range one axis of a scroll view scrolls over, in the offsets platforms
+/// report: the zoomed content and its trailing inset, starting before the
+/// content by its leading inset. `None` content is not measured yet, so
+/// its end is unbounded.
+fn scroll_axis_range(
+    content: Option<Points>,
+    viewport: Points,
+    lead: Points,
+    trail: Points,
+    zoom: f32,
+) -> (f32, f32) {
+    let min = -lead.0;
+    let most = content.map_or(f32::INFINITY, |c| (c * zoom + trail - viewport).0);
+    (min, most.max(min))
+}
+
+/// Where `ScrollToEnd` scrolls `node`, keeping its cross-axis offset: the
+/// end of its zoomed content and trailing inset along its axis.
+fn scroll_end_offset(node: &Node) -> Option<(f32, f32)> {
+    let scroll = node.scroll.as_ref()?;
+    let content = scroll.content?;
+    let inset = scroll.behavior.content_inset;
+    let (lead, trail, viewport, content) = if scroll.horizontal {
+        (
+            inset.left,
+            inset.right,
+            node.frame.size.width,
+            content.width,
+        )
+    } else {
+        (
+            inset.top,
+            inset.bottom,
+            node.frame.size.height,
+            content.height,
+        )
+    };
+    if viewport.0.is_nan() {
+        return None;
+    }
+    let (_, end) = scroll_axis_range(Some(content), viewport, lead, trail, scroll.zoom);
+    Some(if scroll.horizontal {
+        (end, scroll.offset.1)
+    } else {
+        (scroll.offset.0, end)
+    })
+}
+
 #[derive(Debug, Default)]
 struct InputState {
     value: String,
@@ -533,6 +583,11 @@ struct InputState {
     content: Option<Bounds<Points>>,
     /// Last size `onContentSizeChange` reported.
     content_size: Option<Size<Points>>,
+    /// That size was measured with a composition ([`InputState::composing`]):
+    /// the size of what the composition commits (or of what a cancel
+    /// leaves) is reported once it ends even when it is the same, as an
+    /// app may wait for the end of a composition to take it.
+    composed_size: bool,
     /// The input is measured with its placeholder (its value is empty).
     placeholder_measured: bool,
     /// The size of an empty line in the style of the measured placeholder,
@@ -843,6 +898,8 @@ struct Node {
     slot: Option<CellSlot>,
     /// Keeps pan listeners and values while their native gesture is disabled.
     pan_enabled: bool,
+    /// A drag source (`dragValue`): it listens to touches (`drag.rs`).
+    drag_source: bool,
     /// The native view exists.
     created: bool,
     /// Held back in a scroll view's content, out of its window: no native
@@ -858,7 +915,10 @@ struct Node {
     queued: bool,
     /// In `Core::pending_text`.
     text_queued: bool,
-    /// A list cell whose subtree was laid out again this commit.
+    /// A list cell whose views' frames the list emits when it places it
+    /// next: its subtree was laid out again, or it was hidden with a view
+    /// around it ([`Core::emit_frames_in`], or `Core::cull_frames_in` while
+    /// it waits to be made).
     relaid: bool,
     /// Where its layout root had the origin of the view around it (its
     /// containing block), unrounded, and the ratio frames were rounded to
@@ -1182,8 +1242,12 @@ impl Node {
         {
             events.set(EventKind::PressOutside, false);
         }
-        if self.overlay_watched != 0 {
+        if self.overlay_watched != 0 || self.drag_source {
             events.set(EventKind::Touch, true);
+        }
+        // The core raises a drag's events itself (`drag.rs`).
+        for e in drag::DRAG_EVENTS {
+            events.set(e, false);
         }
         if self.overlay_watched & overlay::watch::HOST != 0 {
             events.set(EventKind::PressOutside, true);
@@ -1197,6 +1261,18 @@ impl Node {
         if self.overlay_watched & overlay::watch::HINT != 0 {
             events.set(EventKind::MouseEnter, true);
             events.set(EventKind::MouseLeave, true);
+        }
+        // A list that follows its end listens to the scroll lifecycle
+        // itself (`ListState::scroll_lifecycle`), whether JS subscribed
+        // to these events or not.
+        if self
+            .list
+            .as_ref()
+            .is_some_and(|l| l.watches_scroll_ownership())
+        {
+            for event in list::SCROLL_OWNERSHIP_EVENTS {
+                events.set(event, true);
+            }
         }
         events
     }
@@ -1365,6 +1441,7 @@ impl Node {
             root: kind.is_root().then(Box::default),
             slot: None,
             pan_enabled: true,
+            drag_source: false,
             created: false,
             culled: false,
             placeholder: false,
@@ -1430,6 +1507,10 @@ struct TextContext<P> {
     near_screen: u32,
     /// Its size or layout waits for the resize to end.
     held: bool,
+    /// [`Self::prepared`] outlives its commit: the text was laid out at
+    /// another width, and the burst of width changes that did it has not
+    /// ended ([`Core::set_resizing`]).
+    kept: bool,
     /// In a scroll view's content far from its viewport, with no view yet
     /// (`cull.rs`): measured by an estimate, not typeset.
     deferred: bool,
@@ -1572,6 +1653,10 @@ struct LaidText {
     content: Bounds<Points>,
     layout: TextLayout,
     text: Arc<AttributedText>,
+    /// `(layout_hash, box_size)` when the layout is shareable: put back in
+    /// the measure cache when the text changes, as another slot may ask for
+    /// it in the same commit.
+    shared: Option<(u64, Size<Points>)>,
 }
 
 impl<P> TextContext<P> {
@@ -1587,6 +1672,7 @@ impl<P> TextContext<P> {
             no_ahead: false,
             near_screen: 0,
             held: false,
+            kept: false,
             deferred: false,
             estimated: false,
             min_content: None,
@@ -1706,6 +1792,17 @@ pub struct WorkCounts {
     pub style_cache_misses: u64,
     /// List cells handed out to bind (JS's and the components' lists).
     pub list_binds: u64,
+    /// Texts the text engine prepared for typesetting, in every place the
+    /// core prepares one: in a batch, to measure or lay out, to fit the
+    /// font, to sample a line's height, to break lines narrower, and the
+    /// empty text of a hidden block. A text showing a string it showed
+    /// before in the same box should not add one. A new text is prepared in
+    /// the batch even when its content has a layout kept in another box.
+    pub text_prepares: u64,
+    /// Final layouts of a text taken from the measure cache, where another
+    /// slot, or the same one earlier, laid out the same content in the
+    /// same box.
+    pub text_layout_shared: u64,
 }
 
 impl WorkCounts {
@@ -1728,6 +1825,10 @@ impl WorkCounts {
                 .style_cache_misses
                 .saturating_sub(earlier.style_cache_misses),
             list_binds: self.list_binds.saturating_sub(earlier.list_binds),
+            text_prepares: self.text_prepares.saturating_sub(earlier.text_prepares),
+            text_layout_shared: self
+                .text_layout_shared
+                .saturating_sub(earlier.text_layout_shared),
         }
     }
 }
@@ -1744,6 +1845,8 @@ impl std::ops::AddAssign for WorkCounts {
         self.style_cache_hits += other.style_cache_hits;
         self.style_cache_misses += other.style_cache_misses;
         self.list_binds += other.list_binds;
+        self.text_prepares += other.text_prepares;
+        self.text_layout_shared += other.text_layout_shared;
     }
 }
 
@@ -1841,7 +1944,9 @@ pub struct Core<M: TextEngine> {
     /// Text block or span -> the run it holds in [`Core::runs`].
     folded: rustc_hash::FxHashMap<Key, NodeId>,
     layout: LayoutTree<LeafContext<M::Prepared>>,
-    text_engine: Rc<M>,
+    /// The platform's text engine, typesetting at the UI scale
+    /// ([`Core::set_ui_scale`]).
+    text_engine: Rc<crate::text::UiScaled<M>>,
     /// The engine for [`crate::text::TextGeometry`] (`None` for an engine
     /// that is not `'static`).
     geometry_engine: Option<Rc<dyn crate::text::GeometryEngine>>,
@@ -2065,6 +2170,9 @@ pub struct Core<M: TextEngine> {
     /// The events for JS, in order (the platform's and the core's events,
     /// Rust components' events, calls' results).
     events: Vec<crate::element::JsEvent>,
+    /// Lists whose laid-out content size changed and need an
+    /// `onContentSizeChange` check at the end of the commit (reused buffer).
+    list_content_changed: Vec<NodeId>,
     /// Reused buffer of `(item index, cell)` for list updates.
     cells_scratch: Vec<(u32, Key)>,
     /// The list cells whose content waits for the app's render functions
@@ -2078,6 +2186,12 @@ pub struct Core<M: TextEngine> {
     reorder_batch: Option<ReorderBatch>,
     track_tree_order: bool,
     tree_order_changed: bool,
+    /// Tree order only once a `zIndex` restacks a view
+    /// ([`Core::set_tree_order_on_restack`]).
+    tree_order_on_restack: bool,
+    /// A view got a `zIndex` since tracking began: its native siblings'
+    /// order may differ from the tree's from then on.
+    z_restacked: bool,
     /// The tree changed: the shown overlays' places in the Tab order are
     /// found again ([`Core::order_overlays_for_tab`]).
     tab_places_stale: bool,
@@ -2154,10 +2268,9 @@ pub struct Core<M: TextEngine> {
     /// region's whole subtree was walked for each view inserted in it (an
     /// editor's highlighted rows: 1600 spans, 2500 views, 10 ms a commit).
     pointer_pending: Vec<Key>,
-    /// Views whose hit slop changed since the last round: the areas of the
-    /// views around them are worked out again after the layout
-    /// ([`Self::update_slop_overflow`]).
-    slop_moved: Vec<Key>,
+    /// Parents whose children's hit areas changed outside the frame walk.
+    /// Lowest subtree height first, with the id to detect a reused slot.
+    pending_overflow: BinaryHeap<Reverse<(u32, Key, NodeId)>>,
     /// The view with the keyboard focus, by key and id (keys are reused),
     /// as the platform reports it (`classes::focus_reported`).
     focus: Option<(Key, NodeId)>,
@@ -2249,6 +2362,11 @@ pub struct Core<M: TextEngine> {
     color_changed: Vec<(Key, NodeId)>,
     /// The user's preferred text size (1.0 is the default).
     font_scale: f32,
+    /// How much larger than the platform's points the surface is drawn
+    /// ([`Core::set_ui_scale`]; 1.0 is the default).
+    ui_scale: f32,
+    /// The animated lengths bound at the UI scale.
+    ui_scaled: ui_scale::UiScaleState,
     /// The font text is drawn with unless it sets its own: the tokens'
     /// `font-sans` (`None`: the system's), as a page's is Tailwind's
     /// `--font-sans`.
@@ -2362,6 +2480,8 @@ pub struct Core<M: TextEngine> {
     overlays: Vec<Key>,
     /// What the shown overlays listen to.
     overlay_state: overlay::Overlays,
+    /// Drag sources, drop destinations and the drag going on (`drag.rs`).
+    drag: drag::DragState,
 }
 
 impl<M: TextEngine + 'static> Core<M> {
@@ -2407,7 +2527,7 @@ impl<M: TextEngine> Core<M> {
             admitted_id_extent: slots.extent(),
             slots,
             layout,
-            text_engine: Rc::new(text_engine),
+            text_engine: Rc::new(crate::text::UiScaled::new(text_engine)),
             geometry_engine: None,
             geometries: Default::default(),
             measure_cache: MeasureCache::default(),
@@ -2518,6 +2638,7 @@ impl<M: TextEngine> Core<M> {
             paced_lists: Vec::new(),
             paced_scratch: Vec::new(),
             events: Vec::new(),
+            list_content_changed: Vec::new(),
             cells_scratch: Vec::new(),
             awaiting_renders: Vec::new(),
             root,
@@ -2526,6 +2647,8 @@ impl<M: TextEngine> Core<M> {
             reorder_batch: None,
             track_tree_order: false,
             tree_order_changed: false,
+            tree_order_on_restack: false,
+            z_restacked: false,
             tab_places_stale: false,
             key_ancestry_dirty: false,
             mount_projected: false,
@@ -2550,7 +2673,7 @@ impl<M: TextEngine> Core<M> {
             orientations_shown: 0,
             pointer_none_classes: 0,
             pointer_pending: Vec::new(),
-            slop_moved: Vec::new(),
+            pending_overflow: BinaryHeap::new(),
             focus: None,
             focus_chain: Vec::new(),
             focus_scratch: Vec::new(),
@@ -2577,6 +2700,8 @@ impl<M: TextEngine> Core<M> {
             ch_readers: 0,
             color_changed: Vec::new(),
             font_scale: 1.0,
+            ui_scale: 1.0,
+            ui_scaled: Default::default(),
             default_font: None,
             base_inherited,
             shared_passes: None,
@@ -2596,6 +2721,7 @@ impl<M: TextEngine> Core<M> {
             system_dark: false,
             overlays: Vec::new(),
             overlay_state: overlay::Overlays::default(),
+            drag: drag::DragState::default(),
         }
     }
 
@@ -3002,6 +3128,9 @@ impl<M: TextEngine> Core<M> {
     /// it keeps its height, and catches up in the commit after the end. A
     /// window's drag gets its frames from what the user sees; a long page
     /// has far more text than the screen shows.
+    ///
+    /// Ending one drops every text's typesetting state, what texts kept for
+    /// the next width included ([`Core::take_text_kept`]).
     pub fn set_resizing(&mut self, resizing: bool) {
         if resizing == self.measure_cache.resizing.is_some() {
             return;
@@ -3013,6 +3142,7 @@ impl<M: TextEngine> Core<M> {
         }
         self.measure_cache.resizing = None;
         self.measure_cache.clear_prepared();
+        self.measure_cache.kept.clear();
         let keys: Vec<(Key, LayoutId)> = self
             .nodes
             .iter()
@@ -3023,6 +3153,7 @@ impl<M: TextEngine> Core<M> {
                 continue;
             };
             cx.prepared = None;
+            cx.kept = false;
             if let Some(field) = &mut cx.field {
                 field.prepared = None;
             }
@@ -3033,6 +3164,46 @@ impl<M: TextEngine> Core<M> {
                 self.queue_text(key);
             }
         }
+    }
+
+    /// Whether a commit since the last call kept a text's typesetting state
+    /// past the commit: it laid the text out at another width than its last
+    /// layout, whatever changed it (the window, or the app itself, as a
+    /// sidebar's drag or an animated width does), so a burst of width
+    /// changes is under way. Each width of the burst then re-breaks the
+    /// text's lines from that state instead of typesetting it again.
+    ///
+    /// Whoever drives the core lets the state go once the widths settle
+    /// ([`Core::release_kept_text`]), or a long page's typesetting stays in
+    /// memory: only the end of a burst of resizes ([`Core::set_resizing`])
+    /// drops it otherwise. The engine lets it go a short quiet gap after the
+    /// last commit this returned true for; a core driven directly (a test, a
+    /// benchmark) keeps it until its driver does.
+    pub fn take_text_kept(&mut self) -> bool {
+        std::mem::take(&mut self.measure_cache.kept_by_commit)
+    }
+
+    /// Lets go of the typesetting state texts kept for a burst of width
+    /// changes ([`Core::take_text_kept`]). It changes no layout: a text laid
+    /// out at another width after it is typeset again. Meant for between
+    /// bursts of resizes, which keep every text's state until they end.
+    pub fn release_kept_text(&mut self) {
+        if self.measure_cache.kept.is_empty() {
+            return;
+        }
+        let mut kept = std::mem::take(&mut self.measure_cache.kept);
+        for layout in kept.drain(..) {
+            // Its node may be gone, and the id another text's since.
+            if let Some(LeafContext::Text(cx)) = self.layout.try_get_node_context_mut(layout)
+                && std::mem::take(&mut cx.kept)
+            {
+                cx.prepared = None;
+            }
+        }
+        if kept.capacity() > MeasureCache::<M::Prepared>::PREPARED_SCRATCH_CAP {
+            kept.shrink_to(MeasureCache::<M::Prepared>::PREPARED_SCRATCH_CAP);
+        }
+        self.measure_cache.kept = kept;
     }
 
     /// Marks the text within a screen's height of the screen, from where
@@ -3341,8 +3512,13 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// The platform zoomed scroll view `id` to `scale`.
+    /// The platform zoomed scroll view `id` to `scale`: positive and
+    /// finite, as a scale. Invalid reports are rejected.
     pub fn set_zoom(&mut self, id: NodeId, scale: f32) {
+        if !(scale.is_finite() && scale > 0.0) {
+            log::warn!("ignoring invalid zoom scale {scale} reported for {id}");
+            return;
+        }
         let Ok(key) = self.key(id) else { return };
         if let Some(scroll) = self.nodes[key as usize].scroll.as_mut() {
             scroll.zoom = scale;
@@ -3715,8 +3891,19 @@ impl<M: TextEngine> Core<M> {
         if input.composing.as_deref() == shown {
             return;
         }
+        // The size a composition ends with is reported again, even when
+        // its text measures as the composition did (no new layout).
+        let settle = shown.is_none() && input.composed_size;
         input.composing = shown.map(str::to_owned);
         self.measure_input(key);
+        let node = &self.nodes[key as usize];
+        if settle
+            && node.created
+            && let Some(layout) = node.layout
+        {
+            self.layout.mark_dirty(layout);
+            self.needs_layout = true;
+        }
     }
 
     /// Applies one op from JS.
@@ -3960,6 +4147,10 @@ impl<M: TextEngine> Core<M> {
                 }
                 result
             }
+            Op::SetListened { host, listened } => {
+                self.components.runtime.set_listened(host, listened);
+                Ok(())
+            }
             Op::Listen { id, event, enabled } => {
                 let key = self.key(id)?;
                 let node = &mut self.nodes[key as usize];
@@ -3970,6 +4161,25 @@ impl<M: TextEngine> Core<M> {
                 }
                 if event == EventKind::Layout && enabled && !before.contains(event) {
                     self.report_frame(key);
+                }
+                if event == EventKind::Drop && enabled != before.contains(event) {
+                    self.drop_listened(id, enabled);
+                }
+                if event == EventKind::ContentSizeChange {
+                    let node = &mut self.nodes[key as usize];
+                    if enabled && !before.contains(event) {
+                        if node.list.as_ref().and_then(|l| l.content_size).is_some() {
+                            let id = node.id;
+                            if !self.list_content_changed.contains(&id) {
+                                self.list_content_changed.push(id);
+                            }
+                        }
+                    } else if !enabled
+                        && before.contains(event)
+                        && let Some(list) = node.list.as_mut()
+                    {
+                        list.reported_content_size = None;
+                    }
                 }
                 let node = &self.nodes[key as usize];
                 let key_events = matches!(event, EventKind::KeyDown | EventKind::KeyUp);
@@ -4672,6 +4882,8 @@ impl<M: TextEngine> Core<M> {
             text_measures: self.measure_cache.measures,
             layout_cache_hits: self.layout.lookups.saturating_sub(self.layout.computed),
             text_cache_hits: self.measure_cache.hits,
+            text_prepares: self.measure_cache.prepares,
+            text_layout_shared: self.measure_cache.laid_shared,
             ..self.work
         }
     }
@@ -4745,6 +4957,9 @@ impl<M: TextEngine> Core<M> {
         if quit {
             self.commit_round();
         }
+        // Commands too can make culled views after layout.
+        self.flush_overflow();
+        self.flush_list_content_sizes();
         // Settle relations after late culling, list parking, or overlay unmounts.
         if !self.relators.is_empty() {
             self.sync_relations();
@@ -4774,7 +4989,9 @@ impl<M: TextEngine> Core<M> {
         {
             self.order_overlays_for_tab();
         }
-        if std::mem::take(&mut self.tree_order_changed) {
+        if std::mem::take(&mut self.tree_order_changed)
+            && (!self.tree_order_on_restack || self.z_restacked)
+        {
             let mut order = Vec::new();
             let mut pending = vec![self.root];
             let mut cells = Vec::new();
@@ -4816,6 +5033,7 @@ impl<M: TextEngine> Core<M> {
             None
         } else {
             self.batches += 1;
+            self.scale_mount();
             Some(MountBatch {
                 items: std::mem::take(&mut self.mount),
             })
@@ -4827,6 +5045,17 @@ impl<M: TextEngine> Core<M> {
     pub fn set_tree_order_tracking(&mut self, enabled: bool) {
         self.track_tree_order = enabled;
         self.tree_order_changed = enabled;
+        self.tree_order_on_restack = false;
+    }
+
+    /// [`Self::set_tree_order_tracking`] for a platform that keeps native
+    /// views in tree order unless a `zIndex` restacks one (its Tab follows
+    /// the native order): the order goes out only once a view has a
+    /// `zIndex`, so apps without one never pay for rebuilding it (#6276).
+    pub fn set_tree_order_on_restack(&mut self, enabled: bool) {
+        self.track_tree_order = enabled;
+        self.tree_order_changed = enabled;
+        self.tree_order_on_restack = enabled;
     }
 
     /// Mount the states views show as parts of a control
@@ -4976,9 +5205,6 @@ impl<M: TextEngine> Core<M> {
             self.sync_culled();
         }
         self.lap(Phase::Cull);
-        if !self.slop_moved.is_empty() {
-            self.update_slop_overflow();
-        }
         // Views that waited for the budget, once lists placed their cells
         // (`pace.rs`).
         if !self.pace.waiting.is_empty() {
@@ -5331,23 +5557,14 @@ impl<M: TextEngine> Core<M> {
             let id = node.id;
             match command {
                 Command::ScrollToEnd { animated } => {
-                    let Some(content) = node.scroll.as_ref().and_then(|s| s.content) else {
+                    let Some((x, y)) = scroll_end_offset(node) else {
                         continue;
                     };
-                    let horizontal = node.scroll.as_ref().is_some_and(|s| s.horizontal);
-                    let frame = node.frame;
-                    let (x, y) = if horizontal {
-                        (
-                            (content.width - frame.size.width).max(Points::ZERO),
-                            Points::ZERO,
-                        )
-                    } else {
-                        (
-                            Points::ZERO,
-                            (content.height - frame.size.height).max(Points::ZERO),
-                        )
+                    command = Command::ScrollTo {
+                        x: Points(x),
+                        y: Points(y),
+                        animated,
                     };
-                    command = Command::ScrollTo { x, y, animated };
                 }
                 Command::ScrollToIndex { .. } => continue,
                 _ => {}
@@ -7095,7 +7312,9 @@ impl<M: TextEngine> Core<M> {
             Arc::<[MenuItem]>::from(items)
         };
         match desktop {
-            DesktopCommand::SetMenu(Some(items)) | DesktopCommand::PopupMenu { items, .. } => {
+            DesktopCommand::SetMenu(Some(items))
+            | DesktopCommand::SetDockMenu(Some(items))
+            | DesktopCommand::PopupMenu { items, .. } => {
                 *items = checked(items, &mut check);
             }
             DesktopCommand::SetTray(Some(tray)) => {
@@ -8112,7 +8331,12 @@ impl<M: TextEngine> Core<M> {
                                 },
                             ));
                         }
-                        ScrollProp::EventThrottle(ms) => scroll.event_throttle_ms = ms.max(0.0),
+                        ScrollProp::EventThrottle(ms) => {
+                            // A throttle is a length of time: NaN, an
+                            // infinity and a negative one count as none.
+                            scroll.event_throttle_ms =
+                                if ms.is_finite() { ms.max(0.0) } else { 0.0 };
+                        }
                         ScrollProp::ContentOffset(offset) => {
                             // Where it starts: scrolled there after layout.
                             let id = node.id;
@@ -8215,7 +8439,11 @@ impl<M: TextEngine> Core<M> {
             }
             Prop::Inverted(inverted) => {
                 if let Some(list) = node.list.as_mut() {
+                    let watched = list.watches_scroll_ownership();
                     list.set_inverted(inverted);
+                    if watched != list.watches_scroll_ownership() {
+                        flags |= dirty::EVENTS;
+                    }
                     if list.parent {
                         self.warn_ignored(key);
                     }
@@ -8223,7 +8451,11 @@ impl<M: TextEngine> Core<M> {
             }
             Prop::FollowEnd(threshold, animated) => {
                 if let Some(list) = node.list.as_mut() {
+                    let watched = list.watches_scroll_ownership();
                     list.set_follow_end(threshold.map(|t| t.0), animated);
+                    if watched != list.watches_scroll_ownership() {
+                        flags |= dirty::EVENTS;
+                    }
                     if list.parent {
                         self.warn_ignored(key);
                     }
@@ -8231,7 +8463,11 @@ impl<M: TextEngine> Core<M> {
             }
             Prop::ListAlignment(alignment) => {
                 if let Some(list) = node.list.as_mut() {
+                    let watched = list.watches_scroll_ownership();
                     list.set_alignment(alignment);
+                    if watched != list.watches_scroll_ownership() {
+                        flags |= dirty::EVENTS;
+                    }
                     if list.parent {
                         self.warn_ignored(key);
                     }
@@ -8294,6 +8530,8 @@ impl<M: TextEngine> Core<M> {
                 {
                     list.rendered(key, index);
                 }
+                // A drag's destinations in it show another row now.
+                self.drag_cell_rebound(key);
             }
             Prop::PanValues(x, y) => {
                 // A gesture drives them: no bound on where they take a view.
@@ -8588,6 +8826,7 @@ impl<M: TextEngine> Core<M> {
                 return Ok(());
             }
             Prop::ProjectedData(data) => {
+                let data = self.with_drag_flags(key, data);
                 self.set_projected_data(key, data);
                 return Ok(());
             }
@@ -8897,6 +9136,10 @@ impl<M: TextEngine> Core<M> {
                 }
                 return Ok(());
             }
+            Prop::Overlay(crate::OverlayProp::DragPreview(mark)) => {
+                self.set_drag_preview_mark(key, mark);
+                return Ok(());
+            }
             Prop::Overlay(crate::OverlayProp::EscapeOnly(escape_only)) => {
                 if let Some(state) = self.overlay_mut(key)
                     && state.escape_only != escape_only
@@ -8933,7 +9176,8 @@ impl<M: TextEngine> Core<M> {
                     OverlayProp::Trigger(_)
                     | OverlayProp::PassSecondaryPress(_)
                     | OverlayProp::Closing(_)
-                    | OverlayProp::EscapeOnly(_) => {
+                    | OverlayProp::EscapeOnly(_)
+                    | OverlayProp::DragPreview(_) => {
                         unreachable!()
                     }
                 });
@@ -8949,6 +9193,19 @@ impl<M: TextEngine> Core<M> {
             }
             Prop::Tooltip(content) => {
                 self.set_tooltip(key, content);
+                return Ok(());
+            }
+            Prop::DragValue(value) => {
+                self.set_drag_value(key, value);
+                return Ok(());
+            }
+            Prop::DragPreview(content) => {
+                self.set_drag_preview(key, content);
+                return Ok(());
+            }
+            Prop::CanDrop(can_drop) => {
+                let id = node.id;
+                self.set_can_drop(id, can_drop);
                 return Ok(());
             }
             Prop::HeaderSlot(slot) => {
@@ -9218,7 +9475,7 @@ impl<M: TextEngine> Core<M> {
             self.mark(key, flags);
         }
         if slop_moved {
-            self.slop_moved.push(key);
+            self.queue_parent_overflow(key);
         }
         if rebuild_span {
             self.mark_text_block(key);
@@ -9981,6 +10238,13 @@ impl<M: TextEngine> Core<M> {
                 }
             }
         }
+        let mut keys = self.components.executor.keys.borrow_mut();
+        if keys.has_tracked_hosts()
+            && (!self.nodes[child as usize].children.is_empty()
+                || keys.tracks_host(self.nodes[child as usize].id))
+        {
+            keys.tree_changed = true;
+        }
         Ok(())
     }
 
@@ -9988,6 +10252,13 @@ impl<M: TextEngine> Core<M> {
     fn detach(&mut self, key: Key) {
         self.input_bar_moves(key);
         self.unlink(key, true);
+        let mut keys = self.components.executor.keys.borrow_mut();
+        if keys.has_tracked_hosts()
+            && (!self.nodes[key as usize].children.is_empty()
+                || keys.tracks_host(self.nodes[key as usize].id))
+        {
+            keys.tree_changed = true;
+        }
     }
 
     /// A multiline input with a built-in bar beside it leaves its place:
@@ -10331,6 +10602,10 @@ impl<M: TextEngine> Core<M> {
         // What the core made for its `tooltip` goes first, out of it.
         if !self.overlay_state.tooltips.is_empty() {
             self.tooltip_released(id);
+        }
+        // So does its drag preview; a drag of it ends.
+        if !self.drag.is_idle() || self.nodes[key as usize].events.contains(EventKind::Drop) {
+            self.drag_released(id);
         }
         // So does its built-in bar.
         if self.nodes[key as usize].bar().is_some() {
@@ -10796,6 +11071,23 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Whether node `key` or a view around it is disabled.
+    fn disabled_in_tree(&self, mut key: Key) -> bool {
+        while key != NO_KEY {
+            let node = &self.nodes[key as usize];
+            if node.states & crate::tailwind::state::DISABLED != 0 {
+                return true;
+            }
+            // A modal is a focus scope of its own: what disables the view
+            // it came from does not disable its controls.
+            if node.kind == Kind::Modal {
+                break;
+            }
+            key = node.parent;
+        }
+        false
+    }
+
     /// The first view under modal `key` (depth first) the keyboard focus
     /// can go to: an enabled input, or an enabled view that takes presses
     /// or is `focusable`, with no disabled view around it. Not in a hidden
@@ -10803,15 +11095,19 @@ impl<M: TextEngine> Core<M> {
     /// all). An overlay shown in this modal's own root view counts where
     /// the app put it, as in the Tab order: a dialog may draw its panel in
     /// one.
-    /// `Err` when an input under it focuses itself (`autoFocus`).
+    /// `Err` when an input under it that can take the focus focuses itself
+    /// (`autoFocus`). Inline text spans are no target: they have no native
+    /// view of their own, as in [`Self::tab_neighbor`].
     fn first_control(&self, key: Key) -> Result<Option<NodeId>, ()> {
-        let host = self.nodes[key as usize].id;
+        let modal = &self.nodes[key as usize];
+        let host = modal.id;
+        let modal_disabled = modal.states & crate::tailwind::state::DISABLED != 0;
         let mut found = None;
-        let mut stack: Vec<(Key, bool)> = self.nodes[key as usize]
+        let mut stack: Vec<(Key, bool)> = modal
             .children
             .iter()
             .rev()
-            .map(|&c| (c, false))
+            .map(|&c| (c, modal_disabled))
             .collect();
         while let Some((k, ancestor_disabled)) = stack.pop() {
             let node = &self.nodes[k as usize];
@@ -10826,14 +11122,16 @@ impl<M: TextEngine> Core<M> {
             let disabled = ancestor_disabled || node.states & crate::tailwind::state::DISABLED != 0;
             let focusable = node.props.as_ref().and_then(|p| p.focusable);
             if let Some(input) = node.input.as_ref() {
-                if input.config.auto_focus {
+                let stop = !disabled && focusable != Some(false);
+                if input.config.auto_focus && stop {
                     return Err(());
                 }
-                if found.is_none() && !disabled && focusable != Some(false) {
+                if found.is_none() && stop {
                     found = Some(node.id);
                 }
             } else if found.is_none()
                 && !disabled
+                && !(node.inline && node.kind == Kind::Text)
                 && (focusable == Some(true)
                     || (focusable.is_none() && node.mounted_events().contains(EventKind::Press)))
             {
@@ -11214,6 +11512,16 @@ impl<M: TextEngine> Core<M> {
         }
         let ranked = node.stack_rank() != (0, false);
         let created = node.created;
+        if self.track_tree_order
+            && !self.z_restacked
+            && node.z_index != 0
+            && node.z_index != shared::LIFTED
+            && !node.decoration
+        {
+            // From now on the native order may differ from the tree's.
+            self.z_restacked = true;
+            self.tree_order_changed = true;
+        }
         if ranked {
             let children_len = self.nodes[parent as usize].children.len();
             let at_tail = hint_pos.is_some_and(|p| p + 1 == children_len)
@@ -11288,6 +11596,9 @@ impl<M: TextEngine> Core<M> {
         }
         let parent_id = p.id;
         let before = self.native_before(parent, key);
+        // Paint order changes, the tree's does not: a backend that takes Tab
+        // in its native order needs the tree's again to correct it (#6276).
+        self.tree_order_changed |= self.track_tree_order;
         self.mount.push(MountItem::Insert {
             parent: parent_id,
             child: id,
@@ -11446,6 +11757,11 @@ impl<M: TextEngine> Core<M> {
                 self.adjust_reclaim_ancestors(parent, u, n);
             }
             self.reclaim_epoch = self.reclaim_epoch.wrapping_add(1);
+        }
+        // The frame walk skipped this child when it measured its parent's
+        // hit area. It may never walk that parent again.
+        if self.nodes[key as usize].culled {
+            self.queue_parent_overflow(key);
         }
         let node = &mut self.nodes[key as usize];
         // The frame it was given while culled, its view's first.
@@ -11673,7 +11989,7 @@ impl<M: TextEngine> Core<M> {
         {
             flags |= dirty::VIEW;
         }
-        if !node.events.is_empty() {
+        if !node.mounted_events().is_empty() {
             flags |= dirty::EVENTS;
         }
         if kind == Kind::Text {
@@ -12121,6 +12437,16 @@ impl<M: TextEngine> Core<M> {
             if let Some(input) = &node.input {
                 if flags & dirty::INPUT != 0 {
                     let mut config = input.config.clone();
+                    // `autoFocus` is the one shot of a field that can take
+                    // the keyboard focus as it appears. One disabled or
+                    // kept out of that order cannot take it, whether the
+                    // focus would be its own or a dialog's first control's.
+                    if config.auto_focus
+                        && (node.props.as_ref().and_then(|p| p.focusable) == Some(false)
+                            || self.disabled_in_tree(key))
+                    {
+                        config.auto_focus = false;
+                    }
                     config.accessory = config
                         .accessory_id
                         .as_deref()
@@ -12219,10 +12545,15 @@ impl<M: TextEngine> Core<M> {
         };
         let node = &mut self.nodes[key as usize];
         let input = node.input.as_mut().expect("input state");
-        if input.content_size == Some(size) {
+        // A size measured with a composition does not stand for the one
+        // measured once it ended ([`InputState::composed_size`]); what a
+        // commit shows before the composition ends is the value already.
+        let composing = input.composing.as_ref().is_some_and(|c| *c != input.value);
+        if input.content_size == Some(size) && (composing || !input.composed_size) {
             return;
         }
         input.content_size = Some(size);
+        input.composed_size = composing;
         let id = node.id;
         self.events.push(crate::element::JsEvent::Event(
             id,
@@ -12709,8 +13040,10 @@ impl<M: TextEngine> Core<M> {
             return true;
         }
         cx.metadata_changed = false;
+        let can_overflow = cx.text.no_wrap || text.no_wrap;
         let same_layout =
             cx.text.layout_eq(&text) && cx.alignments == alignments && cx.options == options;
+        let old_options = cx.options;
         cx.alignments = alignments;
         cx.options = options;
         cx.text = Arc::new(text);
@@ -12718,7 +13051,18 @@ impl<M: TextEngine> Core<M> {
         // them from the text, above): rebuild it.
         cx.prepared = None;
         cx.min_content = None;
-        cx.laid_out = None;
+        // The layout going out may be what another slot asks for in this
+        // commit (rows moving by one): it is kept below, newest, with its
+        // size, under the hash it was made for.
+        let outgoing = match cx.laid_out.take() {
+            Some(LaidText {
+                layout,
+                text,
+                shared: Some((hash, box_size)),
+                ..
+            }) => Some((hash, box_size, text, layout, cx.cache)),
+            _ => None,
+        };
         if let Some(p) = &mut cx.pretty {
             p.reset();
         }
@@ -12734,14 +13078,22 @@ impl<M: TextEngine> Core<M> {
             let attachments =
                 !cx.alignments.is_empty() || !self.nodes[key as usize].rare().attached.is_empty();
             let measure = leaf_measure(&self.text_engine, &mut self.measure_cache);
-            // A text sized by its style never resizes its box: no need to
-            // typeset it to know.
+            // A text sized by its style never resizes its box, unless
+            // `no_wrap` changes (or stays set) and alters its scrollable
+            // overflow past the box.
             if attachments
-                || !(self.layout.sized_by_style(layout)
+                || !((!can_overflow && self.layout.sized_by_style(layout))
                     || self.layout.measures_as_before(layout, measure))
             {
                 self.layout.mark_dirty(layout);
                 self.needs_layout = true;
+            }
+        }
+        if let Some((hash, box_size, text, layout, measured)) = outgoing {
+            self.measure_cache
+                .insert_laid(hash, box_size, &text, &old_options, layout);
+            if let Some((max_width, size)) = measured {
+                self.measure_cache.insert(hash, max_width.map(Points), size);
             }
         }
         true
@@ -14234,6 +14586,13 @@ impl<M: TextEngine> Core<M> {
     #[inline]
     fn queue_text(&mut self, key: Key) {
         let node = &mut self.nodes[key as usize];
+        // Only text blocks mount as text. An input shares their measuring
+        // (`leaf_context`), so a resize may hold and release one too, but
+        // its platform view draws its own value: a text layer would paint
+        // it twice (#5971).
+        if node.kind != Kind::Text {
+            return;
+        }
         if !node.text_queued {
             node.text_queued = true;
             self.pending_text.push(key);
@@ -14300,6 +14659,14 @@ impl<M: TextEngine> Core<M> {
             let Some(LeafContext::Text(cx)) = self.layout.get_node_context_mut(layout) else {
                 continue;
             };
+            // The width its text was last laid out at. Out of the layout
+            // (`display: none`, below) it was laid out at none: shown again,
+            // it takes a width, which continues no burst of widths.
+            let last_width = cx
+                .laid_out
+                .as_ref()
+                .filter(|l| Arc::ptr_eq(&l.text, &cx.text) && l.content != Bounds::default())
+                .map(|l| l.content.size.width);
             'text: {
                 let no_wrap = cx.text.no_wrap;
                 let typeset = |rounded: Points| match measured_width {
@@ -14323,12 +14690,14 @@ impl<M: TextEngine> Core<M> {
                     if matches!(&cx.laid_out, Some(l) if l.content == content) {
                         break 'text;
                     }
+                    cache.prepares += 1;
                     let layout =
                         engine.layout(&engine.prepare(&AttributedText::default()), content.size);
                     cx.laid_out = Some(LaidText {
                         content,
                         layout: layout.clone(),
                         text: cx.text.clone(),
+                        shared: None,
                     });
                     cx.metadata_changed = false;
                     self.mount.push(MountItem::Text {
@@ -14392,6 +14761,7 @@ impl<M: TextEngine> Core<M> {
                     if matches!(&cx.laid_out, Some(l) if l.content == content) {
                         break 'text;
                     }
+                    let trials = std::cell::Cell::new(0);
                     let text = Arc::new(fitted(
                         engine,
                         &cx.text,
@@ -14399,7 +14769,9 @@ impl<M: TextEngine> Core<M> {
                         &cx.options,
                         size,
                         min,
+                        &trials,
                     ));
+                    cache.prepares += trials.get() + 1;
                     let prepared = engine.prepare_with(&text, &cx.alignments, &cx.options);
                     let text_layout = engine.layout(&prepared, size);
                     commit_text(
@@ -14416,6 +14788,7 @@ impl<M: TextEngine> Core<M> {
                         text,
                         text_layout,
                         report_lines,
+                        None,
                     );
                     break 'text;
                 }
@@ -14438,6 +14811,7 @@ impl<M: TextEngine> Core<M> {
                     let mut clamped = (*cx.text).clone();
                     clamped.max_lines = lines;
                     let text = Arc::new(clamped);
+                    cache.prepares += 1;
                     let prepared = engine.prepare_with(&text, &cx.alignments, &cx.options);
                     let text_layout =
                         engine.layout(&prepared, Size::new(typeset(size.width), size.height));
@@ -14455,23 +14829,52 @@ impl<M: TextEngine> Core<M> {
                         text,
                         text_layout,
                         report_lines,
+                        None,
                     );
                     break 'text;
                 }
-                // Its lines are reported only when they were typeset again: a
-                // layout kept from before was reported when it was made.
-                let (text_layout, typeset_again) = match &cx.laid_out {
+                // Its lines are reported when they are new to this text: a
+                // layout kept from before was reported when it was made, and a
+                // layout shared with another text is new to this one.
+                let (text_layout, typeset_again, shared_key) = match &cx.laid_out {
                     Some(l) if l.content == content => break 'text,
                     // Only moved (padding, vertical alignment): the same layout.
-                    Some(l) if l.content.size == size => (l.layout.clone(), false),
+                    Some(l) if l.content.size == size => (l.layout.clone(), false, l.shared),
                     // Another width with the same lines in the same places: what
                     // a window's resize does to most text, typeset for nothing.
-                    Some(l) if keeps_lines(cx, l, size) => (l.layout.clone(), false),
+                    Some(l) if keeps_lines(cx, l, size) => (l.layout.clone(), false, l.shared),
                     _ => {
-                        let prepared = prepared_of(engine, cache, cx);
-                        let layout =
-                            engine.layout(&prepared, Size::new(typeset(size.width), size.height));
-                        (layout, true)
+                        // A box another text of the same content laid out
+                        // before shows the same layout (`shares_layout`).
+                        let box_size = Size::new(typeset(size.width), size.height);
+                        let shareable = shares_layout(engine, cache, cx);
+                        let shared = shareable
+                            .then(|| {
+                                cache.laid_out(cx.layout_hash, box_size, &cx.text, &cx.options)
+                            })
+                            .flatten();
+                        let layout = match shared {
+                            Some(layout) => layout,
+                            None => {
+                                let prepared = prepared_of(engine, cache, cx);
+                                let layout = engine.layout(&prepared, box_size);
+                                if shareable {
+                                    cache.insert_laid(
+                                        cx.layout_hash,
+                                        box_size,
+                                        &cx.text,
+                                        &cx.options,
+                                        layout.clone(),
+                                    );
+                                }
+                                layout
+                            }
+                        };
+                        (
+                            layout,
+                            true,
+                            shareable.then_some((cx.layout_hash, box_size)),
+                        )
                     }
                 };
                 let text = cx.text.clone();
@@ -14489,14 +14892,31 @@ impl<M: TextEngine> Core<M> {
                     text,
                     text_layout,
                     report_lines && typeset_again,
+                    shared_key,
                 );
             }
             // Release the platform typesetting state (CTFramesetter, PangoLayout,
             // IDWriteTextLayout) once final layout is produced. Live window
             // resizes keep it until `set_resizing(false)` to avoid re-preparing
-            // near-screen text on every drag frame.
+            // near-screen text on every drag frame. So does a text laid out at
+            // another width, whatever changed it: the next width of the burst
+            // re-breaks its lines from that state (`take_text_kept`).
             if cache.resizing.is_none() {
-                cx.prepared = None;
+                let reflowed = !hidden
+                    && cx.prepared.is_some()
+                    && last_width.is_some_and(|width| {
+                        cx.laid_out
+                            .as_ref()
+                            .is_some_and(|l| l.content.size.width != width)
+                    });
+                if reflowed {
+                    cache.kept_by_commit = true;
+                    if !std::mem::replace(&mut cx.kept, true) {
+                        cache.kept.push(layout);
+                    }
+                } else if !cx.kept {
+                    cx.prepared = None;
+                }
             }
         }
         pending.clear();
@@ -14508,7 +14928,9 @@ impl<M: TextEngine> Core<M> {
         {
             let mut prepared = std::mem::take(&mut self.measure_cache.prepared_layouts);
             for layout in prepared.drain(..) {
-                if let Some(LeafContext::Text(cx)) = self.layout.try_get_node_context_mut(layout) {
+                if let Some(LeafContext::Text(cx)) = self.layout.try_get_node_context_mut(layout)
+                    && !cx.kept
+                {
                     cx.prepared = None;
                 }
             }
@@ -14658,6 +15080,13 @@ impl<M: TextEngine> Core<M> {
                 self.laid_follower(key, None, false, (0.0, 0.0));
             }
             self.set_frame(key, Bounds::default());
+            // A cell's views get their frames back when its list places it
+            // again (`Core::update_list`), which emits them only for a
+            // `relaid` cell: a clean cell whose list keeps its cross size
+            // while hidden (a box of a fixed width) can skip layout.
+            if self.nodes[key as usize].kind == Kind::Cell {
+                self.nodes[key as usize].relaid = true;
+            }
             // An input's field would still show at its former content box
             // where a platform does not clip a view's children (a browser),
             // so it gets none either.
@@ -14936,6 +15365,115 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Records list `key`'s laid-out content `size` and queues an
+    /// `onContentSizeChange` check when a listener is attached.
+    fn note_list_content_size(&mut self, key: Key, size: Size<Points>) {
+        if size.width.0.is_nan() || size.height.0.is_nan() {
+            return;
+        }
+        let node = &mut self.nodes[key as usize];
+        let Some(list) = node.list.as_mut() else {
+            return;
+        };
+        if list.content_size == Some(size) {
+            return;
+        }
+        list.content_size = Some(size);
+        if node.events.contains(EventKind::ContentSizeChange) {
+            let id = node.id;
+            if !self.list_content_changed.contains(&id) {
+                self.list_content_changed.push(id);
+            }
+        }
+    }
+
+    /// Whether list `key` (`id`) or a nested `viewport="parent"` list whose
+    /// spacer contributes to `key`'s layout still has visible cells waiting
+    /// for JS binds (`self.list_binds`) or JS render-slot holders
+    /// (`self.awaiting_renders`) before their real heights can be measured.
+    fn list_has_pending_rows(&self, key: Key, id: NodeId) -> bool {
+        let affects = |list_key: Key| -> bool {
+            if list_key == key {
+                return true;
+            }
+            if !self.nodes[list_key as usize]
+                .list
+                .as_ref()
+                .is_some_and(|l| l.parent)
+            {
+                return false;
+            }
+            let mut cur = self.nodes[list_key as usize].parent;
+            while cur != NO_KEY {
+                if cur == key {
+                    return true;
+                }
+                let node = &self.nodes[cur as usize];
+                if node.kind == Kind::Scroll
+                    || node.list.as_ref().is_some_and(|l| !l.parent)
+                    || node.kind.is_root()
+                {
+                    return false;
+                }
+                cur = node.parent;
+            }
+            false
+        };
+        self.list_binds
+            .iter()
+            .any(|b| b.list == id || self.key(b.list).is_ok_and(affects))
+            || self.awaiting_renders.iter().any(|&cell| {
+                let parent = self.nodes[cell as usize].parent;
+                parent != NO_KEY && affects(parent)
+            })
+    }
+
+    /// Emits at most one `onContentSizeChange` per list whose laid-out content
+    /// size changed in this commit. Lists with immediate cell binds
+    /// (`self.list_binds`) or unfilled render-slot cells
+    /// (`self.awaiting_renders`) wait for the round that measures those rows
+    /// instead of reporting transient estimates.
+    fn flush_list_content_sizes(&mut self) {
+        if self.list_content_changed.is_empty() {
+            return;
+        }
+        let mut pending = std::mem::take(&mut self.list_content_changed);
+        let mut write = 0;
+        for read in 0..pending.len() {
+            let id = pending[read];
+            let Ok(key) = self.key(id) else {
+                continue;
+            };
+            let node = &self.nodes[key as usize];
+            if !node.events.contains(EventKind::ContentSizeChange) || node.list.is_none() {
+                continue;
+            }
+            if self.list_has_pending_rows(key, id) {
+                pending[write] = id;
+                write += 1;
+                continue;
+            }
+            let Some(size) = node.list.as_ref().and_then(|l| l.content_size) else {
+                continue;
+            };
+            let list = self.nodes[key as usize].list.as_mut().expect("list state");
+            if list.reported_content_size == Some(size) {
+                continue;
+            }
+            list.reported_content_size = Some(size);
+            self.events.push(crate::element::JsEvent::Event(
+                id,
+                EventKind::ContentSizeChange,
+                EventPayload::Map(vec![
+                    ("width", PayloadValue::Number(size.width.0 as f64)),
+                    ("height", PayloadValue::Number(size.height.0 as f64)),
+                ]),
+            ));
+        }
+        pending.truncate(write);
+        self.list_content_changed = pending;
+    }
+
     fn set_scroll_content(&mut self, key: Key, size: Size<Points>) {
         let node = &mut self.nodes[key as usize];
         let (id, rtl, kind, viewport) = (node.id, node.rtl, node.kind, node.frame.size.width.0);
@@ -15207,7 +15745,7 @@ impl<M: TextEngine> Core<M> {
         ready.extend(
             list.slots
                 .iter()
-                .filter_map(|s| s.ready().map(|i| (i, s.cell))),
+                .filter_map(|s| list.item_to_measure(s).map(|i| (i, s.cell))),
         );
         let extras = list.extras;
         // An inverted list that loads at its start keeps its rows in
@@ -15361,6 +15899,9 @@ impl<M: TextEngine> Core<M> {
                 Command::ScrollTo { animated, .. } => (None, animated),
                 _ => continue,
             };
+            // `scrollToEnd` takes the scroll back even mid-drag;
+            // `scrollTo` / `scrollToIndex` only end a settling release.
+            list.command_scrolled(pin == Some(PinTarget::End));
             let offset = match (pin, &*command) {
                 (Some(pin), _) => list.target_offset(pin),
                 (None, &Command::ScrollTo { x, y, .. }) => {
@@ -15482,7 +16023,7 @@ impl<M: TextEngine> Core<M> {
 
         // Position cells that show their item (the window may have
         // changed which ones). Descendant frames only change when the
-        // cell was laid out again.
+        // cell was laid out again or hidden (`relaid`).
         let list = self.nodes[key as usize].list.as_ref().expect("list");
         let sticky = list.sticky_enabled();
         ready.clear();
@@ -15508,17 +16049,43 @@ impl<M: TextEngine> Core<M> {
         let list = self.nodes[key as usize].list.as_ref().expect("list");
         let content_len = list.content_len();
         let blocks = list.blocks();
+        let inverted_shifted = list.inverted
+            && list.content_size.is_some_and(|c| {
+                let prev = if horizontal { c.width.0 } else { c.height.0 };
+                prev != content_len
+            });
         // Cells left without an item, or not showing theirs yet (a paced
         // bind, or one the frame's rounds did not reach), still show their
         // last one. Those in the render window (the data changed, the list
         // jumped) would show through: move them out of sight. They, the ones
-        // never placed and, once the items changed, all of them are hidden
-        // until placed again ([`Core::set_spare`]); the few the window leaves
-        // behind while scrolling are out of sight already and soon reused,
-        // so they stay drawn, but screen readers skip them: they would read
-        // rows out of the window, by frames rows measured since may have
-        // passed ([`Core::set_left_behind`]).
+        // never placed, any cell laid out again while unbound (the list
+        // resized across its cross axis, or styles/clipping/children changed
+        // inside it while its mounted frame stayed stale), any unbound cell
+        // overlapping the folded overscan where bound cells are placed, any
+        // left-behind cell in an inverted list whose content length changed
+        // (shifting every inverted coordinate below a resized row) and, once
+        // the items changed, all of them are hidden until placed again
+        // ([`Core::set_spare`]); the few the window leaves behind untouched
+        // while scrolling are out of sight already and soon reused, so they
+        // stay drawn, but screen readers skip them: they would read rows out
+        // of the window, by frames rows measured since may have passed
+        // ([`Core::set_left_behind`]).
         let (window_start, window_end) = list.render_window();
+        let (raw_bound_start, raw_bound_end) = list.bound_window();
+        let (mut bound_start, mut bound_end) = (raw_bound_start, raw_bound_end);
+        for &(index, cell) in &ready {
+            let Some(cell_layout) = self.nodes.get(cell as usize).and_then(|c| c.layout) else {
+                continue;
+            };
+            let cell_main = main_of(self.rounded_layout(cell_layout).size);
+            let main_at =
+                list.to_content(list.item_at(index), list.row_extent(index).max(cell_main));
+            let cell_end = main_at + cell_main;
+            if cell_end > raw_bound_start && main_at < raw_bound_end {
+                bound_start = bound_start.min(main_at);
+                bound_end = bound_end.max(cell_end);
+            }
+        }
         let motion = outer.is_none() && self.list_motion.active();
         if motion {
             let cells: Vec<Key> = list
@@ -15559,7 +16126,11 @@ impl<M: TextEngine> Core<M> {
                 (frame.origin.y.0 - inset.0, frame.size.height.0)
             };
             if start + size <= window_start || start >= window_end {
-                if changed {
+                if changed
+                    || self.nodes[cell as usize].relaid
+                    || inverted_shifted
+                    || (start + size > bound_start && start < bound_end)
+                {
                     self.set_spare(cell, true);
                 } else {
                     self.set_left_behind(cell, true);
@@ -15704,6 +16275,12 @@ impl<M: TextEngine> Core<M> {
             self.sticky_views.push(key);
         }
 
+        let content = if horizontal {
+            size_pt(content_len, cross)
+        } else {
+            size_pt(cross, content_len)
+        };
+        self.note_list_content_size(key, content);
         if let Some(o) = &outer {
             // The view around the list scrolls (the commit sends it at
             // its end; a scroll to an offset after the anchoring, which
@@ -15717,11 +16294,6 @@ impl<M: TextEngine> Core<M> {
             self.sync_spacer(key, false);
             return;
         }
-        let content = if horizontal {
-            size_pt(content_len, cross)
-        } else {
-            size_pt(cross, content_len)
-        };
         // Platforms clamp the offset to the content: grow the content
         // before scrolling, scroll before shrinking it.
         let old_len = self.nodes[key as usize]
@@ -16135,11 +16707,24 @@ fn image_size(
     h: Option<f32>,
     limits: &ImageLimits,
 ) -> taffy::Size<f32> {
-    let ratio = if natural.height > Points::ZERO {
-        natural.width / natural.height
-    } else {
-        1.0
-    };
+    if !(natural.width.0.is_finite()
+        && natural.height.0.is_finite()
+        && natural.width > Points::ZERO
+        && natural.height > Points::ZERO)
+    {
+        return taffy::Size {
+            width: w.unwrap_or(0.0),
+            height: h.unwrap_or(0.0),
+        };
+    }
+    // Finite extremes can still overflow or underflow their ratio.
+    let ratio = natural.width / natural.height;
+    if !(ratio.is_finite() && ratio > 0.0) {
+        return taffy::Size {
+            width: w.unwrap_or(0.0),
+            height: h.unwrap_or(0.0),
+        };
+    }
     let (width, height) = match (w, h) {
         (Some(w), None) => (w, limits.height(w / ratio)),
         (None, Some(h)) => (limits.width(h * ratio), h),
@@ -16180,6 +16765,22 @@ fn keep_geometry(
     }
 }
 
+/// Whether the final layout of `cx`'s text may be taken from, and given to,
+/// another text of the same content ([`MeasureCache::laid_out`]): plain text
+/// whose colors the platform draws from the text. Attachments, spacers and
+/// `text-pretty` are laid out per text, and a live resize shares nothing.
+fn shares_layout<M: TextEngine>(
+    engine: &M,
+    cache: &MeasureCache<M::Prepared>,
+    cx: &TextContext<M::Prepared>,
+) -> bool {
+    engine.draws_colors_from_text()
+        && cx.pretty.is_none()
+        && cx.spacers.is_empty()
+        && cx.text.attachments.is_empty()
+        && cache.resizing.is_none()
+}
+
 /// Commits text block `key`'s final layout `layout` of `text` in its
 /// `content` box: kept in its context as what it was laid out as, its
 /// lines reported to its `TextLayout` listener when `report`, its
@@ -16205,11 +16806,13 @@ fn commit_text<M: TextEngine>(
     text: Arc<AttributedText>,
     layout: TextLayout,
     report: bool,
+    shared: Option<(u64, Size<Points>)>,
 ) {
     cx.laid_out = Some(LaidText {
         content,
         layout: layout.clone(),
         text: text.clone(),
+        shared,
     });
     cx.metadata_changed = false;
     if report {
@@ -16294,7 +16897,7 @@ fn text_lines<M: TextEngine>(
 
 /// `text` with its fonts scaled down (to at least `min`) until it fits
 /// `size` within its line limit: the largest scale that fits, by
-/// bisection.
+/// bisection. Adds the texts it prepares to `prepares`.
 fn fitted<M: TextEngine>(
     engine: &M,
     text: &AttributedText,
@@ -16302,6 +16905,7 @@ fn fitted<M: TextEngine>(
     options: &crate::TextOptions,
     size: Size<Points>,
     min: f32,
+    prepares: &std::cell::Cell<u64>,
 ) -> AttributedText {
     let scaled = |scale: f32| {
         let mut t = text.clone();
@@ -16323,11 +16927,13 @@ fn fitted<M: TextEngine>(
             max_lines: 0,
             ..t.clone()
         };
+        prepares.set(prepares.get() + 1);
         let full = engine.measure(
             &engine.prepare_with(&all, alignments, options),
             Some(size.width),
         );
         let limited = if t.max_lines > 0 {
+            prepares.set(prepares.get() + 1);
             engine
                 .measure(
                     &engine.prepare_with(t, alignments, options),
@@ -16427,6 +17033,7 @@ fn line_height<M: TextEngine>(
         paragraph_strut: text.paragraph_strut,
         ..Default::default()
     };
+    cache.prepares += 1;
     let height = engine.measure(&engine.prepare(&one), None).height;
     cache.measures += 1;
     if let Some(started) = started {
@@ -16546,6 +17153,7 @@ fn min_content_width<M: TextEngine>(
             }
             let hash = part.layout_hash();
             let measured = cache.get(hash, None).unwrap_or_else(|| {
+                cache.prepares += 1;
                 let measured = engine.measure(&engine.prepare(&part), None);
                 cache.insert(hash, None, measured);
                 measured
@@ -16815,6 +17423,30 @@ fn measure_leaf_size<M: TextEngine>(
         inset
     };
     let image = matches!(cx, Some(LeafContext::Image(_)));
+    let bounded_text = matches!(
+        &cx,
+        Some(LeafContext::Text(cx))
+            if cx.field.is_none()
+                && !cx.text.no_wrap
+                && cx
+                    .text
+                    .attachments
+                    .iter()
+                    .all(|a| cx.spacers.contains(&a.index))
+    );
+    // In `PerformLayout` Taffy clears `known` in the measure callback to
+    // measure overflow, while `available` still holds the content box of an
+    // assigned width. Restore it for bounded wrapping text so it measures at
+    // its layout width instead of its longest word (content-sized grid items
+    // can still arrive in `PerformLayout` without an assigned width).
+    let assigned_width = bounded_text
+        && input.run_mode == taffy::RunMode::PerformLayout
+        && (input.known_dimensions.width.is_some()
+            || style
+                .size
+                .width
+                .maybe_resolve(input.parent_size.width, |_, _| 0.0)
+                .is_some());
     // An image with a natural size keeps its aspect ratio within its
     // minimum and maximum sizes, as CSS's replaced elements do: a 60 × 30
     // image with a 40 point maximum width is 40 × 20, not 40 × 30. Taffy
@@ -16851,10 +17483,6 @@ fn measure_leaf_size<M: TextEngine>(
         style,
         |_, _| 0.0,
         |known, available| {
-            let known = taffy::Size {
-                width: known.width.map(|w| (w - inset.width).max(0.0)),
-                height: known.height.map(|h| (h - inset.height).max(0.0)),
-            };
             // The space Taffy offers the content box is the space around
             // the box less its padding and border, negative where that
             // space is narrower than they are (a column squeezed while it
@@ -16864,6 +17492,14 @@ fn measure_leaf_size<M: TextEngine>(
             let available = taffy::Size {
                 width: available.width.map_definite_value(|w| w.max(0.0)),
                 height: available.height.map_definite_value(|h| h.max(0.0)),
+            };
+            let known = taffy::Size {
+                width: known.width.map(|w| (w - inset.width).max(0.0)).or_else(|| {
+                    assigned_width
+                        .then(|| available.width.into_option())
+                        .flatten()
+                }),
+                height: known.height.map(|h| (h - inset.height).max(0.0)),
             };
             if let Some(LeafContext::Image(Some(natural))) = cx {
                 return image_size(*natural, known.width, known.height, &image_limits);
@@ -16875,17 +17511,15 @@ fn measure_leaf_size<M: TextEngine>(
             measure_content(engine, cache, cx, known, available, max)
         },
     );
-    // An image is drawn inside its box whatever its fit (CSS's replaced
-    // elements have no scrollable overflow). Taffy lays a leaf out without
-    // the sizes its style gives it (`RunMode::PerformLayout`), so what was
-    // measured is the natural size: a 24 point icon in a 14 point box
-    // would give the scroll view around it 10 points to scroll.
-    if image {
-        let o = output.scrollable_overflow_rect;
-        let mut rect = o.rect();
-        rect.right = rect.right.min(output.size.width);
-        rect.bottom = rect.bottom.min(output.size.height);
-        output.scrollable_overflow_rect = taffy::ScrollableOverflow::new(rect, o.is_reversed());
+    // Images and wrapping text without inline views are drawn inside their
+    // box (only `no_wrap` text and inline views paint past it), so neither
+    // adds scrollable overflow beyond its own border box. Taffy propagates a
+    // leaf's border box independently and offsets `scrollable_overflow_rect`
+    // by `border`, so clearing it to `ZERO` avoids phantom overflow from
+    // `RunMode::PerformLayout` (including bordered fixed-height / `maxHeight`
+    // text and scaled images).
+    if image || bounded_text {
+        output.scrollable_overflow_rect = taffy::ScrollableOverflow::ZERO;
     }
     output
 }
@@ -17042,6 +17676,12 @@ fn fits_unbroken<M: TextEngine>(
 ) -> bool {
     let known = match cx.cache {
         Some((None, size)) => Some(size),
+        // Measured in a width already (a stretched label is measured in
+        // its box first) and on one line there: no word of it broke, so
+        // that is its size unbroken too, and it is not typeset again.
+        Some((Some(_), size)) if cx.text.max_lines == 0 && single_line(engine, cache, cx, size) => {
+            Some(size)
+        }
         _ => cache.get(cx.layout_hash, None),
     };
     let unbroken = match known {
@@ -17059,6 +17699,19 @@ fn fits_unbroken<M: TextEngine>(
         cache.insert(cx.layout_hash, typed, unbroken);
     }
     true
+}
+
+/// Whether `size`, a measure of `cx`'s text, holds a single line of it:
+/// lower than two of its lines ([`line_height`], typeset once a style
+/// and kept). A text in more than one style is not known to.
+fn single_line<M: TextEngine>(
+    engine: &M,
+    cache: &mut MeasureCache<M::Prepared>,
+    cx: &TextContext<M::Prepared>,
+    size: Size<Points>,
+) -> bool {
+    !cx.text.text.contains(['\n', '\r', '\u{2028}', '\u{2029}'])
+        && line_height(engine, cache, &cx.text).is_some_and(|line| size.height.0 < line.0 * 1.5)
 }
 
 /// Whether `text`'s estimated width ([`estimate_line`]) is at most
@@ -17253,8 +17906,12 @@ fn narrower_lines<M: TextEngine>(
             own = prepared_of(engine, cache, cx);
             &*own
         }
-        Some(p) => &*p.unclamped.get_or_insert_with(unclamped),
+        Some(p) => &*p.unclamped.get_or_insert_with(|| {
+            cache.prepares += 1;
+            unclamped()
+        }),
         None => {
+            cache.prepares += 1;
             local = unclamped();
             &local
         }
@@ -17530,11 +18187,12 @@ const PRESSES: [EventKind; 4] = [
 ];
 
 /// The events a `disabled` view does not mount ([`Node::mounted_events`]).
-const DISABLED_OFF: [EventKind; 8] = [
+const DISABLED_OFF: [EventKind; 9] = [
     EventKind::Press,
     EventKind::LongPress,
     EventKind::PressDown,
     EventKind::PressUp,
+    EventKind::AuxClick,
     EventKind::ContextMenu,
     EventKind::FileDragEnter,
     EventKind::FileDragLeave,

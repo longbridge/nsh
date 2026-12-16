@@ -233,3 +233,76 @@ test("signed wasm i32 handles and high-bit u32 IDs normalize to unsigned across 
   for (const h of [...reuse, objId]) values.release(h);
   assert.equal(values.retained, 0);
 });
+
+test("JSON FFI ops 53 and 54 round-trip values, enforce limits, and evaluate getters once", () => {
+  const memory = new WebAssembly.Memory({ initial: 4 });
+  const values = new Values();
+  const { value } = values.imports(() => memory);
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+
+  // Op 53: JSON.parse from Wasm memory (own "__proto__" key stays a data property)
+  const input = '{"a":1,"b":[true,null,"hi"],"__proto__":{"safe":true}}';
+  const inputBytes = enc.encode(input);
+  new Uint8Array(memory.buffer, 0, inputBytes.length).set(inputBytes);
+  const parsedId = value(53, 0, 0, inputBytes.length, 0);
+  const parsed = values.get(parsedId);
+  assert.equal(parsed.a, 1);
+  assert.deepEqual(parsed.b, [true, null, "hi"]);
+  assert.deepEqual(Object.getOwnPropertyDescriptor(parsed, "__proto__").value, { safe: true });
+  values.release(parsedId);
+
+  // Op 54: bounded JSON serialization with buffer-growth retry and single getter eval
+  let getterCalls = 0;
+  const payload = {
+    keep: "hello",
+    num: 42,
+    badNum: NaN,
+    big: 123n,
+    skipUndef: undefined,
+    skipFn: () => {},
+    skipSym: Symbol("x"),
+    arr: [undefined, () => {}, Symbol("y"), Infinity, 7],
+    get computed() {
+      getterCalls++;
+      return "x".repeat(600);
+    },
+  };
+  const h = values.put(payload);
+  const first = value(54, h, 0, 64, 1 << 20);
+  assert.ok(first < 0, "expected negative required length when buffer is too small");
+  const len = -first;
+  const written = value(54, h, 0, len, 1 << 20);
+  assert.equal(written, len);
+  assert.equal(getterCalls, 1);
+  const out = JSON.parse(dec.decode(new Uint8Array(memory.buffer, 0, written)));
+  assert.deepEqual(out, {
+    keep: "hello",
+    num: 42,
+    badNum: null,
+    big: null,
+    arr: [null, null, null, null, 7],
+    computed: "x".repeat(600),
+  });
+  values.release(h);
+
+  // Depth limit (> 64) throws RangeError
+  let deep = 1;
+  for (let i = 0; i < 65; i++) deep = [deep];
+  const deepId = values.put(deep);
+  assert.equal(value(54, deepId, 0, 4096, 1 << 20), 0xffffffff);
+  assert.ok(values.error instanceof RangeError);
+  values.error = null;
+  values.hasError = false;
+  values.release(deepId);
+
+  // Entry limit throws RangeError
+  const bigArr = values.put([1, 2, 3, 4, 5]);
+  assert.equal(value(54, bigArr, 0, 4096, 4), 0xffffffff);
+  assert.ok(values.error instanceof RangeError);
+  values.error = null;
+  values.hasError = false;
+  values.release(bigArr);
+
+  assert.equal(values.retained, 0);
+});

@@ -2,7 +2,7 @@
 //! look of its own (`gpui-base`'s `slider.rs`).
 
 use nsh_core::{
-    AccessibilityActionDef, AccessibilityValue,
+    AccessibilityActionDef, AccessibilityValue, KeyEvent,
     element::{JsHost, JsIn, JsOwned, JsValue, PropError, Renderer, Style, TsTypes, layout_rtl},
     geometry::{Along, Axis},
     prelude::*,
@@ -372,6 +372,10 @@ struct Ctl {
     /// The indicator's frame in the track.
     rail: Stored<Bounds<Points>>,
     drag: Stored<Option<Drag>>,
+    /// The value a held key has moved the focused thumb to, reported as the
+    /// change's end when the key comes up: a key's auto-repeats are one
+    /// change, as a drag's moves are.
+    key_end: Stored<Option<SliderValue>>,
     /// The thumb a pointer's drag moves, from the press to the release
     /// (its `data-dragging`).
     dragging: Signal<Option<Thumb>>,
@@ -424,19 +428,31 @@ impl Ctl {
     }
 
     /// The user asks for `next`: the slider keeps it when the app does not
-    /// control the value, and reports it.
+    /// control the value, and reports it — unless nobody hears changes, in
+    /// which case building and routing each drag step's event is waste the
+    /// kept value does not need.
     fn request(self, next: SliderValue) {
         if self.controlled.get_untracked().is_none() {
             self.own.set(next);
         }
-        self.cx.emit(SliderEvent::Change(next));
+        if self.cx.has_listeners() {
+            self.cx.emit(SliderEvent::Change(next));
+        }
     }
 
-    /// A key or a screen reader's step on `thumb`: a whole change, so it
-    /// reports its end too. Nothing when it changes nothing.
+    /// A screen reader's step on `thumb`: a whole change, so it reports its
+    /// end too. Nothing when it changes nothing.
     fn nudge(self, thumb: Thumb, nudge: Nudge) {
+        if let Some(next) = self.step(thumb, nudge) {
+            self.cx.emit(SliderEvent::ChangeEnd(next));
+        }
+    }
+
+    /// Moves `thumb` as `nudge` says and reports the change; the value it
+    /// set, none when it changes nothing.
+    fn step(self, thumb: Thumb, nudge: Nudge) -> Option<SliderValue> {
         if self.disabled.get_untracked() {
-            return;
+            return None;
         }
         let range = untracked(|| self.range());
         let now = self.current();
@@ -454,9 +470,17 @@ impl Ctl {
             Nudge::Max => range.max(),
         };
         let next = now.with(thumb, to);
-        if next != now {
+        (next != now).then(|| {
             self.request(next);
-            self.cx.emit(SliderEvent::ChangeEnd(next));
+            next
+        })
+    }
+
+    /// The end of a keyboard change (its key came up, the thumb lost the
+    /// focus, the slider was disabled): reports the value it left, once.
+    fn end_keys(self) {
+        if let Some(value) = self.key_end.replace(None) {
+            self.cx.emit(SliderEvent::ChangeEnd(value));
         }
     }
 
@@ -506,9 +530,21 @@ impl Ctl {
         }
     }
 
+    /// Drops any active drag without emitting `ChangeEnd`.
+    fn cancel_drag(self) {
+        self.drag.replace(None);
+        self.set_dragging(None);
+        if self.pending.get_untracked().is_some() {
+            self.pending.set(None);
+        }
+    }
+
     /// A press on the track: the nearer thumb (a single value's only one)
     /// jumps to the value under the pointer, and a drag goes on from there.
     fn press_track(self, e: &ResponderEvent) {
+        if self.disabled.get_untracked() {
+            return;
+        }
         let now = self.current();
         let at = self.along(e.location);
         let thumb = match now {
@@ -537,6 +573,9 @@ impl Ctl {
 
     /// A press on `thumb`: a drag moves it by the pointer's offset.
     fn press_thumb(self, thumb: Thumb) {
+        if self.disabled.get_untracked() {
+            return;
+        }
         let now = self.current();
         let from = untracked(|| self.fraction(thumb)) * self.length();
         let undecided = matches!(now, SliderValue::Range(start, end) if start == end);
@@ -552,6 +591,10 @@ impl Ctl {
 
     /// The drag moved `offset` points toward `max` since it started.
     fn drag_to(self, offset: f64) {
+        if self.disabled.get_untracked() {
+            self.cancel_drag();
+            return;
+        }
         let Some(mut drag) = self.drag.get() else {
             return;
         };
@@ -584,6 +627,10 @@ impl Ctl {
 
     /// The pointer lifted (or the system took the drag): the change ends.
     fn release(self) {
+        if self.disabled.get_untracked() {
+            self.cancel_drag();
+            return;
+        }
         if let Some(drag) = self.drag.replace(None)
             && drag.moved
         {
@@ -661,6 +708,7 @@ pub fn Slider(props: SliderProps, cx: Scope<SliderEvent>) -> impl IntoElement {
         mirrored: computed(move || rtl.is_some_and(|rtl| rtl.get().unwrap_or_else(layout_rtl))),
         rail: stored(Bounds::default()),
         drag: stored(None),
+        key_end: stored(None),
         dragging: signal(None),
         pending: signal(None),
         owner: Owner::current(),
@@ -680,15 +728,49 @@ pub fn Slider(props: SliderProps, cx: Scope<SliderEvent>) -> impl IntoElement {
         disabled,
     });
     let focused = signal(None::<Thumb>);
+    // A key's change ends when it comes up (its auto-repeats are one
+    // change); a terminal reports no release, so each key ends its own.
+    let releases = !is_terminal();
     let nudge = move |nudge| {
-        if let Some(thumb) = focused.get_untracked() {
-            ctl.nudge(thumb, nudge);
+        if let Some(thumb) = focused.get_untracked()
+            && let Some(next) = ctl.step(thumb, nudge)
+        {
+            if releases {
+                ctl.key_end.replace(Some(next));
+            } else {
+                ctl.cx.emit(SliderEvent::ChangeEnd(next));
+            }
         }
     };
+    // Disabling cancels any active drag immediately and drops keyboard focus
+    // so no thumb stays dragging or holds key bindings while disabled.
+    effect(move || {
+        if disabled.get() {
+            untracked(|| {
+                ctl.cancel_drag();
+                ctl.end_keys();
+                if let Some(which) = focused.get_untracked() {
+                    focused.set(None);
+                    match which {
+                        Thumb::Start => start.blur(),
+                        Thumb::End => end.blur(),
+                    }
+                }
+            });
+        }
+    });
     // A horizontal slider runs along the reading direction, a vertical one
     // keeps Right raising (WAI-ARIA's keys).
-    bind_while(move || focused.get().is_some(), KEYS, nudge);
+    bind_while(
+        move || focused.get().is_some() && !disabled.get(),
+        KEYS,
+        nudge,
+    );
     let thumb = move |which: Thumb| {
+        let thumb_ref = match which {
+            Thumb::Start => start,
+            Thumb::End => end,
+        };
         let label = move || match which {
             Thumb::Start => props
                 .start_accessibility_label
@@ -702,10 +784,7 @@ pub fn Slider(props: SliderProps, cx: Scope<SliderEvent>) -> impl IntoElement {
         };
         let said = stored(None::<AccessibilityValue>);
         view()
-            .element_ref(match which {
-                Thumb::Start => &start,
-                Thumb::End => &end,
-            })
+            .element_ref(&thumb_ref)
             .absolute()
             .map(|v| match grid {
                 // On the Cell the value falls on, one glyph.
@@ -765,8 +844,16 @@ pub fn Slider(props: SliderProps, cx: Scope<SliderEvent>) -> impl IntoElement {
             // platforms that move it between pressables; the drag is the
             // responder's.
             .on_press(|| {})
-            .on_focus(move || focused.set(Some(which)))
+            .on_focus(move || {
+                if disabled.get_untracked() {
+                    thumb_ref.blur();
+                    return;
+                }
+                focused.set(Some(which));
+            })
+            .on_key_up(move |_: &KeyEvent| ctl.end_keys())
             .on_blur(move || {
+                ctl.end_keys();
                 if focused.get_untracked() == Some(which) {
                     focused.set(None);
                 }

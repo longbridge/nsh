@@ -36,8 +36,8 @@
 //! screen readers until they are placed again (`Core::set_spare`). An item
 //! shows in one cell at most: a cell whose item went reads the item now at
 //! its old index, which is its own unless another cell moved there with
-//! it; then the components' lists let its content go before it reads
-//! there, and it is the first cell a new item takes. The
+//! it; then the lists let its content go before it reads there, and it
+//! is the first cell a new item takes. The
 //! header, footer and empty placeholder are cells with a role
 //! (`slot="header"`, ...) and are never recycled. A list under
 //! `display: none` has no size and is not updated: it keeps its window
@@ -81,8 +81,9 @@ use std::collections::BTreeMap;
 use rustc_hash::FxHashMap;
 
 use crate::{
+    geometry::{Points, Size},
     list_diff::ListDiff,
-    ops::{CellSlot, ListAlignment, ListContentStyle, Viewability},
+    ops::{CellSlot, EventKind, ListAlignment, ListContentStyle, Viewability},
 };
 
 /// Maximum entries per [`DeltaBlock`] before splitting.
@@ -411,6 +412,13 @@ impl SparseSizes {
 
 /// How far beyond the viewport cells are kept rendered, in viewports.
 const OVERSCAN: f32 = 1.0;
+/// The most overscan on each side, in points. A tall desktop list (a 4K
+/// window, a zoomed-out table) would otherwise keep two more full
+/// viewports of rows mounted, tripling the native layers of a dense table
+/// (#5523), while a fling's next frames only reach [`URGENT_STEPS`] steps
+/// ahead. Phone and ordinary window lists are shorter and keep a full
+/// viewport.
+const MAX_OVERSCAN: f32 = 1000.0;
 /// How many of the scroll's recent steps ahead of the viewport bind with
 /// the window, not paced: the rows a commit binds show a frame after the
 /// report at best (the engine's turn, then the main thread's), two or three
@@ -464,8 +472,8 @@ pub(super) struct Slot {
     pub(super) placed: Option<u32>,
     /// The cell's content was bound to an item that went, and the item now
     /// at its index is another cell's (or there is none): it shows nothing
-    /// (a component's list let its content go), or that other cell's item.
-    /// Such a cell is the first a new item takes
+    /// (its list let its content go), or the item that went. Such a cell
+    /// is the first a new item takes
     /// ([`ListState::adopt_orphans`]).
     pub(super) stale: bool,
 }
@@ -685,6 +693,43 @@ pub(super) enum Follow {
 /// from and the one reported after it, a pixel each).
 const PIN_SLACK: f32 = 2.0;
 
+/// Who holds the scroll of a list that follows its end
+/// ([`ListState::watches_scroll_ownership`]), driven by the scroll
+/// lifecycle events the platforms already send (`onScrollDragStart` and
+/// its kin): while the user owns it, `anchor_end` keeps the list's place
+/// against the growing end.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ScrollOwnership {
+    /// Nobody holds it: `anchor_end` may follow the end.
+    #[default]
+    Idle,
+    /// An active drag (`onScrollDragStart` to `onScrollDragEnd`): never
+    /// times out — a finger can rest without moving.
+    Dragging,
+    /// Released or gliding (`onScrollDragEnd`, `onMomentumStart`), not yet
+    /// at rest (`onScrollEnd`): a release that went straight to `Idle`
+    /// would reopen the follow during the platform's own momentum and
+    /// bounce, yanking the list on the very next growth. Heals to `Idle`
+    /// after [`SETTLE_QUIET`] without an offset change or a lifecycle
+    /// event, so a `ScrollEnd` a platform never sends (or one lost under
+    /// a settled view) cannot hold the list forever.
+    Settling(crate::time::Instant),
+}
+
+/// How long `Settling` waits without motion before the list takes the
+/// scroll back.
+const SETTLE_QUIET: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The scroll lifecycle events a list following its end listens to
+/// internally (`Node::mounted_events` adds them to its mask;
+/// `MomentumEnd` needs no state of its own — `ScrollEnd` marks rest).
+pub(super) const SCROLL_OWNERSHIP_EVENTS: [EventKind; 4] = [
+    EventKind::ScrollDragStart,
+    EventKind::ScrollDragEnd,
+    EventKind::MomentumStart,
+    EventKind::ScrollEnd,
+];
+
 /// A sticky cell's range of travel, as scroll offsets along the main axis:
 /// from `start` it moves with the scroll offset, as far as `end`. From where
 /// the cell is laid out it moves `offset - start`, clamped between 0 and
@@ -800,6 +845,9 @@ pub(super) struct ListState {
     /// `content_len - viewport` when the offset was last anchored
     /// (inverted lists and `follow_end`; NaN before the first layout).
     anchored_end: f32,
+    /// Who holds the scroll while the list follows its end: a held drag
+    /// or a settling glide keeps its place against the growing end.
+    ownership: ScrollOwnership,
     /// What this layout's measurements asked to scroll so far (the `kept`
     /// that `anchor_end` gets), not yet in `offset`.
     measured_scroll: f32,
@@ -859,6 +907,10 @@ pub(super) struct ListState {
     /// Ignored props set ([`ignored`] bits), and those already warned of.
     pub(super) ignored: u16,
     pub(super) warned: u16,
+    /// Last laid-out content size computed for `onContentSizeChange`.
+    pub(super) content_size: Option<Size<Points>>,
+    /// Last size `onContentSizeChange` reported.
+    pub(super) reported_content_size: Option<Size<Points>>,
 }
 
 impl ListState {
@@ -904,6 +956,7 @@ impl ListState {
             loads_at_start: false,
             moved_by_scroll: false,
             anchored_end: f32::NAN,
+            ownership: ScrollOwnership::Idle,
             measured_scroll: 0.0,
             issued: 0,
             pending: Vec::new(),
@@ -924,6 +977,8 @@ impl ListState {
             set_aside: None,
             ignored: 0,
             warned: 0,
+            content_size: None,
+            reported_content_size: None,
         }
     }
 
@@ -940,6 +995,7 @@ impl ListState {
         self.pin = None;
         self.dirty = true;
         self.anchored_end = f32::NAN;
+        self.ownership = ScrollOwnership::Idle;
         if parent {
             let set_aside = SetAside {
                 inverted: std::mem::take(&mut self.inverted),
@@ -1279,10 +1335,11 @@ impl ListState {
     /// content reads, and whether it showed the item there) show the item
     /// now at that index. One no other cell shows is that item's (it takes
     /// the cell back as it is, as a spare cell's); one another cell shows
-    /// too (an item moved there with its cell) shows nothing, as do those
-    /// past the end: the components' lists let its content go before it
-    /// reads there (`move_rows` in `core/components.rs`, by the same rule),
-    /// and it is the first a new item takes ([`Slot::stale`]).
+    /// too (an item moved there with its cell) shows nothing: the lists
+    /// let its content go before it reads there (`move_rows` in
+    /// `core/components.rs`, which does the same past the end, and the
+    /// runtimes' lists), and it is the first a new item takes
+    /// ([`Slot::stale`]).
     fn adopt_orphans(&mut self, orphans: Vec<(usize, u32, bool)>) {
         let mut shown: Vec<u32> = self.slots.iter().filter_map(|s| s.requested).collect();
         shown.sort_unstable();
@@ -1530,6 +1587,10 @@ impl ListState {
             at
         };
         if at != self.offset {
+            // Still moving: a settling glide holds its place to rest.
+            if let ScrollOwnership::Settling(since) = &mut self.ownership {
+                *since = crate::time::now();
+            }
             let step = at - self.offset;
             let step = if self.inverted { -step } else { step };
             self.lead = next_lead(self.lead, step, self.viewport);
@@ -1604,6 +1665,84 @@ impl ListState {
         self.pin = None;
     }
 
+    /// Who owns the scroll (`ScrollOwnership`).
+    #[cfg(test)]
+    pub(super) fn ownership(&self) -> ScrollOwnership {
+        self.ownership
+    }
+
+    /// Whether the list listens to the scroll lifecycle for itself
+    /// (`SCROLL_OWNERSHIP_EVENTS`): it follows its end in a scroll view
+    /// of its own. A `viewport="parent"` list sets `follow_end` and
+    /// `alignment` aside ([`ListState::set_parent`]), so it never
+    /// `anchor_end`s — the view around it owns the drag; an inverted
+    /// list has no end to chase.
+    pub(super) fn watches_scroll_ownership(&self) -> bool {
+        !self.parent
+            && !self.inverted
+            && (self.follow_end.is_some() || self.alignment == ListAlignment::Bottom)
+    }
+
+    /// A scroll lifecycle event mounted for the list itself
+    /// (`SCROLL_OWNERSHIP_EVENTS`): a drag start gives the scroll to the
+    /// user and rest gives it back; a `ScrollEnd` arriving under a new
+    /// drag (a late `didEndDecelerating`, a programmatic scroll ending
+    /// with a finger down) is not the new drag's end.
+    pub(super) fn scroll_lifecycle(&mut self, kind: EventKind) {
+        match kind {
+            EventKind::ScrollDragStart => {
+                self.ownership = ScrollOwnership::Dragging;
+                self.unpin();
+            }
+            EventKind::ScrollDragEnd => {
+                // To `Settling`, never `Idle`: momentum or a bounce back
+                // may still come, and the follow must not reopen between.
+                if matches!(self.ownership, ScrollOwnership::Dragging) {
+                    self.ownership = ScrollOwnership::Settling(crate::time::now());
+                }
+            }
+            EventKind::MomentumStart => {
+                if !matches!(self.ownership, ScrollOwnership::Dragging) {
+                    self.ownership = ScrollOwnership::Settling(crate::time::now());
+                }
+                self.unpin();
+            }
+            EventKind::ScrollEnd if !matches!(self.ownership, ScrollOwnership::Dragging) => {
+                self.ownership = ScrollOwnership::Idle;
+            }
+            _ => {}
+        }
+    }
+
+    /// A scroll command takes the scroll back: `scrollToEnd` even from a
+    /// finger still down (the app's jump to the bottom), `scrollTo` and
+    /// `scrollToIndex` only from a settling release — a drag in progress
+    /// keeps its place.
+    pub(super) fn command_scrolled(&mut self, to_end: bool) {
+        if to_end || matches!(self.ownership, ScrollOwnership::Settling(_)) {
+            self.ownership = ScrollOwnership::Idle;
+        }
+    }
+
+    /// Whether the user's gesture owns the scroll, keeping `anchor_end`
+    /// from following the end. `Settling` quiet for [`SETTLE_QUIET`]
+    /// heals to `Idle`: a release that never glides (or a `ScrollEnd` a
+    /// platform never sent) still recovers.
+    fn user_owns_scroll(&mut self) -> bool {
+        match self.ownership {
+            ScrollOwnership::Idle => false,
+            ScrollOwnership::Dragging => true,
+            ScrollOwnership::Settling(since) => {
+                if crate::time::now().saturating_duration_since(since) >= SETTLE_QUIET {
+                    self.ownership = ScrollOwnership::Idle;
+                    false
+                } else {
+                    true
+                }
+            }
+        }
+    }
+
     /// The content offset for `target` with the sizes known now.
     pub(super) fn target_offset(&self, target: PinTarget) -> f32 {
         match target {
@@ -1659,7 +1798,6 @@ impl ListState {
     }
 
     /// Whether a scroll command's target is still followed.
-    #[cfg(test)]
     pub(super) fn pinned(&self) -> bool {
         self.pin.is_some()
     }
@@ -2168,6 +2306,7 @@ impl ListState {
             self.anchored_end = f32::NAN;
             self.dirty = true;
         }
+        self.unwatch_scroll_ownership();
     }
 
     pub(super) fn set_follow_end(&mut self, threshold: Option<f32>, animated: bool) {
@@ -2185,6 +2324,7 @@ impl ListState {
             self.anchored_end = f32::NAN;
             self.dirty = true;
         }
+        self.unwatch_scroll_ownership();
     }
 
     pub(super) fn set_alignment(&mut self, alignment: ListAlignment) {
@@ -2200,6 +2340,17 @@ impl ListState {
             self.alignment = alignment;
             self.anchored_end = f32::NAN;
             self.dirty = true;
+        }
+        self.unwatch_scroll_ownership();
+    }
+
+    /// A list that stopped watching the scroll lifecycle
+    /// (`watches_scroll_ownership` went false, and its `DragEnd` /
+    /// `ScrollEnd` are no longer mounted) lets the held state go: a
+    /// watch turning back on later must not find a stale `Dragging`.
+    fn unwatch_scroll_ownership(&mut self) {
+        if !self.watches_scroll_ownership() {
+            self.ownership = ScrollOwnership::Idle;
         }
     }
 
@@ -2237,6 +2388,16 @@ impl ListState {
             self.sticky_offset = offset;
             self.dirty = true;
         }
+    }
+
+    /// A spare or pending paced cell can resize and return without a render.
+    /// Measure it before anchoring, leaving newly adopted rows to
+    /// [`Self::measured_unknown`].
+    pub(super) fn item_to_measure(&self, slot: &Slot) -> Option<u32> {
+        slot.ready().or_else(|| {
+            let i = slot.rendered?;
+            (slot.requested == Some(i) && self.sizes.items.contains_key(&i)).then_some(i)
+        })
     }
 
     /// Records a measured size. Returns the change if the item's row lies
@@ -2384,6 +2545,7 @@ impl ListState {
         let revealing = std::mem::take(&mut self.revealing);
         let resized = std::mem::take(&mut self.resized);
         if self.viewport <= 0.0 {
+            self.ownership = ScrollOwnership::Idle;
             return 0.0;
         }
         if !self.inverted {
@@ -2404,6 +2566,13 @@ impl ListState {
             // A bottom-aligned list opens at its end, without a scroll
             // command to pin and follow while its rows are measured.
             let opening = bottom && was.is_nan();
+            // A gesture that owns the scroll keeps the list where the
+            // user put it; the end it could not follow still counts, so
+            // growth past the threshold during the hold stays unfollowed
+            // on release too.
+            if !opening && self.user_owns_scroll() {
+                return 0.0;
+            }
             let distance = was - (self.offset - kept);
             // Rows above the viewport shrinking while visible ones grow can
             // leave the end where it was and the offset short of it.
@@ -2473,7 +2642,7 @@ impl ListState {
             return false;
         };
         !self.sizes.items.contains_key(&last)
-            && self.item_at(last) < self.natural_offset() + self.viewport * (1.0 + OVERSCAN)
+            && self.item_at(last) < self.natural_offset() + self.viewport + self.overscan()
     }
 
     /// The platform is about to scroll to `offset` (a command): the window
@@ -2604,7 +2773,13 @@ impl ListState {
         if end < body || start > body + self.items_len() {
             return None;
         }
-        let first_row = self.find_row((start - body).max(0.0) as f64);
+        let mut first_row = self.find_row((start - body).max(0.0) as f64);
+        // Rows of no stride share their offset, and the largest row found
+        // at one can sit after a row of no height that the window still
+        // covers: the walk goes back to the first of them (#5905).
+        while first_row > 0 && self.row_prefix(first_row - 1) == self.row_prefix(first_row) {
+            first_row -= 1;
+        }
         let last_row = self
             .find_row((end - body).max(0.0) as f64)
             .min(self.row_count() - 1);
@@ -2613,14 +2788,33 @@ impl ListState {
         Some((first, last))
     }
 
+    /// How far beyond the viewport, on each side, items stay rendered.
+    fn overscan(&self) -> f32 {
+        (self.viewport * OVERSCAN).min(MAX_OVERSCAN)
+    }
+
     /// The span of content (main axis, content coordinates) whose items
     /// are rendered: the viewport and the overscan around it.
     pub(super) fn render_window(&self) -> (f32, f32) {
-        let overscan = self.viewport * OVERSCAN;
+        let overscan = self.overscan();
         (
             self.offset - overscan,
             self.offset + self.viewport + overscan,
         )
+    }
+
+    /// The span of content (main axis, content coordinates) where
+    /// `update_window` currently binds items: the viewport and overscan with
+    /// unused overscan near an end folded to the opposite side.
+    pub(super) fn bound_window(&self) -> (f32, f32) {
+        let (start, end) = self.item_window(self.natural_offset());
+        if self.inverted {
+            let len = self.content_len();
+            (len - end, len - start)
+        } else {
+            let lead = self.leading();
+            (start + lead, end + lead)
+        }
     }
 
     /// The natural span whose items are bound with the viewport at `at`:
@@ -2631,7 +2825,7 @@ impl ListState {
     /// an end binds cells made in the idle frames before it rather than
     /// making new ones as it goes.
     fn item_window(&self, at: f32) -> (f32, f32) {
-        let overscan = self.viewport * OVERSCAN;
+        let overscan = self.overscan();
         let (start, end) = (at - overscan, at + self.viewport + overscan);
         // In a page, the window is where the page's viewport meets the
         // list: what lies outside the list is the page's, not empty.
@@ -2760,10 +2954,10 @@ impl ListState {
         // was resized): they take it back as it is, nothing to make again.
         // Then the rest, each in any free cell. Cells that show no item of
         // their own (`Slot::stale`; data changes leave them, scrolling none)
-        // show another cell's in the runtime's lists: those go first, to
-        // show it once. A component's list let their content go: those go
-        // last, after the cells that still show an item, which are bound
-        // again rather than made.
+        // show an item that went in the runtime's lists: those go first. A
+        // component's list let their content go: those go last, after the
+        // cells that still show an item, which are bound again rather than
+        // made.
         let stale = (self.free.iter()).any(|&s| self.slots[s as usize].stale);
         let first = self.paced;
         let bind = |this: &mut Self, i: u32, own: bool| {
@@ -2875,7 +3069,7 @@ impl ListState {
     fn urgent_span(&self, at: f32) -> (f32, f32) {
         let step = self.lead.abs();
         let ahead = if step <= self.viewport {
-            (URGENT_STEPS * step).min(self.viewport * OVERSCAN)
+            (URGENT_STEPS * step).min(self.overscan())
         } else {
             0.0
         };
@@ -3120,6 +3314,49 @@ mod tests {
         assert_eq!(indices.first(), Some(&976));
         assert_eq!(indices.last(), Some(&999));
         assert_eq!(l.slots.len(), 25);
+    }
+
+    /// A tall desktop list (#5523: a 4K window, a table zoomed out to a
+    /// 3300 pt list of 26 pt rows) keeps at most [`MAX_OVERSCAN`] on each
+    /// side, not two more viewports: at the end it binds the viewport and
+    /// the capped overscan folded before it, not all 300 rows.
+    #[test]
+    fn tall_viewport_caps_overscan() {
+        let mut l = list(300, 26.0, 3300.0);
+        l.offset = 300.0 * 26.0 - 3300.0;
+        let mut binds = Vec::new();
+        l.update_window(&mut binds);
+        // 3300 + 2 * 1000 = 5300 pt -> about 204 rows, not 300.
+        let n = binds.len();
+        assert!((200..=210).contains(&n), "{n} rows bound");
+        assert_eq!(binds.iter().map(|b| b.1).max(), Some(299));
+        // Every visible row is bound.
+        let first_visible = (l.offset / 26.0) as u32;
+        assert!(binds.iter().any(|b| b.1 == first_visible));
+
+        // A phone-sized list keeps a full viewport each side.
+        let l = list(1000, 50.0, 800.0);
+        assert_eq!(l.render_window(), (-800.0, 1600.0));
+    }
+
+    #[test]
+    fn a_row_of_no_height_at_the_start_stays_in_the_window() {
+        // A heading measured at no height (its content has not arrived): the
+        // row after it shares its offset, and the largest row found at that
+        // offset is the later one (#5905). The window still covers the
+        // heading, and its cell is there to grow when content arrives.
+        let mut l = list(4, 32.0, 400.0);
+        l.set_columns(1);
+        l.measured(0, 0.0);
+        let window = |l: &ListState| {
+            let (start, end) = l.item_window(l.natural_offset());
+            l.items_in(start, end).unwrap()
+        };
+        assert_eq!(window(&l).0, 0);
+        // Content arrives: the heading grows and pushes the rows below it.
+        l.measured(0, 32.0);
+        assert_eq!(window(&l).0, 0);
+        assert!((l.rows_total() - (32.0 * 4.0 + 3.0 * l.main_gap() as f64)).abs() < 1e-6);
     }
 
     /// Content shrunk under the offset (a terminal's rows going from 24 to
@@ -3951,6 +4188,220 @@ mod tests {
         m.offset = 5000.0 - 400.0;
         m.measured(99, 80.0);
         assert_eq!(m.anchor_end(0.0), 0.0);
+    }
+
+    /// A `follow_end` list of 100 rows of 50 pt in a 400 pt viewport,
+    /// scrolled to its end (threshold 80).
+    fn followed_list() -> ListState {
+        let mut l = list(100, 50.0, 400.0);
+        l.set_follow_end(Some(80.0), false);
+        l.anchor_end(0.0);
+        l.offset = l.own_end();
+        l
+    }
+
+    /// The last row grows by `by`: `end` moves away by that much.
+    fn last_row_grows(l: &mut ListState, by: f32) {
+        let size = l.sizes.items.get(&99).copied().unwrap_or(50.0) + by;
+        l.measured(99, size);
+    }
+
+    #[test]
+    fn a_held_drag_owns_the_scroll_until_the_gesture_rests() {
+        let mut l = followed_list();
+        l.scroll_lifecycle(EventKind::ScrollDragStart);
+        // Rows stream in under the held finger: the list stays put, and
+        // the unfollowed growth still counts.
+        last_row_grows(&mut l, 30.0);
+        assert_eq!(l.anchor_end(0.0), 0.0);
+        assert_eq!(l.offset, 4600.0);
+        // Let go: settling is not idle — a release must not reopen the
+        // follow before momentum and bounce settle.
+        l.scroll_lifecycle(EventKind::ScrollDragEnd);
+        last_row_grows(&mut l, 30.0);
+        assert_eq!(l.anchor_end(0.0), 0.0);
+        // Rest within the threshold: the next growth is followed again.
+        l.scroll_lifecycle(EventKind::ScrollEnd);
+        last_row_grows(&mut l, 30.0);
+        assert_eq!(l.anchor_end(0.0), 90.0);
+        assert_eq!(l.offset, 4690.0);
+    }
+
+    #[test]
+    fn growth_past_the_threshold_during_a_hold_stays_unfollowed() {
+        let mut l = followed_list();
+        l.scroll_lifecycle(EventKind::ScrollDragStart);
+        // 120 pt of growth under the held finger: past the 80 pt
+        // threshold, so rest does not resume the follow.
+        last_row_grows(&mut l, 120.0);
+        assert_eq!(l.anchor_end(0.0), 0.0);
+        l.scroll_lifecycle(EventKind::ScrollDragEnd);
+        l.scroll_lifecycle(EventKind::MomentumStart);
+        l.scroll_lifecycle(EventKind::ScrollEnd);
+        last_row_grows(&mut l, 30.0);
+        assert_eq!(l.anchor_end(0.0), 0.0);
+        assert_eq!(l.offset, 4600.0);
+    }
+
+    #[test]
+    fn a_late_scroll_end_does_not_release_a_new_drag() {
+        let mut l = followed_list();
+        l.scroll_lifecycle(EventKind::ScrollDragStart);
+        l.scroll_lifecycle(EventKind::ScrollDragEnd);
+        l.scroll_lifecycle(EventKind::MomentumStart);
+        // A new drag catches the glide; the old one's rest is not its end.
+        l.scroll_lifecycle(EventKind::ScrollDragStart);
+        l.scroll_lifecycle(EventKind::ScrollEnd);
+        assert_eq!(l.ownership, ScrollOwnership::Dragging);
+        last_row_grows(&mut l, 30.0);
+        assert_eq!(l.anchor_end(0.0), 0.0);
+    }
+
+    #[test]
+    fn a_quiet_settling_heals_while_motion_and_a_held_drag_keep_the_hold() {
+        use std::time::Duration;
+        let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let _clock = clock.enter();
+        let mut l = followed_list();
+        // A held finger never times out.
+        l.scroll_lifecycle(EventKind::ScrollDragStart);
+        clock.advance_to(crate::time::now() + Duration::from_secs(10));
+        last_row_grows(&mut l, 30.0);
+        assert_eq!(l.anchor_end(0.0), 0.0);
+        // Released: each offset the glide reports refreshes the quiet
+        // window, so a long fling stays owned until it rests.
+        l.scroll_lifecycle(EventKind::ScrollDragEnd);
+        clock.advance_to(crate::time::now() + Duration::from_millis(400));
+        l.moved_to(l.offset - 10.0, true);
+        clock.advance_to(crate::time::now() + Duration::from_millis(400));
+        last_row_grows(&mut l, 30.0);
+        assert_eq!(l.anchor_end(0.0), 0.0, "400 ms after the last move");
+        clock.advance_to(crate::time::now() + Duration::from_millis(200));
+        last_row_grows(&mut l, 30.0);
+        assert_eq!(
+            l.anchor_end(0.0),
+            100.0,
+            "600 ms quiet: healed, and within the threshold"
+        );
+    }
+
+    #[test]
+    fn a_drag_never_pulls_native_overscroll_back() {
+        let mut l = followed_list();
+        l.scroll_lifecycle(EventKind::ScrollDragStart);
+        // The gesture rubber-bands 20 pt past the end.
+        l.offset = l.own_end() + 20.0;
+        // Content that shrinks or grows a little: no competing scroll.
+        l.measured(99, 40.0);
+        assert_eq!(l.anchor_end(0.0), 0.0);
+        l.measured(99, 60.0);
+        assert_eq!(l.anchor_end(0.0), 0.0);
+        // Released, still gliding on the platform's bounce: no yank
+        // either, even from growth past the whole overscroll.
+        l.scroll_lifecycle(EventKind::ScrollDragEnd);
+        l.measured(99, 160.0);
+        assert_eq!(l.anchor_end(0.0), 0.0);
+        assert_eq!(l.offset, 4620.0);
+        // The platform's bounce settled the overscroll and reported
+        // rest: following resumes.
+        l.moved_to(l.own_end(), true);
+        l.scroll_lifecycle(EventKind::ScrollEnd);
+        l.measured(99, 190.0);
+        assert_eq!(l.anchor_end(0.0), 30.0);
+    }
+
+    #[test]
+    fn an_idle_list_follows_growth_a_shrink_left_unreported() {
+        let mut l = followed_list();
+        // The last row shrinks by 20 pt and the platform's clamp of the
+        // offset past the new end has not reported yet.
+        l.measured(99, 30.0);
+        assert_eq!(l.anchor_end(0.0), 0.0);
+        // A new row arrives at its estimate: the offset sits past `was`,
+        // and the list still follows the end back (not lagging a row).
+        l.set_count(101);
+        l.measured(100, 50.0);
+        assert_eq!(l.anchor_end(0.0), 30.0);
+        assert_eq!(l.offset, l.own_end());
+    }
+
+    #[test]
+    fn an_idle_bottom_aligned_list_still_follows_a_shrinking_end() {
+        let mut l = list(100, 50.0, 400.0);
+        l.set_alignment(ListAlignment::Bottom);
+        for i in 0..100 {
+            l.measured(i, 50.0);
+        }
+        l.anchor_end(0.0);
+        assert_eq!(l.offset, 4600.0);
+        // The last rows go away or shrink: the list stays at the end.
+        l.set_count(98);
+        l.measured(97, 30.0);
+        assert_eq!(l.anchor_end(0.0), -120.0);
+        assert_eq!(l.offset, 4480.0);
+    }
+
+    #[test]
+    fn scroll_commands_take_the_scroll_back_from_the_gesture() {
+        let mut l = followed_list();
+        // scrollToEnd breaks even a drag: the app's jump to the bottom.
+        l.scroll_lifecycle(EventKind::ScrollDragStart);
+        l.command_scrolled(true);
+        assert_eq!(l.ownership, ScrollOwnership::Idle);
+        // scrollTo / scrollToIndex end a settling release, not a drag.
+        l.scroll_lifecycle(EventKind::ScrollDragStart);
+        l.command_scrolled(false);
+        assert_eq!(l.ownership, ScrollOwnership::Dragging);
+        l.scroll_lifecycle(EventKind::ScrollDragEnd);
+        l.command_scrolled(false);
+        assert_eq!(l.ownership, ScrollOwnership::Idle);
+    }
+
+    #[test]
+    fn lists_that_watch_the_scroll_lifecycle() {
+        // Only a list that follows its end in a scroll view of its own.
+        let mut l = list(100, 50.0, 400.0);
+        assert!(!l.watches_scroll_ownership());
+        l.set_follow_end(Some(80.0), false);
+        assert!(l.watches_scroll_ownership());
+        l.set_follow_end(None, false);
+        assert!(!l.watches_scroll_ownership());
+        l.set_alignment(ListAlignment::Bottom);
+        assert!(l.watches_scroll_ownership());
+        l.set_inverted(true);
+        assert!(!l.watches_scroll_ownership());
+        let mut p = list(100, 50.0, 400.0);
+        p.set_follow_end(Some(80.0), false);
+        p.set_parent(true);
+        assert!(!p.watches_scroll_ownership());
+        assert_eq!(p.ownership, ScrollOwnership::Idle);
+    }
+
+    #[test]
+    fn a_watch_turned_off_mid_drag_forgets_the_gesture() {
+        // `follow_end` going Some → None under a finger drops the list's
+        // DragEnd / ScrollEnd: turning back on must not find a stale
+        // `Dragging`.
+        let mut l = followed_list();
+        l.scroll_lifecycle(EventKind::ScrollDragStart);
+        assert_eq!(l.ownership, ScrollOwnership::Dragging);
+        l.set_follow_end(None, false);
+        assert_eq!(l.ownership, ScrollOwnership::Idle);
+        l.set_follow_end(Some(80.0), false);
+        l.measured(99, 90.0);
+        l.anchor_end(0.0); // records the end it reopened on
+        l.measured(99, 130.0);
+        assert_eq!(l.anchor_end(0.0), 80.0, "follows again at once");
+        // Same for `alignment` Bottom → Top and `inverted` turning on.
+        let mut b = list(100, 50.0, 400.0);
+        b.set_alignment(ListAlignment::Bottom);
+        b.scroll_lifecycle(EventKind::ScrollDragStart);
+        b.set_alignment(ListAlignment::Top);
+        assert_eq!(b.ownership, ScrollOwnership::Idle);
+        let mut i = followed_list();
+        i.scroll_lifecycle(EventKind::ScrollDragStart);
+        i.set_inverted(true);
+        assert_eq!(i.ownership, ScrollOwnership::Idle);
     }
 
     #[test]

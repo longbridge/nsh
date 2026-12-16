@@ -15,6 +15,7 @@ use nsh_core::{
     MountBatch, MountItem, NodeId, PayloadValue, Points, ResizeMode, StickyCell, SubmitBehavior,
     ViewKind, ViewProps, ViewStyle,
     animation::{AnimationProp, AnimationValue},
+    element::header::MenuLifetime,
     geometry::{DevicePixels, Size, point, size},
     id_table::IdTable,
     shader::ShaderRole,
@@ -47,6 +48,7 @@ use crate::{
     native_view::NshView,
     navigation::{ModalHost, ScreenHost, StackHost},
     press::{PressAt, PressRecognizer},
+    scroll_handoff::{DragHandoff, HandoffStep},
     target::EventTarget,
     text_view::TextView,
     video::VideoHost,
@@ -180,6 +182,8 @@ impl Native {
             | Native::InputAccessory(v) => Some(v),
             Native::Text(v) => Some(v.as_super()),
             Native::Canvas(v) => Some(v.as_super()),
+            // A `focusable` component's view.
+            Native::Component(c) => Some(&c.container),
             _ => None,
         }
     }
@@ -457,6 +461,7 @@ impl KeyboardMotion {
             copy.setFillMode(unsafe { objc2_quartz_core::kCAFillModeBackwards });
             layer.addAnimation_forKey(&copy, Some(&key));
         }
+        crate::native_view::sync_scroll_mask(view);
     }
 }
 
@@ -905,6 +910,9 @@ pub(crate) struct Mounter {
     dirty_sticky: rustc_hash::FxHashSet<NodeId>,
     /// The native components the app registered.
     components: crate::component::Components,
+    /// The component whose own views have NSH's keyboard focus
+    /// ([`crate::component::NativeComponent::focus`]).
+    component_focus: Option<NodeId>,
     /// The scroll views the embedding app watches, by `nativeID`
     /// ([`crate::scroll_watch`]), and those of this surface it may watch.
     scroll_watchers: crate::ScrollWatchers,
@@ -936,6 +944,12 @@ pub(crate) struct Mounter {
     /// The app's address given to the system ([`crate::SurfaceOptions::handoff`]):
     /// `None` while the app has not opted in.
     handoff: Option<nsh_platform_apple::handoff::Activity>,
+    /// The drag of a horizontal scroll view that the one around it takes
+    /// on at its edges ([`crate::scroll_handoff`]).
+    drag_handoff: Option<DragHandoff>,
+    /// The outer scroll view gliding to where a handed-on drag ends: its
+    /// animation's end ends its momentum.
+    handoff_glide: Option<NodeId>,
     mtm: MainThreadMarker,
 }
 
@@ -1049,12 +1063,15 @@ impl Mounter {
             frames_applied: false,
             rtl: false,
             components,
+            component_focus: None,
             scroll_watchers: crate::ScrollWatchers::default(),
             scrolls,
             areas: Vec::new(),
             fps: None,
             splits: Default::default(),
             handoff: None,
+            drag_handoff: None,
+            handoff_glide: None,
             mtm,
         }
     }
@@ -1517,7 +1534,7 @@ impl Mounter {
                         self.asset_base.clone(),
                     ))),
                     ViewKind::Scroll => {
-                        let scroll = UIScrollView::new(self.mtm);
+                        let scroll = crate::native_view::scroll_view(self.mtm);
                         // Layout already accounts for safe areas.
                         scroll.setContentInsetAdjustmentBehavior(
                             UIScrollViewContentInsetAdjustmentBehavior::Never,
@@ -1532,6 +1549,15 @@ impl Mounter {
                         // (`keyboardShouldPersistTaps`).
                         let tap = crate::target::keyboard_tap_recognizer(self.mtm, &self.target);
                         scroll.addGestureRecognizer(&tap);
+                        // Drags handed on to a scroll view around it
+                        // (`crate::scroll_handoff`), after UIKit's own move.
+                        // SAFETY: the target implements `scrollPanned:` and
+                        // outlives the scroll view, as for the delegate.
+                        unsafe {
+                            scroll
+                                .panGestureRecognizer()
+                                .addTarget_action(&self.target, sel!(scrollPanned:))
+                        };
                         Native::Scroll(scroll)
                     }
                 };
@@ -1567,7 +1593,9 @@ impl Mounter {
                     && let Some(c) = self.views.get_mut(child as usize)
                 {
                     // Back before its removal finished animating.
-                    c.native.view().layer().removeAllAnimations();
+                    let view = c.native.view();
+                    view.layer().removeAllAnimations();
+                    crate::native_view::sync_scroll_mask(view);
                     if apply_dynamic(c, &self.animator, true).1 {
                         self.untransformed.push(child);
                     }
@@ -2293,7 +2321,16 @@ impl Mounter {
                 self.splits.insert(id, split);
             }
             MountItem::Component { id, name } => {
-                let made = self.components.make(&name, id, &self.control);
+                let container = match self.slot(id) {
+                    Some(Slot {
+                        native: Native::Component(host),
+                        ..
+                    }) => Some(host.container.clone()),
+                    _ => None,
+                };
+                let made = container.and_then(|container| {
+                    self.components.make(&name, id, &self.control, &container)
+                });
                 if let (
                     Some(component),
                     Some(Slot {
@@ -2803,8 +2840,36 @@ impl Mounter {
 
     /// The keyboard focus entered or left custom view `id`: its `focus:`
     /// styles follow (`onFocus` / `onBlur` are dispatched by the target).
-    pub(crate) fn view_focused(&mut self, id: NodeId, focused: bool) {
+    pub(crate) fn view_focused(
+        &mut self,
+        id: NodeId,
+        focused: bool,
+        direction: nsh_core::FocusDirection,
+    ) {
+        // A component whose own views had the focus loses it to this view.
+        if focused
+            && let Some(held) = self.component_focus.take_if(|held| *held != id)
+            && let Some(Slot {
+                native: Native::Component(host),
+                ..
+            }) = self.slot_mut(held)
+            && host.handed
+        {
+            host.focus_changed(false, direction);
+            self.report_state(held, nsh_core::tailwind::state::FOCUSED, false);
+            self.control
+                .dispatch_event(held, EventKind::Blur, EventPayload::None);
+        }
         self.report_state(id, nsh_core::tailwind::state::FOCUSED, focused);
+        if let Some(Slot {
+            native: Native::Component(host),
+            ..
+        }) = self.slot_mut(id)
+        {
+            host.focus_changed(focused, direction);
+            let handed = host.handed;
+            self.component_focus = handed.then_some(id);
+        }
     }
 
     /// Whether `id` or a logical ancestor listens to raw key events or
@@ -3279,8 +3344,8 @@ impl Mounter {
     }
 
     /// A JS responder took the touches on `id`: with `block`, the scroll
-    /// views around it stop scrolling and the stacks around it take no
-    /// swipe back until it lets go, and the presses of the views around it
+    /// views and the pans (`pan_values`, a sheet's swipe to close) around it
+    /// stop and the stacks around it take no swipe back until it lets go, and the presses of the views around it
     /// end without a press (the finger is the responder's: a drag of a
     /// selection handle is no tap on the text).
     fn set_js_responder(&mut self, id: NodeId, block: bool) {
@@ -3308,7 +3373,14 @@ impl Mounter {
                 .and_then(|r| r.downcast::<UINavigationController>().ok())
                 .map(|nav| crate::navigation::back_swipes(&nav))
                 .unwrap_or_default();
-            for gesture in scroll.into_iter().chain(swipes) {
+            // The view's own pan: a drag on a list's index inside a sheet
+            // is no drag of the sheet.
+            let pan = self
+                .slot(v.tag() as NodeId)
+                .and_then(|s| s.gestures.pan.as_ref())
+                .filter(|pan| pan.view().is_some_and(|on| std::ptr::eq(&*on, &*v)))
+                .map(|pan| Retained::into_super(pan.clone()));
+            for gesture in scroll.into_iter().chain(pan).chain(swipes) {
                 if gesture.isEnabled() {
                     // Turning it off also cancels a gesture that began.
                     gesture.setEnabled(false);
@@ -3400,6 +3472,105 @@ impl Mounter {
         } else {
             CGPoint::new(target.x, snapped)
         })
+    }
+
+    /// The pan of scroll view `id` changed state (`scrollPanned:`): hands
+    /// its drag on at its edges to the horizontal scroll view around it
+    /// ([`crate::scroll_handoff`]). Returns the offsets to set and the
+    /// events to send.
+    pub(crate) fn scroll_panned(
+        &mut self,
+        id: NodeId,
+        pan: &UIPanGestureRecognizer,
+    ) -> Option<HandoffStep> {
+        let state = pan.state();
+        if state == UIGestureRecognizerState::Began {
+            self.drag_handoff = self.handoff_around(id).map(|(inner, outer_id, outer)| {
+                DragHandoff::begin(pan, (id, &inner), (outer_id, &outer))
+            });
+            return None;
+        }
+        let outer_id = self.drag_handoff.as_ref().filter(|h| h.inner == id)?.outer;
+        let (inner, outer) = (self.scroll_by_id(id)?, self.scroll_by_id(outer_id)?);
+        if state == UIGestureRecognizerState::Changed {
+            return self.drag_handoff.as_mut()?.moved(pan, &inner, &outer);
+        }
+        let cancelled = state != UIGestureRecognizerState::Ended;
+        if cancelled
+            && state != UIGestureRecognizerState::Cancelled
+            && state != UIGestureRecognizerState::Failed
+        {
+            return None;
+        }
+        let mut handoff = self.drag_handoff.take()?;
+        let default;
+        let behavior = match self.slot(outer_id)?.behavior.as_deref() {
+            Some(b) => b,
+            None => {
+                default = nsh_core::ScrollBehavior::default();
+                &default
+            }
+        };
+        let (step, glides) = handoff.released(pan, cancelled, (&inner, &outer), behavior)?;
+        if glides {
+            self.handoff_glide = Some(outer_id);
+        }
+        Some(step)
+    }
+
+    /// Where scroll view `id` stays when the finger lifts: at its edge
+    /// while the scroll view around holds its drag.
+    pub(crate) fn handoff_holds(&self, id: NodeId) -> Option<CGPoint> {
+        self.drag_handoff
+            .as_ref()
+            .filter(|h| h.inner == id && h.holds_outer())?;
+        let inner = self.scroll_by_id(id)?;
+        Some(DragHandoff::held_at(&inner))
+    }
+
+    /// Whether scroll view `id` was gliding to the end of a handed-on drag
+    /// (its momentum ends now).
+    pub(crate) fn take_handoff_glide(&mut self, id: NodeId) -> bool {
+        self.handoff_glide.take_if(|g| *g == id).is_some()
+    }
+
+    fn scroll_by_id(&self, id: NodeId) -> Option<Retained<UIScrollView>> {
+        match &self.slot(id)?.native {
+            Native::Scroll(scroll) => Some(scroll.clone()),
+            _ => None,
+        }
+    }
+
+    /// Scroll view `id` and the nearest scroll view around it that takes
+    /// its drags on: both horizontal and neither zoomable (UIKit hands
+    /// zoomable ones' drags over itself).
+    fn handoff_around(
+        &self,
+        id: NodeId,
+    ) -> Option<(Retained<UIScrollView>, NodeId, Retained<UIScrollView>)> {
+        let pans = |s: &Slot| s.horizontal && !s.behavior.as_ref().is_some_and(|b| b.zooms());
+        let s = self.slot(id).filter(|s| pans(s))?;
+        let Native::Scroll(inner) = &s.native else {
+            return None;
+        };
+        let mut view = inner.superview();
+        while let Some(v) = view {
+            let around = v.tag() as NodeId;
+            if let Some(
+                o @ Slot {
+                    native: Native::Scroll(outer),
+                    ..
+                },
+            ) = self.slot(around)
+                && std::ptr::eq::<UIView>(outer.as_ref(), &*v)
+                && pans(o)
+                && outer.isScrollEnabled()
+            {
+                return Some((inner.clone(), around, outer.clone()));
+            }
+            view = v.superview();
+        }
+        None
     }
 
     fn scroll_around(&self, id: NodeId) -> Option<(NodeId, Retained<UIScrollView>)> {
@@ -6229,12 +6400,8 @@ impl Mounter {
     /// An `ios.headerLeftItems` / `ios.headerRightItems` press or menu
     /// action: the root's
     /// [`EventKind::Menu`] with the item's numeric id.
-    pub(crate) fn menu_id_event(&self, id: u32) {
-        self.control.dispatch_event(
-            nsh_core::ROOT_ID,
-            EventKind::Menu,
-            EventPayload::Map(vec![("id", nsh_core::PayloadValue::Number(id as f64))]),
-        );
+    pub(crate) fn menu_id_event(&self, id: u32, lifetime: Option<Arc<MenuLifetime>>) {
+        self.control.dispatch_header_action(id, lifetime);
     }
 
     /// The finger lifted on a pressable view.
@@ -6565,6 +6732,12 @@ impl Mounter {
         self.gpu.ready(&self.control);
     }
 
+    /// The app went to the background: the shaders let go of their
+    /// picture canvases ([`crate::shader::Shaders::trim`]).
+    pub(crate) fn trim_shaders(&mut self) {
+        self.shaders.trim();
+    }
+
     /// The GPU device the shaders asked for opened (`None`: there is none,
     /// which the app hears: `shadersAvailable()`).
     pub(crate) fn shaders_opened(&mut self, renderer: Option<nsh_engine::shader::Renderer>) {
@@ -6662,6 +6835,7 @@ impl Mounter {
             let view = s.native.view();
             view.removeFromSuperview();
             view.layer().removeAllAnimations();
+            crate::native_view::sync_scroll_mask(view);
             apply_dynamic(s, &self.animator, true);
         }
     }
@@ -8534,5 +8708,77 @@ mod tests {
         assert_eq!(held, 1 + ROW as usize);
         assert!(pages <= 3, "{pages} pages hold {held} views");
         assert!(found, "a view shown or the root is missing");
+    }
+
+    /// The background trim reaches the shaders of a mounter registered as
+    /// its app starts, which let go of their canvases; a mounter borrowed
+    /// then (mounting while UIKit posts) keeps them, without a panic.
+    #[test]
+    fn the_background_trim_reaches_the_registered_mounters_shaders() {
+        use dispatch2::MainThreadBound;
+        use nsh_core::{MountBatch, prelude::*};
+
+        struct NoopSink;
+        impl nsh_engine::MountSink for NoopSink {
+            fn submit(&self, _batch: MountBatch) {}
+        }
+
+        #[component]
+        fn EmptyApp() -> impl IntoElement {
+            view()
+        }
+
+        // SAFETY: the root, mounter and views are made, used and dropped on
+        // this test thread alone, never in a UIWindow.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let engine = nsh_engine::Engine::start(
+            nsh_engine::EngineConfig::new(
+                nsh_engine::App::Rust(nsh_engine::Root::of::<EmptyApp>()),
+            ),
+            crate::text::CoreTextEngine::default,
+            NoopSink,
+        )
+        .expect("engine starts");
+        let shared = SharedMounter::new(MainThreadBound::new(RefCell::new(None), mtm));
+        crate::system::observe_shaders(&shared);
+        let mut mounter = Mounter::new(
+            mtm,
+            UIView::new(mtm),
+            &engine,
+            shared.clone(),
+            None,
+            std::sync::Arc::new(nsh_engine::Access::default()),
+            crate::component::Components::default(),
+        );
+        let host = UIView::new(mtm);
+        mounter.shaders.hold_canvases_for_tests(10, &host);
+        *shared.get(mtm).borrow_mut() = Some(mounter);
+        let held = || {
+            shared
+                .get(mtm)
+                .borrow()
+                .as_ref()
+                .map(|m| m.shaders.canvases_for_tests())
+        };
+
+        let before = held();
+        let borrowed = shared.get(mtm).borrow_mut();
+        crate::system::trim_shaders(mtm);
+        drop(borrowed);
+        let mounting = held();
+        crate::system::trim_shaders(mtm);
+        let after = held();
+
+        // Taken apart before the checks: a `MainThreadBound` dropped off the
+        // main thread waits for it, which a failed check would leave waiting.
+        drop(shared.get(mtm).borrow_mut().take());
+        drop(engine);
+        if let Ok(bound) = std::sync::Arc::try_unwrap(shared) {
+            let _ = bound.into_inner(mtm);
+        }
+
+        assert_eq!(before, Some(3), "the shared canvas and the view's two");
+        assert_eq!(mounting, Some(3), "a borrowed mounter keeps its canvases");
+        assert_eq!(after, Some(0));
     }
 }

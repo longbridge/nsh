@@ -4,6 +4,83 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Indexed component event handlers, responders, regions, and `O(released)` `forget_released` (`nsh-core`
+`core/{components,views,slots}.rs`, 2026-12-15, Linux x86_64, release, against `06b6d3bef`):
+
+- Replaced flat `Vec` storage for `Instance::event_handlers`, `Instance::responders`, and `Instance::regions` with
+  `NodeId`-indexed `EventHandlers` / `Responders` (`FxHashMap`, matching `Handlers`) and `FxHashSet<u32>`. Mounting
+  nested components with event listeners, updating/retarging slot responders, `route_emit`, and `responder_el` no longer
+  scan the whole view linearly.
+- Replaced host-wide `forget_released` scans (which collected all live `event_handlers` and called `sync_listened` with
+  an `O(N²)` `iter().any` loop on every single released node, plus `O(N)` `retain` passes over `handlers`, `responders`,
+  `bound`, and `regions`) with exact per-host `ReleasedHost` node/region tracking (`O(released)` cleanup) while skipping
+  deferred cleanup entries for hosts already being torn down in `release_component`.
+
+`cargo test --release -p nsh-core --lib bench_component_event_handlers_and_forget_released -- --ignored --nocapture`
+(three alternating rounds of saved baseline and optimized binaries, min–max and median speedup; full `Core::commit()`
+timings include `each` diffing and Taffy layout of all `N` rows):
+
+| Workload (`N = 4,000` / `10,000` rows with event listeners & responders) | Before | After | Speedup (median) |
+|---|---:|---:|---:|
+| `pop_1_row` (full commit popping 1 row, 4k / 10k) | 4.52–4.60 / 24.31–24.59 ms | 0.98–1.01 / 3.28–3.80 ms | 4.56× / 7.32× |
+| `delete_1_sibling` (full commit deleting 1 leading sibling, 4k / 10k) | 5.26–5.86 / 26.33–26.39 ms | 1.75–1.85 / 5.67–7.08 ms | 3.14× / 4.19× |
+| `emit_200` (200 nested component emits on tail hosts, 4k / 10k) | 268.9–300.9 / 638.5–870.3 µs | 61.8–104.6 / 74.5–97.7 µs | 2.97× / 8.52× |
+| `responder_10k` (10,000 `responder_el` lookups, 4k / 10k) | 5.91–5.95 / 14.53–14.67 ms | 41.2–48.4 / 40.3–80.8 µs | 138× / 357× |
+| `mount` (full 10k-row mount + layout) | 180.69–185.32 ms | 173.97–176.03 ms | 1.05× |
+
+`nsh test examples/counter/App.tsx --trace` (debug) keeps its exact counts (50 ops, 50 mount items, 15 nodes; first
+commit 983 µs, first frame 5,860 µs). `single_node_removal_cleans_only_released_records_independent_of_live_count`,
+`nested_component_event_listeners_preserve_order_and_track_has_listeners`, and
+`slot_responders_follow_retarget_and_clear_on_unplace` pin `O(released)` cleanup work, listener ordering / `has_listeners`
+tracking, and slot responder retargeting/unplacing.
+
+RichEditor code blocks, TableMap, and `Cmd+A` selection hot paths (`nsh-base` `rich_editor/{model/mod,tables/map,view/{controller,render,table}}.rs`, 2026-12-13, Linux x86_64, release, against `1958117d6`):
+
+- **`RichEditor::inline_of` & span reuse (`render.rs`, `model/mod.rs`)**: replaced linear `tokens.iter().find` and
+  `inline.iter().filter` inside the cut loop with O(T + cuts) / O(D log D + cuts) cursor/active-set sweeps; added
+  ASCII fast paths to `utf16_len`, `utf16_to_byte`, `utf16_slice`, and `utf16_tokens`; replaced per-keystroke `pass`
+  incrementing in `text_block` with `SpanKeys` common-prefix/common-suffix keying (preserving `SpanKey::Leaf` for
+  inline leaves) and skipped empty `.app_class`/`.inline_style` reactive bindings on unmarked spans.
+- **`RichEditor` `TableMap` & `Cmd+A` (`tables/map.rs`, `view/table.rs`, `view/controller.rs`)**: cached sorted
+  `rects` and `col_widths` during `TableMap::compute`, making `try_find_cell`/`col_count` O(log C), `cells()` a clone,
+  `column_widths_in` O(W), and `place_cells` lockstep without an intermediate `FxHashMap`; replaced `doc.resolve(pos)`
+  inside `doc.nodes_between` in `focused_blocks_in` (`sync_active_blocks`) with a single recursive walk tracking
+  `depth` and advancing a `by_pos` cursor.
+
+| Workload | Before | After | Speedup |
+|---|---:|---:|---:|
+| `RichEditor::inline_of` 500-line code (4,000 tokens) | 8,479.2 µs | 325.3 µs | 26.1× |
+| `RichEditor::inline_of` 1,000 inline decorations | 795.5 µs | 122.0 µs | 6.5× |
+| `RichEditor` code block keystroke `each` + `commit` (4,000 spans) | 23,662.5 µs (4,000 created) | 2,475.1 µs (1 created) | 9.6× (4,000× spans) |
+| `TableMap` 128×8 `try_find_cell` / `col_count` × 1,024 | 107.4 / 108.2 µs | 8.1 / 7.7 µs | 13.3× / 14.1× |
+| `TableMap` 128×8 `cells()` / `column_widths_in` / `cells_content` | 12.6 / 48.6 / 252.1 µs | 0.5 / <0.1 / 48.2 µs | 25.2× / >1,000× / 5.2× |
+| `TableMap` 128×8 `bench_table_map_keystroke` | 285.5 µs | 190.5 µs | 1.50× |
+| `RichEditor` `Cmd+A` 2,000 paras (`shallowest` / `deepest` / `None`) | 114.7 / 127.9 / 58.1 µs | 25.4 / 25.5 / 30.6 µs | 4.5× / 5.0× / 1.9× |
+
+`TextView` non-paragraph streaming boundaries and link-definition appends (`nsh-base` `text_view/markdown/incremental.rs`, 2026-12-13, Linux x86_64, release, against `1958117d6`):
+
+- `boundary()` and `Edit::apply` previously only settled blocks after a `Paragraph`, leaving `boundary == 0` for
+  alternating headings/code blocks/lists and preventing `CodePrefix`, `ListPrefix` and `TablePrefix` from activating
+  when a heading precedes a long code block, list, or table. `clean_boundaries` now settles headings, closed fenced
+  code blocks, tables, thematic breaks, display math and frontmatter whenever no prior blockquote in the tail has left
+  container state dirty.
+- `Edit::apply` now prepends link-only reference definitions before the tail when appending at EOF so unclosed fenced
+  code blocks no longer swallow trailing definitions and trigger full re-parses.
+- Verified across 50,000 random non-definition documents (1,175,403 incremental reads, 0 mismatches against whole parses).
+
+| Workload (24-byte chunks) | Before | After | Speedup |
+|---|---:|---:|---:|
+| `heading+code 40 KB` (1,667 updates) | 7,765.1 ms (11.532 ms tail) | 19.0 ms (0.011 ms tail) | 409× / 1,048× |
+| `heading+list 40 KB` (1,667 updates) | 11,453.8 ms (14.992 ms tail) | 43.5 ms (0.028 ms tail) | 263× / 535× |
+| `def + heading+code 40 KB` (1,669 updates) | 7,971.5 ms (11.675 ms tail) | 169.3 ms (0.186 ms tail) | 47.1× / 62.8× |
+| `a definition first, 40 KB` (`bench_streaming`) | 2,359.6 ms (1.981 ms tail) | 113.8 ms (0.108 ms tail) | 20.7× / 18.3× |
+| `typical, 40 KB` (`bench_streaming`) | 72.5 ms (0.046 ms tail) | 43.3 ms (0.028 ms tail) | 1.67× |
+| `heading -> 400-line code` (893 updates) | 371.5 ms (0.828 ms tail) | 10.3 ms (0.022 ms tail) | 36.1× / 37.6× |
+| `heading -> 400-item list` (680 updates) | 1,013.4 ms (2.851 ms tail) | 65.7 ms (0.172 ms tail) | 15.4× / 16.6× |
+| `heading -> 400-row table` (748 updates) | 2,418.8 ms (7.863 ms tail) | 69.5 ms (0.164 ms tail) | 34.8× / 47.9× |
+
+`nsh test examples/counter/App.tsx --trace` (debug) keeps its exact counts (50 ops, 50 mount items, 15 nodes; first commit 735 µs, first frame 5,025 µs).
+
 Shared typesetting (`nsh-core` `core/mod.rs`, `text.rs`; `nsh-platform-macos` `text.rs`): equal texts in a commit
 share one typesetting state, and a layout's new texts reach CoreText in one `prepare_batch` call. No timing is recorded for
 the batch yet; the counts below are what the tests hold.
@@ -1311,6 +1388,27 @@ A separate `nsh test --target macos --release --trace --fps` run of the 800-row 
 median commit time of 22.93 ms before the change and 2.49 ms after it. The median mount batch
 contained 38 items before and 3 after, over 132 and 304 commits respectively during delivery.
 
+Streaming tables and lists with `streamingCaret` (2026-12-13, macOS arm64, release, LTO off,
+against `a0cb025ec`; `bench_text_view_streaming_phases`, 24-byte updates, 390 × 844): the caret
+used to opt both renderers out of their incremental row/item caches, so every token rendered the
+whole table or list again. The stable table's first row is wider than anything its tail adds, so
+column resizing does not hide the row cache's cost. Totals over the stream / p50 / p95 commit
+times are milliseconds; layouts are misses with cache hits in parentheses.
+
+| Reply | Before | After | Mount items before → after | Layouts before → after |
+|---|---|---|---|---|
+| Stable 400-row table, no caret | 81.1 / 0.19 / 0.28 | 81.9 / 0.19 / 0.29 | 16,771 → 16,771 | 20,372 (148,378) → 20,372 (148,378) |
+| Stable 400-row table, caret | 1,754.0 / 3.21 / 9.83 | 92.0 / 0.21 / 0.32 | 15,652 → 16,890 | 24,211 (3,357,999) → 27,879 (285,032) |
+| 400-item list, no caret | 100.1 / 0.15 / 0.25 | 98.6 / 0.15 / 0.26 | 10,156 → 10,156 | 6,752 (242,573) → 6,752 (242,573) |
+| 400-item list, caret | 873.3 / 1.25 / 2.69 | 107.1 / 0.16 / 0.27 | 11,349 → 11,349 | 10,387 (414,732) → 10,387 (414,732) |
+
+Reconciliation already reused many of the nodes the whole-block render made again, so mount items
+do not measure the wasted renders by themselves (the table's caret case also relaid out fewer wide
+columns before). The regression tests count renders of content in settled rows/items directly; the
+benchmark's commit and component times show the end-to-end cost. With a caret the table is now
+close to its no-caret control rather than 17–35× slower at p50/p95, and the list within
+about 9% rather than 8–10× slower; both no-caret controls are unchanged.
+
 `TextView` definitions (2026-11-16, Linux x86_64, release, against `717b961b`): a text with a
 link or footnote definition read from its start (the first set, a replaced text, a definition
 in the block being written) built its tree, found the definition and parsed the whole text
@@ -1559,6 +1657,19 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   distance only when it moves and ~2.99 G after (-27%), its CPU time ~2.22 → ~2.04 s; `Mounter.outputs` gets 1000+
   values a frame there (ART allocates the array as a large object), every bound value of the page, moved or not.
   RenderThread is unchanged (~18.2 G).
+- Android, a keyframe animation's `animationFrameRate` (Pixel 10 Pro, Android 17, packaged release gallery, arm64; the
+  display at 60 Hz; Tailwind's hero `animate-ping` with `animationFrameRate: 30` added locally, against none; 6 s of
+  `top` for the app and SurfaceFlinger, two rounds each, alternated): 320–324 → 166–168 frames, the app 26.0–27.5 →
+  17.8–18.3%, SurfaceFlinger 20.8–21.3 → 18.0–18.5% (`Mounter.keyframes`, `Effects.animationFrameRate`).
+- Android, endless keyframes out of sight (Pixel 10 Pro, Android 17, 120 Hz, packaged release gallery, arm64; the
+  gallery's Tailwind page scrolled two screens down, its `animate-ping` above and its `animate-spin` / `-ping` /
+  `-pulse` / `-bounce` below out of sight; 6 s of `top` each, two rounds each, alternated): ~50 fps → no frames, the
+  process 31.6–31.8 → 0–0.1%, SurfaceFlinger 21–22 → 0.1–1.1% (`Mounter.heldKeyframes`). At its top (the ping in
+  sight) ~45 fps both; scrolled to them, they play on.
+- Android, animated images out of sight (Pixel 10 Pro, Android 17, 120 Hz, packaged release gallery, arm64; the
+  gallery's Image page at its top, its GIF and animated WebP below the fold; a fresh process per round, 6 s of `top -H`,
+  two rounds each, alternated): 63–64 fps → no frames, the process 48–51 → 0%, RenderThread 31–32.5 → 0%
+  (`Mounter.heldImages`). Scrolled to them, they play on.
 - Android, canvases out of sight (Pixel 10 Pro, Android 17, 120 Hz, packaged release gallery, arm64; Stocks → LUMO's
   detail with its live ticks, a fresh process per round, three rounds of 10 s, `top -H` per thread and `gfxinfo`
   frames; medians): a canvas whose animated values change out of sight no longer redraws (`Mounter.heldCanvases`).
@@ -1566,6 +1677,38 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   the process ~118 → ~112%, 121 fps both; scrolled to the bottom (the intraday chart's pulsing ring out of sight) the
   UI thread ~24.2 → ~17.5%, RenderThread ~48.8 → ~46.3%, the process ~117 → ~107%, ~121 → ~111 fps. What still
   draws there every frame is in sight: the trade flow's springing bars and the price flashes.
+- Android, a frame's damage and corner pieces (Pixel 10 Pro, Android 17, 120 Hz, packaged release gallery, arm64;
+  fresh processes; `Box.recheck`, `Box.childDrawsIn` per piece, `docs/dev/pitfalls.md`). Progress idle (only its
+  indeterminate bar moves; 10 s of `top -H`, builds alternated, four rounds each): damage the scroll view → the bar
+  (~310 × 16 px, `atrace` "Drawing"), RenderThread 55–60 → 34–35%, hwuiTask0/1 5–7 → ~1%, the process 80–90 →
+  54–58%, the UI thread 8–10 → 12–14% (the new checks ~1.1% of it, timed; the rest is the UI thread landing on the
+  little cores more often, 42 → 59% of its running time). Styles, dragged up and down over its Liquid Glass and
+  progressive-blur cards (ten drags in ~11 s, three rounds): 21 → 558 frames, p50 3400 → 29 ms, p99 3450 → 48–81 ms;
+  the RenderThread's `prepareTree` 1669 → 0.96 ms a frame, its `Drawing` 24 → 13 ms. Stocks and the rest of a
+  13-page `gallery_sweep` are unchanged within run-to-run noise.
+- Android, a canvas's paths kept between replays (Pixel 10 Pro, Android 17, 120 Hz, packaged release gallery,
+  arm64; fresh processes; `CanvasPainter.stable`, `docs/dev/pitfalls.md`). The Stocks watchlist idle (each row's
+  sparkline replays on every frame for its pulsing ring; 10 s of `top -H`, builds alternated): texture uploads 29 →
+  ~4 a frame (`atrace` "Texture upload", the curves' masks, now only after a quote changes; the rings are ovals),
+  hwuiTask0/1 4.7–5.3 → 1.0–1.3% each, RenderThread 36–40 → 26–34%, the process 81–90 → 62–78%. On the UI thread
+  a replay takes ~13 µs more (timed: 89–92 → 103–107 µs, ~0.9% of a core at the watchlist's ~700 replays a second).
+- Android, a canvas's prefix recorded once (Pixel 10 Pro, Android 17, 120 Hz, packaged release gallery, arm64; fresh
+  processes; `CanvasBox.drawSplit`). The Stocks watchlist idle (each sparkline's ring pulses; its curve, fill and
+  `destination-out` fade come before the first animated value; 10 s of `top -H`, three rounds each, alternated with
+  the build before it): render passes ~12 → ~2 a frame (`atrace` `OpsTask`: the sparklines' layers are kept), frame
+  p50 8 → 6 ms, RenderThread 31.6–32.5 → 26.3–28.4%, the UI thread 15.6–17.2 → 14.1–15.9%, the process 69.7–74.4 →
+  66.2–70.2%.
+- Android, boxes and texts that draw inside (Pixel 10 Pro, Android 17, packaged release gallery, arm64; fresh
+  processes, 8 s of `top -H` and `atrace` damage, three rounds each, alternated; `Box.drawsInside`,
+  `TextBox.measureInk`, `docs/dev/pitfalls.md`). Animations idle (its native-motion card loops; rounds at ~60 fps):
+  damage the page below the toolbar (1080 × 2091 px) → the card (996 × 797), RenderThread 41.8–42.1 → 26.1–26.5%,
+  hwuiTask0/1 3.9–4.1 → 0.8–1.0%, the process 57.1–58.3 → 43.9–44.0%; at 120 fps 89.9 → 69.2%. Its UI thread
+  5.8–6.1 → 9.3–10.0%: it ran on the little cores in 10 → 49% of its running samples. Tailwind at its top (an
+  `animate-ping`): damage the page → the 41 × 41 px dot, RenderThread 17.7–18.3 → 12.7–13.0%, the process 27.6–27.8 →
+  22.5–23.7%. Stocks (a shadowed button and chip row keep the page unclipped) and DataTable (an ellipsized status
+  line) still damage the window; there measuring the texts as their layouts are set costs ~16 µs each (timed:
+  ~300 a second on Stocks, ~0.5% of a core), within the run-to-run spread. A 140-shot `shot_sweep` of the gallery
+  differs only in live content.
 - Android, going back (Pixel 10 Pro, 120 Hz, dev host, Text → the gallery's index with the back button, `gfxinfo
   framestats` over the 300 ms slide, three runs each): 23 → 33 frames, mean frame time ~35 → ~13 ms, RenderThread
   issue ~12 → ~5.5 ms a frame once the slides move by whole pixels; after a back gesture's release ~13–19 → ~4–5 ms.
@@ -2142,6 +2285,38 @@ objects (2000 conversations of 100 messages) and setting a text every second 0.8
 the same app without the data within noise (−0.21 / 0.08% → 0.08 / 0.21%). A collection walks every object, so what it
 costs grows with what the app holds.
 
+## Final text layouts shared by content (core)
+
+A text whose colors the platform draws from its [`AttributedText`] (`TextEngine::draws_colors_from_text`) keeps its
+final layout by content: a box that a text equal to it (colors aside, decorations included, as `SharedPrepared`
+matches texts) laid out before, in a box of the same size, shows the same layout, so the text is neither prepared nor
+laid out again (`MeasureCache::laid_out`, two generations of 512). A text new to the tree is still prepared in the
+parallel batch; only a text whose exact box already has a kept layout takes it at layout, without a new layout. A text
+that gives up its layout (its string moved to another row) puts it back. Texts with attachments, spacers or
+`text-pretty` are laid out per text. During a live resize nothing is looked up or kept for a new layout, but a text
+that changes its string still puts its outgoing layout back.
+
+`bench_ticking_labels` (core, ignored): 300 labels whose values tick over 16 values, 60 commits after the mount. It
+prints the time per commit and the prepares and layouts the ticks made. The mount shows all 16 values, so every value a
+tick shows has its layout kept already: 0 new layouts and 0 prepares after the mount (base: every label changes on
+every tick, 300 x 60 = 18 000 layouts).
+
+Measured on the main Mac, release, one run each, with the fake engine (typesetting costs nothing, so the time shows
+the core's own cost only): before = the same code with `shares_layout` returning `false`.
+
+| | prepares | layouts | per commit |
+| --- | ---: | ---: | ---: |
+| before | 960 | 18 000 | 128 us |
+| after | 0 | 0 | 136 us |
+
+`text_prepares` counts every text the core prepares (batch, measuring, final layout, font fitting trials, line-height
+samples, narrower lines, the empty text of a hidden block); `text_layout_shared` counts the layouts taken from the
+cache. The native typesetting time saved is not measured here.
+
+```sh
+cargo test -p nsh-core --release bench_ticking_labels -- --ignored --nocapture
+```
+
 ## The engine's turn under a stream of messages
 
 The engine thread handles the message it woke for, then the messages already queued, then turns: timers, the commit,
@@ -2695,6 +2870,23 @@ medians of seven alternating runs:
 | 1,000 | 0.093 → 0.078 ms | 4,020 → 4,020 |
 | 10,000 | 0.911 → 0.337 ms | 40,020 → 9,813 |
 | 100,000 | 9.808 → 1.975 ms | 400,020 → 10,860 |
+
+## Drag and drop per frame
+
+A drag inside the app (`core/drag.rs`) resolves the destination under the pointer on every move and, about once a
+frame (16 ms), steps the scroll view or list near whose edge the pointer is and resolves again. Nothing runs while
+no drag is in progress. `cargo test -p nsh-core --release --lib per_frame_cost -- --ignored --nocapture`
+(`core/drag_tests.rs`) holds a drag 4 points above the bottom edge of a scroll view of 2,000 destinations, each with a
+horizontal scroll view of its own (10,004 nodes, 2,001 scroll views), for 300 frames while it scrolls. Linux x86_64,
+release:
+
+| | Median | p95 | Max |
+| --- | --- | --- | --- |
+| Move (resolve) | 94 µs | 102 µs | 117 µs |
+| Tick (auto-scroll step + resolve) | 168 µs | 188 µs | 304 µs |
+
+Within the 8.3 ms frame of a 120 Hz display. A tick looks at the scroll views (listed once per drag and again only
+when nodes come or go) and the destinations (their page origins from the core's cached measure), not at the tree.
 
 ## Canvas drawings from the painter to the platform
 

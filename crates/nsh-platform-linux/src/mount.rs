@@ -152,6 +152,7 @@ impl Mounter {
                     // `parent` in place without unparenting or tearing down
                     // its CSS / AT-SPI / mapped state.
                     child.insert_before(parent, before);
+                    crate::view::bump_reading_order_epoch();
                     if same_parent {
                         parent.queue_draw();
                     } else {

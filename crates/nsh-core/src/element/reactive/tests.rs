@@ -960,3 +960,41 @@ fn dropping_replaced_signal_value_that_disposes_owner_skips_notification() {
         }
     }
 }
+
+/// A handler's batch runs its effects once at its end; `flush` (what a
+/// component API read does) runs what it queued so far, and the batch goes
+/// on for the writes after it. Outside a handler's batch, or in an effect,
+/// `flush` does nothing.
+#[test]
+fn a_flush_in_a_handler_batch_runs_its_effects_so_far() {
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let log = seen.clone();
+    run(
+        move || {
+            let n = signal(0);
+            effect(move || log.borrow_mut().push(n.get()));
+            n
+        },
+        |n| {
+            crate::reactive::handler_batch(Rust, || {
+                n.set(1);
+                n.set(2);
+                assert_eq!(*seen.borrow(), [0]);
+                crate::reactive::flush(Rust);
+                assert_eq!(*seen.borrow(), [0, 2]);
+                // Nothing queued: nothing runs.
+                crate::reactive::flush(Rust);
+                n.set(3);
+                assert_eq!(*seen.borrow(), [0, 2]);
+            });
+            assert_eq!(*seen.borrow(), [0, 2, 3]);
+            // A plain batch is not brought forward.
+            batch(|| {
+                n.set(4);
+                crate::reactive::flush(Rust);
+                assert_eq!(*seen.borrow(), [0, 2, 3]);
+            });
+            assert_eq!(*seen.borrow(), [0, 2, 3, 4]);
+        },
+    );
+}

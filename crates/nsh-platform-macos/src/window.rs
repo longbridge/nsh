@@ -139,10 +139,10 @@ define_class!(
     /// there a press on the app's own views was lost. The key window hands such a press on to
     /// the content under it, so this window does too: what the title bar
     /// would only take to make the window key goes to the content's view at
-    /// that point, as do its drags and release. From macOS 27 the strip of
-    /// a hidden title bar over the content (the frame above its content
-    /// layout rectangle) needs it too, where AppKit hits the app's own view
-    /// and still gives the press only to a view that is a key stop.
+    /// that point, as do its drags and release. Hits inside the content (in a
+    /// hidden title bar's strip on macOS 27+) need no special hand-on here
+    /// because every window root accepts first responder (`NshView::acceptsFirstResponder`)
+    /// and answers `false` to `mouseDownCanMoveWindow`.
     #[unsafe(super(NSWindow, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
     #[ivars = WindowIvars]
@@ -222,11 +222,8 @@ impl NshWindow {
     }
 
     /// The content's view under left press `event` when, in this window
-    /// that is not key, AppKit would not give it to the app's own view:
-    /// either a view outside the content that does not accept the first
-    /// mouse (a toolbar the title bar has), or, from macOS 27, the title
-    /// bar's strip over the content (a hidden title bar's), where AppKit
-    /// takes a press for the title bar's own unless its view is a key stop.
+    /// that is not key, AppKit would give it to a view outside the content
+    /// that does not accept the first mouse (a toolbar the title bar has).
     fn title_bar_press_target(&self, event: &NSEvent) -> Option<Retained<NSView>> {
         if self.isKeyWindow() {
             return None;
@@ -237,13 +234,7 @@ impl NshWindow {
         let at = event.locationInWindow();
         // The frame view's superview is none: it takes window points.
         let hit = frame.hitTest(at)?;
-        if hit.isDescendantOf(&content) {
-            // The title bar is the frame above the content layout rectangle.
-            let layout = self.contentLayoutRect();
-            if at.y < layout.origin.y + layout.size.height {
-                return None;
-            }
-        } else if hit.acceptsFirstMouse(Some(event)) {
+        if hit.isDescendantOf(&content) || hit.acceptsFirstMouse(Some(event)) {
             return None;
         }
         content.hitTest(frame.convertPoint_fromView(at, None))
@@ -543,6 +534,29 @@ pub(crate) fn visible_container(surface: &Surface) -> Option<Retained<NSView>> {
         .or_else(|| normal().next())
         .or_else(|| windows.values().find(|w| w.window.isVisible()))
         .map(|w| w.container.clone())
+}
+
+/// How far a hidden title bar reaches down window `id`'s root (`ROOT_ID`
+/// for the main window), in points: the strip where an unclaimed press
+/// drags the window (`input::window_drag`). Zero under the system's title
+/// bar.
+pub(crate) fn hidden_title_bar_top(surface: &Surface, id: NodeId) -> f32 {
+    if id == ROOT_ID {
+        return surface.environment.get().title_bar.top.0;
+    }
+    surface
+        .windows
+        .try_borrow()
+        .ok()
+        .and_then(|windows| {
+            let w = windows.get(&id)?;
+            Some(
+                crate::chrome::title_bar_area(&w.held.title_bar, &w.window)
+                    .top
+                    .0,
+            )
+        })
+        .unwrap_or(0.0)
 }
 
 /// How far a hidden title bar reaches down `container` (a container of
@@ -2960,8 +2974,11 @@ define_class!(
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _notification: &objc2_foundation::NSNotification) {
             let (key, id) = *self.ivars();
-            let Some(blur) = Surface::with_key(key).and_then(|surface| pending_blur(&surface, id))
-            else {
+            let Some(surface) = Surface::with_key(key) else {
+                return;
+            };
+            crate::input::window_deactivated(&surface, id);
+            let Some(blur) = pending_blur(&surface, id) else {
                 return;
             };
             // After AppKit picked the next key window.

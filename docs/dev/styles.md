@@ -30,8 +30,8 @@
 - **Extensions**, the keys and classes NSH has that CSS / Tailwind do not: `placeholderColor` (`<Input>`'s
   `InputStyle`), `selectionColor` (inputs and selectable texts), `tintColor` (`<Image>`; class `tint-*`),
   `borderCurve` (`continuous` corners, class `corner-squircle`; the web draws them with CSS `corner-shape: superellipse()` fitted to the native curve, where the browser has it), `glassEffect` (Apple's
-  Liquid Glass on iOS 26 / macOS 26, the `backdropFilter` elsewhere; classes `glass`, `glass-clear`, `glass-none`), `glassTintColor` (the tint of that
-  glass on iOS 26 and macOS 26), `glassEffect`'s `interactive` word (`"regular interactive"`, `Glass` in `effects.rs`: interactive Liquid Glass on iOS 26 and macOS 27 and later, kept in `ViewStyle::glass_interactive`; clips content to the glass shape regardless of `overflow`), `writingDirection` (a text's base direction, from
+  Liquid Glass on iOS 26 / macOS 26, NSH's own glass material on Android 13, the `backdropFilter` elsewhere; classes `glass`, `glass-clear`, `glass-none`), `glassTintColor` (the tint of that
+  glass on iOS 26, macOS 26 and Android 13), `glassEffect`'s `interactive` word (`"regular interactive"`, `Glass` in `effects.rs`: interactive Liquid Glass on iOS 26 and macOS 27 and later, the plain material on Android, kept in `ViewStyle::glass_interactive`; clips content to the glass shape regardless of `overflow`), `writingDirection` (a text's base direction, from
   its content by default as the platforms' text views do, beside `direction`, the layout's), `textAlignVertical` (where
   text shorter than its `<Text>` box sits); value forms past CSS's:
   `transform` lists, `translate` / `scale` pairs, shadows' layers (`{ x, y, blur, spread, color, inset }`),
@@ -129,7 +129,22 @@
   (`bg-(--primary)`, `rounded-(--radius)`, `text-(length:--x)`, `font-(family-name:--font-mono)`); the fonts
   `font-sans` / `font-mono`, when the theme sets them, are what the `font-sans` / `font-mono` utilities set
   (`ClassTokens::replaces`), and `font-sans` is the default font of every text (Tailwind's `--font-sans`, a page's
-  preflight). Such a utility is parsed with the light and the dark values as arbitrary ones (two rules of its rank
+  preflight). The numbers `radius-<step>` and `text-<step>` are the values of the steps of the same names of the
+  Tailwind theme's `radius` and `text` scales (`ClassTokens::step`, read by `utilities.rs` `radius` / `text`), as
+  Tailwind 4's `--radius-*` and `--text-*`: a token wins over `nsh.json` `"tailwind"`'s step, which wins over
+  Tailwind's; `rounded` and the bare sides read `radius-sm`; a `text-<step>` token sets the font size and
+  `text-<step>--line-height` (`ClassTokens::step_line_height`) the line height, as Tailwind 4's
+  `--text-*--line-height`, in the step's `Decl::Default` (so `text-sm/6` and any `leading-*` still win): a length when
+  the theme wrote it with a unit (`20px`, `1.25rem`), a multiple of the size when it wrote none (`1.4286`,
+  `calc(1.25 / 0.875)`); without it the line height is the step's, as before. Whether a number was written without a
+  unit is kept beside it in `element::Tokens` (`unitless`, set by the theme reader through the hidden
+  `Tokens::mark_unitless` and read by `Tokens::is_unitless`; `set_number` makes a length, so a Rust host's numbers are
+  lengths), `number()` and `token()` still give the bare value. nsh-base's theme reader works the kind out with the
+  value: `px` / `rem` literals are lengths, bare ones unitless, `+ - min() max() clamp()` keep a common kind, `*` and
+  `/` follow CSS's typed arithmetic (length × number and length / number are lengths, length / length a number), a
+  `var()` has its token's kind, and a mix CSS would reject is kept a length, as every number was before. Such a rule
+  is one rule (numbers have one value) marked `theme` (`utilities::reads_token`), so it depends on `deps::THEME` only
+  when such a token exists; without one the step resolves as before. Typed methods keep Tailwind's default scales. Such a utility is parsed with the light and the dark values as arbitrary ones (two rules of its rank
   when they differ, so it follows the appearance with no `dark:`) and depends on `deps::THEME`. A number becomes
   a length in pixels (`[12px]`), except to the utilities that take a factor (`scale-*`, `takes_factor`) and after a
   `number:` hint, where it stays bare (`scale-(--press)` is `scale-[0.97]`). A `var(--name)` inside an arbitrary
@@ -308,8 +323,9 @@
   `ios={{ backdropMaterial }}` prop: `ultraThin` by default, then `thin`, `regular`, `thick`, `chrome`;
   the radius approximates strength as a fraction of the material, rather than a Gaussian radius; macOS takes
   an explicit `macos={{ backdrop }}` instead (below), and blurs with `NSVisualEffectView` otherwise), `glassEffect`
-  (Apple's Liquid Glass, drawn in the `backdropFilter`'s place on iOS 26 and macOS 26 and later (`UIGlassEffect`, `NSGlassEffectView`, both looked up at run time) and nowhere else, so give a glass
-  view a blur to fall back to), `glassTintColor` (the tint of the native glass on iOS 26 and macOS 26;
+  (Apple's Liquid Glass, drawn in the `backdropFilter`'s place on iOS 26 and macOS 26 and later (`UIGlassEffect`, `NSGlassEffectView`, both looked up at run time), and on Android 13 and later
+  by NSH's own material (`Glass.java`, [below](#android-glass)); elsewhere the blur, so give a glass
+  view a blur to fall back to), `glassTintColor` (the tint of the glass on iOS 26, macOS 26 and Android 13;
   `null` restores its native default, an explicit transparent color remains a tint, and the earlier-system blur fallback is unchanged), `maskImage` (a gradient whose alpha decides how much of the view is drawn, its backdrop
   filter included; iOS, macOS, Android, Linux, Windows and web, the topmost layer of several. A masked `backdropFilter` blurs by its exact radius on iOS and macOS, without the material's tint (`PlainBlur` in their `visual.rs`), so layers of them stack into a progressive blur; `Gradient::lerp` transitions it stop by stop between gradients of the same kind and stop count, through the shared `transition.rs` on macOS and Linux, while iOS, Android and web still change it at once), `clipPath` (CSS's `inset()` shape only, a rounded rectangle and no arbitrary
   path: `ClipInset` in `effects.rs` resolves it against the view's size and is what every backend clips drawing and hit
@@ -344,7 +360,8 @@
   drawn by `TextView`. Android: `Decor` draws shadows, gradients and outlines; filters are `RenderEffect`s (API 31+; below, only
   color filters through a layer paint), blend modes a layer paint (API 29+), transitions / keyframes `ValueAnimator`s,
   backdrop blur (API 31+) a `RenderNode` recorded (through a `Picture`, again only after something behind changed) with what lies behind the view (`Backdrop.java`: each
-  ancestor's background and the siblings drawn before the next ancestor, never the view itself; at the size where the
+  ancestor's background and the siblings drawn before the next ancestor, never the view itself; in a modal's dialog
+  window, first the app and the dialogs under it, drawn into a picture; at the size where the
   blur's deviation is 4 px, nothing off screen) and blurred by a `RenderEffect`, drawn stretched and clipped under the
   view's background; box shadows are drawn once into small bitmaps and stretched in slices (`Decor.drawCachedShadow`).
   WebViews sampled by a backdrop share a hardware layer so their functor renders at the page's size, not the smaller
@@ -624,3 +641,18 @@ gpui-kit's `Colorize` methods are inherent methods of `Hsla` (no trait to import
 - **Android differences**: shadows need a background (no content shadows, e.g. text with a transparent background); odd corner
   radii clip by path before API 33, and continuous corners clip their children through a layer (pitfalls); pull to refresh is our own (stretch overscroll stays native); `contentInset` is padding and
   `decelerationRate` only shapes snapping glides.
+
+### Android glass
+
+Android has no system glass material, so `glassEffect` is drawn by NSH (`Glass.java`) on API 33 and later, where
+`RuntimeShader` exists. It builds on the backdrop blur: the view gets a `Backdrop` blurred by the material's own
+deviation (regular 10 pt, clear 3 pt) in place of `backdropFilter`'s, still recorded small and stretched by its node.
+`Glass` draws that node at the view's full size into a second `RenderNode` whose render effect is an AGSL
+`RuntimeShaderEffect` (`Glass.SOURCE`), with the stretched blur as its `backdrop` input, so the shader runs at full
+resolution: the edge band refracts and gathers what is behind towards the center, the body takes the style's tint
+(regular whitens and resaturates, clear brightens) and `glassTintColor`, and a rim and an inner highlight follow the
+shape's signed distance. `Decor.draw` draws the glass node where it would draw the plain backdrop, clipped to the
+view's shape. The glass node only refers to the backdrop node, so it is recorded again only when its size changes;
+an effect copies the shader's uniforms when it is made, so it is made again when they change (size, corner radii,
+style, tint, density). The outline is the view's box, since nothing is drawn outside it. `interactive` has no press
+response on Android. Below API 33 the view draws `backdropFilter`'s blur as before.

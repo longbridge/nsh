@@ -455,6 +455,12 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, layer: Option<Arc<Shade
         let pictures = layer
             .as_ref()
             .is_some_and(|l| !l.shader.inputs().is_empty() || l.role != ShaderRole::Fill);
+        if !pictures {
+            // It takes no more pictures, and leaves the views [`trim`]
+            // looks among: its canvases go now.
+            shader.canvas = None;
+            shader.backdrop_canvas = None;
+        }
         // The new layer's backdrop is given whether or not it changed.
         shader.backdrop_hash = 0;
         shader.role = role;
@@ -1722,6 +1728,32 @@ pub(crate) fn wake(surface: &Surface) {
     }
 }
 
+/// The app went to the background: lets go of the bitmaps pictures are
+/// drawn into (a shared backdrop's, and each reading view's children and
+/// backdrop canvases), kept only so the next picture at the same size
+/// does not allocate. The shaders were given their pixels already, and the
+/// next picture makes its canvas again. The device and the views' frames
+/// stay, so nothing shows differently or compiles again on return. Only
+/// the pictured views hold canvases: a view leaving them drops its own
+/// ([`set`]).
+pub(crate) fn trim(shaders: &Shaders) {
+    // A shared picture being drawn holds the canvas: it keeps it this time.
+    if let Ok(mut canvas) = shaders.shared_canvas.try_borrow_mut() {
+        canvas.take();
+    }
+    for view in shaders.pictured.borrow().iter() {
+        // A picture being drawn has taken its canvases out of the state and
+        // puts them back afterwards; a view whose state is borrowed now is
+        // skipped and keeps them this time.
+        if let Some(mut state) = view.try_state_mut()
+            && let Some(shader) = state.shader.as_mut()
+        {
+            shader.canvas = None;
+            shader.backdrop_canvas = None;
+        }
+    }
+}
+
 /// The app stopped: its views render no more, and the screen effects'
 /// and transitions' frames leave the root (which the next app keeps),
 /// showing its children again.
@@ -2897,6 +2929,84 @@ mod tests {
         keep_shareable(&mut members, &root, |(area, over)| (*area, &over[..]));
         let kept: Vec<_> = members.iter().map(|(area, _)| *area).collect();
         assert_eq!(kept, [area_a, area_c]);
+    }
+
+    #[test]
+    fn trim_drops_the_shared_canvas() {
+        let shaders = Shaders::default();
+        let mut slot = shaders.shared_canvas.borrow_mut();
+        assert!(Canvas::shared(&mut slot, (64, 32, 2.0)).is_some());
+        // A shared picture being drawn keeps it.
+        trim(&shaders);
+        assert!(slot.is_some());
+        drop(slot);
+        trim(&shaders);
+        assert!(shaders.shared_canvas.borrow().is_none());
+        // The next shared picture makes it again.
+        let mut slot = shaders.shared_canvas.borrow_mut();
+        assert_eq!(
+            Canvas::shared(&mut slot, (64, 32, 2.0)).unwrap().cap,
+            (64, 32)
+        );
+    }
+
+    /// A detached surface, and a view of it among the pictured views whose
+    /// shader holds a children and a backdrop canvas.
+    fn pictured_view() -> (Rc<Surface>, NshView) {
+        // SAFETY: the marker is used only for a detached hierarchy: the test
+        // opens no window, starts no application or event monitor, and keeps
+        // every view on this thread.
+        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let surface = Surface::detached_for_tests(mtm, nsh_engine::Environment::default());
+        let view = NshView::new(mtm, 10, nsh_core::ViewKind::View);
+        let mut shader = Box::new(ShaderState::new(Rc::downgrade(&surface)));
+        assert!(Canvas::of(&mut shader.canvas, (8, 4, 2.0)).is_some());
+        assert!(Canvas::of(&mut shader.backdrop_canvas, (8, 4, 2.0)).is_some());
+        view.state_mut().shader = Some(shader);
+        surface.shaders.pictured.borrow_mut().push(view.clone());
+        (surface, view)
+    }
+
+    /// Whether `view`'s shader holds its children and backdrop canvases.
+    fn canvases(view: &NshView) -> (bool, bool) {
+        let state = view.state();
+        let shader = state.shader.as_ref().expect("a shader");
+        (shader.canvas.is_some(), shader.backdrop_canvas.is_some())
+    }
+
+    #[test]
+    fn trim_drops_the_pictured_views_canvases() {
+        let (surface, view) = pictured_view();
+        trim(&surface.shaders);
+        assert_eq!(canvases(&view), (false, false));
+        // The next picture makes its canvas again.
+        let mut state = view.state_mut();
+        let shader = state.shader.as_mut().expect("a shader");
+        assert_eq!(
+            Canvas::of(&mut shader.canvas, (8, 4, 2.0)).unwrap().size,
+            (8, 4, 2.0)
+        );
+    }
+
+    #[test]
+    fn trim_skips_a_view_whose_state_is_borrowed() {
+        let (surface, view) = pictured_view();
+        {
+            let _state = view.state();
+            trim(&surface.shaders);
+        }
+        assert_eq!(canvases(&view), (true, true));
+        trim(&surface.shaders);
+        assert_eq!(canvases(&view), (false, false));
+    }
+
+    #[test]
+    fn a_view_leaving_the_pictured_views_drops_its_canvases() {
+        let (surface, view) = pictured_view();
+        // Its shader removed: no more pictures, and out of `trim`'s reach.
+        set(&surface, &view, None);
+        assert!(!surface.shaders.pictured.borrow().contains(&view));
+        assert_eq!(canvases(&view), (false, false));
     }
 
     #[test]

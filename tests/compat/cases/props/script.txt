@@ -72,6 +72,10 @@ expect Ends: 0
 # end is not within the threshold's fifth of one (40 points); 10 points
 # from it is.
 scroll scroll:text:"Feed 0" 0 420
+# The press comes after the scroll, so the count it copies is the one the
+# scroll left, however late the engine draws it.
+tap id:snapshot
+expect Ends then: 0
 absent Ends: 1
 scroll scroll:text:"Feed 12" 0 590
 expect Ends: 1
@@ -86,8 +90,12 @@ prop scroll:text:"Feed 19" refreshing false
 prop scroll:text:"Jump 5" contentOffset y=200
 expect Jump 5
 expect Keys: k5,k6,k7
+expect ContentSize: 300x80
+tap id:append-sized
+expect ContentSize: 300x120
 covers [props] List.loadMoreThreshold
 covers [events] onLoadMore
+covers [events] onContentSizeChange
 covers [events] onRefresh
 covers [props] refreshing
 covers [props] List.initialScrollIndex

@@ -8,6 +8,9 @@ members = [
     "examples/tasks-rs",
     "examples/embed-gpui/run",
     "tests/compat/rust/app-dirs/native",
+    "tests/compat/rust/generic-maps/native",
+    "tests/compat/rust/tagged-enum/native",
+    "tests/web/gpu-view/native",
 ]
 # The GPUI backend is a workspace of its own (`crates/gpui/Cargo.toml`).
 exclude = ["crates/gpui"]
@@ -290,7 +293,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 # issued roots work without NSH shipping them. Android's host initializes it over JNI.
 rustls-platform-verifier = "0.7"
 
-rolldown = "=1.2.13"
+rolldown = { version = "=1.2.13", features = ["experimental"] }
 rolldown_common = "=1.2.13"
 # These five `rolldown_*` leaf crates lack an `oxc` dependency to anchor them
 # via `oxc = "=0.153.0"`, so unlocked builds float them to `1.2.14+` or `1.3+`
@@ -643,12 +646,17 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
   "NSText",
   "NSLayoutManager",
   "NSTextContainer",
+  "NSTextContentManager",
+  "NSTextElement",
   "NSTextField",
   "NSActionCell",
   "NSUserInterfaceValidation",
   "NSTextFieldCell",
   "NSTextInputClient",
   "NSTextInputContext",
+  "NSTextLayoutFragment",
+  "NSTextLayoutManager",
+  "NSTextRange",
   "NSTextStorage",
   "NSTextView",
   "NSToolbar",

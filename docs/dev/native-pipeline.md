@@ -186,6 +186,11 @@ events are the runtime's: they keep the stack in step and call the app's props (
 `onRequestClose`, ...). A dialog renders the app's popup (`class` / `style`) and, while the app styles one
 (`backdropClass` / `backdropStyle`), a backdrop part behind it whose presses are close attempts.
 
+UIKit can keep an iOS header menu open across updates to either side of the bar. Its actions and queued
+selections retain the original menu's lifetime token, not QuickJS values. The VM releases the callbacks
+when the last token reference goes away or the page owner is disposed. Plain button presses use the
+current binding.
+
 ## Runtime modules
 
 - `PanResponder` (`nsh`): the responder system and `PanResponder` (`touch.rs`), in Rust as it runs on every touch move.

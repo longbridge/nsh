@@ -17,8 +17,12 @@ mod data_table;
 mod date_picker;
 mod dialog;
 mod diff;
+mod diff_decorations;
+mod diff_highlight;
 mod dock;
+mod drag_and_drop;
 mod dropdown_presence;
+mod dropdown_presentation;
 mod editor;
 mod editor_completion;
 mod editor_definition;
@@ -29,6 +33,7 @@ mod emoji_picker;
 mod focus_within;
 mod hover_card;
 mod link;
+mod list_row_width;
 mod menu;
 mod menu_bar;
 mod menu_list;
@@ -99,5 +104,9 @@ fn composition_event(app: &mut Headless, composing: bool, text: &str, start: Opt
             EventPayload::Map(fields.clone()),
         );
     }
+    // Until the engine ran all of them: on a busy machine the events take
+    // longer than the wait below, and a step the test takes next from its
+    // own thread (`EditorSession::dispatch`) would land between them.
+    app.settle();
     app.wait(Duration::from_millis(50)).unwrap();
 }

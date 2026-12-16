@@ -237,6 +237,29 @@ while one of its rows is the one asked about, the menu opens the same way: below
 focus on its first enabled item, and closing it gives the focus back to the trigger. On macOS and iOS, a menu a pointer opened
 gives it back where it was before it opened: a press there gives the trigger no focus, so your app's shortcuts keep their keys.
 
+While a context menu is open, a secondary click outside it only closes it, on its trigger or elsewhere, as a click
+outside the platforms' own menus does. A list where every row has a context menu (a file list, a sidebar) can ask for the
+desktops' other habit instead: give the rows' menus `closeOnPressOutside={false}`, and a right click on another row
+closes the open menu and opens that row's at the pointer, in one click. A right click elsewhere on the same row opens
+its menu again where the pointer is. Opening one closes the other, so one context menu is up at a time; the menu that
+closes reports it in `onOpenChange` with the reason `"pressOutside"`.
+
+```tsx
+<Each of={files()}>
+  {(file) => (
+    <ContextMenu closeOnPressOutside={false} trigger={<FileRow file={file()} />}>
+      <MenuItem onSelect={() => rename(file())}><Text>Rename</Text></MenuItem>
+      <MenuItem onSelect={() => remove(file())}><Text>Delete</Text></MenuItem>
+    </ContextMenu>
+  )}
+</Each>
+```
+
+Such a menu otherwise stays open on a press outside as a `Menu` with `closeOnPressOutside={false}` does
+([Open state](#open-state)): `onCancel` hears the press, and a secondary click on a view with its own `onContextMenu`, or
+one the platform answers with its own menu, opens that menu beside it, for your app to close the context menu in
+`onCancel` if it wants to. On touch screens a finger held on another row's trigger closes it as that row's menu opens.
+
 ## Checkable items
 
 `checked` makes an item checkable: a setting the menu shows ("Show sidebar") or, with `role="menuitemradio"`, one
@@ -658,6 +681,7 @@ iOS only.
 | `popupClass`, `popupStyle` | `.popup_class(..)`, `.popup_style(..)` | `string`, `StyleProp<ViewStyle>` | none | The popup or the sheet, and the submenus' popups. |
 | `popupStartingClass`, `popupStartingStyle` | `.popup_starting_class(..)`, `.popup_starting_style(..)` | `string`, `StyleProp<ViewStyle>` | none | As a popup: the popups' look in their first frame, over their own. |
 | `popupEndingClass`, `popupEndingStyle` | `.popup_ending_class(..)`, `.popup_ending_style(..)` | `string`, `StyleProp<ViewStyle>` | none | As a popup: the popups' look once closed, kept while their transitions run. |
+| `popupMacos`, `popupWindows` | `.popup_macos(..)`, `.popup_windows(..)` | `MacOSProps`, `WindowsProps` | none | The view props of that platform for the popup (or the sheet), as a view's `macos` / `windows` take: `backdrop` gives it the system's material, `{ material: "menu", blending: "behindWindow" }` on macOS, `{ material: "blur" }` on Windows 11. Its submenus' popups take them too. Give the popup a translucent background, or none, for it to show. |
 | `backdropClass`, `backdropStyle` | `.backdrop_class(..)`, `.backdrop_style(..)` | `string`, `StyleProp<ViewStyle>` | none | As a sheet: the backdrop behind it. |
 | `grabber` | `.grabber(..)` | `boolean` | `false` | As a sheet: shows a pinned grabber above the scrolling items. Ignored in popup presentation. |
 | `grabberClass`, `grabberStyle` | `.grabber_class(..)`, `.grabber_style(..)` | `string`, `StyleProp<ViewStyle>` | none | As a sheet: the grabber's classes and inline style. |
@@ -668,7 +692,7 @@ iOS only.
 
 ### ContextMenu
 
-`open`, `presentation` (ignored for system menus with `items`), `popupClass` / `popupStyle`, the starting and ending looks, `backdropClass` / `backdropStyle`, `grabber` / `grabberClass` / `grabberStyle` / `grabberContent` / `grabberAccessibilityLabel`, `trigger` and
+`open`, `presentation` (ignored for system menus with `items`), `popupClass` / `popupStyle`, the starting and ending looks, `popupMacos` / `popupWindows`, `backdropClass` / `backdropStyle`, `grabber` / `grabberClass` / `grabberStyle` / `grabberContent` / `grabberAccessibilityLabel`, `trigger` and
 `children` as for `Menu`, and:
 
 | Prop | Rust | Type | Default | Description |
@@ -676,6 +700,7 @@ iOS only.
 | `disabled` | `.disabled(..)` | `boolean` | `false` | Nothing opens it: not the secondary button, held fingers, the keyboard or a screen reader. |
 | `offset` | `.offset(..)` | `number` | `0` | As a popup: the gap between the pointer and the popup. |
 | `margin` | `.margin(..)` | `number` | `0` | As a popup: the distance it keeps from the edges of the safe area. |
+| `closeOnPressOutside` | `.close_on_press_outside(..)` | `boolean` | `true` | As a popup: a press outside closes it. With `false` it stays open and `onCancel` hears the press, a secondary click on another `ContextMenu`'s trigger closes it and opens that one, and one elsewhere on its own trigger opens it again at the pointer ([Context menus](#context-menus)). Not used by the system menus of `items`. |
 | `items` | `.items(..)` | `MenuButtonItem[]` | `[]` | iOS and Android: the system's context menu, in place of the children. Not used on the other platforms, which draw the children. |
 | `title` | `.title(..)` | `string` | none | iOS and Android: the system's menu's title, above its items. Not used on the other platforms. |
 | `preview` | `.preview(..)` | `JSX.Element` | none | iOS only, with `items`: what the system lifts beside its menu in place of the trigger. Made when a finger goes down, gone once the menu closed. |

@@ -330,6 +330,10 @@ cargo xtask web --out target/play     # 输出到其他目录
 
 [在线试用](/zh-CN/playground)页面可以在浏览器里编辑并运行应用：页面用 NSH 自己的 JSX 编译器（编进 `nsh-playground.wasm`，不需要 rolldown）编译 TSX，每次停止输入后立即在浏览器的 JavaScript 引擎上运行。本站每个演示都有「在线编辑」链接；「分享」会把代码直接放进链接里，不经过任何服务器存储。
 
+链接带走的是源码。预览运行时的值留在当前页面。比如，代码里设置从零开始的计数器，即使你分享前点了几次，读者打开后也会从零开始。
+
+打开分享链接时，编辑器优先显示链接里的源码。只要没编辑这份源码，从普通的「在线试用」入口打开就能回到原来的草稿。
+
 在线试用的应用只有一个模块：可以导入 NSH 的模块（`nsh` 和 `nsh/*`），但不能导入其他文件或包。`console.log` 的输出和错误显示在手机下方。
 
 编译器也是一个 Rust 函数：`nsh_bundler::compile_module(name, source, ui_sets)`，不开启该 crate 的 `bundle` 特性也能使用。
@@ -350,6 +354,7 @@ const player = await createPlayer(document.querySelector("#phone"), {
   // dialogs: "viewport",   // Dialog 和 AlertDialog 覆盖整个浏览器窗口；默认覆盖容器
   // overlays: "viewport",  // Popover、菜单、提示等锚定浮层显示在整个浏览器窗口之上；默认在容器内
   // embedded: true,        // 应用不处理的滑动会滚动页面；默认只在 iframe 里开启
+  // uiScale: 1.25,         // 页面对应用的界面缩放（0.5 到 3）；默认 1
 });
 await player.runModule(new URL("./bundle.js", location.href).href);
 ```
@@ -360,7 +365,7 @@ await player.runModule(new URL("./bundle.js", location.href).href);
 
 `player.runSource(code, { name, sourceMap, capabilities, appId })` 运行以源码文本给出的 ES 模块，选项相同。使用 `nsh-playground.wasm` 时，`player.compileAndRun(tsx, name, options)` 会先编译 TSX，再用 `runSource` 的选项运行，结果是编译错误或 `null`；`player.compile(tsx)` 返回 `{ code }` 或 `{ error }`。
 
-容器的尺寸就是应用的窗口（`windowSize()`），调整容器大小会同步调整应用。`player.setDark(true)` 可在运行时切换外观，应用通过 `colorScheme()` 和 `dark:` 类感知到变化。
+容器的尺寸就是应用的窗口（`windowSize()`），调整容器大小会同步调整应用。`player.setDark(true)` 可在运行时切换外观，应用通过 `colorScheme()` 和 `dark:` 类感知到变化；`player.setUiScale(1.25)` 设置[界面缩放](./device-and-environment.md#界面缩放)。
 
 应用的生命周期就是页面的生命周期。监听退出请求的应用（`Application.on("quitRequest")`，见
 [退出](../modules/nsh-desktop.md#退出)）在用户离开嵌入它的页面时会被询问，浏览器可能询问用户是否离开；页面离开时它的

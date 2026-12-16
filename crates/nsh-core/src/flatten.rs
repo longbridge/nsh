@@ -10,13 +10,24 @@
 //! A node is flat when it is created as [`ViewKind::View`], is first
 //! inserted under another `View` (real or flat), and the batch that creates
 //! it has no item about it other than `Create`, `Insert`, `Remove`,
-//! `Delete`, `Frame` and `TreeOrder`. Anything else about a flat node in a
-//! later batch (a style, events, props, a command, a move under a parent
-//! that is not a `View`) promotes it first: its view is created and put in
-//! its place, and its real descendants move under it. Promotion is one way.
+//! `Delete`, `Frame`, `Overflow` and `TreeOrder`. Anything else about a flat
+//! node in a later batch (a style, events, props, a command) promotes it at
+//! the start of that batch: its view is created and put in its place at the
+//! frames of the batch before, and its real descendants move under it. The
+//! batch's own items follow, so the frames it changes move from where the
+//! views are, as one move each: under a layout animation a view moved after
+//! its frame started animating would lose that animation. A move under a
+//! parent that is not a `View` promotes the node where the move is.
+//! Promotion is one way, and moves views: a platform keeps the focus of a
+//! moved view.
 //!
 //! Hit testing needs nothing: a flat node has no handlers, so a press falls
-//! through to the host as it did through the container. Nodes created while
+//! through to the host as it did through the container. Its `Overflow` area
+//! is kept, not sent, and does not promote it (a child mounting outside it
+//! must not move the views around a focused field, #5929): its views are
+//! the host's children, so the host finds a touch on them inside its bounds,
+//! and outside them through its own area, which takes in the flat node's.
+//! A promoted node gets the area it last had. Nodes created while
 //! a layout animation for insertions is active stay real, so they animate as
 //! one view.
 //!
@@ -39,6 +50,9 @@ struct Node {
     parent: Option<NodeId>,
     children: Vec<NodeId>,
     frame: Option<Bounds<Points>>,
+    /// While flat: the `Overflow` area last mounted for it, sent if it is
+    /// promoted.
+    overflow: Option<Bounds<Points>>,
 }
 
 /// Keeps the logical tree of one root's views and rewrites its batches so
@@ -96,6 +110,14 @@ impl Flattener {
             .collect();
         let items = std::mem::take(&mut batch.items);
         let mut out = Vec::with_capacity(items.len());
+        // Before the batch's own items (module docs).
+        for item in &items {
+            if let Some(id) = promoted_by(item)
+                && self.is_flat(id)
+            {
+                self.promote(id, &mut out);
+            }
+        }
         for item in items {
             self.apply(item, &flat, &deleting, &mut out);
         }
@@ -135,6 +157,7 @@ impl Flattener {
                 MountItem::Remove { .. }
                 | MountItem::Delete { .. }
                 | MountItem::Frame { .. }
+                | MountItem::Overflow { .. }
                 | MountItem::TreeOrder(_) => {}
                 other => {
                     if let Some(id) = subject(other) {
@@ -165,6 +188,7 @@ impl Flattener {
                         parent: None,
                         children: Vec::new(),
                         frame: None,
+                        overflow: None,
                     },
                 );
                 self.sent.remove(&id);
@@ -220,18 +244,16 @@ impl Flattener {
                     self.sync_frame(id, true, out);
                 }
             }
+            MountItem::Overflow { id, extent } => match self.nodes.get_mut(&id) {
+                Some(node) if node.flat => node.overflow = extent,
+                _ => out.push(MountItem::Overflow { id, extent }),
+            },
             MountItem::TreeOrder(mut order) => {
                 order.retain(|id| !self.is_flat(*id));
                 out.push(MountItem::TreeOrder(order));
             }
-            other => {
-                if let Some(id) = subject(&other)
-                    && self.is_flat(id)
-                {
-                    self.promote(id, out);
-                }
-                out.push(other);
-            }
+            // A flat node it names was promoted as the batch began.
+            other => out.push(other),
         }
     }
 
@@ -327,6 +349,7 @@ impl Flattener {
         node.flat = false;
         let kind = node.kind;
         let parent = node.parent;
+        let overflow = node.overflow.take();
         out.push(MountItem::Create { id, kind });
         if let Some(parent) = parent {
             let host = self.host(parent);
@@ -340,6 +363,12 @@ impl Flattener {
             }
         }
         self.sync_frame(id, false, out);
+        if overflow.is_some() {
+            out.push(MountItem::Overflow {
+                id,
+                extent: overflow,
+            });
+        }
         for view in moved {
             out.push(MountItem::Insert {
                 parent: id,
@@ -362,11 +391,16 @@ impl Flattener {
     }
 
     /// The offset of `id`'s frame origin in its host: the summed origins of
-    /// the flat nodes between them.
+    /// the flat nodes between them. A modal's root is placed against its
+    /// window, not its parent, so it has no offset (#5904).
     fn offset(&self, id: NodeId) -> Point<Points> {
         let mut x = 0.0;
         let mut y = 0.0;
-        let mut at = self.nodes.get(&id).and_then(|n| n.parent);
+        let mut at = self
+            .nodes
+            .get(&id)
+            .filter(|n| n.kind != ViewKind::Modal)
+            .and_then(|n| n.parent);
         while let Some(p) = at {
             let Some(node) = self.nodes.get(&p) else {
                 break;
@@ -452,6 +486,21 @@ impl Flattener {
             }
             id = parent;
         }
+    }
+}
+
+/// The node an item promotes when that node is flat: the one it is about,
+/// unless the item is one a flat node takes (module docs).
+fn promoted_by(item: &MountItem) -> Option<NodeId> {
+    match item {
+        MountItem::Create { .. }
+        | MountItem::Insert { .. }
+        | MountItem::Remove { .. }
+        | MountItem::Delete { .. }
+        | MountItem::Frame { .. }
+        | MountItem::Overflow { .. }
+        | MountItem::TreeOrder(_) => None,
+        other => subject(other),
     }
 }
 

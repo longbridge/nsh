@@ -8,8 +8,12 @@ group: publishing
 # Packaging
 
 `nsh package` turns an app into something you can install: a `.app` for the iOS simulator, a signed `.ipa` for iOS
-devices, a signed `.apk` or `.aab` (Android App Bundle, for Google Play) for Android, a signed `.app` (ad hoc without
-`--sign`) for macOS, a directory and `.tar.gz` for Linux, a directory, `.zip` and installer (`<Name>-setup.exe`, with Inno Setup) for Windows, or a static site for the web. It needs no Xcode project and no Gradle.
+devices, a signed `.apk` or `.aab` (Android App Bundle, for Google Play) for Android, a `.app` for macOS (signed
+with `--sign`, unsigned without it), a directory and `.tar.gz` for Linux, a directory, `.zip` and installer (`<Name>-setup.exe`, with Inno Setup) for Windows, or a static site for the web. It needs no Xcode project and no Gradle.
+
+The Android, Linux, Windows and web file and directory names are the same whatever machine packages them: the
+app's name without what Windows forbids in file names (trailing dots and spaces dropped, a device name such as `NUL`
+prefixed with `_`); the name as written stays the app's display name.
 
 - **A Rust app** (`nsh.json` names its `"root"`) is packaged from its directory. `nsh` builds the target's runner in
   release mode with your crate compiled in and the root mounted, with no QuickJS: Cargo, the Rust target of the
@@ -57,6 +61,7 @@ TSX app adds its entry (`nsh package App.tsx --target …`).
 | Key | Type | Default | Used for |
 |---|---|---|---|
 | `name` | string | the entry's directory name | The display name under the icon (`CFBundleDisplayName`, Android `android:label`) and the output file name, so it is not empty, `.` or `..` and has no `/`, `\` or control character: `nsh.json` leaves out one that does and warns. |
+| `localizedNames` | object | none | The display name in other languages, by language: `{ "zh-Hans": "示例", "zh-HK": "示例" }` ([below](#the-apps-name-in-other-languages)). `name` stays the name of every other language. |
 | `id` | string | required | The bundle identifier / Android package name, in reverse-DNS form under a domain you own. It also names where the app keeps its [storage](../modules/nsh.md#storage), so each app has its own. `nsh package` and `nsh publish` warn about the `com.example.` placeholder. |
 | `version` | string | `"1.0.0"` | The user-visible version (`CFBundleShortVersionString`, `versionName`). |
 | `build` | number | `1` | The build number (`CFBundleVersion`, `versionCode`). Raise it for every release you upload. |
@@ -64,17 +69,58 @@ TSX app adds its entry (`nsh package App.tsx --target …`).
 
 `nsh.json` also holds `rust` and `root` (the app's crates and its root component, [Building with Rust](./rust.md)),
 `theme` and `appearance`, `tailwind` (see [Tailwind](./tailwind.md)), `capabilities` (see
-[Sandbox and capabilities](./sandbox-and-capabilities.md)), `android` (`targetSdk`, `minSdk`, `usesCleartextTraffic`, `allowBackup`, `permissions`, `libraries`, `manifestPlaceholders`, `queries` and `application`, [below](#target-api-level)), `ios` and `macos` (the `Info.plist` keys and entitlements
+[Sandbox and capabilities](./sandbox-and-capabilities.md)), `android` (`targetSdk`, `minSdk`, `screenOrientation`, `usesCleartextTraffic`, `allowBackup`, `extractNativeLibs`, `permissions`, `libraries`, `manifestPlaceholders`, `queries` and `application`, [below](#target-api-level)), `ios` and `macos` (the `Info.plist` keys and entitlements
 of their packages, [below](#infoplist-keys-and-entitlements); `ios.extensions` and `macos.extensions`, [iOS app extensions](#app-extensions) and [macOS app extensions](#macos-app-extensions); `macos.activationPolicy`, a [menu bar app](./macos.md#menu-bar-apps)) and `updater`, which makes desktop packages update themselves
 (see [App Updates](./app-updates.md)) and every native package take [OTA updates](./ota-updates.md); [Project structure](./project-structure.md#nshjson) lists
 every key. A key or value NSH cannot read is reported as a warning and left out, so an app written for a newer NSH
 still builds with an older one, and the warning catches a typo.
 
-Every key above can be overridden on the command line, which is handy in CI:
+Every key above but `localizedNames` can be overridden on the command line, which is handy in CI:
 
 ```sh
 nsh package --target android --app-version 1.4.0 --build 42
 ```
+
+### The app's name in other languages
+
+`localizedNames` gives the name under the app's icon in other languages, by language. The system shows the name of the
+user's language, and `name` to users of every other language:
+
+```json
+{
+  "name": "Example",
+  "localizedNames": {
+    "zh-Hans": "示例",
+    "zh-Hant": "示例",
+    "zh-HK": "示例（香港）"
+  }
+}
+```
+
+Languages are named as Xcode names them, as in [`infoPlistStrings`](#infoplist-text-in-other-languages): a language,
+then a script or a region if needed, joined with `-` (`ja`, `zh-Hans`, `zh-Hant`, `zh-HK`, `pt-BR`). Each package
+writes them in its platform's own form:
+
+| Platform | Where the name goes | `zh-Hans` / `zh-Hant` / `zh-HK` / `pt-BR` |
+|---|---|---|
+| iOS, macOS | `<language>.lproj/InfoPlist.strings`: `CFBundleDisplayName` and `CFBundleName` | `zh-Hans.lproj` / `zh-Hant.lproj` / `zh-HK.lproj` / `pt-BR.lproj` |
+| Android | `android:label="@string/nsh_app_name"`, the name in each language's `res/values-<qualifier>/` | `values-b+zh+Hans` / `values-b+zh+Hant` / `values-zh-rHK` / `values-pt-rBR` |
+| Linux | the `.desktop` entry's `Name[<locale>]` and the AppStream metainfo's `<name xml:lang>` | `zh_CN` / `zh_TW` / `zh_HK` / `pt_BR` |
+
+- **Scripts and regions** match as each system matches them: on Apple systems and Android 7+, a user of `zh-CN` gets
+  the `zh-Hans` name and users of `zh-TW` and `zh-HK` the `zh-Hant` one, unless a name of their own region is given.
+  Linux names a language by its locale (`lang_COUNTRY`): a Chinese script stands for the regions that write it
+  (`zh-Hans` is `zh_CN` and `zh_SG`, `zh-Hant` `zh_TW`, `zh_HK` and `zh_MO`) unless one of them has a name of its own,
+  Latin and Cyrillic are modifiers (`sr-Latn` is `sr@latin`), and a language with another script or a numeric region
+  (`es-419`) keeps `name` there.
+- **iOS and macOS** take the names as `infoPlistStrings`' `CFBundleDisplayName` and `CFBundleName`, so a language
+  with a name is declared to the system (`CFBundleLocalizations`), as one with `infoPlistStrings` is. A translation of
+  either key in `ios.infoPlistStrings` or `macos.infoPlistStrings` wins over the language's name.
+- **Windows and the web** show `name`.
+- **An entry NSH cannot use**, a language spelled another way (`zh_TW`, `zh-hans`) or an empty name or one of several
+  lines, is reported as a warning and left out.
+- **`--name`** replaces `name` only: the other languages keep their names from `nsh.json`. A white-label app that
+  builds one package per brand writes each brand's `name` and `localizedNames` into `nsh.json` before packaging.
 
 ## Options
 
@@ -171,8 +217,7 @@ Each package copies the extensions into `PlugIns/` and gives them the app's `ver
 version should match its app's (App Store Connect flags a mismatch). An extension's identifier must start with the app's (`com.example.app.Widget` for
 `com.example.app`). The simulator package signs them ad hoc; the device package signs each one with the profile for its
 identifier, which it carries as `embedded.mobileprovision`, before it signs the app. `nsh run --target ios` carries them
-too: the simulator's development host runs every TSX app, so each extension takes the host's identifier in place of
-the app's (`com.longbridge.nsh.host.Widget`).  Pass one `--profile` for the app
+too, under their own identifiers: the simulator's development host runs as the app, under its `id`.  Pass one `--profile` for the app
 and one for each extension; a profile that names a bundle's identifier is taken before a wildcard that covers it:
 
 ```sh
@@ -221,7 +266,7 @@ Each ABI carries its own copy of the native runtime, so an APK with two is about
 compresses its native libraries, which Android extracts when it installs the app: a download about the size of a
 desktop app's zipped package for each ABI. An app on Google Play goes up as an App Bundle (`--format aab`), which
 keeps them uncompressed: Google Play compresses the download itself and builds each device an APK of its own ABI
-alone.
+alone. Set `android.extractNativeLibs` to override either default ([Native library extraction](#native-library-extraction)).
 
 ### Signing for release
 
@@ -264,6 +309,27 @@ error that names the bounds. The package declares it, so the app does not instal
 libraries may need up to that level: their dex is built for it. `nsh run --target android` installs the development
 host with the same minimum. The runtime and the app's Rust code are built for API 26, which runs on every later level.
 
+### Screen orientation
+
+Android lets the system choose the screen orientation by default. Set `android.screenOrientation` to declare
+[`android:screenOrientation`](https://developer.android.com/guide/topics/manifest/activity-element#screen) on the app's
+main `<activity>`:
+
+```json
+{
+  "android": { "screenOrientation": "sensorLandscape" }
+}
+```
+
+The value must be one of Android's `<activity android:screenOrientation>` names, such as `landscape`, `portrait`,
+`sensorLandscape`, `sensorPortrait`, `reverseLandscape`, `reversePortrait`, `userLandscape`, `userPortrait`, `sensor`,
+`fullSensor`, `nosensor`, `user`, `fullUser`, or `locked` (`unspecified` and `behind` are also accepted, though omitting
+the key already gives Android's default behavior). Any other string is an error that lists the allowed values.
+
+Leave the key out to omit the attribute and keep Android's default behavior. `nsh run --target android` applies the same
+setting to the development host. A page's [`supportedOrientations`](../elements/nav-stack.md#navpage-props) still
+overrides the activity's orientation while that page is shown and restores it on exit.
+
 ### Plain HTTP
 
 Packaged apps make requests over HTTPS. For servers without TLS, such as one on the local network,
@@ -276,7 +342,9 @@ Packaged apps make requests over HTTPS. For servers without TLS, such as one on 
 }
 ```
 
-Development builds (`nsh run --target android`) always allow plain HTTP: they load the app from the dev server over it.
+`nsh run --target android` follows this setting too. By default, the development host allows plain HTTP only to
+`127.0.0.1` for the dev server. Set `android.usesCleartextTraffic` to `true` to allow plain HTTP to other hosts in
+development as well.
 
 ### Backups
 
@@ -295,6 +363,34 @@ a new device whatever that attribute says, so an app that targets Android 12 or 
 [data extraction rules](https://developer.android.com/identity/data/autobackup) that leave
 all of its data out of both cloud backups and device-to-device transfers. The default, `true`, is Android's own
 behavior.
+
+### Native library extraction
+
+By default, NSH compresses native libraries in release APKs (`android:extractNativeLibs="true"`). Android extracts them
+to disk when it installs the app, which keeps the APK download small. Development APKs (`nsh run --target android`) and
+App Bundles (`--format aab`) store native libraries uncompressed (`android:extractNativeLibs="false"`), so Android maps
+them directly from the APK.
+
+Some apps bundle native executables or helper binaries under `lib/<abi>/` and launch them from `nativeLibraryDir`. Those
+files must exist on disk after installation, including in development builds and App Bundles. Set
+`android.extractNativeLibs` to `true` in `nsh.json` to extract native libraries in every build format:
+
+```json
+{
+  "android": { "extractNativeLibs": true }
+}
+```
+
+When set to `true`, NSH writes [`android:extractNativeLibs="true"`](https://developer.android.com/guide/topics/manifest/application-element#extractNativeLibs)
+and compresses `.so` files in development APKs, release APKs and App Bundles. In App Bundles, NSH also disables
+`uncompress_native_libraries` in `BundleConfig.pb` so Google Play preserves extraction in generated split APKs. Because
+Android keeps both the compressed APK and the extracted copy on disk and Google Play can no longer diff stored libraries
+between releases, setting `true` increases installed size and Play update downloads for App Bundles — enable it only
+when the app requires extracted files in `nativeLibraryDir`.
+
+Set `android.extractNativeLibs` to `false` to keep `.so` files stored uncompressed with 16 KB alignment in release APKs
+too. Leave the key unset to keep NSH's per-format defaults. `nsh test --target android` uses a shared test host and
+ignores per-app `android.extractNativeLibs`.
 
 ### Permissions
 
@@ -337,6 +433,9 @@ Gradle plugin makes them. A dex file goes in as it is, without `d8`, so a class 
 when packaging. A file listed twice, or by two
 crates, goes in once; a class that two different files define stops the build, naming both files. An app that lists
 no libraries is packaged as before, without `d8`.
+
+If a library uses Java records and `d8` needs to adapt them for your minimum Android version, use SDK Build Tools
+whose `d8 --help` lists both `--globals-output` and `--globals`. NSH includes the shared class the records need.
 
 The libraries are local files: NSH does not download them or resolve Maven dependencies, so list the libraries an SDK
 depends on as well. The third-party tool [nsh-maven](https://github.com/SuperNSH/maven) resolves a library from Maven
@@ -456,7 +555,9 @@ nsh package --target macos --run
 
 Writes `.nsh/out/<Name>.app`: the executable in `Contents/MacOS/`, and `nsh/assets/…`, `nsh/app.json` (the window
 title, the app's appearance, its activation policy and nsh.json's window options) and a TSX app's `nsh/bundle.nshc` in
-`Contents/Resources/`. Without `--sign`, the app is signed ad hoc; it needs macOS 14 or later, or the later version it
+`Contents/Resources/`. Without `--sign`, the app is left unsigned, as an iOS package is, for a pipeline that signs it
+elsewhere ([Unsigned packages](#unsigned-packages)); `--sign -` signs it ad hoc, enough to run it on this Mac. It needs
+macOS 14 or later, or the later version it
 names ([Minimum system version](#minimum-system-version)). See [macOS](./macos.md#packaging).
 
 To sign the app for distribution, pass `--sign <identity>` (such as `"Developer ID Application: …"` or
@@ -469,6 +570,27 @@ nsh package --target macos --sign "Developer ID Application: Example Inc (ABCDE1
 When signed with a certificate, NSH enables Hardened Runtime (`--options runtime`) and a secure timestamp
 (`--timestamp`) as notarization requires, signs any embedded extensions and their nested frameworks/libraries inside-out
 first, signs the `.app`, and verifies the result with `codesign --verify --deep --strict`.
+
+### Unsigned packages
+
+Without `--sign`, `nsh package --target macos` assembles the `.app` and stops there: no `codesign`, no signature check
+and no update archive. It suits a build host without signing keys whose `.app` a signing host signs afterwards:
+
+- The app's `macos.entitlements` are written next to it as `.nsh/out/<executable>.entitlements` (the name without
+  spaces or punctuation), and each extension's as `<extension id>.entitlements`, for that signing.
+- The executable keeps the linker's ad hoc signature, so the unsigned `.app` still opens on the Mac that built it.
+- [App Updates](./app-updates.md) needs an archive of the signed app: an installed app would otherwise update itself to
+  a bundle macOS does not trust. After signing, archive it as `nsh package` names it (`tar -czf
+  <Name>-<version>-<platform>.tar.gz <Name>.app`, the names `nsh package` prints).
+
+```sh
+nsh package --target macos -o build          # build host: build/Notes.app, unsigned
+codesign --force --options runtime --timestamp --sign "Developer ID Application: …" \
+  --entitlements build/Notes.entitlements build/Notes.app
+```
+
+Sign any `Contents/PlugIns/` extensions, with their entitlements, before the app. `--sign -` signs ad hoc and makes the
+update archive.
 
 The app runs on this Mac's processor. `--arch` picks another: `x86_64` for Intel Macs, `arm64` for Apple silicon, or
 `universal` for both in one executable. A runner for another processor needs its Rust target:
@@ -508,7 +630,7 @@ Each package copies the extensions into `Contents/PlugIns/` and syncs their `CFB
 `CFBundleVersion` to match the app's `version` and `build`. Each extension's bundle identifier must start with the app's
 (`<app_id>.`), and when `CFBundleSupportedPlatforms` is present it must include `MacOSX`. Before signing the `.app`,
 NSH signs each extension inside-out — nested `.framework` and `.dylib` items in `Contents/Frameworks/` first (with no
-entitlements), then the `.appex` with its own entitlements — using the package's signing identity (ad hoc or `--sign`).
+entitlements), then the `.appex` with its own entitlements — using the package's signing identity (`--sign`; an unsigned package leaves them unsigned).
 
 ### Sign, notarize and distribute
 
@@ -564,7 +686,8 @@ This writes `.nsh/out/<Name>.app`. With a certificate, NSH signs nested framewor
 with Hardened Runtime (`--options runtime`) and a secure timestamp (`--timestamp`) as notarization requires, and
 verifies the result with `codesign --verify --deep --strict`. `--arch universal` runs on both Apple silicon and Intel
 Macs (it needs `rustup target add x86_64-apple-darwin` for a Rust app); leave it out for this Mac's processor only.
-Without `--sign` the app is signed ad hoc, which runs on the Mac that built it but is stopped by Gatekeeper elsewhere.
+Without `--sign` the app is unsigned, and `--sign -` signs it ad hoc: either runs on the Mac that built it but is
+stopped by Gatekeeper elsewhere.
 
 #### Notarize and staple
 
@@ -609,7 +732,7 @@ manifest, download the archive, verify it and the app's code signature, and repl
 |---|---|
 | `codesign` cannot find the identity | The certificate is not in the keychain the build uses, or its private key is missing: import the `.p12` exported with the key. |
 | `errSecInternalComponent` while signing on CI | The keychain is locked: unlock it (`security unlock-keychain`) and allow `codesign` to use the key (`security set-key-partition-list`). |
-| Notarization `Invalid`: not signed with a valid Developer ID certificate | The app was signed ad hoc or with an Apple Development certificate: package with `--sign "Developer ID Application: …"`. |
+| Notarization `Invalid`: not signed with a valid Developer ID certificate | The app was unsigned, signed ad hoc or signed with an Apple Development certificate: package with `--sign "Developer ID Application: …"`. |
 | Notarization `Invalid`: the signature does not include a secure timestamp | Sign through `nsh package --sign`, which adds it; do not re-sign by hand without `--timestamp`. |
 | "Notes is damaged and can't be opened" after download | The archive lost the signature (zipped with a tool that drops attributes, or modified after signing): archive with `ditto` or `tar` after stapling. |
 | Gatekeeper warns although notarization succeeded | The ticket was not stapled and the Mac is offline, or the downloaded app is not the one notarized: staple, then archive again. |
@@ -948,7 +1071,8 @@ nsh package --target windows
 
 The installer needs no administrator rights: it installs for the current user in `%LOCALAPPDATA%\Programs\<Name>`,
 adds a Start menu shortcut and an Installed apps entry that uninstalls it, and upgrades an installed copy in place,
-closing the app first. The app's data is never touched, by upgrades or by the uninstaller.
+closing the app first. The app's data stays, through upgrades and uninstalling, except the paths in it that
+`nsh.json` `windows.removeOnUninstall` names, which the uninstaller deletes.
 [Packaging: Windows](./packaging.md#windows) has the details.
 
 #### Sign
@@ -1171,8 +1295,8 @@ Entitlements:
   grants associated domains as `*` and keychain groups as `TEAMID.*`); otherwise `nsh package` stops and names the
   entitlement, so enable its capability for the app's identifier and download the profile again.
 - **The iOS simulator** is signed with the app's entitlements as they are.
-- **macOS** packages are signed with the app's entitlements, ad hoc by default or with `--sign <identity>` (Hardened
-  Runtime). macOS launches an app with `com.apple.developer.*` entitlements or keychain access groups only under a
+- **macOS** packages are signed with the app's entitlements with `--sign <identity>` (Hardened Runtime; `-` signs ad
+  hoc); without `--sign` they are unsigned and the entitlements are written next to the app. macOS launches an app with `com.apple.developer.*` entitlements or keychain access groups only under a
   provisioning profile that grants them: pass it with `--profile <file.provisionprofile>`, and `nsh package` embeds it
   as `Contents/embedded.provisionprofile`, checks those entitlements against it and signs the app with its identity
   (without one, it warns about them). A Mac App Store package always takes its profile ([The Mac App Store](#the-mac-app-store)).
@@ -1213,7 +1337,8 @@ development host's.
   [crate](./nshm.md#what-the-packaged-app-needs). A translation of a key the package's `Info.plist` does not have as a
   string stops `nsh package` with an error naming it: the system would never show it.
 - **Translated keys** are the app's own and, of NSH's, only `CFBundleDisplayName` and `CFBundleName`; values are
-  strings. A macOS package whose name is translated also says so to Finder (`LSHasLocalizedDisplayName`).
+  strings. A macOS package whose name is translated also says so to Finder (`LSHasLocalizedDisplayName`). The app's
+  name in other languages is best given once for every platform, in [`localizedNames`](#the-apps-name-in-other-languages).
 - **The languages are declared** to the system with the app's [`locales`](./i18n.md) (`CFBundleLocalizations`),
   English first: users of a language the app has no translation for see the `Info.plist` text, and the system's own UI
   in the app shows in the translated languages too. A language given as an empty `{}` has no file and is not declared;

@@ -2198,8 +2198,8 @@ style_keys! {
     BackdropFilter = "backdropFilter": View "string" "CSS filters of what is behind the view (`blur(10px)`).",
     MaskImage = "maskImage": View "string" "A CSS gradient whose alpha decides how much of the view is drawn, fully where opaque and not at all where transparent: `linear-gradient(...)`, `radial-gradient(...)`, `conic-gradient(...)`. Masks everything the view draws, its backdrop filter included, whose blur then draws without the system material's tint. It transitions (`transitionProperty: \"mask-image\"`, or `all`) between gradients of the same kind and number of stops, each stop's color and position on its own, so a fade can grow in from an edge; any other change, and to or from `none`, applies at once, as in CSS. Not drawn on GPUI.",
     ClipPath = "clipPath": View "string" "CSS's `clip-path` with an `inset()` shape: `\"inset(8px 0 0 50% round 12px)\"` moves each edge in (one to four lengths or percentages of the width or height, as `margin`) and rounds the corners (`round`, one to four radii in points), or `\"none\"`. Everything the view draws, the views in it included, shows only inside the shape, and only there does a press reach the view or the views in it. It transitions (`transitionProperty: \"clip-path\"`, or `all`), each edge and radius on its own, so a panel can open out of a corner; to or from `none` it changes at once, as in CSS.",
-    GlassEffect = "glassEffect": View "\"none\" | \"regular\" | \"clear\" | \"regular interactive\" | \"clear interactive\"" "A glass material behind the view's content (Apple's Liquid Glass). Drawn on iOS 26 and macOS 26 and later; elsewhere the view's `backdropFilter` is drawn as before, so give a glass view a blur to fall back to. `interactive` after the material lets the glass react to presses on iOS 26 and macOS 27 and later (it swells and highlights under the finger or pointer, and clips its content to the glass shape regardless of `overflow`); elsewhere it is the plain material.",
-    GlassTintColor = "glassTintColor": View "ColorValue" "A tint of the glass material (`glassEffect`; iOS 26 and macOS 26 and later): the color the native glass takes on, or `null` for the system default. A transparent color is an explicit tint, not a reset. Has no effect without glass; the blur fallback on earlier systems stays unchanged.",
+    GlassEffect = "glassEffect": View "\"none\" | \"regular\" | \"clear\" | \"regular interactive\" | \"clear interactive\"" "A glass material behind the view's content (Apple's Liquid Glass). Drawn on iOS 26 and macOS 26 and later, and as a matching glass material on Android 13 and later; elsewhere the view's `backdropFilter` is drawn as before, so give a glass view a blur to fall back to. `interactive` after the material lets the glass react to presses on iOS 26 and macOS 27 and later (it swells and highlights under the finger or pointer, and clips its content to the glass shape regardless of `overflow`); elsewhere it is the plain material.",
+    GlassTintColor = "glassTintColor": View "ColorValue" "A tint of the glass material (`glassEffect`; iOS 26, macOS 26 and Android 13 and later): the color the glass takes on, or `null` for the system default. A transparent color is an explicit tint, not a reset. Has no effect without glass; the blur fallback on earlier systems stays unchanged.",
     MixBlendMode = "mixBlendMode": View "\"normal\" | \"multiply\" | \"screen\" | \"overlay\" | \"darken\" | \"lighten\" | \"color-dodge\" | \"color-burn\" | \"hard-light\" | \"soft-light\" | \"difference\" | \"exclusion\" | \"hue\" | \"saturation\" | \"color\" | \"luminosity\" | \"plus-darker\" | \"plus-lighter\"" "How the view blends with what is behind it.",
     OutlineWidth = "outlineWidth": View "number" "A line outside the border that takes no space.",
     OutlineColor = "outlineColor": View "ColorValue",
@@ -5325,6 +5325,31 @@ mod tests {
     }
 
     #[test]
+    fn grid_auto_flow_validation() {
+        let mut s = Style::default();
+        s.set("gridAutoFlow", StyleValue::Str("dense column"))
+            .unwrap();
+        assert_eq!(s.layout.grid_auto_flow, taffy::GridAutoFlow::ColumnDense);
+        for bad in [
+            "",
+            "   ",
+            "row column",
+            "row row",
+            "dense dense",
+            "row dense column",
+        ] {
+            assert_eq!(
+                s.set("gridAutoFlow", StyleValue::Str(bad)),
+                Err(StyleError::InvalidValue),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(s.layout.grid_auto_flow, taffy::GridAutoFlow::ColumnDense);
+        s.set("gridAutoFlow", StyleValue::Null).unwrap();
+        assert_eq!(s.layout.grid_auto_flow, taffy::GridAutoFlow::Row);
+    }
+
+    #[test]
     fn transform_origins() {
         let p = |s| TransformOrigin::parse(s).unwrap();
         assert_eq!(p("top left").x, relative(0.0));
@@ -6105,8 +6130,43 @@ mod tests {
             s.set("textShadow", StyleValue::Str("inset 0 1px red")),
             Err(StyleError::InvalidValue)
         );
+        assert_eq!(
+            s.set("textShadow", StyleValue::Str("0 1px 2px 0px red")),
+            Err(StyleError::InvalidValue)
+        );
+        assert_eq!(
+            s.set("textShadow", StyleValue::Str("0 1px -2px red")),
+            Err(StyleError::InvalidValue)
+        );
         s.set("textShadow", StyleValue::Str("none")).unwrap();
         assert_eq!(s.text.shadow_radius, None);
+    }
+
+    #[test]
+    fn filters_reject_negative_arguments_and_invalid_drop_shadow() {
+        let mut s = Style::default();
+        for key in ["filter", "backdropFilter"] {
+            for bad in [
+                "blur(-4px)",
+                "brightness(-1)",
+                "contrast(-0.5)",
+                "grayscale(-0.5)",
+                "invert(-10%)",
+                "opacity(-0.2)",
+                "saturate(-2)",
+                "sepia(-1)",
+                "drop-shadow(inset 2px 2px 4px red)",
+                "drop-shadow(2px 2px 4px 0px red)",
+                "drop-shadow(2px 2px -4px red)",
+            ] {
+                assert_eq!(
+                    s.set(key, StyleValue::Str(bad)),
+                    Err(StyleError::InvalidValue),
+                    "{key}: {bad}"
+                );
+            }
+            s.set(key, StyleValue::Str("hue-rotate(-90deg)")).unwrap();
+        }
     }
 
     #[test]

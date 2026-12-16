@@ -59,13 +59,14 @@ use std::{
     sync::Arc,
 };
 
+use dispatch2::DispatchQueue;
 use nsh_core::{
     Accessibility, AccessibilityRole as Role, AttributedText, Checked, EventKind, EventMask,
     EventPayload, LiveRegion, MountBatch, NodeId, PayloadValue, Point, Points, ViewKind, ViewStyle,
     geometry::Axis, scroll::reading_order,
 };
 use objc2::{
-    AnyThread, MainThreadOnly, Message, msg_send,
+    AnyThread, MainThreadMarker, MainThreadOnly, Message, msg_send,
     rc::Retained,
     runtime::{AnyObject, Bool},
 };
@@ -86,6 +87,40 @@ fn spoken(text: &AttributedText) -> std::borrow::Cow<'_, str> {
     } else {
         std::borrow::Cow::Owned(text.text_without_attachments(0..text.len_utf16()))
     }
+}
+
+/// Runs `request`, one of the `NSAccessibility` methods NSH implements, on
+/// the main thread and returns its answer.
+///
+/// AppKit answers clients in other processes (VoiceOver, UI tests) on the
+/// main thread, but an `AXUIElement` client in this process on the client's
+/// own thread: an app that hit-tests or reads its own windows from a
+/// background thread runs these methods there. The views' state is the main
+/// thread's (a `RefCell`), which the main thread may hold to change at that
+/// moment, so the request waits for the main queue. The crate's unit tests
+/// make views on libtest's threads, with no main queue running: there it
+/// runs in place.
+pub(crate) fn on_main<R>(request: impl FnOnce() -> R) -> R {
+    if cfg!(test) || MainThreadMarker::new().is_some() {
+        return request();
+    }
+    /// The request and its answer, which only the main thread uses while
+    /// this thread waits for it.
+    struct Waited<T>(T);
+    // SAFETY: `exec_sync` returns only after the main thread ran the
+    // request: the values move to it and back, and are never used by two
+    // threads at once.
+    unsafe impl<T> Send for Waited<T> {}
+    let request = Waited(request);
+    let mut answer = Waited(None);
+    let slot = &mut answer;
+    DispatchQueue::main().exec_sync(move || {
+        let request = request;
+        slot.0 = Some((request.0)());
+    });
+    answer
+        .0
+        .expect("the main queue runs the request before exec_sync returns")
 }
 
 /// The drawn bounds in AppKit screen coordinates. Convert through the
@@ -754,6 +789,7 @@ fn appears(old: Option<&Spec>, new: &Spec) -> bool {
 
 /// A view was created: it is no element until its props say so.
 pub(crate) fn created(view: &NshView) {
+    table::invalidate();
     view.ns().setAccessibilityElement(false);
 }
 
@@ -1203,6 +1239,7 @@ fn apply(view: &NSView, spec: &Spec, was: &AxState) -> AxState {
         || was.role != Some(spec.role as u8)
         || was.help != help
     {
+        table::invalidate();
         view.setAccessibilityElement(element);
         view.setAccessibilityHidden(spec.hidden);
         let (role_name, subrole) = ax_role(spec.role);

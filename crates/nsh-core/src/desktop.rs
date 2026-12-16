@@ -165,6 +165,21 @@ pub enum TitleBarStyle {
     Hidden,
 }
 
+/// Who draws a window's buttons ([`TitleBarOptions::controls`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, PropEnum)]
+pub enum TitleBarControls {
+    /// The system's: macOS's traffic lights, Windows' caption buttons,
+    /// GTK's window buttons.
+    #[default]
+    System,
+    /// The app's own, drawn with `windowControl` views: the platform draws
+    /// none and the environment's `title_bar` reports zero `left` and
+    /// `right` widths. `closable`, `minimizable` and `maximizable` keep
+    /// their meaning, and on Linux the client-side frame keeps its shadow,
+    /// rounded corners and resize edges.
+    App,
+}
+
 /// When the window's menu bar shows (`Menu.setMenuBar`), where the app's
 /// window draws one (the GPUI backend on Windows and Linux).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, PropEnum)]
@@ -347,6 +362,8 @@ pub enum Key {
     PageDown,
     /// A function key, F1 to F24.
     F(u8),
+    /// Print Screen (Windows `VK_SNAPSHOT`, X11 `Print`)..
+    PrintScreen,
 }
 
 impl Key {
@@ -377,6 +394,7 @@ impl Key {
             Key::PageUp => "PgUp".into(),
             Key::PageDown => "PgDn".into(),
             Key::F(n) => format!("F{n}"),
+            Key::PrintScreen => "PrtSc".into(),
         }
     }
 }
@@ -459,17 +477,21 @@ impl Shortcut {
         if os != Os::MacOs {
             return self.label();
         }
-        self.keystroke().label(os, true)
+        // Print Screen is no key of `nsh/keymap`.
+        match self.keystroke() {
+            Some(keystroke) => keystroke.label(os, true),
+            None => self.label(),
+        }
     }
 
     /// Whether a focused text field uses this shortcut itself, as it uses
     /// the same keystroke of `nsh/keymap` ([`Keystroke::edits_text`]).
     pub fn edits_text(&self) -> bool {
-        self.keystroke().edits_text()
+        self.keystroke().is_some_and(|k| k.edits_text())
     }
 
     /// The same keystroke as `nsh/keymap` reads it.
-    fn keystroke(&self) -> Keystroke {
+    fn keystroke(&self) -> Option<Keystroke> {
         let key = match self.key {
             Key::Char(c) => keymap::Key::Char(c),
             Key::Space => keymap::Key::Char(' '),
@@ -488,6 +510,7 @@ impl Shortcut {
             Key::PageUp => keymap::Key::PageUp,
             Key::PageDown => keymap::Key::PageDown,
             Key::F(n) => keymap::Key::F(n),
+            Key::PrintScreen => return None,
         };
         let modifiers = Modifiers {
             ctrl: self.ctrl,
@@ -496,7 +519,7 @@ impl Shortcut {
             cmd: self.meta,
             alt_graph: false,
         };
-        Keystroke { modifiers, key }
+        Some(Keystroke { modifiers, key })
     }
 }
 
@@ -565,6 +588,9 @@ const NAMED: &[(&str, Key)] = &[
     ("end", Key::End),
     ("pageup", Key::PageUp),
     ("pagedown", Key::PageDown),
+    ("printscreen", Key::PrintScreen),
+    ("print", Key::PrintScreen),
+    ("prtsc", Key::PrintScreen),
     // The plus key is the one typing `=`, as on the US layout.
     ("plus", Key::Char('=')),
     ("minus", Key::Char('-')),
@@ -1470,6 +1496,10 @@ pub enum DesktopCommand {
     /// Windows and Linux; not shown there while the title bar is hidden,
     /// its shortcuts still work); `None` restores the platform's default.
     SetMenu(Option<Arc<[MenuItem]>>),
+    /// The menu of the app's Dock icon on macOS, shown above the items
+    /// the system adds (Options, Show All Windows, Hide, Quit); `None`
+    /// removes it. Other platforms ignore this command.
+    SetDockMenu(Option<Arc<[MenuItem]>>),
     /// When the menu bar the window draws for the application menu shows.
     SetMenuBar(MenuBarMode),
     /// Performs a menu role as the application menu's item of that role
@@ -2009,6 +2039,15 @@ mod tests {
             Shortcut::parse("ctrl+=", false)
         );
         assert_eq!(Key::parse("PageUp"), Some(Key::PageUp));
+        // Print Screen is a key of a shortcut.
+        for name in ["print", "PrintScreen", "prtsc"] {
+            assert_eq!(Key::parse(name), Some(Key::PrintScreen), "{name}");
+        }
+        let print = Shortcut::parse("ctrl+shift+print", false).unwrap();
+        assert_eq!(print.label(), "Ctrl+Shift+PrtSc");
+        // `nsh/keymap` has no such key: the label stays the plain one.
+        assert_eq!(print.label_for(Os::MacOs), print.label());
+        assert!(!print.edits_text());
         // The plus key is the `=` key.
         assert_eq!(
             Shortcut::parse("ctrl+plus", false),

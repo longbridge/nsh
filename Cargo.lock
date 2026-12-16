@@ -798,6 +798,8 @@ version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "af491d569909a7e4dee0ad7db7f5341fef5c614d5b8ec8cf765732aba3cff681"
 dependencies = [
+ "serde",
+ "termcolor",
  "unicode-width",
 ]
 
@@ -856,6 +858,22 @@ name = "compat-app-dirs"
 version = "0.9.0"
 dependencies = [
  "nsh-core",
+]
+
+[[package]]
+name = "compat-generic-maps"
+version = "0.9.0"
+dependencies = [
+ "nsh-core",
+ "serde_json",
+]
+
+[[package]]
+name = "compat-tagged-enum"
+version = "0.9.0"
+dependencies = [
+ "nsh-core",
+ "serde_json",
 ]
 
 [[package]]
@@ -3743,8 +3761,13 @@ dependencies = [
 name = "nsh-gpu"
 version = "0.9.0"
 dependencies = [
+ "js-sys",
+ "log",
  "nsh-core",
  "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
  "wgpu",
 ]
 
@@ -4149,6 +4172,7 @@ dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
  "flate2",
+ "log",
  "nsh-package",
  "semver",
  "serde",
@@ -8256,6 +8280,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "web-gpu-view-fixture"
+version = "0.9.0"
+dependencies = [
+ "nsh-core",
+ "nsh-gpu",
+ "serde_json",
+]
+
+[[package]]
 name = "web-sys"
 version = "0.3.106"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8347,6 +8380,7 @@ dependencies = [
  "hashbrown 0.17.1",
  "js-sys",
  "log",
+ "naga",
  "parking_lot",
  "portable-atomic",
  "profiling",

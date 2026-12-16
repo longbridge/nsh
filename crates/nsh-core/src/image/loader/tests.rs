@@ -787,7 +787,11 @@ fn wanted_sizes_pick_buckets_by_natural_size() {
     };
     assert_eq!(want.longest(Natural::Pixels(4000, 3000), 1.0, None), 256);
     assert_eq!(want.longest(Natural::Pixels(120, 90), 1.0, None), 120);
-    // An SVG is drawn at its bucket, whatever its own size.
+    // An SVG in a box past the exact cap (100pt at 2x is 200 device
+    // px here) rasterizes at the bucket (256), whatever its own
+    // size; a large bitmap keeps the bucket above too. At or below
+    // the cap an SVG rasterizes at the box's exact device size (see
+    // decoded.rs tests).
     let icon = Natural::Vector(size(Points(24.0), Points(24.0)));
     assert_eq!(want.longest(icon, 1.0, None), 256);
     assert_eq!(Want::natural(2.0).longest(icon, 1.0, None), 64);
@@ -838,7 +842,7 @@ fn cancelled_queued_decodes_release_bytes_and_queue_entries_immediately() {
             "bytes released before any worker is free"
         );
         assert!(
-            lock(&loader.decodes).is_empty(),
+            lock(&loader.decodes).queue.is_empty(),
             "no cancelled queue entries accumulate"
         );
     }
@@ -855,7 +859,7 @@ fn cancelled_queued_decodes_release_bytes_and_queue_entries_immediately() {
     dropped_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("re-entrant decode cancellation must not deadlock");
-    assert!(lock(&loader.decodes).is_empty());
+    assert!(lock(&loader.decodes).queue.is_empty());
     for release in releases {
         release.send(()).unwrap();
     }
@@ -890,7 +894,7 @@ fn cancelling_last_images_load_after_decode_is_queued_removes_queued_decode() {
     // decode workers are occupied.
     gate.open("asset:/handoff-cancel", Ok(png(64, 64)));
     let deadline = Instant::now() + Duration::from_secs(5);
-    while lock(&loader.decodes).is_empty() {
+    while lock(&loader.decodes).queue.is_empty() {
         assert!(Instant::now() < deadline, "decode job was never queued");
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -899,7 +903,7 @@ fn cancelling_last_images_load_after_decode_is_queued_removes_queued_decode() {
     // decode must be removed immediately and never run once workers free up.
     drop(ticket);
     assert!(
-        lock(&loader.decodes).is_empty(),
+        lock(&loader.decodes).queue.is_empty(),
         "cancelled Images::load left its decode queued"
     );
 
@@ -1146,4 +1150,43 @@ fn a_cached_copy_is_not_served_past_a_redirect_no_longer_granted() {
         disk.lookup(&url, &wide.access),
         crate::image::Lookup::Miss
     ));
+}
+
+#[test]
+fn in_memory_images_start_no_read_threads_and_decodes_start_threads_on_demand() {
+    let loader = own_loader();
+    let (tx, rx) = mpsc::channel();
+    let memory = Location::Memory("rgba:1".into(), ImageData::new(vec![0_u8; 4]));
+    loader
+        .read(
+            memory,
+            &Context::default(),
+            Priority::Normal,
+            None,
+            Box::new(move |r| tx.send(r.is_ok()).unwrap()),
+        )
+        .detach();
+    assert!(next(&rx));
+    assert!(loader.reads_started.get().is_none());
+
+    // Decodes one after another keep to one thread.
+    for _ in 0..8 {
+        let (tx, rx) = mpsc::channel();
+        loader
+            .decode(Priority::Normal, move || tx.send(()).unwrap())
+            .detach();
+        next(&rx);
+        // Let the thread count itself idle again.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lock(&loader.decodes).idle == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert_eq!(lock(&loader.decodes).threads, 1);
+
+    // Decodes at once grow to the limit and no further.
+    let releases = occupy_decoders(loader);
+    assert_eq!(lock(&loader.decodes).threads, decoders());
+    drop(releases);
+    assert!(loader.reads_started.get().is_none());
 }

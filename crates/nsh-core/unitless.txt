@@ -24,6 +24,7 @@ animation::graph::Graph::deadline(now)                           # time
 animation::graph::Graph::tick(now)                               # time
 animation::graph::Graph::tick_frame(now)                         # time
 animation::graph::Graph::value ->                                # a generic animated value (any prop: opacity, a color channel, a length)
+animation::graph::Graph::input_points ->                         # a generic animated value (a length of the platform's in the app's points)
 animation::motion::Keyframe.offset                               # progress through an iteration (0..1, as easing coordinates)
 animation::motion::Keyframe.value                                # a generic animated value (any prop: opacity, a color channel, a length)
 animation::motion::Keyframe::at(offset)                          # progress through an iteration (0..1, as easing coordinates)
@@ -44,6 +45,7 @@ animation::ops::AnimationOp::CreateInterpolate.input_range       # interpolation
 animation::ops::AnimationOp::CreateValue.value                   # a generic animated value (any prop: opacity, a color channel, a length)
 animation::ops::AnimationOp::Set.value                           # a generic animated value (any prop: opacity, a color channel, a length)
 animation::ops::AnimationOp::SetOffset.offset                    # a generic animated value (any prop: opacity, a color channel, a length)
+animation::ops::AnimationOp::SetInputScale.scale                 # a UI scale factor
 animation::ops::AnimatedPropValue::Number.0                          # a native component's animated prop, whatever the component makes of it
 animation::ops::Composite::Delay.0                               # time
 animation::ops::Curve::Back.0                                    # an easing curve parameter
@@ -112,6 +114,7 @@ canvas::tiles::TileCache::set_pixel_ratio(pixel_ratio)           # a pixel densi
 canvas::tiles::visible_tiles(pan)                                # a pan read from recorded slots (generic numbers, the view's points)
 canvas::tiles::visible_tiles(pixel_ratio)                        # a pixel density (device pixels per point)
 canvas::tiles::visible_tiles(zoom)                               # a zoom factor (a scale, a recorded slot)
+gpu::web::WebGpuViews::set_size(scale)                           # pixels per point, a ratio
 keyboard::KeyEvent.timestamp                                     # time
 ops::CoalescedSample.pressure                                    # a pressure, 0..1 as the DOM PointerEvent's
 ops::CoalescedSample.tilt_x                                      # a pen tilt in degrees, as the DOM PointerEvent's tiltX / tiltY
@@ -121,6 +124,9 @@ ops::Command::RenderCanvas.scale                                 # pixels per po
 core::Core::scroll_listener ->                                   # time and a zoom scale factor (the sizes it gives are typed)
 core::Core::set_font_scale(scale)                                # a font scale factor
 core::Core::set_zoom(scale)                                      # a zoom scale factor
+core::ui_scale::Core::set_ui_scale(scale)                        # a UI scale factor
+core::ui_scale::Core::ui_scale ->                                # a UI scale factor
+core::ui_scale::EventPayload::unscale(scale)                     # a UI scale factor
 css::Color::with_alpha(factor)                                   # an opacity factor
 desktop::menu_icon::fade(opacity)                                # an opacity factor
 desktop::menu_icon::want(scale)                                  # device pixels per point, a ratio
@@ -248,6 +254,11 @@ platform::HostEnvironment.font_scale                             # a font scale 
 platform::PerfStats.fps                                          # a frame rate (frames per second)
 platform::PerfStats.refresh_rate                                 # a refresh rate (Hz)
 platform::PerfStats::new(fps)                                    # a frame rate (frames per second)
+platform::Environment.ui_scale                                   # a UI scale factor
+platform::HostEnvironment.ui_scale                               # a UI scale factor
+platform::UI_SCALE_RANGE                                         # UI scale factors
+platform::clamp_ui_scale ->                                      # a UI scale factor
+platform::clamp_ui_scale(scale)                                  # a UI scale factor
 props::AccessibilityValue.max                                    # an app-defined value
 props::AccessibilityValue.min                                    # an app-defined value
 props::AccessibilityValue.now                                    # an app-defined value
@@ -276,6 +287,7 @@ scroll::ease_out(t)                                              # easing curve 
 scroll::deadline ->                                              # time
 scroll::deadline(now)                                            # time
 scroll::frame(now)                                               # time
+scroll::handoff::Handoff::release(velocity)                      # a velocity, points per ms
 scroll::pinch(scale)                                             # a zoom scale factor (of the zoom the pinch began at)
 scroll::indicator_alpha ->                                       # an opacity, 0..1
 scroll::indicator_alpha(since)                                   # time

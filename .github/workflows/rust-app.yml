@@ -40,6 +40,8 @@ on:
       - "examples/tasks/**"
       - "examples/tasks-rs/**"
       - "examples/extra/**"
+      - "tests/compat/rust/generic-maps/**"
+      - "tests/compat/rust/tagged-enum/**"
       - ".github/ci/wasi-test.mjs"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -260,6 +262,8 @@ jobs:
           for app in counter extra gallery post-editor rust-exports tasks tasks-rs; do
             ./target/debug/nsh test "examples/$app"
           done
+          ./target/debug/nsh test tests/compat/rust/generic-maps
+          ./target/debug/nsh test tests/compat/rust/tagged-enum
       # NSH's generated declarations type-check themselves: apps skip
       # checking them (`skipLibCheck`), which would hide a broken one.
       - name: Type-check the generated declarations
@@ -285,6 +289,14 @@ jobs:
         run: |
           ./target/debug/nsh test examples/gallery/tests/smoke.test.tsx --target web
           ./target/debug/nsh test crates/nsh-testing/tests/testing/clock-navigation --target web
+      - name: Install the wasm-bindgen CLI
+        run: |
+          # rust-exports registers a GPU view renderer, so its web runtime
+          # takes the wasm-bindgen glue path; the CLI must match the crate.
+          # Before the Chrome tests: they build rust-exports' web runtime too.
+          v=$(sed -n 's/^wasm-bindgen = "=\(.*\)"/\1/p' Cargo.toml)
+          curl -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$v/wasm-bindgen-$v-x86_64-unknown-linux-musl.tar.gz" | tar xz -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/wasm-bindgen-$v-x86_64-unknown-linux-musl" >> "$GITHUB_PATH"
       # The same tests in the runner's Chrome, headless, with the browser's
       # trusted input (`nsh test --target web`): those a real platform runs
       # (real time). The slowest part of the job: main's scheduled runs only.
@@ -311,6 +323,8 @@ jobs:
           # One Escape in a dialog's field closes the dialog.
           ./target/debug/nsh test crates/nsh-platform-web/tests/dialog-escape --target web
           ./target/debug/nsh test crates/nsh-platform-web/tests/sheet-viewport --target web
+          # A drag on a list's index in a sheet does not drag the sheet.
+          ./target/debug/nsh test crates/nsh-platform-web/tests/sheet-index --target web
           # Apps with Rust crates, in their hosts' runtime: a TSX app and a
           # Rust app (its root).
           ./target/debug/nsh test examples/rust-exports/App.test.tsx --target web

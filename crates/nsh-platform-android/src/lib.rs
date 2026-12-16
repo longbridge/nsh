@@ -46,12 +46,15 @@ mod selectable_view;
 mod shader;
 mod svg;
 mod text;
+#[cfg(feature = "shader")]
+mod vulkan_guard;
 
 use std::ffi::c_void;
 
 pub use component::{ComponentContext, ComponentFactory, Components, NativeComponent};
 pub use host::{run_root, set_runtime};
 /// What [`ui_sets!`] gives.
+pub use nsh_core::FocusDirection;
 pub use nsh_core::element::Registry;
 /// What [`root!`] gives.
 pub use nsh_engine::Root;

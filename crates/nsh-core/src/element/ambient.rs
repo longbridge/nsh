@@ -429,6 +429,11 @@ pub fn reduce_motion() -> bool {
 }
 
 /// A screen reader runs (TS: `screenReaderEnabled()`).
+///
+/// On Windows this is the system's screen reader flag
+/// (`SPI_GETSCREENREADER`), which Narrator, NVDA and JAWS set. Whether any
+/// UI Automation client listens (`UiaClientsAreListening`) is not used: input
+/// methods, the touch keyboard and automation tools listen too.
 pub fn screen_reader() -> bool {
     env(|e| e.screen_reader)
 }
@@ -1078,7 +1083,11 @@ pub fn pick_images(request: crate::picker::PickRequest) -> Answer<Vec<crate::pic
 /// Shows the system's picker for files of any type (the open dialog on the
 /// desktops, the document picker on iOS and Android, a file input on the web;
 /// TS: `Picker.pickFiles`), to await in a task: the files the user picked,
-/// their bytes as they are; none when cancelled ([`crate::picker`]).
+/// their bytes as they are; none when cancelled ([`crate::picker`]). A
+/// request for a folder ([`FilePickRequest::folder`](crate::picker::FilePickRequest::folder);
+/// TS: `Picker.pickFolder`) gives the files in the folder the user picked,
+/// with their paths in it; none on iOS and Android, which pick no folder
+/// here.
 pub fn pick_files(
     request: crate::picker::FilePickRequest,
 ) -> Answer<Vec<crate::picker::PickedFile>> {
@@ -1171,6 +1180,19 @@ pub fn next_notification_press() -> Answer<String> {
 pub fn next_open_files() -> Answer<Vec<std::path::PathBuf>> {
     let (answer, slot) = Answer::new();
     act(Action::NextOpenFiles(slot));
+    answer
+}
+
+/// The next text another app shared to the app (TS:
+/// `Application.on("openText", ...)`): the text and the subject the sender
+/// gave it, from Android's share sheet, at launch or while the app runs.
+/// Those that came before anything listened, the share that launched the
+/// app included, come first (at most [`crate::share_text::MAX_PENDING`]).
+/// Files shared with the text come apart ([`next_open_files`]). One call
+/// waits at a time. To await in a task.
+pub fn next_open_text() -> Answer<crate::share_text::SharedText> {
+    let (answer, slot) = Answer::new();
+    act(Action::NextOpenText(slot));
     answer
 }
 
@@ -1628,10 +1650,12 @@ pub fn set_timeout(delay: Duration, f: impl FnOnce() + 'static) -> Spawned<()> {
 pub fn set_interval(period: Duration, f: impl Fn() + 'static) -> Spawned<()> {
     let owner = Owner::current();
     spawn(async move {
-        let mut next = crate::time::now() + period;
-        loop {
-            timer_until(next).await;
-            next = (next + period).max(crate::time::now());
+        let mut next = crate::time::now().checked_add(period);
+        while let Some(at) = next {
+            timer_until(at).await;
+            next = at
+                .checked_add(period)
+                .map(|next| next.max(crate::time::now()));
             owner.run(&f);
         }
     })
@@ -1649,13 +1673,20 @@ pub fn request_animation_frame(f: impl FnOnce(Instant) + 'static) -> Spawned<()>
 
 /// Waits `delay` (in a task; TS: what `setTimeout` waits for).
 pub fn timer(delay: Duration) -> Delay {
-    timer_until(crate::time::now() + delay)
+    // A duration no instant of this platform can hold never comes due.
+    let at = crate::time::now().checked_add(delay);
+    Delay {
+        at,
+        timer: None,
+        #[cfg(not(target_arch = "wasm32"))]
+        elsewhere: None,
+    }
 }
 
 /// Waits until `at` (in a task).
 pub fn timer_until(at: Instant) -> Delay {
     Delay {
-        at,
+        at: Some(at),
         timer: None,
         #[cfg(not(target_arch = "wasm32"))]
         elsewhere: None,
@@ -1668,7 +1699,7 @@ pub fn timer_until(at: Instant) -> Delay {
 /// thread (in [`background`]), it is tokio's.
 #[derive(Debug)]
 pub struct Delay {
-    at: Instant,
+    at: Option<Instant>,
     /// Its timer in the core, which dropping the delay takes back (a task
     /// cancelled before its time).
     timer: Option<task::TimerKey>,
@@ -1687,7 +1718,10 @@ impl Future for Delay {
         if let Some(sleep) = &mut self.elsewhere {
             return sleep.as_mut().poll(cx);
         }
-        if crate::time::now() >= self.at {
+        let Some(at) = self.at else {
+            return std::task::Poll::Pending;
+        };
+        if crate::time::now() >= at {
             // Its timer goes too if it has not fired yet (the task was
             // polled for something else).
             self.timer = None;
@@ -1699,12 +1733,11 @@ impl Future for Delay {
         }
         match super::reactive::try_with_data(|d| d.ambient.executor.clone()).flatten() {
             Some(executor) => {
-                self.timer = Some(executor.add_timer(self.at, cx.waker().clone()));
+                self.timer = Some(executor.add_timer(at, cx.waker().clone()));
                 std::task::Poll::Pending
             }
             #[cfg(not(target_arch = "wasm32"))]
             None => {
-                let at = self.at;
                 let sleep = self
                     .elsewhere
                     .insert(Box::pin(tokio::time::sleep_until(at.into())));
@@ -1932,6 +1965,36 @@ pub fn on_key(keystroke: &str, handler: impl Fn(&str) + 'static) {
 /// As [`on_key`].
 #[track_caller]
 pub fn on_key_with(keystroke: &str, options: KeyOptions, handler: impl Fn(&str) + 'static) {
+    let _ = on_key_with_handle(keystroke, options, handler);
+}
+
+/// Handle to an active [`on_key_with_handle`] binding for updating
+/// `pass_through` in place without churning its binding id.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct KeyBindingHandle {
+    keys: std::rc::Weak<std::cell::RefCell<super::keys::ViewKeys>>,
+    id: u32,
+}
+
+impl KeyBindingHandle {
+    /// Updates `pass_through` on this binding while keeping its binding id stable.
+    #[doc(hidden)]
+    pub fn set_pass_through(&self, pass_through: bool) {
+        if let Some(keys) = self.keys.upgrade() {
+            keys.borrow_mut().set_pass_through(self.id, pass_through);
+        }
+    }
+}
+
+/// [`on_key_with`] returning a handle that can update `pass_through` in place.
+#[doc(hidden)]
+#[track_caller]
+pub fn on_key_with_handle(
+    keystroke: &str,
+    options: KeyOptions,
+    handler: impl Fn(&str) + 'static,
+) -> KeyBindingHandle {
     let os = os();
     let parsed = crate::keymap::Keystroke::parse_with(keystroke, apple_keys())
         .unwrap_or_else(|e| panic!("on_key: {e}"));
@@ -1967,12 +2030,17 @@ pub fn on_key_with(keystroke: &str, options: KeyOptions, handler: impl Fn(&str) 
         false,
     );
     let weak = Rc::downgrade(&keys);
+    let handle = KeyBindingHandle {
+        keys: weak.clone(),
+        id,
+    };
     cleanup(move || {
         if let Some(keys) = weak.upgrade() {
             let removed = keys.borrow_mut().remove(id);
             drop(removed);
         }
     });
+    handle
 }
 
 /// Runs `handler` with the characters a key types while no text input
@@ -2460,5 +2528,34 @@ mod tests {
             text_measurer()
         };
         assert_eq!(measure("16px sans-serif", "选择 text"), px(7.0));
+    }
+
+    #[test]
+    fn a_timer_no_instant_can_hold_stays_pending() {
+        let mut delay = Box::pin(timer(Duration::MAX));
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        assert!(delay.as_mut().poll(&mut cx).is_pending());
+    }
+
+    #[test]
+    fn an_interval_no_instant_can_hold_exits_without_leaking() {
+        let runtime = Runtime::default();
+        let executor = Rc::new(Executor::default());
+        runtime.set_services(executor.clone());
+        let _entered = runtime.enter();
+        let runs = Rc::new(Cell::new(0));
+        let interval_runs = runs.clone();
+        let spawned = set_interval(Duration::MAX, move || {
+            interval_runs.set(interval_runs.get() + 1);
+        });
+
+        assert!(executor.poll_ready());
+        assert_eq!(executor.task_count(), 0);
+        assert_eq!(executor.next_timer(), None);
+        assert!(executor.take_failures().is_empty());
+        assert!(executor.take_actions().is_empty());
+        assert_eq!(runs.get(), 0);
+        drop(spawned);
     }
 }

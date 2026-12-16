@@ -883,13 +883,44 @@ fn new_node(cx: *mut JsContext, id: NodeId, text: bool, tag: Option<Tag>) -> JsV
     // the finalizer.
     let obj = unsafe {
         let obj = qjs::JS_NewObjectClass(cx, d.classes.node as _);
+        if qjs::JS_IsException(obj) {
+            // Out of memory: there is no object to hold the data, so none of
+            // it is kept; the pending exception goes to the caller.
+            if tag == Some(Tag::Modal) {
+                d.dialogs.set(d.dialogs.get() - 1);
+            }
+            drop(Box::from_raw(data));
+            return obj;
+        }
         qjs::JS_SetOpaque(obj, data as *mut c_void);
         (*data).object = obj;
         obj
     };
     let index = (id >> 1) as usize;
     d.nodes.borrow_mut().insert(index, data);
+    if tag == Some(Tag::Screen) && reactive::has_owner(cx) {
+        // A page can stay reachable from JS after its route is disposed.
+        let mut id = qjs::JS_NewFloat64(id as f64);
+        // SAFETY: one numeric data value, copied into the cleanup.
+        let cleanup = unsafe { qjs::JS_NewCFunctionData(cx, Some(screen_gone), 0, 0, 1, &mut id) };
+        reactive::add_cleanup(cx, cleanup);
+    }
     obj
+}
+
+unsafe extern "C" fn screen_gone(
+    cx: *mut JsContext,
+    _this: JsValue,
+    _argc: c_int,
+    _argv: *mut JsValue,
+    _magic: c_int,
+    data: *mut JsValue,
+) -> JsValue {
+    let mut id = 0f64;
+    // SAFETY: new_node supplied the screen id as the sole data value.
+    unsafe { qjs::JS_ToFloat64(cx, &mut id, *data) };
+    crate::desktop::clear_screen(cx, id as NodeId);
+    UNDEFINED
 }
 
 /// Logs `message` with the VM's warnings (once), as a host prop's.
@@ -1988,6 +2019,8 @@ fn packs(name: &str, tag: Tag) -> bool {
             | "contentStyle"
             | "contentClass"
             | "tooltip"
+            | "dragPreview"
+            | "canDrop"
             | "selectionMenu"
             | "headerLeftItems"
             | "headerRightItems"
@@ -2100,6 +2133,15 @@ fn instantiate(cx: *mut JsContext, template: Rc<nsh_core::Template>) -> Result<J
     for (i, (parent, tag)) in template.nodes().enumerate() {
         let obj = new_node(cx, id + 2 * i as NodeId, tag.is_none(), tag);
         let p = node_ptr(cx, obj);
+        if p.is_null() {
+            // No node object (the VM is out of memory): throw, and let go of
+            // the instance made so far, which owns the nodes linked under it.
+            nodes.clear();
+            d.template_nodes.set(nodes);
+            // SAFETY: `root` is an owned object or undefined.
+            unsafe { qjs::JS_FreeValue(cx, root) };
+            return Err(obj);
+        }
         match parent {
             // SAFETY: live, distinct node data (the parent came first, the
             // node is new and detached); the parent takes the new object's
@@ -2244,7 +2286,9 @@ fn set_prop(
             };
             return set_prop(cx, content, name, value, prev);
         }
-        "tooltip" if followed(cx, name, value) => return bind_prop_with(cx, node, name, value),
+        "tooltip" | "dragPreview" if followed(cx, name, value) => {
+            return bind_prop_with(cx, node, name, value);
+        }
         _ => {}
     }
     if name == "selectionMenu" {
@@ -2309,7 +2353,8 @@ fn set_prop(
         };
     }
     // Native animation nodes these props use (a shader's `uniforms`
-    // hold them inside), and a `tooltip`'s element, stay alive with the view.
+    // hold them inside), and a `tooltip`'s or `dragPreview`'s element, stay
+    // alive with the view.
     if let Some(&key) = [
         "pan",
         "pinch",
@@ -2319,6 +2364,7 @@ fn set_prop(
         "stickyHeaderOffset",
         "uniforms",
         "tooltip",
+        "dragPreview",
     ]
     .iter()
     .find(|k| **k == name)
@@ -2373,13 +2419,15 @@ fn set_prop(
 }
 
 /// Whether `set_prop` follows `value` (borrowed) of prop `name` with a
-/// bound prop of its own: a `tooltip` given by a function (in a development
-/// bundle a component's element is its hot proxy's memo). That binding goes
+/// bound prop of its own: a `tooltip` or `dragPreview` given by a function
+/// (in a development bundle a component's element is its hot proxy's memo). That binding goes
 /// when the computation that set the prop runs again, so such a value is
 /// set again on every run, even unchanged.
 fn followed(cx: *mut JsContext, name: &str, value: JsValue) -> bool {
     // SAFETY: an inline check of a borrowed value.
-    name == "tooltip" && unsafe { qjs::JS_IsFunction(cx, value) } && node_ptr(cx, value).is_null()
+    matches!(name, "tooltip" | "dragPreview")
+        && unsafe { qjs::JS_IsFunction(cx, value) }
+        && node_ptr(cx, value).is_null()
 }
 
 /// Sets the handler of `event` on node `p` to `value` (borrowed; not a
@@ -6293,6 +6341,134 @@ unsafe extern "C" fn boundary_reset(
     reactive::finish_value(cx, UNDEFINED)
 }
 
+// --- Loading boundaries ---------------------------------------------------------------
+
+/// `Loading({ fallback, children })`: its children, or its fallback while a
+/// resource made under them loads its first value.
+///
+/// A signal counts the first loads the boundary waits for: the children
+/// render at once in a memo whose context names it
+/// (`reactive::loading_key`), so a resource made under them adds itself
+/// (`resource::hold_boundary`) and goes when its first load ends or it is
+/// disposed. A second memo shows the fallback while the count is above 0,
+/// then the children; once shown they stay (it stops reading the count).
+pub(crate) unsafe extern "C" fn loading(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let count = reactive::new_signal(cx, qjs::JS_NewFloat64(0.0));
+    let props = arg(argc, argv, 0);
+    let mut data = [count, props];
+    // SAFETY: the functions keep dups of their data; ours are freed.
+    unsafe {
+        let func = qjs::JS_NewCFunctionData(cx, Some(loading_view), 0, 0, 2, data.as_mut_ptr());
+        if qjs::JS_IsException(func) {
+            qjs::JS_FreeValue(cx, count);
+            return func;
+        }
+        let view = reactive::memo(cx, func, false);
+        let shown = qjs::JS_NewObject(cx);
+        let mut rdata = [count, props, view, shown];
+        let func = qjs::JS_NewCFunctionData(cx, Some(loading_run), 0, 0, 4, rdata.as_mut_ptr());
+        for v in [count, view, shown] {
+            qjs::JS_FreeValue(cx, v);
+        }
+        if qjs::JS_IsException(func) {
+            return func;
+        }
+        let out = reactive::memo(cx, func, false);
+        reactive::finish_value(cx, out)
+    }
+}
+
+/// The memo of a `Loading`'s children: names the boundary's count in its
+/// context, then renders them (untracked).
+unsafe extern "C" fn loading_view(
+    cx: *mut JsContext,
+    _this: JsValue,
+    _argc: c_int,
+    _argv: *mut JsValue,
+    _magic: c_int,
+    data: *mut JsValue,
+) -> JsValue {
+    // SAFETY: two data values (`loading`); values got are owned.
+    let (count, props) = unsafe { (*data, *data.add(1)) };
+    reactive::provide(cx, reactive::loading_key(cx), count);
+    reactive::untracked_with(cx, || unsafe {
+        let children = qjs::JS_GetPropertyStr(cx, props, c"children".as_ptr());
+        if qjs::JS_IsException(children) {
+            return children;
+        }
+        if qjs::JS_IsFunction(cx, children) && node_ptr(cx, children).is_null() {
+            return item_memo(cx, children);
+        }
+        match memoize_run(cx, children) {
+            Some(memos) => {
+                qjs::JS_FreeValue(cx, children);
+                memos
+            }
+            None => children,
+        }
+    })
+}
+
+/// A run of a `Loading`'s memo: the fallback while first loads run, else
+/// the children's memo (for good, once shown).
+unsafe extern "C" fn loading_run(
+    cx: *mut JsContext,
+    _this: JsValue,
+    _argc: c_int,
+    _argv: *mut JsValue,
+    _magic: c_int,
+    data: *mut JsValue,
+) -> JsValue {
+    // SAFETY: four data values (`loading`); values got are owned.
+    let (count, props, view, shown) = unsafe { (*data, *data.add(1), *data.add(2), *data.add(3)) };
+    unsafe {
+        let done = qjs::JS_GetPropertyStr(cx, shown, c"done".as_ptr());
+        let done_already = qjs::JS_ToBool(cx, done) > 0;
+        qjs::JS_FreeValue(cx, done);
+        if !done_already {
+            let n = qjs::JS_Call(cx, count, UNDEFINED, 0, ptr::null_mut());
+            if qjs::JS_IsException(n) {
+                return n;
+            }
+            let mut waiting = 0.0;
+            qjs::JS_ToFloat64(cx, &mut waiting, n);
+            qjs::JS_FreeValue(cx, n);
+            if waiting > 0.0 {
+                // Made once: a count going from 2 to 1 keeps the fallback.
+                let made = qjs::JS_GetPropertyStr(cx, shown, c"made".as_ptr());
+                let made_already = qjs::JS_ToBool(cx, made) > 0;
+                qjs::JS_FreeValue(cx, made);
+                if made_already {
+                    return qjs::JS_GetPropertyStr(cx, shown, c"fallback".as_ptr());
+                }
+                let made = reactive::untracked_with(cx, || {
+                    let fallback = qjs::JS_GetPropertyStr(cx, props, c"fallback".as_ptr());
+                    if !qjs::JS_IsFunction(cx, fallback) || !node_ptr(cx, fallback).is_null() {
+                        return fallback;
+                    }
+                    let r = qjs::JS_Call(cx, fallback, UNDEFINED, 0, ptr::null_mut());
+                    qjs::JS_FreeValue(cx, fallback);
+                    r
+                });
+                if qjs::JS_IsException(made) {
+                    return made;
+                }
+                qjs::JS_SetPropertyStr(cx, shown, c"fallback".as_ptr(), qjs::JS_DupValue(cx, made));
+                qjs::JS_SetPropertyStr(cx, shown, c"made".as_ptr(), qjs::JS_TRUE);
+                return made;
+            }
+            qjs::JS_SetPropertyStr(cx, shown, c"done".as_ptr(), qjs::JS_TRUE);
+        }
+        // The children's own memo: it updates what it shows.
+        qjs::JS_DupValue(cx, view)
+    }
+}
+
 /// The globals of the renderer: `If` and `Each`, the control flow tags no
 /// app imports.
 pub(crate) fn install_globals(cx: *mut JsContext) {
@@ -6474,6 +6650,33 @@ mod tests {
 
     use crate::Host;
 
+    /// A VM out of memory while an instance of a template is being made
+    /// fails the call, as any allocation does; it does not dereference the
+    /// node that could not be made. The template is wide, so the allocation
+    /// that fails first is a node's object, not the array holding the
+    /// instances.
+    #[test]
+    fn a_template_instance_that_runs_out_of_memory_stops_the_vm() {
+        let host = Host::with_options(crate::HostOptions {
+            limits: nsh_core::js::Limits {
+                memory_bytes: 4 << 20,
+                ..nsh_core::js::Limits::default()
+            },
+            ..crate::HostOptions::default()
+        })
+        .unwrap();
+        let _ = host.eval_source(
+            r#"
+            import { template, clone } from "nsh:rt";
+            const leaves = Array.from({ length: 64 }, () => ["view", null]);
+            const t = template(["view", null, ...leaves]);
+            const kept = [];
+            for (;;) kept.push(clone(t));
+            "#,
+        );
+        assert!(host.fatal().is_some());
+    }
+
     #[test]
     fn inline_root_keeps_its_window_ref_after_opening_a_detached_main() {
         use nsh_core::platform::{Environment, Idiom, Os};
@@ -6535,6 +6738,88 @@ mod tests {
                 StatusBarSetting::from(StatusBarStyle::Light).hidden(true)
             )]
         );
+    }
+
+    /// `<Loading>` shows its fallback while a resource under it (nested
+    /// boundaries: the nearest one) loads its first value, its children
+    /// once every first load ended, and keeps them on a refetch; a pending
+    /// resource that goes lets its boundary go.
+    #[test]
+    fn loading_shows_its_fallback_until_first_loads_end() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { mount, resource, signal, Loading } from "nsh";
+            import { element, insert, text, component, cond } from "nsh:rt";
+            const loads = {};
+            const later = (name) => resource(() => new Promise((resolve) => { loads[name] = resolve; }));
+            globalThis.loads = loads;
+            globalThis.innerShown = signal(true);
+            const Card = (name) => {
+                const r = later(name);
+                globalThis[name] = r;
+                const t = element("text");
+                insert(t, () => `${name}:${r() ?? ""}`);
+                return t;
+            };
+            mount(() => {
+                const v = element("view");
+                insert(v, component(Loading, {
+                    fallback: () => text("outer loading"),
+                    get children() {
+                        const box = element("view");
+                        insert(box, Card("a"));
+                        insert(box, component(Loading, {
+                            fallback: text("inner loading"),
+                            get children() {
+                                return cond(() => innerShown(), () => Card("b"));
+                            },
+                        }));
+                        return box;
+                    },
+                }));
+                return v;
+            });
+            "#,
+        )
+        .unwrap();
+        let shown = |host: &Host| ops(host, false);
+        // Both boundaries show their fallback; the children (view 4, with
+        // `a`'s text 6 and `b`'s text 12) are built, not inserted.
+        assert_eq!(
+            shown(&host),
+            [
+                "create 2 View",
+                "create 4 View",
+                "create 6 Text",
+                "text 8 \"a:\"",
+                "insert 8 into 6",
+                "insert 6 into 4",
+                "text 10 \"inner loading\"",
+                "create 12 Text",
+                "text 14 \"b:\"",
+                "insert 14 into 12",
+                "insert 10 into 4",
+                "text 16 \"outer loading\"",
+                "insert 16 into 2",
+                "insert 2 into 1",
+            ]
+        );
+        // `a` loads: the outer boundary shows its children; `b` waits on
+        // the inner one only.
+        host.eval_source(r#"loads.a("1");"#).unwrap();
+        assert_eq!(
+            shown(&host),
+            ["set text 8 \"a:1\"", "remove 16 from 2", "insert 4 into 2"]
+        );
+        // `b` goes while pending: the inner boundary stops waiting.
+        host.eval_source("innerShown.set(false);").unwrap();
+        assert_eq!(shown(&host), ["remove 10 from 4"]);
+        // A refetch shows no fallback again.
+        host.eval_source("a.refetch();").unwrap();
+        assert!(shown(&host).is_empty());
+        host.eval_source(r#"loads.a("2");"#).unwrap();
+        assert_eq!(shown(&host), ["set text 8 \"a:2\""]);
     }
 
     /// The ops since the last call, one line each (`Release` and the root's

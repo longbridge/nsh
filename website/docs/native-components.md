@@ -288,6 +288,37 @@ Report the size in points (iOS) or dp (Android) whenever the content changes. Th
 time `text` changes and reports the label's size plus padding, so `alignSelf: "flex-start"` makes the badge exactly as
 wide as its text.
 
+## Keyboard focus
+
+A component is not a Tab stop by default. Set `focusable` on its element to put it in the Tab order:
+
+```tsx
+<DatePicker focusable value={date} />
+```
+
+When NSH's keyboard focus reaches the component, the Rust `NativeComponent::focus(direction)` is called (Java:
+`NshComponent.focus(int direction)`). `direction` is `FocusDirection::Forward` for Tab, `Backward` for Shift + Tab and
+`Programmatic` for `ref.focus()` or a press. A component with native controls of its own focuses its first, last or
+current control and returns `true`. `blur()` is called when the focus leaves it.
+
+While one of its own controls has the keys, the component hands the focus back when Tab leaves its last control:
+`ComponentContext::focus_next()` moves NSH's focus to the stop after the component, `focus_previous()` to the one before
+it (Java: `NshComponentContext.focusNext()` / `focusPrevious()`). Both work from any thread.
+
+```rust
+impl NativeComponent for DatePicker {
+    fn focus(&mut self, direction: FocusDirection) -> bool {
+        // Windows: SetFocus on the first or last field of the picker's window.
+        self.focus_field(direction == FocusDirection::Backward);
+        true
+    }
+}
+// In the picker's own Tab handling, past its last field:
+// self.context.focus_next();
+```
+
+On Android the Rust methods also take the `JNIEnv`, as the other methods of its trait do.
+
 ## Registering on iOS (Swift)
 
 Implement `NshComponent` and register a factory on the `NshAppView`:

@@ -64,8 +64,8 @@ use dispatch2::DispatchQueue;
 use nsh_core::{
     EventKind, EventPayload, ImageSource, NodeId, PayloadValue, ROOT_ID,
     desktop::{
-        DesktopCommand, Key, MenuAction, MenuItem, MenuLabels, MenuRole, Shortcut, TitleBarOptions,
-        TitleBarStyle, WindowEvent, WindowFrame, menu_icon,
+        DesktopCommand, Key, MenuAction, MenuItem, MenuLabels, MenuRole, Shortcut,
+        TitleBarControls, TitleBarOptions, TitleBarStyle, WindowEvent, WindowFrame, menu_icon,
     },
     geometry::{DevicePixels, Edges, Points, size},
 };
@@ -198,6 +198,12 @@ pub(crate) struct TitleBar {
     /// Where the app put the window's buttons: the close button's top left
     /// corner from the window's.
     controls_offset: Cell<Option<(f32, f32)>>,
+    /// Who draws the window's buttons in a hidden title bar: `App` hides
+    /// the traffic lights.
+    controls_by: Cell<TitleBarControls>,
+    /// NSH hid the traffic lights ([`show_traffic_lights`]): only those it
+    /// hid are shown again, not ones a host hid.
+    lights_hidden: Cell<bool>,
     /// The traffic lights placed in the app's bar; dropping it gives them
     /// back to AppKit.
     traffic_lights: RefCell<Option<TrafficLights>>,
@@ -292,6 +298,36 @@ pub(crate) fn update_area(surface: &Surface) {
     }
 }
 
+impl TitleBar {
+    /// The app draws the window's buttons in its hidden title bar
+    /// (`controls: "app"`): the traffic lights are hidden.
+    fn app_controls(&self) -> bool {
+        self.style.get() == TitleBarStyle::Hidden && self.controls_by.get() == TitleBarControls::App
+    }
+}
+
+/// Hides `window`'s traffic lights while the app draws its own buttons,
+/// or shows them again. AppKit may make them anew when the style changes,
+/// so this runs with every placement ([`place_controls`]).
+fn show_traffic_lights(bar: &TitleBar, window: &NSWindow) {
+    let hide = bar.app_controls();
+    if !hide && !bar.lights_hidden.get() {
+        return;
+    }
+    bar.lights_hidden.set(hide);
+    for kind in [
+        NSWindowButton::CloseButton,
+        NSWindowButton::MiniaturizeButton,
+        NSWindowButton::ZoomButton,
+    ] {
+        if let Some(button) = window.standardWindowButton(kind)
+            && button.isHidden() != hide
+        {
+            button.setHidden(hide);
+        }
+    }
+}
+
 /// Whether [`title_bar_area`] reads `window`'s toolbar height from
 /// `contentLayoutRect`: a toolbar without the title bar view around the
 /// window's buttons (a window without them).
@@ -318,7 +354,7 @@ pub(crate) fn title_bar_area(bar: &TitleBar, window: &NSWindow) -> Edges<Points>
         if !keeps_controls_in_full_screen(window) {
             return Edges::default();
         }
-        let left = if bar.full_screen_shown.get() {
+        let left = if bar.full_screen_shown.get() && !bar.app_controls() {
             controls_width(window)
         } else {
             0.0
@@ -344,12 +380,22 @@ pub(crate) fn title_bar_area(bar: &TitleBar, window: &NSWindow) -> Edges<Points>
         title_bar_view_height(window).unwrap_or_else(|| {
             toolbar_height(frame.size.height, window.contentLayoutRect(), natural)
         })
-    } else if bar.traffic_lights.borrow().is_some() {
-        // The app's bar, the traffic lights centered in it.
+    } else if bar.traffic_lights.borrow().is_some() || bar.app_controls() {
+        // The app's bar, the traffic lights centered in it (or none).
         bar.height.get().unwrap_or(natural)
     } else {
         natural
     };
+    if bar.app_controls() {
+        return Edges {
+            top: Points(if height > 0.0 {
+                height
+            } else {
+                TITLE_BAR_HEIGHT
+            }),
+            ..Edges::default()
+        };
+    }
     let left = controls_width(window);
     let mut top = if height > 0.0 {
         height
@@ -887,6 +933,13 @@ impl Drop for TrafficLights {
 /// them back to AppKit when there is none ([`TrafficLights`]). An explicit
 /// offset also keeps the original button spacing, even without a height.
 fn place_traffic_lights(surface: &Surface, id: NodeId, bar: &TitleBar, window: &NSWindow) {
+    if bar.app_controls() {
+        // Hidden: AppKit keeps them where it lays them out.
+        let placed = bar.traffic_lights.borrow_mut().take();
+        drop(placed);
+        bar.full_screen_shown.set(false);
+        return;
+    }
     if full_screen(window) {
         follow_full_screen(surface, id, bar, window);
         return;
@@ -1050,6 +1103,7 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
             }
         }
         DesktopCommand::SetTray(tray) => crate::tray::set(surface, tray.as_ref()),
+        DesktopCommand::SetDockMenu(items) => crate::dock::set(surface, items.as_ref()),
         DesktopCommand::RegisterGlobalShortcut { id, shortcut } => {
             crate::global_shortcut::register(surface, *id, shortcut)
         }
@@ -1124,6 +1178,7 @@ pub(crate) fn set_title_bar(
     bar.height.set(options.height.map(|h| h.0));
     bar.controls_offset
         .set(options.controls_offset.map(|p| (p.x.0, p.y.0)));
+    bar.controls_by.set(options.controls);
     apply_title_bar(surface, id, bar, window);
 }
 
@@ -1185,6 +1240,7 @@ pub(crate) fn place_controls(surface: &Surface, id: NodeId, bar: &TitleBar, wind
     if bar.placing.replace(true) {
         return;
     }
+    show_traffic_lights(bar, window);
     place_traffic_lights(surface, id, bar, window);
     place_at_offset(bar, window);
     bar.placing.set(false);
@@ -1709,6 +1765,7 @@ fn relabel(surface: &Surface, labels: &MenuLabels) {
         *surface.chrome.menu_icons.borrow_mut() = loads;
     }
     crate::tray::relabel(surface);
+    crate::dock::relabel(surface);
 }
 
 /// A shortcut as a key equivalent and its modifiers.
@@ -1734,6 +1791,8 @@ fn key_equivalent(shortcut: &Shortcut) -> (String, NSEventModifierFlags) {
         Key::End => function(0xF72B),
         Key::PageUp => function(0xF72C),
         Key::PageDown => function(0xF72D),
+        // NSPrintScreenFunctionKey.
+        Key::PrintScreen => function(0xF72E),
     };
     let mut mask = NSEventModifierFlags::empty();
     for (on, flag) in [

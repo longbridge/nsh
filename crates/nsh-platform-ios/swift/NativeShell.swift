@@ -269,6 +269,18 @@ public final class NshAppView: UIView {
         }
     }
 
+    /// How many times as large as UIKit's points the apps are drawn (1, the
+    /// default), as an interface zoom does: text, spacing, sizes, radii,
+    /// borders, images and icons grow together, and the app lays out in a
+    /// window that many times smaller (its breakpoints follow). With
+    /// `fontScale` text grows by both. Held to 0.5–3; applies at once and to
+    /// every app loaded later.
+    public var uiScale: CGFloat = 1 {
+        didSet {
+            nsh_app_set_ui_scale(app, Float(uiScale))
+        }
+    }
+
     /// The launch parameters of the apps loaded from now on: what the app
     /// reads synchronously at start as `host.params` (`nsh/host`), such as the
     /// conversation a notification opens. Values are JSON objects (`String`,

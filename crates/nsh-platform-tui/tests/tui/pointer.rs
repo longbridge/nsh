@@ -1158,3 +1158,257 @@ fn a_clip_path_hides_its_cells_and_passes_their_clicks_through() {
     view.handle(mouse(MouseKind::Up(Left), 15, 0));
     draw_until(&mut view, &mut terminal, &rx, "pressed:clipped");
 }
+
+#[test]
+fn right_click_on_inline_link_and_linked_image_opens_link_context_menu() {
+    use nsh_core::clipboard::{ClipboardBackend, MemoryClipboard};
+    use nsh_platform_tui::{
+        AppOptions, AppView,
+        MouseButton::{Left, Right},
+    };
+    use std::sync::Arc;
+
+    let clipboard = Arc::new(MemoryClipboard::default());
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let mut options = AppOptions::default();
+    options.clipboard = Some(clipboard.clone());
+    options.cache = nsh_platform_tui::CacheOptions::off();
+    options.wake = Some(Arc::new(move || {
+        let _ = tx.send(());
+    }));
+    let mut view = AppView::new(options);
+
+    let code = nsh_bundler::compile_module(
+        "App.tsx",
+        r#"
+        import { mount, signal, View, Text } from "nsh";
+        import { TextView } from "nsh/base";
+        const outer = signal(0);
+        const picked = signal("none");
+        mount(() => (
+            <View onContextMenu={() => outer.set(outer() + 1)}>
+                <TextView
+                    markdown={"Plain [**Guide** `docs`](https://example.com/tui-link) end\n\n[![Logo](https://example.com/logo.png)](https://example.com/tui-image)"}
+                    renderImage={(image) => <View><Text>{image.alt}</Text></View>}
+                    onContextMenuSelect={(e) => picked.set(`${e.id}:${e.url ?? "-"}`)}
+                />
+                <Text>outer:{outer()}|picked:{picked()}</Text>
+            </View>
+        ));
+    "#,
+        &[],
+    )
+    .unwrap();
+
+    let mut terminal = Terminal::new(TestBackend::new(60, 14)).unwrap();
+    view.load(Bundle::source(code)).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "outer:0|picked:none");
+
+    // 1. Right-click inside nested bold formatting of an inline link -> link popup menu wins.
+    let (gx, gy) = word_at(&terminal, "Guide");
+    view.handle(mouse(MouseKind::Down(Right), gx, gy));
+    draw_until(&mut view, &mut terminal, &rx, "Copy Link");
+    let (cx, cy) = word_at(&terminal, "Copy Link");
+    view.handle(mouse(MouseKind::Down(Left), cx, cy));
+    view.handle(mouse(MouseKind::Up(Left), cx, cy));
+    draw_until(
+        &mut view,
+        &mut terminal,
+        &rx,
+        "outer:0|picked:copyLink:https://example.com/tui-link",
+    );
+    assert_eq!(
+        clipboard.text().as_deref(),
+        Some("https://example.com/tui-link")
+    );
+
+    // 2. Right-click on a linked image -> link popup menu opens and copies its URL.
+    let (lx, ly) = word_at(&terminal, "Logo");
+    view.handle(mouse(MouseKind::Down(Right), lx, ly));
+    draw_until(&mut view, &mut terminal, &rx, "Copy Link");
+    let (cx2, cy2) = word_at(&terminal, "Copy Link");
+    view.handle(mouse(MouseKind::Down(Left), cx2, cy2));
+    view.handle(mouse(MouseKind::Up(Left), cx2, cy2));
+    draw_until(
+        &mut view,
+        &mut terminal,
+        &rx,
+        "outer:0|picked:copyLink:https://example.com/tui-image",
+    );
+    assert_eq!(
+        clipboard.text().as_deref(),
+        Some("https://example.com/tui-image")
+    );
+
+    // 3. Right-click on plain non-link text -> falls through to outer View's onContextMenu.
+    let (px, py) = word_at(&terminal, "Plain");
+    view.handle(mouse(MouseKind::Down(Right), px, py));
+    draw_until(
+        &mut view,
+        &mut terminal,
+        &rx,
+        "outer:1|picked:copyLink:https://example.com/tui-image",
+    );
+}
+
+#[test]
+fn aux_click_dispatches_after_mouse_up_bubbles_from_common_ancestor_and_honors_cancellations() {
+    use nsh_platform_tui::{
+        Handled, Input,
+        MouseButton::{Left, Middle, Right},
+    };
+    let (mut view, rx) = surface();
+    let code = nsh_bundler::compile_module(
+        "App.tsx",
+        r#"
+        import { mount, signal, Text, View } from "nsh";
+        const log = signal("log");
+        const showC = signal(true);
+        const push = (entry: string) => log.set(`${log()} ${entry}`);
+        mount(() => (
+            <View style={{ width: 2400, height: 80 }}>
+                <View
+                    style={{ flexDirection: "row", width: 240, height: 16 }}
+                    onMouseUp={(e) => push(`strip:up:${e.button}`)}
+                    onAuxClick={(e) => push(`strip:aux:${e.button}:${"nativeButton" in e}`)}
+                >
+                    <View
+                        style={{ width: 16, height: 16 }}
+                        onPress={() => push("a:press")}
+                        onMouseUp={(e) => push(`a:up:${e.button}`)}
+                        onAuxClick={(e) => push(`a:aux:${e.button}`)}
+                    >
+                        <Text>A</Text>
+                    </View>
+                    <View
+                        style={{ width: 16, height: 16 }}
+                        onAuxClick={(e) => push(`b:aux:${e.button}`)}
+                    >
+                        <Text>B</Text>
+                    </View>
+                    {showC() ? (
+                        <View
+                            style={{ width: 16, height: 16 }}
+                            onMouseUp={(e) => {
+                                push(`c:up:${e.button}`);
+                                showC.set(false);
+                            }}
+                            onAuxClick={(e) => push(`c:aux:${e.button}`)}
+                        >
+                            <Text>C</Text>
+                        </View>
+                    ) : null}
+                </View>
+                <View
+                    style={{ width: 80, height: 16 }}
+                    onContextMenu={() => log.set("ctx:menu")}
+                    onAuxClick={(e) => push(`ctx:aux:${e.button}`)}
+                >
+                    <Text>M</Text>
+                </View>
+                <View
+                    style={{ width: 80, height: 16 }}
+                    onMouseUp={(e) => log.set(`only:up:${e.button}`)}
+                >
+                    <Text>U</Text>
+                </View>
+                <Text>{log()}</Text>
+            </View>
+        ));
+    "#,
+        &[],
+    )
+    .unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(300, 10)).unwrap();
+    view.load(Bundle::source(code)).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "log");
+
+    // 1. Middle click on Tab A (col 0, row 0): onMouseUp inner->outer, then onAuxClick inner->outer, no onPress.
+    view.handle(mouse(MouseKind::Down(Middle), 0, 0));
+    view.handle(mouse(MouseKind::Up(Middle), 0, 0));
+    draw_until(
+        &mut view,
+        &mut terminal,
+        &rx,
+        "log a:up:middle strip:up:middle a:aux:middle strip:aux:middle:false",
+    );
+
+    // 2. Press middle on Tab A (col 1, x=12pt) and release on sibling Tab B (col 2, x=20pt, delta=8pt <= 10pt):
+    // neither Tab A nor Tab B hears onAuxClick, shared parent strip does.
+    view.handle(mouse(MouseKind::Down(Middle), 1, 0));
+    view.handle(mouse(MouseKind::Up(Middle), 2, 0));
+    draw_until(
+        &mut view,
+        &mut terminal,
+        &rx,
+        "strip:aux:middle:false strip:up:middle strip:aux:middle:false",
+    );
+
+    // 3. Moving past 10pt PRESS_SLOP and returning cancels onAuxClick.
+    view.handle(mouse(MouseKind::Down(Middle), 0, 0));
+    view.handle(mouse(MouseKind::Move, 5, 0));
+    view.handle(mouse(MouseKind::Move, 0, 0));
+    view.handle(mouse(MouseKind::Up(Middle), 0, 0));
+    // Trigger an unconsumed right-click on Tab A to prove the previous cancelled middle click emitted no aux click.
+    view.handle(mouse(MouseKind::Down(Right), 0, 0));
+    view.handle(mouse(MouseKind::Up(Right), 0, 0));
+    draw_until(
+        &mut view,
+        &mut terminal,
+        &rx,
+        "strip:aux:middle:false a:up:middle strip:up:middle a:up:right strip:up:right a:aux:right strip:aux:right:false",
+    );
+
+    // 4. Right-click on view with onContextMenu (row 1) fires onContextMenu and NOT onAuxClick.
+    view.handle(mouse(MouseKind::Down(Right), 0, 1));
+    view.handle(mouse(MouseKind::Up(Right), 0, 1));
+    // Focus loss while middle is held also cancels onAuxClick.
+    view.handle(mouse(MouseKind::Down(Middle), 0, 0));
+    view.handle(Input::Focus(false));
+    view.handle(Input::Focus(true));
+    view.handle(mouse(MouseKind::Up(Middle), 0, 0));
+    // Overlapping middle + left click completes both independently!
+    view.handle(mouse(MouseKind::Down(Middle), 0, 0));
+    view.handle(mouse(MouseKind::Down(Left), 0, 0));
+    view.handle(mouse(MouseKind::Up(Left), 0, 0));
+    view.handle(mouse(MouseKind::Up(Middle), 0, 0));
+    draw_until(
+        &mut view,
+        &mut terminal,
+        &rx,
+        "ctx:menu a:up:middle strip:up:middle a:up:left strip:up:left a:press a:up:middle strip:up:middle a:aux:middle strip:aux:middle:false",
+    );
+
+    // 5. Removing Tab C (col 4, row 0) inside its `onMouseUp` cancels `onAuxClick` even on live
+    // parent `strip`; and a view listening only to `onMouseUp` (row 2) keeps `Handled::Ignored`.
+    assert_eq!(
+        view.handle(mouse(MouseKind::Down(Middle), 0, 2)),
+        Handled::Ignored
+    );
+    assert_eq!(
+        view.handle(mouse(MouseKind::Up(Middle), 0, 2)),
+        Handled::Ignored
+    );
+    assert_eq!(
+        view.handle(mouse(MouseKind::Down(Middle), 4, 0)),
+        Handled::Yes
+    );
+    assert_eq!(
+        view.handle(mouse(MouseKind::Up(Middle), 4, 0)),
+        Handled::Yes
+    );
+    view.handle(mouse(MouseKind::Down(Right), 0, 0));
+    view.handle(mouse(MouseKind::Up(Right), 0, 0));
+    draw_until(
+        &mut view,
+        &mut terminal,
+        &rx,
+        "only:up:middle c:up:middle strip:up:middle a:up:right strip:up:right a:aux:right strip:aux:right:false",
+    );
+    assert!(
+        !super::dock::dump(&terminal).contains("ctx:aux")
+            && !super::dock::dump(&terminal).contains("c:aux"),
+        "{}",
+        super::dock::dump(&terminal)
+    );
+}
