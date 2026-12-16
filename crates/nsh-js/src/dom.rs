@@ -2804,18 +2804,26 @@ unsafe extern "C" fn bind_prop_run(
     }
 }
 
-/// `spread(node, props)`: every prop of `props` (an object, possibly with
-/// getters), followed.
+/// `spread(node, props, skip?)`: every prop of `props` (an object, possibly
+/// with getters), followed; but those `skip` (an object) has as keys, which
+/// attributes written after the spread set (the compiler passes them).
 unsafe extern "C" fn spread(
     cx: *mut JsContext,
     _this: JsValue,
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
-    let mut data = [arg(argc, argv, 0), arg(argc, argv, 1)];
-    // SAFETY: the function keeps dups of `data`.
-    let func =
-        unsafe { qjs::JS_NewCFunctionData(cx, Some(spread_run), 1, 0, 2, data.as_mut_ptr()) };
+    let skip = arg(argc, argv, 2);
+    let mut data = [arg(argc, argv, 0), arg(argc, argv, 1), skip];
+    // SAFETY: the function keeps dups of `data`; [`spread_run`] reads the
+    // third value only with magic 1.
+    let func = unsafe {
+        if qjs::JS_IsObject(skip) {
+            qjs::JS_NewCFunctionData(cx, Some(spread_run), 1, 1, 3, data.as_mut_ptr())
+        } else {
+            qjs::JS_NewCFunctionData(cx, Some(spread_run), 1, 0, 2, data.as_mut_ptr())
+        }
+    };
     let r = reactive::render_effect(cx, func);
     unsafe { qjs::JS_FreeValue(cx, r) };
     reactive::finish_value(cx, UNDEFINED)
@@ -8263,6 +8271,42 @@ mod tests {
             })
             .collect();
         assert_eq!(ids, [r#"Some("a")"#, r#"Some("b")"#, "None"]);
+    }
+
+    /// A prop set after a spread wins over the spread's value of it, also
+    /// once the spread ran again for another of its props: in JSX the later
+    /// attribute wins whatever order the effects run in.
+    #[test]
+    fn a_prop_after_a_spread_wins_after_the_spread_ran_alone() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { signal } from "nsh";
+            import { bindProp, element, spread } from "nsh:rt";
+            const label = signal("");
+            const bold = signal(false);
+            const props = {
+              get testID() { return bold() ? "b" : "a"; },
+              get accessibilityLabel() { return label(); },
+            };
+            const v = element("view");
+            spread(v, props, { testID: 1 });
+            bindProp(v, "testID", () => `own ${props.testID}`);
+            label.set("x");
+            bold.set(true);
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let last = ops.into_iter().rev().find_map(|o| match o {
+            Op::SetProp {
+                prop: nsh_core::Prop::TestId(id),
+                ..
+            } => Some(id),
+            _ => None,
+        });
+        assert_eq!(last, Some(Some("own b".into())));
     }
 
     /// A bound prop reads its name once in a run that sets the value (an
