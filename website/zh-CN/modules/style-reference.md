@@ -122,7 +122,7 @@ card().style_when(selected, |s| s.border_color(rgb(0x2563eb)).border(px(2.0)))
 | `flexWrap` | `"wrap" \| "nowrap" \| "wrap-reverse"` | `.flex_wrap()` | 子元素是否换行。默认 `"nowrap"`。 |
 | `flex` | `number` | `.flex_1()`、`.flex_auto()`、`.flex_none()` | 单个数字，不是 CSS 简写：正数会把 `flexGrow` 设为该值，同时 `flexShrink: 1`、`flexBasis: 0`；`0` 让元素不伸缩；负数让元素可以收缩到最小尺寸。 |
 | `flexGrow` | `number` | `.flex_grow(f)` | 占用剩余空间的比例。默认 `0`。 |
-| `flexShrink` | `number` | `.flex_shrink(f)`、`.flex_shrink_0()` | 空间不足时的收缩比例。默认 `0`，而不是 CSS 的 `1`。 |
+| `flexShrink` | `number` | `.flex_shrink(f)`、`.flex_shrink_0()`、`.flex_shrink_1()` | 空间不足时的收缩比例。默认 `0`，而不是 CSS 的 `1`。 |
 | `flexBasis` | `DimensionValue` | `.basis(…)` | 分配剩余空间之前的主轴尺寸。 |
 | `justifyContent` | `"flex-start" \| "flex-end" \| "start" \| "end" \| "center" \| "space-between" \| "space-around" \| "space-evenly" \| "stretch" \| "normal"` | `.justify_start()`、`.justify_center()`、`.justify_end()`、`.justify_between()`、`.justify_around()`、`.justify_evenly()` | 子元素沿主轴的分布。默认 `"normal"`：在 flex 容器中即 `"flex-start"`；在网格中，尺寸为 `auto` 的轨道会拉伸。 |
 | `alignItems` | `"flex-start" \| "flex-end" \| "start" \| "end" \| "self-start" \| "self-end" \| "center" \| "stretch" \| "baseline" \| "normal"` | `.items_start()`、`.items_center()`、`.items_end()`、`.items_stretch()`、`.items_baseline()` | 子元素在交叉轴上的对齐。默认 `"stretch"`。 |
@@ -176,8 +176,8 @@ view()
 | `height` | `DimensionValue` | `.h(…)`、`.h_full()` | 高度。 |
 | `minWidth` | `LengthValue` | `.min_w(…)` | 最小宽度。 |
 | `minHeight` | `LengthValue` | `.min_h(…)` | 最小高度。 |
-| `maxWidth` | `LengthValue` | `.max_w(…)` | 最大宽度。 |
-| `maxHeight` | `LengthValue` | `.max_h(…)` | 最大高度。 |
+| `maxWidth` | `LengthValue` | `.max_w(…)`、`.max_w_full()` | 最大宽度。 |
+| `maxHeight` | `LengthValue` | `.max_h(…)`、`.max_h_full()` | 最大高度。 |
 | `aspectRatio` | `number \| "auto" \| "16 / 9"` | `.aspect_ratio(r)`、`.aspect_square()` | 宽高比（宽 ÷ 高），可以是数字（`1.5`）或 CSS 的比例（`"16 / 9"`），缺少的一边由另一边算出。`"auto"` 表示不设置。 |
 
 ### 外边距
