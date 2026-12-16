@@ -5142,7 +5142,9 @@ opt-level = \"s\"
             crate::runtime::WebKind::Dev => crate::bindgen::install(&built, &out, &stem)?,
         };
         if self.nsh.source().is_none() {
-            let js = self.resolved_crate("nsh-platform-web")?.join("web/nsh.js");
+            let js = self
+                .resolved_crate("nsh-platform-web", WASM)?
+                .join("web/nsh.js");
             crate::runtime::copy_browser_host(
                 js.parent().context("web runtime has no parent")?,
                 &out,
@@ -5158,9 +5160,15 @@ opt-level = \"s\"
         Ok(Some(runtime))
     }
 
-    /// Where Cargo resolved nsh's crate `name` at [`VERSION`] for this workspace.
-    fn resolved_crate(&self, name: &str) -> anyhow::Result<PathBuf> {
-        crate::runtime::package_dir(&self.workspace.join("Cargo.toml"), name, Some(VERSION))
+    /// Where Cargo resolved nsh's crate `name` at [`VERSION`] for this
+    /// workspace built for `triple`.
+    fn resolved_crate(&self, name: &str, triple: &str) -> anyhow::Result<PathBuf> {
+        crate::runtime::package_dir(
+            &self.workspace.join("Cargo.toml"),
+            name,
+            Some(VERSION),
+            Some(triple),
+        )
     }
 
     /// The workspace of the app's GPUI development host
