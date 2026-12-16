@@ -73,14 +73,14 @@ use objc2::{
     AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class,
     msg_send,
     rc::{Retained, Weak},
-    runtime::{ProtocolObject, Sel},
+    runtime::{AnyObject, ProtocolObject, Sel},
     sel,
 };
 use objc2_app_kit::{
-    NSApplication, NSButton, NSEvent, NSEventModifierFlags, NSImage, NSMenu, NSMenuItem,
-    NSRunningApplication, NSScreen, NSView, NSViewFrameDidChangeNotification, NSWindow,
-    NSWindowButton, NSWindowDidMoveNotification, NSWindowDidResizeNotification, NSWindowStyleMask,
-    NSWindowTitleVisibility,
+    NSApplication, NSButton, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSImage,
+    NSMenu, NSMenuItem, NSRunningApplication, NSScreen, NSView, NSViewFrameDidChangeNotification,
+    NSWindow, NSWindowButton, NSWindowDidMoveNotification, NSWindowDidResizeNotification,
+    NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_core_graphics::CGImage;
 use objc2_foundation::{
@@ -521,6 +521,10 @@ struct TrafficLights {
     buttons: Vec<(Retained<NSButton>, NSPoint)>,
     /// Frame-change and window-resize observers (tokens of the default center).
     observers: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
+    /// In full screen, the local event monitor handing the app's window
+    /// the presses AppKit's bar window takes away from its bar
+    /// ([`pass_through`]).
+    pass_through: Option<Retained<AnyObject>>,
 }
 
 impl TrafficLights {
@@ -616,17 +620,26 @@ impl TrafficLights {
             )
         });
         // AppKit's window of the bar moves while it reveals it.
-        if in_full_screen && let Some(bar_window) = close.window() {
+        // Until AppKit has moved the buttons into it, they may still be in
+        // the app's window, which is not one to hand presses back from.
+        let bar_window = in_full_screen
+            .then(|| close.window())
+            .flatten()
+            .filter(|bar_window| !std::ptr::eq(&**bar_window, window));
+        if let Some(bar_window) = &bar_window {
             // SAFETY: as above; the observer is removed on drop.
             observers.push(unsafe {
                 center.addObserverForName_object_queue_usingBlock(
                     Some(NSWindowDidMoveNotification),
-                    Some(&bar_window),
+                    Some(bar_window),
                     None,
                     &frame_block,
                 )
             });
         }
+        let pass_through = bar_window
+            .as_ref()
+            .and_then(|bar_window| pass_through(window, bar_window, &buttons));
         Some(Self {
             window: Weak::from(window),
             full_screen: in_full_screen,
@@ -639,6 +652,7 @@ impl TrafficLights {
             container,
             buttons,
             observers,
+            pass_through,
         })
     }
 
@@ -780,6 +794,110 @@ impl TrafficLights {
     }
 }
 
+/// In full screen AppKit's bar window (`NSToolbarFullScreenWindow`) lies
+/// across the whole top of the screen, over the app's bar, once AppKit
+/// reveals it; with its backdrop hidden ([`TrafficLights::hide_backdrop`])
+/// nothing of it shows but the traffic lights, yet it takes every press
+/// there (#6359). A local monitor hands `window` the presses landing in
+/// `bar_window` anywhere but on its `buttons` while they show (the
+/// stand-ins in `window` take those while it moves), with their drags and
+/// release, at the same point of the screen. Moves and wheels stay
+/// AppKit's: they keep its reveal going while the pointer is over the bar.
+/// So do other buttons' presses (back, forward): a made event has no
+/// button number to say which.
+fn pass_through(
+    window: &NSWindow,
+    bar_window: &NSWindow,
+    buttons: &[(Retained<NSButton>, NSPoint)],
+) -> Option<Retained<AnyObject>> {
+    let window = Weak::from(window);
+    let bar_window = Weak::from(bar_window);
+    let buttons: Vec<Weak<NSButton>> = buttons.iter().map(|(b, _)| Weak::from(&**b)).collect();
+    // Whether the press under way is the app's, for its drags and release.
+    let passing = Cell::new(false);
+    let block = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
+        // SAFETY: AppKit's event, alive while the handler runs.
+        let e = unsafe { event.as_ref() };
+        let (Some(window), Some(bar_window)) = (window.load(), bar_window.load()) else {
+            return event.as_ptr();
+        };
+        if e.windowNumber() != bar_window.windowNumber() {
+            return event.as_ptr();
+        }
+        let kind = e.r#type();
+        let at = e.locationInWindow();
+        let pass = match press_part(kind) {
+            Some(PressPart::Down) => {
+                let lights: Vec<_> = buttons.iter().filter_map(|b| b.load()).collect();
+                let pass = !on_shown_buttons(&lights, at);
+                passing.set(pass);
+                pass
+            }
+            Some(PressPart::Rest) => passing.get(),
+            Some(PressPart::Up) => passing.replace(false),
+            None => false,
+        };
+        if !pass {
+            return event.as_ptr();
+        }
+        let at = window.convertPointFromScreen(bar_window.convertPointToScreen(at));
+        NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            kind,
+            at,
+            e.modifierFlags(),
+            e.timestamp(),
+            window.windowNumber(),
+            None,
+            e.eventNumber(),
+            e.clickCount(),
+            e.pressure(),
+        )
+        .map_or(event.as_ptr(), Retained::autorelease_ptr)
+    });
+    let mask = NSEventMask::LeftMouseDown
+        | NSEventMask::LeftMouseDragged
+        | NSEventMask::LeftMouseUp
+        | NSEventMask::RightMouseDown
+        | NSEventMask::RightMouseDragged
+        | NSEventMask::RightMouseUp;
+    // SAFETY: the block returns the event it got or one made from it; the
+    // monitor is removed on drop.
+    unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &block) }
+}
+
+/// The part of a left or right press an event of `kind` is: its start,
+/// a drag, or its release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PressPart {
+    Down,
+    Rest,
+    Up,
+}
+
+fn press_part(kind: NSEventType) -> Option<PressPart> {
+    use NSEventType as T;
+    match kind {
+        T::LeftMouseDown | T::RightMouseDown => Some(PressPart::Down),
+        T::LeftMouseDragged | T::RightMouseDragged => Some(PressPart::Rest),
+        T::LeftMouseUp | T::RightMouseUp => Some(PressPart::Up),
+        _ => None,
+    }
+}
+
+/// Whether `at` (a point of the buttons' window) is on one of `buttons`
+/// while they show: their bar view is drawn ([`TrafficLights::follow_full_screen`]
+/// makes it transparent while AppKit's window moves).
+fn on_shown_buttons(buttons: &[Retained<NSButton>], at: NSPoint) -> bool {
+    let shown = buttons
+        .first()
+        .and_then(|b| crate::view::superview(b))
+        .is_some_and(|bar| !bar.isHidden() && bar.alphaValue() >= 1.0);
+    shown
+        && buttons
+            .iter()
+            .any(|b| !b.isHidden() && contains(b.convertRect_toView(b.bounds(), None), at))
+}
+
 /// Standard window buttons in a full screen window's own frame view, in
 /// place of AppKit's while the window AppKit shows those in moves
 /// ([`TrafficLights`]): made from the window's style, they look the same
@@ -891,6 +1009,11 @@ impl Drop for TrafficLights {
         for observer in self.observers.drain(..) {
             // SAFETY: an observer token of the default center.
             unsafe { center.removeObserver(observer.as_ref()) };
+        }
+        if let Some(monitor) = self.pass_through.take() {
+            // SAFETY: a monitor `addLocalMonitorForEventsMatchingMask`
+            // returned.
+            unsafe { NSEvent::removeMonitor(&monitor) };
         }
         if let Some(bar) = self.bar() {
             bar.setAlphaValue(1.0);
@@ -2394,6 +2517,30 @@ mod tests {
             equivalent("cmd+delete"),
             ("\u{f728}".to_owned(), NSEventModifierFlags::Command)
         );
+    }
+
+    #[test]
+    fn left_and_right_presses_are_passed_on_whole() {
+        use NSEventType as T;
+        for down in [T::LeftMouseDown, T::RightMouseDown] {
+            assert_eq!(press_part(down), Some(PressPart::Down));
+        }
+        for drag in [T::LeftMouseDragged, T::RightMouseDragged] {
+            assert_eq!(press_part(drag), Some(PressPart::Rest));
+        }
+        for up in [T::LeftMouseUp, T::RightMouseUp] {
+            assert_eq!(press_part(up), Some(PressPart::Up));
+        }
+        // Moves keep AppKit's reveal; other buttons' presses keep their number.
+        for other in [
+            T::MouseMoved,
+            T::ScrollWheel,
+            T::OtherMouseDown,
+            T::OtherMouseUp,
+            T::KeyDown,
+        ] {
+            assert_eq!(press_part(other), None);
+        }
     }
 
     #[test]
