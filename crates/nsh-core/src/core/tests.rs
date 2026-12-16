@@ -5250,6 +5250,148 @@ fn list_renders_window_and_recycles_cells() {
     assert_eq!(c.node_count(), 2 + cells.len());
 }
 
+/// A row's cost counts a list in it as one view, not the cells that list
+/// binds (separate layout roots): a feed of carousels keeps its whole
+/// overscan when its rows are laid out again with their carousels full.
+#[test]
+fn a_list_in_a_row_costs_the_row_one_view() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::List,
+            },
+            style_op(2, &[("height", StyleValue::Number(400.0))]),
+            Op::SetProp {
+                id: 2,
+                prop: Prop::EstimatedItemSize(px(20.0)),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Count(1000),
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    // Each row is 20 pt and holds a carousel of 10 pt tiles: about 64 of
+    // them bound (its 320 pt and as much overscan), which would make rows
+    // of over three views a point and bring the outer overscan from 400
+    // pt down to the 200 pt floor.
+    let mut next_id = 100;
+    let (mut rows, mut carousels) = (Vec::new(), Vec::new());
+    let mut tiles: rustc_hash::FxHashMap<NodeId, Vec<NodeId>> = Default::default();
+    for _ in 0..20 {
+        let mut binds = Vec::new();
+        c.take_list_binds(&mut binds);
+        c.take_paced_list_binds(usize::MAX, &mut binds);
+        if binds.is_empty() {
+            break;
+        }
+        for bind in binds {
+            for (slot, index) in bind.binds {
+                let outer = bind.list == 2;
+                let cells = if outer {
+                    &mut rows
+                } else {
+                    tiles.entry(bind.list).or_default()
+                };
+                while cells.len() <= slot as usize {
+                    let id = next_id;
+                    next_id += 2;
+                    let mut ops = vec![
+                        Op::Create { id, tag: Tag::Cell },
+                        Op::SetProp {
+                            id,
+                            prop: Prop::Slot(CellSlot::Item(cells.len() as u32)),
+                        },
+                        Op::Insert {
+                            parent: bind.list,
+                            child: id,
+                            before: None,
+                        },
+                    ];
+                    if outer {
+                        let carousel = id + 1;
+                        ops.extend([
+                            Op::Create {
+                                id: carousel,
+                                tag: Tag::List,
+                            },
+                            style_op(
+                                carousel,
+                                &[
+                                    ("width", StyleValue::Number(320.0)),
+                                    ("height", StyleValue::Number(20.0)),
+                                ],
+                            ),
+                            Op::SetProp {
+                                id: carousel,
+                                prop: Prop::Horizontal(true),
+                            },
+                            Op::SetProp {
+                                id: carousel,
+                                prop: Prop::EstimatedItemSize(px(10.0)),
+                            },
+                            Op::SetProp {
+                                id: carousel,
+                                prop: Prop::Count(200),
+                            },
+                            Op::Insert {
+                                parent: id,
+                                child: carousel,
+                                before: None,
+                            },
+                        ]);
+                        carousels.push(carousel);
+                    }
+                    apply(&mut c, ops);
+                    cells.push(id);
+                }
+                let cell = cells[slot as usize];
+                let size = if outer { "height" } else { "width" };
+                c.apply(style_op(
+                    cell,
+                    &[(size, StyleValue::Number(if outer { 20.0 } else { 10.0 }))],
+                ))
+                .unwrap();
+                c.apply(Op::SetProp {
+                    id: cell,
+                    prop: Prop::CellIndex(index),
+                })
+                .unwrap();
+            }
+        }
+        c.commit();
+    }
+    let outer_window = |c: &Core<FakeEngine>| {
+        let list = c.nodes[c.key(2).unwrap() as usize].list.as_ref().unwrap();
+        list.slots.iter().filter_map(|s| s.index).max()
+    };
+    // The viewport and its overscan, with the overscan the start leaves
+    // empty above it folded below: rows 0 to 60.
+    assert_eq!(outer_window(&c), Some(60));
+    assert!(
+        tiles.values().all(|t| t.len() > 40),
+        "the carousels bound their tiles"
+    );
+
+    // Every row is laid out again with its carousel full.
+    for &carousel in &carousels {
+        c.apply(style_op(carousel, &[("width", StyleValue::Number(319.0))]))
+            .unwrap();
+    }
+    c.commit();
+    c.commit();
+    assert_eq!(outer_window(&c), Some(60));
+}
+
 #[test]
 fn list_content_aligns_cells_on_the_cross_axis() {
     for horizontal in [false, true] {
@@ -34679,6 +34821,26 @@ mod views {
             .collect()
     }
 
+    /// The row view holding the text `text` shows.
+    fn row_showing(batch: &MountBatch, text: &str) -> NodeId {
+        let shown = batch
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Text { id, text: t, .. } if t.text == text => Some(*id),
+                _ => None,
+            })
+            .expect("the text shows");
+        batch
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Insert { parent, child, .. } if *child == shown => Some(*parent),
+                _ => None,
+            })
+            .expect("in a row")
+    }
+
     fn creates(batch: &MountBatch) -> usize {
         batch
             .items
@@ -34689,15 +34851,23 @@ mod views {
 
     #[test]
     fn a_views_list_splices_and_its_cells_keep_their_rows() {
-        let (mut c, batch) = mailbox(100);
+        let (mut c, mut batch) = mailbox(100);
+        // The overscan's views that waited for the budget come in the
+        // commits that follow: the list settles before the splice.
+        for _ in 0..8 {
+            let Some(more) = c.commit() else { break };
+            batch.items.extend(more.items);
+        }
+        assert!(c.commit().is_none(), "the list settles within 8 commits");
         let shown = texts(&batch);
         assert!(shown.contains(&"mail 0".to_owned()), "{shown:?}");
         assert!(shown.len() < 100, "virtualized: {}", shown.len());
-        // A press on row 0 removes it: the list splices, the other cells
-        // keep their content (their rows did not change: nothing to send)
-        // and the freed cell shows the row coming into view.
-        let row0 = pressable(&batch)[1];
-        assert!(c.component_event(row0, EventKind::Press, &EventPayload::None));
+        // A press on the last row bound removes it: the list splices, the
+        // other cells keep their content (their rows did not change:
+        // nothing to send) and the freed cell shows the row coming into
+        // view. Named by its text: the order cells are made in may change.
+        let last = row_showing(&batch, &format!("mail {}", shown.len() - 1));
+        assert!(c.component_event(last, EventKind::Press, &EventPayload::None));
         let batch = c.commit().unwrap();
         assert_eq!(texts(&batch), [format!("mail {}", shown.len())]);
         assert_eq!(creates(&batch), 0, "{:?}", batch.items);

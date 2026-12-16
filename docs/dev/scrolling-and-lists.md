@@ -251,7 +251,16 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   own pay nothing (`crates/nsh-core/src/core/parent_viewport.rs`).
 - **List internals** (the window, binding cells, recycling): `crates/nsh-core/src/core/list.rs`; its rows under a
   layout animation (they slide though the core scrolls the list, a recycled cell appears in place): `core/list_motion.rs`
-  (`docs/dev/animation.md` "Layout animation").
+  (`docs/dev/animation.md` "Layout animation"). The render window is the viewport and one viewport of overscan on
+  each side, at most 1000 pt (`MAX_OVERSCAN`), less for costly rows: each item cell counts its native views when it is
+  laid out (`Core::views_in`), and `ListState::update_cost` spreads a budget of 512 views per side
+  (`OVERSCAN_VIEWS`) over the shown rows' views per point, down to 200 pt (`MIN_OVERSCAN`). Rows of a few views keep
+  the whole 1000 pt (a cap within an eighth of it is 1000 pt); a dense table's rows of dozens of views get about
+  200 pt. A list in a row counts as one view: its cells are its own layout roots. The runtime's lists bind the overscan
+  paced, nearest the viewport first, and the cells laid out meanwhile set the cap the rest binds within. A Rust
+  component's list binds its first window's viewport alone and its overscan in the next round of the same commit, within
+  the cap the viewport's rows set; the overscan's views are paced as any list's (`pace.rs`). So costly rows do not fill
+  the full window with cells first. Lowering the cap later keeps the cells made for a wider window for recycling.
 - **Paced binding** (the runtime's lists): what shows binds in the commit that assigns it (the viewport, sticky items,
   cells whose item moved); the rest of the overscan is bound by the engine over the following turns and frames
   within a budget. Cells assigned but not bound yet are moved out of sight like unassigned ones. Rust components'
