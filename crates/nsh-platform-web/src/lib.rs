@@ -1667,8 +1667,7 @@ fn pump() -> f64 {
     for _ in 0..8 {
         let pending = APP.with(|a| {
             let mut app = a.borrow_mut();
-            app.as_mut()
-                .is_some_and(|app| app.engine.has_pending_ops())
+            app.as_mut().is_some_and(|app| app.engine.has_pending_ops())
         });
         if !pending {
             break;
@@ -1719,6 +1718,9 @@ pub extern "C" fn nsh_frame(now: f64, drawn: u32) -> f64 {
             app.animation.tick(now / 1000.0, drawn != 0);
             let mut out = Out::new();
             app.animation.outputs(&mut out, false);
+            if drawn != 0 {
+                app.animation.handoff(now, &mut out);
+            }
             queue_submit(out);
             finish_animations(app);
         }
