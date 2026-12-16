@@ -1447,6 +1447,15 @@ fn manifest_xml(
             xml_attribute(&apk.share_mime_types.join(" "))
         )
     };
+    // Whether the app is the assistant, as the manifest's own flag:
+    // `AppActivity` accepts an invocation only when it is set, so the
+    // runtime shipped in every app ignores assist intents in apps that
+    // never opted in.
+    let assistant_meta = if apk.assistant {
+        "\n        <meta-data android:name=\"com.longbridge.nsh.ASSISTANT\" android:value=\"true\" />"
+    } else {
+        ""
+    };
     // The digital assistant: Android binds the voice interaction
     // service while the app is the selected assistant, and its session
     // hands the invocation to the main activity, which reports it as
@@ -1499,7 +1508,7 @@ fn manifest_xml(
         android:extractNativeLibs="{extract}"
         android:enableOnBackInvokedCallback="true"
         android:supportsRtl="true"
-        android:theme="{theme}">{rust}{share_meta}
+        android:theme="{theme}">{rust}{share_meta}{assistant_meta}
         <!-- Serves the app's own files to the apps that open them
             (`SystemUi.openPath`): the authority matches what
             `FilesProvider.uriFor` builds. -->
@@ -2885,6 +2894,7 @@ mod tests {
             r#"android.service.voice.VoiceInteractionService"#,
             r#"android.speech.RecognitionService"#,
             r#"android:label="App""#,
+            r#"<meta-data android:name="com.longbridge.nsh.ASSISTANT" android:value="true" />"#,
         ] {
             assert!(manifest.contains(part), "{part}: {manifest}");
         }
@@ -2936,6 +2946,7 @@ mod tests {
             "AssistantService",
             "BIND_VOICE_INTERACTION",
             "nsh_assistant",
+            "nsh.ASSISTANT",
             "singleTask",
         ] {
             assert!(!none.contains(part), "{part}: {none}");

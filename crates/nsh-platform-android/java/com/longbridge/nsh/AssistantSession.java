@@ -4,6 +4,8 @@ import android.app.assist.AssistContent;
 import android.app.assist.AssistStructure;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.net.Uri;
 import android.os.Bundle;
@@ -28,7 +30,7 @@ import java.util.concurrent.Executors;
  * assistant, in either order and each only when the system gives it (a
  * screenshot the user turned off in the assist settings is never given).
  * Neither is shown here: the session buffers them, then opens the app's main
- * activity with them as extras and finishes, and the activity reports them
+ * activity and finishes, and the activity reports them
  * as {@code Application.on("assist")} ({@link NshView#openAssist}) whether the
  * app was running or is launched by the invocation.
  *
@@ -36,18 +38,16 @@ import java.util.concurrent.Executors;
  * as a share's files are to {@code nsh-shared-files/}): it exists only
  * because the user invoked the assistant, only in app-private storage, and
  * copies older than a day are deleted as a new one comes
- * ({@link #KEEP_MILLIS}). It is handed over as an absolute path; a cache the
- * system may clear is not a place to keep it.
+ * ({@link #KEEP_MILLIS}). It is handed over as an absolute path, re-checked
+ * against this cache directory before delivery; a cache the system may
+ * clear is not a place to keep it. The activity is exported, so the
+ * invocation itself never travels in the opening intent — only the
+ * per-process id {@link AssistGate} stashes it under, taken exactly once
+ * and only when the app opted in as the assistant.
  */
 public final class AssistantSession extends VoiceInteractionSession {
-    /** The intent extra of the screenshot file's absolute path. */
-    static final String EXTRA_SCREENSHOT_PATH = "com.longbridge.nsh.extra.ASSIST_SCREENSHOT_PATH";
-
-    /** The intent extra of the screen's visible text. */
-    static final String EXTRA_TEXT = "com.longbridge.nsh.extra.ASSIST_TEXT";
-
-    /** The intent extra of the screen's URL. */
-    static final String EXTRA_URL = "com.longbridge.nsh.extra.ASSIST_URL";
+    /** The intent extra of the handed-over invocation's id ({@link AssistGate}): the only extra it carries. */
+    static final String EXTRA_INVOCATION = "com.longbridge.nsh.extra.ASSIST_INVOCATION";
 
     /** How long a half invocation waits for its other half (milliseconds). */
     private static final long DELIVER_DELAY_MS = 750;
@@ -88,17 +88,36 @@ public final class AssistantSession extends VoiceInteractionSession {
         return null;
     }
 
-    /** Whether {@code intent} carries an invocation this session handed over. */
+    /** Whether {@code intent} carries the id of an invocation handed over. */
     static boolean isAssist(Intent intent) {
-        return intent != null && (intent.hasExtra(EXTRA_SCREENSHOT_PATH)
-                || intent.hasExtra(EXTRA_TEXT) || intent.hasExtra(EXTRA_URL));
+        return intent != null && intent.hasExtra(EXTRA_INVOCATION);
     }
 
-    /** Hands the invocation {@code intent} carries to {@code view} ({@link NshView#openAssist}). */
-    static void deliver(Intent intent, NshView view) {
-        if (intent == null || view == null) return;
-        view.openAssist(intent.getStringExtra(EXTRA_SCREENSHOT_PATH),
-                intent.getStringExtra(EXTRA_TEXT), intent.getStringExtra(EXTRA_URL));
+    /**
+     * Hands the invocation {@code intent} names to {@code view} ({@link NshView#openAssist}), or
+     * nothing: the id is taken exactly once ({@link AssistGate}), the app must have opted in as the
+     * assistant (its manifest's {@code ASSISTANT} meta-data), and the screenshot path must name a
+     * copy under the cache's {@code nsh-assist/}. A forged or replayed intent is dropped silently:
+     * the activity is exported, so any app can start it with extras.
+     */
+    static void deliver(Intent intent, NshView view, Context context) {
+        if (intent == null || view == null || context == null) return;
+        String[] pending = AssistGate.take(intent.getStringExtra(EXTRA_INVOCATION));
+        if (pending == null || !AssistGate.accept(assistantEnabled(context), pending)) return;
+        view.openAssist(AssistGate.screenshotPath(pending[0], context.getCacheDir()),
+                pending[1], pending[2]);
+    }
+
+    /** Whether the packager declared this app the assistant ({@code android.assistant} in nsh.json). */
+    private static boolean assistantEnabled(Context context) {
+        try {
+            ApplicationInfo info = context.getPackageManager()
+                    .getApplicationInfo(context.getPackageName(), PackageManager.GET_META_DATA);
+            return info.metaData != null
+                    && info.metaData.getBoolean("com.longbridge.nsh.ASSISTANT", false);
+        } catch (PackageManager.NameNotFoundException e) {
+            return false;
+        }
     }
 
     @Override
@@ -252,9 +271,11 @@ public final class AssistantSession extends VoiceInteractionSession {
             if (intent == null) {
                 Log.w("nsh", "assist invocation has no activity to open");
             } else {
-                if (screenshotPath != null) intent.putExtra(EXTRA_SCREENSHOT_PATH, screenshotPath);
-                if (text != null) intent.putExtra(EXTRA_TEXT, text);
-                if (url != null) intent.putExtra(EXTRA_URL, url);
+                // Only the invocation's id travels in the intent (see
+                // AssistGate): the activity is exported, so any app could
+                // forge the pieces themselves as extras.
+                intent.putExtra(EXTRA_INVOCATION,
+                        AssistGate.stash(screenshotPath, text, url));
                 intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
                         | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
                 getContext().startActivity(intent);
@@ -279,13 +300,23 @@ public final class AssistantSession extends VoiceInteractionSession {
         File dir = new File(root, UUID.randomUUID().toString());
         if (!dir.mkdirs()) return null;
         File file = new File(dir, "screenshot.png");
-        try (OutputStream out = new FileOutputStream(file)) {
+        // Written beside its name first: onDestroy's shutdownNow can
+        // interrupt the compress, and a handed-over copy is then only
+        // ever a complete file or none (a leftover .tmp sits in a
+        // directory the daily prune removes).
+        File tmp = new File(dir, "screenshot.png.tmp");
+        try (OutputStream out = new FileOutputStream(tmp)) {
             if (!screenshot.compress(Bitmap.CompressFormat.PNG, 100, out)) {
                 throw new IOException("screenshot did not compress");
             }
         } catch (IOException | RuntimeException e) {
             Log.w("nsh", "assist screenshot not saved: " + e.getMessage());
-            file.delete();
+            tmp.delete();
+            dir.delete();
+            return null;
+        }
+        if (!tmp.renameTo(file)) {
+            tmp.delete();
             dir.delete();
             return null;
         }
