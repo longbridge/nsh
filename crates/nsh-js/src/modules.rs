@@ -133,8 +133,20 @@ const NSH: &[Item] = &[
         "computed",
         Export::Function(reactive::computed, 2),
         Ts::function(
-            "A value derived from signals, computed again when they change (and read).",
-            &["<T>(fn: (previous: T | undefined) => T, options?: SignalOptions<T>): Accessor<T>"],
+            "A value derived from signals, computed again when they change (and read). An `async`\n`fn` makes a resource: what it reads before its first `await` loads it again when it\nchanges, only the latest run counts (the one it supersedes is aborted, `info.signal`),\nand the value stays while loading again, as `resource` does.",
+            &[
+                "<T>(fn: (info: ResourceInfo) => Promise<T>, options: ResourceOptions<T> & { initialValue: T }): InitializedResource<T>",
+                "<T>(fn: (info: ResourceInfo) => Promise<T>, options?: ResourceOptions<T>): Resource<T>",
+                "<T>(fn: (previous: T | undefined) => T, options?: SignalOptions<T>): Accessor<T>",
+            ],
+        ),
+    ),
+    (
+        "linkedSignal",
+        Export::Value(reactive::linked_signal_export),
+        Ts::function(
+            "A signal whose value is `fn()`, computed again when what `fn` reads changes, that can\nalso be set: a value set holds until the source changes again.",
+            &["<T>(fn: () => T, options?: SignalOptions<T>): Signal<T>"],
         ),
     ),
     (
@@ -215,6 +227,16 @@ const NSH: &[Item] = &[
             "Its children, or `fallback` once something under them threw (a component's body, a\nbinding, an effect, a listener): what failed goes, and `fallback(error, reset)` shows the\nthrown value; `reset()` renders the children again. A function fallback is always\ncalled so; an element is shown as is. What throws in the fallback goes to\nthe boundary above.",
             &[
                 "(props: { fallback: JSX.Element | ((error: unknown, reset: () => void) => JSX.Element); children?: JSX.Element }): JSX.Element",
+            ],
+        ),
+    ),
+    (
+        "Loading",
+        Export::Function(dom::loading, 1),
+        Ts::function(
+            "Its children, or `fallback` while a resource made under them loads its first value.\nThe children are built at once (their resources start loading) and shown once every\nfirst load ended (loaded or failed); loading again later keeps them shown. A resource\nwaits for the nearest `<Loading>` above it.",
+            &[
+                "(props: { fallback?: JSX.Element | (() => JSX.Element); children?: JSX.Element }): JSX.Element",
             ],
         ),
     ),

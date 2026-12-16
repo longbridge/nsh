@@ -76,6 +76,7 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
+    sync::Arc,
 };
 
 use nsh_core::{
@@ -233,6 +234,17 @@ impl NativeLine {
 
 /// The native side of an input view ([`crate::view::ViewState::input`]),
 /// and the RichEdit control it hosts.
+/// Cached UTF-16 text for UI Automation (`ITextProvider` / `ITextRangeProvider`).
+#[derive(Default)]
+enum AccessibleUtf16Cache {
+    #[default]
+    Empty,
+    /// Cached from an editor keyboard sink's `Arc<str>` document.
+    Editor { utf8: Arc<str>, utf16: Arc<[u16]> },
+    /// Cached from RichEdit's own text at `Editor::text_revision()`.
+    Plain { revision: u64, utf16: Arc<[u16]> },
+}
+
 pub(crate) struct InputState {
     /// The surface's key ([`Surface::by_key`]): `focus()` and `blur()`
     /// come with the view only.
@@ -323,6 +335,8 @@ pub(crate) struct InputState {
     /// What RichEdit drew last (in the content box's points), reused across
     /// unchanged frames and shown again when it cannot draw.
     drawn: RefCell<Option<CachedDrawn>>,
+    /// Cached UTF-16 units for UI Automation range queries.
+    accessible_utf16: RefCell<AccessibleUtf16Cache>,
     /// Bounded retry count when `record()` fails outside an IME composition.
     record_retries: Cell<u8>,
     /// A composition the test agent opened (`app.compose`), with no IME
@@ -447,6 +461,7 @@ impl InputState {
                 pending_inserted: Cell::new(None),
                 placeholder: RefCell::new(None),
                 drawn: RefCell::new(None),
+                accessible_utf16: RefCell::new(AccessibleUtf16Cache::Empty),
                 record_retries: Cell::new(0),
                 #[cfg(feature = "dev")]
                 test_composing: Cell::new(false),
@@ -1075,6 +1090,7 @@ impl InputState {
         self.composing.set(None);
         self.record_retries.set(0);
         self.drawn.borrow_mut().take();
+        *self.accessible_utf16.borrow_mut() = AccessibleUtf16Cache::Empty;
         // Swap only after the replacement is fully populated so any failure
         // above keeps the previous editor, its text, and its selection intact.
         *self.editor.borrow_mut() = Some(new_editor);
@@ -2022,6 +2038,79 @@ pub(crate) fn accessible_value(view: &NshView) -> Option<crate::access::FieldVal
         password: config.secure,
         selection: input.selection(),
     })
+}
+
+/// Cached UTF-16 text and clamped selection for UI Automation's Text and
+/// Value patterns (`crate::access::uia`), avoiding a full document clone
+/// and UTF-8 → UTF-16 re-encode on every `ITextRangeProvider` call.
+/// Cached UTF-16 code units and clamped `(start, end)` selection for UIA.
+pub(crate) type AccessibleUtf16 = (Arc<[u16]>, (u32, u32));
+
+#[allow(dead_code)] // For `crate::access::uia`.
+pub(crate) fn accessible_utf16(view: &NshView) -> Option<AccessibleUtf16> {
+    let input = input_of(view)?;
+    let editor_doc = crate::access::editor_raw_text(&view.state());
+    if let Some((doc, (a, b))) = editor_doc {
+        let units = {
+            let mut cache = input.accessible_utf16.borrow_mut();
+            match &*cache {
+                AccessibleUtf16Cache::Editor { utf8, utf16 } if Arc::ptr_eq(utf8, &doc) => {
+                    Arc::clone(utf16)
+                }
+                _ => {
+                    let utf16: Arc<[u16]> = doc.encode_utf16().collect::<Vec<u16>>().into();
+                    *cache = AccessibleUtf16Cache::Editor {
+                        utf8: doc,
+                        utf16: Arc::clone(&utf16),
+                    };
+                    utf16
+                }
+            }
+        };
+        let len = units.len() as u32;
+        return Some((units, (a.min(len), b.min(len))));
+    }
+    if input.config.borrow().secure {
+        return Some((Arc::from([]), (0, 0)));
+    }
+    let revision = input.with_editor(Editor::text_revision);
+    let units = {
+        let mut cache = input.accessible_utf16.borrow_mut();
+        match (&*cache, revision) {
+            (
+                AccessibleUtf16Cache::Plain {
+                    revision: cached,
+                    utf16,
+                },
+                Some(rev),
+            ) if *cached == rev => Arc::clone(utf16),
+            _ => {
+                let utf16: Arc<[u16]> = input.units().into();
+                if let Some(rev) = revision {
+                    *cache = AccessibleUtf16Cache::Plain {
+                        revision: rev,
+                        utf16: Arc::clone(&utf16),
+                    };
+                } else {
+                    *cache = AccessibleUtf16Cache::Empty;
+                }
+                utf16
+            }
+        }
+    };
+    let len = units.len() as u32;
+    let (a, b) = input.selection();
+    Some((units, (a.min(len), b.min(len))))
+}
+
+/// `(read_only, password)` of an input for UI Automation properties that
+/// do not need the field's text.
+#[allow(dead_code)] // For `crate::access::uia`.
+pub(crate) fn accessible_flags(view: &NshView) -> Option<(bool, bool)> {
+    let input = input_of(view)?;
+    let config = input.config.borrow();
+    let password = !crate::access::is_editor_sink(&view.state()) && config.secure;
+    Some((!config.editable, password))
 }
 
 /// Replaces the field's text as typing it would (UI Automation's
@@ -6968,5 +7057,74 @@ mod tests {
         );
 
         blur(&view);
+    }
+    #[test]
+    fn accessible_utf16_caches_and_invalidates() {
+        let surface = Surface::new(Default::default());
+        let view = NshView::new(7100, nsh_core::ViewKind::Input);
+        view.insert_before(&surface.root, None);
+        create(&surface, &view);
+        let cfg = InputConfig {
+            multiline: true,
+            editable: true,
+            ..InputConfig::default()
+        };
+        config(&surface, &view, &cfg);
+        value(&view, "hello\nworld", 0);
+
+        let (u1, _) = accessible_utf16(&view).expect("plain utf16");
+        let (u2, _) = accessible_utf16(&view).expect("cached plain utf16");
+        assert!(Arc::ptr_eq(&u1, &u2));
+        assert_eq!(String::from_utf16_lossy(&u1), "hello\nworld");
+
+        // Updating text invalidates the plain cache.
+        value(&view, "updated", 0);
+        let (u3, _) = accessible_utf16(&view).expect("updated plain utf16");
+        assert!(!Arc::ptr_eq(&u1, &u3));
+        assert_eq!(String::from_utf16_lossy(&u3), "updated");
+
+        // Editor keyboard sink caches by Arc<str> pointer identity and ignores
+        // selection-only updates.
+        let doc1: Arc<str> = Arc::from("line 1\nline 2\nline 3");
+        view.state_mut().props.accessibility.value = Some(nsh_core::AccessibilityValue {
+            text: Some(Arc::clone(&doc1)),
+            text_selection: Some((0, 4)),
+            ..Default::default()
+        });
+        let (e1, sel1) = accessible_utf16(&view).expect("editor utf16");
+        assert_eq!(sel1, (0, 4));
+        view.state_mut().props.accessibility.value = Some(nsh_core::AccessibilityValue {
+            text: Some(Arc::clone(&doc1)),
+            text_selection: Some((7, 99)),
+            ..Default::default()
+        });
+        let (e2, sel2) = accessible_utf16(&view).expect("cached editor utf16");
+        assert!(Arc::ptr_eq(&e1, &e2));
+        assert_eq!(sel2, (7, e1.len() as u32));
+
+        let doc2: Arc<str> = Arc::from("new doc");
+        view.state_mut().props.accessibility.value = Some(nsh_core::AccessibilityValue {
+            text: Some(doc2),
+            text_selection: Some((0, 3)),
+            ..Default::default()
+        });
+        let (e3, sel3) = accessible_utf16(&view).expect("updated editor utf16");
+        assert!(!Arc::ptr_eq(&e1, &e3));
+        assert_eq!(String::from_utf16_lossy(&e3), "new doc");
+        assert_eq!(sel3, (0, 3));
+
+        // Flags query reflects editability and password mode without reading text.
+        assert_eq!(accessible_flags(&view), Some((false, false)));
+        view.state_mut().props.accessibility.value = None;
+        let secure_cfg = InputConfig {
+            secure: true,
+            editable: false,
+            ..InputConfig::default()
+        };
+        config(&surface, &view, &secure_cfg);
+        assert_eq!(accessible_flags(&view), Some((true, true)));
+        let (sec, sec_sel) = accessible_utf16(&view).expect("secure utf16");
+        assert!(sec.is_empty());
+        assert_eq!(sec_sel, (0, 0));
     }
 }

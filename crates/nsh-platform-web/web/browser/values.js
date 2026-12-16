@@ -288,6 +288,44 @@ export class Values {
     // the retry.
     let scratch = new Uint8Array(1024), view = new DataView(scratch.buffer);
     let packed = -1, packedMode = 0, packedLength = 0, packing = false;
+    // Op 54 caches encoded JSON bytes across one buffer-growth retry so
+    // getters on the serialized object are evaluated once.
+    let jsonHandle = -1, jsonBytes = null, jsonEncoding = false;
+    const jsonString = s => JSON.stringify(s.isWellFormed ? (s.isWellFormed() ? s : s.toWellFormed()) : decoder.decode(encoder.encode(s)));
+    const encodeJson = (root, maxDepth, maxEntries) => {
+      let entries = 0;
+      const tooBig = () => new RangeError(`a native component value is nested deeper than ${maxDepth} or has more than ${maxEntries} entries`);
+      const visit = (v, depth) => {
+        if (depth > maxDepth) throw tooBig();
+        const t = typeof v;
+        if (t === "boolean") return v ? "true" : "false";
+        if (t === "number") return Number.isFinite(v) ? String(v) : "null";
+        if (t === "string") return jsonString(v);
+        if (v === null || t !== "object") return "null";
+        if (Array.isArray(v)) {
+          const len = v.length;
+          if (len > maxEntries - entries) throw tooBig();
+          entries += len;
+          if (len === 0) return "[]";
+          const parts = new Array(len);
+          for (let i = 0; i < len; i++) parts[i] = visit(v[i], depth + 1);
+          return `[${parts.join(",")}]`;
+        }
+        const keys = Object.keys(v);
+        const len = keys.length;
+        if (len > maxEntries - entries) throw tooBig();
+        entries += len;
+        if (len === 0) return "{}";
+        const parts = [];
+        for (let i = 0; i < len; i++) {
+          const k = keys[i], item = v[k], it = typeof item;
+          if (it === "undefined" || it === "function" || it === "symbol") continue;
+          parts.push(`${jsonString(k)}:${visit(item, depth + 1)}`);
+        }
+        return `{${parts.join(",")}}`;
+      };
+      return encoder.encode(visit(root, 0));
+    };
     const room = n => {
       if (scratch.length >= n) return;
       const next = new Uint8Array(Math.max(n, scratch.length * 2));
@@ -441,6 +479,27 @@ export class Values {
             }
           }
           case 47: { const slot = this.slot(a); return Number(!slot.weak || slot.weak.deref() !== undefined); }
+          case 53: return this.put(JSON.parse(text(b, c)));
+          case 54: {
+            const v = this.get(a);
+            const outer = jsonEncoding ? [jsonHandle, jsonBytes] : null;
+            if (outer) { jsonHandle = -1; jsonBytes = null; }
+            try {
+              if (jsonHandle !== a || jsonBytes === null) {
+                jsonHandle = -1; jsonEncoding = true;
+                jsonBytes = encodeJson(v, 64, number);
+                jsonHandle = a;
+              }
+              const len = jsonBytes.byteLength;
+              if (len > c) return -len;
+              bytes(b, len).set(jsonBytes);
+              jsonHandle = -1; jsonBytes = null;
+              return len;
+            } finally {
+              jsonEncoding = !!outer;
+              if (outer) { [jsonHandle, jsonBytes] = outer; }
+            }
+          }
           default: throw new Error(`unknown browser value operation ${op}`);
         }
       } catch (error) {

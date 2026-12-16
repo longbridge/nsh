@@ -108,6 +108,11 @@ impl Sink {
 }
 
 impl MountSink for Sink {
+    /// Tab follows the tree, not the paint order `zIndex` changes (#6276).
+    fn needs_tree_order_on_restack(&self) -> bool {
+        true
+    }
+
     fn submit(&self, batch: MountBatch) {
         self.send(Message::Batch(batch, None));
     }
@@ -1731,6 +1736,7 @@ impl Surface {
         // animated values): they run once the batch is applied, the mounter
         // free.
         let mut notifications = Vec::new();
+        self.mounter.borrow_mut().begin_batch();
         for item in &batch.items {
             self.anim.borrow_mut().apply(item);
             if let MountItem::Command {
@@ -1757,6 +1763,7 @@ impl Surface {
                         ..
                     }
                 ) {
+                    self.mounter.borrow_mut().flush_unparents();
                     self.anim.borrow_mut().write(&self.mounter.borrow());
                 }
                 self.mounter.borrow_mut().apply(self, item);

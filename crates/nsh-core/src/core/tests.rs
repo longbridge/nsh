@@ -9146,6 +9146,39 @@ fn z_index_orders_native_views() {
     assert_eq!(insert_items(&batch), vec![(1, 4, Some(2))]);
 }
 
+/// A platform whose native order is the tree's unless a `zIndex` restacks
+/// a view gets no tree order until one does, then on every change (#6276).
+#[test]
+fn tree_order_on_restack_waits_for_a_z_index() {
+    let mut c = core();
+    c.set_tree_order_on_restack(true);
+    let order = |batch: &MountBatch| {
+        batch.items.iter().find_map(|item| match item {
+            MountItem::TreeOrder(nodes) => Some(nodes.clone()),
+            _ => None,
+        })
+    };
+    let create = |id| Op::Create { id, tag: Tag::View };
+    let insert = |child| Op::Insert {
+        parent: ROOT_ID,
+        child,
+        before: None,
+    };
+    apply(&mut c, vec![create(2), create(3), insert(2), insert(3)]);
+    assert_eq!(order(&c.commit().unwrap()), None, "no zIndex: no order");
+    apply(&mut c, vec![create(4), insert(4)]);
+    assert_eq!(order(&c.commit().unwrap()), None);
+    c.apply(Op::SetStyle {
+        id: 2,
+        style: style(&[("zIndex", StyleValue::Number(5.0))]),
+        patch: StylePatch::default(),
+    })
+    .unwrap();
+    assert_eq!(order(&c.commit().unwrap()), Some(vec![ROOT_ID, 2, 3, 4]));
+    apply(&mut c, vec![create(5), insert(5)]);
+    assert_eq!(order(&c.commit().unwrap()), Some(vec![ROOT_ID, 2, 3, 4, 5]));
+}
+
 #[test]
 fn tracked_tree_order_follows_logical_moves_without_following_stacking() {
     let mut c = core();
@@ -9204,7 +9237,9 @@ fn tracked_tree_order_follows_logical_moves_without_following_stacking() {
     .unwrap();
     let batch = c.commit().unwrap();
     assert_eq!(insert_items(&batch), vec![(ROOT_ID, 3, None)]);
-    assert_eq!(order(&batch), None, "restacking preserves logical order");
+    // Restacking keeps the logical order, and sends it again for a backend
+    // whose Tab follows its native order to correct that (#6276).
+    assert_eq!(order(&batch), Some(vec![ROOT_ID, 2, 4, 3]));
     for (op, expected) in [
         (
             Op::Insert {
@@ -23530,6 +23565,99 @@ mod components {
             ]
         );
         assert_eq!(c.components.executor.task_count(), 0);
+    }
+
+    /// A loading boundary over an async computed, with a linked signal:
+    /// the fallback until the first load ends, the content kept while
+    /// loading again, the local value replaced when its source changes.
+    #[derive(Clone, PartialEq, Props)]
+    struct FeedProps {}
+
+    #[component]
+    fn Feed(_props: FeedProps) -> impl IntoElement {
+        let id = signal(1u32);
+        let page = crate::element::linked_signal(move || id.get() * 10);
+        crate::element::loading(
+            move || {
+                let user = crate::element::async_computed(move || {
+                    let id = id.get();
+                    async move {
+                        timer(std::time::Duration::from_millis(20)).await;
+                        Ok::<_, String>(format!("user {id}"))
+                    }
+                });
+                spawn(async move {
+                    while user.get().is_none() {
+                        timer(std::time::Duration::from_millis(2)).await;
+                    }
+                    page.set(7);
+                    timer(std::time::Duration::from_millis(5)).await;
+                    id.set(2);
+                });
+                view().child(text(move || {
+                    format!(
+                        "{:?}|{}|{}",
+                        user.state(),
+                        user.get().unwrap_or_default(),
+                        page.get()
+                    )
+                }))
+            },
+            || text("wait"),
+        )
+    }
+
+    #[test]
+    fn loading_shows_the_fallback_until_the_first_load_and_linked_signals_follow() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_time()
+            .build()
+            .unwrap();
+        let mut c = core();
+        let mut registry = Registry::new();
+        registry.register::<Feed>();
+        c.set_components(registry);
+        c.set_task_runtime(runtime.handle().clone());
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::View,
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Component(std::any::type_name::<Feed>().into()),
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        let mut shown = texts(&c.commit().unwrap());
+        shown.extend(run_until(&mut c, |s| {
+            s.iter().any(|t| t == "Ready|user 2|20")
+        }));
+        // Whether a commit falls between the load's end and the local set
+        // is up to the threads.
+        shown.retain(|t| t != "Ready|user 1|10");
+        shown.dedup();
+        assert_eq!(
+            shown,
+            [
+                "Pending||10",
+                "wait",
+                // Set here: holds until the source changes.
+                "Ready|user 1|7",
+                // Loading again keeps the content (no fallback); the
+                // source changed, so the linked value follows it.
+                "Refreshing|user 1|20",
+                "Ready|user 2|20",
+            ]
+        );
     }
 
     /// Runs the tasks and commits until `done` holds of what was shown.
@@ -85021,8 +85149,14 @@ fn an_overlay_closing_from_js_passes_escape_back_and_presses_outside_through() {
 
     apply(&mut c, vec![Op::SetProp { id: 4, prop: on }]);
     c.commit();
-    assert!(!c.closes_on_press_outside(4), "presses outside pass through");
-    assert!(!c.overlay_cancel(ROOT_ID, true), "Escape and back pass through");
+    assert!(
+        !c.closes_on_press_outside(4),
+        "presses outside pass through"
+    );
+    assert!(
+        !c.overlay_cancel(ROOT_ID, true),
+        "Escape and back pass through"
+    );
     assert!(js_events(&mut c).is_empty());
 
     apply(&mut c, vec![Op::SetProp { id: 4, prop: off }]);

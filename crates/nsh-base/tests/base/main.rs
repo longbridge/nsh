@@ -103,5 +103,9 @@ fn composition_event(app: &mut Headless, composing: bool, text: &str, start: Opt
             EventPayload::Map(fields.clone()),
         );
     }
+    // Until the engine ran all of them: on a busy machine the events take
+    // longer than the wait below, and a step the test takes next from its
+    // own thread (`EditorSession::dispatch`) would land between them.
+    app.settle();
     app.wait(Duration::from_millis(50)).unwrap();
 }

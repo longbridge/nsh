@@ -481,6 +481,17 @@ final class InputBox extends FrameLayout implements Node {
         return text.toString();
     }
 
+    /**
+     * {@code type} on the field. A number type gets {@link NumberKeys} rather than TextView's own listener, which
+     * drops a decimal comma (#6271).
+     */
+    private void setInputType(int type) {
+        edit.setInputType(type);
+        if ((type & InputType.TYPE_MASK_CLASS) == InputType.TYPE_CLASS_NUMBER) {
+            edit.setKeyListener(new NumberKeys(type, edit.getTextLocale()));
+        }
+    }
+
     void configure(float fontSizeDp, int weight, boolean italic, int color, String family, float letterSpacingDp,
                    int align, String placeholder, boolean hasPlaceholderColor, int placeholderColor,
                    boolean secure, int keyboard, int returnKey, int capitalize, boolean autoCorrect,
@@ -537,7 +548,7 @@ final class InputBox extends FrameLayout implements Node {
         // transformation (the text would show).
         edit.setSingleLine(!multiline);
         if (multiline) edit.setMaxLines(Integer.MAX_VALUE);
-        edit.setInputType(type);
+        setInputType(type);
         // After the input type: password types reset the typeface to monospace.
         edit.setTypeface(TextLayouts.typeface(family, weight, italic));
         edit.setFontFeatureSettings(fontFeatures);
@@ -579,7 +590,7 @@ final class InputBox extends FrameLayout implements Node {
                     edit.setTextIsSelectable(true);
                 } else {
                     edit.setTextIsSelectable(false);
-                    edit.setInputType(type);
+                    setInputType(type);
                     // As above: a password type set again resets the typeface.
                     edit.setTypeface(TextLayouts.typeface(family, weight, italic));
                     edit.setMovementMethod(ArrowKeyMovementMethod.getInstance());

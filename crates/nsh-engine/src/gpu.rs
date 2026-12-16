@@ -710,9 +710,7 @@ fn make_waker(shared: &Arc<Shared>, wake: &Arc<Mutex<Option<Wake>>>) -> GpuWaker
         // when `renderer` is `None`.
         let was_dirty = shared.external_dirty.swap(true, Ordering::SeqCst);
         shared.due.store(true, Ordering::SeqCst);
-        if !was_dirty
-            && let Some(wake) = wake.upgrade()
-        {
+        if !was_dirty && let Some(wake) = wake.upgrade() {
             let cb = wake.lock().unwrap_or_else(PoisonError::into_inner).clone();
             if let Some(cb) = cb {
                 cb();
@@ -1603,7 +1601,10 @@ mod tests {
 
         views.set_hidden(1, false);
         assert!(views.wants_frame());
-        assert!(wait_for_frame(&mut views), "deferred frame renders once shown");
+        assert!(
+            wait_for_frame(&mut views),
+            "deferred frame renders once shown"
+        );
         while views.wants_frame() {
             views.tick(|_| {});
             std::thread::sleep(Duration::from_millis(2));
@@ -1776,7 +1777,10 @@ mod tests {
             std::thread::sleep(Duration::from_micros(300));
         }
         producer.join().unwrap();
-        assert!(observed_after_done, "a wake was lost across the ticking gate");
+        assert!(
+            observed_after_done,
+            "a wake was lost across the ticking gate"
+        );
         assert!(frames.load(Ordering::Relaxed) >= 2);
 
         // Clearing the renderer (`Set(id, None)`) must settle to idle even if

@@ -26,50 +26,36 @@ The AppKit host is the default on macOS. Mac Catalyst (`--target catalyst`), a d
 
 Each [GitHub release](https://github.com/longbridge/nsh/releases) carries the prebuilt distribution (below) for macOS (Apple silicon and Intel), Linux (x86_64 and arm64) and Windows (x86_64 and arm64). Every way of installing it puts the same `nsh` command on your `PATH`.
 
-**macOS and Linux**, with the install script:
-
-```sh
+```sh tabs tab="macOS / Linux"
 curl -fsSL https://nsh.dev/install.sh | sh
 ```
 
-It installs the distribution to `~/.nsh` and links `~/.local/bin/nsh` to it; running it again updates it. `NSH_VERSION=v0.1.0` pins a release, `NSH_INSTALL_DIR` picks another directory.
-
-**Windows**, in PowerShell:
-
-```powershell
+```powershell tabs tab="Windows"
 irm https://nsh.dev/install.ps1 | iex
 ```
 
-It installs to `%LOCALAPPDATA%\nsh` and adds its `bin` to your user `PATH` (open a new terminal afterwards). `$env:NSH_VERSION` and `$env:NSH_INSTALL_DIR` work as above.
-
-**Homebrew** (Apple silicon Macs and x86_64 Linux):
-
-```sh
+```sh tabs tab="Homebrew"
 brew install longbridge/tap/nsh
 ```
 
-**Scoop** (x86_64 Windows):
-
-```powershell
-scoop install https://github.com/longbridge/nsh/releases/latest/download/nsh.json
+```powershell tabs tab="Scoop"
+scoop install nsh
 ```
 
-**mise** (all three):
-
-```sh
-mise use -g github:longbridge/nsh
+```sh tabs tab="mise"
+mise use nsh
 ```
 
-**GitHub Actions** (Linux, macOS and Windows, with caching; [native-shell/setup-nsh](https://github.com/native-shell/setup-nsh), [below](#github-actions)):
-
-```yaml
+```yaml tabs tab="GitHub Actions"
 - uses: native-shell/setup-nsh@v1
 ```
+
+The install script puts the distribution in `~/.nsh` and links `~/.local/bin/nsh` to it; running it again updates it. `NSH_VERSION=v0.1.0` pins a release, `NSH_INSTALL_DIR` picks another directory. On Windows it installs to `%LOCALAPPDATA%\nsh` and adds its `bin` to your user `PATH` (open a new terminal afterwards); `$env:NSH_VERSION` and `$env:NSH_INSTALL_DIR` work the same way. The GitHub Action is described [below](#github-actions).
 
 The archives (`nsh-macos-arm64.tar.gz`, `nsh-macos-x86_64.tar.gz`, `nsh-linux-x86_64.tar.gz`, `nsh-linux-arm64.tar.gz`, `nsh-windows-x86_64.zip`, `nsh-windows-arm64.zip`, each with a `.sha256`) carry no version in their names, so `https://github.com/longbridge/nsh/releases/latest/download/<archive>` always fetches the latest. Each holds the CLI and the runtime of its own platform; the runtimes of the other platforms are [components](#components), added when they are first needed. The embedding SDKs are released alone, for native apps that embed NSH: `nsh-embed-ios.zip` and `nsh-embed-android.zip`.
 
 > [!NOTE]
-> The binaries are not signed yet. macOS quarantines files downloaded by a browser; the install script, Homebrew and mise download with `curl` and are not affected, otherwise run `xattr -dr com.apple.quarantine <dir>`. The Linux runtime needs glibc 2.39 and GTK 4.14 or newer (Ubuntu 24.04 and later). Homebrew and Scoop install the Apple silicon, x86_64 Linux and x86_64 Windows builds; use the install script on the others.
+> The binaries are not signed yet. macOS quarantines files downloaded by a browser; the install script, Homebrew and mise download with `curl` and are not affected, otherwise run `xattr -dr com.apple.quarantine <dir>`. The Linux runtime needs glibc 2.39 and GTK 4.14 or newer (Ubuntu 24.04 and later). Homebrew installs the Apple silicon and x86_64 Linux builds; use the install script on the others.
 
 ## Components
 

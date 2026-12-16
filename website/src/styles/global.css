@@ -980,6 +980,9 @@ html[lang^="zh"] .toc__label { letter-spacing: 0.05em; }
   }
   .code-tabs__list { flex: none; border-radius: 8px; }
   .code-tabs__tab { white-space: nowrap; }
+  /* Named tabs (`tab="…"`) differ in length: each takes its label's width
+     instead of an equal share, which would clip the longer ones. */
+  .code-tabs__tab[data-tab^="tab:"] { flex: none; }
   .code-tabs .doc-code-copy { top: 6px; right: 6px; border-radius: 8px; }
   .code-tabs__panel:focus-visible { outline-offset: -2px; }
   .code-tabs__panel[hidden] { display: none; }

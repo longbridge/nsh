@@ -144,8 +144,12 @@ impl Mounter {
     }
 
     fn detach(&mut self, id: NodeId) {
-        self.modals.retain(|&modal| modal != id);
-        self.pending_modals.retain(|&modal| modal != id);
+        if !self.modals.is_empty() {
+            self.modals.retain(|&modal| modal != id);
+        }
+        if !self.pending_modals.is_empty() {
+            self.pending_modals.retain(|&modal| modal != id);
+        }
         let parent = self.get_mut(id).and_then(|view| {
             if matches!(view.kind, ViewKind::Screen | ViewKind::HeaderItem) {
                 view.concealed = true;
@@ -155,6 +159,32 @@ impl Mounter {
         if let Some(parent) = parent {
             if let Some(view) = self.get_mut(parent) {
                 view.children.retain(|&child| child != id);
+            }
+            self.children_changed(parent);
+        }
+    }
+
+    fn flush_detaches(
+        &mut self,
+        pending_children: &mut HashMap<NodeId, HashSet<NodeId>>,
+        pending_modals: &mut HashSet<NodeId>,
+    ) {
+        if !pending_modals.is_empty() {
+            if !self.modals.is_empty() {
+                self.modals.retain(|id| !pending_modals.contains(id));
+            }
+            if !self.pending_modals.is_empty() {
+                self.pending_modals
+                    .retain(|id| !pending_modals.contains(id));
+            }
+            pending_modals.clear();
+        }
+        if pending_children.is_empty() {
+            return;
+        }
+        for (parent, removed) in pending_children.drain() {
+            if let Some(view) = self.get_mut(parent) {
+                view.children.retain(|id| !removed.contains(id));
             }
             self.children_changed(parent);
         }
@@ -194,7 +224,14 @@ impl Mounter {
         // selection JS set with it in the batch is stale too (its offsets
         // are for the text JS had, not for what the user typed since).
         let mut stale_values: Vec<NodeId> = Vec::new();
+        // Coalesce consecutive `Remove` / `Delete` items per parent so bulk
+        // unmounts compact `children` and modal lists in one $O(N)$ pass.
+        let mut pending_children: HashMap<NodeId, HashSet<NodeId>> = HashMap::new();
+        let mut pending_modals: HashSet<NodeId> = HashSet::new();
         for item in batch.items {
+            if !matches!(item, MountItem::Remove { .. } | MountItem::Delete { .. }) {
+                self.flush_detaches(&mut pending_children, &mut pending_modals);
+            }
             self.animator.apply(&item);
             match item {
                 MountItem::Gestures { id, values } => {
@@ -275,9 +312,34 @@ impl Mounter {
                         }
                     }
                 }
-                MountItem::Remove { id } => self.detach(id),
+                MountItem::Remove { id } => {
+                    if !self.modals.is_empty() || !self.pending_modals.is_empty() {
+                        pending_modals.insert(id);
+                    }
+                    let parent = self.get_mut(id).and_then(|view| {
+                        if matches!(view.kind, ViewKind::Screen | ViewKind::HeaderItem) {
+                            view.concealed = true;
+                        }
+                        view.parent.take()
+                    });
+                    if let Some(parent) = parent {
+                        pending_children.entry(parent).or_default().insert(id);
+                    }
+                }
                 MountItem::Delete { id } => {
-                    self.detach(id);
+                    if !self.modals.is_empty() || !self.pending_modals.is_empty() {
+                        pending_modals.insert(id);
+                    }
+                    let parent = self.get_mut(id).and_then(|view| {
+                        if matches!(view.kind, ViewKind::Screen | ViewKind::HeaderItem) {
+                            view.concealed = true;
+                        }
+                        view.parent.take()
+                    });
+                    if let Some(parent) = parent {
+                        pending_children.entry(parent).or_default().insert(id);
+                    }
+                    pending_children.remove(&id);
                     self.views.remove(id as usize);
                 }
                 MountItem::Frame { id, frame } => {
@@ -606,6 +668,7 @@ impl Mounter {
                 }
             }
         }
+        self.flush_detaches(&mut pending_children, &mut pending_modals);
         for id in resized {
             self.pull_back(id);
         }
@@ -677,5 +740,91 @@ mod tests {
         tree.apply(batch);
         assert_eq!(tree.get(ROOT_ID).unwrap().children, [last]);
         assert_eq!(tree.get(last).unwrap().parent, Some(ROOT_ID));
+    }
+
+    #[test]
+    fn bulk_remove_and_delete_preserve_remaining_children_order() {
+        let mut tree = Mounter::default();
+        let mut mount = MountBatch::default();
+        let start = ROOT_ID + 1;
+        let end = start + 200;
+        for id in start..end {
+            mount.items.push(MountItem::Create {
+                id,
+                kind: ViewKind::View,
+            });
+            mount.items.push(MountItem::Insert {
+                parent: ROOT_ID,
+                child: id,
+                before: None,
+            });
+        }
+        tree.apply(mount);
+
+        let mut unmount = MountBatch::default();
+        for id in start..end {
+            if id.is_multiple_of(2) {
+                unmount.items.push(MountItem::Remove { id });
+                unmount.items.push(MountItem::Delete { id });
+            }
+        }
+        tree.apply(unmount);
+
+        let expected: Vec<NodeId> = (start..end).filter(|id| !id.is_multiple_of(2)).collect();
+        assert_eq!(tree.get(ROOT_ID).unwrap().children, expected);
+        assert!(tree.get(start).is_none() || !start.is_multiple_of(2));
+        assert_eq!(tree.get(expected[0]).unwrap().parent, Some(ROOT_ID));
+    }
+
+    #[test]
+    #[ignore = "micro-benchmark; run with --ignored --nocapture"]
+    fn bench_tui_bulk_detach() {
+        let n = 5_000u32;
+        let start = ROOT_ID + 1;
+        let end = start + n;
+        let setup = || {
+            let mut tree = Mounter::default();
+            let mut mount = MountBatch::default();
+            for id in start..end {
+                mount.items.push(MountItem::Create {
+                    id,
+                    kind: ViewKind::View,
+                });
+                mount.items.push(MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: id,
+                    before: None,
+                });
+            }
+            tree.apply(mount);
+            tree
+        };
+
+        // BEFORE: per-child detach()
+        let mut tree1 = setup();
+        let t0 = std::time::Instant::now();
+        for id in start..end {
+            tree1.detach(id);
+            tree1.views.remove(id as usize);
+        }
+        let before = t0.elapsed();
+        assert!(tree1.get(ROOT_ID).unwrap().children.is_empty());
+
+        // AFTER: batched MountBatch Remove + Delete
+        let mut tree2 = setup();
+        let mut unmount = MountBatch::default();
+        for id in start..end {
+            unmount.items.push(MountItem::Remove { id });
+            unmount.items.push(MountItem::Delete { id });
+        }
+        let t1 = std::time::Instant::now();
+        tree2.apply(unmount);
+        let after = t1.elapsed();
+        assert!(tree2.get(ROOT_ID).unwrap().children.is_empty());
+
+        println!(
+            "TUI bulk unmount (N={n}): before={before:?}, after={after:?}, speedup={:.1}x",
+            before.as_secs_f64() / after.as_secs_f64()
+        );
     }
 }
