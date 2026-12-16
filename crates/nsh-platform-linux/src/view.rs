@@ -2,11 +2,11 @@
 //!
 //! The core lays everything out, so a view never measures itself: its
 //! parent places it at the frame the core gave it (`size_allocate`, with
-//! the frame's origin, the scroll offset, a sticky shift and the view's
-//! transform in one `gsk::Transform`; the offset on device pixels, see
-//! [`placement`]). Sizes are kept as `f32` points in
-//! [`ViewState::frame`] and drawing uses them; the integer allocation only
-//! bounds picking.
+//! the frame's origin, the scroll offset, a sticky shift, a zoomed scroll
+//! view's scale and the view's transform in one `gsk::Transform`; the
+//! offset on device pixels, see [`placement`]). Sizes are kept as `f32`
+//! points in [`ViewState::frame`] and drawing uses them; the integer
+//! allocation only bounds picking.
 //!
 //! A view draws itself in `snapshot`: shadows and background
 //! ([`crate::decor`]), its content (text, image, canvas, shader), its children
@@ -210,7 +210,13 @@ impl ViewState {
             states: 0,
             shift: (0.0, 0.0),
             fade: 1.0,
-            scroll: matches!(kind, ViewKind::Scroll).then(Box::default),
+            // Its children are placed, scaled and hit through the zoom
+            // (`NshView::size_allocate`).
+            scroll: matches!(kind, ViewKind::Scroll).then(|| {
+                let mut s = ScrollState::default();
+                s.can_zoom = true;
+                Box::new(s)
+            }),
             text: None,
             area_selection: None,
             image: None,
@@ -502,6 +508,19 @@ impl ViewState {
         }
         Some(m.translate(&graphene::Point::new(-ox, -oy)))
     }
+
+    /// Whether its children are placed through a scroll zoom that clip
+    /// culling cannot follow: a zoomed scroll view, or one centering content
+    /// smaller than the viewport.
+    pub(crate) fn scroll_zoomed(&self) -> bool {
+        self.scroll.as_ref().is_some_and(|s| {
+            if !s.zooms() && s.zoom == 1.0 {
+                return false;
+            }
+            let room = s.centered(self.frame.size);
+            s.zoom != 1.0 || s.mirrored || room.x.0 != 0.0 || room.y.0 != 0.0
+        })
+    }
 }
 
 /// A rounded rectangle with radii clockwise from the top left.
@@ -525,8 +544,9 @@ fn exact_damage(dx: f32, dy: f32) -> f32 {
     }
 }
 
-/// The transform that places a child at `(x, y)` (parent coordinates),
-/// then applies its own `transform`.
+/// The transform that maps a child's coordinates to its parent: places it
+/// at `(x, y)`, scales it by `zoom` (a zoomed scroll view's), and applies
+/// its own `transform`.
 ///
 /// The offset is rounded to the surface's device pixels (`scale` of them a
 /// point; [`snap`]): frames already are (the core rounds layout to them),
@@ -534,8 +554,18 @@ fn exact_damage(dx: f32, dy: f32) -> f32 {
 /// offsets and shifts are not. A view off the pixel grid has its textures
 /// (a canvas' raster, an image) resampled across pixels, blurred; at a
 /// fractional scale (1.6) a whole point is not a whole pixel either.
-fn placement(x: f32, y: f32, transform: Option<gsk::Transform>, scale: f32) -> gsk::Transform {
-    let t = gsk::Transform::new().translate(&graphene::Point::new(snap(x, scale), snap(y, scale)));
+fn placement(
+    x: f32,
+    y: f32,
+    zoom: f32,
+    transform: Option<gsk::Transform>,
+    scale: f32,
+) -> gsk::Transform {
+    let mut t =
+        gsk::Transform::new().translate(&graphene::Point::new(snap(x, scale), snap(y, scale)));
+    if zoom != 1.0 {
+        t = t.scale(zoom, zoom);
+    }
     let t = match transform {
         Some(own) => t.transform(Some(&own)),
         None => t,
@@ -927,20 +957,27 @@ mod imp {
                 resized(width as f32, height as f32);
             }
             let state = self.state.borrow();
+            // A zoomed scroll view places each child where its zoomed origin
+            // shows (`ScrollState::to_viewport`), scaled by the zoom.
+            let zoom_place = state.scroll.as_ref().and_then(|s| {
+                (s.zooms() || s.zoom != 1.0).then(|| {
+                    let o = s.origin();
+                    let room = s.centered(state.frame.size);
+                    (s.zoom, (o.x.0, o.y.0), (room.x.0, room.y.0))
+                })
+            });
             let (sx, sy) = match &state.scroll {
-                Some(s) => {
+                Some(s) if zoom_place.is_none() => {
                     let inset = s.behavior.content_inset.map(|v| v.0);
                     (s.x.0 - inset.left, s.y.0 - inset.top)
                 }
-                None => (0.0, 0.0),
+                _ => (0.0, 0.0),
             };
             // Mirrored lists place each child at the mirror image of its
             // frame in the viewport, which also keeps cells unflipped.
-            let mirror = state
-                .scroll
-                .as_ref()
-                .is_some_and(|s| s.mirrored)
-                .then_some(state.frame.size.width.0);
+            let mirror = (zoom_place.is_none()
+                && state.scroll.as_ref().is_some_and(|s| s.mirrored))
+            .then_some(state.frame.size.width.0);
             let natives: Vec<Native> = state.natives.clone();
             drop(state);
             let scale = surface_scale(&*self.obj());
@@ -952,7 +989,7 @@ mod imp {
                 // without one. It is cheap: an `NshView`'s is constant, and
                 // GTK caches a native's until its next queued resize.
                 if let Some(rect) = natives.iter().find(|n| n.widget == widget).map(|n| n.rect) {
-                    let t = placement(rect.origin.x.0, rect.origin.y.0, None, scale);
+                    let t = placement(rect.origin.x.0, rect.origin.y.0, 1.0, None, scale);
                     widget.measure(gtk::Orientation::Horizontal, -1);
                     widget.allocate(
                         rect.size.width.0.ceil().max(0.0) as i32,
@@ -973,16 +1010,26 @@ mod imp {
                 };
                 let s = view.state();
                 let f = s.frame;
-                let mut x = f.origin.x.0 - sx + s.shift.0;
-                if let Some(w) = mirror {
-                    x = w - x - f.size.width.0;
-                }
+                let (x, y, zoom) = match zoom_place {
+                    Some((zoom, (ox, oy), (rx, ry))) => (
+                        (f.origin.x.0 + s.shift.0) * zoom - ox + rx,
+                        (f.origin.y.0 + s.shift.1) * zoom - oy + ry,
+                        zoom,
+                    ),
+                    None => {
+                        let mut x = f.origin.x.0 - sx + s.shift.0;
+                        if let Some(w) = mirror {
+                            x = w - x - f.size.width.0;
+                        }
+                        (x, f.origin.y.0 - sy + s.shift.1, 1.0)
+                    }
+                };
                 let own_transform = if s.uses_draw_extra(view.first_child().is_some()) {
                     None
                 } else {
                     s.transform()
                 };
-                let t = placement(x, f.origin.y.0 - sy + s.shift.1, own_transform, scale);
+                let t = placement(x, y, zoom, own_transform, scale);
                 drop(s);
                 widget.measure(gtk::Orientation::Horizontal, -1);
                 widget.allocate(
@@ -1273,7 +1320,8 @@ impl NshView {
         // order, unfaded.
         let mut fading = false;
         let tracing = crate::shader::tracing();
-        let active_clip = if tracing {
+        let zoomed = self.state().scroll_zoomed();
+        let active_clip = if tracing || zoomed {
             None
         } else {
             CLIP.with(|c| c.borrow().current)
@@ -1343,7 +1391,12 @@ impl NshView {
                 // An overlay shown in a popup of its own draws there.
                 _ if crate::popup::any_open() && crate::popup::capture(self, &widget) => {}
                 Some(view) => {
-                    if let Some(clip) = active_clip {
+                    if zoomed {
+                        // The children are placed and scaled by the zoom (the
+                        // clip stack is in unzoomed coordinates).
+                        let _guard = set_clip_current(None);
+                        self.snapshot_child(&widget, snapshot);
+                    } else if let Some(clip) = active_clip {
                         let (child_clip, cull) = child_clip_rect(view, clip, sx, sy, mirror);
                         if cull {
                             culled_any = true;
@@ -1356,8 +1409,13 @@ impl NshView {
                     }
                 }
                 None => {
-                    let _guard = active_clip.map(|_| set_clip_current(None));
-                    self.snapshot_child(&widget, snapshot);
+                    if zoomed {
+                        let _guard = set_clip_current(None);
+                        self.snapshot_child(&widget, snapshot);
+                    } else {
+                        let _guard = active_clip.map(|_| set_clip_current(None));
+                        self.snapshot_child(&widget, snapshot);
+                    }
                 }
             }
         }

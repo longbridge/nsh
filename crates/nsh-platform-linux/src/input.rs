@@ -85,8 +85,13 @@ struct Transform {
     view: NshView,
     pinch: bool,
     rotation: bool,
+    /// It zooms `view`, a zoomable scroll view, rather than driving its
+    /// pinch values.
+    zoom: bool,
     scale: f32,
     degrees: f32,
+    /// Where the pinch is centered (root coordinates).
+    at: (f32, f32),
 }
 
 /// Two touchscreen fingers transforming a view.
@@ -2300,6 +2305,12 @@ fn down(surface: &Rc<Surface>, key: Key, x: f32, y: f32, time: f64, modifiers: g
         gate,
         ..
     } = grab;
+    // A zoomable scroll view nearer than a view with pinch values is what
+    // two fingers zoom.
+    let pinch = views
+        .iter()
+        .find(|v| pinch.as_ref() == Some(*v) || crate::scroll::pinches(v))
+        .cloned();
     // A text field takes its own clicks, and GTK still gets them; the
     // `Input` itself hears them as a press, after the focus GTK gives it
     // (a combobox opens its list), but no view around it does.
@@ -2982,22 +2993,28 @@ fn transform_payload(key: &'static str, amount: f32) -> EventPayload {
     ])
 }
 
-fn transform_view(surface: &Surface, view: &NshView) -> Transform {
+fn transform_view(surface: &Rc<Surface>, view: &NshView) -> Transform {
     let (id, events) = {
         let s = view.state();
         (s.id, s.events)
     };
     let (pinch, rotation) = transforms(&gesture_values(surface, view, id), events);
+    let zoom = crate::scroll::pinches(view);
     Transform {
         view: view.clone(),
-        pinch,
-        rotation,
+        pinch: pinch && !zoom,
+        rotation: rotation && !zoom,
+        zoom,
         scale: 1.0,
         degrees: 0.0,
+        at: (0.0, 0.0),
     }
 }
 
-fn transform_begin(surface: &Surface, t: &Transform) {
+fn transform_begin(surface: &Rc<Surface>, t: &Transform) {
+    if t.zoom {
+        return crate::scroll::pinch_begin(surface, &t.view);
+    }
     let (id, events) = {
         let s = t.view.state();
         (s.id, s.events)
@@ -3021,6 +3038,10 @@ fn transform_begin(surface: &Surface, t: &Transform) {
 }
 
 fn transform_move(surface: &Rc<Surface>, t: &Transform) {
+    if t.zoom {
+        let (x, y) = local(surface, &t.view, t.at.0, t.at.1);
+        return crate::scroll::pinch(surface, &t.view, t.scale, x, y);
+    }
     let id = t.view.state().id;
     {
         let mut anim = surface.anim.borrow_mut();
@@ -3035,7 +3056,11 @@ fn transform_move(surface: &Rc<Surface>, t: &Transform) {
     surface.ensure_ticking();
 }
 
-fn transform_end(surface: &Surface, t: &Transform) {
+fn transform_end(surface: &Rc<Surface>, t: &Transform) {
+    if t.zoom {
+        let (x, y) = local(surface, &t.view, t.at.0, t.at.1);
+        return crate::scroll::pinch_end(surface, &t.view, x, y);
+    }
     let (id, events) = {
         let s = t.view.state();
         (s.id, s.events)
@@ -3106,6 +3131,7 @@ fn two_finger_moved(surface: &Rc<Surface>) {
         let Some((a, b)) = positions else { return };
         let (scale, rotation) = t.pinch.at(a, b);
         t.transform.scale = scale;
+        t.transform.at = ((a.x.0 + b.x.0) / 2.0, (a.y.0 + b.y.0) / 2.0);
         t.transform.degrees = rotation.0.to_degrees();
         t.transform.clone()
     };
@@ -3157,6 +3183,7 @@ fn pinch_event(surface: &Rc<Surface>, event: &gdk::TouchpadEvent, x: f32, y: f32
                         (s.id, s.events)
                     };
                     transforms(&gesture_values(surface, v, id), events).0
+                        || crate::scroll::pinches(v)
                 },
             )
         },
@@ -3195,11 +3222,14 @@ fn touchpad_pinch(surface: &Rc<Surface>, event: &gdk::TouchpadEvent, x: f32, y: 
                 return false;
             };
             let view = chain(&hit.view).into_iter().find(|v| {
-                let s = v.state();
-                transforms(&gesture_values(surface, v, s.id), s.events) != (false, false)
+                crate::scroll::pinches(v) || {
+                    let s = v.state();
+                    transforms(&gesture_values(surface, v, s.id), s.events) != (false, false)
+                }
             });
             let Some(view) = view else { return false };
-            let t = transform_view(surface, &view);
+            let mut t = transform_view(surface, &view);
+            t.at = (x, y);
             transform_begin(surface, &t);
             *surface.input.pinch.borrow_mut() = Some(t);
             true
@@ -3212,6 +3242,7 @@ fn touchpad_pinch(surface: &Rc<Surface>, event: &gdk::TouchpadEvent, x: f32, y: 
                 };
                 t.scale = event.pinch_scale() as f32;
                 t.degrees += event.pinch_angle_delta().to_degrees() as f32;
+                t.at = (x, y);
                 t.clone()
             };
             transform_move(surface, &t);
@@ -3242,6 +3273,9 @@ fn wheel_zoom(surface: &Rc<Surface>, x: f32, y: f32, dy: f32) -> bool {
                 return false;
             };
             let view = chain(&hit.view).into_iter().find(|v| {
+                if crate::scroll::pinches(v) {
+                    return true;
+                }
                 let s = v.state();
                 transforms(&gesture_values(surface, v, s.id), s.events).0
             });
@@ -3253,6 +3287,7 @@ fn wheel_zoom(surface: &Rc<Surface>, x: f32, y: f32, dy: f32) -> bool {
         }
     };
     t.scale *= input::zoom_factor(dy);
+    t.at = (x, y);
     transform_move(surface, &t);
     *input.zoom.borrow_mut() = Some((t, generation));
     let weak = Rc::downgrade(surface);
@@ -3363,16 +3398,118 @@ fn set_hovered(surface: &Surface, views: Vec<NshView>, x: f32, y: f32) {
     }
 }
 
+/// Cancels a removed view's transform gesture without starting a zoom
+/// spring on a removed scroll view, clamping any rubber-banded zoom back
+/// within limits.
+fn abort_removed_transform(surface: &Rc<Surface>, t: &Transform) {
+    if t.zoom {
+        crate::scroll::cancel_input(surface, &t.view);
+    } else {
+        transform_end(surface, t);
+    }
+}
+
 /// `view` is removed or deleted: it and the views inside it leave the hover
-/// without an `onMouseLeave`, and the keyboard focus at once (a removal
-/// animation keeps them in the tree), as a removed DOM element does. A
-/// removed view can outlive its component (a JS cycle through its ref),
-/// whose handlers must not run.
-pub(crate) fn removed(surface: &Surface, view: &NshView) {
+/// without an `onMouseLeave`, its gesture and pointer captures end, and the
+/// keyboard focus leaves at once (a removal animation keeps them in the
+/// tree), as a removed DOM element does. A removed view can outlive its
+/// component (a JS cycle through its ref), whose handlers must not run.
+pub(crate) fn removed(surface: &Rc<Surface>, view: &NshView) {
     crate::navigation::drop_focus(view);
     let input = &surface.input;
     let inside = |v: &NshView| v == view || v.is_ancestor(view);
     input.aux_clicks.borrow_mut().cancel_removed(inside);
+    // A removed scroll view does not keep a drag, a pinch or a wheel: end
+    // them without release actions and clamp rubber-banded zoom and offset
+    // back within limits.
+    let two = {
+        let mut two = input.two.borrow_mut();
+        if two.as_ref().is_some_and(|t| inside(&t.transform.view)) {
+            two.take()
+        } else {
+            None
+        }
+    };
+    if let Some(two) = two {
+        for p in input.pointers.borrow_mut().iter_mut() {
+            if two.keys.contains(&p.key) {
+                p.mode = Mode::Free;
+            }
+        }
+        abort_removed_transform(surface, &two.transform);
+    }
+    let pinch = {
+        let mut pinch = input.pinch.borrow_mut();
+        if pinch.as_ref().is_some_and(|t| inside(&t.view)) {
+            pinch.take()
+        } else {
+            None
+        }
+    };
+    if let Some(t) = pinch {
+        abort_removed_transform(surface, &t);
+    }
+    let zoom = {
+        let mut zoom = input.zoom.borrow_mut();
+        if zoom.as_ref().is_some_and(|(t, _)| inside(&t.view)) {
+            zoom.take()
+        } else {
+            None
+        }
+    };
+    if let Some((t, _)) = zoom {
+        abort_removed_transform(surface, &t);
+    }
+    let wheel = {
+        let mut wheel = input.wheel.borrow_mut();
+        if wheel.as_ref().is_some_and(|w| inside(&w.view)) {
+            wheel.take()
+        } else {
+            None
+        }
+    };
+    if let Some(w) = wheel {
+        crate::scroll::cancel_input(surface, &w.view);
+    }
+    if input
+        .latch
+        .borrow()
+        .as_ref()
+        .is_some_and(|(v, _, _)| inside(v))
+    {
+        input.latch.borrow_mut().take();
+    }
+    if input.wheel_listener.borrow().taker().is_some_and(&inside) {
+        input.wheel_listener.borrow_mut().clear();
+    }
+    if input.pinch_listener.borrow().taker().is_some_and(&inside) {
+        input.pinch_listener.borrow_mut().clear();
+    }
+    let keys: Vec<Key> = input
+        .pointers
+        .borrow()
+        .iter()
+        .filter(|p| match &p.mode {
+            Mode::Scroll(v, _) | Mode::Thumb(v, _) => inside(v),
+            _ => false,
+        })
+        .map(|p| p.key)
+        .collect();
+    for key in keys {
+        let Some(mut p) = take(surface, key) else {
+            continue;
+        };
+        if let Mode::Scroll(v, _) | Mode::Thumb(v, _) = &p.mode {
+            crate::scroll::cancel_input(surface, v);
+        }
+        p.mode = Mode::Free;
+        finish(surface, p, true);
+    }
+    for p in input.pointers.borrow_mut().iter_mut() {
+        if p.pinch.as_ref().is_some_and(&inside) {
+            p.pinch = None;
+        }
+    }
     if input
         .link_hovered
         .borrow()
@@ -4365,6 +4502,288 @@ mod tests {
     fn wheel_notches_scale_with_the_view() {
         assert!((notch(1000.0) - 100.0).abs() < 0.01);
         assert_eq!(notch(0.0), 1.0);
+    }
+
+    #[test]
+    fn a_zoomed_scroll_view_places_and_picks_its_children_scaled() {
+        use nsh_core::{Command, MountItem, ScrollBehavior, Size};
+
+        use super::*;
+        use crate::gtk_test::{apply, frame, run, show, surface, view, wait_until};
+
+        run(|| {
+            let surface = surface();
+            apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::Scroll,
+                    },
+                    MountItem::Create {
+                        id: 4,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::Insert {
+                        parent: 2,
+                        child: 4,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 2,
+                        frame: frame(0.0, 0.0, 200.0, 200.0),
+                    },
+                    MountItem::Frame {
+                        id: 4,
+                        frame: frame(20.0, 20.0, 40.0, 40.0),
+                    },
+                    MountItem::ScrollContent {
+                        id: 2,
+                        size: Size::new(Points(200.0), Points(200.0)),
+                    },
+                    MountItem::ScrollBehavior {
+                        id: 2,
+                        behavior: Box::new(ScrollBehavior {
+                            min_zoom: 0.5,
+                            max_zoom: 4.0,
+                            ..Default::default()
+                        }),
+                    },
+                ],
+            );
+            let window = show(&surface);
+            let scroll = view(&surface, 2);
+            let tile = view(&surface, 4);
+            assert!(wait_until(|| scroll.is_mapped() && tile.width() == 40));
+            crate::scroll::command(
+                &surface,
+                &scroll,
+                &Command::ZoomTo {
+                    scale: 2.0,
+                    center: Some(point(Points(0.0), Points(0.0))),
+                    animated: false,
+                },
+            );
+            // Zoomed 2× around the content's corner, the 40 pt tile at
+            // (20, 20) is drawn at (40, 40) and 80 pt wide.
+            assert!(wait_until(|| {
+                tile.compute_bounds(&surface.root).is_some_and(|r| {
+                    (r.x() - 40.0).abs() < 0.5
+                        && (r.y() - 40.0).abs() < 0.5
+                        && (r.width() - 80.0).abs() < 0.5
+                        && (r.height() - 80.0).abs() < 0.5
+                })
+            }));
+            assert_eq!(
+                pick(&surface.root, 80.0, 80.0).map(|hit| hit.view),
+                Some(tile.clone()),
+                "the press lands on the scaled tile"
+            );
+            assert_ne!(
+                pick(&surface.root, 10.0, 10.0).map(|hit| hit.view),
+                Some(tile),
+                "the unzoomed tile position is outside it"
+            );
+            window.destroy();
+        });
+    }
+
+    #[test]
+    fn two_finger_pinch_zooms_a_zoomable_scroll_view() {
+        use nsh_core::{MountItem, ScrollBehavior, Size};
+
+        use super::*;
+        use crate::gtk_test::{apply, frame, run, show, surface, view, wait_until};
+
+        run(|| {
+            let surface = surface();
+            apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::Scroll,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 2,
+                        frame: frame(0.0, 0.0, 200.0, 200.0),
+                    },
+                    MountItem::ScrollContent {
+                        id: 2,
+                        size: Size::new(Points(200.0), Points(200.0)),
+                    },
+                    MountItem::ScrollBehavior {
+                        id: 2,
+                        behavior: Box::new(ScrollBehavior {
+                            min_zoom: 0.5,
+                            max_zoom: 4.0,
+                            bounces_zoom: true,
+                            pinch: true,
+                            ..Default::default()
+                        }),
+                    },
+                ],
+            );
+            let scroll = view(&surface, 2);
+            let window = show(&surface);
+            assert!(wait_until(|| scroll.is_mapped() && scroll.width() == 200));
+            let none = gdk::ModifierType::empty();
+            down(&surface, Key::Touch(1), 50.0, 100.0, 0.0, none);
+            down(&surface, Key::Touch(2), 150.0, 100.0, 0.0, none);
+            assert!(surface.input.two.borrow().is_some());
+            motion(&surface, Key::Touch(2), 250.0, 100.0, 16.0);
+            assert_eq!(
+                scroll.state().scroll.as_ref().unwrap().zoom,
+                2.0,
+                "the fingers doubled their distance apart"
+            );
+            up(&surface, Key::Touch(2), 250.0, 100.0, 32.0, false);
+            assert!(surface.input.two.borrow().is_none());
+            up(&surface, Key::Touch(1), 50.0, 100.0, 32.0, false);
+            assert_eq!(scroll.state().scroll.as_ref().unwrap().zoom, 2.0);
+            window.destroy();
+        });
+    }
+
+    #[test]
+    fn ctrl_wheel_pinches_a_zoomable_scroll_view_around_the_pointer() {
+        use nsh_core::{MountItem, ScrollBehavior, Size};
+
+        use super::*;
+        use crate::gtk_test::{apply, frame, run, show, surface, view, wait_until};
+
+        run(|| {
+            let surface = surface();
+            apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::Scroll,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 2,
+                        frame: frame(0.0, 0.0, 200.0, 200.0),
+                    },
+                    MountItem::ScrollContent {
+                        id: 2,
+                        size: Size::new(Points(200.0), Points(200.0)),
+                    },
+                    MountItem::ScrollBehavior {
+                        id: 2,
+                        behavior: Box::new(ScrollBehavior {
+                            min_zoom: 0.5,
+                            max_zoom: 4.0,
+                            pinch: true,
+                            ..Default::default()
+                        }),
+                    },
+                ],
+            );
+            let scroll = view(&surface, 2);
+            let window = show(&surface);
+            assert!(wait_until(|| scroll.is_mapped() && scroll.width() == 200));
+            assert!(wheel_zoom(&surface, 150.0, 100.0, -1.0));
+            assert!(scroll.state().scroll.as_ref().unwrap().zoom > 1.0);
+            let ended = surface.input.zoom.borrow_mut().take();
+            if let Some((t, _)) = ended {
+                transform_end(&surface, &t);
+            }
+            window.destroy();
+        });
+    }
+
+    #[test]
+    fn removing_an_overzoomed_scroll_view_clamps_its_zoom() {
+        use nsh_core::{MountItem, ScrollBehavior, Size};
+
+        use super::*;
+        use crate::gtk_test::{apply, frame, run, surface, view};
+
+        run(|| {
+            let surface = surface();
+            apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::Scroll,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 2,
+                        frame: frame(0.0, 0.0, 200.0, 200.0),
+                    },
+                ],
+            );
+            let scroll = view(&surface, 2);
+            crate::scroll::content(&surface, &scroll, Size::new(Points(400.0), Points(400.0)));
+            crate::scroll::behavior(
+                &surface,
+                &scroll,
+                &ScrollBehavior {
+                    min_zoom: 1.0,
+                    max_zoom: 2.0,
+                    bounces_zoom: true,
+                    pinch: true,
+                    ..Default::default()
+                },
+            );
+            crate::scroll::pinch_begin(&surface, &scroll);
+            crate::scroll::pinch(&surface, &scroll, 3.0, 100.0, 100.0);
+            assert!(
+                scroll.state().scroll.as_ref().unwrap().zoom > 2.0,
+                "bounces_zoom rubber-bands past max_zoom"
+            );
+            *surface.input.zoom.borrow_mut() = Some((
+                Transform {
+                    view: scroll.clone(),
+                    pinch: false,
+                    rotation: false,
+                    zoom: true,
+                    scale: 3.0,
+                    degrees: 0.0,
+                    at: (100.0, 100.0),
+                },
+                1,
+            ));
+            apply(
+                &surface,
+                &[
+                    MountItem::Remove { id: 2 },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                ],
+            );
+            assert!(surface.input.zoom.borrow().is_none());
+            assert_eq!(
+                scroll.state().scroll.as_ref().unwrap().zoom,
+                2.0,
+                "Remove -> Insert clamps over-zoomed content back to max_zoom"
+            );
+        });
     }
 
     /// A press focuses a multiline field: `grab_focus` refuses a widget
