@@ -6536,13 +6536,8 @@ impl<M: TextEngine> Core<M> {
             self.nodes[key as usize].direction = direction;
         }
         let rtl = self.resolved_rtl(key);
-        let sticky = prepare_layout(
-            &mut layout,
-            &mut view,
-            &logical,
-            rtl,
-            pending.sticky_position,
-        );
+        let mut pending = pending;
+        let sticky = prepare_layout(&mut layout, &mut view, &logical, &mut pending, rtl);
         // An input always clips: it scrolls its own text, so text taller than
         // its box (a fixed height, a `maxHeight`) stays in it and must not
         // grow the content size of a scroll view around it.
@@ -18426,12 +18421,19 @@ fn prepare_layout(
     layout: &mut taffy::Style,
     view: &mut ViewStyle,
     logical: &crate::style::Logical,
+    pending: &mut crate::style::Pending,
     rtl: bool,
-    sticky: bool,
 ) -> Option<taffy::Rect<taffy::LengthPercentageAuto>> {
     crate::style::resolve_normal_alignment(layout);
-    crate::style::apply_direction(layout, view, logical, rtl);
-    sticky.then(|| {
+    crate::style::apply_direction(
+        layout,
+        view,
+        logical,
+        &pending.logical_overrides,
+        Some(&mut pending.env),
+        rtl,
+    );
+    pending.sticky_position.then(|| {
         let auto = taffy::LengthPercentageAuto::auto();
         std::mem::replace(
             &mut layout.inset,
