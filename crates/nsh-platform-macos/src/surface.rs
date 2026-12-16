@@ -428,6 +428,8 @@ pub(crate) struct Surface {
     pub(crate) asset_base: RefCell<Option<crate::image::AssetBase>>,
     /// The engine's sounds and players ([`crate::audio`]).
     pub(crate) audio: crate::audio::Speaker,
+    /// Now Playing info and remote commands ([`crate::media_session`]).
+    pub(crate) media_session: crate::media_session::Session,
     /// The disk cache of downloaded images ([`crate::image::set_disk_cache`]).
     pub(crate) image_cache: RefCell<Option<nsh_core::image::DiskCache>>,
     /// The roots the app's `<Image>` files are read under
@@ -551,6 +553,7 @@ impl Surface {
             on_hot_update_failed: RefCell::new(None),
             asset_base: RefCell::new(None),
             audio: Default::default(),
+            media_session: Default::default(),
             image_cache: RefCell::new(None),
             media_files: RefCell::default(),
             native: Default::default(),
@@ -698,6 +701,7 @@ impl Surface {
         self.mounter.borrow_mut().clear();
         self.native.clear();
         crate::system::clear(self);
+        self.media_session.clear();
         crate::panels::close(self);
         *self.anim.borrow_mut() = UiAnimation::default();
         self.nav.borrow_mut().reset();
@@ -1807,6 +1811,7 @@ impl Drop for Surface {
         // shown on its own (an app-modal loop), would wait for an answer no
         // one hears.
         crate::system::clear(self);
+        self.media_session.clear();
         crate::panels::close(self);
         let _ = SURFACES.try_with(|s| s.borrow_mut().remove(&key));
     }

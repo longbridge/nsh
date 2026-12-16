@@ -600,7 +600,7 @@ impl Mounter {
                 // already have the tokens resolved in the core: there is
                 // nothing left for them to change here.
                 MountItem::Command {
-                    command: Command::Tokens(_),
+                    command: Command::Tokens(_) | Command::MediaSession(_),
                     ..
                 } => {}
                 MountItem::Command {

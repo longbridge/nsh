@@ -61,7 +61,7 @@ mod selectable_view;
 mod shader;
 mod sight;
 // Shared with iOS.
-use nsh_platform_apple::{audio, notifications};
+use nsh_platform_apple::{audio, media_session, notifications};
 mod surface;
 #[cfg(feature = "dev")]
 mod synth;

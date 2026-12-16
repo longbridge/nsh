@@ -108,6 +108,10 @@ pub struct System {
     /// [`Core::app_url_cell`](crate::Core::app_url_cell)).
     #[doc(hidden)]
     pub app_url: crate::url_scheme::AppUrlCell,
+    /// The engine's shared media session snapshot (`MediaSession`,
+    /// [`Core::media_session_cell`](crate::Core::media_session_cell)).
+    #[doc(hidden)]
+    pub media_session: crate::media_session::MediaSessionCell,
     /// What `//` media sources resolve against, the page's URL on the web
     /// ([`Access::media_url`]); `None`: such a source names no URL.
     pub base_url: Option<Arc<str>>,
@@ -142,6 +146,7 @@ impl System {
             refuse_connections: None,
             updater: None,
             app_url: Default::default(),
+            media_session: Default::default(),
             base_url: None,
         }
     }
@@ -210,6 +215,15 @@ impl System {
     #[doc(hidden)]
     pub fn with_app_url(mut self, app_url: crate::url_scheme::AppUrlCell) -> Self {
         self.app_url = app_url;
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn with_media_session(
+        mut self,
+        media_session: crate::media_session::MediaSessionCell,
+    ) -> Self {
+        self.media_session = media_session;
         self
     }
 

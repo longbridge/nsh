@@ -754,7 +754,7 @@ impl ModuleTable {
             return object;
         }
         if spec.flat {
-            for f in spec.functions.iter().filter(|f| !f.getter) {
+            for f in spec.functions.iter().filter(|f| !f.getter && !f.setter) {
                 let Some(members) = self
                     .registries
                     .iter()
@@ -937,8 +937,8 @@ fn registry_exports(registry: &Registry, out: &mut Vec<(String, Made)>) {
             continue;
         }
         if m.flat {
-            // A getter reads the object's property; it is no export.
-            for f in m.functions.iter().filter(|f| !f.getter) {
+            // An accessor reads or writes the object's property; it is no export.
+            for f in m.functions.iter().filter(|f| !f.getter && !f.setter) {
                 let members = registry.function_members(f.name);
                 out.push((
                     f.name.to_owned(),

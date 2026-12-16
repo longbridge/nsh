@@ -67,6 +67,8 @@ pub(crate) struct Shared {
     pub(crate) system_updater: RefCell<Option<std::sync::Arc<dyn nsh_core::runtime::UpdaterHost>>>,
     /// The core's address (`UrlScheme.url()`).
     pub(crate) system_app_url: RefCell<nsh_core::url_scheme::AppUrlCell>,
+    /// The core's media session snapshot (`MediaSession`).
+    pub(crate) system_media_session: RefCell<nsh_core::media_session::MediaSessionCell>,
     pub(crate) system_data_dir: RefCell<Option<std::path::PathBuf>>,
     /// Where the app's bundled (`asset:/…`) files are on disk: a packaged
     /// desktop app's own. `process.run` of an `asset:/…` program resolves
@@ -888,6 +890,12 @@ impl Host {
     /// Shares the core's address with the VM's modules (`UrlScheme.url()`).
     pub fn set_app_url(&self, app_url: nsh_core::url_scheme::AppUrlCell) {
         *self.shared.system_app_url.borrow_mut() = app_url;
+    }
+
+    /// Shares the core's media session snapshot with the VM's modules
+    /// (`MediaSession`).
+    pub fn set_media_session(&self, media_session: nsh_core::media_session::MediaSessionCell) {
+        *self.shared.system_media_session.borrow_mut() = media_session;
     }
 
     /// Installs the host WebSocket transport.

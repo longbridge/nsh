@@ -161,6 +161,14 @@ expect Closed: undefined
 expect Refused: RangeError RangeError
 expect Shown: false false
 covers [nsh] Notifications
+# mod-media-session
+tap id:case-mod-media-session
+expect Initial: null none
+expect Session: idle
+tap id:session
+expect Session: Blue Train/John Coltrane/Blue Train playing | Naima/-/- paused | null none
+expect Refused: TypeError TypeError TypeError TypeError
+covers [nsh] MediaSession
 # mod-app-info
 tap id:case-mod-app-info
 # `nsh build --release` of an app whose nsh.json has a version and build:

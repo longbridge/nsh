@@ -2142,4 +2142,66 @@ mod tests {
         assert!(linked.main.len() > lazy.main.len() + 35_000);
         assert!(side.bytes.len() > 35_000);
     }
+
+    /// The main module of a blank app's runtime leaves `runtime::media_session`
+    /// and `encode_media_session` behind `nsh_feature_media_session`.
+    #[test]
+    #[ignore = "needs target/wasm32-unknown-unknown/web/nsh-browser.wasm"]
+    fn split_media_session_off_the_runtime() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target/wasm32-unknown-unknown/web/nsh-browser.wasm"
+        );
+        let wasm = std::fs::read(path).expect("the linkable runtime");
+        let module = super::Module::parse(&wasm).unwrap();
+        let gate = "nsh_feature_media_session";
+        assert!(
+            module.exports.iter().any(|e| e.name == gate),
+            "the runtime has no {gate}"
+        );
+        let blank_roots: Vec<u32> = module
+            .exports
+            .iter()
+            .filter(|e| {
+                e.kind == super::ExternalKind::Func
+                    && (!crate::web::is_gate(e.name) || e.name == "nsh_part_core")
+            })
+            .map(|e| e.index)
+            .collect();
+        let mut linked_roots = blank_roots.clone();
+        let gate_func = module
+            .exports
+            .iter()
+            .find(|e| e.kind == super::ExternalKind::Func && e.name == gate)
+            .expect("the media-session gate export")
+            .index;
+        linked_roots.push(gate_func);
+
+        let blank_live = module.mark_from(blank_roots, Vec::new()).unwrap();
+        let linked_live = module.mark_from(linked_roots, Vec::new()).unwrap();
+
+        for needle in [
+            "7runtime13media_session7granted",
+            "7runtime22media_session_registry",
+            "20encode_media_session",
+        ] {
+            assert!(
+                module
+                    .func_names
+                    .iter()
+                    .any(|&(func, name)| linked_live.funcs[func as usize] && name.contains(needle)),
+                "expected `{needle}` to be reachable when {gate} is linked"
+            );
+            let leaked: Vec<&str> = module
+                .func_names
+                .iter()
+                .filter(|&&(func, name)| blank_live.funcs[func as usize] && name.contains(needle))
+                .map(|&(_, name)| name)
+                .collect();
+            assert!(
+                leaked.is_empty(),
+                "blank app still reaches `{needle}` functions: {leaked:?}"
+            );
+        }
+    }
 }

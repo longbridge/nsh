@@ -203,8 +203,10 @@ semver = "1"
 windows = { version = "0.62", features = [
   "std",
   "Data_Xml_Dom",
+  "Foundation",
   "Foundation_Numerics",
   "Graphics",
+  "Media",
   "System",
   "UI_Composition",
   "UI_Composition_Desktop",
