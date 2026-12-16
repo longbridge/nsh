@@ -14,8 +14,11 @@ struct Capture;
 
 impl log::Log for Capture {
     fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        // `console.debug` is `Debug`: every line an app prints.
-        metadata.target() == "js" && metadata.level() <= log::Level::Debug
+        // `console.debug` is `Debug`: every line an app prints; the graph's
+        // debug warnings of signal writes too.
+        (metadata.target() == "js" && metadata.level() <= log::Level::Debug)
+            || (metadata.target().starts_with("nsh_core::reactive")
+                && metadata.level() <= log::Level::Warn)
     }
 
     fn log(&self, record: &log::Record<'_>) {
