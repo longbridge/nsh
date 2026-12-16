@@ -220,9 +220,12 @@ where
         .then(use_context::<LoadingScope>)
         .flatten();
     let counted = stored(false);
+    // Also a cleanup: the owner's disposal may have taken `counted` and
+    // the boundary's `pending` (when it goes with the resource) by then.
     let uncount = move || {
-        if counted.replace(false)
+        if counted.try_with(|c| std::mem::replace(c, false)) == Some(true)
             && let Some(scope) = scope
+            && scope.pending.is_live()
         {
             scope.pending.update(|n| *n = n.saturating_sub(1));
         }

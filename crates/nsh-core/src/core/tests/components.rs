@@ -1,4 +1,3 @@
-
 use serde_json::json;
 
 use super::*;
@@ -3277,6 +3276,68 @@ fn loading_shows_the_fallback_until_the_first_load_and_linked_signals_follow() {
             "Ready|user 2|20",
         ]
     );
+}
+
+/// A resource unmounted with its branch after its load ended (#6349).
+#[derive(Clone, PartialEq, Props)]
+struct GoneProps {}
+
+#[component]
+fn Gone(_props: GoneProps) -> impl IntoElement {
+    let show = signal(true);
+    view().child(
+        when(
+            move || show.get(),
+            move || {
+                let res = resource(|| Some(1u32), |v, _| async move { Ok::<_, ()>(v) });
+                spawn(async move {
+                    while res.get().is_none() {
+                        timer(std::time::Duration::from_millis(2)).await;
+                    }
+                    show.set(false);
+                });
+                text(move || format!("loaded {:?}", res.get()))
+            },
+        )
+        .otherwise(|| text("gone")),
+    )
+}
+
+#[test]
+fn unmounting_a_resource_disposes_it_without_a_panic() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_time()
+        .build()
+        .unwrap();
+    let mut c = core();
+    let mut registry = Registry::new();
+    registry.register::<Gone>();
+    c.set_components(registry);
+    c.set_task_runtime(runtime.handle().clone());
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Component(std::any::type_name::<Gone>().into()),
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    assert_eq!(texts(&c.commit().unwrap()), ["loaded None"]);
+    // The task hides the branch once the load ended; disposing the
+    // resource then must not panic.
+    run_until(&mut c, |s| s.iter().any(|t| t == "gone"));
+    assert_eq!(c.components.executor.task_count(), 0);
 }
 
 /// Runs the tasks and commits until `done` holds of what was shown.
