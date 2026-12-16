@@ -1476,6 +1476,10 @@ unsafe extern "C" fn call_method(
     // SAFETY: QuickJS passes `argc` live arguments.
     let args = unsafe { crate::web::js::Args::new(argc, argv) };
     let make = method.call;
+    // What the running listener wrote reaches the component first: its
+    // props follow the app's signals through effects, which a listener's
+    // batch runs only at its end.
+    nsh_core::reactive::flush(crate::reactive::Js(cx));
     // A wrong argument's error names the component (`Stepper.setValue`).
     crate::classes::send(cx, this, args, method.promises(), |host| {
         make(host)

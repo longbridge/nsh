@@ -125,6 +125,8 @@ pub(crate) fn register_api<A: super::Api>(host: crate::NodeId, api: A) {
 
 /// The API of type `A` the component on `host` registered.
 pub(crate) fn api_of<A: super::Api>(host: crate::NodeId) -> Option<Rc<A>> {
+    // What the running handler wrote reaches the component first.
+    crate::reactive::flush(Rust);
     let entry = with_data(|d| d.apis.get(&host).cloned())?;
     entry.api.downcast::<A>().ok()
 }
@@ -133,6 +135,8 @@ pub(crate) fn api_of<A: super::Api>(host: crate::NodeId) -> Option<Rc<A>> {
 /// the component on `host`; `None` without one, or with one of another
 /// type.
 pub(crate) fn call_api(host: crate::NodeId, call: super::MethodCall) -> Option<super::JsResult> {
+    // What the running handler wrote reaches the component first.
+    crate::reactive::flush(Rust);
     // Out of the data first: the method writes signals.
     let entry = with_data(|d| d.apis.get(&host).cloned())?;
     call(&*entry.api)
@@ -1051,6 +1055,99 @@ macro_rules! readable {
 
 readable!(ReadSignal, "a signal");
 readable!(Memo, "a memo");
+
+/// A writable value that follows `f` (TS: `linkedSignal(fn)`): it is `f()`
+/// and is computed again whenever what `f` reads changes, but can also be
+/// set here; a value set holds until `f`'s sources change, then `f()`
+/// replaces it. For a value seeded from another that the user can edit (a
+/// selection reset when its list changes, a draft reset when its document
+/// changes), in place of an effect writing a signal.
+///
+/// After Angular's `linkedSignal`; Solid 2 makes it `createSignal(fn)`,
+/// Svelte 5 an overridable `$derived`.
+pub fn linked_signal<T: PartialEq + Clone + 'static>(
+    f: impl Fn() -> T + 'static,
+) -> LinkedSignal<T> {
+    // How many times `f` ran: a local value counts while it was set under
+    // the latest run.
+    let runs = stored(0u64);
+    let source = computed(move || {
+        let value = f();
+        let run = untracked(|| {
+            runs.with(|r| {
+                *r += 1;
+                *r
+            })
+        });
+        (run, value)
+    });
+    let local = stored(None::<(u64, T)>);
+    let version = signal(0u64);
+    let value = computed(move || {
+        version.with(|_| ());
+        let (run, value) = source.get();
+        local
+            .with(|l| match l {
+                Some((at, v)) if *at == run => Some(v.clone()),
+                _ => None,
+            })
+            .unwrap_or(value)
+    });
+    LinkedSignal {
+        source,
+        value,
+        local,
+        version,
+    }
+}
+
+/// A value that follows a function and can be set ([`linked_signal`]); a
+/// `Copy` handle, as signals are.
+pub struct LinkedSignal<T: 'static> {
+    source: Memo<(u64, T)>,
+    value: Memo<T>,
+    local: Stored<Option<(u64, T)>>,
+    version: Signal<u64>,
+}
+
+impl<T> Clone for LinkedSignal<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for LinkedSignal<T> {}
+
+impl<T: Clone + PartialEq + 'static> LinkedSignal<T> {
+    /// The value (a clone), subscribing the running computation.
+    pub fn get(&self) -> T {
+        self.value.get()
+    }
+
+    /// `f` of the value, subscribing the running computation.
+    pub fn with<R>(&self, f: impl FnOnce(&T) -> R) -> R {
+        self.value.with(f)
+    }
+
+    /// The value, not subscribing.
+    pub fn get_untracked(&self) -> T {
+        self.value.get_untracked()
+    }
+
+    /// Sets the value until the function's sources change.
+    pub fn set(&self, value: T) {
+        let run = self.source.with_untracked(|(run, _)| *run);
+        self.local.replace(Some((run, value)));
+        self.version.update(|v| *v += 1);
+    }
+
+    /// Changes the value in place, until the function's sources change.
+    pub fn update(&self, f: impl FnOnce(&mut T)) {
+        let mut value = self.get_untracked();
+        f(&mut value);
+        self.set(value);
+    }
+}
 
 /// Runs `f` now and again whenever what it read changes, after the
 /// bindings of the change are updated (TS: `effect(fn)`). Owned by the

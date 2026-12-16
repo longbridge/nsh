@@ -927,6 +927,8 @@ impl<C: Component> ComponentRef<C> {
     /// ([`super::Scope::methods`]), while one is mounted: Rust calls its
     /// methods directly (`stepper.api::<StepperApi>()?.set_value(5.0)`).
     pub fn api<A: super::Api>(&self) -> Option<Rc<A>> {
+        // Before the node: the handler's writes may have remounted it.
+        crate::reactive::flush(super::reactive::Rust);
         super::reactive::api_of::<A>(self.node()?)
     }
 }

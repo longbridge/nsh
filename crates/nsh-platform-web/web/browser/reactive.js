@@ -117,6 +117,55 @@ export function createReactive(invoke, live, values) {
       });
     });
   };
+  // `linkedSignal(fn)`: `fn()`, computed again when what it reads changes,
+  // that can also be set; a value set holds until the source changes again
+  // (a new run of `fn`, even one giving an equal value). As in nsh-js.
+  const linkedSignal = (fn, options) => {
+    if (typeof fn !== "function") throw new TypeError("linkedSignal: fn is not a function");
+    let runs = 0;
+    const source = computed(() => ({ value: fn(), run: ++runs }));
+    const local = signal(undefined, { equals: false });
+    const value = computed(() => { const s = source(), l = local(); return l !== undefined && l.run === s.run ? l.value : s.value; }, options);
+    const read = () => value();
+    const set = next => { local.set({ value: next, run: untracked(source).run }); };
+    Object.defineProperties(read, { set: { value: set }, update: { value: f => set(f(untracked(value))) } });
+    return read;
+  };
+  // `Loading`: its children, or its fallback while a resource made under
+  // them loads its first value. A count signal in the children's context
+  // (`loadingKey`) counts those loads (`holdLoading`); once shown, the
+  // children stay.
+  const loadingKey = {};
+  const Loading = props => {
+    const count = signal(0);
+    const view = computed(() => {
+      call(113, loadingKey, count);
+      return untracked(() => memoize(props.children));
+    });
+    // Built now, hidden, so their resources start loading.
+    untracked(view);
+    // The fallback is made once: a count going from 2 to 1 keeps it.
+    let shown = false, fallback, made = false;
+    return computed(() => {
+      if (!shown) {
+        if (count() > 0) return untracked(() => {
+          if (!made) { made = true; const f = props.fallback; fallback = typeof f === "function" ? f() : f; }
+          return fallback;
+        });
+        shown = true;
+      }
+      return view;
+    });
+  };
+  // Counts a first load in the nearest `Loading`; the function returned
+  // lets it go (once). None when no boundary is above.
+  const holdLoading = () => {
+    const count = call(112, loadingKey, undefined);
+    if (!count) return undefined;
+    untracked(() => count.set(count() + 1));
+    let held = true;
+    return () => { if (held && live()) { held = false; untracked(() => count.set(Math.max(0, count() - 1))); } };
+  };
   const split = (props, ...groups) => {
     const used = new Set();
     const picks = groups.map(keys => {
@@ -133,6 +182,9 @@ export function createReactive(invoke, live, values) {
     }
     return [...picks, rest];
   };
-  return { signal, computed, effect, cleanup, batch, untracked, root, context, split,
-    getOwner, runWithOwner, renderEffect, ErrorBoundary, protect };
+  const api = { signal, computed, effect, cleanup, batch, untracked, root, context, split,
+    getOwner, runWithOwner, renderEffect, ErrorBoundary, protect, linkedSignal, Loading };
+  // For `resource`, not an app export.
+  Object.defineProperty(api, "holdLoading", { value: holdLoading });
+  return api;
 }

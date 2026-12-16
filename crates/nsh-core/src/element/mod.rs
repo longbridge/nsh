@@ -175,7 +175,7 @@ pub use self::{
         ShaderErrorEvent, TextSelectionEndpoint, TextSelectionEvent, VideoInfo, VideoProgress,
         WebNavigation,
     },
-    flow::{Each, If, IntoElements, Reset, catch_error, dynamic, each, when},
+    flow::{Each, If, IntoElements, Reset, catch_error, dynamic, each, loading, when},
     host::{
         CanvasArg, CanvasPaint, CanvasView, Dialog, GpuView, Input, InputAccessoryView,
         IntoUniform, NativeView, NavPage, NavStack, Orientation, Overlay, Painter, Scroll,
@@ -193,12 +193,14 @@ pub use self::{
     once::Scope,
     prop::{IntoProp, Prop},
     reactive::{
-        IntoReactive, Memo, Owner, Reactive, ReadSignal, Runtime, Signal, SignalEquals, Stored,
-        batch, cleanup, computed, create_root, effect, provide_context, signal, signal_with,
-        stored, untracked, use_context,
+        IntoReactive, LinkedSignal, Memo, Owner, Reactive, ReadSignal, Runtime, Signal,
+        SignalEquals, Stored, batch, cleanup, computed, create_root, effect, linked_signal,
+        provide_context, signal, signal_with, stored, untracked, use_context,
     },
     renderer::{__decoding_props_of, RenderValue, Rendered, Renderer},
-    resource::{Resource, ResourceInfo, ResourceState, resource, resource_with_value},
+    resource::{
+        Resource, ResourceInfo, ResourceState, async_computed, resource, resource_with_value,
+    },
     responder::{ClaimRequest, PanGesture, ResponderEvent, TouchClaim},
     rows::{RowAccessor, RowRef, RowText, Rows},
     scrollable::Scrollable,

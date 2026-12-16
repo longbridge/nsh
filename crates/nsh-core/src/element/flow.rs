@@ -249,6 +249,57 @@ pub fn catch_error<E: IntoElements, F: IntoElements>(
     })
 }
 
+/// `view`'s elements, with `fallback`'s in their place while a resource
+/// made under them has its first load running (TS: `<Loading
+/// fallback={…}>`), the counterpart of [`catch_error`] for loads. The view
+/// is made at once, hidden, so its loads start; it shows once they all
+/// ended (a value or an error) and stays shown: a load again (a refetch, a
+/// new source) keeps the content, the resource's `state` tells it apart.
+/// With no load under it, the view shows at once. The view sits in a
+/// plain `view()` that takes the place's layout.
+pub fn loading<E: IntoElements, F: IntoElements>(
+    view: impl Fn() -> E + 'static,
+    fallback: impl Fn() -> F + 'static,
+) -> AnyElement {
+    use super::{Styled, builder::ParentElement};
+    let pending = signal(0u32);
+    let revealed = signal(false);
+    let seen = super::stored(false);
+    super::reactive::render_effect(move || {
+        let n = pending.get();
+        untracked(|| {
+            if n > 0 {
+                seen.replace(true);
+            } else if seen.replace(false) {
+                revealed.set(true);
+            }
+        });
+    });
+    let waiting = computed(move || pending.get() > 0 && !revealed.get());
+    let scope = super::resource::LoadingScope { pending };
+    let content = dynamic(move || {
+        untracked(|| {
+            super::provide_context(scope);
+            view().into_elements()
+        })
+    });
+    let mut body = super::view().child(content);
+    body.style().bind_value(waiting, |s, waiting: bool| {
+        s.value(
+            crate::StyleKey::Display,
+            crate::PropertyValue::Display(if waiting {
+                taffy::Display::None
+            } else {
+                taffy::Display::Flex
+            }),
+        );
+    });
+    super::view()
+        .child(body)
+        .child(when(waiting, move || fallback().into_elements()))
+        .into_element()
+}
+
 /// What tries a [`catch_error`]'s view again (TS: the fallback's `reset`).
 #[derive(Clone, Copy)]
 pub struct Reset(Signal<Option<super::ComponentError>>);
