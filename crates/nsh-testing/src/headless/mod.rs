@@ -1984,6 +1984,21 @@ impl Headless {
         Some(batch)
     }
 
+    /// Once the quiet window has elapsed, a finite animation can end only
+    /// on a frame or with another batch. On the system clock, passing the
+    /// elapsed deadline to `pump` would poll and flush the engine between
+    /// frames. A manual clock takes its frames immediately.
+    fn quiet_deadline(&self, quiet_at: Instant, end: Instant) -> Instant {
+        match self.animator.next_frame() {
+            Some(frame)
+                if frame > quiet_at && !self.clock.is_manual() && self.animator.finishing() =>
+            {
+                frame.min(end)
+            }
+            _ => quiet_at.min(end),
+        }
+    }
+
     /// Applies batches until none comes for `quiet` and no native
     /// animation that ends by itself runs, or for `limit` at most: false if
     /// the limit ended it.
@@ -1996,7 +2011,7 @@ impl Headless {
             if self.clock.is_manual() && self.clock.now() >= clock_end {
                 return false;
             }
-            match self.pump((last + quiet).min(end)) {
+            match self.pump(self.quiet_deadline(last + quiet, end)) {
                 Pumped::Batch => last = Instant::now(),
                 Pumped::Error | Pumped::Exited => return true,
                 Pumped::Timeout => {
@@ -2263,7 +2278,7 @@ impl Headless {
                 Some(at) if !framing => at,
                 _ => now + FRAME,
             };
-            match self.pump(wake.min(last + QUIET).min(end)) {
+            match self.pump(self.quiet_deadline(last + QUIET, wake.min(end))) {
                 Pumped::Batch => last = Instant::now(),
                 Pumped::Error | Pumped::Exited => return true,
                 Pumped::Timeout => {}
@@ -3786,6 +3801,51 @@ mod tests {
             .child(text("the guide").test_id("guide").underline())
             .child(" or ")
             .child(text("this").test_id("marked").bg(rgb(0xfde68a)))
+    }
+
+    #[test]
+    fn a_long_animation_waits_for_frames_past_the_quiet_window() {
+        use nsh_core::animation::{AnimationOp, Driver, Easing};
+
+        let mut app = Headless::start(EngineConfig::new(crate::windowed_root::<Linked>())).unwrap();
+        app.first_render().unwrap();
+        let quiet_at = Instant::now();
+        let end = quiet_at + SETTLE;
+        assert_eq!(app.quiet_deadline(quiet_at, end), quiet_at);
+        // A progress bar that runs for the length of a song.
+        app.animator
+            .apply(&MountItem::Animation(AnimationOp::CreateValue {
+                node: 1,
+                value: 0.0,
+            }));
+        app.animator
+            .apply(&MountItem::Animation(AnimationOp::Start {
+                node: 1,
+                animation: 1,
+                driver: Driver::Timing {
+                    to: 1.0,
+                    duration_ms: 240_000.0,
+                    easing: Easing::Linear,
+                    delay_ms: 0.0,
+                    frame_rate: None,
+                },
+            }));
+        app.animator.tick(&mut app.screen);
+        let frame = app.animator.next_frame().unwrap();
+        assert!(frame > quiet_at);
+        assert_eq!(app.quiet_deadline(quiet_at, end), frame.min(end));
+        assert_eq!(app.quiet_deadline(quiet_at, quiet_at), quiet_at);
+
+        // Both ways of settling still respect their limits and leave the
+        // animation running for the next step.
+        let limit = QUIET + FRAME * 2;
+        let started = Instant::now();
+        assert!(!app.idle_on_system_clock(limit));
+        assert!(started.elapsed() >= limit);
+        let started = Instant::now();
+        assert!(!app.quiet(QUIET, limit));
+        assert!(started.elapsed() >= limit);
+        assert!(app.animator.finishing());
     }
 
     #[test]
