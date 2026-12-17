@@ -214,7 +214,7 @@ pub struct Screen {
     /// The screen colors asked for (`pick_screen_color`), to answer.
     screen_colors: Vec<u32>,
     /// The requests on local paths that reached the platform
-    /// (`pick_paths`, `open_path`, ...), in order.
+    /// (`FileDialog`, `open_path`, ...), in order.
     file_requests: Vec<nsh_core::file_dialog::FileRequest>,
     /// Those to answer.
     file_answers: Vec<(u32, nsh_core::file_dialog::FileRequest)>,
@@ -2395,7 +2395,7 @@ impl Screen {
     }
 
     /// The requests on local paths that reached the platform, in order
-    /// (`pick_paths`, `pick_save_path`, `open_path`, `reveal_path`,
+    /// (`FileDialog`, `open_path`, `reveal_path`,
     /// `move_to_trash`; only once the environment has
     /// [`nsh_core::platform::Environment::file_requests`]).
     pub fn file_requests(&self) -> &[nsh_core::file_dialog::FileRequest] {

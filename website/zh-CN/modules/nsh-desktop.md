@@ -652,15 +652,67 @@ Application.on("openText", ({ text, subject }) => compose(text, subject));
 Rust 代码 await `nsh_core::prelude` 的 `next_open_text()`，得到带 `text` 和 `subject` 的 `SharedText`。文本是其他应用的输入：
 按纯文本处理，不要当作标记或命令。
 
-### 本地文件
+### FileDialog
 
-`openPath(path)` 用默认应用打开本地文件或文件夹，`revealPath(path)` 在文件管理器（Finder、文件资源管理器、桌面的文件管理器）中选中显示它，`moveToTrash(path)` 把它移到废纸篓（Windows 上为回收站），`pickSavePath(options)` 显示系统的保存对话框，返回用户选择的绝对路径，取消时为 `null`。它们从 `nsh/desktop` 导入；Rust 代码对应 `nsh_core::prelude` 的 `open_path`、`reveal_path`、`move_to_trash` 和 `pick_save_path`。
+`FileDialog` 显示桌面端原生的打开和保存文件/文件夹对话框（macOS 上的 `NSOpenPanel` / `NSSavePanel`、Windows 上的 `IFileOpenDialog` / `IFileSaveDialog`、Linux 上的 `GtkFileDialog` / XDG FileChooser portal），返回用户选择的本地绝对路径。对话框本身不会读取或创建文件，拿到路径后用 `fs/promises` 读写即可。Rust 代码使用 `file_dialog()`（`nsh_core::prelude::FileDialog`）。
+
+```ts
+const FileDialog: {
+  openFile(options?: OpenFileOptions): Promise<string | null>;
+  openFiles(options?: OpenFileOptions): Promise<string[]>;
+  openFolder(options?: OpenFolderOptions): Promise<string | null>;
+  openFolders(options?: OpenFolderOptions): Promise<string[]>;
+  saveFile(options?: SaveFileOptions): Promise<string | null>;
+};
+
+interface FileFilter {
+  name: string;
+  extensions: string[];
+}
+
+interface OpenFileOptions {
+  title?: string;
+  buttonLabel?: string;
+  directory?: string;
+  filters?: FileFilter[];
+}
+
+interface OpenFolderOptions {
+  title?: string;
+  buttonLabel?: string;
+  directory?: string;
+}
+
+interface SaveFileOptions {
+  title?: string;
+  buttonLabel?: string;
+  directory?: string;
+  fileName?: string;
+  filters?: FileFilter[];
+}
+```
+
+单选对话框（`openFile`、`openFolder`、`saveFile`）在用户取消时返回 `null`；多选对话框（`openFiles`、`openFolders`）取消时返回 `[]`。
+
+本次运行期间，`fs/promises` 会自动获得用户明确选定路径的最小权限（仍受宿主收窄后的权限上限约束）：
+
+- `openFile` / `openFiles`：获得所选文件精确路径的读权限。
+- `openFolder` / `openFolders`：获得所选文件夹及其下全部子路径的读权限；写入仍需 `capabilities.fs.write`。
+- `saveFile`：获得用户明确选定的目标文件精确路径的写权限与读权限（因此无需声明宽泛的 `capabilities.fs.write`，即可直接 `writeFile` 和 `revealPath`）；同级其他文件仍不可访问，所以“先在旁边写 `name.tmp` 再改名”的保存方式会因临时文件被拒绝：直接写入选定的路径，或在需要原子保存时为该文件夹声明 `capabilities.fs.write`。
 
 ```tsx
-import { openPath, pickSavePath, revealPath } from "nsh/desktop";
-import { writeFile } from "fs/promises";
+import { FileDialog, revealPath } from "nsh/desktop";
+import { readdir, writeFile } from "fs/promises";
 
-const path = await pickSavePath({
+const workspace = await FileDialog.openFolder({
+  title: "打开工作区",
+  buttonLabel: "打开",
+});
+if (workspace) {
+  const entries = await readdir(workspace);
+}
+
+const path = await FileDialog.saveFile({
   fileName: "Report.md",
   filters: [{ name: "Markdown", extensions: ["md"] }],
 });
@@ -670,15 +722,13 @@ if (path) {
 }
 ```
 
-`openPath` 和 `revealPath` 接受 `capabilities.fs.read` 授权的绝对路径，或用户选择、粘贴、拖入的文件，否则以 `ERR_ACCESS_DENIED` 拒绝。`pickSavePath` 需要 `"picker": true`。保存对话框不会创建文件，用 `fs/promises` 写入仍需 `capabilities.fs.write` 覆盖该路径。`openUrl` 不打开 `file:` URL，请用 `openPath`。用 `openPath` 打开程序、脚本或应用包会运行它，和在文件管理器中双击一样，因此 `fs.read` 只授权给应用确实要从中打开文件的文件夹。`moveToTrash` 会移除该项，因此需要 `capabilities.fs.write` 覆盖该绝对路径（用户选择的文件只可读，不算）。系统告知去向时（macOS）返回新路径，否则返回 `null`；符号链接移动的是链接本身，而不是它指向的内容。四者在 iOS、Android 和 Web 上都以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` 拒绝。
+当应用声明了 `capabilities` 时，以上五个方法都需要 `"picker": true`（否则以 `ERR_ACCESS_DENIED` reject）；在 iOS、Android 和 Web 上以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` reject；`directory` 为相对路径时以 `TypeError` reject；过滤器没有扩展名时以 `RangeError` reject。需要跨平台（含移动端与 Web）选取相册图片或上传附件时，请使用 `nsh` 中的 [`Picker`](./nsh.md#picker)。
 
-| `pickSavePath` 选项 | 说明 |
-| --- | --- |
-| `fileName` | 建议的文件名（`"Untitled.md"`）。 |
-| `filters` | 文件可用的类型分组 `{ name, extensions }`，默认选第一个。 |
-| `title` | 对话框标题。 |
-| `buttonLabel` | 确认按钮的文字（`"Export"`）。 |
-| `directory` | 对话框打开时所在的绝对路径文件夹。 |
+### 本地文件
+
+`openPath(path)` 用默认应用打开本地文件或文件夹，`revealPath(path)` 在文件管理器（Finder、文件资源管理器、桌面的文件管理器）中选中显示它，`moveToTrash(path)` 把它移到废纸篓（Windows 上为回收站）。它们从 `nsh/desktop` 导入；Rust 代码对应 `nsh_core::prelude` 的 `open_path`、`reveal_path` 和 `move_to_trash`。
+
+`openPath` 和 `revealPath` 接受 `capabilities.fs.read` 授权的绝对路径，或用户选择、保存、粘贴、拖入的路径，否则以 `ERR_ACCESS_DENIED` 拒绝。`openUrl` 不打开 `file:` URL，请用 `openPath`。用 `openPath` 打开程序、脚本或应用包会运行它，和在文件管理器中双击一样，因此 `fs.read` 只授权给应用确实要从中打开文件的文件夹。`moveToTrash` 会移除该项，因此需要 `capabilities.fs.write` 覆盖该绝对路径（或在 `FileDialog.saveFile` 中选定的路径）。系统告知去向时（macOS）返回新路径，否则返回 `null`；符号链接移动的是链接本身，而不是它指向的内容。三者在 iOS、Android 和 Web 上都以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` 拒绝。
 
 ### 单实例
 

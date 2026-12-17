@@ -618,7 +618,7 @@ Headless runs play the platform's part NSH's protocol defines, and refuse what o
   `Headless::on_screen_color(color)`: then `Command::PickScreenColor` is answered with `onScreenColor`, that color (or
   none, a cancel);
 - the platform has no file dialogs, file manager or trash (`Environment::file_requests` false: every request fails
-  at once) until a Rust test calls `Headless::on_pick_paths(paths)` or `Headless::on_pick_save_path(path)`: then each
+  at once) until a Rust test calls `Headless::on_open_dialog(paths)` or `Headless::on_save_dialog(path)`: then each
   `Command::FileRequest` is recorded (`Screen::file_requests`), never carried out, and answered with `onFileRequest`:
   the open dialog with those paths,
   the save dialog with that path (none, a cancel), opening, revealing and trashing with success;

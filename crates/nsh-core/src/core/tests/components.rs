@@ -1,4 +1,3 @@
-
 use serde_json::json;
 
 use super::*;
@@ -8049,17 +8048,12 @@ fn PathActions() -> impl IntoElement {
     view()
         .child(text(move || format!("paths {}", shown.get())))
         .child(view().h(px(10.0)).on_press(move |_: &()| {
-            let picked = pick_paths(
-                crate::file_dialog::OpenDialog::files()
-                    .multiple(true)
-                    .filter(crate::file_dialog::FileFilter::new(
-                        "Markdown",
-                        [".MD", "markdown"],
-                    )),
-            );
+            let picked = file_dialog()
+                .filter(FileFilter::new("Markdown", [".MD", "markdown"]))
+                .open_files();
             spawn(async move {
                 let picked = picked.await;
-                let paths = picked.as_ref().ok().cloned().flatten().unwrap_or_default();
+                let paths = picked.as_ref().ok().cloned().unwrap_or_default();
                 let trashed = match paths.first() {
                     Some(first) => Some(move_to_trash(first.clone()).await),
                     None => None,
@@ -8100,7 +8094,7 @@ fn file_requests(items: Vec<MountItem>) -> Vec<(u32, crate::file_dialog::FileReq
 
 #[test]
 fn the_platform_answers_file_requests() {
-    use crate::file_dialog::{FileFilter, FileRequest, OpenDialog};
+    use crate::file_dialog::{FileDialog, FileFilter, FileRequest, OpenDialogKind};
     let mut c = core();
     c.set_environment(crate::element::Environment {
         file_requests: true,
@@ -8108,9 +8102,9 @@ fn the_platform_answers_file_requests() {
     });
     let requests = file_requests(press_path_actions(&mut c));
     // The dialog gets the extensions as it takes them.
-    let expected = OpenDialog::files()
-        .multiple(true)
-        .filter(FileFilter::new("Markdown", ["md", "markdown"]));
+    let expected = FileDialog::new()
+        .filter(FileFilter::new("Markdown", ["md", "markdown"]))
+        .into_open_dialog(OpenDialogKind::Files, true);
     assert_eq!(requests.len(), 1);
     let (pick, request) = requests.into_iter().next().unwrap();
     assert_eq!(request, FileRequest::OpenDialog(expected));
@@ -8140,7 +8134,7 @@ fn the_platform_answers_file_requests() {
     assert_eq!(
         shown.last().unwrap(),
         &format!(
-            r#"paths Ok(Some({picked:?})) Some(Err("no trash on this volume")) Err("`notes.md` is not an absolute path")"#
+            r#"paths Ok({picked:?}) Some(Err("no trash on this volume")) Err("`notes.md` is not an absolute path")"#
         )
     );
 }
@@ -8171,7 +8165,7 @@ fn a_cancelled_dialog_is_no_error() {
     let shown = run_until(&mut c, |s| s.iter().any(|t| t.starts_with("paths O")));
     assert_eq!(
         shown.last().unwrap(),
-        r#"paths Ok(None) None Err("`notes.md` is not an absolute path")"#
+        r#"paths Ok([]) None Err("`notes.md` is not an absolute path")"#
     );
 }
 
