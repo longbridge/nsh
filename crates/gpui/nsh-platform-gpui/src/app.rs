@@ -1401,6 +1401,14 @@ pub fn run_app(source: AppSource, options: AppOptions) -> std::process::ExitCode
                     }
                 }
                 Err(err) => {
+                    // GPUI opens none where nobody could see it, off the
+                    // screen neither: "headless" in its words.
+                    #[cfg(windows)]
+                    if cx.graphical_environment().is_none() {
+                        log::error!(
+                            "GPUI needs a desktop, which this session (a service's, an SSH login's) has not: sign in and run it there"
+                        );
+                    }
                     log::error!("cannot open a window: {err}");
                     ok.set(false);
                     cx.quit();
