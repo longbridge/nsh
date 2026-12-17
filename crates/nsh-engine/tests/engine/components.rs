@@ -259,6 +259,7 @@ fn editor_prop_changes_do_not_write_signals_in_effects() {
     let (_engine, rx) = start(
         r#"import { mount, signal, Text, View } from "nsh";
 import { Editor } from "nsh/base";
+console.log("editor props app starts");
 const value = signal("one");
 mount(() => (
   <View>
@@ -274,7 +275,11 @@ setTimeout(() => value.set("two"), 0);
     let batches = until(&rx, |b| shows(b, "Replaced"));
     assert!(batches.iter().any(|b| shows(b, "Replaced")));
     assert!(!crate::logs::lines_containing("editor matches 1").is_empty());
-    let warned = crate::logs::lines_containing("a signal was written in");
+    // Only this engine's lines: the capture is shared by the whole binary.
+    let warned = crate::logs::lines_containing_on_thread_of(
+        "editor props app starts",
+        "a signal was written in",
+    );
     assert!(warned.is_empty(), "{warned:?}");
 }
 
