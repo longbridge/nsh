@@ -430,7 +430,7 @@ nsh publish [ENTRY] --key <KEY.secret> --cert <CERT> [-o <OUT>] [--id <ID>] [--a
 ```
 
 以 release 模式构建应用并签名为一个包。元数据来自 `nsh.json`，可被参数覆盖。
-按 Rust nshm 的 [API 记录](./nshm.md#recording-its-api)，包要求的 nshm 版本缺少它用到的内容时，发布失败（[签名包](./signed-packages.md)）。
+按 Rust nshm 的 [API 记录](./nshm.md#recording-its-api)，包要求的 nshm 版本缺少它用到的内容时，发布失败（[签名包](./signed-packages.md#native-code-a-package-needs)）。
 
 加 `--extension` 时构建的是宿主应用的[扩展包](./extensions.md)：入口的默认导出就是宿主应用用自己的 API 调用的 `activate`。
 
