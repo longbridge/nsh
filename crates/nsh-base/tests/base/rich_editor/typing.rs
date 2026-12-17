@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use nsh_base::rich_editor::state::TextSelection;
+use nsh_base::rich_editor::state::{TextSelection, TransactionOrigin};
 
 use super::*;
 
@@ -947,6 +947,38 @@ fn on_macos_typing_after_a_caret_the_app_placed_follows_the_caret() {
     see(&mut app, "Sel 8-8");
     app.type_text("id:editor", "Z").unwrap();
     see(&mut app, &doc("Cloud协作Z"));
+    see(&mut app, "Sel 9-9");
+}
+
+/// On macOS a collaborator's edit before the caret sets the sink to the new
+/// text before it ("one "), and AppKit may type the next keys into the text
+/// it held before ("") without taking that value. Each key's caret comes a
+/// turn before its text and reads as a move back in the value set ("t|" is
+/// offset 1, inside "one "): it waits for the text, which types the key at
+/// the editor's caret. Followed at once, the caret would step back into
+/// "one" and the rest of the keys would land there ("onwo e tThe", #6450).
+#[test]
+fn on_macos_typing_after_a_remote_edit_before_the_caret_stays_at_the_caret() {
+    let made = session(paragraphs(&["The"]));
+    let app_session = made.clone();
+    let mut app = start_session(move || made.clone(), Os::MacOs, true, Idiom::Desktop);
+    focus(&mut app);
+    see(&mut app, "Sel 1-1");
+    assert_eq!(sink(&app).as_deref(), Some(""));
+    // A collaborator inserts "one " at the caret.
+    let state = app_session.state();
+    let mut tr = state.tr();
+    tr.insert_text("one ", None, None);
+    tr.set_origin(TransactionOrigin::Remote("peer".into()));
+    app_session.dispatch(tr).unwrap();
+    see(&mut app, &doc("one The"));
+    see(&mut app, "Sel 5-5");
+    // AppKit keeps typing into the text it held, reporting each key's caret
+    // a turn before its text.
+    for (i, typed) in ["t", "tw", "two", "two "].iter().enumerate() {
+        sink_caret_then_later_text(&mut app, i as u32 + 1, typed);
+    }
+    see(&mut app, &doc("one two The"));
     see(&mut app, "Sel 9-9");
 }
 
