@@ -137,6 +137,7 @@ jobs:
           run crates/nsh-testing/tests/testing/input-target/gpui/Editor.test.tsx
           run crates/nsh-testing/tests/testing/input-target/gpui/Input.test.tsx
           run crates/nsh-testing/tests/testing/input-target/gpui/Dialog.test.tsx
+          run crates/nsh-testing/tests/testing/input-target/gpui/Press.test.tsx
 
   check:
     needs: changed
