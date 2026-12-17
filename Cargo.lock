@@ -8280,6 +8280,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "web-by-name-fixture"
+version = "0.10.0"
+dependencies = [
+ "nsh-core",
+]
+
+[[package]]
 name = "web-gpu-view-fixture"
 version = "0.10.0"
 dependencies = [
