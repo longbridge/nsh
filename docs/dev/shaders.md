@@ -282,8 +282,7 @@ translates the validated module with naga's GLSL back end to GLSL ES 3.00 once p
 and fragment shaders and the names of the built-ins' and uniforms' uniform blocks (bound to 0 and 1). Bounds checks
 are `Restrict`, so out-of-range indices read in range as they do under wgpu. `nsh-platform-web/src/shader.rs`
 encodes the layer for `nsh.js`'s `op_sh` as JSON: the program's key (its hash), both shaders, the block names, the
-words, the slots as `[word, kind]`, `animated` and `paused`. For changes confined to constant words,
-`encode::ShaderLayers` sends only the changed offsets and bits. The DOM view keeps its live buffer, clock and pictures.
+words, the slots as `[word, kind]`, `animated` and `paused`.
 
 `nsh.js` draws every shader view with one shared WebGL 2 context (`shaderGl`, on an `OffscreenCanvas` where there is
 one), since a page gets few contexts: programs are cached by key (`shaderProgram`), each view renders into the top-left
@@ -295,6 +294,9 @@ first among the view's children and inherits its `border-radius`. The shared can
 drew once they have needed less for a second (`fitSharedCanvas`). `shaderFrame` runs on `requestAnimationFrame` for
 views that are connected, in sight (an `IntersectionObserver`) and dirty or running, one callback at a time
 (`shaderFrameQueued`); animated values arrive as `op_a`'s `canvas:N` props and are written by `shaderSlot`.
+
+When only constant uniforms change, `encode::ShaderLayers` sends the changed word offsets and bits in one
+`sh` item. The DOM view updates its live buffer in place and keeps its clock, animated slots and pictures.
 
 ## Effects, transitions and pictures
 
