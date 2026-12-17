@@ -333,6 +333,8 @@ pub(crate) struct InputState {
     /// The runs last given a fallback face (`crate::text::fallback_faces`):
     /// characters the field's font has no glyph for (#6452).
     fallback_faces: RefCell<Vec<(u32, u32, String)>>,
+    /// The UTF-16 length of the text `fallback_faces` was applied to.
+    fallback_len: Cell<u32>,
     /// The placeholder, laid out, with its measured height (points).
     placeholder: RefCell<Option<(IDWriteTextLayout, f32)>>,
     /// What RichEdit drew last (in the content box's points), reused across
@@ -465,6 +467,7 @@ impl InputState {
                 applied_lcid: Cell::new(None),
                 pending_inserted: Cell::new(None),
                 fallback_faces: RefCell::new(Vec::new()),
+                fallback_len: Cell::new(0),
                 placeholder: RefCell::new(None),
                 drawn: RefCell::new(None),
                 accessible_utf16: RefCell::new(AccessibleUtf16Cache::Empty),
@@ -1154,11 +1157,14 @@ impl InputState {
                 &locale,
             )
         };
+        let len = text.len() as u32;
         let mut applied = self.fallback_faces.borrow_mut();
-        if *applied == runs {
+        // Same runs over a longer or shorter text still need the reset:
+        // a character typed after a fallback run takes that run's face.
+        let same_len = self.fallback_len.replace(len) == len;
+        if *applied == runs && same_len {
             return;
         }
-        let len = text.len() as u32;
         self.with_editor(|e| {
             // Typed text takes the face before it: start from the field's.
             if !applied.is_empty() {
