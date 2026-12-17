@@ -349,7 +349,7 @@ impl ShaderState {
                         log::debug!(
                             "shader: cannot open a shared frame ({e}); reading frames back"
                         );
-                        UNSHARED.with(|u| u.borrow_mut().push((self.surface.clone(), id)));
+                        queue_unshared(&self.surface, id);
                         // The switch happens before the next frame: ask for it.
                         if let Some(surface) = self.surface.upgrade() {
                             surface.invalidate();
@@ -460,6 +460,17 @@ thread_local! {
     /// Shader views whose animated uniforms changed while they were not
     /// rendering ([`set_args`]).
     static PENDING: RefCell<Vec<NshView>> = RefCell::default();
+}
+
+fn queue_unshared(surface: &Weak<Surface>, id: NodeId) {
+    UNSHARED.with(|u| {
+        let mut u = u.borrow_mut();
+        if !u.iter().any(|(existing_surface, existing_id)| {
+            *existing_id == id && existing_surface.ptr_eq(surface)
+        }) {
+            u.push((surface.clone(), id));
+        }
+    });
 }
 
 pub(crate) fn clear_thread_cache() {
@@ -2750,6 +2761,73 @@ mod tests {
             frame_change,
             nsh_engine::shader::SizeChange::Unchanged,
             "shader::frame must keep sizing at window 7's scale ({target_scale})"
+        );
+    }
+
+    #[test]
+    fn unshared_shader_in_app_window_switches_to_readback_on_window_frame() {
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let hwnd9 = crate::app_window::tests::open_test_window(surface, 9, None);
+        // SAFETY: show our test window without stealing focus.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                hwnd9,
+                windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE,
+            );
+        }
+        let id: NodeId = 90;
+        {
+            let mut m = surface.mounter.borrow_mut();
+            for item in [
+                nsh_core::MountItem::Create {
+                    id,
+                    kind: ViewKind::View,
+                },
+                nsh_core::MountItem::Insert {
+                    parent: 9,
+                    child: id,
+                    before: None,
+                },
+                nsh_core::MountItem::Frame {
+                    id,
+                    frame: crate::geom::rect(10.0, 10.0, 40.0, 30.0),
+                },
+            ] {
+                m.apply(surface, &item);
+            }
+        }
+        let view = surface.view(id).expect("mounted shader view");
+        set(surface, &view, Some(layer(ShaderRole::Transition)));
+        {
+            let mut s = view.state_mut();
+            let shader = s.shader.as_mut().expect("the view's shader state");
+            let shown = shader.view.frame().serial;
+            shader.start = Some((shown + 1, Pixels::default()));
+            assert!(!shader.starting());
+        }
+
+        UNSHARED.with(|u| u.borrow_mut().push((Rc::downgrade(surface), id)));
+        crate::app_window::tests::paint_test_window(surface, 9, (120, 80));
+
+        let switched = view
+            .state()
+            .shader
+            .as_ref()
+            .is_some_and(ShaderState::starting);
+        UNSHARED.with(|u| u.borrow_mut().clear());
+        crate::app_window::close_all(surface);
+        // SAFETY: destroying the test app host window.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd());
+        }
+
+        assert!(
+            switched,
+            "window_frame must reveal an unshared shader view into read-back without a resize"
         );
     }
 

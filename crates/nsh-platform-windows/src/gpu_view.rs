@@ -337,6 +337,17 @@ fn frame(surface: &Rc<Surface>) -> bool {
         .is_some_and(GpuViews::wants_frame)
 }
 
+fn queue_unshared(surface: &Weak<Surface>, id: NodeId) {
+    UNSHARED.with(|u| {
+        let mut u = u.borrow_mut();
+        if !u.iter().any(|(existing_surface, existing_id)| {
+            *existing_id == id && existing_surface.ptr_eq(surface)
+        }) {
+            u.push((surface.clone(), id));
+        }
+    });
+}
+
 /// Before every frame of a window: sends the views whose shared texture
 /// could not be opened back to reading their frames back, and starts the
 /// views that came into sight.
@@ -346,7 +357,7 @@ pub(crate) fn reveal() {
             continue;
         };
         let Ok(mut gpu) = surface.gpu.try_borrow_mut() else {
-            UNSHARED.with(|u| u.borrow_mut().push((Rc::downgrade(&surface), id)));
+            queue_unshared(&Rc::downgrade(&surface), id);
             continue;
         };
         if let Some(views) = gpu.views.as_mut() {
@@ -393,7 +404,7 @@ impl GpuState {
                 Ok(bitmap) => return Some(bitmap),
                 Err(e) => {
                     log::debug!("GPU view: cannot open a shared frame ({e}); reading frames back");
-                    UNSHARED.with(|u| u.borrow_mut().push((self.surface.clone(), id)));
+                    queue_unshared(&self.surface, id);
                     // The switch happens before the next frame: ask for it.
                     surface.invalidate();
                     return None;
@@ -687,6 +698,133 @@ mod tests {
             after_scale,
             Some(next_expected),
             "scale_changed must re-render the GPU view at window 7's new scale ({next_scale})"
+        );
+    }
+
+    #[test]
+    fn unshared_gpu_view_in_app_window_switches_to_readback_on_window_frame() {
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        if !surface.wait_for_shader_renderer() {
+            // SAFETY: destroying the test app host window.
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd());
+            }
+            eprintln!("gpu_view: no GPU, skipped");
+            return;
+        }
+        let hwnd8 = crate::app_window::tests::open_test_window(surface, 8, None);
+        // SAFETY: show our test window without stealing focus so `in_sight_on` is true.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                hwnd8,
+                windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE,
+            );
+        }
+        let win8 = crate::app_window::root_view(surface, 8).expect("app window 8");
+        win8.state_mut().frame = crate::geom::rect(0.0, 0.0, 120.0, 80.0);
+
+        let id: NodeId = 80;
+        apply(
+            surface,
+            &[
+                MountItem::Create {
+                    id,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: 8,
+                    child: id,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id,
+                    frame: crate::geom::rect(10.0, 10.0, 40.0, 30.0),
+                },
+                MountItem::GpuView {
+                    id,
+                    source: Some(nsh_gpu::renderer_source(|| Red)),
+                },
+            ],
+        );
+
+        let started = Instant::now();
+        let mut t = 1.0;
+        let has_shared = loop {
+            surface.step_frame_clients_at(t);
+            t += 1.0 / 60.0;
+            ready(surface);
+            let shared = surface
+                .gpu
+                .borrow()
+                .views
+                .as_ref()
+                .and_then(|v| v.surface(id))
+                .is_some();
+            if shared {
+                break true;
+            }
+            if started.elapsed() > Duration::from_secs(5) {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        if !has_shared {
+            clear(surface);
+            crate::app_window::close_all(surface);
+            // SAFETY: destroying the test app host window.
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd());
+            }
+            eprintln!("gpu_view: no shared texture on this adapter, skipped");
+            return;
+        }
+
+        let weak = Rc::downgrade(surface);
+        queue_unshared(&weak, id);
+        queue_unshared(&weak, id);
+        assert_eq!(
+            UNSHARED.with(|u| u.borrow().len()),
+            1,
+            "repeated unshared failures for the same view must not duplicate UNSHARED entries"
+        );
+        crate::app_window::tests::paint_test_window(surface, 8, (120, 80));
+
+        let wait = Instant::now();
+        let readback_pixel = loop {
+            surface.step_frame_clients_at(t);
+            t += 1.0 / 60.0;
+            ready(surface);
+            let px = surface.gpu.borrow().views.as_ref().and_then(|v| {
+                v.with_frame(id, |f| {
+                    (f.width > 0 && f.height > 0 && f.pixels.len() >= 4).then(|| {
+                        let px: [u8; 4] = f.pixels[0..4].try_into().unwrap();
+                        px
+                    })
+                })
+                .flatten()
+            });
+            if px.is_some() || wait.elapsed() > Duration::from_secs(3) {
+                break px;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+
+        UNSHARED.with(|u| u.borrow_mut().clear());
+        clear(surface);
+        crate::app_window::close_all(surface);
+        // SAFETY: destroying the test app host window.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd());
+        }
+
+        assert_eq!(
+            readback_pixel,
+            Some([0, 0, 255, 255]),
+            "window_frame must reveal an unshared GPU view into read-back without a resize"
         );
     }
 }
