@@ -1926,3 +1926,59 @@ fn end_keeps_the_end_while_what_shows_there_is_measured() {
     let batch = c.commit().unwrap();
     assert_eq!(scrolled_from(&batch, 0.0), 0.0, "no scroll once released");
 }
+
+/// A `display: none` subtree left unchanged is not walked again by its
+/// siblings' layouts (`View::hide`, `Core::emit_frames_in`), yet what changes
+/// in it while hidden is laid out when it shows, and it zeroes again.
+#[test]
+fn a_hidden_subtree_keeps_up_with_changes_made_while_hidden() {
+    let mut c = core();
+    views(
+        &mut c,
+        &[
+            (6, ROOT_ID, "h-[10px]"),
+            (4, ROOT_ID, ""),
+            (8, 4, "h-[20px]"),
+            (10, 4, "h-[20px]"),
+            (12, 8, "h-[5px]"),
+        ],
+    );
+    c.commit().unwrap();
+    let frame = |c: &Core<FakeEngine>, id: NodeId| c.nodes[c.key(id).unwrap() as usize].frame;
+    let h = |f: Bounds<Points>| (f.origin.y.0, f.size.height.0);
+    let y = |f: Bounds<Points>| f.origin.y.0;
+
+    apply(&mut c, vec![class_op(4, "hidden")]);
+    c.commit().unwrap();
+    for id in [4, 8, 10, 12] {
+        assert_eq!(frame(&c, id), Bounds::default(), "{id} hidden");
+    }
+    // A sibling changes: the hidden page stays zero.
+    apply(&mut c, vec![class_op(6, "h-[30px]")]);
+    c.commit().unwrap();
+    for id in [4, 8, 10, 12] {
+        assert_eq!(frame(&c, id), Bounds::default(), "{id} after a sibling's change");
+    }
+    // Changes inside it while hidden.
+    views(&mut c, &[(14, 4, "h-[20px]")]);
+    apply(&mut c, vec![class_op(12, "h-[7px]")]);
+    c.commit().unwrap();
+    assert_eq!(frame(&c, 14), Bounds::default());
+    apply(&mut c, vec![class_op(6, "h-[40px]")]);
+    c.commit().unwrap();
+
+    apply(&mut c, vec![class_op(4, "")]);
+    c.commit().unwrap();
+    assert_eq!(y(frame(&c, 4)), 40.0);
+    assert_eq!(h(frame(&c, 4)).1, 60.0);
+    assert_eq!(h(frame(&c, 8)), (0.0, 20.0));
+    assert_eq!(h(frame(&c, 10)), (20.0, 20.0));
+    assert_eq!(h(frame(&c, 14)), (40.0, 20.0));
+    assert_eq!(h(frame(&c, 12)), (0.0, 7.0));
+
+    apply(&mut c, vec![class_op(4, "hidden")]);
+    c.commit().unwrap();
+    for id in [4, 8, 10, 12, 14] {
+        assert_eq!(frame(&c, id), Bounds::default(), "{id} hidden again");
+    }
+}

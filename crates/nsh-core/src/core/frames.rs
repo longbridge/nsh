@@ -99,6 +99,21 @@ impl<M: TextEngine> Core<M> {
         }
         let hidden = hidden || self.layout.displays_none(layout);
         if hidden {
+            // Emitted hidden already, with nothing under it changed since:
+            // its subtree's frames are all zero (a mounted `display: none`
+            // page is not walked by every frame of its siblings).
+            let n = &self.nodes[key as usize];
+            if !self.layout.stale(layout)
+                && n.emitted.is_none()
+                && n.frame == Bounds::default()
+                && n.kind != Kind::Cell
+                && n.rare().follow.is_none()
+                && n.input
+                    .as_ref()
+                    .is_none_or(|i| i.content.is_none_or(|c| c == Bounds::default()))
+            {
+                return;
+            }
             self.layout.emitted(layout);
             self.nodes[key as usize].emitted = None;
             if self.nodes[key as usize].rare().follow.is_some() {

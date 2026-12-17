@@ -260,6 +260,17 @@ impl<M: TextEngine> Core<M> {
         node.culled = true;
         let Some(layout) = node.layout else { return };
         let hidden = hidden || self.layout.displays_none(layout);
+        // Culled hidden already, with nothing under it changed since, as
+        // `Core::emit_frames_in` leaves a hidden made view be.
+        let n = &self.nodes[key as usize];
+        if hidden
+            && !self.layout.stale(layout)
+            && n.emitted.is_none()
+            && n.frame == Bounds::default()
+            && n.kind != Kind::Cell
+        {
+            return;
+        }
         let ratio = self.frame_ratio();
         if !hidden && self.frames_stand(key, layout, origin, ratio) {
             self.nodes[key as usize].emitted = Some((origin, ratio));

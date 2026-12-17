@@ -67,7 +67,7 @@ use taffy::{
     LayoutFlexboxContainer, LayoutGridContainer, LayoutInput, LayoutOutput, LayoutPartialTree,
     NodeId, RequestedAxis, RunMode, Size, SizingMode, Style, TraversePartialTree, TraverseTree,
     compute_block_layout, compute_cached_layout, compute_flexbox_layout, compute_grid_layout,
-    compute_hidden_layout, compute_oof_layout, compute_root_layout,
+    compute_oof_layout, compute_root_layout,
 };
 
 use super::{
@@ -136,6 +136,12 @@ struct LayoutNode<C> {
     /// cache was last cleared, each once: what the layouts above it were
     /// computed from. `None` once there were more than [`MEASURED`] to keep.
     measured: Option<Vec<(LayoutInput, LayoutOutput)>>,
+    /// Laid out hidden (`display: none`, its own or an ancestor's) with
+    /// nothing in its subtree changed since: its layout and its subtree's
+    /// are zero and their caches empty, so a hidden layout again leaves it
+    /// be ([`View::hide`]). Cleared with its cache, by a layout it keeps
+    /// ([`CacheTree::cache_store`]) and by a changed layout.
+    hidden: bool,
 }
 
 /// What the core knows of a node that its style does not say, for a
@@ -181,6 +187,7 @@ impl<C> LayoutNode<C> {
             aligned: Aligned::Edges,
             detached_children: false,
             measured: Some(Vec::new()),
+            hidden: false,
         }
     }
 
@@ -201,6 +208,7 @@ impl<C> LayoutNode<C> {
     /// Clears its cached layouts, and so what they were computed from.
     fn clear_cache(&mut self) {
         self.cache.clear();
+        self.hidden = false;
         // `None` (tracking given up) tracks again; a kept buffer keeps its
         // capacity.
         self.measured.get_or_insert_with(Vec::new).clear();
@@ -935,6 +943,7 @@ impl<C> LayoutTree<C> {
         let n = &mut self.nodes[key(node)];
         if n.unrounded != layout {
             n.unrounded = layout;
+            n.hidden = false;
             self.mark_stale(node);
         }
     }
@@ -1747,6 +1756,28 @@ where
         input
     }
 
+    /// Taffy's `compute_hidden_layout`, which zeroes the layout of `node` and
+    /// of its whole subtree, without walking again what is still zero from
+    /// the last hidden layout: a mounted `display: none` page of thousands of
+    /// views would otherwise be walked by every layout of its siblings.
+    fn hide(&mut self, node: NodeId) -> LayoutOutput {
+        if self.tree.nodes[key(node)].hidden {
+            return LayoutOutput::HIDDEN;
+        }
+        self.cache_clear(node);
+        self.set_unrounded_layout(node, &Layout::with_order(0));
+        for index in 0..self.child_count(node) {
+            let child = self.get_child_id(node, index);
+            // As `compute_child_layout` does for a hidden layout.
+            if !self.tree.nodes[key(child)].hidden {
+                self.tree.nodes[key(child)].last = None;
+            }
+            self.hide(child);
+        }
+        self.tree.nodes[key(node)].hidden = true;
+        LayoutOutput::HIDDEN
+    }
+
     /// What both `compute_child_layout` and `compute_block_child_layout`
     /// run (`TaffyView::compute_child_layout`).
     fn compute_child_layout(
@@ -1758,7 +1789,7 @@ where
         // An ancestor is `display: none`: hidden whatever its own display.
         if inputs.run_mode == RunMode::PerformHiddenLayout {
             self.tree.nodes[key(node)].last = None;
-            return compute_hidden_layout(self, node);
+            return self.hide(node);
         }
         let keyed = self.keyed(node, inputs);
         self.tree.lookups += 1;
@@ -1766,7 +1797,7 @@ where
             view.tree.computed += 1;
             if let Some(grid) = view.tree.grid() {
                 return if view.tree.displays_none(node) {
-                    compute_hidden_layout(view, node)
+                    view.hide(node)
                 } else {
                     terminal_layout::compute(view, node, inputs, grid)
                 };
@@ -1774,7 +1805,7 @@ where
             let display = view.node(node).style.display;
             let has_children = !view.node(node).children.is_empty();
             let mut output = match (display, has_children) {
-                (Display::None, _) => compute_hidden_layout(view, node),
+                (Display::None, _) => view.hide(node),
                 (Display::Block, true) => compute_block_layout(view, node, inputs, block),
                 (Display::FlowRoot, true) => compute_block_layout(view, node, inputs, None),
                 (Display::Flex, true) => compute_flex_layout(view, node, inputs),
@@ -2024,7 +2055,9 @@ where
     }
 
     fn cache_store(&mut self, node: NodeId, input: &LayoutInput, output: LayoutOutput) {
-        self.tree.nodes[key(node)].cache.store(input, output);
+        let n = &mut self.tree.nodes[key(node)];
+        n.cache.store(input, output);
+        n.hidden = false;
     }
 
     fn cache_clear(&mut self, node: NodeId) {
