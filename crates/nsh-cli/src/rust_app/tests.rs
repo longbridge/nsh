@@ -2749,6 +2749,21 @@ fn the_web_runtime_gates_a_set_made_of_parts_part_by_part() {
     ] {
         assert!(lib.contains(&line), "no {line:?} in\n{lib}");
     }
+    // Which part registers each component, for Rust code that makes one
+    // only by name (#6538): a gate of its own, which `nsh package` keeps
+    // only when such a part is split off.
+    assert!(
+        lib.contains(&format!(
+            "{wasm}#[unsafe(no_mangle)]\n{wasm}pub extern \"C\" fn nsh_feature_app_parts() {{\n    \
+             nsh_platform_web::ui_set_parts_on_demand(&[\n        \
+             (\"Button\", \"nsh_ui_set_app_ui__button\"),\n        \
+             (\"DatePicker\", \"nsh_ui_set_app_ui__date_picker\"),\n        \
+             (\"Type\", \"nsh_ui_set_app_ui__type\"),\n    ]);\n}}\n"
+        )),
+        "{lib}"
+    );
+    let web = std::fs::read_to_string(app.workspace.join("web/Cargo.toml")).unwrap();
+    assert!(web.contains("features = [\"app-parts\"]"), "{web}");
     // The whole set's gate and function would link every part.
     assert!(!lib.contains("nsh_ui_set_app_ui,"), "{lib}");
     assert!(!lib.contains("set_app_ui()"), "{lib}");
@@ -2760,6 +2775,10 @@ fn the_web_runtime_gates_a_set_made_of_parts_part_by_part() {
     ui.write_web_lib(&ui.workspace, &described[..1]).unwrap();
     let lib = std::fs::read_to_string(ui.workspace.join("web/lib.rs")).unwrap();
     assert!(!lib.contains("fn set_app_"), "{lib}");
+    // No set made of parts: no table.
+    ui.write_web_lib(&ui.workspace, &described[1..]).unwrap();
+    let none = std::fs::read_to_string(ui.workspace.join("web/lib.rs")).unwrap();
+    assert!(!none.contains("nsh_feature_app_parts"), "{none}");
     assert!(!lib.contains("no_native_module"), "{lib}");
     let _ = std::fs::remove_dir_all(&dir);
 }
