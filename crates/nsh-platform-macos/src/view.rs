@@ -5503,10 +5503,24 @@ impl NshView {
     /// Its content origin, zoom and clip flag for
     /// [`crate::sight::Tree::content`].
     pub(crate) fn sight_content(&self) -> ((f32, f32), f32, bool) {
-        let clips = {
+        let (clips, scale) = {
             let s = self.state();
-            s.clips() || self.has_glass_content() || s.id == ROOT_ID
+            let clips = s.clips() || self.has_glass_content() || s.id == ROOT_ID;
+            (clips, s.content_scale())
         };
+        // A shared element's move shows its children scaled
+        // ([`NshView::scale_content`]): a point `p` of theirs shows at
+        // `k·p + at`, so the view shows them from `-at / k` at zoom `k`.
+        // Their frames stay the ones they are laid out at, for the end of
+        // the move; read against the moving bounds unscaled, what they lay
+        // beyond those bounds would count as clipped away. Never a scroll
+        // view's ([`ViewState::content_scale`]).
+        if let Some((k, at)) = scale
+            && k > 0.0
+            && k.is_finite()
+        {
+            return ((-at.x.0 / k, -at.y.0 / k), k, clips);
+        }
         (
             crate::scroll::bounds_origin(self),
             crate::scroll::zoom(self),

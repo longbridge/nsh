@@ -6,7 +6,7 @@
 //! AppKit views live on the main thread, so this test runs without
 //! libtest's harness, on the process's own. Its arguments pick the cases to
 //! run (`window`, `unhide`, `invisible`, `scaled`, `animated`, `sharp`,
-//! `nested`, `canvas`); none runs all.
+//! `nested`, `canvas`, `shared`); none runs all.
 
 #[cfg(target_os = "macos")]
 fn main() {
@@ -49,6 +49,47 @@ mod macos {
 
     /// The scales [`NestedSharpened`]'s two ancestors take, in order.
     static NESTED: AtomicU8 = AtomicU8::new(0);
+
+    /// How long [`SHARED_SCALE`]'s move lasts (ms).
+    const FLIGHT_MS: f32 = 2400.0;
+
+    /// A tile that opens into a large view as a shared element whose
+    /// content scales with its moving bounds (`sharedResize="scale"`), a
+    /// caption at the large view's bottom: laid out for the large view,
+    /// beyond the moving bounds for most of the move, but scaled into them
+    /// all along.
+    const SHARED_SCALE: &str = r##"
+        import { element, insert, prop } from "nsh:rt";
+        import { mount, signal } from "nsh";
+        const open = signal(false);
+        const card = (large) => {
+            const v = element("view");
+            prop(v, "testID", large ? "photo" : "tile");
+            prop(v, "sharedElement", "photo");
+            prop(v, "sharedResize", "scale");
+            prop(v, "sharedTransition", { type: "linear", duration: FLIGHT_MS });
+            prop(v, "style", {
+                position: "absolute", left: 20, top: 20,
+                width: large ? 320 : 80, height: large ? 160 : 40,
+                justifyContent: "flex-end", backgroundColor: "#2b59c3",
+            });
+            if (large) {
+                const caption = element("text");
+                prop(caption, "testID", "caption");
+                prop(caption, "style", { height: 24, color: "#ffffff" });
+                insert(caption, "Sunrise");
+                insert(v, caption);
+            }
+            return v;
+        };
+        mount(() => {
+            const root = element("view");
+            prop(root, "style", { flex: 1 });
+            insert(root, () => card(open()));
+            setTimeout(() => open.set(true), 600);
+            return root;
+        });
+    "##;
 
     /// A text, in a view the test finds.
     #[component]
@@ -617,6 +658,43 @@ mod macos {
         if runs("canvas") {
             canvas_window(mtm);
         }
+        if runs("shared") {
+            shared_scale_window(mtm);
+        }
+    }
+
+    /// A text laid out beyond a shared element's moving bounds, but scaled
+    /// into them, is drawn from the start of the move: what shows of the
+    /// element's content is read through its scale, not against the
+    /// unscaled bounds.
+    fn shared_scale_window(mtm: MainThreadMarker) {
+        let window = window(mtm);
+        let app = app_view(mtm);
+        let root = app.view();
+        window.setContentView(Some(&root));
+        window.orderFrontRegardless();
+        let code = SHARED_SCALE.replace("FLIGHT_MS", &FLIGHT_MS.to_string());
+        app.load(nsh_platform_macos::Bundle::source(code).into());
+        until("the tile's mount", || find(&root, "tile").is_some());
+        until("the large view's mount", || {
+            find(&root, "caption").is_some()
+        });
+        let opened = Instant::now();
+        let caption = find(&root, "caption").unwrap();
+        // The caption, at 136..160 of the 160 points the content is laid
+        // out for, is in the moving bounds' scaled content from the start;
+        // compared with them unscaled, only after 80% of the move.
+        let early = Duration::from_secs_f32(FLIGHT_MS / 1000.0 * 0.4);
+        while !drawn(&caption) {
+            assert!(
+                opened.elapsed() < early,
+                "the caption was not drawn in the first 40% of the move"
+            );
+            spin(0.02);
+        }
+        app.stop();
+        window.close();
+        println!("draw_on_show: shared: ok");
     }
 
     /// An animated canvas mounted out of any window waits to draw until it
