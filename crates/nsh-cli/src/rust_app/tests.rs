@@ -3863,7 +3863,8 @@ fn a_patched_crates_io_dependency_uses_the_patched_checkout() {
     let error = Nsh::of_with(std::slice::from_ref(&app_crate), &"0".repeat(40))
         .unwrap_err()
         .to_string();
-    assert!(error.contains(rev.as_str()), "{error}");
+    // The message names the pinned revision by its short hash.
+    assert!(error.contains(&rev[..7]), "{error}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -3998,7 +3999,7 @@ fn git_dependencies_use_the_locked_checkout_and_patch_both_sources() {
     let built = "0".repeat(40);
     let error = Nsh::of_with(std::slice::from_ref(&app_crate), &built).unwrap_err();
     let message = error.to_string();
-    assert!(message.contains(resolved_rev), "{message}");
+    assert!(message.contains(&resolved_rev[..7]), "{message}");
     assert!(message.contains(&built), "{message}");
     assert!(matches!(
         Nsh::of_with(std::slice::from_ref(&app_crate), resolved_rev),
