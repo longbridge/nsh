@@ -3978,6 +3978,72 @@ fn git_dependencies_use_the_locked_checkout_and_patch_both_sources() {
 }
 
 #[test]
+fn a_git_pin_mismatch_names_both_versions_and_the_change_that_fixes_it() {
+    let dir = std::env::temp_dir().join(format!("nsh-rust-git-mismatch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let pinned = "24aaed6cad66d4456cbaae5145694dd9c1aafae0";
+    let built = "138a434c038b0d7604eb8eaf82719aeb882629b2";
+    let version = super::VERSION;
+    // The checkout has a version: both sides are named by theirs (#6516),
+    // with the short revision, and the pin moves to this nsh's revision.
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace.package]\nversion = \"0.9.0\"\n",
+    )
+    .unwrap();
+    let message = super::check_checkout_on(&dir, Some(pinned), built, false)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        message,
+        format!(
+            "this app pins nsh 0.9.0 (24aaed6), but this nsh is {version} (138a434); \
+             to build it with this nsh, set its nsh Git dependencies in Cargo.toml to \
+             `rev = \"{built}\"`, or run it with nsh 0.9.0 (24aaed6)"
+        )
+    );
+    // A nightly says so.
+    let message = super::check_checkout_on(&dir, Some(pinned), built, true)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        message.contains(&format!("this nsh is {version} nightly (138a434)")),
+        "{message}"
+    );
+    // This nsh's revision unknown: versions alone are compared, and the
+    // pin moves to its version's release tag.
+    let message = super::check_checkout_on(&dir, Some(pinned), "unknown", false)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        message,
+        format!(
+            "this app pins nsh 0.9.0 (24aaed6), but this nsh is {version}; \
+             to build it with this nsh, set its nsh Git dependencies in Cargo.toml to \
+             `tag = \"v{version}\"`, or run it with nsh 0.9.0 (24aaed6)"
+        )
+    );
+    // A checkout with no version to read: the pinned side falls back to
+    // its short revision.
+    std::fs::remove_file(dir.join("Cargo.toml")).unwrap();
+    let message = super::check_checkout_on(&dir, Some(pinned), built, false)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        message,
+        format!(
+            "this app pins nsh at revision 24aaed6, but this nsh is {version} (138a434); \
+             to build it with this nsh, set its nsh Git dependencies in Cargo.toml to \
+             `rev = \"{built}\"`, or run it with nsh at revision 24aaed6"
+        )
+    );
+    // The same revision is no mismatch.
+    assert!(super::check_checkout_on(&dir, Some(built), built, false).is_ok());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_git_pin_is_checked_by_version_when_a_revision_is_unknown() {
     let dir = std::env::temp_dir().join(format!("nsh-rust-git-version-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
