@@ -581,3 +581,72 @@ P-256 signing, and existing ureq, base64, sha2, zip and plist crates.
 Unit tests verify JWT signatures and claims, request bodies, IPA and package metadata, paging and
 range validation. A real upload requires a macOS machine, an App Store-signed package and an owner's App Store Connect
 team API key; local tests do not prove Apple's signing validation or TestFlight processing.
+
+## Proposal for discussion only — desktop helpers in an nshm
+
+This is a proposed contract for [#6588](https://github.com/longbridge/nsh/issues/6588).
+The CLI does not read these keys today.
+
+A module ships a worker next to a DLL and a directory of locale files.
+The worker looks for them relative to its executable. Registering them
+as assets requires the worker to exist when the crate compiles. Copying
+them after packaging leaves them out of the original archive.
+
+### Who chooses what ships?
+
+The module declares a prebuilt tree for one target in its `Cargo.toml`.
+
+```toml
+[package.metadata.nsh.windows.runtime.worker]
+target = "x86_64-pc-windows-msvc"
+source = "dist/win64"
+```
+
+The app selects it explicitly in `nsh.json` and chooses the destination
+relative to the launcher directory.
+
+```json
+{
+  "windows": {
+    "runtime": [
+      { "module": "nsh-preview", "name": "worker", "destination": "runtime" }
+    ]
+  }
+}
+```
+
+This would copy `dist/win64/worker.exe`, `dist/win64/worker.dll` and
+`dist/win64/locales/en-US.pak` to the same paths beneath `runtime/`.
+The app builds or supplies the files before packaging. The packager
+runs no module commands and downloads no binaries.
+
+### Where would the copy run?
+
+1. Resolve only selected declarations from linked crates for the package
+   target. Reject missing or ambiguous names and target mismatches.
+2. Validate the entire copy plan before writing. Resolve sources inside the
+   declaring crate and destinations inside the staging directory. Reject
+   absolute paths, parent traversal, links, reparse points, special files,
+   case-insensitive collisions and overwrites of app or NSH files.
+3. On Windows, stage after the launcher and assets and before producing
+   installer input, ZIP and updater archives. Every artifact reads from the
+   same staged directory. Keep existing signing steps and sign the staged
+   binaries before generating signed release artifacts.
+4. A Linux implementation would preserve executable permissions and
+   include the same tree in the installed app. macOS needs explicit roles
+   for Helpers, Frameworks and Resources, validation of framework links,
+   and signing nested code before the app. Reject unsupported targets
+   until their packaging and signing rules have tests.
+
+### What would verify the implementation?
+
+Package a fixture with a worker, library and locale. Compare relative
+paths and hashes in the staging directory, ZIP and updater payload,
+then run the installed worker from an unrelated working directory.
+Repeat without the opt-in and confirm all three files are absent.
+Exercise a missing file, wrong architecture, escaping link and colliding
+destinations. Each failure should identify the module and path and leave
+no release artifact.
+
+The first decision is whether the app should select a named module tree
+as above or own the entire source-to-destination mapping itself.
