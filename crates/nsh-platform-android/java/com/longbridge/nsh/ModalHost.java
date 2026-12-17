@@ -658,7 +658,8 @@ final class ModalHost {
     /** Reports the window's size and insets: the content is laid out at them. */
     @SuppressLint("ViewConstructor")
     private final class Container extends ViewGroup {
-        private int[] reported = {0, 0, 0, 0, 0, 0};
+        private int[] reported;
+        private int reportedWidth, reportedHeight;
 
         private final TouchTracker touches;
 
@@ -822,37 +823,23 @@ final class ModalHost {
         }
 
         private void report() {
-            WindowInsets insets = getRootWindowInsets();
-            int top = 0, right = 0, bottom = 0, left = 0;
-            if (insets != null) {
-                if (Build.VERSION.SDK_INT >= 30) {
-                    android.graphics.Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-                    top = bars.top;
-                    right = bars.right;
-                    bottom = bars.bottom;
-                    left = bars.left;
-                } else {
-                    top = insets.getSystemWindowInsetTop();
-                    right = insets.getSystemWindowInsetRight();
-                    bottom = insets.getSystemWindowInsetBottom();
-                    left = insets.getSystemWindowInsetLeft();
-                    // Below Android 11 the keyboard shares the bottom inset with
-                    // the navigation bar: keep only the bar as a safe area.
-                    int navigation = navigationBarHeight();
-                    if (bottom > navigation) bottom = navigation;
-                }
-            }
+            int width = getWidth();
+            if (width == 0) return;
+            int[] edges = SafeInsets.from(getRootWindowInsets(),
+                    Build.VERSION.SDK_INT < 30 ? navigationBarHeight() : Integer.MAX_VALUE);
             int below = statusBar();
-            top = Math.max(0, top - below);
+            edges[0] = SafeInsets.modalTop(edges[0], below);
             // The root keeps the window's whole height: the keyboard is the
             // app's to lay out around, through `env(keyboard-inset-height)`
             // (reported by `keyboardFromModal`). Shrinking here as well would
             // lift everything that already pads for the keyboard a second time.
-            int[] now = {getWidth(), Math.max(0, getHeight() - below), top, right, bottom, left};
-            if (now[0] == 0 || java.util.Arrays.equals(now, reported)) return;
-            reported = now;
+            int height = Math.max(0, getHeight() - below);
+            if (width == reportedWidth && height == reportedHeight && java.util.Arrays.equals(edges, reported)) return;
+            reported = edges;
+            reportedWidth = width;
+            reportedHeight = height;
             float d = mounter.density;
-            mounter.rootSize(id, now[0] / d, now[1] / d, top / d, right / d, bottom / d, left / d);
+            mounter.rootSize(id, width / d, height / d, edges[0] / d, edges[1] / d, edges[2] / d, edges[3] / d);
         }
     }
 }
