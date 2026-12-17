@@ -763,9 +763,15 @@ pub(super) fn check_specifiers(crates: &[AppCrate], sets: &[SetSplit]) -> anyhow
         .chain(
             nsh_core::runtime::registries()
                 .iter()
+                .flat_map(nsh_core::element::Registry::sets)
                 .filter_map(|r| r.specifier()),
         )
-        .chain(crate::own_sets().iter().filter_map(|r| r.specifier()))
+        .chain(
+            crate::own_sets()
+                .iter()
+                .flat_map(nsh_core::element::Registry::sets)
+                .filter_map(|r| r.specifier()),
+        )
         .collect();
     // Each specifier imported so far, with its crate and whether it is
     // one of the crate's submodules.

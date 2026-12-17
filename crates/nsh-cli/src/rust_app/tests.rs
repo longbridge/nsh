@@ -5019,7 +5019,7 @@ fn the_cli_reads_the_description_of_the_app_s_crates() {
             .starts_with("the description of the Rust crates: the description is in format 0")
     );
     // A specifier of nsh's own or of another crate.
-    for nsh in ["nsh/base", "nsh", "nsh/mobile"] {
+    for nsh in ["nsh/base", "nsh/base/plot", "nsh", "nsh/mobile"] {
         let error = read(&text(vec![set(nsh)]), &["charts"]).unwrap_err();
         assert!(
             error.contains(&format!(
