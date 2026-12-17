@@ -672,8 +672,15 @@ pub(crate) fn environment_applied(surface: &Surface) {
     }
     // GTK 4.20+ themes follow this one rather than the above. Setting it
     // makes GTK stop following the portal, which this module does itself.
+    // With no settings portal GTK starts at `unsupported`, never leaves it,
+    // and draws the light theme unless it prefers dark: writing `light` there
+    // only reloads the same theme CSS (~7 ms on the main thread before an
+    // app's first frame). `default` is still written over: GTK would follow
+    // a portal's later answer, which an app that fixes its scheme does not.
     let want = if dark { "dark" } else { "light" };
-    if interface_scheme(&settings).is_some_and(|scheme| scheme != want)
+    let light_already = !dark && !settings.is_gtk_application_prefer_dark_theme();
+    if interface_scheme(&settings)
+        .is_some_and(|scheme| scheme != want && !(light_already && scheme == "unsupported"))
         && let Some(pspec) = settings.find_property(INTERFACE_SCHEME)
         && let Some(class) = glib::EnumClass::with_type(pspec.value_type())
         && let Some(value) = class.to_value_by_nick(want)

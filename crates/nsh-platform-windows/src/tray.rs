@@ -349,16 +349,30 @@ pub(crate) fn readd(hwnd: HWND) {
 }
 
 /// The window moved to a screen of another DPI, or the taskbar's colors
-/// changed: the icon is made again.
+/// changed: the icon is made again (reloading an SVG or smaller source when
+/// the target pixel size changed).
 pub(crate) fn refresh(hwnd: HWND) {
-    ITEM.with(|item| {
-        if let Some(item) = item.borrow_mut().as_mut()
-            && item.hwnd == hwnd
+    let reload = ITEM.with(|item| {
+        let mut item = item.borrow_mut();
+        let item = item.as_mut().filter(|i| i.hwnd == hwnd)?;
+        let (side, _) = icon_size(hwnd);
+        let needs_reload = item.loaded.as_ref().is_some_and(|loaded| {
+            let (w, h) = loaded.frame.size();
+            let current = w.max(h);
+            (loaded.template && current != side) || current < side
+        });
+        if needs_reload
+            && let Some(Some(source)) = item.source.clone()
+            && let Some(surface) = item.surface.upgrade()
         {
-            let (side, _) = icon_size(hwnd);
-            item.repaint(side);
+            return Some((surface, source));
         }
+        item.repaint(side);
+        None
     });
+    if let Some((surface, source)) = reload {
+        load_icon(&surface, hwnd, Some(source));
+    }
 }
 
 /// `hwnd` is being destroyed: its icon goes.

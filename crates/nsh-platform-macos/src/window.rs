@@ -2977,7 +2977,7 @@ define_class!(
             let Some(surface) = Surface::with_key(key) else {
                 return;
             };
-            crate::input::window_deactivated(&surface, id);
+            crate::input::window_resigned_key(&surface, id);
             let Some(blur) = pending_blur(&surface, id) else {
                 return;
             };

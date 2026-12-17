@@ -1100,6 +1100,22 @@ fn a_test_turns_a_mouse_wheel_with_the_keys_it_holds() {
 }
 
 #[test]
+fn a_rust_components_event_handler_runs_in_one_batch() {
+    // #6525: two writes in a `Button`/`Checkbox`/`Toggle` handler ran a
+    // dependent effect twice; a view's listener ran it once.
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/handler-batch");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 1);
+}
+
+#[test]
 fn a_sheet_opened_from_tsx_focuses_its_first_control() {
     let run = TestRun {
         ui_sets: vec![nsh_base::registry()],
@@ -1111,6 +1127,20 @@ fn a_sheet_opened_from_tsx_focuses_its_first_control() {
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
     assert_eq!(results.len(), 12);
+}
+
+#[test]
+fn tree_item_press_reports_presses_with_their_clicks_from_tsx() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/tree-item-press");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 2);
 }
 
 #[test]

@@ -606,7 +606,7 @@ fn paint_batch(batch: &MountBatch, scale: CGFloat, state: &mut State) -> Rasters
                 layout,
                 content: *content,
                 // Its content layer's size: a nowrap line past the box
-                // widens it, and underlines below the descenders lengthen
+                // widens it, and underlines below the box lengthen
                 // it, unless the view clips (not known here: such a
                 // text draws on the main thread, `show` refusing the size).
                 size: CGSize::new(
@@ -1036,7 +1036,7 @@ impl Job<'_> {
             && let Some(tight) = laid.tight_size()
         {
             let (pad_x, pad_y) = super::paint_margins(self.text);
-            // Underlines below the descenders reach past the tight box.
+            // Underlines can reach past the tight box.
             let pad_y = pad_y.max(super::underline_overflow(self.layout) + 2.0);
             let w = (self.content.origin.x.0 as CGFloat + tight.width + pad_x)
                 .min(self.size.width)

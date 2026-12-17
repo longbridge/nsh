@@ -459,6 +459,9 @@ pub(crate) fn command(
                 crate::shell::request(hwnd, request);
             }
             request => {
+                if let WindowRequest::SetBounds(frame) = request {
+                    prepare_growth(surface, &window, frame);
+                }
                 crate::shell::request(hwnd, request);
             }
         },
@@ -539,7 +542,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         swap: RefCell::new(None),
         target_scale: Cell::new(0.0),
         pixels: Cell::new((0, 0)),
-        scale: Cell::new(1.0),
+        scale: Cell::new(surface.scale()),
         prepared_size: Cell::new(None),
         invalid: Cell::new(false),
         painting: Cell::new(false),
@@ -1018,6 +1021,7 @@ fn resize_to(surface: &Rc<Surface>, window: &AppWindow, pixels: (u32, u32)) {
     if scale_changed {
         crate::shader::scale_changed(&window.view);
         crate::gpu_view::scale_changed(surface);
+        surface.scale_changed_in(&window.view, scale);
     }
     if window.reported.replace(Some(size)) != Some(size) {
         surface.control(|c| c.set_root_size(window.id, size, EdgeInsets::default()));
@@ -1063,6 +1067,58 @@ pub(crate) fn prepare_resize(surface: &Rc<Surface>, id: NodeId, mut rect: RECT, 
     window.prepared_size.set(None);
     resize_to(surface, &window, pixels);
     paint(surface, &window);
+    let swap = window.swap.borrow();
+    if swap
+        .as_ref()
+        .is_some_and(|chain| chain.size == pixels && chain.shows_a_frame())
+    {
+        window.prepared_size.set(Some(pixels));
+    }
+}
+
+/// Draws and presents `window` at the size `frame` is about to give it
+/// *before* `SetWindowPos` grows the window (`WindowRequest::SetBounds`): the
+/// swap chain then already holds the big frame while the window is still
+/// small (DWM clips it), so the pixels it reveals on growing are never the
+/// uncovered area past a small frame. Shrinking needs none of this: the old
+/// frame is simply clipped to the smaller window.
+fn prepare_growth(
+    surface: &Rc<Surface>,
+    window: &AppWindow,
+    frame: &nsh_core::desktop::WindowFrame,
+) {
+    if !window.is_opened() || !crate::window::is_paintable(window.hwnd) {
+        return;
+    }
+    // Composed (web view) windows place their own content; leave them be.
+    if window.web.borrow().upgrade().is_some() {
+        return;
+    }
+    let hwnd = window.hwnd;
+    // Maximized / full screen: `set_bounds` restores the window first.
+    // SAFETY: plain query of a live window.
+    if unsafe { IsZoomed(hwnd) }.as_bool() || crate::window::is_full_screen(hwnd) {
+        return;
+    }
+    let Some(mut rect) = crate::window_state::target_visible_rect(hwnd, frame) else {
+        return;
+    };
+    let frameless = crate::window::shell(hwnd).is_none_or(|s| s.attrs().frameless());
+    if !frameless {
+        let (left, top, right, bottom) = crate::window::frame_extents(hwnd);
+        rect.left += left;
+        rect.top += top;
+        rect.right -= right;
+        rect.bottom -= bottom;
+    }
+    let pixels = rect_pixels(rect);
+    let current = window.pixels.get();
+    if pixels == current || pixels.0 < current.0 || pixels.1 < current.1 {
+        return;
+    }
+    window.prepared_size.set(None);
+    resize_to(surface, window, pixels);
+    paint(surface, window);
     let swap = window.swap.borrow();
     if swap
         .as_ref()

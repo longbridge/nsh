@@ -1279,6 +1279,8 @@ mod press_point {
                 view()
                     .w(px(80.0))
                     .h(px(40.0))
+                    // Leaves the field reporting focused.
+                    .focusable(false)
                     .on(EventKind::Press, move |p: &EventPayload| {
                         let EventPayload::Press(e) = p else {
                             report.set("no position".into());

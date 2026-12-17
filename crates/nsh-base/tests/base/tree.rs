@@ -23,7 +23,7 @@ use std::{
     time::Duration,
 };
 
-use nsh_base::{TreeApi, TreeEntry, TreeItem, button, tree};
+use nsh_base::{TreeApi, TreeEntry, TreeItem, TreeItemPress, button, tree};
 use nsh_core::{
     Command, MountItem, NodeId, Size, ViewKind, element::Root, platform::Os, prelude::*,
 };
@@ -63,6 +63,8 @@ struct HarnessProps {
     custom: bool,
     /// Nothing expanded at first (else `src`).
     collapsed: bool,
+    /// `onItemPress` is logged as `press=<id>:<clicks>`.
+    log_presses: bool,
 }
 
 fn props() -> HarnessProps {
@@ -73,6 +75,7 @@ fn props() -> HarnessProps {
         disabled: false,
         custom: false,
         collapsed: false,
+        log_presses: false,
     }
 }
 
@@ -117,6 +120,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     });
     on_key("f10", move |_| expanded.set(Vec::new()));
     let follow = props.follow;
+    let log_presses = props.log_presses;
     let mut el = tree()
         .items(move || items.get())
         .item_class("focus:opacity-50")
@@ -137,6 +141,11 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .on_expand(move |id: &SharedString| push(format!("expand={id}")))
         .on_collapse(move |id: &SharedString| push(format!("collapse={id}")))
         .on_action(move |id: &SharedString| push(format!("action={id}")))
+        .on_item_press(move |e: &TreeItemPress| {
+            if log_presses {
+                push(format!("press={}:{}", e.id, e.clicks));
+            }
+        })
         .component_ref(&r)
         .w(px(300.0))
         .h(px(400.0));
@@ -1430,4 +1439,74 @@ fn swapping_loading_children_while_expanding_and_collapsing_reads_no_disposed_ro
         0,
         "a row read its state after it was disposed"
     );
+}
+
+#[test]
+fn item_press_reports_each_press_of_an_enabled_row_with_its_clicks() {
+    let mut app = start(HarnessProps {
+        items: vec![
+            TreeItem::new("src", "src").child(TreeItem::new("src/lib.rs", "lib.rs")),
+            TreeItem::new("lazy", "lazy").expandable(true),
+            TreeItem::new("old.md", "old.md").disabled(true),
+            TreeItem::new("README.md", "README.md"),
+        ],
+        log_presses: true,
+        ..props()
+    });
+
+    // A press on a leaf: its selection first, then the press, no action.
+    app.press("role:treeitem[lib.rs]").unwrap();
+    app.wait_until("leaf press", Duration::from_secs(5), |s| {
+        s.texts()
+            .contains(&"log:selected=src/lib.rs press=src/lib.rs:1")
+    })
+    .unwrap();
+
+    // Pressing the selected leaf again reports the press, no selection.
+    single_press_pause(&mut app);
+    app.press("role:treeitem[lib.rs]").unwrap();
+    app.wait_until("repress", Duration::from_secs(5), |s| {
+        s.texts()
+            .iter()
+            .any(|t| t.ends_with("press=src/lib.rs:1 press=src/lib.rs:1"))
+    })
+    .unwrap();
+
+    // A double press: the second press has 2 clicks, then `onAction`.
+    single_press_pause(&mut app);
+    app.press("role:treeitem[README.md]").unwrap();
+    app.press("role:treeitem[README.md]").unwrap();
+    app.wait_until("double press", Duration::from_secs(5), |s| {
+        s.texts().iter().any(|t| {
+            t.ends_with("selected=README.md press=README.md:1 press=README.md:2 action=README.md")
+        })
+    })
+    .unwrap();
+
+    // A folder's press comes after its expansion.
+    single_press_pause(&mut app);
+    app.press("role:treeitem[lazy]").unwrap();
+    app.wait_until("folder press", Duration::from_secs(5), |s| {
+        s.texts()
+            .iter()
+            .any(|t| t.ends_with("selected=lazy expanded=src,lazy expand=lazy press=lazy:1"))
+    })
+    .unwrap();
+
+    // The keys never report a press.
+    app.press_key("down").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_until("keys", Duration::from_secs(5), |s| {
+        s.texts()
+            .iter()
+            .any(|t| t.ends_with("press=lazy:1 selected=README.md action=README.md"))
+    })
+    .unwrap();
+
+    // Disabled items and a disabled tree report none.
+    assert!(app.press("role:treeitem[old.md]").is_err());
+    key(&mut app, "f7");
+    assert!(app.press("role:treeitem[README.md]").is_err());
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(log(&app).ends_with("selected=README.md action=README.md"));
 }
