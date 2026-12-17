@@ -332,6 +332,17 @@ impl<M: TextEngine> Core<M> {
     /// in its subtree show is noted for views coming with their keys in
     /// this commit.
     pub(super) fn shared_leaving(&mut self, key: Key) {
+        // A view leaving one already taken out (being released with what
+        // is in it) does not show: what it holds was noted then.
+        let parent = self.nodes[key as usize].parent;
+        if parent != self.root
+            && self
+                .nodes
+                .get(parent as usize)
+                .is_some_and(|p| p.parent == NO_KEY)
+        {
+            return;
+        }
         let taken = self.nodes[key as usize].id;
         let mut pending = vec![key];
         while let Some(k) = pending.pop() {

@@ -7449,6 +7449,14 @@ impl<M: TextEngine> Core<M> {
     /// Frees an expanded element and what it rendered (a slot's node is
     /// JS's: it only leaves the tree).
     pub(super) fn release_expanded(&mut self, e: Expanded) {
+        // While a view carries a shared element key, a view leaves the tree
+        // before what is in it is released, as JS takes a view out before
+        // releasing it: a shared element it takes away is noted with all it
+        // holds (`shared.rs`), and the views in it leave a view that no
+        // longer shows. Otherwise each leaves its parent as it is released.
+        if !self.shared.views.is_empty() {
+            self.take_out_released(&e);
+        }
         match e.part {
             Part::Slot => {
                 // A newer placeholder placed this node since this one did:
@@ -7526,6 +7534,31 @@ impl<M: TextEngine> Core<M> {
             self.release_id(raw);
         }
         self.release_id(e.id);
+    }
+
+    /// Takes the node of `e`, about to be released with what is in it, out
+    /// of its parent ([`Self::release_expanded`]). Not an alias (its node
+    /// is the host's, which stays), nor a fill's node in a holder, which
+    /// leaves it as it is released for the slot's props to follow what is
+    /// left ([`Self::release_id`]).
+    fn take_out_released(&mut self, e: &Expanded) {
+        if !matches!(e.part, Part::Node | Part::Component(_) | Part::VirtualList)
+            || self.is_alias(e.id)
+        {
+            return;
+        }
+        let Ok(key) = self.key(e.id) else { return };
+        let parent = self.nodes[key as usize].parent;
+        if parent == NO_KEY
+            || (!self.components.fill_holders.is_empty()
+                && self
+                    .components
+                    .fill_holders
+                    .contains(&self.nodes[parent as usize].id))
+        {
+            return;
+        }
+        self.unlink(key, false);
     }
 
     /// Frees what a component made (not its host nor its JS children,

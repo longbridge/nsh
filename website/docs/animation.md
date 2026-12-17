@@ -959,8 +959,20 @@ When the two ends differ in content, a card opening into its detail, key them wi
 ```
 
 ```rust tabs
-view().shared_bounds(Some(format!("card-{id}").into()))
+// In the grid
+when(move || open.get() != Some(id), move || {
+    view()
+        .shared_bounds(Some(format!("card-{id}").into()))
+        .rounded(px(18.0))
+        .on_press(move |_: &()| open.set(Some(id)))
+})
+// The detail, made instead of the card
+when(move || open.get() == Some(id), move || {
+    view().shared_bounds(Some(format!("card-{id}").into())).flex_1().rounded(px(6.0))
+})
 ```
+
+In Rust, give each end a `when` of its own, as above: one releases its view as the other makes one. The two branches of one `when(..).otherwise(..)`, and the runs of a `dynamic`, keep a view of the same kind and change it in place, which keeps its state (a scroll position, the text being typed); a view changed in place is one view, not two ends, so it does not move as a shared element.
 
 A plain `sharedElement` moves its corners too: from the radius of the view it came from to its own.
 
