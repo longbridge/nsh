@@ -1537,12 +1537,16 @@ impl Dv {
             dv.bump();
         });
         let dv = self.clone();
+        // The first run always lays the rows out, so the layout effect below
+        // can skip its own first run.
+        let first = std::cell::Cell::new(true);
         effect(move || {
             let old = dv.props.old_value.get();
             let new = dv.props.new_value.get();
             let patch_text = dv.props.patch.get();
             let language = dv.props.language.get();
             let ignore_whitespace = dv.props.ignore_whitespace.get();
+            let first_run = first.replace(false);
             let (model_changed, syntax_changed) = {
                 let mut st = dv.st.borrow_mut();
                 let (model_changed, syntax_changed) = match (old, new, patch_text) {
@@ -1569,13 +1573,15 @@ impl Dv {
                         (model_changed, syntax_changed)
                     }
                 };
-                if model_changed {
+                if model_changed || first_run {
                     st.relayout(&dv.props);
                 }
                 (model_changed, syntax_changed)
             };
-            if model_changed {
+            if model_changed || first_run {
                 dv.bump();
+            }
+            if model_changed {
                 untracked(|| dv.texts_changed());
             } else if syntax_changed {
                 dv.hl_rev.update(|r| *r += 1);
@@ -1588,7 +1594,8 @@ impl Dv {
             }
         });
         let dv = self.clone();
-        // The patch effect above laid the rows out with these props.
+        // The patch effect above laid the rows out with these props on its
+        // first run.
         let first = std::cell::Cell::new(true);
         effect(move || {
             dv.props.layout.get();
