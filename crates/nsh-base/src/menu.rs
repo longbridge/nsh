@@ -77,7 +77,7 @@ const SUBMENU_OPEN_DELAY: Duration = Duration::from_millis(120);
 /// between, as AppKit's menus let it, and reaching the submenu keeps it.
 const SUBMENU_CLOSE_DELAY: Duration = Duration::from_millis(300);
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     /// The finger (its id) whose hold a context menu's trigger took, and
     /// that trigger. A touch reaches every trigger around the finger,
     /// innermost first: the triggers outside the one that took it start no

@@ -34,7 +34,7 @@ pub(crate) fn started_task(work: impl Future<Output = ()> + 'static) -> super::T
     })
 }
 
-thread_local! {
+crate::pooled_thread_local! {
     /// The task start that just ran is a listener's ([`listener_task`]):
     /// set as it returns, read and cleared right after by the core that
     /// ran it ([`take_listens`]), on the same thread in the same call. The

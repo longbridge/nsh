@@ -51,7 +51,7 @@ use crate::rich_editor::{
 
 // --- Calls from JS ---------------------------------------------------------
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     /// How deep the engine thread is in a synchronous call from JS into
     /// the editor's API: hooks are called on the spot only then.
     static IN_CALL: Cell<u32> = const { Cell::new(0) };
@@ -106,7 +106,7 @@ pub(crate) struct Hooks {
 // only `false` hands the key back.
 type KeyAnswer = nsh_core::element::Answer<Result<JsonValue, String>>;
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     static HOOKS: RefCell<HashMap<u64, Hooks>> = RefCell::new(HashMap::new());
 }
 

@@ -167,7 +167,7 @@ pub(crate) fn has_listeners(host: crate::NodeId) -> bool {
     graph().data.listened.contains(&host)
 }
 
-thread_local! {
+crate::pooled_thread_local! {
     /// The graph entered on this thread ([`Runtime::enter`]).
     #[allow(
         clippy::missing_const_for_thread_local,

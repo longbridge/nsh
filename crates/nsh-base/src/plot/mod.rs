@@ -1930,7 +1930,7 @@ struct Drawings {
     observer: std::cell::RefCell<Option<DrawingObserver>>,
 }
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     static DRAWINGS: Drawings = const {
         Drawings {
             next: std::cell::Cell::new(0),
