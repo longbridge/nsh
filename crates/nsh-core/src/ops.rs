@@ -2531,14 +2531,22 @@ pub enum HeaderTitleAlign {
 }
 
 /// How a shared element's content follows its bounds while they move
-/// (`sharedResize`, `View::shared_resize`): its content is laid out once,
-/// for where it is going, and only its bounds move.
+/// (`sharedResize`, `View::shared_resize`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, PropEnum)]
 #[non_exhaustive]
 pub enum SharedResize {
+    /// The content is laid out at both ends, and each view in it moves
+    /// from where it is at one end to where it is at the other with the
+    /// element, on the same curve: an image keeps filling its frame as its
+    /// fit says on every frame of the move. A text keeps the size it has at
+    /// its end (its lines never break anew mid-move) and moves from where
+    /// the other end's layout puts it, by the edge its alignment holds.
+    /// Content that does not fit the bounds at an end (smaller than its
+    /// minimum sizes) shows as the element's `overflow` says.
+    #[default]
+    Layout,
     /// The content keeps the layout it has at its end and is clipped to
     /// the moving bounds; once they settle it shows as its `overflow` says.
-    #[default]
     Clip,
     /// The content is scaled from the size it is laid out at to the
     /// moving bounds, as Compose's `ScaleToBounds` does: evenly, filling

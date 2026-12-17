@@ -3487,6 +3487,7 @@ class Player {
   // Mounting ------------------------------------------------------------
 
   apply(batch) {
+    this.batchCount = (this.batchCount ?? 0) + 1;
     this.measureBatchBaselines(batch);
     // The inputs whose value from JS the batch dropped as stale: a
     // selection JS set with it in the batch is stale too (its offsets are
@@ -4228,7 +4229,17 @@ class Player {
   op_s([, id, css, border, tint, transform, ...corners]) {
     const el = this.view(id);
     if (!el) return;
-    swapClass(el, "_class", this.styleClass(css));
+    const name = this.styleClass(css);
+    // Styled twice in one batch, the second time with a transition (a
+    // shared element's corners, a `sharedBounds` view fading in): the
+    // first style is where the transition starts, so the browser takes it
+    // in before the second replaces it, as it would one batch apart.
+    if (el._styledIn === this.batchCount && name !== el._class && el.isConnected) {
+      const t = CLASSES.rules.get(name)?.style.transitionProperty;
+      if (t && t !== "none") void getComputedStyle(el).opacity;
+    }
+    el._styledIn = this.batchCount;
+    swapClass(el, "_class", name);
     if (el._screen) this.screenFill(el);
     const nextTransform = transform || "";
     if (nextTransform !== (el._transform || "")) {

@@ -1769,7 +1769,35 @@ fn a_shared_element_clips_its_content_to_its_moving_bounds() {
     let mut c = core();
     shared_scene(&mut c);
     c.commit().unwrap();
-    let batch = move_shared(&mut c, Some("photo"));
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 4,
+                child: 8,
+            },
+            Op::Release { id: 8 },
+            Op::Create {
+                id: 10,
+                tag: Tag::View,
+            },
+            style_op(
+                10,
+                &[
+                    ("width", StyleValue::Number(40.0)),
+                    ("height", StyleValue::Number(40.0)),
+                ],
+            ),
+            prop_op(10, Prop::SharedResize(crate::SharedResize::Clip)),
+            prop_op(10, Prop::SharedElement(Some("photo".into()))),
+            Op::Insert {
+                parent: 6,
+                child: 10,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
     // Its content, laid out at its own 40×40, is clipped while it moves,
     // and the core sends nothing more for it.
     assert_eq!(
@@ -1863,7 +1891,7 @@ fn a_shared_resize_alone_is_forgotten_when_reset() {
         &mut c,
         vec![
             prop_op(8, Prop::SharedElement(None)),
-            prop_op(8, Prop::SharedResize(crate::SharedResize::Clip)),
+            prop_op(8, Prop::SharedResize(crate::SharedResize::Layout)),
         ],
     );
     let _ = c.commit();
@@ -2143,24 +2171,10 @@ fn shared_bounds_crossfade_and_take_their_pairs_corners() {
         batch.items[at + 1],
         MountItem::LayoutAnimation(crate::LayoutAnimation { delete: None, .. })
     ));
-    // Both ends are clipped to the moving bounds: the new content laid out
-    // at its 40×40, the old one keeping its own 20×20.
-    assert_eq!(
-        frame_contents(&batch, 10),
-        vec![(
-            crate::SharedResize::Clip,
-            crate::geometry::size(px(40.0), px(40.0)),
-            true
-        )]
-    );
-    assert_eq!(
-        frame_contents(&batch, 8),
-        vec![(
-            crate::SharedResize::Clip,
-            crate::geometry::size(px(20.0), px(20.0)),
-            true
-        )]
-    );
+    // Their content follows the bounds by its layout: nothing is clipped
+    // or scaled.
+    assert!(frame_contents(&batch, 10).is_empty());
+    assert!(frame_contents(&batch, 8).is_empty());
 }
 
 #[test]

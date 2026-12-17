@@ -11776,3 +11776,48 @@ test("mediaSession drives navigator.mediaSession, ignores unsupported actions, a
     else globalThis.MediaMetadata = savedMediaMetadata;
   }
 });
+
+test("a view styled again in its batch with a transition starts it from the style before", () => {
+  const { player } = fakePlayer();
+  const names = new Set();
+  const el = {
+    _animation: {},
+    isConnected: true,
+    style: {},
+    classList: {
+      add: (n) => names.add(n),
+      remove: (n) => names.delete(n),
+      contains: (n) => names.has(n),
+      toggle: (n, on) => (on ? names.add(n) : names.delete(n)),
+    },
+  };
+  player.views = new Map([[1, el]]);
+  CLASSES.rules.set("nsh-t-start", { style: { opacity: "0" } });
+  CLASSES.rules.set("nsh-t-end", { style: { opacity: "1", transitionProperty: "opacity" } });
+  const flushed = [];
+  const saved = globalThis.getComputedStyle;
+  globalThis.getComputedStyle = (v) => {
+    flushed.push([...names].join(" "));
+    return { opacity: v === el && names.has("nsh-t-start") ? "0" : "1" };
+  };
+  try {
+    // The start (no transition) and the end (with one) in one batch: the
+    // browser takes in the start before the end replaces it.
+    player.batchCount = 1;
+    player.op_s([, 1, "nsh-t-start", null, null, null]);
+    player.op_s([, 1, "nsh-t-end", null, null, null]);
+    assert.deepEqual(flushed, ["nsh-t-start"]);
+    assert.equal(names.has("nsh-t-end"), true);
+    // One style a batch: nothing to take in, the browser transitions from
+    // the style it has.
+    player.batchCount = 2;
+    player.op_s([, 1, "nsh-t-start", null, null, null]);
+    player.batchCount = 3;
+    player.op_s([, 1, "nsh-t-end", null, null, null]);
+    assert.deepEqual(flushed, ["nsh-t-start"]);
+  } finally {
+    globalThis.getComputedStyle = saved;
+    CLASSES.rules.delete("nsh-t-start");
+    CLASSES.rules.delete("nsh-t-end");
+  }
+});
