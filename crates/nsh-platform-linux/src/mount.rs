@@ -167,7 +167,7 @@ impl Mounter {
                     if same_parent {
                         parent.queue_draw();
                     } else {
-                        parent.queue_allocate();
+                        parent.queue_place();
                     }
                     if parent_draw_extra != parent.uses_draw_extra() {
                         parent.sync_overflow();
@@ -250,7 +250,7 @@ impl Mounter {
                 if old.size.width.0 != frame.size.width.0
                     || old.size.height.0 != frame.size.height.0
                 {
-                    view.queue_allocate();
+                    view.queue_place();
                     crate::scroll::resized(surface, view);
                 }
                 view.moved();
@@ -523,7 +523,7 @@ impl Mounter {
                 parent.sync_overflow();
                 parent.moved();
             }
-            parent.queue_allocate();
+            parent.queue_place();
             parent.queue_draw();
             if parent.kind() == ViewKind::Stack {
                 crate::navigation::stack_changed(surface, &parent, None);

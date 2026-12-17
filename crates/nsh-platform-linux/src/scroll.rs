@@ -90,7 +90,7 @@ impl ScrollHost for Host<'_> {
 
     fn moved(&self, offset: Point<Points>) {
         self.view.invalidate_culled();
-        self.view.queue_allocate();
+        self.view.queue_place();
         self.view.queue_draw();
         pin_sticky(self.surface, self.view);
         let scrolled =
@@ -117,7 +117,7 @@ impl ScrollHost for Host<'_> {
 
     fn relayout(&self) {
         self.view.invalidate_culled();
-        self.view.queue_allocate();
+        self.view.queue_place();
         self.view.queue_draw();
         pin_sticky(self.surface, self.view);
     }

@@ -312,7 +312,7 @@ fn tick(view: &NshView, now: f64, drawn: bool) -> (Next, bool) {
         view.set_can_target(true);
         if let Some(parent) = view.parent() {
             view.unparent();
-            parent.queue_allocate();
+            crate::view::queue_place(&parent);
             parent.queue_draw();
         }
         return (Next::Done, false);
@@ -322,7 +322,7 @@ fn tick(view: &NshView, now: f64, drawn: bool) -> (Next, bool) {
         view.sync_overflow();
     }
     if step.resized {
-        view.queue_allocate();
+        view.queue_place();
         crate::shader::resized(view);
     }
     // Only request a parent layout pass (`moved`) when the frame or the

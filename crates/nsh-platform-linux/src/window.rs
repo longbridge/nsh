@@ -973,7 +973,7 @@ fn resize(surface: &Surface, view: &NshView, width: f32, height: f32) -> bool {
     }
     let frame = Bounds::new(point(Points(0.0), Points(0.0)), size);
     if std::mem::replace(&mut view.state_mut().frame, frame) != frame {
-        view.queue_allocate();
+        view.queue_place();
     }
     surface.control(|c| c.set_root_size(id, size, EdgeInsets::default()));
     // The primary window's size is the app's `windowSize()`.

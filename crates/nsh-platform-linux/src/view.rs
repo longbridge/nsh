@@ -89,6 +89,11 @@ thread_local! {
     /// How many times views were allocated: a count that moves when GTK
     /// lays views out again ([`allocations`]).
     static ALLOCATIONS: Cell<u64> = const { Cell::new(0) };
+    /// Whether a root's resize callback is running, inside GTK's layout
+    /// ([`NshView::queue_place`]).
+    static DEFERRING: Cell<bool> = const { Cell::new(false) };
+    /// The views resized meanwhile, placed after the root's pass.
+    static DEFERRED: RefCell<Vec<glib::WeakRef<NshView>>> = const { RefCell::new(Vec::new()) };
     /// Active viewport clip stack during `snapshot`.
     static CLIP: RefCell<ClipStack> = RefCell::new(ClipStack::default());
 }
@@ -982,37 +987,9 @@ mod imp {
         }
     }
 
-    impl WidgetImpl for NshView {
-        fn focus(&self, direction: gtk::DirectionType) -> bool {
-            let view = self.obj();
-            if crate::key_focus::skips_subtree(&view) || crate::key_focus::refuses_traversal(&view)
-            {
-                return false;
-            }
-            match crate::native::traverse(&view, direction) {
-                crate::native::Traversal::Default => {}
-                crate::native::Traversal::Within => return self.parent_focus(direction),
-                crate::native::Traversal::Done(moved) => return moved,
-            }
-            crate::key_focus::offer(&view);
-            let moved = self.parent_focus(direction);
-            crate::key_focus::offered(&view);
-            moved
-        }
-
-        fn measure(&self, _orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
-            // The core sizes every view; GTK's own sizing never applies.
-            (0, 0, -1, -1)
-        }
-
-        fn size_allocate(&self, width: i32, height: i32, _baseline: i32) {
-            ALLOCATIONS.set(ALLOCATIONS.get().wrapping_add(1));
-            if self.last_size.replace((width, height)) != (width, height) {
-                self.obj().invalidate_culled();
-            }
-            if let Some(resized) = &*self.resized.borrow() {
-                resized(width as f32, height as f32);
-            }
+    impl NshView {
+        /// Allocates each child at its current frame.
+        pub(in crate::view) fn place_children(&self) {
             let state = self.state.borrow();
             // A zoomed scroll view places each child where its zoomed origin
             // shows (`ScrollState::to_viewport`), scaled by the zoom.
@@ -1096,6 +1073,52 @@ mod imp {
                     -1,
                     Some(t),
                 );
+            }
+        }
+    }
+
+    impl WidgetImpl for NshView {
+        fn focus(&self, direction: gtk::DirectionType) -> bool {
+            let view = self.obj();
+            if crate::key_focus::skips_subtree(&view) || crate::key_focus::refuses_traversal(&view)
+            {
+                return false;
+            }
+            match crate::native::traverse(&view, direction) {
+                crate::native::Traversal::Default => {}
+                crate::native::Traversal::Within => return self.parent_focus(direction),
+                crate::native::Traversal::Done(moved) => return moved,
+            }
+            crate::key_focus::offer(&view);
+            let moved = self.parent_focus(direction);
+            crate::key_focus::offered(&view);
+            moved
+        }
+
+        fn measure(&self, _orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
+            // The core sizes every view; GTK's own sizing never applies.
+            (0, 0, -1, -1)
+        }
+
+        fn size_allocate(&self, width: i32, height: i32, _baseline: i32) {
+            ALLOCATIONS.set(ALLOCATIONS.get().wrapping_add(1));
+            if self.last_size.replace((width, height)) != (width, height) {
+                self.obj().invalidate_culled();
+            }
+            let resizes = self.resized.borrow().is_some();
+            let outer = resizes && DEFERRING.replace(true);
+            if let Some(resized) = &*self.resized.borrow() {
+                // The core lays out in the middle of GTK's layout here: the
+                // views it resizes are placed after this pass, not queued
+                // (`NshView::queue_place`).
+                resized(width as f32, height as f32);
+            }
+            self.place_children();
+            if resizes {
+                DEFERRING.set(outer);
+                if !outer {
+                    super::place_deferred(&self.obj());
+                }
             }
         }
 
@@ -1354,7 +1377,7 @@ impl NshView {
         bump_reading_order_epoch();
         self.invalidate_culled();
         if let Some(parent) = self.parent() {
-            parent.queue_allocate();
+            queue_place(&parent);
         }
         self.queue_draw();
         crate::shader::ui_changed(self);
@@ -1548,9 +1571,61 @@ impl NshView {
         }
     }
 
+    /// Allocates the view again at its frame: queued, or, while a root's
+    /// resize callback runs inside GTK's layout, placed right after the
+    /// root's own pass ([`place_deferred`]). Queuing there would reach the
+    /// window, whose allocation GTK has already started: it lays the window
+    /// out a second time and asks for one more frame, which delays the
+    /// next resize to the refresh after it.
+    pub(crate) fn queue_place(&self) {
+        if DEFERRING.get() {
+            DEFERRED.with_borrow_mut(|d| d.push(self.downgrade()));
+        } else {
+            self.queue_allocate();
+        }
+    }
+
     /// Calls `f` with the size GTK gives the view on every allocation.
     pub(crate) fn on_resize(&self, f: impl Fn(f32, f32) + 'static) {
         *self.imp().resized.borrow_mut() = Some(Box::new(f));
+    }
+}
+
+/// [`NshView::queue_place`] for a view, [`gtk::Widget::queue_allocate`] for
+/// any other widget.
+pub(crate) fn queue_place(widget: &gtk::Widget) {
+    match widget.downcast_ref::<NshView>() {
+        Some(view) => view.queue_place(),
+        None => widget.queue_allocate(),
+    }
+}
+
+/// Places the children of the views [`NshView::queue_place`] deferred while
+/// `root` was allocated, outermost first, so a child whose size changed lays
+/// its own children out too. The root placed its children after the callback
+/// already.
+fn place_deferred(root: &NshView) {
+    let deferred = DEFERRED.with_borrow_mut(std::mem::take);
+    let mut views: Vec<(usize, NshView)> = Vec::new();
+    for view in deferred.iter().filter_map(|w| w.upgrade()) {
+        if &view == root || views.iter().any(|(_, v)| *v == view) {
+            continue;
+        }
+        if !view.is_ancestor(root) {
+            view.queue_allocate();
+            continue;
+        }
+        let mut depth = 0;
+        let mut at = view.parent();
+        while let Some(w) = at {
+            depth += 1;
+            at = w.parent();
+        }
+        views.push((depth, view));
+    }
+    views.sort_by_key(|(depth, _)| *depth);
+    for (_, view) in views {
+        view.imp().place_children();
     }
 }
 
