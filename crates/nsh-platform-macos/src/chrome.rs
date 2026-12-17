@@ -380,7 +380,7 @@ pub(crate) fn title_bar_area(bar: &TitleBar, window: &NSWindow) -> Edges<Points>
             return Edges::default();
         }
         let left = if bar.full_screen_shown.get() && !bar.app_controls() {
-            controls_width(window)
+            full_screen_controls_width(window, bar.controls_offset.get())
         } else {
             0.0
         };
@@ -452,6 +452,18 @@ fn controls_width(window: &NSWindow) -> f32 {
         })
         .filter(|w| *w > 8.0)
         .unwrap_or(TRAFFIC_LIGHTS_WIDTH)
+}
+
+// In full screen we move the whole bar. The zoom button's frame is still
+// relative to that bar, so include the shift when reserving space for it.
+fn full_screen_controls_width(window: &NSWindow, offset: Option<(f32, f32)>) -> f32 {
+    let width = controls_width(window);
+    if let Some((x, _)) = offset
+        && let Some(close) = window.standardWindowButton(NSWindowButton::CloseButton)
+    {
+        return width + x - close.frame().origin.x as f32;
+    }
+    width
 }
 
 /// Whether full screen `window` keeps its traffic lights in the app's bar:
@@ -721,7 +733,12 @@ impl TrafficLights {
     /// reveal has moved their container and its window, at the reveal's
     /// opacity. Whether they are coming in (or in) after this move, when a
     /// move says.
-    fn follow_full_screen(&self, window: &NSWindow, height: f64) -> Option<bool> {
+    fn follow_full_screen(
+        &self,
+        window: &NSWindow,
+        height: f64,
+        offset: Option<(f32, f32)>,
+    ) -> Option<bool> {
         let frame = self.container.frame();
         let tall = frame.size.height;
         if tall <= 0.0 {
@@ -760,14 +777,14 @@ impl TrafficLights {
         let frame = window.frame();
         let top = frame.origin.y + frame.size.height;
         let own = close.frame().size.height;
-        let bottom = top - ((height - own) / 2.0).round() - own;
         let now = bar_window
             .convertRectToScreen(close.convertRect_toView(close.bounds(), None))
-            .origin
-            .y;
-        let delta = bottom - now;
-        if delta.abs() > 0.01 {
+            .origin;
+        let (dx, from_top) = full_screen_position(offset, frame.origin.x, now.x, height, own);
+        let delta = top - from_top - own - now.y;
+        if dx.abs() > 0.01 || delta.abs() > 0.01 {
             let mut origin = bar.frame().origin;
+            origin.x += dx;
             origin.y += if self.container.isFlipped() {
                 -delta
             } else {
@@ -790,7 +807,7 @@ impl TrafficLights {
         if let Some(stand_ins) = stand_ins.as_ref() {
             // Under AppKit's, the same at the same place, they stay: one
             // gone a frame before AppKit's window shows those would blink.
-            stand_ins.place(window, &self.buttons, height, reveal);
+            stand_ins.place(window, &self.buttons, height, reveal, offset);
         }
         shown
     }
@@ -967,6 +984,7 @@ impl StandIns {
         real: &[(Retained<NSButton>, NSPoint)],
         height: f64,
         alpha: f64,
+        offset: Option<(f32, f32)>,
     ) {
         self.holder.setHidden(alpha <= 0.0);
         if alpha <= 0.0 {
@@ -986,20 +1004,24 @@ impl StandIns {
                     top - height
                 },
             ),
-            NSSize::new(width.min(f64::from(controls_width(window)) + 8.0), height),
+            NSSize::new(
+                width.min(f64::from(full_screen_controls_width(window, offset)) + 8.0),
+                height,
+            ),
         );
         if self.holder.frame() != frame {
             self.holder.setFrame(frame);
         }
+        let close_x = real[0].0.frame().origin.x;
         for (button, (original, _)) in self.buttons.iter().zip(real) {
             let own = button.frame().size.height;
-            let from_top = ((height - own) / 2.0).round();
+            let (dx, from_top) = full_screen_position(offset, 0.0, close_x, height, own);
             let y = if self.holder.isFlipped() {
                 from_top
             } else {
                 height - from_top - own
             };
-            let origin = NSPoint::new(original.frame().origin.x, y);
+            let origin = NSPoint::new(original.frame().origin.x + dx, y);
             if button.frame().origin != origin {
                 button.setFrameOrigin(origin);
             }
@@ -1151,7 +1173,9 @@ fn follow_full_screen(surface: &Surface, id: NodeId, bar: &TitleBar, window: &NS
         return;
     };
     let height = bar.height.get().unwrap_or(TITLE_BAR_HEIGHT);
-    let Some(shown) = placed.follow_full_screen(window, f64::from(height)) else {
+    let Some(shown) =
+        placed.follow_full_screen(window, f64::from(height), bar.controls_offset.get())
+    else {
         return;
     };
     if bar.full_screen_shown.replace(shown) != shown {
@@ -1425,6 +1449,21 @@ fn place_at_offset(bar: &TitleBar, window: &NSWindow) {
         if f.origin != origin {
             button.setFrameOrigin(origin);
         }
+    }
+}
+
+/// Horizontal correction and top inset in the same coordinate space.
+/// AppKit's bar is in screen coordinates; stand-ins are window-local.
+fn full_screen_position(
+    offset: Option<(f32, f32)>,
+    left: f64,
+    close_x: f64,
+    height: f64,
+    own: f64,
+) -> (f64, f64) {
+    match offset {
+        Some((x, y)) => (left + f64::from(x) - close_x, f64::from(y)),
+        None => (0.0, ((height - own) / 2.0).round()),
     }
 }
 
@@ -2479,6 +2518,21 @@ mod tests {
         };
         assert_eq!(title(&action, &labels), "コピー");
         assert_eq!(title(&action, &english), "Copy");
+    }
+
+    #[test]
+    fn full_screen_reveal_keeps_the_app_offset_on_a_second_display() {
+        let offset = Some((16.0, 15.0));
+        let position = |left, close| full_screen_position(offset, left, close, 48.0, 14.0);
+        let left = -1470.0;
+        let (shift, top) = position(left, left + 9.0);
+        assert_eq!((shift, top), (7.0, 15.0));
+        assert_eq!(position(0.0, 9.0), (shift, top));
+        assert_eq!(position(left, left + 9.0 + shift), (0.0, top));
+        assert_eq!(
+            full_screen_position(None, left, left + 9.0, 48.0, 14.0),
+            (0.0, 17.0)
+        );
     }
 
     #[test]
