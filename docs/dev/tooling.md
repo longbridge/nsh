@@ -1176,8 +1176,9 @@ program that describes them, builds the hosts and runners with them, and does ev
 - Before a command on the app (`build`, `test`, `dev`, `run`, `package`, `publish`, `check`) `nsh` builds `describe`
   ("building the Rust crate …": Cargo decides whether the app's Rust code changed) and runs it when the program is
   new, keeping its output in `.nsh/rust/description.json` with the program's size and time (`RustApp::describe`). The
-  description must be in this `nsh`'s format and of its version, with one set per crate and a specifier each that is
-  neither one of nsh's modules (`nsh`, `nsh/...`, the runtime's registries, `nsh/base`) nor another crate's; a
+  description must be in this `nsh`'s format and of its version, with one set per crate, followed by the submodules it
+  serves (`Registry::submodule`, each marked with its crate's set), and a specifier each that is neither one of nsh's
+  modules (`nsh`, `nsh/...`, the runtime's registries, `nsh/base`) nor another set's; a
   program that panics (a component registered twice) fails the command with its output. From then on the command
   runs in the prebuilt `nsh` with `nsh/base` and those sets (`main.rs` `set_app_sets`): the bundler keeps their
   imports and hints at their components, bytecode links against their exports' names (`ModuleTable::compiling`,

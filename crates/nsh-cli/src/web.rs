@@ -1467,6 +1467,10 @@ pub(crate) struct SetSplit {
     /// `#[native_module]` split its function, but the parts register
     /// something else than the function as written: the set is whole.
     pub(crate) split_changes: bool,
+    /// The specifiers of the sets it serves under its own
+    /// (`Registry::submodule`), nested ones too: what the app imports from
+    /// them is linked with the set.
+    pub(crate) submodules: Vec<String>,
     /// Its crate is a library the app depends on (an nshm, a Cargo
     /// dependency), not one of the app's own: what makes it whole is the
     /// library's to change.
@@ -1486,6 +1490,8 @@ pub(crate) struct AppSet {
     pub(crate) linked_with_set: Vec<String>,
     /// [`SetSplit::split_changes`].
     pub(crate) split_changes: bool,
+    /// [`SetSplit::submodules`].
+    pub(crate) submodules: Vec<String>,
     /// [`SetSplit::foreign`].
     pub(crate) foreign: bool,
 }
@@ -1495,7 +1501,7 @@ impl AppSet {
     /// that of one of its submodules (served under it).
     fn serves(&self, module: &str) -> bool {
         module == self.specifier
-            || self.parts.iter().flat_map(|p| &p.submodules).any(|sub| {
+            || self.submodules.iter().any(|sub| {
                 module == sub
                     || module
                         .strip_prefix(sub.as_str())
@@ -1558,8 +1564,8 @@ impl AppSet {
 }
 
 /// The app's own UI sets: those the command serves beyond nsh's own, as
-/// the app's description has them. A submodule of a set registered in
-/// parts is that set's ([`AppSet::serves`]), not one of its own.
+/// the app's description has them. A submodule of a set is that set's
+/// ([`AppSet::serves`]), not one of its own.
 pub(crate) fn described_app_sets() -> Vec<AppSet> {
     let own: Vec<&str> = crate::own_sets()
         .iter()
@@ -1583,9 +1589,14 @@ pub(crate) fn app_sets_of_registries(
         .into_iter()
         .map(|(set, parts)| {
             let specifier = set.specifier().unwrap_or_default().to_owned();
+            let submodules = set.sets()[1..]
+                .iter()
+                .filter_map(|s| s.specifier().map(str::to_owned))
+                .collect();
             let split = SetSplit {
                 specifier,
                 parts,
+                submodules,
                 ..SetSplit::default()
             };
             (set, split)
@@ -1622,6 +1633,7 @@ pub(crate) fn app_sets_of<'a>(
                 parts,
                 linked_with_set,
                 split_changes: split.is_some_and(|s| s.split_changes),
+                submodules: split.map(|s| s.submodules.clone()).unwrap_or_default(),
                 foreign: split.is_some_and(|s| s.foreign),
             }
         })
@@ -3034,6 +3046,7 @@ mod tests {
             parts: Vec::new(),
             linked_with_set: Vec::new(),
             split_changes: false,
+            submodules: Vec::new(),
             foreign: false,
         };
         let gates = linked_gates_of(Some(&uses(&[("app/media", Some(&["PhotoCard"]))])), &[set]);
@@ -3417,6 +3430,7 @@ mod tests {
                 set_level_part("languages", &[]),
                 set_level_part("charts", &["app/ui/charts"]),
             ],
+            submodules: vec!["app/ui/charts".to_owned()],
             ..AppSet::default()
         }
     }
@@ -3511,6 +3525,39 @@ mod tests {
             .map(|s| s.specifier)
             .collect();
         assert_eq!(folded, ["app/ui", "app/storage"]);
+    }
+
+    /// A submodule of a set registered whole is that set's: an import from
+    /// it keeps the set's one gate, and it has no gate of its own.
+    #[test]
+    fn an_import_of_a_submodule_keeps_the_whole_set_that_serves_it() {
+        let mut ui = Registry::ui_set("app/ui");
+        let mut charts = Registry::ui_set("app/ui/charts");
+        charts.native_values(&["Chart"]);
+        ui.submodule(charts);
+        let sets = app_sets_of_registries(vec![
+            (ui, Vec::new()),
+            (Registry::ui_set("app/storage"), Vec::new()),
+        ]);
+        let folded: Vec<&str> = sets.iter().map(|s| s.specifier.as_str()).collect();
+        assert_eq!(folded, ["app/ui", "app/storage"]);
+        for imported in [Some(&["Chart"][..]), Some(&[][..]), None] {
+            let gates = linked_gates_of(Some(&uses(&[("app/ui/charts", imported)])), &sets);
+            assert!(gates.contains(&"nsh_ui_set_app_ui".to_owned()), "{gates:?}");
+            assert!(
+                !gates
+                    .iter()
+                    .any(|g| g.starts_with("nsh_ui_set_app_ui_charts")
+                        || g == "nsh_ui_set_app_storage"),
+                "{gates:?}"
+            );
+            assert!(gates.contains(&"nsh_part_core".to_owned()));
+        }
+        assert!(
+            !linked_gates_of(None, &sets)
+                .iter()
+                .any(|g| g.starts_with("nsh_ui_set_app_ui_charts"))
+        );
     }
 
     /// `__set` is for its set as a whole whenever it does anything, even
