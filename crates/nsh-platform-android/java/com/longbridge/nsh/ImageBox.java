@@ -186,7 +186,9 @@ final class ImageBox extends View implements Node {
     }
     private long fadeStart;
     private int fading;
-    private boolean hidden;
+    // A child attached under an invisible parent can miss the initial visibility callback.
+    // Rely on a last draw only after Android has reported this view visible.
+    private boolean hidden = true;
     private Handler fadeExpiry;
 
     /**

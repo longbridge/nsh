@@ -17,7 +17,8 @@
   Native). Android's `ImageBox` normally releases the placeholder bitmap and its shader on the last draw of
   a fade. A covered page or a background window can miss that draw. If the view becomes hidden during a fade,
   or its source arrives while hidden, a one-shot callback releases the placeholder at the same deadline. The
-  source keeps its lease so a back gesture can draw it immediately, even offline.
+  view starts hidden until Android reports it visible, since a child added under a covered page may get
+  no initial callback. The source keeps its lease so a back gesture can draw it immediately, even offline.
   Animated images: iOS decodes up to 600 frames into an animated `UIImage` (frames repeated by their delays' common
   divisor) played by a discrete `CAKeyframeAnimation` on `contents` (a tinted animated image shows its first frame).
   On macOS the keyframe animation uses ImageIO's total play count for GIF and WebP. For finite playback the model layer
