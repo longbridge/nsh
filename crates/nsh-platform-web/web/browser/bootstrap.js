@@ -4176,6 +4176,10 @@
 				"onNativeEvent",
 				true
 			]);
+			if (spec.events.some((name) => handler(name) in props)) {
+				invoke(316, [node, true]);
+				reactive.cleanup(() => invoke(316, [node, false]));
+			}
 			const disposeRender = (entry) => {
 				invoke(306, [node, entry.holder]);
 				entry.dispose();
