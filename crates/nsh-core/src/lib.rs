@@ -23,6 +23,7 @@ mod core;
 mod css;
 mod css_named;
 pub mod desktop;
+pub mod detach_batch;
 pub mod drag;
 mod effects;
 pub mod element;
