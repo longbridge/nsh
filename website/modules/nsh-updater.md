@@ -80,6 +80,7 @@ interface AppUpdate {
   version: string;
   notes?: string | null;
   url: string;
+  sha256?: string | null;
   canInstall: boolean;
   shell: boolean;
 }
@@ -96,6 +97,7 @@ native shell) is behind.
 | `version` | The new version, semver |
 | `notes` | What changed, as the manifest's `--notes` file says it; with `locale`, its notes in that language (or the nearest shorter tag, `zh-Hant` then `zh` for `zh-Hant-TW`) when it has them, downloading only that file |
 | `url` | Where the user can get it by hand: the archive, or the store page on iOS and Android. Pass it to [`openUrl`](./nsh.md#openurl) when `canInstall` is false |
+| `sha256` | The manifest's expected SHA-256 of the full archive for this platform, in hex. A link without a hash, such as a store page, gives `null` |
 | `canInstall` | Whether `downloadUpdate`, `installAndRestart` and `installOnQuit` work in this run: a packaged desktop app installed where the user can write. False on iOS and Android, and under a directory only the system writes (a system package) |
 | `shell` | Whether only the installed app is behind: this run's [package](#checkforpackage) is already this version or later, so the update brings a newer runtime and native shell, not newer code. Apps that update by package can offer it as a quieter, optional step |
 
@@ -183,10 +185,16 @@ controller.abort();
 function installAndRestart(): Promise<void>;
 ```
 
-Unpacks the downloaded archive next to the app, checks the new app (one runnable app, and on macOS its code
-signature; its id and name may change), swaps it in and restarts the app as `Application.restart()` does: this run quits as when the user quits
-it, and the new version starts once it has exited. The promise settles only on failure, which leaves the installed app
-as it was: it rejects when nothing was downloaded or the app cannot be replaced.
+NSH unpacks the archive next to the app and checks that it contains one runnable app. On macOS it also checks the code
+signature. The app can change its ID and name. NSH replaces the app and restarts it as `Application.restart()` does.
+The new version starts after this process exits. The promise settles only on failure, leaving the installed app unchanged.
+
+Both `installAndRestart` and [`installOnQuit`](#installonquit) reject with these `error.code` values when an update is missing.
+
+| Code | What to do |
+| --- | --- |
+| `ERR_NSH_UPDATE_NOT_DOWNLOADED` | Call `downloadUpdate()` before installing. A new check can select a different archive even for the same version. |
+| `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` | Check that `checkForUpdate()` returned an update with `canInstall: true`. |
 
 On Linux and macOS the whole directory or `.app` is replaced, keeping the name the user gave it; on Windows the files
 are replaced one by one and put back if one fails.
@@ -197,11 +205,9 @@ are replaced one by one and put back if one fails.
 function installOnQuit(): Promise<void>;
 ```
 
-Replaces the app with the downloaded update when the app quits, without starting it again: the user's next start opens
-the new version. For an "Install on Quit" button beside "Install and Relaunch". The archive is unpacked next to the app
-and checked now, as `installAndRestart` checks it, and the promise resolves once the update waits; quitting then only
-moves it into place. It rejects when nothing was downloaded, with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` when
-`canInstall` is false, and when the update is refused, which leaves the app as it was.
+Use this for an “Install on Quit” button. NSH unpacks and checks the update now. The promise resolves when the update
+is ready. NSH replaces the app when the user quits and opens the new version the next time the user starts it.
+A failed check leaves the installed app unchanged. The [same error codes](#installandrestart) apply if an update is missing.
 
 Calling it again replaces the update that waits (call it after downloading a newer one), and `installAndRestart`
 installs at once instead. An app that quits normally installs it, also when it quits to restart
@@ -271,9 +277,10 @@ leaves nothing behind).
 function restartToPackage(): Promise<void>;
 ```
 
-On macOS, Windows and Linux, restarts the app into the downloaded package as `Application.restart()` does; the promise
-settles only on failure. It rejects when nothing was downloaded, and on iOS and Android with
-`ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`: there the package runs from the app's next start.
+On macOS, Windows and Linux, this restarts the app into the downloaded package as `Application.restart()` does.
+The promise settles only on failure. With the updater enabled, a missing package gives `ERR_NSH_UPDATE_NOT_DOWNLOADED`.
+Call `downloadPackage()` first. On iOS and Android, a downloaded package runs at the next start and this call rejects
+with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`.
 
 ### runningPackage
 
