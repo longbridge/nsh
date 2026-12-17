@@ -1,4 +1,3 @@
-
 use super::*;
 use crate::{
     TouchEvent, TouchPhase, TouchPoint,
@@ -299,6 +298,11 @@ fn a_capturing_claim_takes_the_touches_over_unless_they_are_kept() {
 
 #[test]
 fn js_and_component_responders_share_the_native_block() {
+    use crate::tailwind::state;
+
+    let pressed = |c: &Core<FakeEngine>, id| {
+        c.nodes[c.key(id).unwrap() as usize].states & state::PRESSED != 0
+    };
     let (mut c, outer, inner) = mount_pad(false);
     apply(
         &mut c,
@@ -322,6 +326,8 @@ fn js_and_component_responders_share_the_native_block() {
         commands(&c.commit().unwrap()),
         [(2, Command::SetJsResponder { block: true })]
     );
+    c.set_states(2, 0);
+    assert!(pressed(&c, 2));
     // A component's responder blocks around itself while it has the
     // touches; when it lets go, JS's block is back.
     c.component_event(
@@ -333,6 +339,9 @@ fn js_and_component_responders_share_the_native_block() {
         commands(&c.commit().unwrap()),
         [(inner, Command::SetJsResponder { block: true })]
     );
+    c.set_states(2, 0);
+    c.set_states(inner, 0);
+    assert!(pressed(&c, 2) && pressed(&c, inner));
     c.component_event(
         ROOT_ID,
         EventKind::Touch,
@@ -342,6 +351,7 @@ fn js_and_component_responders_share_the_native_block() {
         commands(&c.commit().unwrap()),
         [(2, Command::SetJsResponder { block: true })]
     );
+    assert!(pressed(&c, 2) && !pressed(&c, inner));
     apply(
         &mut c,
         vec![Op::Command {
@@ -349,6 +359,7 @@ fn js_and_component_responders_share_the_native_block() {
             command: Command::ClearJsResponder,
         }],
     );
+    assert!(!pressed(&c, 2));
     assert_eq!(
         commands(&c.commit().unwrap()),
         [(ROOT_ID, Command::ClearJsResponder)]

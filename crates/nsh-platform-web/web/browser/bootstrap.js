@@ -4350,7 +4350,7 @@
 			...responderNames
 		]);
 		const handlers = /* @__PURE__ */ new WeakMap(), owners = /* @__PURE__ */ new WeakMap(), gated = /* @__PURE__ */ new WeakSet(), paths = /* @__PURE__ */ new Map();
-		let responder = null, blocks = false, nextState = 0;
+		let responder = null, grants = 0, nextState = 0;
 		const call = (op, args) => {
 			if (!live()) throw new Error("the app was disposed");
 			const result = invoke(op, args);
@@ -4384,9 +4384,8 @@
 			value
 		]);
 		const release = () => {
-			responder = null;
-			if (blocks) {
-				blocks = false;
+			if (responder !== null) {
+				responder = null;
 				command(1, "clearJsResponder");
 			}
 		};
@@ -4399,10 +4398,9 @@
 				run(responder, "onResponderTerminate", event);
 			}
 			responder = id;
+			const grant = ++grants;
 			const block = run(id, "onResponderGrant", event) === true;
-			if (block) command(id, "setJsResponder", true);
-			else if (blocks) command(1, "clearJsResponder");
-			blocks = block;
+			if (responder === id && grants === grant) command(id, "setJsResponder", block);
 		};
 		const negotiate = (kind, path, event) => {
 			let from = 0;
@@ -4455,6 +4453,7 @@
 			event.nativeEvent = event;
 			const path = paths.get(changed[0].identifier) ?? [];
 			if (touch.phase === "start" || touch.phase === "move") negotiation = update(gesture, event, touch.phase === "start" && touch.points.length === 1);
+			const grant = grants;
 			try {
 				const name = {
 					start: "onTouchStart",
@@ -4489,6 +4488,7 @@
 				}
 			} finally {
 				if (lifted) for (const p of changed) paths.delete(p.identifier);
+				if (grants === grant && (touch.phase === "cancel" || touch.phase === "end" && !down.length)) release();
 			}
 		}));
 		return {
