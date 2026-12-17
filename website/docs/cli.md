@@ -43,8 +43,10 @@ warn iOS Simulator: image failed: An SSL error has occurred and a secure connect
 ```
 
 `✓` is a finished step, `→` where to connect, `•` what a device did; `warn` and `error` lines are problems, and
-plain lines are your app's own output (`console.log`). On a terminal a spinner shows the step that is running, and
-lines are colored (unless `NO_COLOR` is set); redirected to a file, only the result lines are written, without colors.
+plain lines are your app's own output (`console.log`). On a terminal a spinner shows the step that is running, with its
+progress (bytes downloaded, the crate compiling), and lines are colored (unless `NO_COLOR` is set); redirected to a
+file, the result lines are written without colors, and a step still running after 2 seconds gets one line saying what
+it does.
 The output of the tools NSH runs (cargo for an app's Rust crate, the development hosts) is printed below an `error`
 line when one of them fails.
 

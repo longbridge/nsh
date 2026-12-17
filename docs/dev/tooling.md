@@ -103,10 +103,12 @@ Existing directories are never deleted automatically. Follow the CoC project con
 The CLI's terminal output is `crates/nsh-cli/src/ui.rs` (`website/docs/cli.md`, "Output", shows it): one line per
 step, the details only when something fails. Every command prints through it:
 
-- `✓` a step that finished (`element::done`, or `element::Step`, which shows a spinner while the step runs, on a terminal only,
-  and adds its time), `→` where to find something, `•` what a device did, `warn` / `error` (wrapped under their first
+- `✓` a step that finished (`element::done`, or `element::Step`, which shows a spinner while the step runs on a terminal,
+  redirected a plain `Label…` line once if it is still running after 2 s, and adds its time; anything that can take
+  seconds, a download, a build, a host starting until it connects, runs as a step, so no command is silent while it
+  works), `→` where to find something, `•` what a device did, `warn` / `error` (wrapped under their first
   word on a terminal), plain lines for the app's own output. Paths are relative to the current directory when inside
-  it. Colors on terminals unless `NO_COLOR` is set; redirected, only the result lines, no ANSI. All of it is stderr:
+  it. Colors on terminals unless `NO_COLOR` is set; redirected, the result lines and the slow steps' lines, no ANSI. All of it is stderr:
   stdout is the commands' results (`nsh test --trace`'s mount items, the signing commands' lines).
 - Tools run captured: `element::cargo` (every cargo build: the app's crate, the hosts, `cargo xtask android`) shows the
   crate being compiled in its spinner, counts cargo's warnings into the `✓` line and, when the build fails, returns a
