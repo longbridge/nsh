@@ -428,7 +428,7 @@ Steps name views with **selectors**, written as Playwright's:
 |---|---|
 | `id:<testID>` | The view with that `testID`. |
 | `label:<label>` | The view with that `accessibilityLabel`. |
-| `text:<text>` | A text that reads it (spaces around it aside), a span of a text that takes presses (a nested `<Text onPress>`, a `TextView`'s link), or an input holding it or, while empty, with that placeholder. |
+| `text:<text>` | A text that reads it (spaces around it aside), a span of a text that takes presses (a nested `<Text onPress>`, a `TextView`'s link), or an input holding it or, while empty, with that placeholder. An input with transparent text (a component's invisible keyboard input, such as a `RichEditor`'s) does not match by what it holds. |
 | `role:<role>`, `role:<role>[<name>]` | A view with that `role` (`role:button`), and that name: its label, else the texts in it (`role:button[Save]`). |
 | `view:<id>` | The view with that id in `--trace` output. |
 | anything else | A `testID`, else a label, else a text, as written. |
