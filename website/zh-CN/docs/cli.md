@@ -192,9 +192,11 @@ nsh check [ENTRY] [--tsc <TSC>] [--format <FORMAT>] [-- <TSC ARGS>...]
 
 编译器下载停滞时，命令会报告超时和下载 URL。
 
+在 TSX 和 JSX 中，`nsh check` 会用运行时的 WGSL 编译器检查 [Shader](../elements/shader.md) 等元素的静态 `source`。源码无效时会发出警告，指出表达式在文件中的位置，并在编译器能定位问题时给出 WGSL 字符串内的行号和列号。
+
 ### JSON 输出
 
-`nsh check --format json` 在 stdout 输出一个 JSON 文档，进度行仍在 stderr。它列出类型错误、NSH 自身源码检查的警告（未知的 Tailwind 类、语言文件、`capabilities.fs` 根目录、`nsh.json` 的键），以及中止检查的错误（缺少 `tsconfig.json`、crate 编译失败）。文件路径相对于 `root`，即应用目录。`errors` 不为零时以非零退出码结束。
+`nsh check --format json` 在 stdout 输出一个 JSON 文档，进度行仍在 stderr。它列出类型错误、NSH 自身源码检查的警告（未知的 Tailwind 类、无效的 WGSL、语言文件、`capabilities.fs` 根目录、`nsh.json` 的键），以及中止检查的错误（缺少 `tsconfig.json`、crate 编译失败）。文件路径相对于 `root`，即应用目录。`errors` 不为零时以非零退出码结束。
 
 ```json
 {
@@ -215,6 +217,7 @@ nsh check [ENTRY] [--tsc <TSC>] [--format <FORMAT>] [-- <TSC ARGS>...]
 | `TS<编号>` | `tsc` | error 或 warning | TypeScript 的诊断，带文件、行和列。 |
 | `tsc` | `tsc` | error | `tsc` 失败但没有给出自己的诊断；消息中是它的输出。 |
 | `nsh-unknown-class` | `nsh` | warning | `class`、`classList` 或 `contentContainerClass` 中 Tailwind 和应用主题都没有定义的类。 |
+| `nsh-invalid-shader` | `nsh` | warning | 静态 `source` 中的 WGSL 编译失败。 |
 | `nsh-locale` | `nsh` | warning | 某个语言缺少的键，或各语言之间不一致的 `%{name}` 占位符。 |
 | `nsh-fs-root` | `nsh` | warning | 在某个平台上不授予任何权限的 `capabilities.fs` 根目录。 |
 | `nsh-tsconfig` | `nsh` | warning | `tsconfig.json` 没有继承 `./.nsh/tsconfig.json`。 |

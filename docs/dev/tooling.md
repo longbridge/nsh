@@ -83,8 +83,11 @@ stops the check, a manifest `read_config` refuses or a crate Cargo cannot build,
 stdout (`nsh-error`, with `ui::with_details`: Cargo's output). While collecting, `ui::warn` keeps its lines
 (`ui::capture_warnings`) instead of printing them: the warnings no check names itself (the manifest's) become
 `nsh-warning`. The source checks report through `check::warning`, which builds a diagnostic with its own code and
-position in a report and prints the same line otherwise; unknown classes come from `nsh_bundler::unknown_classes`
-(file, line, column, class), which `unknown_class_warnings` formats for builds. `tsc` runs in the app's directory
+position in a report and prints the same line otherwise. `nsh_bundler::check_jsx` parses each TSX/JSX file once for
+classes and shader sources. The CLI passes `Shader::compile` so WGSL validation uses the runtime compiler. Only
+modules importing shader hosts need semantic analysis. `shaders.rs` resolves local string constants and checks
+explicitly marked variants in shader tables without executing app code. Builds keep the class-only check through
+`unknown_classes` and `unknown_class_warnings`. `tsc` runs in the app's directory
 (`-p . --noEmit --pretty false`, its output captured, not shown) so its files are relative to the same root as the other
 diagnostics; `check::tsc_diagnostics` reads its `file(line,col): error TS1234: message` lines and their indented
 continuation lines. A `tsc` that fails with no line of its own becomes one `tsc` diagnostic with its output. The codes

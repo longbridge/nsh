@@ -252,19 +252,17 @@ pub(crate) fn warn_locales(entry: &Path) {
     }
 }
 
-/// Warns of each unknown class in the static `class`, `classList` and
-/// `contentContainerClass` values of the app's TSX and JSX modules, with
-/// its position, as building the app does: the type check takes any
-/// string (#5123).
-pub(crate) fn warn_classes(entry: &Path) {
+/// Checks static Tailwind classes and WGSL sources in TSX and JSX.
+/// TypeScript accepts any string for both.
+pub(crate) fn warn_jsx(entry: &Path) {
     let app = nsh_bundler::app_dir::app_dir_of(entry);
     let root = match entry.parent() {
         Some(d) if !d.as_os_str().is_empty() => d,
         _ => Path::new("."),
     };
-    match nsh_bundler::unknown_classes(&app, root) {
+    match nsh_bundler::check_jsx(&app, root, Some(nsh_core::shader::Shader::compile)) {
         Ok(found) => {
-            for u in found {
+            for u in found.unknown_classes {
                 let text = format!(
                     "{}:{}:{}: unknown class `{}`",
                     u.file, u.line, u.column, u.class
@@ -273,6 +271,19 @@ pub(crate) fn warn_classes(entry: &Path) {
                     Diagnostic::warning("nsh-unknown-class", "nsh")
                         .at(&u.file, Some((u.line, u.column)))
                         .message(format!("unknown class `{}`", u.class)),
+                    text,
+                );
+            }
+            for shader in found.invalid_shaders {
+                let message = format!("invalid WGSL shader: {}", shader.error);
+                let text = format!(
+                    "{}:{}:{}: {message}",
+                    shader.file, shader.line, shader.column
+                );
+                warning(
+                    Diagnostic::warning("nsh-invalid-shader", "nsh")
+                        .at(&shader.file, Some((shader.line, shader.column)))
+                        .message(message),
                     text,
                 );
             }
