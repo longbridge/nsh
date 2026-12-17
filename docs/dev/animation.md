@@ -106,9 +106,12 @@
   is made. `PRESETS` (the `presets!` table: name, `MotionKind`, one-line doc,
   timing, tracks) is `MotionPreset`, `motions` in JS (`js::animation::tables`), the `MotionName` declarations, and the
   docs' list; `presets_are_well_formed` checks each kind (enter ends at rest, exit starts at rest, attention does both,
-  loops are endless) and the offsets. JS sends `{ type: "keyframes", node, ... }` and `{ type: "motion", nodes,
+  loops are endless) and the offsets. QuickJS sends `{ type: "keyframes", node, ... }` and `{ type: "motion", channels,
   motion, reduced }` composite specs that `nsh-js` `protocol.rs` decodes through `js::animation`
   (`keyframes_composite`, `motion_spec`: a preset's name, channels' keyframes, or WAAPI-style frames placed by index).
+  QuickJS snapshots a motion's initial numbers at creation. A channel gets its native value on the first read or
+  when a composite starts a track on it. Reading one transform scale step also makes its product. Binding the
+  full `motion.style` reads all nine channels and both products, ready for any later `play` without rebinding.
   Reduced motion is decided in the faces (`createMotion`'s `play` reads the environment, Rust's `Motion::play` reads
   `reduce_motion()`; `ignoreReduceMotion` / `play_ignoring_reduce_motion` opt out): a reduced motion is a zero-duration
   `Timing` per channel to where it ends (`keyframe_ends`). `Animated`, `timing` and `keyframes` play as written.
