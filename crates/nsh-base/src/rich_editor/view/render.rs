@@ -2768,21 +2768,14 @@ fn drop_cursor(rv: Rv) -> impl IntoElement {
 /// The selection reveal's box in the content, invisible: the core reveals it
 /// in the editor's scroll view and the scroll views around the editor, so
 /// the caret stays in view inside a scroll view around an auto-height editor
-/// (`Rv::scroll_into_view`).
+/// (`Rv::scroll_into_view`, which places it).
 fn reveal_target(rv: Rv) -> impl IntoElement {
-    let anchor = rv.reveal_target;
-    let place = move || {
-        rv.sel_rev.get();
-        rv.layout_rev.get();
-        rv.doc_rev.get();
-        let state = rv.st.borrow().clone();
-        bounds_style(rv.scroll_target_rect(&state).unwrap_or_default())
-    };
+    let (anchor, rect) = (rv.reveal_target, rv.reveal_rect);
     view()
         .element_ref(&anchor)
         .absolute()
         .pointer_events(PointerEvents::None)
-        .inline_style(place)
+        .inline_style(move || bounds_style(rect.get()))
 }
 
 /// The caret, blinking while the editor has the focus.

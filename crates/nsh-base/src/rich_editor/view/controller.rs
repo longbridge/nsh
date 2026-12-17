@@ -532,6 +532,10 @@ pub(crate) struct Rv {
     /// what the core reveals in the editor's scroll view and the scroll
     /// views around it (`Rv::scroll_into_view`).
     pub(crate) reveal_target: ElementRef,
+    /// Where `reveal_target` stands: the rect `Rv::scroll_into_view` last
+    /// revealed, set with the reveal so the core places the box there in
+    /// the same commit it expands the reveal in.
+    pub(crate) reveal_rect: Signal<Bounds<Points>>,
     pub(crate) scroll_y: Signal<Points>,
     /// `scroll_y` outside the reactive graph, for the page queries JS
     /// asks (`pageCoordsAtPos`, `posAtPageCoords`).
@@ -654,6 +658,7 @@ impl Rv {
             scroll: element_ref(),
             content: element_ref(),
             reveal_target: element_ref(),
+            reveal_rect: signal(Bounds::default()),
             scroll_y: signal(px(0.0)),
             scrolled: Rc::default(),
             viewport: signal(Size::default()),
@@ -4373,7 +4378,7 @@ impl Rv {
         self.clear_scroll_pending();
     }
 
-    pub(crate) fn scroll_target_rect(&self, state: &EditorState) -> Option<Bounds<Points>> {
+    fn scroll_target_rect(&self, state: &EditorState) -> Option<Bounds<Points>> {
         use crate::rich_editor::state::SelectionKind;
         let sel = state.selection();
         match sel.kind() {
@@ -4455,7 +4460,12 @@ impl Rv {
         // An editor without a height scrolls nothing of its own, and the
         // scroll views around it can clip the caret too. Reveal the same
         // box in them as well, nearest edge first and without animation,
-        // as the scroll above.
+        // as the scroll above. The box moves to it here, with the reveal:
+        // placed from the state on its own, it could still be where the
+        // selection was before an edit laid its text out again (or at the
+        // origin, the caret having no box yet), and the views around would
+        // scroll there.
+        self.reveal_rect.set(caret);
         self.reveal_target.reveal(
             RevealOptions::default()
                 .vertical(ScrollAlignment::Nearest)

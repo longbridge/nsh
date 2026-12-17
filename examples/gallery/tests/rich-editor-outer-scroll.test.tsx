@@ -15,9 +15,12 @@ test("typing at the end of an auto-height editor scrolls the view around it", as
 
   await app.keyboard.press("enter");
   await app.type("id:editor", "Last line");
-  await app.waitFor("text:Last line");
-  await app.waitUntil(() => !app.layout("text:Last line")!.clipped);
-  expect(app.layout("text:Last line")!.clipped).toBe(false);
+  // The editor's hidden input still holds what was just typed, so the text
+  // matches twice; the input comes after the content, so the line is first.
+  const line = "text:Last line >> nth=0";
+  await app.waitFor(line);
+  await app.waitUntil(() => !app.layout(line)!.clipped);
+  expect(app.layout(line)!.clipped).toBe(false);
   const offset = Number(
     app.texts().find((t) => t.startsWith("Offset "))!.slice(7),
   );
