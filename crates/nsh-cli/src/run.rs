@@ -1046,6 +1046,14 @@ fn run_local(session: &DevSession, command: &mut Command, what: &str) -> anyhow:
 #[cfg(windows)]
 pub(crate) struct KillOnClose(windows_sys::Win32::Foundation::HANDLE);
 
+// SAFETY: a job's handle is the process's: any thread may use and close it.
+#[cfg(windows)]
+unsafe impl Send for KillOnClose {}
+
+// SAFETY: as above; a shared one is only held.
+#[cfg(windows)]
+unsafe impl Sync for KillOnClose {}
+
 #[cfg(windows)]
 impl KillOnClose {
     /// Puts `child` in a new such job; `None` (the child then outlives a

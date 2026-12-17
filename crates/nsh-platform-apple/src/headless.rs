@@ -16,9 +16,9 @@
 //! to, so a headless window only fills its screen and says it is in it.
 //! Only an app that called [`enable`] has them replaced.
 
-use std::sync::OnceLock;
+use std::{sync::OnceLock, time::Duration};
 
-use dispatch2::{DispatchQueue, MainThreadBound};
+use dispatch2::{DispatchQueue, DispatchTime, MainThreadBound};
 use objc2::{
     ClassType, MainThreadMarker, msg_send,
     rc::Retained,
@@ -344,9 +344,16 @@ unsafe extern "C-unwind" fn app_occlusion_state(this: *mut AnyObject, sel: Sel) 
 /// associated with it): the static's address.
 static FULL_SCREEN: u8 = 0;
 
+/// The key of the value a window has while it goes in or out.
+static CHANGING: u8 = 0;
+
+/// How long it goes in or out: AppKit's animation takes longer, but an app
+/// sees the mode in between there too.
+const TRANSITION: Duration = Duration::from_millis(200);
+
 /// Takes a window into full screen or out of it without a space, with the
-/// notifications AppKit posts: the first at once, the second on a later turn
-/// of the main queue.
+/// notifications AppKit posts as it begins and ends. Ignored in between, as
+/// AppKit does.
 unsafe extern "C-unwind" fn toggle_full_screen(
     this: *mut AnyObject,
     _sel: Sel,
@@ -361,6 +368,19 @@ unsafe extern "C-unwind" fn toggle_full_screen(
         return;
     };
     let key = (&raw const FULL_SCREEN).cast();
+    let changing = || (&raw const CHANGING).cast();
+    // SAFETY: a query on a live object, and a value it keeps while it lives.
+    unsafe {
+        if !objc2::ffi::objc_getAssociatedObject(this, changing()).is_null() {
+            return;
+        }
+        objc2::ffi::objc_setAssociatedObject(
+            this,
+            changing(),
+            this.cast(),
+            objc2::ffi::OBJC_ASSOCIATION_ASSIGN,
+        );
+    }
     // SAFETY: the value this function associates, read back.
     let returns_to = unsafe {
         objc2::ffi::objc_getAssociatedObject(this, key)
@@ -408,8 +428,17 @@ unsafe extern "C-unwind" fn toggle_full_screen(
     }
     window.setFrame_display(frame, true);
     let window = MainThreadBound::new(window, mtm);
-    DispatchQueue::main().exec_async(move || {
+    let end = move || {
         if let Some(mtm) = MainThreadMarker::new() {
+            // SAFETY: as above; the window is kept until here.
+            unsafe {
+                objc2::ffi::objc_setAssociatedObject(
+                    Retained::as_ptr(window.get(mtm)).cast_mut().cast(),
+                    changing(),
+                    std::ptr::null_mut(),
+                    objc2::ffi::OBJC_ASSOCIATION_ASSIGN,
+                );
+            }
             // SAFETY: as above.
             let did = unsafe {
                 if enters {
@@ -420,7 +449,11 @@ unsafe extern "C-unwind" fn toggle_full_screen(
             };
             post(did, window.get(mtm));
         }
-    });
+    };
+    let at = DispatchTime::try_from(TRANSITION).unwrap_or(DispatchTime::NOW);
+    if DispatchQueue::main().after(at, end).is_err() {
+        log::error!("a headless window stays on its way into full screen");
+    }
 }
 
 /// Whether a headless window is in full screen.

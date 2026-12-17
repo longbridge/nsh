@@ -159,6 +159,19 @@ jobs:
         working-directory: crates/gpui
         run: cargo test
 
+      # GPUI's windows with nothing of them on the screen still get frames,
+      # input and pictures. Linux runs the gallery's tests in windows
+      # (linux.yml).
+      - name: Run tests in GPUI windows off the screen
+        if: runner.os == 'Windows'
+        run: |
+          cargo build -p nsh-cli --locked
+          run() { ./target/debug/nsh test "$@" --target gpui --headless; }
+          run examples/counter
+          for file in gestures hover photos timers; do
+            run "examples/gallery/tests/$file.test.tsx"
+          done
+
       # With the tests in windows of GPUI's test platform (feature `shot`, GPUI's
       # test support): still no display.
       - name: Test (GPUI's test platform)
