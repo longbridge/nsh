@@ -4545,6 +4545,35 @@ test("animated uniform values sent before the shader mounts are written once it 
   assert.equal(el._slots, undefined);
 });
 
+test("one shader update patches constant words and keeps live slots and pictures", () => {
+  const { player, el } = shaderPlayer();
+  // A program the backend could not translate mounted as a null layer.
+  player.op_sh(["sh", 2, 0, 1]);
+  assert.equal(el._shader, undefined);
+  const layer = { ...shaderLayer(1), words: [0, 0, 9, 0], slots: [[1, 0]], progressSlot: -1 };
+  withCanvases(() => player.op_sh(["sh", 2, layer]));
+  player.shaderSlot(el, 0, "0.75");
+  const s = el._shader;
+  const live = s.words;
+  s.stale = 3;
+  let dirty = 0;
+  player.shaderDirty = () => dirty++;
+  player.op_sh(["sh", 2, 0, 0xffffffff, 3, 42]);
+  assert.equal(el._shader, s);
+  assert.equal(s.words, live);
+  assert.equal(s.stale, 3);
+  assert.equal(s.words[0], 0xffffffff);
+  assert.equal(s.f32[1], 0.75);
+  assert.deepEqual([...s.words.slice(2)], [9, 42]);
+  assert.equal(dirty, 1);
+  s.failed = true;
+  player.op_sh(["sh", 2, 0, 1]);
+  assert.ok(!el._shader.failed);
+  assert.equal(el._shader.words[0], 1);
+  assert.equal(new Float32Array(el._shader.words.buffer)[1], 0.75);
+  assert.equal(el._shader.words[3], 42);
+});
+
 test("an effect without WebGL 2 shows its children as they are", () => {
   const { player, el } = shaderPlayer({ gl: null });
   withCanvases(() => player.op_sh(["sh", 2, shaderLayer(1)]));

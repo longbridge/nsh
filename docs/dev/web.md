@@ -669,7 +669,8 @@ on the native backends, which draw inside a view's bounds (a CSS border-box is n
 children still show. Native animation items stay in Rust (`src/animation.rs`); bound properties are applied after each
 batch and each `requestAnimationFrame` tick (or a frame a deadline runs without one: "Animation" below).
 
-Shader views (`["sh", id, layer]`) draw with one WebGL 2 context (`docs/dev/shaders.md`, "The web"); effects and
+Shader views (`["sh", id, layer]`) draw with one WebGL 2 context (`docs/dev/shaders.md`, "The web").
+When only constants change, `["sh", id, word, bits, ...]` patches their 32-bit words in place. Effects and
 transitions (`["sht"]`, `["shi"]`, `["shn"]`) take pictures of the DOM with a 2D canvas (`paintTree`), and pages and
 dialogs come and go through their shaders on an overlay (`shaderNav`): `docs/dev/shaders.md`, "On the web".
 
