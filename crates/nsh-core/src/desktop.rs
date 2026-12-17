@@ -1301,11 +1301,13 @@ pub fn menu_bar(items: &[MenuItem], mac: bool) -> Vec<MenuItem> {
     }
     // An added item carries its role's key, as an app's own role item
     // does: the macOS bar takes a key equivalent only from the shortcut.
+    // The Exit added off a Mac takes no Alt+F4, which stays the window's:
+    // it closes the window it is pressed in, not the app.
     let role = |role: MenuRole| {
         MenuItem::Action(MenuAction {
             id: 0,
             label: String::new(),
-            shortcut: role.shortcut(mac),
+            shortcut: role.shortcut(mac).filter(|_| mac || role != MenuRole::Quit),
             enabled: true,
             checked: None,
             role: Some(role),
@@ -1763,6 +1765,17 @@ mod tests {
                 assert!(close.1.is_some());
             }
         }
+        // The Exit added off a Mac leaves Alt+F4 to the window.
+        let mut bare = file_menu();
+        if let MenuItem::Submenu { items, .. } = &mut bare[0] {
+            items.truncate(1);
+        }
+        let mut out = Vec::new();
+        shortcuts(&super::menu_bar(&bare, false), &mut out);
+        assert_eq!(
+            out.iter().find(|(r, _)| *r == R::Quit),
+            Some(&(R::Quit, None))
+        );
     }
 
     #[test]
