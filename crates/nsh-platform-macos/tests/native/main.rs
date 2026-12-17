@@ -125,6 +125,8 @@ mod popover_input;
 #[cfg(target_os = "macos")]
 mod popup_key_appearance;
 #[cfg(target_os = "macos")]
+mod popup_menu_dispatch;
+#[cfg(target_os = "macos")]
 mod presenting;
 #[cfg(target_os = "macos")]
 mod press_momentum;
@@ -278,6 +280,9 @@ fn main() {
             } else if std::env::var_os("NSH_MENU_LIFETIME_CHECK_ONLY").is_some() {
                 window_press::run();
                 menu_lifetime::run();
+            } else if std::env::var_os("NSH_POPUP_MENU_DISPATCH_CHECK_ONLY").is_some() {
+                window_press::run();
+                popup_menu_dispatch::run();
             } else if std::env::var_os("NSH_FILE_PANELS_CHECK_ONLY").is_some() {
                 window_press::run();
                 file_panels::run();
@@ -486,6 +491,7 @@ fn main() {
                 text_clip::run();
                 menu_labels::run();
                 menu_lifetime::run();
+                popup_menu_dispatch::run();
                 menu_copy::run();
                 file_panels::run();
                 web_file_input::run();
