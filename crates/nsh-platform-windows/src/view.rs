@@ -1227,6 +1227,7 @@ impl NshView {
         if attached.is_empty() {
             return;
         }
+        bump_state_stamp();
         let mut old_painted = None;
         let mut has_natives = false;
         for child in &attached {
@@ -1295,6 +1296,7 @@ impl NshView {
     /// Drops parent/child links and motion caches on a view that is already
     /// detached from any live root (used by `Mounter::clear` in $O(1)$ per view).
     pub(crate) fn clear_detached_links(&self) {
+        bump_state_stamp();
         if self.has_motion_cache() {
             crate::render::drop_view_motion_cache(self);
         }
@@ -1472,7 +1474,9 @@ mod tests {
         kept.insert_before(&parent, None);
         detached_rects.borrow_mut().clear();
 
+        let stamp_before = state_stamp();
         parent.unparent_children(&kids);
+        assert_ne!(state_stamp(), stamp_before);
 
         assert_eq!(parent.child_views(), vec![kept.clone()]);
         for child in &kids {
@@ -1485,5 +1489,9 @@ mod tests {
         assert_eq!(rects[0].top, 0.0);
         assert_eq!(rects[0].right, 100.0);
         assert_eq!(rects[0].bottom, 20.0);
+
+        let stamp_before_clear = state_stamp();
+        parent.clear_detached_links();
+        assert_ne!(state_stamp(), stamp_before_clear);
     }
 }
