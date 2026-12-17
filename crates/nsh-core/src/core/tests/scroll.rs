@@ -4913,7 +4913,9 @@ fn a_scroll_by_command_is_one_relative_scroll_item() {
         let key = c.key(2).unwrap();
         let issued = |c: &Core<FakeEngine>| c.nodes[key as usize].scroll.as_ref().unwrap().issued;
         // Only the distance along the view's axis counts.
-        let along = |v: f32| if horizontal { (2, v, 0.0) } else { (2, 0.0, v) };
+        let along = |v: f32| {
+            if horizontal { (2, v, 0.0) } else { (2, 0.0, v) }
+        };
         let start = issued(&c);
         ask(&mut c, 2, 30.0, 30.0);
         assert_eq!(scrolls(&c.commit().unwrap()), [along(30.0)]);
@@ -4929,4 +4931,47 @@ fn a_scroll_by_command_is_one_relative_scroll_item() {
         assert!(batch.is_none_or(|b| scrolls(&b).is_empty()));
         assert_eq!(issued(&c), start + 2);
     }
+}
+
+/// The relative and the absolute scrolls an app asks of one view in one
+/// commit reach the platform in the order it asked them: the last absolute
+/// scroll wins over the relative ones before it, and the relative ones
+/// after it add to it.
+#[test]
+fn scroll_by_and_scroll_to_of_one_commit_keep_their_order() {
+    let ask = |c: &mut Core<FakeEngine>, command: Command| {
+        c.apply(Op::Command { id: 2, command }).unwrap();
+    };
+    let by = |dy: f32| Command::ScrollBy {
+        x: px(0.0),
+        y: px(dy),
+    };
+    let to = |y: f32| Command::ScrollTo {
+        x: px(0.0),
+        y: px(y),
+        animated: false,
+    };
+    // Where the view ends up when the platform applies the batch in order.
+    let ends_at = |batch: &MountBatch| -> f32 {
+        batch.items.iter().fold(0.0, |offset, item| match item {
+            MountItem::ScrollBy { id: 2, dy, .. } => offset + dy.0,
+            MountItem::Command {
+                id: 2,
+                command: Command::ScrollTo { y, .. },
+            } => y.0,
+            _ => offset,
+        })
+    };
+    let mut c = padded_scroll(false, 900.0, Vec::new());
+    c.commit().unwrap();
+    ask(&mut c, by(30.0));
+    ask(&mut c, to(200.0));
+    assert_eq!(ends_at(&c.commit().unwrap()), 200.0);
+    ask(&mut c, to(200.0));
+    ask(&mut c, by(30.0));
+    assert_eq!(ends_at(&c.commit().unwrap()), 230.0);
+    ask(&mut c, by(10.0));
+    ask(&mut c, to(100.0));
+    ask(&mut c, by(-20.0));
+    assert_eq!(ends_at(&c.commit().unwrap()), 80.0);
 }

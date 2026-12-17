@@ -761,6 +761,15 @@ impl<M: TextEngine> Core<M> {
                 {
                     self.edge_released(key);
                 }
+                // What was asked of the view before this command goes out
+                // before it (an edge asked waits for the end of the commit).
+                if !self.nodes[key as usize]
+                    .scroll
+                    .as_ref()
+                    .is_some_and(|s| s.asked.is_some_and(|a| a.key))
+                {
+                    self.send_outer_scroll(key);
+                }
                 self.scroll_issued(
                     key,
                     PendingScroll::To {

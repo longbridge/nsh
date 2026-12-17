@@ -15,7 +15,9 @@
   component that moves what is above the rows the user sees (a row above the top one changes its size) asks the same
   relative scroll. The core resolves it in `commit.rs` through `ask_outer` (the asks of a commit sum, one
   `MountItem::ScrollBy`), so no platform sees the command and a drag, a glide or an animation going on moves along;
-  a `ScrollTo` ends them.
+  a `ScrollTo` ends them. The scrolls of one commit reach the platform in the order they were asked: a `ScrollTo` sends
+  what was asked before it first, so a relative scroll then an absolute one ends at the absolute one, and an animated
+  `ScrollTo` after a relative one starts from the moved offset.
 - **Content extent** (`scroll_extent` in `core/text_measure.rs`): a scroll view's content size is its content's own extent along
   its axis, below the viewport too. A platform adds its own insets around the viewport (iOS's bars under a large
   title), so a floor there would leave it a range to scroll over content that fits. The cross axis keeps the
