@@ -1,7 +1,7 @@
 ---
 title: Fonts
 description: The system font and generic families, fallback lists, shipping .ttf, .otf, .woff and .woff2 files from a Rust crate's assets or TSX imports, registering fonts while the app runs, families with several weights and italics, and fonts in typed styles and Tailwind classes.
-order: 37
+order: 80
 group: ui
 ---
 

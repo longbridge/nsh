@@ -1,7 +1,7 @@
 ---
 title: 简介
 description: Native Shell 是什么：Rust First 的全平台 Native UI 框架，覆盖 iOS、Android、macOS、Windows、Linux 和 Web，每个平台使用系统自己的界面与交互。应用用 TSX 编写，需要时用 Rust 扩展。
-order: 1
+order: 10
 group: start
 ---
 

@@ -1,8 +1,8 @@
 ---
 title: 用 Rust 开发
 description: Native Shell 应用何时通过 nshm 在 TSX 中加入 Rust，何时完全用 Rust 编写、在所有平台上都不带 QuickJS；Rust 应用如何构建、设置主题和测试，以及如何承载 TSX 页面。
-order: 5.8
-group: start
+order: 10
+group: rust
 ---
 
 # 用 Rust 开发

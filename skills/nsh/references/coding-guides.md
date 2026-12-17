@@ -1,7 +1,7 @@
 ---
 title: Coding Guides
 description: "Architecture and coding conventions for maintainable Native Shell apps and component libraries, in TSX and Rust."
-order: 29.5
+order: 100
 group: ui
 ---
 

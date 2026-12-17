@@ -1,7 +1,7 @@
 ---
 title: Getting started
 description: "Create an app in TSX with nsh init, extend it with Rust where needed, run it on iOS, Android, macOS, Windows, Linux or the web, host TSX modules in your app and ship them as signed packages, or package the app on its own."
-order: 4
+order: 30
 group: start
 demo: guide-getting-started
 ---

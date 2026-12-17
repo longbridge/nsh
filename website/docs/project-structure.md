@@ -1,7 +1,7 @@
 ---
 title: Project structure
 description: The files of an NSH app in TSX or Rust, every key of nsh.json, the TypeScript setup in .nsh/types, assets, and how modules and packages are imported.
-order: 5
+order: 40
 group: start
 ---
 

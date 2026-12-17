@@ -1,8 +1,8 @@
 ---
 title: 动画
 description: 动效（现成的入场、退场、吸引注意和循环动效，或你自己的关键帧），样式过渡与关键帧动画，动画值的 timing、spring、decay 和关键帧，插值，组合动画，缓动，布局动画，以及哪些部分运行在 UI 线程上，用 TSX 和 Rust 编写。
-order: 43
-group: ui
+order: 60
+group: interaction
 demo: guide-animation
 ---
 

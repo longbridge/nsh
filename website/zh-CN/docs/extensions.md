@@ -1,7 +1,7 @@
 ---
 title: 扩展包
 description: "让单独交付的附加功能运行在已安装的应用之上：声明扩展 API、编写扩展的 activate、发布、随应用分发和更新。"
-order: 20.8
+order: 50
 group: delivery
 ---
 

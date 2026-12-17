@@ -1,7 +1,7 @@
 ---
 title: Styling
 description: Typed style methods in Rust and the style prop in TSX - flexbox, grid and CSS effects - colors, borders, corners, shadows, gradients, filters, transforms and transitions, with platform differences.
-order: 32
+order: 30
 group: ui
 demo: guide-styling
 ---

@@ -1,8 +1,8 @@
 ---
 title: Navigation
 description: Native navigation stacks with createNavStack, NavStack and NavPage, headers on every platform, keeping the user on a page with popOnBack, dialogs, and the Android back button.
-order: 41
-group: ui
+order: 40
+group: interaction
 ---
 
 # Navigation

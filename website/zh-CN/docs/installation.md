@@ -1,7 +1,7 @@
 ---
 title: 安装
 description: 从预构建的发行包或源码仓库获取 NSH 命令，以及每个平台（iOS、Android、macOS、Windows 和 Linux）所需的工具。
-order: 3
+order: 20
 group: start
 ---
 

@@ -1,7 +1,7 @@
 ---
 title: Testing
 description: Test apps headless, in Rust with cargo test and nsh_testing or in TypeScript with nsh test - open the app, press, type, scroll and wait like a user, stub the network and storage - and read the native view operations and timings --trace prints; testID for UI tests.
-order: 61
+order: 30
 group: tools
 ---
 
