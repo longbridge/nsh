@@ -186,16 +186,18 @@ fn ui_sets() -> Vec<nsh_core::element::Registry> {
     set.or_else(app_ui_sets).unwrap_or_else(default_ui_sets)
 }
 
-/// The sets of [`ui_sets!`], which feature `app-ui-sets` requires: a
-/// symbol the linker resolves, unlike Android's `dlsym` lookup, which an
-/// app's dead stripping and symbol stripping would defeat.
+/// The sets of [`ui_sets!`], when `cargo xtask ios-embed --runtime` builds
+/// the library (feature `app-ui-sets`): a symbol the linker resolves, unlike
+/// Android's `dlsym` lookup, which an app's dead stripping and symbol
+/// stripping would defeat.
 #[cfg(feature = "app-ui-sets")]
 fn app_ui_sets() -> Option<Vec<nsh_core::element::Registry>> {
     unsafe extern "Rust" {
         fn nsh_app_ui_sets() -> Vec<nsh_core::element::Registry>;
     }
-    // SAFETY: [`ui_sets!`] defines it with this signature, and only it does
-    // (the feature's contract).
+    // SAFETY: [`ui_sets!`] defines it with this signature, and only it does;
+    // the task builds this feature only into a crate that calls it, and
+    // checks the library defines it.
     Some(unsafe { nsh_app_ui_sets() })
 }
 
@@ -208,10 +210,10 @@ fn app_ui_sets() -> Option<Vec<nsh_core::element::Registry>> {
 /// giving the `Vec<Registry>` of `nsh/base` and the app's own UI sets),
 /// read each time an engine starts, unless a host calls [`set_ui_sets`]
 /// first. For an embedding app written in Swift, which cannot call
-/// [`set_ui_sets`]: its own runtime crate, built into `NativeShell` by
-/// `cargo xtask ios-embed --runtime <crate>` (`docs/dev/embedding.md`),
-/// enables feature `app-ui-sets` and calls this once.
-#[cfg(feature = "app-ui-sets")]
+/// [`set_ui_sets`]: its own runtime crate calls this once, as on Android,
+/// and `cargo xtask ios-embed --runtime <crate>` builds it into
+/// `NativeShell` (`docs/dev/embedding.md`). Other builds of the crate
+/// ignore the sets.
 #[macro_export]
 macro_rules! ui_sets {
     ($sets:expr) => {
@@ -222,20 +224,10 @@ macro_rules! ui_sets {
     };
 }
 
-/// Needs feature `app-ui-sets`, under which the runtime calls what this
-/// defines.
-#[cfg(not(feature = "app-ui-sets"))]
-#[macro_export]
-macro_rules! ui_sets {
-    ($sets:expr) => {
-        ::core::compile_error!("`ui_sets!` needs the `app-ui-sets` feature of nsh-platform-ios");
-    };
-}
-
 /// What this host offers the signed packages it runs: the host profile
 /// ([`nsh_engine::host_profile()`]) of the UI sets its engines serve
-/// ([`set_ui_sets`]). A launcher choosing a package
-/// (`nsh_engine::updates::launch`) or verifying one
+/// ([`set_ui_sets`]'s, or a runtime crate's [`ui_sets!`]). A launcher
+/// choosing a package (`nsh_engine::updates::launch`) or verifying one
 /// (`nsh_engine::load_package`) passes it, so a package needing a Rust
 /// nshm or a runtime part this build lacks is refused before it runs.
 #[cfg(feature = "js")]
@@ -278,7 +270,9 @@ pub use crate::{
     view::AppView,
 };
 
-/// A runtime crate's sets ([`ui_sets!`]): this test binary is such a crate.
+/// A runtime crate's sets ([`ui_sets!`]) as `cargo xtask ios-embed
+/// --runtime` builds it, with feature `app-ui-sets`: this test binary is such
+/// a crate.
 #[cfg(all(test, feature = "app-ui-sets"))]
 mod tests {
     use nsh_core::element::Registry;

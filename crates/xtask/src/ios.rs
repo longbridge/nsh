@@ -61,9 +61,10 @@ pub(crate) struct Options {
     /// Build this crate (its directory or `Cargo.toml`) as the Rust part
     /// instead of `nsh-platform-ios`: an embedding app's runtime with UI sets
     /// of its own. It depends on this checkout's `nsh-platform-ios` (a path,
-    /// or a git dependency on its commit) with feature `app-ui-sets`, and
-    /// calls `nsh_platform_ios::ui_sets!` with `nsh/base` and its sets. The
-    /// frameworks go to `<its target directory>/nsh/embed/ios`.
+    /// or a git dependency on its commit) and calls
+    /// `nsh_platform_ios::ui_sets!` with `nsh/base` and its sets; the task
+    /// enables the feature that serves them (`app-ui-sets`). The frameworks
+    /// go to `<its target directory>/nsh/embed/ios`.
     #[arg(long, value_name = "CRATE")]
     pub(crate) runtime: Option<PathBuf>,
 }
@@ -219,7 +220,8 @@ pub(crate) fn xcframeworks(
 }
 
 /// Builds the Rust part of a framework for `arch` with the platform crate's
-/// `features`: `nsh-platform-ios`, or `runtime` (with them enabled on its
+/// `features`: `nsh-platform-ios`, or `runtime` (with them and
+/// `app-ui-sets`, which serves its `ui_sets!`, enabled on its
 /// `nsh-platform-ios`), as a static library. Returns the library.
 fn rust_runtime(
     runtime: Option<&RuntimeCrate>,
@@ -252,7 +254,7 @@ fn rust_runtime(
     runtime.apply(&mut cmd);
     cmd.args(["--lib", "--release", "--target", arch.rust])
         .arg("--features")
-        .arg(runtime.features(features))
+        .arg(runtime.features(&[features, &["app-ui-sets"]].concat()))
         .args(["--crate-type", "staticlib"]);
     term::cargo(&mut cmd, &what)?;
     Ok(runtime
@@ -265,8 +267,9 @@ fn rust_runtime(
 /// Checks the runtime `object` ([`hide_symbols`]) before it is packed:
 /// it defines every function of the C ABI the Swift module is compiled
 /// against (`header`), and needs no `nsh_*` symbol from elsewhere, which only
-/// the app's link would report (a runtime crate built with `app-ui-sets` that
-/// never calls `ui_sets!`). A runtime crate's (`app_sets`) defines its sets.
+/// the app's link would report (a runtime crate, built with `app-ui-sets`,
+/// that never calls `ui_sets!`). A runtime crate's (`app_sets`) defines its
+/// sets.
 fn check_exports(object: &Path, header: &Path, app_sets: bool) -> anyhow::Result<()> {
     let output = Command::new("xcrun")
         .args(["nm", "-g"])
@@ -295,8 +298,7 @@ fn check_exports(object: &Path, header: &Path, app_sets: bool) -> anyhow::Result
     // of it.
     ensure!(
         !app_sets || missing.len() < needed.len(),
-        "it has none of nsh-platform-ios: the crate must call `nsh_platform_ios::ui_sets!` \
-         (with feature `app-ui-sets`)"
+        "it has none of nsh-platform-ios: the crate must call `nsh_platform_ios::ui_sets!`"
     );
     ensure!(
         missing.is_empty(),
@@ -307,7 +309,7 @@ fn check_exports(object: &Path, header: &Path, app_sets: bool) -> anyhow::Result
             .collect::<Vec<_>>()
             .join(", "),
         if missing.iter().any(|name| *name == "nsh_app_ui_sets") {
-            " (a runtime crate calls `nsh_platform_ios::ui_sets!` with feature `app-ui-sets`)"
+            " (a runtime crate calls `nsh_platform_ios::ui_sets!`)"
         } else {
             ""
         }
@@ -325,7 +327,7 @@ fn check_exports(object: &Path, header: &Path, app_sets: bool) -> anyhow::Result
             .collect::<Vec<_>>()
             .join(", "),
         if unresolved.iter().any(|name| *name == "_nsh_app_ui_sets") {
-            ": feature `app-ui-sets` is on and no crate calls `nsh_platform_ios::ui_sets!`"
+            ": the runtime crate does not call `nsh_platform_ios::ui_sets!`"
         } else {
             ""
         }
@@ -389,6 +391,9 @@ fn hide_symbols(
     out: &Path,
 ) -> anyhow::Result<()> {
     let exports = out.with_extension("exports");
+    // The C ABI. A runtime crate's `nsh_app_ui_sets` (Rust ABI) matches too
+    // and stays global on purpose: nothing outside the runtime calls it, and
+    // `check_exports` finds it among the globals.
     fs::write(&exports, "_nsh_*\n")?;
     let sdk = sdk_path(platform.sdk)?;
     run(Command::new("xcrun")

@@ -434,19 +434,24 @@
   Rust part instead of `nsh-platform-ios` / `nsh-platform-android` and pack it with everything else unchanged (the
   Swift module, the exported C ABI, the Java runtime, the manifest and R8 rules, the ELF checks), with this checkout's
   release profiles and Cargo configuration, into `<the crate's target directory>/nsh/embed/{ios,android}`. The crate:
-  - depends on this checkout's platform crates and `nsh-base`, by path or by git at the checkout's commit (the tasks
-    refuse any other source, and with git, uncommitted changes to the Swift module or Java runtime they pack), with the
-    platform crate's default features as the official runtime has them (the tasks add `embed` and `dev`);
-  - on iOS enables `nsh-platform-ios`'s `app-ui-sets` feature, and calls `nsh_platform_ios::ui_sets!` once;
-  - on Android calls `nsh::ui_sets!` (`nsh-platform-android`) once; its library, of any name and crate type, is built
-    as a `cdylib` and packed as `libnsh.so`;
+  - depends on this checkout's platform crates and `nsh-base`, by path or by git at the checkout's commit, with the
+    platform crate's default features as the official runtime has them (the tasks add `embed` and `dev`). The tasks
+    refuse any other source among what the crate builds with (the rest of its workspace does not count), and with
+    git, uncommitted changes to the Swift module or Java runtime they pack. A dependency built on a released NSH crate
+    (a Rust nshm) gets this checkout's through `[patch.crates-io]` in the app's workspace, as this workspace does;
+  - calls `ui_sets!` once, the same on both platforms: `nsh_platform_ios::ui_sets!` on iOS (`ios-embed` enables the
+    feature that serves the sets itself, so the app's other iOS builds linking `nsh-platform-ios` are unaffected),
+    `nsh::ui_sets!` (`nsh-platform-android`) on Android, where its library, of any name and crate type, is built as a
+    `cdylib` and packed as `libnsh.so`;
   - passes `nsh/base` and its own sets: `ui_sets!(vec![nsh_base::registry(), app_ui::registry()])`.
 
-  Its lock decides third-party versions; starting it from this checkout's `Cargo.lock` keeps them the official
-  runtime's. The sets are read each time an engine starts (a Rust host's `set_ui_sets` still wins over them), and
-  also make the host profile signed packages are checked against. The tasks check the built library for the C ABI or `JNI_OnLoad`
-  and the crate's sets before packing it. Packages import the sets as an app with `"rust"` in `nsh.json` does, built
-  with an `nsh` that can describe them.
+  Its lock decides third-party versions, and the tasks build with `--locked`. To keep them the official runtime's,
+  copy this checkout's `Cargo.lock` into the app's workspace and let Cargo update it once without `--locked`
+  (`cargo update --workspace`: it adds the app's own crates and keeps the other versions). The sets are read each
+  time an engine starts (a Rust host's `set_ui_sets` still wins over them), and also make the host profile signed
+  packages are checked against. The tasks check the built library for the C ABI or `JNI_OnLoad` and the crate's sets
+  before packing it. Packages import the sets as an app with `"rust"` in `nsh.json` does, built with an `nsh` that
+  can describe them.
 
 ## GPUI and GPUI Kit apps
 
