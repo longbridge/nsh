@@ -1,6 +1,6 @@
 //! Popup and context menu items run `on_select` only after AppKit's modal
 //! menu tracking loop exits, so opening a modal or sheet (such as
-//! `NSOpenPanel` from `pick_paths`) in `on_select` runs outside `NSMenu`
+//! `NSOpenPanel` from `FileDialog`) in `on_select` runs outside `NSMenu`
 //! tracking rather than stalling inside it.
 //!
 //! Needs a desktop session with the screen unlocked. Runs on its own:
@@ -20,7 +20,6 @@ use nsh_core::{
         Answer,
         desktop::{MenuItem, popup_menu_at},
     },
-    file_dialog::OpenDialog,
     geometry::Point,
     prelude::*,
 };
@@ -78,7 +77,7 @@ fn PopupApp() -> impl IntoElement {
                 SELECT_BEFORE_SETTLE.store(!POPUP_SETTLED.load(Ordering::SeqCst), Ordering::SeqCst);
                 SELECT_COUNT.fetch_add(1, Ordering::SeqCst);
                 spawn(async {
-                    drop(pick_paths(OpenDialog::files()).await);
+                    drop(FileDialog::new().open_files().await);
                 });
             })],
             2 => vec![MenuItem::submenu(
