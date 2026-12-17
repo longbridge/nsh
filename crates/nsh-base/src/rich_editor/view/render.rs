@@ -94,6 +94,23 @@ fn rect(b: Bounds<Points>) -> View {
         .pointer_events(PointerEvents::None)
 }
 
+/// `b` as the absolute placement of a box in the content.
+fn bounds_style(b: Bounds<Points>) -> Style {
+    let at = |key: StyleKey, value: Points| {
+        let value = key.number_value(value.0);
+        (key, value.unwrap_or(PropertyValue::Default))
+    };
+    Style::from_decls(
+        [
+            at(StyleKey::Left, b.origin.x),
+            at(StyleKey::Top, b.origin.y),
+            at(StyleKey::Width, b.size.width),
+            at(StyleKey::Height, b.size.height),
+        ]
+        .map(|(key, value)| StyleDecl::Set(key, value)),
+    )
+}
+
 /// The editor.
 pub(crate) fn render(rv: Rv) -> impl IntoElement {
     let (scroll_rv, layout_rv) = (rv.clone(), rv.clone());
@@ -397,6 +414,7 @@ fn content(rv: Rv) -> impl IntoElement {
     .child(table::drop_line(rv.clone()))
     .child(gap_cursor(rv.clone()))
     .child(drop_cursor(rv.clone()))
+    .child(reveal_target(rv.clone()))
     .child(caret(rv.clone()))
     .child(content_layer(rv.clone()))
     .child(bubble_menu(rv))
@@ -432,20 +450,7 @@ fn bubble_menu(rv: Rv) -> impl IntoElement {
                 rv.sel_rev.get();
                 rv.layout_rev.get();
                 rv.doc_rev.get();
-                let b = rv.selection_box().unwrap_or_default();
-                let at = |key: StyleKey, value: Points| {
-                    let value = key.number_value(value.0);
-                    (key, value.unwrap_or(PropertyValue::Default))
-                };
-                Style::from_decls(
-                    [
-                        at(StyleKey::Left, b.origin.x),
-                        at(StyleKey::Top, b.origin.y),
-                        at(StyleKey::Width, b.size.width),
-                        at(StyleKey::Height, b.size.height),
-                    ]
-                    .map(|(key, value)| StyleDecl::Set(key, value)),
-                )
+                bounds_style(rv.selection_box().unwrap_or_default())
             };
             let box_ = view()
                 .element_ref(&anchor)
@@ -2758,6 +2763,26 @@ fn drop_cursor(rv: Rv) -> impl IntoElement {
             Part::DropCursor,
         ))
     })
+}
+
+/// The selection reveal's box in the content, invisible: the core reveals it
+/// in the editor's scroll view and the scroll views around the editor, so
+/// the caret stays in view inside a scroll view around an auto-height editor
+/// (`Rv::scroll_into_view`).
+fn reveal_target(rv: Rv) -> impl IntoElement {
+    let anchor = rv.reveal_target;
+    let place = move || {
+        rv.sel_rev.get();
+        rv.layout_rev.get();
+        rv.doc_rev.get();
+        let state = rv.st.borrow().clone();
+        bounds_style(rv.scroll_target_rect(&state).unwrap_or_default())
+    };
+    view()
+        .element_ref(&anchor)
+        .absolute()
+        .pointer_events(PointerEvents::None)
+        .inline_style(place)
 }
 
 /// The caret, blinking while the editor has the focus.
