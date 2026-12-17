@@ -2528,6 +2528,44 @@ test("a view laid out at no size, as in a display none subtree, is no Tab stop, 
   }
 });
 
+test("an input hidden from assistive technologies is no Tab stop, and is one again when shown", () => {
+  const { player } = fakePlayer();
+  globalThis.document = { activeElement: null };
+  try {
+    const attrs = new Map([["tabindex", "0"]]);
+    const field = {
+      tagName: "INPUT",
+      tabIndex: 0,
+      getAttribute: (name) => attrs.get(name) ?? null,
+      setAttribute: (name, value) => attrs.set(name, value),
+      removeAttribute: (name) => attrs.delete(name),
+    };
+    const el = {
+      _id: 95,
+      _kind: "input",
+      _field: field,
+      _events: new Set(),
+      _frame: [0, 0, 100, 20],
+      localName: "div",
+      dataset: {},
+      classList: { toggle() {} },
+      style: { removeProperty() {} },
+      hasAttribute: () => false,
+      removeAttribute() {},
+      setAttribute() {},
+      getAttribute: () => null,
+      matches: () => false,
+    };
+    player.views = new Map([[95, el]]);
+    player.op_vp([, 95, { hidden: true }]);
+    assert.equal(field.tabIndex, -1);
+    player.op_vp([, 95, {}]);
+    assert.equal(field.getAttribute("tabindex"), null, "a shown field keeps the browser's Tab stop");
+  } finally {
+    delete globalThis.document;
+  }
+});
+
 test("setAccessibilityFocus leaves the keyboard focus in a field the user is typing in", async () => {
   const { player } = fakePlayer();
   player.live = { textContent: "" };
