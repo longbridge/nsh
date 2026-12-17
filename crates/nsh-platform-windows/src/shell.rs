@@ -1156,6 +1156,10 @@ fn request_attention(hwnd: HWND, critical: bool) {
         uCount: if critical { 0 } else { 3 },
         dwTimeout: 0,
     };
+    // A headless app has no taskbar button to flash.
+    if crate::headless::is_enabled() {
+        return;
+    }
     // SAFETY: a valid structure for a live window.
     let _ = unsafe { FlashWindowEx(&info) };
 }

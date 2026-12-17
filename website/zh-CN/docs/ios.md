@@ -500,6 +500,7 @@ app.run(package)
 | `addRoot(_ publicKey: String) throws` | 信任一个根公钥（base64，即 `.pub` 文件的内容）。可以信任多个根。 |
 | `updateRevocations(_ json: String) throws` | 应用 `nsh revoke` 写出的吊销列表；该列表须由受信任的根签名，且比信任库现有的更新。 |
 | `openPackage(at: URL) async throws -> NshPackage` | 验证包、解压资源并接受该包（此后该应用更旧的构建都会被拒绝）。 |
+| `static var hostProfile: String` | 这个构建能为包提供什么，以 JSON 表示：运行时版本、链接的 Rust nshm 和运行时部件，即 `openPackage` 检查时依据的[宿主描述](./signed-packages.md#包需要的原生代码)。把它发给提供包的服务，服务就只给出这个构建能运行的包。 |
 | `NshPackage.info` | 包内应用的 `id`、`name`、`version`、`build`。 |
 | `NshError` | 所有会抛出错误的调用抛出的错误类型；`message` 说明原因。 |
 

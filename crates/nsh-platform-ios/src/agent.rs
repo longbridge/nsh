@@ -37,8 +37,11 @@ use crate::{
 const TAP: Duration = Duration::from_millis(60);
 /// The time between typed keys.
 const KEY: Duration = Duration::from_millis(80);
-/// How long a typed key may take to land in the input before the next one
-/// is typed anyway.
+/// How long the keyboard may take to attach to an input that got the focus,
+/// and to handle a key: on a simulator that has just started, seconds.
+const KEYBOARD_ANSWERS: Duration = Duration::from_secs(20);
+/// How long a key the keyboard has handled may take to show in the input
+/// before it counts as refused.
 const KEY_LANDS: Duration = Duration::from_millis(600);
 /// A finger's moves, a display frame apart.
 const FRAME: Duration = Duration::from_millis(16);
@@ -657,6 +660,16 @@ impl Native for IosNative {
     }
 
     fn try_type_text(&self, text: &str) -> Result<(), String> {
+        let deadline = Instant::now() + KEYBOARD_ANSWERS;
+        while self.on_main(|_, window| synth::keyboard_attached(window)) == Some(false) {
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "the keyboard did not attach to the focused input in {} s",
+                    KEYBOARD_ANSWERS.as_secs()
+                ));
+            }
+            std::thread::sleep(KEY / 4);
+        }
         // As the software keyboard types, a character at a time, at a
         // quick typist's pace: a controlled input's value comes back from
         // the app between keys, as it does on a device. Each key waits
@@ -673,15 +686,27 @@ impl Native for IosNative {
                 .unwrap_or_else(|| Err("the window is gone".into()))?;
             // Without a focused text there is nothing to watch: waiting
             // would only add `KEY_LANDS` to every key.
-            let deadline = Instant::now() + KEY_LANDS;
+            let typed_at = Instant::now();
             while before.is_some() {
                 std::thread::sleep(KEY / 4);
                 let now = self
                     .on_main(|_, window| synth::focused_text(window))
                     .flatten();
-                // An input that refuses the key (`maxLength`) never changes.
-                if now != before || Instant::now() >= deadline {
+                if now != before {
                     break;
+                }
+                // An input that refuses the key (`maxLength`) never changes:
+                // unchanged once the keyboard has handled it, it was refused.
+                let typed = typed_at.elapsed();
+                if typed >= KEY_LANDS && self.on_main(|_, _| synth::keyboard_idle()) != Some(false)
+                {
+                    break;
+                }
+                if typed >= KEYBOARD_ANSWERS {
+                    return Err(format!(
+                        "the keyboard did not type {ch:?} in {} s",
+                        KEYBOARD_ANSWERS.as_secs()
+                    ));
                 }
             }
             std::thread::sleep(KEY);

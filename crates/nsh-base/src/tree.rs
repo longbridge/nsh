@@ -32,7 +32,8 @@
 //! (nothing selected) the first enabled row, where Down starts. The arrows
 //! move the selection between the rows shown (the WAI-ARIA tree view
 //! pattern, which `gpui-base`'s Left / Right extend; Return on a leaf and
-//! a double press are its default action, `onAction`; in a right-to-left
+//! a double press are its default action, `onAction`; every press of a
+//! row is `onItemPress`, with its clicks; in a right-to-left
 //! layout Left and Right trade places, as the pattern says), and the
 //! cursor's row takes the screen reader's focus as it moves and as the
 //! tree takes the keyboard focus.
@@ -527,6 +528,24 @@ pub enum TreeEvent {
     /// report it. `gpui-base` has none (`docs/dev/api-naming.md`).
     #[args(id)]
     Action(SharedString),
+    /// An enabled item's row was pressed (each press, after the selection
+    /// and the expansion it makes, before a double press's `onAction`):
+    /// its id and the clicks in a row, for an app that opens a file on a
+    /// single press (`clicks < 2`), as `DataTable`'s `onRowPress`. The
+    /// keys never report it.
+    #[args(event)]
+    ItemPress(TreeItemPress),
+}
+
+/// A press of an item's row (`onItemPress`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, JsObject)]
+#[non_exhaustive]
+pub struct TreeItemPress {
+    /// The item's id.
+    pub id: SharedString,
+    /// The presses in a row: 1 for a click or a tap, 2 for a double
+    /// press, 0 for a screen reader's activation (`PressEvent::clicks`).
+    pub clicks: u32,
 }
 
 /// The methods of a [`Tree`]'s ref.
@@ -966,15 +985,19 @@ pub fn Tree(props: TreeProps, cx: Scope<TreeEvent>) -> impl IntoElement {
 
     let desktop = is_desktop();
     let press = Rc::new(move |node: usize, clicks: u32| {
-        if props.disabled.get_untracked() || !flat.with_untracked(|f| f.0.enabled(node)) {
+        if props.disabled.get_untracked() {
             return;
         }
+        let Some(id) = flat.with_untracked(|f| f.0.id(node).filter(|_| f.0.enabled(node))) else {
+            return;
+        };
         select_node(node, false);
         set_open(node, !is_open(node));
         // The keys go on from the row pressed.
         if desktop && !focused.get_untracked() {
             root.focus();
         }
+        cx.emit(TreeEvent::ItemPress(TreeItemPress { id, clicks }));
         // The second press of a double press (a triple one acts once).
         if clicks == 2 {
             act(node);

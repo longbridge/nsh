@@ -1530,6 +1530,7 @@ fn shown_at(surface: &Rc<Surface>, view: &NshView, to: Offset) {
         update_fade(view);
     });
     crate::input::content_moved(surface, Some(view));
+    crate::selectable_view::invalidate_cache(surface);
     let mut fed = surface.anim.borrow_mut().scrolled(id, x, y);
     if let Some(distance) = pulled {
         fed |= surface.anim.borrow_mut().pulled(id, distance);

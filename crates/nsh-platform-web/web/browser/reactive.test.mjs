@@ -673,6 +673,49 @@ test("navigation keeps duplicate route entries and keymaps validate atomically",
 });
 
 
+test("a pop reads the outgoing page's animation before the route disappears", { skip: !path }, async () => {
+  const f = await fixture();
+  const changes = [];
+  const dom = createDom((op, args) => {
+    if (op === 303 && args[1] === "animation") changes.push([args[0], args[2]]);
+    return f.invoke(op, args);
+  }, f.values, f.api, () => true, () => {});
+  const env = createEnvironment(f.api, f.invoke, dom);
+  const { createNavStack, NavStack, NavPage } = createNavigation(f.api, dom, env);
+  for (const method of ["pop", "popToRoot"]) {
+    const pages = [];
+    let nav, animation, dispose, observed;
+    f.api.root(stop => {
+      dispose = stop;
+      nav = createNavStack(["home", "list", "detail"]);
+      animation = f.api.signal("slide");
+      f.api.effect(() => { observed = animation(); });
+      // Both mounts of the same stack state need the new animation.
+      const mount = () => NavStack({ state: nav, children: route => {
+        if (route !== "detail") return NavPage({});
+        const props = { get animation() { return nav.routes().includes(route) ? animation() : "none"; } };
+        const page = NavPage(pages.length ? dom.rt.merge({}, props) : props);
+        pages.push(page);
+        return page;
+      } });
+      mount();
+      mount();
+    });
+    assert.equal(pages.length, 2);
+    assert.deepEqual(changes.splice(0), pages.map(page => [page, "slide"]));
+    f.api.batch(() => {
+      animation.set("fade");
+      nav[method]();
+      assert.equal(observed, "slide");
+      assert.deepEqual(changes.splice(0), pages.map(page => [page, "fade"]));
+    });
+    assert.equal(observed, "fade");
+    assert.deepEqual(changes, []);
+    dispose();
+  }
+  f.close();
+});
+
 test("a route's page made by nested hot components is the stack's own screen", { skip: !path }, async () => {
   const f = await fixture();
   // The nodes each parent shows: what the last insert (op 308) returned.

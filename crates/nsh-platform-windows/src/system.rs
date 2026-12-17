@@ -1309,6 +1309,13 @@ impl Label {
             let layout = factory
                 .CreateTextLayout(&units, &format, 100_000.0, 100_000.0)
                 .ok()?;
+            crate::text::apply_variation_selectors_for_family(
+                &layout,
+                &units,
+                None,
+                weight as u16,
+                false,
+            );
             Some(Label { layout })
         }
     }

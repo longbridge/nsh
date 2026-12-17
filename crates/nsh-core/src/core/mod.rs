@@ -202,6 +202,8 @@ mod dirty {
     /// Measure an input whose view is not made yet
     /// ([`super::Core::measure_input`]).
     pub(super) const INPUT_MEASURE: u32 = 1 << 21;
+    /// The screen's pending config changes its pop transition.
+    pub(super) const SCREEN_ANIMATION: u32 = 1 << 22;
 }
 
 /// A layout root other than the surface's: screens, modals and header

@@ -1760,6 +1760,12 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   → 7.4 ms; the UI thread 0.55 → 1.8 ms drawing the pictures again; janky frames 3.5–9 % → 0.2–1.5 %), the canvas under
   the blurs 23.2 → 20.4 ms (back on render nodes: a picture of it took ~3 ms), a WebView behind the dock 20.2 → 19.8 ms
   (render nodes, unchanged).
+- Android, backdrops over many views (same phone and probe, with a scene of 30 cards of about ten views each, shadows
+  and borders, over a canvas texture, under the edge blurs, the two round buttons, the dock and four views of glass;
+  medians of three interleaved runs of 8 swipes): a picture of the cards takes 1–2 ms, so by `COSTLY` alone the
+  backdrops went back to render nodes, and each walked the ~230 views behind it: 260 ms a frame, 115 ms of it in
+  `prepareTree`. Weighing the picture against that walk (`Backdrop.costly`): 40 ms, `prepareTree` 5 ms (the UI thread 7.2
+  → 9.5 ms). The canvas under the blurs (47.8 → 47.3 ms) and the plain rows (11.4 → 11.6 ms) keep their paths.
 - Android emulator (arm64, release): rebinding one gallery row while scrolling ~0.3–0.4ms (JS ~60µs); text costs per new
   text: `PrecomputedText` ~120µs, measure ~50µs, final layout reused. First gallery frame 20–50ms (noisy on the emulator).
 
