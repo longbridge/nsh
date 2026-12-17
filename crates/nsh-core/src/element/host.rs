@@ -1043,6 +1043,15 @@ impl NavPage {
         })
     }
 
+    /// The scope of the shared element keys on the page (TS:
+    /// `sharedScope`), as [`super::View::shared_scope`] sets it: with
+    /// `animation="shared"` its heroes grow out of the views of their keys
+    /// in that scope on the page below, and a zoom transition zooms from
+    /// the view of its key in it.
+    pub fn shared_scope(self, scope: impl IntoReactive<Option<Arc<str>>>) -> Self {
+        self.bind_prop(scope, Prop::SharedScope)
+    }
+
     /// Whether the header shows (default true).
     pub fn header_visible(self, shown: impl IntoReactive<bool>) -> Self {
         self.bind_prop(shown, |v| Prop::Screen(ScreenProp::HeaderVisible(v)))

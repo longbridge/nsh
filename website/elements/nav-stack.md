@@ -245,6 +245,7 @@ the props' snake-case names.
 | `popOnBack` | `.pop_on_back(..)` | `boolean` | `true` | The back buttons and the swipe back pop the page. See [Leaving a page](#leaving-a-page). |
 | `popOnSwipe` | `.pop_on_swipe(..)` | `boolean` | `true` | The interactive back gesture pops the page: iOS swipe back, Android predictive back that follows the finger. The back buttons pop either way. |
 | `animation` | `.animation(..)` | `"default" \| "slide" \| "fade" \| "shared" \| "none"` | `"default"` | How the page enters and leaves. `"shared"` grows the page's shared elements out of the views with the same `sharedElement` key on the page below, and back into them when the page pops, while the rest of the page fades. See [Shared element transitions](#shared-element-transitions). |
+| `sharedScope` | `.shared_scope(..)` | `string` | none | The scope in which the page's shared elements, and its `ios={{ zoomTransition }}` key, find their views on the pages below. See [Shared element transitions](#shared-element-transitions). |
 | `transitionShader` | `.transition_shader(TransitionShader::new(program))` | `{ source: string; uniforms?: Record<string, ShaderUniform>; duration?: number }` | none | The page enters and leaves through a WGSL shader in place of its `animation`: `shade(uv)` reads the page below as `sample_from` and this page as `sample_to` while `nsh.progress` runs from 0 to 1 over `duration` milliseconds (350 by default), and from 1 back to 0 as the page leaves. When the system asks for less motion, the page takes its own `animation`. See [Shader](./shader.md). |
 | `statusBar` | `.status_bar(..)` | `{ foreground?, hidden?, animated? }` | none | iOS and Android: the status bar while the page is on top. See [Status bar](../modules/nsh-base.md#status-bar). |
 | `ios={{ supportedOrientations }}`, `android={{ supportedOrientations }}` | `.supported_orientations(..)` | `("portrait" \| "portrait-upside-down" \| "landscape" \| "landscape-left" \| "landscape-right")[]` | the app's | The orientations the screen may take while the page is shown: a viewer that rotates in an app kept upright, or the reverse. Of the pages displayed, the one shown most recently with a setting decides, and the one under it applies again when it goes; a page kept in a tab that is not shown (`display: none`) does not decide. iOS: the window's root controller in an app made by `nsh package` (an app embedded in a native one: the host's controller, which returns `NshAppView.supportedInterfaceOrientations` from its `supportedInterfaceOrientations`, [iOS](../docs/ios.md#nshappview)). Android: the activity's requested orientation, given back when no page sets one. `landscape-left` is the device turned clockwise, its home side on the left (UIKit's `landscapeLeft`), on both. |
@@ -275,6 +276,21 @@ A page with `animation="shared"` grows each view that has a `sharedElement` key 
 ```rust
 nav_page()
     .animation(ScreenAnimation::Shared)
+    .child(image(photo).shared_element(Some(format!("photo-{id}").into())))
+```
+
+When the page below shows the same key in more than one group (a "Recent" row and a "Favorites" row), give each group a `sharedScope` and give the page the scope of the group it was opened from: the view grows out of, and goes back into, the view with its key in that scope. A view's own `sharedScope` wins over the page's. See [Shared elements](../docs/animation.md#shared-elements).
+
+```tsx
+<NavPage animation="shared" sharedScope={from}>
+  <Image sharedElement={`photo-${id}`} source={photo} style={{ width: "100%", aspectRatio: 1 }} />
+</NavPage>
+```
+
+```rust
+nav_page()
+    .animation(ScreenAnimation::Shared)
+    .shared_scope(Some(from.into()))
     .child(image(photo).shared_element(Some(format!("photo-{id}").into())))
 ```
 

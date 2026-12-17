@@ -3110,6 +3110,18 @@ impl View {
         self
     }
 
+    /// The scope of the shared element keys on it and in it (TS:
+    /// `sharedScope`): views pair, and a hero page or a zooming page finds
+    /// its source, only with the same key in the same scope, the nearest
+    /// one set around a view (itself included) being its scope. Two lists
+    /// showing the same items keep their keys apart this way; a page set
+    /// to the scope of one of them grows out of that one. Changing it moves
+    /// nothing. `None` (the default): keys pair as they do without scopes.
+    pub fn shared_scope(mut self, scope: impl IntoReactive<Option<std::sync::Arc<str>>>) -> Self {
+        super::host::bind_prop(&mut self.0, scope, Prop::SharedScope);
+        self
+    }
+
     /// How it moves as a shared element (TS: `sharedTransition`); `None`
     /// (the default) eases in and out over 300ms.
     pub fn shared_transition(

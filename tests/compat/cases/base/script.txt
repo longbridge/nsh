@@ -535,6 +535,15 @@ expect Heard: cancel true
 covers [events] onTransitionStart
 covers [events] onTransitionEnd
 covers [events] onGestureCancel
+# base-nav-shared-scope
+tap id:case-base-nav-shared-scope
+# Two groups carry the same keys in scopes of their own; the page opened
+# from one sets its scope, so its hero grows out of that group's view. The
+# headless runtime runs no motion and no step reads where a move starts,
+# so the script checks that the scoped pages mount and push.
+expect List page
+tap text:Open favorites
+expect Detail from favorites
 # base-nav-header-items
 tap id:case-base-nav-header-items
 # iOS bar buttons at both ends (`ios.headerLeftItems`, `ios.headerRightItems`)
