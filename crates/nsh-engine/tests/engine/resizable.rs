@@ -15,6 +15,8 @@ const APP: &str = r#"import { mount, signal, Text, View } from "nsh";
 import { Button, DockArea, ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import { Window } from "nsh/desktop";
 
+console.log("resizable app starts");
+
 const axis = signal<"horizontal" | "vertical">("horizontal");
 const leftSize = signal(220);
 const showExtra = signal(false);
@@ -134,6 +136,8 @@ fn resizable_and_dock_mount_and_update_without_signal_write_warnings() {
         "extra panel unmounted"
     );
 
-    let warned = logs::lines_containing("a signal was written in");
+    // Only this engine's lines: the capture is shared by the whole binary.
+    let warned =
+        logs::lines_containing_on_thread_of("resizable app starts", "a signal was written in");
     assert!(warned.is_empty(), "{warned:?}");
 }
