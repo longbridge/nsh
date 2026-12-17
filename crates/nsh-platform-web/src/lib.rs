@@ -1167,6 +1167,125 @@ pub extern "C" fn nsh_start_rust(width: f32, height: f32, dark: u32, pixel_ratio
     )
 }
 
+/// Starts a JS bundle inside the embedded QuickJS VM (feature `js-core`) in a
+/// `width` × `height` surface with [`Limits::default`].
+///
+/// # Safety
+///
+/// `source_ptr..source_ptr+source_len` and `caps_ptr..caps_ptr+caps_len` (when
+/// `caps_len > 0`) must point to valid UTF-8 allocated via [`nsh_alloc`].
+#[cfg(feature = "js-core")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsh_start_js(
+    source_ptr: *mut u8,
+    source_len: usize,
+    caps_ptr: *mut u8,
+    caps_len: usize,
+    width: f32,
+    height: f32,
+    dark: u32,
+    pixel_ratio: f32,
+) -> f64 {
+    init();
+    let source_bytes = unsafe { owned(source_ptr, source_len) };
+    let caps_bytes = (caps_len > 0).then(|| unsafe { owned(caps_ptr, caps_len) });
+    let source = match String::from_utf8(source_bytes) {
+        Ok(s) => s,
+        Err(err) => {
+            ffi::report_error(&format!("invalid UTF-8 JS source: {err}"));
+            return -1.0;
+        }
+    };
+    let mut bundle = nsh_engine::Bundle::source(source);
+    if let Some(caps_bytes) = caps_bytes {
+        let raw_caps = match String::from_utf8(caps_bytes) {
+            Ok(s) => s,
+            Err(err) => {
+                ffi::report_error(&format!("invalid UTF-8 capabilities JSON: {err}"));
+                return -1.0;
+            }
+        };
+        match bundle.with_capabilities_json(Some(&raw_caps)) {
+            Ok(b) => bundle = b,
+            Err(err) => {
+                ffi::report_error(&format!("invalid capabilities JSON: {err}"));
+                return -1.0;
+            }
+        }
+    }
+    APP.with(|a| a.borrow_mut().take());
+    let environment = environment(width, height, dark != 0, pixel_ratio);
+    run(
+        App::from(bundle),
+        width,
+        height,
+        environment,
+        Limits::default(),
+    )
+}
+
+/// Verifies a signed `.nshpkg` against `root_key` (base64 Ed25519 public key)
+/// and runs it inside the embedded QuickJS VM (feature `js-core`).
+///
+/// # Safety
+///
+/// `pkg_ptr..pkg_ptr+pkg_len` and `key_ptr..key_ptr+key_len` must point to
+/// buffers allocated via [`nsh_alloc`].
+#[cfg(feature = "js-core")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsh_start_package(
+    pkg_ptr: *mut u8,
+    pkg_len: usize,
+    key_ptr: *mut u8,
+    key_len: usize,
+    width: f32,
+    height: f32,
+    dark: u32,
+    pixel_ratio: f32,
+) -> f64 {
+    init();
+    let pkg_bytes = unsafe { owned(pkg_ptr, pkg_len) };
+    let key_b64 = match String::from_utf8(unsafe { owned(key_ptr, key_len) }) {
+        Ok(s) => s,
+        Err(err) => {
+            ffi::report_error(&format!("invalid UTF-8 root key: {err}"));
+            return -1.0;
+        }
+    };
+    let public_key = match nsh_engine::package::PublicKey::from_base64(&key_b64) {
+        Ok(k) => k,
+        Err(err) => {
+            ffi::report_error(&format!("invalid root public key: {err}"));
+            return -1.0;
+        }
+    };
+    let mut store = nsh_engine::package::TrustStore::new();
+    store.add_root(public_key);
+    let verified = match store.verify(&pkg_bytes, nsh_engine::BYTECODE_VERSION) {
+        Ok(v) => v,
+        Err(err) => {
+            ffi::report_error(&format!("package verification failed: {err}"));
+            return -1.0;
+        }
+    };
+    let bundle = match nsh_engine::Bundle::from_package(&verified) {
+        Ok(b) => b,
+        Err(err) => {
+            ffi::report_error(&format!("invalid package bundle: {err}"));
+            return -1.0;
+        }
+    };
+    APP.with(|a| a.borrow_mut().take());
+    let environment = environment(width, height, dark != 0, pixel_ratio);
+    run(
+        App::from(bundle),
+        width,
+        height,
+        environment,
+        Limits::default(),
+    )
+}
+
 /// Sets up logging, panics and the runtime's data once.
 fn init() {
     static INIT: std::sync::Once = std::sync::Once::new();

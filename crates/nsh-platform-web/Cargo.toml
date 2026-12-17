@@ -32,6 +32,9 @@ rust-app-parts = ["rust-parts"]
 browser = ["browser-core", "base-full", "std-zlib", "std-crypto"]
 # The browser host with core base components; used by the lite runtime.
 browser-core = ["nsh-engine/browser", "dep:url"]
+# Embedded QuickJS VM inside WebAssembly (runs JS/TSX or verified `.nshpkg`
+# bundles with VM memory/execution limits instead of the browser's JS engine).
+js-core = ["nsh-engine/js-core", "base-full"]
 # Ownership fixtures for actual-Wasm bridge tests, never used by packaging.
 browser-tests = ["browser"]
 # The standard modules `zlib` and `crypto` (with its globals) for

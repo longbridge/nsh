@@ -1719,6 +1719,16 @@ function frameViewport(frame, colorScheme) {
   return { rect, release: () => state.release() };
 }
 
+/** Compiles `nsh.wasm` once so multiple players can instantiate isolated
+ * WASM instances (and QuickJS VMs) from the same compiled module. */
+export async function compileWasm(url = new URL("nsh.wasm", import.meta.url)) {
+  const response = await (typeof url === "string" || url instanceof URL ? fetch(url) : url);
+  const type = response.headers.get("Content-Type")?.trim().toLowerCase();
+  return type === "application/wasm" && WebAssembly.compileStreaming
+    ? await WebAssembly.compileStreaming(response)
+    : await WebAssembly.compile(await response.arrayBuffer());
+}
+
 /** Loads the runtime and makes a player in `container`. */
 export async function createPlayer(container, options = {}) {
   const player = new Player(container, options);
@@ -1854,6 +1864,7 @@ class Player {
     glueLoad?.catch(() => {});
     const imports = {
       env: {
+        __rquickjs_host_now_us: () => Date.now() * 1000,
         __nsh_random_fill: (ptr, len) => {
           try {
             const bytes = this.bytes(ptr, len);
@@ -2067,12 +2078,9 @@ class Player {
     // One request either way: a host that does not serve exactly
     // `application/wasm` (streaming compilation rejects any other type,
     // parameters such as `; charset=utf-8` included) gets the body compiled
-    // whole instead of streamed.
-    const response = await (typeof url === "string" || url instanceof URL ? fetch(url) : url);
-    const type = response.headers.get("Content-Type")?.trim().toLowerCase();
-    const module = type === "application/wasm" && WebAssembly.compileStreaming
-      ? await WebAssembly.compileStreaming(response)
-      : await WebAssembly.compile(await response.arrayBuffer());
+    // whole instead of streamed. A pre-compiled `WebAssembly.Module` skips
+    // fetching and compilation altogether.
+    const module = url instanceof WebAssembly.Module ? url : await compileWasm(url);
     const glue = glueLoad && (await glueLoad);
     if (glue) {
       if (typeof glue.__nsh_imports !== "function" || typeof glue.__nsh_finalize !== "function") {
@@ -2854,6 +2862,52 @@ class Player {
     this.begin(width, (environment) => {
       this.withStrings([environment], (p, l) => this.wasm.nsh_environment(p, l));
       return this.wasm.nsh_start_rust(width, height, this.dark ? 1 : 0, devicePixelRatio || 1);
+    });
+  }
+
+  /**
+   * Runs a JS bundle inside the embedded QuickJS VM (feature `js-core`).
+   */
+  runQuickJs(source, { capabilities = "", params } = {}) {
+    if (!this.wasm.nsh_start_js) throw new Error("this runtime has no embedded QuickJS host");
+    const [width, height] = this.reset();
+    if (params !== undefined && this.wasm.nsh_set_host_params) {
+      this.withStrings([JSON.stringify(params)], (p, l) => this.wasm.nsh_set_host_params(p, l));
+    }
+    const caps = typeof capabilities === "string" ? capabilities : JSON.stringify(capabilities);
+    this.begin(width, (environment) => {
+      this.withStrings([environment], (p, l) => this.wasm.nsh_environment(p, l));
+      const enc = new TextEncoder();
+      const srcBytes = enc.encode(source);
+      const srcPtr = this.wasm.nsh_alloc(srcBytes.length);
+      new Uint8Array(this.wasm.memory.buffer, srcPtr, srcBytes.length).set(srcBytes);
+      const capsBytes = enc.encode(caps);
+      const capsPtr = capsBytes.length ? this.wasm.nsh_alloc(capsBytes.length) : 0;
+      if (capsBytes.length) new Uint8Array(this.wasm.memory.buffer, capsPtr, capsBytes.length).set(capsBytes);
+      return this.wasm.nsh_start_js(srcPtr, srcBytes.length, capsPtr, capsBytes.length, width, height, this.dark ? 1 : 0, devicePixelRatio || 1);
+    });
+  }
+
+  /**
+   * Verifies a signed `.nshpkg` against `rootKey` (base64 Ed25519 public key)
+   * and runs it inside the embedded QuickJS VM (feature `js-core`).
+   */
+  runPackage(pkgBytes, { rootKey, params } = {}) {
+    if (!this.wasm.nsh_start_package) throw new Error("this runtime has no embedded QuickJS host");
+    if (typeof rootKey !== "string" || !rootKey) throw new Error("runPackage requires a base64 Ed25519 rootKey");
+    const [width, height] = this.reset();
+    if (params !== undefined && this.wasm.nsh_set_host_params) {
+      this.withStrings([JSON.stringify(params)], (p, l) => this.wasm.nsh_set_host_params(p, l));
+    }
+    const bytes = pkgBytes instanceof Uint8Array ? pkgBytes : new Uint8Array(pkgBytes);
+    this.begin(width, (environment) => {
+      this.withStrings([environment], (p, l) => this.wasm.nsh_environment(p, l));
+      const pkgPtr = this.wasm.nsh_alloc(bytes.length);
+      new Uint8Array(this.wasm.memory.buffer, pkgPtr, bytes.length).set(bytes);
+      const keyBytes = new TextEncoder().encode(rootKey);
+      const keyPtr = this.wasm.nsh_alloc(keyBytes.length);
+      new Uint8Array(this.wasm.memory.buffer, keyPtr, keyBytes.length).set(keyBytes);
+      return this.wasm.nsh_start_package(pkgPtr, bytes.length, keyPtr, keyBytes.length, width, height, this.dark ? 1 : 0, devicePixelRatio || 1);
     });
   }
 
