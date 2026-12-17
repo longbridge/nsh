@@ -1725,6 +1725,15 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   progressive-blur cards (ten drags in ~11 s, three rounds): 21 → 558 frames, p50 3400 → 29 ms, p99 3450 → 48–81 ms;
   the RenderThread's `prepareTree` 1669 → 0.96 ms a frame, its `Drawing` 24 → 13 ms. Stocks and the rest of a
   13-page `gallery_sweep` are unchanged within run-to-run noise.
+- Android, square one-color borders as rectangles (Pixel 10 Pro, Android 17, 120 Hz, packaged release builds, arm64;
+  fresh processes, builds alternated, three rounds each; `Decor.drawBorders`, `docs/dev/pitfalls.md`). A box whose sides
+  differ (a row's `borderBottomWidth`, a table cell's right and bottom borders) filled its border as an outer-minus-inner
+  ring path, which Skia triangulates (`TriangulatingPathOp`) and whose antialiasing fills its path atlas; square solid
+  sides of one color are now filled as rectangles. `listbench` (10,000 rows, each with a bottom border; atrace `gfx`
+  ops per frame while dragging): `TriangulatingPathOp` 22.9 → 0, `Atlas full` 1.45 → 0, `FillRectOp` 6.9 → 4.0; six
+  back-and-forth drags (`/proc` CPU): RenderThread 3.26–3.34 → 3.09–3.18 s, the process 6.01–6.10 → 5.68–5.96 s; ten
+  flings: RenderThread 4.94–5.20 → 4.85–4.99 s. The gallery's DataTable dragged up and down: `TriangulatingPathOp`
+  94.4 → 2.0 a frame, RenderThread 3.52–3.91 → 3.38–3.71 s; frames and p99 within run-to-run noise.
 - Android, a canvas's paths kept between replays (Pixel 10 Pro, Android 17, 120 Hz, packaged release gallery,
   arm64; fresh processes; `CanvasPainter.stable`, `docs/dev/pitfalls.md`). The Stocks watchlist idle (each row's
   sparkline replays on every frame for its pulsing ring; 10 s of `top -H`, builds alternated): texture uploads 29 →
