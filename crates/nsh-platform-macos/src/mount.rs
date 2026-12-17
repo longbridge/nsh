@@ -61,6 +61,9 @@ pub(crate) struct Mounter {
     /// Scroll views whose children or sticky list changed in this batch and
     /// need [`crate::scroll::front_sticky`] once the batch is applied.
     dirty_sticky: FxHashSet<NodeId>,
+    /// Whether this batch mutated tree structure, geometry, scrolling, text, or
+    /// selectability in a way that could affect an active area selection.
+    selection_dirty: Cell<bool>,
 }
 
 /// The time a frame spends releasing deleted views ([`release_later`]).
@@ -87,6 +90,7 @@ impl Mounter {
             rasters: crate::text::Rasters::default(),
             stale_values: Vec::new(),
             dirty_sticky: FxHashSet::default(),
+            selection_dirty: Cell::new(false),
         }
     }
 
@@ -322,6 +326,28 @@ impl Mounter {
     /// subtree leaves its window with its root alone.
     pub(crate) fn begin_batch(&mut self, items: &[MountItem]) {
         self.batching.set(true);
+        self.selection_dirty.set(items.iter().any(|item| {
+            matches!(
+                item,
+                MountItem::Create { .. }
+                    | MountItem::Insert { .. }
+                    | MountItem::Remove { .. }
+                    | MountItem::Delete { .. }
+                    | MountItem::Frame { .. }
+                    | MountItem::Text { .. }
+                    | MountItem::ScrollBy { .. }
+                    | MountItem::ScrollConfig { .. }
+                    | MountItem::ScrollBehavior { .. }
+                    | MountItem::StickyCells { .. }
+                    | MountItem::LayoutDirection { .. }
+                    | MountItem::Command {
+                        command: Command::ScrollTo { .. }
+                            | Command::ScrollToEnd { .. }
+                            | Command::ZoomTo { .. },
+                        ..
+                    }
+            )
+        }));
         // The cells of the batch (#2066): their role comes after their
         // `Insert`, as the mount is bottom-up.
         crate::view::CELL_IDS.with_borrow_mut(|ids| {
@@ -396,7 +422,7 @@ impl Mounter {
         crate::input::release_hidden_focus(surface);
         crate::system::end_batch(surface);
         crate::input::content_moved(surface, None);
-        crate::selectable_view::end_batch(surface);
+        crate::selectable_view::end_batch(surface, self.selection_dirty.replace(false));
         release_later(surface, &self.released);
     }
 
@@ -652,12 +678,16 @@ impl Mounter {
                     view.ensure_backed();
                 }
                 if old.hidden != style.hidden {
+                    self.selection_dirty.set(true);
                     // The focus inside goes to the root, as when a batch
                     // hides it otherwise, not to AppKit's next key view.
                     if style.hidden {
                         crate::navigation::drop_focus(surface, view.ns());
                     }
                     view.sync_hidden();
+                }
+                if old.transform != style.transform {
+                    self.selection_dirty.set(true);
                 }
                 crate::input::style_changed(surface, view, old);
                 crate::transition::style_changed(surface, view, old);
@@ -828,6 +858,9 @@ impl Mounter {
                 let old = old
                     .as_deref()
                     .unwrap_or(crate::view::ViewState::default_props());
+                if old.selectable_view != props.selectable_view {
+                    self.selection_dirty.set(true);
+                }
                 view.settle_leaf();
                 crate::input::props_changed(surface, view, old);
                 crate::access::props_changed(view);

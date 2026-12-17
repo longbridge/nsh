@@ -238,6 +238,9 @@ struct Active {
     /// The selected text and its box last reported to the area's
     /// `onSelectionChange`.
     reported: Selected,
+    /// Collected text geometry cached across drag events until a batch or
+    /// autoscroll invalidates it.
+    cached_texts: Option<Texts>,
 }
 
 impl Active {
@@ -251,6 +254,7 @@ impl Active {
             pointer: Cell::new(None),
             kept: KeptRows::default(),
             reported: Selected::default(),
+            cached_texts: None,
         }
     }
 
@@ -288,6 +292,7 @@ impl Active {
 
     /// Clears every text's part.
     fn hide(&mut self, surface: &Surface) {
+        self.cached_texts = None;
         if let Some(nodes) = self.kept.release() {
             keep_rendered(surface, nodes);
         }
@@ -533,8 +538,20 @@ pub(crate) fn down(
         .model
         .press(&texts, point(Points(lx), Points(ly)), clicks, shift);
     active.show(surface, &texts);
+    active.cached_texts = Some(texts);
     drop(selection_slot);
     report(surface);
+}
+
+/// Whether an area selection drag is currently active on `surface`.
+pub(crate) fn is_dragging(surface: &Surface) -> bool {
+    surface
+        .selection
+        .area
+        .active
+        .borrow()
+        .as_ref()
+        .is_some_and(|a| a.dragging.get())
 }
 
 /// A key extends the selection of the area last pressed (Shift with an
@@ -625,14 +642,27 @@ pub(crate) fn drag(
 /// coordinates).
 fn extend(surface: &Surface, area: &NshView, x: f32, y: f32) {
     let (lx, ly) = crate::input::local(surface, area, x, y);
-    let texts = collect(area);
+    let cached = surface
+        .selection
+        .area
+        .active
+        .borrow_mut()
+        .as_mut()
+        .and_then(|a| a.cached_texts.take());
+    let texts = cached.unwrap_or_else(|| collect(area));
     let mut slot = surface.selection.area.active.borrow_mut();
     let Some(active) = slot.as_mut() else {
         return;
     };
-    if active.model.drag(&texts, point(Points(lx), Points(ly))) {
+    let changed = active.model.drag(&texts, point(Points(lx), Points(ly)));
+    if changed {
         active.show(surface, &texts);
-        drop(slot);
+    }
+    if active.dragging.get() {
+        active.cached_texts = Some(texts);
+    }
+    drop(slot);
+    if changed {
         report(surface);
     }
 }
@@ -644,10 +674,11 @@ pub(crate) fn up(surface: &Surface) -> bool {
         .selection
         .area
         .active
-        .borrow()
-        .as_ref()
+        .borrow_mut()
+        .as_mut()
         .is_some_and(|a| {
             a.pointer.set(None);
+            a.cached_texts = None;
             a.dragging.replace(false)
         });
     if ended {
@@ -685,15 +716,16 @@ fn past_edge(surface: &Surface, area: &NshView, x: f32, y: f32) -> Option<(NshVi
 
 /// The text the selection's focus is in, in `area`.
 fn focus_view(surface: &Surface, area: &NshView) -> Option<NshView> {
-    let focus = surface
-        .selection
-        .area
-        .active
-        .borrow()
-        .as_ref()?
-        .model
-        .focus()?;
-    collect(area).views.get(focus.text).cloned()
+    let focus_index = {
+        let active = surface.selection.area.active.borrow();
+        let active = active.as_ref()?;
+        let focus = active.model.focus()?;
+        if let Some(cached) = active.cached_texts.as_ref() {
+            return cached.views.get(focus.text).cloned();
+        }
+        focus.text
+    };
+    collect(area).views.get(focus_index).cloned()
 }
 
 /// Starts scrolling on every frame while the selecting pointer stays past
@@ -737,17 +769,25 @@ fn autoscroll_frame(surface: &Rc<Surface>, scale: f32) -> bool {
     if !crate::scroll::autoscroll(surface, &view, step(dx), step(dy)) {
         return false;
     }
+    if let Some(active) = surface.selection.area.active.borrow_mut().as_mut() {
+        active.cached_texts = None;
+    }
     extend(surface, &area, x, y);
     true
 }
 
 /// The batch is applied: the texts of the area that has a selection are
-/// listed again (new content, texts added or gone).
-pub(crate) fn end_batch(surface: &Surface) {
+/// listed again when `dirty` (new content, texts added or gone, or geometry
+/// changed).
+pub(crate) fn end_batch(surface: &Surface, dirty: bool) {
+    if !dirty {
+        return;
+    }
     let mut slot = surface.selection.area.active.borrow_mut();
     let Some(active) = slot.as_mut() else {
         return;
     };
+    active.cached_texts = None;
     let Some(area) = active.area() else {
         // The area is gone.
         active.hide(surface);
@@ -765,6 +805,9 @@ pub(crate) fn end_batch(surface: &Surface) {
     let texts = collect(&area);
     active.model.texts_changed(&texts);
     active.show(surface, &texts);
+    if active.dragging.get() {
+        active.cached_texts = Some(texts);
+    }
     drop(slot);
     report(surface);
 }

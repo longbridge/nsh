@@ -38,7 +38,7 @@ use objc2_core_foundation::{
     CFArray, CFAttributedString, CFBoolean, CFDictionary, CFIndex, CFMutableAttributedString,
     CFNumber, CFRange, CFRetained, CFString, CFType, CFURL, CGFloat, CGPoint, CGRect, CGSize,
 };
-use objc2_core_graphics::{CGColor, CGContext, CGPath};
+use objc2_core_graphics::{CGColor, CGContext, CGMutablePath, CGPath};
 use objc2_core_text::{
     CTFont, CTFontDescriptor, CTFontManagerRegisterFontsForURL, CTFontManagerScope, CTFrame,
     CTFramesetter, CTLine, CTLineBoundsOptions, CTLineTruncationType, CTParagraphStyle,
@@ -50,6 +50,7 @@ use objc2_core_text::{
     kCTForegroundColorFromContextAttributeName, kCTKernAttributeName, kCTLanguageAttributeName,
     kCTParagraphStyleAttributeName, kCTRunDelegateAttributeName, kCTRunDelegateCurrentVersion,
 };
+use objc2_quartz_core::CAShapeLayer;
 
 mod raster;
 
@@ -504,6 +505,7 @@ impl CoreTextLayout {
     /// whitespace they end in: the box measures them without it
     /// ([`Prepared::frame_size`]), so a line that wrapped at a space
     /// hangs that space past the box.
+    #[cfg(test)]
     pub(crate) fn hanging_reach(&self) -> CGFloat {
         self.lines.iter().fold(0.0, |reach: CGFloat, line| {
             // SAFETY: the line's own typographic bounds, no out pointers.
@@ -2192,16 +2194,34 @@ pub(crate) struct DrawnText {
     /// Its picture painted off the main thread, until it is first drawn
     /// ([`show_raster`]).
     raster: std::cell::Cell<Option<raster::Raster>>,
+    /// Dedicated highlight layer for text selection, kept separate from the
+    /// glyph backing store so dragging a selection never invalidates the
+    /// off-thread IOSurface raster or forces main-thread CoreText redraws.
+    selection_layer: RefCell<Option<Retained<CAShapeLayer>>>,
+}
+
+impl Drop for DrawnText {
+    fn drop(&mut self) {
+        if let Some(layer) = self.selection_layer.get_mut().take() {
+            crate::surface::quiet(|| layer.removeFromSuperlayer());
+        }
+    }
 }
 
 impl DrawnText {
-    /// Some of it is selected: its own selection or a selectable view's.
-    fn shows_selection(&self) -> bool {
+    /// Active selection range (`start < end`), from this text's own selection
+    /// or its enclosing selectable view.
+    fn selected_range(&self) -> Option<(u32, u32)> {
         self.selection
             .as_ref()
             .and_then(|s| s.range.get())
             .or(self.area_range.get())
-            .is_some_and(|(a, b)| a < b)
+            .filter(|(a, b)| a < b)
+    }
+
+    /// Some of it is selected: its own selection or a selectable view's.
+    pub(crate) fn shows_selection(&self) -> bool {
+        self.selected_range().is_some()
     }
 }
 
@@ -2215,7 +2235,7 @@ pub(crate) fn set(
     content: nsh_core::Bounds<nsh_core::Points>,
     raster: Option<raster::Raster>,
 ) {
-    let old = view.state_mut().text.take();
+    let mut old = view.state_mut().text.take();
     let was = old.as_ref().is_some_and(|o| o.text.is_selectable());
     let cut = old.as_ref().is_some_and(|o| o.cut.get());
     // The area's selection is set again at the end of the batch; the same
@@ -2224,21 +2244,28 @@ pub(crate) fn set(
         .as_ref()
         .filter(|o| o.text.text == text.text)
         .and_then(|o| o.area_range.get());
-    let selection = match old.map(|b| *b) {
-        Some(DrawnText {
-            text: old,
-            selection: Some(s),
-            ..
-        }) if text.is_selectable() => {
-            // Offsets into other text mean nothing.
-            if old.text != text.text {
-                s.range.set(None);
+    let old_layer = old
+        .as_ref()
+        .and_then(|o| o.selection_layer.borrow_mut().take());
+    let had_layer = old_layer.is_some();
+    let selection = if text.is_selectable() {
+        match old.as_mut().and_then(|o| {
+            let same_text = o.text.text == text.text;
+            o.selection.take().map(|s| (same_text, s))
+        }) {
+            Some((same_text, s)) => {
+                if !same_text {
+                    s.range.set(None);
+                }
+                Some(s)
             }
-            Some(s)
+            None => Some(Selection::default()),
         }
-        _ if text.is_selectable() => Some(Selection::default()),
-        _ => None,
+    } else {
+        None
     };
+    let has_selection =
+        selection.as_ref().and_then(|s| s.range.get()).is_some() || area_range.is_some();
     view.state_mut().text = Some(Box::new(DrawnText {
         text: text.clone(),
         layout: layout.clone(),
@@ -2247,6 +2274,7 @@ pub(crate) fn set(
         selection,
         area_range: std::cell::Cell::new(area_range),
         raster: std::cell::Cell::new(raster),
+        selection_layer: RefCell::new(old_layer),
     }));
     if was != text.is_selectable() {
         // The I-beam.
@@ -2254,6 +2282,9 @@ pub(crate) fn set(
     }
     // The mounter draws it, when it shows.
     view.restyle();
+    if had_layer || has_selection {
+        crate::surface::quiet(|| sync_selection(view));
+    }
 }
 
 /// Whether `view` already shows what it would draw with these: only its box's
@@ -2273,11 +2304,6 @@ pub(crate) fn draws_the_same(
         && std::sync::Arc::ptr_eq(&drawn.layout.0, &layout.0)
         && drawn.content.origin == content.origin
         && drawn.content.size.height == content.size.height
-        && drawn.area_range.get().is_none()
-        && drawn
-            .selection
-            .as_ref()
-            .is_none_or(|s| s.range.get().is_none())
 }
 
 /// What of `view` draws otherwise with these ([`Damage`], view coordinates,
@@ -2308,12 +2334,7 @@ pub(crate) fn damage(
     };
     let partial = std::sync::Arc::ptr_eq(&drawn.layout.0, &layout.0)
         && drawn.content == content
-        && !drawn.cut.get()
-        && drawn.area_range.get().is_none()
-        && drawn
-            .selection
-            .as_ref()
-            .is_none_or(|s| s.range.get().is_none());
+        && !drawn.cut.get();
     if !partial {
         return Damage::All;
     }
@@ -2465,13 +2486,8 @@ pub(crate) fn show_raster(view: &crate::view::NshView, layer: &objc2_quartz_core
     let Some(raster) = drawn.raster.take() else {
         return false;
     };
-    let plain = drawn
-        .selection
-        .as_ref()
-        .is_none_or(|s| s.range.get().is_none())
-        && drawn.area_range.get().is_none()
-        && state.anim().color.is_none()
-        && state.live.as_ref().and_then(|l| l.text_color()).is_none();
+    let plain =
+        state.anim().color.is_none() && state.live.as_ref().and_then(|l| l.text_color()).is_none();
     if !plain || !raster::show(layer, &raster) {
         return false;
     }
@@ -2522,20 +2538,118 @@ pub(crate) fn draw(cx: &CGContext, state: &crate::view::ViewState, layer: CGSize
         return;
     };
     drawn.cut.set(cut(drawn.content, layer));
-    let range = drawn.selection.as_ref().and_then(|s| s.range.get());
     // An animated color, or a transition of the text's color.
     let color = state
         .anim()
         .color
         .or_else(|| state.live.as_ref()?.text_color());
-    paint(
-        cx,
-        &drawn.text,
-        text,
-        drawn.content,
-        range.or(drawn.area_range.get()),
-        color,
-    );
+    paint(cx, &drawn.text, text, drawn.content, None, color);
+}
+
+/// Removes `view`'s selection highlight layer without touching its text glyphs.
+pub(crate) fn clear_selection_layer(view: &crate::view::NshView) {
+    let Some(state) = view.try_state() else {
+        return;
+    };
+    if let Some(drawn) = &state.text
+        && let Some(layer) = drawn.selection_layer.borrow_mut().take()
+    {
+        layer.removeFromSuperlayer();
+    }
+}
+
+/// Synchronizes `view`'s dedicated selection `CAShapeLayer` with its current
+/// selection range without invalidating the off-thread glyph `IOSurface`.
+pub(crate) fn sync_selection(view: &crate::view::NshView) {
+    let info = {
+        let state = view.state();
+        let Some(drawn) = &state.text else {
+            return;
+        };
+        let Some(range) = drawn.selected_range() else {
+            if let Some(layer) = drawn.selection_layer.borrow_mut().take() {
+                layer.removeFromSuperlayer();
+            }
+            return;
+        };
+        let Some(layout) = drawn.layout.downcast::<CoreTextLayout>() else {
+            if let Some(layer) = drawn.selection_layer.borrow_mut().take() {
+                layer.removeFromSuperlayer();
+            }
+            return;
+        };
+        let mut rects = Vec::new();
+        for shown in drawn.text.visible_ranges(range.0..range.1) {
+            rects.extend(selection_rects(
+                layout,
+                drawn.content,
+                (shown.start, shown.end),
+            ));
+        }
+        if rects.is_empty() {
+            if let Some(layer) = drawn.selection_layer.borrow_mut().take() {
+                layer.removeFromSuperlayer();
+            }
+            return;
+        }
+        (
+            drawn.text.has_backgrounds(),
+            selection_tint(&drawn.text),
+            rects,
+        )
+    };
+    let (over_content, tint, rects) = info;
+    let Some((host, z, flipped)) = view.selection_host(over_content) else {
+        let state = view.state();
+        if let Some(drawn) = &state.text
+            && let Some(layer) = drawn.selection_layer.borrow_mut().take()
+        {
+            layer.removeFromSuperlayer();
+        }
+        return;
+    };
+    let bounds = host.bounds();
+    let h = bounds.size.height;
+    let path = CGMutablePath::new();
+    for r in rects {
+        let rect = if flipped {
+            r
+        } else {
+            CGRect::new(
+                CGPoint::new(r.origin.x, h - (r.origin.y + r.size.height)),
+                r.size,
+            )
+        };
+        // SAFETY: valid mutable path and rect, no transform.
+        unsafe { CGMutablePath::add_rect(Some(&path), std::ptr::null(), rect) };
+    }
+    let state = view.state();
+    let Some(drawn) = &state.text else {
+        return;
+    };
+    let mut slot = drawn.selection_layer.borrow_mut();
+    let layer = slot.get_or_insert_with(|| {
+        let l = CAShapeLayer::new();
+        l.setAnchorPoint(CGPoint::ZERO);
+        l.setStrokeColor(None);
+        l
+    });
+    if !layer
+        .superlayer()
+        .is_some_and(|parent| std::ptr::eq(&*parent, &*host))
+    {
+        layer.removeFromSuperlayer();
+        host.addSublayer(layer);
+    }
+    let frame = CGRect::new(CGPoint::ZERO, bounds.size);
+    if layer.frame() != frame {
+        layer.setFrame(frame);
+    }
+    if layer.zPosition() != z {
+        layer.setZPosition(z);
+    }
+    layer.setFillColor(Some(&cg_color(tint)));
+    layer.setPath(Some(path.as_ref()));
 }
 
 /// The width of the layer a text whose view is `width` wide draws in: a
@@ -2548,18 +2662,12 @@ pub(crate) fn draw(cx: &CGContext, state: &crate::view::ViewState, layer: CGSize
 /// (DiffView's soft-wrapped parts, #6110): unselected, that whitespace
 /// draws nothing.
 pub(crate) fn drawn_width(drawn: &DrawnText, width: CGFloat, clips: bool) -> CGFloat {
-    let width = overflow_width(&drawn.text, drawn.content, width, clips);
-    if clips || drawn.text.no_wrap || !drawn.shows_selection() {
-        return width;
-    }
-    let Some(layout) = drawn.layout.downcast::<CoreTextLayout>() else {
-        return width;
-    };
-    hanging_width(drawn.content, layout.hanging_reach(), width)
+    overflow_width(&drawn.text, drawn.content, width, clips)
 }
 
 /// The width of a layer `width` wide that takes in lines reaching `reach`
 /// past the left edge of the box `content`.
+#[cfg(test)]
 fn hanging_width(
     content: nsh_core::Bounds<nsh_core::Points>,
     reach: CGFloat,
@@ -3281,7 +3389,7 @@ fn with_selection<R>(
 fn select(view: &crate::view::NshView, range: Option<(u32, u32)>) {
     let range = range.filter(|(a, b)| a < b);
     if with_selection(view, |s, _| s.range.replace(range) != range) == Some(true) {
-        crate::surface::quiet(|| view.redraw());
+        crate::surface::quiet(|| sync_selection(view));
     }
 }
 
@@ -3295,8 +3403,16 @@ pub(crate) fn set_area_range(view: &crate::view::NshView, range: Option<(u32, u3
         .as_ref()
         .is_some_and(|t| t.area_range.replace(range) != range);
     if changed {
-        crate::surface::quiet(|| view.redraw());
+        crate::surface::quiet(|| sync_selection(view));
     }
+}
+
+/// Whether a single-text selection drag is currently active on `surface`.
+pub(crate) fn is_dragging(surface: &crate::surface::Surface) -> bool {
+    surface
+        .selection
+        .get()
+        .is_some_and(|v| with_selection(&v, |s, _| s.dragging.get()) == Some(true))
 }
 
 /// Clears the surface's selection (a text's or an area's).
@@ -5841,6 +5957,7 @@ mod tests {
             selection: None,
             area_range: Cell::new(None),
             raster: Cell::new(None),
+            selection_layer: std::cell::RefCell::new(None),
         }));
 
         // Draws in a layer of `w` by `h`; `dirty` is the height a partial

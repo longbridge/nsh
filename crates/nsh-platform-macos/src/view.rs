@@ -3368,6 +3368,22 @@ impl NshView {
         }
         self.ivars().rastered.set(false);
         self.clear_canvas_painted();
+        crate::text::clear_selection_layer(self);
+    }
+
+    /// The host layer, z-position and flipped-coordinates flag for a text
+    /// view's dedicated selection `CAShapeLayer`.
+    pub(crate) fn selection_host(
+        &self,
+        over_content: bool,
+    ) -> Option<(Retained<CALayer>, CGFloat, bool)> {
+        if !self.is_leaf_layer() && !over_content {
+            let host = self.with_body(NSView::layer)?;
+            return Some((host, crate::decor::BEHIND * 0.75, true));
+        }
+        let (layer, _) = self.content_layer()?;
+        let flipped = layer.contentsAreFlipped();
+        Some((layer, 0.0, flipped))
     }
 
     /// Draws its content (text, canvas) again, if it draws any.
@@ -3380,12 +3396,21 @@ impl NshView {
         let Some((layer, _)) = self.content_layer() else {
             return;
         };
+        let has_selection = self
+            .try_state()
+            .is_some_and(|s| s.text.as_ref().is_some_and(|t| t.shows_selection()));
         if self.show_raster(&layer) {
+            if has_selection {
+                crate::surface::quiet(|| crate::text::sync_selection(self));
+            }
             return;
         }
         self.update_canvas_overlay();
         self.clear_canvas_painted();
         layer.setNeedsDisplay();
+        if has_selection {
+            crate::surface::quiet(|| crate::text::sync_selection(self));
+        }
     }
 
     /// Shows the picture of its text the engine thread painted, if it has
@@ -3670,6 +3695,12 @@ impl NshView {
         layer.setFrame(CGRect::new(CGPoint::new(0.0, 0.0), size));
         if let Some(host) = self.with_body(NSView::layer) {
             host.addSublayer(&layer);
+        }
+        if self
+            .try_state()
+            .is_some_and(|s| s.text.as_ref().is_some_and(|t| t.shows_selection()))
+        {
+            crate::surface::quiet(|| crate::text::sync_selection(self));
         }
     }
 
@@ -4143,6 +4174,12 @@ impl NshView {
         let keeps = had_layer && self.state().text.as_ref().is_some_and(|t| !t.cut.get());
         if !keeps {
             self.content_resized();
+        }
+        if self
+            .try_state()
+            .is_some_and(|s| s.text.as_ref().is_some_and(|t| t.shows_selection()))
+        {
+            crate::surface::quiet(|| crate::text::sync_selection(self));
         }
         // The 4096 pixel bound is per side: a layer that grew may need a lower
         // density (and one that shrank, a higher).
