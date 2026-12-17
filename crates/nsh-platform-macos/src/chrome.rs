@@ -2160,6 +2160,7 @@ fn menu_bar(
     // menus the app left out.
     let mut menus = nsh_core::desktop::menu_bar(items, true);
     surface.chrome.labels.borrow().title_menus(&mut menus);
+    with_role_shortcuts(&mut menus);
     let items = &menus;
     let bar = NSMenu::new(surface.mtm);
     let mut loads = Vec::new();
@@ -2189,6 +2190,24 @@ fn menu_bar(
     }
     add_services(surface.mtm, &bar);
     (bar, windows_menu, loads)
+}
+
+/// Gives each role item of `items` that has no shortcut its standard one
+/// on a Mac ([`MenuRole::shortcut`]), as [`role_item`] gives the standard
+/// menu bar's. The items `nsh_core::desktop::menu_bar` adds (the Edit and
+/// Window menus, the app menu's) come without one, and AppKit takes an
+/// item's key equivalent only from its shortcut: without this, Cmd+C,
+/// Cmd+W and the rest did nothing (#6446).
+fn with_role_shortcuts(items: &mut [MenuItem]) {
+    for item in items {
+        match item {
+            MenuItem::Action(action) if action.shortcut.is_none() => {
+                action.shortcut = action.role.and_then(|role| role.shortcut(true));
+            }
+            MenuItem::Submenu { items, .. } => with_role_shortcuts(items),
+            MenuItem::Action(_) | MenuItem::Separator => {}
+        }
+    }
 }
 
 /// Brings back the main menu the app replaced. Called only with a
@@ -2472,6 +2491,93 @@ mod tests {
             appkit_frame(current, &frame(None, Some(1200.0), None, None), 1080.0),
             rect(100.0, -720.0, 800.0, 600.0)
         );
+    }
+
+    /// The menu bar of an app that sets only its app menu lists the
+    /// standard keys of the Edit and Window menus it gets; a shortcut the
+    /// app gave stays (#6446).
+    #[test]
+    fn menu_bar_roles_get_their_mac_shortcuts() {
+        let role = |role| {
+            MenuItem::Action(MenuAction {
+                id: 0,
+                label: String::new(),
+                shortcut: None,
+                enabled: true,
+                checked: None,
+                role: Some(role),
+                when: nsh_core::keymap::When::Always,
+                icon: None,
+                symbol: None,
+                destructive: false,
+                subtitle: None,
+            })
+        };
+        let own = Shortcut::parse("mod+shift+h", true).unwrap();
+        let mut hide = role(MenuRole::Hide);
+        if let MenuItem::Action(action) = &mut hide {
+            action.shortcut = Some(own);
+        }
+        let app = MenuItem::Submenu {
+            label: "app".into(),
+            enabled: true,
+            items: vec![role(MenuRole::About), hide, role(MenuRole::Quit)],
+            icon: None,
+            symbol: None,
+            inline: false,
+        };
+        let mut bar = nsh_core::desktop::menu_bar(&[app], true);
+        with_role_shortcuts(&mut bar);
+        fn keys(items: &[MenuItem], out: &mut Vec<(MenuRole, Option<String>)>) {
+            for item in items {
+                match item {
+                    MenuItem::Action(a) => out.push((
+                        a.role.unwrap(),
+                        a.shortcut
+                            .as_ref()
+                            .map(|s| s.label_for(nsh_core::platform::Os::MacOs)),
+                    )),
+                    MenuItem::Submenu { items, .. } => keys(items, out),
+                    MenuItem::Separator => {}
+                }
+            }
+        }
+        let mut found = Vec::new();
+        keys(&bar, &mut found);
+        let key = |role| {
+            found
+                .iter()
+                .find(|(r, _)| *r == role)
+                .unwrap_or_else(|| panic!("{role:?} missing"))
+                .1
+                .clone()
+        };
+        for role in [
+            MenuRole::Undo,
+            MenuRole::Redo,
+            MenuRole::Cut,
+            MenuRole::Copy,
+            MenuRole::Paste,
+            MenuRole::SelectAll,
+            MenuRole::Minimize,
+            MenuRole::Close,
+            MenuRole::Quit,
+        ] {
+            assert_eq!(
+                key(role),
+                role.shortcut(true)
+                    .map(|s| s.label_for(nsh_core::platform::Os::MacOs)),
+                "{role:?}"
+            );
+            assert!(key(role).is_some(), "{role:?}");
+        }
+        assert_eq!(key(MenuRole::Close).as_deref(), Some("⌘W"));
+        assert_eq!(key(MenuRole::SelectAll).as_deref(), Some("⌘A"));
+        assert_eq!(
+            key(MenuRole::Hide),
+            Some(own.label_for(nsh_core::platform::Os::MacOs))
+        );
+        assert_eq!(key(MenuRole::About), None);
     }
 
     #[test]
