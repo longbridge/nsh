@@ -539,7 +539,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         swap: RefCell::new(None),
         target_scale: Cell::new(0.0),
         pixels: Cell::new((0, 0)),
-        scale: Cell::new(1.0),
+        scale: Cell::new(surface.scale()),
         prepared_size: Cell::new(None),
         invalid: Cell::new(false),
         painting: Cell::new(false),
@@ -1018,6 +1018,7 @@ fn resize_to(surface: &Rc<Surface>, window: &AppWindow, pixels: (u32, u32)) {
     if scale_changed {
         crate::shader::scale_changed(&window.view);
         crate::gpu_view::scale_changed(surface);
+        surface.scale_changed_in(&window.view, scale);
     }
     if window.reported.replace(Some(size)) != Some(size) {
         surface.control(|c| c.set_root_size(window.id, size, EdgeInsets::default()));
