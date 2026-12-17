@@ -31,8 +31,7 @@ nsh run App.tsx --target ios                          # TSX 应用
 修改 crate 的 Rust 代码会重新构建并重启应用。对 TSX 应用，它安装开发宿主，并在你保存时更新应用，日志显示在终端中。
 宿主以应用的身份安装：使用 `nsh.json` 的 `id`，主屏幕上显示应用的 `name` 和 iOS `icon`，它的钥匙串项和数据都是应用自己的
 （[开发宿主](./dev-server-and-debugging.md#nsh-run)）。`--device`
-按名称或 UDID 选择模拟器。查看应用在 iPhone 上的效果请用模拟器；[Mac Catalyst](./installation.md#ios-与-mac-catalyst)
-（`--target catalyst`）用于 Catalyst 特有的工作。
+按名称或 UDID 选择模拟器。查看应用在 iPhone 上的效果请用模拟器；[Mac Catalyst](./installation.md#ios-与-mac-catalyst)（`nsh run --target catalyst`，在 Mac 上以 390×844 窗口运行 UIKit 后端）用于 Catalyst 专属验证（桌面 Mac 应用请使用 `--target macos`）。
 
 ## 来自其他代码的通知
 

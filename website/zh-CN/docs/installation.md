@@ -43,10 +43,10 @@ mise use nsh
 nsh --version
 ```
 
-安装脚本会将文件放入 `~/.nsh` 并软链 `~/.local/bin/nsh`（Windows 安装到 `%LOCALAPPDATA%\nsh\bin`，请新开终端生效）。设置 `NSH_VERSION=v0.10.0` 可固定版本，设置 `NSH_INSTALL_DIR` 可指定目录。
+安装脚本会将文件放入 `~/.nsh` 并软链 `~/.local/bin/nsh`（Windows 安装到 `%LOCALAPPDATA%\nsh\bin`，请新开终端生效）。设置 `NSH_VERSION=v0.10.0` 可固定版本，设置 `NSH_INSTALL_DIR` 可指定目录。独立嵌入 SDK 在每次发布中单独提供：`nsh-embed-ios.zip` 与 `nsh-embed-android.zip`（[嵌入现有应用](./embedding.md)）。
 
 > [!NOTE]
-> Linux 运行时需要 glibc 2.39 与 GTK 4.14+（Ubuntu 24.04 及以上）。如果在 macOS 上通过浏览器直接下载压缩包，需执行 `xattr -dr com.apple.quarantine <dir>` 解除隔离（使用安装脚本、Homebrew 或 mise 无此问题）。
+> Linux 运行时需要 glibc 2.39 与 GTK 4.14+（Ubuntu 24.04 及以上）。Homebrew 仅提供 Apple silicon macOS 与 x86_64 Linux 构建，其他架构请使用安装脚本。如果在 macOS 上通过浏览器直接下载压缩包，需执行 `xattr -dr com.apple.quarantine <dir>` 解除隔离（使用安装脚本、Homebrew 或 mise 无此问题）。
 
 ## 平台工具
 
@@ -108,7 +108,7 @@ nsh component remove gpui
 | 组件 | 内容 | 适用平台 |
 |---|---|---|
 | `android`、`android-symbols` | Android 运行时（`--target android`）与崩溃符号 | 全平台 |
-| `ios` | iOS 与 Mac Catalyst 运行时（Intel Mac 仅含模拟器与 Catalyst） | macOS |
+| `ios` | iOS 与 Mac Catalyst 运行时（Intel Mac 仅含基于 Xcode 16.4 / iOS 18 SDK 的模拟器与 Catalyst，真机 `nsh package --target ios` 需 Apple silicon） | macOS |
 | `web` | Web 运行时（`--target web`） | 全平台 |
 | `gpui`、`tui` | [GPUI](./gpui.md) 与终端（`--target tui`）开发宿主 | 全平台 |
 | `macos-linker`、`linux-linker`、`windows-linker` | 打包 TSX 应用时按需裁剪的链接器 | 对应桌面系统 |
@@ -123,7 +123,15 @@ rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-and
 rustup target add wasm32-unknown-unknown                                             # Web
 ```
 
-推荐使用可直接替换 `~/.cargo/bin/cargo` 的 [huacnlee/cargo](https://github.com/huacnlee/cargo)，可在多个项目与 worktree 间共享编译缓存并控制磁盘占用。
+推荐使用可直接替换 `~/.cargo/bin/cargo` 的 [huacnlee/cargo](https://github.com/huacnlee/cargo)，可在多个项目与 worktree 间共享编译缓存并控制磁盘占用：
+
+```sh tabs tab="macOS / Linux"
+curl -fsSL https://huacnlee.github.io/cargo/install.sh | sh
+```
+
+```powershell tabs tab="Windows"
+irm https://huacnlee.github.io/cargo/install.ps1 | iex
+```
 
 ## 更新
 
@@ -134,6 +142,19 @@ nsh upgrade
 ```
 
 使用 `nsh upgrade nightly` 或 `nsh upgrade stable` 切换发布通道。通过 Homebrew、Scoop 或 mise 安装的版本请使用各自包管理器更新（`brew upgrade nsh`、`scoop update nsh`、`mise upgrade`）。跨版本升级说明见[升级指南](https://nsh.dev/releases/upgrade)。
+
+<details>
+<summary>从 macOS 0.7.1 或 0.7.2 升级（#4002）</summary>
+
+0.7.1 与 0.7.2 在 macOS 上执行 `nsh update` 时会将新版本放入 `~/nsh` 而非 `~/.nsh`，导致 `~/.local/bin/nsh` 失效。将目录移回后再执行一次 `nsh update` 即可恢复已安装组件：
+
+```sh
+[ ! -e ~/.nsh ] && [ -x ~/nsh/bin/nsh ] && ~/nsh/bin/nsh --version && mv ~/nsh ~/.nsh
+nsh --version
+nsh update
+```
+
+</details>
 
 ## 安装 nightly 版本
 

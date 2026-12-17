@@ -43,10 +43,10 @@ Verify the install in a terminal:
 nsh --version
 ```
 
-The install script places files in `~/.nsh` and symlinks `~/.local/bin/nsh` (`%LOCALAPPDATA%\nsh\bin` on Windows — open a new terminal afterwards). Set `NSH_VERSION=v0.10.0` to pin a release or `NSH_INSTALL_DIR` to pick another directory.
+The install script places files in `~/.nsh` and symlinks `~/.local/bin/nsh` (`%LOCALAPPDATA%\nsh\bin` on Windows — open a new terminal afterwards). Set `NSH_VERSION=v0.10.0` to pin a release or `NSH_INSTALL_DIR` to pick another directory. Standalone embedding SDKs ship separately in each release as `nsh-embed-ios.zip` and `nsh-embed-android.zip` ([Embedding](./embedding.md)).
 
 > [!NOTE]
-> The Linux runtime requires glibc 2.39 and GTK 4.14+ (Ubuntu 24.04 or newer). If you download a macOS archive in a browser, clear quarantine with `xattr -dr com.apple.quarantine <dir>` (the install script, Homebrew and mise avoid quarantine).
+> The Linux runtime requires glibc 2.39 and GTK 4.14+ (Ubuntu 24.04 or newer). Homebrew provides Apple silicon macOS and x86_64 Linux builds; use the install script on other architectures. If you download a macOS archive in a browser, clear quarantine with `xattr -dr com.apple.quarantine <dir>` (the install script, Homebrew and mise avoid quarantine).
 
 ## Platform tools
 
@@ -108,7 +108,7 @@ nsh component remove gpui
 | Component | Provides | Platforms |
 |---|---|---|
 | `android`, `android-symbols` | Android runtime (`--target android`) and crash symbols | All |
-| `ios` | iOS and Mac Catalyst runtimes (Intel Macs: simulator and Catalyst only) | macOS |
+| `ios` | iOS and Mac Catalyst runtimes (Intel Macs: simulator and Catalyst only via Xcode 16.4 / iOS 18 SDK; `nsh package --target ios` requires Apple silicon) | macOS |
 | `web` | Web runtime (`--target web`) | All |
 | `gpui`, `tui` | [GPUI](./gpui.md) and terminal (`--target tui`) dev hosts | All |
 | `macos-linker`, `linux-linker`, `windows-linker` | Tree-shaking linkers for packaged TSX apps | Matching host OS |
@@ -123,7 +123,15 @@ rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-and
 rustup target add wasm32-unknown-unknown                                             # Web
 ```
 
-To share Rust build artifacts across projects and keep disk usage bounded, we recommend [huacnlee/cargo](https://github.com/huacnlee/cargo) as a drop-in `~/.cargo/bin/cargo` replacement.
+To share Rust build artifacts across projects and keep disk usage bounded, we recommend [huacnlee/cargo](https://github.com/huacnlee/cargo) as a drop-in `~/.cargo/bin/cargo` replacement:
+
+```sh tabs tab="macOS / Linux"
+curl -fsSL https://huacnlee.github.io/cargo/install.sh | sh
+```
+
+```powershell tabs tab="Windows"
+irm https://huacnlee.github.io/cargo/install.ps1 | iex
+```
 
 ## Updating
 
@@ -134,6 +142,19 @@ nsh upgrade
 ```
 
 Switch channels with `nsh upgrade nightly` or `nsh upgrade stable`. Homebrew, Scoop and mise update through their own package managers (`brew upgrade nsh`, `scoop update nsh`, `mise upgrade`). Check the [upgrade guide](https://nsh.dev/releases/upgrade) for breaking changes across stable releases.
+
+<details>
+<summary>Updating from 0.7.1 or 0.7.2 on macOS (#4002)</summary>
+
+In 0.7.1 and 0.7.2 on macOS, `nsh update` placed the new release in `~/nsh` instead of `~/.nsh`, leaving `~/.local/bin/nsh` broken. Move it back and rerun `nsh update` once to restore installed components:
+
+```sh
+[ ! -e ~/.nsh ] && [ -x ~/nsh/bin/nsh ] && ~/nsh/bin/nsh --version && mv ~/nsh ~/.nsh
+nsh --version
+nsh update
+```
+
+</details>
 
 ## Installing the nightly build
 
