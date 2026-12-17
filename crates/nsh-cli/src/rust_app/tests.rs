@@ -5019,7 +5019,7 @@ fn the_cli_reads_the_description_of_the_app_s_crates() {
             .starts_with("the description of the Rust crates: the description is in format 0")
     );
     // A specifier of nsh's own or of another crate.
-    for nsh in ["nsh/base", "nsh", "nsh/mobile"] {
+    for nsh in ["nsh/base", "nsh/base/plot", "nsh", "nsh/mobile"] {
         let error = read(&text(vec![set(nsh)]), &["charts"]).unwrap_err();
         assert!(
             error.contains(&format!(
@@ -5035,6 +5035,127 @@ fn the_cli_reads_the_description_of_the_app_s_crates() {
     .unwrap_err();
     assert!(
         error.contains("the crates charts and storage are both imported as \"app/charts\""),
+        "{error}"
+    );
+}
+
+/// A crate whose set serves submodules (`Registry::submodule`) is
+/// described with them, as the describe program writes them: they are the
+/// crate's, nested ones too, and the specifier of a crate's set may still
+/// be a path under another crate's.
+#[test]
+fn a_crate_with_a_submodule_is_described() {
+    use nsh_core::element::{
+        Registry,
+        description::{Split, describe_split},
+    };
+    fn ui() -> Registry {
+        let mut sub = Registry::ui_set("app/ui/sub");
+        sub.submodule(Registry::ui_set("app/ui/sub/deep"));
+        let mut set = Registry::ui_set("app/ui");
+        set.submodule(sub);
+        set
+    }
+    fn extra() -> Registry {
+        Registry::ui_set("app/ui/extra")
+    }
+    fn whole() -> Option<Split> {
+        None
+    }
+    let crates: Vec<AppCrate> = ["ui", "extra"]
+        .iter()
+        .map(|p| AppCrate::new((*p).into(), PathBuf::from("/app").join(p)))
+        .collect();
+    let text = describe_split(&[ui, extra], &[whole, whole]);
+    let (sets, splits) = super::read_description(&text, &crates, "the Rust crates").unwrap();
+    // Every set is served, each by its specifier.
+    let specifiers: Vec<&str> = sets.iter().map(|s| s.specifier.as_str()).collect();
+    assert_eq!(
+        specifiers,
+        ["app/ui", "app/ui/sub", "app/ui/sub/deep", "app/ui/extra"]
+    );
+    // One split per crate, with the submodules its set serves.
+    let split: Vec<(&str, Vec<&str>)> = splits
+        .iter()
+        .map(|s| {
+            let subs = s.submodules.iter().map(String::as_str).collect();
+            (s.specifier.as_str(), subs)
+        })
+        .collect();
+    assert_eq!(
+        split,
+        [
+            ("app/ui", vec!["app/ui/sub", "app/ui/sub/deep"]),
+            ("app/ui/extra", vec![])
+        ]
+    );
+    // Still one set per crate.
+    let error = super::read_description(&text, &crates[..1], "the Rust crates").unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "the description of the Rust crates has 2 UI sets for 1 crates"
+    );
+    // A submodule that does not follow the set of the list serving it.
+    let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    value["sets"][3]["submodule_of"] = "app/ui/sub".into();
+    let error =
+        super::read_description(&value.to_string(), &crates[..1], "the Rust crates").unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("lists the submodule \"app/ui/extra\" of \"app/ui/sub\" out of place"),
+        "{error}"
+    );
+}
+
+/// A submodule is imported by its specifier too: one that is another
+/// crate's set, or another submodule, is refused, naming both.
+#[test]
+fn a_submodule_imported_as_another_set_is_refused() {
+    use nsh_core::element::{
+        Registry,
+        description::{Split, describe_split},
+    };
+    fn ui() -> Registry {
+        let mut set = Registry::ui_set("app/ui");
+        set.submodule(Registry::ui_set("app/ui/charts"));
+        set
+    }
+    fn charts() -> Registry {
+        Registry::ui_set("app/ui/charts")
+    }
+    fn twice() -> Registry {
+        let mut set = Registry::ui_set("app/ui");
+        set.submodule(Registry::ui_set("app/ui/charts"))
+            .submodule(Registry::ui_set("app/ui/charts"));
+        set
+    }
+    fn whole() -> Option<Split> {
+        None
+    }
+    let crates: Vec<AppCrate> = ["ui", "charts"]
+        .iter()
+        .map(|p| AppCrate::new((*p).into(), PathBuf::from("/app").join(p)))
+        .collect();
+    let read = |text: &str, crates: &[AppCrate]| {
+        super::read_description(text, crates, "the Rust crates")
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    };
+    let error = read(&describe_split(&[ui, charts], &[whole, whole]), &crates).unwrap_err();
+    assert!(
+        error.contains("the submodule \"app/ui/charts\" of the crate ui and the crate charts are both imported as \"app/ui/charts\""),
+        "{error}"
+    );
+    // The crate's set first: the submodule is named second.
+    let error = read(&describe_split(&[charts, ui], &[whole, whole]), &crates).unwrap_err();
+    assert!(
+        error.contains("the crate ui and the submodule \"app/ui/charts\" of the crate charts are both imported as \"app/ui/charts\""),
+        "{error}"
+    );
+    let error = read(&describe_split(&[twice], &[whole]), &crates[..1]).unwrap_err();
+    assert!(
+        error.contains("the submodule \"app/ui/charts\" of the crate ui and the submodule \"app/ui/charts\" of the crate ui are both imported"),
         "{error}"
     );
 }
@@ -5226,8 +5347,9 @@ fn nshm_linked_through_cargo_are_listed_by_their_sets_crates() {
         krate("acme-bare", Link::Cargo(None)),
         krate("nsh-extra", Link::Nsh("version = \"0.10.0\"".into())),
     ];
-    let set = |specifier: &'static str| -> nsh_core::element::description::SetDescription {
-        nsh_core::element::Registry::ui_set(specifier).into()
+    let set = |specifier: &str| crate::web::SetSplit {
+        specifier: specifier.into(),
+        ..crate::web::SetSplit::default()
     };
     let sets = [
         set("app/native"),
