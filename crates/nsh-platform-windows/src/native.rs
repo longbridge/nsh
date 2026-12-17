@@ -1819,14 +1819,64 @@ mod tests {
     #[test]
     fn components_can_take_middle_drags_and_distinguish_cancel() {
         use crate::input::PointerKind as K;
-        struct Viewport;
+        use crate::{
+            geom::rect,
+            input::{Modifiers, PointerEvent, pointer},
+        };
+        struct Viewport(Rc<RefCell<Vec<Pointer>>>);
         impl NativeComponent for Viewport {
             fn set_prop(&mut self, _: &str, _: Option<&JsonValue>) {}
             fn raw_pointer(&self) -> bool {
                 true
             }
+            fn hit(&self, _: f32, _: f32, _: (f32, f32)) -> bool {
+                true
+            }
+            fn pointer(&mut self, event: &Pointer) -> bool {
+                self.0.borrow_mut().push(*event);
+                true
+            }
         }
-        assert!(item(Some(Box::new(Viewport))).raw());
+        let surface = Surface::new(Default::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 300.0, 300.0);
+        let view = NshView::new(2, nsh_core::ViewKind::Native);
+        view.state_mut().frame = rect(0.0, 0.0, 100.0, 100.0);
+        view.insert_before(&surface.root, None);
+        let heard = Rc::new(RefCell::new(Vec::new()));
+        let viewport: Rc<dyn Hosted> = Rc::new(item(Some(Box::new(Viewport(heard.clone())))));
+        view.set_native(&viewport, rect(0.0, 0.0, 100.0, 100.0));
+        let send = |kind, x, buttons| {
+            pointer(
+                &surface,
+                PointerEvent {
+                    kind,
+                    x,
+                    y: 12.0,
+                    button: 2,
+                    buttons,
+                    pointer: 1,
+                    touch: false,
+                    pen: false,
+                    time: 0.0,
+                    clicks: 1,
+                    modifiers: Modifiers::default(),
+                },
+            );
+        };
+        for (end, expected) in [(K::Up, PointerKind::Up), (K::Cancel, PointerKind::Cancel)] {
+            heard.borrow_mut().clear();
+            send(K::Down, 12.0, 4);
+            send(K::Move, 150.0, 4);
+            send(end, 150.0, 0);
+            let got = heard.borrow();
+            assert_eq!(got[0].button, Some(nsh_core::MouseButton::Middle));
+            assert_eq!((got[1].kind, got[1].x), (PointerKind::Move, 150.0));
+            assert_eq!(got[2].kind, expected);
+            drop(got);
+            let count = heard.borrow().len();
+            send(K::Move, 160.0, 0);
+            assert_eq!(heard.borrow().len(), count);
+        }
         let mut middle = event(K::Down, 12.0);
         middle.button = 2;
         for kind in [K::Down, K::Up] {
