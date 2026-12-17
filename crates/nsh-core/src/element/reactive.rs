@@ -910,6 +910,8 @@ impl<T: 'static> Signal<T> {
     #[track_caller]
     pub fn set(&self, value: T) {
         self.handle.expect("a signal");
+        #[cfg(debug_assertions)]
+        r::warn_write(Rust, self.handle.id);
         write_signal(self.handle, value);
     }
 
@@ -919,6 +921,8 @@ impl<T: 'static> Signal<T> {
         if !self.handle.live() {
             return false;
         }
+        #[cfg(debug_assertions)]
+        r::warn_write(Rust, self.handle.id);
         write_signal(self.handle, value)
     }
 

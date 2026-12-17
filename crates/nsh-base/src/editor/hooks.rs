@@ -371,7 +371,7 @@ impl Ed {
         effect(move || {
             ed.props.soft_wrap.get();
             if !first.replace(false) {
-                ed.scroll_x.set(px(0.0));
+                untracked(|| ed.scroll_x.set(px(0.0)));
             }
         });
         let ed = self.clone();
