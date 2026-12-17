@@ -394,6 +394,8 @@ impl Mounter {
                 let (id, view) = match item {
                     MountItem::Events { id, events } => (id, *events != Default::default()),
                     MountItem::TrackStates { id, states } => (id, *states != 0),
+                    MountItem::Shader { id, layer } => (id, layer.is_some()),
+                    MountItem::GpuView { id, source } => (id, source.is_some()),
                     MountItem::ViewProps { id, props } => (id, {
                         if props.accessibility.role == nsh_core::AccessibilityRole::Cell {
                             let mut props = (**props).clone();
@@ -873,11 +875,17 @@ impl Mounter {
             }
             MountItem::GpuView { id, source } => {
                 if let Some(view) = self.get(*id) {
+                    if source.is_some() && view.is_leaf_layer() {
+                        view.materialize_cell();
+                    }
                     crate::gpu_view::set(surface, view, source.clone());
                 }
             }
             MountItem::Shader { id, layer } => {
                 if let Some(view) = self.get(*id) {
+                    if layer.is_some() && view.is_leaf_layer() {
+                        view.materialize_cell();
+                    }
                     crate::shader::set(surface, view, layer.clone());
                 }
             }
