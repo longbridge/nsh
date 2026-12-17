@@ -386,7 +386,7 @@ fn autosaves() {
 |---|---|
 | `id:<testID>` | 设置了该 `testID` 的视图。 |
 | `label:<label>` | 设置了该 `accessibilityLabel` 的视图。 |
-| `text:<text>` | 内容为该文字的文本（忽略首尾空格）、文本中可以按的片段（嵌套的 `<Text onPress>`、`TextView` 的链接），或者内容为该文字、空着时占位文字为该文字的输入框。 |
+| `text:<text>` | 内容为该文字的文本（忽略首尾空格）、文本中可以按的片段（嵌套的 `<Text onPress>`、`TextView` 的链接），或者内容为该文字、空着时占位文字为该文字的输入框。文字颜色透明的输入框（组件不可见的键盘输入框，例如 `RichEditor` 的）不按其内容匹配。 |
 | `role:<role>`、`role:<role>[<name>]` | 设置了该 `role` 的视图（`role:button`），并且名称为 `<name>`：它的标签，没有标签时取它内部的文字（`role:button[Save]`）。 |
 | `view:<id>` | `--trace` 输出中该 id 的视图。 |
 | 其他写法 | 依次按 `testID`、标签、文字匹配。 |
