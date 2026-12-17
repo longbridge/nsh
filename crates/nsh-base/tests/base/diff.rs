@@ -1898,10 +1898,12 @@ fn distinct_colors(runs: &[(String, String)]) -> usize {
 #[test]
 fn syntax_colors_follow_a_switch_between_a_patch_and_two_texts_with_a_language() {
     // One line changed, the same in the patch, in Rust and in Python. Each
-    // step waits for the line to show its colors again after the switch.
+    // step waits for the line to show its colors again after the switch, and
+    // for the gutter to show the line number of its view: 1 for the texts, 7
+    // for the patch, whose hunk starts at line 7.
     const OLD: &str = "fn main() { let value = 1; }\n";
     const NEW: &str = "fn main() { let value = 2; }\n";
-    const PATCH: &str = "--- a/main.rs\n+++ b/main.rs\n@@ -1 +1 @@\n-fn main() { let value = 1; }\n+fn main() { let value = 2; }\n";
+    const PATCH: &str = "--- a/main.rs\n+++ b/main.rs\n@@ -7 +7 @@\n-fn main() { let value = 1; }\n+fn main() { let value = 2; }\n";
     const ADDED: &str = "fn main() { let value = 2; }";
 
     #[component]
@@ -1945,15 +1947,20 @@ fn syntax_colors_follow_a_switch_between_a_patch_and_two_texts_with_a_language()
     config.environment.idiom = Idiom::Desktop;
     let mut app = Headless::start(config).expect("the engine starts");
     let mut shown = Vec::new();
-    for step in 0..5 {
+    for step in 0usize..5 {
         if step > 0 {
             app.press("id:next").unwrap();
         }
         see(&mut app, &format!("Step {step}"));
+        // Odd steps show the patch; a view that kept the texts shows line 1.
+        let number = if step.is_multiple_of(2) { "1" } else { "7" };
         app.wait_until(
-            &format!("step {step} colors the changed line"),
+            &format!("step {step} colors the changed line and shows line {number}"),
             Duration::from_secs(5),
-            |s| syntax_runs(s, ADDED).is_some_and(|runs| distinct_colors(&runs) >= 2),
+            |s| {
+                syntax_runs(s, ADDED).is_some_and(|runs| distinct_colors(&runs) >= 2)
+                    && s.texts().iter().any(|t| t.trim() == number)
+            },
         )
         .unwrap();
         shown.push(syntax_runs(app.screen(), ADDED).unwrap());
