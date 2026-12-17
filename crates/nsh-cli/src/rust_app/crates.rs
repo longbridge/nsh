@@ -311,6 +311,17 @@ impl Nsh {
             for dep in nsh_dependencies(c)? {
                 let name = dep["name"].as_str().unwrap_or_default();
                 let req = dep["req"].as_str().unwrap_or("*");
+                // A Git declaration Cargo never resolved (an optional
+                // dependency no feature enables, or one gated to another
+                // target) keeps no `path`: it is not built, so it says
+                // nothing about where the app takes nsh from.
+                if dep["path"].is_null()
+                    && dep["source"]
+                        .as_str()
+                        .is_some_and(|source| source.starts_with("git+"))
+                {
+                    continue;
+                }
                 let (nsh, what) = match dep["path"].as_str() {
                     Some(path) => {
                         let checkout = checkout_of(Path::new(path)).with_context(|| {
