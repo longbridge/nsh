@@ -1123,7 +1123,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
     private void skipInkLine(Canvas canvas, android.text.Spanned spanned, int line, int a, int b, float x1, float x2,
                              float baseline, float y, float thickness, float sizePx) {
         float pad = sizePx * 0.08f;
-        float top = y - baseline - thickness / 2 - pad / 2, bottom = y - baseline + thickness / 2 + pad / 2;
+        float top = y - baseline - thickness / 2, bottom = y - baseline + thickness / 2;
         inkCrossings(spanned, line, a, b, top, bottom);
         float point = getResources().getDisplayMetrics().density;
         float[] pieces = TextLayouts.Decoration.skipInk(Math.min(x1, x2), Math.max(x1, x2), inkXs, inkCount, pad,

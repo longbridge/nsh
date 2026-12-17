@@ -502,14 +502,16 @@ impl SkipInk {
     pub const PAD_EM: f32 = 0.08;
 
     /// The band for a line whose top edge is `top` below the baseline
-    /// (y down) and `thickness` thick, in a font of `size`: the line,
-    /// grown by half the clearance above and below.
+    /// (y down) and `thickness` thick, in a font of `size`: the line
+    /// itself, as Blink tests glyphs against it. Growing it upward would
+    /// catch the bowls of `o e s c` and the bottoms of CJK ideographs that
+    /// dip just under the baseline and break ordinary words; the clearance
+    /// only widens each crossing sideways.
     pub fn band(top: f32, thickness: f32, size: f32) -> Self {
-        let pad = size * Self::PAD_EM;
         Self {
-            top: top - pad / 2.0,
-            bottom: top + thickness + pad / 2.0,
-            pad,
+            top,
+            bottom: top + thickness,
+            pad: size * Self::PAD_EM,
         }
     }
 
@@ -5222,17 +5224,18 @@ mod tests {
     #[test]
     fn an_underline_breaks_where_glyphs_cross_it() {
         use super::SkipInk;
-        // A 1 pt line 1.5 pt below the baseline at 10 pt: the band grows
-        // by 0.4 pt above and below.
+        // A 1 pt line 1.5 pt below the baseline at 10 pt: the band is the
+        // line itself, so ink that only dips under the baseline is kept.
         let band = SkipInk::band(1.5, 1.0, 10.0);
-        assert!((band.top - 1.1).abs() < 1e-5 && (band.bottom - 2.9).abs() < 1e-5);
+        assert!((band.top - 1.5).abs() < 1e-5 && (band.bottom - 2.5).abs() < 1e-5);
+        assert_eq!(band.segment(0.0, 0.0, 3.0, 1.2), None);
         // A segment above the band (an `o`'s bowl) does not cross it; a
         // descender's stem does, at its x; a slanted tail across the band
         // spans the x it has inside it.
         assert_eq!(band.segment(0.0, -5.0, 3.0, 0.5), None);
         assert_eq!(band.segment(2.0, -5.0, 2.0, 3.0), Some((2.0, 2.0)));
         let (l, r) = band.segment(0.0, 0.0, 4.0, 4.0).unwrap();
-        assert!((l - 1.1).abs() < 1e-5 && (r - 2.9).abs() < 1e-5);
+        assert!((l - 1.5).abs() < 1e-5 && (r - 2.5).abs() < 1e-5);
         // The line keeps what is outside the widened crossings, and drops
         // a sliver between two close descenders.
         let mut gaps = Vec::new();
