@@ -121,9 +121,9 @@ ops::CoalescedSample.tilt_x                                      # a pen tilt in
 ops::CoalescedSample.tilt_y                                      # a pen tilt in degrees, as the DOM PointerEvent's tiltX / tiltY
 ops::CoalescedSample.timestamp                                   # time
 ops::Command::RenderCanvas.scale                                 # pixels per point, a ratio
-core::Core::scroll_listener ->                                   # time and a zoom scale factor (the sizes it gives are typed)
-core::Core::set_font_scale(scale)                                # a font scale factor
-core::Core::set_zoom(scale)                                      # a zoom scale factor
+core::viewport::Core::scroll_listener ->                         # time and a zoom scale factor (the sizes it gives are typed)
+core::config::Core::set_font_scale(scale)                        # a font scale factor
+core::viewport::Core::set_zoom(scale)                            # a zoom scale factor
 core::ui_scale::Core::set_ui_scale(scale)                        # a UI scale factor
 core::ui_scale::Core::ui_scale ->                                # a UI scale factor
 core::ui_scale::EventPayload::unscale(scale)                     # a UI scale factor
