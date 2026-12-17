@@ -14,6 +14,8 @@ mod classes;
 mod compile;
 #[cfg(feature = "bundle")]
 mod coverage;
+#[cfg(feature = "bundle")]
+pub mod deps;
 mod hot;
 mod jsx;
 #[cfg(feature = "bundle")]

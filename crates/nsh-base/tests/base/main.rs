@@ -20,6 +20,7 @@ mod diff;
 mod diff_decorations;
 mod diff_highlight;
 mod diff_reveal;
+mod diff_visible_range;
 mod dock;
 mod drag_and_drop;
 mod dropdown_presence;

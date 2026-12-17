@@ -1068,6 +1068,14 @@ the user cancels, so it cannot end the transition. React Navigation's `transitio
 `gestureCancel` are a second reference. The events are on the page, with `closing` as their payload names it;
 `onDismiss` keeps meaning the route is gone.
 
+`sharedScope` (`View::shared_scope`, `NavPage::shared_scope`) names the scope of the shared element keys: it keeps
+NSH's `shared*` prefix (`sharedElement`, `sharedBounds`, `sharedTransition`) and takes "scope" from Compose's
+`SharedTransitionScope`. SwiftUI's `namespace` and Framer Motion's `LayoutGroup` have no precedent in NSH, and "group"
+already means radio groups and accessibility groups here. It is a name, not a place in the tree, so a pushed page
+refers to a group on the page below by setting the same scope, as SwiftUI's zoom transition pairs `sourceID` with
+its namespace; the nearest scope wins rather than joining the scopes around it (Framer's `inherit`), so the page
+does not have to repeat the path to the group.
+
 ## Shared element resize
 
 `sharedResize` (`View::shared_resize`, `SharedResize`) follows the `shared` prefix of `sharedElement`,

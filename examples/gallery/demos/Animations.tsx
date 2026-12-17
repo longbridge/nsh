@@ -1471,6 +1471,69 @@ function SharedBounds() {
   );
 }
 
+/** The same photos in two rows, each row a scope of its own
+ * (`sharedScope`): both rows key a photo alike, and it opens out of the
+ * row it was tapped in and goes back into that one. */
+function SharedScopes() {
+  const open = signal<{ scope: string; name: PhotoName } | null>(null);
+  const spring = { type: "spring", stiffness: 380, damping: 39 } as const;
+  const rows: { scope: string; label: string; names: PhotoName[] }[] = [
+    { scope: "recent", label: "Recent", names: ["liftoff", "moon", "booster", "arc"] },
+    { scope: "favorites", label: "Favorites", names: ["moon", "arc", "sunrise", "liftoff"] },
+  ];
+  const photo = (scope: string, name: PhotoName, large: boolean) => (
+    <View
+      testID={large ? "scope-large" : `scope-${scope}-${name}`}
+      sharedElement={`photo-${name}`}
+      sharedTransition={spring}
+      onPress={() => open.set(large ? null : { scope, name })}
+      style={{
+        height: large ? 160 : 56,
+        flexGrow: 1,
+        flexBasis: large ? undefined : 0,
+        borderRadius: large ? 16 : 10,
+        borderCurve: "continuous",
+        overflow: "hidden",
+        backgroundColor: colors.raised,
+      }}
+    >
+      <Image src={photoUrl(name, large ? "medium" : "360x360")} style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, objectFit: "cover" }} />
+    </View>
+  );
+  // Each photo keeps its own slot, as in the shared element demo.
+  const slot = (scope: string, name: PhotoName) => {
+    const shown = computed(() => open()?.scope !== scope || open()?.name !== name);
+    return <View style={{ height: 56, flexGrow: 1, flexBasis: 0, flexDirection: "row" }}>{shown() ? photo(scope, name, false) : null}</View>;
+  };
+  const label = () => rows.find((r) => r.scope === open()?.scope)?.label ?? "";
+  return (
+    <Card icon="mobile" title="Shared scope" subtitle="The same photos in two rows open out of the row you tap" right={<Badge label="sharedScope" tone="accent" />}>
+      <View style={{ height: 160 }}>
+        {open() === null ? (
+          <View style={{ flex: 1, borderRadius: 16, borderWidth: 1, borderStyle: "dashed", borderColor: colors.border, alignItems: "center", justifyContent: "center" }}>
+            <Text style={{ fontSize: 13, color: colors.muted }}>Tap a photo in either row</Text>
+          </View>
+        ) : (
+          // The large view takes the scope of the row it opened from.
+          <View sharedScope={open()!.scope} style={{ flex: 1, flexDirection: "row" }}>
+            {photo(open()!.scope, open()!.name, true)}
+            {/* Over the photo in either scheme: a scrim, as a photo's caption. */}
+            <View style={{ position: "absolute", left: 10, top: 10, height: 22, paddingHorizontal: 9, borderRadius: 11, justifyContent: "center", backgroundColor: alpha("#000000", 0.5) }}>
+              <Text style={{ fontSize: 12, fontWeight: "600", color: "#ffffff" }}>{`From ${label()}`}</Text>
+            </View>
+          </View>
+        )}
+      </View>
+      {rows.map((row) => (
+        <View sharedScope={row.scope} style={{ gap: 6 }}>
+          <Caption label={row.label} note={`sharedScope="${row.scope}"`} />
+          <View style={{ flexDirection: "row", gap: 8 }}>{row.names.map((name) => slot(row.scope, name))}</View>
+        </View>
+      ))}
+    </Card>
+  );
+}
+
 export function Animations() {
-  return <DemoPage cards={[Hero, MotionPresets, StaggeredEntrance, Keyframes, Aurora, EasingPlot, EasingRace, Composition, Springs, Interpolations, HidingHeader, BoundedDrag, Layout, ScopedLayout, SharedElements, SharedBounds]} />;
+  return <DemoPage cards={[Hero, MotionPresets, StaggeredEntrance, Keyframes, Aurora, EasingPlot, EasingRace, Composition, Springs, Interpolations, HidingHeader, BoundedDrag, Layout, ScopedLayout, SharedElements, SharedBounds, SharedScopes]} />;
 }

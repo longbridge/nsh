@@ -23,6 +23,7 @@
 //! With `--attach` the apps the tests open are the app of a development
 //! session that runs already, in the host it shows (`test_attach.rs`).
 
+mod changed;
 mod coverage;
 
 use std::{
@@ -68,6 +69,7 @@ pub(crate) fn test(
     path: &Path,
     entry: &Path,
     filter: Option<String>,
+    changed: Option<Option<String>>,
     release: bool,
     coverage: bool,
     trace: bool,
@@ -90,7 +92,7 @@ pub(crate) fn test(
     let app_dir = nsh_bundler::app_dir::app_dir_of(entry);
     let work_dir = app_dir.join(".nsh/test");
     // The app's crates in the directory, which `cargo test` tests.
-    let crates: Vec<AppCrate> = match crate::rust_app::current() {
+    let mut crates: Vec<AppCrate> = match crate::rust_app::current() {
         Some(app) if path.is_dir() && attach.is_none() => app
             .crates()
             .iter()
@@ -99,7 +101,7 @@ pub(crate) fn test(
             .collect(),
         _ => Vec::new(),
     };
-    let files = if is_test_file(path) {
+    let mut files = if is_test_file(path) {
         vec![path.to_owned()]
     } else if attach.is_some() {
         // The running app takes the steps of standard input, given its
@@ -135,9 +137,12 @@ pub(crate) fn test(
     };
     let start = Instant::now();
     let mut tally = Tally {
-        coverage: coverage.then(|| Coverage::new(app_dir)),
+        coverage: coverage.then(|| Coverage::new(app_dir.clone())),
         ..Tally::default()
     };
+    if changed.is_some() && (attach.is_some() || !path.is_dir()) {
+        bail!("--changed filters a directory's test files");
+    }
     if browser.is_some() && target.is_none() {
         bail!("--browser goes with --target web");
     }
@@ -194,6 +199,26 @@ pub(crate) fn test(
             .transpose()?,
         None => None,
     };
+    if let Some(base) = changed.as_ref() {
+        let crate_dirs: Vec<PathBuf> = crates.iter().map(|c| c.dir().to_path_buf()).collect();
+        let native_specifiers: Vec<String> = crate::ui_sets()
+            .iter()
+            .map(|set| set.specifier.clone())
+            .collect();
+        let selection = changed::select(
+            &app_dir,
+            &files,
+            base.as_deref(),
+            page_host.as_deref(),
+            &crate_dirs,
+            &native_specifiers,
+        )?;
+        ui::note(&selection.note);
+        files = selection.files;
+        if !selection.run_crates {
+            crates.clear();
+        }
+    }
     if !crates.is_empty() {
         if target.is_some() {
             ui::note("the crates' Rust tests (`cargo test`) run without --target");
@@ -1418,6 +1443,7 @@ test src/lib.rs - App (line 3) ... ok
         let err = test(
             &file,
             &dir.join("App.tsx"),
+            None,
             None,
             false,
             false,

@@ -67,10 +67,10 @@ use windows::{
                 DWRITE_INLINE_OBJECT_METRICS, DWRITE_LINE_METRICS,
                 DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_MATRIX, DWRITE_MEASURING_MODE,
                 DWRITE_MEASURING_MODE_NATURAL, DWRITE_OVERHANG_METRICS, DWRITE_PIXEL_GEOMETRY_FLAT,
-                DWRITE_READING_DIRECTION_LEFT_TO_RIGHT, DWRITE_READING_DIRECTION_RIGHT_TO_LEFT,
-                DWRITE_RENDERING_MODE_ALIASED, DWRITE_RENDERING_MODE_DEFAULT,
-                DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_STRIKETHROUGH,
-                DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_READING_DIRECTION, DWRITE_READING_DIRECTION_LEFT_TO_RIGHT,
+                DWRITE_READING_DIRECTION_RIGHT_TO_LEFT, DWRITE_RENDERING_MODE_ALIASED,
+                DWRITE_RENDERING_MODE_DEFAULT, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+                DWRITE_STRIKETHROUGH, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
                 DWRITE_TEXT_ALIGNMENT_JUSTIFIED, DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE,
                 DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
@@ -79,8 +79,9 @@ use windows::{
                 IDWriteFactory2, IDWriteFactory5, IDWriteFont, IDWriteFontCollection,
                 IDWriteFontCollection1, IDWriteFontFace, IDWriteFontFace2, IDWriteFontFallback,
                 IDWriteFontFile, IDWriteInMemoryFontFileLoader, IDWriteInlineObject,
-                IDWriteInlineObject_Impl, IDWritePixelSnapping_Impl, IDWriteRenderingParams,
-                IDWriteRenderingParams1, IDWriteRenderingParams2, IDWriteTextFormat,
+                IDWriteInlineObject_Impl, IDWriteNumberSubstitution, IDWritePixelSnapping_Impl,
+                IDWriteRenderingParams, IDWriteRenderingParams1, IDWriteRenderingParams2,
+                IDWriteTextAnalysisSource, IDWriteTextAnalysisSource_Impl, IDWriteTextFormat,
                 IDWriteTextFormat1, IDWriteTextLayout, IDWriteTextLayout1, IDWriteTextRenderer,
                 IDWriteTextRenderer_Impl, IDWriteTypography,
             },
@@ -576,6 +577,201 @@ pub(crate) fn resolve_family(family: Option<&str>, weight: u16, italic: bool) ->
         collection: if is_custom { custom } else { None },
         fallback,
     }
+}
+
+/// The DirectWrite family name of `font` (English when it has one): the
+/// name `fontFamily` and RichEdit's DirectWrite mode use, the same for every
+/// weight of the family.
+fn dwrite_family_name(font: &IDWriteFont) -> Option<String> {
+    // SAFETY: COM calls on live objects with local out values and sized buffers.
+    unsafe {
+        let strings = font.GetFontFamily().ok()?.GetFamilyNames().ok()?;
+        if strings.GetCount() == 0 {
+            return None;
+        }
+        let mut index = 0u32;
+        let mut found = BOOL(0);
+        if strings
+            .FindLocaleName(&HSTRING::from("en-us"), &mut index, &mut found)
+            .is_err()
+            || !found.as_bool()
+        {
+            index = 0;
+        }
+        let len = strings.GetStringLength(index).ok()? as usize;
+        if len == 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; len + 1];
+        strings.GetString(index, &mut buf).ok()?;
+        Some(String::from_utf16_lossy(&buf[..len]))
+    }
+}
+
+/// Text for DirectWrite's font fallback ([`fallback_faces`]): one
+/// left-to-right paragraph in one locale.
+#[implement(IDWriteTextAnalysisSource)]
+struct FallbackSource {
+    text: Vec<u16>,
+    /// NUL-terminated.
+    locale: Vec<u16>,
+}
+
+impl IDWriteTextAnalysisSource_Impl for FallbackSource_Impl {
+    fn GetTextAtPosition(
+        &self,
+        position: u32,
+        text: *mut *mut u16,
+        length: *mut u32,
+    ) -> windows::core::Result<()> {
+        let len = self.text.len() as u32;
+        // SAFETY: DirectWrite passes valid out pointers; the text outlives
+        // the analysis.
+        unsafe {
+            if position >= len {
+                *text = std::ptr::null_mut();
+                *length = 0;
+            } else {
+                *text = self.text.as_ptr().add(position as usize).cast_mut();
+                *length = len - position;
+            }
+        }
+        Ok(())
+    }
+
+    fn GetTextBeforePosition(
+        &self,
+        position: u32,
+        text: *mut *mut u16,
+        length: *mut u32,
+    ) -> windows::core::Result<()> {
+        let len = self.text.len() as u32;
+        // SAFETY: as above.
+        unsafe {
+            if position == 0 || position > len {
+                *text = std::ptr::null_mut();
+                *length = 0;
+            } else {
+                *text = self.text.as_ptr().cast_mut();
+                *length = position;
+            }
+        }
+        Ok(())
+    }
+
+    fn GetParagraphReadingDirection(&self) -> DWRITE_READING_DIRECTION {
+        DWRITE_READING_DIRECTION_LEFT_TO_RIGHT
+    }
+
+    fn GetLocaleName(
+        &self,
+        position: u32,
+        length: *mut u32,
+        locale: *mut *mut u16,
+    ) -> windows::core::Result<()> {
+        // SAFETY: as above.
+        unsafe {
+            *length = (self.text.len() as u32).saturating_sub(position);
+            *locale = self.locale.as_ptr().cast_mut();
+        }
+        Ok(())
+    }
+
+    fn GetNumberSubstitution(
+        &self,
+        position: u32,
+        length: *mut u32,
+        _substitution: windows::core::OutRef<IDWriteNumberSubstitution>,
+    ) -> windows::core::Result<()> {
+        // SAFETY: as above; no substitution (the out value stays null).
+        unsafe { *length = (self.text.len() as u32).saturating_sub(position) };
+        Ok(())
+    }
+}
+
+/// The runs of `text` (UTF-16) the first installed family of `family`
+/// lacks, each with the family name of the font DirectWrite falls back
+/// to for it, the way Text draws them: the rest of the stack, then the
+/// system's fallback for `locale` (empty: the user's). `(start, length,
+/// face)`, adjacent runs of one face merged.
+///
+/// RichEdit (`<Input>`) takes a single face and binds Han characters to it
+/// whenever it covers a CJK character set, so a Japanese face showed boxes
+/// for Simplified Chinese characters it has no glyph for (#6452).
+pub(crate) fn fallback_faces(
+    text: &[u16],
+    family: &ResolvedFamily,
+    weight: u16,
+    italic: bool,
+    locale: &str,
+) -> Vec<(u32, u32, String)> {
+    let mut out: Vec<(u32, u32, String)> = Vec::new();
+    // Nothing to fall back for in ASCII (the common case: no COM calls).
+    if text.iter().all(|&u| u < 0x80) {
+        return out;
+    }
+    let factory = crate::gfx::dwrite();
+    // SAFETY: COM calls on live objects with local out values; the source
+    // holds its text for the calls.
+    unsafe {
+        let fallback = match &family.fallback {
+            Some(f) => f.clone(),
+            None => match factory.GetSystemFontFallback() {
+                Ok(f) => f,
+                Err(_) => return out,
+            },
+        };
+        let mut locale_w: Vec<u16> = locale.encode_utf16().collect();
+        locale_w.push(0);
+        let source: IDWriteTextAnalysisSource = FallbackSource {
+            text: text.to_vec(),
+            locale: locale_w,
+        }
+        .into();
+        let len = text.len() as u32;
+        let primary = family.name.to_string_lossy().to_lowercase();
+        let gdi = family.gdi_name.to_lowercase();
+        let mut pos = 0u32;
+        while pos < len {
+            let mut mapped = 0u32;
+            let mut font: Option<IDWriteFont> = None;
+            let mut scale = 1.0f32;
+            if fallback
+                .MapCharacters(
+                    &source,
+                    pos,
+                    len - pos,
+                    family.collection.as_ref(),
+                    &family.name,
+                    DWRITE_FONT_WEIGHT(i32::from(weight)),
+                    font_style(italic),
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    &mut mapped,
+                    &mut font,
+                    &mut scale,
+                )
+                .is_err()
+                || mapped == 0
+            {
+                break;
+            }
+            if let Some(font) = font
+                && let Some(name) = dwrite_family_name(&font)
+            {
+                let lower = name.to_lowercase();
+                if lower != primary && lower != gdi {
+                    match out.last_mut() {
+                        Some((start, n, face)) if *start + *n == pos && *face == name => {
+                            *n += mapped;
+                        }
+                        _ => out.push((pos, mapped, name)),
+                    }
+                }
+            }
+            pos += mapped;
+        }
+    }
+    out
 }
 
 /// A `fontFamily` resolved to an installed (or registered) family.
@@ -4820,6 +5016,26 @@ fn font_family_names<'a>(font: &skrifa::FontRef<'a>) -> impl Iterator<Item = Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #6452: Simplified Chinese characters a Japanese face has no glyph
+    /// for map to the fallback, as Text draws them; the rest stays in the
+    /// field's face.
+    #[test]
+    fn fallback_faces_cover_what_the_first_face_lacks() {
+        let family = resolve_family(Some("'MS Gothic', sans-serif"), 400, false);
+        if family.gdi_name != "MS Gothic" {
+            eprintln!("MS Gothic is not installed: skipped");
+            return;
+        }
+        // 请 (U+8BF7) is not in JIS; 我 is.
+        let text: Vec<u16> = "a请b我".encode_utf16().collect();
+        let runs = fallback_faces(&text, &family, 400, false, "zh-CN");
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        let (start, len, face) = &runs[0];
+        assert_eq!((*start, *len), (1, 1), "{runs:?}");
+        assert_ne!(face, "MS Gothic");
+        assert!(fallback_faces(&[0x61, 0x62], &family, 400, false, "").is_empty());
+    }
 
     #[test]
     fn a_translucent_selection_color_is_drawn_as_written() {

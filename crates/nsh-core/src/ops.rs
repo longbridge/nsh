@@ -3962,6 +3962,14 @@ pub enum Prop {
     /// (`View::shared_bounds`, `core/shared.rs`); `null` is none.
     #[prop(js = "sharedBounds")]
     SharedBounds(Option<std::sync::Arc<str>>),
+    /// `sharedScope`: the scope of the shared element keys on the view and
+    /// in it (the nearest one set wins, scopes do not nest): two views pair,
+    /// and a hero page or an `ios={{ zoomTransition }}` page finds its
+    /// source, only with the same key in the same scope; the page's own
+    /// scope is theirs (`View::shared_scope`, `core/shared.rs`); `null` is
+    /// none (keys pair as when no scope is set).
+    #[prop(js = "sharedScope", on = ALL | SCREEN)]
+    SharedScope(Option<std::sync::Arc<str>>),
     /// `sharedTransition`: how a shared element moves from its pair's
     /// frame, as a layout animation's phase (`{ type, duration, stiffness,
     /// damping, mass, bezier }`); `null`: ease in and out over 300ms.

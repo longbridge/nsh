@@ -21,13 +21,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use oxc::{
     allocator::Allocator,
     ast::ast::{
-        Argument, AssignmentExpression, AssignmentTarget, AssignmentTargetProperty,
-        BindingPattern, CallExpression, ChainElement, ComputedMemberExpression, ExportAllDeclaration,
+        Argument, AssignmentExpression, AssignmentTarget, AssignmentTargetProperty, BindingPattern,
+        CallExpression, ChainElement, ComputedMemberExpression, ExportAllDeclaration,
         ExportFromDeclaration, Expression, IdentifierName, IdentifierReference, ImportDeclaration,
         ImportDeclarationSpecifier, ImportExpression, ObjectPropertyKind, Program, PropertyKey,
-        SimpleAssignmentTarget,
-        Statement, StaticMemberExpression, StringLiteral, TaggedTemplateExpression,
-        TemplateElement, UnaryExpression, UnaryOperator, VariableDeclarator,
+        SimpleAssignmentTarget, Statement, StaticMemberExpression, StringLiteral,
+        TaggedTemplateExpression, TemplateElement, UnaryExpression, UnaryOperator,
+        VariableDeclarator,
     },
     ast_visit::{Visit, walk},
     parser::Parser,
@@ -127,15 +127,16 @@ pub struct NativeUse {
     /// by specifier and export: the keys of the props object of each
     /// `component(<export>, { … })` the compiled JSX calls (`nsh:rt`'s
     /// `component`, getters and methods such as `ref` too), or of the
-    /// object it calls the export with. A spread, a computed key, or the
-    /// export used as a value in any other way counts every prop
-    /// ([`Imported::All`]). An export with no entry counts every prop.
+    /// object it calls the export with. A spread, a computed key, a
+    /// re-export, or the export used as a value in any other way counts
+    /// every prop ([`Imported::All`]). An export with no entry counts every
+    /// prop.
     pub props: BTreeMap<String, BTreeMap<String, Imported>>,
     /// The members it reads off each export of [`Self::imports`], by
     /// specifier and export: `<export>.m` and `<export>["m"]`. A computed
-    /// key, constructing it (`new`), or the export used as a value in any
-    /// other way counts every member ([`Imported::All`]). An export with
-    /// no entry counts every member.
+    /// key, constructing it (`new`), a re-export, or the export used as a
+    /// value in any other way counts every member ([`Imported::All`]). An
+    /// export with no entry counts every member.
     pub members: BTreeMap<String, BTreeMap<String, Imported>>,
 }
 
@@ -562,7 +563,9 @@ impl<F> Finder<'_, F> {
                 }
                 Imported::Names(names)
             }
-            Expression::CallExpression(call) if self.is_helper(&call.callee, self.helpers.merge) => {
+            Expression::CallExpression(call)
+                if self.is_helper(&call.callee, self.helpers.merge) =>
+            {
                 let mut names = Imported::Names(BTreeSet::new());
                 for argument in &call.arguments {
                     names.union(&self.props(Some(argument)));
@@ -690,9 +693,12 @@ impl<'a, F: Fn(&str) -> bool> Visit<'a> for Finder<'_, F> {
             self.uses
                 .static_imports
                 .insert(it.source.value.as_str().to_owned());
-            let imported = self.uses.import(it.source.value.as_str());
+            let source = it.source.value.as_str();
             for specifier in &it.specifiers {
-                imported.add(specifier.local.name().as_str());
+                let name = specifier.local.name();
+                self.uses.import(source).add(name.as_str());
+                // Its importers may use any of its props and members.
+                self.uses.escaped(source, name.as_str());
             }
         }
         walk::walk_export_from_declaration(self, it);
@@ -735,8 +741,9 @@ impl<'a, F: Fn(&str) -> bool> Visit<'a> for Finder<'_, F> {
         }
         // An export imported by name, used as a value (the places that
         // tell what of it the code uses do not get here).
-        if let Some((specifier, export)) =
-            self.resolved(it).and_then(|symbol| self.bindings.get(&symbol))
+        if let Some((specifier, export)) = self
+            .resolved(it)
+            .and_then(|symbol| self.bindings.get(&symbol))
         {
             let (specifier, export) = (specifier.clone(), export.clone());
             self.uses.escaped(&specifier, &export);
@@ -1367,11 +1374,19 @@ mod tests {
     }
 
     fn props(found: &NativeUse, export: &str) -> Option<Imported> {
-        found.props.get("acme/ui").and_then(|e| e.get(export)).cloned()
+        found
+            .props
+            .get("acme/ui")
+            .and_then(|e| e.get(export))
+            .cloned()
     }
 
     fn members(found: &NativeUse, export: &str) -> Option<Imported> {
-        found.members.get("acme/ui").and_then(|e| e.get(export)).cloned()
+        found
+            .members
+            .get("acme/ui")
+            .and_then(|e| e.get(export))
+            .cloned()
     }
 
     fn acme(code: &str) -> NativeUse {
@@ -1402,7 +1417,10 @@ mod tests {
             e(t.Gauge,{value:1});e((t).Gauge,m({tone:1},{["size"]:2}));"#,
         );
         assert_eq!(found.imports.get("acme/ui"), Some(&names(&["Gauge"])));
-        assert_eq!(props(&found, "Gauge"), Some(names(&["size", "tone", "value"])));
+        assert_eq!(
+            props(&found, "Gauge"),
+            Some(names(&["size", "tone", "value"]))
+        );
         // A component called with its props object.
         let found = acme(r#"import { Gauge } from "acme/ui"; Gauge({ value: 1 });"#);
         assert_eq!(props(&found, "Gauge"), Some(names(&["value"])));
@@ -1480,7 +1498,11 @@ mod tests {
                 r#"import {{ Haptics }} from "acme/ui"; import * as ui from "acme/ui";
                 Haptics.impact(); {code}"#
             );
-            assert_eq!(members(&acme(&code), "Haptics"), Some(Imported::All), "{code}");
+            assert_eq!(
+                members(&acme(&code), "Haptics"),
+                Some(Imported::All),
+                "{code}"
+            );
         }
         // A binding that shadows the export is another variable.
         let found = acme(
@@ -1513,5 +1535,23 @@ mod tests {
             members(&a, "Haptics"),
             Some(names(&["impact", "selection"]))
         );
+    }
+
+    /// A re-export hands the export to code that may use any of its props
+    /// and members, which a merge with a chunk that renders it keeps.
+    #[test]
+    fn a_reexport_uses_every_prop_and_member_through_a_merge() {
+        let reexport = acme(r#"export { Gauge } from "acme/ui";"#);
+        assert_eq!(props(&reexport, "Gauge"), Some(Imported::All));
+        assert_eq!(members(&reexport, "Gauge"), Some(Imported::All));
+        let rendered = acme(
+            r#"import { component as c } from "nsh:rt"; import { Gauge } from "acme/ui";
+            c(Gauge, { value: 1 });"#,
+        );
+        for (mut a, b) in [(rendered.clone(), reexport.clone()), (reexport, rendered)] {
+            a.merge(&b);
+            assert_eq!(props(&a, "Gauge"), Some(Imported::All));
+            assert_eq!(members(&a, "Gauge"), Some(Imported::All));
+        }
     }
 }

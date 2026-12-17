@@ -984,10 +984,21 @@ view()
 
 Text scaled up is drawn from its smaller layout during the move, so prefer `"scale"` for pictures and short labels, and `"clip"` when the two ends lay out text differently. For `sharedBounds`, each end follows its own `sharedResize`.
 
-Pairs form within one update, so a view on a page pushed onto a `NavStack` does not pair with the one on the page below, which stays. On iOS 18 and later, give the pushed `NavPage` `ios={{ zoomTransition: key }}` (`.ios_zoom_transition(..)`) to zoom it in from that view with UIKit's own transition, and back into it with the swipe back.
+A key is unique within its scope. When the same item shows in two places at once, such as a photo in both a "Recent" row and a "Favorites" row, give each group a `sharedScope` (`.shared_scope(..)`): views pair only when both the key and the scope match. A view's scope is the nearest `sharedScope` set on it or on a view around it; the nearest one wins, and scopes do not combine. Views without a scope pair as described above. Setting or changing a scope does not move anything.
+
+```tsx tabs
+<View sharedScope="recent">{recent.map((p) => <Image sharedElement={`photo-${p.id}`} source={p.thumb} />)}</View>
+<View sharedScope="favorites">{favorites.map((p) => <Image sharedElement={`photo-${p.id}`} source={p.thumb} />)}</View>
+```
+
+```rust tabs
+view().shared_scope(Some("favorites".into())).children(/* the favorites' thumbnails */)
+```
+
+Pairs form within one update, so a view on a page pushed onto a `NavStack` does not pair with the one on the page below, which stays, unless the page has `animation="shared"`: then its views grow out of those below and shrink back into them ([NavStack](../elements/nav-stack.md#shared-element-transitions)). On iOS 18 and later, give the pushed `NavPage` `ios={{ zoomTransition: key }}` (`.ios_zoom_transition(..)`) to zoom it in from that view with UIKit's own transition, and back into it with the swipe back. Both look for the view in the page's scope: give the pushed page the `sharedScope` of the group it was opened from.
 
 ```tsx
-<NavPage title="Photo" ios={{ zoomTransition: `photo-${id}` }}>
+<NavPage title="Photo" sharedScope={from} ios={{ zoomTransition: `photo-${id}` }}>
   <View sharedElement={`photo-${id}`} style={{ height: 240 }} />
 </NavPage>
 ```

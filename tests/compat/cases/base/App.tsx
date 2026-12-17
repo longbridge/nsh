@@ -35,6 +35,7 @@ import BaseHostProps from "./base-host-props";
 import BaseLink from "./base-link";
 import BaseNavPage from "./base-nav-page";
 import BaseNavTransition from "./base-nav-transition";
+import BaseNavSharedScope from "./base-nav-shared-scope";
 import BaseNavHeaderItems from "./base-nav-header-items";
 import BaseNavStack from "./base-nav-stack";
 import BaseNavStackChange from "./base-nav-stack-change";
@@ -79,6 +80,7 @@ import BaseTerminalOptions from "./base-terminal-options";
 import BaseTerminalProps from "./base-terminal-props";
 import BaseDiffProps from "./base-diff-props";
 import BaseDiffDecorations from "./base-diff-decorations";
+import BaseDiffVisibleRange from "./base-diff-visible-range";
 import BaseDiffReveal from "./base-diff-reveal";
 import BaseCommand from "./base-command";
 import BaseCommandParts from "./base-command-parts";
@@ -142,6 +144,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-link": BaseLink,
   "base-nav-page": BaseNavPage,
   "base-nav-transition": BaseNavTransition,
+  "base-nav-shared-scope": BaseNavSharedScope,
   "base-nav-header-items": BaseNavHeaderItems,
   "base-nav-stack": BaseNavStack,
   "base-nav-stack-change": BaseNavStackChange,
@@ -200,6 +203,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-terminal-props": BaseTerminalProps,
   "base-diff-props": BaseDiffProps,
   "base-diff-decorations": BaseDiffDecorations,
+  "base-diff-visible-range": BaseDiffVisibleRange,
   "base-diff-reveal": BaseDiffReveal,
   "base-command": BaseCommand,
   "base-command-parts": BaseCommandParts,

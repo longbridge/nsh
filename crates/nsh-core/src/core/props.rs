@@ -1007,6 +1007,10 @@ impl<M: TextEngine> Core<M> {
                 self.set_shared_resize(key, resize);
                 return Ok(());
             }
+            Prop::SharedScope(scope) => {
+                self.set_shared_scope(key, scope);
+                return Ok(());
+            }
             Prop::Accessibility(AccessibilityProp::ActiveDescendant(target)) => {
                 self.set_relation(key, relations::Relation::ActiveDescendant, target);
                 return Ok(());

@@ -984,10 +984,21 @@ view()
 
 放大中的文字是按较小的布局绘制的，所以 `"scale"` 更适合图片和短标签；两端文字排版不同时用 `"clip"`。对 `sharedBounds`，两端各自按自己的 `sharedResize`。
 
-配对只在同一次更新里发生，所以推入 `NavStack` 的页面里的视图不会和下层页面里（仍然保留）的视图配对。在 iOS 18 及以上，给推入的 `NavPage` 设 `ios={{ zoomTransition: key }}`（`.ios_zoom_transition(..)`），页面会用 UIKit 自带的转场从那个视图放大进入，滑动返回时缩回到它。
+键在自己的作用域内唯一。同一个条目同时显示在两处时（例如同一张照片既在“最近”一行，又在“收藏”一行），给每组设一个 `sharedScope`（`.shared_scope(..)`）：只有键和作用域都相同的视图才会配对。视图的作用域是它自身或外层视图上最近的那个 `sharedScope`；最近的优先，作用域之间不会拼接。没有作用域的视图按上面的规则配对。设置或修改作用域不会让任何视图移动。
+
+```tsx tabs
+<View sharedScope="recent">{recent.map((p) => <Image sharedElement={`photo-${p.id}`} source={p.thumb} />)}</View>
+<View sharedScope="favorites">{favorites.map((p) => <Image sharedElement={`photo-${p.id}`} source={p.thumb} />)}</View>
+```
+
+```rust tabs
+view().shared_scope(Some("favorites".into())).children(/* 收藏的缩略图 */)
+```
+
+配对只在同一次更新里发生，所以推入 `NavStack` 的页面里的视图不会和下层页面里（仍然保留）的视图配对，除非页面设了 `animation="shared"`：这时它的视图从下层的视图展开，返回时再缩回去（见 [NavStack](../elements/nav-stack.md#共享元素转场)）。在 iOS 18 及以上，给推入的 `NavPage` 设 `ios={{ zoomTransition: key }}`（`.ios_zoom_transition(..)`），页面会用 UIKit 自带的转场从那个视图放大进入，滑动返回时缩回到它。两者都在页面的作用域里找这个视图：给推入的页面设上它所来自那一组的 `sharedScope`。
 
 ```tsx
-<NavPage title="Photo" ios={{ zoomTransition: `photo-${id}` }}>
+<NavPage title="Photo" sharedScope={from} ios={{ zoomTransition: `photo-${id}` }}>
   <View sharedElement={`photo-${id}`} style={{ height: 240 }} />
 </NavPage>
 ```

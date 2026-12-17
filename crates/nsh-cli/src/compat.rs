@@ -50,7 +50,7 @@ pub(crate) const DIR: &str = "nsh-api";
 /// The versions that first offered each declaration and member.
 pub(crate) const SINCE: &str = "since.txt";
 /// The declarations, by the paths `.nsh/types` gives them.
-const TYPES: &str = "types";
+pub(crate) const TYPES: &str = "types";
 /// The removals made inside a compatible line, for security: `<entry> --
 /// <reason>` (`nsh_js::surface::closed`). Written by hand.
 const CLOSED: &str = "closed.txt";
@@ -215,7 +215,7 @@ fn package_of(metadata: &serde_json::Value, manifest: &Path) -> anyhow::Result<P
 }
 
 /// The files of `.nsh/types` that declare `sets`, the nshm's sets.
-fn files(sets: &[SetDescription]) -> Vec<(String, String)> {
+pub(crate) fn files(sets: &[SetDescription]) -> Vec<(String, String)> {
     let own: Vec<String> = sets
         .iter()
         .map(|s| format!("{}.d.ts", s.specifier))
@@ -230,7 +230,7 @@ fn files(sets: &[SetDescription]) -> Vec<(String, String)> {
 
 /// The names `files` (declaration files) declare, as breaks name them:
 /// `<file>: <Name>` and `<file>: <Name>.<member>`.
-fn names(files: &[(String, String)]) -> Vec<String> {
+pub(crate) fn names(files: &[(String, String)]) -> Vec<String> {
     let mut out = Vec::new();
     for (path, text) in files {
         for (name, declaration) in nsh_js::surface::declarations(text) {
@@ -607,7 +607,11 @@ fn read_text(path: &Path) -> std::io::Result<String> {
 
 /// The files below `dir` into `out`, by their paths relative to `types/`
 /// with `/` (`prefix` is `dir`'s).
-fn read_types(dir: &Path, prefix: &str, out: &mut Vec<(String, String)>) -> anyhow::Result<()> {
+pub(crate) fn read_types(
+    dir: &Path,
+    prefix: &str,
+    out: &mut Vec<(String, String)>,
+) -> anyhow::Result<()> {
     for entry in fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
