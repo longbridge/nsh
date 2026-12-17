@@ -1262,6 +1262,8 @@ for the release runner in both. The test runner links QuickJS, so the first `nsh
 program of a workspace with that crate alone (`rust_app::for_crate`), named as `nsh_js::surface` names breaks
 (docs/dev/compatibility.md, "Rust nshm"). `nsh compat check` runs four steps on it (fresh, packaged, the baseline
 fetched through `nshm::fetch::Fetch`, compared by `nsh_js::surface`); its tests use a stand-in `Fetch`.
+`crates/nsh-cli/src/nshm_api.rs` reads those records for `nsh publish` and `nsh check`
+(docs/dev/signed-packages.md).
 
 - `dep.rs`: `"dependencies"` entries by package name (`"^1.2"`, `{ github|git, tag|rev, version, features, targets }`,
   `{ path }`) and `nsh add` arguments (`crate[@req]`, `github:owner/repo[@req]`, Git URLs, `--path`). The

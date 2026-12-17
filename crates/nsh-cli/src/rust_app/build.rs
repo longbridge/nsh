@@ -728,13 +728,15 @@ pub(super) fn linked_through_cargo(
         .iter()
         .zip(sets)
         .filter(|(krate, _)| matches!(krate.link, Link::Cargo(_)))
-        .filter_map(|(_, set)| {
+        .filter_map(|(app_crate, set)| {
             let krate = defined.iter().find(|c| c.specifier == set.specifier)?;
             Some(crate::nshm::LockedRust {
                 name: krate.name.clone(),
                 version: krate.version.clone(),
                 source: None,
                 module: set.specifier.clone(),
+                dir: Some(app_crate.dir.clone()),
+                commit: None,
             })
         })
         .collect()

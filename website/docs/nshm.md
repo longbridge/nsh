@@ -874,6 +874,15 @@ my-gauge.d.ts: GaugeProps.value 0.1.0
 
 Record it after setting the version of a release, and commit it with the crate: a declaration keeps the version it was first recorded with, and a new one takes the crate's version. The record is part of the published crate, so a `Cargo.toml` `include` list names `nsh-api/`. The record describes the crate with all of its features, the API any app can link; `--features` names the ones to describe instead. The program that describes the crate is generated in its `.nsh/`, which stays out of version control as in an app.
 
+Apps read the record of the version they lock. `nsh publish` refuses a package that requires an older version than
+the one that first offered what the package uses (its components and their props, the members of its modules and
+classes), and `nsh check` warns when the app's `nsh.json` accepts such a version
+([Signed packages](./signed-packages.md#native-code-a-package-needs)). What the bundle cannot tell, such as props passed by a
+spread, counts as everything, so the check can only ask for a newer version, never an older one. It cannot see a value
+added to the type of an existing prop, members declared inline (they count as their export's), or a change in
+behavior. An nshm from Git is told apart by its version alone: tag every version (`v0.3.0`) and bump the version
+after a tag, since `nsh publish` and `nsh check` warn when the locked commit is not the tag of its version.
+
 ### Checking it in CI
 
 `nsh compat check`, run in the nshm's crate, fails when a release would break the packages built against the last one:

@@ -162,6 +162,11 @@ minimum runtime still applies).
   `import()` is marked optional: on a host without it, the `import()` rejects and the package
   [handles that](./nshm.md#using-an-nshm). One it imports statically (`import … from`) is required. NSH's own nshm, such as `nsh-extra`, are not: they are released with the runtime at its
   version, which the minimum runtime already covers.
+  When an nshm ships an [API record](./nshm.md#recording-its-api), `nsh publish` also checks the version against what
+  the package uses of it: the components and their props, the members of its modules and classes. It refuses to sign
+  a package that requires a version older than the one that first offered all of them, naming what it uses, and notes
+  when an older version would do. The default stays the version the bundle was compiled against. An nshm without a
+  record is listed as before, with a note.
 - `parts` lists the parts whose modules the bundle imports: `editor` for an `Editor`, `diff` for a `DiffView`,
   `rich-editor`, `plot`, `term`, `emoji-picker`, the `zlib` and `crypto` modules, and `extra-<module>` for each module
   of `nsh-extra` (`extra-camera` for `Camera`, `extra-speech` for `Speech`).

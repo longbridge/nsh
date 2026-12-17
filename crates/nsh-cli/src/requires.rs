@@ -337,6 +337,8 @@ mod tests {
             version: version.into(),
             source: None,
             module: module.into(),
+            dir: None,
+            commit: None,
         };
         let linked = with_cargo(
             app(),
@@ -388,6 +390,8 @@ mod tests {
             version: version.into(),
             source: None,
             module: module.into(),
+            dir: None,
+            commit: None,
         };
         // The host's crate depends on `acme-charts` in its `Cargo.toml`
         // alone (no `nsh.lock`); another app, described after it, on
