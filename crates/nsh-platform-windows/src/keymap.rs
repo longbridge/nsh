@@ -60,6 +60,10 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     }
     // Only the bindings of the window the key is in (and JS's) take it.
     let window = surface.input_root().id();
+    // Flush RichEdit notifications still waiting on `NOTES_LATER` (such as a
+    // TSF/IME commit outside a window message) so `ChangeText` / `Composition`
+    // / `Selection` reach the engine ahead of `KeyCommand`.
+    crate::text_input::flush_focused_in(surface, window);
     if crate::text_input::composing_focused_in(surface, window) {
         return false;
     }
