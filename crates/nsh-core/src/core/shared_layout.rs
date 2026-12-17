@@ -19,11 +19,10 @@
 //! copy laid out is apart from the tree ([`LayoutTree::copy_subtree`]): no
 //! layout or cache of the views changes, and no frame is emitted for it.
 //!
-//! The old view of a `sharedBounds` pair notes its content when it is
-//! taken out, and the layout nodes of the views released with it stay
-//! until the commit pairs it: its content is copied and laid out at the
-//! size it moves to only when it has a pair, and what stays goes in that
-//! commit either way.
+//! The old view of a `sharedBounds` pair is laid out at the size it moves
+//! to when it is taken out (its layout nodes go with it before the pair is
+//! known), from a copy taken then: what a scroll view in it scrolls is not
+//! copied.
 
 use super::*;
 use crate::geometry::{px, rect, size};
@@ -53,17 +52,11 @@ pub(super) struct ContentView {
     pub(super) frame: Bounds<Points>,
 }
 
-/// A shared element's content and, once [`Core::copy_content`] made it, a
-/// copy of its layout nodes ([`LayoutTree::copy_subtree`]).
-#[derive(Debug)]
+/// A shared element's content and a copy of its layout nodes
+/// ([`LayoutTree::copy_subtree`]).
+#[derive(Debug, Default)]
 pub(super) struct Content {
     pub(super) views: Vec<ContentView>,
-    /// The element's layout node.
-    root: LayoutId,
-    /// The layout nodes of the scroll views in it (sorted), with the size
-    /// of their content boxes: each is laid out whole, as a leaf of that
-    /// size ([`Core::copy_content`]).
-    scrolls: Vec<(LayoutId, Size<Points>)>,
     /// Each layout node with its copy, parents first: the element's own
     /// first.
     copies: Vec<(LayoutId, LayoutId)>,
@@ -71,28 +64,13 @@ pub(super) struct Content {
     index: Vec<(usize, LayoutId)>,
 }
 
-impl Content {
-    /// The element's layout node.
-    pub(super) fn root(&self) -> LayoutId {
-        self.root
-    }
-}
-
 impl<M: TextEngine> Core<M> {
     /// The content of shared element `key` and a copy of its layout, for
-    /// [`Core::content_frames`] ([`Core::content_views`]).
+    /// [`Core::content_frames`]: the views in it whose frames follow its
+    /// layout, parents first. Not the views of `skip` (sorted), nor what is
+    /// in them: shared elements moving in this commit, which move on their
+    /// own. `None` in a terminal, where nothing moves.
     pub(super) fn shared_content(&mut self, key: Key, skip: &[Key]) -> Option<Content> {
-        let mut content = self.content_views(key, skip)?;
-        self.copy_content(&mut content);
-        Some(content)
-    }
-
-    /// The content of shared element `key`, with no copy of its layout
-    /// yet ([`Core::copy_content`]): the views in it whose frames follow
-    /// its layout, parents first. Not the views of `skip` (sorted), nor
-    /// what is in them: shared elements moving in this commit, which move
-    /// on their own. `None` in a terminal, where nothing moves.
-    pub(super) fn content_views(&self, key: Key, skip: &[Key]) -> Option<Content> {
         if self.layout.grid().is_some() {
             return None;
         }
@@ -157,40 +135,27 @@ impl<M: TextEngine> Core<M> {
                 self.push_content_children(k, layout, Some(at), &mut pending);
             }
         }
+        if views.is_empty() {
+            return Some(Content::default());
+        }
         scrolls.sort_unstable_by_key(|&(l, _)| usize::from(l));
+        // A scroll view is copied as a leaf of its content box's size.
+        let copies = self
+            .layout
+            .copy_subtree(root, LeafContext::copy_for_layout, |l| {
+                let at = scrolls
+                    .binary_search_by_key(&usize::from(l), |&(s, _)| usize::from(s))
+                    .ok()?;
+                Some(LeafContext::Native(Some(scrolls[at].1)))
+            });
+        let mut index: Vec<(usize, LayoutId)> =
+            copies.iter().map(|&(l, c)| (usize::from(l), c)).collect();
+        index.sort_unstable_by_key(|&(l, _)| l);
         Some(Content {
             views,
-            root,
-            scrolls,
-            copies: Vec::new(),
-            index: Vec::new(),
+            copies,
+            index,
         })
-    }
-
-    /// Copies the layout nodes under `content`'s element, as they are now,
-    /// for [`Core::content_frames`]: those of the views it holds, and of
-    /// those released since it was noted that stay for it
-    /// ([`Core::holds_shared_layout`]). Nothing when it has no views, or
-    /// when its copy is made already.
-    pub(super) fn copy_content(&mut self, content: &mut Content) {
-        if content.views.is_empty() || !content.copies.is_empty() {
-            return;
-        }
-        let scrolls = &content.scrolls;
-        content.copies =
-            self.layout
-                .copy_subtree(content.root, LeafContext::copy_for_layout, |l: LayoutId| {
-                    let at = scrolls
-                        .binary_search_by_key(&usize::from(l), |&(s, _)| usize::from(s))
-                        .ok()?;
-                    Some(LeafContext::Native(Some(scrolls[at].1)))
-                });
-        content.index = content
-            .copies
-            .iter()
-            .map(|&(l, c)| (usize::from(l), c))
-            .collect();
-        content.index.sort_unstable_by_key(|&(l, _)| l);
     }
 
     fn push_content_children(
@@ -287,82 +252,6 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn free_content(&mut self, content: Content) {
         if !content.copies.is_empty() {
             self.layout.remove_copy(&content.copies);
-        }
-    }
-
-    /// Whether the layout node of a view being released stays for the old
-    /// view of a `sharedBounds` pair this commit may pair: it is under one
-    /// taken out in it, which is in no layout since.
-    pub(super) fn holds_shared_layout(&self, layout: LayoutId) -> bool {
-        !self.shared.held_roots.is_empty()
-            && self.shared.held_roots.contains(&self.layout_top(layout))
-    }
-
-    /// Frees the layout node of a view being released, unless it stays
-    /// for the old view of a `sharedBounds` pair until the commit pairs it
-    /// ([`Core::holds_shared_layout`]).
-    pub(super) fn free_layout(&mut self, layout: LayoutId) {
-        if self.holds_shared_layout(layout) {
-            self.shared.held.push(layout);
-        } else {
-            self.layout.remove(layout);
-        }
-    }
-
-    /// The layout node `layout` of a view goes into `parent`'s while
-    /// released views keep theirs for the old views of `sharedBounds`
-    /// pairs. A view the app keeps out of a released one that stays (its
-    /// layout node still in it) leaves that one. An old view placed again,
-    /// or given a view, keeps nothing released under it: its layout
-    /// children are its views' again.
-    pub(super) fn shared_layout_placed(&mut self, layout: LayoutId, parent: Option<LayoutId>) {
-        if let Some(p) = self.layout.parent(layout) {
-            self.layout.remove_child(p, layout);
-        }
-        self.let_go_held(layout);
-        if let Some(p) = parent {
-            self.shared_layout_changes(p);
-        }
-    }
-
-    /// The children of the layout node `layout` of a view change: if it is
-    /// in an old view of a `sharedBounds` pair, what stays released under
-    /// that one goes now, so that its layout children are its views'.
-    pub(super) fn shared_layout_changes(&mut self, layout: LayoutId) {
-        let top = self.layout_top(layout);
-        self.let_go_held(top);
-    }
-
-    /// Frees what stays under `root`, if it is the layout node of an old
-    /// view of a `sharedBounds` pair ([`Core::holds_shared_layout`]).
-    fn let_go_held(&mut self, root: LayoutId) {
-        let Some(at) = self.shared.held_roots.iter().position(|&r| r == root) else {
-            return;
-        };
-        self.shared.held_roots.swap_remove(at);
-        for l in std::mem::take(&mut self.shared.held) {
-            if self.layout_top(l) == root {
-                self.layout.remove(l);
-            } else {
-                self.shared.held.push(l);
-            }
-        }
-    }
-
-    fn layout_top(&self, layout: LayoutId) -> LayoutId {
-        let mut top = layout;
-        while let Some(parent) = self.layout.parent(top) {
-            top = parent;
-        }
-        top
-    }
-
-    /// Frees the layout nodes that stayed for the old views of
-    /// `sharedBounds` pairs, once this commit paired them (or found none).
-    pub(super) fn free_held_layouts(&mut self) {
-        self.shared.held_roots.clear();
-        for l in std::mem::take(&mut self.shared.held) {
-            self.layout.remove(l);
         }
     }
 }

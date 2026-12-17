@@ -727,11 +727,11 @@ fn last_frame(batch: &MountBatch, id: NodeId) -> Option<Bounds<Points>> {
 }
 
 #[test]
-fn an_old_shared_bounds_view_with_no_pair_copies_nothing() {
+fn an_old_shared_bounds_view_with_no_pair_frees_its_copy() {
     let mut c = core();
     bounds_card(&mut c);
     let nodes = c.layout.node_count();
-    // Taken out, it notes its views: nothing of its layout is copied.
+    // Taken out, its layout is copied: its own node and its view's.
     apply(
         &mut c,
         vec![Op::Remove {
@@ -739,15 +739,11 @@ fn an_old_shared_bounds_view_with_no_pair_copies_nothing() {
             child: 8,
         }],
     );
-    assert_eq!(c.layout.node_count(), nodes);
-    // Released, its views keep their layout nodes in it until the commit
-    // pairs it, and with no pair they go in that commit.
+    assert_eq!(c.layout.node_count(), nodes + 2);
+    // With no pair, the copy goes with the commit.
     apply(&mut c, vec![Op::Release { id: 8 }, Op::Release { id: 9 }]);
-    assert_eq!(c.layout.node_count(), nodes);
-    assert_eq!(c.shared.held.len(), 2);
     c.commit().unwrap();
     assert_eq!(c.layout.node_count(), nodes - 2);
-    assert!(!c.shared.holds_layouts());
 }
 
 #[test]
@@ -769,8 +765,7 @@ fn an_old_shared_bounds_view_released_after_its_content_moves_it_all_the_same() 
     let batch = c.commit().unwrap();
     // From its own 16×16 to its layout at 40×40, as it fades.
     assert_eq!(last_frame(&batch, 9), Some(rect(2.0, 2.0, 36.0, 36.0)));
-    // What stayed for it is gone, and so is its copy: the new card's.
-    assert!(!c.shared.holds_layouts());
+    // Its copy is gone: one node more, the new card's.
     assert_eq!(c.layout.node_count(), nodes - 2 + 1);
 }
 
@@ -894,69 +889,68 @@ fn pairing_keeps_no_typesetting_past_its_commit() {
     assert_eq!(c.measure_cache.shared.len(), 0);
 }
 
-/// 100 `sharedBounds` cards (each a view with a title and a line of text)
-/// taken out and released with no pair: what their layouts cost.
-#[test]
-#[ignore = "a benchmark; run it in release with --ignored --nocapture"]
-fn bench_unpaired_shared_bounds() {
+/// A list (2) of 100 cards, each 40 high, a view with a title and a line
+/// of text in it: card `i` is view `100 + i * 6`, keyed `card-i` by
+/// `sharedBounds` if `keyed`, laid out.
+fn bench_cards(keyed: bool) -> Core<FakeEngine> {
+    use StyleValue::Number;
+    let mut c = core();
+    let mut ops = view_in(2, 1, &[("padding", Number(4.0))]);
+    for i in 0..100u32 {
+        let card = 100 + i * 6;
+        ops.extend(view_in(card, 2, &[("height", Number(40.0))]));
+        if keyed {
+            ops.push(prop_op(
+                card,
+                Prop::SharedBounds(Some(format!("card-{i}").into())),
+            ));
+        }
+        ops.extend(view_in(card + 1, card, &[("flex", Number(1.0))]));
+        for (text, run, words) in [
+            (card + 2, card + 3, "A title"),
+            (card + 4, card + 5, "a line of text under it"),
+        ] {
+            ops.extend([
+                Op::Create {
+                    id: text,
+                    tag: Tag::Text,
+                },
+                Op::CreateText {
+                    id: run,
+                    text: words.into(),
+                },
+                Op::Insert {
+                    parent: text,
+                    child: run,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: card + 1,
+                    child: text,
+                    before: None,
+                },
+            ]);
+        }
+    }
+    apply(&mut c, ops);
+    c.commit().unwrap();
+    c
+}
+
+/// Times applying and committing `ops` on [`bench_cards`], 60 runs, with
+/// and without keys, and prints the median, the mean and the layout nodes
+/// left.
+fn bench_cards_with(ops: impl Fn() -> Vec<Op>) {
     use std::time::Instant;
 
-    use StyleValue::Number;
     let runs = 60;
     println!("cards | median ms / mean ms | layout nodes after");
     for keyed in [false, true] {
         let mut times = Vec::with_capacity(runs);
         let mut nodes = 0;
         for _ in 0..runs {
-            let mut c = core();
-            let mut ops = view_in(2, 1, &[("padding", Number(4.0))]);
-            for i in 0..100u32 {
-                let card = 100 + i * 6;
-                ops.extend(view_in(card, 2, &[("height", Number(40.0))]));
-                if keyed {
-                    ops.push(prop_op(
-                        card,
-                        Prop::SharedBounds(Some(format!("card-{i}").into())),
-                    ));
-                }
-                ops.extend(view_in(card + 1, card, &[("flex", Number(1.0))]));
-                for (text, run, words) in [
-                    (card + 2, card + 3, "A title"),
-                    (card + 4, card + 5, "a line of text under it"),
-                ] {
-                    ops.extend([
-                        Op::Create {
-                            id: text,
-                            tag: Tag::Text,
-                        },
-                        Op::CreateText {
-                            id: run,
-                            text: words.into(),
-                        },
-                        Op::Insert {
-                            parent: text,
-                            child: run,
-                            before: None,
-                        },
-                        Op::Insert {
-                            parent: card + 1,
-                            child: text,
-                            before: None,
-                        },
-                    ]);
-                }
-            }
-            apply(&mut c, ops);
-            c.commit().unwrap();
-            let mut ops = Vec::new();
-            for i in 0..100u32 {
-                let card = 100 + i * 6;
-                ops.push(Op::Remove {
-                    parent: 2,
-                    child: card,
-                });
-                ops.extend((0..6).map(|n| Op::Release { id: card + n }));
-            }
+            let mut c = bench_cards(keyed);
+            let ops = ops();
             let start = Instant::now();
             apply(&mut c, ops);
             c.commit().unwrap();
@@ -970,6 +964,42 @@ fn bench_unpaired_shared_bounds() {
         let name = if keyed { "sharedBounds" } else { "no key" };
         println!("{name:<12} | {median:>8.3} / {mean:>8.3} | {nodes}");
     }
+}
+
+/// 100 `sharedBounds` cards ([`bench_cards`]) taken out and released with
+/// no pair: what their layouts cost.
+#[test]
+#[ignore = "a benchmark; run it in release with --ignored --nocapture"]
+fn bench_unpaired_shared_bounds() {
+    bench_cards_with(|| {
+        let mut ops = Vec::new();
+        for i in 0..100u32 {
+            let card = 100 + i * 6;
+            ops.push(Op::Remove {
+                parent: 2,
+                child: card,
+            });
+            ops.extend((0..6).map(|n| Op::Release { id: card + n }));
+        }
+        ops
+    });
+}
+
+/// 100 `sharedBounds` cards ([`bench_cards`]) put in the other order by
+/// keyed moves: each is taken out and placed again.
+#[test]
+#[ignore = "a benchmark; run it in release with --ignored --nocapture"]
+fn bench_keyed_reorder_shared_bounds() {
+    bench_cards_with(|| {
+        (0..100u32)
+            .rev()
+            .map(|i| Op::Insert {
+                parent: 2,
+                child: 100 + i * 6,
+                before: None,
+            })
+            .collect()
+    });
 }
 
 #[test]
@@ -999,7 +1029,6 @@ fn a_view_kept_out_of_a_released_shared_bounds_view_lays_out_where_it_goes() {
     let batch = c.commit().unwrap();
     assert_eq!(c.measure(9).unwrap().frame, rect(0.0, 30.0, 50.0, 10.0));
     assert_eq!(last_frame(&batch, 9), Some(rect(0.0, 30.0, 50.0, 10.0)));
-    assert!(!c.shared.holds_layouts());
     assert_eq!(c.layout.node_count(), nodes - 1);
 }
 
@@ -1008,6 +1037,7 @@ fn an_old_shared_bounds_view_placed_again_lays_out_without_its_released_views() 
     use StyleValue::Number;
     let mut c = core();
     bounds_card(&mut c);
+    let nodes = c.layout.node_count();
     // Its view is released while it is out, and the app puts it back.
     apply(
         &mut c,
@@ -1019,7 +1049,6 @@ fn an_old_shared_bounds_view_placed_again_lays_out_without_its_released_views() 
             Op::Release { id: 9 },
         ],
     );
-    assert_eq!(c.shared.held.len(), 1);
     apply(&mut c, view_in(11, 8, &[("height", Number(5.0))]));
     apply(
         &mut c,
@@ -1029,8 +1058,184 @@ fn an_old_shared_bounds_view_placed_again_lays_out_without_its_released_views() 
             before: None,
         }],
     );
-    assert!(!c.shared.holds_layouts());
     c.commit().unwrap();
-    // Only the view it has now is in its layout.
+    // Only the view it has now is in its layout, and its copy is gone.
     assert_eq!(c.measure(11).unwrap().frame, rect(2.0, 2.0, 16.0, 5.0));
+    assert_eq!(c.layout.node_count(), nodes);
+}
+
+#[test]
+fn an_old_shared_bounds_view_given_a_view_and_released_moves_its_content() {
+    let mut c = core();
+    bounds_card(&mut c);
+    // Out of the tree, it loses its view, gets one it loses again, and
+    // goes, as its pair comes in.
+    let mut ops = vec![
+        Op::Remove {
+            parent: 4,
+            child: 8,
+        },
+        Op::Release { id: 9 },
+    ];
+    ops.extend(new_card());
+    ops.extend([
+        Op::Create {
+            id: 11,
+            tag: Tag::View,
+        },
+        Op::Insert {
+            parent: 8,
+            child: 11,
+            before: None,
+        },
+        Op::Release { id: 11 },
+        Op::Release { id: 8 },
+    ]);
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    // What it held when it went moves with its layout at 40×40.
+    assert_eq!(last_frame(&batch, 9), Some(rect(2.0, 2.0, 36.0, 36.0)));
+    assert!(frames_of(&batch, 11).is_empty());
+}
+
+#[test]
+fn a_shared_bounds_view_a_reorder_puts_back_lays_out_the_views_it_has() {
+    use StyleValue::Number;
+    let mut c = core();
+    // Enough rows for a reorder to go through its batch.
+    let mut ops = view_in(2, 1, &[]);
+    for i in 0..40u32 {
+        ops.extend(view_in(100 + i, 2, &[("height", Number(20.0))]));
+    }
+    ops.push(prop_op(100, Prop::SharedBounds(Some("card".into()))));
+    ops.extend(view_in(200, 100, &[("height", Number(10.0))]));
+    ops.extend(view_in(201, 100, &[("height", Number(5.0))]));
+    apply(&mut c, ops);
+    c.commit().unwrap();
+    assert_eq!(c.measure(201).unwrap().frame.origin.y.0, 10.0);
+    // The card goes and loses its first view, and the reorder puts the
+    // rows back the other way round, the card among them.
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 2,
+                child: 100,
+            },
+            Op::Release { id: 200 },
+        ],
+    );
+    let ids: Vec<NodeId> = (100..140u32).rev().collect();
+    let keep = c
+        .begin_reorder_batch(2, &ids, None)
+        .expect("a reorder batch");
+    let mut before = None;
+    for &child in ids.iter().rev() {
+        if !keep.contains(&child) {
+            c.insert_in_reorder_batch(2, child, before).unwrap();
+        }
+        before = Some(child);
+    }
+    c.end_reorder_batch();
+    c.commit().unwrap();
+    // Its layout is that of the view it has, now and after.
+    assert_eq!(c.measure(201).unwrap().frame.origin.y.0, 0.0);
+    assert!(c.commit().is_none());
+    assert_eq!(c.measure(201).unwrap().frame.origin.y.0, 0.0);
+}
+
+/// [`bounds_card`], in view 20 in the first cell.
+fn wrapped_card(c: &mut Core<FakeEngine>) {
+    bounds_card(c);
+    apply(
+        c,
+        vec![
+            Op::Create {
+                id: 20,
+                tag: Tag::View,
+            },
+            Op::Insert {
+                parent: 4,
+                child: 20,
+                before: None,
+            },
+            Op::Insert {
+                parent: 20,
+                child: 8,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+}
+
+/// View 20 of [`wrapped_card`] is taken out, the views of `releases` go in
+/// that order, and the new card comes in.
+fn wrapped_card_goes(c: &mut Core<FakeEngine>, releases: [NodeId; 3]) -> MountBatch {
+    let mut ops = vec![Op::Remove {
+        parent: 4,
+        child: 20,
+    }];
+    ops.extend(releases.map(|id| Op::Release { id }));
+    ops.extend(new_card());
+    apply(c, ops);
+    c.commit().unwrap()
+}
+
+#[test]
+fn a_shared_bounds_view_in_one_taken_out_moves_its_content_when_it_goes_first() {
+    let mut c = core();
+    wrapped_card(&mut c);
+    let batch = wrapped_card_goes(&mut c, [20, 8, 9]);
+    assert_eq!(last_frame(&batch, 9), Some(rect(2.0, 2.0, 36.0, 36.0)));
+}
+
+#[test]
+fn a_shared_bounds_view_in_one_taken_out_moves_its_content_when_its_views_go_first() {
+    let mut c = core();
+    wrapped_card(&mut c);
+    let batch = wrapped_card_goes(&mut c, [9, 8, 20]);
+    assert_eq!(last_frame(&batch, 9), Some(rect(2.0, 2.0, 36.0, 36.0)));
+}
+
+#[test]
+fn a_scroll_view_in_an_old_shared_bounds_view_moves_whole() {
+    use StyleValue::Number;
+    let mut c = core();
+    bounds_card(&mut c);
+    // A scroll view fills the card's view, with a long view in it.
+    let mut ops = vec![
+        Op::Create {
+            id: 12,
+            tag: Tag::Scroll,
+        },
+        style_op(12, &[("flex", Number(1.0))]),
+        Op::Insert {
+            parent: 9,
+            child: 12,
+            before: None,
+        },
+    ];
+    ops.extend(view_in(13, 12, &[("height", Number(100.0))]));
+    apply(&mut c, ops);
+    c.commit().unwrap();
+    let nodes = c.layout.node_count();
+    // Taken out, the card copies its layout down to the scroll view, not
+    // what that scrolls.
+    apply(
+        &mut c,
+        vec![Op::Remove {
+            parent: 4,
+            child: 8,
+        }],
+    );
+    assert_eq!(c.layout.node_count(), nodes + 3);
+    let mut ops: Vec<Op> = [8, 9, 12, 13].map(|id| Op::Release { id }).into();
+    ops.extend(new_card());
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    // The scroll view moves to its layout at 40×40; what it scrolls keeps
+    // its own.
+    assert_eq!(last_frame(&batch, 12), Some(rect(0.0, 0.0, 36.0, 36.0)));
+    assert!(frames_of(&batch, 13).is_empty());
 }

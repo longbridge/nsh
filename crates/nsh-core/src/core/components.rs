@@ -5187,11 +5187,6 @@ impl<M: TextEngine> Core<M> {
         }
         let parent_key = self.key(parent).ok()?;
         self.flush_detached_node(parent_key);
-        if self.shared.holds_layouts()
-            && let Some(layout) = self.nodes[parent_key as usize].layout
-        {
-            self.shared_layout_changes(layout);
-        }
         let parent_node = &self.nodes[parent_key as usize];
         if !matches!(parent_node.kind, Kind::View | Kind::Scroll)
             || parent_node.list.is_some()
