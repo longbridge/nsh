@@ -5690,13 +5690,25 @@ mod tests {
         char_input(&surface, "a诊断");
         let latin = format_at(0);
         let typed = format_at(1);
+        assert_ne!(typed, latin, "typed Chinese leaves the Latin run's font");
+        // A paste, as `paste_content` makes it: the insertion, then the
+        // edit processed (which gives characters the field's font lacks
+        // their fallback face).
         input.send(EM_SETSEL, 3, 3);
         replace_selection(&input, "信");
+        process(&surface, &view, &input);
         let pasted = format_at(3);
         eprintln!("#5631 latin={latin:?} typed={typed:?} pasted={pasted:?}");
         assert_eq!(input.text(), "a诊断信");
-        assert_eq!(typed, pasted, "typed Chinese has the pasted text's font");
-        assert_ne!(typed, latin, "typed Chinese leaves the Latin run's font");
+        assert_eq!(
+            typed.1, pasted.1,
+            "typed Chinese has the pasted text's face"
+        );
+        assert_eq!(
+            format_at(1),
+            pasted,
+            "typed and pasted Chinese end in one format"
+        );
     }
 
     /// A selection JS sets with a value the field drops as stale (the user
