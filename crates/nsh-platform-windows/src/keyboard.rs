@@ -461,7 +461,10 @@ enum Activation {
 /// A hosted child already owns the keys. Record the stop for Tab and
 /// accessibility without moving focus out of the child and back.
 pub(crate) fn window_focused(surface: &std::rc::Rc<Surface>, view: &NshView) {
-    if is_stop(view) && !crate::system::dialog_shown_in(surface, window_of(surface, view)) {
+    if view.state().props.focusable == Some(true)
+        && is_stop(view)
+        && !crate::system::dialog_shown_in(surface, window_of(surface, view))
+    {
         focus_view(
             surface,
             view,
