@@ -5365,6 +5365,47 @@ test("shader views of different sizes draw into one canvas without resizing it o
   }
 });
 
+test("maxFrameRate limits only time-driven shader frames", () => {
+  const { gl } = sizedGl();
+  const { player } = shaderPlayer({ gl, program: drawingProgram });
+  delete player.shaderDirty;
+  const copies = [];
+  const fill = sizedView(100, 50, 0, copies);
+  const s = fill._shader;
+  s.layer.maxFrameRate = 60;
+  s.layer.slots = [[0, 0]];
+  s.words = new Uint32Array(4);
+  player.shaderViews = new Set([fill]);
+  const frames = [];
+  const saved = [globalThis.requestAnimationFrame, globalThis.devicePixelRatio];
+  globalThis.requestAnimationFrame = (f) => frames.push(f);
+  globalThis.devicePixelRatio = 1;
+  try {
+    player.shaderFrame(0);
+    for (let i = 1; i < 144; i++) {
+      assert.equal(frames.length, 1, "keep ticking while skipping draws");
+      frames.shift()(i * 1000 / 144);
+    }
+    assert.equal(copies.length, 60);
+    frames.shift()(2000);
+    frames.shift()(2001);
+    assert.equal(copies.length, 61, "no catch-up after a long gap");
+    player.shaderSlot(fill, 0, 0.5);
+    frames.shift()(2002);
+    assert.equal(copies.length, 62, "an animated uniform draws immediately");
+    fill._frame[2] = 150;
+    player.shaderDirty(fill);
+    frames.shift()(2003);
+    assert.equal(copies.length, 63);
+    assert.equal(fill._shaderCanvas.width, 150);
+    s.since = null;
+    frames.shift()(2010);
+    assert.equal(frames.length, 0, "a pause stops the clock");
+  } finally {
+    [globalThis.requestAnimationFrame, globalThis.devicePixelRatio] = saved;
+  }
+});
+
 test("a screen effect over an animated shader asks for one shader frame at a time", () => {
   const { gl } = sizedGl();
   const { player } = shaderPlayer({ gl, program: drawingProgram });

@@ -1088,6 +1088,12 @@ other `ContentScale` and `Alignment` choices, and a remeasuring mode, are left o
 is non-exhaustive so they can come as new values. SwiftUI's `matchedGeometryEffect` has no such option (it always resizes the view's
 frame and lets its layout follow), and the web's View Transitions scale snapshots, which is `"scale"`.
 
+## Shader frame rate
+
+`Shader.maxFrameRate` (Rust `ShaderView::max_frame_rate`) uses Hz like an animation's `frameRate`. The
+`max` prefix distinguishes a limit on this fill's time-driven draws from an animation's request to the
+display clock. Other views and redraws due to input changes keep their own timing.
+
 ## Test drag timing
 
 `nsh/test` uses `DragOptions.hold` for the total rest before movement, matching the existing native agent's

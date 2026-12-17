@@ -688,6 +688,13 @@ impl ShaderView {
         self.bind_prop(scale, Prop::ShaderRenderScale)
     }
 
+    /// Limits a shader fill's time-driven redraws to `hz` frames per
+    /// second. A nonpositive or nonfinite rate restores the display rate.
+    /// Changes to the size, uniforms and pictures still draw immediately.
+    pub fn max_frame_rate(self, hz: impl IntoReactive<f32>) -> Self {
+        self.bind_prop(hz, Prop::ShaderMaxFrameRate)
+    }
+
     /// A transition's value: when it changes, the transition runs (not for
     /// the first one).
     pub fn value(self, value: impl IntoReactive<crate::shader::TransitionKey>) -> Self {
