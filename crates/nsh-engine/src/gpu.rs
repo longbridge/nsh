@@ -8,9 +8,10 @@
 //! `MountItem::GpuView`), its props ([`GpuViews::set_props`]), its animated
 //! props ([`GpuViews::set_animated`], from the animator's
 //! `write_components`) and its size ([`GpuViews::set_size`]). The first view starts the render thread,
-//! which opens the device (a high-performance adapter with all of its
-//! features and limits), so a surface without GPU views opens none and the
-//! main thread never waits for one.
+//! which opens the device (the default adapter on Windows Direct3D 12 to match
+//! the window's Direct3D 11 device, otherwise a high-performance adapter, with
+//! all of its features and limits), so a surface without GPU views opens none
+//! and the main thread never waits for one.
 //!
 //! On its frame clock, while [`GpuViews::wants_frame`], the backend calls
 //! [`GpuViews::tick`]: it asks the render thread for the frames due (a view
@@ -73,9 +74,6 @@ struct Device {
     vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>,
 }
 
-/// Opens the device views render with: a high-performance adapter, the
-/// first backend whose device opens (the shaders' order), with all of the
-/// adapter's features and limits; `None` where no GPU answers.
 fn open_device(vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>) -> Option<Device> {
     let order = crate::shader::backend_order();
     let mut last = None;
@@ -91,7 +89,10 @@ fn open_device(vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>) -> O
         });
         let adapter =
             match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
+                power_preference: crate::shader::power_preference(
+                    backends,
+                    wgpu::PowerPreference::HighPerformance,
+                ),
                 ..Default::default()
             })) {
                 Ok(adapter) => adapter,
