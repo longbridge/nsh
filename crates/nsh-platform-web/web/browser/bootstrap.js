@@ -868,6 +868,8 @@
 				case "base64":
 				case "ucs2":
 				case "ucs-2":
+				case "utf16be":
+				case "utf-16be":
 				case "utf16le":
 				case "utf-16le": return true;
 				default: return false;
@@ -913,7 +915,9 @@
 				case "ucs2":
 				case "ucs-2":
 				case "utf16le":
-				case "utf-16le": return len * 2;
+				case "utf-16le":
+				case "utf16be":
+				case "utf-16be": return len * 2;
 				case "hex": return len >>> 1;
 				case "base64": return base64ToBytes(string).length;
 				default:
@@ -945,6 +949,8 @@
 				case "ucs-2":
 				case "utf16le":
 				case "utf-16le": return utf16leSlice(this, start, end);
+				case "utf16be":
+				case "utf-16be": return new TextDecoder("utf-16be", { ignoreBOM: true }).decode(this.subarray(start, end));
 				default:
 					if (loweredCase) throw new TypeError("Unknown encoding: " + encoding);
 					encoding = (encoding + "").toLowerCase();
@@ -1070,7 +1076,7 @@
 			let valLength = val.length;
 			if (encoding !== void 0) {
 				encoding = String(encoding).toLowerCase();
-				if (encoding === "ucs2" || encoding === "ucs-2" || encoding === "utf16le" || encoding === "utf-16le") {
+				if (encoding === "ucs2" || encoding === "ucs-2" || encoding === "utf16be" || encoding === "utf-16be" || encoding === "utf16le" || encoding === "utf-16le") {
 					if (arr.length < 2 || val.length < 2) return -1;
 					indexSize = 2;
 					arrLength /= 2;
@@ -1142,7 +1148,7 @@
 			return blitBuffer(base64ToBytes(string), buf, offset, length);
 		}
 		function ucs2Write(buf, string, offset, length) {
-			return blitBuffer(utf16leToBytes(string, buf.length - offset), buf, offset, length);
+			return blitBuffer(utf16ToBytes(string, buf.length - offset), buf, offset, length);
 		}
 		Buffer.prototype.write = function write(string, offset, length, encoding) {
 			if (offset === void 0) {
@@ -1180,6 +1186,8 @@
 				case "ucs-2":
 				case "utf16le":
 				case "utf-16le": return ucs2Write(this, string, offset, length);
+				case "utf16be":
+				case "utf-16be": return blitBuffer(utf16ToBytes(string, this.length - offset, true), this, offset, length);
 				default:
 					if (loweredCase) throw new TypeError("Unknown encoding: " + encoding);
 					encoding = ("" + encoding).toLowerCase();
@@ -1889,7 +1897,7 @@
 			for (let i = 0; i < str.length; ++i) byteArray.push(str.charCodeAt(i) & 255);
 			return byteArray;
 		}
-		function utf16leToBytes(str, units) {
+		function utf16ToBytes(str, units, bigEndian = false) {
 			let c, hi, lo;
 			const byteArray = [];
 			for (let i = 0; i < str.length; ++i) {
@@ -1897,8 +1905,8 @@
 				c = str.charCodeAt(i);
 				hi = c >> 8;
 				lo = c % 256;
-				byteArray.push(lo);
-				byteArray.push(hi);
+				byteArray.push(bigEndian ? hi : lo);
+				byteArray.push(bigEndian ? lo : hi);
 			}
 			return byteArray;
 		}
