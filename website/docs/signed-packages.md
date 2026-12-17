@@ -185,6 +185,9 @@ It prints them after the package:
 A host describes what it offers as a host profile: its runtime version, the nshm it links and the runtime parts it
 has. Rust hosts and distribution services compare a profile with a package's
 requirements through `nsh_package::HostProfile::check`, which names every requirement the host does not meet.
+A host app that fetches its packages itself can send its profile, as JSON, to the service it fetches them from, so
+the service offers only packages that build runs: Rust hosts serialize `host_profile()`, iOS apps read
+`NshTrust.hostProfile` and Android apps `NshTrust.getHostProfile()`.
 
 A host app refuses a package whose native code it does not have, before any of its code runs, and says what is
 missing:
