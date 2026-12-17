@@ -31,6 +31,31 @@ pub(crate) struct TransformCache {
     entries: std::collections::HashMap<String, CachedTransform>,
 }
 
+impl TransformCache {
+    /// Drops cached transforms for modules no longer in the live module graph
+    /// (deleted or unimported files).
+    pub(crate) fn retain_live(&mut self, live_modules: &std::collections::HashSet<&str>) {
+        self.entries
+            .retain(|id, _| live_modules.contains(id.as_str()));
+    }
+
+    /// Clears all cached transforms (e.g. when theme generation advances and
+    /// prior entries can no longer hit).
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains_key(&self, id: &str) -> bool {
+        self.entries.contains_key(id)
+    }
+}
+
 #[derive(Debug)]
 struct CachedTransform {
     module_type: ModuleType,
