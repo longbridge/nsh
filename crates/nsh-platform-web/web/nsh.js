@@ -10434,7 +10434,7 @@ class Player {
       case "pickScreenColor": this.pickScreenColor(args[0]); break;
       case "renderCanvas": this.renderCanvas(...args); break;
       case "pickImages": this.pickImages(args[0], args[1], args[2], args[3], args[4]); break;
-      case "pickFiles": this.pickFiles(args[0], args[1], args[2], args[3], args[4]); break;
+      case "pickFiles": this.pickFiles(args[0], args[1], args[2], args[3]); break;
       case "hostCall": this.hostCall(args[0], args[1], args[2]); break;
       case "hostPost": this.hostPost(args[0], args[1]); break;
       // `ref.command(name, args)` of a registered native component.
@@ -11242,17 +11242,14 @@ class Player {
    * `Picker.pickFiles`: a file input offering `accept` (empty: any file). The
    * bytes and names stay as they are; a file larger than `maxBytes` is not
    * read (its `size` tells first): it answers with its name and size only.
-   * With `folder` (`Picker.pickFolder`) the input picks a folder
-   * (`webkitdirectory`) and each file keeps its path in it
-   * (`webkitRelativePath`). A cancelled input sends none.
+   * A cancelled input sends none.
    */
-  pickFiles(request, limit, accept, maxBytes, folder) {
+  pickFiles(request, limit, accept, maxBytes) {
     const app = this.app;
     const input = document.createElement("input");
     input.type = "file";
     if (accept) input.accept = accept;
     input.multiple = limit > 1;
-    input.webkitdirectory = !!folder;
     input.style.display = "none";
     let answered = false;
     const answer = async (files) => {
@@ -11260,14 +11257,10 @@ class Player {
       answered = true;
       input.remove();
       const picked = [];
-      if (folder && files.length > limit) {
-        console.warn(`nsh: the picked folder holds more than ${limit} files: the others are left out`);
-      }
       for (const file of files.slice(0, limit)) {
-        const relativePath = file.webkitRelativePath ?? "";
         if (file.size > maxBytes) {
           console.warn(`nsh: the picked ${file.name} is not read: larger than ${maxBytes} bytes`);
-          picked.push({ name: file.name, type: file.type, bytes: null, size: file.size, lastModified: file.lastModified, relativePath });
+          picked.push({ name: file.name, type: file.type, bytes: null, size: file.size, lastModified: file.lastModified });
           continue;
         }
         try {
@@ -11276,7 +11269,6 @@ class Player {
             type: file.type,
             bytes: new Uint8Array(await file.arrayBuffer()),
             lastModified: file.lastModified,
-            relativePath,
           });
         } catch {
           // Unreadable: left out.
@@ -11291,9 +11283,6 @@ class Player {
           } else {
             this.withStrings([p.name, p.type], (np, nl, tp, tl) =>
               w.nsh_picked_file(np, nl, tp, tl, ...this.giveFile(p), 0, 0, p.lastModified));
-          }
-          if (p.relativePath) {
-            this.withStrings([p.relativePath], (rp, rl) => w.nsh_picked_relative_path(rp, rl));
           }
         }
         return w.nsh_picked(request);
@@ -14745,11 +14734,11 @@ class Player {
     p.pressure = 0;
     if (p.touchPath.length) this.touchEvent(cancelled ? 3 : 2, e.pointerId);
     this.pointers.delete(e.pointerId);
+    for (const v of p.states) this.setState(v, PRESSED, false);
     if (this.twoFinger) {
       this.endTwoFinger();
       return;
     }
-    for (const v of p.states) this.setState(v, PRESSED, false);
     if (p.mode === "pan") {
       // Released after a pause: no speed left.
       this.track(p, performance.now());
@@ -14924,14 +14913,31 @@ class Player {
     if (t.zoom) {
       const f = t.focus ?? [t.zoom.clientWidth / 2, t.zoom.clientHeight / 2];
       this.zoomEnded(t.zoom, f[0], f[1]);
-      this.pointers.clear();
-      return;
+    } else {
+      const scale = t.scale ?? 1;
+      const rotation = t.rotation ?? 0;
+      if (t.el._gestures?.pinch) this.call((w) => w.nsh_transform_gesture(t.el._id, 0, 2, scale));
+      if (t.el._gestures?.rotation) this.call((w) => w.nsh_transform_gesture(t.el._id, 1, 2, rotation));
     }
-    const scale = t.scale ?? 1;
-    const rotation = t.rotation ?? 0;
-    if (t.el._gestures?.pinch) this.call((w) => w.nsh_transform_gesture(t.el._id, 0, 2, scale));
-    if (t.el._gestures?.rotation) this.call((w) => w.nsh_transform_gesture(t.el._id, 1, 2, rotation));
-    this.pointers.clear();
+    // Fingers still down stay tracked so their own lift or cancel reports
+    // their touch end, but they no longer press, pan or scroll.
+    for (const p of this.pointers.values()) {
+      p.press = null;
+      p.longPress = null;
+      p.pressed = false;
+      clearTimeout(p.longTimer);
+      p.pan = null;
+      p.panScrolls = null;
+      p.scroll = null;
+      p.scrolls = null;
+      p.zoom = null;
+      p.pinch = null;
+      p.gate = null;
+      p.gateScrolls = null;
+      p.mode = null;
+      for (const v of p.states ?? []) this.setState(v, PRESSED, false);
+      p.states = [];
+    }
   }
 }
 

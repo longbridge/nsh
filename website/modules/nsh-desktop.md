@@ -682,19 +682,76 @@ Application.on("openText", ({ text, subject }) => compose(text, subject));
 Rust code awaits `next_open_text()` of `nsh_core::prelude`, whose `SharedText` has `text` and `subject`. The text is
 another app's input: keep it as text, never as markup or a command.
 
-### Local files
+### FileDialog
 
-`openPath(path)` opens a local file or folder in its default app, `revealPath(path)` shows it selected in the file
-manager (Finder, File Explorer, the desktop's file manager), `moveToTrash(path)` moves it to the trash (the Recycle Bin
-on Windows), and `pickSavePath(options)` shows the system's save dialog and resolves with the absolute path the user
-chose, or `null` when they cancelled. They are imported from `nsh/desktop`; Rust code awaits `open_path`,
-`reveal_path`, `move_to_trash` and `pick_save_path` of `nsh_core::prelude`, which they call.
+`FileDialog` shows the desktop's native open and save file and folder dialogs (`NSOpenPanel` / `NSSavePanel` on macOS,
+`IFileOpenDialog` / `IFileSaveDialog` on Windows, `GtkFileDialog` / XDG FileChooser portal on Linux) and resolves with
+the local absolute path(s) the user chose. Nothing is read or created by the dialog itself; use `fs/promises` on the
+returned path(s). Rust code uses `file_dialog()` (`nsh_core::prelude::FileDialog`).
+
+```ts
+const FileDialog: {
+  openFile(options?: OpenFileOptions): Promise<string | null>;
+  openFiles(options?: OpenFileOptions): Promise<string[]>;
+  openFolder(options?: OpenFolderOptions): Promise<string | null>;
+  openFolders(options?: OpenFolderOptions): Promise<string[]>;
+  saveFile(options?: SaveFileOptions): Promise<string | null>;
+};
+
+interface FileFilter {
+  name: string;
+  extensions: string[];
+}
+
+interface OpenFileOptions {
+  title?: string;
+  buttonLabel?: string;
+  directory?: string;
+  filters?: FileFilter[];
+}
+
+interface OpenFolderOptions {
+  title?: string;
+  buttonLabel?: string;
+  directory?: string;
+}
+
+interface SaveFileOptions {
+  title?: string;
+  buttonLabel?: string;
+  directory?: string;
+  fileName?: string;
+  filters?: FileFilter[];
+}
+```
+
+Single-selection dialogs (`openFile`, `openFolder`, `saveFile`) resolve with `null` when the user cancels;
+multi-selection dialogs (`openFiles`, `openFolders`) resolve with `[]`.
+
+For the rest of the run, `fs/promises` automatically receives minimal access to what the user explicitly chose
+(still bounded by any narrower host grant):
+
+- `openFile` / `openFiles`: read access to the exact chosen file path(s).
+- `openFolder` / `openFolders`: read access to the chosen folder(s) and everything below them; writing still needs
+  `capabilities.fs.write`.
+- `saveFile`: write and read access to the exact chosen destination file path (so `writeFile` and `revealPath` work
+  without declaring broad `capabilities.fs.write`). Sibling paths stay out of reach, so the "write `name.tmp` next to
+  it, then rename" pattern is refused for the temporary file: write the chosen path directly, or declare
+  `capabilities.fs.write` for the folder when the app needs atomic saves.
 
 ```tsx
-import { openPath, pickSavePath, revealPath } from "nsh/desktop";
-import { writeFile } from "fs/promises";
+import { FileDialog, revealPath } from "nsh/desktop";
+import { readdir, writeFile } from "fs/promises";
 
-const path = await pickSavePath({
+const workspace = await FileDialog.openFolder({
+  title: "Open Workspace",
+  buttonLabel: "Open",
+});
+if (workspace) {
+  const entries = await readdir(workspace);
+}
+
+const path = await FileDialog.saveFile({
   fileName: "Report.md",
   filters: [{ name: "Markdown", extensions: ["md"] }],
 });
@@ -704,23 +761,25 @@ if (path) {
 }
 ```
 
-`openPath` and `revealPath` take an absolute path that `capabilities.fs.read` grants, or a file the user picked, pasted
-or dropped; otherwise they reject with `ERR_ACCESS_DENIED`. `pickSavePath` needs `"picker": true`. The save dialog does
-not create the file, and writing it with `fs/promises` still needs `capabilities.fs.write` to cover it. `openUrl` opens
+All five methods require `"picker": true` when the app declares capabilities (`ERR_ACCESS_DENIED` otherwise), reject
+with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` on iOS, Android and the web, reject with a `TypeError` for a relative
+`directory`, and reject with a `RangeError` for a filter without extensions. For cross-platform photo and attachment
+picking (including mobile and web), use [`Picker`](./nsh.md#picker) in `nsh`.
+
+### Local files
+
+`openPath(path)` opens a local file or folder in its default app, `revealPath(path)` shows it selected in the file
+manager (Finder, File Explorer, the desktop's file manager) and `moveToTrash(path)` moves it to the trash (the Recycle
+Bin on Windows). They are imported from `nsh/desktop`; Rust code awaits `open_path`, `reveal_path` and
+`move_to_trash` of `nsh_core::prelude`, which they call.
+
+`openPath` and `revealPath` take an absolute path that `capabilities.fs.read` grants, or a path the user picked, saved,
+pasted or dropped; otherwise they reject with `ERR_ACCESS_DENIED`. `openUrl` opens
 no `file:` URLs; `openPath` is their way. Opening a program, a script or an app bundle runs it, as a double-click in
 the file manager does, so grant `fs.read` only to folders the app means to open from. `moveToTrash` removes the item,
-so it needs `capabilities.fs.write` to cover the absolute path (a file the user picked is read-only, and does not
-count). It resolves with where the item went when the system says (macOS) and `null` otherwise; a link is moved
-itself, not what it points to. All four reject with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` on iOS, Android and the
-web.
-
-| Option of `pickSavePath` | Description |
-| --- | --- |
-| `fileName` | The file name suggested (`"Untitled.md"`). |
-| `filters` | `{ name, extensions }` groups the file may have, the first chosen. |
-| `title` | The dialog's title. |
-| `buttonLabel` | The label of the button that confirms (`"Export"`). |
-| `directory` | The absolute folder the dialog starts in. |
+so it needs `capabilities.fs.write` to cover the absolute path (or a path chosen in `FileDialog.saveFile`). It resolves
+with where the item went when the system says (macOS) and `null` otherwise; a link is moved itself, not what it points
+to. All three reject with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` on iOS, Android and the web.
 
 ### Single instance
 

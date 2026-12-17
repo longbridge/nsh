@@ -4,12 +4,13 @@
 // with a `RangeError`, and a pick the app may make waits for the user
 // (pending there; a picker the user cancels resolves it with no images).
 // `pickFiles` behaves the same, `maxSize` (bytes) out of range rejecting it
-// too. `pickFolder` rejects options out of range the same way, and on iOS
-// (the platform the case runs as), which picks no folder, rejects with
+// too. `nsh/desktop`'s `FileDialog` is desktop-only: on iOS (the platform the
+// case runs as), `openFolder` and `saveFile` reject with
 // `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` rather than resolving as a cancel.
 // Its script checks each.
 import { Text, View, signal } from "nsh";
 import { Picker, type PickedFile, type PickedImage } from "nsh";
+import { FileDialog } from "nsh/desktop";
 
 function App() {
   const result = signal("not picked");
@@ -73,9 +74,12 @@ function App() {
       <View
         testID="pick-folder"
         onPress={() => {
-          Picker.pickFolder({ limit: 0 }).catch((e: Error) => folderRefused.set(`rejected ${e.name}`));
-          Picker.pickFolder({ limit: 50, maxSize: 1024 * 1024 }).then(
-            (picked: PickedFile[]) => folder.set(`${picked.length} files ${picked.map((p) => p.relativePath).join(",")}`),
+          FileDialog.openFolder().then(
+            (path: string | null) => folderRefused.set(`picked ${path}`),
+            (e: Error & { code?: string }) => folderRefused.set(`rejected ${e.code}`),
+          );
+          FileDialog.saveFile({ fileName: "Untitled.md" }).then(
+            (path: string | null) => folder.set(`picked ${path}`),
             (e: Error & { code?: string }) => folder.set(`rejected ${e.code}`),
           );
         }}

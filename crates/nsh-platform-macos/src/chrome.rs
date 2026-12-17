@@ -38,7 +38,9 @@
 //!   carries them out (the focused field's `copy:`, the application's
 //!   `terminate:`); an item with a role is never reported to the app.
 //!   Other items target an [`MenuTarget`] of the surface, which reports
-//!   their id as [`EventKind::Menu`]. AppKit enables the items as it
+//!   their id as [`EventKind::Menu`]. Popup and context menus instead bind
+//!   items to a per-menu [`PopupMenuTarget`] and dispatch the chosen id
+//!   once AppKit's modal menu tracking loop exits. AppKit enables the items as it
 //!   validates the menu, as it does its own: a role is enabled when the
 //!   responder chain can carry it out (`Undo` with something to undo,
 //!   `Paste` in a field), and gets AppKit's title for the state (`Exit
@@ -127,6 +129,16 @@ pub(crate) fn app_name() -> String {
         .unwrap_or_default()
 }
 
+fn dispatch_menu_id(surface: &Surface, id: isize) {
+    if id > 0 {
+        surface.event(
+            ROOT_ID,
+            EventKind::Menu,
+            EventPayload::Map(vec![("id", PayloadValue::Number(id as f64))]),
+        );
+    }
+}
+
 define_class!(
     /// The target of a surface's menu items: reports the chosen item's tag
     /// (its id) to the surface with its key.
@@ -144,14 +156,27 @@ define_class!(
             let Some(surface) = Surface::with_key(*self.ivars()) else {
                 return;
             };
-            let id = item.tag();
-            if id > 0 {
-                surface.event(
-                    ROOT_ID,
-                    EventKind::Menu,
-                    EventPayload::Map(vec![("id", PayloadValue::Number(id as f64))]),
-                );
-            }
+            dispatch_menu_id(&surface, item.tag());
+        }
+    }
+);
+
+define_class!(
+    /// The target of a popup or context menu's items: records the chosen
+    /// item's tag so the caller can dispatch it after AppKit's modal menu
+    /// tracking loop exits.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = Cell<isize>]
+    #[name = "NshPopupMenuTarget"]
+    pub(crate) struct PopupMenuTarget;
+
+    unsafe impl NSObjectProtocol for PopupMenuTarget {}
+
+    impl PopupMenuTarget {
+        #[unsafe(method(popupMenuItemChosen:))]
+        fn chosen(&self, item: &NSMenuItem) {
+            self.ivars().set(item.tag());
         }
     }
 );
@@ -1998,6 +2023,12 @@ pub(crate) fn icon_image(icon: &crate::image::MenuIcon, side: Points) -> Retaine
     image
 }
 
+#[derive(Clone, Copy)]
+enum MenuDispatch<'a> {
+    Surface,
+    Popup(&'a PopupMenuTarget),
+}
+
 /// A menu of `items`, titled `title`; the loads of their icons go in
 /// `loads`.
 pub(crate) fn menu(
@@ -2006,8 +2037,42 @@ pub(crate) fn menu(
     items: &[MenuItem],
     loads: &mut Vec<crate::image::Load>,
 ) -> Retained<NSMenu> {
+    build_menu(surface, title, items, loads, MenuDispatch::Surface)
+}
+
+/// A popup or context menu of `items`, titled `title`, whose chosen item
+/// tag is recorded in the returned [`PopupMenuTarget`] until tracking exits.
+pub(crate) fn popup_menu(
+    surface: &Surface,
+    title: &str,
+    items: &[MenuItem],
+    loads: &mut Vec<crate::image::Load>,
+) -> (Retained<NSMenu>, Retained<PopupMenuTarget>) {
+    let target = PopupMenuTarget::alloc(surface.mtm).set_ivars(Cell::new(0));
+    // SAFETY: NSObject's initializer.
+    let target: Retained<PopupMenuTarget> = unsafe { msg_send![super(target), init] };
+    let menu = build_menu(surface, title, items, loads, MenuDispatch::Popup(&target));
+    (menu, target)
+}
+
+/// Dispatches the item tag recorded by `target` after menu tracking exits.
+pub(crate) fn dispatch_popup_choice(surface: &Surface, target: &PopupMenuTarget) {
+    dispatch_menu_id(surface, target.ivars().replace(0));
+}
+
+fn build_menu(
+    surface: &Surface,
+    title: &str,
+    items: &[MenuItem],
+    loads: &mut Vec<crate::image::Load>,
+    dispatch: MenuDispatch<'_>,
+) -> Retained<NSMenu> {
     let mtm = surface.mtm;
     let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(title));
+    let chosen_sel = match dispatch {
+        MenuDispatch::Surface => sel!(menuItemChosen:),
+        MenuDispatch::Popup(_) => sel!(popupMenuItemChosen:),
+    };
     let mut last_separator = true;
     for item in items {
         match item {
@@ -2026,7 +2091,7 @@ pub(crate) fn menu(
                 let selector = match action.role {
                     _ if !action.enabled => Some(disabled()),
                     Some(role) => Some(role_action(role)),
-                    None if action.id != 0 => Some(sel!(menuItemChosen:)),
+                    None if action.id != 0 => Some(chosen_sel),
                     None => None,
                 };
                 // SAFETY: the actions are AppKit's standard ones (sent down
@@ -2042,12 +2107,22 @@ pub(crate) fn menu(
                 if action.shortcut.is_some() {
                     ns.setKeyEquivalentModifierMask(mask);
                 }
-                if selector == Some(sel!(menuItemChosen:)) {
-                    let target = target(surface);
-                    // SAFETY: the target answers `menuItemChosen:`; the
-                    // surface keeps it while its menus exist (menu items do
-                    // not retain their targets).
-                    unsafe { ns.setTarget(Some(&target)) };
+                if selector == Some(chosen_sel) {
+                    match dispatch {
+                        MenuDispatch::Surface => {
+                            let target = target(surface);
+                            // SAFETY: the target answers `menuItemChosen:`; the
+                            // surface keeps it while its menus exist (menu items do
+                            // not retain their targets).
+                            unsafe { ns.setTarget(Some(&target)) };
+                        }
+                        MenuDispatch::Popup(target) => {
+                            // SAFETY: the target answers `popupMenuItemChosen:`;
+                            // the caller keeps it alive across menu tracking (menu
+                            // items do not retain their targets).
+                            unsafe { ns.setTarget(Some(target)) };
+                        }
+                    }
                     ns.setTag(action.id as isize);
                 }
                 if let Some(checked) = action.checked {
@@ -2080,7 +2155,7 @@ pub(crate) fn menu(
             } => {
                 // Inline sections are expanded in the core / nsh-js before
                 // any menu reaches the desktops.
-                let ns = holder(surface, label, *enabled, items, loads);
+                let ns = holder(surface, label, *enabled, items, loads, dispatch);
                 set_icon(surface, &ns, icon.as_ref(), symbol.as_deref(), loads);
                 menu.addItem(&ns);
                 last_separator = false;
@@ -2097,8 +2172,9 @@ fn holder(
     enabled: bool,
     items: &[MenuItem],
     loads: &mut Vec<crate::image::Load>,
+    dispatch: MenuDispatch<'_>,
 ) -> Retained<NSMenuItem> {
-    let sub = menu(surface, label, items, loads);
+    let sub = build_menu(surface, label, items, loads, dispatch);
     // SAFETY: an item with no action (or one nothing answers, which
     // disables it), holding the submenu.
     let ns = unsafe {
@@ -2181,7 +2257,14 @@ fn menu_bar(
             ),
             MenuItem::Separator => continue,
         };
-        let ns = holder(surface, &label, enabled, &sub_items, &mut loads);
+        let ns = holder(
+            surface,
+            &label,
+            enabled,
+            &sub_items,
+            &mut loads,
+            MenuDispatch::Surface,
+        );
         if window_menu == Some(index) {
             windows_menu = ns.submenu();
         }
@@ -2268,7 +2351,7 @@ fn popup(surface: &Rc<Surface>, items: &Arc<[MenuItem]>, at: Option<(f32, f32)>)
     let root = root.ns();
     // Kept while the menu is open: an icon that arrives then shows at once.
     let mut loads = Vec::new();
-    let menu = menu(surface, "", items, &mut loads);
+    let (menu, popup_target) = popup_menu(surface, "", items, &mut loads);
     // The root view is flipped: y goes down, as the app's. Without a
     // place, where the root's pointer events put the mouse: the hardware
     // cursor's place only when they put it nowhere, as synthesized input
@@ -2285,7 +2368,7 @@ fn popup(surface: &Rc<Surface>, items: &Arc<[MenuItem]>, at: Option<(f32, f32)>)
     #[cfg(feature = "dev")]
     OPEN_MENU.with(|open| *open.borrow_mut() = Some(menu.clone()));
     let before = surface.chrome.open_popup.replace(Some(menu.clone()));
-    // Returns once the menu closed (the chosen item's action sent).
+    // Returns once the menu closed (the chosen item's tag kept in `popup_target`).
     menu.popUpMenuPositioningItem_atLocation_inView(None, location, Some(root));
     surface.chrome.open_popup.replace(before);
     drop(loads);
@@ -2297,6 +2380,7 @@ fn popup(surface: &Rc<Surface>, items: &Arc<[MenuItem]>, at: Option<(f32, f32)>)
     if surface.chrome.popup_closed_by_core.replace(false) {
         return;
     }
+    dispatch_popup_choice(surface, &popup_target);
     // The app's `Menu.popup` promise settles.
     surface.event(
         ROOT_ID,

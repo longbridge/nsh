@@ -218,36 +218,30 @@ let thumbnails = nsh_core::cache_dir().map(|dir| dir.join("thumbnails"));
 ```
 
 On the desktops, Rust code shows the system's file dialogs and hands local paths to
-the system, each answer awaited in a task: `pick_paths` with an `OpenDialog`
-(`OpenDialog::files()`, `::folders()` or `::files_and_folders()`), `pick_save_path`
-with a `SaveDialog`, `open_path` (the file's default app), `reveal_path` (the item
+the system, each answer awaited in a task: `file_dialog()`
+with `.open_file()`, `.open_files()`, `.open_folder()`, `.open_folders()` and
+`.save_file()`, plus `open_path` (the file's default app), `reveal_path` (the item
 selected in Finder, File Explorer or the file manager) and `move_to_trash` (where the
-item went, when macOS says). The dialogs answer `Ok(None)` when the user cancels and
-an error when they cannot show (on Linux without a file chooser portal, and on iOS,
-Android and the web, where `open_path`, `reveal_path` and `move_to_trash` answer
-an error too). Every request that fails answers its error, never `false`.
+item went, when macOS says). Single-path dialogs answer `Ok(None)` and multi-path
+dialogs answer `Ok(vec![])` when the user cancels, and an error when they cannot show
+(on Linux without a file chooser portal, or on platforms without file dialogs). Every
+request that fails answers its error, never `false`.
 
 ```rust
-use nsh_core::{
-    file_dialog::{FileFilter, OpenDialog},
-    prelude::*,
-};
+use nsh_core::prelude::*;
 
 fn open_notes() {
-    let picked = pick_paths(
-        OpenDialog::files()
-            .multiple(true)
-            .filter(FileFilter::new("Markdown", ["md", "markdown"]))
-            .button_label("Open"),
-    );
+    let picked = file_dialog()
+        .filter(FileFilter::new("Markdown", ["md", "markdown"]))
+        .button_label("Open")
+        .open_files();
     spawn(async move {
         match picked.await {
-            Ok(Some(paths)) => {
+            Ok(paths) => {
                 for path in paths {
                     let _ = reveal_path(path).await;
                 }
             }
-            Ok(None) => {} // Cancelled.
             Err(error) => log::warn!("no file dialog: {error}"),
         }
     });

@@ -3666,8 +3666,10 @@ pub(crate) fn context_menu(surface: &crate::surface::Surface, area: Option<&crat
     // each reports its id as the root's `Menu` event.
     let items = area.map(|a| a.state().props().selection_menu.clone());
     let mut loads = Vec::new();
+    let mut popup_target = None;
     if let Some(items) = items.filter(|items| !items.is_empty()) {
-        let app = crate::chrome::menu(surface, "", &items, &mut loads);
+        let (app, target) = crate::chrome::popup_menu(surface, "", &items, &mut loads);
+        popup_target = Some(target);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         for item in app.itemArray().iter() {
             app.removeItem(&item);
@@ -3677,6 +3679,9 @@ pub(crate) fn context_menu(surface: &crate::surface::Surface, area: Option<&crat
     // Returns once the menu closed.
     NSMenu::popUpContextMenu_withEvent_forView(&menu, &event, root.ns());
     drop(loads);
+    if let Some(target) = popup_target {
+        crate::chrome::dispatch_popup_choice(surface, &target);
+    }
 }
 
 /// The titles of the selection menu's items `MenuCommands` lacks, in the
