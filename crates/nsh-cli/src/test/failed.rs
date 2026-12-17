@@ -195,11 +195,7 @@ mod tests {
             name,
             Duration::from_millis(5),
             TestStatus::Failed,
-            Some(Failure {
-                message: "boom".into(),
-                stack: None,
-                screen: None,
-            }),
+            Some(Failure::new("boom")),
         )
     }
 

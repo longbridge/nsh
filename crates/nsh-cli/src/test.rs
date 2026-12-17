@@ -26,6 +26,7 @@
 mod changed;
 mod coverage;
 mod failed;
+mod reporter;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -50,6 +51,7 @@ use nsh_testing::{
 };
 
 use self::coverage::Coverage;
+pub(crate) use self::reporter::Reporter;
 use crate::{
     build::BuildError,
     logger,
@@ -81,6 +83,7 @@ pub(crate) fn test(
     coverage: bool,
     trace: bool,
     fps: bool,
+    reporter: Reporter,
     junit: Option<&Path>,
     jobs: Option<std::num::NonZeroUsize>,
     target: Option<crate::run::Target>,
@@ -93,6 +96,9 @@ pub(crate) fn test(
 ) -> anyhow::Result<ExitCode> {
     if paths.is_empty() {
         bail!("at least one path is required");
+    }
+    if reporter == Reporter::Json && trace {
+        bail!("--reporter json cannot be combined with --trace (both write to stdout)");
     }
     // Validate explicit `/regex/flags` filters up front before building or
     // running any tests.
@@ -175,6 +181,7 @@ pub(crate) fn test(
     };
     let start = Instant::now();
     let mut tally = Tally {
+        reporter,
         coverage: coverage.then(|| Coverage::new(app_dir.clone())),
         ..Tally::default()
     };
@@ -248,7 +255,9 @@ pub(crate) fn test(
             &crate_dirs,
             &native_specifiers,
         )?;
-        ui::note(&selection.note);
+        if reporter != Reporter::Json {
+            ui::note(&selection.note);
+        }
         files = selection.files;
         if !selection.run_crates {
             crates.clear();
@@ -258,7 +267,14 @@ pub(crate) fn test(
     if only_failed {
         match failed::load(&work_dir, &app_dir)? {
             None => {
-                ui::note("no failed tests recorded from the previous run");
+                if reporter == Reporter::Json {
+                    println!(
+                        "{}",
+                        reporter::json_report(&tally.counts(), &tally.files, start.elapsed())
+                    );
+                } else {
+                    ui::note("no failed tests recorded from the previous run");
+                }
                 return Ok(ExitCode::SUCCESS);
             }
             Some(recorded) => {
@@ -275,7 +291,14 @@ pub(crate) fn test(
                     }
                 }
                 if files.is_empty() {
-                    ui::note("no previously failed tests matched the given paths");
+                    if reporter == Reporter::Json {
+                        println!(
+                            "{}",
+                            reporter::json_report(&tally.counts(), &tally.files, start.elapsed())
+                        );
+                    } else {
+                        ui::note("no previously failed tests matched the given paths");
+                    }
                     return Ok(ExitCode::SUCCESS);
                 }
             }
@@ -284,7 +307,9 @@ pub(crate) fn test(
     let bail_limit = bail.map(std::num::NonZeroUsize::get);
     if !crates.is_empty() {
         if target.is_some() {
-            ui::note("the crates' Rust tests (`cargo test`) run without --target");
+            if reporter != Reporter::Json {
+                ui::note("the crates' Rust tests (`cargo test`) run without --target");
+            }
         } else {
             for krate in &crates {
                 if bail_limit.is_some_and(|limit| tally.failed >= limit) {
@@ -357,7 +382,12 @@ pub(crate) fn test(
                 ui_sets: crate::own_sets().to_vec(),
                 // On a host the test files run here, without the app's
                 // crates: what they import of them gets placeholders.
-                compile: compiler(release, tally.coverage.clone(), host.is_some()),
+                compile: compiler(
+                    release,
+                    tally.coverage.clone(),
+                    host.is_some(),
+                    reporter != Reporter::Json,
+                ),
                 work_dir: work_dir.clone(),
                 filters,
                 only_tests: None,
@@ -390,48 +420,74 @@ pub(crate) fn test(
             ui::path(&failed::state_path(&work_dir))
         ));
     }
+    let elapsed = start.elapsed();
     let mut failed = tally.failed > 0;
     if let Some(report) = junit
-        && let Err(error) = std::fs::write(report, tally.junit(start.elapsed()))
+        && let Err(error) = std::fs::write(report, tally.junit(elapsed))
     {
         ui::error(format!("write {}: {error}", ui::path(report)));
         failed = true;
     }
-    if let Some(limit) = bail_limit
-        && tally.failed >= limit
-    {
-        ui::note(format!(
-            "stopped early after {} {} (--bail {limit})",
-            tally.failed,
-            if tally.failed == 1 {
-                "failure"
-            } else {
-                "failures"
+    match reporter {
+        Reporter::Json => {
+            println!(
+                "{}",
+                reporter::json_report(&tally.counts(), &tally.files, elapsed)
+            );
+        }
+        Reporter::Default | Reporter::GithubActions => {
+            if let Some(limit) = bail_limit
+                && tally.failed >= limit
+            {
+                ui::note(format!(
+                    "stopped early after {} {} (--bail {limit})",
+                    tally.failed,
+                    if tally.failed == 1 {
+                        "failure"
+                    } else {
+                        "failures"
+                    }
+                ));
             }
-        ));
-    }
-    let total = tally.passed + tally.failed + tally.skipped + tally.todo;
-    let passed_label = if tally.flaky > 0 {
-        format!("{} passed ({} flaky)", tally.passed, tally.flaky)
-    } else {
-        format!("{} passed", tally.passed)
-    };
-    let mut counts = format!("{passed_label}, {} failed", tally.failed);
-    if tally.skipped > 0 {
-        counts.push_str(&format!(", {} skipped", tally.skipped));
-    }
-    if tally.todo > 0 {
-        counts.push_str(&format!(", {} todo", tally.todo));
-    }
-    let summary = format!(
-        "{total} {}: {counts} {}",
-        if total == 1 { "test" } else { "tests" },
-        ui::dim(format!("({})", ui::duration(start.elapsed())))
-    );
-    if tally.failed > 0 {
-        ui::error(summary);
-    } else {
-        ui::done(summary);
+            let total = tally.passed + tally.failed + tally.skipped + tally.todo;
+            let passed_label = if tally.flaky > 0 {
+                format!("{} passed ({} flaky)", tally.passed, tally.flaky)
+            } else {
+                format!("{} passed", tally.passed)
+            };
+            let mut counts = format!("{passed_label}, {} failed", tally.failed);
+            if tally.skipped > 0 {
+                counts.push_str(&format!(", {} skipped", tally.skipped));
+            }
+            if tally.todo > 0 {
+                counts.push_str(&format!(", {} todo", tally.todo));
+            }
+            let summary = format!(
+                "{total} {}: {counts} {}",
+                if total == 1 { "test" } else { "tests" },
+                ui::dim(format!("({})", ui::duration(elapsed)))
+            );
+            if tally.failed > 0 {
+                ui::error(summary);
+            } else {
+                ui::done(summary);
+            }
+            if reporter == Reporter::GithubActions {
+                for line in reporter::github_actions_commands(&tally.files) {
+                    println!("{line}");
+                }
+                if let Some(summary_path) =
+                    std::env::var_os("GITHUB_STEP_SUMMARY").filter(|v| !v.is_empty())
+                {
+                    let summary_path = PathBuf::from(summary_path);
+                    let md = reporter::github_step_summary(&tally.counts(), &tally.files, elapsed);
+                    if let Err(error) = reporter::append_github_step_summary(&summary_path, &md) {
+                        ui::error(format!("write {}: {error}", ui::path(&summary_path)));
+                        failed = true;
+                    }
+                }
+            }
+        }
     }
     if let Some(coverage) = &tally.coverage
         && let Err(error) = coverage.write()
@@ -549,6 +605,7 @@ fn run_files(
 /// How the tests ended so far, by file.
 #[derive(Default)]
 struct Tally {
+    reporter: Reporter,
     passed: usize,
     flaky: usize,
     failed: usize,
@@ -564,9 +621,21 @@ struct Tally {
 }
 
 impl Tally {
+    fn counts(&self) -> reporter::SummaryCounts {
+        reporter::SummaryCounts {
+            passed: self.passed,
+            failed: self.failed,
+            skipped: self.skipped,
+            todo: self.todo,
+            flaky: self.flaky,
+        }
+    }
+
     /// Shows how a test of the file shown as `file` ended, and counts it.
     fn show(&mut self, file: &str, result: &TestResult) {
-        show(file, result);
+        if self.reporter != Reporter::Json {
+            show(file, result);
+        }
         self.count(file, result);
     }
 
@@ -597,7 +666,9 @@ impl Tally {
     /// The test file shown as `file` could not run: it counts as a failure.
     fn failed(&mut self, file: &str, message: &str) {
         self.failed += 1;
-        ui::error(format!("{file}: {message}"));
+        if self.reporter != Reporter::Json {
+            ui::error(format!("{file}: {message}"));
+        }
         self.file(file).2 = Some(message.to_owned());
     }
 
@@ -751,7 +822,7 @@ enum Said {
         message: String,
     },
     Plain(String),
-    Result(PathBuf, TestResult),
+    Result(PathBuf, Box<TestResult>),
     Failed(PathBuf, String),
     Coverage(CoverageSnapshot),
 }
@@ -823,6 +894,7 @@ fn in_runners(
     tally: &mut Tally,
 ) -> anyhow::Result<()> {
     let runner = app.test_runner()?;
+    let announce = tally.reporter != Reporter::Json;
     let build_dir = RunnerBuildDir::new(&request.work_dir);
     // The entries the runners ask for are numbered across the run: they
     // share its build directory.
@@ -834,6 +906,7 @@ fn in_runners(
             build_dir.path(),
             &builds,
             release,
+            announce,
             &mut |said| {
                 said.show(shown, tally);
             },
@@ -874,16 +947,24 @@ fn in_runners(
                         ..request.clone()
                     };
                     let mut said = Vec::new();
-                    let ran = in_runner(runner, &one, build_dir, builds, release, &mut |s| {
-                        let is_fail = matches!(
-                            &s,
-                            Said::Result(_, r) if r.status == TestStatus::Failed
-                        ) || matches!(&s, Said::Failed(..));
-                        if is_fail {
-                            failure_count.fetch_add(1, Ordering::AcqRel);
-                        }
-                        said.push(s);
-                    });
+                    let ran = in_runner(
+                        runner,
+                        &one,
+                        build_dir,
+                        builds,
+                        release,
+                        announce,
+                        &mut |s| {
+                            let is_fail = matches!(
+                                &s,
+                                Said::Result(_, r) if r.status == TestStatus::Failed
+                            ) || matches!(&s, Said::Failed(..));
+                            if is_fail {
+                                failure_count.fetch_add(1, Ordering::AcqRel);
+                            }
+                            said.push(s);
+                        },
+                    );
                     if done.send((n, said, ran)).is_err() {
                         break;
                     }
@@ -918,12 +999,14 @@ fn in_runners(
 /// Runs `request` in the runner process `runner`: builds the entries it
 /// asks for, numbered by `builds`, and hands `said` its results and its
 /// log.
+#[allow(clippy::too_many_arguments)]
 fn in_runner(
     runner: &Path,
     request: &TestRequest,
     build_dir: &Path,
     builds: &std::sync::atomic::AtomicUsize,
     release: bool,
+    announce: bool,
     said: &mut dyn FnMut(Said),
 ) -> anyhow::Result<()> {
     let mut child = Command::new(runner)
@@ -954,12 +1037,15 @@ fn in_runner(
                     build_dir,
                     n,
                     release,
+                    announce,
                     request.coverage_root.as_deref(),
                 );
                 writeln!(input, "{}", serde_json::to_string(&reply)?)
                     .context("answer the runner")?;
             }
-            Some(RunnerMessage::Result { file, result }) => said(Said::Result(file, result)),
+            Some(RunnerMessage::Result { file, result }) => {
+                said(Said::Result(file, Box::new(result)))
+            }
             Some(RunnerMessage::Failed { file, message }) => said(Said::Failed(file, message)),
             Some(RunnerMessage::Coverage { snapshot }) => said(Said::Coverage(snapshot)),
             None => said(Said::Plain(line)),
@@ -983,6 +1069,7 @@ fn build_for_runner(
     build_dir: &Path,
     n: usize,
     release: bool,
+    announce: bool,
     coverage_root: Option<&Path>,
 ) -> Reply {
     let built = (|| -> anyhow::Result<Reply> {
@@ -994,7 +1081,7 @@ fn build_for_runner(
                 if crate::rust_app::is_root(&entry) {
                     return Ok(Reply::Root);
                 }
-                bytecode_of(&entry, &crate::ui_sets(), true, release, coverage_root)?
+                bytecode_of(&entry, &crate::ui_sets(), announce, release, coverage_root)?
             }
         };
         std::fs::create_dir_all(build_dir).with_context(|| format!("{}", build_dir.display()))?;
@@ -1297,11 +1384,8 @@ fn cargo_test_results(
                 o if o.starts_with("ignored") => TestStatus::Skipped,
                 _ => continue,
             };
-            let failure = (status == TestStatus::Failed).then(|| nsh_testing::Failure {
-                message: "failed".to_owned(),
-                stack: None,
-                screen: None,
-            });
+            let failure =
+                (status == TestStatus::Failed).then(|| nsh_testing::Failure::new("failed"));
             results.push(TestResult::new(
                 name,
                 std::time::Duration::ZERO,
@@ -1457,7 +1541,12 @@ fn steps_file(work_dir: &Path, entry: &Path, attached: bool) -> anyhow::Result<P
 /// Builds the apps tests open against the UI sets this command line
 /// serves (each entry once), and the entries made for test files against
 /// them and `nsh/test`, in this process.
-fn compiler(release: bool, coverage: Option<Coverage>, placeholders: bool) -> nsh_testing::Compile {
+fn compiler(
+    release: bool,
+    coverage: Option<Coverage>,
+    placeholders: bool,
+    announce: bool,
+) -> nsh_testing::Compile {
     let placeholders = if placeholders {
         native_placeholders(&crate::ui_sets())
     } else {
@@ -1467,34 +1556,38 @@ fn compiler(release: bool, coverage: Option<Coverage>, placeholders: bool) -> ns
     let coverage_sink = coverage.as_ref().map(Coverage::sink);
     Arc::new(move |entry: &Path, kind: Entry| {
         let coverage_root = coverage.as_ref().map(|coverage| coverage.root.as_path());
-        let (bytecode, map, capabilities, links, main_window, application, asset_root) = match kind
-        {
-            Entry::App => {
-                let entry =
-                    crate::entry::resolve(entry).map_err(|e| crate::ui::with_details(&e))?;
-                let cached = built
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&entry)
-                    .cloned();
-                match cached {
-                    Some(built) => built,
-                    None => {
-                        let out =
-                            bytecode_of(&entry, &crate::ui_sets(), true, release, coverage_root)
-                                .map_err(|e| crate::ui::with_details(&e))?;
-                        built
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(entry, out.clone());
-                        out
+        let (bytecode, map, capabilities, links, main_window, application, asset_root) =
+            match kind {
+                Entry::App => {
+                    let entry =
+                        crate::entry::resolve(entry).map_err(|e| crate::ui::with_details(&e))?;
+                    let cached = built
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&entry)
+                        .cloned();
+                    match cached {
+                        Some(built) => built,
+                        None => {
+                            let out = bytecode_of(
+                                &entry,
+                                &crate::ui_sets(),
+                                announce,
+                                release,
+                                coverage_root,
+                            )
+                            .map_err(|e| crate::ui::with_details(&e))?;
+                            built
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(entry, out.clone());
+                            out
+                        }
                     }
                 }
-            }
-            Entry::TestFile => {
-                test_file_bytecode(entry, coverage_root).map_err(|e| crate::ui::with_details(&e))?
-            }
-        };
+                Entry::TestFile => test_file_bytecode(entry, coverage_root)
+                    .map_err(|e| crate::ui::with_details(&e))?,
+            };
         // SAFETY: compiled just now by this runtime.
         let mut bundle = unsafe { Bundle::bytecode(bytecode) };
         if matches!(kind, Entry::TestFile) {
@@ -1725,6 +1818,7 @@ test src/lib.rs - App (line 3) ... ok
             false,
             false,
             false,
+            Reporter::Default,
             None,
             None,
             None,
@@ -1840,7 +1934,7 @@ test src/lib.rs - App (line 3) ... ok
         )
         .unwrap();
         std::fs::write(dir.join("App.tsx"), "export {};\n").unwrap();
-        let built = compiler(false, None, false)(&dir.join("App.tsx"), Entry::App);
+        let built = compiler(false, None, false, true)(&dir.join("App.tsx"), Entry::App);
         std::fs::remove_dir_all(&dir).unwrap();
         match built {
             Ok(Built::Js { bundle, .. }) => {
@@ -1996,8 +2090,8 @@ test src/lib.rs - App (line 3) ... ok
         let second_path = second.path().to_path_buf();
 
         let (first_bc, second_bc) = match (
-            build_for_runner(&entry, Entry::App, first.path(), 1, false, None),
-            build_for_runner(&entry, Entry::App, second.path(), 1, false, None),
+            build_for_runner(&entry, Entry::App, first.path(), 1, false, true, None),
+            build_for_runner(&entry, Entry::App, second.path(), 1, false, true, None),
         ) {
             (Reply::Js { bytecode: a, .. }, Reply::Js { bytecode: b, .. }) => (a, b),
             other => panic!("expected Reply::Js for both runs, got {other:?}"),
@@ -2142,6 +2236,7 @@ test("b passes", () => { expect(2).toBe(2); });
             false,
             false,
             false,
+            Reporter::Default,
             None,
             std::num::NonZeroUsize::new(1),
             None,
@@ -2186,6 +2281,7 @@ test("fails first", () => { expect(1).toBe(1); });
             false,
             false,
             false,
+            Reporter::Default,
             None,
             std::num::NonZeroUsize::new(1),
             None,
@@ -2214,6 +2310,7 @@ test("fails first", () => { expect(1).toBe(1); });
             false,
             false,
             false,
+            Reporter::Default,
             None,
             std::num::NonZeroUsize::new(1),
             None,
@@ -2255,7 +2352,7 @@ test("fail {i}", () => {{ throw new Error("boom {i}"); }});
         let failure_count = Arc::new(AtomicUsize::new(0));
         let run = TestRun {
             ui_sets: crate::own_sets().to_vec(),
-            compile: compiler(false, None, false),
+            compile: compiler(false, None, false, true),
             work_dir: root.join(".nsh/test"),
             filters: Vec::new(),
             only_tests: None,
@@ -2285,5 +2382,37 @@ test("fail {i}", () => {{ throw new Error("boom {i}"); }});
             tally.failed
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn json_reporter_rejects_trace_flag() {
+        let err = test(
+            &[PathBuf::from("App.test.ts")],
+            Path::new("App.tsx"),
+            Vec::new(),
+            false,
+            None,
+            0,
+            None,
+            false,
+            false,
+            true,
+            false,
+            Reporter::Json,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("--reporter json") && err.to_string().contains("--trace"),
+            "{err}"
+        );
     }
 }

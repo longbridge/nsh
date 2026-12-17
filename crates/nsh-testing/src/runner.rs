@@ -30,7 +30,7 @@ use crate::run::{Built, Entry, TestResult, TestRun, run_file};
 
 /// The version of the [`TestRequest`], [`RunnerMessage`] and [`Reply`]
 /// formats: `nsh` and the runner it built speak the same.
-pub const PROTOCOL: u32 = 6;
+pub const PROTOCOL: u32 = 7;
 
 /// What `nsh` asks of a runner: the test files to run and how.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -73,6 +73,10 @@ pub struct TestRequest {
 /// A line a runner writes on its standard error for `nsh`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "nsh_test", rename_all = "snake_case")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "TestResult carries structured Failure fields without breaking RunnerMessage::Result callers"
+)]
 pub enum RunnerMessage {
     /// A log record of the run (an app's `console.*`, `nsh::perf`).
     Log {
@@ -370,6 +374,12 @@ mod tests {
                         message: "expected 1 to be 2".into(),
                         stack: Some("    at <anonymous> (App.test.tsx:3:5)".into()),
                         screen: Some(vec!["1".into()]),
+                        location: Some(crate::FailureLocation::new("App.test.tsx", 3, Some(5))),
+                        code: Some("ERR_NSH_TEST_DISABLED".into()),
+                        matcher: Some("toBe".into()),
+                        expected: Some("2".into()),
+                        actual: Some("1".into()),
+                        path: Some("$.items[2].price".into()),
                     }),
                     attempts: 2,
                 },

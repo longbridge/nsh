@@ -386,8 +386,33 @@ pub enum TestStatus {
     Todo,
 }
 
+/// Source position of a test failure, extracted from its symbolicated stack.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
+pub struct FailureLocation {
+    /// Source file path (cwd-relative when inside the workspace, else absolute).
+    pub file: String,
+    /// 1-based line number.
+    pub line: u32,
+    /// 1-based column number, when present in the stack frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<u32>,
+}
+
+impl FailureLocation {
+    /// Creates a failure location at `file:line` (with optional `column`).
+    pub fn new(file: impl Into<String>, line: u32, column: Option<u32>) -> Self {
+        Self {
+            file: file.into(),
+            line,
+            column,
+        }
+    }
+}
+
 /// Why a test failed.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
 pub struct Failure {
     /// What was thrown.
     pub message: String,
@@ -395,6 +420,116 @@ pub struct Failure {
     pub stack: Option<String>,
     /// The texts on screen of the app it opened last, when it opened one.
     pub screen: Option<Vec<String>>,
+    /// Source-mapped file/line/column of the first non-native frame in `stack`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<FailureLocation>,
+    /// Stable error code (`ERR_NSH_TEST_*`, Node/app error `code`, etc.) when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// Assertion matcher name (e.g. `"toBe"`, `"toEqual"`, `"not.toEqual"`,
+    /// `"toMatchObject"`), when the failure came from `expect`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matcher: Option<String>,
+    /// Expected value representation for an `expect` failure, when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected: Option<String>,
+    /// Actual value representation for an `expect` failure, when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual: Option<String>,
+    /// First mismatching JSONPath-like path (e.g. `$.items[2].price`) for deep
+    /// equality (`toEqual`) or subset matching (`toMatchObject`) failures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+impl Failure {
+    /// Creates a failure with `message` and no additional structured fields.
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            stack: None,
+            screen: None,
+            location: None,
+            code: None,
+            matcher: None,
+            expected: None,
+            actual: None,
+            path: None,
+        }
+    }
+}
+
+/// Extracts the first non-native source position from a JS error stack
+/// (`    at fn (file.test.tsx:12:5)` or `    at file.test.tsx:12:5`).
+pub fn extract_location(stack: &str) -> Option<FailureLocation> {
+    for line in stack.lines() {
+        let Some(rest) = line.trim().strip_prefix("at ") else {
+            continue;
+        };
+        let target = match (rest.rfind('('), rest.ends_with(')')) {
+            (Some(open), true) => &rest[open + 1..rest.len() - 1],
+            _ => rest,
+        }
+        .trim();
+        if target.is_empty()
+            || target == "native"
+            || target == "<native>"
+            || target == "<anonymous>"
+        {
+            continue;
+        }
+        if let Some(loc) = parse_frame_location(target) {
+            return Some(loc);
+        }
+    }
+    None
+}
+
+/// Parses `file:line:col` or `file:line` from the right so Windows drive
+/// letters (`C:\app\App.test.tsx:3:5`) stay intact.
+fn parse_frame_location(target: &str) -> Option<FailureLocation> {
+    let (before_last, last) = target.rsplit_once(':')?;
+    let last_num = last.parse::<u32>().ok()?;
+    if let Some((file, line_str)) = before_last.rsplit_once(':')
+        && let Ok(line) = line_str.parse::<u32>()
+        && !file.is_empty()
+        && line > 0
+    {
+        return Some(FailureLocation::new(file, line, Some(last_num)));
+    }
+    if before_last.is_empty() || before_last.len() == 1 || last_num == 0 {
+        return None;
+    }
+    Some(FailureLocation::new(before_last, last_num, None))
+}
+
+/// Structured details captured when an `expect` matcher fails on the test VM
+/// thread, matched against the thrown error message in [`run`].
+#[derive(Debug, Clone)]
+pub(crate) struct AssertionDetail {
+    pub message: String,
+    pub matcher: String,
+    pub expected: Option<String>,
+    pub actual: Option<String>,
+    pub path: Option<String>,
+}
+
+thread_local! {
+    static LAST_ASSERTION: std::cell::RefCell<Option<AssertionDetail>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Records the most recent `expect` failure details on the current VM thread.
+pub(crate) fn record_assertion(detail: AssertionDetail) {
+    LAST_ASSERTION.with(|slot| *slot.borrow_mut() = Some(detail));
+}
+
+fn take_assertion() -> Option<AssertionDetail> {
+    LAST_ASSERTION.with(|slot| slot.borrow_mut().take())
+}
+
+fn clear_assertion() {
+    LAST_ASSERTION.with(|slot| *slot.borrow_mut() = None);
 }
 
 /// Runs the tests of the test file `file` as `run` says, calling `report`
@@ -489,11 +624,16 @@ fn drive(
     loop {
         match results.recv() {
             Ok(Event::Result(mut result)) => {
-                if let (Some(failure), Some(map)) = (&mut result.failure, source_map) {
-                    failure.stack = failure
-                        .stack
-                        .take()
-                        .map(|stack| nsh_engine::symbolicate(map, &stack));
+                if let Some(failure) = &mut result.failure {
+                    if let Some(map) = source_map {
+                        failure.stack = failure
+                            .stack
+                            .take()
+                            .map(|stack| nsh_engine::symbolicate(map, &stack));
+                    }
+                    if failure.location.is_none() {
+                        failure.location = failure.stack.as_deref().and_then(extract_location);
+                    }
                 }
                 report(&result);
                 out.push(result);
@@ -1530,7 +1670,12 @@ impl Run {
             }
             match item {
                 Item::Test(case) if self.runs(case, &cx) => {
-                    self.report(cx.name(&case.name), Duration::ZERO, Err(failure.clone()), 1);
+                    self.report(
+                        cx.name(&case.name),
+                        Duration::ZERO,
+                        Err(Box::new(failure.clone())),
+                        1,
+                    );
                 }
                 Item::Test(_) => {}
                 Item::Suite(inner) => self.fail_all(inner, &cx, failure),
@@ -1585,7 +1730,7 @@ impl Run {
     }
 
     /// Runs `hook`, a `what` hook.
-    async fn hook(&self, what: &str, hook: &Hook) -> Result<(), Failure> {
+    async fn hook(&self, what: &str, hook: &Hook) -> Result<(), Box<Failure>> {
         run(&hook.body, hook.timeout, what)
             .await
             .map_err(|mut failure| {
@@ -1594,12 +1739,18 @@ impl Run {
             })
     }
 
-    fn report(&self, name: String, elapsed: Duration, outcome: Result<(), Failure>, attempts: u32) {
+    fn report(
+        &self,
+        name: String,
+        elapsed: Duration,
+        outcome: Result<(), Box<Failure>>,
+        attempts: u32,
+    ) {
         let (status, failure) = match outcome {
             Ok(()) => (TestStatus::Passed, None),
             Err(failure) => {
                 self.session.failures.fetch_add(1, Ordering::AcqRel);
-                (TestStatus::Failed, Some(failure))
+                (TestStatus::Failed, Some(*failure))
             }
         };
         let _ = self.session.events.send(Event::Result(TestResult {
@@ -1659,16 +1810,16 @@ struct Closed {
 impl Closed {
     /// `failed`, the test's or hook's failure, given this screen; else a
     /// failure for an app that stopped.
-    fn failure(self, failed: Option<Failure>) -> Option<Failure> {
+    fn failure(self, failed: Option<Box<Failure>>) -> Option<Box<Failure>> {
         match failed {
             Some(mut failure) => {
                 failure.screen = failure.screen.or(self.screen);
                 Some(failure)
             }
-            None => self.stopped.map(|message| Failure {
-                message,
-                stack: None,
-                screen: self.screen,
+            None => self.stopped.map(|message| {
+                let mut failure = Failure::new(message);
+                failure.screen = self.screen;
+                Box::new(failure)
             }),
         }
     }
@@ -1676,19 +1827,40 @@ impl Closed {
 
 /// Calls `body`, `what` (the test, a hook), bounded by `timeout`; the
 /// screen of the failure is the caller's.
-async fn run(body: &Callback, timeout: Duration, what: &str) -> Result<(), Failure> {
+async fn run(body: &Callback, timeout: Duration, what: &str) -> Result<(), Box<Failure>> {
+    clear_assertion();
     match within(timeout, body.call_async_traced(())).await {
-        Some(Ok(())) => Ok(()),
-        Some(Err(thrown)) => Err(Failure {
-            message: thrown.message,
-            stack: thrown.stack,
-            screen: None,
-        }),
-        None => Err(Failure {
-            message: format!("{what} did not end in {}", shown_duration(timeout)),
-            stack: None,
-            screen: None,
-        }),
+        Some(Ok(())) => {
+            clear_assertion();
+            Ok(())
+        }
+        Some(Err(thrown)) => {
+            let code = thrown
+                .thrown
+                .as_ref()
+                .and_then(|v| v.get("code"))
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+                .or_else(|| crate::failure::code_of(&thrown.message).map(str::to_owned));
+            let assertion = take_assertion().filter(|a| a.message == thrown.message);
+            let mut failure = Failure::new(thrown.message);
+            failure.stack = thrown.stack;
+            failure.code = code;
+            if let Some(detail) = assertion {
+                failure.matcher = Some(detail.matcher);
+                failure.expected = detail.expected;
+                failure.actual = detail.actual;
+                failure.path = detail.path;
+            }
+            Err(Box::new(failure))
+        }
+        None => {
+            clear_assertion();
+            let mut failure =
+                Failure::new(format!("{what} did not end in {}", shown_duration(timeout)));
+            failure.code = Some(crate::failure::TIMED_OUT.to_owned());
+            Err(Box::new(failure))
+        }
     }
 }
 
@@ -2071,5 +2243,131 @@ mod tests {
         assert!(multi.matches("adds a todo"));
         assert!(multi.matches("IS OFFLINE"));
         assert!(!multi.matches("fails with what is on screen"));
+    }
+
+    #[test]
+    fn extract_location_parses_frames_and_skips_native() {
+        let stack = "\
+    at toEqual (native)
+    at <anonymous> (tests/cart.test.tsx:42:12)
+    at run (bundle.js:1:1)";
+        assert_eq!(
+            extract_location(stack),
+            Some(FailureLocation::new("tests/cart.test.tsx", 42, Some(12)))
+        );
+
+        let win = "    at fn (C:\\app\\App.test.tsx:3:5)";
+        assert_eq!(
+            extract_location(win),
+            Some(FailureLocation::new("C:\\app\\App.test.tsx", 3, Some(5)))
+        );
+
+        let bare = "    at App.test.tsx:10";
+        assert_eq!(
+            extract_location(bare),
+            Some(FailureLocation::new("App.test.tsx", 10, None))
+        );
+
+        assert_eq!(extract_location("    at <native> (native)"), None);
+        assert_eq!(extract_location("Error: boom"), None);
+    }
+
+    #[cfg(feature = "bundle")]
+    #[test]
+    fn run_file_populates_structured_failure_fields() {
+        let dir = std::env::temp_dir().join(format!("nsh-structured-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("nsh.json"), "{}").unwrap();
+        std::fs::write(dir.join("App.tsx"), "export {};\n").unwrap();
+        let file = dir.join("Structured.test.ts");
+        std::fs::write(
+            &file,
+            r#"import { expect, test } from "nsh/test";
+
+test("deep equal mismatch path", () => {
+    expect({
+        items: [{ price: 10 }, { price: 20 }, { price: 30 }],
+    }).toEqual({
+        items: [{ price: 10 }, { price: 20 }, { price: 99 }],
+    });
+});
+
+test("match object nested and bracketed key path", () => {
+    expect({
+        "kebab-key": { nested: [1, 2] },
+    }).toMatchObject({
+        "kebab-key": { nested: [1, 3] },
+    });
+});
+
+test("array length mismatch path", () => {
+    expect([1, 2]).toEqual([1, 2, 3]);
+});
+
+test("negated matcher has no mismatch path", () => {
+    expect({ a: 1 }).not.toEqual({ a: 1 });
+});
+
+test("caught expect does not leak into later throw", () => {
+    try {
+        expect(1).toBe(2);
+    } catch {}
+    const err = new Error("custom error") as Error & { code?: string };
+    err.code = "ERR_NSH_TEST_CUSTOM";
+    throw err;
+});
+"#,
+        )
+        .unwrap();
+
+        let run = TestRun {
+            ui_sets: Vec::new(),
+            compile: crate::compiler(Vec::new()),
+            work_dir: dir.join(".nsh/test"),
+            filters: Vec::new(),
+            only_tests: None,
+            bail: None,
+            failures: None,
+            retry: 0,
+            trace: None,
+            host: None,
+            target: None,
+            page_host: None,
+        };
+        let results = run_file(&run, &file, &mut |_| {}).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(results.len(), 5);
+
+        let f0 = results[0].failure.as_ref().unwrap();
+        assert_eq!(f0.matcher.as_deref(), Some("toEqual"));
+        assert_eq!(f0.path.as_deref(), Some("$.items[2].price"));
+        assert!(f0.expected.is_some());
+        assert!(f0.actual.is_some());
+        let loc0 = f0.location.as_ref().expect("source-mapped location");
+        assert!(loc0.file.ends_with("Structured.test.ts"), "{loc0:?}");
+        assert!(loc0.line >= 4 && loc0.line <= 8, "{loc0:?}");
+
+        let f1 = results[1].failure.as_ref().unwrap();
+        assert_eq!(f1.matcher.as_deref(), Some("toMatchObject"));
+        assert_eq!(f1.path.as_deref(), Some("$[\"kebab-key\"].nested[1]"));
+
+        let f2 = results[2].failure.as_ref().unwrap();
+        assert_eq!(f2.matcher.as_deref(), Some("toEqual"));
+        assert_eq!(f2.path.as_deref(), Some("$[2]"));
+
+        let f3 = results[3].failure.as_ref().unwrap();
+        assert_eq!(f3.matcher.as_deref(), Some("not.toEqual"));
+        assert_eq!(f3.path, None);
+
+        let f4 = results[4].failure.as_ref().unwrap();
+        assert_eq!(f4.code.as_deref(), Some("ERR_NSH_TEST_CUSTOM"));
+        assert_eq!(f4.matcher, None);
+        assert_eq!(f4.expected, None);
+        assert_eq!(f4.actual, None);
+        assert_eq!(f4.path, None);
+        let loc4 = f4.location.as_ref().expect("error location");
+        assert!(loc4.file.ends_with("Structured.test.ts"), "{loc4:?}");
     }
 }

@@ -247,6 +247,12 @@ enum Command {
         /// `-v`).
         #[arg(long)]
         fps: bool,
+        /// Output format for test results: `default` (terminal on stderr),
+        /// `json` (single versioned JSON document on stdout; conflicts with
+        /// `--trace`), or `github-actions` (GitHub Actions annotations on
+        /// stdout and Markdown summary in `GITHUB_STEP_SUMMARY`).
+        #[arg(long, value_enum, default_value_t)]
+        reporter: test::Reporter,
         /// Also write the results to this file as a JUnit XML report, the
         /// format CI services read.
         #[arg(long, value_name = "FILE")]
@@ -1605,6 +1611,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             coverage,
             trace,
             fps,
+            reporter,
             junit,
             jobs,
             target,
@@ -1630,6 +1637,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                 coverage,
                 trace,
                 fps,
+                reporter,
                 junit.as_deref(),
                 jobs,
                 target,
@@ -2543,6 +2551,35 @@ mod command_tests {
                 && n.get() == 2
                 && base == "origin/main"
         ));
+    }
+
+    #[test]
+    fn test_accepts_reporter_flag() {
+        let default = Cli::try_parse_from(["nsh", "test"]).unwrap();
+        assert!(matches!(
+            default.command,
+            Command::Test {
+                reporter: crate::test::Reporter::Default,
+                ..
+            }
+        ));
+        let json = Cli::try_parse_from(["nsh", "test", "--reporter", "json"]).unwrap();
+        assert!(matches!(
+            json.command,
+            Command::Test {
+                reporter: crate::test::Reporter::Json,
+                ..
+            }
+        ));
+        let gha = Cli::try_parse_from(["nsh", "test", "--reporter=github-actions"]).unwrap();
+        assert!(matches!(
+            gha.command,
+            Command::Test {
+                reporter: crate::test::Reporter::GithubActions,
+                ..
+            }
+        ));
+        assert!(Cli::try_parse_from(["nsh", "test", "--reporter", "unknown"]).is_err());
     }
 
     #[test]
