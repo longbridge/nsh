@@ -210,6 +210,11 @@ NSH's public API follows [GPUI Kit](https://gpui-kit.com)'s coding guides: an AP
 by how a feature works today. [docs/dev/api-naming.md](docs/dev/api-naming.md) records each name and why it was
 chosen; these rules apply when adding one.
 
+- **The shape comes first.** Before the name, check the shape ([the list](docs/dev/api-naming.md#the-shape-comes-first)):
+  could existing API do it; does it extend what exists (a field on an existing event before a new event, prop or
+  type); does it add at most one new name, with no mode enum for a one-bit behavior; does it use the words its
+  sibling components use and solve the problem the way they do; does one sentence describe it; which two or three
+  mature projects did the same. Matching the shape suggested in an issue does not settle this; the review judges it.
 - **Short, accurate, neutral names.** Name an API by what it does in one plain word where one exists, never by a
   phrase describing the feature or its mechanism: such a name ties the API to today's implementation and is longer
   to read and write. Reuse the project's word for the same concept before borrowing the web's: a ref's method that

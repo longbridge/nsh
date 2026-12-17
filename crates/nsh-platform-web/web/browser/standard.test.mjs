@@ -140,6 +140,40 @@ test("randomUUID makes a version 4 UUID without a browser randomUUID", () => {
   }
 });
 
+test("randomUUID still makes a version 4 UUID after the app realm installs it on crypto", () => {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "crypto");
+  let next = 0;
+  const native = { getRandomValues(target) { for (let i = 0; i < target.length; i++) target[i] = next++; return target; } };
+  Object.defineProperty(globalThis, "crypto", { configurable: true, value: native });
+  try {
+    const { crypto } = setup();
+    // `realm.js` publishes the module's fallback on the same Crypto object
+    // the module captured, in insecure contexts such as plain HTTP on a phone.
+    globalThis.crypto.randomUUID = crypto.randomUUID;
+    assert.match(globalThis.crypto.randomUUID(), /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  } finally {
+    Object.defineProperty(globalThis, "crypto", descriptor);
+  }
+});
+
+test("randomUUID calls the browser method with the Crypto object as receiver", () => {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "crypto");
+  const native = {
+    getRandomValues(target) { throw new Error("the browser randomUUID is expected here"); },
+    randomUUID() {
+      assert.strictEqual(this, native);
+      return "11111111-1111-4111-8111-111111111111";
+    },
+  };
+  Object.defineProperty(globalThis, "crypto", { configurable: true, value: native });
+  try {
+    const { crypto } = setup();
+    assert.equal(crypto.randomUUID(), "11111111-1111-4111-8111-111111111111");
+  } finally {
+    Object.defineProperty(globalThis, "crypto", descriptor);
+  }
+});
+
 test("a hash update still decodes a string with an encoding", () => {
   assertBytes(hashUpdate("6869", "hex"), [0x68, 0x69]);
 });

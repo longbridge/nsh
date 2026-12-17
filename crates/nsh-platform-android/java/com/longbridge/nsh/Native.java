@@ -268,6 +268,9 @@ final class Native {
 
     static native void trustDestroy(long trust);
 
+    /** The host profile packages are checked against, as JSON (any thread). */
+    static native String hostProfile();
+
     /**
      * Verifies and unpacks a signed package (any thread): a package handle and
      * {@code info} = id, name, version, build; or 0 and {@code info[0]} = why.

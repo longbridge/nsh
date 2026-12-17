@@ -88,6 +88,16 @@ fn ui_sets() -> Vec<nsh_core::element::Registry> {
     fallback_sets()
 }
 
+/// What this library offers the signed packages it runs: the host profile
+/// ([`nsh_engine::host_profile()`]) of the UI sets its engines serve
+/// ([`ui_sets`]). Verifying a package (`NshTrust.openPackage`) and choosing
+/// a downloaded one checks against it, and `NshTrust.getHostProfile` hands
+/// it to Java.
+#[cfg(feature = "js")]
+pub(crate) fn host_profile() -> nsh_engine::package::HostProfile {
+    nsh_engine::host_profile(&ui_sets())
+}
+
 /// `nsh/base` for a library that exports no sets: every part for JS apps,
 /// which make components by name. A Rust app always exports its sets
 /// ([`ui_sets!`]), so without `js` only the core part is registered and the

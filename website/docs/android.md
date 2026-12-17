@@ -566,6 +566,7 @@ executor.execute(() -> {
 | `boolean addRoot(String publicKey)` | Trusts a root public key (base64, the contents of a `.pub` file). `false` for an invalid key. |
 | `boolean updateRevocations(String json)` | Applies a revocation list from `nsh revoke`, signed by a trusted root and newer than the store's. |
 | `NshPackage openPackage(File file) throws NshPackage.RefusedException` | Verifies, extracts the assets and accepts the package (older builds of the app are refused from then on). Slow for large packages: call it off the UI thread. |
+| `static String getHostProfile()` | What this build offers packages, as JSON: its runtime version, the Rust nshm it links and its runtime parts, the [host profile](./signed-packages.md#native-code-a-package-needs) `openPackage` checks against. Send it to the service you fetch packages from, so it offers only packages this build runs. Any thread. |
 | `NshPackage` | `appId`, `appName`, `version`, `build`; `close()` if it will not run. |
 
 How keys, certificates and revocation work: [Signed packages](./signed-packages.md).

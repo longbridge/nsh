@@ -8,6 +8,41 @@ API", "Use precise domain words" and "Callback and event wording" in `gpui-kit/w
 (cited below as *guides*). The table at the end lists the renames decided so far; until they land, the code still has
 the old names.
 
+## The shape comes first
+
+A good name does not save a shape with too many concepts. Before naming anything new, and in every review of a pull
+request that adds public API (TSX or Rust), check these in order (decided by the user, 2026-12-17). The same list
+applies in GPUI Kit.
+
+1. **Can it not be added?** When existing API does it at small cost, show the code instead. When a default can change
+   and nobody reasonably wants the old behavior, change the behavior instead of adding a switch. When something must
+   be added, extend what exists: a field on an existing event, then a new event, a new prop, a new type, a new
+   component, in that order.
+2. **Fewest concepts.** One need introduces at most one new name. A new type, a new prop and several values for one
+   need is over-design: go back to the need. A one-bit behavior never gets a mode enum (`xxxMode`, `xxxBehavior`,
+   `xxxStrategy`); an enum is for three or more values that will grow. "A string union, not a boolean" (*Shapes
+   that can grow*) only keeps a mode from becoming a negated boolean; it never makes a mode the right shape.
+3. **The sibling's vocabulary.** Use the words the component already has: a tree that reports `onAction` has no
+   "activation", and NSH says *press*, not click or tap. Look up how sibling components in NSH (TSX and Rust) and
+   GPUI Kit answer the same question and answer it the same way; consistency beats a local optimum.
+4. **One sentence.** The first sentence of its documentation says completely what it does. Needing "except" or "but
+   when" means the shape is wrong. Calling it takes a line or two whose effect a reader can guess without the docs.
+5. **References.** Name two or three mature projects' equivalents (AppKit / SwiftUI, React component libraries, GPUI
+   Kit, VS Code, ...) and why this shape follows or differs from them; with none, say why. `RichEditor` follows
+   ProseMirror and `Editor` Monaco (`rich-editor.md`, `editor.md`).
+
+The pull request's `## Public API` section answers these for each new item: its new names, the words it reuses, its
+one-sentence description, the sibling components it matches and its references. An issue may accept a use case; the
+shape is still judged here, and "it matches the shape proposed in the issue", passing tests or a green CI do not pass
+it. A shape problem is a blocking finding.
+
+Example: single-press opening in `Tree` was first proposed as `activationMode: TreeActivationMode`
+(`"doublePress" | "singlePress"`): a type, a prop and two values for one bit, a new word, and exceptions for folders,
+keys and double presses. It became `onItemPress({ id, clicks })`, one event that says the same as `DataTable`'s
+`onRowPress({ row, clicks })`: every press on an enabled row, with its click count; the app opens on a single press
+(`clicks < 2`) and keeps `onAction` for the double press. References: AppKit's `NSOutlineView` `action` /
+`doubleAction`, Ant Design's `Tree` `onClick`.
+
 ## Features as well as names
 
 GPUI Kit's components are long proven in its apps, so a component of `nsh-base` takes its features from there too,
@@ -276,7 +311,8 @@ release (item 3 of the API review); where code differs from one, the rule wins a
   `DockArea.addPanel(panel, placement?, size?)`, `DataTable.scrollToRow` / `scrollToColumn(…, animated?)`,
   `Editor.revealPosition(position, center)`, a range's start and end such as `DataTable.dump(start?, end?)`;
   decided per method by the user, 2026-10-28, so they are not "fixed" on reading this rule).
-- A mode is a string union, which gains values; never a boolean that later needs a third state.
+- A mode is a string union, which gains values; never a boolean that later needs a third state. This decides how a
+  mode is spelled once one is needed, not whether to add one (*The shape comes first*).
 - A value has one type: `version: string`, never `string | number`.
 - What a function returns is an object, never a tuple (beside `split`'s, Solid's) or a bare value that may need a second field
   (`AlertDialog.show` resolves `{ action }`, an animation `{ finished }`). A yes / no question returns a boolean
@@ -798,6 +834,7 @@ and `Input`'s React Native names follow the rules as well.
 | (no right-to-left layout in GPUI: Right always expands) | in a right-to-left layout Left and Right trade places: Left expands a collapsed folder, then moves to its first enabled child; Right collapses an expanded folder, else moves to the parent; Up / Down, Home / End keep theirs | WAI-ARIA APG tree view (in right-to-left languages Left and Right trade meanings); `keys.rs` (`directed`) | An addition, as `Tabs`': the rows run from the right there, so the keys follow what the user sees. The direction is the surface's, read as it changes |
 | A press on a row (left button down) selects it and toggles a folder; disabled rows take none | the same, on a press (`onPress`: a tap, a click, a screen reader's activation) | `tree.rs:441-445`, `:470-484` | |
 | (none: `Confirm` only toggles a folder, and the app's row listens to clicks itself) | (new) `onAction({ id })`: Return on a selected leaf (Return still toggles a folder), or a double press (a double click, a double tap: `PressEvent.clicks` 2) on any enabled item, after the press's own events; disabled items and a disabled tree never report it | `tree.rs:378-439`, `:441-445`; WAI-ARIA APG tree view (Enter "performs the default action" of an end node); `DataTable`'s `onRowPress` `clicks` | The selection follows the arrows, so an app opening files in `onSelectedChange` opens one per key press; `gpui-base`'s rows are the app's elements, which hear their own clicks, NSH's rows are the tree's, so the tree reports the default action. Folders keep `gpui-base`'s Return (toggle); a triple press acts once |
+| (none: the app's row hears its own clicks) | (new) `onItemPress({ id, clicks })` (`TreeItemPress`): each press of an enabled row, after the selection and expansion it makes and before a double press's `onAction`; `clicks` is `PressEvent`'s (0 for a screen reader's activation); the keys never report it | `DataTable`'s `onRowPress` `clicks`; AppKit `NSOutlineView` `action` / `doubleAction`; Ant Design `Tree` `onClick` | A sidebar that opens a file on a single press (`#6459`) needs every press, the selected row's too, which `onSelectedChange` does not report. As `DataTable`, the tree reports the press and its clicks and the app decides, instead of a mode prop for when `onAction` fires |
 | `TreeState::focus`, `reveal_item(id, strategy)`, `scroll_to_item(ix, strategy)` | the ref's `focus()` and `revealItem(id)` (`TreeApi`): the items above it expanded (reported), its row scrolled to the nearer edge once it shows | `tree.rs:267-289` | No `ScrollStrategy`: the row comes to the nearer edge only when it is not wholly in view, as `Select` reveals its highlight; no index-based scroll, as ids are the tree's identity |
 | `set_items` (resets the selection) | a new `items` keeps `selected` and `expanded` (the app's ids) | `tree.rs:221-226` | The state is the app's ids, which outlive the items; one that no item has any more selects or expands nothing |
 | `Role::Tree` on the element, `Role::TreeItem` with `aria_label`, `aria_selected`, `aria_expanded` (folders) on each row | the same, with `accessibilityLevel` (depth + 1) and `disabled`; `accessibilityLabel` names the tree; the selected row takes the screen reader's focus as keys move it | `tree.rs:460-469`, `:545-549`; WAI-ARIA `aria-level` | The level is ARIA's tree item property, which NSH carries (`accessibilityLevel`) |

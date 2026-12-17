@@ -471,9 +471,9 @@ as tall as its lines at 40 columns).
   Horizontal padding and margins are one Cell from 8pt and two from 24pt (at most one on a
   control or a box of text), and one from 4pt on a side where the box lies against its parent's border with no
   padding of the parent's there (a tree's list inside its bordered box: its rows never start or end on the line); the margins of a box of layers (all its content absolute: a chart, whose axes' labels
-  overflow it into them) are gutters of their size, whole Cells and rows, inside a bordered box too; vertical padding is a row from 24pt, none on a control or a box of text. So a bordered
+  overflow it into them) are gutters of their size, whole Cells and rows, inside a bordered box too; vertical padding is a row from 12pt, none on a control or a box of text. So a bordered
   40pt button is one row, its label and a column each side, a badge is its text, and a card keeps its border without
-  padding rows.
+  padding rows. Bottom padding from `env(safe-area-inset-bottom)` keeps the status line's row even on short Cells.
 - **Surfaces.** A filled container is a surface, at every color depth: where the terminal shows a fill as a band of
   its own color (256 colors or more and a known background) the band is its face, and elsewhere it is laid out the
   same, so the color depth never moves anything. Its fill is above 3% alpha and unlike the

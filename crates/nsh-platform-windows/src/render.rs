@@ -1342,7 +1342,7 @@ fn own_area(state: &ViewState) -> D2D_RECT_F {
         left: -o,
         top: -o,
         right: w + o,
-        // Underlines moved below the descenders reach under the frame.
+        // Underlines below the line's descent reach under the frame.
         bottom: h + o + crate::text::underline_overflow(state),
     };
     for native in &state.natives {
@@ -1499,7 +1499,7 @@ pub(super) fn draw_content_inner(
     } else if content {
         // The view's own content stays inside it, as a UIKit view's drawing
         // stays in its backing store.
-        // Underlines moved below the descenders may reach under it.
+        // Underlines below the line's descent may reach under it.
         let below = crate::text::underline_overflow(&state);
         cx.push_clip_rect(0.0, 0.0, w, h + below);
     }
