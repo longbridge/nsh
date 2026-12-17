@@ -457,6 +457,7 @@ fn scale_item(item: &mut MountItem, s: f32, ratio: f32) {
     match item {
         M::Frame { frame: f, .. } => *f = frame(*f, s, ratio),
         M::Overflow { extent, .. } => *extent = extent.map(|e| e * s),
+        M::FrameContent { size, .. } => *size *= s,
         M::ViewStyle { style, .. } => view_style(style, s, ratio),
         M::Text { text, content, .. } => {
             // The layout was typeset at the scale (`UiScaled`).

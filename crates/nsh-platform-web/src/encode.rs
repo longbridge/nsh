@@ -1430,6 +1430,17 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 .num(frame.size.height.0)
                 .end();
         }
+        MountItem::FrameContent { id, resize, size } => {
+            out.item("fc")
+                .num(*id)
+                .num(match resize {
+                    nsh_core::SharedResize::Scale => 1,
+                    _ => 0,
+                })
+                .num(size.width.0)
+                .num(size.height.0)
+                .end();
+        }
         MountItem::ViewStyle { id, style } => {
             let (css, border) = view_css(style);
             let class = out.class(*id, Part::View, &css);

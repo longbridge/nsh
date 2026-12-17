@@ -2139,7 +2139,8 @@ fn pick_in(view: &NshView, x: f32, y: f32, items: bool) -> Option<Hit> {
         kids.iter().rev().find_map(|child| {
             let (cx, cy) = {
                 let c = child.state();
-                let zoomed = s.child_scale() != 1.0;
+                // Zoomed, or scaled by a shared element's move.
+                let zoomed = s.child_scale() != 1.0 || s.content_scale().is_some();
                 match c.transform() {
                     None if !zoomed => {
                         let (ox, oy) = s.child_origin(c.frame, c.shift);

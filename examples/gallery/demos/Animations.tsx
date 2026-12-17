@@ -1,8 +1,8 @@
-import { type Bounds, Canvas, type CanvasRenderingContext2D, cleanup, computed, type JSX, Scroll, signal, Text, View, type ViewRef } from "nsh";
+import { type Bounds, Canvas, type CanvasRenderingContext2D, cleanup, computed, Image, type JSX, Scroll, signal, Text, View, type ViewRef } from "nsh";
 import { Animated, type AnimatedNode, type CompositeAnimation, createAnimatedValue, createMotion, Easing, LayoutAnimation, type LayoutAnimationConfig, type MotionName, type MotionPreset, type MotionSpec, motions } from "nsh";
 import { Button as BaseButton, Tab, Tabs } from "nsh/base";
 import { Icon } from "../icons";
-import { alpha, Badge, Button, Caption, Card, colors, DemoPage, finish, isDark, Legend, mono, type Palette, radius, Segmented, tabPress, TERMINAL_GAP, terminal, tints } from "../ui";
+import { alpha, Badge, Button, Caption, Card, colors, DemoPage, finish, isDark, Legend, mono, type Palette, type PhotoName, photoUrl, radius, Segmented, tabPress, TERMINAL_GAP, terminal, tints } from "../ui";
 
 /** The tones of the demos' dots and tiles (call in a reactive scope). */
 const tones = () => [colors.accent, colors.info, colors.warn, colors.danger, colors.up];
@@ -1355,48 +1355,73 @@ function ScopedLayout() {
   );
 }
 
-/** A tile of a grid opening as a large view and going back
- * (`sharedElement`): the view that comes starts where its pair showed. */
+/** A photo of a grid opening as a large view and going back
+ * (`sharedElement`): the view that comes starts where its pair showed.
+ * Its content keeps the layout of its own size: clipped to the moving
+ * frame, or scaled with it (`sharedResize`). */
 function SharedElements() {
   const open = signal<number | null>(null);
+  const resize = signal<"clip" | "scale">("scale");
   const spring = { type: "spring", stiffness: 380, damping: 39 } as const;
+  const photos: { name: PhotoName; caption: string }[] = [
+    { name: "liftoff", caption: "Liftoff" },
+    { name: "moon", caption: "Moon" },
+    { name: "sunrise", caption: "Sunrise" },
+    { name: "booster", caption: "Booster" },
+  ];
+  // Both ends have the stage's shape, so a scaled photo fills the frame at
+  // every step of the move.
   const tile = (id: number, large: boolean) => (
     <View
       testID={large ? "shared-large" : `shared-tile-${id}`}
       sharedElement={`tile-${id}`}
       sharedTransition={spring}
+      sharedResize={resize()}
       onPress={() => open.set(large ? null : id)}
       style={{
-        height: large ? 160 : 64,
-        flexGrow: 1,
-        flexBasis: large ? undefined : 0,
-        borderRadius: large ? 16 : 12,
+        flex: 1,
+        borderRadius: large ? 16 : 10,
         borderCurve: "continuous",
-        padding: 10,
-        ...toneFill(tones()[id % tones().length]),
+        overflow: "hidden",
+        justifyContent: "flex-end",
+        padding: large ? 14 : 6,
+        backgroundColor: colors.raised,
       }}
     >
-      <Text style={{ fontSize: large ? 22 : 13, fontWeight: "700", color: onTone() }}>{`Photo ${id}`}</Text>
+      <Image src={photoUrl(photos[id].name, large ? "medium" : "360x360")} style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, objectFit: "cover" }} />
+      <View style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, backgroundImage: "linear-gradient(0deg, rgba(0,0,0,0.55) 0%, rgba(0,0,0,0) 70%)" }} />
+      <Text style={{ fontSize: large ? 22 : 11, fontWeight: "700", color: "#ffffff" }}>{photos[id].caption}</Text>
+      {large ? <Text style={{ fontSize: 13, color: "rgba(255,255,255,0.86)" }}>Tap to close</Text> : null}
     </View>
   );
   // Each tile keeps its own slot: opening one leaves the others where
   // they are, instead of re-rendering the row and nudging them.
   const slot = (id: number) => {
     const shown = computed(() => open() !== id);
-    return <View style={{ height: 64, flexGrow: 1, flexBasis: 0, flexDirection: "row" }}>{shown() ? tile(id, false) : null}</View>;
+    return <View style={{ aspectRatio: 2, flexGrow: 1, flexBasis: 0, flexDirection: "row" }}>{shown() ? tile(id, false) : null}</View>;
   };
   return (
-    <Card icon="mobile" title="Shared element" subtitle="A tile opens into the large view and goes back" right={<Badge label="sharedElement" tone="accent" />}>
-      <View style={{ height: 160 }}>
+    <Card icon="mobile" title="Shared element" subtitle="A photo opens into the large view and goes back" right={<Badge label="sharedElement" tone="accent" />}>
+      <Segmented
+        size="small"
+        options={[
+          { value: "scale", label: "Scale" },
+          { value: "clip", label: "Clip" },
+        ]}
+        value={resize()}
+        onChange={(v) => resize.set(v)}
+      />
+      <View style={{ aspectRatio: 2, flexDirection: "row" }}>
         {open() === null ? (
           <View style={{ flex: 1, borderRadius: 16, borderWidth: 1, borderStyle: "dashed", borderColor: colors.border, alignItems: "center", justifyContent: "center" }}>
             <Text style={{ fontSize: 13, color: colors.muted }}>Tap a photo</Text>
           </View>
         ) : (
-          <View style={{ flex: 1, flexDirection: "row" }}>{tile(open()!, true)}</View>
+          tile(open()!, true)
         )}
       </View>
-      <View style={{ flexDirection: "row", gap: 8 }}>{[1, 2, 3, 4].map(slot)}</View>
+      <View style={{ flexDirection: "row", gap: 8 }}>{[0, 1, 2, 3].map(slot)}</View>
+      <Caption label={resize() === "scale" ? "The photo scales with its frame" : "The photo is clipped to its frame"} note={`sharedResize="${resize()}"`} />
     </Card>
   );
 }

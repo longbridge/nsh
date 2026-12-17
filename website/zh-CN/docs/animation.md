@@ -962,6 +962,28 @@ view()
 view().shared_bounds(Some(format!("card-{id}").into()))
 ```
 
+移动中的视图，内容按它自己的尺寸只布局一次，不会随边框移动而重新排版。`sharedResize` 决定内容怎样适应移动中的边框，可用于 `sharedElement`、`sharedBounds` 视图，以及 `animation="shared"` 的 `NavPage` 里的视图：
+
+- `"clip"`（默认）：内容保持布局，裁剪在移动中的边框内，不论视图的 `overflow` 是什么。移动结束后恢复视图自己的 `overflow`。
+- `"scale"`：内容随边框缩放，宽度铺满、垂直居中，缩略图会作为一张完整的画面放大成大图。视图自己的背景、边框和圆角不缩放，跟着边框一起移动。
+
+```tsx tabs
+<View sharedElement={`photo-${id}`} sharedResize="scale" style={{ borderRadius: 12 }}>
+  <Image source={photo} style={{ width: "100%", aspectRatio: 4 / 3 }} />
+  <Text>{caption}</Text>
+</View>
+```
+
+```rust tabs
+use nsh_core::SharedResize;
+
+view()
+    .shared_element(Some(format!("photo-{id}").into()))
+    .shared_resize(SharedResize::Scale)
+```
+
+放大中的文字是按较小的布局绘制的，所以 `"scale"` 更适合图片和短标签；两端文字排版不同时用 `"clip"`。对 `sharedBounds`，两端各自按自己的 `sharedResize`。
+
 配对只在同一次更新里发生，所以推入 `NavStack` 的页面里的视图不会和下层页面里（仍然保留）的视图配对。在 iOS 18 及以上，给推入的 `NavPage` 设 `ios={{ zoomTransition: key }}`（`.ios_zoom_transition(..)`），页面会用 UIKit 自带的转场从那个视图放大进入，滑动返回时缩回到它。
 
 ```tsx

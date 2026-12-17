@@ -962,6 +962,28 @@ When the two ends differ in content, a card opening into its detail, key them wi
 view().shared_bounds(Some(format!("card-{id}").into()))
 ```
 
+The content of a moving view is laid out once, at its own size, and does not reflow as the frame moves. `sharedResize` sets how it fits the moving frame, on `sharedElement` and `sharedBounds` views and on the views of a `NavPage` with `animation="shared"`:
+
+- `"clip"` (the default): the content keeps its layout and is clipped to the moving frame, whatever the view's `overflow`. The view's own `overflow` comes back when the move ends.
+- `"scale"`: the content is scaled with the frame, filling its width and centered vertically, so a thumbnail grows into its large view as one picture. The view's background, border and corners are not scaled: they follow the frame as it moves.
+
+```tsx tabs
+<View sharedElement={`photo-${id}`} sharedResize="scale" style={{ borderRadius: 12 }}>
+  <Image source={photo} style={{ width: "100%", aspectRatio: 4 / 3 }} />
+  <Text>{caption}</Text>
+</View>
+```
+
+```rust tabs
+use nsh_core::SharedResize;
+
+view()
+    .shared_element(Some(format!("photo-{id}").into()))
+    .shared_resize(SharedResize::Scale)
+```
+
+Text scaled up is drawn from its smaller layout during the move, so prefer `"scale"` for pictures and short labels, and `"clip"` when the two ends lay out text differently. For `sharedBounds`, each end follows its own `sharedResize`.
+
 Pairs form within one update, so a view on a page pushed onto a `NavStack` does not pair with the one on the page below, which stays. On iOS 18 and later, give the pushed `NavPage` `ios={{ zoomTransition: key }}` (`.ios_zoom_transition(..)`) to zoom it in from that view with UIKit's own transition, and back into it with the swipe back.
 
 ```tsx

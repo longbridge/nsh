@@ -1068,6 +1068,18 @@ the user cancels, so it cannot end the transition. React Navigation's `transitio
 `gestureCancel` are a second reference. The events are on the page, with `closing` as their payload names it;
 `onDismiss` keeps meaning the route is gone.
 
+## Shared element resize
+
+`sharedResize` (`View::shared_resize`, `SharedResize`) follows the `shared` prefix of `sharedElement`,
+`sharedBounds` and `sharedTransition`, so the options of a shared move sit together; "resize" is the word of
+Compose's `SharedTransitionScope.ResizeMode`, the closest counterpart. `"scale"` is its
+`ScaleToBounds(ContentScale.FillWidth, Center)`, Compose's default scale. `"clip"` (the default) has no Compose
+value: Compose's other mode, `RemeasureToBounds`, lays the content out again on every frame of the move, which
+NSH does not do (layout is not per frame); its content keeps its own layout and the moving frame clips it. Compose's
+other `ContentScale` and `Alignment` choices, and a remeasuring mode, are left out until an app needs them; the enum
+is non-exhaustive so they can come as new values. SwiftUI's `matchedGeometryEffect` has no such option (it always resizes the view's
+frame and lets its layout follow), and the web's View Transitions scale snapshots, which is `"scale"`.
+
 ## Test drag timing
 
 `nsh/test` uses `DragOptions.hold` for the total rest before movement, matching the existing native agent's

@@ -297,13 +297,23 @@ impl ViewState {
         );
     }
 
-    /// True if its children are clipped to its rounded bounds.
+    /// True if its children are clipped to its rounded bounds: by its
+    /// `overflow`, its kind, or a shared element's move
+    /// ([`nsh_core::transition::Live::clips_content`]).
     pub(crate) fn clips(&self) -> bool {
         self.style.overflow_hidden
             || matches!(
                 self.kind,
                 ViewKind::Scroll | ViewKind::Image | ViewKind::Stack | ViewKind::Input
             )
+            || self.live.as_ref().is_some_and(|l| l.clips_content())
+    }
+
+    /// While a shared element's move scales its children
+    /// ([`nsh_core::transition::Live::content_scale`]): their scale and
+    /// where their top left corner goes, at its current frame.
+    pub(crate) fn content_scale(&self) -> Option<(f32, nsh_core::geometry::Point<Points>)> {
+        self.live.as_ref()?.content_scale(self.frame.size)
     }
 
     /// True if GTK's own widget overflow clip (`gtk::Overflow::Hidden`)
@@ -868,10 +878,24 @@ mod imp {
             } else {
                 set_clip_current(None)
             };
+            // A shared element's move scales its children
+            // ([`ViewState::content_scale`]), over their places.
+            let scale = state.content_scale();
             drop(state);
+            if let Some((k, at)) = scale {
+                snapshot.save();
+                snapshot.translate(&graphene::Point::new(at.x.0, at.y.0));
+                snapshot.scale(k, k);
+            }
             // An effect's children are its shader's content.
             if !effect || !crate::shader::draw_effect(snapshot, &obj) {
+                // Scaled, the children are not culled against the clip,
+                // which is in unscaled coordinates (as for a zoom).
+                let _unclipped = scale.is_some().then(|| set_clip_current(None));
                 obj.snapshot_children(snapshot);
+            }
+            if scale.is_some() {
+                snapshot.restore();
             }
             drop(clip_guard);
             let state = self.state.borrow();

@@ -478,6 +478,8 @@ const KEYFRAMES = `
 .nsh-box-none { pointer-events: none; }
 .nsh-inert, .nsh-inert * { pointer-events: none !important; }
 .nsh-clip { overflow: clip; }
+/* A shared element's move clips its children to its moving bounds, whatever its \`overflow\` (\`op_fc\`). */
+.nsh-move-clip.nsh-move-clip { overflow: clip; }
 /* \`hitSlop\`: a view takes presses this far around its bounds, as on the native backends. The browser hit-tests
    the box around it as the view: outside its parent too, under the views drawn over it, and cut by an ancestor
    that clips its overflow. */
@@ -4116,8 +4118,12 @@ class Player {
     // does a sticky cell's (the browser keeps it in its track).
     const update = this.layoutAnimation?.update;
     const from = update && el._frame && !el._track && !this.navigated(el, el.parentNode) ? this.shownFrame(el) : null;
+    // What `op_fc` said holds for this frame alone.
+    const content = this.frameContent?.[0] === id ? this.frameContent : null;
+    if (content) this.frameContent = null;
     el._frameAnimation?.cancel();
     el._frameAnimation = null;
+    this.endContent(el);
     const resized = !el._frame || el._frame[2] !== w || el._frame[3] !== h;
     // A stack laid out at no size (`display: none`: a tab not selected) or
     // at one again changes whether it shows (`stackShown`).
@@ -4143,8 +4149,13 @@ class Player {
     if (from && from.some((v, i) => v !== el._frame[i])) {
       const box = (f) => ({ left: `${f[0]}px`, top: `${f[1]}px`, width: `${f[2]}px`, height: `${f[3]}px` });
       const a = this.animateLayout(el, [box(from), box(el._frame)], update);
-      a.onfinish = () => { if (el._frameAnimation === a) el._frameAnimation = null; };
+      a.onfinish = () => {
+        if (el._frameAnimation !== a) return;
+        el._frameAnimation = null;
+        this.endContent(el);
+      };
       el._frameAnimation = a;
+      if (content) this.followContent(el, content, from, update);
     }
     // A canvas moved keeps its pixels (rows of a table move every scroll).
     if (el._kind === "canvas" && resized) this.drawSoon(el);
@@ -5117,6 +5128,62 @@ class Player {
     this.layoutAnimation = this.reduceMotion() ? null : { create, update, delete: del };
   }
 
+  /** How the content of view `id` follows its next frame, a shared
+   * element's move (`MountItem::FrameContent`): `mode` 0 clips it, 1 also
+   * scales it from `w` × `h`, the size it is laid out at. */
+  op_fc([, id, mode, w, h]) {
+    this.frameContent = [id, mode, w, h];
+  }
+
+  /** While `el` moves from `from` to its frame with `t`, its children are
+   * clipped to its moving bounds (its border drawn over them, as for a view
+   * that clips), and with `mode` 1 scaled from the size they are laid out
+   * at to the bounds' width, centered (`SharedResize::scale_to`). The scale
+   * is linear in the bounds' size, so each child's runs from its start to
+   * its end on the frame's curve: its own `translate` and `scale` over its
+   * place and transform, about its transform origin. */
+  followContent(el, [, mode, w, h], from, t) {
+    el.classList.add("nsh-move-clip");
+    const run = { border: false, anims: [] };
+    el._contentRun = run;
+    if (el._border && !el._borderOver) {
+      el.appendChild(el._border);
+      run.border = true;
+    }
+    if (mode !== 1 || !(w > 0)) return;
+    const fit = (bw, bh) => {
+      const k = bw / w;
+      return [k, (bw - w * k) / 2, (bh - h * k) / 2];
+    };
+    const ends = [fit(from[2], from[3]), fit(el._frame[2], el._frame[3])];
+    for (const c of el.children) {
+      if (c._kind === undefined || !c._frame) continue;
+      const [ox, oy] = getComputedStyle(c).transformOrigin.split(" ").map((v) => parseFloat(v) || 0);
+      const px = c._frame[0] + ox;
+      const py = c._frame[1] + oy;
+      const frames = ends.map(([k, ax, ay]) => ({
+        translate: `${(k - 1) * px + ax}px ${(k - 1) * py + ay}px`,
+        scale: `${k}`,
+      }));
+      run.anims.push(this.animateLayout(c, frames, t));
+    }
+  }
+
+  /** `el`'s move ended (or another frame replaced it): its children show as
+   * its style says again. */
+  endContent(el) {
+    const run = el._contentRun;
+    if (!run) return;
+    el._contentRun = null;
+    el.classList.remove("nsh-move-clip");
+    for (const a of run.anims) a.cancel();
+    if (run.border && el._border?.parentNode === el && !el._borderOver) {
+      let next = el.firstChild;
+      while (next && (next === el._border || next._kind === undefined)) next = next.nextSibling;
+      el.insertBefore(el._border, next);
+    }
+  }
+
   /** Views whose frames, appearing and disappearing belong to navigation. */
   navigated(el, parent) {
     return NAVIGATED.has(el._kind) || parent?._kind === "stack";
@@ -5147,6 +5214,7 @@ class Player {
    * disappear. */
   endLayoutAnimation() {
     this.layoutAnimation = null;
+    this.frameContent = null;
     const appearing = this.appearing;
     const disappearing = this.disappearing;
     if (appearing.length) this.appearing = [];
