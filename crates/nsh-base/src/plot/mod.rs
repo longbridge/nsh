@@ -1074,9 +1074,9 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
         let time = appear.time;
         match timing {
             Some(timing) if timing.duration_ms > 0.0 && !reduce_motion() && !finished => {
-                appear.easing.set(timing.easing);
+                untracked(|| appear.easing.set(timing.easing));
                 time.set(0.0);
-                appearing.set(true);
+                untracked(|| appearing.set(true));
                 let linear = Timing {
                     easing: Easing::Linear,
                     ..timing
@@ -1092,7 +1092,7 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
             }
             _ => {
                 time.set(1.0);
-                appearing.set(false);
+                untracked(|| appearing.set(false));
                 if !finished {
                     memory.finish(&key);
                 }
@@ -1641,7 +1641,7 @@ impl TooltipPlace {
     fn row_at(&self, x: f32) {
         let right = x > self.size.get().width.0 / 2.0;
         if self.flip.x.get_untracked() != right {
-            self.flip.x.set(right);
+            untracked(|| self.flip.x.set(right));
         }
     }
 
@@ -1653,7 +1653,7 @@ impl TooltipPlace {
         self.y.set(y);
         let lower = y > self.size.get().height.0 / 2.0;
         if self.flip.y.get_untracked() != lower {
-            self.flip.y.set(lower);
+            untracked(|| self.flip.y.set(lower));
         }
     }
 

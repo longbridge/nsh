@@ -483,7 +483,7 @@ impl Ed {
             }
             let composing = ed.st.borrow().composing();
             if ed.composing.with_untracked(|c| *c != composing) {
-                ed.composing.set(composing);
+                untracked(|| ed.composing.set(composing));
             }
         });
     }

@@ -820,7 +820,7 @@ fn hover_cell_view(
             }
         }
         if cell_size.get_untracked() != cell.bounds.size {
-            cell_size.set(cell.bounds.size);
+            untracked(|| cell_size.set(cell.bounds.size));
         }
     });
     when(
