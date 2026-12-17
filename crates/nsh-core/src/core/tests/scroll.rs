@@ -4886,7 +4886,8 @@ fn a_scroll_by_command_is_one_relative_scroll_item() {
         })
         .unwrap();
     };
-    let scrolls = |batch: &MountBatch| -> Vec<(f32, f32)> {
+    // Every relative scroll of the batch, whichever node it is for.
+    let scrolls = |batch: &MountBatch| -> Vec<(NodeId, f32, f32)> {
         assert!(
             !batch.items.iter().any(|i| matches!(
                 i,
@@ -4901,7 +4902,7 @@ fn a_scroll_by_command_is_one_relative_scroll_item() {
             .items
             .iter()
             .filter_map(|i| match i {
-                MountItem::ScrollBy { id: 2, dx, dy } => Some((dx.0, dy.0)),
+                MountItem::ScrollBy { id, dx, dy } => Some((*id, dx.0, dy.0)),
                 _ => None,
             })
             .collect()
@@ -4912,7 +4913,7 @@ fn a_scroll_by_command_is_one_relative_scroll_item() {
         let key = c.key(2).unwrap();
         let issued = |c: &Core<FakeEngine>| c.nodes[key as usize].scroll.as_ref().unwrap().issued;
         // Only the distance along the view's axis counts.
-        let along = |v: f32| if horizontal { (v, 0.0) } else { (0.0, v) };
+        let along = |v: f32| if horizontal { (2, v, 0.0) } else { (2, 0.0, v) };
         let start = issued(&c);
         ask(&mut c, 2, 30.0, 30.0);
         assert_eq!(scrolls(&c.commit().unwrap()), [along(30.0)]);
