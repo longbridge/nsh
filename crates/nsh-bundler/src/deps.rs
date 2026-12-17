@@ -17,9 +17,8 @@ use std::{
 use oxc::{
     allocator::Allocator,
     ast::ast::{
-        BindingPattern, CallExpression, ExportAllDeclaration, ExportFromDeclaration, Expression,
-        ImportDeclaration, ImportDeclarationSpecifier, ImportExpression, ModuleExportName,
-        VariableDeclarationKind, VariableDeclarator,
+        BindingPattern, CallExpression, Expression, ImportDeclarationSpecifier, ImportExpression,
+        Statement, VariableDeclarationKind,
     },
     ast_visit::{Visit, walk},
     parser::Parser,
@@ -351,90 +350,79 @@ fn scan_file(path: &Path) -> FileScan {
         };
     }
 
-    // First pass: collect unambiguous `const` string bindings and `"nsh/test"`
-    // `open` bindings so `const FIXTURE = "./fixtures/a.tsx"; open(FIXTURE)`
-    // resolves statically.
-    let mut consts = ConstCollector::default();
-    consts.visit_program(&parsed.program);
-
+    // Static imports/re-exports and top-level `const` string literals only
+    // live in `program.body`; scan them once without walking the full AST.
     let mut visitor = DepVisitor {
         file_name: display_name(path),
-        consts: consts.bindings,
-        open_idents: consts.open_idents,
-        open_namespaces: consts.open_namespaces,
+        consts: HashMap::new(),
+        open_idents: HashSet::new(),
+        open_namespaces: HashSet::new(),
         scan: FileScan::default(),
     };
+    for stmt in &parsed.program.body {
+        match stmt {
+            Statement::ImportDeclaration(it) => {
+                let source = it.source.value.as_str();
+                visitor.scan.imports.push(source.to_owned());
+                if source == "nsh/test" {
+                    for spec in it.specifiers.iter().flatten() {
+                        match spec {
+                            ImportDeclarationSpecifier::ImportSpecifier(named)
+                                if named.imported.name().as_str() == "open" =>
+                            {
+                                visitor
+                                    .open_idents
+                                    .insert(named.local.name.as_str().to_owned());
+                            }
+                            ImportDeclarationSpecifier::ImportNamespaceSpecifier(ns) => {
+                                visitor
+                                    .open_namespaces
+                                    .insert(ns.local.name.as_str().to_owned());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Statement::ExportFromDeclaration(it) => {
+                visitor
+                    .scan
+                    .imports
+                    .push(it.source.value.as_str().to_owned());
+            }
+            Statement::ExportAllDeclaration(it) => {
+                visitor
+                    .scan
+                    .imports
+                    .push(it.source.value.as_str().to_owned());
+            }
+            Statement::VariableDeclaration(it) => {
+                let is_const = it.kind == VariableDeclarationKind::Const;
+                for decl in &it.declarations {
+                    if let BindingPattern::BindingIdentifier(id) = &decl.id {
+                        let value = is_const
+                            .then(|| decl.init.as_ref().and_then(static_string_expr))
+                            .flatten();
+                        visitor
+                            .consts
+                            .entry(id.name.as_str().to_owned())
+                            .and_modify(|existing| *existing = None)
+                            .or_insert(value);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     visitor.visit_program(&parsed.program);
     visitor.scan
 }
 
-#[derive(Default)]
-struct ConstCollector {
-    /// `Some(value)` if bound once as a `const` string literal, `None` if
-    /// bound multiple times or to a non-string value (ambiguous).
-    bindings: HashMap<String, Option<String>>,
-    open_idents: HashSet<String>,
-    open_namespaces: HashSet<String>,
-}
-
-impl<'a> Visit<'a> for ConstCollector {
-    fn visit_import_declaration(&mut self, it: &ImportDeclaration<'a>) {
-        if it.source.value.as_str() == "nsh/test"
-            && let Some(specifiers) = &it.specifiers
-        {
-            for spec in specifiers {
-                match spec {
-                    ImportDeclarationSpecifier::ImportSpecifier(named) => {
-                        let imported = match &named.imported {
-                            ModuleExportName::IdentifierName(id) => id.name.as_str(),
-                            ModuleExportName::IdentifierReference(id) => id.name.as_str(),
-                            ModuleExportName::StringLiteral(lit) => lit.value.as_str(),
-                        };
-                        if imported == "open" {
-                            self.open_idents
-                                .insert(named.local.name.as_str().to_owned());
-                        }
-                    }
-                    ImportDeclarationSpecifier::ImportNamespaceSpecifier(ns) => {
-                        self.open_namespaces
-                            .insert(ns.local.name.as_str().to_owned());
-                    }
-                    ImportDeclarationSpecifier::ImportDefaultSpecifier(_) => {}
-                }
-            }
-        }
-        walk::walk_import_declaration(self, it);
-    }
-
-    fn visit_variable_declaration(&mut self, it: &oxc::ast::ast::VariableDeclaration<'a>) {
-        let is_const = it.kind == VariableDeclarationKind::Const;
-        for decl in &it.declarations {
-            self.record_declarator(decl, is_const);
-        }
-        walk::walk_variable_declaration(self, it);
-    }
-}
-
-impl ConstCollector {
-    fn record_declarator(&mut self, decl: &VariableDeclarator<'_>, is_const: bool) {
-        let BindingPattern::BindingIdentifier(id) = &decl.id else {
-            return;
-        };
-        let name = id.name.as_str().to_owned();
-        let value = if is_const {
-            decl.init.as_ref().and_then(static_string_expr)
-        } else {
-            None
-        };
-        self.bindings
-            .entry(name)
-            .and_modify(|existing| *existing = None)
-            .or_insert(value);
-    }
-}
-
 struct DepVisitor {
     file_name: String,
+    /// `Some(value)` if bound once at module scope as a `const` string
+    /// literal, `None` if ambiguous or non-string.
     consts: HashMap<String, Option<String>>,
     open_idents: HashSet<String>,
     open_namespaces: HashSet<String>,
@@ -442,21 +430,6 @@ struct DepVisitor {
 }
 
 impl<'a> Visit<'a> for DepVisitor {
-    fn visit_import_declaration(&mut self, it: &ImportDeclaration<'a>) {
-        self.scan.imports.push(it.source.value.as_str().to_owned());
-        walk::walk_import_declaration(self, it);
-    }
-
-    fn visit_export_from_declaration(&mut self, it: &ExportFromDeclaration<'a>) {
-        self.scan.imports.push(it.source.value.as_str().to_owned());
-        walk::walk_export_from_declaration(self, it);
-    }
-
-    fn visit_export_all_declaration(&mut self, it: &ExportAllDeclaration<'a>) {
-        self.scan.imports.push(it.source.value.as_str().to_owned());
-        walk::walk_export_all_declaration(self, it);
-    }
-
     fn visit_import_expression(&mut self, it: &ImportExpression<'a>) {
         if let Some(spec) = self.eval_string(&it.source) {
             self.scan.imports.push(spec);
@@ -469,7 +442,9 @@ impl<'a> Visit<'a> for DepVisitor {
     }
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
-        if self.is_open_callee(&it.callee) {
+        if (!self.open_idents.is_empty() || !self.open_namespaces.is_empty())
+            && self.is_open_callee(&it.callee)
+        {
             let entry = it
                 .arguments
                 .first()
@@ -489,19 +464,19 @@ impl<'a> Visit<'a> for DepVisitor {
 
 impl DepVisitor {
     fn is_open_callee(&self, callee: &Expression<'_>) -> bool {
-        match unwrap_expr(callee) {
+        match callee.get_inner_expression() {
             Expression::Identifier(id) => self.open_idents.contains(id.name.as_str()),
             Expression::StaticMemberExpression(member) => {
                 member.property.name.as_str() == "open"
                     && matches!(
-                        unwrap_expr(&member.object),
+                        member.object.get_inner_expression(),
                         Expression::Identifier(id) if self.open_namespaces.contains(id.name.as_str())
                     )
             }
             Expression::ComputedMemberExpression(member) => {
                 static_string_expr(&member.expression).as_deref() == Some("open")
                     && matches!(
-                        unwrap_expr(&member.object),
+                        member.object.get_inner_expression(),
                         Expression::Identifier(id) if self.open_namespaces.contains(id.name.as_str())
                     )
             }
@@ -510,43 +485,22 @@ impl DepVisitor {
     }
 
     fn eval_string(&self, expr: &Expression<'_>) -> Option<String> {
-        let expr = unwrap_expr(expr);
-        if let Some(s) = static_string_expr(expr) {
-            return Some(s);
-        }
-        if let Expression::Identifier(id) = expr {
-            return self.consts.get(id.name.as_str()).cloned().flatten();
-        }
-        None
-    }
-}
-
-fn unwrap_expr<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<'a> {
-    loop {
-        match expr {
-            Expression::ParenthesizedExpression(p) => expr = &p.expression,
-            Expression::TSAsExpression(a) => expr = &a.expression,
-            Expression::TSSatisfiesExpression(s) => expr = &s.expression,
-            Expression::TSNonNullExpression(n) => expr = &n.expression,
-            _ => return expr,
-        }
+        let expr = expr.get_inner_expression();
+        static_string_expr(expr).or_else(|| match expr {
+            Expression::Identifier(id) => self.consts.get(id.name.as_str()).cloned().flatten(),
+            _ => None,
+        })
     }
 }
 
 fn static_string_expr(expr: &Expression<'_>) -> Option<String> {
-    match unwrap_expr(expr) {
+    match expr.get_inner_expression() {
         Expression::StringLiteral(lit) => Some(lit.value.as_str().to_owned()),
-        Expression::TemplateLiteral(tpl) if tpl.expressions.is_empty() => {
-            let mut out = String::new();
-            for quasi in &tpl.quasis {
-                if let Some(cooked) = &quasi.value.cooked {
-                    out.push_str(cooked.as_str());
-                } else {
-                    return None;
-                }
-            }
-            Some(out)
-        }
+        Expression::TemplateLiteral(tpl) if tpl.expressions.is_empty() => tpl
+            .quasis
+            .iter()
+            .map(|q| q.value.cooked.as_deref())
+            .collect(),
         _ => None,
     }
 }
