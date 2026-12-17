@@ -5300,6 +5300,7 @@ expect Schema: doc,paragraph,text 0 doc
 expect Parse: 2 heading
 expect References: [Guide](/guide)
 expect Code span: [ a ]
+expect Heading hashes: Issue ###
 expect Serialize: a|b
 expect Check: 1
 expect Plugin: watch true
