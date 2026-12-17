@@ -89,7 +89,8 @@ videos' `paused`). `Core::set_shader_prop` keeps them in the node's `ShaderNode`
 - **The layer.** Each prop change makes a new `ShaderLayer` (`ShaderLayer::new`): the program, the uniform words as
   the app set them, the animated slots and their animation nodes, `paused`. A uniform name the struct lacks, or a
   value that does not fit its type, is left out with a warning. When the layer equals the previous one nothing is
-  sent; otherwise the node is marked `dirty::SHADER`, and `dirty::ANIMATION` too when the slots' nodes changed.
+  sent. A change marks the node `dirty::SHADER`. A new, removed or moved animated slot, a different binding
+  or a replacement program using slots also marks it `dirty::ANIMATION` to replay even settled values.
 - **Mount item.** `MountItem::Shader { id, layer }` (`None`: nothing to draw) carries an `Arc<ShaderLayer>`; the
   platforms keep the `Arc`, nothing is copied per frame.
 - **Pipeline refusal.** Each fill's source assignment gets a process-unique `ShaderLayer::source_revision`.
@@ -116,6 +117,11 @@ member's offset (`Packer::pack`):
 An animated value (`UniformValue::Animated`) is bound to the view through the animation graph, so an animated
 uniform moves with no JS and no engine work per frame, and a re-render of the app's component keeps its current
 value (`ShaderLayer::write_slot`, `nsh_engine::shader::ShaderView::set_layer`).
+
+Changing ordinary values still sends one immutable snapshot per view in the batch. The core packs directly into the
+snapshot's buffer. The native renderer compares it with the preceding snapshot while the program and bindings stay
+the same, overwriting only changed words in its live buffer. Animated slots have the same placeholders in both
+snapshots, so their live values survive.
 
 In JS, `uniforms` is decoded natively (`host_values.rs`, `impl HostValue for ShaderUniforms`): numbers, CSS color
 strings, animated nodes and lists of them, two levels deep. `dom.rs` keeps the animation nodes a view's `uniforms`

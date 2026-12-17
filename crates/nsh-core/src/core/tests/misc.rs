@@ -2455,6 +2455,67 @@ fn a_follower_in_a_column_follows_vertically_inside_its_margins() {
 }
 
 #[test]
+fn shader_uniform_updates_rebind_only_when_slots_change() {
+    use crate::shader::{
+        ShaderUniforms,
+        UniformValue::{Animated, Number},
+    };
+
+    let mut c = core();
+    let uniforms = |x, y| Op::SetProp {
+        id: 2,
+        prop: Prop::Uniforms(ShaderUniforms(vec![("x".into(), x), ("y".into(), y)])),
+    };
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Shader,
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::ShaderSource(Some(
+                    "struct Uniforms { x: f32, y: f32 }\n\
+                     fn shade(uv: vec2f) -> vec4f { return vec4f(uv, uniforms.x, uniforms.y); }"
+                        .into(),
+                )),
+            },
+            uniforms(Number(0.0), Animated(7)),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+    // Many changes in a turn still cost one shader item.
+    apply(
+        &mut c,
+        vec![
+            uniforms(Number(1.0), Animated(7)),
+            uniforms(Number(2.0), Animated(7)),
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert!(
+        matches!(batch.items.as_slice(), [MountItem::Shader { id: 2, layer: Some(l) }]
+        if l.uniforms[0] == 2f32.to_bits() && l.slots[0].word == 1)
+    );
+    apply(&mut c, vec![uniforms(Number(2.0), Animated(7))]);
+    assert!(c.commit().is_none());
+
+    // The same animation moved to a different word, then became static.
+    for (x, expected) in [(Animated(7), 1), (Number(0.0), 0)] {
+        apply(&mut c, vec![uniforms(x, Number(3.0))]);
+        let batch = c.commit().unwrap();
+        assert!(batch.items.iter().any(|item| matches!(item,
+            MountItem::AnimationBindings {id: 2, bindings} if bindings.len() == expected)));
+    }
+}
+
+#[test]
 fn a_pipeline_refusal_does_not_follow_a_source_to_another_node_or_lifetime() {
     let mut c = core();
     let mount = |c: &mut Core<FakeEngine>, id| {
