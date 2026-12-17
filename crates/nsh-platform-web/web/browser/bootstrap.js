@@ -5479,7 +5479,8 @@
 //#region ../nsh-platform-web/web/browser/navigation.js
 	function createNavigation(reactive, dom, environment, animation) {
 		const { signal, computed, effect, untracked, split, batch } = reactive;
-		const rt = dom.rt, pages = /* @__PURE__ */ new WeakSet(), popped = /* @__PURE__ */ new WeakMap();
+		const rt = dom.rt, pages = /* @__PURE__ */ new WeakMap(), popped = /* @__PURE__ */ new WeakMap();
+		const animations = /* @__PURE__ */ new WeakMap();
 		const except = (props, keys) => split(props, keys)[1];
 		function removeEntry(entries, match) {
 			const current = untracked(entries);
@@ -5500,7 +5501,10 @@
 			const pop = (count) => {
 				const current = untracked(entries);
 				const keep = Math.max(1, current.length - count);
-				if (keep < current.length) entries.set(current.slice(0, keep));
+				if (keep >= current.length) return;
+				const bindings = animations.get(current.at(-1));
+				if (bindings) for (const read of bindings) untracked(read);
+				entries.set(current.slice(0, keep));
 			};
 			const state = {
 				routes: computed(() => entries().map((entry) => entry.route)),
@@ -5556,17 +5560,24 @@
 		});
 		function NavPage(props) {
 			const node = rt.element("screen");
-			pages.add(node);
 			rt.spread(node, except(props, [
 				"children",
 				"header",
 				"headerLeft",
 				"headerRight",
 				"headerTitle",
+				"animation",
 				"onDismiss",
 				"onBackPress",
 				"onInsets"
 			]));
+			let read;
+			if ("animation" in props) read = computed((previous) => {
+				const value = props.animation;
+				if (value !== previous) rt.prop(node, "animation", value);
+				return value;
+			});
+			pages.set(node, read);
 			const [insets, onInsets] = nativeInsets(true);
 			rt.prop(node, "onInsets", onInsets);
 			dom.listen(node, "onDismiss", () => {
@@ -5616,6 +5627,16 @@
 				const screenFor = (rendered) => {
 					if (Array.isArray(rendered) && rendered.length === 1 && pages.has(rendered[0])) rendered = rendered[0];
 					const page = pages.has(rendered) ? rendered : NavPage({ children: rendered });
+					const transition = pages.get(page);
+					if (transition) {
+						let bindings = animations.get(entry);
+						if (!bindings) {
+							bindings = /* @__PURE__ */ new Set();
+							animations.set(entry, bindings);
+						}
+						bindings.add(transition);
+						reactive.cleanup(() => bindings.delete(transition));
+					}
 					popped.set(page, () => removeEntry(entries, (value) => value === entry));
 					return page;
 				};

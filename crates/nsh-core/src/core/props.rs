@@ -1940,12 +1940,19 @@ impl<M: TextEngine> Core<M> {
                         ScreenProp::PopOnSwipe(v) => c.gesture_enabled = v,
                         ScreenProp::PopOnBack(v) => c.prevent_back = !v,
                         ScreenProp::Animation(v) => {
+                            if c.animation == v {
+                                return Ok(());
+                            }
                             c.animation = v;
                             let heroes = &mut self.shared.heroes;
                             heroes.retain(|&k| k != key);
                             if v == ScreenAnimation::Shared {
                                 heroes.push(key);
                             }
+                            // The transition leaves the header's measured height intact,
+                            // even when the page goes away before the next layout.
+                            self.mark(key, dirty::SCREEN | dirty::SCREEN_ANIMATION);
+                            return Ok(());
                         }
                         ScreenProp::ZoomTransition(v) => {
                             let on = v.is_some();

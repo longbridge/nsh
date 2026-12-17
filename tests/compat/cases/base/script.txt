@@ -532,6 +532,11 @@ event text:"Detail page" onTransitionStart closing=true
 expect Heard: start true
 event text:"Detail page" onGestureCancel closing=true
 expect Heard: cancel true
+# Change the animation and pop together. The engine test checks the
+# leaving page's config, which the headless script can no longer query.
+tap text:Fade back
+expect List page
+absent Detail page
 covers [events] onTransitionStart
 covers [events] onTransitionEnd
 covers [events] onGestureCancel
