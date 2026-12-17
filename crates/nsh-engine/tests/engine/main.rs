@@ -54,6 +54,7 @@ mod open_url;
 mod package;
 mod parity;
 mod platform;
+mod plot;
 mod process;
 mod pump_bench;
 mod resizable;

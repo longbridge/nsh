@@ -383,22 +383,11 @@ pub fn Cell(props: CellProps, _cx: Scope<NoEvent>) -> impl IntoElement {
     let ys = series::texts(rows, move || y_text.get());
     let values = series::values(rows, move || value.get());
     // The plot's bands are made of the cells' categories.
-    let key = plot.next.get();
-    plot.next.replace(key + 1);
-    plot.cells.update(|all| {
-        all.push(CellEntry {
-            key,
-            x: xs,
-            y: ys,
-            values,
-        })
-    });
-    let cells = plot.cells;
-    cleanup(move || {
-        if let Some(mut all) = cells.try_get() {
-            all.retain(|c| c.key != key);
-            cells.try_set(all);
-        }
+    plot.add_cell(|key| CellEntry {
+        key,
+        x: xs,
+        y: ys,
+        values,
     });
 
     // Each row's color: its category's of an ordinal scale, or its value's
