@@ -1144,8 +1144,7 @@ fn run_android(
             icon: config
                 .android_icon()
                 .filter(|&icon| android_icon_found(icon)),
-            libraries: &config.android.libraries,
-            placeholders: &config.android.manifest_placeholders,
+            android: &config.android,
             target_sdk: config.android.target_sdk()?,
             min_sdk: config.android.min_sdk()?,
             screen_orientation: config.android.screen_orientation()?,
@@ -1182,10 +1181,8 @@ pub(crate) struct AndroidHostConfig<'a> {
     label: &'a str,
     /// The launcher icon (`nsh.json` `icon`'s for Android), if any.
     icon: Option<crate::android::Icon<'a>>,
-    /// `nsh.json` `android.libraries`, which go before its crates'.
-    pub(crate) libraries: &'a [crate::android::Library],
-    /// `nsh.json` `android.manifestPlaceholders`.
-    pub(crate) placeholders: &'a std::collections::BTreeMap<String, String>,
+    /// The app's manifest entries, libraries and placeholder values.
+    android: &'a crate::package::AndroidConfig,
     /// `nsh.json` `android.targetSdk`: the host compiles against it when it
     /// is newer than its own.
     pub(crate) target_sdk: u32,
@@ -1221,13 +1218,24 @@ fn android_host_cleartext(app: Option<&AndroidHostConfig<'_>>) -> bool {
     app.is_some_and(|app| app.uses_cleartext_traffic)
 }
 
+/// Merge once so the build stamp and the APK use the same entries. The
+/// shared test host takes only its crates' declarations.
+fn android_host_manifest(
+    app: Option<&crate::package::AndroidConfig>,
+    meta: &crate::module_meta::ModuleMeta,
+) -> anyhow::Result<crate::package::AndroidConfig> {
+    let mut android = app.cloned().unwrap_or_default();
+    android.permissions = android.permissions()?;
+    meta.apply_android(&mut android);
+    Ok(android)
+}
+
 /// The build stamp for the Android development host APK: changes whenever the
 /// runtime, crate metadata, Java libraries, or host-affecting `nsh.json`
 /// settings change.
 fn android_host_version(
     mut version: String,
-    meta: &crate::module_meta::ModuleMeta,
-    libraries: &[crate::android::Library],
+    android: &crate::package::AndroidConfig,
     app: Option<&AndroidHostConfig<'_>>,
 ) -> String {
     let package = app.map_or(BUNDLE_ID, |app| app.package);
@@ -1241,16 +1249,16 @@ fn android_host_version(
     if let Some(icon) = app.and_then(|app| app.icon) {
         version.push_str(&format!("\nicon {}", android_icon_version(icon)));
     }
-    for line in meta
-        .android_permissions
-        .iter()
-        .chain(&meta.android_queries)
-        .chain(&meta.android_application)
-    {
-        version.push('\n');
-        version.push_str(line);
+    for (section, entries) in [
+        ("permissions", &android.permissions),
+        ("queries", &android.queries),
+        ("application", &android.application),
+    ] {
+        if !entries.is_empty() {
+            version.push_str(&format!("\n{section} {entries:?}"));
+        }
     }
-    for library in libraries {
+    for library in &android.libraries {
         let sha256 = crate::android::file_sha256(&library.path).unwrap_or_default();
         version.push_str(&format!("\n{} {sha256}", library.path.display()));
         if let Some(owner) = &library.owner {
@@ -1273,7 +1281,7 @@ fn android_host_version(
     if let Some(extract) = app.and_then(|app| app.extract_native_libs) {
         version.push_str(&format!("\nextractNativeLibs {extract}"));
     }
-    for (name, value) in app.map(|app| app.placeholders).into_iter().flatten() {
+    for (name, value) in &android.manifest_placeholders {
         version.push_str(&format!("\n${{{name}}}={value}"));
     }
     let schemes = app.map_or(&[][..], |app| app.schemes);
@@ -1371,15 +1379,7 @@ pub(crate) fn install_android_host(
         "aarch64-linux-android",
         crate::module_meta::Platform::Android,
     );
-    // A library's contents, not its time: a rebuilt jar that is the same
-    // keeps the host. Their order and crates settle which of two AARs'
-    // resources of one name the host takes.
-    let mut libraries = app.map(|app| app.libraries.to_vec()).unwrap_or_default();
-    for library in &meta.android_libraries {
-        if !libraries.iter().any(|have| have.path == library.path) {
-            libraries.push(library.clone());
-        }
-    }
+    let manifest = android_host_manifest(app.map(|app| app.android), &meta)?;
     // The platform the host compiles against: the app's, when newer, which
     // its libraries may need (`minCompileSdk`).
     let target_sdk = app.map_or(android::DEFAULT_TARGET_SDK, |app| {
@@ -1390,11 +1390,11 @@ pub(crate) fn install_android_host(
     let min_sdk = app.map_or(android::MIN_SDK, |app| app.min_sdk);
     let screen_orientation = app.and_then(|app| app.screen_orientation);
     let extract_native_libs = app.and_then(|app| app.extract_native_libs);
-    let placeholders = app.map(|app| app.placeholders);
+    let placeholders = app.map(|_| &manifest.manifest_placeholders);
     // The manifest's intent filters: another app's schemes need a new host.
     let schemes = app.map_or(&[][..], |app| app.schemes);
     let cleartext = android_host_cleartext(app);
-    let version = android_host_version(runtime_version(runtime, abis)?, &meta, &libraries, app);
+    let version = android_host_version(runtime_version(runtime, abis)?, &manifest, app);
     let built =
         apk_path.exists() && fs::read_to_string(&stamp).ok().as_deref() == Some(version.as_str());
     if !built {
@@ -1419,12 +1419,12 @@ pub(crate) fn install_android_host(
                 // The host runs any app: its pages may capture media.
                 microphone: true,
                 camera: true,
-                libraries: &libraries,
+                libraries: &manifest.libraries,
                 library_cache: &work.join("android/libraries"),
                 manifest_placeholders: placeholders,
-                permissions: &meta.android_permissions,
-                queries: &meta.android_queries,
-                application: &meta.android_application,
+                permissions: &manifest.permissions,
+                queries: &manifest.queries,
+                application: &manifest.application,
                 schemes,
                 share_mime_types: &[],
                 links: &[],
@@ -3651,15 +3651,61 @@ mod tests {
     }
 
     #[test]
+    fn android_host_merges_manifest_entries_and_rebuilds_when_they_change() {
+        use crate::{module_meta::ModuleMeta, package::AndroidConfig};
+        let mut meta = ModuleMeta::default();
+        meta.android_permissions
+            .push("android.permission.WAKE_LOCK".into());
+        meta.android_queries
+            .push(r#"<package android:name="com.example.wallet"/>"#.into());
+        meta.android_application
+            .push(r#"<service android:name=".Playback"/>"#.into());
+        let shared = super::android_host_manifest(None, &meta).unwrap();
+        let mut app = AndroidConfig::default();
+        let stamp = |app: &AndroidConfig| {
+            let merged = super::android_host_manifest(Some(app), &meta).unwrap();
+            super::android_host_version("runtime".into(), &merged, None)
+        };
+        let base = stamp(&app);
+        app.permissions.push("WAKE_LOCK".into());
+        app.queries.clone_from(&meta.android_queries);
+        app.application.clone_from(&meta.android_application);
+        assert_eq!(base, stamp(&app));
+        app.permissions.push("FOREGROUND_SERVICE".into());
+        let permissions = stamp(&app);
+        assert_ne!(base, permissions);
+        app.queries
+            .push(r#"<package android:name="com.example.player"/>"#.into());
+        let queries = stamp(&app);
+        assert_ne!(permissions, queries);
+        app.application
+            .push(r#"<receiver android:name=".Widget"/>"#.into());
+        assert_ne!(queries, stamp(&app));
+        let merged = super::android_host_manifest(Some(&app), &meta).unwrap();
+        assert_eq!(
+            merged.permissions,
+            [
+                "android.permission.WAKE_LOCK",
+                "android.permission.FOREGROUND_SERVICE"
+            ]
+        );
+        assert_eq!(merged.queries, app.queries);
+        assert_eq!(merged.application, app.application);
+        assert_eq!(shared.permissions, meta.android_permissions);
+        assert_eq!(shared.queries, meta.android_queries);
+        assert_eq!(shared.application, meta.android_application);
+        app.permissions.push("bad permission".into());
+        assert!(super::android_host_manifest(Some(&app), &meta).is_err());
+    }
+
+    #[test]
     fn android_dev_host_stamp_tracks_cleartext_policy() {
-        let meta = crate::module_meta::ModuleMeta::default();
-        let placeholders = std::collections::BTreeMap::new();
+        let android = crate::package::AndroidConfig::default();
         let config = |uses_cleartext_traffic: bool| super::AndroidHostConfig {
             package: super::BUNDLE_ID,
             label: super::APP_NAME,
             icon: None,
-            libraries: &[],
-            placeholders: &placeholders,
+            android: &android,
             target_sdk: crate::android::DEFAULT_TARGET_SDK,
             min_sdk: crate::android::MIN_SDK,
             screen_orientation: None,
@@ -3675,10 +3721,10 @@ mod tests {
         assert!(super::android_host_cleartext(Some(&any_cfg)));
 
         let base = "classes.dex:100:1";
-        let shared_stamp = super::android_host_version(base.to_owned(), &meta, &[], None);
+        let shared_stamp = super::android_host_version(base.to_owned(), &android, None);
         let loopback_stamp =
-            super::android_host_version(base.to_owned(), &meta, &[], Some(&loopback_cfg));
-        let any_stamp = super::android_host_version(base.to_owned(), &meta, &[], Some(&any_cfg));
+            super::android_host_version(base.to_owned(), &android, Some(&loopback_cfg));
+        let any_stamp = super::android_host_version(base.to_owned(), &android, Some(&any_cfg));
 
         assert_eq!(shared_stamp, loopback_stamp);
         assert_ne!(loopback_stamp, any_stamp);
@@ -3690,14 +3736,12 @@ mod tests {
 
     #[test]
     fn android_host_stamp_changes_with_screen_orientation() {
-        let meta = crate::module_meta::ModuleMeta::default();
-        let placeholders = std::collections::BTreeMap::new();
+        let android = crate::package::AndroidConfig::default();
         let host = |screen_orientation| super::AndroidHostConfig {
             package: super::BUNDLE_ID,
             label: super::APP_NAME,
             icon: None,
-            libraries: &[],
-            placeholders: &placeholders,
+            android: &android,
             target_sdk: crate::android::DEFAULT_TARGET_SDK,
             min_sdk: crate::android::MIN_SDK,
             screen_orientation,
@@ -3705,22 +3749,20 @@ mod tests {
             schemes: &[],
             uses_cleartext_traffic: false,
         };
-        let shared = super::android_host_version("runtime-v1".to_owned(), &meta, &[], None);
+        let shared = super::android_host_version("runtime-v1".to_owned(), &android, None);
         let unset =
-            super::android_host_version("runtime-v1".to_owned(), &meta, &[], Some(&host(None)));
+            super::android_host_version("runtime-v1".to_owned(), &android, Some(&host(None)));
         assert_eq!(unset, shared);
         assert!(!unset.contains("screenOrientation"), "{unset}");
 
         let landscape = super::android_host_version(
             "runtime-v1".to_owned(),
-            &meta,
-            &[],
+            &android,
             Some(&host(Some("landscape"))),
         );
         let sensor_landscape = super::android_host_version(
             "runtime-v1".to_owned(),
-            &meta,
-            &[],
+            &android,
             Some(&host(Some("sensorLandscape"))),
         );
         assert_ne!(landscape, unset);
@@ -3745,14 +3787,12 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let png = dir.join("icon.png");
         std::fs::write(&png, "v1").unwrap();
-        let meta = crate::module_meta::ModuleMeta::default();
-        let placeholders = std::collections::BTreeMap::new();
+        let android = crate::package::AndroidConfig::default();
         let host = |label, icon| super::AndroidHostConfig {
             package: "com.acme.notes",
             label,
             icon,
-            libraries: &[],
-            placeholders: &placeholders,
+            android: &android,
             target_sdk: crate::android::DEFAULT_TARGET_SDK,
             min_sdk: crate::android::MIN_SDK,
             screen_orientation: None,
@@ -3761,7 +3801,7 @@ mod tests {
             uses_cleartext_traffic: false,
         };
         let stamp = |config: &super::AndroidHostConfig<'_>| {
-            super::android_host_version("runtime-v1".to_owned(), &meta, &[], Some(config))
+            super::android_host_version("runtime-v1".to_owned(), &android, Some(config))
         };
         let default = stamp(&host(super::APP_NAME, None));
         assert!(!default.contains("\nlabel "), "{default}");
@@ -3777,14 +3817,12 @@ mod tests {
 
     #[test]
     fn android_host_stamp_records_extract_native_libs_only_when_set() {
-        let meta = crate::module_meta::ModuleMeta::default();
-        let placeholders = std::collections::BTreeMap::new();
+        let android = crate::package::AndroidConfig::default();
         let host = |extract_native_libs| super::AndroidHostConfig {
             package: super::BUNDLE_ID,
             label: super::APP_NAME,
             icon: None,
-            libraries: &[],
-            placeholders: &placeholders,
+            android: &android,
             target_sdk: crate::android::DEFAULT_TARGET_SDK,
             min_sdk: crate::android::MIN_SDK,
             screen_orientation: None,
@@ -3793,11 +3831,10 @@ mod tests {
             uses_cleartext_traffic: false,
         };
         let base = "runtime-v1".to_owned();
-        let shared = super::android_host_version(base.clone(), &meta, &[], None);
-        let unset = super::android_host_version(base.clone(), &meta, &[], Some(&host(None)));
-        let enabled =
-            super::android_host_version(base.clone(), &meta, &[], Some(&host(Some(true))));
-        let disabled = super::android_host_version(base, &meta, &[], Some(&host(Some(false))));
+        let shared = super::android_host_version(base.clone(), &android, None);
+        let unset = super::android_host_version(base.clone(), &android, Some(&host(None)));
+        let enabled = super::android_host_version(base.clone(), &android, Some(&host(Some(true))));
+        let disabled = super::android_host_version(base, &android, Some(&host(Some(false))));
         assert_eq!(unset, shared);
         assert!(!unset.contains("extractNativeLibs"), "{unset}");
         assert!(enabled.contains("\nextractNativeLibs true\n"), "{enabled}");

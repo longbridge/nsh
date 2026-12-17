@@ -257,7 +257,10 @@ to that file. `C-h e` opens its log/error panel; closing it gives every row back
   compiled into the bundle by `package::compile_assets`, as a package's (again only when the image changes:
   `icon.stamp` and `icon.plist` in `.nsh/ios`); `--target android` installs it under the package derived from that id
   (`android::derive_application_id`), with the `name` as its label and the Android `icon`, both in the APK's build
-  stamp (`android_host_version`). Its extensions keep their identifiers under the app's. An app without an `id`, and
+  stamp (`android_host_version`). Extensions keep their identifiers under the app's.
+  The Android host merges the app's `permissions`, `queries`, `application` and
+  `libraries` with its crates' entries in package order (`ModuleMeta::apply_android`). The same merged entries
+  feed the stamp and the APK. The shared Android test host takes only the crates' entries. An app without an `id`, and
   `nsh test` (`test_ios.rs`, `test_android.rs`), which runs every app its tests open, use the shared host
   (`run::BUNDLE_ID`, `NshDev`); so does `--target catalyst`, whose bundle would otherwise share its id with the app's
   Mac package on the same Mac. The desktop hosts have no bundle: macOS and Windows take `--name`, `--icon` and
