@@ -1182,7 +1182,13 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
             crate::notifications::command(c, surface, command, base.as_ref());
         }),
         Command::Back => crate::navigation::default_back(surface),
-        Command::Tokens(tokens) => set_menu_tokens(tokens),
+        Command::Tokens(tokens) => {
+            set_menu_tokens(tokens);
+            surface
+                .nav
+                .borrow_mut()
+                .set_background(surface, tokens.color("background").unwrap_or_default());
+        }
         Command::ExitApp => {
             // Closing destroys the window, whose handler stops the surface:
             // not while the surface is applying this batch.
