@@ -1373,7 +1373,7 @@ impl Host {
                 return;
             }
             *self.shared.running_frames.borrow_mut() = callbacks.into();
-            self.cx.with(|cx| {
+            let now = self.cx.with(|cx| {
                 let now = (|| -> rquickjs::Result<f64> {
                     let performance: rquickjs::Object = cx.globals().get("performance")?;
                     performance.get::<_, Function>("now")?.call(())
@@ -1382,19 +1382,25 @@ impl Host {
                 // performance.now() and `at` are on the same clock: step
                 // back by how long ago the frame began.
                 let late = nsh_core::time::now().saturating_duration_since(at);
-                let now = (now - late.as_secs_f64() * 1000.0).max(0.0);
-                // Popped one at a time, with the borrow released before the
-                // call: a callback may cancel the ones after it.
-                loop {
-                    let Some((_, callback)) = self.shared.running_frames.borrow_mut().pop_front()
-                    else {
-                        break;
-                    };
+                (now - late.as_secs_f64() * 1000.0).max(0.0)
+            });
+            // Popped one at a time, with the borrow released before the
+            // call: a callback may cancel the ones after it. Each one, with
+            // the microtasks it queues, ends before the next starts.
+            loop {
+                let Some((_, callback)) = self.shared.running_frames.borrow_mut().pop_front()
+                else {
+                    break;
+                };
+                self.cx.with(|cx| {
                     let result = callback.restore(&cx).and_then(|f| f.call::<_, ()>((now,)));
                     self.report(&cx, result);
+                });
+                self.run_jobs();
+                if self.fatal().is_some() {
+                    break;
                 }
-            });
-            self.run_jobs();
+            }
         });
     }
 
@@ -4283,6 +4289,35 @@ const report = (v) => text(String(v));
         host.eval_source(&format!("{REPORT}report(log.join(\",\"));"))
             .unwrap();
         assert_eq!(reported(&host), ["first,third"]);
+    }
+
+    /// The microtasks of a frame callback run before the next callback of
+    /// the frame, as the HTML standard's "run the animation frame callbacks"
+    /// invokes each callback with a microtask checkpoint after it.
+    #[test]
+    fn a_frame_callbacks_microtasks_run_before_the_next_callback() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            globalThis.log = [];
+            requestAnimationFrame(() => {
+                log.push("a");
+                queueMicrotask(() => log.push("a-micro"));
+                Promise.resolve().then(() => log.push("a-then"));
+            });
+            requestAnimationFrame(() => {
+                log.push("throws");
+                queueMicrotask(() => log.push("throws-micro"));
+                throw new Error("boom");
+            });
+            requestAnimationFrame(() => log.push("b"));
+            "#,
+        )
+        .unwrap();
+        host.run_frame();
+        host.eval_source(&format!("{REPORT}report(log.join(\",\"));"))
+            .unwrap();
+        assert_eq!(reported(&host), ["a,a-micro,a-then,throws,throws-micro,b"]);
     }
 
     #[test]
