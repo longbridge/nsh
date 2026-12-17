@@ -123,7 +123,9 @@ For code an app downloads (first-party updates, third-party mini apps): `nsh_pac
   `NshTrust(stateDir)` / `addRoot` / `updateRevocations` / `openPackage(file) throws NshPackage.RefusedException`
   (any thread) and `NshView.runPackage(pkg)`; GPUI (Rust) `nsh_platform_gpui::verify_package` /
   `load_package` with `host_profile()` (off the main thread),
-  `AppView::run_package(&package)` (the package's assets become the view's asset base) and `accept_package`. A refused package throws; the running app stays. To try a package on a simulator / emulator: `nsh-ios-host --package <file> --root <root.pub>`, or
+  `AppView::run_package(&package)` (the package's assets become the view's asset base) and `accept_package`. Swift's
+  and Java's static `NshTrust.hostProfile` / `getHostProfile()` give the profile `openPackage` checks against as
+  JSON, for the service such an app fetches packages from. A refused package throws; the running app stays. To try a package on a simulator / emulator: `nsh-ios-host --package <file> --root <root.pub>`, or
   `DevActivity` with the `package` (path on the device) and `root` (base64) extras; their trust state persists in
   the temporary / cache directory, so older builds are refused there too.
 - **OTA updates of packaged apps' own code** (`nsh_engine::updates`, `docs/dev/updater.md` "OTA updates"): a packaged

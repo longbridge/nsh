@@ -416,6 +416,17 @@ public final class NshTrust: @unchecked Sendable {
         nsh_trust_destroy(handle)
     }
 
+    /// What this build of NativeShell offers signed packages, as JSON: its
+    /// runtime version, the Rust nshm it links and its runtime parts, the
+    /// profile `openPackage` checks a package's needs against. Send it to
+    /// the service the app gets packages from, so it offers only packages
+    /// this build runs (the service checks it as `nsh` tooling does).
+    public static var hostProfile: String {
+        let json = nsh_host_profile()
+        defer { nsh_string_free(json) }
+        return String(cString: json)
+    }
+
     /// Trusts a root public key (base64, `<name>.pub` from `nsh keygen`):
     /// packages whose release key it certified load.
     public func addRoot(_ publicKey: String) throws {

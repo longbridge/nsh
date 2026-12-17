@@ -592,13 +592,25 @@ pub(crate) fn cursor_changed(surface: &Surface) {
 
 /// `SetJsResponder` / `ClearJsResponder`. Runs while the mounter applies a
 /// batch: it must not write animations (that borrows the mounter).
-pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
+/// `responder` is the view of the responder that took the touches.
+pub(crate) fn command(surface: &Rc<Surface>, responder: Option<&NshView>, command: &Command) {
     match command {
         Command::SetJsResponder { block } => {
             surface.input.js_block.set(*block);
             let Some(mut p) = surface.input.pointer.borrow_mut().take() else {
                 return;
             };
+            // A responder inside the view the press selects in (a scroll
+            // bar's thumb or track over a `TextView`, a slider in a
+            // selectable view) took the drag: it drags that control and
+            // selects no text. The grant comes from the core thread, so a
+            // selection the first moves started goes again here.
+            if let Mode::Select(selecting) = &p.mode
+                && responder.is_some_and(|r| r.is_within(selecting.ns()))
+            {
+                crate::text::clear(surface);
+                p.mode = Mode::Free;
+            }
             // Granted on a move: the JS gesture takes over from the native
             // press (a grant when the button goes down leaves inner presses
             // be, as they would have won the negotiation in React Native).

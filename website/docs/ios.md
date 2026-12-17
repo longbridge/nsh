@@ -547,6 +547,7 @@ app.run(package)
 | `addRoot(_ publicKey: String) throws` | Trusts a root public key (base64, the contents of a `.pub` file). Several roots may be trusted. |
 | `updateRevocations(_ json: String) throws` | Applies a revocation list written by `nsh revoke`, signed by a trusted root and newer than the one the store has. |
 | `openPackage(at: URL) async throws -> NshPackage` | Verifies, extracts assets and accepts the package (older builds of that app are refused from then on). |
+| `static var hostProfile: String` | What this build offers packages, as JSON: its runtime version, the Rust nshm it links and its runtime parts, the [host profile](./signed-packages.md#native-code-a-package-needs) `openPackage` checks against. Send it to the service you fetch packages from, so it offers only packages this build runs. |
 | `NshPackage.info` | `id`, `name`, `version`, `build` of the app inside. |
 | `NshError` | The error every throwing call throws; `message` says why. |
 

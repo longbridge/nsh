@@ -998,7 +998,7 @@ impl Mounter {
                 crate::window::command(surface, id, view, desktop);
             }
             Command::SetJsResponder { .. } | Command::ClearJsResponder => {
-                crate::input::command(surface, id, command);
+                crate::input::command(surface, view, command);
             }
             Command::ClearSelection => {
                 if let Some(view) = view {
