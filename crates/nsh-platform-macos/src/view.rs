@@ -372,13 +372,28 @@ impl ViewState {
             .unwrap_or(self.style().background_color)
     }
 
-    /// True if its children are clipped to its rounded bounds.
+    /// True if its children are clipped to its rounded bounds: by its
+    /// `overflow`, its kind, or a shared element's move
+    /// ([`nsh_core::transition::Live::clips_content`]).
     pub(crate) fn clips(&self) -> bool {
         self.style().overflow_hidden
             || matches!(
                 self.kind,
                 ViewKind::Scroll | ViewKind::Image | ViewKind::Stack | ViewKind::Input
             )
+            || self.live.as_ref().is_some_and(|l| l.clips_content())
+    }
+
+    /// While a shared element's move scales its children
+    /// ([`nsh_core::transition::Live::content_scale`]): their scale and
+    /// where their top left corner goes, at its current frame. Never for
+    /// a scroll view, whose container's sublayer transform shows its
+    /// offset.
+    pub(crate) fn content_scale(&self) -> Option<(f32, nsh_core::geometry::Point<Points>)> {
+        if self.scroll.is_some() {
+            return None;
+        }
+        self.live.as_ref()?.content_scale(self.frame.size)
     }
 
     /// True if it draws content into its content layer (text, canvas).
@@ -4013,7 +4028,47 @@ impl NshView {
         crate::shader::ui_changing(self);
         self.place();
         crate::decor::apply(self);
+        self.scale_content();
         crate::shader::ui_changed(self);
+    }
+
+    /// Shows its children scaled while a shared element's move scales
+    /// them ([`ViewState::content_scale`]), by the sublayer transform of
+    /// their container ([`crate::decor`] gives it one meanwhile), which
+    /// leaves its own decoration as it is; puts it back once the move
+    /// settles. Core Animation applies a sublayer transform about the
+    /// layer's anchor point.
+    fn scale_content(&self) {
+        let (scale, scroll) = {
+            let s = self.state();
+            (s.content_scale(), s.scroll.is_some())
+        };
+        // A scroll view's container shows its offset with it.
+        if scroll {
+            return;
+        }
+        let Some(layer) = self.container_view().and_then(|c| c.layer()) else {
+            return;
+        };
+        let t = match scale {
+            Some((k, at)) => {
+                let k = CGFloat::from(k);
+                let (anchor, bounds) = (layer.anchorPoint(), layer.bounds());
+                let ax = bounds.origin.x + anchor.x * bounds.size.width;
+                let ay = bounds.origin.y + anchor.y * bounds.size.height;
+                // `p ↦ k·p + at` about the top left is `a + k·(p - a) + e`
+                // about the anchor `a`.
+                let mut t = IDENTITY;
+                (t.m11, t.m22) = (k, k);
+                t.m41 = CGFloat::from(at.x.0) - (1.0 - k) * ax;
+                t.m42 = CGFloat::from(at.y.0) - (1.0 - k) * ay;
+                t
+            }
+            None => IDENTITY,
+        };
+        if layer.sublayerTransform() != t {
+            layer.setSublayerTransform(t);
+        }
     }
 
     /// Where its frame puts it, with its parent's mirroring and its shift.

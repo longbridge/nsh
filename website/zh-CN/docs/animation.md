@@ -962,6 +962,28 @@ view()
 view().shared_bounds(Some(format!("card-{id}").into()))
 ```
 
+移动中的视图，内容按它自己的尺寸只布局一次，不会随边框移动而重新排版。`sharedResize` 决定内容怎样适应移动中的边框，可用于 `sharedElement`、`sharedBounds` 视图，以及 `animation="shared"` 的 `NavPage` 里的视图：
+
+- `"clip"`（默认）：内容保持布局，裁剪在移动中的边框内，不论视图的 `overflow` 是什么。移动结束后恢复视图自己的 `overflow`。
+- `"scale"`：内容随边框缩放，宽度铺满、垂直居中，缩略图会作为一张完整的画面放大成大图。视图自己的背景、边框和圆角不缩放，跟着边框一起移动。
+
+```tsx tabs
+<View sharedElement={`photo-${id}`} sharedResize="scale" style={{ borderRadius: 12 }}>
+  <Image source={photo} style={{ width: "100%", aspectRatio: 4 / 3 }} />
+  <Text>{caption}</Text>
+</View>
+```
+
+```rust tabs
+use nsh_core::SharedResize;
+
+view()
+    .shared_element(Some(format!("photo-{id}").into()))
+    .shared_resize(SharedResize::Scale)
+```
+
+放大中的文字是按较小的布局绘制的，所以 `"scale"` 更适合图片和短标签；两端文字排版不同时用 `"clip"`。对 `sharedBounds`，两端各自按自己的 `sharedResize`。
+
 键在自己的作用域内唯一。同一个条目同时显示在两处时（例如同一张照片既在“最近”一行，又在“收藏”一行），给每组设一个 `sharedScope`（`.shared_scope(..)`）：只有键和作用域都相同的视图才会配对。视图的作用域是它自身或外层视图上最近的那个 `sharedScope`；最近的优先，作用域之间不会拼接。没有作用域的视图按上面的规则配对。设置或修改作用域不会让任何视图移动。
 
 ```tsx tabs

@@ -4,6 +4,7 @@
 use std::{
     cell::{Cell, RefCell},
     ptr::NonNull,
+    rc::Rc,
     sync::Arc,
 };
 
@@ -814,6 +815,13 @@ pub(crate) struct Mounter {
     keyboard_pending: bool,
     /// Animates the frames, insertions and removals of the current batch.
     layout_animation: Option<LayoutAnimation>,
+    /// How the content of a view follows its next frame
+    /// (`MountItem::FrameContent`): the view, the mode and the size its
+    /// children are laid out at.
+    frame_content: Option<(NodeId, nsh_core::SharedResize, nsh_core::Size<Points>)>,
+    /// Numbers the moves whose content follows them, so the end of one
+    /// leaves a later one running ([`Mounter::content_followed`]).
+    follow_runs: Cell<u64>,
     /// The longest of the current batch's layout animations, in seconds
     /// with its delay: a shared-element page change lasts as long as the
     /// moves the core sent with it ([`StackHost::reconcile`]).
@@ -1026,6 +1034,8 @@ impl Mounter {
             panned: None,
             keyboard_pending: false,
             layout_animation: None,
+            frame_content: None,
+            follow_runs: Cell::new(0),
             batch_motion: 0.0,
             created: Vec::new(),
             stale_values: Vec::new(),
@@ -1129,6 +1139,7 @@ impl Mounter {
         if let Some(animation) = self.layout_animation.take() {
             self.animate_appearing(&animation);
         }
+        self.frame_content = None;
         self.created.clear();
         self.stale_values.clear();
         self.finish_navigation();
@@ -1752,7 +1763,12 @@ impl Mounter {
                     self.target.restore_root_focus(root, window);
                 }
             }
+            MountItem::FrameContent { id, resize, size } => {
+                self.frame_content = Some((id, resize, size));
+            }
             MountItem::Frame { id, frame } => {
+                // What `FrameContent` said holds for this frame alone.
+                let content = self.frame_content.take_if(|(v, ..)| *v == id);
                 self.frames_applied = true;
                 if let Some(Slot {
                     native: Native::HeaderItem(view),
@@ -1790,19 +1806,36 @@ impl Mounter {
                     }
                     return false;
                 }
+                // A shared element's move clips its children, and may scale
+                // them, until it ends; any other frame ends that.
+                let update = self.layout_animation.and_then(|a| a.update);
+                let followed = self.follow_content(id, content, update.is_some());
                 if let Some(s) = self.slot(id) {
                     let view = s.native.view();
-                    let update = self.layout_animation.and_then(|a| a.update);
+                    let from = view.bounds().size;
                     let moves = match update {
                         // Views that already had a frame move; new ones appear.
-                        Some(t)
-                            if !self.created.contains(&id)
-                                && view.bounds().size != CGSize::ZERO =>
-                        {
+                        Some(t) if !self.created.contains(&id) && from != CGSize::ZERO => {
                             let target = view.retain();
-                            animate(&t, self.keyboard_motion, view, self.mtm, move || {
-                                set_frame(&target, frame)
+                            // A shared element's content follows the move
+                            // until it ends ([`Mounter::content_followed`]).
+                            let done = followed.map(|(.., run)| {
+                                let shared = self.shared.clone();
+                                Rc::new(move || {
+                                    let mtm = MainThreadMarker::new().expect("main");
+                                    if let Some(m) = shared.get(mtm).borrow_mut().as_mut() {
+                                        m.content_followed(id, run);
+                                    }
+                                }) as Rc<dyn Fn()>
                             });
+                            animate(
+                                &t,
+                                self.keyboard_motion,
+                                view,
+                                self.mtm,
+                                move || set_frame(&target, frame),
+                                done,
+                            );
                             true
                         }
                         _ => {
@@ -1820,12 +1853,26 @@ impl Mounter {
                     if let Native::Video(video) = &s.native {
                         video.layout();
                     }
-                    if s.decor.sized() {
+                    let view = view.retain();
+                    if s.decor.sized() || followed.is_some() {
                         if moves {
                             self.decorate_along(id);
                         } else {
                             self.decorate(id);
                         }
+                    }
+                    if let Some((nsh_core::SharedResize::Scale, size, _)) = followed
+                        && let Some(s) = self.slot(id)
+                    {
+                        let scale = |b: CGSize| {
+                            let b = nsh_core::geometry::size(
+                                Points(b.width as f32),
+                                Points(b.height as f32),
+                            );
+                            nsh_core::SharedResize::scale_to(size, b)
+                        };
+                        s.decor
+                            .scale_content(&view, scale(from), scale(view.bounds().size));
                     }
                 }
                 // A non-center `transformOrigin` depends on the view's bounds size.
@@ -6883,11 +6930,68 @@ impl Mounter {
                 dynamic_opacity(s, &self.animator) as CGFloat,
                 dynamic_transform(s, &self.animator),
             );
-            animate(&t, self.keyboard_motion, view, self.mtm, move || {
-                target.setAlpha(alpha);
-                target.layer().setTransform(transform);
-            });
+            animate(
+                &t,
+                self.keyboard_motion,
+                view,
+                self.mtm,
+                move || {
+                    target.setAlpha(alpha);
+                    target.layer().setTransform(transform);
+                },
+                None,
+            );
         }
+    }
+
+    /// A frame of `id` that animates (`animates`) or not comes with
+    /// `content` (`MountItem::FrameContent`): when it moves, its children
+    /// follow it ([`Decor::follow`]) until the move ends
+    /// ([`Mounter::content_followed`]); any other frame ends a move's.
+    /// Shaped at the current size, before the frame moves, so the layers
+    /// this adds move along with it ([`Decor::apply_along`]). The mode,
+    /// the size the children are laid out at, and the move's number.
+    fn follow_content(
+        &mut self,
+        id: NodeId,
+        content: Option<(NodeId, nsh_core::SharedResize, nsh_core::Size<Points>)>,
+        animates: bool,
+    ) -> Option<(nsh_core::SharedResize, nsh_core::Size<Points>, u64)> {
+        let created = self.created.contains(&id);
+        let s = self.views.get_mut(id as usize)?;
+        let view = s.native.view();
+        // As the frame handler decides that the view moves.
+        let moves = animates && !created && view.bounds().size != CGSize::ZERO;
+        let followed = content.filter(|_| moves).map(|(_, resize, size)| {
+            let run = self.follow_runs.get().wrapping_add(1);
+            self.follow_runs.set(run);
+            (resize, size, run)
+        });
+        if followed.is_none() && !s.decor.following() {
+            return None;
+        }
+        s.decor.follow(
+            followed.map(|(resize, ..)| resize),
+            followed.map_or(0, |(.., run)| run),
+        );
+        s.decor.scale_content(view, None, None);
+        self.decorate(id);
+        followed
+    }
+
+    /// The frame animation of shared element `id` that `run` of its
+    /// content following it ([`Decor::follow`]) went with ended: unless a
+    /// later frame took over, its children go back to its own `overflow`
+    /// and size.
+    pub(crate) fn content_followed(&mut self, id: NodeId, run: u64) {
+        let Some(s) = self.views.get_mut(id as usize) else {
+            return;
+        };
+        if !s.decor.follow_ended(run) {
+            return;
+        }
+        s.decor.scale_content(s.native.view(), None, None);
+        self.decorate(id);
     }
 
     /// The removal animation of view `id` finished.
@@ -7872,8 +7976,20 @@ fn animate(
     view: &UIView,
     mtm: MainThreadMarker,
     f: impl Fn() + 'static,
+    done: Option<Rc<dyn Fn()>>,
 ) {
     let block = block2::RcBlock::new(f);
+    let completion = done
+        .clone()
+        .map(|done| block2::RcBlock::new(move |_finished: objc2::runtime::Bool| done()));
+    let completion = completion.as_deref();
+    let animator_done = |animator: &UIViewPropertyAnimator| {
+        if let Some(done) = done.clone() {
+            animator.addCompletion(&block2::RcBlock::new(
+                move |_: objc2_ui_kit::UIViewAnimatingPosition| done(),
+            ));
+        }
+    };
     let (duration, delay) = (t.run_ms() as f64 / 1000.0, t.delay_ms as f64 / 1000.0);
     let base = UIViewAnimationOptions::BeginFromCurrentState
         | UIViewAnimationOptions::AllowUserInteraction;
@@ -7885,7 +8001,7 @@ fn animate(
                 delay,
                 keyboard.options(),
                 &block,
-                None,
+                completion,
                 mtm,
             )
         }),
@@ -7897,7 +8013,7 @@ fn animate(
                 0.0,
                 base,
                 &block,
-                None,
+                completion,
                 mtm,
             )
         }
@@ -7917,6 +8033,7 @@ fn animate(
                 ProtocolObject::from_ref(&*timing),
             );
             animator.addAnimations(&block);
+            animator_done(&animator);
             animator.startAnimationAfterDelay(delay);
         }
         // UIKit's cubic timing of the same control points.
@@ -7932,6 +8049,7 @@ fn animate(
                 ProtocolObject::from_ref(&*timing),
             );
             animator.addAnimations(&block);
+            animator_done(&animator);
             animator.startAnimationAfterDelay(delay);
         }
         curve => {
@@ -7946,7 +8064,7 @@ fn animate(
                 delay,
                 base | curve,
                 &block,
-                None,
+                completion,
                 mtm,
             )
         }

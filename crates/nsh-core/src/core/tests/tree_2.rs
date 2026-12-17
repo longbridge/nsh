@@ -1734,6 +1734,161 @@ fn a_shared_element_starts_where_its_pair_showed_and_moves_to_its_frame() {
     );
 }
 
+/// The `FrameContent` items of `batch` for view `id`, each with whether
+/// the next frame of `id` after it animates.
+fn frame_contents(
+    batch: &MountBatch,
+    id: NodeId,
+) -> Vec<(crate::SharedResize, Size<Points>, bool)> {
+    let mut current = None;
+    let mut pending = None;
+    let mut out = Vec::new();
+    for item in &batch.items {
+        match item {
+            MountItem::LayoutAnimation(a) => current = a.update,
+            MountItem::FrameContent {
+                id: v,
+                resize,
+                size,
+            } if *v == id => {
+                pending = Some((*resize, *size));
+            }
+            MountItem::Frame { id: v, .. } if *v == id => {
+                if let Some((resize, size)) = pending.take() {
+                    out.push((resize, size, current.is_some()));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+#[test]
+fn a_shared_element_clips_its_content_to_its_moving_bounds() {
+    let mut c = core();
+    shared_scene(&mut c);
+    c.commit().unwrap();
+    let batch = move_shared(&mut c, Some("photo"));
+    // Its content, laid out at its own 40×40, is clipped while it moves,
+    // and the core sends nothing more for it.
+    assert_eq!(
+        frame_contents(&batch, 10),
+        vec![(
+            crate::SharedResize::Clip,
+            crate::geometry::size(px(40.0), px(40.0)),
+            true
+        )]
+    );
+}
+
+#[test]
+fn a_shared_element_scales_its_content_from_its_own_size() {
+    let mut c = core();
+    shared_scene(&mut c);
+    c.commit().unwrap();
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 4,
+                child: 8,
+            },
+            Op::Release { id: 8 },
+            Op::Create {
+                id: 10,
+                tag: Tag::View,
+            },
+            style_op(
+                10,
+                &[
+                    ("width", StyleValue::Number(40.0)),
+                    ("height", StyleValue::Number(30.0)),
+                ],
+            ),
+            Op::SetProp {
+                id: 10,
+                prop: Prop::SharedResize(crate::SharedResize::Scale),
+            },
+            Op::SetProp {
+                id: 10,
+                prop: Prop::SharedElement(Some("photo".into())),
+            },
+            Op::Insert {
+                parent: 6,
+                child: 10,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(
+        frame_contents(&batch, 10),
+        vec![(
+            crate::SharedResize::Scale,
+            crate::geometry::size(px(40.0), px(30.0)),
+            true
+        )]
+    );
+}
+
+#[test]
+fn a_view_without_a_pair_follows_no_content() {
+    let mut c = core();
+    shared_scene(&mut c);
+    c.commit().unwrap();
+    let batch = move_shared(&mut c, None);
+    assert!(
+        !batch
+            .items
+            .iter()
+            .any(|m| matches!(m, MountItem::FrameContent { .. }))
+    );
+}
+
+#[test]
+fn a_shared_resize_alone_is_forgotten_when_reset() {
+    let mut c = core();
+    shared_scene(&mut c);
+    c.commit().unwrap();
+    let key = c.key(8).unwrap();
+    apply(
+        &mut c,
+        vec![prop_op(8, Prop::SharedResize(crate::SharedResize::Scale))],
+    );
+    // Nothing to mount: it is kept beside the node.
+    let _ = c.commit();
+    assert_eq!(c.shared.views[&key].resize, crate::SharedResize::Scale);
+    apply(
+        &mut c,
+        vec![
+            prop_op(8, Prop::SharedElement(None)),
+            prop_op(8, Prop::SharedResize(crate::SharedResize::Clip)),
+        ],
+    );
+    let _ = c.commit();
+    assert!(c.shared.views.is_empty());
+}
+
+#[test]
+fn shared_scale_fills_the_width_and_centers() {
+    let content = crate::geometry::size(px(340.0), px(400.0));
+    let (k, at) =
+        crate::SharedResize::scale_to(content, crate::geometry::size(px(120.0), px(80.0))).unwrap();
+    assert_eq!(k, 120.0 / 340.0);
+    assert_eq!(at.x, px(0.0));
+    assert!((at.y.0 - (80.0 - 400.0 * k) / 2.0).abs() < 1e-4);
+    // At its own size it is drawn as it is.
+    assert_eq!(
+        crate::SharedResize::scale_to(content, content),
+        Some((1.0, crate::geometry::point(px(0.0), px(0.0))))
+    );
+    assert_eq!(
+        crate::SharedResize::scale_to(crate::geometry::size(px(0.0), px(10.0)), content),
+        None
+    );
+}
+
 #[test]
 fn a_shared_element_moves_with_its_transition() {
     let mut c = core();
@@ -1988,6 +2143,24 @@ fn shared_bounds_crossfade_and_take_their_pairs_corners() {
         batch.items[at + 1],
         MountItem::LayoutAnimation(crate::LayoutAnimation { delete: None, .. })
     ));
+    // Both ends are clipped to the moving bounds: the new content laid out
+    // at its 40×40, the old one keeping its own 20×20.
+    assert_eq!(
+        frame_contents(&batch, 10),
+        vec![(
+            crate::SharedResize::Clip,
+            crate::geometry::size(px(40.0), px(40.0)),
+            true
+        )]
+    );
+    assert_eq!(
+        frame_contents(&batch, 8),
+        vec![(
+            crate::SharedResize::Clip,
+            crate::geometry::size(px(20.0), px(20.0)),
+            true
+        )]
+    );
 }
 
 #[test]

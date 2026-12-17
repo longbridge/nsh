@@ -208,6 +208,15 @@ from the backend that runs the motion: `Nav::start` / `end` on the desktops, `mo
 Android, the navigation delegate's `willShow` and its coordinator on iOS; a change at once sends start and end
 together.
 
+## Shared moves and their content
+
+A shared element's content is laid out once, at its own size; `sharedResize` says how it follows the moving frame
+(clipped to it, or scaled to it). The core sends that with the move's frames (`MountItem::FrameContent`, before the
+frame it applies to) and does nothing per frame: each backend clips and scales the children in step with the frame
+animation it already runs (the shared stepper `transition::Live` on the desktops), and gives the view its own
+`overflow` back when the move ends or another frame replaces it. The view's own paint (background, border, corners,
+shadow) follows the frame unscaled.
+
 ## Pointer-driven motion follows the pointer
 
 What the pointer drives follows it in the same frame: a hover's cross line, dots and tooltip, a dragged thumb, a

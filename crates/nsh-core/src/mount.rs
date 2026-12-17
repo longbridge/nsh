@@ -894,6 +894,25 @@ pub enum MountItem {
         /// New frame.
         frame: Bounds<Points>,
     },
+    /// How the content of a view follows its next [`MountItem::Frame`] in
+    /// this batch, which moves it as a shared element
+    /// ([`crate::SharedResize`]): while that frame animates, the view's
+    /// children are clipped to its moving bounds (with its corners), and
+    /// with [`crate::SharedResize::Scale`] drawn scaled from `size`, the
+    /// size they are laid out at, to those bounds
+    /// ([`crate::SharedResize::scale_to`]). Its own background, border and
+    /// drawing follow the bounds as they do without it. When the
+    /// animation ends (or a frame that does not animate replaces it), the
+    /// children show as its style says again. A frame that does not
+    /// animate drops it.
+    FrameContent {
+        /// View.
+        id: NodeId,
+        /// How the content follows.
+        resize: crate::SharedResize,
+        /// The size the children are laid out at.
+        size: Size<Points>,
+    },
     /// The area the view's descendants cover outside its bounds, in its
     /// own coordinates (it contains the bounds), while overflow is visible;
     /// `None` when they stay inside. It takes in the descendants' hit

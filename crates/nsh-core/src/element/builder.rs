@@ -3131,6 +3131,22 @@ impl View {
         super::host::bind_prop(&mut self.0, transition, Prop::SharedTransition);
         self
     }
+
+    /// How its content follows its bounds while it moves as a shared
+    /// element (TS: `sharedResize`). Its content is laid out once, for
+    /// where it is going: [`SharedResize::Clip`] (the default) keeps that
+    /// layout and clips it to the moving bounds, [`SharedResize::Scale`]
+    /// scales it to them, evenly, filling their width (Compose's
+    /// `ScaleToBounds`). Its own background, border and corners follow the
+    /// bounds either way, and once they settle the content shows as its
+    /// `overflow` says.
+    ///
+    /// [`SharedResize::Clip`]: crate::SharedResize::Clip
+    /// [`SharedResize::Scale`]: crate::SharedResize::Scale
+    pub fn shared_resize(mut self, resize: impl IntoReactive<crate::SharedResize>) -> Self {
+        super::host::bind_prop(&mut self.0, resize, Prop::SharedResize);
+        self
+    }
 }
 impl Interactive for SlotElement {}
 impl Interactive for Text {}

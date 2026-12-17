@@ -1003,6 +1003,10 @@ impl<M: TextEngine> Core<M> {
                 self.set_shared_transition(key, transition);
                 return Ok(());
             }
+            Prop::SharedResize(resize) => {
+                self.set_shared_resize(key, resize);
+                return Ok(());
+            }
             Prop::SharedScope(scope) => {
                 self.set_shared_scope(key, scope);
                 return Ok(());

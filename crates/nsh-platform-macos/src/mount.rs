@@ -22,6 +22,14 @@ pub(crate) struct Mounter {
     /// Animates the frame changes, insertions and removals of the rest of
     /// the batch.
     pub(crate) layout_animation: Option<LayoutAnimation>,
+    /// How the content of a view follows its next frame
+    /// (`MountItem::FrameContent`): the view, the mode and the size its
+    /// children are laid out at.
+    frame_content: Option<(
+        NodeId,
+        nsh_core::SharedResize,
+        nsh_core::Size<nsh_core::Points>,
+    )>,
     /// The surface lays out right to left.
     pub(crate) rtl: bool,
     /// Views whose drawing changed while they could not be seen
@@ -74,6 +82,7 @@ impl Mounter {
             views,
             root,
             layout_animation: None,
+            frame_content: None,
             rtl: false,
             stale: RefCell::default(),
             unplaced: RefCell::default(),
@@ -103,6 +112,7 @@ impl Mounter {
         }
         self.views.insert(ROOT_ID, root);
         self.layout_animation = None;
+        self.frame_content = None;
         self.stale.borrow_mut().clear();
         self.dirty_sticky.clear();
     }
@@ -391,6 +401,7 @@ impl Mounter {
         crate::view::compact_gone_leaves();
         self.deleting.clear();
         self.layout_animation = None;
+        self.frame_content = None;
         self.stale_values.clear();
         crate::navigation::end_batch(surface);
         crate::input::release_hidden_focus(surface);
@@ -569,7 +580,15 @@ impl Mounter {
                     self.released.borrow_mut().push(view);
                 }
             }
+            MountItem::FrameContent { id, resize, size } => {
+                self.frame_content = Some((*id, *resize, *size));
+            }
             MountItem::Frame { id, frame } => {
+                // What `FrameContent` said holds for this frame alone.
+                let content = self
+                    .frame_content
+                    .take_if(|(v, ..)| v == id)
+                    .map(|(_, resize, size)| (resize, size));
                 let Some(view) = self.get(*id) else { return };
                 // The root and a window's root fill their window: the
                 // platform reports their size (`set_root_size`), and the
@@ -618,6 +637,7 @@ impl Mounter {
                     view,
                     old,
                     self.layout_animation.as_ref(),
+                    content,
                 );
                 // A scroll area's bar reads its position against the
                 // viewport.

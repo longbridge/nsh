@@ -77,6 +77,7 @@ const SHADER_TRANSITION: i32 = 36;
 const SHADER_INPUT: i32 = 37;
 const NAV_SHADER: i32 = 38;
 const GPU_VIEW: i32 = 39;
+const FRAME_CONTENT: i32 = 40;
 
 /// An entry of the object table.
 pub(crate) enum Obj {
@@ -197,6 +198,13 @@ pub(crate) fn encode(
                 ] {
                     e.float(v);
                 }
+            }
+            MountItem::FrameContent { id, resize, size } => {
+                e.int(FRAME_CONTENT);
+                e.int(id as i32);
+                e.int(i32::from(resize == nsh_core::SharedResize::Scale));
+                e.float(size.width.0);
+                e.float(size.height.0);
             }
             MountItem::ViewStyle { id, style } => {
                 e.int(VIEW_STYLE);
@@ -2375,6 +2383,34 @@ mod tests {
             assert!(floats[7].is_nan() && floats[8].is_nan());
             assert_eq!(floats.len(), 9);
         }
+    }
+
+    /// How a shared element's content follows its frame reaches Java in
+    /// its own words (`Mounter.java` `FRAME_CONTENT`), before the frame.
+    #[test]
+    fn frame_content_goes_to_java() {
+        let e = encode(
+            MountBatch {
+                items: vec![MountItem::FrameContent {
+                    id: 7,
+                    resize: nsh_core::SharedResize::Scale,
+                    size: nsh_core::geometry::size(nsh_core::Points(120.0), nsh_core::Points(80.0)),
+                }],
+            },
+            0,
+            &mut FxHashSet::default(),
+        );
+        let words: Vec<u32> = e
+            .bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| u32::from_le_bytes(*chunk))
+            .collect();
+        assert_eq!(&words[..3], &[FRAME_CONTENT as u32, 7, 1]);
+        assert_eq!(f32::from_bits(words[3]), 120.0);
+        assert_eq!(f32::from_bits(words[4]), 80.0);
+        assert_eq!(words.len(), 5);
     }
 
     /// A GPU view's renderer and its props go to the UI thread's GPU views,

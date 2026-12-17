@@ -23,6 +23,15 @@
 //! view it was in: the nearest view it was in that stays holds it, and
 //! its deletion waits until the move settles.
 //!
+//! Its content is laid out once, for where it goes (the old view of a
+//! `sharedBounds` pair keeps its own), and follows the moving bounds as its
+//! `sharedResize` says: clipped to them, or scaled to them, evenly and
+//! filling their width (Compose's `ScaleToBounds`). The batch says so with
+//! a `MountItem::FrameContent` before the frame that moves it; the platform
+//! clips and scales on the frames it draws the move on, and the content
+//! shows as its style says once the move settles. The core does nothing
+//! per frame.
+//!
 //! While it moves, the view draws above the views around it: it and each
 //! view it is in that its move goes out of go on top of their siblings (as
 //! a `zIndex` above every other one would put them, through the same
@@ -51,8 +60,8 @@ use rustc_hash::FxHashMap;
 
 use super::{Core, Key, NO_KEY};
 use crate::{
-    LayoutAnimation, LayoutCurve, LayoutProperty, LayoutTransition, MountItem, NodeId, Transition,
-    TransitionProps,
+    LayoutAnimation, LayoutCurve, LayoutProperty, LayoutTransition, MountItem, NodeId,
+    SharedResize, Transition, TransitionProps,
     element::task::{Action, Task, act_after},
     geometry::{Bounds, Point, Points, point, px, size},
     style::ViewStyle,
@@ -72,6 +81,15 @@ pub(super) struct Shared {
     transition: Option<LayoutTransition>,
     /// Keyed with `sharedBounds`: its content crossfades with its pair's.
     bounds: bool,
+    /// How its content follows its bounds while it moves.
+    pub(super) resize: SharedResize,
+}
+
+impl Shared {
+    /// Nothing is set but defaults: the view is no longer kept.
+    fn unset(&self) -> bool {
+        self.key.is_none() && self.transition.is_none() && self.resize == SharedResize::Clip
+    }
 }
 
 /// A keyed view taken out in this commit.
@@ -91,6 +109,8 @@ struct Leaving {
     taken: NodeId,
     /// Its style as mounted (corners for `sharedBounds`).
     style: Box<ViewStyle>,
+    /// How its content follows its bounds as it fades (`sharedBounds`).
+    resize: SharedResize,
     /// The layout root it was in ([`Core::shared_root`]).
     root: NodeId,
     /// Its scope ([`Core::shared_scope`]): taken as it leaves, while the
@@ -180,7 +200,7 @@ impl<M: TextEngine> Core<M> {
                     return;
                 };
                 s.bounds = false;
-                if s.transition.is_none() {
+                if s.unset() {
                     self.shared.views.remove(&key);
                 }
             }
@@ -208,10 +228,23 @@ impl<M: TextEngine> Core<M> {
             None => {
                 if let Some(s) = self.shared.views.get_mut(&key) {
                     s.transition = None;
-                    if s.key.is_none() {
+                    if s.unset() {
                         self.shared.views.remove(&key);
                     }
                 }
+            }
+        }
+    }
+
+    /// How the content of the shared element `key` follows its bounds
+    /// while it moves.
+    pub(super) fn set_shared_resize(&mut self, key: Key, resize: SharedResize) {
+        if resize != SharedResize::Clip {
+            self.shared.views.entry(key).or_default().resize = resize;
+        } else if let Some(s) = self.shared.views.get_mut(&key) {
+            s.resize = resize;
+            if s.unset() {
+                self.shared.views.remove(&key);
             }
         }
     }
@@ -270,7 +303,12 @@ impl<M: TextEngine> Core<M> {
                     pending.push(c);
                 }
             }
-            let Some(name) = self.shared.views.get(&k).and_then(|s| s.key.clone()) else {
+            let Some((name, resize)) = self
+                .shared
+                .views
+                .get(&k)
+                .and_then(|s| Some((s.key.clone()?, s.resize)))
+            else {
                 continue;
             };
             if let Some(frame) = self.window_frame(k) {
@@ -310,6 +348,7 @@ impl<M: TextEngine> Core<M> {
                     subtree,
                     taken,
                     style,
+                    resize,
                     root,
                     scope,
                     reverse,
@@ -389,6 +428,7 @@ impl<M: TextEngine> Core<M> {
             };
             let transition = s.transition.unwrap_or(DEFAULT_SHARED_TRANSITION);
             let bounds = s.bounds;
+            let resize = s.resize;
             let old = leaving.swap_remove(at);
             let from = old.frame;
             if reduce {
@@ -412,9 +452,16 @@ impl<M: TextEngine> Core<M> {
             let before = self.current_layout_animation();
             self.mount
                 .retain(|m| !matches!(m, MountItem::Frame { id: f, .. } if *f == id));
+            // Its content, laid out for where it goes, follows the moving
+            // bounds: clipped to them, or scaled to them.
             self.mount.extend([
                 MountItem::LayoutAnimation(LayoutAnimation::default()),
                 MountItem::Frame { id, frame: start },
+                MountItem::FrameContent {
+                    id,
+                    resize,
+                    size: target.size,
+                },
                 MountItem::LayoutAnimation(LayoutAnimation {
                     update: Some(transition),
                     ..LayoutAnimation::default()
@@ -508,6 +555,7 @@ impl<M: TextEngine> Core<M> {
                 subtree: Vec::new(),
                 taken: source,
                 style: self.mounted_view_style(sk),
+                resize: SharedResize::Clip,
                 root: self.shared_root(sk),
                 // The source's: it was found in the hero's scope.
                 scope,
@@ -748,6 +796,13 @@ impl<M: TextEngine> Core<M> {
             MountItem::Frame {
                 id: old.id,
                 frame: start,
+            },
+            // Its content keeps its own layout, clipped to (or scaled
+            // with) the bounds it moves through.
+            MountItem::FrameContent {
+                id: old.id,
+                resize: old.resize,
+                size: start.size,
             },
             MountItem::LayoutAnimation(fade),
             MountItem::Frame {
