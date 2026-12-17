@@ -3133,14 +3133,21 @@ impl View {
     }
 
     /// How its content follows its bounds while it moves as a shared
-    /// element (TS: `sharedResize`). Its content is laid out once, for
-    /// where it is going: [`SharedResize::Clip`] (the default) keeps that
-    /// layout and clips it to the moving bounds, [`SharedResize::Scale`]
-    /// scales it to them, evenly, filling their width (Compose's
-    /// `ScaleToBounds`). Its own background, border and corners follow the
-    /// bounds either way, and once they settle the content shows as its
-    /// `overflow` says.
+    /// element (TS: `sharedResize`). [`SharedResize::Layout`] (the
+    /// default) lays it out at both ends and moves each view in it from one
+    /// layout to the other with the bounds; [`SharedResize::Clip`] keeps
+    /// the layout of where it is going and clips it to the moving bounds,
+    /// [`SharedResize::Scale`] scales that layout to them, evenly, filling
+    /// their width (Compose's `ScaleToBounds`). Its own background, border
+    /// and corners follow the bounds either way, and once they settle the
+    /// content shows as its `overflow` says.
     ///
+    /// ```
+    /// # use nsh_core::{SharedResize, element::view};
+    /// let photo = view().shared_resize(SharedResize::Scale);
+    /// ```
+    ///
+    /// [`SharedResize::Layout`]: crate::SharedResize::Layout
     /// [`SharedResize::Clip`]: crate::SharedResize::Clip
     /// [`SharedResize::Scale`]: crate::SharedResize::Scale
     pub fn shared_resize(mut self, resize: impl IntoReactive<crate::SharedResize>) -> Self {

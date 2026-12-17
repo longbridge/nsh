@@ -84,6 +84,7 @@ crate::static_reactive!(JsonValue: JsonValue);
 crate::static_reactive!(StatusBarSetting: StatusBarSetting, crate::StatusBarStyle);
 crate::static_reactive!(Placement: Placement);
 crate::static_reactive!(Align: Align);
+crate::static_reactive!(crate::SharedResize: crate::SharedResize);
 
 /// Sets `prop` among `props`, replacing one of its kind.
 pub(crate) fn set_in(props: &mut Vec<Prop>, prop: Prop) {

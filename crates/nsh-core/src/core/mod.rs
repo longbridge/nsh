@@ -37,6 +37,7 @@ mod scrollbars;
 mod selection_ends;
 mod services;
 mod shared;
+mod shared_layout;
 mod slots;
 mod sticky;
 mod style;
@@ -1723,6 +1724,36 @@ impl<P> TextContext<P> {
             pretty: None,
         }
     }
+    /// A context measuring as this one does, for a copy of its node laid
+    /// out at another size (`LayoutTree::copy_subtree`): what it measured
+    /// and how it is typeset, none of what was sent for its view.
+    fn copy_for_layout(&self) -> Self {
+        Self {
+            text: self.text.clone(),
+            alignments: self.alignments.clone(),
+            options: self.options,
+            spacers: self.spacers.clone(),
+            layout_hash: self.layout_hash,
+            prepared: self.prepared.clone(),
+            min_content: self.min_content,
+            min_content_walk: None,
+            field: self.field.as_deref().map(|f| Box::new(f.copy_for_layout())),
+            cache: self.cache,
+            baseline: self.baseline,
+            same_lines: self.same_lines,
+            no_ahead: self.no_ahead,
+            near_screen: self.near_screen,
+            held: false,
+            kept: false,
+            deferred: self.deferred,
+            estimated: self.estimated,
+            laid_out: None,
+            attachment_width: self.attachment_width,
+            metadata_changed: false,
+            pretty: self.pretty.as_ref().map(|_| Box::new(Pretty::new())),
+        }
+    }
+
     /// Remount metadata in the same box, keeping any fitted font sizes.
     fn remount_metadata(
         &mut self,
@@ -1760,6 +1791,18 @@ enum LeafContext<P> {
     Image(Option<Size<Points>>),
     /// A registered native component's own size, once it reported one.
     Native(Option<Size<Points>>),
+}
+
+impl<P> LeafContext<P> {
+    /// A context measuring as this one does, for a copy of its node
+    /// ([`TextContext::copy_for_layout`]).
+    fn copy_for_layout(&self) -> Self {
+        match self {
+            LeafContext::Text(t) => LeafContext::Text(Box::new(t.copy_for_layout())),
+            LeafContext::Image(size) => LeafContext::Image(*size),
+            LeafContext::Native(size) => LeafContext::Native(*size),
+        }
+    }
 }
 
 /// A request for the JS runtime to render list items into cells.

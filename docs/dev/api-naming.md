@@ -1117,13 +1117,16 @@ does not have to repeat the path to the group.
 
 `sharedResize` (`View::shared_resize`, `SharedResize`) follows the `shared` prefix of `sharedElement`,
 `sharedBounds` and `sharedTransition`, so the options of a shared move sit together; "resize" is the word of
-Compose's `SharedTransitionScope.ResizeMode`, the closest counterpart. `"scale"` is its
-`ScaleToBounds(ContentScale.FillWidth, Center)`, Compose's default scale. `"clip"` (the default) has no Compose
-value: Compose's other mode, `RemeasureToBounds`, lays the content out again on every frame of the move, which
-NSH does not do (layout is not per frame); its content keeps its own layout and the moving frame clips it. Compose's
-other `ContentScale` and `Alignment` choices, and a remeasuring mode, are left out until an app needs them; the enum
-is non-exhaustive so they can come as new values. SwiftUI's `matchedGeometryEffect` has no such option (it always resizes the view's
-frame and lets its layout follow), and the web's View Transitions scale snapshots, which is `"scale"`.
+Compose's `SharedTransitionScope.ResizeMode`, the closest counterpart. `"layout"` (the default) lays the content out
+at both ends and moves each view in it from one layout to the other. NSH's own vocabulary names it: it is a layout
+animation of the content (`LayoutAnimation`, `animateLayout`), and Framer Motion calls the same effect `layout`.
+Compose's `RemeasureToBounds` is the nearest mode but lays the content out again on every frame, which NSH does not
+do (layout is not per frame), so its name would promise text reflowing mid-move; SwiftUI's
+`matchedGeometryEffect` has no option and always does what `"layout"` does (it resizes the view's frame and lets its
+layout follow), which is why it is the default. `"scale"` is Compose's `ScaleToBounds(ContentScale.FillWidth,
+Center)`, Compose's default scale, and the web's View Transitions, which scale snapshots. `"clip"` has no Compose
+value: the content keeps the layout of its end and the moving frame clips it. Compose's other `ContentScale` and
+`Alignment` choices are left out until an app needs them; the enum is non-exhaustive so they can come as new values.
 
 ## Test drag timing
 

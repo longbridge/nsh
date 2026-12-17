@@ -213,12 +213,21 @@ together.
 
 ## Shared moves and their content
 
-A shared element's content is laid out once, at its own size; `sharedResize` says how it follows the moving frame
-(clipped to it, or scaled to it). The core sends that with the move's frames (`MountItem::FrameContent`, before the
-frame it applies to) and does nothing per frame: each backend clips and scales the children in step with the frame
-animation it already runs (the shared stepper `transition::Live` on the desktops), and gives the view its own
-`overflow` back when the move ends or another frame replaces it. The view's own paint (background, border, corners,
-shadow) follows the frame unscaled.
+`sharedResize` says how a shared element's content follows the moving frame. By default (`"layout"`,
+`core/shared_layout.rs`) the core lays a copy of the content out at the size the move starts from, in the commit that
+pairs it, and puts each view's frame at both ends in the same batch as the element's, under its layout animation: the
+backends animate them as they animate any layout animation's frames, and nothing new is asked of them. Texts keep the
+size of their end, and a scroll view moves whole (what it scrolls is not laid out again). The pair's corners go along
+with a style transition, as `sharedBounds`' crossfade does. `"clip"` and `"scale"` keep the content at its end's layout:
+the core sends `MountItem::FrameContent` before the frame it applies to, and each backend clips and scales the children
+in step with the frame animation it already runs (the shared stepper `transition::Live` on the desktops), giving the view
+its own `overflow` back when the move ends or another frame replaces it. The view's own paint (background, border,
+corners, shadow) follows the frame unscaled.
+
+A move lifts the element and the views it is in above their siblings (`zIndex`) until it settles. Moves that start
+in one commit are ranked so that two crossing ones never leave one under the other's lifted container: the one
+ending larger goes in front. A shared element moving inside another one that moves is carried by it and keeps its
+place among its siblings.
 
 ## Pointer-driven motion follows the pointer
 

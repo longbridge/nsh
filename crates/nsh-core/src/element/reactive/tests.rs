@@ -1065,3 +1065,12 @@ fn owner_parent_after_compact_returns_none_without_panicking() {
     recreated.dispose();
     child.dispose();
 }
+
+/// A shared element's resize mode is passed as a value, as other options
+/// are (`View::shared_resize(SharedResize::Scale)`).
+#[test]
+fn a_shared_resize_value_is_static() {
+    let r: Reactive<crate::SharedResize> = crate::SharedResize::Scale.into_reactive();
+    assert!(matches!(r, Reactive::Static(crate::SharedResize::Scale)));
+    let _ = crate::element::view().shared_resize(crate::SharedResize::Clip);
+}
