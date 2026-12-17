@@ -6,6 +6,8 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import java.io.ByteArrayOutputStream;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -92,6 +94,7 @@ public final class ImageBudgetRegression extends Instrumentation {
         require(used() == cost, "the old bitmap is released when the fade finishes");
         onUi(() -> views[0].setImage(null, 0));
         require(used() == 0, "oversize entry leaves with its last view");
+        checkHiddenFades(loader, views, first, reloaded, b, cost);
 
         setLimit(2 * cost);
         Images.Image warm = load(loader, a);
@@ -113,6 +116,46 @@ public final class ImageBudgetRegression extends Instrumentation {
         checkStalledDownloads(png);
         checkPixelFrames();
         return cost;
+    }
+
+    /** A covered page gets no draw to finish a fade. Its source may arrive before or after it goes out of sight. */
+    private void checkHiddenFades(Images loader, ImageBox[] views, Images.Image placeholder, Images.Image source,
+            String uri, int cost) throws Exception {
+        final int fade = 50;
+        Handler main = new Handler(Looper.getMainLooper());
+        CountDownLatch ended = new CountDownLatch(1);
+        onUi(() -> {
+            views[0].setImage(placeholder, 0);
+            views[0].setImage(source, fade);
+            views[0].onVisibilityAggregated(false);
+            views[1].onVisibilityAggregated(false);
+            views[1].setImage(placeholder, 0);
+            views[1].setImage(source, fade);
+            main.postDelayed(ended::countDown, fade);
+        });
+        require(ended.await(10, TimeUnit.SECONDS), "hidden fades timed out");
+        require(used() == cost, "hidden views release the placeholder without a draw and share the source");
+
+        CountDownLatch replaced = new CountDownLatch(1);
+        onUi(() -> {
+            require(lookup(loader, uri) == source, "the source stays leased at a zero budget");
+            views[0].onVisibilityAggregated(true);
+            Bitmap rendered = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888);
+            views[0].draw(new Canvas(rendered));
+            require(rendered.getPixel(8, 8) == Color.RED, "returning to the page shows the source");
+            views[0].setImage(null, 0);
+            // Replace the hidden fade before its deadline. That deadline belongs to the old fade alone.
+            views[1].setImage(placeholder, fade);
+            views[1].setImage(source, 60_000);
+            main.postDelayed(replaced::countDown, fade);
+        });
+        require(replaced.await(10, TimeUnit.SECONDS), "replaced fade timed out");
+        require(used() == 2L * cost, "the old deadline must not release the new fade's placeholder");
+        onUi(() -> {
+            views[1].setImage(null, 0);
+            views[1].onVisibilityAggregated(true);
+        });
+        require(used() == 0, "unmounting during the hidden fade releases both images");
     }
 
     /**
@@ -250,9 +293,9 @@ public final class ImageBudgetRegression extends Instrumentation {
         }
     }
 
-    /** IMAGE {@code id}: the pixel buffer at objects[0], cover, no placeholder, blur 0, the default fade. */
+    /** IMAGE {@code id}: the pixel buffer at objects[0], cover, no placeholder, blur 0, the default fade and smooth rendering. */
     private static byte[] pixelImage(int id) {
-        return words(8, id, 0, 0, -1, 0, Float.floatToIntBits(-1), 0, 0, 0, 0, 1);
+        return words(8, id, 0, 0, -1, 0, Float.floatToIntBits(-1), 0, 0, 0, 0, 1, 0);
     }
 
     /** The colour {@code image} draws at its centre, laid out at 8 × 8. */
