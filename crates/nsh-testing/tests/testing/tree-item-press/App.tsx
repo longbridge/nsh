@@ -1,5 +1,5 @@
 import { mount, signal, Text, View } from "nsh";
-import { Tree, type TreeActivationMode, type TreeItem } from "nsh/base";
+import { Tree, type TreeItem } from "nsh/base";
 
 const ITEMS: TreeItem[] = [
   {
@@ -12,8 +12,11 @@ const ITEMS: TreeItem[] = [
   { id: "locked.md", label: "locked.md", disabled: true },
 ];
 
+const isFile = (id: string) => id === "src/lib.rs" || id === "README.md";
+
+// A file explorer that opens a file on a single press: `onItemPress` with
+// one click opens a file, `onAction` (Return, a double press) opens it too.
 function App() {
-  const mode = signal<TreeActivationMode>("singlePress");
   const expanded = signal<string[]>(["src"]);
   const selected = signal<string | null>(null);
   const log = signal<string[]>([]);
@@ -22,17 +25,10 @@ function App() {
 
   return (
     <View style={{ flex: 1, gap: 6, padding: 8 }}>
-      <View
-        testID="toggle-mode"
-        onPress={() => mode.set(mode() === "singlePress" ? "doublePress" : "singlePress")}
-      >
-        <Text>{`mode:${mode()}`}</Text>
-      </View>
       <Tree
         testID="files"
         accessibilityLabel="Files"
         items={ITEMS}
-        activationMode={mode()}
         expanded={expanded()}
         selected={selected()}
         style={{ height: 180 }}
@@ -41,8 +37,10 @@ function App() {
           selected.set(next);
           push(`select=${next}`);
         }}
-        onExpand={({ id }) => push(`expand=${id}`)}
-        onCollapse={({ id }) => push(`collapse=${id}`)}
+        onItemPress={({ id, clicks }) => {
+          push(`press=${id}:${clicks}`);
+          if (clicks === 1 && isFile(id)) push(`open=${id}`);
+        }}
         onAction={({ id }) => push(`action=${id}`)}
       />
       <Text>{`selected:${selected() ?? "none"}`}</Text>

@@ -284,8 +284,7 @@ pub use crate::{
     },
     tooltip::{Tooltip, TooltipElement, TooltipEvent, TooltipProps, tooltip},
     tree::{
-        Tree, TreeActivationMode, TreeApi, TreeElement, TreeEntry, TreeEvent, TreeItem, TreeProps,
-        tree,
+        Tree, TreeApi, TreeElement, TreeEntry, TreeEvent, TreeItem, TreeItemPress, TreeProps, tree,
     },
 };
 #[cfg(feature = "editor")]

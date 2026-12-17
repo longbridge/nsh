@@ -122,7 +122,6 @@ fn files() -> impl IntoElement {
 | `defaultExpanded` | `.default_expanded(..)` | `string[]` | `[]` | 未设置 `expanded` 时，一开始展开的项目。 |
 | `selected` | `.selected(..)` | `string \| null` | 无 | 选中项目的 id（受控），`null` 表示没有。 |
 | `defaultSelected` | `.default_selected(..)` | `string` | 无 | 未设置 `selected` 时，一开始选中的项目。 |
-| `activationMode` | `.activation_mode(..)` | `"doublePress" \| "singlePress"` | `"doublePress"` | 点按如何激活叶节点（`"doublePress"` 在双击或连续轻点两次时触发 `onAction`；`"singlePress"` 也会在单击或轻点叶节点时触发，包括再次点按已选中的叶节点，同一轮双击只触发一次）。 |
 | `disabled` | `.disabled(..)` | `boolean` | `false` | 只读的树：不响应点按和按键，不是键盘焦点的一站，每一行都应用 `disabled:`；显示 `expanded` 和 `selected` 所说的状态。 |
 | `reveal` | `.reveal(..)` | `boolean` | `false` | 展开和收起时，项目之后的行以弹簧动画移到新位置，由原生执行。开启“减弱动态效果”时关闭。 |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | 无 | 屏幕阅读器对树的称呼（“文件”）。 |
@@ -141,7 +140,8 @@ fn files() -> impl IntoElement {
 | `onSelectedChange` | `.on_selected_change(..)` | `{ selected: string }` | 用户选中了另一个项目（点按、方向键、Home、End、按首字母跳转）。 |
 | `onExpand` | `.on_expand(..)` | `{ id: string }` | 用户展开了 `id` 对应的项目，在 `onExpandedChange` 之后。 |
 | `onCollapse` | `.on_collapse(..)` | `{ id: string }` | 用户收起了 `id` 对应的项目，在 `onExpandedChange` 之后。 |
-| `onAction` | `.on_action(..)` | `{ id: string }` | 用户对 `id` 对应的项目执行了操作：在选中的叶节点（非文件夹，不含 `expandable` 空目录）上按 Return，或在任意项目上双击、连续轻点两次，或在设置 `activationMode="singlePress"` 时单击或轻点叶节点，在这次点按自己的事件之后。禁用的项目和禁用的树永远不会报告它。 |
+| `onAction` | `.on_action(..)` | `{ id: string }` | 用户对 `id` 对应的项目执行了操作：在选中的叶节点（非文件夹，不含 `expandable` 空目录）上按 Return，或在任意项目上双击、连续轻点两次，在这次点按自己的事件之后。禁用的项目和禁用的树永远不会报告它。 |
+| `onItemPress` | `.on_item_press(\|event: &TreeItemPress\| ..)` | `{ id: string, clicks: number }` | 用户点按了一个可用项目的行：每次点按都报告，在这次点按带来的选中和展开之后、双击的 `onAction` 之前。`clicks` 单击或轻点为 1，双击为 2，屏幕阅读器激活为 0。按键不会报告它。 |
 
 选中项跟随方向键移动，所以文件浏览器在 `onAction` 中打开文件，而不是在 `onSelectedChange` 中：用方向键浏览时逐个预览，按 Return 或双击才打开用户想要的那个文件。
 
@@ -149,6 +149,16 @@ fn files() -> impl IntoElement {
 <Tree
   items={files}
   onSelectedChange={({ selected }) => preview.set(selected)}
+  onAction={({ id }) => openFile(id)}
+/>
+```
+
+像代码编辑器那样单击就打开文件的侧栏，也在 `onItemPress` 中打开。`clicks` 小于 2 包括单击、轻点和屏幕阅读器激活；双击会报告一次 2 次点击的点按和 `onAction`，所以打开已经打开的文件应当什么也不做：
+
+```tsx
+<Tree
+  items={files}
+  onItemPress={({ id, clicks }) => clicks < 2 && isFile(id) && openFile(id)}
   onAction={({ id }) => openFile(id)}
 />
 ```

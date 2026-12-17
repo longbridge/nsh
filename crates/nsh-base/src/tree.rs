@@ -32,9 +32,9 @@
 //! (nothing selected) the first enabled row, where Down starts. The arrows
 //! move the selection between the rows shown (the WAI-ARIA tree view
 //! pattern, which `gpui-base`'s Left / Right extend; Return on a leaf and
-//! a double press — or a single press on a leaf under
-//! [`TreeActivationMode::SinglePress`] — are its default action,
-//! `onAction`; in a right-to-left layout Left and Right trade places, as the pattern says), and the
+//! a double press are its default action, `onAction`; every press of a
+//! row is `onItemPress`, with its clicks; in a right-to-left
+//! layout Left and Right trade places, as the pattern says), and the
 //! cursor's row takes the screen reader's focus as it moves and as the
 //! tree takes the keyboard focus.
 
@@ -433,23 +433,6 @@ impl Shown {
     }
 }
 
-/// How a press activates a leaf item in a [`Tree`].
-///
-/// Folders keep their single-press expand/collapse and double-press
-/// `onAction` in every mode, and keyboard navigation (`Up`/`Down`,
-/// `Home`/`End`, typeahead) stays selection-only with `Return` activating
-/// a leaf.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PropEnum)]
-pub enum TreeActivationMode {
-    /// A double press (double click or double tap) acts on an item
-    /// (`onAction`); a single press only selects a leaf.
-    #[default]
-    DoublePress,
-    /// A single press on a leaf acts on it (`onAction`), including when
-    /// that leaf is already selected; a double press on a leaf acts once.
-    SinglePress,
-}
-
 /// The props of [`Tree`].
 #[derive(Debug, Clone, PartialEq, Props)]
 pub struct TreeProps {
@@ -470,9 +453,6 @@ pub struct TreeProps {
     pub selected: Prop<SelectValue>,
     /// The selected item at first, while `selected` is not set.
     pub default_selected: Prop<Option<SharedString>>,
-    /// How a press activates a leaf item (`"doublePress"` by default).
-    #[prop(default)]
-    pub activation_mode: Prop<TreeActivationMode>,
     /// No item takes presses or keys, the tree is no stop of the keyboard
     /// focus, `disabled:` styles apply to every row and screen readers say
     /// each is dimmed; it shows what `expanded` and `selected` say.
@@ -542,13 +522,30 @@ pub enum TreeEvent {
     Collapse(SharedString),
     /// The user acted on the item of `id`: Return on a selected leaf (on
     /// a folder Return expands or collapses it), or a double press (a
-    /// double click, a double tap) on any item — or a single press on a
-    /// leaf under `activationMode="singlePress"` — after the press's own
+    /// double click, a double tap) on any item, after the press's own
     /// events. Open a file here, not in `onSelectedChange`, which the
     /// arrows report row by row. Disabled items and a disabled tree never
     /// report it. `gpui-base` has none (`docs/dev/api-naming.md`).
     #[args(id)]
     Action(SharedString),
+    /// An enabled item's row was pressed (each press, after the selection
+    /// and the expansion it makes, before a double press's `onAction`):
+    /// its id and the clicks in a row, for an app that opens a file on a
+    /// single press (`clicks < 2`), as `DataTable`'s `onRowPress`. The
+    /// keys never report it.
+    #[args(event)]
+    ItemPress(TreeItemPress),
+}
+
+/// A press of an item's row (`onItemPress`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, JsObject)]
+#[non_exhaustive]
+pub struct TreeItemPress {
+    /// The item's id.
+    pub id: SharedString,
+    /// The presses in a row: 1 for a click or a tap, 2 for a double
+    /// press, 0 for a screen reader's activation (`PressEvent::clicks`).
+    pub clicks: u32,
 }
 
 /// The methods of a [`Tree`]'s ref.
@@ -988,25 +985,21 @@ pub fn Tree(props: TreeProps, cx: Scope<TreeEvent>) -> impl IntoElement {
 
     let desktop = is_desktop();
     let press = Rc::new(move |node: usize, clicks: u32| {
-        let (enabled, folder) = flat.with_untracked(|f| (f.0.enabled(node), f.0.folder(node)));
-        if props.disabled.get_untracked() || !enabled {
+        if props.disabled.get_untracked() {
             return;
         }
+        let Some(id) = flat.with_untracked(|f| f.0.id(node).filter(|_| f.0.enabled(node))) else {
+            return;
+        };
         select_node(node, false);
         set_open(node, !is_open(node));
         // The keys go on from the row pressed.
         if desktop && !focused.get_untracked() {
             root.focus();
         }
-        // In `SinglePress`, a leaf acts on the first press (`clicks <= 1`
-        // covers pointer clicks/taps and clickless assistive-tech presses)
-        // so a double press on it acts once; folders and `DoublePress` act
-        // on the second press of a double press (a triple one acts once).
-        let should_act = match props.activation_mode.get_untracked() {
-            TreeActivationMode::SinglePress if !folder => clicks <= 1,
-            TreeActivationMode::DoublePress | TreeActivationMode::SinglePress => clicks == 2,
-        };
-        if should_act {
+        cx.emit(TreeEvent::ItemPress(TreeItemPress { id, clicks }));
+        // The second press of a double press (a triple one acts once).
+        if clicks == 2 {
             act(node);
         }
     });

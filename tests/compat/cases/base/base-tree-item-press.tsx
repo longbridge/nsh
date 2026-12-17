@@ -1,6 +1,5 @@
-// `Tree`'s `activationMode="singlePress"`: a single tap on a leaf fires
-// `onAction` (including re-tapping an already-selected leaf), while folders
-// (including empty `expandable` folders) only expand or collapse on tap.
+// `Tree`'s `onItemPress`: each tap of an enabled row reports its id and
+// clicks, a tap on the selected row too, a folder's after its expansion.
 import { Text, View, signal } from "nsh";
 import { Tree, type TreeItem } from "nsh/base";
 
@@ -17,26 +16,25 @@ const files: TreeItem[] = [
 export default function App() {
   const expanded = signal<string[]>(["src"]);
   const selected = signal<string | null>(null);
-  const actions = signal<string[]>([]);
+  const presses = signal<string[]>([]);
 
   return (
     <View style={{ flex: 1, paddingTop: 60, gap: 4 }}>
       <Tree
-        testID="tree-activation"
+        testID="tree-item-press"
         accessibilityLabel="Files"
         items={files}
-        activationMode="singlePress"
         expanded={expanded()}
         selected={selected()}
         style={{ height: 160 }}
         itemClass="h-[20px]"
         onExpandedChange={({ expanded: next }) => expanded.set(next)}
         onSelectedChange={({ selected: next }) => selected.set(next)}
-        onAction={({ id }) => actions.set([...actions(), id])}
+        onItemPress={({ id, clicks }) => presses.set([...presses(), `${id}:${clicks}`])}
       />
       <Text>{`Selected: ${selected() ?? "none"}`}</Text>
       <Text>{`Expanded: ${expanded().join(",")}`}</Text>
-      <Text>{`Actions: ${actions().join(",") || "none"}`}</Text>
+      <Text>{`Presses: ${presses().join(",") || "none"}`}</Text>
     </View>
   );
 }

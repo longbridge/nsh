@@ -1114,17 +1114,17 @@ fn a_sheet_opened_from_tsx_focuses_its_first_control() {
 }
 
 #[test]
-fn tree_activation_mode_activates_leaves_on_single_press_from_tsx() {
+fn tree_item_press_reports_presses_with_their_clicks_from_tsx() {
     let run = TestRun {
         ui_sets: vec![nsh_base::registry()],
         compile: compiler(vec![nsh_base::registry()]),
         ..test_run(None)
     };
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/tree-activation-mode");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/tree-item-press");
     let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 3);
+    assert_eq!(results.len(), 2);
 }
 
 #[test]

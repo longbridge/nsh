@@ -135,7 +135,6 @@ chevron turns with a transition.
 | `defaultExpanded` | `.default_expanded(..)` | `string[]` | `[]` | The expanded items at first, while `expanded` is not set. |
 | `selected` | `.selected(..)` | `string \| null` | none | The selected item's id (controlled), `null` for none. |
 | `defaultSelected` | `.default_selected(..)` | `string` | none | The selected item at first, while `selected` is not set. |
-| `activationMode` | `.activation_mode(..)` | `"doublePress" \| "singlePress"` | `"doublePress"` | How a press activates a leaf item (`"doublePress"` activates any item on a double press; `"singlePress"` also activates a leaf on a single press, including when already selected, acting once per double press). |
 | `disabled` | `.disabled(..)` | `boolean` | `false` | A read-only tree: no presses or keys, no stop of the keyboard focus, `disabled:` on every row; it shows what `expanded` and `selected` say. |
 | `reveal` | `.reveal(..)` | `boolean` | `false` | Expanding and collapsing move the rows after the item to their new places with a spring, run natively. Off with reduced motion. |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | none | What screen readers call the tree ("Files"). |
@@ -154,7 +153,8 @@ chevron turns with a transition.
 | `onSelectedChange` | `.on_selected_change(..)` | `{ selected: string }` | The user selected another item (a press, the arrow keys, Home, End, typeahead). |
 | `onExpand` | `.on_expand(..)` | `{ id: string }` | The user expanded the item of `id`, after `onExpandedChange`. |
 | `onCollapse` | `.on_collapse(..)` | `{ id: string }` | The user collapsed the item of `id`, after `onExpandedChange`. |
-| `onAction` | `.on_action(..)` | `{ id: string }` | The user acted on the item of `id`: Return on a selected leaf (not a folder, including empty `expandable` folders), or a double click or double tap on any item — or a single press on a leaf under `activationMode="singlePress"` — after the press's own events. Disabled items and a disabled tree never report it. |
+| `onAction` | `.on_action(..)` | `{ id: string }` | The user acted on the item of `id`: Return on a selected leaf (not a folder, including empty `expandable` folders), or a double click or double tap on any item, after the press's own events. Disabled items and a disabled tree never report it. |
+| `onItemPress` | `.on_item_press(\|event: &TreeItemPress\| ..)` | `{ id: string, clicks: number }` | An enabled item's row was pressed: each press, after the selection and expansion it makes and before a double press's `onAction`. `clicks` is 1 for a click or tap, 2 for a double one, 0 for a screen reader's activation. The keys never report it. |
 
 The selection follows the arrow keys, so a file explorer opens a file in `onAction`, not in `onSelectedChange`:
 moving through the files previews them one by one, Return or a double click opens the one the user wants.
@@ -163,6 +163,18 @@ moving through the files previews them one by one, Return or a double click open
 <Tree
   items={files}
   onSelectedChange={({ selected }) => preview.set(selected)}
+  onAction={({ id }) => openFile(id)}
+/>
+```
+
+A sidebar that opens a file on a single press, as code editors do, opens it in `onItemPress` as well. `clicks` below 2
+covers a click, a tap and a screen reader's activation; a double press reports a press of 2 clicks and `onAction`, so
+opening a file that is already open should do nothing:
+
+```tsx
+<Tree
+  items={files}
+  onItemPress={({ id, clicks }) => clicks < 2 && isFile(id) && openFile(id)}
   onAction={({ id }) => openFile(id)}
 />
 ```

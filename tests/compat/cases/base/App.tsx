@@ -104,7 +104,7 @@ import BaseToggle from "./base-toggle";
 import BaseTitleBar from "./base-title-bar";
 import BaseToolbar from "./base-toolbar";
 import BaseTree from "./base-tree";
-import BaseTreeActivationMode from "./base-tree-activation-mode";
+import BaseTreeItemPress from "./base-tree-item-press";
 import BaseTreeSlots from "./base-tree-slots";
 import BaseToken from "./base-token";
 import BaseSetTheme from "./base-set-theme";
@@ -183,7 +183,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-title-bar": BaseTitleBar,
   "base-toolbar": BaseToolbar,
   "base-tree": BaseTree,
-  "base-tree-activation-mode": BaseTreeActivationMode,
+  "base-tree-item-press": BaseTreeItemPress,
   "base-tree-slots": BaseTreeSlots,
   "base-collapsible": BaseCollapsible,
   "base-color-picker": BaseColorPicker,
