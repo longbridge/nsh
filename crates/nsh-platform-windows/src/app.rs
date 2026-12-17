@@ -252,6 +252,13 @@ pub struct AppOptions {
     /// it (the development host's `--background`); the test agent's input
     /// goes to the window directly. False by default.
     pub background: bool,
+    /// Runs [`run_app`]'s app with nothing of it on the screen: its windows
+    /// and what the system opens for it (message boxes, menus, file dialogs)
+    /// are drawn and answer input as shown ones do, but DWM keeps them off
+    /// the screen, the taskbar and Alt+Tab. Implies [`Self::background`].
+    /// `nsh test --target windows --headless` sets it (the development
+    /// host's `--headless`). False by default.
+    pub headless: bool,
 }
 
 impl Default for AppOptions {
@@ -279,6 +286,7 @@ impl Default for AppOptions {
             login_item: false,
             host: nsh_engine::HostChannel::default(),
             background: false,
+            headless: false,
         }
     }
 }
@@ -803,8 +811,11 @@ fn wait_for_replaced_process() {
 /// [`run_app`] on the calling thread.
 fn run_on_this_thread(source: AppSource, options: AppOptions) -> std::process::ExitCode {
     STANDALONE.set(true);
-    if options.background {
+    if options.background || options.headless {
         crate::window::run_in_background();
+    }
+    if options.headless {
+        crate::headless::enable();
     }
     // SAFETY: process setup before any window exists: per-monitor DPI
     // (points stay sharp on every monitor) and an OLE apartment for the
@@ -1005,9 +1016,13 @@ pub fn debug_output(text: &str) {
     unsafe { OutputDebugStringW(&HSTRING::from(text)) };
 }
 
-/// Shows `message` in an error box (a windowed program has no console).
+/// Shows `message` in an error box (a windowed program has no console). A
+/// headless app only logs it: nobody would see the box it waits in.
 pub fn fatal_error(message: &str) {
     log::error!("{message}");
+    if crate::headless::is_enabled() {
+        return;
+    }
     // SAFETY: valid strings; no owner window.
     unsafe {
         MessageBoxW(

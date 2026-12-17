@@ -113,6 +113,11 @@ impl Drop for Stoppable {
     }
 }
 
+/// How many [`Stoppable`]s are live.
+pub(crate) fn stoppables() -> usize {
+    STOPPABLE.load(Ordering::SeqCst)
+}
+
 /// Whether a signal asked the command to stop ([`Stoppable`]).
 pub(crate) fn stop_requested() -> bool {
     STOP_SIGNAL.load(Ordering::SeqCst) != 0 || crate::dev_port::stop_requested()

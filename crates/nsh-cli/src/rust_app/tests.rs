@@ -2749,6 +2749,21 @@ fn the_web_runtime_gates_a_set_made_of_parts_part_by_part() {
     ] {
         assert!(lib.contains(&line), "no {line:?} in\n{lib}");
     }
+    // Which part registers each component, for Rust code that makes one
+    // only by name (#6538): a gate of its own, which `nsh package` keeps
+    // only when such a part is split off.
+    assert!(
+        lib.contains(&format!(
+            "{wasm}#[unsafe(no_mangle)]\n{wasm}pub extern \"C\" fn nsh_feature_app_parts() {{\n    \
+             nsh_platform_web::ui_set_parts_on_demand(&[\n        \
+             (\"Button\", \"nsh_ui_set_app_ui__button\"),\n        \
+             (\"DatePicker\", \"nsh_ui_set_app_ui__date_picker\"),\n        \
+             (\"Type\", \"nsh_ui_set_app_ui__type\"),\n    ]);\n}}\n"
+        )),
+        "{lib}"
+    );
+    let web = std::fs::read_to_string(app.workspace.join("web/Cargo.toml")).unwrap();
+    assert!(web.contains("features = [\"app-parts\"]"), "{web}");
     // The whole set's gate and function would link every part.
     assert!(!lib.contains("nsh_ui_set_app_ui,"), "{lib}");
     assert!(!lib.contains("set_app_ui()"), "{lib}");
@@ -2760,6 +2775,10 @@ fn the_web_runtime_gates_a_set_made_of_parts_part_by_part() {
     ui.write_web_lib(&ui.workspace, &described[..1]).unwrap();
     let lib = std::fs::read_to_string(ui.workspace.join("web/lib.rs")).unwrap();
     assert!(!lib.contains("fn set_app_"), "{lib}");
+    // No set made of parts: no table.
+    ui.write_web_lib(&ui.workspace, &described[1..]).unwrap();
+    let none = std::fs::read_to_string(ui.workspace.join("web/lib.rs")).unwrap();
+    assert!(!none.contains("nsh_feature_app_parts"), "{none}");
     assert!(!lib.contains("no_native_module"), "{lib}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -3863,7 +3882,68 @@ fn a_patched_crates_io_dependency_uses_the_patched_checkout() {
     let error = Nsh::of_with(std::slice::from_ref(&app_crate), &"0".repeat(40))
         .unwrap_err()
         .to_string();
-    assert!(error.contains(rev.as_str()), "{error}");
+    // The message names the pinned revision by its short hash.
+    assert!(error.contains(&rev[..7]), "{error}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unresolved_git_dependencies_do_not_count_as_crates_io() {
+    let dir = std::env::temp_dir().join(format!("nsh-rust-git-unresolved-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let repo = dir.join("repo");
+    write_crate(&repo.join("crates/nsh-core"), "nsh-core", "", "");
+    write_crate(&repo.join("crates/nsh-base"), "nsh-base", "", "");
+    std::fs::write(repo.join("Cargo.toml"), format!(
+        "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"3\"\n[workspace.package]\nversion = {:?}\n", super::VERSION
+    )).unwrap();
+    for args in [
+        vec!["init"],
+        vec!["add", "."],
+        vec![
+            "-c",
+            "user.name=NSH test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "fixture",
+        ],
+    ] {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let repo_path = dunce::canonicalize(&repo).unwrap();
+    let url = format!(
+        "{}{}",
+        if cfg!(windows) { "file:///" } else { "file://" },
+        repo_path.to_string_lossy().replace('\\', "/")
+    );
+    let native = dir.join("app/native");
+    // nsh-base is optional with no feature enabling it, and gated to a
+    // target that is never built: Cargo resolves neither.
+    write_crate(
+        &native,
+        "gated-app",
+        "",
+        &format!(
+            "nsh-core = {{ git = {url:?} }}\n\n[target.'cfg(target_os = \"none\")'.dependencies]\nnsh-base = {{ git = {url:?}, optional = true }}\n"
+        ),
+    );
+    let app_crate = AppCrate::new("gated-app".into(), native);
+    let nsh = Nsh::resolve(std::slice::from_ref(&app_crate))
+        .expect("an unresolved Git dependency is not taken from crates.io");
+    assert!(matches!(nsh, Nsh::Git { .. }), "{nsh:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -3938,7 +4018,7 @@ fn git_dependencies_use_the_locked_checkout_and_patch_both_sources() {
     let built = "0".repeat(40);
     let error = Nsh::of_with(std::slice::from_ref(&app_crate), &built).unwrap_err();
     let message = error.to_string();
-    assert!(message.contains(resolved_rev), "{message}");
+    assert!(message.contains(&resolved_rev[..7]), "{message}");
     assert!(message.contains(&built), "{message}");
     assert!(matches!(
         Nsh::of_with(std::slice::from_ref(&app_crate), resolved_rev),
@@ -3974,6 +4054,72 @@ fn git_dependencies_use_the_locked_checkout_and_patch_both_sources() {
     let host = std::fs::read_to_string(app.workspace.join("ios-host/Cargo.toml")).unwrap();
     assert!(host.contains("nsh-ios-host = { path ="), "{host}");
     assert!(!host.contains("version = \"="), "{host}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_git_pin_mismatch_names_both_versions_and_the_change_that_fixes_it() {
+    let dir = std::env::temp_dir().join(format!("nsh-rust-git-mismatch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let pinned = "24aaed6cad66d4456cbaae5145694dd9c1aafae0";
+    let built = "138a434c038b0d7604eb8eaf82719aeb882629b2";
+    let version = super::VERSION;
+    // The checkout has a version: both sides are named by theirs (#6516),
+    // with the short revision, and the pin moves to this nsh's revision.
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace.package]\nversion = \"0.9.0\"\n",
+    )
+    .unwrap();
+    let message = super::check_checkout_on(&dir, Some(pinned), built, false)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        message,
+        format!(
+            "this app pins nsh 0.9.0 (24aaed6), but this nsh is {version} (138a434); \
+             to build it with this nsh, set its nsh Git dependencies in Cargo.toml to \
+             `rev = \"{built}\"`, or run it with nsh 0.9.0 (24aaed6)"
+        )
+    );
+    // A nightly says so.
+    let message = super::check_checkout_on(&dir, Some(pinned), built, true)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        message.contains(&format!("this nsh is {version} nightly (138a434)")),
+        "{message}"
+    );
+    // This nsh's revision unknown: versions alone are compared, and the
+    // pin moves to its version's release tag.
+    let message = super::check_checkout_on(&dir, Some(pinned), "unknown", false)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        message,
+        format!(
+            "this app pins nsh 0.9.0 (24aaed6), but this nsh is {version}; \
+             to build it with this nsh, set its nsh Git dependencies in Cargo.toml to \
+             `tag = \"v{version}\"`, or run it with nsh 0.9.0 (24aaed6)"
+        )
+    );
+    // A checkout with no version to read: the pinned side falls back to
+    // its short revision.
+    std::fs::remove_file(dir.join("Cargo.toml")).unwrap();
+    let message = super::check_checkout_on(&dir, Some(pinned), built, false)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        message,
+        format!(
+            "this app pins nsh at revision 24aaed6, but this nsh is {version} (138a434); \
+             to build it with this nsh, set its nsh Git dependencies in Cargo.toml to \
+             `rev = \"{built}\"`, or run it with nsh at revision 24aaed6"
+        )
+    );
+    // The same revision is no mismatch.
+    assert!(super::check_checkout_on(&dir, Some(built), built, false).is_ok());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

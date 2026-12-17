@@ -157,6 +157,8 @@ mod scroll_thumb_press;
 #[cfg(target_os = "macos")]
 mod scrollbar_pinning;
 #[cfg(target_os = "macos")]
+mod scrollbar_selection;
+#[cfg(target_os = "macos")]
 mod selection_autoscroll;
 #[cfg(target_os = "macos")]
 mod selection_keys;
@@ -174,6 +176,8 @@ mod text_clip;
 mod text_view_selection;
 #[cfg(target_os = "macos")]
 mod title_bar;
+#[cfg(target_os = "macos")]
+mod tooltip_hover;
 #[cfg(target_os = "macos")]
 mod transition_hover;
 #[cfg(target_os = "macos")]
@@ -228,6 +232,8 @@ fn main() {
                 window_escape::run();
             } else if std::env::var_os("NSH_TAP_FEEDBACK_CHECK_ONLY").is_some() {
                 tap_feedback::run();
+            } else if std::env::var_os("NSH_SCROLLBAR_SELECTION_CHECK_ONLY").is_some() {
+                scrollbar_selection::run();
             } else if std::env::var_os("NSH_TEXT_VIEW_SELECTION_CHECK_ONLY").is_some() {
                 text_view_selection::run();
             } else if std::env::var_os("NSH_APP_APPEARANCE_CASE").is_some() {
@@ -464,6 +470,8 @@ fn main() {
                 presenting::run();
             } else if std::env::var_os("NSH_UNBOUND_ANIMATION_CHECK_ONLY").is_some() {
                 unbound_animation::run();
+            } else if std::env::var_os("NSH_TOOLTIP_HOVER_CHECK_ONLY").is_some() {
+                tooltip_hover::run();
             } else {
                 quit_requests::run();
                 app_appearance::run();
@@ -527,6 +535,7 @@ fn main() {
                 scroll_thumb_press::run();
                 scroll_thumb_cursor::run();
                 scrollbar_pinning::run();
+                scrollbar_selection::run();
                 removed_focus::run();
                 blur_focus::run();
                 focus_selection::run();
@@ -549,6 +558,7 @@ fn main() {
                 #[cfg(feature = "dev")]
                 scroll_indicator_hold::run();
                 scroll_hover::run();
+                tooltip_hover::run();
                 transition_hover::run();
                 scroll_indicator_layout::run();
                 download_redirect::run();

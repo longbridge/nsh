@@ -85,39 +85,6 @@ fn from_pango(units: i32) -> f32 {
 unsafe extern "C" {
     fn hb_ot_metrics_get_position(font: *mut c_void, tag: u32, position: *mut i32) -> i32;
     fn hb_font_get_scale(font: *mut c_void, x: *mut i32, y: *mut i32);
-    fn hb_font_get_nominal_glyph(font: *mut c_void, unicode: u32, glyph: *mut u32) -> i32;
-    fn hb_font_get_glyph_extents(font: *mut c_void, glyph: u32, extents: *mut [i32; 4]) -> i32;
-}
-
-/// How far the ink of `g j p q y` in `font` at `size` points reaches below
-/// the baseline (0 when it has none of them, as an emoji font).
-fn latin_descender(font: &pango::Font, size: f32) -> f32 {
-    // SAFETY: as in `cap_and_x_height`.
-    let hb = unsafe { pango::ffi::pango_font_get_hb_font(font.to_glib_none().0) } as *mut c_void;
-    if hb.is_null() {
-        return 0.0;
-    }
-    let (mut sx, mut sy) = (0, 0);
-    // SAFETY: `hb` is a valid `hb_font_t`; both out pointers are locals.
-    unsafe { hb_font_get_scale(hb, &mut sx, &mut sy) };
-    if sy == 0 {
-        return 0.0;
-    }
-    let mut deepest = 0;
-    for c in ['g', 'j', 'p', 'q', 'y'] {
-        let mut glyph = 0;
-        // x bearing, y bearing (top, y-up), width, height (negative).
-        let mut extents = [0; 4];
-        // SAFETY: as above; the out pointers are locals.
-        let found = unsafe {
-            hb_font_get_nominal_glyph(hb, c as u32, &mut glyph) != 0
-                && hb_font_get_glyph_extents(hb, glyph, &mut extents) != 0
-        };
-        if found {
-            deepest = deepest.max(-(extents[1] + extents[3]));
-        }
-    }
-    deepest as f32 / sy as f32 * size
 }
 
 /// The cap height and x height (points) of `font` at `size` points, from
@@ -1064,16 +1031,13 @@ impl PangoTextEngine {
         let info = Arc::new(FontInfo {
             desc: desc.into(),
             size,
-            // Below the font's descenders (`TextDecoration::underline_top`).
-            underline: (
-                -nsh_core::TextDecoration::underline_top(
-                    Points(-from_pango(metrics.underline_position())),
-                    Points(from_pango(metrics.underline_thickness())),
-                    Points(latin_descender(font, size)),
-                )
-                .0,
-                from_pango(metrics.underline_thickness()),
-            ),
+            // Where the browser puts it (`TextDecoration::auto_underline`),
+            // its top y up from the baseline: descenders crossing the line
+            // are skipped where it is drawn (`decorate`).
+            underline: {
+                let (top, thickness) = nsh_core::TextDecoration::auto_underline(size, None);
+                (-top, thickness)
+            },
             strikethrough: (
                 from_pango(metrics.strikethrough_position()),
                 from_pango(metrics.strikethrough_thickness()),
@@ -2577,10 +2541,12 @@ pub(crate) fn selectable(state: &ViewState) -> bool {
 
 /// Draws a text view's text.
 /// How far below the bottom of its frame a text's underlines may reach
-/// (points; 0 without underlines): an underline is moved below the
-/// descenders, under the line's own descent, and its view widens the clip
-/// and damage of its content by this much, as a browser draws decorations
-/// outside the box (`overflow: hidden` still cuts them).
+/// (points; 0 without underlines), at most: a font's underline, an
+/// `underlineOffset` or a thick `decorationThickness` can pass the line's
+/// descent, and its view widens the clip and damage of its content by
+/// this much, as a browser draws decorations outside the box
+/// (`overflow: hidden` still cuts them). Counted from the baseline, more
+/// than it can pass the frame by.
 pub(crate) fn underline_overflow(state: &ViewState) -> f32 {
     let Some(drawn) = &state.text else { return 0.0 };
     let underlined = || {
@@ -2796,6 +2762,12 @@ fn build(
                     x,
                     width,
                     baseline,
+                    ink: Some(UnderInk {
+                        font: font.clone(),
+                        size: run.font.size,
+                        glyphs,
+                        x,
+                    }),
                 });
             }
             x += width;
@@ -2852,6 +2824,114 @@ struct DecorationPiece<'a> {
     x: f32,
     width: f32,
     baseline: f32,
+    /// The glyphs drawn over its underline, which a solid one skips.
+    ink: Option<UnderInk<'a>>,
+}
+
+/// Glyphs an underline runs under: a stretch of a run in `font` (the main
+/// thread's, as drawn), left to right from `x`.
+struct UnderInk<'a> {
+    font: pango::Font,
+    /// Em size (points), for the clearance.
+    size: f32,
+    glyphs: &'a [Glyph],
+    x: f32,
+}
+
+/// Font, glyph, band top and bottom (bits).
+type InkKey = (pango::Font, u32, u32, u32);
+
+thread_local! {
+    /// Where each glyph's ink crosses an underline band, from its origin:
+    /// outlines are only taken once per glyph, not every frame. Bounded:
+    /// animated font sizes make new fonts every frame.
+    static INK: RefCell<FxHashMap<InkKey, Option<(f32, f32)>>> =
+        RefCell::new(FxHashMap::default());
+    /// A context to take glyph outlines on (never drawn).
+    static OUTLINES: Option<pangocairo::cairo::Context> =
+        pangocairo::cairo::ImageSurface::create(pangocairo::cairo::Format::A8, 1, 1)
+            .ok()
+            .and_then(|surface| pangocairo::cairo::Context::new(&surface).ok());
+}
+
+impl UnderInk<'_> {
+    /// Where the glyphs' ink crosses a line `top` below the baseline and
+    /// `thickness` thick, widened by the clearance (`nsh_core::SkipInk`):
+    /// the gaps to leave in it, in no order.
+    fn gaps(&self, top: f32, thickness: f32) -> Vec<(f32, f32)> {
+        let band = nsh_core::SkipInk::band(top, thickness, self.size);
+        let mut gaps = Vec::new();
+        let mut pen = self.x;
+        for g in self.glyphs {
+            let origin = pen + from_pango(g.x_offset);
+            pen += from_pango(g.width);
+            if g.id & GLYPH_UNKNOWN_FLAG != 0 || g.id == GLYPH_EMPTY {
+                // Hex boxes and invisible characters: no descenders.
+                continue;
+            }
+            // CJK glyphs are drawn over (`SkipInk::draws_over`).
+            if nsh_core::SkipInk::draws_over(from_pango(g.width), self.size) {
+                continue;
+            }
+            let key = (
+                self.font.clone(),
+                g.id,
+                band.top.to_bits(),
+                band.bottom.to_bits(),
+            );
+            let span = INK.with_borrow_mut(|cache| {
+                if let Some(&span) = cache.get(&key) {
+                    return span;
+                }
+                if cache.len() >= 4096 {
+                    cache.clear();
+                }
+                let span = glyph_band(&self.font, g.id, &band);
+                cache.insert(key, span);
+                span
+            });
+            band.push(&mut gaps, span.map(|(l, r)| (origin + l, origin + r)));
+        }
+        gaps
+    }
+}
+
+/// The left and right edges (from its origin) of where `glyph`'s outline
+/// in `font` crosses `band`: cairo's outline, flattened to lines, each
+/// line's stretch inside the band (`SkipInk::segment`). A bitmap glyph
+/// (color emoji) has no outline and crosses nothing; a glyph's vertical
+/// offset (rare: marks) is not followed.
+fn glyph_band(font: &pango::Font, glyph: u32, band: &nsh_core::SkipInk) -> Option<(f32, f32)> {
+    use pangocairo::{cairo::PathSegment, prelude::PangoCairoFontExt};
+    let scaled = font.dynamic_cast_ref::<pangocairo::Font>()?.scaled_font()?;
+    OUTLINES.with(|cr| {
+        let cr = cr.as_ref()?;
+        cr.new_path();
+        cr.set_scaled_font(&scaled);
+        cr.glyph_path(&[pangocairo::cairo::Glyph::new(glyph.into(), 0.0, 0.0)]);
+        let path = cr.copy_path_flat().ok()?;
+        cr.new_path();
+        let mut span: Option<(f32, f32)> = None;
+        let (mut start, mut at) = ((0.0, 0.0), (0.0, 0.0));
+        for segment in path.iter() {
+            let to = match segment {
+                PathSegment::MoveTo((x, y)) => {
+                    start = (x as f32, y as f32);
+                    at = start;
+                    continue;
+                }
+                PathSegment::LineTo((x, y)) => (x as f32, y as f32),
+                PathSegment::ClosePath => start,
+                // Flattened paths have no curves.
+                PathSegment::CurveTo(..) => continue,
+            };
+            if let Some((l, r)) = band.segment(at.0, at.1, to.0, to.1) {
+                span = Some(span.map_or((l, r), |(a, b)| (a.min(l), b.max(r))));
+            }
+            at = to;
+        }
+        span
+    })
 }
 
 /// Draws the underline / strikethrough of `piece`, part of a line `extent`
@@ -2860,6 +2940,11 @@ struct DecorationPiece<'a> {
 /// Thicknesses, gaps and offsets are whole device pixels (at least one):
 /// a font's sub-pixel underline would otherwise blur the two lines of
 /// `double` into one, and dots and waves into a smudge.
+///
+/// A solid underline sits where the browser puts it and breaks where the
+/// ink of the glyphs drawn over it crosses it, as CoreText and browsers
+/// draw one (`text-decoration-skip-ink: auto`): the descenders of
+/// `g j p q y` stand in a gap instead of running through the line.
 fn decorate(snapshot: &gtk::Snapshot, piece: &DecorationPiece<'_>, extent: (f32, f32)) {
     let &DecorationPiece {
         style,
@@ -2877,13 +2962,21 @@ fn decorate(snapshot: &gtk::Snapshot, piece: &DecorationPiece<'_>, extent: (f32,
     let px = device_pixel();
     let pixels = |v: f32| (v / px).round().max(1.0) * px;
     let color = crate::decor::rgba(style.decoration_color.unwrap_or(style.color));
-    let line = |top: f32, thickness: f32| {
+    let line = |top: f32, thickness: f32, ink: Option<&UnderInk<'_>>| {
         let thickness = pixels(style.decoration_thickness.map_or(thickness, |t| t.0));
+        // The line's top below the baseline before rounding: the same on
+        // every line, so each glyph's ink is measured once.
+        let below = top - baseline;
         let top = (top / px).round() * px;
         let mid = top + thickness / 2.0;
         match style.decoration_style {
             DecorationStyle::Solid => {
-                snapshot.append_color(&color, &graphene::Rect::new(x, top, width, thickness));
+                let mut gaps = ink
+                    .map(|ink| ink.gaps(below, thickness))
+                    .unwrap_or_default();
+                for (l, r) in nsh_core::SkipInk::pieces(x, x + width, &mut gaps) {
+                    snapshot.append_color(&color, &graphene::Rect::new(l, top, r - l, thickness));
+                }
             }
             DecorationStyle::Double => {
                 // Two lines of the thickness, as far apart (as CSS),
@@ -2944,12 +3037,19 @@ fn decorate(snapshot: &gtk::Snapshot, piece: &DecorationPiece<'_>, extent: (f32,
     if d.underline {
         let top = match style.underline_offset {
             Some(offset) => baseline + offset.0,
-            None => baseline - underline.0,
+            // A thickness of its own moves the browser's position
+            // (`TextDecoration::auto_underline`).
+            None => match style.decoration_thickness {
+                Some(t) => {
+                    baseline + nsh_core::TextDecoration::auto_underline(font.size, Some(t.0)).0
+                }
+                None => baseline - underline.0,
+            },
         };
-        line(top, underline.1);
+        line(top, underline.1, piece.ink.as_ref());
     }
     if d.line_through {
-        line(baseline - font.strikethrough.0, font.strikethrough.1);
+        line(baseline - font.strikethrough.0, font.strikethrough.1, None);
     }
 }
 

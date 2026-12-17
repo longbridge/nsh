@@ -79,7 +79,8 @@ use windows::{
                     D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_PIXEL_FORMAT,
                 },
                 D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1, D2D1_INTERPOLATION_MODE_LINEAR,
-                ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Image,
+                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, ID2D1Bitmap1, ID2D1DeviceContext,
+                ID2D1Image,
             },
             Direct3D11::{
                 ID3D11Device1, ID3D11Device5, ID3D11DeviceContext4, ID3D11Fence, ID3D11Texture2D,
@@ -348,7 +349,7 @@ impl ShaderState {
                         log::debug!(
                             "shader: cannot open a shared frame ({e}); reading frames back"
                         );
-                        UNSHARED.with(|u| u.borrow_mut().push((self.surface.clone(), id)));
+                        queue_unshared(&self.surface, id);
                         // The switch happens before the next frame: ask for it.
                         if let Some(surface) = self.surface.upgrade() {
                             surface.invalidate();
@@ -459,6 +460,17 @@ thread_local! {
     /// Shader views whose animated uniforms changed while they were not
     /// rendering ([`set_args`]).
     static PENDING: RefCell<Vec<NshView>> = RefCell::default();
+}
+
+fn queue_unshared(surface: &Weak<Surface>, id: NodeId) {
+    UNSHARED.with(|u| {
+        let mut u = u.borrow_mut();
+        if !u.iter().any(|(existing_surface, existing_id)| {
+            *existing_id == id && existing_surface.ptr_eq(surface)
+        }) {
+            u.push((surface.clone(), id));
+        }
+    });
 }
 
 pub(crate) fn clear_thread_cache() {
@@ -1076,8 +1088,55 @@ pub(crate) fn reveal() {
     }
 }
 
+/// The destination rect of a `px` bitmap in window DIPs, with its left and
+/// top on whole device pixels, when the view draws under a pure translation
+/// at the bitmap's own device-pixel size (`None` otherwise).
+fn snapped_bitmap_rect(
+    t: Matrix3x2,
+    frame: Size<Points>,
+    o: f32,
+    scale: f32,
+    px: (u32, u32),
+) -> Option<D2D_RECT_F> {
+    let pure_translation = (t.M11 - 1.0).abs() < 1e-4
+        && t.M12.abs() < 1e-4
+        && t.M21.abs() < 1e-4
+        && (t.M22 - 1.0).abs() < 1e-4;
+    if !pure_translation || scale <= 0.0 || pixels_of(frame, o, scale) != Some(px) {
+        return None;
+    }
+    let left = ((t.M31 - o) * scale).round() / scale;
+    let top = ((t.M32 - o) * scale).round() / scale;
+    Some(rect_f(left, top, px.0 as f32 / scale, px.1 as f32 / scale))
+}
+
 /// Draws `bitmap` over the box of `frame` and `o` points around it.
+///
+/// A bitmap of exactly the destination's device pixels, drawn under a pure
+/// translation, is placed on whole device pixels with
+/// `NEAREST_NEIGHBOR`, so captured glyphs and crisp edges are not resampled
+/// by the bilinear filter at fractional positions.
 pub(crate) fn draw_bitmap(cx: &DrawCx<'_>, bitmap: &ID2D1Bitmap1, frame: Size<Points>, o: f32) {
+    let t = cx.transform.to_3x2();
+    // SAFETY: a COM query on the live bitmap.
+    let px = unsafe { bitmap.GetPixelSize() };
+    if let Some(dst) = snapped_bitmap_rect(t, frame, o, cx.scale, (px.width, px.height)) {
+        // SAFETY: COM calls on the live context and bitmap; the transform
+        // is put back.
+        unsafe {
+            cx.dc.SetTransform(&Matrix3x2::identity());
+            cx.dc.DrawBitmap(
+                bitmap,
+                Some(&dst),
+                1.0,
+                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                None,
+                None,
+            );
+            cx.dc.SetTransform(&t);
+        }
+        return;
+    }
     let (w, h) = (frame.width.0 + 2.0 * o, frame.height.0 + 2.0 * o);
     // SAFETY: a COM call on the live context with a bitmap of its device.
     unsafe {
@@ -2703,5 +2762,122 @@ mod tests {
             nsh_engine::shader::SizeChange::Unchanged,
             "shader::frame must keep sizing at window 7's scale ({target_scale})"
         );
+    }
+
+    #[test]
+    fn unshared_shader_in_app_window_switches_to_readback_on_window_frame() {
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let hwnd9 = crate::app_window::tests::open_test_window(surface, 9, None);
+        // SAFETY: show our test window without stealing focus.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                hwnd9,
+                windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE,
+            );
+        }
+        let id: NodeId = 90;
+        {
+            let mut m = surface.mounter.borrow_mut();
+            for item in [
+                nsh_core::MountItem::Create {
+                    id,
+                    kind: ViewKind::View,
+                },
+                nsh_core::MountItem::Insert {
+                    parent: 9,
+                    child: id,
+                    before: None,
+                },
+                nsh_core::MountItem::Frame {
+                    id,
+                    frame: crate::geom::rect(10.0, 10.0, 40.0, 30.0),
+                },
+            ] {
+                m.apply(surface, &item);
+            }
+        }
+        let view = surface.view(id).expect("mounted shader view");
+        set(surface, &view, Some(layer(ShaderRole::Transition)));
+        {
+            let mut s = view.state_mut();
+            let shader = s.shader.as_mut().expect("the view's shader state");
+            let shown = shader.view.frame().serial;
+            shader.start = Some((shown + 1, Pixels::default()));
+            assert!(!shader.starting());
+        }
+
+        UNSHARED.with(|u| u.borrow_mut().push((Rc::downgrade(surface), id)));
+        crate::app_window::tests::paint_test_window(surface, 9, (120, 80));
+
+        let switched = view
+            .state()
+            .shader
+            .as_ref()
+            .is_some_and(ShaderState::starting);
+        UNSHARED.with(|u| u.borrow_mut().clear());
+        crate::app_window::close_all(surface);
+        // SAFETY: destroying the test app host window.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd());
+        }
+
+        assert!(
+            switched,
+            "window_frame must reveal an unshared shader view into read-back without a resize"
+        );
+    }
+
+    #[test]
+    fn snapped_bitmap_rect_aligns_translations_and_skips_scaled_bitmaps() {
+        let frame = size(Points(134.37), Points(18.0));
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            let px = pixels_of(frame, 0.0, scale).expect("pixels");
+            let t = Matrix3x2::translation(41.5, 101.5);
+            let dst = snapped_bitmap_rect(t, frame, 0.0, scale, px).expect("snapped");
+            for edge in [dst.left * scale, dst.top * scale] {
+                assert!(
+                    (edge - edge.round()).abs() < 1e-4,
+                    "left and top land on whole device pixels at scale {scale}: {dst:?}"
+                );
+            }
+            assert!(
+                ((dst.right - dst.left) * scale - px.0 as f32).abs() < 1e-4,
+                "width matches the bitmap's pixel width at scale {scale}: {dst:?}"
+            );
+            assert!(
+                ((dst.bottom - dst.top) * scale - px.1 as f32).abs() < 1e-4,
+                "height matches the bitmap's pixel height at scale {scale}: {dst:?}"
+            );
+        }
+        // A bitmap of other pixel dimensions and a transformed view stay on
+        // the linear path.
+        let t = Matrix3x2::translation(10.0, 20.0);
+        assert!(snapped_bitmap_rect(t, frame, 0.0, 1.5, (100, 13)).is_none());
+        let scaled = Matrix3x2 {
+            M11: 1.2,
+            M12: 0.0,
+            M21: 0.0,
+            M22: 1.2,
+            M31: 10.0,
+            M32: 20.0,
+        };
+        let px = pixels_of(frame, 0.0, 1.5).expect("pixels");
+        assert!(snapped_bitmap_rect(scaled, frame, 0.0, 1.5, px).is_none());
+        // A fractional translation is snapped, not moved to the next pixel.
+        let fractional = Matrix3x2::translation(10.3, 20.6);
+        let dst = snapped_bitmap_rect(
+            fractional,
+            frame,
+            0.0,
+            2.0,
+            pixels_of(frame, 0.0, 2.0).unwrap(),
+        )
+        .expect("snapped");
+        assert!((dst.left * 2.0 - 21.0).abs() < 1e-3, "{dst:?}");
+        assert!((dst.top * 2.0 - 41.0).abs() < 1e-3, "{dst:?}");
     }
 }

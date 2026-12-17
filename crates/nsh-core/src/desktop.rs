@@ -1087,7 +1087,12 @@ impl MenuItem {
                     if !out.is_empty() && !matches!(out.last(), Some(MenuItem::Separator)) {
                         out.push(MenuItem::Separator);
                     }
-                    let expanded = Self::with_inline_expanded(items);
+                    // A separator leading the section would double the one
+                    // pushed above, or lead the menu.
+                    let expanded: Vec<MenuItem> = Self::with_inline_expanded(items)
+                        .into_iter()
+                        .skip_while(|item| matches!(item, MenuItem::Separator))
+                        .collect();
                     if *enabled {
                         out.extend(expanded);
                     } else {
@@ -2286,6 +2291,49 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["A", "—", "B", "—", "C"]
         );
+    }
+
+    #[test]
+    fn an_inline_section_with_leading_separators_does_not_double_them() {
+        let action = |label: &str| {
+            MenuItem::Action(MenuAction {
+                id: 1,
+                label: label.into(),
+                shortcut: None,
+                enabled: true,
+                checked: None,
+                role: None,
+                when: When::Always,
+                icon: None,
+                symbol: None,
+                destructive: false,
+                subtitle: None,
+            })
+        };
+        let section = |items: Vec<MenuItem>| MenuItem::Submenu {
+            label: "Group".into(),
+            enabled: true,
+            items,
+            icon: None,
+            symbol: None,
+            inline: true,
+        };
+        let outline = |items: &[MenuItem]| {
+            MenuItem::with_inline_expanded(items)
+                .iter()
+                .map(|i| match i {
+                    MenuItem::Separator => "—",
+                    MenuItem::Action(a) => a.label.as_str(),
+                    _ => "?",
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let body = || vec![MenuItem::Separator, action("B")];
+        // After an item: one separator, not two.
+        assert_eq!(outline(&[action("A"), section(body())]), "A,—,B");
+        // First in the menu: no separator leads it.
+        assert_eq!(outline(&[section(body()), action("C")]), "B,—,C");
     }
 
     #[test]

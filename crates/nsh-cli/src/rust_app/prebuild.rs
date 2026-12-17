@@ -82,7 +82,7 @@ pub(super) const DESCRIBE_LOCK: &str = ".describe.lock";
 
 /// Opens `path` (created when missing) and waits until this process holds
 /// it alone; released when the returned file is dropped.
-pub(super) fn lock_file(path: &Path) -> anyhow::Result<fs::File> {
+pub(crate) fn lock_file(path: &Path) -> anyhow::Result<fs::File> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
