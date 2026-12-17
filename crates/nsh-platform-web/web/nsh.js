@@ -4299,9 +4299,11 @@ class Player {
     // (`setTransientTransform`) is not overridden.
     if (!ms || !keyframes || !el.animate || el._transientTransform) return;
     const a = el.animate(keyframes, { duration: ms, fill: "none" });
-    // Aligned with the frame the samples start at, not the next one.
-    const t = document.timeline?.currentTime;
-    if (t != null && start > 0) a.startTime = Math.min(start, t);
+    // Aligned with the frame the samples start at, not the next one. When a
+    // task held the frame, `start` can be later than the timeline's time;
+    // starting there keeps the animation in step with the graph (the inline
+    // values show until then) instead of running ahead of it (#6419).
+    if (start > 0) a.startTime = start;
     a.onfinish = () => {
       if (el._handoff === a) el._handoff = null;
       a.cancel();
