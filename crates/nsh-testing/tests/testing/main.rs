@@ -14,7 +14,11 @@ fn test_run(filter: Option<&str>) -> TestRun {
         ui_sets: Vec::new(),
         compile: compiler(Vec::new()),
         work_dir: std::env::temp_dir().join(format!("nsh-testing-{}", std::process::id())),
-        filter: filter.map(str::to_owned),
+        filters: filter.into_iter().map(str::to_owned).collect(),
+        only_tests: None,
+        bail: None,
+        failures: None,
+        retry: 0,
         trace: None,
         host: None,
         target: None,
@@ -1111,4 +1115,193 @@ fn a_sheet_opened_from_tsx_focuses_its_first_control() {
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
     assert_eq!(results.len(), 12);
+}
+
+#[test]
+fn retry_reruns_hooks_opens_fresh_app_and_records_flaky_pass() {
+    let dir = std::env::temp_dir().join(format!("nsh-testing-retry-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("nsh.json"), "{}").unwrap();
+    std::fs::write(
+        dir.join("App.tsx"),
+        r#"import { mount, signal, Text, View } from "nsh";
+mount(() => {
+  const count = signal(0);
+  return (
+    <View>
+      <Text>{`Count: ${count()}`}</Text>
+      <View onPress={() => count.set(count() + 1)}>
+        <Text>Inc</Text>
+      </View>
+    </View>
+  );
+});
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("App.test.tsx"),
+        r#"import { afterEach, beforeEach, describe, expect, open, test } from "nsh/test";
+
+describe("retry isolation", () => {
+  let beforeCount = 0;
+  let afterCount = 0;
+  let flakyRuns = 0;
+
+  beforeEach(() => {
+    beforeCount += 1;
+  });
+
+  afterEach(() => {
+    afterCount += 1;
+  });
+
+  test("flaky passes on second attempt with fresh app and hooks", async () => {
+    flakyRuns += 1;
+    const app = await open("./App.tsx");
+    // Fresh app instance on every attempt: never sees the previous attempt's press.
+    expect(await app.texts()).toContain("Count: 0");
+    await app.press("Inc");
+    expect(await app.texts()).toContain("Count: 1");
+    if (flakyRuns === 1) {
+      expect(beforeCount).toBe(1);
+      expect(afterCount).toBe(0);
+      throw new Error("transient failure on attempt 1");
+    }
+    // Attempt 2 ran after attempt 1's afterEach and its own beforeEach.
+    expect(beforeCount).toBe(2);
+    expect(afterCount).toBe(1);
+  });
+
+  test("always fails exhausts retries", async () => {
+    throw new Error("permanent failure");
+  });
+
+  test("normal pass runs once", async () => {
+    expect(1 + 1).toBe(2);
+  });
+});
+"#,
+    )
+    .unwrap();
+
+    let run = TestRun {
+        work_dir: dir.join(".nsh/test"),
+        retry: 2,
+        ..test_run(None)
+    };
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(results.len(), 3, "{results:#?}");
+    assert_eq!(results[0].status, nsh_testing::TestStatus::Passed);
+    assert_eq!(results[0].attempts, 2);
+    assert!(results[0].failure.is_none());
+
+    assert_eq!(results[1].status, nsh_testing::TestStatus::Failed);
+    assert_eq!(results[1].attempts, 3);
+    assert!(
+        results[1]
+            .failure
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("permanent failure")
+    );
+
+    assert_eq!(results[2].status, nsh_testing::TestStatus::Passed);
+    assert_eq!(results[2].attempts, 1);
+}
+
+#[test]
+fn bail_stops_remaining_tests_within_file_and_runs_after_all() {
+    let dir = std::env::temp_dir().join(format!("nsh-testing-bail-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("nsh.json"), "{}").unwrap();
+    std::fs::write(dir.join("App.tsx"), "export {};\n").unwrap();
+    std::fs::write(
+        dir.join("Bail.test.ts"),
+        r#"import { afterAll, beforeAll, describe, expect, test } from "nsh/test";
+
+describe("bail", () => {
+  let cleaned = false;
+  beforeAll(() => {
+    cleaned = false;
+  });
+  afterAll(() => {
+    cleaned = true;
+    if (!cleaned) throw new Error("unreachable");
+  });
+
+  test("first passes", () => {
+    expect(1).toBe(1);
+  });
+  test("second fails", () => {
+    throw new Error("fail 1");
+  });
+  test("third fails", () => {
+    throw new Error("fail 2");
+  });
+  test("fourth never runs", () => {
+    expect(true).toBe(true);
+  });
+});
+"#,
+    )
+    .unwrap();
+
+    let run1 = TestRun {
+        work_dir: dir.join(".nsh/test"),
+        bail: Some(1),
+        ..test_run(None)
+    };
+    let r1 = run_file(&run1, &dir.join("Bail.test.ts"), &mut |_| {}).unwrap();
+    assert_eq!(
+        r1.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+        ["bail › first passes", "bail › second fails"]
+    );
+
+    let run2 = TestRun {
+        work_dir: dir.join(".nsh/test"),
+        bail: Some(2),
+        ..test_run(None)
+    };
+    let r2 = run_file(&run2, &dir.join("Bail.test.ts"), &mut |_| {}).unwrap();
+    assert_eq!(
+        r2.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+        [
+            "bail › first passes",
+            "bail › second fails",
+            "bail › third fails"
+        ]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn filters_support_repeatable_regex_and_exact_only_tests() {
+    let run = TestRun {
+        filters: vec!["^adds".into(), "/offline/i".into()],
+        ..test_run(None)
+    };
+    let results = run_file(&run, &todo().join("App.test.tsx"), &mut |_| {}).unwrap();
+    assert_eq!(
+        results.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+        ["adds a todo", "is offline without the network"]
+    );
+
+    let only_run = TestRun {
+        only_tests: Some(vec!["adds a todo".into()]),
+        ..test_run(None)
+    };
+    let only_results = run_file(&only_run, &todo().join("App.test.tsx"), &mut |_| {}).unwrap();
+    assert_eq!(
+        only_results
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect::<Vec<_>>(),
+        ["adds a todo"]
+    );
 }

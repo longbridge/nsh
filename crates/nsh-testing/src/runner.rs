@@ -12,10 +12,14 @@
 //! input.
 
 use std::{
+    collections::HashMap,
     io::{BufRead as _, Write as _},
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use nsh_core::element::{Registry, Root};
@@ -26,7 +30,7 @@ use crate::run::{Built, Entry, TestResult, TestRun, run_file};
 
 /// The version of the [`TestRequest`], [`RunnerMessage`] and [`Reply`]
 /// formats: `nsh` and the runner it built speak the same.
-pub const PROTOCOL: u32 = 5;
+pub const PROTOCOL: u32 = 6;
 
 /// What `nsh` asks of a runner: the test files to run and how.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -40,8 +44,21 @@ pub struct TestRequest {
     pub files: Vec<PathBuf>,
     /// Where the entries made for test files go ([`TestRun::work_dir`]).
     pub work_dir: PathBuf,
-    /// Runs only the tests whose name contains this.
-    pub filter: Option<String>,
+    /// Runs only the tests whose name matches any of these filter patterns
+    /// (regex or substring; empty runs all).
+    #[serde(default)]
+    pub filters: Vec<String>,
+    /// Per-file exact test name allowlist (`--only-failed`): when a file is
+    /// present with a non-empty list, only those test names run.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub only_tests: HashMap<PathBuf, Vec<String>>,
+    /// Stop running remaining tests and files once this many failures have
+    /// occurred (`--bail`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bail: Option<usize>,
+    /// Retry failed tests up to this many additional times (`--retry`).
+    #[serde(default)]
+    pub retry: u32,
     /// Prints the batches of the apps the tests open (`--trace`).
     pub trace: bool,
     /// Forwards debug lines (`nsh -v`).
@@ -275,11 +292,16 @@ pub fn runner(ui_sets: Vec<Registry>, root: Option<fn() -> Root>) -> ExitCode {
             Reply::Failed { message } => Err(message),
         }
     };
-    let run = TestRun {
+    let failures = Arc::new(AtomicUsize::new(0));
+    let base_run = TestRun {
         ui_sets,
         compile: Arc::new(compile),
         work_dir: request.work_dir,
-        filter: request.filter,
+        filters: request.filters,
+        only_tests: None,
+        bail: request.bail,
+        failures: Some(failures.clone()),
+        retry: request.retry,
         trace: request
             .trace
             .then(|| Arc::new(Mutex::new(Box::new(std::io::stdout()) as _))),
@@ -290,6 +312,18 @@ pub fn runner(ui_sets: Vec<Registry>, root: Option<fn() -> Root>) -> ExitCode {
         page_host: request.page_host,
     };
     for file in &request.files {
+        if request
+            .bail
+            .is_some_and(|limit| failures.load(Ordering::Acquire) >= limit)
+        {
+            break;
+        }
+        let mut run = base_run.clone();
+        run.only_tests = request
+            .only_tests
+            .get(file)
+            .filter(|names| !names.is_empty())
+            .cloned();
         let mut report = |result: &TestResult| {
             send(&RunnerMessage::Result {
                 file: file.clone(),
@@ -297,6 +331,7 @@ pub fn runner(ui_sets: Vec<Registry>, root: Option<fn() -> Root>) -> ExitCode {
             });
         };
         if let Err(message) = run_file(&run, file, &mut report) {
+            failures.fetch_add(1, Ordering::AcqRel);
             send(&RunnerMessage::Failed {
                 file: file.clone(),
                 message,
@@ -336,6 +371,7 @@ mod tests {
                         stack: Some("    at <anonymous> (App.test.tsx:3:5)".into()),
                         screen: Some(vec!["1".into()]),
                     }),
+                    attempts: 2,
                 },
             },
         ] {
@@ -402,12 +438,17 @@ mod tests {
             assert_eq!(RunnerMessage::parse(&line), Some(message));
         }
 
+        let mut only_tests = HashMap::new();
+        only_tests.insert(PathBuf::from("App.test.tsx"), vec!["adds".into()]);
         let req = TestRequest {
             protocol: PROTOCOL,
             bytecode_version: "test".into(),
             files: vec![PathBuf::from("App.test.tsx")],
             work_dir: PathBuf::from(".nsh/test"),
-            filter: None,
+            filters: vec!["^adds$".into(), "offline".into()],
+            only_tests,
+            bail: Some(2),
+            retry: 1,
             trace: false,
             verbose: false,
             page_host: None,
@@ -444,6 +485,7 @@ mod tests {
                 elapsed: Duration::from_millis(12),
                 status: crate::TestStatus::Passed,
                 failure: None,
+                attempts: 1,
             },
         };
 
