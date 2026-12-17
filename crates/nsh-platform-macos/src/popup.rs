@@ -114,6 +114,9 @@ pub(crate) fn sync(surface: &Surface) {
             && shows_beyond(&popup.view);
         if keep {
             place(&popup);
+            if NSEvent::pressedMouseButtons() == 0 {
+                sync_pointer(&popup, NSEvent::mouseLocation());
+            }
         } else {
             close(&popup);
             adoption_changed = true;
@@ -291,6 +294,7 @@ fn open(surface: &Surface, root: &NshView, owner: &NSWindow, view: &NshView) {
     OPEN.with_borrow_mut(|o| o.push(popup.clone()));
     REFOCUSING.set(focused.is_some());
     place(&popup);
+    sync_pointer(&popup, NSEvent::mouseLocation());
     // A child window stays above its parent and moves with it.
     // SAFETY: both windows are AppKit's, alive while this runs.
     unsafe {
@@ -554,6 +558,16 @@ pub(crate) fn panel_is_key(window: &NSWindow) -> bool {
     })
 }
 
+/// Whether one of `window`'s overlay panels is key or is taking key focus via
+/// [`make_first_responder`] (where AppKit resigns `window` before marking the
+/// panel key).
+pub(crate) fn panel_owns_key(window: &NSWindow) -> bool {
+    OPEN.with_borrow(|o| {
+        o.iter()
+            .any(|p| &*p.owner == window && (p.panel.isKeyWindow() || p.focused.get()))
+    })
+}
+
 /// The panel `panel` became the key window or stopped being it: its
 /// window's state (`focused`) follows.
 fn key_changed(panel: &NSWindow) {
@@ -710,6 +724,16 @@ fn is_press(e: &NSEvent) -> bool {
     )
 }
 
+/// Keeps `popup`'s panel click-through everywhere its overlay cannot take the
+/// pointer (its shadow/motion margin, or the entire panel for a
+/// `pointerEvents: none` overlay such as a `Tooltip`).
+fn sync_pointer(popup: &Popup, at: NSPoint) {
+    let takes = takes_pointer(popup, at);
+    if popup.panel.ignoresMouseEvents() == takes {
+        popup.panel.setIgnoresMouseEvents(!takes);
+    }
+}
+
 /// Each panel takes the pointer only over its overlay's frame. Not while a
 /// button is held: the press stays with the window it went to.
 fn follow() {
@@ -719,16 +743,18 @@ fn follow() {
     let at = NSEvent::mouseLocation();
     let open: Vec<Rc<Popup>> = OPEN.with_borrow(|o| o.clone());
     for popup in open {
-        let takes = takes_pointer(&popup, at);
-        if popup.panel.ignoresMouseEvents() == takes {
-            popup.panel.setIgnoresMouseEvents(!takes);
-        }
+        sync_pointer(&popup, at);
     }
 }
 
 /// Whether `popup`'s panel takes the pointer at `at` (screen points): over
-/// its overlay's frame, not only its shadow.
+/// its overlay's frame, not only its shadow, and only while the overlay can
+/// receive pointer events (never for `pointerEvents: none` overlays such as
+/// tooltips).
 fn takes_pointer(popup: &Popup, at: NSPoint) -> bool {
+    if !popup.view.can_target() {
+        return false;
+    }
     let p = popup
         .host
         .convertPoint_fromView(popup.panel.convertPointFromScreen(at), None);
@@ -959,8 +985,12 @@ define_class!(
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, event: &NSEvent) {
             // Over the window again, or elsewhere: the window's own
-            // tracking tells which.
-            self.forward(sel!(mouseExited:), event);
+            // tracking tells which. Click-through overlays (`pointerEvents: none`,
+            // such as tooltips) never take the pointer from the root, so AppKit's
+            // tracking-area exit must not clear the root's hover.
+            if self.can_target_overlay() {
+                self.forward(sel!(mouseExited:), event);
+            }
         }
 
         #[unsafe(method(cursorUpdate:))]
@@ -1046,6 +1076,15 @@ impl PopupHost {
     /// tracking area still gets events then.
     fn passes_pointer(&self) -> bool {
         self.window().is_some_and(|w| w.ignoresMouseEvents())
+    }
+
+    /// Whether this host's overlay can receive pointer events (`false` for
+    /// click-through overlays such as tooltips).
+    fn can_target_overlay(&self) -> bool {
+        OPEN.with_borrow(|o| {
+            o.iter()
+                .any(|p| std::ptr::eq(&*p.host, self) && p.view.can_target())
+        })
     }
 
     /// What takes a press at `point` (in the panel's frame view): a hosted
