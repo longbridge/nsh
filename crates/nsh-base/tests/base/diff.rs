@@ -2303,13 +2303,13 @@ fn deliver(
 /// the patch of one view between the 100-line and the 3000-line one 20
 /// times. Each press prints its time to the last commit, the first
 /// commit's time, the work its commits did (`WorkCounts`) and each
-/// commit's phases (`CommitPhases`).
+/// commit's phases (`CommitPhases`). Each direction's median prints last.
 #[test]
 #[ignore = "a benchmark; run it in release with --ignored --nocapture"]
 fn bench_diff_open_and_switch() {
     let ms = |d: Duration| d.as_secs_f64() * 1e3;
     for (mode, presses) in [
-        (BenchMode::Open, 30),
+        (BenchMode::Open, 30usize),
         (BenchMode::Switch, 20),
         (BenchMode::Tiny, 20),
         (BenchMode::Files, 20),
@@ -2353,26 +2353,29 @@ fn bench_diff_open_and_switch() {
                 nsh_core::EventKind::Press,
                 &nsh_core::EventPayload::None
             ));
-            let first = pump_timed(&mut core, &mut phases);
+            let (first_time, first) = pump_timed(&mut core, &mut phases)
+                .expect("the press's first commit sent no mount items");
             pump_frames(&mut core, &mut phases);
             let wall = start.elapsed();
             let work = core.work_counts().since(before);
-            let to = if press % 2 == 0 { "to big" } else { "to small" };
+            let to = if press.is_multiple_of(2) {
+                "to big"
+            } else {
+                "to small"
+            };
             println!(
                 "{press:>3} {to:<9} {:>9.3} | {:>8.3} | {:>3} | {:>6} | {:>6} | {:>6}",
                 ms(wall),
-                first.map_or(0.0, |(time, _)| ms(time)),
+                ms(first_time),
                 work.commits,
                 work.mount_items,
                 work.layouts,
                 work.text_measures,
             );
-            if let Some((_, first)) = first {
-                println!(
-                    "      first commit: mount items {} layouts {} | open total: mount items {} layouts {}",
-                    first.mount_items, first.layouts, work.mount_items, work.layouts,
-                );
-            }
+            println!(
+                "      first commit: mount items {} layouts {} | open total: mount items {} layouts {}",
+                first.mount_items, first.layouts, work.mount_items, work.layouts,
+            );
             for (j, p) in phases.iter().enumerate() {
                 println!(
                     "      commit {j}: apply {:.3} components {:.3} flush {:.3} layout {:.3} cull {:.3} lists {:.3} text {:.3} commands {:.3} mount {:.3}",
@@ -2387,7 +2390,7 @@ fn bench_diff_open_and_switch() {
                     ms(p.mount),
                 );
             }
-            if mode != BenchMode::Open || press % 2 == 0 {
+            if press.is_multiple_of(2) {
                 to_big.push(wall);
             } else {
                 to_small.push(wall);
@@ -2398,13 +2401,9 @@ fn bench_diff_open_and_switch() {
             v.get(v.len() / 2).map_or(0.0, |d| ms(*d))
         };
         println!(
-            "median ms: {name} {:.3}{}",
+            "median ms: {name} to big {:.3} | to small {:.3}",
             median(to_big),
-            if mode == BenchMode::Open {
-                format!(" | back to small {:.3}", median(to_small))
-            } else {
-                String::new()
-            },
+            median(to_small),
         );
     }
 }
