@@ -449,12 +449,10 @@ const KEYFRAMES = `
    the first one shows at once. */
 @starting-style { .nsh-bar.nsh-faded > div { opacity: 0; } }
 .nsh-dark .nsh-bar > div { background: rgba(255,255,255,.55); }
-/* Underlines unbroken, as the native backends draw them (skipping
-   descenders left a link's "gp" without one), and clear of the text: a
-   browser's auto position touches the baseline. A run's own
-   textUnderlineOffset (its style class) replaces the offset. */
-.nsh-run { position: absolute; white-space: pre; text-decoration-skip-ink: none;
-  text-underline-offset: 0.2em; }
+/* Underlines take the browser's own position and skip the descenders
+   they cross (text-decoration-skip-ink: auto), as the native backends draw
+   them. A run's own textUnderlineOffset (its style class) sets the offset. */
+.nsh-run { position: absolute; white-space: pre; }
 .nsh-run.nsh-rtl { direction: rtl; unicode-bidi: bidi-override; }
 .nsh-run-bg { position: absolute; pointer-events: none; }
 .nsh-border { position: absolute; inset: 0; pointer-events: none; }

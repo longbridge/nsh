@@ -3324,7 +3324,7 @@ impl NshView {
         }
         if let Some(drawn) = &state.text {
             let width = crate::text::drawn_width(drawn, size.width, state.clips());
-            // Underlines moved below the descenders reach under the box.
+            // Underlines can reach under the box.
             let below = if state.clips() {
                 0.0
             } else {
