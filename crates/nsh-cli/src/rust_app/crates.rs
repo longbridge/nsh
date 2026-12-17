@@ -311,6 +311,14 @@ impl Nsh {
             for dep in nsh_dependencies(c)? {
                 let name = dep["name"].as_str().unwrap_or_default();
                 let req = dep["req"].as_str().unwrap_or("*");
+                if dep["path"].is_null()
+                    && dep["source"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("git+"))
+                {
+                    // An optional or target-gated Git dependency Cargo did not resolve is not built.
+                    continue;
+                }
                 let (nsh, what) = match dep["path"].as_str() {
                     Some(path) => {
                         let checkout = checkout_of(Path::new(path)).with_context(|| {
