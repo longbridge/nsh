@@ -734,6 +734,34 @@ test("pasted and dropped files cross one by one, each taken over by the engine",
   assert.equal(frees.length, 4);
 });
 
+test("a view that only highlights files dragged over it hears the drag leave when files are dropped on it", async () => {
+  const { player } = fakePlayer();
+  const listeners = new Map();
+  const root = { parentNode: null, addEventListener: (type, f) => listeners.set(type, f) };
+  const target = { _id: 96, _events: new Set(["onFileDragEnter", "onFileDragLeave"]), parentNode: root };
+  player.installFileDrop(root);
+  player.fileDrop = () => {};
+  const heard = [];
+  player.event = (id, name) => heard.push([id, name]);
+  const dataTransfer = { types: ["Files"], items: [] };
+  listeners.get("dragenter")({ target, dataTransfer, preventDefault() {} });
+  listeners.get("drop")({ target, dataTransfer, preventDefault() {} });
+  assert.deepEqual(heard, [[96, "onFileDragLeave"]]);
+
+  const dropListeners = new Map();
+  const dropRoot = { parentNode: null, addEventListener: (type, f) => dropListeners.set(type, f) };
+  const receiving = { _id: 97, _events: new Set(["onFileDragEnter", "onFileDragLeave", "onFileDrop"]), parentNode: dropRoot };
+  player.installFileDrop(dropRoot);
+  player.point = () => [12, 34];
+  player.fileDrop = (el, kind) => heard.push([el._id, kind === 1 ? "onFileDrop" : "onFileDragEnter"]);
+  heard.length = 0;
+  const dropEvent = { target: receiving, dataTransfer: { types: ["Files"], items: [] }, preventDefault() {} };
+  dropListeners.get("dragenter")(dropEvent);
+  dropListeners.get("drop")(dropEvent);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(heard, [[97, "onFileDragEnter"], [97, "onFileDrop"]]);
+});
+
 test("a directory-only file drop keeps the async microtask and current-app guard", async () => {
   const { player } = fakePlayer();
   const listeners = new Map();
