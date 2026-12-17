@@ -91,6 +91,10 @@ them, keeping `:active`, pointer modality, momentum cancellation and
 A press on an input's editor or its pad is the `Input`'s when it listens, after
 the focus AppKit gives the editor, and no view around it hears it
 (`tests/native/input_press.rs`, `NSH_INPUT_PRESS_CHECK_ONLY=1`).
+AppKit supplies the field editor of a masked input. A primary click on that
+editor goes through the input pad's `track_press`, which forwards the original
+event and observes the release even when the editor consumes it. This keeps
+the caret in the field and lets the cursor change as the mouse leaves.
 `InputState::track_press` wraps an input editor's `mouseDown:` (AppKit's modal
 tracking of the press) and applies `selectTextOnFocus` once tracking ends: a plain
 click that focused the input selects its text, while a drag, a double click or a
