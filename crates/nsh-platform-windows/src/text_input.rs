@@ -2184,6 +2184,18 @@ pub(crate) fn composing_focused_in(surface: &Surface, window: NodeId) -> bool {
         .is_some_and(|input| input.is_composing())
 }
 
+/// Flushes pending RichEdit notifications (`NOTES_LATER`) on the focused field
+/// in `window` so deferred text, selection, or composition updates are emitted
+/// before a subsequent `KeyCommand`.
+pub(crate) fn flush_focused_in(surface: &Surface, window: NodeId) {
+    if let Some(view) = focused_in(surface, window)
+        && let Some(input) = input_of(&view)
+        && input.with_editor(Editor::has_notes).unwrap_or(false)
+    {
+        process(surface, &view, &input);
+    }
+}
+
 /// Whether the focused field currently has an active IME composition.
 #[cfg(test)]
 pub(crate) fn composing_focused(surface: &Surface) -> bool {
@@ -6909,6 +6921,100 @@ mod tests {
                 EventKind::KeyCommand,
                 EventPayload::Value(PayloadValue::Number(2.0)),
             )]
+        );
+        stopped(&surface);
+    }
+
+    /// RichEdit notifications raised outside a window message (such as a TSF
+    /// commit) wait on `NOTES_LATER`. Dispatching a keymap shortcut before
+    /// that timer fires must flush the pending text and composition events
+    /// ahead of `KeyCommand`.
+    #[test]
+    fn keymap_flushes_pending_richedit_notes_before_key_command() {
+        use nsh_core::{
+            EventKind, EventPayload, PayloadValue, ROOT_ID,
+            keymap::{KeyBinding, Keymap, Keystroke, When},
+            platform::Os,
+        };
+
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        let view = NshView::new(41, nsh_core::ViewKind::Input);
+        view.state_mut()
+            .events
+            .set(EventKind::CompositionChange, true);
+        view.insert_before(&surface.root, None);
+        create(&surface, &view);
+        config(&surface, &view, &InputConfig::default());
+        focus(&view);
+        let input = input_of(&view).unwrap();
+
+        let ctrl_b = Keystroke::parse("ctrl+b", Os::Windows).unwrap();
+        crate::keymap::set(
+            &surface,
+            Arc::new(Keymap::new(vec![KeyBinding::new(
+                7,
+                ctrl_b,
+                When::Always,
+                false,
+            )])),
+        );
+
+        // Start a composition and settle it.
+        input.with_editor(Editor::start_composition);
+        replace_selection(&input, "da");
+        process(&surface, &view, &input);
+        surface.take_events();
+
+        // Simulate a TSF commit arriving outside a window message: RichEdit
+        // updates text and marks `composition_end` in `Host.notes`, waiting
+        // for `NOTES_LATER` without `process()` having run yet.
+        input.send(EM_SETSEL, 0, 2);
+        replace_selection(&input, "大");
+        input.with_editor(Editor::end_composition);
+        assert!(input.with_editor(Editor::has_notes).unwrap_or(false));
+
+        let ctrl_b_event = crate::input::KeyEvent {
+            vk: b'B' as u16,
+            down: true,
+            repeat: false,
+            modifiers: crate::input::Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+            scan: 0,
+            extended: false,
+            sys: false,
+            translated: false,
+            time: None,
+        };
+        assert!(crate::keymap::key(&surface, &ctrl_b_event));
+        assert!(!input.with_editor(Editor::has_notes).unwrap_or(false));
+
+        let events = surface.take_events();
+        let change_idx = events
+            .iter()
+            .position(|(id, kind, payload)| {
+                *id == 41
+                    && *kind == EventKind::ChangeText
+                    && matches!(payload, EventPayload::Text { text, .. } if text == "大")
+            })
+            .expect("pending ChangeText must be flushed before KeyCommand");
+        let comp_end_idx = events
+            .iter()
+            .position(|(id, kind, _)| *id == 41 && *kind == EventKind::CompositionChange)
+            .expect("pending CompositionChange end must be flushed before KeyCommand");
+        let cmd_idx = events
+            .iter()
+            .position(|(id, kind, payload)| {
+                *id == ROOT_ID
+                    && *kind == EventKind::KeyCommand
+                    && *payload == EventPayload::Value(PayloadValue::Number(7.0))
+            })
+            .expect("KeyCommand must fire after flushing pending notes");
+        assert!(
+            change_idx < cmd_idx && comp_end_idx < cmd_idx,
+            "expected ChangeText ({change_idx}) and Composition ({comp_end_idx}) before KeyCommand ({cmd_idx}): {events:?}"
         );
         stopped(&surface);
     }
