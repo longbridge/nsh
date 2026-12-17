@@ -2039,9 +2039,15 @@ impl DWriteTextEngine {
                 }
                 let face = self.face(style);
                 let _ = layout.SetFontFamilyName(&face.name, r);
-                if face.custom {
-                    let _ = layout.SetFontCollection(self.custom().as_ref(), r);
-                }
+                // Restate the collection for every span: the range before it
+                // may have been set in the registered fonts, and a family
+                // name is only looked up in the collection in force.
+                let collection = if face.custom {
+                    self.custom()
+                } else {
+                    self.system.clone()
+                };
+                let _ = layout.SetFontCollection(collection.as_ref(), r);
                 let _ = layout.SetFontSize(style.font_size.0.max(0.1), r);
                 let _ = layout.SetFontWeight(DWRITE_FONT_WEIGHT(i32::from(style.font_weight)), r);
                 let _ = layout.SetFontStyle(font_style(style.italic), r);
@@ -5889,6 +5895,34 @@ mod tests {
         assert_eq!(face.name.to_string(), "Pacifico");
         assert!(face.custom);
         assert!(face.fallback.is_some());
+    }
+
+    /// An inline span whose family is a system font is looked up in the
+    /// system collection, not the registered one the paragraph came from.
+    #[test]
+    fn an_inline_system_span_is_set_in_the_system_collection() {
+        let engine = engine();
+        let data = include_bytes!("../../../examples/gallery/fonts/Pacifico-Regular.ttf");
+        engine.register_font(data).expect("registered");
+        let family = |name: &str| ResolvedTextStyle {
+            font_family: Some(nsh_core::FontFamily::new(name)),
+            font_size: px(20.0),
+            ..Default::default()
+        };
+        let width = |t: &AttributedText| engine.measure(&engine.prepare(t), None).width.0;
+        // Consolas is monospaced: its span keeps its own advance widths only
+        // when the layout sets the system collection for the span, because a
+        // family name is looked up in the collection in force.
+        let text_w = width(&text(&[("x", family("Pacifico"))]));
+        let mono_w = width(&text(&[("mmmmmmmm", family("Consolas"))]));
+        let mixed_w = width(&text(&[
+            ("x", family("Pacifico")),
+            ("mmmmmmmm", family("Consolas")),
+        ]));
+        assert!(
+            (mixed_w - (text_w + mono_w)).abs() < 0.5,
+            "mixed {mixed_w}, parts {text_w} + {mono_w}"
+        );
     }
 
     #[test]
