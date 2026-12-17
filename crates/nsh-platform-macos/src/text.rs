@@ -23,7 +23,7 @@ use nsh_platform_apple::{
         ellipsis_reaching_past, ellipsis_token, ends_paragraph, fixed_line_tops, flush_factor,
         is_near_natural_line_height, line_ends_paragraph, line_underlines,
         measure_last_line_deficit, placed_line_ascent, reaches_past, run_visual_span,
-        slant_fallbacks, starts_rtl, strikethrough_key, stroke_decoration, styled_face,
+        slant_fallbacks, starts_rtl, strikethrough_key, stroke_decoration, stroke_underline, styled_face,
         truncated_line_growth, underline_key,
     },
     generations::Generations,
@@ -858,8 +858,8 @@ impl CoreTextEngine {
                 let array = CFArray::from_retained_objects(&numbers);
                 set(range, decoration_key(), array.as_ref());
             }
-            // Every underline is drawn by `draw_decorations`: CoreText's
-            // own breaks around descenders, NSH's goes below them.
+            // Every underline is drawn by `draw_decorations`, which breaks
+            // it around the glyphs that cross it, as CoreText's own does.
             if style.decoration.underline {
                 set(range, underline_key(), yes);
             }
@@ -1522,9 +1522,9 @@ fn decoration_code(style: nsh_core::DecorationStyle) -> i32 {
 }
 
 /// How far below the bottom of its frame the content of a text view may
-/// draw (points; 0 without underlines): an underline moved below the
-/// descenders (`TextDecoration::underline_top`) reaches under the line's
-/// descent, and so under the frame of a box sized to its text. Its content
+/// draw (points; 0 without underlines): an underline can reach under the
+/// line's descent (a thick or offset one, or a font's low position), and
+/// so under the frame of a box sized to its text. Its content
 /// layer is this much taller than the view, as a browser draws decorations
 /// outside the box (`overflow: hidden` still cuts them); layout is
 /// unchanged.
@@ -4240,8 +4240,8 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine, stretches: &mut Stretches<'
                 if strike {
                     piece.strike = Some(line.origin.y + shift + font.x_height() / 2.0);
                 }
-                // Below the baseline: under the font's descenders, or the
-                // offset (`line_underlines`).
+                // Below the baseline: the font's position, or the offset
+                // (`line_underlines`).
                 if let Some(u) = under {
                     let ends = left + width >= right - 0.5;
                     piece.under = Some(PieceUnderline {
@@ -4287,7 +4287,8 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine, stretches: &mut Stretches<'
             }
             if let Some(u) = &p.under {
                 let width = p.width + u.extend;
-                stroke_decoration(cx, &p.color, u.style, p.x, u.y, width, u.thickness, extent);
+                let at = (p.x, u.y, width, u.thickness);
+                stroke_underline(cx, &p.color, u.style, at, extent, &line.line, line.origin);
             }
         }
     });
@@ -5156,35 +5157,30 @@ mod tests {
             .collect()
     }
 
-    /// An underline moved below the descenders goes under a box sized to
-    /// its text (13 pt: 3.4–4.4 pt below the baseline, the box's bottom
-    /// 2.7): drawn into a content layer as tall as the view and
-    /// `underline_overflow` more, as the view draws it, all of it shows,
-    /// below the frame and above the layer's bottom.
+    /// A default underline stays at the font's position and breaks where
+    /// the descenders cross it, as browsers draw it: under the `g` of
+    /// `mmmmgmmmm` the line's rows have a gap, under the `m`s none.
     #[test]
-    fn an_underline_below_the_descenders_draws_under_the_frame() {
+    fn an_underline_breaks_around_the_descenders() {
         for size in [13.0, 28.0] {
-            let (plain, frame) = painted(&underlined("github.com/longbridge", size, false));
-            assert_eq!(plain.len(), frame, "no room without underlines");
-            let (rows, frame) = painted(&underlined("github.com/longbridge", size, true));
-            assert!(rows.len() > frame, "{size}: room under the frame");
+            let (rows, _) = painted(&underlined("mmmmgmmmm", size, true));
             let line = line_rows(&rows);
             assert!(!line.is_empty(), "{size}: an underline is drawn");
-            assert!(
-                line.iter().all(|&y| y >= frame),
-                "{size}: {line:?} below {frame}"
-            );
-            let last = rows.last().expect("rows");
-            assert!(last.iter().all(|&a| a == 0), "{size}: not cut by the layer");
+            let inked = |x: usize| line.iter().any(|&y| rows[y][x] > 128);
+            let first = (0..rows[0].len()).find(|&x| inked(x)).expect("inked");
+            let last = (0..rows[0].len()).rfind(|&x| inked(x)).expect("inked");
+            let gaps = (first..=last).filter(|&x| !inked(x)).count();
+            assert!(gaps > 0, "{size}: the line breaks at the descenders");
+            assert!(gaps < (last - first) / 2, "{size}: {gaps} of {first}..{last}");
         }
     }
 
-    /// `中文 gypsy` in English: CoreText draws `中文 ` in a fallback font
-    /// and leaves room before `gypsy` that no run's bounds hold; the
+    /// `中文 name` in English: CoreText draws `中文 ` in a fallback font
+    /// and leaves room before `name` that no run's bounds hold; the
     /// underline runs through it, one line at one height.
     #[test]
     fn an_underline_runs_on_across_a_fallback_font() {
-        let mut text = underlined("中文 gypsy", 20.0, true);
+        let mut text = underlined("中文 name", 20.0, true);
         text.locale = nsh_core::platform::Locale::parse("en-US");
         let (rows, _) = painted(&text);
         let line = line_rows(&rows);
