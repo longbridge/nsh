@@ -1864,6 +1864,117 @@ fn changing_inline_mode_invalidates_cached_inline_highlights() {
     assert_eq!(highlights(&app, NEW_WORD), ["foobaz"]);
 }
 
+/// The runs of the line whose full text equals `line`, each with its text and
+/// its color, or `None` when no such line is mounted.
+fn syntax_runs(screen: &Screen, line: &str) -> Option<Vec<(String, String)>> {
+    let text = screen.layout_nodes().into_iter().find_map(|node| {
+        if node.hidden {
+            return None;
+        }
+        let text = node.text?.text;
+        (text.text == line).then_some(text)
+    })?;
+    Some(
+        text.spans
+            .iter()
+            .map(|span| {
+                (
+                    text.text[span.start as usize..span.end as usize].to_string(),
+                    format!("{:?}", span.style.color),
+                )
+            })
+            .collect(),
+    )
+}
+
+/// How many colors the runs of a line have: one for plain text.
+fn distinct_colors(runs: &[(String, String)]) -> usize {
+    runs.iter()
+        .map(|(_, color)| color.as_str())
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+}
+
+#[test]
+fn syntax_colors_follow_a_switch_between_a_patch_and_two_texts_with_a_language() {
+    // One line changed, the same in the patch, in Rust and in Python. Each
+    // step waits for the line to show its colors again after the switch.
+    const OLD: &str = "fn main() { let value = 1; }\n";
+    const NEW: &str = "fn main() { let value = 2; }\n";
+    const PATCH: &str = "--- a/main.rs\n+++ b/main.rs\n@@ -1 +1 @@\n-fn main() { let value = 1; }\n+fn main() { let value = 2; }\n";
+    const ADDED: &str = "fn main() { let value = 2; }";
+
+    #[component]
+    fn SwitchApp() -> impl IntoElement {
+        // 0: texts (Rust), 1: patch (Rust), 2: texts (Python), 3: patch
+        // (Python), 4: texts (Rust again).
+        let step = signal(0usize);
+        let texts = move || step.get().is_multiple_of(2);
+        let rust = move || matches!(step.get(), 0 | 1 | 4);
+        view()
+            .w(px(800.0))
+            .h(px(400.0))
+            .child(
+                view().w(px(800.0)).h(px(300.0)).child(
+                    diff_view()
+                        .layout(DiffLayout::Unified)
+                        .old_value(move || texts().then(|| SharedString::from(OLD)))
+                        .new_value(move || texts().then(|| SharedString::from(NEW)))
+                        .patch(move || (!texts()).then(|| SharedString::from(PATCH)))
+                        .language(move || {
+                            Some(SharedString::from(if rust() { "rs" } else { "py" }))
+                        })
+                        .size_full(),
+                ),
+            )
+            .child(text(move || format!("Step {}", step.get())))
+            .child(
+                view()
+                    .test_id("next")
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .on_press(move || step.update(|s| *s += 1)),
+            )
+    }
+
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(400.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<SwitchApp>())
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    let mut shown = Vec::new();
+    for step in 0..5 {
+        if step > 0 {
+            app.press("id:next").unwrap();
+        }
+        see(&mut app, &format!("Step {step}"));
+        app.wait_until(
+            &format!("step {step} colors the changed line"),
+            Duration::from_secs(5),
+            |s| syntax_runs(s, ADDED).is_some_and(|runs| distinct_colors(&runs) >= 2),
+        )
+        .unwrap();
+        shown.push(syntax_runs(app.screen(), ADDED).unwrap());
+    }
+    // A patch colors its lines as its texts do, and a language change colors
+    // them as that language does.
+    assert_eq!(
+        shown[1], shown[0],
+        "a patch colors the line as its texts do"
+    );
+    assert_eq!(
+        shown[4], shown[0],
+        "switching back to Rust colors it as before"
+    );
+    assert_eq!(shown[3], shown[2], "a patch colors Python as its texts do");
+    assert_ne!(
+        shown[2], shown[0],
+        "Python colors the line differently from Rust"
+    );
+}
+
 /// A scroll the ref asks for once the view mounts, before its first layout
 /// (an app's effect on the ref), applies once the view has a size, as the
 /// same call made later does: `scrollToFile` and `goToHunk` alike, with
