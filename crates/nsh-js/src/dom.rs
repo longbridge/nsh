@@ -23,6 +23,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeMap,
     ffi::{CStr, c_int, c_void},
     ptr,
     rc::Rc,
@@ -92,6 +93,8 @@ pub(crate) struct Dom {
     /// How many dialog nodes are alive: a removal looks for their
     /// `onDismiss` handlers only when some are.
     dialogs: Cell<usize>,
+    /// Pages with a reactive transition, in the stacks of this surface.
+    page_animations: RefCell<BTreeMap<NodeId, PageAnimation>>,
     /// Whether the user's language is written right to left.
     env_rtl: Cell<bool>,
     /// The tags (bits by `Tag as u32`; 63: the root) text was put in
@@ -405,6 +408,7 @@ impl Dom {
             unshown_text: Cell::new(0),
             dismissed: RefCell::new(Vec::new()),
             dialogs: Cell::new(0),
+            page_animations: RefCell::new(BTreeMap::new()),
             lazy_rows: Cell::new(false),
             pending_rows: RefCell::new(FxHashMap::default()),
             declared_windows: Cell::new(0),
@@ -919,6 +923,7 @@ unsafe extern "C" fn screen_gone(
     let mut id = 0f64;
     // SAFETY: new_node supplied the screen id as the sole data value.
     unsafe { qjs::JS_ToFloat64(cx, &mut id, *data) };
+    dom(cx).page_animations.borrow_mut().remove(&(id as NodeId));
     crate::desktop::clear_screen(cx, id as NodeId);
     UNDEFINED
 }
@@ -1084,14 +1089,62 @@ pub(crate) fn node_tag(cx: *mut JsContext, v: JsValue) -> Option<Tag> {
     }
 }
 
+struct PageAnimation {
+    /// Identity only. The page's native pop callback keeps the entry alive.
+    entry: usize,
+    /// Weak handle to the memo owned by this page.
+    memo: (u32, u32),
+}
+
+pub(crate) fn bind_page_animation(cx: *mut JsContext, node: JsValue, read: JsValue) {
+    use nsh_core::reactive::{Equals, memo};
+    let id = node_id(cx, node).expect("a screen");
+    let slot = memo(reactive::Js(cx), read, UNDEFINED, Equals::Default, false);
+    // SAFETY: a short borrow of the graph.
+    let generation = unsafe { reactive::graph(cx) }.generation(slot);
+    dom(cx).page_animations.borrow_mut().insert(
+        id,
+        PageAnimation {
+            entry: 0,
+            memo: (slot, generation),
+        },
+    );
+}
+
+/// Bring only this entry's animation up to date. A stack state can be
+/// shown more than once. A getter can run JS, so hold no borrow over it.
+pub(crate) fn update_pop_animation(cx: *mut JsContext, entry: JsValue) {
+    let (first, others) = {
+        let bindings = dom(cx).page_animations.borrow();
+        let mut memos = bindings
+            .values()
+            .filter(|a| a.entry == ptr_of(entry))
+            .map(|a| a.memo);
+        (memos.next(), memos.collect::<Vec<_>>())
+    };
+    for memo in first.into_iter().chain(others) {
+        let slot = reactive::live_owner(cx, memo);
+        if slot != reactive::NONE_OWNER {
+            let value = reactive::untracked_with(cx, || {
+                nsh_core::reactive::read(reactive::Js(cx), slot)
+            });
+            // SAFETY: the memo returned a dup.
+            unsafe { qjs::JS_FreeValue(cx, value) };
+        }
+    }
+}
+
 /// Sets screen `v`'s callback for a native pop to `f` (borrowed).
-pub(crate) fn set_popped(cx: *mut JsContext, v: JsValue, f: JsValue) {
+pub(crate) fn set_popped(cx: *mut JsContext, v: JsValue, f: JsValue, entry: JsValue) {
     let p = node_ptr(cx, v);
     if p.is_null() {
         return;
     }
     // SAFETY: live node data; the node owns a dup; the old one is freed.
     unsafe {
+        if let Some(a) = dom(cx).page_animations.borrow_mut().get_mut(&(*p).id) {
+            a.entry = ptr_of(entry);
+        }
         let old = std::mem::replace(&mut (*p).popped, qjs::JS_DupValue(cx, f));
         qjs::JS_FreeValue(cx, old);
     }

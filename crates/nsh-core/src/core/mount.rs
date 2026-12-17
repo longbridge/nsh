@@ -500,6 +500,15 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    pub(super) fn emit_screen_config(&mut self, key: Key) {
+        if let Some(config) = self.screen_config(key) {
+            self.mount.push(MountItem::ScreenConfig {
+                id: self.nodes[key as usize].id,
+                config: Box::new(config),
+            });
+        }
+    }
+
     pub(super) fn flush_dirty_once(&mut self) {
         let mut queue = std::mem::take(&mut self.queue);
         for &key in &queue {
@@ -692,13 +701,8 @@ impl<M: TextEngine> Core<M> {
                     .and_then(|p| p.accessibility.label.clone());
                 self.mount.push(MountItem::AccessibilityLabel { id, label });
             }
-            if flags & dirty::SCREEN != 0
-                && let Some(config) = self.screen_config(key)
-            {
-                self.mount.push(MountItem::ScreenConfig {
-                    id,
-                    config: Box::new(config),
-                });
+            if flags & dirty::SCREEN != 0 {
+                self.emit_screen_config(key);
             }
             if flags & dirty::COMPONENT != 0
                 && self.nodes[key as usize].kind == Kind::Native
