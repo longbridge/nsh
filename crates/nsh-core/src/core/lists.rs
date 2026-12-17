@@ -1,0 +1,1010 @@
+//! List content sizes and list updates.
+
+use super::*;
+
+impl<M: TextEngine> Core<M> {
+    /// Records list `key`'s laid-out content `size` and queues an
+    /// `onContentSizeChange` check when a listener is attached.
+    pub(super) fn note_list_content_size(&mut self, key: Key, size: Size<Points>) {
+        if size.width.0.is_nan() || size.height.0.is_nan() {
+            return;
+        }
+        let node = &mut self.nodes[key as usize];
+        let Some(list) = node.list.as_mut() else {
+            return;
+        };
+        if list.content_size == Some(size) {
+            return;
+        }
+        list.content_size = Some(size);
+        if node.events.contains(EventKind::ContentSizeChange) {
+            let id = node.id;
+            if !self.list_content_changed.contains(&id) {
+                self.list_content_changed.push(id);
+            }
+        }
+    }
+
+    /// Whether list `key` (`id`) or a nested `viewport="parent"` list whose
+    /// spacer contributes to `key`'s layout still has visible cells waiting
+    /// for JS binds (`self.list_binds`) or JS render-slot holders
+    /// (`self.awaiting_renders`) before their real heights can be measured.
+    pub(super) fn list_has_pending_rows(&self, key: Key, id: NodeId) -> bool {
+        let affects = |list_key: Key| -> bool {
+            if list_key == key {
+                return true;
+            }
+            if !self.nodes[list_key as usize]
+                .list
+                .as_ref()
+                .is_some_and(|l| l.parent)
+            {
+                return false;
+            }
+            let mut cur = self.nodes[list_key as usize].parent;
+            while cur != NO_KEY {
+                if cur == key {
+                    return true;
+                }
+                let node = &self.nodes[cur as usize];
+                if node.kind == Kind::Scroll
+                    || node.list.as_ref().is_some_and(|l| !l.parent)
+                    || node.kind.is_root()
+                {
+                    return false;
+                }
+                cur = node.parent;
+            }
+            false
+        };
+        self.list_binds
+            .iter()
+            .any(|b| b.list == id || self.key(b.list).is_ok_and(affects))
+            || self.awaiting_renders.iter().any(|&cell| {
+                let parent = self.nodes[cell as usize].parent;
+                parent != NO_KEY && affects(parent)
+            })
+    }
+
+    /// Emits at most one `onContentSizeChange` per list whose laid-out content
+    /// size changed in this commit. Lists with immediate cell binds
+    /// (`self.list_binds`) or unfilled render-slot cells
+    /// (`self.awaiting_renders`) wait for the round that measures those rows
+    /// instead of reporting transient estimates.
+    pub(super) fn flush_list_content_sizes(&mut self) {
+        if self.list_content_changed.is_empty() {
+            return;
+        }
+        let mut pending = std::mem::take(&mut self.list_content_changed);
+        let mut write = 0;
+        for read in 0..pending.len() {
+            let id = pending[read];
+            let Ok(key) = self.key(id) else {
+                continue;
+            };
+            let node = &self.nodes[key as usize];
+            if !node.events.contains(EventKind::ContentSizeChange) || node.list.is_none() {
+                continue;
+            }
+            if self.list_has_pending_rows(key, id) {
+                pending[write] = id;
+                write += 1;
+                continue;
+            }
+            let Some(size) = node.list.as_ref().and_then(|l| l.content_size) else {
+                continue;
+            };
+            let list = self.nodes[key as usize].list.as_mut().expect("list state");
+            if list.reported_content_size == Some(size) {
+                continue;
+            }
+            list.reported_content_size = Some(size);
+            self.events.push(crate::element::JsEvent::Event(
+                id,
+                EventKind::ContentSizeChange,
+                EventPayload::Map(vec![
+                    ("width", PayloadValue::Number(size.width.0 as f64)),
+                    ("height", PayloadValue::Number(size.height.0 as f64)),
+                ]),
+            ));
+        }
+        pending.truncate(write);
+        self.list_content_changed = pending;
+    }
+
+    pub(super) fn set_scroll_content(&mut self, key: Key, size: Size<Points>) {
+        let node = &mut self.nodes[key as usize];
+        let (id, rtl, kind, viewport) = (node.id, node.rtl, node.kind, node.frame.size.width.0);
+        if let Some(scroll) = node.scroll.as_mut()
+            && scroll.content != Some(size)
+        {
+            let old = scroll.content.replace(size);
+            // Items are only inserted before it since (a `ScrollBy`, the
+            // layout animation), so it is at its index or later.
+            let batch = self.batches;
+            let queued = scroll
+                .content_item
+                .filter(|&(b, _)| b == batch)
+                .and_then(|(_, i)| {
+                    let at = self.mount.get(i..)?.iter().position(
+                        |m| matches!(m, MountItem::ScrollContent { id: queued, .. } if *queued == id),
+                    )?;
+                    Some(i + at)
+                });
+            // A shrink after a scroll must keep the earlier extent until
+            // that scroll has applied. Growth can replace the extent once.
+            let shrunk = old.is_some_and(|old| {
+                if scroll.horizontal {
+                    size.width < old.width
+                } else {
+                    size.height < old.height
+                }
+            });
+            let keep_earlier = shrunk
+                && queued.is_some_and(|j| {
+                    self.mount[j + 1..].iter().any(|item| match item {
+                        MountItem::ScrollBy { id: scrolled, .. } => *scrolled == id,
+                        MountItem::Command {
+                            id: scrolled,
+                            command: Command::ScrollTo { .. },
+                        } => *scrolled == id,
+                        _ => false,
+                    })
+                });
+            if let Some(j) = queued
+                && !keep_earlier
+            {
+                self.mount[j] = MountItem::ScrollContent { id, size };
+            }
+            if queued.is_none() || keep_earlier {
+                scroll.content_item = Some((batch, self.mount.len()));
+                self.mount.push(MountItem::ScrollContent { id, size });
+            }
+            // Right to left, a horizontal scroll view starts at its right
+            // end and keeps its distance from it as the content changes.
+            if kind == Kind::Scroll && scroll.horizontal && rtl {
+                match old {
+                    None => self.commands.push((
+                        id,
+                        Command::ScrollTo {
+                            x: (size.width - Points(viewport)).max(Points::ZERO),
+                            y: Points::ZERO,
+                            animated: false,
+                        },
+                    )),
+                    Some(old) if old.width != size.width => {
+                        let dx = size.width - old.width;
+                        self.mount.push(MountItem::ScrollBy {
+                            id,
+                            dx,
+                            dy: Points::ZERO,
+                        });
+                        self.scroll_issued(key, PendingScroll::By(dx.0));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+
+    /// The earliest index in `self.mount` where a newly issued `ScrollBy` for
+    /// `id` may be placed without overtaking an earlier counted scroll
+    /// (`ScrollBy` or `Command::ScrollTo`) already emitted for `id` in this batch.
+    pub(super) fn after_mounted_scroll(&self, id: NodeId) -> usize {
+        self.mount
+            .iter()
+            .rposition(|item| match item {
+                MountItem::Command {
+                    id: target,
+                    command: Command::ScrollTo { .. },
+                } => *target == id,
+                MountItem::ScrollBy { id: target, dx, dy } => {
+                    *target == id && (dx.0 != 0.0 || dy.0 != 0.0)
+                }
+                _ => false,
+            })
+            .map_or(0, |at| at + 1)
+    }
+
+    /// Measures rendered cells, keeps the visible content anchored, picks
+    /// the items to render and positions the cells of every list.
+    pub(super) fn update_lists(&mut self, relayout: bool) {
+        // A cell measured before JS's render of its content arrives would
+        // record the size of its empty placeholders.
+        let mut awaiting = std::mem::take(&mut self.awaiting_renders);
+        self.cells_awaiting_renders(&mut awaiting);
+        self.awaiting_renders = awaiting;
+        for i in 0..self.lists.len() {
+            let key = self.lists[i];
+            // Lists in their parent's viewport come after, outer ones first.
+            if self.nodes[key as usize]
+                .list
+                .as_ref()
+                .is_some_and(|l| l.parent)
+            {
+                continue;
+            }
+            self.update_list(key, relayout, None);
+        }
+        if !self.parent_lists.is_empty() {
+            if self.outer_moved {
+                self.resolve_outer();
+            }
+            for i in 0..self.parent_lists.len() {
+                let key = self.parent_lists[i];
+                if !self.nodes[key as usize].created {
+                    continue;
+                }
+                // Out of the tree, or not placed yet.
+                let Some(outer) = self.outer_input(key) else {
+                    continue;
+                };
+                self.update_list(key, relayout, Some(outer));
+            }
+        }
+        if !self.sticky_nodes.is_empty()
+            || !self.sticky_scrollers.is_empty()
+            || !self.decorated.is_empty()
+        {
+            self.update_sticky_views(relayout);
+        }
+        if !self.sticky_views.is_empty() {
+            self.send_page_sticky();
+        }
+    }
+
+    /// Hides the attachments of text `key` (views and images inside it) that
+    /// are inside a hidden span, `hidden` when `key` is one, and shows the
+    /// others: nothing of a hidden span is drawn or takes presses.
+    pub(super) fn hide_attachments(&mut self, key: Key, hidden: bool) {
+        let count = self.nodes[key as usize].children.len();
+        for i in 0..count {
+            let c = self.nodes[key as usize].children[i];
+            let child = &self.nodes[c as usize];
+            if child.is_overlay() {
+                continue;
+            }
+            match child.kind {
+                Kind::RawText | Kind::Overlay => {}
+                Kind::Text => {
+                    let hidden = hidden || child.view_style.hidden;
+                    self.hide_attachments(c, hidden);
+                }
+                _ if child.layout.is_some() => self.set_hidden_in_text(c, hidden),
+                _ => {}
+            }
+        }
+    }
+
+    /// Hides attachment `key` with the hidden span it is in, or shows it
+    /// again; sent at once, as [`Core::set_spare`].
+    pub(super) fn set_hidden_in_text(&mut self, key: Key, hidden: bool) {
+        let node = &mut self.nodes[key as usize];
+        if node.hidden_in_text == hidden {
+            return;
+        }
+        node.hidden_in_text = hidden;
+        if !node.created {
+            // Its new view gets both (`ensure_created`).
+            return;
+        }
+        let (id, props) = (node.id, node.mounted_props());
+        let style = self.mounted_view_style(key);
+        self.mount.push(MountItem::ViewStyle { id, style });
+        self.mount.push(MountItem::ViewProps { id, props });
+    }
+
+    /// Hides list cell `key`, which has no item but still shows its last
+    /// row (`visibility: hidden` and `accessibilityElementsHidden`), or
+    /// shows it again as its list places it. Sent at once: this round's
+    /// dirty flags were flushed before the lists' update.
+    pub(super) fn set_spare(&mut self, key: Key, spare: bool) {
+        let node = &mut self.nodes[key as usize];
+        if node.spare == spare {
+            return;
+        }
+        node.spare = spare;
+        // A spare cell shows no row for views to follow (`follow.rs`).
+        self.follow_changed |= !self.followers.is_empty();
+        let node = &self.nodes[key as usize];
+        if !node.created {
+            // Its new view gets both (`ensure_created`).
+            return;
+        }
+        let (id, props) = (node.id, node.mounted_props());
+        let style = self.mounted_view_style(key);
+        self.mount.push(MountItem::ViewStyle { id, style });
+        self.mount.push(MountItem::ViewProps { id, props });
+    }
+
+    /// Hides list cell `key`, which the render window left behind, from
+    /// assistive technology, or reads it again as its list places it: its
+    /// frame is where its row was laid out last, which rows measured since
+    /// may have moved past. Its props only: it stays drawn, out of sight.
+    pub(super) fn set_left_behind(&mut self, key: Key, left_behind: bool) {
+        let node = &mut self.nodes[key as usize];
+        if node.left_behind == left_behind {
+            return;
+        }
+        node.left_behind = left_behind;
+        if !node.created || node.spare {
+            // Its new view gets them (`ensure_created`), or `set_spare`
+            // sends them as it shows the cell again.
+            return;
+        }
+        let (id, props) = (node.id, node.mounted_props());
+        self.mount.push(MountItem::ViewProps { id, props });
+    }
+
+    /// [`Core::update_lists`] for list `key`; `outer`: where a list in its
+    /// parent's viewport is in the view it is virtualized against.
+    pub(super) fn update_list(
+        &mut self,
+        key: Key,
+        relayout: bool,
+        outer: Option<parent_viewport::OuterInput>,
+    ) {
+        let moved = match &outer {
+            Some(o) => self.nodes[key as usize]
+                .list
+                .as_mut()
+                .expect("list")
+                .set_outer(o.start, o.offset, o.viewport, o.min, o.max, o.settled),
+            None => false,
+        };
+        let node = &self.nodes[key as usize];
+        if !node.created {
+            return;
+        }
+        // Under `display: none` it has no size, which is no viewport to
+        // empty its window by: it keeps its rows bound until it shows again
+        // (a page kept alive under a hidden tab).
+        if self.displays_none(key) {
+            return;
+        }
+        let list = node.list.as_ref().expect("list");
+        if !(relayout || moved || list.dirty || self.commands.iter().any(|c| c.0 == node.id)) {
+            return;
+        }
+        let (id, events) = (node.id, node.events);
+        let horizontal = list.horizontal;
+        let l = self.rounded_layout(node.layout.expect("list layout"));
+        let (main, cross) = match &outer {
+            // The view's viewport, and the list's content box across.
+            Some(o) => (o.viewport, o.cross),
+            None if horizontal => (l.size.width, l.size.height),
+            None => (l.size.height, l.size.width),
+        };
+        let main_of = |s: taffy::Size<f32>| if horizontal { s.width } else { s.height };
+
+        // Sizes of cells showing their item, and of the extras.
+        let mut ready = std::mem::take(&mut self.cells_scratch);
+        ready.clear();
+        ready.extend(
+            list.slots
+                .iter()
+                .filter_map(|s| list.item_to_measure(s).map(|i| (i, s.cell))),
+        );
+        let extras = list.extras;
+        // An inverted list that loads at its start keeps its rows in
+        // place when scrolled away from it (`keeps_visible_rows`).
+        self.nodes[key as usize]
+            .list
+            .as_mut()
+            .expect("list")
+            .loads_at_start = events.contains(EventKind::LoadMoreAtStart);
+        let mut anchor = 0.0;
+        // Extras first: a footer that shrank moves the content's end, and
+        // rows measured after it are judged against the offset the
+        // shrunk content allows (#3925).
+        for (kind, extra) in [ExtraKind::Header, ExtraKind::Footer, ExtraKind::Empty]
+            .into_iter()
+            .zip(extras)
+        {
+            if self.awaiting_renders.binary_search(&extra.cell).is_ok() {
+                continue;
+            }
+            if let Some(cell_layout) = self.nodes.get(extra.cell as usize).and_then(|c| c.layout) {
+                let size = main_of(self.rounded_layout(cell_layout).size);
+                let list = self.nodes[key as usize].list.as_mut().expect("list");
+                anchor += list.measured_extra(kind, size);
+            }
+        }
+
+        for &(index, cell) in &ready {
+            // Waiting for JS's render: it keeps its estimate (or the size
+            // measured last) until the holder arrives and lays it out
+            // again. A list in a view sized by its content would otherwise
+            // shrink to nothing and leave no row in its window to render.
+            if self.awaiting_renders.binary_search(&cell).is_ok() {
+                continue;
+            }
+            if let Some(cell_layout) = self.nodes.get(cell as usize).and_then(|c| c.layout) {
+                let size = main_of(self.rounded_layout(cell_layout).size);
+                let list = self.nodes[key as usize].list.as_mut().expect("list");
+                anchor += list.measured(index, size);
+            }
+        }
+
+        // Its own scroll view's range takes the content inset in; in its
+        // parent's viewport, the view around it has the range.
+        let inset = match (&outer, self.nodes[key as usize].scroll.as_deref()) {
+            (None, Some(scroll)) => {
+                let i = scroll.behavior.content_inset;
+                if horizontal {
+                    (i.left.0, i.right.0)
+                } else {
+                    (i.top.0, i.bottom.0)
+                }
+            }
+            _ => (0.0, 0.0),
+        };
+        let asked_instant = outer
+            .is_none()
+            .then(|| {
+                self.nodes[key as usize]
+                    .scroll
+                    .as_ref()
+                    .and_then(|s| s.asked)
+                    .and_then(|a| a.instant_target())
+            })
+            .flatten();
+        let list = self.nodes[key as usize].list.as_mut().expect("list");
+        // Not on the first layout: there is nothing to clamp yet.
+        let grew = outer.is_none() && list.viewport > 0.0 && main > list.viewport;
+        list.resized |= list.viewport > 0.0 && main != list.viewport;
+        list.viewport = main;
+        list.inset = inset;
+        list.offset += anchor;
+        // A splice above the viewport already moved the offset, to keep
+        // the visible rows in place: like measurements, that says nothing
+        // about where the user is.
+        let spliced = list.take_splice_anchor();
+        anchor += spliced;
+        let kept = anchor;
+        // Reconcile any queued instant outer scroll against this round's
+        // refreshed bounds before computing the window (e.g. a nested list
+        // truncated in the same commit that asked the outer list to jump).
+        if let Some(target) = asked_instant {
+            list.jump(list.clamped(target));
+        }
+        // A row growing under its own layout animation (a reveal) moves
+        // the end while its frames slide: a scroll to the new end would
+        // land at once, ahead of them, so the list keeps its place.
+        let revealing = !self.scoped_layout.is_empty() && {
+            let scoped = &self.scoped_layout;
+            scoped.iter().any(|&(scope, ..)| {
+                self.key(scope)
+                    .is_ok_and(|k| k != key && self.is_within(k, key))
+            })
+        };
+        let list = self.nodes[key as usize].list.as_mut().expect("list");
+        list.revealing = revealing;
+        // Inverted lists keep their distance from the end instead;
+        // `maintainVisibleContentPosition` follows the end near it.
+        anchor += list.anchor_end(kept);
+        // The last scroll command's target moves as its cells are
+        // measured: the list follows it.
+        let mut retarget = None;
+        match list.follow_pin(anchor) {
+            Follow::Stay => {}
+            Follow::By(delta) => anchor += delta,
+            Follow::To(offset) => retarget = Some(offset),
+        }
+        // `maintainVisibleContentPosition={{ animated }}`: the end moved
+        // away by a large step, so the list animates there instead of
+        // jumping, and the pin keeps the animation's target at the end as
+        // the content goes on growing.
+        if list.take_animated_end() {
+            let end = list.target_offset(PinTarget::End);
+            list.pin(Some(PinTarget::End), end, true);
+            retarget = Some(end);
+        }
+
+        // The End key's commands, if any, are resolved below with the
+        // rest (`Core::key_scrolled`).
+        list.key_scrolls.clear();
+        // Scroll commands for the list, now that sizes are known: the
+        // window follows a jump in this same commit. In its parent's
+        // viewport, the view around it scrolls instead.
+        let mut outer_to = None;
+        // The `ScrollTo`s sent with this layout, recorded after its
+        // anchoring `ScrollBy` (below): the platform applies that one
+        // first, a mount item before the commands. Counted the other way,
+        // a report between the two would replay the `ScrollBy` over the
+        // `ScrollTo` and leave the list believed away from where it is.
+        let mut scrolls_to = Vec::new();
+        for (target, command) in &mut self.commands {
+            if *target != id {
+                continue;
+            }
+            let list = self.nodes[key as usize].list.as_mut().expect("list");
+            let (pin, animated) = match *command {
+                Command::ScrollToIndex {
+                    index,
+                    animated,
+                    view_position,
+                    view_offset,
+                } => (
+                    Some(PinTarget::Index {
+                        index,
+                        view_position: view_position.0,
+                        view_offset: view_offset.0,
+                    }),
+                    animated,
+                ),
+                Command::ScrollToEnd { animated } => (Some(PinTarget::End), animated),
+                Command::ScrollTo { animated, .. } => (None, animated),
+                _ => continue,
+            };
+            // `scrollToEnd` takes the scroll back even mid-drag;
+            // `scrollTo` / `scrollToIndex` only end a settling release.
+            list.command_scrolled(pin == Some(PinTarget::End));
+            let offset = match (pin, &*command) {
+                (Some(pin), _) => list.target_offset(pin),
+                (None, &Command::ScrollTo { x, y, .. }) => {
+                    let offset = if horizontal { x.0 } else { y.0 };
+                    if outer.is_some() {
+                        list.clamped(offset)
+                    } else {
+                        offset
+                    }
+                }
+                _ => continue,
+            };
+            // An offset of the app's own ends the pin.
+            list.pin(pin, offset, animated);
+            // A new command replaces the pin's retargeting.
+            retarget = None;
+            if !animated {
+                list.jump(offset);
+            }
+            if let Some(o) = &outer {
+                outer_to = Some((o.start + offset, animated));
+                continue;
+            }
+            scrolls_to.push((offset, animated));
+            let (x, y) = if horizontal {
+                (Points(offset), Points::ZERO)
+            } else {
+                (Points::ZERO, Points(offset))
+            };
+            *command = Command::ScrollTo { x, y, animated };
+        }
+        if outer_to.is_some() {
+            // Sent to the view around the list instead.
+            self.commands.retain(|(target, command)| {
+                *target != id
+                    || !matches!(
+                        command,
+                        Command::ScrollTo { .. }
+                            | Command::ScrollToIndex { .. }
+                            | Command::ScrollToEnd { .. }
+                    )
+            });
+        }
+        if let (Some(offset), Some(o)) = (retarget, &outer) {
+            outer_to = Some((o.start + offset, true));
+        } else if let Some(offset) = retarget {
+            scrolls_to.push((offset, true));
+            let (x, y) = if horizontal {
+                (Points(offset), Points::ZERO)
+            } else {
+                (Points::ZERO, Points(offset))
+            };
+            let command = Command::ScrollTo {
+                x,
+                y,
+                animated: true,
+            };
+            self.commands.push((id, command));
+        }
+
+        // The components' own lists bind in the core, at once (their first
+        // window's overscan a round of this commit later, within the cap
+        // their viewport's rows set); the runtime's pace their overscan.
+        let paced = !self.components.is_virtual_list(id);
+        let list = self.nodes[key as usize].list.as_mut().expect("list");
+        list.paced = paced;
+        list.cost_first = !paced;
+        let mut binds = Vec::new();
+        let edges = list.update_window(&mut binds);
+        if edges.end {
+            self.events.push(crate::element::JsEvent::Event(
+                id,
+                EventKind::LoadMore,
+                EventPayload::None,
+            ));
+        }
+        if edges.start && events.contains(EventKind::LoadMoreAtStart) {
+            self.events.push(crate::element::JsEvent::Event(
+                id,
+                EventKind::LoadMoreAtStart,
+                EventPayload::None,
+            ));
+        }
+        if !binds.is_empty() {
+            self.work.list_binds += binds.len() as u64;
+            self.list_binds.push(ListBind { list: id, binds });
+        }
+        if list.paced && list.has_paced() && !self.paced_lists.contains(&id) {
+            self.paced_lists.push(id);
+        }
+        if events.contains(EventKind::ViewableItemsChange) {
+            let viewable = list.viewable_items();
+            if viewable != list.viewable {
+                list.viewable = viewable;
+                let (first, last) = viewable.map_or((-1.0, -1.0), |(f, l)| (f as f64, l as f64));
+                self.events.push(crate::element::JsEvent::Event(
+                    id,
+                    EventKind::ViewableItemsChange,
+                    EventPayload::Map(vec![
+                        ("first", PayloadValue::Number(first)),
+                        ("last", PayloadValue::Number(last)),
+                    ]),
+                ));
+            }
+        }
+        // Raised only for lists that listen: the rows next in the
+        // direction of travel, off the frame that scrolled (JS hears it
+        // after this commit's batch).
+        if events.contains(EventKind::Prefetch) {
+            for (first, last) in list.prefetch().into_iter().flatten() {
+                self.events.push(crate::element::JsEvent::Event(
+                    id,
+                    EventKind::Prefetch,
+                    EventPayload::Map(vec![
+                        ("first", PayloadValue::Number(f64::from(first))),
+                        ("last", PayloadValue::Number(f64::from(last))),
+                    ]),
+                ));
+            }
+        }
+
+        // Position cells that show their item (the window may have
+        // changed which ones). Descendant frames only change when the
+        // cell was laid out again or hidden (`relaid`).
+        let list = self.nodes[key as usize].list.as_ref().expect("list");
+        let sticky = list.sticky_enabled();
+        ready.clear();
+        ready.extend(
+            list.slots
+                .iter()
+                .filter_map(|s| s.ready().map(|i| (i, s.cell))),
+        );
+        // A cell bound just now to the row it already shows (it took it
+        // back after the items changed) gets no render to lay it out
+        // again, and was not ready when the list measured above: measured
+        // now, the rows after it are placed after its real size.
+        for &(index, cell) in &ready {
+            if self.awaiting_renders.binary_search(&cell).is_ok() {
+                continue;
+            }
+            if let Some(cell_layout) = self.nodes.get(cell as usize).and_then(|c| c.layout) {
+                let size = main_of(self.rounded_layout(cell_layout).size);
+                let list = self.nodes[key as usize].list.as_mut().expect("list");
+                list.measured_unknown(index, size);
+            }
+        }
+        let list = self.nodes[key as usize].list.as_ref().expect("list");
+        let content_len = list.content_len();
+        let blocks = list.blocks();
+        let inverted_shifted = list.inverted
+            && list.content_size.is_some_and(|c| {
+                let prev = if horizontal { c.width.0 } else { c.height.0 };
+                prev != content_len
+            });
+        // Cells left without an item, or not showing theirs yet (a paced
+        // bind, or one the frame's rounds did not reach), still show their
+        // last one. Those in the render window (the data changed, the list
+        // jumped) would show through: move them out of sight. They, the ones
+        // never placed, any cell laid out again while unbound (the list
+        // resized across its cross axis, or styles/clipping/children changed
+        // inside it while its mounted frame stayed stale), any unbound cell
+        // overlapping the folded overscan where bound cells are placed, any
+        // left-behind cell in an inverted list whose content length changed
+        // (shifting every inverted coordinate below a resized row) and, once
+        // the items changed, all of them are hidden until placed again
+        // ([`Core::set_spare`]); the few the window leaves behind untouched
+        // while scrolling are out of sight already and soon reused, so they
+        // stay drawn, but screen readers skip them: they would read rows out
+        // of the window, by frames rows measured since may have passed
+        // ([`Core::set_left_behind`]).
+        let (window_start, window_end) = list.render_window();
+        let (raw_bound_start, raw_bound_end) = list.bound_window();
+        let (mut bound_start, mut bound_end) = (raw_bound_start, raw_bound_end);
+        for &(index, cell) in &ready {
+            let Some(cell_layout) = self.nodes.get(cell as usize).and_then(|c| c.layout) else {
+                continue;
+            };
+            let cell_main = main_of(self.rounded_layout(cell_layout).size);
+            let main_at =
+                list.to_content(list.item_at(index), list.row_extent(index).max(cell_main));
+            let cell_end = main_at + cell_main;
+            if cell_end > raw_bound_start && main_at < raw_bound_end {
+                bound_start = bound_start.min(main_at);
+                bound_end = bound_end.max(cell_end);
+            }
+        }
+        let motion = outer.is_none() && self.list_motion.active();
+        if motion {
+            let cells: Vec<Key> = list
+                .slots
+                .iter()
+                .map(|s| s.cell)
+                .chain(list.extras.iter().map(|e| e.cell))
+                .collect();
+            self.note_cell_starts(cells);
+        }
+        let list = self.nodes[key as usize].list.as_ref().expect("list");
+        // In its parent's viewport, the cells start inside the list's
+        // border and padding.
+        let inset = outer.map_or((0.0, 0.0), |o| o.inset);
+        let unbound: Vec<Key> = list
+            .slots
+            .iter()
+            .filter(|s| s.ready().is_none() && s.cell != u32::MAX)
+            .map(|s| s.cell)
+            .collect();
+        let changed = std::mem::take(
+            &mut self.nodes[key as usize]
+                .list
+                .as_mut()
+                .expect("list")
+                .items_changed,
+        );
+        for cell in unbound {
+            let frame = self.nodes[cell as usize].frame;
+            if frame.size.width.0.is_nan() {
+                // Never placed: nowhere to move it from.
+                self.set_spare(cell, true);
+                continue;
+            }
+            let (start, size) = if horizontal {
+                (frame.origin.x.0 - inset.0, frame.size.width.0)
+            } else {
+                (frame.origin.y.0 - inset.0, frame.size.height.0)
+            };
+            if start + size <= window_start || start >= window_end {
+                if changed
+                    || self.nodes[cell as usize].relaid
+                    || inverted_shifted
+                    || (start + size > bound_start && start < bound_end)
+                {
+                    self.set_spare(cell, true);
+                } else {
+                    self.set_left_behind(cell, true);
+                }
+                continue;
+            }
+            self.set_spare(cell, true);
+            let away = if horizontal {
+                Bounds {
+                    origin: Point::new(Points(-HIDDEN), frame.origin.y),
+                    ..frame
+                }
+            } else {
+                Bounds {
+                    origin: Point::new(frame.origin.x, Points(-HIDDEN)),
+                    ..frame
+                }
+            };
+            if frame != away {
+                self.set_frame(cell, away);
+                self.nodes[key as usize]
+                    .list
+                    .as_mut()
+                    .expect("list")
+                    .unplace(cell);
+            }
+        }
+        let mut sticky_cells = Vec::new();
+        let place = |this: &mut Self, cell: Key, at: f32, row: f32, (x, width): (f32, f32)| {
+            let cell_layout = this.nodes.get(cell as usize).and_then(|c| c.layout)?;
+            let size = this.rounded_layout(cell_layout).size;
+            let list = this.nodes[key as usize].list.as_ref().expect("list");
+            let mut main_at = list.to_content(at, row.max(main_of(size)));
+            let mut x = x;
+            if outer.is_some() {
+                main_at += inset.0;
+                x += inset.1;
+            }
+            let cell_cross = if horizontal { size.height } else { size.width };
+            x = list.align_cross(x, width, cell_cross);
+            let frame = if horizontal {
+                rect(main_at, x, size.width, cell_cross)
+            } else {
+                rect(x, main_at, cell_cross, size.height)
+            };
+            this.set_frame(cell, frame);
+            this.set_left_behind(cell, false);
+            this.set_spare(cell, false);
+            if std::mem::take(&mut this.nodes[cell as usize].relaid) {
+                // A cell that waits to be made (`pace.rs`) made none of
+                // its views: they wait with it, placed as culled views
+                // are, so the ones that show are made when the cell is,
+                // not behind every view that waits out of sight.
+                let waits = {
+                    let node = &this.nodes[cell as usize];
+                    !node.created && node.culled
+                };
+                let children = std::mem::take(&mut this.nodes[cell as usize].children);
+                for &child in &children {
+                    if waits {
+                        let node = &mut this.nodes[child as usize];
+                        if !node.created && !node.is_layout_root() {
+                            node.culled = true;
+                        }
+                    }
+                    this.emit_frames(child);
+                }
+                this.nodes[cell as usize].children = children;
+                this.update_overflow(cell);
+                this.cells_framed = true;
+            }
+            Some(main_of(size))
+        };
+        // In a terminal the columns are whole Cells of the width the cells
+        // were laid out at (`layout_cells`: without the scroll bar's
+        // column).
+        let unit = self
+            .layout
+            .grid()
+            .map(|g| if horizontal { g.height } else { g.width });
+        let columns_cross = {
+            let laid = self.nodes[key as usize]
+                .list
+                .as_ref()
+                .expect("list")
+                .cells_cross;
+            if unit.is_some() && laid.is_finite() {
+                laid
+            } else {
+                cross
+            }
+        };
+        let mut placed = list_motion::Placed::default();
+        for &(index, cell) in &ready {
+            let list = self.nodes[key as usize].list.as_ref().expect("list");
+            let (at, row) = (list.item_at(index), list.row_extent(index));
+            let column = list.column(columns_cross, list.column_of(index), unit);
+            let Some(size) = place(self, cell, at, row, column) else {
+                continue;
+            };
+            let list = self.nodes[key as usize].list.as_mut().expect("list");
+            if list.place(index) {
+                placed.new.push(cell);
+            } else {
+                placed.kept.push(cell);
+            }
+            let list = self.nodes[key as usize].list.as_ref().expect("list");
+            if sticky && list.sticky.binary_search(&index).is_ok() {
+                let range = list.sticky_range(index, self.nodes[cell as usize].id, size);
+                sticky_cells.push(range);
+            }
+        }
+        let full = self.nodes[key as usize]
+            .list
+            .as_ref()
+            .expect("list")
+            .full_width(columns_cross);
+        for (extra, at) in extras
+            .iter()
+            .zip([blocks.header, blocks.footer, blocks.body])
+        {
+            if extra.cell != u32::MAX && place(self, extra.cell, at, 0.0, full).is_some() {
+                placed.kept.push(extra.cell);
+            }
+        }
+        self.cells_scratch = ready;
+
+        sticky_cells.sort_by_key(|c| c.cell);
+        let list = self.nodes[key as usize].list.as_mut().expect("list");
+        if let Some(o) = &outer {
+            // The view around the list pins them, with its other lists'.
+            if sticky_cells != list.sent_sticky {
+                let old = std::mem::replace(&mut list.sent_sticky, sticky_cells);
+                self.page_sticky_changed(key, o.view, &old);
+            }
+        } else if sticky_cells != list.sent_sticky {
+            // Sent at the end of the commit in one set with the other
+            // views it pins (its built-in bar, its sticky views, its lists'
+            // rows in its viewport): a set of its rows alone would drop the
+            // others and raise its rows above its bar.
+            list.sent_sticky = sticky_cells;
+            self.sticky_views.push(key);
+        }
+
+        let content = if horizontal {
+            size_pt(content_len, cross)
+        } else {
+            size_pt(cross, content_len)
+        };
+        self.note_list_content_size(key, content);
+        if let Some(o) = &outer {
+            // The view around the list scrolls (the commit sends it at
+            // its end; a scroll to an offset after the anchoring, which
+            // it supersedes), and the list takes its new length in layout.
+            if anchor != 0.0 {
+                self.ask_outer(o.view, None, anchor);
+            }
+            if outer_to.is_some() {
+                self.ask_outer(o.view, outer_to, 0.0);
+            }
+            self.sync_spacer(key, false);
+            return;
+        }
+        // Platforms clamp the offset to the content: grow the content
+        // before scrolling, scroll before shrinking it.
+        let old_len = self.nodes[key as usize]
+            .scroll
+            .as_ref()
+            .and_then(|s| s.content)
+            .map_or(0.0, |c| if horizontal { c.width.0 } else { c.height.0 });
+        let list = self.nodes[key as usize].list.as_mut().expect("list");
+        if anchor != 0.0 {
+            list.issue_scroll_by(anchor);
+        }
+        for (offset, animated) in scrolls_to {
+            list.issue_scroll_to(offset, animated);
+        }
+        let scroll_by = (anchor != 0.0).then(|| {
+            let (dx, dy) = if horizontal {
+                (Points(anchor), Points::ZERO)
+            } else {
+                (Points::ZERO, Points(anchor))
+            };
+            MountItem::ScrollBy { id, dx, dy }
+        });
+        // Platforms clamp the offset to the content and the viewport:
+        // scroll before the viewport grows or the content shrinks, and
+        // after the content grows (a shrinking viewport's frame comes
+        // first anyway), without overtaking an earlier counted scroll for
+        // this view already emitted in this batch.
+        let frame_at = (grew && scroll_by.is_some())
+            .then(|| {
+                let after = self.after_mounted_scroll(id);
+                self.mount[after..]
+                    .iter()
+                    .position(|m| matches!(m, MountItem::Frame { id: f, .. } if *f == id))
+                    .map(|offset| after + offset)
+            })
+            .flatten();
+        match (scroll_by, frame_at) {
+            // The viewport and the content both grow (rows arriving as a
+            // placeholder beside the list goes away): the content first,
+            // then the scroll, then the frame. A frame grown over the old
+            // content clamps the scroll back to its start.
+            (Some(item), Some(at)) if content_len > old_len => {
+                self.set_scroll_content(key, content);
+                match self
+                    .mount
+                    .iter()
+                    .rposition(|m| matches!(m, MountItem::ScrollContent { id: c, .. } if *c == id))
+                {
+                    Some(queued) if queued > at => {
+                        let grown = self.mount.remove(queued);
+                        self.mount.insert(at, grown);
+                        self.mount.insert(at + 1, item);
+                    }
+                    _ => self.mount.insert(at, item),
+                }
+            }
+            (Some(item), Some(at)) => {
+                self.mount.insert(at, item);
+                self.set_scroll_content(key, content);
+            }
+            (Some(item), None) if content_len < old_len => {
+                self.mount.push(item);
+                self.set_scroll_content(key, content);
+            }
+            (item, _) => {
+                self.set_scroll_content(key, content);
+                self.mount.extend(item);
+            }
+        }
+        if motion {
+            self.move_list_cells(key, id, horizontal, anchor, placed);
+        }
+    }
+}
