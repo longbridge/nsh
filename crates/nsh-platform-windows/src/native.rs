@@ -1829,8 +1829,8 @@ mod tests {
             fn raw_pointer(&self) -> bool {
                 true
             }
-            fn hit(&self, _: f32, _: f32, _: (f32, f32)) -> bool {
-                true
+            fn hit(&self, x: f32, y: f32, size: (f32, f32)) -> bool {
+                (0.0..size.0).contains(&x) && (0.0..size.1).contains(&y)
             }
             fn pointer(&mut self, event: &Pointer) -> bool {
                 self.0.borrow_mut().push(*event);
@@ -1845,6 +1845,8 @@ mod tests {
         let heard = Rc::new(RefCell::new(Vec::new()));
         let viewport: Rc<dyn Hosted> = Rc::new(item(Some(Box::new(Viewport(heard.clone())))));
         view.set_native(&viewport, rect(0.0, 0.0, 100.0, 100.0));
+        assert!(crate::input::raw_at(&surface, 12.0, 12.0));
+        assert!(!crate::input::raw_at(&surface, 150.0, 12.0));
         let send = |kind, x, buttons| {
             pointer(
                 &surface,
