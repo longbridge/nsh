@@ -2184,8 +2184,16 @@ fn word_range(text: &str, offset: u32, tokens: bool) -> Range<u32> {
             last += 1;
         }
     }
-    let end = chars[last].0 + chars[last].1.len_utf16() as u32;
-    chars[first].0..end
+    let (start, end) = (
+        chars[first].0,
+        chars[last].0 + chars[last].1.len_utf16() as u32,
+    );
+    // A word never ends inside a cluster: an emoji with a skin tone, a flag
+    // or a joined family is one emoji, not its parts.
+    let stops = caret_stops(text);
+    let before = stops.partition_point(|&s| s <= start) - 1;
+    let after = stops.partition_point(|&s| s < end);
+    stops[before]..stops.get(after).copied().unwrap_or(end)
 }
 
 /// Punctuation that joins the words on both sides of it into one: a
@@ -3051,6 +3059,35 @@ mod tests {
         assert_eq!(word(20), "");
         assert_eq!(word(24), "end");
         assert_eq!(word_range("", 0, false), 0..0);
+    }
+
+    #[test]
+    fn a_word_takes_a_whole_emoji_cluster() {
+        // A skin tone, a joined family, a flag and an emoji presentation
+        // are each one emoji: a double click takes all of it.
+        for emoji in [
+            "👍🏽",
+            "👨\u{200D}👩\u{200D}👧",
+            "🇺🇸",
+            "❤\u{FE0F}",
+            "#\u{FE0F}\u{20E3}",
+        ] {
+            let text = format!("a {emoji} b");
+            let len = utf16_len(emoji);
+            for skip in 0..len {
+                assert_eq!(
+                    word_range(&text, 2 + skip, false),
+                    2..2 + len,
+                    "{emoji:?} at {skip}"
+                );
+            }
+            // The end of the line takes the emoji before it whole.
+            let text = format!("a {emoji}");
+            assert_eq!(word_range(&text, 2 + len, false), 2..2 + len, "{emoji:?}");
+        }
+        // Two flags side by side stay two.
+        assert_eq!(word_range("🇺🇸🇬🇧", 0, false), 0..4);
+        assert_eq!(word_range("🇺🇸🇬🇧", 4, false), 4..8);
     }
 
     /// The word `word_range` finds at each `at` of `text` (the first
