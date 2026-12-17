@@ -1027,6 +1027,9 @@ fn run_local(session: &DevSession, command: &mut Command, what: &str) -> anyhow:
     // A host left running would open a second window next time: Ctrl-C and
     // SIGTERM close it too.
     let stoppable = ui::Stoppable::new();
+    // A host's first start after an install can take seconds (the system
+    // checking a new executable, GTK's caches).
+    session.until_connected(format!("starting {what}"));
     let result = session.watch(|| match child.try_wait()? {
         Some(status) if status.success() => Ok(true),
         Some(status) => Err(ui::failure(
