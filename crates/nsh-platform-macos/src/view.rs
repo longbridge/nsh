@@ -3649,20 +3649,33 @@ impl NshView {
     fn unleaf_content_layer(&self) {
         // One with no layer yet keeps its box until it gets one
         // ([`NshView::ensure_backed`]).
-        if let Some(b) = self.ivars().cell_box.borrow().clone() {
-            // Back in its own view's layer, at its origin, still holding
-            // its leaves.
-            b.removeFromSuperlayer();
-            b.setTransform(IDENTITY);
-            b.setOpacity(1.0);
-            b.setHidden(false);
-            b.setZPosition(0.0);
-            b.setPosition(CGPoint::new(0.0, 0.0));
-            // Its view's layer draws the decoration there.
-            let old = self.ivars().box_paint.take();
-            crate::decor::BoxPaint::default().write(old, &b);
+        if self.ivars().cell_box.borrow().is_some() {
             if let Some(host) = self.with_body(NSView::layer) {
-                host.addSublayer(&b);
+                if let Some(b) = self.ivars().cell_box.borrow_mut().take() {
+                    crate::surface::quiet(|| {
+                        // SAFETY: a main-thread read of the box's sublayers. Copied
+                        // first: moving one out of the box mutates the array.
+                        if let Some(leaves) = unsafe { b.sublayers() } {
+                            for leaf in leaves.to_vec() {
+                                host.addSublayer(&leaf);
+                            }
+                        }
+                        b.removeFromSuperlayer();
+                    });
+                    self.ivars().box_paint.take();
+                }
+                return;
+            }
+            if let Some(b) = self.ivars().cell_box.borrow().clone() {
+                b.removeFromSuperlayer();
+                b.setTransform(IDENTITY);
+                b.setOpacity(1.0);
+                b.setHidden(false);
+                b.setZPosition(0.0);
+                b.setPosition(CGPoint::new(0.0, 0.0));
+                // Its view's layer draws the decoration there.
+                let old = self.ivars().box_paint.take();
+                crate::decor::BoxPaint::default().write(old, &b);
             }
             return;
         }
@@ -4569,7 +4582,7 @@ impl NshView {
     /// siblings (#2066); for a view nested inside a box leaf, materializes the
     /// enclosing box first. When the parent holds non-Cell box leaves, all of
     /// its leaves materialize together so z-order with the new view stays exact.
-    fn materialize_cell(&self) {
+    pub(crate) fn materialize_cell(&self) {
         // The box itself, when this is a view in one: a view in its box
         // cannot be a child view of a view in no hierarchy.
         if let Some(p) = self
