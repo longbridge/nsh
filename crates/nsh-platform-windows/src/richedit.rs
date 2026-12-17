@@ -772,9 +772,12 @@ impl Editor {
 
     /// Sets the face of the UTF-16 range `start..end` via TOM without
     /// touching selection or the user's undo stack.
-    pub(crate) fn set_range_face(&self, start: u32, end: u32, face: &str) {
+    pub(crate) fn set_range_face(&self, start: u32, end: u32, face: &str, reset: bool) {
         use windows::{
-            Win32::UI::Controls::RichEdit::ITextDocument,
+            Win32::UI::Controls::RichEdit::{
+                ITextDocument, ITextRange2, tomBIG5, tomDefaultCharRep, tomGB2312, tomHangul,
+                tomShiftJIS,
+            },
             core::{BSTR, Interface},
         };
         if start >= end {
@@ -786,11 +789,42 @@ impl Editor {
         let name = BSTR::from(face);
         self.without_undo(|| {
             // SAFETY: valid live COM interface queried from `self.services`.
-            if let Ok(range) = unsafe { doc.Range(start as i32, end as i32) }
-                && let Ok(font) = unsafe { range.GetFont() }
-            {
-                let _ = unsafe { font.SetName(&name) };
+            let Ok(range) = (unsafe { doc.Range(start as i32, end as i32) }) else {
+                return;
+            };
+            let Ok(font) = (unsafe { range.cast::<ITextRange2>().and_then(|r| r.GetFont2()) })
+            else {
+                return;
+            };
+            let took = || unsafe { font.GetName() }.is_ok_and(|n| n == face);
+            if reset {
+                // SAFETY: as above. Undo an earlier repertoire move: let
+                // RichEdit bind the run from its text again.
+                let _ = unsafe { font.SetCharRep(tomDefaultCharRep.0) };
             }
+            let _ = unsafe { font.SetName(&name) };
+            if took() || reset {
+                return;
+            }
+            // RichEdit's font binding keeps a CJK run in a face that covers
+            // the run's character repertoire (e.g. Shift JIS for a Japanese
+            // face) and ignores the new name. Move the run to a repertoire
+            // the fallback face covers, then set the name again.
+            // SAFETY: as above.
+            let original = unsafe { font.GetCharRep() }.unwrap_or(tomDefaultCharRep.0);
+            for rep in [tomGB2312, tomBIG5, tomShiftJIS, tomHangul] {
+                // SAFETY: as above.
+                unsafe {
+                    let _ = font.SetCharRep(rep.0);
+                    let _ = font.SetName(&name);
+                }
+                if took() {
+                    return;
+                }
+            }
+            // No repertoire took the face: leave the run as it was.
+            // SAFETY: as above.
+            let _ = unsafe { font.SetCharRep(original) };
         });
     }
 

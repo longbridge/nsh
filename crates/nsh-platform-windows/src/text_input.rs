@@ -1162,10 +1162,10 @@ impl InputState {
         self.with_editor(|e| {
             // Typed text takes the face before it: start from the field's.
             if !applied.is_empty() {
-                e.set_range_face(0, len, &resolved.gdi_name);
+                e.set_range_face(0, len, &resolved.gdi_name, true);
             }
             for (start, n, face) in &runs {
-                e.set_range_face(*start, start + n, face);
+                e.set_range_face(*start, start + n, face, false);
             }
         });
         *applied = runs;
@@ -3170,6 +3170,8 @@ fn set_value(view: &NshView, input: &InputState, text: &str, count: u32) {
         let len = text.encode_utf16().count() as u32;
         input.with_editor(|e| e.set_range_lcid(0, len, lcid));
     }
+    // `process` below may not run (no surface yet, e.g. the first value).
+    input.apply_fallback_faces();
     input.send(EM_SETSEL, usize::MAX >> 1, -1);
     input.programmatic.set(false);
     input.reported_text.replace(input.text());
