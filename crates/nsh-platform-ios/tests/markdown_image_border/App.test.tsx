@@ -4,8 +4,18 @@
 import { inflateSync } from "zlib";
 import { expect, open, test } from "nsh/test";
 
-/** The rows of 8-bit RGB or RGBA PNG `png`, as `[r, g, b]` per pixel. */
-function rows(png: Uint8Array): number[][][] {
+const black = (r: number, g: number, b: number) => r < 40 && g < 40 && b < 40;
+const red = (r: number, g: number, b: number) => r > 215 && g < 40 && b < 40;
+
+/**
+ * How many pixels the image's black half takes to turn red, along the
+ * middle of the rows of 8-bit RGB or RGBA PNG `png` that show both; `null`
+ * before it shows. Sharp, a few (the screen's scale, filtering); decoded at
+ * 6 pixels and scaled up, about a sixth of the image's width. Rows are
+ * unfiltered a few at a time, with a pause between (`pause`), and only down
+ * to the image: a whole screen at once is more than a JS call may take.
+ */
+async function edge(png: Uint8Array, pause: () => Promise<void>): Promise<number | null> {
   const view = new DataView(png.buffer, png.byteOffset, png.byteLength);
   let pos = 8;
   let width = 0;
@@ -32,8 +42,9 @@ function rows(png: Uint8Array): number[][][] {
   const raw = new Uint8Array(inflateSync(joined));
   const stride = width * channels;
   let prev = new Uint8Array(stride);
-  const out: number[][][] = [];
+  const both: Uint8Array[] = [];
   for (let row = 0; row < height; row++) {
+    if (row % 24 === 23) await pause();
     const filter = raw[row * (stride + 1)];
     const line = raw.slice(row * (stride + 1) + 1, (row + 1) * (stride + 1));
     for (let i = 0; i < stride; i++) {
@@ -52,29 +63,23 @@ function rows(png: Uint8Array): number[][][] {
       line[i] = (line[i] + add) & 0xff;
     }
     prev = line;
-    const pixels: number[][] = [];
-    for (let x = 0; x < width; x++) pixels.push([...line.subarray(x * channels, x * channels + 3)]);
-    out.push(pixels);
+    let sawBlack = false;
+    let sawRed = false;
+    for (let i = 0; i < stride; i += channels) {
+      if (black(line[i], line[i + 1], line[i + 2])) sawBlack = true;
+      else if (red(line[i], line[i + 1], line[i + 2])) sawRed = true;
+    }
+    if (sawBlack && sawRed) both.push(line);
+    else if (both.length > 0) break;
   }
-  return out;
-}
-
-const black = ([r, g, b]: number[]) => r < 40 && g < 40 && b < 40;
-const red = ([r, g, b]: number[]) => r > 215 && g < 40 && b < 40;
-
-/**
- * How many pixels the image's black half takes to turn red, along the
- * middle of the rows that show both; `null` before it shows. Sharp, a few
- * (the screen's scale, filtering); decoded at 6 pixels and scaled up, about
- * a sixth of the image's width.
- */
-function edge(png: Uint8Array): number | null {
-  const both = rows(png).filter((line) => line.some(black) && line.some(red));
   if (both.length === 0) return null;
   const line = both[both.length >> 1];
-  const firstRed = line.findIndex(red);
+  const isRed = (x: number) => red(line[x * channels], line[x * channels + 1], line[x * channels + 2]);
+  const isBlack = (x: number) => black(line[x * channels], line[x * channels + 1], line[x * channels + 2]);
+  let firstRed = 0;
+  while (firstRed < width && !isRed(firstRed)) firstRed++;
   let lastBlack = firstRed - 1;
-  while (lastBlack >= 0 && !black(line[lastBlack])) lastBlack--;
+  while (lastBlack >= 0 && !isBlack(lastBlack)) lastBlack--;
   return lastBlack < 0 ? null : firstRed - lastBlack - 1;
 }
 
@@ -82,9 +87,9 @@ test("a bordered Markdown image is sharp once it shows at its size", async () =>
   const app = await open("./App.tsx");
   let width: number | null = null;
   for (let i = 0; i < 40; i++) {
-    width = edge(await app.screenshot());
+    width = await edge(await app.screenshot(), () => app.wait(0));
     if (width !== null && width < 12) break;
     await app.wait(250);
   }
   expect(width ?? Infinity).toBeLessThan(12);
-});
+}, 120_000);
