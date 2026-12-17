@@ -3868,6 +3868,66 @@ fn a_patched_crates_io_dependency_uses_the_patched_checkout() {
 }
 
 #[test]
+fn unresolved_git_dependencies_do_not_count_as_crates_io() {
+    let dir = std::env::temp_dir().join(format!("nsh-rust-git-unresolved-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let repo = dir.join("repo");
+    write_crate(&repo.join("crates/nsh-core"), "nsh-core", "", "");
+    write_crate(&repo.join("crates/nsh-base"), "nsh-base", "", "");
+    std::fs::write(repo.join("Cargo.toml"), format!(
+        "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"3\"\n[workspace.package]\nversion = {:?}\n", super::VERSION
+    )).unwrap();
+    for args in [
+        vec!["init"],
+        vec!["add", "."],
+        vec![
+            "-c",
+            "user.name=NSH test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "fixture",
+        ],
+    ] {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let repo_path = dunce::canonicalize(&repo).unwrap();
+    let url = format!(
+        "{}{}",
+        if cfg!(windows) { "file:///" } else { "file://" },
+        repo_path.to_string_lossy().replace('\\', "/")
+    );
+    let native = dir.join("app/native");
+    // nsh-base is optional with no feature enabling it, and gated to a
+    // target that is never built: Cargo resolves neither.
+    write_crate(
+        &native,
+        "gated-app",
+        "",
+        &format!(
+            "nsh-core = {{ git = {url:?} }}\n\n[target.'cfg(target_os = \"none\")'.dependencies]\nnsh-base = {{ git = {url:?}, optional = true }}\n"
+        ),
+    );
+    let app_crate = AppCrate::new("gated-app".into(), native);
+    let nsh = Nsh::resolve(std::slice::from_ref(&app_crate))
+        .expect("an unresolved Git dependency is not taken from crates.io");
+    assert!(matches!(nsh, Nsh::Git { .. }), "{nsh:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn git_dependencies_use_the_locked_checkout_and_patch_both_sources() {
     let dir = std::env::temp_dir().join(format!("nsh-rust-git-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
