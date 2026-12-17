@@ -10455,7 +10455,13 @@ impl<M: TextEngine> Core<M> {
                     .and_then(|inst| inst.event_handlers.of(host).get(from).cloned())
                 {
                     from += 1;
-                    if let Err(message) = caught(|| listener.call(event.as_any())) {
+                    // One batch per handler, as a view's listener (#6525):
+                    // the emit is delivered after the event's own batch.
+                    let called =
+                        crate::reactive::handler_batch(crate::element::reactive::Rust, || {
+                            caught(|| listener.call(event.as_any()))
+                        });
+                    if let Err(message) = called {
                         self.component_failed(owner, message);
                     }
                     self.apply_actions();

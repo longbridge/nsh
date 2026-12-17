@@ -514,6 +514,47 @@ fn after_answer_follows_a_rust_owners_render() {
     assert_eq!(ANSWERED.with(|a| a.borrow().clone()), [2]);
 }
 
+thread_local! {
+    /// How often `PickTwice`'s effect ran.
+    static PICK_RUNS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Writes two signals in its `Pick`'s change handler; an effect reads both.
+#[component]
+fn PickTwice() -> impl IntoElement {
+    let a = signal(0u32);
+    let b = signal(0u32);
+    crate::element::effect(move || {
+        let _ = (a.get(), b.get());
+        PICK_RUNS.with(|r| r.set(r.get() + 1));
+    });
+    pick().on_change(move |_: &u32| {
+        a.update(|n| *n += 1);
+        b.update(|n| *n += 1);
+    })
+}
+
+/// A Rust owner's handler of a component's event runs in one batch, as a
+/// view's listener: two writes run a dependent effect once (#6525).
+#[test]
+fn a_rust_owners_component_event_handler_runs_in_one_batch() {
+    PICK_RUNS.with(|r| r.set(0));
+    let mut c = core();
+    c.mount_root(&crate::element::Root::new::<PickTwice>(|| ()));
+    let batch = c.commit().unwrap();
+    let pick = batch
+        .items
+        .iter()
+        .find_map(|i| match i {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("the pick");
+    let before = PICK_RUNS.with(|r| r.get());
+    assert!(c.component_event(pick, EventKind::Press, &EventPayload::None));
+    assert_eq!(PICK_RUNS.with(|r| r.get()) - before, 1);
+}
+
 fn core_with_tally() -> Core<FakeEngine> {
     let mut c = core();
     let mut registry = Registry::new();
