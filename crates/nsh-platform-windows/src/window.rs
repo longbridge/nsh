@@ -1107,8 +1107,9 @@ unsafe extern "system" fn dispatch_proc(
 /// Keeps the window out of DWM's composition (cloaked) while its first
 /// background is prepared. A window shown without this is composited and
 /// animated with its default light client surface before the app paints.
+/// A headless app's windows stay so ([`crate::headless`]).
 pub(crate) fn set_cloaked(hwnd: HWND, cloaked: bool) {
-    let value: i32 = cloaked.into();
+    let value: i32 = (cloaked || crate::headless::is_enabled()).into();
     // SAFETY: a BOOL-sized attribute value.
     let _ = unsafe {
         DwmSetWindowAttribute(

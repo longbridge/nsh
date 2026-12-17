@@ -82,6 +82,7 @@ pub(crate) fn test(
     device: Option<&str>,
     display: Option<usize>,
     foreground: bool,
+    headless: bool,
     attach: Option<Option<u16>>,
 ) -> anyhow::Result<ExitCode> {
     if target == Some(crate::run::Target::Android)
@@ -239,7 +240,8 @@ pub(crate) fn test(
                 .filter(|_| !files.is_empty())
                 .map(|target| {
                     crate::test_host::starter(
-                        target, browser, &work_dir, fps, device, display, foreground, release,
+                        target, browser, &work_dir, fps, device, display, foreground, headless,
+                        release,
                     )
                 })
                 .transpose()?;
@@ -1456,6 +1458,7 @@ test src/lib.rs - App (line 3) ... ok
             None,
             Some("iPhone 16"),
             None,
+            false,
             false,
             None,
         )

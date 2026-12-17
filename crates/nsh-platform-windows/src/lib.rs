@@ -45,6 +45,7 @@ mod geom;
 mod gfx;
 mod global_shortcut;
 mod gpu_view;
+mod headless;
 mod image;
 mod input;
 mod keyboard;

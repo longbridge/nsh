@@ -202,6 +202,14 @@ pub struct AppOptions {
     /// agent's input goes to the window directly. Views embedded in an app
     /// of the embedder's ([`AppView::new`]) ignore it. False by default.
     pub background: bool,
+    /// Runs [`run_app`]'s app with nothing of it on the screen: its windows
+    /// are drawn and answer input as shown ones do, but macOS and Windows
+    /// keep them off the screen. Implies [`Self::background`]. `nsh test
+    /// --target gpui --headless` sets it (the development host's
+    /// `--headless`); on Linux, where a window shows on the display it is
+    /// opened on, the command starts the host on a virtual display instead
+    /// and this does nothing more. False by default.
+    pub headless: bool,
     /// The display [`run_app`]'s windows open on, centered: the main window
     /// and the app's own windows that name no display or position of their
     /// own. `None` (the default), or a display that is not there, centers
@@ -253,6 +261,7 @@ impl std::fmt::Debug for AppOptions {
             .field("transparent", &self.transparent)
             .field("windows", &self.windows.is_some())
             .field("background", &self.background)
+            .field("headless", &self.headless)
             .field("display", &self.display)
             .field("keep_size", &self.keep_size)
             .finish()
@@ -280,6 +289,7 @@ impl Default for AppOptions {
             transparent: false,
             windows: None,
             background: false,
+            headless: false,
             display: None,
             keep_size: false,
         }
@@ -1159,7 +1169,7 @@ fn open(
     let shown = !held && (main.visible_at_launch() || SHOWN_AS_OPENED);
     window_options.show = shown;
     // A background app's window shows without the keyboard ([`run_app`]).
-    window_options.focus = shown && !options.background;
+    window_options.focus = shown && !options.background && !options.headless;
     if !held && !shown {
         log::info!("the main window starts hidden (nsh.json window.defaultVisible: false)");
     }
@@ -1362,7 +1372,10 @@ pub fn run_app(source: AppSource, options: AppOptions) -> std::process::ExitCode
             }
         })
         .detach();
-        let background = options.background;
+        let background = options.background || options.headless;
+        if options.headless {
+            crate::headless::enable();
+        }
         if background {
             crate::window::run_in_background(cx);
         }

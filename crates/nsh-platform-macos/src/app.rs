@@ -195,6 +195,14 @@ pub struct AppOptions {
     /// macos` sets it (the development host's `--background`) unless told
     /// `--foreground`: the test agent's input goes to the window directly.
     pub background: bool,
+    /// Runs [`run_app`]'s app with nothing of it on the screen: its windows,
+    /// and those AppKit opens for it (alerts, menus, file panels), are
+    /// composited and drawn as shown ones, below the desktop picture, and
+    /// its tray item is not in the menu bar. It implies
+    /// [`background`](Self::background). False by default; `nsh test
+    /// --target macos --headless` sets it (the development host's
+    /// `--headless`).
+    pub headless: bool,
     /// How [`run_app`]'s app takes part in the system's UI: a Dock icon and
     /// the menu bar ([`Regular`](ActivationPolicy::Regular), the default)
     /// or neither ([`Accessory`](ActivationPolicy::Accessory), a menu bar
@@ -291,6 +299,7 @@ impl Default for AppOptions {
             display: None,
             keep_size: false,
             background: false,
+            headless: false,
             activation_policy: ActivationPolicy::Regular,
             keep_alive_on_close: false,
             components: Default::default(),
@@ -1455,6 +1464,10 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
     options.notifications = true;
     options.handoff |= nsh_platform_apple::handoff::declared();
     let mtm = MainThreadMarker::new().expect("run_app must be called on the main thread");
+    if options.headless {
+        options.background = true;
+        nsh_platform_apple::headless::enable(mtm);
+    }
     crate::window::note_launch();
     let app = NSApplication::sharedApplication(mtm);
     let policy = activation_policy(&options);
