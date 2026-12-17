@@ -1,7 +1,7 @@
 ---
 title: Introduction
 description: "What Native Shell is: a Rust-first native UI framework for iOS, Android, macOS, Windows, Linux and the web, with each platform's own UI and interaction. Apps are written in TSX and extended with Rust where they need it."
-order: 1
+order: 10
 group: start
 ---
 

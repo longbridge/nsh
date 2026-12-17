@@ -166,6 +166,19 @@ public class NshView extends FrameLayout {
     }
 
     private final Handler main = new Handler(Looper.getMainLooper());
+
+    /**
+     * Runs {@code r} on the UI thread, as an asynchronous message: after a view invalidates, ViewRootImpl holds
+     * ordinary messages behind a sync barrier until its next traversal, so a batch posted plainly would mount a frame
+     * late. Everything the engine sends goes this way, in the order it was sent (`appStopped` after the old app's
+     * batches, a host call after the batches before it).
+     */
+    private void toUi(Runnable r) {
+        android.os.Message m = android.os.Message.obtain(main, r);
+        m.setAsynchronous(true);
+        main.sendMessage(m);
+    }
+
     private ErrorListener errorListener;
     /** Where `asset:/…` files come from: an http base, a directory, or APK assets. */
     private volatile String assetHttp;
@@ -668,7 +681,7 @@ public class NshView extends FrameLayout {
      * {@link #componentEvent}; the focus moves on the UI thread.
      */
     void componentFocusMove(int id, boolean forward) {
-        main.post(() -> {
+        toUi(() -> {
             if (handle != 0) mounter.focusFrom(id, forward);
         });
     }
@@ -757,7 +770,7 @@ public class NshView extends FrameLayout {
 
     /** A URL the app opens ({@code request}, answered once); called by libnsh on the engine thread. */
     void openUrlMessage(String url, long request) {
-        main.post(() -> {
+        toUi(() -> {
             OpenUrlHandler handler = openUrlHandler;
             boolean handled = false;
             try {
@@ -770,7 +783,7 @@ public class NshView extends FrameLayout {
 
     /** A call ({@code call} != 0) or post of the app; called by libnsh on the engine thread. */
     void hostMessage(String name, String json, long call) {
-        main.post(() -> {
+        toUi(() -> {
             HostHandler handler = hostHandlers.get(name);
             NshHostReply reply = new NshHostReply(call);
             if (handler == null) {
@@ -862,7 +875,7 @@ public class NshView extends FrameLayout {
      * before the new app's first batch.
      */
     void appStopped() {
-        main.post(() -> {
+        toUi(() -> {
             mounter.destroyComponents();
             mounter.cancelAnimations();
             endShaders();
@@ -1605,9 +1618,7 @@ public class NshView extends FrameLayout {
      * plain post would register the callback one vsync late and drop a frame.
      */
     void requestJsFrame() {
-        android.os.Message request = android.os.Message.obtain(main, postJsFrame);
-        request.setAsynchronous(true);
-        main.sendMessage(request);
+        toUi(postJsFrame);
     }
 
     private final Runnable gpuFrames = () -> {
@@ -1621,27 +1632,25 @@ public class NshView extends FrameLayout {
      * does not show parks it ({@link #requestFrames}).
      */
     void gpuReady() {
-        android.os.Message request = android.os.Message.obtain(main, gpuFrames);
-        request.setAsynchronous(true);
-        main.sendMessage(request);
+        toUi(gpuFrames);
     }
 
     void submit(byte[] ops, Object[] objects, long seq) {
-        main.post(() -> {
+        toUi(() -> {
             if (handle != 0) mounter.apply(ops, objects, seq);
         });
     }
 
     /** The engine handled the keyboard's move: the batches the app answered with are posted before this. */
     void keyboardSettled() {
-        main.post(() -> {
+        toUi(() -> {
             if (handle != 0) mounter.keyboardSettled();
         });
     }
 
     /** The app's functions for the UI thread wait in Rust: run them after the batches before. */
     void runMainThreadTasks() {
-        main.post(() -> {
+        toUi(() -> {
             if (handle != 0) Native.runMainThreadTasks(handle);
         });
     }
@@ -1662,7 +1671,7 @@ public class NshView extends FrameLayout {
 
     void reportError(String message) {
         android.util.Log.e("nsh", message);
-        main.post(() -> {
+        toUi(() -> {
             if (errorListener != null) errorListener.onError(message);
         });
     }
@@ -1765,7 +1774,7 @@ public class NshView extends FrameLayout {
 
     /** Development: a status line over the app, or none. */
     void devStatus(String text) {
-        main.post(() -> {
+        toUi(() -> {
             if (text == null) {
                 if (status != null) removeView(status);
                 status = null;
@@ -1791,7 +1800,7 @@ public class NshView extends FrameLayout {
      * none. With {@code prose} the message wraps to the screen; otherwise its lines are kept
      * (code frames, stack traces) and it scrolls sideways. */
     void devError(String title, String message, boolean prose) {
-        main.post(() -> {
+        toUi(() -> {
             if (errorView != null) removeView(errorView);
             errorView = null;
             if (title == null) return;

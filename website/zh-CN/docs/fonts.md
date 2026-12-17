@@ -1,7 +1,7 @@
 ---
 title: 字体
 description: 系统字体与通用字体族、回退列表、从 Rust crate 的资源或 TSX 导入发布 .ttf、.otf、.woff 和 .woff2 文件、在应用运行时注册字体、含多个字重和斜体的字体族，以及在类型化样式和 Tailwind 类中使用字体。
-order: 37
+order: 80
 group: ui
 ---
 

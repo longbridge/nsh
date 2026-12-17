@@ -1,7 +1,7 @@
 ---
 title: Installation
 description: Get the NSH command, from a prebuilt distribution or a source checkout, and the tools each platform needs - iOS, Android, macOS, Windows and Linux.
-order: 3
+order: 20
 group: start
 ---
 

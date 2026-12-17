@@ -1,7 +1,7 @@
 ---
 title: Tailwind
 description: Tailwind CSS classes resolved natively in TSX and their typed equivalents in Rust - class and classList, variants for pressed states, dark mode and breakpoints, the theme in nsh.json, and the build-time class check.
-order: 33
+order: 40
 group: ui
 demo: guide-tailwind
 ---

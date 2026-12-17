@@ -1,8 +1,8 @@
 ---
 title: 滚动
 description: TSX 和 Rust 中的滚动视图：分页与吸附、缩放、下拉刷新、滚动事件、用 scrollValue 实现滚动联动效果、滚动视图中的键盘，以及从代码滚动。
-order: 39
-group: ui
+order: 20
+group: interaction
 demo: guide-scrolling
 ---
 

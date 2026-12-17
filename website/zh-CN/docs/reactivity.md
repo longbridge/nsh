@@ -1,7 +1,7 @@
 ---
 title: 响应式
 description: TSX 与 Rust 中的 signal、computed、linkedSignal、effect、resource、加载边界、batch、untracked、cleanup 和 context：NSH 如何只更新真正变化的部分，以及需要避开的常见错误。
-order: 31
+order: 20
 group: ui
 demo: guide-reactivity
 ---

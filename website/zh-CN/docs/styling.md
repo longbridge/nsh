@@ -1,7 +1,7 @@
 ---
 title: 样式
 description: Rust 中的类型化样式方法与 TSX 中的 style 属性：flexbox、grid 和 CSS 效果，包括颜色、边框、圆角、阴影、渐变、滤镜、变换和过渡，以及各平台的差异。
-order: 32
+order: 30
 group: ui
 demo: guide-styling
 ---

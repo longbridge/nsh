@@ -1,7 +1,7 @@
 ---
 title: 项目结构
 description: 用 TSX 或 Rust 编写的 NSH 应用包含的文件、nsh.json 的每个键、.nsh/types 中的 TypeScript 配置、资源，以及模块和包的导入方式。
-order: 5
+order: 40
 group: start
 ---
 

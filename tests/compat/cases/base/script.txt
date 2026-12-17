@@ -5891,6 +5891,24 @@ tap id:read-visible
 expect Read: old 23-28 new 23-28
 covers [events] DiffView.onVisibleRangeChange
 
+# base-diff-reveal
+tap id:case-base-diff-reveal
+expect line 1 changed
+expect ⋯ 56
+# 5 rows of 20, the 56 lines after the change's context collapsed.
+expect Scrolled: 0 100
+# New line 40 expands the separator down to 3 lines past it (16 stay
+# collapsed) and is centered: row 40 of 45 (800) in a viewport of 100.
+tap id:reveal
+expect ⋯ 16
+expect Scrolled: 760 900
+expect line 41
+# b.txt's line 22 is row 15 of 17 (300): its bottom at the viewport's.
+tap id:reveal-patch
+expect Patch scrolled: 220
+expect b22
+covers [nsh/base] DiffView
+
 # base-rich-editor-content-size
 # The extent excludes the viewport's minimum height and follows width.
 tap id:case-base-rich-editor-content-size

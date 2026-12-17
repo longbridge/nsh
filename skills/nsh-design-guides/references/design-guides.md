@@ -1,7 +1,7 @@
 ---
 title: Design Guides
 description: "Product and interaction design guidance for apps built with Native Shell: hierarchy, color and tokens, spacing, density, components, interaction states, overlays, motion, data-heavy views, interface copy, and platform fit."
-order: 29
+order: 90
 group: ui
 ---
 

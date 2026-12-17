@@ -1,7 +1,7 @@
 ---
 title: Extension Packages
 description: "Let separately delivered add-ons run on top of your installed app: declare an extension API, write an extension's activate, publish, ship and update it."
-order: 20.8
+order: 50
 group: delivery
 ---
 

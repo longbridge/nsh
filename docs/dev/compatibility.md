@@ -237,7 +237,9 @@ offered. The rules are the ones `nsh-compat` holds NSH to, in one place both use
 a compatible version line: an nshm follows the caret its hosts enforce (`nsh_package::HostProfile`), so a breaking
 version may remove what an earlier line offered. `nsh compat check` is the nshm's CI check: the committed record is
 fresh and packaged, and it keeps the record of the last published version (installed through `nshm::fetch`, as `nsh
-add` installs nshm), with each name's version kept and new names dated after that release.
+add` installs nshm), with each name's version kept and new names dated after that release. `nsh publish` and `nsh
+check` read the record of the version an app locks to hold a package's `requires` and the app's `nsh.json` to the
+versions that offer what it uses (docs/dev/signed-packages.md).
 
 ## What the checks do not see
 

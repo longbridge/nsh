@@ -216,14 +216,13 @@ final class ModalHost {
             window.setWindowAnimations(0);
             window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
             window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
-            window.setStatusBarColor(0);
-            window.setNavigationBarColor(0);
+            if (!WindowSetup.systemDrawsEdgeToEdge(Build.VERSION.SDK_INT, context.getApplicationInfo().targetSdkVersion)) {
+                LegacySystemBars.edgeToEdge(window);
+            }
             // With three-button navigation the system lays a translucent scrim
             // over a transparent navigation bar (API 29+): a grey band across
             // the bottom of the app's popup, which reaches under the bar.
             if (Build.VERSION.SDK_INT >= 29) window.setNavigationBarContrastEnforced(false);
-            if (Build.VERSION.SDK_INT >= 30) window.setDecorFitsSystemWindows(false);
-            else window.getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
         }
         // No background of NSH's own: the app's popup (and backdrop) has its look.
         container.setBackgroundColor(0);
@@ -380,7 +379,6 @@ final class ModalHost {
     }
 
     /** The dialog's bar icons as the activity's. */
-    @SuppressWarnings("deprecation")
     private void matchSystemBars(Window window) {
         android.app.Activity activity = SystemUi.activity(mounter.context);
         if (window == null || activity == null) return;
@@ -392,10 +390,9 @@ final class ModalHost {
                     | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
             to.setSystemBarsAppearance(from.getSystemBarsAppearance() & mask, mask);
         } else {
-            int mask = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
-            View decor = window.getDecorView();
-            int own = activity.getWindow().getDecorView().getSystemUiVisibility() & mask;
-            decor.setSystemUiVisibility(decor.getSystemUiVisibility() & ~mask | own);
+            int mask = LegacySystemBars.LIGHT_BARS;
+            int own = LegacySystemBars.lightBars(activity.getWindow().getDecorView(), mask);
+            LegacySystemBars.setLightBars(window.getDecorView(), own, mask);
         }
     }
 

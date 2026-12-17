@@ -10,7 +10,7 @@ user-facing page is `website/elements/diff-view.md`; how each module works insid
 
 | File | What |
 |---|---|
-| `mod.rs` | The component: `DiffViewProps`, `DiffViewEvent` (`Change`, `LineNumberPress`, `StatsChange`, `LineSelectionChange`, `FileToggle`, `Scroll`, `HunkBoundsChange`, `VisibleRangeChange`), `DiffViewApi` (the ref's methods); the values: `DiffLayout`, `DiffInline`, `DiffIndicators`, `DiffSide`, `DiffExpand`, `DiffFileStatus` (`PropEnum`s), `DiffHunk`, `DiffHunkBounds`, `DiffStats`, `DiffSeparator`, `DiffChange`, `DiffLine`, `DiffLineRange`, `DiffAnnotation`, `DiffDecoration`, `DiffFile`, `DiffVisibleLines`, `DiffVisibleRange` (`JsObject`s) |
+| `mod.rs` | The component: `DiffViewProps`, `DiffViewEvent` (`Change`, `LineNumberPress`, `StatsChange`, `LineSelectionChange`, `FileToggle`, `Scroll`, `HunkBoundsChange`, `VisibleRangeChange`), `DiffViewApi` (the ref's methods); the values: `DiffLayout`, `DiffInline`, `DiffIndicators`, `DiffSide`, `DiffExpand`, `DiffFileStatus` (`PropEnum`s), `DiffHunk`, `DiffHunkBounds`, `DiffStats`, `DiffSeparator`, `DiffChange`, `DiffLine`, `DiffLineRange`, `DiffAnnotation`, `DiffDecoration`, `DiffRevealOptions`, `DiffFile`, `DiffVisibleLines`, `DiffVisibleRange` (`JsObject`s) |
 | `parts.rs` | The parts the app styles: one `parts!` list makes `DiffViewClasses`, `DiffViewStyles` (each a `PartStyle`) and `DiffViewPart` |
 | `model.rs` | `DiffModel`: the line diff and its hunks, the pairs of changed lines that are alike, the words changed within a pair, reverting and accepting one hunk |
 | `layout.rs` | `rows`: the rows a diff shows (`Row::Line`, `Row::Separator`; `Row::File`, a file header, made by `files.rs`), `Expansions` (what the user expanded of each gap), patch hunk headers |
@@ -148,6 +148,17 @@ is cleared.
 reached that place and has not scrolled from it, or is still scrolling to it), else from the top of the view, so a
 change near the end that cannot reach the top still counts; they wrap around. `currentHunk` is that change, else the
 one at the top of the view, else the first starting in view.
+
+**Revealing a line.** `revealLine` finds the line in the side's text (`State::text_line`: with a patch, through
+the file's hunks, as decorations are, `file_runs`), makes it show, then places its row (`scroll_to_line`). A line
+in collapsed unchanged lines shows through `State::expand_to`: its gap (the model's hunks, by binary search) is
+expanded from the nearer end with `Expansions::show` (never less than was expanded) until the line and
+`contextLines` lines past it show, the first gap only up and the last only down, as their separators expand; a
+line of a collapsed file expands the file. The row's box is `Geometry`'s (`top`, `text_height`: wrapped lines and
+the annotations above count, the line's own annotations are below the box), and `reveal_y` places it as
+`ScrollAlignment` says (`nearest` as CSSOM View's), clamped by `scroll_to_y`; without an animation it sets `scroll_y` at once, as `setScrollOffset` does, so the
+rows in view and a reveal right after it follow. Before the first layout it waits as the other jumps do
+(`Jump::Line`).
 
 **Scroll position.** `onScroll` reports the vertical scroll view as `ScrollEvent`'s keys do (`offset`, `contentSize`,
 `size`; `offset.x` is 0 and the rows are as wide as the viewport). One effect (`report_scroll`) reads `scroll_y`,

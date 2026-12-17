@@ -80,6 +80,7 @@ import BaseTerminalProps from "./base-terminal-props";
 import BaseDiffProps from "./base-diff-props";
 import BaseDiffDecorations from "./base-diff-decorations";
 import BaseDiffVisibleRange from "./base-diff-visible-range";
+import BaseDiffReveal from "./base-diff-reveal";
 import BaseCommand from "./base-command";
 import BaseCommandParts from "./base-command-parts";
 import BaseDatePicker from "./base-date-picker";
@@ -201,6 +202,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-diff-props": BaseDiffProps,
   "base-diff-decorations": BaseDiffDecorations,
   "base-diff-visible-range": BaseDiffVisibleRange,
+  "base-diff-reveal": BaseDiffReveal,
   "base-command": BaseCommand,
   "base-command-parts": BaseCommandParts,
   "base-date-picker": BaseDatePicker,

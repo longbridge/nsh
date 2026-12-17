@@ -1,7 +1,7 @@
 ---
 title: TUI
 description: "Run TSX and Rust NSH apps in a terminal: the Cell layout, keyboard and mouse input, the terminal's colors, how components and popups look on the grid, detecting the terminal in app code, testing, and embedding AppView in a ratatui app."
-order: 16.5
+order: 100
 group: platforms
 ---
 

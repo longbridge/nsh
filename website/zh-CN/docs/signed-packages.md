@@ -146,6 +146,9 @@ nsh publish App.tsx --key keys/release.secret --cert keys/release.cert --min-run
   `import()` 加载的 nshm 标为可选：在没有它的宿主上，`import()` 会 reject，由包自己[处理](./nshm.md#使用-nshm)。静态导入
   （`import … from`）的 nshm 是必需的。NSH 自己的 nshm（例如 `nsh-extra`）不列出：它们随
   运行时以运行时的版本发布，最低运行时版本已经覆盖了它们。
+  nshm 附带了 [API 记录](./nshm.md#recording-its-api)时，`nsh publish` 还会把版本和包对它的使用相比对：用到的组件及其
+  props、模块和类的成员。包要求的版本早于首次提供这些内容的版本时，它拒绝签名，并指出用到了什么；更早的版本也够用时
+  会给出提示。默认仍取 bundle 编译时用的版本。没有记录的 nshm 照旧列出，并附一条提示。
 - `parts` 列出 bundle 导入了其模块的部件：`Editor` 对应 `editor`，`DiffView` 对应 `diff`，以及 `rich-editor`、`plot`、
   `term`、`emoji-picker`，`zlib` 和 `crypto` 模块，还有 `nsh-extra` 的每个模块对应的 `extra-<module>`（`Camera` 对应
   `extra-camera`，`Speech` 对应 `extra-speech`）。

@@ -1,8 +1,8 @@
 ---
 title: Animation
 description: Motions (ready-made entrances, exits, attention seekers and loops, or your own keyframes), style transitions and keyframe animations, animated values with timing, spring, decay and keyframes, interpolation, composite animations, easing, layout animations, and what runs on the UI thread, in TSX and Rust.
-order: 43
-group: ui
+order: 60
+group: interaction
 demo: guide-animation
 ---
 

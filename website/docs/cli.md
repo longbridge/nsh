@@ -1,8 +1,8 @@
 ---
 title: CLI
 description: Every NSH subcommand and flag - init, build, test, check, dev, run, package, and the signing commands keygen, certify, publish, verify, symbolicate and revoke.
-order: 6
-group: start
+order: 10
+group: tools
 ---
 
 # CLI
@@ -181,7 +181,7 @@ The report includes local `.tsx`, `.ts`, `.jsx` and `.js` modules loaded by the 
 nsh check [ENTRY] [--tsc <TSC>] [--format <FORMAT>] [-- <TSC ARGS>...]
 ```
 
-Type checks the app. An app with Rust crates of its own (`nsh.json` `"rust"`) has each crate checked first with `cargo check --all-targets` in the crate's directory, its tests included; Cargo's errors make it exit with a non-zero code. A Rust app (`"root"`) is then checked as far as it has TypeScript: with a `tsconfig.json` (the one `nsh init --template rust` writes for `App.test.tsx`) its test files are type checked too. The TypeScript check refreshes `.nsh/types` and `.nsh/tsconfig.json`, then runs `tsc -p <app directory> --noEmit` with the app's `tsconfig.json`. It uses TypeScript 7, the native compiler, which needs no Node: the first run downloads it from the npm registry (about 9 MB), checks it against the checksum NSH records, and keeps it in NSH's cache (`~/Library/Caches/nsh` on macOS, `~/.cache/nsh` on Linux, `%LOCALAPPDATA%\nsh` on Windows, or `NSH_CACHE`). Type errors make it exit with a non-zero code. It warns when `tsconfig.json` does not extend `./.nsh/tsconfig.json`, where NSH keeps its TypeScript settings ([Project structure](./project-structure.md#tsconfigjson-and-nshtypes)).
+Type checks the app. An app with Rust crates of its own (`nsh.json` `"rust"`) has each crate checked first with `cargo check --all-targets` in the crate's directory, its tests included; Cargo's errors make it exit with a non-zero code. A Rust app (`"root"`) is then checked as far as it has TypeScript: with a `tsconfig.json` (the one `nsh init --template rust` writes for `App.test.tsx`) its test files are type checked too. The TypeScript check refreshes `.nsh/types` and `.nsh/tsconfig.json`, then runs `tsc -p <app directory> --noEmit` with the app's `tsconfig.json`. It uses TypeScript 7, the native compiler, which needs no Node: the first run downloads it from the npm registry (about 9 MB), checks it against the checksum NSH records, and keeps it in NSH's cache (`~/Library/Caches/nsh` on macOS, `~/.cache/nsh` on Linux, `%LOCALAPPDATA%\nsh` on Windows, or `NSH_CACHE`). Type errors make it exit with a non-zero code. It warns when `tsconfig.json` does not extend `./.nsh/tsconfig.json`, where NSH keeps its TypeScript settings ([Project structure](./project-structure.md#tsconfigjson-and-nshtypes)). It also warns when `nsh.json` accepts a version of a Rust nshm that lacks what the app uses of it, by the [API record](./nshm.md#recording-its-api) the locked version ships.
 
 | Flag | Description |
 |---|---|
@@ -217,6 +217,8 @@ If the compiler download stalls, `nsh check` reports the URL and the timeout.
 | `nsh-locale` | `nsh` | warning | A key missing from a locale, or a `%{name}` placeholder that differs between locales. |
 | `nsh-fs-root` | `nsh` | warning | A `capabilities.fs` root that grants nothing on some platform. |
 | `nsh-tsconfig` | `nsh` | warning | `tsconfig.json` does not extend `./.nsh/tsconfig.json`. |
+| `nsh-nshm-requirement` | `nsh` | warning | `nsh.json` accepts versions of a Rust nshm older than the one that first offered what the app uses of it, by the nshm's [API record](./nshm.md#recording-its-api). |
+| `nsh-nshm-untagged` | `nsh` | warning | A Git nshm is locked at a commit other than the tag of its version, which hosts cannot tell apart. |
 | `nsh-warning` | `nsh` | warning | Another warning, such as a key of `nsh.json` that NSH ignores. |
 | `nsh-error` | `nsh` | error | What stopped the check, with the details below it (Cargo's errors for a crate that does not compile). |
 
@@ -440,6 +442,8 @@ nsh publish [ENTRY] --key <KEY.secret> --cert <CERT> [-o <OUT>] [--id <ID>] [--a
 ```
 
 Builds the app in release mode and signs it into a package. Metadata comes from `nsh.json`, overridden by the flags.
+It fails when the package would require a version of a Rust nshm that lacks what it uses, by the nshm's
+[API record](./nshm.md#recording-its-api) ([Signed packages](./signed-packages.md#native-code-a-package-needs)).
 
 With `--extension`, it builds an [extension package](./extensions.md) of a host app instead: the entry's default
 export is the `activate` the host app calls with its API.

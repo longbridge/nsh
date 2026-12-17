@@ -14,8 +14,8 @@ use rustc_hash::FxHashMap;
 
 use super::{
     DiffAnnotation, DiffChange, DiffDecoration, DiffExpand, DiffFile, DiffHunk, DiffInline,
-    DiffLayout, DiffLineRange, DiffSide, DiffStats, DiffViewEvent, DiffViewProps, DiffVisibleLines,
-    DiffVisibleRange,
+    DiffLayout, DiffLineRange, DiffRevealOptions, DiffSide, DiffStats, DiffViewEvent,
+    DiffViewProps, DiffVisibleLines, DiffVisibleRange,
     files::{self, Files, Joined, Segment},
     geometry::{self, Geometry},
     layout::{self, Expansions, Layout, Options, Row},
@@ -720,6 +720,76 @@ impl State {
         out
     }
 
+    /// The line of `which`'s text that the app's line `line` of that side
+    /// is (`revealLine`'s, a decoration's): with a patch, line `line` of
+    /// the file at `path`, `None` without a path or where the patch does
+    /// not show that line; with two texts the line itself (`path` is not
+    /// read). `None` past the side's last line.
+    pub(crate) fn text_line(
+        &self,
+        which: DiffSide,
+        path: Option<&str>,
+        line: usize,
+    ) -> Option<usize> {
+        let side = match which {
+            DiffSide::Old => &self.old,
+            DiffSide::New => &self.new,
+        };
+        if !self.files.any() {
+            return (line < side.lines()).then_some(line);
+        }
+        let path = path?;
+        let (_, lines) = self
+            .files
+            .lines(which, side.lines())
+            .find(|(p, _)| *p == path)?;
+        file_runs(side, lines).find_map(|(at, first, count)| {
+            (first..first + count)
+                .contains(&line)
+                .then(|| at + (line - first))
+        })
+    }
+
+    /// Expands the unchanged lines collapsed around line `line` of
+    /// `which`'s text from the separator's nearer end (the first gap's
+    /// from below, the last's from above, as their separators expand),
+    /// until the line shows with `context` lines past it toward the
+    /// separator. Lays nothing out: the caller does.
+    pub(crate) fn expand_to(&mut self, which: DiffSide, line: usize, context: usize) {
+        let lines = |h: &model::Hunk| match which {
+            DiffSide::Old => h.old.clone(),
+            DiffSide::New => h.new.clone(),
+        };
+        let hunks = &self.model.hunks;
+        let gap = hunks.partition_point(|h| lines(h).end <= line);
+        if hunks.get(gap).is_some_and(|h| lines(h).start <= line) {
+            // A change's lines always show.
+            return;
+        }
+        let from = gap.checked_sub(1).map_or(0, |g| lines(&hunks[g]).end);
+        let to = hunks.get(gap).map_or(
+            match which {
+                DiffSide::Old => self.model.old_lines,
+                DiffSide::New => self.model.new_lines,
+            },
+            |h| lines(h).start,
+        );
+        let (first, last) = (gap == 0, gap == hunks.len());
+        // Lines of the gap above the line and below it.
+        let above = line.saturating_sub(from);
+        let below = to.saturating_sub(line + 1);
+        let up = !last && (first || below < above);
+        // What each end shows without expanding: its context lines.
+        let shown = |edge_of_file: bool| if edge_of_file { 0 } else { context };
+        if up {
+            let want = (below + 1 + context).saturating_sub(shown(last));
+            self.expansions.show(gap, true, want);
+        } else {
+            let want = (above + 1 + context).saturating_sub(shown(first));
+            self.expansions.show(gap, false, want);
+        }
+    }
+
     /// The row showing line `line` of `side`, `None` while none does (it
     /// is collapsed).
     pub(crate) fn row_of(&self, side: DiffSide, line: usize) -> Option<usize> {
@@ -964,19 +1034,7 @@ fn resolve_decorations(
     // text, its line in the file from 0, lines)`: a hunk's lines each.
     let mut runs: FxHashMap<&str, Vec<(usize, usize, usize)>> = FxHashMap::default();
     for (path, lines) in files.lines(which, side.lines()) {
-        let numbers = &side.numbers;
-        let from = numbers.partition_point(|(first, _)| *first < lines.start);
-        let to = numbers.partition_point(|(first, _)| *first < lines.end);
-        let file = runs.entry(path).or_default();
-        for k in from..to {
-            let (first, number) = numbers[k];
-            let next = numbers
-                .get(k + 1)
-                .map_or(lines.end, |(f, _)| (*f).min(lines.end));
-            if next > first {
-                file.push((first, number.saturating_sub(1), next - first));
-            }
-        }
+        runs.entry(path).or_default().extend(file_runs(side, lines));
     }
     let whole = [(0, 0, side.lines())];
     let bounds = |d: &DiffDecoration| {
@@ -1047,6 +1105,22 @@ fn resolve_decorations(
             .then_with(|| priority(a).cmp(&priority(b)))
     });
     out
+}
+
+/// Where the lines of a patch's file show in `side`'s text, given its
+/// `lines` there: runs of `(first line in the text, its line in the file
+/// from 0, lines)`, a hunk's lines each.
+fn file_runs(side: &Side, lines: Range<usize>) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
+    let numbers = &side.numbers;
+    let from = numbers.partition_point(|(first, _)| *first < lines.start);
+    let to = numbers.partition_point(|(first, _)| *first < lines.end);
+    (from..to).filter_map(move |k| {
+        let (first, number) = numbers[k];
+        let next = numbers
+            .get(k + 1)
+            .map_or(lines.end, |(f, _)| (*f).min(lines.end));
+        (next > first).then(|| (first, number.saturating_sub(1), next - first))
+    })
 }
 
 /// The bytes of UTF-16 columns of a side's lines, for the line asked last
@@ -1354,6 +1428,8 @@ pub(crate) struct Dv {
 enum Jump {
     File(String),
     Hunk(usize),
+    /// A line of a side's text (`revealLine`), and where it goes.
+    Line(DiffSide, usize, ScrollAlignment),
 }
 
 impl Dv {
@@ -1729,6 +1805,50 @@ impl Dv {
         self.bump();
     }
 
+    pub(crate) fn reveal_line(&self, side: DiffSide, line: usize, options: DiffRevealOptions) {
+        let path = options.path.as_deref();
+        let (at, patch) = {
+            let st = self.st.borrow();
+            (st.text_line(side, path, line), st.files.any())
+        };
+        let Some(at) = at else {
+            let side = match side {
+                DiffSide::Old => "old",
+                DiffSide::New => "new",
+            };
+            match (patch, path) {
+                (true, None) => log::warn!("DiffView.revealLine: a patch's line needs a `path`"),
+                (true, Some(path)) => log::warn!(
+                    "DiffView.revealLine: line {line} of the {side} side of `{path}` is not in the diff"
+                ),
+                (false, _) => {
+                    log::warn!("DiffView.revealLine: line {line} of the {side} side out of range")
+                }
+            }
+            return;
+        };
+        if self.st.borrow().row_of(side, at).is_none() {
+            match path.filter(|_| patch) {
+                // A patch shows all of its files' lines but a collapsed file's.
+                Some(path) => self.set_file_collapsed(path, Some(false)),
+                None => {
+                    {
+                        let mut st = self.st.borrow_mut();
+                        let context = self.props.context_lines.get_untracked() as usize;
+                        st.expand_to(side, at, context);
+                        st.relayout(&self.props);
+                    }
+                    self.bump();
+                    self.schedule_highlight();
+                }
+            }
+        }
+        if self.wait_for_layout(Jump::Line(side, at, options.vertical)) {
+            return;
+        }
+        self.scroll_to_line(side, at, options.vertical, options.animated);
+    }
+
     // Files.
 
     pub(crate) fn files(&self) -> Vec<DiffFile> {
@@ -1833,6 +1953,7 @@ impl Dv {
                 Jump::Hunk(index) if index < dv.st.borrow().model.hunks.len() => {
                     dv.scroll_to_hunk(index, false)
                 }
+                Jump::Line(side, line, vertical) => dv.scroll_to_line(side, line, vertical, false),
                 _ => {}
             }
         });

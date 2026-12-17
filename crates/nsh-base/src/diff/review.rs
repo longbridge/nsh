@@ -32,6 +32,39 @@ pub(crate) fn rows_in_view(geometry: &Geometry, y: Points, height: Points) -> Ra
     first..last + 1
 }
 
+/// Where the top of the view goes (in the rows' coordinates) to show the
+/// box from `top`, `height` tall, as `vertical` places it in a view
+/// `view` tall scrolled to `scrolled`: `None` for `Nearest` while the box
+/// is in full view or covers the view (CSSOM View's `nearest`, as
+/// [`ScrollAlignment`] says).
+pub(crate) fn reveal_y(
+    top: Points,
+    height: Points,
+    scrolled: Points,
+    view: Points,
+    vertical: ScrollAlignment,
+) -> Option<Points> {
+    let bottom = top + height;
+    let start = top;
+    let end = bottom - view;
+    match vertical {
+        ScrollAlignment::Center => Some(top + height / 2.0 - view / 2.0),
+        ScrollAlignment::End => Some(end),
+        ScrollAlignment::Nearest => {
+            let in_view = top >= scrolled && bottom <= scrolled + view;
+            let covers = top <= scrolled && bottom >= scrolled + view;
+            if in_view || covers {
+                None
+            } else if (top < scrolled) == (height <= view) {
+                Some(start)
+            } else {
+                Some(end)
+            }
+        }
+        _ => Some(start),
+    }
+}
+
 /// A press selecting lines on their numbers, while it lasts.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct LineDrag {
@@ -536,8 +569,8 @@ impl Dv {
 
     /// Scrolls `y` (in row coordinates) to the top of the view (as far as the
     /// content goes), with an animation: to change `hunk`, which navigation
-    /// goes on from.
-    pub(crate) fn scroll_to_y(&self, y: Points, hunk: Option<usize>, animated: bool) {
+    /// goes on from. The offset it scrolls to.
+    pub(crate) fn scroll_to_y(&self, y: Points, hunk: Option<usize>, animated: bool) -> Points {
         let top = self.content_inset_untracked().top;
         let offset = (y + top).clamp(Points::ZERO, self.scroll_range_end());
         self.nav.set(hunk.map(|hunk| Nav {
@@ -547,6 +580,36 @@ impl Dv {
             reached: (self.content_scroll_y.get_untracked() - offset).abs() < px(1.0),
         }));
         self.vscroll.scroll_to(point(px(0.0), offset), animated);
+        offset
+    }
+
+    /// Scrolls line `line` of `side`'s text (its row's lines, the
+    /// annotations under it aside) to where `vertical` puts it, with an
+    /// animation or at once; with `Nearest`, only when it is not in full
+    /// view. Nothing while no row shows it.
+    pub(crate) fn scroll_to_line(
+        &self,
+        side: DiffSide,
+        line: usize,
+        vertical: ScrollAlignment,
+        animated: bool,
+    ) {
+        let (top, height) = {
+            let st = self.st.borrow();
+            let Some(row) = st.row_of(side, line) else {
+                return;
+            };
+            (st.geometry.top(row), st.geometry.text_height(row))
+        };
+        let view = self.viewport.get_untracked().height;
+        if let Some(y) = reveal_y(top, height, self.row_scroll_y(), view, vertical) {
+            let offset = self.scroll_to_y(y, None, animated);
+            if !animated {
+                // As `set_scroll_offset`: the rows in view follow now, and a
+                // reveal right after this one places from here.
+                self.content_scroll_y.set(offset);
+            }
+        }
     }
 
     /// The view scrolled to `y`: a navigation got there, or the user

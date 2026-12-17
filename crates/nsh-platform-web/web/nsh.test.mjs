@@ -734,6 +734,34 @@ test("pasted and dropped files cross one by one, each taken over by the engine",
   assert.equal(frees.length, 4);
 });
 
+test("a view that only highlights files dragged over it hears the drag leave when files are dropped on it", async () => {
+  const { player } = fakePlayer();
+  const listeners = new Map();
+  const root = { parentNode: null, addEventListener: (type, f) => listeners.set(type, f) };
+  const target = { _id: 96, _events: new Set(["onFileDragEnter", "onFileDragLeave"]), parentNode: root };
+  player.installFileDrop(root);
+  player.fileDrop = () => {};
+  const heard = [];
+  player.event = (id, name) => heard.push([id, name]);
+  const dataTransfer = { types: ["Files"], items: [] };
+  listeners.get("dragenter")({ target, dataTransfer, preventDefault() {} });
+  listeners.get("drop")({ target, dataTransfer, preventDefault() {} });
+  assert.deepEqual(heard, [[96, "onFileDragLeave"]]);
+
+  const dropListeners = new Map();
+  const dropRoot = { parentNode: null, addEventListener: (type, f) => dropListeners.set(type, f) };
+  const receiving = { _id: 97, _events: new Set(["onFileDragEnter", "onFileDragLeave", "onFileDrop"]), parentNode: dropRoot };
+  player.installFileDrop(dropRoot);
+  player.point = () => [12, 34];
+  player.fileDrop = (el, kind) => heard.push([el._id, kind === 1 ? "onFileDrop" : "onFileDragEnter"]);
+  heard.length = 0;
+  const dropEvent = { target: receiving, dataTransfer: { types: ["Files"], items: [] }, preventDefault() {} };
+  dropListeners.get("dragenter")(dropEvent);
+  dropListeners.get("drop")(dropEvent);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(heard, [[97, "onFileDragEnter"], [97, "onFileDrop"]]);
+});
+
 test("a directory-only file drop keeps the async microtask and current-app guard", async () => {
   const { player } = fakePlayer();
   const listeners = new Map();
@@ -2500,6 +2528,44 @@ test("a view laid out at no size, as in a display none subtree, is no Tab stop, 
   }
 });
 
+test("an input hidden from assistive technologies is no Tab stop, and is one again when shown", () => {
+  const { player } = fakePlayer();
+  globalThis.document = { activeElement: null };
+  try {
+    const attrs = new Map([["tabindex", "0"]]);
+    const field = {
+      tagName: "INPUT",
+      tabIndex: 0,
+      getAttribute: (name) => attrs.get(name) ?? null,
+      setAttribute: (name, value) => attrs.set(name, value),
+      removeAttribute: (name) => attrs.delete(name),
+    };
+    const el = {
+      _id: 95,
+      _kind: "input",
+      _field: field,
+      _events: new Set(),
+      _frame: [0, 0, 100, 20],
+      localName: "div",
+      dataset: {},
+      classList: { toggle() {} },
+      style: { removeProperty() {} },
+      hasAttribute: () => false,
+      removeAttribute() {},
+      setAttribute() {},
+      getAttribute: () => null,
+      matches: () => false,
+    };
+    player.views = new Map([[95, el]]);
+    player.op_vp([, 95, { hidden: true }]);
+    assert.equal(field.tabIndex, -1);
+    player.op_vp([, 95, {}]);
+    assert.equal(field.getAttribute("tabindex"), null, "a shown field keeps the browser's Tab stop");
+  } finally {
+    delete globalThis.document;
+  }
+});
+
 test("setAccessibilityFocus leaves the keyboard focus in a field the user is typing in", async () => {
   const { player } = fakePlayer();
   player.live = { textContent: "" };
@@ -3036,6 +3102,28 @@ test("Return and Space press the focused control unless the focus binds them", (
   key(button, { key: "Enter" });
   assert.deepEqual(pressed, [button, button, button]);
   assert.deepEqual(fired, [7, 7, 7, 7, 9]);
+});
+
+test("Space and the arrow keys stay with a focused video inside a scroll view", () => {
+  const { player } = keyPlayer({ interest: () => false });
+  const video = keyFocus(player);
+  player.scrollKey = () => true;
+  try {
+    video.closest = (selector) => (selector.includes("video") ? video : null);
+    let prevented = false;
+    player.keyDown(keyEvent({ key: " ", code: "Space", preventDefault() { prevented = true; }, stopPropagation() {} }));
+    assert.equal(prevented, false);
+    prevented = false;
+    player.keyDown(keyEvent({ key: "ArrowRight", code: "ArrowRight", preventDefault() { prevented = true; }, stopPropagation() {} }));
+    assert.equal(prevented, false);
+    // The same key on the page still scrolls the view as before.
+    video.closest = () => null;
+    prevented = false;
+    player.keyDown(keyEvent({ key: " ", code: "Space", preventDefault() { prevented = true; }, stopPropagation() {} }));
+    assert.equal(prevented, true);
+  } finally {
+    delete globalThis.document;
+  }
 });
 
 test("a key a field's own handler took is not the page's shortcut as well", () => {
@@ -5095,6 +5183,56 @@ test("closing a modal opened from another gives the focus back to what opened it
     assert.equal(document.activeElement, kept);
   } finally {
     [globalThis.document, globalThis.requestAnimationFrame, globalThis.setTimeout] = saved;
+  }
+});
+
+test("Tab wraps inside an open alert from its last button to its first and Shift+Tab back", () => {
+  const savedDocument = globalThis.document;
+  const { player } = fakePlayer();
+  const stop = () => {
+    const el = {
+      tabIndex: 0,
+      disabled: false,
+      closest: (s) => (s.includes("[tabindex]") ? el : null),
+      getClientRects: () => [{}],
+      focus() { document.activeElement = el; },
+    };
+    return el;
+  };
+  const first = stop();
+  const last = stop();
+  const dialog = {
+    querySelectorAll: () => [first, last],
+    contains: (el) => el === first || el === last,
+  };
+  globalThis.document = { activeElement: last, body: {} };
+  try {
+    player.root = { contains: () => true };
+    player.dialogs = [dialog];
+    player.wasm.nsh_key = () => -1;
+    player.keyInterest = () => false;
+    let prevented = false;
+    const pressTab = (target, shiftKey) => {
+      prevented = false;
+      player.keyDown({
+        key: "Tab",
+        shiftKey,
+        ctrlKey: false,
+        altKey: false,
+        metaKey: false,
+        composedPath: () => [target, player.root],
+        preventDefault: () => { prevented = true; },
+        stopPropagation() {},
+      });
+    };
+    pressTab(last, false);
+    assert.equal(prevented, true, "Tab past the last button stays in the alert");
+    assert.equal(document.activeElement, first, "and wraps to the first button");
+    pressTab(first, true);
+    assert.equal(prevented, true, "Shift+Tab before the first button stays in the alert");
+    assert.equal(document.activeElement, last, "and wraps to the last button");
+  } finally {
+    globalThis.document = savedDocument;
   }
 });
 
@@ -11435,7 +11573,7 @@ test("a sampled motion plays as a Web Animation from its frame and a new one rep
   assert.equal(played[0].startTime, 1000);
   player.op_w(["w", 2, 1100, 200, keys]);
   assert.ok(played[0].cancelled);
-  assert.equal(played[1].startTime, 1020, "never starts after the timeline's time");
+  assert.equal(played[1].startTime, 1100, "starts at the sample clock, not clamped to the timeline (#6419)");
   player.op_w(["w", 2, 0, 0, null]);
   assert.ok(played[1].cancelled);
   assert.equal(played.length, 2);

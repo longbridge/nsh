@@ -1,7 +1,7 @@
 ---
 title: 测试
 description: 无界面测试应用：用 Rust 配合 cargo test 和 nsh_testing，或用 TypeScript 配合 nsh test：像用户一样打开应用、点击、输入、滚动和等待，模拟网络和存储；读懂 --trace 打印的原生视图操作和耗时；以及用于 UI 测试的 testID。
-order: 61
+order: 30
 group: tools
 ---
 

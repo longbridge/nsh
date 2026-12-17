@@ -1,7 +1,7 @@
 ---
 title: Windows
 description: Run TSX and Rust NSH apps on Windows in Win32 windows drawn with Direct2D, package them, embed them in a Win32 app with AppView, and what differs on Windows.
-order: 14
+order: 60
 group: platforms
 ---
 

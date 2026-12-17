@@ -1,8 +1,8 @@
 ---
 title: nshm
 description: "nshm（NSH 模块）：任何 Native Shell 应用都能用 nsh add 安装的组件、模块和类，可以是 Rust crate 或纯 TSX；版本、锁文件、共享安装、平台 nshm，以及如何编写和发布。"
-order: 5.7
-group: start
+order: 20
+group: rust
 ---
 
 # nshm
@@ -720,6 +720,12 @@ my-gauge.d.ts: GaugeProps.value 0.1.0
 ```
 
 在设定好一次发布的版本号之后记录，并和 crate 一起提交：已记录的声明保留首次记录时的版本，新的声明取 crate 当前的版本。记录随 crate 一起发布，所以 `Cargo.toml` 的 `include` 列表要包含 `nsh-api/`。记录默认用 crate 的全部 feature 描述它，也就是任何应用都能链接到的 API；`--features` 可改为只描述指定的 feature。描述 crate 的程序生成在它的 `.nsh/` 里，和应用一样不纳入版本控制。
+
+应用读取它锁定版本的记录。包要求的版本早于首次提供包所用内容（组件及其 props、模块和类的成员）的版本时，`nsh publish`
+拒绝签名；应用的 `nsh.json` 接受这样的版本时，`nsh check` 给出警告（[签名包](./signed-packages.md)）。bundle 看不出的
+用法（例如用展开传入的 props）一律按全部计算，所以检查只会要求更新的版本，不会要求更旧的版本。它看不到给已有 prop
+的类型新增的取值、内联声明的成员（按所属导出计算）以及行为上的变化。来自 Git 的 nshm 只按版本号区分：给每个版本打标签
+（`v0.3.0`），打标签之后再改版本号；锁定的提交不是其版本标签时，`nsh publish` 和 `nsh check` 会给出警告。
 
 ### 在 CI 中检查它
 

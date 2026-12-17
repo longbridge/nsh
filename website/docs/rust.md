@@ -1,8 +1,8 @@
 ---
 title: Building with Rust
 description: "When a Native Shell app adds Rust to its TSX through nshm, and when it is written entirely in Rust, with no QuickJS on any platform; how Rust apps are built, themed and tested, and how they take TSX screens."
-order: 5.8
-group: start
+order: 10
+group: rust
 ---
 
 # Building with Rust

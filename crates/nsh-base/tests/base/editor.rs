@@ -2666,6 +2666,19 @@ fn editor_sink_accessibility_value_accepts_an_empty_document() {
 }
 
 #[test]
+fn selection_rects_follow_the_clamped_sink() {
+    let text = ["line"; 32].join("\n");
+    let (mut app, seen) = start_accessibility(&text);
+    focus(&mut app);
+    keys(&mut app, &["mod+a"]);
+    app.scroll("id:editor", px(-600.0)).unwrap();
+    let value = wait_for_text_selection(&mut app, &seen, (0, text.len() as u32));
+    // Back at the top, the sink stays on the last of 20 visible rows
+    // while the selection head is still on row 32.
+    assert_eq!(value.text_selection_rects[0].origin.y, px(-380.0));
+}
+
+#[test]
 fn editor_sink_accessibility_selection_rects_cover_only_visible_rows() {
     let line_count = 6_000;
     let text = (0..line_count)

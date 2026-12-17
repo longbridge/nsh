@@ -48,7 +48,7 @@ use crate::{
 /// The record's directory at the root of the nshm's crate.
 pub(crate) const DIR: &str = "nsh-api";
 /// The versions that first offered each declaration and member.
-const SINCE: &str = "since.txt";
+pub(crate) const SINCE: &str = "since.txt";
 /// The declarations, by the paths `.nsh/types` gives them.
 const TYPES: &str = "types";
 /// The removals made inside a compatible line, for security: `<entry> --
@@ -295,7 +295,7 @@ fn since(
 
 /// The names and versions of a `since.txt`: the version is a line's last
 /// word, as `runtime.txt`'s kind is.
-fn parse_since(text: &str) -> anyhow::Result<BTreeMap<String, String>> {
+pub(crate) fn parse_since(text: &str) -> anyhow::Result<BTreeMap<String, String>> {
     let mut out = BTreeMap::new();
     for (i, line) in text.lines().enumerate() {
         let line = line.trim();

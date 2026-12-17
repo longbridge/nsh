@@ -1,8 +1,8 @@
 ---
 title: Touch and gestures
 description: Presses and press feedback, hit areas, pointer events, raw touches, the responder system, PanResponder, and native pan, pinch and rotation gestures.
-order: 38
-group: ui
+order: 10
+group: interaction
 demo: guide-gestures
 ---
 

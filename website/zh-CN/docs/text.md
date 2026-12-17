@@ -1,7 +1,7 @@
 ---
 title: 文字
 description: 用 TSX 和 Rust 的 text 元素显示文字：嵌套 span 与链接、行内视图、字体与装饰线、截断、系统字号、选择以及 onTextLayout。
-order: 35
+order: 60
 group: ui
 ---
 
