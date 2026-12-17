@@ -4541,13 +4541,19 @@ mod tests {
             };
             let uses = &bundle.native_use;
             assert_eq!(
-                uses.props.get("nsh/base").and_then(|e| e.get("Button")).cloned(),
+                uses.props
+                    .get("nsh/base")
+                    .and_then(|e| e.get("Button"))
+                    .cloned(),
                 names(&["disabled", "onClick", "title"]),
                 "{}",
                 bundle.code
             );
             assert_eq!(
-                uses.members.get("nsh").and_then(|e| e.get("platform")).cloned(),
+                uses.members
+                    .get("nsh")
+                    .and_then(|e| e.get("platform"))
+                    .cloned(),
                 names(&["os"]),
                 "{}",
                 bundle.code
