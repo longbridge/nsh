@@ -456,7 +456,7 @@ the link does (`onLinkPress`, and opening it with `links="open"`), **Copy Link**
 in the view, over a link and outside, and a choice of any item reports its `id` and, when the menu was opened on a
 link, its `url` (`onContextMenuSelect`). The built-in items are `openLink`, `copyLink` (shown over links) and
 `copy`, the platform's Copy of the selection; a `label` replaces their own. `linkSchemes` restricts an item to links
-with one of those URI schemes, an empty string matching paths (including Windows drive paths); an item with it shows
+with one of those URI schemes, `"path"` matching paths (including Windows drive paths); an item with it shows
 only over a matching link, and without it over every link (the built-in link items) or everywhere (the app's and `copy`).
 
 ```tsx tabs

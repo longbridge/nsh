@@ -90,7 +90,7 @@ pub struct TextViewProps {
     /// the app's, shown everywhere in the view. Every choice is reported
     /// (`onContextMenuSelect`). A `label` replaces a built-in item's own;
     /// `linkSchemes` restricts an item to links with one of those schemes,
-    /// an empty string matching paths.
+    /// `"path"` matching paths.
     /// The default is the link's two items; `[]` leaves every right click
     /// to the platform. Whether the text outside links listens (an item
     /// that is not a link's) is read when the view is made.
@@ -199,7 +199,7 @@ pub struct TextViewMenuItem {
     #[prop(skip_none)]
     pub label: Option<SharedString>,
     /// Restricts this item to links with one of these URI schemes.
-    /// An empty string matches paths, including Windows drive paths.
+    /// `"path"` matches links without a scheme, including Windows drive paths.
     #[prop(skip_none)]
     pub link_schemes: Option<Vec<SharedString>>,
 }
@@ -237,19 +237,23 @@ impl TextViewMenuItem {
         if url.is_empty() || url.starts_with(['#', '?']) {
             return false;
         }
+        // `None`: a path (no scheme), matched by `"path"`.
         let scheme = match url.split_once(':') {
-            Some((drive, tail)) if drive.len() == 1 && tail.starts_with(['/', '\\']) => "",
+            Some((drive, tail)) if drive.len() == 1 && tail.starts_with(['/', '\\']) => None,
             Some((name, _))
                 if name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
                     && name
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) =>
             {
-                name
+                Some(name)
             }
-            _ => "",
+            _ => None,
         };
-        schemes.iter().any(|s| s.eq_ignore_ascii_case(scheme))
+        schemes.iter().any(|s| match scheme {
+            Some(scheme) => s.as_ref() != "path" && s.eq_ignore_ascii_case(scheme),
+            None => s.as_ref() == "path",
+        })
     }
 }
 
@@ -4089,7 +4093,7 @@ mod tests {
         assert!(item.visible_for(None));
         assert!(!TextViewMenuItem::new("openLink").visible_for(None));
         assert!(TextViewMenuItem::new("copyLink").visible_for(Some("#heading")));
-        item.link_schemes = Some(vec!["".into(), "file".into(), "app+doc".into()]);
+        item.link_schemes = Some(vec!["path".into(), "file".into(), "app+doc".into()]);
         assert!(!item.visible_for(None));
         for url in [
             "docs/a.md",
@@ -4110,6 +4114,7 @@ mod tests {
             "mailto:a",
             "data:text",
             "app+doc2:x",
+            "path:x",
         ] {
             assert!(!item.visible_for(Some(url)), "{url}");
         }
