@@ -355,12 +355,14 @@ Rust 应用对 `nsh_base::Theme` 调用 `set_tokens(theme.into())`（[主题 tok
 ## patchTheme
 
 ```ts
-function patchTheme(patch: Theme): void;
+function patchTheme(patch: ThemePatch): void;
 ```
 
 局部更新当前主题中的令牌，保留之前通过 `setTheme` 或 `patchTheme` 做的修改。参数[格式与 `setTheme` 相同](#settheme)。
 `cssVars` 的 `theme`、`light`、`dark` 各自保留本次未指定的定义。例如，如果没有单独定义 `dark.primary`，
 更新 `light.primary` 时深色外观也会跟着变。如果已经定义了 `dark.primary`，它的值会保留。
+
+`ThemePatch` 也可以单独更新[语法高亮样式](../docs/tailwind.md#主题-token)中的字段。只修改关键字颜色时，会保留原有的字形和字重。
 
 ```tsx
 import { patchTheme, setTheme } from "nsh";
@@ -368,6 +370,7 @@ import { patchTheme, setTheme } from "nsh";
 // 保留应用的字体、圆角和其他颜色。
 patchTheme({ cssVars: { light: { primary: "#be123c" }, dark: { primary: "#fda4af" } } });
 patchTheme({ cssVars: { theme: { ring: "var(--primary)" } } });
+patchTheme({ cssVars: { theme: { syntax: { keyword: { color: "#654321" } } } } });
 
 setTheme(null); // 恢复应用构建时的主题。
 ```

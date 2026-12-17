@@ -829,7 +829,8 @@ them with `element::set_tokens(tokens)` (`set_tokens(theme.into())` of an `nsh_b
 (`nsh-js` `env.rs`; the web's `browser/environment.js` and op 406): `setup`'s way, the root's `uiTheme` and `token()`
 reading the new tokens at once, for a file read whole (`ThemeTokens::checked`, else a `TypeError` naming what it
 cannot read and nothing changed). `null` sends the file the entry gave again. `patchTheme(patch)` (web op 411)
-merges the patch into the current source by section and token before that same check. Both runtimes keep the
+merges the patch into the current source by section and token before that same check. Its `ThemePatch` type
+also accepts nested `syntax` styles, so changing a color preserves an omitted font weight. Both runtimes keep the
 original and current sources in `nsh_core::js::ThemeFiles`, recording the change once the op is queued and before
 notifying token readers. This preserves references and units and keeps host overrides out of the app's source.
 The core sends the tokens drawn with to the

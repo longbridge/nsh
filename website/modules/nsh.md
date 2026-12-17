@@ -359,7 +359,7 @@ A Rust app calls `set_tokens(theme.into())` with an `nsh_base::Theme` ([Theme to
 ## patchTheme
 
 ```ts
-function patchTheme(patch: Theme): void;
+function patchTheme(patch: ThemePatch): void;
 ```
 
 Updates the named tokens in the current theme, including any earlier changes from `setTheme` or `patchTheme`.
@@ -367,12 +367,16 @@ Pass the [same format as `setTheme`](#settheme). Each `cssVars` section (`theme`
 definitions you omit. For example, changing `light.primary` also changes the dark color when `dark.primary`
 is absent. A separate `dark.primary` keeps its value.
 
+A `ThemePatch` can also update individual fields of a [syntax style](../docs/tailwind.md#theme-tokens).
+Changing a keyword’s color keeps its existing font style and weight.
+
 ```tsx
 import { patchTheme, setTheme } from "nsh";
 
 // Keep the app's fonts, radii and other colors.
 patchTheme({ cssVars: { light: { primary: "#be123c" }, dark: { primary: "#fda4af" } } });
 patchTheme({ cssVars: { theme: { ring: "var(--primary)" } } });
+patchTheme({ cssVars: { theme: { syntax: { keyword: { color: "#654321" } } } } });
 
 setTheme(null); // Restore the theme the app was built with.
 ```

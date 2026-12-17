@@ -420,7 +420,7 @@ pub(crate) const PATCH_THEME_EXPORT: crate::modules::Item = (
     Export::Function(patch_theme, 1),
     Ts::function(
         "Updates the named tokens in each cssVars section of the current theme.\nOmitted tokens keep their definitions. References resolve against the\ncombined theme, which is checked and applied as with setTheme.\nsetTheme(null) restores the theme the app was built with.",
-        &["(patch: Theme): void"],
+        &["(patch: ThemePatch): void"],
     ),
 );
 

@@ -411,6 +411,19 @@ export interface Theme {
   };
 }
 
+/** The code colors and fonts a theme patch can update individually. */
+type ThemeSyntax = Partial<Record<
+  "comment" | "keyword" | "string" | "number" | "title" | "attribute" | "type" | "operator",
+  { color?: string; font_style?: "italic" | "normal"; font_weight?: number }
+>>;
+
+/** A partial theme update. A syntax style keeps the fields the patch omits. */
+export interface ThemePatch {
+  cssVars: {
+    [K in keyof Theme["cssVars"]]?: Record<string, string | number | ThemeSyntax> & { syntax?: ThemeSyntax };
+  };
+}
+
 /** The app as it was built (`appInfo()`). */
 export interface AppInfo {
   /** `nsh.json`'s `"id"`; `null` without one. */

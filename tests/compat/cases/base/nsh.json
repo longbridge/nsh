@@ -9,6 +9,11 @@
     "cssVars": {
       "theme": {
         "radius-card": "14px",
+        "radius-floor": "0px",
+        "font-weight-medium": "500",
+        "syntax": {
+          "keyword": { "color": "#123456", "font_weight": 400 }
+        },
         "press-scale": "0.97",
         "ring-width": "3px",
         "ring-gap": "2px"

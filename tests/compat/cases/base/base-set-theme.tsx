@@ -7,7 +7,7 @@
 // a derived theme's `calc()`, `var()` and `clamp()` resolve;
 // a theme with a value NSH cannot read throws a `TypeError` and the theme
 // in force stays; `null` gives nsh.json's back. Its script checks each.
-import { Text, View, cleanup, patchTheme, setColorScheme, setTheme, signal, token } from "nsh";
+import { Text, type ThemePatch, View, cleanup, patchTheme, setColorScheme, setTheme, signal, token } from "nsh";
 import { NavPage, NavStack, createNavStack } from "nsh/base";
 
 const pages = createNavStack<string>(["page"]);
@@ -112,8 +112,16 @@ function BaseSetTheme() {
       <View
         testID="patch"
         onPress={() => {
-          patchTheme({ cssVars: { light: { up: "#db2777" } } });
-          result.set(`patch ${token("up")} ${token("radius-card")}`);
+          const weight: ThemePatch = { cssVars: { theme: { syntax: { keyword: { font_weight: 600 } } } } };
+          patchTheme(weight);
+          patchTheme({
+            cssVars: {
+              theme: { syntax: { keyword: { color: "#654321" } } },
+              light: { up: "#db2777" },
+            },
+          });
+          const keyword = `${token("syntax-keyword")} ${token("syntax-keyword-font-weight")}`;
+          result.set(`patch ${token("up")} ${token("radius-card")} ${keyword}`);
         }}
       >
         <Text>Patch the light color</Text>

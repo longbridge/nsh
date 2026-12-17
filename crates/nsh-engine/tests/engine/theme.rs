@@ -604,7 +604,11 @@ for (const patch of invalid) {
   }
 }
 // The rejected source must not leak into the next patch.
-patchTheme({ cssVars: { theme: { radius: "10px" } } });
+patchTheme({ cssVars: { theme: { syntax: { keyword: { color: "#123456", font_weight: 600 } } } } });
+patchTheme({ cssVars: { theme: { radius: "10px", syntax: { keyword: { color: "#654321" } } } } });
+if (token("syntax-keyword") !== "#654321ff" || token("syntax-keyword-font-weight") !== 600) {
+  throw Error("patching the keyword color must preserve its weight");
+}
 const result = `${rejected} ${token("badge")} ${token("radius-card")} ${token("font-mono")}`;
 mount(() => <View class="bg-badge rounded-(--radius-card)"><Text>{result}</Text></View>);
 "##;
