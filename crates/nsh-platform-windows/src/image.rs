@@ -113,6 +113,7 @@ use windows::{
     },
     core::Interface,
 };
+use windows_numerics::Matrix3x2;
 
 /// The longest side of a decoded image, in pixels: larger images are
 /// scaled down as they decode (every Direct3D 10+ device draws bitmaps
@@ -1903,6 +1904,42 @@ fn effect_blur_sigma(radius: f32, scale: (f32, f32)) -> f32 {
     radius / 2.0 / scale.0.min(scale.1).max(1e-6)
 }
 
+/// For a 1:1 bitmap drawn under a pure 2D translation without blur, snaps the
+/// destination origin to the device-pixel grid Direct2D's aliased clip uses
+/// (`ceil(v - 0.5)`) so crisp SVG and icon strokes are not bilinearly smeared
+/// across half-pixels at 100%, 125% or 150% DPI.
+///
+/// Returns the snapped `(x, y)` in view-local DIPs when 1:1 snapping applies.
+fn snapped_1to1_origin(
+    transform: Matrix3x2,
+    (x, y, fw, fh): (f32, f32, f32, f32),
+    (bw, bh): (f32, f32),
+    scale: f32,
+) -> Option<(f32, f32)> {
+    const EPS: f32 = 1e-4;
+    if !(scale > 0.0 && scale.is_finite()) {
+        return None;
+    }
+    if (transform.M11 - 1.0).abs() > EPS
+        || (transform.M22 - 1.0).abs() > EPS
+        || transform.M12.abs() > EPS
+        || transform.M21.abs() > EPS
+    {
+        return None;
+    }
+    if (fw * scale - bw).abs() > 0.01 || (fh * scale - bh).abs() > 0.01 {
+        return None;
+    }
+    let ox_px = (transform.M31 + x) * scale;
+    let oy_px = (transform.M32 + y) * scale;
+    // Direct2D includes a pixel whose center is inside the clip (`k + 0.5 >=
+    // edge`, so `k = ceil(edge - 0.5)`): the snapped bitmap lands on the same
+    // pixels a `PushAxisAlignedClip(..., ALIASED)` keeps.
+    let sx_px = (ox_px - 0.5).ceil();
+    let sy_px = (oy_px - 0.5).ceil();
+    Some((sx_px / scale - transform.M31, sy_px / scale - transform.M32))
+}
+
 /// Draws one picture with the view's mode, tint and blur.
 fn draw_one(
     cx: &mut DrawCx<'_>,
@@ -1938,30 +1975,46 @@ fn draw_one(
     };
     let blur = image.options.blur_radius.0.max(0.0);
     let tint = state.style.tint_color;
+    let snapped = (blur <= 0.0 && !recording(cx.dc))
+        .then(|| snapped_1to1_origin(cx.transform.to_3x2(), (x, y, fw, fh), (bw, bh), cx.scale))
+        .flatten();
     if blur <= 0.0 && tint.is_none() {
+        let (dst, interp) = match snapped {
+            Some((sx, sy)) => (
+                rect_f(sx, sy, bw / cx.scale, bh / cx.scale),
+                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+            ),
+            None => (rect_f(x, y, fw, fh), interpolation),
+        };
         // SAFETY: a COM call on the live context with a bitmap of its
         // device.
         unsafe {
-            cx.dc.DrawBitmap(
-                &bitmap,
-                Some(&rect_f(x, y, fw, fh)),
-                1.0,
-                interpolation,
-                None,
-                None,
-            )
+            cx.dc
+                .DrawBitmap(&bitmap, Some(&dst), 1.0, interp, None, None)
         };
         return;
     }
     let saved = cx.transform;
     // Effects draw in the image's own pixels, one device pixel each whatever
     // the context's DPI: mapped onto the rectangle by the world transform.
-    let (sx, sy) = effect_scale((fw, fh), (bw, bh), cx.scale);
-    cx.set_transform(Mat4::new().translate(x, y).scale(sx, sy).then(&saved));
+    let (dx, dy, sx, sy, interp) = match snapped {
+        Some((snap_x, snap_y)) => (
+            snap_x,
+            snap_y,
+            1.0,
+            1.0,
+            D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+        ),
+        None => {
+            let (sx, sy) = effect_scale((fw, fh), (bw, bh), cx.scale);
+            (x, y, sx, sy, interpolation)
+        }
+    };
+    cx.set_transform(Mat4::new().translate(dx, dy).scale(sx, sy).then(&saved));
     if let Ok(input) = bitmap.cast::<ID2D1Image>() {
         let sigma = effect_blur_sigma(blur, (sx, sy));
         with_effects(cx.dc, |effects| {
-            draw_through(cx.dc, effects, input, tint, sigma, interpolation);
+            draw_through(cx.dc, effects, input, tint, sigma, interp);
         });
     }
     cx.set_transform(saved);
@@ -3077,6 +3130,56 @@ mod tests {
         })
         .join()
         .expect("isolated image trim thread panicked");
+    }
+
+    #[test]
+    fn snapped_1to1_origin_snaps_native_bitmaps_under_translation() {
+        for (scale, fw, fh) in [
+            (1.0_f32, 20.0_f32, 20.0_f32),
+            (1.25, 16.0, 16.0),
+            (1.5, 16.0, 12.0),
+        ] {
+            let bitmap = ((fw * scale).round(), (fh * scale).round());
+            let t = Matrix3x2::translation(7.0, 9.0);
+            let (sx, sy) = snapped_1to1_origin(t, (0.0, 0.0, fw, fh), bitmap, scale)
+                .expect("a native-size bitmap snaps");
+            let px = (sx + 7.0) * scale;
+            let py = (sy + 9.0) * scale;
+            assert!(
+                (px - px.round()).abs() < 1e-3,
+                "left edge lands on a whole device pixel at scale {scale}: {px}"
+            );
+            assert!(
+                (py - py.round()).abs() < 1e-3,
+                "top edge lands on a whole device pixel at scale {scale}: {py}"
+            );
+            assert!((bitmap.0 - fw * scale).abs() < 0.01);
+            assert!((bitmap.1 - fh * scale).abs() < 0.01);
+        }
+        let t = Matrix3x2::translation(7.0, 9.0);
+        // A bitmap that is not the destination's device pixels keeps the
+        // existing interpolation.
+        assert!(snapped_1to1_origin(t, (0.0, 0.0, 16.0, 16.0), (24.0, 24.0), 1.5).is_none());
+        // Scaled or rotated views stay on the existing path.
+        let bitmap = (20.0, 20.0);
+        let scaled = Matrix3x2 {
+            M11: 0.5,
+            M12: 0.0,
+            M21: 0.0,
+            M22: 0.5,
+            M31: 0.0,
+            M32: 0.0,
+        };
+        assert!(snapped_1to1_origin(scaled, (0.0, 0.0, 20.0, 20.0), bitmap, 1.0).is_none());
+        let rotated = Matrix3x2 {
+            M11: 1.0,
+            M12: 0.1,
+            M21: -0.1,
+            M22: 1.0,
+            M31: 0.0,
+            M32: 0.0,
+        };
+        assert!(snapped_1to1_origin(rotated, (0.0, 0.0, 20.0, 20.0), bitmap, 1.0).is_none());
     }
 
     fn pump_ui_messages() {
