@@ -1112,3 +1112,17 @@ fn a_sheet_opened_from_tsx_focuses_its_first_control() {
     assert!(failed.is_empty(), "{failed:#?}");
     assert_eq!(results.len(), 12);
 }
+
+#[test]
+fn return_during_a_composition_commits_it_and_does_not_submit() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/return-composition");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 2);
+}

@@ -3498,6 +3498,12 @@ impl Headless {
         let Some(input) = self.screen.input(id) else {
             return;
         };
+        // The platforms give a Return during a composition to the input
+        // method: it commits what is composed and submits nothing.
+        if input.composition.is_some() {
+            self.commit_composition(id);
+            return;
+        }
         let behavior = input.config.submit();
         let payload = EventPayload::Text {
             text: input.text.clone(),
