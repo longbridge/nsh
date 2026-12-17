@@ -1004,7 +1004,8 @@ unsafe extern "C" fn page_animation(
     let (node, props) = unsafe { (*data, *data.add(1)) };
     let value = get(cx, props, c"animation");
     // SAFETY: inline checks of live values.
-    if unsafe { qjs::JS_IsException(value) || qjs::JS_IsStrictEqual(cx, value, arg(argc, argv, 0)) } {
+    if unsafe { qjs::JS_IsException(value) || qjs::JS_IsStrictEqual(cx, value, arg(argc, argv, 0)) }
+    {
         return value;
     }
     if let Err(e) = dom::set_prop_value(cx, node, "animation", value) {

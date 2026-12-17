@@ -2099,8 +2099,10 @@ fn releasing_a_page_sends_only_a_changed_pop_animation_before_delete() {
             )
         });
         if animation == ScreenAnimation::Fade {
-            assert!(matches!(page.next(), Some(MountItem::ScreenConfig { config, .. })
-                if config.animation == animation && config.header_height == px(44.0)));
+            assert!(
+                matches!(page.next(), Some(MountItem::ScreenConfig { config, .. })
+                if config.animation == animation && config.header_height == px(44.0))
+            );
         }
         assert!(matches!(page.next(), Some(MountItem::Delete { id: 5 })));
         assert!(page.next().is_none());

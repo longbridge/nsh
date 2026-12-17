@@ -1125,9 +1125,8 @@ pub(crate) fn update_pop_animation(cx: *mut JsContext, entry: JsValue) {
     for memo in first.into_iter().chain(others) {
         let slot = reactive::live_owner(cx, memo);
         if slot != reactive::NONE_OWNER {
-            let value = reactive::untracked_with(cx, || {
-                nsh_core::reactive::read(reactive::Js(cx), slot)
-            });
+            let value =
+                reactive::untracked_with(cx, || nsh_core::reactive::read(reactive::Js(cx), slot));
             // SAFETY: the memo returned a dup.
             unsafe { qjs::JS_FreeValue(cx, value) };
         }

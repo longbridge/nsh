@@ -1841,9 +1841,7 @@ mount(() => (
         EventKind::Press,
         EventPayload::None,
     );
-    let leaves = |item: &MountItem| {
-        matches!(item, MountItem::Remove { id } | MountItem::Delete { id } if *id == detail)
-    };
+    let leaves = |item: &MountItem| matches!(item, MountItem::Remove { id } | MountItem::Delete { id } if *id == detail);
     let batch = next(&rx, |b| b.items.iter().any(leaves));
     assert!(text_id(&batch, "batched").is_some(), "{:?}", texts(&batch));
     let leaving = batch.items.iter().position(leaves).unwrap();
