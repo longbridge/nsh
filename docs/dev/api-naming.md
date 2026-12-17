@@ -8,6 +8,41 @@ API", "Use precise domain words" and "Callback and event wording" in `gpui-kit/w
 (cited below as *guides*). The table at the end lists the renames decided so far; until they land, the code still has
 the old names.
 
+## The shape comes first
+
+A good name does not save a shape with too many concepts. Before naming anything new, and in every review of a pull
+request that adds public API (TSX or Rust), check these in order (decided by the user, 2026-12-17). The same list
+applies in GPUI Kit.
+
+1. **Can it not be added?** When existing API does it at small cost, show the code instead. When a default can change
+   and nobody reasonably wants the old behavior, change the behavior instead of adding a switch. When something must
+   be added, extend what exists: a field on an existing event, then a new event, a new prop, a new type, a new
+   component, in that order.
+2. **Fewest concepts.** One need introduces at most one new name. A new type, a new prop and several values for one
+   need is over-design: go back to the need. A one-bit behavior never gets a mode enum (`xxxMode`, `xxxBehavior`,
+   `xxxStrategy`); an enum is for three or more values that will grow. "A string union, not a boolean" (*Shapes
+   that can grow*) only keeps a mode from becoming a negated boolean; it never makes a mode the right shape.
+3. **The sibling's vocabulary.** Use the words the component already has: a tree that reports `onAction` has no
+   "activation", and NSH says *press*, not click or tap. Look up how sibling components in NSH (TSX and Rust) and
+   GPUI Kit answer the same question and answer it the same way; consistency beats a local optimum.
+4. **One sentence.** The first sentence of its documentation says completely what it does. Needing "except" or "but
+   when" means the shape is wrong. Calling it takes a line or two whose effect a reader can guess without the docs.
+5. **References.** Name two or three mature projects' equivalents (AppKit / SwiftUI, React component libraries, GPUI
+   Kit, VS Code, ...) and why this shape follows or differs from them; with none, say why. `RichEditor` follows
+   ProseMirror and `Editor` Monaco (`rich-editor.md`, `editor.md`).
+
+The pull request's `## Public API` section answers these for each new item: its new names, the words it reuses, its
+one-sentence description, the sibling components it matches and its references. An issue may accept a use case; the
+shape is still judged here, and "it matches the shape proposed in the issue", passing tests or a green CI do not pass
+it. A shape problem is a blocking finding.
+
+Example: single-press opening in `Tree` was first proposed as `activationMode: TreeActivationMode`
+(`"doublePress" | "singlePress"`): a type, a prop and two values for one bit, a new word, and exceptions for folders,
+keys and double presses. It became `onItemPress({ id, clicks })`, one event that says the same as `DataTable`'s
+`onRowPress({ row, clicks })`: every press on an enabled row, with its click count; the app opens on a single press
+(`clicks < 2`) and keeps `onAction` for the double press. References: AppKit's `NSOutlineView` `action` /
+`doubleAction`, Ant Design's `Tree` `onClick`.
+
 ## Features as well as names
 
 GPUI Kit's components are long proven in its apps, so a component of `nsh-base` takes its features from there too,
@@ -276,7 +311,8 @@ release (item 3 of the API review); where code differs from one, the rule wins a
   `DockArea.addPanel(panel, placement?, size?)`, `DataTable.scrollToRow` / `scrollToColumn(…, animated?)`,
   `Editor.revealPosition(position, center)`, a range's start and end such as `DataTable.dump(start?, end?)`;
   decided per method by the user, 2026-10-28, so they are not "fixed" on reading this rule).
-- A mode is a string union, which gains values; never a boolean that later needs a third state.
+- A mode is a string union, which gains values; never a boolean that later needs a third state. This decides how a
+  mode is spelled once one is needed, not whether to add one (*The shape comes first*).
 - A value has one type: `version: string`, never `string | number`.
 - What a function returns is an object, never a tuple (beside `split`'s, Solid's) or a bare value that may need a second field
   (`AlertDialog.show` resolves `{ action }`, an animation `{ finished }`). A yes / no question returns a boolean
