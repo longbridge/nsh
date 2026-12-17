@@ -442,13 +442,13 @@ impl<M: TextEngine> Core<M> {
                 self.components.status_bars.set_base(patch);
                 Ok(())
             }
-            // JS's responder blocks native scroll views as the components'
-            // does: the core sends both sides' blocks.
+            // A responder stays pressed even when native scrolling is allowed.
             Op::Command {
                 id,
                 command: Command::SetJsResponder { block },
             } => {
                 self.key(id)?;
+                self.hold_pressed(touch::Side::Js, Some(id));
                 self.block_native(touch::Side::Js, block.then_some(id));
                 Ok(())
             }
@@ -464,6 +464,7 @@ impl<M: TextEngine> Core<M> {
                 command: Command::ClearJsResponder,
                 ..
             } => {
+                self.hold_pressed(touch::Side::Js, None);
                 self.block_native(touch::Side::Js, None);
                 Ok(())
             }
