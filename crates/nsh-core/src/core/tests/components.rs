@@ -5168,6 +5168,8 @@ fn MovingRows() -> impl IntoElement {
 fn virtual_lists_move_keyed_rows_with_their_cells() {
     use crate::tailwind::state::FOCUSED;
     let mut c = core();
+    // Every cell binds in the commit (no paced overscan).
+    c.set_content_culling(false);
     c.mount_root(&crate::element::Root::new::<MovingRows>(|| ()));
     let batch = c.commit().unwrap();
     let text_node = |content: &str| {
@@ -5430,6 +5432,7 @@ fn spare_list_cells_never_show_a_row_another_cell_shows() {
     for (name, count, scrolls, change) in cases {
         CHANGING_ROWS.set(count);
         let mut c = core();
+        c.set_content_culling(false);
         c.mount_root(&crate::element::Root::new::<ChangingRows>(|| ()));
         let batch = c.commit().unwrap();
         let list = batch
@@ -5999,6 +6002,8 @@ fn Chat() -> impl IntoElement {
 #[test]
 fn virtual_lists_follow_their_end() {
     let mut c = core();
+    // Every cell binds in the commit (no paced overscan).
+    c.set_content_culling(false);
     c.mount_root(&crate::element::Root::new::<Chat>(|| ()));
     let batch = c.commit().unwrap();
     let created = |kind: ViewKind| {

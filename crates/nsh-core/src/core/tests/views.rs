@@ -1912,7 +1912,13 @@ impl Component for Mailbox {
 }
 
 fn mailbox(rows: u32) -> (Core<FakeEngine>, MountBatch) {
+    mailbox_with(rows, true)
+}
+
+/// [`mailbox`], with content culling (and so paced list cells) on or off.
+fn mailbox_with(rows: u32, culling: bool) -> (Core<FakeEngine>, MountBatch) {
     let mut c = core();
+    c.set_content_culling(culling);
     c.mount_root(&Root::new::<Mailbox>(move || MailboxProps {
         rows: rows.into(),
     }));
@@ -2110,7 +2116,7 @@ fn a_replacement_list_uses_its_own_layout() {
 
 #[test]
 fn a_views_list_cells_show_other_rows_through_their_bindings() {
-    let (mut c, batch) = mailbox(1000);
+    let (mut c, batch) = mailbox_with(1000, false);
     let list = batch
         .items
         .iter()
@@ -6626,4 +6632,26 @@ fn an_elements_accessibility_value_follows_its_signals() {
     assert!(c.component_event(id, EventKind::Press, &EventPayload::None));
     let batch = c.commit().unwrap();
     assert_eq!(value(&batch).map(|(_, v)| v), Some(Some(range(Some(0.0)))));
+}
+
+#[test]
+fn a_views_list_binds_its_overscan_cells_in_the_commits_after_its_viewport() {
+    // Content culling on (an app): the first commit binds the viewport's
+    // cells, the overscan follows a slice a commit, asking for frames.
+    let (mut c, _) = mailbox_with(1000, true);
+    assert!(c.has_paced_virtual_lists(), "overscan cells wait");
+    assert!(c.wants_frame(), "the core asks for a frame while they wait");
+    let mut commits = 0;
+    while c.has_paced_virtual_lists() {
+        commits += 1;
+        assert!(commits < 50, "the overscan never finished binding");
+        let _ = c.commit();
+    }
+    assert!(
+        commits > 1,
+        "the overscan binds over several commits ({commits})"
+    );
+    // Culling off (a test driver): everything binds in the first commit.
+    let (c, _) = mailbox_with(1000, false);
+    assert!(!c.has_paced_virtual_lists());
 }

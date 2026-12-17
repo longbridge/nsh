@@ -28,6 +28,8 @@ impl<M: TextEngine> Core<M> {
     pub fn wants_frame(&self) -> bool {
         // A blur held for the frame (`blur_held`) lets go at it.
         (self.blur_held && self.focus_moved)
+            // Components' lists with overscan cells left to bind.
+            || self.has_paced_virtual_lists()
             // A slot only the core holds is a task that is gone.
             || self.components
             .services

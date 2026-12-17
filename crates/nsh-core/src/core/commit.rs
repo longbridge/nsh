@@ -48,6 +48,7 @@ impl<M: TextEngine> Core<M> {
             self.run_answers();
         }
         self.pace_commit();
+        self.paced_virtual_ready = self.has_paced_virtual_lists();
         self.sync_quit_requests();
         for c in &mut self.containers {
             c.seen.clear();
@@ -66,7 +67,9 @@ impl<M: TextEngine> Core<M> {
             let watched = self.sync_watches();
             // A built-in bar asked for while this round rendered (the app
             // set its theme) is made in this batch too.
+            let paced = self.bind_paced_virtual_lists();
             settled = !self.bind_virtual_lists()
+                && !paced
                 && !std::mem::take(&mut self.extent_changed)
                 && !watched
                 && !std::mem::take(&mut self.cull_made)

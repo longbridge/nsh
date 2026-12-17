@@ -603,10 +603,14 @@ impl<M: TextEngine> Core<M> {
         // The components' own lists bind in the core, at once (their first
         // window's overscan a round of this commit later, within the cap
         // their viewport's rows set); the runtime's pace their overscan.
-        let paced = !self.components.is_virtual_list(id);
+        // A component's list paces its overscan too, in the core
+        // ([`Core::bind_paced_virtual_lists`]), unless a test driver turned
+        // content culling (and so pacing) off.
+        let virtual_list = self.components.is_virtual_list(id);
+        let paced = !virtual_list || self.culls_content;
         let list = self.nodes[key as usize].list.as_mut().expect("list");
         list.paced = paced;
-        list.cost_first = !paced;
+        list.cost_first = virtual_list;
         let mut binds = Vec::new();
         let edges = list.update_window(&mut binds);
         if edges.end {

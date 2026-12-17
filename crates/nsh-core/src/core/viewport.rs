@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// Overscan cells of the components' own lists a commit binds at most
+/// ([`Core::bind_paced_virtual_lists`]).
+const PACED_VIRTUAL_CELLS: usize = 8;
+
 impl<M: TextEngine> Core<M> {
     /// A burst of resizes began (`true`) or ended. Meanwhile only text near
     /// the screen is measured and laid out at new widths: what is far from
@@ -444,9 +448,57 @@ impl<M: TextEngine> Core<M> {
         out.append(&mut self.list_binds);
     }
 
-    /// Whether lists have overscan cells waiting to bind.
+    /// Whether lists have overscan cells waiting to bind (the runtime's:
+    /// components' lists bind theirs in the core).
     pub fn has_paced_list_binds(&self) -> bool {
-        !self.paced_lists.is_empty()
+        self.paced_lists
+            .iter()
+            .any(|&id| !self.components.is_virtual_list(id))
+    }
+
+    /// Whether components' lists have overscan cells waiting to bind.
+    pub(super) fn has_paced_virtual_lists(&self) -> bool {
+        self.paced_lists
+            .iter()
+            .any(|&id| self.components.is_virtual_list(id))
+    }
+
+    /// Queues for [`Core::bind_virtual_lists`] the overscan cells of the
+    /// components' own lists that wait, within this turn's budget of views
+    /// out of sight ([`super::pace`]): a full reorder rebinds the viewport's
+    /// cells before the frame and the overscan in the frames after it.
+    /// False when it queued none.
+    pub(super) fn bind_paced_virtual_lists(&mut self) -> bool {
+        // Only cells that waited when this commit began: the commit that
+        // left them binds the viewport alone.
+        if !std::mem::take(&mut self.paced_virtual_ready) {
+            return false;
+        }
+        let mut left = PACED_VIRTUAL_CELLS;
+        let mut queued = false;
+        let mut lists = std::mem::take(&mut self.paced_lists);
+        lists.retain(|&id| {
+            if !self.components.is_virtual_list(id) {
+                return true;
+            }
+            let Some(list) = self
+                .key(id)
+                .ok()
+                .and_then(|key| self.nodes[key as usize].list.as_mut())
+            else {
+                return false;
+            };
+            let mut binds = Vec::new();
+            left -= list.take_paced(left, &mut binds);
+            if !binds.is_empty() {
+                queued = true;
+                self.work.list_binds += binds.len() as u64;
+                self.list_binds.push(ListBind { list: id, binds });
+            }
+            list.has_paced()
+        });
+        self.paced_lists = lists;
+        queued
     }
 
     /// Hands out up to `cells` of the overscan cells waiting to bind, one
@@ -463,9 +515,17 @@ impl<M: TextEngine> Core<M> {
         let start = out.len();
         // The lists the last pass served and kept: the front of `lists`.
         let mut served = 0;
-        while left > 0 && !lists.is_empty() {
+        // Stops once a pass hands out nothing (only components' lists
+        // are left, or nothing waits).
+        let mut handed = true;
+        while left > 0 && handed && !lists.is_empty() {
             served = 0;
+            let before = left;
             lists.retain(|&id| {
+                // Components' lists bind theirs in the core.
+                if self.components.is_virtual_list(id) {
+                    return true;
+                }
                 let Some(list) = self
                     .key(id)
                     .ok()
@@ -491,6 +551,7 @@ impl<M: TextEngine> Core<M> {
                 served += usize::from(keep);
                 keep
             });
+            handed = left < before;
         }
         self.work.list_binds += (cells - left) as u64;
         // Those not reached this time go first next time.
