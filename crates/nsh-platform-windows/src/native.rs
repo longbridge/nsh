@@ -234,10 +234,20 @@ pub trait NativeComponent {
         false
     }
 
+    /// Take every button where [`Self::hit`] succeeds, including moves outside
+    /// the view until release or cancellation. The component owns the press
+    /// (including focus, context menus and auxiliary buttons) and cannot hand
+    /// it back by returning false from [`Self::pointer`]. Keep this choice
+    /// constant during a gesture. Child windows receive their own OS input.
+    fn raw_pointer(&self) -> bool {
+        false
+    }
+
     /// A pointer event while the component has the pointer: a press went
     /// down where it hits (the moves and the release follow until the
     /// release, also outside its bounds), or the mouse is over where it
-    /// hits (moves, then [`PointerKind::Leave`]). Only the left button: the
+    /// hits (moves, then [`PointerKind::Leave`]). Unless [`Self::raw_pointer`]
+    /// is set, only the left button goes to the component. The
     /// others stay with its view. True when it took the event; a press it
     /// declines goes to the views below.
     fn pointer(&mut self, event: &Pointer) -> bool {
@@ -295,6 +305,9 @@ pub enum PointerKind {
 pub struct Pointer {
     /// What happened.
     pub kind: PointerKind,
+    /// The mouse button that changed on a down or up event. Track the
+    /// held buttons until release, clearing them all on cancellation.
+    pub button: Option<nsh_core::MouseButton>,
     /// Where (points, the component's coordinates).
     pub x: f32,
     /// Where, vertically.
@@ -319,6 +332,11 @@ impl Pointer {
                 K::Up => PointerKind::Up,
                 K::Cancel => PointerKind::Cancel,
                 K::Leave => PointerKind::Leave,
+            },
+            button: if matches!(event.kind, K::Down | K::Up) && !event.touch && !event.pen {
+                crate::input::released_button(event.button)
+            } else {
+                None
             },
             x: event.x,
             y: event.y,
@@ -1087,6 +1105,13 @@ impl Hosted for ComponentItem {
         component.as_ref().is_some_and(|c| c.hit(x, y, size))
     }
 
+    fn raw(&self) -> bool {
+        self.component.try_borrow().is_ok_and(|slot| {
+            slot.as_ref()
+                .is_some_and(|component| component.raw_pointer())
+        })
+    }
+
     fn pointer(&self, event: &crate::view::ItemPointer) -> bool {
         let Ok(mut slot) = self.component.try_borrow_mut() else {
             return false;
@@ -1792,12 +1817,42 @@ mod tests {
     }
 
     #[test]
+    fn components_can_take_middle_drags_and_distinguish_cancel() {
+        use crate::input::PointerKind as K;
+        struct Viewport;
+        impl NativeComponent for Viewport {
+            fn set_prop(&mut self, _: &str, _: Option<&JsonValue>) {}
+            fn raw_pointer(&self) -> bool {
+                true
+            }
+        }
+        assert!(item(Some(Box::new(Viewport))).raw());
+        let mut middle = event(K::Down, 12.0);
+        middle.button = 2;
+        for kind in [K::Down, K::Up] {
+            middle.kind = kind;
+            assert_eq!(
+                Pointer::new(&middle).button,
+                Some(nsh_core::MouseButton::Middle)
+            );
+        }
+        for kind in [K::Move, K::Cancel, K::Leave] {
+            middle.kind = kind;
+            assert_eq!(Pointer::new(&middle).button, None);
+        }
+        middle.kind = K::Down;
+        middle.touch = true;
+        assert_eq!(Pointer::new(&middle).button, None);
+    }
+
+    #[test]
     fn components_take_no_pointer_by_default() {
         struct Plain;
         impl NativeComponent for Plain {
             fn set_prop(&mut self, _: &str, _: Option<&JsonValue>) {}
         }
         let it = item(Some(Box::new(Plain)));
+        assert!(!it.raw());
         assert!(!it.hit(12.0, 12.0, (100.0, 100.0)));
         assert_eq!(it.cursor(12.0, 12.0), None);
         assert!(!it.pointer(&event(crate::input::PointerKind::Down, 12.0)));

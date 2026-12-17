@@ -1654,7 +1654,7 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
     }
 }
 
-/// Gives `event` to the raw item (a web view) its pointer went down on, or
+/// Gives `event` to the raw item its pointer went down on, or
 /// the one it goes down on: every button, moves and the release, as they
 /// come. False when no raw item takes it (moves of the mouse over one
 /// reach it as hover moves, [`set_hover_item`]).
@@ -3460,7 +3460,7 @@ fn aux_click_up(
 }
 
 /// The `MouseButton` of [`PointerEvent::button`] (its index).
-fn released_button(button: u8) -> Option<MouseButton> {
+pub(crate) fn released_button(button: u8) -> Option<MouseButton> {
     match button {
         0 => Some(MouseButton::Left),
         1 => Some(MouseButton::Right),
