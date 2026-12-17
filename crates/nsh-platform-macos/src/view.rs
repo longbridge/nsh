@@ -2392,6 +2392,23 @@ define_class!(
             unsafe { msg_send![super(self), replaceSubview: old, with: new] }
             self.ivars().foreign.set(true);
         }
+
+        // As [`ViewObj`]'s: children inside `<Scroll>`/`<List>` or clip-shadow
+        // containers are placed by [`NshView::place`]. Without this override,
+        // every child resize calls `[superview setNeedsLayout:YES]` on the
+        // container, making AppKit walk the whole window tree
+        // (`_findAnySubviewNeedingAutoLayoutEngine` and
+        // `_buildLayerTreeWithOwnLayerRequirement:`) on the next commit.
+        // Containers holding a hosted AppKit view or an `NSGlassEffectView`
+        // `contentView` (`glass_content`) keep AppKit layout.
+        #[unsafe(method(setNeedsLayout:))]
+        fn set_needs_layout(&self, flag: bool) {
+            if flag && !self.ivars().glass_content && first_foreign(self).is_none() {
+                return;
+            }
+            // SAFETY: NSView's own setter, on the main thread.
+            unsafe { msg_send![super(self), setNeedsLayout: flag] }
+        }
     }
 );
 
