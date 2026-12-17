@@ -1861,6 +1861,8 @@ impl Mounter {
                             self.decorate(id);
                         }
                     }
+                    // Loaded at the end of the batch, as new images are.
+                    self.queue_larger_image(id);
                     if let Some((nsh_core::SharedResize::Scale, size, _)) = followed
                         && let Some(s) = self.slot(id)
                     {
@@ -4166,6 +4168,41 @@ impl Mounter {
         true
     }
 
+    /// Decodes image `id` again at its view's size when the view grew past
+    /// the size it was decoded at (an image laid out at a few points, as
+    /// the border of a box still sized 0 makes it, then at its own size,
+    /// #6542), showing the smaller one meanwhile. One at the image's own
+    /// size, or `center`, which shows it so, has nothing sharper to load.
+    fn queue_larger_image(&mut self, id: NodeId) -> bool {
+        let Some(s) = self.slot(id) else { return false };
+        let Native::Image(view) = &s.native else {
+            return false;
+        };
+        if s.image.is_none()
+            || !s.image_shown
+            || !s.image_can_sharpen
+            || s.image_key.is_some()
+            || s.image_pixels == 0
+            || s.decor.resize_mode() == ResizeMode::Center
+            || self.pending_images.contains(&id)
+        {
+            return false;
+        }
+        let zoom = if s.image.as_ref().is_some_and(|source| source.data.is_some()) {
+            crate::zoom::image_zoom(view).unwrap_or(1.0)
+        } else {
+            1.0
+        };
+        let size = view.bounds().size;
+        let wanted =
+            crate::image::display_pixels(size.width.max(size.height), self.display_scale(), zoom);
+        if wanted <= s.image_pixels {
+            return false;
+        }
+        self.pending_images.push(id);
+        true
+    }
+
     pub(crate) fn zoom_ended(&mut self, id: NodeId, scale: CGFloat) {
         if let Some(zoom) = self.slot(id).and_then(Slot::zoom_view) {
             crate::zoom::sharpen(&zoom, scale, |child| {
@@ -4456,7 +4493,9 @@ impl Mounter {
                     if first_load {
                         self.image_event(id, Ok(decoded));
                     }
-                    if self.queue_sharper_image(id) {
+                    // Sharper for a zoom, or larger for a view that grew
+                    // while this decode ran.
+                    if self.queue_sharper_image(id) || self.queue_larger_image(id) {
                         self.start_image_loads();
                     }
                 }
