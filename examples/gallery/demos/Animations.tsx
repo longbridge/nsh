@@ -1415,7 +1415,7 @@ function SharedElements() {
     );
   };
   return (
-    <Card icon="mobile" title="Shared element" subtitle="A photo opens into the large view and goes back" right={<Badge label="sharedElement" tone="accent" />}>
+    <Card icon="mobile" title="Shared element" subtitle="A photo opens into the large view and goes back" right={<Badge label="sharedBounds + sharedElement" tone="accent" />}>
       <Segmented
         size="small"
         options={[

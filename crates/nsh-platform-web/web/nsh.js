@@ -1797,6 +1797,9 @@ class Player {
     this.measureUses = 0;
     this.metricsCache = new Map();
     this.layoutAnimation = null;
+    // The batches applied (`apply`): a view styled twice in one starts
+    // its transition from the first style (`op_s`).
+    this.batchCount = 0;
     // Views created and removed while a layout animation is configured.
     this.appearing = [];
     this.disappearing = [];
@@ -3487,7 +3490,7 @@ class Player {
   // Mounting ------------------------------------------------------------
 
   apply(batch) {
-    this.batchCount = (this.batchCount ?? 0) + 1;
+    this.batchCount += 1;
     this.measureBatchBaselines(batch);
     // The inputs whose value from JS the batch dropped as stale: a
     // selection JS set with it in the batch is stale too (its offsets are

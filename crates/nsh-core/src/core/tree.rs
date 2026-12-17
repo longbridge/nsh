@@ -323,7 +323,7 @@ impl<M: TextEngine> Core<M> {
 
         let _ = self.nodes.remove(old_key as usize);
         self.slots.remove(old_id as usize);
-        self.layout.remove(old_layout);
+        self.free_layout(old_layout);
         self.components.owners.remove(&old_id);
         self.forget_node_extras(old_id);
 
@@ -503,6 +503,7 @@ impl<M: TextEngine> Core<M> {
                 !parent_created,
                 IN_REORDER_BATCH,
                 old_parent != parent,
+                false,
             );
         }
 
@@ -691,6 +692,10 @@ impl<M: TextEngine> Core<M> {
             self.mark(parent, dirty::SCREEN);
         }
         if let Some(child_layout) = self.nodes[child as usize].layout {
+            if !IN_REORDER_BATCH && self.shared.holds_layouts() {
+                let parent_layout = self.nodes[parent as usize].layout;
+                self.shared_layout_placed(child_layout, parent_layout);
+            }
             // List cells, screens, modals and header items stay independent
             // layout roots.
             if !IN_REORDER_BATCH
@@ -785,15 +790,19 @@ impl<M: TextEngine> Core<M> {
     /// Unlinks `key` from its parent's children, layout and (optionally)
     /// native hierarchy.
     pub(super) fn unlink(&mut self, key: Key, emit_remove: bool) {
-        self.unlink_inner(key, emit_remove, false, true)
+        self.unlink_inner(key, emit_remove, false, true, false)
     }
 
+    /// [`Self::unlink`]; `keep_layout`: its layout node stays in its
+    /// parent's (a view released in the content of the old view of a
+    /// `sharedBounds` pair, [`Self::holds_shared_layout`]).
     pub(super) fn unlink_inner(
         &mut self,
         key: Key,
         emit_remove: bool,
         in_reorder_batch: bool,
         can_defer: bool,
+        keep_layout: bool,
     ) {
         /// Minimum child count before non-tail detaches defer vector compaction
         /// to one linear `retain` pass ([`Self::flush_detached_node`]).
@@ -924,6 +933,7 @@ impl<M: TextEngine> Core<M> {
         }
         if let Some(layout) = layout {
             if !in_reorder_batch
+                && !keep_layout
                 && self.nodes[parent as usize].list.is_none()
                 && !self.nodes[key as usize].is_layout_root()
             {
@@ -1123,8 +1133,13 @@ impl<M: TextEngine> Core<M> {
             self.release_scrollbar(key);
         }
         if self.nodes[key as usize].parent != NO_KEY {
-            // Deleting the view also detaches it natively.
-            self.unlink(key, false);
+            // Deleting the view also detaches it natively. In the content
+            // of the old view of a `sharedBounds` pair, its layout stays in
+            // it until the commit pairs that one.
+            let keep_layout = self.nodes[key as usize]
+                .layout
+                .is_some_and(|l| self.holds_shared_layout(l));
+            self.unlink_inner(key, false, false, true, keep_layout);
         }
         // A view a shared element's move lifts can be released without a
         // key of its own (the row the moving view is in).
@@ -1234,7 +1249,7 @@ impl<M: TextEngine> Core<M> {
             self.focus_moved = true;
         }
         if let Some(layout) = node.layout {
-            self.layout.remove(layout);
+            self.free_layout(layout);
         }
         if node.created {
             self.mount.push(MountItem::Delete { id });

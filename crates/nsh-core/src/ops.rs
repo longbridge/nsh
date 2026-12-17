@@ -3984,9 +3984,11 @@ pub enum Prop {
     #[prop(js = "sharedTransition", with = crate::js::host_values::shared_transition, reset = Prop::SharedTransition(None), ts = "LayoutAnimationAnimation | null")]
     SharedTransition(Option<crate::LayoutTransition>),
     /// `sharedResize`: how a shared element's content follows its bounds
-    /// while they move: `"clip"` (the default) keeps the content's layout
-    /// and clips it to them, `"scale"` scales it to them
-    /// (`View::shared_resize`, `core/shared.rs`).
+    /// while they move: `"layout"` (the default) lays it out at both ends
+    /// and moves each view in it from one layout to the other with them,
+    /// `"clip"` keeps the layout of where it is going and clips it to them,
+    /// `"scale"` scales that layout to them (`View::shared_resize`,
+    /// `core/shared.rs`).
     #[prop(js = "sharedResize")]
     SharedResize(SharedResize),
     /// `uniforms` (shaders): the values of the members of the shader's

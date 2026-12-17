@@ -476,7 +476,7 @@ impl<M: TextEngine> Core<M> {
             (self.nodes[parent as usize].id, next)
         });
         if !in_place && parent != NO_KEY {
-            self.unlink_inner(key, false, false, false);
+            self.unlink_inner(key, false, false, false, false);
         } else if parent != NO_KEY
             && self.nodes[parent as usize]
                 .positional

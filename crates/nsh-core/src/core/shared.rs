@@ -66,7 +66,7 @@ use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 
-use super::{Core, Key, NO_KEY, shared_layout::Content};
+use super::{Core, Key, LayoutId, NO_KEY, shared_layout::Content};
 use crate::{
     LayoutAnimation, LayoutCurve, LayoutProperty, LayoutTransition, MountItem, NodeId,
     SharedResize, Transition, TransitionProps,
@@ -130,8 +130,9 @@ struct Leaving {
     style: Box<ViewStyle>,
     /// How its content follows its bounds as it fades (`sharedBounds`).
     resize: SharedResize,
-    /// Its content, with a copy of its layout, when it follows its bounds
-    /// by its layout as it fades (`sharedBounds`, `shared_layout.rs`).
+    /// Its content, when it follows its bounds by its layout as it fades
+    /// (`sharedBounds`, `shared_layout.rs`): its layout is copied once it
+    /// pairs.
     content: Option<Content>,
     /// The layout root it was in ([`Core::shared_root`]).
     root: NodeId,
@@ -158,6 +159,14 @@ pub(super) struct SharedElements {
     leaving: Vec<Leaving>,
     /// Views keyed in this commit (made with a key, or given one).
     entering: Vec<(Key, NodeId)>,
+    /// The layout nodes of the old views of `sharedBounds` pairs taken out
+    /// in this commit whose content follows their layout: the views
+    /// released under them keep their layout nodes in them until the
+    /// commit pairs them ([`Core::holds_shared_layout`]).
+    pub(super) held_roots: Vec<LayoutId>,
+    /// Those layout nodes of released views, freed once the commit pairs
+    /// ([`Core::free_held_layouts`]).
+    pub(super) held: Vec<LayoutId>,
     /// The views lifted above their siblings while a shared element moves:
     /// their own `zIndex` and how many moves lift them. By node id, which
     /// is never given to another node: a lifted view can be released
@@ -194,6 +203,14 @@ struct Moving {
     /// The `zIndex` each lifts its views to, by key (sorted), when there
     /// are several: the larger a view ends, the higher.
     lifts: Vec<(Key, i32)>,
+}
+
+impl SharedElements {
+    /// Whether released views keep layout nodes for the old views of
+    /// `sharedBounds` pairs in this commit.
+    pub(super) fn holds_layouts(&self) -> bool {
+        !self.held_roots.is_empty() || !self.held.is_empty()
+    }
 }
 
 /// A shared element moving: what it lifts until its timer fires.
@@ -377,12 +394,20 @@ impl<M: TextEngine> Core<M> {
                         .and_then(|page| self.shared_source(&name, scope.as_deref(), page))
                 };
                 let root = self.shared_root(k);
-                // Its layout goes with it before its pair is known: copied
-                // now, to lay out at the size it fades into.
+                // Its views are noted now, while they are in the tree; their
+                // layout nodes stay with it until the commit pairs it, and
+                // are laid out at the size it fades into only if it does.
                 let content =
-                    (bounds && resize == SharedResize::Layout && !self.class_env.reduce_motion)
-                        .then(|| self.shared_content(k, &[]))
-                        .flatten();
+                    if bounds && resize == SharedResize::Layout && !self.class_env.reduce_motion {
+                        self.content_views(k, &[])
+                    } else {
+                        None
+                    };
+                if let Some(c) = &content
+                    && !c.views.is_empty()
+                {
+                    self.shared.held_roots.push(c.root());
+                }
                 self.shared.leaving.push(Leaving {
                     name,
                     frame,
@@ -432,6 +457,14 @@ impl<M: TextEngine> Core<M> {
     /// each at its pair's frame. After the commit's rounds, before scoped
     /// frames are split.
     pub(super) fn pair_shared_elements(&mut self) {
+        self.pair_shared();
+        // What stayed of the old views' content goes, paired or not.
+        if self.shared.holds_layouts() {
+            self.free_held_layouts();
+        }
+    }
+
+    fn pair_shared(&mut self) {
         // Hero pages pair across pages: a pushed one's hero with the
         // source still showing below it, a popped one's with the source it
         // goes back into.
@@ -542,7 +575,7 @@ impl<M: TextEngine> Core<M> {
     /// its frames in the batch give way to the move, its content follows
     /// its bounds as its `sharedResize` says, and its corners go from its
     /// pair's to its own.
-    fn move_shared(&mut self, key: Key, id: NodeId, old: Leaving, moving: &mut Moving) {
+    fn move_shared(&mut self, key: Key, id: NodeId, mut old: Leaving, moving: &mut Moving) {
         let Some(s) = self.shared.views.get(&key) else {
             return self.forget_leaving(old);
         };
@@ -583,8 +616,13 @@ impl<M: TextEngine> Core<M> {
             && let Some(content) = self.shared_content(key, &moving.paired)
         {
             if let Some(frames) = self.content_frames(&content, start.size) {
+                // Only a shared element moving inside this one starts from
+                // these (`start_in_moving`).
+                let several = !moving.paired.is_empty();
                 for (v, at) in content.views.iter().zip(frames) {
-                    moving.content.insert(v.key, at);
+                    if several {
+                        moving.content.insert(v.key, at);
+                    }
                     if !same_frame(&at, &v.frame) {
                         morph.push((v.id, at, v.frame));
                     }
@@ -643,7 +681,7 @@ impl<M: TextEngine> Core<M> {
         // Its pair's old view moves onto its bounds while it fades; a
         // shared element's corners go from its pair's to its own.
         let fading = if bounds {
-            self.crossfade(key, id, &old, to, transition)
+            self.crossfade(key, id, &mut old, to, transition)
         } else {
             self.morph_corners(key, id, &old, transition);
             Vec::new()
@@ -957,7 +995,7 @@ impl<M: TextEngine> Core<M> {
         &mut self,
         key: Key,
         id: NodeId,
-        old: &Leaving,
+        old: &mut Leaving,
         bounds: Bounds<Points>,
         transition: LayoutTransition,
     ) -> Vec<NodeId> {
@@ -990,7 +1028,7 @@ impl<M: TextEngine> Core<M> {
     /// its removal animation at once. Returns those views.
     fn fade_out(
         &mut self,
-        old: &Leaving,
+        old: &mut Leaving,
         bounds: Bounds<Points>,
         transition: LayoutTransition,
     ) -> Vec<NodeId> {
@@ -1026,6 +1064,9 @@ impl<M: TextEngine> Core<M> {
         // Its content, laid out at the size it moves to, moves there from
         // its own layout as it fades.
         let mut morph = Vec::new();
+        if let Some(content) = old.content.as_mut() {
+            self.copy_content(content);
+        }
         if let Some(content) = &old.content
             && let Some(frames) = self.content_frames(content, end.size)
         {
@@ -1035,7 +1076,7 @@ impl<M: TextEngine> Core<M> {
                     .iter()
                     .zip(frames)
                     .filter(|(v, at)| !same_frame(at, &v.frame))
-                    .map(|(v, frame)| MountItem::Frame { id: v.id, frame }),
+                    .map(|(v, frame)| (v.id, frame)),
             );
         }
         let mut inside = old.subtree.clone();
@@ -1049,6 +1090,15 @@ impl<M: TextEngine> Core<M> {
             MountItem::Remove { id } => id != old.id,
             _ => true,
         });
+        // Only what goes with it moves with its layout: a view of it the
+        // app placed elsewhere in this commit (in the new view) is where
+        // its new parent's layout puts it.
+        if !morph.is_empty() {
+            fading.sort_unstable();
+            morph.retain(|&(v, _)| {
+                fading.binary_search(&v).is_ok() || !self.key(v).is_ok_and(|k| self.in_tree(k))
+            });
+        }
         // The layout animation the batch ends with goes on after it.
         let before = self.current_layout_animation();
         // It moves onto the new bounds (an update) as it fades (a delete).
@@ -1089,7 +1139,11 @@ impl<M: TextEngine> Core<M> {
                 frame: end,
             },
         ]);
-        self.mount.extend(morph);
+        self.mount.extend(
+            morph
+                .into_iter()
+                .map(|(id, frame)| MountItem::Frame { id, frame }),
+        );
         self.mount.extend([
             MountItem::Remove { id: old.id },
             MountItem::LayoutAnimation(before),

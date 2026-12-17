@@ -609,6 +609,12 @@ impl<C> LayoutTree<C> {
         }
     }
 
+    /// How many layout nodes there are.
+    #[cfg(test)]
+    pub(crate) fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
     #[cfg(test)]
     pub(crate) fn assert_aligned_invariants(&self) {
         let expected_count = self
@@ -1271,21 +1277,27 @@ impl<C> LayoutTree<C> {
     /// A detached copy of the subtree under `node`, to lay out at another
     /// size ([`Self::layout_copy`]) without touching the original's layouts
     /// or caches: the same styles (shared), holders laid out through as
-    /// they are, and leaves measured with `copy` of their contexts. Returns
-    /// each original with its copy, `node` first, parents before their
-    /// children. The copies have no tags: no walk of the core's reaches
-    /// them, and they are freed with [`Self::remove_copy`].
+    /// they are, and leaves measured with `copy` of their contexts. A node
+    /// `leaf` gives a context for is copied as a leaf measured with it,
+    /// without what is under it. Returns each original with its copy,
+    /// `node` first, parents before their children. The copies have no
+    /// tags: no walk of the core's reaches them, and they are freed with
+    /// [`Self::remove_copy`].
     pub(crate) fn copy_subtree(
         &mut self,
         node: NodeId,
         mut copy: impl FnMut(&C) -> C,
+        mut leaf: impl FnMut(NodeId) -> Option<C>,
     ) -> Vec<(NodeId, NodeId)> {
         let mut pairs: Vec<(NodeId, NodeId)> = Vec::new();
         // (original, the copy of its parent)
         let mut pending = vec![(node, None::<NodeId>)];
         while let Some((original, parent)) = pending.pop() {
             let n = &self.nodes[key(original)];
-            let mut c = LayoutNode::new(n.style.clone(), n.context.as_deref().map(&mut copy));
+            let as_leaf = leaf(original);
+            let is_leaf = as_leaf.is_some();
+            let context = as_leaf.or_else(|| n.context.as_deref().map(&mut copy));
+            let mut c = LayoutNode::new(n.style.clone(), context);
             c.role = n.role;
             c.holder = n.holder;
             c.unstyled = n.unstyled;
@@ -1308,6 +1320,9 @@ impl<C> LayoutTree<C> {
                 self.nodes[key(parent)].children.push(id);
             }
             pairs.push((original, id));
+            if is_leaf {
+                continue;
+            }
             let n = &self.nodes[key(original)];
             // A child still waiting to be compacted away is not one.
             let link = Link::to(original);

@@ -966,7 +966,7 @@ A plain `sharedElement` moves its corners too: from the radius of the view it ca
 
 `sharedResize` sets how the content of a moving view follows the frame, on `sharedElement` and `sharedBounds` views and on the views of a `NavPage` with `animation="shared"`:
 
-- `"layout"` (the default): the content is laid out at both ends, and every view in it moves from where it is at one end to where it is at the other, with the frame and on the same curve. A photo that fills its view keeps filling it at every step, as its `objectFit` says, and a label stays at its corner. Text keeps the size it has at the end it moves to, so its lines never break anew mid-move, and slides from where the other end puts it, held by the edge its `textAlign` holds. Content that cannot fit an end (smaller than its minimum sizes) shows as the view's `overflow` says.
+- `"layout"` (the default): the content is laid out at both ends, and every view in it moves from where it is at one end to where it is at the other, with the frame and on the same curve. A photo that fills its view keeps filling it at every step, as its `objectFit` says, and a label stays at its corner. Text keeps the size it has at the end it moves to, so its lines never break anew mid-move, and slides from where the other end puts it, held by the edge its `textAlign` holds. A `ScrollView` in it moves as a whole: what it scrolls keeps its layout. Content that cannot fit an end (smaller than its minimum sizes) shows as the view's `overflow` says.
 - `"clip"`: the content keeps the layout of the end it moves to and is clipped to the moving frame, whatever the view's `overflow`. The view's own `overflow` comes back when the move ends.
 - `"scale"`: the content keeps that layout and is scaled with the frame, filling its width and centered vertically, so a thumbnail grows into its large view as one picture. The view's background, border and corners are not scaled: they follow the frame as it moves.
 
@@ -992,6 +992,22 @@ For `sharedBounds`, each end follows its own `sharedResize`: with `"layout"`, th
   <Image sharedElement={`photo-${id}`} source={photo} style={{ flex: 1, objectFit: "cover" }} />
   <Text>{title}</Text>
 </View>
+```
+
+```rust tabs
+use nsh_core::ResizeMode;
+
+view()
+    .shared_bounds(Some(format!("card-{id}").into()))
+    .rounded(px(18.0))
+    .overflow_hidden()
+    .child(
+        view()
+            .shared_element(Some(format!("photo-{id}").into()))
+            .flex_1()
+            .child(image(photo).size_full().object_fit(ResizeMode::Cover)),
+    )
+    .child(text(title))
 ```
 
 A key is unique within its scope. When the same item shows in two places at once, such as a photo in both a "Recent" row and a "Favorites" row, give each group a `sharedScope` (`.shared_scope(..)`): views pair only when both the key and the scope match. A view's scope is the nearest `sharedScope` set on it or on a view around it; the nearest one wins, and scopes do not combine. Views without a scope pair as described above. Setting or changing a scope does not move anything.

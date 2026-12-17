@@ -966,7 +966,7 @@ view().shared_bounds(Some(format!("card-{id}").into()))
 
 `sharedResize` 决定移动中视图的内容怎样跟随边框，可用于 `sharedElement`、`sharedBounds` 视图，以及 `animation="shared"` 的 `NavPage` 里的视图：
 
-- `"layout"`（默认）：内容在两端各布局一次，其中每个视图都随边框、按同一条曲线，从它在一端的位置移动到在另一端的位置。铺满视图的照片在每一步都按自己的 `objectFit` 铺满，角落里的标签始终待在角落。文字保持它在目标一端的尺寸，移动中不会重新换行，从另一端布局给它的位置滑过去，按 `textAlign` 对齐的那条边定位。某一端放不下的内容（比最小尺寸还小）按视图的 `overflow` 显示。
+- `"layout"`（默认）：内容在两端各布局一次，其中每个视图都随边框、按同一条曲线，从它在一端的位置移动到在另一端的位置。铺满视图的照片在每一步都按自己的 `objectFit` 铺满，角落里的标签始终待在角落。文字保持它在目标一端的尺寸，移动中不会重新换行，从另一端布局给它的位置滑过去，按 `textAlign` 对齐的那条边定位。其中的 `ScrollView` 作为一个整体移动，它滚动的内容保持原有布局。某一端放不下的内容（比最小尺寸还小）按视图的 `overflow` 显示。
 - `"clip"`：内容保持目标一端的布局，裁剪在移动中的边框内，不论视图的 `overflow` 是什么。移动结束后恢复视图自己的 `overflow`。
 - `"scale"`：内容保持那个布局，随边框缩放，宽度铺满、垂直居中，缩略图会作为一张完整的画面放大成大图。视图自己的背景、边框和圆角不缩放，跟着边框一起移动。
 
@@ -992,6 +992,22 @@ view()
   <Image sharedElement={`photo-${id}`} source={photo} style={{ flex: 1, objectFit: "cover" }} />
   <Text>{title}</Text>
 </View>
+```
+
+```rust tabs
+use nsh_core::ResizeMode;
+
+view()
+    .shared_bounds(Some(format!("card-{id}").into()))
+    .rounded(px(18.0))
+    .overflow_hidden()
+    .child(
+        view()
+            .shared_element(Some(format!("photo-{id}").into()))
+            .flex_1()
+            .child(image(photo).size_full().object_fit(ResizeMode::Cover)),
+    )
+    .child(text(title))
 ```
 
 键在自己的作用域内唯一。同一个条目同时显示在两处时（例如同一张照片既在“最近”一行，又在“收藏”一行），给每组设一个 `sharedScope`（`.shared_scope(..)`）：只有键和作用域都相同的视图才会配对。视图的作用域是它自身或外层视图上最近的那个 `sharedScope`；最近的优先，作用域之间不会拼接。没有作用域的视图按上面的规则配对。设置或修改作用域不会让任何视图移动。
