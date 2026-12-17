@@ -292,6 +292,9 @@ mod tests {
             ("DialogHostProps", "  closeOnEscape?: boolean;"),
             ("NavPageHostProps", "  headerBackTitle?: string;"),
             ("NavPageHostProps", "  popOnBack?: boolean;"),
+            ("HostProps", "  sharedScope?: string;"),
+            // A page's scope is its heroes' and its zoom's.
+            ("NavPageHostProps", "  sharedScope?: string;"),
             (
                 "DesktopWebViewHostProps",
                 "  allowsBackForwardNavigationGestures?: boolean;",
