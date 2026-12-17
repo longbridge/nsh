@@ -770,6 +770,30 @@ impl Editor {
         });
     }
 
+    /// Sets the face of the UTF-16 range `start..end` via TOM without
+    /// touching selection or the user's undo stack.
+    pub(crate) fn set_range_face(&self, start: u32, end: u32, face: &str) {
+        use windows::{
+            Win32::UI::Controls::RichEdit::ITextDocument,
+            core::{BSTR, Interface},
+        };
+        if start >= end {
+            return;
+        }
+        let Ok(doc) = self.services.cast::<ITextDocument>() else {
+            return;
+        };
+        let name = BSTR::from(face);
+        self.without_undo(|| {
+            // SAFETY: valid live COM interface queried from `self.services`.
+            if let Ok(range) = unsafe { doc.Range(start as i32, end as i32) }
+                && let Ok(font) = unsafe { range.GetFont() }
+            {
+                let _ = unsafe { font.SetName(&name) };
+            }
+        });
+    }
+
     /// Current RichEdit selection as raw UTF-16 offsets via `EM_EXGETSEL`,
     /// without reading the document text.
     fn raw_selection(&self) -> (u32, u32) {
