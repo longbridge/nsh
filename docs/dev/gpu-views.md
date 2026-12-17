@@ -35,7 +35,12 @@ handle) and `crates/nsh-engine/src/gpu.rs` (the runtime) are the reference; this
   string the view made the first time (`Names`, at most 64, gone with the view), not one made per frame. Each view
   renders into a `FrameTarget` (`frames.rs`, the shaders' frame targets), whose lock is held only to pick a destination
   and to submit, never while the renderer encodes. A view with no destination free (the GPU is behind) waits for the
-  next tick: the main thread never waits for the GPU or a renderer. Events the renderer emits come back with
+  next tick. When the main thread changed a view since the last tick (renderer, size, props, animated values), `tick`
+  waits at most `SAME_FRAME_BUDGET` (3 ms) for the frames it asked for (`Command::Frame(round)`, `Rounds`, then a
+  bounded `Device::poll`) and shows them on the same display frame, in step with that frame's layout and animated
+  values; a miss shows them on a later tick and stops the waiting for `SAME_FRAME_BACKOFF` ticks. Frames only a
+  renderer's `animating()` or a `GpuWaker` asks for are never waited for, and Android (presented by the render thread)
+  never waits. Events the renderer emits come back with
   `take_events` and reach the view's `NativeEvent` listeners. Renderers that are driven by external threads (such as a
   media clock or off-screen producer) clone [`GpuContext::waker`] in `prepare` and call `GpuWaker::wake()` to schedule
   a single frame on demand without setting `animating() == true`; multiple wakes before the next render coalesce into

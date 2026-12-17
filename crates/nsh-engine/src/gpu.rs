@@ -34,7 +34,7 @@
 
 use std::{
     sync::{
-        Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError, Weak,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
@@ -242,8 +242,58 @@ enum Command {
     #[cfg(target_os = "android")]
     Window(NodeId, Option<Window>),
     Remove(NodeId),
-    Frame,
+    /// Render the frames due; the round's number, which the render thread
+    /// reports once their work is submitted ([`Rounds`]).
+    Frame(u64),
 }
+
+/// The rounds of frames the render thread finished: the number of the last
+/// [`Command::Frame`] whose frames it submitted, for [`GpuViews::tick`] to
+/// wait on a while and show those frames on the display frame that asked.
+#[derive(Default)]
+struct Rounds {
+    done: Mutex<u64>,
+    finished: Condvar,
+}
+
+impl Rounds {
+    fn finish(&self, round: u64) {
+        let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+        if round > *done {
+            *done = round;
+            self.finished.notify_all();
+        }
+    }
+
+    /// Waits until round `round` is done, or `deadline`; whether it is.
+    fn wait(&self, round: u64, deadline: Instant) -> bool {
+        let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+        while *done < round {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            done = self
+                .finished
+                .wait_timeout(done, deadline - now)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        true
+    }
+}
+
+/// How long [`GpuViews::tick`] waits for the frames it asked for, so they
+/// show on the display frame that asked, with the layout, animated values
+/// and props of that frame: the render thread encoding them and the GPU
+/// drawing them. Past it the frames show on a later tick, as they all did
+/// before (one display frame behind the views around them).
+const SAME_FRAME_BUDGET: Duration = Duration::from_millis(3);
+
+/// Ticks a surface whose frames missed [`SAME_FRAME_BUDGET`] stops waiting
+/// for (half a second to a second): a renderer that draws longer would make
+/// the main thread wait the whole budget on every display frame.
+const SAME_FRAME_BACKOFF: u32 = 60;
 
 /// Android: a view's `ANativeWindow` and what keeps it alive
 /// ([`GpuViews::show_on_window`]). The render thread keeps it beside the
@@ -342,6 +392,19 @@ pub struct GpuViews {
     outbox: Arc<Mutex<Outbox>>,
     wake: Arc<Mutex<Option<Wake>>>,
     vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>,
+    /// The rounds of frames asked for and done.
+    rounds: Arc<Rounds>,
+    asked: u64,
+    /// How long a tick waits for the frames it asks for
+    /// ([`SAME_FRAME_BUDGET`]; `None`: it does not).
+    same_frame: Option<Duration>,
+    /// Ticks left not waiting, after frames missed the budget.
+    same_frame_backoff: u32,
+    /// What the main thread applied since the last tick changed a view (its
+    /// renderer, size, props or animated values): its next frame has views
+    /// around it to keep in step with. Frames only a renderer's animation or
+    /// a [`GpuWaker`] asks for are not waited for.
+    in_step: bool,
 }
 
 impl GpuViews {
@@ -363,6 +426,13 @@ impl GpuViews {
             outbox: Default::default(),
             wake: Default::default(),
             vulkan_guard,
+            rounds: Default::default(),
+            asked: 0,
+            // Android presents to the views' windows on the render thread:
+            // HWUI shows the frames whenever they come, and nothing waits.
+            same_frame: (!cfg!(target_os = "android")).then_some(SAME_FRAME_BUDGET),
+            same_frame_backoff: 0,
+            in_step: false,
         }
     }
 
@@ -381,6 +451,7 @@ impl GpuViews {
                 self.format,
                 self.outbox.clone(),
                 self.wake.clone(),
+                self.rounds.clone(),
                 self.vulkan_guard.clone(),
             )
         });
@@ -394,6 +465,7 @@ impl GpuViews {
     pub fn set(&mut self, id: NodeId, source: Option<GpuSource>) {
         let shared = self.views.entry(id).or_default().shared.clone();
         shared.due.store(source.is_some(), Ordering::Release);
+        self.in_step |= source.is_some();
         self.send(Command::Set(id, shared, source));
     }
 
@@ -510,9 +582,10 @@ impl GpuViews {
         }
     }
 
-    fn mark_due(&self, id: NodeId) {
+    fn mark_due(&mut self, id: NodeId) {
         if let Some(view) = self.views.get(&id) {
             view.shared.due.store(true, Ordering::Release);
+            self.in_step = true;
         }
     }
 
@@ -542,35 +615,96 @@ impl GpuViews {
     /// Asks the render thread for the frames due, and collects the frames
     /// done: the views whose displayed frame changed, which the backend
     /// draws again (`f(id)`).
+    ///
+    /// When the main thread changed a view since the last tick (its size,
+    /// props, animated values or renderer), the frames asked for are waited
+    /// for a while ([`SAME_FRAME_BUDGET`]), the render thread encoding them
+    /// and the GPU drawing them, so that they show on this display frame, in step with the layout, animated
+    /// values and props it applied: a view resized shows a frame of its new
+    /// size, not the last one stretched, and a renderer bound to the same
+    /// animated value as the views around it moves with them. Frames that
+    /// take longer show on a later tick, and the next ticks stop waiting for
+    /// a while ([`SAME_FRAME_BACKOFF`]): the main thread never waits longer
+    /// than the budget.
     pub fn tick(&mut self, mut f: impl FnMut(NodeId)) {
+        let mut changed = Vec::new();
+        self.same_frame_backoff = self.same_frame_backoff.saturating_sub(1);
         // Collect first: a collected frame frees its read-back buffer, so the
         // frame asked for below has one to render into instead of being
         // skipped while the GPU is only one frame ahead.
-        if let Some(Some(device)) = self.worker.as_ref().and_then(|w| w.device.get()) {
-            let _ = device.device.poll(wgpu::PollType::Poll);
-            for (&id, view) in &self.views {
-                let changed = {
-                    // Held by the render thread: collected on a later tick.
-                    let Some(mut frames) = view.shared.try_frames() else {
-                        continue;
-                    };
-                    if has_area(view.pixels) && frames.target.collect() {
-                        frames.presentation = Presentation::Frame;
-                        true
-                    } else if frames.presentation == Presentation::ClearPending {
-                        frames.presentation = Presentation::Empty;
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if changed {
-                    f(id);
-                }
+        let device = self.device();
+        if let Some(device) = &device {
+            let _ = device.poll(wgpu::PollType::Poll);
+            self.collect(&mut changed);
+        }
+        let in_step = std::mem::take(&mut self.in_step);
+        if self.views.values().any(View::needs_render) {
+            self.asked += 1;
+            let round = self.asked;
+            self.send(Command::Frame(round));
+            if in_step
+                && let Some(device) = &device
+                && self.wait_for_round(device, round)
+            {
+                self.collect(&mut changed);
             }
         }
-        if self.views.values().any(View::needs_render) {
-            self.send(Command::Frame);
+        for id in changed {
+            f(id);
+        }
+    }
+
+    /// The device, once the render thread opened one.
+    fn device(&self) -> Option<wgpu::Device> {
+        let device = self.worker.as_ref()?.device.get()?.as_ref()?;
+        Some(device.device.clone())
+    }
+
+    /// Waits, at most [`Self::same_frame`], for round `round` of frames to
+    /// be submitted and drawn; whether they are.
+    fn wait_for_round(&mut self, device: &wgpu::Device, round: u64) -> bool {
+        let Some(budget) = self.same_frame else {
+            return false;
+        };
+        if self.same_frame_backoff > 0 {
+            return false;
+        }
+        let deadline = Instant::now() + budget;
+        let drawn = self.rounds.wait(round, deadline)
+            && device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(deadline.saturating_duration_since(Instant::now())),
+                })
+                .is_ok();
+        if !drawn {
+            self.same_frame_backoff = SAME_FRAME_BACKOFF;
+        }
+        drawn
+    }
+
+    /// Collects the frames done into `changed`: the views whose displayed
+    /// frame changed (each once).
+    fn collect(&mut self, changed: &mut Vec<NodeId>) {
+        for (&id, view) in &self.views {
+            let new = {
+                // Held by the render thread: collected on a later tick.
+                let Some(mut frames) = view.shared.try_frames() else {
+                    continue;
+                };
+                if has_area(view.pixels) && frames.target.collect() {
+                    frames.presentation = Presentation::Frame;
+                    true
+                } else if frames.presentation == Presentation::ClearPending {
+                    frames.presentation = Presentation::Empty;
+                    true
+                } else {
+                    false
+                }
+            };
+            if new && !changed.contains(&id) {
+                changed.push(id);
+            }
         }
     }
 
@@ -724,6 +858,7 @@ fn start(
     format: PixelFormat,
     outbox: Arc<Mutex<Outbox>>,
     wake: Arc<Mutex<Option<Wake>>>,
+    rounds: Arc<Rounds>,
     vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>,
 ) -> Worker {
     let (tx, rx) = mpsc::channel();
@@ -733,7 +868,7 @@ fn start(
         .name("nsh-gpu-views".into())
         .spawn(move || {
             let device = opened.get_or_init(|| open_device(vulkan_guard)).as_ref();
-            run(device, format, &rx, &outbox, &wake);
+            run(device, format, &rx, &outbox, &wake, &rounds);
         });
     let thread = match spawned {
         Ok(thread) => Some(thread),
@@ -807,6 +942,7 @@ fn run(
     rx: &mpsc::Receiver<Command>,
     outbox: &Mutex<Outbox>,
     wake: &Arc<Mutex<Option<Wake>>>,
+    rounds: &Rounds,
 ) {
     let mut views: FxHashMap<NodeId, RenderView> = FxHashMap::default();
     let pending_gpu_done = Arc::new(AtomicUsize::new(0));
@@ -825,12 +961,21 @@ fn run(
     ) {
         // Everything queued meanwhile, then one round of frames.
         let mut frame = false;
+        let mut round = None;
         for command in std::iter::once(first).chain(rx.try_iter()) {
-            frame |= apply(&mut views, device, command, wake);
+            if let Command::Frame(n) = command {
+                round = Some(n);
+                frame = true;
+            } else {
+                frame |= apply(&mut views, device, command, wake);
+            }
         }
         let Some(device) = device else {
             for view in views.values() {
                 view.shared.due.store(false, Ordering::Release);
+            }
+            if let Some(round) = round {
+                rounds.finish(round);
             }
             continue;
         };
@@ -846,6 +991,10 @@ fn run(
         }
         if ready {
             let _ = device.device.poll(wgpu::PollType::Poll);
+        }
+        // Submitted: a tick waiting for this round waits for the GPU now.
+        if let Some(round) = round {
+            rounds.finish(round);
         }
         if !events.is_empty() {
             outbox
@@ -962,7 +1111,7 @@ fn apply(
                 view.shared.waker_gen.fetch_add(1, Ordering::AcqRel);
             }
         }
-        Command::Frame => return true,
+        Command::Frame(_) => return true,
     }
     false
 }
@@ -1282,6 +1431,8 @@ mod tests {
     fn a_gpu_view_collapsing_during_resize_clears_the_displayed_frame() {
         let mut views = GpuViews::new(PixelFormat::Rgba);
         let (source, _) = fill();
+        // Pipelined: the resized frame is still pending after the tick.
+        views.same_frame = None;
         views.set(1, Some(source));
         views.show_on_surfaces(1, true);
         views.set_size(1, size(px(2.0), px(2.0)), 1.0);
@@ -1315,6 +1466,128 @@ mod tests {
         assert!(wait_for_frame(&mut views), "the platform must be notified");
         assert!(views.with_surface(1, |_| ()).is_none());
         assert!(!views.wants_frame(), "the clear was delivered");
+    }
+
+    /// The width of view 1's frame shown: its surface's on Apple platforms,
+    /// else the one read back.
+    fn shown_width(views: &GpuViews) -> u32 {
+        #[cfg(target_vendor = "apple")]
+        if let Some(width) = views.with_surface(1, |s| s.width() as u32) {
+            return width;
+        }
+        views.with_frame(1, |f| f.width).unwrap_or(0)
+    }
+
+    /// A view resized shows a frame of its new size on the tick that asks
+    /// for it, not the frame of the old size until a later one.
+    #[test]
+    fn a_resized_view_shows_its_new_size_on_the_tick_that_asks() {
+        let mut views = GpuViews::new(PixelFormat::Rgba);
+        // The mechanism, not this machine's speed: a budget no frame misses.
+        views.same_frame = Some(Duration::from_secs(2));
+        let (source, _) = fill();
+        views.set(1, Some(source));
+        #[cfg(target_vendor = "apple")]
+        views.show_on_surfaces(1, true);
+        views.set_size(1, size(px(2.0), px(2.0)), 1.0);
+        if !wait_for_frame(&mut views) {
+            eprintln!("no GPU: skipped");
+            return;
+        }
+        assert_eq!(shown_width(&views), 2);
+        for side in [4.0, 6.0, 3.0] {
+            views.set_size(1, size(px(side), px(side)), 1.0);
+            let mut new = false;
+            views.tick(|id| new |= id == 1);
+            assert!(new, "the frame asked for shows on the same tick");
+            assert_eq!(shown_width(&views), side as u32);
+        }
+    }
+
+    /// How often a resized view's frame makes [`SAME_FRAME_BUDGET`] on this
+    /// machine, and what the tick costs the main thread:
+    /// `cargo test -p nsh-engine --features shader --lib bench_same_frame -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "measurement"]
+    fn bench_same_frame() {
+        let mut views = GpuViews::new(PixelFormat::Rgba);
+        let (source, _) = fill();
+        views.set(1, Some(source));
+        #[cfg(target_vendor = "apple")]
+        views.show_on_surfaces(1, true);
+        views.set_size(1, size(px(400.0), px(300.0)), 2.0);
+        if !wait_for_frame(&mut views) {
+            eprintln!("no GPU: skipped");
+            return;
+        }
+        for (case, budget) in [
+            ("resize, pipelined", None),
+            ("resize", Some(SAME_FRAME_BUDGET)),
+            ("animated, pipelined", None),
+            ("animated", Some(SAME_FRAME_BUDGET)),
+            ("renderer animating", Some(SAME_FRAME_BUDGET)),
+        ] {
+            views.same_frame = budget;
+            let (mut hits, mut ticks) = (0, Vec::new());
+            for i in 0..200 {
+                views.same_frame_backoff = 0;
+                let side = 400.0 + (i % 50) as f32;
+                if case.starts_with("resize") {
+                    views.set_size(1, size(px(side), px(300.0)), 2.0);
+                } else if case.starts_with("renderer") {
+                    // As `animating()`: due without the main thread changing it.
+                    views.views[&1].shared.due.store(true, Ordering::Release);
+                } else {
+                    views.set_animated(1, "red", AnimatedPropValue::Number(f64::from(i % 2)));
+                }
+                let start = Instant::now();
+                let mut new = false;
+                views.tick(|id| new |= id == 1);
+                ticks.push(start.elapsed());
+                hits += usize::from(new);
+                // The rest of a 120 Hz display frame, the frame collected.
+                std::thread::sleep(Duration::from_millis(8));
+                views.tick(|_| {});
+            }
+            ticks.sort();
+            eprintln!(
+                "{case}: new frame on the asking tick {hits}/200, tick p50 {:?} p95 {:?} max {:?}",
+                ticks[100], ticks[190], ticks[199]
+            );
+        }
+    }
+
+    /// Draws slowly: longer than the budget a tick waits.
+    struct Slow;
+
+    impl GpuRenderer for Slow {
+        fn render(&mut self, _frame: &mut GpuFrame<'_>) {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    /// Frames that miss the budget show on a later tick, and the ticks after
+    /// stop waiting for a while: the main thread waits at most the budget.
+    #[test]
+    fn frames_missing_the_budget_show_later_and_ticks_stop_waiting() {
+        let mut views = GpuViews::new(PixelFormat::Rgba);
+        views.same_frame = Some(Duration::from_millis(1));
+        views.set(1, Some(nsh_gpu::renderer_source(|| Slow)));
+        views.set_size(1, size(px(2.0), px(2.0)), 1.0);
+        if !wait_for_frame(&mut views) {
+            eprintln!("no GPU: skipped");
+            return;
+        }
+        views.same_frame_backoff = 0;
+        views.set_size(1, size(px(4.0), px(4.0)), 1.0);
+        let start = Instant::now();
+        let mut new = false;
+        views.tick(|id| new |= id == 1);
+        assert!(!new, "the slow frame is not waited for");
+        assert!(start.elapsed() < Duration::from_millis(150));
+        assert_eq!(views.same_frame_backoff, SAME_FRAME_BACKOFF);
+        assert!(wait_for_frame(&mut views), "it shows on a later tick");
+        assert_eq!(shown_width(&views), 4);
     }
 
     /// A view out of sight with a frame due asks no frame of its own, but
@@ -1833,8 +2106,8 @@ mod tests {
         // Once drained, no further polls should happen while idle.
         std::thread::sleep(Duration::from_millis(20));
         assert_eq!(polls.load(Ordering::Acquire), 120);
-        tx.send(Command::Frame).unwrap();
-        assert!(matches!(worker.join().unwrap(), Some(Command::Frame)));
+        tx.send(Command::Frame(1)).unwrap();
+        assert!(matches!(worker.join().unwrap(), Some(Command::Frame(1))));
 
         // 2. Device lost while a callback is still pending: polling stops
         // immediately instead of spinning forever.
