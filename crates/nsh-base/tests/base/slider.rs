@@ -1327,3 +1327,49 @@ fn disabling_drops_focus_unbinds_keys_and_rejects_focus_while_disabled() {
         .unwrap();
     assert!(app.shows("Value 25-65"));
 }
+
+/// A slider styled by its track alone, as most apps do (the rail's
+/// height and color on `trackClass`, no `indicatorClass`): the indicator
+/// takes the track's box, so a thumb taller than the rail is still
+/// centered on it, not hung from its top edge (Nex, POBT).
+#[test]
+fn a_thumb_is_centered_on_a_track_styled_without_an_indicator() {
+    #[derive(Clone, PartialEq, Props)]
+    struct RailProps {
+        indicator: bool,
+    }
+    #[component]
+    fn Rail(props: RailProps) -> impl IntoElement {
+        let s = slider()
+            .accessibility_label("Volume")
+            .default_value(SliderValue::Single(50.0))
+            .test_id("rail")
+            .thumb_style(|style| style.w(px(10.0)).h(px(18.0)));
+        let s = if props.indicator {
+            s.track_style(|style| style.w(px(200.0)).h(px(20.0)).justify_center())
+                .indicator_style(|style| style.h(px(4.0)))
+        } else {
+            s.track_style(|style| style.w(px(200.0)).h(px(4.0)))
+        };
+        view().p(px(20.0)).child(s)
+    }
+    for indicator in [false, true] {
+        let mut config = EngineConfig::new(nsh_testing::windowed_root_with::<Rail>(move || {
+            RailProps { indicator }
+        }));
+        config.environment.os = Os::MacOs;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        let bounds = |selector| app.screen().layout(selector).unwrap().unwrap().bounds;
+        let thumb = bounds("label:Volume");
+        let root = bounds("id:rail");
+        // The thumb's frame is placed at its anchor, the indicator's middle,
+        // and moved up by half its height with a transform layout ignores.
+        let thumb_mid = thumb.top().0;
+        let root_mid = root.top().0 + root.size.height.0 / 2.0;
+        assert!(
+            (thumb_mid - root_mid).abs() < 0.5,
+            "indicator {indicator}: thumb middle {thumb_mid}, track middle {root_mid}"
+        );
+    }
+}
