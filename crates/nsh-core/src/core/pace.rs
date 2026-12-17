@@ -126,6 +126,7 @@ impl<M: TextEngine> Core<M> {
     /// one budget of views. Without it, every commit is a turn.
     pub fn begin_mount_turn(&mut self) {
         self.pace.in_turn = true;
+        self.paced_virtual_held = false;
         self.reset_pace();
         self.reset_list_motion();
     }
@@ -147,6 +148,8 @@ impl<M: TextEngine> Core<M> {
     /// turn makes a slice of what waits, and the turns between two frames
     /// (a timer, a message from the main thread) each commit one more.
     pub fn hold_paced_mounts(&mut self) {
+        // Components' lists bind their overscan in a frame's turn only.
+        self.paced_virtual_held = true;
         // Views waited when the turn began (`reset_pace`: content culling's
         // flag is cleared by then, for its window to be worked out again).
         if self.pace.made >= PACE_AFTER {
@@ -163,6 +166,8 @@ impl<M: TextEngine> Core<M> {
     /// The start of a commit: a new budget unless the engine counts turns.
     pub(super) fn pace_commit(&mut self) {
         if !self.pace.in_turn {
+            // Without the engine's turns, each commit is a frame's.
+            self.paced_virtual_held = false;
             self.reset_pace();
             self.reset_list_motion();
         }

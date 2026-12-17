@@ -6635,9 +6635,9 @@ fn an_elements_accessibility_value_follows_its_signals() {
 }
 
 #[test]
-fn a_views_list_binds_its_overscan_cells_in_the_commits_after_its_viewport() {
+fn a_views_list_binds_its_overscan_cells_in_the_commit_after_its_viewport() {
     // Content culling on (an app): the first commit binds the viewport's
-    // cells, the overscan follows a slice a commit, asking for frames.
+    // cells, the overscan follows in the next frame's commit, asking for it.
     let (mut c, _) = mailbox_with(1000, true);
     assert!(c.has_paced_virtual_lists(), "overscan cells wait");
     assert!(c.wants_frame(), "the core asks for a frame while they wait");
@@ -6647,10 +6647,7 @@ fn a_views_list_binds_its_overscan_cells_in_the_commits_after_its_viewport() {
         assert!(commits < 50, "the overscan never finished binding");
         let _ = c.commit();
     }
-    assert!(
-        commits > 1,
-        "the overscan binds over several commits ({commits})"
-    );
+    assert_eq!(commits, 1, "the whole overscan binds in the next commit");
     // Culling off (a test driver): everything binds in the first commit.
     let (c, _) = mailbox_with(1000, false);
     assert!(!c.has_paced_virtual_lists());

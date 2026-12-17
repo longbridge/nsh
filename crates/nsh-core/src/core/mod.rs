@@ -2207,6 +2207,9 @@ pub struct Core<M: TextEngine> {
     /// Components' lists had overscan cells waiting when this commit
     /// began ([`Core::bind_paced_virtual_lists`]).
     paced_virtual_ready: bool,
+    /// Components' lists' overscan waits for a display frame's turn, or
+    /// this turn bound it already ([`Core::bind_paced_virtual_lists`]).
+    paced_virtual_held: bool,
     /// [`Core::take_paced_list_binds`]'s buffer, reused.
     paced_scratch: Vec<(u32, u32)>,
     /// The events for JS, in order (the platform's and the core's events,

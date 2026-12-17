@@ -139,6 +139,7 @@ impl<M: TextEngine> Core<M> {
             kept_scratch: Vec::new(),
             paced_lists: Vec::new(),
             paced_virtual_ready: false,
+            paced_virtual_held: false,
             paced_scratch: Vec::new(),
             events: Vec::new(),
             list_content_changed: Vec::new(),

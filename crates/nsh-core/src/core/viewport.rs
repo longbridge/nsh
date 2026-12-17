@@ -2,9 +2,10 @@
 
 use super::*;
 
-/// Overscan cells of the components' own lists a commit binds at most
-/// ([`Core::bind_paced_virtual_lists`]).
-const PACED_VIRTUAL_CELLS: usize = 8;
+/// Overscan cells of the components' own lists a frame binds at most
+/// ([`Core::bind_paced_virtual_lists`]): a list's whole overscan, so it
+/// costs one more commit, not one per slice.
+const PACED_VIRTUAL_CELLS: usize = 64;
 
 impl<M: TextEngine> Core<M> {
     /// A burst of resizes began (`true`) or ended. Meanwhile only text near
@@ -471,9 +472,14 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn bind_paced_virtual_lists(&mut self) -> bool {
         // Only cells that waited when this commit began: the commit that
         // left them binds the viewport alone.
-        if !std::mem::take(&mut self.paced_virtual_ready) {
+        // And only in a display frame's turn, once: a commit has a fixed
+        // cost (the list's rounds, a mount batch, a redrawn frame), so the
+        // overscan goes in one commit after the viewport has shown, not in
+        // the turns between frames.
+        if !std::mem::take(&mut self.paced_virtual_ready) || self.paced_virtual_held {
             return false;
         }
+        self.paced_virtual_held = true;
         let mut left = PACED_VIRTUAL_CELLS;
         let mut queued = false;
         let mut lists = std::mem::take(&mut self.paced_lists);

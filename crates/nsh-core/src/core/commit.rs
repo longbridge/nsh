@@ -49,6 +49,11 @@ impl<M: TextEngine> Core<M> {
         }
         self.pace_commit();
         self.paced_virtual_ready = self.has_paced_virtual_lists();
+        // Overscan left by this turn's commits waits for the next frame's
+        // turn, after the viewport they bound has shown.
+        if !self.paced_virtual_ready {
+            self.paced_virtual_held = true;
+        }
         self.sync_quit_requests();
         for c in &mut self.containers {
             c.seen.clear();
