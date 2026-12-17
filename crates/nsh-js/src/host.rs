@@ -4753,6 +4753,67 @@ const report = (v) => text(String(v));
 
     #[cfg(debug_assertions)]
     #[test]
+    fn async_computeds_starting_a_load_are_no_signal_writes() {
+        logs::capture();
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+import {{ computed, effect, signal }} from "nsh";
+const id = signal(1);
+globalThis.id = id;
+const user = computed(async () => `user ${{id()}}`);
+effect(() => report(`${{user.state()}} ${{user() ?? "-"}}`));"#
+        ))
+        .unwrap();
+        host.run_jobs();
+        host.eval_source("id.set(2);").unwrap();
+        host.run_jobs();
+        assert_eq!(
+            reported(&host),
+            [
+                "pending -",
+                "ready user 1",
+                "refreshing user 1",
+                "ready user 2"
+            ]
+        );
+        assert_eq!(logs::take_warnings(), Vec::<String>::new());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn resources_made_in_an_effect_under_loading_are_no_signal_writes() {
+        logs::capture();
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+import {{ Loading, computed, effect, resource, signal }} from "nsh";
+const id = signal(1);
+globalThis.id = id;
+const view = Loading({{
+  fallback: "loading",
+  get children() {{
+    effect(() => {{
+      const user = computed(async () => `user ${{id()}}`);
+      const plain = resource(() => "plain");
+      effect(() => report(`${{user() ?? "-"}} ${{plain() ?? "-"}}`));
+    }});
+    return "loaded";
+  }},
+}});
+effect(() => report(String(view())));"#
+        ))
+        .unwrap();
+        host.run_jobs();
+        host.eval_source("id.set(2);").unwrap();
+        host.run_jobs();
+        let reports = reported(&host);
+        assert!(reports.contains(&"user 2 plain".to_string()), "{reports:?}");
+        assert_eq!(logs::take_warnings(), Vec::<String>::new());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
     fn signals_written_in_an_effect_are_reported() {
         logs::capture();
         let host = Host::new().unwrap();
