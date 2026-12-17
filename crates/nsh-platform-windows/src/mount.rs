@@ -769,7 +769,9 @@ fn redrawn(item: &MountItem) -> Redraw {
         | MountItem::GpuView { .. }
         | MountItem::NavShader { .. }
         // `Frame` and `ViewStyle` call `moved()` or `moved_translation_only()`
-        // themselves so pure 2D translations keep `content_changes` intact.
+        // themselves so pure 2D translations keep `content_changes` intact;
+        // `FrameContent` only holds for the `Frame` that follows it.
+        | MountItem::FrameContent { .. }
         | MountItem::Frame { .. }
         | MountItem::ViewStyle { .. } => Redraw::Nothing,
         MountItem::Text { id, .. }
