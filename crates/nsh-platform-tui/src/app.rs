@@ -1319,6 +1319,16 @@ impl AppView {
         control.dispatch_event(id, phase.kind(), nsh_core::EventPayload::Key(event));
     }
 
+    /// The app keeps the full viewport. Only a root that asks for
+    /// safe-area padding gives the status line its own row.
+    fn status_line_inset(&self) -> Points {
+        if self.area.height > 1 && self.tree.has_status_line() {
+            self.options.cells.height()
+        } else {
+            Points::ZERO
+        }
+    }
+
     fn apply_batch(&mut self, batch: nsh_core::MountBatch) {
         #[cfg(feature = "dev")]
         let observed = self.test.as_ref().map(|test| {
@@ -1330,6 +1340,15 @@ impl AppView {
             )
         });
         self.tree.apply(batch);
+        if std::mem::take(&mut self.tree.status_line_dirty) {
+            let bottom = self.status_line_inset();
+            if self.environment.safe_area.bottom != bottom {
+                self.environment.safe_area.bottom = bottom;
+                if let Some(engine) = &self.surface.engine {
+                    engine.control().set_environment(self.environment);
+                }
+            }
+        }
         if let Some(enabled) = self.tree.perf_monitor.take() {
             self.set_fps_monitor(enabled);
         }
@@ -1758,6 +1777,7 @@ impl AppView {
             );
             self.area = area;
             self.environment.window = self.size();
+            self.environment.safe_area.bottom = self.status_line_inset();
             if let Some(engine) = &self.surface.engine {
                 engine.control().resize(self.size());
                 engine.control().set_environment(self.environment);
@@ -2088,6 +2108,7 @@ impl AppView {
         self.surface.stop();
         self.tree.images.stop();
         self.tree.clear();
+        self.environment.safe_area.bottom = Points::ZERO;
         self.hits.clear();
         self.geometry.clear();
         self.keyboard = Default::default();
