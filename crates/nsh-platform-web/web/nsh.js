@@ -12704,7 +12704,7 @@ class Player {
       if (this.back()) e.preventDefault();
       return;
     }
-    if (plain && this.scrollKey(e, inRoot ? focus : null)) e.preventDefault();
+    if (plain && !focus?.closest?.("video") && this.scrollKey(e, inRoot ? focus : null)) e.preventDefault();
   }
 
   /** Tab (`back`: with Shift) in the newest alert or modal: past its last
