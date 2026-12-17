@@ -330,6 +330,11 @@ pub(crate) struct InputState {
     /// Committed UTF-16 range waiting for `set_range_lcid` until no IME
     /// composition is active (e.g. a commit coalesced with the next composition).
     pending_inserted: Cell<Option<(u32, u32)>>,
+    /// The runs last given a fallback face (`crate::text::fallback_faces`):
+    /// characters the field's font has no glyph for (#6452).
+    fallback_faces: RefCell<Vec<(u32, u32, String)>>,
+    /// The UTF-16 length of the text `fallback_faces` was applied to.
+    fallback_len: Cell<u32>,
     /// The placeholder, laid out, with its measured height (points).
     placeholder: RefCell<Option<(IDWriteTextLayout, f32)>>,
     /// What RichEdit drew last (in the content box's points), reused across
@@ -461,6 +466,8 @@ impl InputState {
                 font_generation: Cell::new(crate::text::font_generation()),
                 applied_lcid: Cell::new(None),
                 pending_inserted: Cell::new(None),
+                fallback_faces: RefCell::new(Vec::new()),
+                fallback_len: Cell::new(0),
                 placeholder: RefCell::new(None),
                 drawn: RefCell::new(None),
                 accessible_utf16: RefCell::new(AccessibleUtf16Cache::Empty),
@@ -1116,6 +1123,58 @@ impl InputState {
         let (generation, resolved) = self.resolve_font();
         self.ensure_editor_mode(resolved.gdi_custom);
         self.with_editor(|e| self.apply_formats_to(e, &resolved, generation));
+        // The default format may have reset every run's face.
+        self.fallback_faces.borrow_mut().clear();
+        self.apply_fallback_faces_with(&resolved);
+    }
+
+    /// Gives the characters the field's font has no glyph for the font
+    /// DirectWrite falls back to, as Text draws them: RichEdit keeps one
+    /// face, and a Japanese face first showed boxes for Simplified Chinese
+    /// (#6452). Not while composing: the IME owns those runs.
+    fn apply_fallback_faces(&self) {
+        let ascii = self.text().bytes().all(|b| b < 0x80);
+        if ascii && self.fallback_faces.borrow().is_empty() {
+            return;
+        }
+        let (_, resolved) = self.resolve_font();
+        self.apply_fallback_faces_with(&resolved);
+    }
+
+    fn apply_fallback_faces_with(&self, resolved: &crate::text::ResolvedFamily) {
+        if self.is_composing() || self.editor.borrow().is_none() {
+            return;
+        }
+        let text: Vec<u16> = self.text().encode_utf16().collect();
+        let runs = {
+            let config = self.config.borrow();
+            let locale = config.locale.map(|l| l.as_str().to_owned()).unwrap_or_default();
+            crate::text::fallback_faces(
+                &text,
+                resolved,
+                config.style.font_weight,
+                config.style.italic,
+                &locale,
+            )
+        };
+        let len = text.len() as u32;
+        let mut applied = self.fallback_faces.borrow_mut();
+        // Same runs over a longer or shorter text still need the reset:
+        // a character typed after a fallback run takes that run's face.
+        let same_len = self.fallback_len.replace(len) == len;
+        if *applied == runs && same_len {
+            return;
+        }
+        self.with_editor(|e| {
+            // Typed text takes the face before it: start from the field's.
+            if !applied.is_empty() {
+                e.set_range_face(0, len, &resolved.gdi_name, true);
+            }
+            for (start, n, face) in &runs {
+                e.set_range_face(*start, start + n, face, false);
+            }
+        });
+        *applied = runs;
     }
 
     fn apply_formats_to(
@@ -2861,6 +2920,9 @@ fn process(surface: &Surface, view: &NshView, input: &InputState) -> bool {
             input.pending_inserted.set(None);
         }
     }
+    if (notes.changed || notes.composition_end) && !input.is_composing() {
+        input.apply_fallback_faces();
+    }
     input.record_retries.set(0);
     if notes.changed || notes.composition_end {
         input.with_editor(Editor::invalidate_empty);
@@ -3114,6 +3176,8 @@ fn set_value(view: &NshView, input: &InputState, text: &str, count: u32) {
         let len = text.encode_utf16().count() as u32;
         input.with_editor(|e| e.set_range_lcid(0, len, lcid));
     }
+    // `process` below may not run (no surface yet, e.g. the first value).
+    input.apply_fallback_faces();
     input.send(EM_SETSEL, usize::MAX >> 1, -1);
     input.programmatic.set(false);
     input.reported_text.replace(input.text());
