@@ -772,6 +772,19 @@ fn spare_web_later(key: u64) {
     });
 }
 
+/// Lets Safari's Web Inspector reach the page of `web` in development
+/// hosts only, never in packaged apps (macOS 13.3 on; earlier systems have
+/// no switch and keep WebKit's default, off).
+fn set_inspectable(web: &AnyObject) {
+    // SAFETY: WebKit's documented API, sent only where it exists.
+    unsafe {
+        let responds: bool = msg_send![web, respondsToSelector: objc2::sel!(setInspectable:)];
+        if responds {
+            let _: () = msg_send![web, setInspectable: Bool::new(cfg!(feature = "dev"))];
+        }
+    }
+}
+
 /// Makes a spare `WKWebView` ([`SpareWeb`]) unless there is one.
 fn make_spare_web() {
     if WEB_SPARE.with(|s| s.borrow().is_some()) || !webkit() {
@@ -2747,6 +2760,7 @@ impl WebHost {
             crate::surface::quiet(|| fill(&view, as_view(&spare.web)));
         }
         self.config = Some(spare.config);
+        set_inspectable(&spare.web);
         self.web = Some(spare.web);
         self.sync_background();
         self.handler.ivars().evaluations.set_web(self.web.as_ref());
@@ -2838,6 +2852,9 @@ impl WebHost {
                 Some(web)
             }
         });
+        if let Some(web) = &web {
+            set_inspectable(web);
+        }
         self.web = web;
         self.handler.ivars().evaluations.set_web(self.web.as_ref());
         self.sync_background();
