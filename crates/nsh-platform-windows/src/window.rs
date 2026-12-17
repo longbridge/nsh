@@ -1806,6 +1806,26 @@ fn handle(
             surface.retry_timer_fired();
             return Some(LRESULT(0));
         }
+        WM_PARENTNOTIFY
+            if !surface.testing()
+                && matches!(
+                    wparam.0 as u32 & 0xffff,
+                    WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+                ) =>
+        {
+            // Windows notifies each ancestor in its own client pixels.
+            // Leave the original click to the child.
+            let at = POINT {
+                x: lo(lparam.0),
+                y: hi(lparam.0),
+            };
+            if let Some(id) = crate::native::component_at(surface, hwnd, at)
+                && !agent_holds(wparam.0 as u32 & 0xffff)
+            {
+                let (x, y) = point(lparam);
+                crate::input::press_on_native(surface, id, x, y);
+            }
+        }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_LBUTTONDBLCLK
         | WM_RBUTTONDBLCLK | WM_MBUTTONDBLCLK | WM_XBUTTONDBLCLK => {
             if from_touch() {
