@@ -119,6 +119,12 @@ const UNBOUNDED_WIDTH: f32 = 8192.0;
 const CAP_HEIGHT: f32 = 0.7;
 const X_HEIGHT: f32 = 0.5;
 
+/// Unicode variation selectors and joiners for emoji / text presentation.
+const VS_TEXT: u16 = 0xFE0E;
+const VS_EMOJI: u16 = 0xFE0F;
+const ZWJ: u16 = 0x200D;
+const COMBINING_KEYCAP: u16 = 0x20E3;
+
 /// Ascent and descent (ems) when no font can be found at all.
 const DEFAULT_METRICS: Metrics = Metrics {
     ascent: 1.07,
@@ -398,6 +404,499 @@ fn find_matching_font(
             )
             .ok()
     }
+}
+
+fn font_has_char(font: &IDWriteFont, cp: u32) -> bool {
+    // SAFETY: COM call on a live font.
+    unsafe { font.HasCharacter(cp).is_ok_and(|b| b.as_bool()) }
+}
+
+fn is_font_color(font: &IDWriteFont) -> bool {
+    // SAFETY: COM calls on a live font.
+    unsafe {
+        font.CreateFontFace()
+            .ok()
+            .and_then(|f| f.cast::<IDWriteFontFace2>().ok())
+            .is_some_and(|f| f.IsColorFont().as_bool())
+    }
+}
+
+/// Decodes the UTF-16 scalar immediately preceding `end`.
+fn decode_prev_scalar(units: &[u16], end: usize) -> Option<(usize, u32)> {
+    let last = *units.get(end.checked_sub(1)?)?;
+    if (0xDC00..=0xDFFF).contains(&last) {
+        let hi = *units.get(end.checked_sub(2)?)?;
+        if (0xD800..=0xDBFF).contains(&hi) {
+            let cp = 0x10000 + ((u32::from(hi) - 0xD800) << 10) + (u32::from(last) - 0xDC00);
+            Some((end - 2, cp))
+        } else {
+            None
+        }
+    } else if (0xD800..=0xDBFF).contains(&last) {
+        None
+    } else {
+        Some((end - 1, u32::from(last)))
+    }
+}
+
+/// Decodes the UTF-16 scalar starting at `start`, returning `(next_index, cp)`.
+fn decode_next_scalar(units: &[u16], start: usize) -> Option<(usize, u32)> {
+    let first = *units.get(start)?;
+    if (0xD800..=0xDBFF).contains(&first) {
+        let lo = *units.get(start + 1)?;
+        if (0xDC00..=0xDFFF).contains(&lo) {
+            let cp = 0x10000 + ((u32::from(first) - 0xD800) << 10) + (u32::from(lo) - 0xDC00);
+            Some((start + 2, cp))
+        } else {
+            None
+        }
+    } else if (0xDC00..=0xDFFF).contains(&first) {
+        None
+    } else {
+        Some((start + 1, u32::from(first)))
+    }
+}
+
+/// True when the cluster starting at UTF-16 offset `start` in `text`
+/// explicitly requests text presentation via `U+FE0E` (VS15).
+fn cluster_has_vs15(text: &[u16], start: u32) -> bool {
+    let Some((next, _)) = decode_next_scalar(text, start as usize) else {
+        return false;
+    };
+    text.get(next) == Some(&VS_TEXT)
+}
+
+fn is_emoji_trailing_modifier(cp: u32) -> bool {
+    matches!(
+        cp,
+        0xFE0E | 0xFE0F | 0x20E3 | 0x1F3FB..=0x1F3FF | 0xE0020..=0xE007F
+    )
+}
+
+/// Expands `[start..end)` across any adjacent ZWJ (`U+200D`) links so an
+/// emoji ligature such as `🏳️‍🌈` or `👩‍❤️‍👨` stays in one font run.
+fn expand_zwj(units: &[u16], mut start: usize, mut end: usize) -> (usize, usize) {
+    while start > 0 && units[start - 1] == ZWJ {
+        let mut cur = start - 1;
+        while let Some((prev, cp)) = decode_prev_scalar(units, cur) {
+            if is_emoji_trailing_modifier(cp) {
+                cur = prev;
+            } else {
+                break;
+            }
+        }
+        let Some((base_start, _)) = decode_prev_scalar(units, cur) else {
+            break;
+        };
+        start = base_start;
+    }
+    while end < units.len() && units[end] == ZWJ {
+        let mut cur = end + 1;
+        let Some((mut next, _)) = decode_next_scalar(units, cur) else {
+            break;
+        };
+        cur = next;
+        while let Some((after, cp)) = decode_next_scalar(units, cur) {
+            if is_emoji_trailing_modifier(cp) {
+                next = after;
+                cur = after;
+            } else {
+                break;
+            }
+        }
+        end = next;
+    }
+    (start, end)
+}
+
+/// Minimal `IDWriteTextAnalysisSource` holding one UTF-16 scalar to probe
+/// DirectWrite's system font fallback via `MapCharacters`.
+#[implement(IDWriteTextAnalysisSource)]
+struct FallbackProbe {
+    units: [u16; 2],
+    len: u32,
+}
+
+impl IDWriteTextAnalysisSource_Impl for FallbackProbe_Impl {
+    fn GetTextAtPosition(
+        &self,
+        pos: u32,
+        text: *mut *mut u16,
+        len: *mut u32,
+    ) -> windows::core::Result<()> {
+        // SAFETY: DirectWrite passes valid out pointers; `self.units` outlives
+        // the `MapCharacters` call.
+        unsafe {
+            if pos >= self.len {
+                *text = std::ptr::null_mut();
+                *len = 0;
+            } else {
+                *text = self.units.as_ptr().add(pos as usize).cast_mut();
+                *len = self.len - pos;
+            }
+        }
+        Ok(())
+    }
+
+    fn GetTextBeforePosition(
+        &self,
+        pos: u32,
+        text: *mut *mut u16,
+        len: *mut u32,
+    ) -> windows::core::Result<()> {
+        // SAFETY: DirectWrite passes valid out pointers.
+        unsafe {
+            if pos == 0 || pos > self.len {
+                *text = std::ptr::null_mut();
+                *len = 0;
+            } else {
+                *text = self.units.as_ptr().cast_mut();
+                *len = pos;
+            }
+        }
+        Ok(())
+    }
+
+    fn GetParagraphReadingDirection(&self) -> DWRITE_READING_DIRECTION {
+        DWRITE_READING_DIRECTION_LEFT_TO_RIGHT
+    }
+
+    fn GetLocaleName(
+        &self,
+        pos: u32,
+        len: *mut u32,
+        locale: *mut *mut u16,
+    ) -> windows::core::Result<()> {
+        static EMPTY: u16 = 0;
+        // SAFETY: DirectWrite passes valid out pointers.
+        unsafe {
+            *len = self.len.saturating_sub(pos);
+            *locale = (&raw const EMPTY).cast_mut();
+        }
+        Ok(())
+    }
+
+    fn GetNumberSubstitution(
+        &self,
+        pos: u32,
+        len: *mut u32,
+        sub: windows_core::OutRef<IDWriteNumberSubstitution>,
+    ) -> windows::core::Result<()> {
+        // SAFETY: DirectWrite passes a valid out pointer.
+        unsafe {
+            *len = self.len.saturating_sub(pos);
+        }
+        let _ = sub.write(None);
+        Ok(())
+    }
+}
+
+/// System symbol and color-emoji fonts used to honor `U+FE0E` / `U+FE0F`
+/// variation selectors when DirectWrite's default fallback picks the opposite
+/// presentation.
+struct PresentationFonts {
+    system: IDWriteFontCollection,
+    system_fallback: Option<IDWriteFontFallback>,
+    /// `"Segoe UI Symbol"` (non-color), if installed.
+    symbol_family: HSTRING,
+    symbol_font: Option<IDWriteFont>,
+    /// `"Segoe UI Emoji"` (color), if installed.
+    emoji_family: HSTRING,
+    emoji_face: Option<IDWriteFontFace>,
+    /// Whether `Segoe UI Emoji` supports combining enclosing keycap (`U+20E3`).
+    emoji_has_keycap: bool,
+    /// Per-codepoint cache of whether `Segoe UI Emoji` has a COLR color glyph.
+    emoji_color_cache: FxHashMap<u32, bool>,
+    /// Per-codepoint cache of whether DirectWrite's system font fallback
+    /// resolves `cp` to a color font.
+    fallback_color_cache: FxHashMap<u32, bool>,
+}
+
+impl PresentationFonts {
+    fn new(factory: &IDWriteFactory2) -> Option<Self> {
+        let mut system = None;
+        // SAFETY: COM call with a local out value.
+        let _ = unsafe { factory.GetSystemFontCollection(&mut system, false) };
+        let system = system?;
+        // SAFETY: COM call on live factory.
+        let system_fallback = unsafe { factory.GetSystemFontFallback().ok() };
+        let symbol_font = find_matching_font(&system, "Segoe UI Symbol", 400, false)
+            .filter(|f| !is_font_color(f));
+        let emoji_font =
+            find_matching_font(&system, "Segoe UI Emoji", 400, false).filter(is_font_color);
+        let emoji_has_keycap = emoji_font
+            .as_ref()
+            .is_some_and(|f| font_has_char(f, u32::from(COMBINING_KEYCAP)));
+        let emoji_face = emoji_font.and_then(|f| {
+            // SAFETY: COM call on a live font.
+            unsafe { f.CreateFontFace().ok() }
+        });
+        Some(Self {
+            system,
+            system_fallback,
+            symbol_family: HSTRING::from("Segoe UI Symbol"),
+            symbol_font,
+            emoji_family: HSTRING::from("Segoe UI Emoji"),
+            emoji_face,
+            emoji_has_keycap,
+            emoji_color_cache: FxHashMap::default(),
+            fallback_color_cache: FxHashMap::default(),
+        })
+    }
+
+    fn system_fallback_is_color(&mut self, cp: u32) -> bool {
+        if let Some(&cached) = self.fallback_color_cache.get(&cp) {
+            return cached;
+        }
+        let is_color = self.system_fallback.as_ref().is_some_and(|fallback| {
+            let Some(ch) = char::from_u32(cp) else {
+                return false;
+            };
+            let mut units = [0u16; 2];
+            let len = ch.encode_utf16(&mut units).len() as u32;
+            let source: IDWriteTextAnalysisSource = FallbackProbe { units, len }.into();
+            let mut mapped_len = 0u32;
+            let mut mapped_font: Option<IDWriteFont> = None;
+            let mut scale = 1.0f32;
+            // SAFETY: COM call on live objects with local out values.
+            let ok = unsafe {
+                fallback
+                    .MapCharacters(
+                        &source,
+                        0,
+                        len,
+                        Some(&self.system),
+                        PCWSTR::null(),
+                        DWRITE_FONT_WEIGHT(400),
+                        DWRITE_FONT_STYLE_NORMAL,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        &mut mapped_len,
+                        &mut mapped_font,
+                        &mut scale,
+                    )
+                    .is_ok()
+            };
+            ok && mapped_font.as_ref().is_some_and(is_font_color)
+        });
+        if self.fallback_color_cache.len() >= 512 {
+            self.fallback_color_cache.clear();
+        }
+        self.fallback_color_cache.insert(cp, is_color);
+        is_color
+    }
+
+    fn emoji_has_color_glyph(&mut self, factory: &IDWriteFactory2, cp: u32) -> bool {
+        if let Some(&cached) = self.emoji_color_cache.get(&cp) {
+            return cached;
+        }
+        let has = self.emoji_face.as_ref().is_some_and(|face| {
+            let mut glyph_id = 0u16;
+            // SAFETY: COM calls on live objects with single-element locals.
+            unsafe {
+                if face.GetGlyphIndices(&cp, 1, &mut glyph_id).is_err() || glyph_id == 0 {
+                    return false;
+                }
+                let advance = 0.0f32;
+                let offset = DWRITE_GLYPH_OFFSET::default();
+                let run = DWRITE_GLYPH_RUN {
+                    // SAFETY: borrowed without a reference; does not outlive `face`.
+                    fontFace: std::mem::transmute_copy(face),
+                    fontEmSize: 16.0,
+                    glyphCount: 1,
+                    glyphIndices: &glyph_id,
+                    glyphAdvances: &advance,
+                    glyphOffsets: &offset,
+                    isSideways: false.into(),
+                    bidiLevel: 0,
+                };
+                factory
+                    .TranslateColorGlyphRun(
+                        0.0,
+                        0.0,
+                        &run,
+                        None,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                        None,
+                        0,
+                    )
+                    .is_ok()
+            }
+        });
+        if self.emoji_color_cache.len() >= 512 {
+            self.emoji_color_cache.clear();
+        }
+        self.emoji_color_cache.insert(cp, has);
+        has
+    }
+}
+
+thread_local! {
+    static PRESENTATION_FONTS: RefCell<Option<Option<PresentationFonts>>> = const { RefCell::new(None) };
+}
+
+/// Checks whether the first font in `family`'s stack (primary + explicit
+/// fallbacks) that contains `cp` is a non-color font.
+fn family_stack_has_non_color_glyph(
+    system: Option<&IDWriteFontCollection>,
+    custom: Option<&IDWriteFontCollection>,
+    ui: &str,
+    family: Option<&str>,
+    weight: u16,
+    italic: bool,
+    cp: u32,
+) -> bool {
+    let names = match family {
+        Some(f) => family_names(f, ui),
+        None => vec![ui.to_owned()],
+    };
+    let find = |name: &str| -> Option<IDWriteFont> {
+        if let Some(c) = custom
+            && let Some(font) = find_matching_font(c, name, weight, italic)
+        {
+            return Some(font);
+        }
+        find_matching_font(system?, name, weight, italic)
+    };
+    for name in &names {
+        let Some(font) = find(name).or_else(|| alias(name).and_then(find)) else {
+            continue;
+        };
+        if font_has_char(&font, cp) {
+            return !is_font_color(&font);
+        }
+    }
+    false
+}
+
+/// Applies Unicode emoji/text variation selectors (`U+FE0E` / `U+FE0F`) to a
+/// DirectWrite `IDWriteTextLayout`.
+///
+/// DirectWrite's system font fallback maps emoji-capable symbols (such as `☑`,
+/// `❤`, `☀`, `⚠`, `☺`, `✔`) to `Segoe UI Emoji` even when followed by
+/// `U+FE0E`, and keeps characters present in a UI font (such as `♥`, `▶`, `©`,
+/// `1️⃣`) in that monochrome font even when followed by `U+FE0F`.
+///
+/// Fast-paths immediately with zero allocations or COM calls when `units`
+/// contains neither selector.
+fn apply_variation_selectors(
+    layout: &IDWriteTextLayout,
+    units: &[u16],
+    uses_custom_collection: bool,
+    mut has_non_color_glyph: impl FnMut(u32, u32) -> bool,
+) {
+    if !units.iter().any(|&u| u == VS_TEXT || u == VS_EMOJI) {
+        return;
+    }
+    let factory = crate::gfx::dwrite();
+    PRESENTATION_FONTS.with_borrow_mut(|slot| {
+        let fonts = slot.get_or_insert_with(|| PresentationFonts::new(&factory));
+        let Some(fonts) = fonts.as_mut() else {
+            return;
+        };
+        let mut i = 0;
+        while i < units.len() {
+            let vs = units[i];
+            if vs != VS_TEXT && vs != VS_EMOJI {
+                i += 1;
+                continue;
+            }
+            let Some((base_start, cp)) = decode_prev_scalar(units, i) else {
+                i += 1;
+                continue;
+            };
+            let is_keycap = matches!(cp, 0x30..=0x39 | 0x23 | 0x2A)
+                && units.get(i + 1) == Some(&COMBINING_KEYCAP);
+            let cluster_end = if is_keycap { i + 2 } else { i + 1 };
+            if vs == VS_TEXT {
+                let span_covers = if is_keycap {
+                    has_non_color_glyph(base_start as u32, cp)
+                        && has_non_color_glyph(base_start as u32, u32::from(COMBINING_KEYCAP))
+                } else {
+                    has_non_color_glyph(base_start as u32, cp)
+                };
+                let fallback_is_color = !span_covers
+                    && ((is_keycap && fonts.emoji_has_keycap)
+                        || fonts.system_fallback_is_color(cp));
+                if fallback_is_color
+                    && fonts.symbol_font.as_ref().is_some_and(|sym| {
+                        font_has_char(sym, cp)
+                            && (!is_keycap || font_has_char(sym, u32::from(COMBINING_KEYCAP)))
+                    })
+                {
+                    let r = range(base_start as u32, cluster_end as u32);
+                    // SAFETY: COM calls on live layout with a valid range inside `units`.
+                    unsafe {
+                        let _ = layout.SetFontFamilyName(&fonts.symbol_family, r);
+                        if uses_custom_collection {
+                            let _ = layout.SetFontCollection(Some(&fonts.system), r);
+                        }
+                    }
+                }
+                i = cluster_end;
+            } else {
+                let has_color = (is_keycap && fonts.emoji_has_keycap)
+                    || (!is_keycap && fonts.emoji_has_color_glyph(&factory, cp));
+                // Only override the font family when DirectWrite would otherwise
+                // render this cluster in a non-color font (either the span's own
+                // font or a non-color system fallback). Skipping redundant
+                // overrides keeps DirectWrite's layout state identical for runs
+                // it already maps to `Segoe UI Emoji`.
+                let needs_override = has_color
+                    && fonts.emoji_face.is_some()
+                    && (is_keycap
+                        || has_non_color_glyph(base_start as u32, cp)
+                        || !fonts.system_fallback_is_color(cp));
+                if needs_override {
+                    let (run_start, run_end) = expand_zwj(units, base_start, cluster_end);
+                    let r = range(run_start as u32, run_end as u32);
+                    // SAFETY: COM calls on live layout with a valid range inside `units`.
+                    unsafe {
+                        let _ = layout.SetFontFamilyName(&fonts.emoji_family, r);
+                        if uses_custom_collection {
+                            let _ = layout.SetFontCollection(Some(&fonts.system), r);
+                        }
+                    }
+                    i = run_end.max(cluster_end);
+                } else {
+                    i = cluster_end;
+                }
+            }
+        }
+    });
+}
+
+/// Applies Unicode variation selectors (`U+FE0E` / `U+FE0F`) to a single-style
+/// DirectWrite layout (canvas text, input placeholders, alert labels).
+pub(crate) fn apply_variation_selectors_for_family(
+    layout: &IDWriteTextLayout,
+    units: &[u16],
+    family: Option<&str>,
+    weight: u16,
+    italic: bool,
+) {
+    if !units.iter().any(|&u| u == VS_TEXT || u == VS_EMOJI) {
+        return;
+    }
+    thread_local! {
+        static UI: Arc<str> = ui_family();
+    }
+    let ui = UI.with(Arc::clone);
+    let factory = crate::gfx::dwrite();
+    let custom = custom_collection();
+    let mut system = None;
+    // SAFETY: COM call with a local out value.
+    let _ = unsafe { factory.GetSystemFontCollection(&mut system, false) };
+    apply_variation_selectors(layout, units, custom.is_some(), |_, cp| {
+        family_stack_has_non_color_glyph(
+            system.as_ref(),
+            custom.as_ref(),
+            &ui,
+            family,
+            weight,
+            italic,
+            cp,
+        )
+    });
 }
 
 /// The metrics of the font of `collection` named `name` nearest to
@@ -2091,6 +2590,27 @@ impl DWriteTextEngine {
             for (at, object) in block.indents {
                 let _ = layout.SetInlineObject(object, range(*at, *at + 1));
             }
+            if block.text.iter().any(|&u| u == VS_TEXT || u == VS_EMOJI) {
+                let custom = self.custom();
+                let default = ResolvedTextStyle::default();
+                apply_variation_selectors(&layout, block.text, custom.is_some(), |pos, cp| {
+                    let orig = from_cut(block.pieces, pos);
+                    let style = t
+                        .spans
+                        .get(span_at(&t.spans, orig))
+                        .map_or(&default, |s| &s.style);
+                    let fam = style.font_family.map(|f| f.name());
+                    family_stack_has_non_color_glyph(
+                        self.system.as_ref(),
+                        custom.as_ref(),
+                        &self.ui_family,
+                        fam.as_deref(),
+                        style.font_weight,
+                        style.italic,
+                        cp,
+                    )
+                });
+            }
             Some(layout)
         }
     }
@@ -2363,17 +2883,27 @@ impl DWriteTextEngine {
         info
     }
 
-    /// The color layers of a run in a color font, if it has color glyphs.
-    fn color_layers(&self, raw: &RawRun) -> Option<Box<[Layer]>> {
+    /// The color layers of a slice of a run in a color font, if it has color glyphs.
+    fn color_layers_slice(
+        &self,
+        raw: &RawRun,
+        slice: std::ops::Range<usize>,
+    ) -> Option<Box<[Layer]>> {
+        let glyphs = &raw.glyphs[slice.clone()];
+        let advances = &raw.advances[slice.clone()];
+        let offsets = &raw.offsets[slice];
+        if glyphs.is_empty() {
+            return None;
+        }
         let run = DWRITE_GLYPH_RUN {
             // SAFETY: borrowed without a reference: the run does not outlive
             // `raw.face` and never releases it (`ManuallyDrop`).
             fontFace: unsafe { std::mem::transmute_copy(&raw.face) },
             fontEmSize: raw.size,
-            glyphCount: raw.glyphs.len() as u32,
-            glyphIndices: raw.glyphs.as_ptr(),
-            glyphAdvances: raw.advances.as_ptr(),
-            glyphOffsets: raw.offsets.as_ptr(),
+            glyphCount: glyphs.len() as u32,
+            glyphIndices: glyphs.as_ptr(),
+            glyphAdvances: advances.as_ptr(),
+            glyphOffsets: offsets.as_ptr(),
             isSideways: false.into(),
             bidiLevel: raw.bidi,
         };
@@ -2843,6 +3373,7 @@ impl DWriteTextEngine {
             }
             // Runs by line, with the extent of their glyphs that are not
             // trailing whitespace.
+            let has_vs_text = text.contains(&VS_TEXT);
             let mut runs: Vec<(usize, Run, Ink)> = Vec::with_capacity(recording.runs.len());
             for mut raw in recording.runs {
                 let line = line_of(raw.y);
@@ -2866,8 +3397,76 @@ impl DWriteTextEngine {
                     raw.indices.truncate(keep);
                 }
                 let font = self.font_info(&raw.face, raw.size);
+                if font.color
+                    && has_vs_text
+                    && raw.indices.iter().any(|&idx| cluster_has_vs15(text, idx))
+                {
+                    // Even when a character has no glyph in a non-color symbol
+                    // font (or the caller explicitly named a color font),
+                    // `U+FE0E` suppresses COLR color layers for its cluster so
+                    // Direct2D draws the monochrome outline in the span color.
+                    let rtl = raw.bidi % 2 == 1;
+                    let n = raw.glyphs.len();
+                    let mut pen = 0.0f32;
+                    let mut i = 0;
+                    while i < n {
+                        let vs15 = cluster_has_vs15(text, raw.indices[i]);
+                        let mut j = i + 1;
+                        while j < n && cluster_has_vs15(text, raw.indices[j]) == vs15 {
+                            j += 1;
+                        }
+                        let sub_x = if rtl { raw.x - pen } else { raw.x + pen };
+                        let mut sub_pen = 0.0f32;
+                        let mut ink: Option<(f32, f32)> = None;
+                        for (&w, &idx) in raw.advances[i..j].iter().zip(&raw.indices[i..j]) {
+                            let gx = if rtl {
+                                sub_x - sub_pen - w
+                            } else {
+                                sub_x + sub_pen
+                            };
+                            sub_pen += w;
+                            if raw.sign || idx < blank {
+                                ink = Some(
+                                    ink.map_or((gx, gx + w), |(a, b)| (a.min(gx), b.max(gx + w))),
+                                );
+                            }
+                        }
+                        pen += sub_pen;
+                        let layers = if vs15 {
+                            None
+                        } else {
+                            self.color_layers_slice(&raw, i..j)
+                        };
+                        let indices: Box<[u32]> = if drawn_map.is_empty() && from.0 == 0 {
+                            raw.indices[i..j].into()
+                        } else {
+                            raw.indices[i..j]
+                                .iter()
+                                .map(|&idx| drawn_orig(idx) + from.0)
+                                .collect()
+                        };
+                        runs.push((
+                            line,
+                            Run {
+                                font: font.clone(),
+                                x: sub_x,
+                                baseline: top + ascent,
+                                bidi: raw.bidi,
+                                glyphs: raw.glyphs[i..j].into(),
+                                advances: raw.advances[i..j].into(),
+                                offsets: raw.offsets[i..j].into(),
+                                indices,
+                                layers,
+                                sign: raw.sign,
+                            },
+                            ink,
+                        ));
+                        i = j;
+                    }
+                    continue;
+                }
                 let layers = if font.color {
-                    self.color_layers(&raw)
+                    self.color_layers_slice(&raw, 0..raw.glyphs.len())
                 } else {
                     None
                 };
@@ -7046,5 +7645,349 @@ mod tests {
         })
         .join()
         .expect("isolated text selection scoping thread panicked");
+    }
+
+    #[test]
+    fn variation_selector_fe0e_draws_monochrome_text() {
+        let engine = engine();
+        for s in [
+            "☑\u{FE0E}",
+            "❤\u{FE0E}",
+            "☀\u{FE0E}",
+            "⚠\u{FE0E}",
+            "☺\u{FE0E}",
+            "✔\u{FE0E}",
+            "😀\u{FE0E}",
+            "🫠\u{FE0E}",
+        ] {
+            let t = text(&[(s, plain(16.0))]);
+            let (_, layout) = layout_of(&engine, &t, None);
+            let l = layout.downcast::<WinLayout>().unwrap();
+            assert!(!l.runs.is_empty(), "{s:?} produced no runs");
+            assert!(
+                l.runs.iter().all(|r| r.layers.is_none()),
+                "{s:?} should have no color layers under U+FE0E"
+            );
+        }
+
+        // Mixed VS15 + VS16 in one string must keep each glyph in its own
+        // presentation, including characters absent from Segoe UI Symbol that
+        // stay in Segoe UI Emoji and rely on per-cluster layer stripping.
+        for s in [
+            "☑\u{FE0E}☑\u{FE0F}",
+            "☑\u{FE0F}☑\u{FE0E}",
+            "🫠\u{FE0E}😀",
+            "😀🫠\u{FE0E}",
+        ] {
+            let t = text(&[(s, plain(16.0))]);
+            let (_, layout) = layout_of(&engine, &t, None);
+            let l = layout.downcast::<WinLayout>().unwrap();
+            assert!(
+                l.runs.iter().any(|r| r.layers.is_none())
+                    && l.runs.iter().any(|r| r.layers.is_some()),
+                "{s:?} should produce both monochrome and color runs (got {} runs)",
+                l.runs.len()
+            );
+        }
+
+        // Pixel check: `☑\u{FE0E}` drawn in pure black on white must have dark
+        // monochrome ink and zero chromatic (purple) pixels; `☑\u{FE0F}` must
+        // render chromatic color emoji pixels.
+        let Ok(gfx) = crate::gfx::get() else {
+            return;
+        };
+        let Some(res) = resources(&gfx) else {
+            return;
+        };
+        let brush = unsafe {
+            gfx.dc
+                .CreateSolidColorBrush(&crate::render::color_f(Color::BLACK), None)
+        }
+        .unwrap();
+        let render_counts = |s: &str| -> (usize, usize) {
+            let t = Arc::new(text(&[(s, plain(24.0))]));
+            let (_, layout) = layout_of(&engine, &t, None);
+            let l = layout.downcast::<WinLayout>().unwrap();
+            let props = windows::Win32::Graphics::Direct2D::D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: windows::Win32::Graphics::Direct2D::Common::D2D1_PIXEL_FORMAT {
+                    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: windows::Win32::Graphics::Direct2D::Common::D2D1_ALPHA_MODE_IGNORE,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_TARGET,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            unsafe {
+                let bmp = gfx
+                    .dc
+                    .CreateBitmap(
+                        windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U {
+                            width: 48,
+                            height: 48,
+                        },
+                        None,
+                        0,
+                        &props,
+                    )
+                    .unwrap();
+                gfx.dc.SetTarget(&bmp);
+                gfx.dc.SetDpi(96.0, 96.0);
+                gfx.dc
+                    .SetTextRenderingParams(rendering_params(HWND::default(), 1.0).as_ref());
+                gfx.dc.BeginDraw();
+                let transform = Matrix3x2::identity();
+                gfx.dc.SetTransform(&transform);
+                gfx.dc.Clear(Some(&crate::render::color_f(Color::rgba(
+                    255, 255, 255, 255,
+                ))));
+                let painter = Painter {
+                    dc: &gfx.dc,
+                    brush: &brush,
+                    res: &res,
+                    transform,
+                    scale: 1.0,
+                    px: 1.0,
+                };
+                painter.paint(&t, l, 4.0, 4.0, None);
+                gfx.dc.EndDraw(None, None).unwrap();
+                gfx.dc.SetTarget(None);
+                let read = gfx
+                    .dc
+                    .CreateBitmap(
+                        windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U {
+                            width: 48,
+                            height: 48,
+                        },
+                        None,
+                        0,
+                        &windows::Win32::Graphics::Direct2D::D2D1_BITMAP_PROPERTIES1 {
+                            bitmapOptions:
+                                windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_CPU_READ
+                                    | windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                            ..props
+                        },
+                    )
+                    .unwrap();
+                read.CopyFromBitmap(None, &bmp, None).unwrap();
+                let mapped = read
+                    .Map(windows::Win32::Graphics::Direct2D::D2D1_MAP_OPTIONS_READ)
+                    .unwrap();
+                let mut ink = 0usize;
+                let mut chromatic = 0usize;
+                for row in 0..48u32 {
+                    let line = std::slice::from_raw_parts(
+                        mapped.bits.add((row * mapped.pitch) as usize),
+                        48 * 4,
+                    );
+                    for px in line.as_chunks::<4>().0 {
+                        let (b, g, r) = (px[0], px[1], px[2]);
+                        if r < 245 || g < 245 || b < 245 {
+                            ink += 1;
+                        }
+                        if r.abs_diff(g) > 10 || g.abs_diff(b) > 10 || r.abs_diff(b) > 10 {
+                            chromatic += 1;
+                        }
+                    }
+                }
+                read.Unmap().unwrap();
+                (ink, chromatic)
+            }
+        };
+        let (text_ink, text_chromatic) = render_counts("☑\u{FE0E}");
+        assert!(
+            text_ink > 20,
+            "expected visible monochrome glyph for ☑\\uFE0E"
+        );
+        assert_eq!(
+            text_chromatic, 0,
+            "☑\\uFE0E drawn in black must have no chromatic pixels"
+        );
+        let (emoji_ink, emoji_chromatic) = render_counts("☑\u{FE0F}");
+        assert!(emoji_ink > 20, "expected visible emoji glyph for ☑\\uFE0F");
+        assert!(
+            emoji_chromatic > 50,
+            "☑\\uFE0F should render color emoji pixels"
+        );
+    }
+
+    #[test]
+    fn variation_selector_fe0f_selects_color_emoji_and_keeps_zwj_intact() {
+        let engine = engine();
+        for s in ["♥\u{FE0F}", "▶\u{FE0F}", "©\u{FE0F}", "1\u{FE0F}\u{20E3}"] {
+            let t = text(&[(s, plain(16.0))]);
+            let (_, layout) = layout_of(&engine, &t, None);
+            let l = layout.downcast::<WinLayout>().unwrap();
+            assert!(
+                l.runs.iter().any(|r| r.layers.is_some()),
+                "{s:?} should render with color emoji layers under U+FE0F"
+            );
+        }
+        // Non-emoji characters followed by U+FE0F must not switch to a color font.
+        for s in ["a\u{FE0F}", "★\u{FE0F}", "1\u{FE0F}"] {
+            let t = text(&[(s, plain(16.0))]);
+            let (_, layout) = layout_of(&engine, &t, None);
+            let l = layout.downcast::<WinLayout>().unwrap();
+            assert!(
+                l.runs.iter().all(|r| r.layers.is_none()),
+                "{s:?} has no color emoji glyph and must stay monochrome"
+            );
+        }
+        // ZWJ sequences containing U+FE0F must remain a single color glyph run
+        // without splitting at the variation selector boundary.
+        for (s, single_glyph) in [
+            ("🏳\u{FE0F}\u{200D}🌈", true),
+            ("👩\u{200D}❤\u{FE0F}\u{200D}👨", false),
+        ] {
+            let t = text(&[(s, plain(16.0))]);
+            let (_, layout) = layout_of(&engine, &t, None);
+            let l = layout.downcast::<WinLayout>().unwrap();
+            assert_eq!(l.runs.len(), 1, "{s:?} should stay in one run");
+            if single_glyph {
+                assert_eq!(
+                    l.runs[0].glyphs.len(),
+                    1,
+                    "{s:?} should ligate into one glyph"
+                );
+            }
+            assert!(
+                l.runs[0].layers.is_some(),
+                "{s:?} should have color emoji layers"
+            );
+        }
+
+        // Mixed VS15 + emoji inside an RTL paragraph keeps valid non-overlapping
+        // run geometry when Layer C splits a color-font run.
+        let rtl_text = text(&[("\u{05D0} 🫠\u{FE0E}😀 \u{05D1}", plain(16.0))]);
+        let (_, rtl_layout) = layout_of(&engine, &rtl_text, None);
+        let rtl_l = rtl_layout.downcast::<WinLayout>().unwrap();
+        assert!(
+            rtl_l.runs.iter().any(|r| r.layers.is_none())
+                && rtl_l.runs.iter().any(|r| r.layers.is_some()),
+            "RTL mixed VS15/emoji should produce both monochrome and color runs"
+        );
+        assert!(
+            rtl_l.runs.iter().all(|r| r.width() > 0.0),
+            "all split runs should have positive advance width"
+        );
+    }
+
+    #[test]
+    fn variation_selector_draw_text_layout_honors_fe0e_and_fe0f() {
+        let Ok(gfx) = crate::gfx::get() else {
+            return;
+        };
+        let dwrite = crate::gfx::dwrite();
+        let draw_counts = |s: &str| -> (usize, usize) {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            unsafe {
+                let fmt = dwrite
+                    .CreateTextFormat(
+                        &HSTRING::from(&*ui_family()),
+                        None,
+                        DWRITE_FONT_WEIGHT(400),
+                        DWRITE_FONT_STYLE_NORMAL,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        24.0,
+                        &HSTRING::new(),
+                    )
+                    .unwrap();
+                let layout = dwrite.CreateTextLayout(&units, &fmt, 100.0, 100.0).unwrap();
+                apply_variation_selectors_for_family(&layout, &units, None, 400, false);
+                let props = windows::Win32::Graphics::Direct2D::D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: windows::Win32::Graphics::Direct2D::Common::D2D1_PIXEL_FORMAT {
+                        format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode:
+                            windows::Win32::Graphics::Direct2D::Common::D2D1_ALPHA_MODE_IGNORE,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    bitmapOptions: windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_TARGET,
+                    colorContext: std::mem::ManuallyDrop::new(None),
+                };
+                let bmp = gfx
+                    .dc
+                    .CreateBitmap(
+                        windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U {
+                            width: 48,
+                            height: 48,
+                        },
+                        None,
+                        0,
+                        &props,
+                    )
+                    .unwrap();
+                let brush = gfx
+                    .dc
+                    .CreateSolidColorBrush(&crate::render::color_f(Color::BLACK), None)
+                    .unwrap();
+                gfx.dc.SetTarget(&bmp);
+                gfx.dc.SetDpi(96.0, 96.0);
+                gfx.dc
+                    .SetTextRenderingParams(rendering_params(HWND::default(), 1.0).as_ref());
+                gfx.dc.BeginDraw();
+                gfx.dc.Clear(Some(&crate::render::color_f(Color::rgba(
+                    255, 255, 255, 255,
+                ))));
+                gfx.dc.DrawTextLayout(
+                    Vector2 { X: 4.0, Y: 4.0 },
+                    &layout,
+                    &brush,
+                    windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                );
+                gfx.dc.EndDraw(None, None).unwrap();
+                gfx.dc.SetTarget(None);
+                let read = gfx
+                    .dc
+                    .CreateBitmap(
+                        windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U {
+                            width: 48,
+                            height: 48,
+                        },
+                        None,
+                        0,
+                        &windows::Win32::Graphics::Direct2D::D2D1_BITMAP_PROPERTIES1 {
+                            bitmapOptions:
+                                windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_CPU_READ
+                                    | windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                            ..props
+                        },
+                    )
+                    .unwrap();
+                read.CopyFromBitmap(None, &bmp, None).unwrap();
+                let mapped = read
+                    .Map(windows::Win32::Graphics::Direct2D::D2D1_MAP_OPTIONS_READ)
+                    .unwrap();
+                let mut ink = 0usize;
+                let mut chromatic = 0usize;
+                for row in 0..48u32 {
+                    let line = std::slice::from_raw_parts(
+                        mapped.bits.add((row * mapped.pitch) as usize),
+                        48 * 4,
+                    );
+                    for px in line.as_chunks::<4>().0 {
+                        let (b, g, r) = (px[0], px[1], px[2]);
+                        if r < 245 || g < 245 || b < 245 {
+                            ink += 1;
+                        }
+                        if r.abs_diff(g) > 10 || g.abs_diff(b) > 10 || r.abs_diff(b) > 10 {
+                            chromatic += 1;
+                        }
+                    }
+                }
+                read.Unmap().unwrap();
+                (ink, chromatic)
+            }
+        };
+        let (ink, chromatic) = draw_counts("☑\u{FE0E}");
+        assert!(
+            ink > 20 && chromatic == 0,
+            "☑\\uFE0E: ink={ink}, chromatic={chromatic}"
+        );
+        let (ink, chromatic) = draw_counts("♥\u{FE0F}");
+        assert!(
+            ink > 20 && chromatic > 50,
+            "♥\\uFE0F: ink={ink}, chromatic={chromatic}"
+        );
     }
 }

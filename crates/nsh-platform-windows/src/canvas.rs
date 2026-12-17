@@ -3135,6 +3135,13 @@ fn make_layout(
         }
         format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
         let layout = factory.CreateTextLayout(&wide, &format, f32::MAX / 4.0, f32::MAX / 4.0)?;
+        crate::text::apply_variation_selectors_for_family(
+            &layout,
+            &wide,
+            font.family.as_deref(),
+            font.weight,
+            font.italic,
+        );
         // `fontVariantNumeric` (tabular figures in charts...).
         if font.variant.0 != 0 {
             let typography = factory.CreateTypography()?;
