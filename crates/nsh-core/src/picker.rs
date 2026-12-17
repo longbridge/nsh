@@ -239,15 +239,16 @@ impl FilePickRequest {
 
     /// The open dialog that shows this request on a desktop.
     pub fn dialog(&self) -> OpenDialog {
-        let mut dialog = OpenDialog::default();
-        dialog.multiple = self.multiple();
-        dialog.filters = self
-            .filters
-            .iter()
-            .filter(|f| !f.extensions.is_empty())
-            .cloned()
-            .collect();
-        dialog
+        OpenDialog {
+            multiple: self.multiple(),
+            filters: self
+                .filters
+                .iter()
+                .filter(|f| !f.extensions.is_empty())
+                .cloned()
+                .collect(),
+            ..OpenDialog::default()
+        }
     }
 }
 
