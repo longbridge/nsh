@@ -1795,7 +1795,9 @@ mod tests {
     }
 
     /// A Swift host cannot call `set_ui_sets`: a part missing from the
-    /// default fails every app that imports it.
+    /// default fails every app that imports it. (With `app-ui-sets` the
+    /// runtime crate's `ui_sets!` decides: `lib.rs`'s tests.)
+    #[cfg(not(feature = "app-ui-sets"))]
     #[test]
     fn the_sdk_serves_every_part_of_nsh_base() {
         let exports = |sets: &[nsh_core::element::Registry]| {
