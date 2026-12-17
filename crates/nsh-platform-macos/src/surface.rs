@@ -1622,6 +1622,11 @@ impl Surface {
         }
         let now = link.timestamp();
         self.frame(now, link.targetTimestamp() - link.timestamp(), true);
+        LAST_TARGET.store(link.targetTimestamp().to_bits(), std::sync::atomic::Ordering::Relaxed);
+        LAST_FRAME_DONE.store(
+            objc2_quartz_core::CACurrentMediaTime().to_bits(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         // The frame may have made the link again, from another window.
         let current = self.link.borrow();
         let Some(current) = current.as_ref() else {
@@ -1864,6 +1869,19 @@ pub(crate) fn after(ms: u64, f: impl FnOnce() + Send + 'static) {
     if let Err(err) = DispatchQueue::main().after(when, f) {
         log::error!("cannot schedule a frame: {err:?}");
     }
+}
+
+/// The last display-link frame's `targetTimestamp` and when its callback
+/// ended (`CACurrentMediaTime`): the GPU views' presentation trace
+/// (`crate::gpu_view`, T-J0787).
+static LAST_TARGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAST_FRAME_DONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn last_target() -> (f64, f64) {
+    let load = |a: &std::sync::atomic::AtomicU64| {
+        f64::from_bits(a.load(std::sync::atomic::Ordering::Relaxed))
+    };
+    (load(&LAST_TARGET), load(&LAST_FRAME_DONE))
 }
 
 /// Runs `f` with Core Animation's implicit animations off: layers change
