@@ -740,10 +740,9 @@ pub(crate) struct CoreTextLayout {
     line_height: CGFloat,
     /// Some run carries a strikethrough or an underline.
     pub(crate) strikethrough: bool,
-    /// How far below the box's top its underlines reach (0: none): moved
-    /// below the descenders (`TextDecoration::underline_top`), the last
-    /// line's go under a box sized to its text, and its view draws them
-    /// there ([`crate::text_view::TextView`]'s overflow layer).
+    /// How far below the box's top its underlines reach (0: none): a
+    /// last line's can go under a box sized to its text, and its view
+    /// draws them there ([`crate::text_view::TextView`]'s overflow layer).
     pub(crate) underline_bottom: CGFloat,
     /// Top left of each attachment's placeholder (y down), if shown.
     attachments: Vec<Option<(f32, f32)>>,
@@ -1024,8 +1023,8 @@ impl CoreTextEngine {
                 let array = CFArray::from_retained_objects(&numbers);
                 set(range, decoration_key(), array.as_ref());
             }
-            // Every underline is drawn by `draw_decorations`: CoreText's
-            // own breaks around descenders, NSH's goes below them.
+            // Every underline is drawn by `draw_decorations`, which breaks
+            // it around the glyphs that cross it, as CoreText's own does.
             if style.decoration.underline {
                 set(range, underline_key(), decoration.as_ref());
             }
