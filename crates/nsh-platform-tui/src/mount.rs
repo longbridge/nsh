@@ -4,7 +4,8 @@ use std::{
 };
 
 use nsh_core::{
-    Command, MountBatch, MountItem, NodeId, Points, ROOT_ID, ViewKind,
+    AccessibilityRole, Command, MountBatch, MountItem, NodeId, PointerEvents, Points, ROOT_ID,
+    ViewKind,
     detach_batch::{DetachBatch, is_removal},
     id_table::IdTable,
 };
@@ -33,6 +34,8 @@ pub(crate) struct Mounter {
     pub(crate) scrolled: Vec<NodeId>,
     pub(crate) dirty_stacks: Vec<NodeId>,
     pub(crate) dirty_screens: Vec<NodeId>,
+    /// A root overlay came, went or changed its status line role.
+    pub(crate) status_line_dirty: bool,
     pub(crate) modals: Vec<NodeId>,
     pub(crate) pending_modals: Vec<NodeId>,
     pub(crate) back_requests: usize,
@@ -80,6 +83,7 @@ impl Default for Mounter {
             scrolled: Vec::new(),
             dirty_stacks: Vec::new(),
             dirty_screens: Vec::new(),
+            status_line_dirty: false,
             modals: Vec::new(),
             pending_modals: Vec::new(),
             back_requests: 0,
@@ -128,7 +132,26 @@ impl Mounter {
         }
     }
 
+    /// As in the painter, a summary overlay is the terminal's status
+    /// line. Only overlays hosted by the surface affect its safe area.
+    pub(crate) fn has_status_line(&self) -> bool {
+        self.get(ROOT_ID).is_some_and(|root| {
+            root.children.iter().any(|&id| {
+                self.get(id).is_some_and(|view| {
+                    view.props.accessibility.role == AccessibilityRole::Summary
+                        && view.props.pointer_events == PointerEvents::BoxNone
+                        && view.props.focusable == Some(false)
+                        && view.props.overlay_anchor.is_some_and(|a| a.node.is_none())
+                })
+            })
+        })
+    }
+
     fn children_changed(&mut self, parent: NodeId) {
+        if parent == ROOT_ID {
+            self.status_line_dirty = true;
+            return;
+        }
         if self
             .get(parent)
             .is_some_and(|view| view.kind == ViewKind::Stack)
@@ -236,6 +259,7 @@ impl Mounter {
         self.scrolled.clear();
         self.dirty_stacks.clear();
         self.dirty_screens.clear();
+        self.status_line_dirty = false;
         self.modals.clear();
         self.pending_modals.clear();
         self.back_requests = 0;
@@ -366,7 +390,11 @@ impl Mounter {
                 }
                 MountItem::ViewProps { id, props } => {
                     if let Some(view) = self.get_mut(id) {
+                        let line = view.parent == Some(ROOT_ID)
+                            && (view.props.accessibility.role == AccessibilityRole::Summary
+                                || props.accessibility.role == AccessibilityRole::Summary);
                         view.props = *props;
+                        self.status_line_dirty |= line;
                     }
                 }
                 MountItem::Keymap(keymap) => self.keymap = keymap,

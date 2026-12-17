@@ -244,7 +244,12 @@ the same way, its buttons `Cancel  OK` in a row (`< Cancel >  < OK >` on 16 colo
 
 **Toasts** show on the status line, the screen's bottom row, one at a time: the newest toast's content in a row, and a
 new toast takes the line from the last. Nothing stacks or animates; Escape closes the toast there, as its own buttons
-and its timeout do. A tooltip shares the line and shows there while no toast does.
+and its timeout do. Tooltips open next to their triggers.
+
+If your app has a bottom bar, add `class="flex-1 pb-[env(safe-area-inset-bottom)]"` to the root view
+(in Rust, use `view().flex_1().pb_safe_area()`). A mounted `ToastStack` reserves one row in the root's
+[safe area](../elements/safe-area.md). Keep the stack mounted between toasts so the bar stays put.
+The inset returns to zero when the last stack unmounts. Apps that draw edge to edge keep the full viewport.
 
 **Scroll views** that overflow show a one-Cell scroll bar, `│` with a `┃` thumb, on their inner edge, or on the line of
 the pane they fill. **Canvases** draw in braille dots, two across and four down per Cell, with text on whole Cells;
@@ -323,7 +328,8 @@ fn sidebar_layout() -> AnyElement {
 so code that asks for a pointer and a wide window with the idiom keeps the terminal on its own branch. Window chrome
 an app draws itself for `nsh/desktop` (a title bar of its own) is the app's content in a terminal; leave it out for
 `platform.idiom === "terminal"`. The environment reports reduced motion: navigation and layout transitions take their
-final state at once, and the app's own animations run as written. The safe area and the keyboard height are 0.
+final state at once, and the app's own animations run as written. The keyboard height is 0.
+The safe area is 0 except for the status line above. A terminal with only one row has no inset.
 
 ## Testing
 
