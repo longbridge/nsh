@@ -17,6 +17,7 @@ mod layout_hits;
 mod link_clicks;
 mod marks_clipboard_history;
 mod node_view_presses;
+mod outer_scroll;
 mod selection;
 mod sizing;
 mod structure;
