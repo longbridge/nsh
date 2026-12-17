@@ -358,7 +358,7 @@ for checks of the layout itself: what overflows its parent, is cut by a view tha
 Both are Rust API of `nsh-testing` for `cargo test`; the TSX `nsh/test` module has no counterpart yet.
 
 The steps name views with selectors (`headless/selector.rs`, Playwright's manner): `id:<testID>`,
-`label:<accessibilityLabel>`, `text:<text>` (an input's text or, while it is empty, its placeholder too), `role:<role>`
+`label:<accessibilityLabel>`, `text:<text>` (an input's text unless it is transparent, or, while it is empty, its placeholder too), `role:<role>`
 with an optional `[<name>]` (the label, else the texts inside), `view:<id>` or a bare string (testID, then label, then
 text); `label:`, `text:` and names take `/regex/flags` (Rust's `regex` syntax, flags `i`, `m`, `s`: a selector is
 a string the driver matches on its own thread, or a real host's agent on the device, away from any JS engine), ` >> `
