@@ -597,6 +597,7 @@ impl NshView {
     /// Drops parent and child links on a detached view in $O(1)$ (used by
     /// `Mounter::clear`).
     pub(crate) fn clear_detached_links(&self) {
+        bump_a11y_epoch();
         self.0.parent.replace(Weak::new());
         self.0.children.borrow_mut().clear();
     }
@@ -724,13 +725,19 @@ mod tests {
         kept.insert_before(&parent, None);
         invalidations.set(0);
 
+        let epoch_before = a11y_epoch();
         parent.unparent_children(&kids);
+        assert_ne!(a11y_epoch(), epoch_before);
 
         assert_eq!(parent.child_views(), vec![kept]);
         for child in &kids {
             assert!(child.parent_view().is_none());
         }
         assert_eq!(invalidations.get(), 1);
+
+        let epoch_before_clear = a11y_epoch();
+        parent.clear_detached_links();
+        assert_ne!(a11y_epoch(), epoch_before_clear);
     }
 
     #[test]

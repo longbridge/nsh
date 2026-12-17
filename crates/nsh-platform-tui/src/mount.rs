@@ -4,7 +4,9 @@ use std::{
 };
 
 use nsh_core::{
-    Command, MountBatch, MountItem, NodeId, Points, ROOT_ID, ViewKind, id_table::IdTable,
+    Command, MountBatch, MountItem, NodeId, Points, ROOT_ID, ViewKind,
+    detach_batch::{DetachBatch, is_removal},
+    id_table::IdTable,
 };
 
 use crate::{Appearance, Components, canvas::CanvasView, view::NshView};
@@ -164,9 +166,29 @@ impl Mounter {
         }
     }
 
+    fn queue_detach(
+        &mut self,
+        id: NodeId,
+        pending_children: &mut DetachBatch<NodeId, (), NodeId>,
+        pending_modals: &mut HashSet<NodeId>,
+    ) {
+        if !self.modals.is_empty() || !self.pending_modals.is_empty() {
+            pending_modals.insert(id);
+        }
+        let parent = self.get_mut(id).and_then(|view| {
+            if matches!(view.kind, ViewKind::Screen | ViewKind::HeaderItem) {
+                view.concealed = true;
+            }
+            view.parent.take()
+        });
+        if let Some(parent) = parent {
+            pending_children.push(parent, || (), id);
+        }
+    }
+
     fn flush_detaches(
         &mut self,
-        pending_children: &mut HashMap<NodeId, HashSet<NodeId>>,
+        pending_children: &mut DetachBatch<NodeId, (), NodeId>,
         pending_modals: &mut HashSet<NodeId>,
     ) {
         if !pending_modals.is_empty() {
@@ -179,15 +201,18 @@ impl Mounter {
             }
             pending_modals.clear();
         }
-        if pending_children.is_empty() {
-            return;
-        }
-        for (parent, removed) in pending_children.drain() {
+        pending_children.flush(|parent, (), removed| {
             if let Some(view) = self.get_mut(parent) {
-                view.children.retain(|id| !removed.contains(id));
+                if removed.len() == 1 {
+                    let gone = removed[0];
+                    view.children.retain(|&id| id != gone);
+                } else {
+                    let removed: HashSet<NodeId> = removed.into_iter().collect();
+                    view.children.retain(|id| !removed.contains(id));
+                }
             }
             self.children_changed(parent);
-        }
+        });
     }
 
     pub(crate) fn clear(&mut self) {
@@ -226,10 +251,10 @@ impl Mounter {
         let mut stale_values: Vec<NodeId> = Vec::new();
         // Coalesce consecutive `Remove` / `Delete` items per parent so bulk
         // unmounts compact `children` and modal lists in one $O(N)$ pass.
-        let mut pending_children: HashMap<NodeId, HashSet<NodeId>> = HashMap::new();
+        let mut pending_children: DetachBatch<NodeId, (), NodeId> = DetachBatch::new();
         let mut pending_modals: HashSet<NodeId> = HashSet::new();
         for item in batch.items {
-            if !matches!(item, MountItem::Remove { .. } | MountItem::Delete { .. }) {
+            if !is_removal(&item) {
                 self.flush_detaches(&mut pending_children, &mut pending_modals);
             }
             self.animator.apply(&item);
@@ -313,33 +338,11 @@ impl Mounter {
                     }
                 }
                 MountItem::Remove { id } => {
-                    if !self.modals.is_empty() || !self.pending_modals.is_empty() {
-                        pending_modals.insert(id);
-                    }
-                    let parent = self.get_mut(id).and_then(|view| {
-                        if matches!(view.kind, ViewKind::Screen | ViewKind::HeaderItem) {
-                            view.concealed = true;
-                        }
-                        view.parent.take()
-                    });
-                    if let Some(parent) = parent {
-                        pending_children.entry(parent).or_default().insert(id);
-                    }
+                    self.queue_detach(id, &mut pending_children, &mut pending_modals);
                 }
                 MountItem::Delete { id } => {
-                    if !self.modals.is_empty() || !self.pending_modals.is_empty() {
-                        pending_modals.insert(id);
-                    }
-                    let parent = self.get_mut(id).and_then(|view| {
-                        if matches!(view.kind, ViewKind::Screen | ViewKind::HeaderItem) {
-                            view.concealed = true;
-                        }
-                        view.parent.take()
-                    });
-                    if let Some(parent) = parent {
-                        pending_children.entry(parent).or_default().insert(id);
-                    }
-                    pending_children.remove(&id);
+                    self.queue_detach(id, &mut pending_children, &mut pending_modals);
+                    pending_children.discard_parent(&id);
                     self.views.remove(id as usize);
                 }
                 MountItem::Frame { id, frame } => {

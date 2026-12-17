@@ -5,7 +5,10 @@
 
 use std::{cell::RefCell, rc::Rc};
 
-use nsh_core::{Command, LayoutAnimation, MountItem, NodeId, ROOT_ID, ViewKind};
+use nsh_core::{
+    Command, LayoutAnimation, MountItem, NodeId, ROOT_ID, ViewKind,
+    detach_batch::{DetachAction, DetachBatch},
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{surface::Surface, view::NshView};
@@ -66,9 +69,7 @@ pub(crate) struct Mounter {
     dirty_sticky: FxHashSet<NodeId>,
     /// Children queued for bulk removal from the same parent during consecutive
     /// `Remove` / `Delete` items, flushed in one $O(N)$ pass per parent.
-    pending_unparents: FxHashMap<usize, (NshView, Vec<NshView>)>,
-    /// Insertion order of keys in [`Self::pending_unparents`].
-    pending_unparent_order: Vec<usize>,
+    pending_unparents: DetachBatch<usize, NshView, NshView>,
 }
 
 impl Mounter {
@@ -82,26 +83,13 @@ impl Mounter {
             rtl: false,
             stale_values: Vec::new(),
             dirty_sticky: FxHashSet::default(),
-            pending_unparents: FxHashMap::default(),
-            pending_unparent_order: Vec::new(),
-        }
-    }
-
-    fn flush_unparents_for(&mut self, parent_key: usize) {
-        if let Some((parent, children)) = self.pending_unparents.remove(&parent_key) {
-            parent.unparent_children(&children);
+            pending_unparents: DetachBatch::new(),
         }
     }
 
     fn flush_unparents(&mut self) {
-        if self.pending_unparent_order.is_empty() {
-            return;
-        }
-        let order = std::mem::take(&mut self.pending_unparent_order);
-        for key in order {
-            self.flush_unparents_for(key);
-        }
-        self.pending_unparents.clear();
+        self.pending_unparents
+            .flush(|_, parent, children| parent.unparent_children(&children));
     }
 
     /// Removes every view but the root.
@@ -149,9 +137,10 @@ impl Mounter {
     }
 
     pub(crate) fn apply(&mut self, surface: &Rc<Surface>, item: &MountItem) {
-        if !matches!(item, MountItem::Remove { .. } | MountItem::Delete { .. }) {
-            self.flush_unparents();
-        }
+        self.pending_unparents
+            .flush_before(item, |_, parent, children| {
+                parent.unparent_children(&children)
+            });
         match item {
             MountItem::Create { id, kind } => {
                 let view = NshView::new(*id, *kind);
@@ -471,30 +460,17 @@ impl Mounter {
         if crate::navigation::defer_detach(surface, view) {
             return;
         }
-        let view_key = view.ptr_id();
-        if self.pending_unparents.contains_key(&view_key) {
-            self.flush_unparents_for(view_key);
-        }
-        if matches!(view.kind(), ViewKind::Modal | ViewKind::HeaderItem) {
-            self.flush_unparents();
+        if matches!(
+            self.pending_unparents.schedule_detach(
+                view.ptr_id(),
+                view.kind(),
+                || view.parent_view().map(|p| (p.ptr_id(), p.kind(), p)),
+                view.clone(),
+                |_, parent, children| parent.unparent_children(&children),
+            ),
+            DetachAction::Immediate
+        ) {
             self.detach(surface, view);
-            return;
-        }
-        let Some(parent) = view.parent_view() else {
-            return;
-        };
-        if parent.kind() == ViewKind::Stack {
-            self.flush_unparents();
-            self.detach(surface, view);
-            return;
-        }
-        let parent_key = parent.ptr_id();
-        if let Some((_, list)) = self.pending_unparents.get_mut(&parent_key) {
-            list.push(view.clone());
-        } else {
-            self.pending_unparent_order.push(parent_key);
-            self.pending_unparents
-                .insert(parent_key, (parent, vec![view.clone()]));
         }
     }
 
