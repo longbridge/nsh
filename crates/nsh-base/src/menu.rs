@@ -1581,11 +1581,11 @@ impl Items {
             if focused.get() {
                 // The focus the keys moved here has come.
                 if cursor.get() == Some(key) {
-                    cursor.set(None);
+                    untracked(|| cursor.set(None));
                 }
-                current.set(Some(key));
+                untracked(|| current.set(Some(key)));
             } else if current.get_untracked() == Some(key) {
-                current.set(None);
+                untracked(|| current.set(None));
             }
         });
         // The menu's own state may go before the item.
@@ -2824,7 +2824,7 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
         let now = open.get();
         let before = shown.replace(now);
         if now && !before && untracked(|| open.opened_by_app()) {
-            point.set(None);
+            untracked(|| point.set(None));
             keyed.replace(Some(Keyed::First));
         }
     });
