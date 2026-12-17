@@ -1265,7 +1265,8 @@ fn js_and_rust_view_shortcuts_fire_together_in_either_order(cx: &mut TestAppCont
 }
 
 /// A pad inside 8 points of padding. A press writes where it was in the
-/// pad and in the window.
+/// pad and in the window. The pad is not `focusable`, so the press leaves
+/// the field that reports it focused.
 mod press_point {
     use nsh_base::input;
     use nsh_core::prelude::*;
@@ -1275,24 +1276,19 @@ mod press_point {
         let report = signal(String::from("none"));
         view()
             .p(px(8.0))
-            .child(
-                view()
-                    .w(px(80.0))
-                    .h(px(40.0))
-                    .on(EventKind::Press, move |p: &EventPayload| {
-                        let EventPayload::Press(e) = p else {
-                            report.set("no position".into());
-                            return;
-                        };
-                        report.set(format!(
-                            "at {:.0} {:.0} in {:.0} {:.0}",
-                            e.position.x.0,
-                            e.position.y.0,
-                            e.page_position.x.0,
-                            e.page_position.y.0
-                        ));
-                    }),
-            )
+            .child(view().w(px(80.0)).h(px(40.0)).focusable(false).on(
+                EventKind::Press,
+                move |p: &EventPayload| {
+                    let EventPayload::Press(e) = p else {
+                        report.set("no position".into());
+                        return;
+                    };
+                    report.set(format!(
+                        "at {:.0} {:.0} in {:.0} {:.0}",
+                        e.position.x.0, e.position.y.0, e.page_position.x.0, e.page_position.y.0
+                    ));
+                },
+            ))
             .child(
                 input()
                     .auto_focus(true)

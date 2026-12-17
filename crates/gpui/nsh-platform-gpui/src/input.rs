@@ -2249,6 +2249,24 @@ fn down(
         input.js_block.set(false);
     }
     let views = chain(&hit.view);
+    // A press outside a field ends its editing, as on the other desktops:
+    // the app's keymap then hears the keys that follow, not the field. A
+    // press that may start a text selection keeps the field (dragging or
+    // a double click blurs it, `blur_field_for_selection`), and so does a
+    // press in a `focusable(false)` view (a completion list, a format
+    // toolbar). The focus is the surface's, so only a field of the window
+    // pressed in lets go.
+    if !native
+        && !selects
+        && !views.iter().any(|view| {
+            let s = view.state();
+            s.kind == ViewKind::Input || s.props.focusable == Some(false)
+        })
+        && let Some(field) = crate::text_input::focused(surface)
+        && crate::window::root_of(surface, &field) == crate::window::root_of(surface, &hit.view)
+    {
+        crate::text_input::blur_all(surface);
+    }
     if !native
         && let Some(target) = views
             .iter()
@@ -4466,12 +4484,14 @@ mod tests {
         }
     }
 
+    /// Touch never selects text, so a touch over selectable text is a
+    /// press outside the field like any other, as on the other desktops.
     #[test]
-    fn a_touch_drag_over_selectable_text_keeps_the_focus() {
+    fn a_touch_drag_over_selectable_text_blurs_the_field() {
         for area in [false, true] {
             let (surface, field, _) = field_and_text(area);
             press_and_drag(&surface, Key::Touch(1), 110.0, 1, true);
-            assert!(focused_is(&surface, &field), "area: {area}");
+            assert!(!focused_is(&surface, &field), "area: {area}");
             crate::text_input::surface_stopped(surface.key());
         }
     }
@@ -4486,6 +4506,46 @@ mod tests {
         blur_field_for_selection(&surface, &inner);
         assert!(focused_is(&surface, &field));
         crate::text_input::surface_stopped(surface.key());
+    }
+
+    /// A press outside the focused field ends its editing, by mouse or
+    /// touch: on blank space and on a view that takes presses (a button).
+    /// A press in the field or in a `focusable(false)` view keeps it.
+    #[test]
+    fn a_press_outside_the_field_blurs_it() {
+        for key in [Key::Mouse, Key::Touch(1)] {
+            let (surface, field, _) = field_and_text(false);
+            let button = view(
+                &surface.root,
+                7,
+                ViewKind::View,
+                rect(0.0, 200.0, 100.0, 30.0),
+            );
+            button.state_mut().events.set(EventKind::Press, true);
+            let toolbar = view(
+                &surface.root,
+                8,
+                ViewKind::View,
+                rect(0.0, 300.0, 100.0, 30.0),
+            );
+            toolbar.state_mut().props.focusable = Some(false);
+            let click = |y: f32| {
+                down(&surface, key, 10.0, y, 1.0, 1, Modifiers::default());
+                up(&surface, key, Some((10.0, y)), 1.1, false);
+            };
+
+            click(10.0);
+            assert!(focused_is(&surface, &field), "{key:?}: in the field");
+            click(310.0);
+            assert!(focused_is(&surface, &field), "{key:?}: focusable(false)");
+            click(210.0);
+            assert!(!focused_is(&surface, &field), "{key:?}: on a button");
+
+            crate::text_input::focus_for_test(&surface, &field);
+            click(380.0);
+            assert!(!focused_is(&surface, &field), "{key:?}: on blank space");
+            crate::text_input::surface_stopped(surface.key());
+        }
     }
 
     #[test]

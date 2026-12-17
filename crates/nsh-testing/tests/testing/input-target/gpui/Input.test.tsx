@@ -27,3 +27,13 @@ test("a press in a scrolled single-line input places the caret in the visible te
   const caret = value.indexOf("x");
   expect(caret > 100 && caret < line.length).toBe(true);
 });
+
+test("a press on a button takes the keys from the focused input", async () => {
+  const app = await open("./PressBlur.tsx", { platform: "macos", width: 300, height: 200 });
+  await app.type("field", "a");
+  await app.press("button");
+  await app.waitFor("presses=1 shortcuts=0");
+  await app.keyboard.press("x");
+  await app.waitFor("presses=1 shortcuts=1");
+  expect(app.value("field")).toBe("a");
+});
