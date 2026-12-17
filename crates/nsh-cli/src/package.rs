@@ -512,7 +512,7 @@ pub(crate) fn linux_desktop_entry(
 }
 
 /// `nsh.json` `"android"`.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AndroidConfig {
     /// The API level the app targets (`targetSdkVersion`; default

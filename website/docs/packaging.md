@@ -409,9 +409,8 @@ others, for code of the app or an extension that calls Android itself: a bare na
 ```
 
 A normal permission such as `ACCESS_WIFI_STATE` is granted when the app is installed. A runtime permission
-(`ACCESS_FINE_LOCATION`, say) is only declared: the app's own code still asks the user for it. The TSX development
-host (`nsh run --target android` of a TSX app) declares none of these; a Rust app's `nsh run` builds its package and
-declares them.
+(`ACCESS_FINE_LOCATION`, say) is only declared: the app's own code still asks the user for it. `nsh run --target android`
+declares the same extra permissions as the packaged app.
 
 ### Java code
 
@@ -498,8 +497,7 @@ application = ['<provider android:name="com.example.push.Init" android:authoriti
 ```
 
 `nsh run --target android` carries the libraries too: a TSX app's in its development host, a Rust app's in the package
-it builds. The development host has the same package name for every app, so an SDK that checks the app's package name
-(a push service's SDK, a maps SDK) works only in the app's own package: try it with `nsh package --target android --run`.
+it builds. For a TSX app, the development host uses the Android package name derived from the app's `id`.
 
 ### Components and queries
 
@@ -528,9 +526,8 @@ file provider) is left out with a warning:
 The crates the app links add theirs the same way ([What the packaged app needs](./nshm.md#what-the-packaged-app-needs)),
 after the app's. When the app has Android libraries (`.aar`), these entries are merged with what the libraries declare:
 one of the same name as a library's (`<meta-data>` for a provider a library declares) joins it. `<application>`'s own
-attributes stay NSH's. The development host (`nsh run` of a TSX app, and
-`nsh test --target android`) declares the crates' entries but not the app's own; a Rust app's `nsh run` builds its
-package and declares them.
+attributes stay NSH's. `nsh run --target android` includes the app's entries and its crates' entries.
+The shared host for `nsh test --target android` takes only the crates' entries.
 
 ### Google Play: App Bundles
 

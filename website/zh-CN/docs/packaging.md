@@ -349,7 +349,7 @@ Android 自己的权限（`android.permission.<NAME>`），带点的名字按原
 ```
 
 `ACCESS_WIFI_STATE` 这样的普通权限在安装应用时授予。运行时权限（例如 `ACCESS_FINE_LOCATION`）只是被声明：仍需应用自己的代码向用户
-申请。TSX 开发宿主（TSX 应用的 `nsh run --target android`）不声明这些权限；Rust 应用的 `nsh run` 会构建它的包，因此会声明。
+申请。`nsh run --target android` 也会声明这些额外权限。
 
 ### Java 代码
 
@@ -418,9 +418,7 @@ libraries = ["android/libs/push-sdk.jar", "android/libs/push-glue.jar"]
 application = ['<provider android:name="com.example.push.Init" android:authorities="${applicationId}.push-init" android:exported="false"/>']
 ```
 
-`nsh run --target android` 同样带上这些库：TSX 应用放在开发宿主里，Rust 应用放在它构建的包里。开发宿主对所有应用使用同一个包名，
-所以按包名校验应用的 SDK（推送服务的 SDK、地图 SDK）只能在应用自己的包里使用：用 `nsh package --target android --run` 试。
-TSX 开发宿主（TSX 应用的 `nsh run --target android`）不包含这些文件；Rust 应用的 `nsh run` 会构建它的包，因此会包含。
+`nsh run --target android` 同样带上这些库：TSX 应用放在开发宿主里，Rust 应用放在它构建的包里。TSX 开发宿主的 Android 包名由应用的 `id` 生成。
 
 ### 组件与 queries
 
@@ -447,8 +445,8 @@ authority）的条目，会被略过并给出警告：
 
 应用链接的 crate 也用同样的方式添加它们的条目（见[打包的应用需要什么](./nshm.md#打包的应用需要什么)），排在应用的之后。
 应用有 Android 库（`.aar`）时，这些条目会与库声明的内容合并：与库中某个元素同名的条目（例如给库声明的 provider 添加的
-`<meta-data>`）会并入该元素。`<application>` 元素自身的属性仍由 NSH 设置。开发宿主（TSX 应用的 `nsh run`，以及 `nsh test --target android`）声明 crate 的条目，
-但不声明应用自己的；Rust 应用的 `nsh run` 会构建它的包，因此会声明。
+`<meta-data>`）会并入该元素。`<application>` 元素自身的属性仍由 NSH 设置。`nsh run --target android` 会同时声明应用和 crate 的条目。
+`nsh test --target android` 的共用宿主只声明 crate 的条目。
 
 ### Google Play：App Bundle
 
