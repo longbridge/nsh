@@ -1445,8 +1445,12 @@ Windows, Linux and Android fill it. Give `icon` an object to use a different ima
 
 For iOS and macOS packages, give the path to an Icon Composer `.icon` directory to keep the layers and appearances.
 With Xcode 26 or later, `nsh package` compiles it into `Assets.car` and includes the fallback icons for older systems.
-On iOS it compiles the launch screen into the same catalog. `nsh run` and `nsh test` keep the development host's
-own icon for this format.
+On iOS it compiles the launch screen into the same catalog.
+
+`nsh run` and `nsh test` also use the icon. On macOS the development host loads the `.icns` from Xcode.
+Use `nsh test --target macos --foreground` to see it in the Dock: background hosts have no Dock icon.
+On iOS the host includes the compiled catalog. The shared iOS test host uses the project's icon for the whole
+suite. If compilation fails, the CLI warns and the host keeps its default icon.
 
 ```json
 { "icon": { "ios": "Notes.icon", "macos": "Notes.icon", "android": "icon.png" } }

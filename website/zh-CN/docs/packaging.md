@@ -1202,7 +1202,11 @@ NSH 在 iOS 上不读取用户默认设置（温度单位取自区域设置）�
 
 打包 iOS 和 macOS 应用时，可以直接指定 Icon Composer 的 `.icon` 目录，保留图层和不同外观。
 `nsh package` 使用 Xcode 26 或更高版本把图标编译进 `Assets.car`，同时生成旧系统使用的图标。
-iOS 的启动屏资源会编译进同一份 `Assets.car`。使用 `.icon` 时，`nsh run` 和 `nsh test` 保留开发宿主自己的图标。
+iOS 的启动屏资源会编译进同一份 `Assets.car`。
+
+`nsh run` 和 `nsh test` 也会使用这份图标。macOS 开发宿主加载 Xcode 生成的 `.icns`。
+后台运行时没有程序坞图标，测试时可用 `nsh test --target macos --foreground` 在前台查看。
+iOS 开发宿主会打包编译后的资源目录，整套测试共用项目的图标。如果编译失败，CLI 会发出警告，开发宿主保留默认图标。
 
 ```json
 { "icon": { "ios": "Notes.icon", "macos": "Notes.icon", "android": "icon.png" } }

@@ -12,6 +12,9 @@
   target); device builds check entitlements against the profile,
   which keeps the app's values in place of its own). iOS: `.app`, `.ipa` with `--sign <identity>
   --profile <file.mobileprovision>` (entitlements come from the profile; icons are compiled by `actool` into `Assets.car`).
+  Development hosts compile `.icon` documents as `AppIcon` so the fallback names stay fixed. The unbundled
+  macOS host takes the `.icns` as `--icon`. The iOS host hashes the document including its layers before
+  reusing the signed catalog; its shared test host takes only the project's icon, not its bundle identity.
   `ios.extensions` and `macos.extensions` list prebuilt `.appex` bundles the app builds itself
   (`crates/nsh-cli/src/app_extensions.rs`): packages copy them into `PlugIns/` (iOS) or `Contents/PlugIns/` (macOS)
   with the app's version and sign them inside-out before the app; iOS device packages take one

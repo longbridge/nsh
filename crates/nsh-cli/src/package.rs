@@ -1262,8 +1262,8 @@ impl AppConfig {
         }
     }
 
-    /// The app's icon as an image: a PNG as it is, an SVG rasterized into
-    /// `dir` (`.nsh`). Apple packages take `.icon` directories directly.
+    /// A PNG as it is, an SVG rasterized into `dir` (`.nsh`), or an Icon
+    /// Composer document: an `.icns` for AppKit, the document itself for iOS.
     /// Every reader of `nsh.json` `"icon"` goes through this (or
     /// [`AppConfig::svg_icon_png`]), so an SVG works wherever a PNG does.
     pub(crate) fn icon_file(
@@ -1271,9 +1271,24 @@ impl AppConfig {
         target: PackageTarget,
         dir: &Path,
     ) -> anyhow::Result<Option<PathBuf>> {
-        // Development hosts read images, not Icon Composer documents.
-        if target.supports_icon_composer() && self.icon(target).is_some_and(is_composer_icon) {
-            return Ok(None);
+        if target == PackageTarget::Macos
+            && let Some(icon) = self.icon(target).filter(|path| is_composer_icon(path))
+        {
+            // The unbundled host needs the image, not the compiled catalog.
+            fs::create_dir_all(dir)?;
+            let out = dir.join(format!("icon-macos-{}", std::process::id()));
+            fs::create_dir(&out)?;
+            let image = dir.join("icon-macos.icns");
+            let result = (|| {
+                let resources = out.join("Resources");
+                fs::create_dir(&resources)?;
+                compile_host_icon(icon, &resources, "macosx", MACOS_MINIMUM)?;
+                fs::rename(resources.join("AppIcon.icns"), &image)
+                    .context("install the host's icon")
+            })();
+            fs::remove_dir_all(&out)?;
+            result?;
+            return Ok(Some(image));
         }
         Ok(match self.svg_icon_png(target, dir)? {
             Some(png) => Some(png),
@@ -1319,8 +1334,8 @@ impl AppConfig {
     /// its icon. The host is an executable without an app bundle around it,
     /// so the Dock and the app switcher show the app's icon only when the
     /// host is given it.
-    /// An SVG icon is drawn as a PNG in `work` (`.nsh`); a broken one warns
-    /// and leaves the host's.
+    /// SVG and Icon Composer inputs become images in `work` (`.nsh`);
+    /// a broken one warns and leaves the host's own icon.
     pub(crate) fn macos_host_args(&self, work: &Path) -> Vec<OsString> {
         let mut args: Vec<OsString> = self.macos.host_args().into_iter().map(Into::into).collect();
         match self.icon_file(PackageTarget::Macos, work) {
@@ -4208,14 +4223,56 @@ fn launch_screen_sets(screen: &crate::apple::LaunchScreen) -> Vec<CatalogSet> {
     sets
 }
 
-fn is_composer_icon(path: &Path) -> bool {
+pub(crate) fn is_composer_icon(path: &Path) -> bool {
     path.extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("icon"))
 }
 
+/// actool requires a lowercase extension and does not follow a symlink.
+fn stage_composer_icon(path: &Path, work: &Path, name: &Path) -> anyhow::Result<PathBuf> {
+    fs::create_dir_all(work)?;
+    let source = dunce::canonicalize(path).with_context(|| format!("read {}", path.display()))?;
+    let scratch = dunce::canonicalize(work)?;
+    if scratch.starts_with(&source) || source.starts_with(&scratch) {
+        bail!(
+            "{} overlaps the asset catalog work directory",
+            path.display()
+        );
+    }
+    let staged = work.join(name);
+    if staged.exists() {
+        fs::remove_dir_all(&staged)?;
+    }
+    let status = Command::new("ditto")
+        .arg(source)
+        .arg(&staged)
+        .status()
+        .context("run ditto")?;
+    if !status.success() {
+        bail!("copying {} for actool failed", path.display());
+    }
+    Ok(staged)
+}
+
+/// Give every host the same output names, so switching apps or removing an
+/// icon leaves no document-specific fallback PNGs in the signed iOS bundle.
+pub(crate) fn compile_host_icon(
+    icon: &Path,
+    app: &Path,
+    sdk: &str,
+    minimum: &str,
+) -> anyhow::Result<plist::Dictionary> {
+    if !is_composer_icon(icon) {
+        return compile_assets(Some(icon), None, app, sdk, minimum);
+    }
+    let work = app.with_extension("xcassets-work");
+    let staged = stage_composer_icon(icon, &work, Path::new("AppIcon.icon"))?;
+    compile_assets(Some(&staged), None, app, sdk, minimum)
+}
+
 /// Compiles the app's icon and iOS launch screen together into `Assets.car`
 /// for its deployment target, returning the Info.plist keys `actool` produces.
-pub(crate) fn compile_assets(
+fn compile_assets(
     icon: Option<&Path>,
     launch_screen: Option<&crate::apple::LaunchScreen>,
     app: &Path,
@@ -4273,31 +4330,10 @@ pub(crate) fn compile_assets(
         command
             .arg("--app-icon")
             .arg(path.file_stem().context("missing icon name")?);
-        // actool ignores other extension spellings and does not follow a symlink.
         if path.extension().is_some_and(|ext| ext != "icon") {
-            let staged = work
-                .join(path.file_name().context("missing icon name")?)
-                .with_extension("icon");
-            let source =
-                dunce::canonicalize(path).with_context(|| format!("read {}", path.display()))?;
-            let scratch = dunce::canonicalize(&work)?;
-            if scratch.starts_with(&source) || source.starts_with(&scratch) {
-                bail!(
-                    "{} overlaps the asset catalog work directory",
-                    path.display()
-                );
-            }
-            if staged.exists() {
-                fs::remove_dir_all(&staged)?;
-            }
-            let status = Command::new("ditto")
-                .arg(source)
-                .arg(&staged)
-                .status()
-                .context("run ditto")?;
-            if !status.success() {
-                bail!("copying {} for actool failed", path.display());
-            }
+            let name =
+                Path::new(path.file_name().context("missing icon name")?).with_extension("icon");
+            let staged = stage_composer_icon(path, &work, &name)?;
             command.arg(staged);
         } else {
             command.arg(path);
@@ -6503,7 +6539,7 @@ mod tests {
     }
 
     #[test]
-    fn composer_icons_are_apple_package_inputs_not_host_images() {
+    fn composer_icons_are_selected_per_platform() {
         let (config, _) = parse_config(
             r#"{"icon":{"ios":"Notes.icon","macos":"Notes.icon","windows":"notes.png"}}"#,
         )
@@ -6514,7 +6550,6 @@ mod tests {
             PackageTarget::Macos,
         ] {
             assert_eq!(config.icon(target), Some(Path::new("Notes.icon")));
-            assert_eq!(config.icon_file(target, Path::new(".")).unwrap(), None);
         }
         assert_eq!(
             config.icon(PackageTarget::Windows),
@@ -7053,6 +7088,21 @@ mod tests {
         assert_eq!(keys["CFBundleIconFile"].as_string(), Some("Notes"));
         assert!(mac.join("Notes.icns").is_file());
         assert!(mac.join("Assets.car").is_file());
+
+        let mut config = AppConfig {
+            icon: Some(AppIcon::All(icon.clone())),
+            ..Default::default()
+        };
+        let work = dir.join(".nsh");
+        let image = work.join("icon-macos.icns");
+        let args = config.macos_host_args(&work);
+        assert_eq!(args, [OsString::from("--icon"), image.clone().into()]);
+        assert_eq!(&fs::read(&image).unwrap()[..4], b"icns");
+        fs::write(&image, "stale").unwrap();
+        assert_eq!(config.macos_host_args(&work), args);
+        assert_eq!(&fs::read(&image).unwrap()[..4], b"icns");
+        config.icon = Some(AppIcon::All(dir.join("Missing.icon")));
+        assert!(config.macos_host_args(&work).is_empty());
 
         let lowercase = dir.join("Notes.icon");
         fs::rename(&icon, &lowercase).unwrap();

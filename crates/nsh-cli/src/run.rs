@@ -1643,7 +1643,11 @@ fn as_the_app(
     let mut icon_changed = false;
     if let Some(icon) = icon {
         let minimum = crate::package::minimum_os(dict).to_owned();
-        match ios_host_icon(icon, app, dir, &minimum) {
+        let sdk = keys
+            .get("DTPlatformName")
+            .and_then(plist::Value::as_string)
+            .unwrap_or("iphonesimulator");
+        match ios_host_icon(icon, app, dir, sdk, &minimum) {
             Ok((keys, changed)) => {
                 dict.extend(keys);
                 icon_changed = changed;
@@ -1671,13 +1675,23 @@ fn ios_host_icon(
     icon: &Path,
     app: &Path,
     dir: &Path,
+    sdk: &str,
     minimum: &str,
 ) -> anyhow::Result<(plist::Dictionary, bool)> {
     let stamp = dir.join("icon.stamp");
     let keys_file = dir.join("icon.plist");
-    let sha256 = crate::android::file_sha256(icon)
-        .with_context(|| format!("read {} (nsh.json icon)", icon.display()))?;
-    let key = format!("{}\n{sha256}\n{minimum}", icon.display());
+    let sha256 = if crate::package::is_composer_icon(icon) {
+        // Edits to a layer need not touch icon.json.
+        use sha2::Digest as _;
+        let mut hash = sha2::Sha256::new();
+        crate::rust_app::hash_dir(&mut hash, icon)
+            .with_context(|| format!("read {} (nsh.json icon)", icon.display()))?;
+        crate::hex(&hash.finalize())
+    } else {
+        crate::android::file_sha256(icon)
+            .with_context(|| format!("read {} (nsh.json icon)", icon.display()))?
+    };
+    let key = format!("{}\n{sha256}\n{sdk}\n{minimum}", icon.display());
     if fs::read_to_string(&stamp).ok().as_deref() == Some(key.as_str())
         && app.join("Assets.car").exists()
         && let Some(keys) = plist::Value::from_file(&keys_file)
@@ -1687,7 +1701,7 @@ fn ios_host_icon(
         return Ok((keys, false));
     }
     let step = ui::Step::start("compiling the app's icon into the development host");
-    let keys = crate::package::compile_assets(Some(icon), None, app, "iphonesimulator", minimum)?;
+    let keys = crate::package::compile_host_icon(icon, app, sdk, minimum)?;
     step.finish();
     plist::Value::Dictionary(keys.clone()).to_file_xml(&keys_file)?;
     fs::write(&stamp, key)?;
