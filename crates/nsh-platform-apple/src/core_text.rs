@@ -355,8 +355,10 @@ pub fn stroke_underline(
         stroke_decoration(cx, color, style, x, y, width, thickness, whole);
         return;
     }
-    let (y, thickness) = snap_line(cx, y, thickness);
+    // Glyphs are measured against the unsnapped line: the same band on
+    // every line, so each glyph's crossing is measured once.
     let mut gaps = ink_gaps(line, origin.y - y, thickness);
+    let (y, thickness) = snap_line(cx, y, thickness);
     let left = (x - origin.x) as f32;
     for (l, r) in nsh_core::SkipInk::pieces(left, left + width as f32, &mut gaps) {
         let l = origin.x + CGFloat::from(l);
@@ -388,8 +390,11 @@ fn snap_line(cx: &CGContext, y: CGFloat, thickness: CGFloat) -> (CGFloat, CGFloa
     if !(top.is_finite() && bottom.is_finite()) || device.size.width <= 0.0 {
         return (y, thickness);
     }
+    // The thickness first, so every line of a paragraph gets the same
+    // whole number of pixels wherever its baseline falls.
+    let height = (bottom - top).round().max(1.0);
     let top = top.round();
-    let bottom = bottom.round().max(top + 1.0);
+    let bottom = top + height;
     let snapped = CGContext::convert_rect_to_user_space(
         c,
         CGRect::new(

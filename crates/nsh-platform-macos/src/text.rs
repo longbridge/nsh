@@ -4240,7 +4240,7 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine, stretches: &mut Stretches<'
                 if strike {
                     piece.strike = Some(line.origin.y + shift + font.x_height() / 2.0);
                 }
-                // Below the baseline: the font's position, or the offset
+                // Below the baseline: the browser's position, or the offset
                 // (`line_underlines`).
                 if let Some(u) = under {
                     let ends = left + width >= right - 0.5;
@@ -5157,7 +5157,7 @@ mod tests {
             .collect()
     }
 
-    /// A default underline stays at the font's position and breaks where
+    /// A default underline sits where the browser puts it and breaks where
     /// the descenders cross it, as browsers draw it: under the `g` of
     /// `mmmmgmmmm` the line's rows have a gap, under the `m`s none.
     #[test]

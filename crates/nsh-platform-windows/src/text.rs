@@ -3888,7 +3888,7 @@ impl Painter<'_> {
     /// one): a font's sub-pixel underline would otherwise blur the two
     /// lines of `double` into one, and dots and waves into a smudge.
     ///
-    /// A solid underline stays at the font's position and breaks where the
+    /// A solid underline sits where the browser puts it and breaks where the
     /// ink of the glyphs drawn over it crosses it, as CoreText and browsers
     /// draw one (`text-decoration-skip-ink: auto`): the descenders of
     /// `g j p q y` stand in a gap instead of running through the line.
@@ -4002,7 +4002,14 @@ impl Painter<'_> {
         if d.underline {
             let top = match style.underline_offset {
                 Some(offset) => baseline + offset.0,
-                None => baseline - font.underline.0,
+                // A thickness of its own moves the browser's position
+                // (`TextDecoration::auto_underline`).
+                None => match style.decoration_thickness {
+                    Some(t) => {
+                        baseline + nsh_core::TextDecoration::auto_underline(font.size, Some(t.0)).0
+                    }
+                    None => baseline - font.underline.0,
+                },
             };
             line(top, font.underline.1, piece.ink.as_ref());
         }

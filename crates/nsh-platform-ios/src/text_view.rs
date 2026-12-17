@@ -133,7 +133,7 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine) {
             if let Some(color) = strike {
                 piece.strike = Some((color, line.origin.y + shift + font.x_height() / 2.0));
             }
-            // Below the baseline: the font's position, or the offset
+            // Below the baseline: the browser's position, or the offset
             // (`line_underlines`).
             if let Some((color, u)) = under.zip(underlines.get(i as usize).copied().flatten()) {
                 piece.under = Some((color, line.origin.y + u.shift - u.below, u));
