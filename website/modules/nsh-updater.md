@@ -80,7 +80,6 @@ interface AppUpdate {
   version: string;
   notes?: string | null;
   url: string;
-  sha256?: string | null;
   canInstall: boolean;
   shell: boolean;
 }
@@ -97,7 +96,6 @@ native shell) is behind.
 | `version` | The new version, semver |
 | `notes` | What changed, as the manifest's `--notes` file says it; with `locale`, its notes in that language (or the nearest shorter tag, `zh-Hant` then `zh` for `zh-Hant-TW`) when it has them, downloading only that file |
 | `url` | Where the user can get it by hand: the archive, or the store page on iOS and Android. Pass it to [`openUrl`](./nsh.md#openurl) when `canInstall` is false |
-| `sha256` | The manifest's expected SHA-256 of the full archive for this platform, in hex. A link without a hash, such as a store page, gives `null` |
 | `canInstall` | Whether `downloadUpdate`, `installAndRestart` and `installOnQuit` work in this run: a packaged desktop app installed where the user can write. False on iOS and Android, and under a directory only the system writes (a system package) |
 | `shell` | Whether only the installed app is behind: this run's [package](#checkforpackage) is already this version or later, so the update brings a newer runtime and native shell, not newer code. Apps that update by package can offer it as a quieter, optional step |
 

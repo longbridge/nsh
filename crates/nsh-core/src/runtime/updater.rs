@@ -228,9 +228,6 @@ pub(crate) struct AppUpdate {
     /// Where the user can get it by hand: the archive, or a store's page on
     /// iOS and Android. For `openUrl` when `canInstall` is false.
     pub(crate) url: String,
-    /// The full archive's SHA-256 from the manifest, in hex, or `null` for
-    /// a link without a hash, such as a store page.
-    pub(crate) sha256: Option<String>,
     /// Whether `downloadUpdate`, `installAndRestart` and `installOnQuit` work
     /// here: a package on the desktop, installed where the user can write.
     /// False on iOS and Android, and under a directory only the system
@@ -814,7 +811,6 @@ mod native {
             version: available.version.clone(),
             notes: available.notes.clone(),
             url: available.url.clone(),
-            sha256: available.sha256.clone(),
             can_install: false,
             shell,
         };
@@ -2362,8 +2358,6 @@ mod native {
             let update = checked(Some("beta")).unwrap().unwrap();
             assert_eq!(update.version, "1.1.0-beta.1");
             assert_eq!(update.url, "https://x.dev/beta/a.tar.gz");
-            let js = crate::element::json_host::to_json(&update).unwrap();
-            assert_eq!(js["sha256"], "ab");
             assert_eq!(
                 *host.0.lock().unwrap(),
                 [
@@ -2378,30 +2372,6 @@ mod native {
             assert!(checked(Some("nightly")).is_err());
             assert!(checked(Some("https://evil.dev/latest.json")).is_err());
             assert!(host.0.lock().unwrap().is_empty());
-        }
-
-        #[test]
-        fn a_store_link_has_no_archive_hash() {
-            let mut host = ScriptedHost::new(b"", []);
-            host.package_config = Channels(Default::default()).config();
-            host.package_manifest = Some(
-                serde_json::to_vec(&serde_json::json!({
-                    "id": "dev.noop.app",
-                    "version": "2.0.0",
-                    "platforms": { (nsh_updater::platform()): { "url": "https://x.dev/store" } },
-                }))
-                .unwrap(),
-            );
-            let sys = System::default().with_updater(Some(Arc::new(host)));
-            let update = tokio::runtime::Builder::new_current_thread()
-                .build()
-                .unwrap()
-                .block_on(check(sys, UpdateCheckOptions::default()))
-                .unwrap()
-                .unwrap();
-            assert!(!update.can_install);
-            let js = crate::element::json_host::to_json(&update).unwrap();
-            assert_eq!(js.get("sha256"), Some(&crate::JsonValue::Null));
         }
 
         #[test]

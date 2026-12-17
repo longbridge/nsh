@@ -64,7 +64,6 @@ interface AppUpdate {
   version: string;
   notes?: string | null;
   url: string;
-  sha256?: string | null;
   canInstall: boolean;
   shell: boolean;
 }
@@ -77,7 +76,6 @@ interface AppUpdate {
 | `version` | 新版本号，semver |
 | `notes` | 更新说明，即清单的 `--notes` 文件内容；传了 `locale` 且清单有该语言（或更短的标签，如 `zh-Hant-TW` 依次找 `zh-Hant`、`zh`）时为该语言的说明，只下载这一个文件 |
 | `url` | 用户手动获取的地址：压缩包，或 iOS、Android 上的商店页面。`canInstall` 为 false 时交给 [`openUrl`](./nsh.md#openurl) |
-| `sha256` | 清单中当前平台完整压缩包的 SHA-256 预期值，采用十六进制表示。商店页面等未提供摘要的链接返回 `null` |
 | `canInstall` | 本次运行中 `downloadUpdate`、`installAndRestart` 和 `installOnQuit` 是否可用：装在用户可写位置的桌面打包应用为 true。iOS、Android 上为 false，装在只有系统可写的目录（系统包）时也为 false |
 | `shell` | 是否只有已安装的应用落后：本次运行的[包](#checkforpackage)已是该版本或更高，更新带来的是更新的运行时和原生外壳，而不是新代码。用包更新的应用可以把它作为更安静的可选步骤提供 |
 

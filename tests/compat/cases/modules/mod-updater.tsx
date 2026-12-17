@@ -42,7 +42,7 @@ function App() {
   const running = runningPackage();
   const shell = shellInfo();
   checkForUpdate({ channel: "beta" }).then(
-    (found) => update.set(found === null ? "null" : `${found.version} ${found.sha256 ?? "no hash"}`),
+    (found) => update.set(found === null ? "null" : found.version),
     () => update.set("rejected"),
   );
   checkForUpdate({ url: "https://updates.example/latest.json" }).then(

@@ -12,8 +12,7 @@ in `crates/nsh-core/src/runtime/updater.rs`, the toolchain's side in `crates/nsh
    a zstd patch per platform from the previous version (`Asset::deltas`, `nsh_updater::delta`).
 3. `checkForUpdate` reads the asset, gets the manifest, checks the signature, the id and that the version is newer.
    With `{ channel }` it reads that channel's manifest instead (`Config::channel`); a name the asset does not declare
-   rejects before any request. `AppUpdate.sha256` carries the selected platform's full archive hash even when
-   `canInstall` is false. It is `null` when the manifest omits the hash, as for a store link.
+   rejects before any request.
 4. `downloadUpdate` streams the asset into `<data dir>/updates/download-<sha256>.part` (resuming an existing partial
    with HTTP `Range`), checks its size and SHA-256, and renames it to `download-<sha256>`. When `Available::delta`
    offers a patch from the running version it goes first: the installed app written as the patch's reference
