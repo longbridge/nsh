@@ -198,6 +198,15 @@ enum Command {
         /// too).
         #[arg(long)]
         filter: Option<String>,
+        /// Run only test files affected by Git changes since BASE (staged,
+        /// unstaged, committed since BASE, and untracked files). Defaults to
+        /// HEAD; if the working tree is clean, falls back to the merge-base
+        /// with origin/main (then main, origin/master, master). Falls back to
+        /// running all tests when shared config, manifests, Rust sources, or
+        /// deleted non-test files change. Put PATH before `--changed` when
+        /// omitting BASE (or pass `--changed=BASE`).
+        #[arg(long, value_name = "BASE", num_args = 0..=1)]
+        changed: Option<Option<String>>,
         /// Build and run in release mode: minify and strip debug info from the
         /// app bundles under test, run the crates' Rust tests with
         /// `cargo test --release`, and build an app with Rust crates' headless
@@ -1563,6 +1572,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             path,
             entry,
             filter,
+            changed,
             release,
             coverage,
             trace,
@@ -1584,6 +1594,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                 &path,
                 &entry,
                 filter,
+                changed,
                 release,
                 coverage,
                 trace,
@@ -2335,6 +2346,36 @@ mod command_tests {
             }
         ));
         assert!(Cli::try_parse_from(["nsh", "dev", "--server-only", "--target", "ios"]).is_err());
+    }
+
+    #[test]
+    fn test_accepts_changed_flag() {
+        let bare = Cli::try_parse_from(["nsh", "test", "--changed"]).unwrap();
+        assert!(matches!(
+            bare.command,
+            Command::Test {
+                changed: Some(None),
+                ..
+            }
+        ));
+        let with_base = Cli::try_parse_from(["nsh", "test", "--changed", "origin/main"]).unwrap();
+        assert!(matches!(
+            with_base.command,
+            Command::Test {
+                changed: Some(Some(ref base)),
+                ..
+            } if base == "origin/main"
+        ));
+        let with_path_and_base =
+            Cli::try_parse_from(["nsh", "test", "examples/gallery", "--changed=HEAD~1"]).unwrap();
+        assert!(matches!(
+            with_path_and_base.command,
+            Command::Test {
+                ref path,
+                changed: Some(Some(ref base)),
+                ..
+            } if path == std::path::Path::new("examples/gallery") && base == "HEAD~1"
+        ));
     }
 
     #[test]
