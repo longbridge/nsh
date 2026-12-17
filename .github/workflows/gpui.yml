@@ -87,7 +87,7 @@ jobs:
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
+          (sudo grep -rl packages.microsoft.com /etc/apt/sources.list.d | xargs -r sudo rm -f) && sudo apt-get update
           sudo apt-get install -y \
             clang libclang-dev build-essential pkg-config \
             libasound2-dev libfontconfig-dev libfreetype-dev libssl-dev \
