@@ -144,12 +144,16 @@ fn presenter(layer: Retained<CALayer>) -> nsh_engine::gpu::Presenter {
     let layer = RenderLayer(layer);
     let trace = std::env::var_os("NSH_GPU_PRESENT_TRACE").is_some();
     Box::new(move |surface| {
-        let contents = surface.map(crate::shader::surface_object);
-        objc2_quartz_core::CATransaction::begin();
-        objc2_quartz_core::CATransaction::setDisableActions(true);
-        // SAFETY: an IOSurface is a valid `contents` object (none clears it).
-        unsafe { layer.get().setContents(contents.as_deref()) };
-        objc2_quartz_core::CATransaction::commit();
+        // The render thread has no pool of its own: what Core Animation
+        // autoreleases goes with each commit.
+        objc2::rc::autoreleasepool(|_| {
+            let contents = surface.map(crate::shader::surface_object);
+            objc2_quartz_core::CATransaction::begin();
+            objc2_quartz_core::CATransaction::setDisableActions(true);
+            // SAFETY: an IOSurface is a valid `contents` object (none clears it).
+            unsafe { layer.get().setContents(contents.as_deref()) };
+            objc2_quartz_core::CATransaction::commit();
+        });
         if trace {
             let now = objc2_quartz_core::CACurrentMediaTime();
             let (target, main_done) = crate::surface::last_target();
