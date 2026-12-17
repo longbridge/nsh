@@ -1,4 +1,3 @@
-
 use std::{cell::Cell, rc::Rc};
 
 use serde_json::json;
@@ -3231,6 +3230,67 @@ fn typed_header_styles_reach_the_screens_config() {
     });
     let dark = config(&c.commit().unwrap()).expect("restyled");
     assert_eq!(dark.background_color, Some(crate::Color(0x000000ff)));
+}
+
+/// A screen whose `header_style` is typed while `TYPED` is set.
+#[derive(Default)]
+struct TypedHeaderPage;
+
+#[derive(Clone, PartialEq, Props)]
+struct TypedHeaderPageProps {}
+
+thread_local! {
+    static TYPED: Cell<Option<Signal<bool>>> = const { Cell::new(None) };
+}
+
+impl Component for TypedHeaderPage {
+    type Props = TypedHeaderPageProps;
+    type Event = NoEvent;
+
+    // The core's own stack and screen: `nsh_base`'s wrap them.
+    #[allow(deprecated)]
+    fn view(_: TypedHeaderPageProps, _: Scope<NoEvent>) -> impl IntoElement {
+        let typed = signal(true);
+        TYPED.with(|s| s.set(Some(typed)));
+        stack().flex_1().child(
+            screen()
+                .title("Page")
+                .header_style(move || {
+                    if typed.get() {
+                        crate::element::Style::from(
+                            crate::element::StyleRefinement::default().bg(rgb(0x00ff00)),
+                        )
+                    } else {
+                        crate::element::Style::default()
+                    }
+                })
+                .child(view().flex_1()),
+        )
+    }
+}
+
+/// A `header_style` that stops carrying typed styles takes their colors
+/// off the header: the class list they made is no longer set.
+#[test]
+fn a_header_style_without_typed_styles_clears_the_headers_typed_colors() {
+    let mut c = core();
+    c.mount_root(&Root::new::<TypedHeaderPage>(|| TypedHeaderPageProps {}));
+    let config = |batch: &MountBatch| {
+        batch.items.iter().find_map(|i| match i {
+            MountItem::ScreenConfig { config, .. } => Some((**config).clone()),
+            _ => None,
+        })
+    };
+    let first = config(&c.commit().unwrap()).expect("a screen");
+    assert_eq!(first.background_color, Some(crate::Color(0x00ff00ff)));
+    let typed = TYPED.with(Cell::get).expect("mounted");
+    {
+        let _entered = c.components.runtime.enter();
+        typed.set(false);
+    }
+    let batch = c.commit().expect("the header's colors went");
+    let plain = config(&batch).expect("updated");
+    assert_eq!(plain.background_color, None);
 }
 
 /// A screen whose header hairline follows `SHADOW`.
