@@ -579,6 +579,8 @@ updates the app in place, logs appear in the `nsh dev` terminal, and errors show
   the hosting view controller must forward them, as in the example above.
 - **Orientations.** A page's `supportedOrientations` changes what `NshAppView.supportedInterfaceOrientations` returns;
   the hosting view controller forwards it, as in the example above, and the screen turns as its controllers allow.
+  An app whose screens are not pages calls `nsh_platform_ios::set_supported_orientations(&[Orientation::Landscape], &view)`
+  (main thread, any view of the window; an empty list gives them back); pages that set `supportedOrientations` use the same state, and the last to speak stands.
 - **Safe area.** Apps use `safe_area()` in Rust, and `env(safe-area-inset-*)` in padding or
   `safeAreaInsets()` from [`nsh`](../modules/nsh.md#safe-area-and-keyboard) in TSX, as usual. An `NshAppView` placed below your own header gets the insets that apply to it, not the window's.
 - **Mac Catalyst.** The same framework works in Catalyst apps.

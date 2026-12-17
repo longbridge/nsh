@@ -377,6 +377,34 @@ pub(crate) fn orientation_mask(bits: u8) -> UIInterfaceOrientationMask {
     mask
 }
 
+/// The [`nsh_core::ModalConfig`] bits of `orientations`: the form
+/// [`set_orientations`] takes.
+fn orientation_bits(orientations: &[nsh_core::element::Orientation]) -> u8 {
+    use nsh_core::{ModalConfig as M, element::Orientation as O};
+    orientations.iter().fold(0, |bits, o| {
+        bits | match o {
+            O::Portrait => M::PORTRAIT,
+            O::PortraitUpsideDown => M::PORTRAIT_UPSIDE_DOWN,
+            O::Landscape => M::LANDSCAPE_LEFT | M::LANDSCAPE_RIGHT,
+            O::LandscapeLeft => M::LANDSCAPE_LEFT,
+            O::LandscapeRight => M::LANDSCAPE_RIGHT,
+        }
+    })
+}
+
+/// Holds the screen to `orientations` while an app's own screen needs it, as a
+/// navigation page's `supportedOrientations` does for the page shown: the
+/// window's controllers are asked again and the screen turns to one of them
+/// if it is not in one. An empty list gives the orientations back to the
+/// app's. `view` is any view of the window.
+///
+/// For an app whose screens are not navigation pages. Pages that set
+/// `supportedOrientations` decide through the same state: whichever of the
+/// two spoke last stands until the other speaks again.
+pub fn set_supported_orientations(orientations: &[nsh_core::element::Orientation], view: &UIView) {
+    set_orientations(orientation_bits(orientations), view);
+}
+
 /// The orientations the page shown asked for, for view controllers'
 /// `supportedInterfaceOrientations` (`None`: the controller's own).
 pub(crate) fn page_orientations() -> Option<UIInterfaceOrientationMask> {
@@ -1432,7 +1460,28 @@ pub(crate) fn accessibility_focus(view: &UIView) {
 mod tests {
     use nsh_core::element::AdaptiveColor;
 
-    use super::{alert_tint, alert_tint_color, observe_memory};
+    use super::{alert_tint, alert_tint_color, observe_memory, orientation_bits};
+
+    /// The orientations an app asks for become the bits a page's
+    /// `supportedOrientations` carries, and none is the app's own.
+    #[test]
+    fn orientations_become_the_bits_a_page_carries() {
+        use nsh_core::{ModalConfig as M, element::Orientation as O};
+
+        assert_eq!(orientation_bits(&[]), 0);
+        assert_eq!(
+            orientation_bits(&[O::Landscape]),
+            M::LANDSCAPE_LEFT | M::LANDSCAPE_RIGHT
+        );
+        assert_eq!(
+            orientation_bits(&[O::Portrait, O::LandscapeLeft, O::Landscape]),
+            M::PORTRAIT | M::LANDSCAPE_LEFT | M::LANDSCAPE_RIGHT
+        );
+        assert_eq!(
+            orientation_bits(&[O::PortraitUpsideDown, O::LandscapeRight]),
+            M::PORTRAIT_UPSIDE_DOWN | M::LANDSCAPE_RIGHT
+        );
+    }
 
     /// A surface's alert tint comes from its own tokens alone (each
     /// `Mounter` keeps its own): a themed surface tints with its `primary`,
