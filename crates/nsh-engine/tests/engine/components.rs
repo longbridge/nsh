@@ -475,6 +475,43 @@ fn a_components_event_handler_runs_in_one_batch() {
     );
 }
 
+const THROWING_PICK: &str = r#"import { mount } from "nsh";
+import { Pick } from "test/ui";
+
+mount(() => <Pick value={1} onChange={() => { throw new Error("pick-threw-6525"); }} />);
+"#;
+
+/// What a Rust component's event handler throws is reported as the app's
+/// uncaught exception, with its message.
+#[test]
+fn a_components_event_handler_error_is_reported() {
+    crate::logs::capture();
+    let (engine, rx) = start(THROWING_PICK);
+    let first = until(&rx, |b| shows(b, "pick 1"));
+    let pick = first
+        .iter()
+        .flat_map(|b| &b.items)
+        .find_map(|i| match i {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("the pick");
+    engine
+        .control()
+        .dispatch_event(pick, EventKind::Press, EventPayload::None);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while crate::logs::lines_containing("pick-threw-6525").is_empty()
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let logged = crate::logs::lines_containing("pick-threw-6525");
+    assert!(
+        logged.iter().any(|l| l.contains("uncaught exception")),
+        "{logged:?}"
+    );
+}
+
 const LAZY_SHEET: &str = r#"import { mount, signal, untracked, Text } from "nsh";
 import { Sheet } from "test/ui";
 
