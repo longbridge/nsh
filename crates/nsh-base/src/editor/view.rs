@@ -1659,7 +1659,7 @@ fn carets(ed: Ed) -> impl IntoElement {
 /// the platforms scroll a focused field into view, which the editor does
 /// itself for its caret, and would scroll the text from under it.
 fn sink(ed: Ed) -> impl IntoElement {
-    // Where the primary caret is, and its row's height.
+    // The sink in the viewport, its height and its origin in the rows' box.
     let at = {
         let ed = ed.clone();
         computed(move || {
@@ -1669,13 +1669,13 @@ fn sink(ed: Ed) -> impl IntoElement {
                 let st = ed.st.borrow();
                 st.caret_box(st.primary_head())
             };
-            let at = ed.in_editor(caret);
+            let anchor = ed.in_editor(caret);
             let size = ed.viewport.get();
             let at = Point::new(
-                at.x.min(size.width - px(1.0)).max(px(0.0)),
-                at.y.min(size.height - height).max(px(0.0)),
+                anchor.x.min(size.width - px(1.0)).max(px(0.0)),
+                anchor.y.min(size.height - height).max(px(0.0)),
             );
-            (at, height)
+            (at, height, caret + (at - anchor))
         })
     };
     let document_text = {
@@ -1700,16 +1700,20 @@ fn sink(ed: Ed) -> impl IntoElement {
             )
         })
     };
+    // While the sink follows the caret, scrolling within a row leaves
+    // their relative positions unchanged. Only clamping shifts the origin.
+    let sink_origin = computed(move || at.get().2);
     let selection_accessibility = {
         let ed = ed.clone();
         computed(move || {
             ed.text_rev.get();
             ed.sel_rev.get();
             let rows = accessible_rows.get();
+            let origin = sink_origin.get();
             let st = ed.st.borrow();
             (
                 super::hooks::selection_utf16(&st),
-                accessible_selection_rects(&st, rows),
+                accessible_selection_rects(&st, rows, origin),
             )
         })
     };
@@ -1790,26 +1794,21 @@ fn sink(ed: Ed) -> impl IntoElement {
         .on_blur(move || blur.focus_changed(false))
 }
 
-/// Where the primary selection is drawn, relative to the sink at the
-/// primary caret: the caret's rect for an empty selection, else one rect
-/// per visible display row it covers. A selection outside `rows` has none.
+/// Selection boxes relative to the keyboard sink, one per visible row,
+/// or a zero-width caret for an empty selection.
 fn accessible_selection_rects(
     st: &super::state::State,
     rows: std::ops::Range<usize>,
+    origin: Point<Points>,
 ) -> Arc<[Bounds<Points>]> {
     let selection = st.selections.primary();
     if selection.is_empty() {
-        let (_, height) = st.caret_box(st.primary_head());
-        return Arc::from([Bounds::new(Point::default(), Size::new(px(0.0), height))]);
+        let (caret, height) = st.caret_box(st.primary_head());
+        return Arc::from([Bounds::new(caret - origin, Size::new(px(0.0), height))]);
     }
     let mut rects = st.range_rects(selection.range(), rows, true);
-    if rects.is_empty() {
-        return Arc::from(rects);
-    }
-    let (caret, _) = st.caret_box(st.primary_head());
     for rect in &mut rects {
-        rect.origin.x -= caret.x;
-        rect.origin.y -= caret.y;
+        rect.origin -= origin;
     }
     Arc::from(rects)
 }
@@ -1947,22 +1946,31 @@ mod tests {
         assert_eq!(rows, 0..20);
 
         st.selections = Selections::single(Selection::new(0, st.buffer.len()));
-        assert_eq!(accessible_selection_rects(&st, rows.clone()).len(), 20);
+        let sink = Point::new(px(0.0), px(380.0));
+        let rects = accessible_selection_rects(&st, rows.clone(), sink);
+        assert_eq!(rects.len(), 20);
+        assert_eq!(rects[0].origin.y, -sink.y);
+        assert_eq!(rects[19].origin.y, px(0.0));
 
         // A collapsed caret is always one rect.
         st.selections = Selections::single(Selection::caret(st.buffer.line_start(10)));
-        assert_eq!(accessible_selection_rects(&st, rows.clone()).len(), 1);
+        let caret = accessible_selection_rects(&st, rows.clone(), sink);
+        assert_eq!(caret.len(), 1);
+        assert_eq!(caret[0].origin.y, px(-180.0));
 
         // A selection outside the rows in view has no rects.
         let start = st.buffer.line_start(4_000);
         let end = st.buffer.line_end(4_000);
         st.selections = Selections::single(Selection::new(start, end));
-        assert!(accessible_selection_rects(&st, rows).is_empty());
+        assert!(accessible_selection_rects(&st, rows, Point::default()).is_empty());
 
         // Before layout (no viewport height), clipping still bounds the work.
         let rows = rows_in_view(&st, px(0.0), px(0.0), px(0.0));
         assert_eq!(rows, 0..1);
         st.selections = Selections::single(Selection::new(0, st.buffer.len()));
-        assert_eq!(accessible_selection_rects(&st, rows).len(), 1);
+        assert_eq!(
+            accessible_selection_rects(&st, rows, Point::default()).len(),
+            1
+        );
     }
 }
