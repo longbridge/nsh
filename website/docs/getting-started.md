@@ -141,9 +141,9 @@ function TapButton(props: { onPress: () => void }) {
     <View
       onPress={props.onPress}
       role="button"
-      class="rounded-(--radius) bg-primary px-5 py-3 active:bg-primary/90"
+      class="rounded-(--radius) bg-blue-600 px-5 py-3 active:bg-blue-700"
     >
-      <Text class="text-lg text-primary-foreground">Add one</Text>
+      <Text class="text-lg text-white">Tap</Text>
     </View>
   );
 }
@@ -157,20 +157,16 @@ fn tap_button(on_press: impl Fn() + 'static) -> impl IntoElement {
         .px_5()
         .py_3()
         .rounded(px(10.0))
-        .bg(move || theme().primary)
+        .bg(rgb(0x2563eb))
         .active(|s| s.opacity(0.6))
         .on_press(on_press)
-        .child(
-            text("Add one")
-                .text_size(px(17.0))
-                .text_color(move || theme().primary_foreground),
-        )
+        .child(text("Tap").text_size(px(17.0)).text_color(white()))
 }
 
 // Inside App: .child(tap_button(move || count.update(|value| *value += 1)))
 ```
 
-Save the file. Tap the button a few times, then change the label or color inside `TapButton` and save again: in TSX, `TapButton` updates in place while `count` in `App` keeps its value. Build and runtime errors appear both in the terminal and as a dismissible overlay ([Dev server and debugging](./dev-server-and-debugging.md)).
+Save the file. Tap the button a few times, then change the button color inside `TapButton` (for example `bg-blue-600` to `bg-emerald-600`) and save again: in TSX, `TapButton` updates in place while `count` in `App` keeps its value. Build and runtime errors appear both in the terminal and as a dismissible overlay ([Dev server and debugging](./dev-server-and-debugging.md)).
 
 ## Run tests
 

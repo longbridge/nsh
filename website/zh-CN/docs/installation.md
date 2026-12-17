@@ -43,7 +43,9 @@ mise use nsh
 nsh --version
 ```
 
-安装脚本会将文件放入 `~/.nsh` 并软链 `~/.local/bin/nsh`（Windows 安装到 `%LOCALAPPDATA%\nsh\bin`，请新开终端生效）。设置 `NSH_VERSION=v0.10.0` 可固定版本，设置 `NSH_INSTALL_DIR` 可指定目录。独立嵌入 SDK 在每次发布中单独提供：`nsh-embed-ios.zip` 与 `nsh-embed-android.zip`（[嵌入现有应用](./embedding.md)）。
+安装脚本会将文件放入 `~/.nsh` 并软链 `~/.local/bin/nsh`（Windows 安装到 `%LOCALAPPDATA%\nsh\bin`，请新开终端生效）。设置 `NSH_VERSION=v0.10.0` 可固定版本，设置 `NSH_INSTALL_DIR` 可指定目录。
+
+如需手动安装或编写脚本，每次发布均提供不含版本号的压缩包（`nsh-macos-arm64.tar.gz`、`nsh-macos-x86_64.tar.gz`、`nsh-linux-x86_64.tar.gz`、`nsh-linux-arm64.tar.gz`、`nsh-windows-x86_64.zip`、`nsh-windows-arm64.zip`，均附带 `.sha256` 校验文件），固定下载地址为 `https://github.com/longbridge/nsh/releases/latest/download/<archive>`。独立嵌入 SDK 单独提供：`nsh-embed-ios.zip` 与 `nsh-embed-android.zip`（[嵌入现有应用](./embedding.md)）。
 
 > [!NOTE]
 > Linux 运行时需要 glibc 2.39 与 GTK 4.14+（Ubuntu 24.04 及以上）。Homebrew 仅提供 Apple silicon macOS 与 x86_64 Linux 构建，其他架构请使用安装脚本。如果在 macOS 上通过浏览器直接下载压缩包，需执行 `xattr -dr com.apple.quarantine <dir>` 解除隔离（使用安装脚本、Homebrew 或 mise 无此问题）。
@@ -183,7 +185,7 @@ $env:NSH_VERSION = 'nightly'; irm https://nsh.dev/install.ps1 | iex
 
 | 输入参数 | 默认值 | 说明 |
 |---|---|---|
-| `version` | `stable` | `stable`、`nightly`、部分版本（`0.10`）或精确标签（`v0.10.0`） |
+| `version` | `stable` | `stable`、`nightly`、部分版本（`0.10`）或精确标签（`v0.10.0`）；使用 `native-shell/setup-nsh@nightly` 会直接选择 `nightly`，无需指定 `version` |
 | `components` | 空 | 预安装的[组件](#组件)，用逗号或空格分隔 |
 | `cache` | `true` | 缓存发行版与已安装组件 |
 | `token` | `github.token` | 解析部分版本号使用的 GitHub Token |
@@ -198,7 +200,7 @@ $env:NSH_VERSION = 'nightly'; irm https://nsh.dev/install.ps1 | iex
 curl -fsSL https://nsh.dev/install.sh | sh -s -- --source
 ```
 
-参与 NSH 本身开发可在仓库根目录运行 `cargo build -p nsh-cli` 得到 `./target/debug/nsh`；各平台运行时及 `cargo xtask dist` 命令见 [docs/dev/commands.md](../../../docs/dev/commands.md)。
+脚本会将源码保留在 `~/.nsh/source`，构建 CLI 并软链到 `~/.local/bin`，再次运行即可更新。参与 NSH 本身开发可在仓库根目录运行 `cargo build -p nsh-cli` 得到 `./target/debug/nsh`；各平台运行时及 `cargo xtask dist` 命令见 [docs/dev/commands.md](../../../docs/dev/commands.md)。
 
 ## 各平台可用的命令
 

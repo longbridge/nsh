@@ -141,9 +141,9 @@ function TapButton(props: { onPress: () => void }) {
     <View
       onPress={props.onPress}
       role="button"
-      class="rounded-(--radius) bg-primary px-5 py-3 active:bg-primary/90"
+      class="rounded-(--radius) bg-blue-600 px-5 py-3 active:bg-blue-700"
     >
-      <Text class="text-lg text-primary-foreground">Add one</Text>
+      <Text class="text-lg text-white">Tap</Text>
     </View>
   );
 }
@@ -157,20 +157,16 @@ fn tap_button(on_press: impl Fn() + 'static) -> impl IntoElement {
         .px_5()
         .py_3()
         .rounded(px(10.0))
-        .bg(move || theme().primary)
+        .bg(rgb(0x2563eb))
         .active(|s| s.opacity(0.6))
         .on_press(on_press)
-        .child(
-            text("Add one")
-                .text_size(px(17.0))
-                .text_color(move || theme().primary_foreground),
-        )
+        .child(text("Tap").text_size(px(17.0)).text_color(white()))
 }
 
 // 在 App 中使用：.child(tap_button(move || count.update(|value| *value += 1)))
 ```
 
-保存文件后点几次按钮，再修改 `TapButton` 里的文案或颜色并保存：TSX 会就地更新 `TapButton`，同时保留 `App` 中的 `count` 状态。构建与运行期错误会同步显示在终端和浮层提示中（[开发服务器与调试](./dev-server-and-debugging.md)）。
+保存文件后点几次按钮，再修改 `TapButton` 的按钮颜色（例如将 `bg-blue-600` 改为 `bg-emerald-600`）并保存：TSX 会就地更新 `TapButton`，同时保留 `App` 中的 `count` 状态。构建与运行期错误会同步显示在终端和浮层提示中（[开发服务器与调试](./dev-server-and-debugging.md)）。
 
 ## 运行测试
 

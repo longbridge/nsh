@@ -43,7 +43,9 @@ Verify the install in a terminal:
 nsh --version
 ```
 
-The install script places files in `~/.nsh` and symlinks `~/.local/bin/nsh` (`%LOCALAPPDATA%\nsh\bin` on Windows — open a new terminal afterwards). Set `NSH_VERSION=v0.10.0` to pin a release or `NSH_INSTALL_DIR` to pick another directory. Standalone embedding SDKs ship separately in each release as `nsh-embed-ios.zip` and `nsh-embed-android.zip` ([Embedding](./embedding.md)).
+The install script places files in `~/.nsh` and symlinks `~/.local/bin/nsh` (`%LOCALAPPDATA%\nsh\bin` on Windows — open a new terminal afterwards). Set `NSH_VERSION=v0.10.0` to pin a release or `NSH_INSTALL_DIR` to pick another directory.
+
+For manual installs or scripts, each release publishes versionless archives (`nsh-macos-arm64.tar.gz`, `nsh-macos-x86_64.tar.gz`, `nsh-linux-x86_64.tar.gz`, `nsh-linux-arm64.tar.gz`, `nsh-windows-x86_64.zip`, `nsh-windows-arm64.zip`, each with a `.sha256`) at `https://github.com/longbridge/nsh/releases/latest/download/<archive>`. Standalone embedding SDKs ship separately as `nsh-embed-ios.zip` and `nsh-embed-android.zip` ([Embedding](./embedding.md)).
 
 > [!NOTE]
 > The Linux runtime requires glibc 2.39 and GTK 4.14+ (Ubuntu 24.04 or newer). Homebrew provides Apple silicon macOS and x86_64 Linux builds; use the install script on other architectures. If you download a macOS archive in a browser, clear quarantine with `xattr -dr com.apple.quarantine <dir>` (the install script, Homebrew and mise avoid quarantine).
@@ -183,7 +185,7 @@ Use [native-shell/setup-nsh](https://github.com/native-shell/setup-nsh) to insta
 
 | Input | Default | Description |
 |---|---|---|
-| `version` | `stable` | `stable`, `nightly`, partial (`0.10`), or exact tag (`v0.10.0`) |
+| `version` | `stable` | `stable`, `nightly`, partial (`0.10`), or exact tag (`v0.10.0`); `native-shell/setup-nsh@nightly` selects `nightly` without setting `version` |
 | `components` | empty | Comma- or space-separated [components](#components) to preinstall |
 | `cache` | `true` | Cache the distribution and components |
 | `token` | `github.token` | Token used to resolve partial versions |
@@ -198,7 +200,7 @@ Install from `main` with Git, Rust and the [platform tools](#platform-tools):
 curl -fsSL https://nsh.dev/install.sh | sh -s -- --source
 ```
 
-Contributors working on NSH itself can build `./target/debug/nsh` with `cargo build -p nsh-cli`; see [docs/dev/commands.md](../../docs/dev/commands.md) for building native runtimes and `cargo xtask dist`.
+It keeps the checkout in `~/.nsh/source`, builds the CLI and links it into `~/.local/bin`; run it again to update. Contributors working on NSH itself can build `./target/debug/nsh` with `cargo build -p nsh-cli`; see [docs/dev/commands.md](../../docs/dev/commands.md) for building native runtimes and `cargo xtask dist`.
 
 ## What works where
 
