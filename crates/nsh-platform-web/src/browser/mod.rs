@@ -60,9 +60,8 @@ struct Runtime {
     registries: RefCell<Vec<nsh_core::element::Registry>>,
     tokens: RefCell<Option<std::sync::Arc<nsh_core::element::Tokens>>>,
     theme: RefCell<Option<nsh_core::element::ThemeTokens>>,
-    /// The theme file the app was built with (`setup`), which
-    /// `setTheme(null)` gives back.
-    built_theme: RefCell<Option<String>>,
+    /// The theme file the app was built with and its current replacement.
+    theme_files: RefCell<nsh_core::js::ThemeFiles>,
     host: RefCell<Option<Rc<dyn nsh_core::host_channel::HostBridge>>>,
     wake: RefCell<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
     fonts: RefCell<Vec<String>>,
@@ -88,7 +87,7 @@ impl Default for Runtime {
             registries: RefCell::default(),
             tokens: RefCell::default(),
             theme: RefCell::default(),
-            built_theme: RefCell::default(),
+            theme_files: RefCell::default(),
             host: RefCell::default(),
             wake: RefCell::default(),
             fonts: RefCell::default(),
@@ -217,38 +216,40 @@ impl Runtime {
                 if let Some(tokens) = tokens {
                     *self.tokens.borrow_mut() = Some(std::sync::Arc::new(tokens));
                 }
-                *self.built_theme.borrow_mut() = Some(json);
+                self.theme_files.borrow_mut().load(json);
                 Ok(Value(0))
             }
-            // `setTheme(theme)`, as nsh-js's (`env.rs`): the theme read whole
-            // or a `TypeError` naming what is not; `null`, the one the app
-            // was built with. The page reads `token()` from here at once.
-            406 => {
+            // As in nsh-js's `env.rs`, update the source only after the
+            // combined theme was accepted. A token read sees it at once.
+            406 | 411 => {
                 use nsh_core::element::JsError;
+                let patch = op == 411;
                 let value = args.index(0)?;
-                let theme = self.theme.borrow();
-                let (json, tokens) = if value.is_nullish() {
-                    let built = self.built_theme.borrow().clone();
-                    let json = built.unwrap_or_else(|| r#"{"cssVars":{}}"#.to_owned());
-                    let tokens = theme.as_ref().and_then(|t| t.of(&json));
-                    (json, tokens)
+                let nullish = value.is_nullish();
+                let value = if nullish {
+                    None
                 } else if value.is_object() {
-                    let json = protocol::to_json(&compat::Value::new(value))?.to_string();
-                    match theme.as_ref().and_then(|t| t.checked(&json)) {
-                        Some(Err(what)) => {
-                            return Err(self.throw(JsError::Type(format!("setTheme: {what}"))));
-                        }
-                        Some(Ok(tokens)) => (json, Some(tokens)),
-                        None => (json, None),
-                    }
+                    Some(protocol::to_json(&compat::Value::new(value))?)
                 } else {
-                    let message = "setTheme: expected a theme ({ cssVars }) or null";
+                    let message = if patch {
+                        "patchTheme: expected a theme ({ cssVars })"
+                    } else {
+                        "setTheme: expected a theme ({ cssVars }) or null"
+                    };
                     return Err(self.throw(JsError::Type(message.into())));
                 };
+                let prepared =
+                    self.theme_files
+                        .borrow()
+                        .prepare(self.theme.borrow().as_ref(), value, patch);
+                let (json, tokens) = prepared.map_err(|what| self.throw(JsError::Type(what)))?;
                 self.bindings.ops.borrow_mut().push(nsh_core::Op::SetProp {
                     id: nsh_core::ROOT_ID,
-                    prop: nsh_core::Prop::UiTheme(json.into()),
+                    prop: nsh_core::Prop::UiTheme(json.as_str().into()),
                 });
+                self.theme_files
+                    .borrow_mut()
+                    .applied((!nullish).then_some(json));
                 if let Some(tokens) = tokens {
                     *self.tokens.borrow_mut() = Some(std::sync::Arc::new(tokens));
                 }

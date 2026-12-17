@@ -7,7 +7,7 @@
 // a derived theme's `calc()`, `var()` and `clamp()` resolve;
 // a theme with a value NSH cannot read throws a `TypeError` and the theme
 // in force stays; `null` gives nsh.json's back. Its script checks each.
-import { Text, View, cleanup, setColorScheme, setTheme, signal, token } from "nsh";
+import { Text, View, cleanup, patchTheme, setColorScheme, setTheme, signal, token } from "nsh";
 import { NavPage, NavStack, createNavStack } from "nsh/base";
 
 const pages = createNavStack<string>(["page"]);
@@ -108,6 +108,15 @@ function BaseSetTheme() {
         }}
       >
         <Text>Set a derived theme</Text>
+      </View>
+      <View
+        testID="patch"
+        onPress={() => {
+          patchTheme({ cssVars: { light: { up: "#db2777" } } });
+          result.set(`patch ${token("up")} ${token("radius-card")}`);
+        }}
+      >
+        <Text>Patch the light color</Text>
       </View>
       <View
         testID="built"

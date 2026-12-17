@@ -6,7 +6,7 @@ order: 2
 
 # nsh
 
-`nsh` 是核心模块：响应式 API（signal、computed、effect、context）、`mount`、`token`、`setTheme`、宿主元素 `View`、`Text`、`Scroll` 和 `Overlay`，[可选择的视图](#selectable-views)、[安全区域与键盘](#safe-area-and-keyboard)，[动画](#animation)、[设备与环境](#device)、[`PanResponder`](#panresponder)、[剪贴板](#clipboard)、[照片选择器](#picker)、[声音](#sound)、[媒体会话](#mediasession)、[存储](#storage)、[宿主通道](#host)、[键盘快捷键](#keymap)、[原生组件与模块](#nativecomponent-and-nativemodule)、[GPU 视图](#gpuview)、[无障碍](#accessibility)，以及元素、样式和事件的 TypeScript 类型。响应式图本身以 Rust 原生运行；读取一个 signal 是一次对运行时的调用，只需几纳秒，只有你自己写的闭包会在 JavaScript 解释器中执行。
+`nsh` 是核心模块：响应式 API（signal、computed、effect、context）、`mount`、`token`、`setTheme`、`patchTheme`、宿主元素 `View`、`Text`、`Scroll` 和 `Overlay`，[可选择的视图](#selectable-views)、[安全区域与键盘](#safe-area-and-keyboard)，[动画](#animation)、[设备与环境](#device)、[`PanResponder`](#panresponder)、[剪贴板](#clipboard)、[照片选择器](#picker)、[声音](#sound)、[媒体会话](#mediasession)、[存储](#storage)、[宿主通道](#host)、[键盘快捷键](#keymap)、[原生组件与模块](#nativecomponent-and-nativemodule)、[GPU 视图](#gpuview)、[无障碍](#accessibility)，以及元素、样式和事件的 TypeScript 类型。响应式图本身以 Rust 原生运行；读取一个 signal 是一次对运行时的调用，只需几纳秒，只有你自己写的闭包会在 JavaScript 解释器中执行。
 
 ```ts
 import { batch, cleanup, computed, context, effect, ErrorBoundary, linkedSignal, Loading, mount, Overlay, Scroll, signal, split, Text, token, untracked, View } from "nsh";
@@ -349,22 +349,31 @@ interface SyntaxStyle {
 主题要整个读得懂：有值读不懂时（NSH 不认识的颜色，如 `#zz`、`lab()` 或 `rgb(255 0 0)garbage`；
 指不到颜色或数值的 `var()`；无法解析的 `calc()`；或一种外观下是颜色、另一种外观下却不是颜色的值），
 `setTheme` 抛出 `TypeError`，逐一列出这些值，正在显示的主题保持不变。阴影这类不属于任何令牌类型的值会被略过，和 `nsh.json`
-的主题一样。新主题请从应用自己的主题出发，只改不同的部分，这样类名引用的令牌都还有值（`up` 在 `nsh.json` 的主题里时的 `bg-up`）。
-Rust：对 `nsh_base::Theme` 调用 `set_tokens(theme.into())`（[主题 token](../docs/tailwind.md#主题-token)）。
+的主题一样。要保留当前主题中的其他令牌，可用 [`patchTheme`](#patchtheme)。
+Rust 应用对 `nsh_base::Theme` 调用 `set_tokens(theme.into())`（[主题 token](../docs/tailwind.md#主题-token)）。
+
+## patchTheme
+
+```ts
+function patchTheme(patch: Theme): void;
+```
+
+局部更新当前主题中的令牌，保留之前通过 `setTheme` 或 `patchTheme` 做的修改。参数[格式与 `setTheme` 相同](#settheme)。
+`cssVars` 的 `theme`、`light`、`dark` 各自保留本次未指定的定义。例如，如果没有单独定义 `dark.primary`，
+更新 `light.primary` 时深色外观也会跟着变。如果已经定义了 `dark.primary`，它的值会保留。
 
 ```tsx
-import { setTheme } from "nsh";
-import theme from "./theme.json"; // nsh.json 的 `"theme"` 指向的文件
+import { patchTheme, setTheme } from "nsh";
 
-// 应用的主题，换一个 primary 颜色。
-function brand(color: string) {
-  const { light, dark } = theme.cssVars;
-  setTheme({ cssVars: { ...theme.cssVars, light: { ...light, primary: color }, dark: { ...dark, primary: color } } });
-}
+// 保留应用的字体、圆角和其他颜色。
+patchTheme({ cssVars: { light: { primary: "#be123c" }, dark: { primary: "#fda4af" } } });
+patchTheme({ cssVars: { theme: { ring: "var(--primary)" } } });
 
-brand("#e11d48");
-setTheme(null); // 恢复应用的主题
+setTheme(null); // 恢复应用构建时的主题。
 ```
+
+NSH 根据合并后的主题解析 `var()` 和 `calc()`。`token()` 立即读到结果，嵌入方应用的覆盖仍然优先。
+要保留令牌的值，请省略该令牌。传入 `null`、未知的分区名或无法读取的令牌值会抛出 `TypeError`，当前主题保持不变。
 
 ## setSnapToWindowMargin
 

@@ -6,7 +6,7 @@ order: 2
 
 # nsh
 
-`nsh` is the core module: the reactive API (signals, computed values, effects, context), `mount`, `token`, `setTheme`, the host elements `View`, `Text`, `Scroll` and `Overlay`, [selectable views](#selectable-views), [the safe area and the keyboard](#safe-area-and-keyboard), [animation](#animation), [the device and its environment](#device), [`PanResponder`](#panresponder), the [clipboard](#clipboard), the [photo picker](#picker), [sound](#sound), the [media session](#mediasession), [storage](#storage), the [host channel](#host), [keyboard shortcuts](#keymap), [native components and modules](#nativecomponent-and-nativemodule), [GPU views](#gpuview), [accessibility](#accessibility), and the TypeScript types of elements, styles and events. The reactive graph itself runs natively in Rust; reading a signal is a call into the runtime that costs a few nanoseconds, and only your own closures run in the JavaScript interpreter.
+`nsh` is the core module: the reactive API (signals, computed values, effects, context), `mount`, `token`, `setTheme`, `patchTheme`, the host elements `View`, `Text`, `Scroll` and `Overlay`, [selectable views](#selectable-views), [the safe area and the keyboard](#safe-area-and-keyboard), [animation](#animation), [the device and its environment](#device), [`PanResponder`](#panresponder), the [clipboard](#clipboard), the [photo picker](#picker), [sound](#sound), the [media session](#mediasession), [storage](#storage), the [host channel](#host), [keyboard shortcuts](#keymap), [native components and modules](#nativecomponent-and-nativemodule), [GPU views](#gpuview), [accessibility](#accessibility), and the TypeScript types of elements, styles and events. The reactive graph itself runs natively in Rust; reading a signal is a call into the runtime that costs a few nanoseconds, and only your own closures run in the JavaScript interpreter.
 
 ```ts
 import { batch, cleanup, computed, context, effect, ErrorBoundary, linkedSignal, Loading, mount, Overlay, Scroll, signal, split, Text, token, untracked, View } from "nsh";
@@ -353,23 +353,33 @@ The theme is read whole: when a value cannot be read (a color NSH does not know,
 `rgb(255 0 0)garbage`, a `var()`
 that names no color or number, an unreadable `calc()`, or a value that is no color in one appearance where the other's is), `setTheme` throws a
 `TypeError` that names each one, and the theme shown stays. Values of no kind a token has, such as shadows, are left
-out as they are from `nsh.json`'s. Build the new theme from the app's own, so the tokens its classes name keep a value
-(`bg-up` when `up` is in `nsh.json`'s theme), and change what differs. Rust: `set_tokens(theme.into())` of an
-`nsh_base::Theme` ([Theme tokens](../docs/tailwind.md#theme-tokens)).
+out as they are from `nsh.json`'s. Use [`patchTheme`](#patchtheme) to keep the rest of the current theme.
+A Rust app calls `set_tokens(theme.into())` with an `nsh_base::Theme` ([Theme tokens](../docs/tailwind.md#theme-tokens)).
+
+## patchTheme
+
+```ts
+function patchTheme(patch: Theme): void;
+```
+
+Updates the named tokens in the current theme, including any earlier changes from `setTheme` or `patchTheme`.
+Pass the [same format as `setTheme`](#settheme). Each `cssVars` section (`theme`, `light`, `dark`) keeps the
+definitions you omit. For example, changing `light.primary` also changes the dark color when `dark.primary`
+is absent. A separate `dark.primary` keeps its value.
 
 ```tsx
-import { setTheme } from "nsh";
-import theme from "./theme.json"; // the file `"theme"` in nsh.json names
+import { patchTheme, setTheme } from "nsh";
 
-// The app's theme with another primary color.
-function brand(color: string) {
-  const { light, dark } = theme.cssVars;
-  setTheme({ cssVars: { ...theme.cssVars, light: { ...light, primary: color }, dark: { ...dark, primary: color } } });
-}
+// Keep the app's fonts, radii and other colors.
+patchTheme({ cssVars: { light: { primary: "#be123c" }, dark: { primary: "#fda4af" } } });
+patchTheme({ cssVars: { theme: { ring: "var(--primary)" } } });
 
-brand("#e11d48");
-setTheme(null); // the app's theme again
+setTheme(null); // Restore the theme the app was built with.
 ```
+
+NSH resolves `var()` and `calc()` against the combined theme. `token()` sees the result immediately and host
+overrides still win. Omit a token to keep its value. A `null` value, an unknown section or an unreadable
+token throws a `TypeError` and leaves the current theme unchanged.
 
 ## setSnapToWindowMargin
 

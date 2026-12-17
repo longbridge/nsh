@@ -4468,6 +4468,13 @@ expect theme radius-card 12
 style id:themed borderRadius 12
 expect theme font-weight-medium 500
 style id:themed-calc borderRadius 6
+# A patch edits the replacement in place and leaves its dark color alone.
+tap id:patch
+expect theme result patch #db2777ff 12
+style id:themed backgroundColor #db2777ff
+tap id:dark
+expect theme up #93c5fdff
+tap id:system
 tap id:built
 expect theme result built
 expect theme up #138a5aff
@@ -4476,6 +4483,16 @@ style id:themed backgroundColor #138a5aff
 style id:themed borderRadius 10
 style id:themed-calc borderRadius 5
 covers [nsh] setTheme
+# After reset, a patch starts with the built theme.
+tap id:patch
+expect theme result patch #db2777ff 14
+style id:themed backgroundColor #db2777ff
+tap id:dark
+expect theme up #45d49aff
+tap id:system
+tap id:built
+expect theme up #138a5aff
+covers [nsh] patchTheme
 
 # base-token-steps
 # `rounded-<step>` and `text-<step>` read the theme's `radius-<step>` and

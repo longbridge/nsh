@@ -106,9 +106,10 @@ export function createEnvironment(reactive, invoke, dom) {
     safeArea: () => fields.safeArea(), safeAreaInsets: () => insets(), keyboardFrame: () => fields.keyboard(),
     screenReader: () => fields.screenReader(),
     token(name) { tokens(); return invoke(402, [name, fields.colorScheme() === "dark"]); },
-    // nsh-js's `setTheme` (`env.rs`): the engine checks and applies it, or
+    // As in nsh-js's `env.rs`, the engine checks and applies the theme or
     // throws its `TypeError`; what read a token follows once it took.
     setTheme(theme) { invoke(406, [theme]); tokens.update(value => value + 1); },
+    patchTheme(patch) { invoke(411, [patch]); tokens.update(value => value + 1); },
   };
   return {
     api, insets, host: () => fields.host(), titleBar: () => fields.titleBar(),

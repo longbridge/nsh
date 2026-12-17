@@ -111,6 +111,18 @@ test("setTheme hands the theme to the engine and reads the tokens again once it 
   assert.deepEqual(writes, [1, 2]);
 });
 
+test("patchTheme forwards only the patch and wakes token readers on success", () => {
+  const patch = { cssVars: { dark: { brand: "#123456" } } };
+  const { env, writes } = environment((op, args) => {
+    assert.equal(op, 411);
+    if (args[0] === null) throw new TypeError("patchTheme: expected a theme");
+    assert.deepEqual(args, [patch]);
+  });
+  env.api.patchTheme(patch);
+  assert.throws(() => env.api.patchTheme(null), TypeError);
+  assert.deepEqual(writes, [1]);
+});
+
 test("setFontScale shows the app's text size at once and hands it to the engine", () => {
   const calls = [];
   const { env, writes } = environment((op, args) => calls.push([op, args]));

@@ -6028,6 +6028,10 @@
 				setTheme(theme) {
 					invoke(406, [theme]);
 					tokens.update((value) => value + 1);
+				},
+				patchTheme(patch) {
+					invoke(411, [patch]);
+					tokens.update((value) => value + 1);
 				}
 			},
 			insets,

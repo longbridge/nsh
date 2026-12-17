@@ -828,7 +828,11 @@ them with `element::set_tokens(tokens)` (`set_tokens(theme.into())` of an `nsh_b
 `tokens()` accessor, as `set_color_scheme` is beside `color_scheme()`). A TSX app calls `setTheme(theme)` of `nsh`
 (`nsh-js` `env.rs`; the web's `browser/environment.js` and op 406): `setup`'s way, the root's `uiTheme` and `token()`
 reading the new tokens at once, for a file read whole (`ThemeTokens::checked`, else a `TypeError` naming what it
-cannot read and nothing changed); `null` sends the file the entry gave again. The core sends the tokens drawn with to the
+cannot read and nothing changed). `null` sends the file the entry gave again. `patchTheme(patch)` (web op 411)
+merges the patch into the current source by section and token before that same check. Both runtimes keep the
+original and current sources in `nsh_core::js::ThemeFiles`, recording the change once the op is queued and before
+notifying token readers. This preserves references and units and keeps host overrides out of the app's source.
+The core sends the tokens drawn with to the
 platform when they change (`Command::Tokens` on the root), which colors its own controls with them (Linux's menus:
 `docs/dev/linux.md`; Android's alerts and action sheets: `popover` behind, `popover-foreground` for the title and
 the options, `muted-foreground` for the message, `primary` for the buttons and `destructive` for a destructive action,

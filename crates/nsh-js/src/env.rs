@@ -86,9 +86,8 @@ pub(crate) struct Env {
     /// The tokens the app's theme file gives ([`set_theme_tokens`]), taken
     /// in when the entry hands the theme to the renderer ([`take_theme`]).
     theme: RefCell<ThemeTokens>,
-    /// The theme file the app was built with (`nsh.json`), which
-    /// `setTheme(null)` gives back (`None`: it has none).
-    built_theme: RefCell<Option<String>>,
+    /// The theme file the app was built with and its current replacement.
+    theme_files: RefCell<nsh_core::js::ThemeFiles>,
     /// The displays the platform reported last.
     displays: RefCell<Vec<Display>>,
     /// What `appInfo()` reports: the build's ([`set_app_info`]).
@@ -164,7 +163,7 @@ impl Default for Env {
             tokens_signal: Cell::new(UNDEFINED),
             tokens_version: Cell::new(0),
             theme: RefCell::new(ThemeTokens::default()),
-            built_theme: RefCell::default(),
+            theme_files: RefCell::default(),
             displays: RefCell::default(),
             app: RefCell::default(),
             package: RefCell::default(),
@@ -320,16 +319,12 @@ pub(crate) fn set_theme_tokens(cx: *mut JsContext, theme: ThemeTokens) {
 /// already.
 pub(crate) fn take_theme(cx: *mut JsContext, json: &str) {
     let e = env(cx);
-    e.built_theme.replace(Some(json.to_owned()));
+    e.theme_files.borrow_mut().load(json.to_owned());
     let tokens = e.theme.borrow().of(json);
     if let Some(tokens) = tokens {
         set_tokens(cx, Arc::new(tokens));
     }
 }
-
-/// A theme file that sets nothing: the default theme's tokens, which an app
-/// built without a theme has.
-const NO_THEME: &str = r#"{"cssVars":{}}"#;
 
 /// `setTheme(theme)`: the app's theme is `theme` from now on, as if
 /// `nsh.json` had it, read whole or not at all (a `TypeError` names each
@@ -342,17 +337,27 @@ unsafe extern "C" fn set_theme(
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
+    change_theme(cx, arg(argc, argv, 0), false)
+}
+
+/// `patchTheme(patch)` keeps the active file's unmentioned tokens.
+unsafe extern "C" fn patch_theme(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    change_theme(cx, arg(argc, argv, 0), true)
+}
+
+fn change_theme(cx: *mut JsContext, v: JsValue, patch: bool) -> JsValue {
     let e = env(cx);
-    let v = arg(argc, argv, 0);
     // SAFETY: inline tag checks.
     let nullish = unsafe { qjs::JS_IsNull(v) || qjs::JS_IsUndefined(v) };
     // SAFETY: an inline tag check.
     let object = unsafe { qjs::JS_IsObject(v) };
-    let (json, tokens) = if nullish {
-        let json = e.built_theme.borrow().clone();
-        let json = json.unwrap_or_else(|| NO_THEME.to_owned());
-        let tokens = e.theme.borrow().of(&json);
-        (json, tokens)
+    let value = if nullish {
+        None
     } else if object {
         // SAFETY: a context reference and a dup for the converter.
         let value = unsafe {
@@ -362,24 +367,30 @@ unsafe extern "C" fn set_theme(
         let Ok(json) = crate::protocol::to_json(&value) else {
             return qjs::JS_EXCEPTION;
         };
-        let json = json.to_string();
-        let checked = e.theme.borrow().checked(&json);
-        match checked {
-            Some(Err(what)) => return type_error(cx, &format!("setTheme: {what}")),
-            Some(Ok(tokens)) => (json, Some(tokens)),
-            // No UI set reads themes: the core says so.
-            None => (json, None),
-        }
+        Some(json)
+    } else if patch {
+        return type_error(cx, "patchTheme: expected a theme ({ cssVars })");
     } else {
         return type_error(cx, "setTheme: expected a theme ({ cssVars }) or null");
     };
+    let prepared = e
+        .theme_files
+        .borrow()
+        .prepare(Some(&e.theme.borrow()), value, patch);
+    let (json, tokens) = match prepared {
+        Ok(prepared) => prepared,
+        Err(what) => return type_error(cx, &what),
+    };
     let op = nsh_core::Op::SetProp {
         id: nsh_core::ROOT_ID,
-        prop: nsh_core::Prop::UiTheme(json.into()),
+        prop: nsh_core::Prop::UiTheme(json.as_str().into()),
     };
     if let Err(err) = crate::dom::push_op(cx, op) {
         return err;
     }
+    e.theme_files
+        .borrow_mut()
+        .applied((!nullish).then_some(json));
     if let Some(tokens) = tokens {
         set_tokens(cx, Arc::new(tokens));
     }
@@ -400,6 +411,16 @@ pub(crate) const SET_THEME_EXPORT: crate::modules::Item = (
     Ts::function(
         "Makes `theme` the app's theme while it runs, in place of `nsh.json`'s\n`\"theme\"` and over shadcn/ui's tokens as that one is: `token()` reads it\nat once, and classes naming tokens, `nsh/base` and Rust components'\n`theme()` follow with the next frame. An embedding app's theme overrides\nstill win. `null` gives back the theme the app was built with. The theme\nis read whole: a value NSH cannot read (a color it does not know, a `var()`\nthat names no color or number, an unreadable `calc()`, or a value that is\nno color in one appearance where the other's is) throws a `TypeError`\nnaming it, and the theme shown stays.",
         &["(theme: Theme | null): void"],
+    ),
+);
+
+/// `patchTheme` of `nsh`.
+pub(crate) const PATCH_THEME_EXPORT: crate::modules::Item = (
+    "patchTheme",
+    Export::Function(patch_theme, 1),
+    Ts::function(
+        "Updates the named tokens in each cssVars section of the current theme.\nOmitted tokens keep their definitions. References resolve against the\ncombined theme, which is checked and applied as with setTheme.\nsetTheme(null) restores the theme the app was built with.",
+        &["(patch: Theme): void"],
     ),
 );
 

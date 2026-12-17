@@ -1,7 +1,7 @@
 //! The embedding app's theme: sent before the start it is in the first
 //! frame, sent later it updates what read the theme, and it wins over the
 //! app's own theme until cleared. The app's own theme set while it runs
-//! (`setTheme`).
+//! (`setTheme`, `patchTheme`).
 
 use std::{collections::BTreeMap, time::Duration};
 
@@ -581,6 +581,46 @@ fn set_theme_replaces_the_apps_theme_while_it_runs() {
             Color(0x123456ff),
         ]
     );
+}
+
+#[test]
+fn patch_theme_keeps_source_definitions_and_rejects_bad_changes_atomically() {
+    let config = r##"{ "theme": { "cssVars": {
+      "theme": { "radius": "8px", "radius-card": "calc(var(--radius) + 4px)", "font-mono": "Fira Code" },
+      "light": { "brand": "#123456", "badge": "var(--brand)" },
+      "dark": { "brand": "#abcedf" }
+    } } }"##;
+    let source = r##"import { mount, patchTheme, Text, token, View } from "nsh";
+patchTheme({ cssVars: { light: { brand: "#112233" } } });
+const invalid = [
+  null, {}, { cssVars: { typo: {} } }, { cssVars: { dark: null } }, { cssVars: { light: { brand: null } } },
+  { cssVars: { light: { brand: "#abcdef" }, dark: { brand: "#zz" } } },
+];
+let rejected = 0;
+for (const patch of invalid) {
+  try { patchTheme(patch); }
+  catch (error) {
+    if (error.name === "TypeError" && token("brand") === "#112233ff") rejected++;
+  }
+}
+// The rejected source must not leak into the next patch.
+patchTheme({ cssVars: { theme: { radius: "10px" } } });
+const result = `${rejected} ${token("badge")} ${token("radius-card")} ${token("font-mono")}`;
+mount(() => <View class="bg-badge rounded-(--radius-card)"><Text>{result}</Text></View>);
+"##;
+    let (_engine, rx) =
+        crate::components::start_with(source, Environment::default(), None, Some(config));
+    let expected = "6 #112233ff 14 Fira Code";
+    let batches = crate::components::until(&rx, |b| crate::components::shows(b, expected));
+    assert!(
+        batches
+            .iter()
+            .any(|b| crate::components::shows(b, expected))
+    );
+    assert!(batches.iter().flat_map(|b| &b.items).any(|item| matches!(
+        item, MountItem::ViewStyle { style, .. }
+            if style.background_color == Color(0x112233ff) && style.border_radius.0 == 14.0
+    )));
 }
 
 #[test]

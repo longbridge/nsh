@@ -103,8 +103,10 @@ mod limits;
 pub mod ops;
 pub mod protocol;
 pub mod style;
+mod theme;
 
 pub use limits::{HostLimits, Limits};
+pub use theme::ThemeFiles;
 
 #[cfg(test)]
 mod tests {
