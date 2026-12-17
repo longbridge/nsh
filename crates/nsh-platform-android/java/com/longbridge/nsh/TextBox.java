@@ -1009,7 +1009,8 @@ final class TextBox extends android.view.ViewGroup implements Node {
 
     /**
      * Underlines and strikethroughs, across the lines each run covers, clipped as the glyphs are ({@link #drawText}).
-     * A solid underline sits at the font's position and breaks where glyph ink crosses it ({@link #skipInkLine}).
+     * A solid underline sits where the browser puts it ({@link #autoUnderlineTop}) and breaks where glyph ink crosses
+     * it ({@link #skipInkLine}).
      */
     private void drawDecorations(Canvas canvas) {
         CharSequence text = layout.getText();
@@ -1019,6 +1020,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
         if (decorations.length == 0) return;
         if (decorationPaint == null) decorationPaint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
         int lines = layout.getLineCount();
+        float density = getResources().getDisplayMetrics().density;
         for (TextLayouts.Decoration d : decorations) {
             int start = spanned.getSpanStart(d), end = spanned.getSpanEnd(d);
             decorationPaint.setColor(d.color);
@@ -1052,13 +1054,23 @@ final class TextBox extends android.view.ViewGroup implements Node {
                 // A shifted run's lines go with its glyphs.
                 float baseline = layout.getLineBaseline(line) - d.shiftPx;
                 if (d.underline) {
-                    float y = baseline + (Float.isNaN(d.offsetPx) ? d.sizePx * 0.11f : d.offsetPx + thickness / 2);
+                    float y = baseline + (Float.isNaN(d.offsetPx) ? autoUnderlineTop(thickness, density) : d.offsetPx) + thickness / 2;
                     if (d.style == 0) skipInkLine(canvas, spanned, line, a, b, x1, x2, baseline, y, thickness, d.sizePx);
                     else line(canvas, d.style, x1, x2, y, thickness);
                 }
                 if (d.strike) line(canvas, d.style, x1, x2, baseline - d.sizePx * 0.27f, thickness);
             }
         }
+    }
+
+    /**
+     * How far below the baseline the top of an underline {@code thicknessPx} thick goes without an offset, in px:
+     * {@code max(1, ceil(thickness / 2))} points, as WebKit draws {@code text-underline-position: auto}
+     * ({@code nsh_core::TextDecoration::auto_underline}; the thickness without one of its own is a sixteenth of the
+     * size).
+     */
+    static float autoUnderlineTop(float thicknessPx, float density) {
+        return Math.max(1f, (float) Math.ceil(thicknessPx / density / 2)) * density;
     }
 
     /** The paint {@link #inkCrossings} shapes runs with, apart from the layout's, which it leaves alone. */
@@ -1201,7 +1213,10 @@ final class TextBox extends android.view.ViewGroup implements Node {
             for (int k = i; k < j; k++) width += widths[k];
             boolean blank = true;
             for (int k = i; k < j && blank; k++) blank = Character.isWhitespace(text.charAt(k));
-            if (!blank) {
+            // A full-em cluster (CJK, kana, hangul, full-width forms) is drawn over, as WebKit draws ideographic
+            // scripts (`nsh_core::SkipInk::draws_over`).
+            boolean over = em > 0 && width >= em * 0.9f;
+            if (!blank && !over) {
                 // Laid out left to right from 0: an RTL cluster's place mirrors within the segment.
                 float x = rtl ? total - advance - width : advance;
                 INK_GLYPH.reset();

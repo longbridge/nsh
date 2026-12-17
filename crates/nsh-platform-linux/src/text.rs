@@ -1031,12 +1031,13 @@ impl PangoTextEngine {
         let info = Arc::new(FontInfo {
             desc: desc.into(),
             size,
-            // The font's own position: descenders crossing the line are
-            // skipped where it is drawn (`decorate`).
-            underline: (
-                from_pango(metrics.underline_position()),
-                from_pango(metrics.underline_thickness()),
-            ),
+            // Where the browser puts it (`TextDecoration::auto_underline`),
+            // its top y up from the baseline: descenders crossing the line
+            // are skipped where it is drawn (`decorate`).
+            underline: {
+                let (top, thickness) = nsh_core::TextDecoration::auto_underline(size, None);
+                (-top, thickness)
+            },
             strikethrough: (
                 from_pango(metrics.strikethrough_position()),
                 from_pango(metrics.strikethrough_thickness()),
@@ -2866,6 +2867,10 @@ impl UnderInk<'_> {
             pen += from_pango(g.width);
             if g.id & GLYPH_UNKNOWN_FLAG != 0 || g.id == GLYPH_EMPTY {
                 // Hex boxes and invisible characters: no descenders.
+                continue;
+            }
+            // CJK glyphs are drawn over (`SkipInk::draws_over`).
+            if nsh_core::SkipInk::draws_over(from_pango(g.width), self.size) {
                 continue;
             }
             let key = (

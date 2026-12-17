@@ -2333,12 +2333,13 @@ impl DWriteTextEngine {
         let info = Arc::new(FontInfo {
             face: Shared(face.clone()),
             size,
-            // The font's own position: descenders crossing the line are
-            // skipped where it is drawn (`Painter::decorate`).
-            underline: (
-                f32::from(m.underlinePosition) * scale,
-                f32::from(m.underlineThickness) * scale,
-            ),
+            // Where the browser puts it (`TextDecoration::auto_underline`),
+            // its top y up from the baseline: descenders crossing the line
+            // are skipped where it is drawn (`Painter::decorate`).
+            underline: {
+                let (top, thickness) = nsh_core::TextDecoration::auto_underline(size, None);
+                (-top, thickness)
+            },
             strikethrough: (
                 f32::from(m.strikethroughPosition) * scale,
                 f32::from(m.strikethroughThickness) * scale,
@@ -4053,6 +4054,10 @@ impl UnderInk<'_> {
                 self.x + pen + offset
             };
             pen += advance;
+            // CJK glyphs are drawn over (`SkipInk::draws_over`).
+            if nsh_core::SkipInk::draws_over(advance, self.size) {
+                continue;
+            }
             let key = (
                 self.face.as_raw() as usize,
                 glyph,

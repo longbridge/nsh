@@ -472,12 +472,34 @@ impl TextDecoration {
     pub const fn is_none(self) -> bool {
         !self.underline && !self.line_through
     }
+
+    /// Where a solid underline goes in text of `size` when no
+    /// `underlineOffset` is set, as the browser draws it
+    /// (`text-underline-position: auto`, WebKit's rule): its thickness is
+    /// `thickness`, or a sixteenth of the size without one
+    /// (`text-decoration-thickness: auto`), and its top edge
+    /// `max(1, ceil(thickness / 2))` points below the baseline. Returns
+    /// that top (y down) and the thickness.
+    ///
+    /// Not the font's own `underlinePosition`, which AppKit uses: fonts
+    /// put it 0.07–0.16 em down, about 0.08 em lower than browsers at
+    /// 48 pt, and a CJK fallback font's lower one would move the line of a
+    /// mixed run. Descenders that cross the line break it ([`SkipInk`]).
+    /// Every backend that draws underlines itself follows this; apps do
+    /// not call it.
+    #[doc(hidden)]
+    pub fn auto_underline(size: f32, thickness: Option<f32>) -> (f32, f32) {
+        let thickness = thickness
+            .filter(|t| *t > 0.0)
+            .unwrap_or(size.max(0.0) / 16.0);
+        ((thickness / 2.0).ceil().max(1.0), thickness)
+    }
 }
 
 /// How a solid underline skips the ink of the glyphs it runs under, as
 /// browsers (`text-decoration-skip-ink: auto`) and CoreText draw it: the
-/// line stays at the font's own position (or `underlineOffset`), and
-/// breaks where a glyph's outline crosses it, so the descenders of
+/// line stays where it is ([`TextDecoration::auto_underline`] or
+/// `underlineOffset`), and breaks where a glyph's outline crosses it, so the descenders of
 /// `g j p q y` are drawn over a gap instead of through the line.
 ///
 /// A backend collects, for each glyph, where its outline crosses the band
@@ -530,6 +552,16 @@ impl SkipInk {
         let at = |y: f32| x0 + (x1 - x0) * (y - y0) / (y1 - y0);
         let (a, b) = (at(lo.max(self.top)), at(hi.min(self.bottom)));
         Some((a.min(b), a.max(b)))
+    }
+
+    /// Whether the line is drawn across a glyph `advance` wide in a font
+    /// of `size` instead of breaking around it: a full-em glyph (CJK
+    /// ideographs, kana, hangul, full-width forms), as WebKit draws
+    /// ideographic scripts over (their bottoms sit on the line by design,
+    /// breaking it would cut under every character). Latin glyphs that
+    /// wide (`M`, `W`) have no descenders to skip.
+    pub fn draws_over(advance: f32, size: f32) -> bool {
+        size > 0.0 && advance >= size * 0.9
     }
 
     /// Adds the crossing `span` of one glyph (its own left and right x)
@@ -5222,6 +5254,19 @@ impl Style {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn an_underline_sits_where_the_browser_puts_it() {
+        use super::TextDecoration;
+        // WebKit at 16/24/48 pt: a 1/1.5/3 pt line, its top 1/1/2 pt
+        // below the baseline.
+        assert_eq!(TextDecoration::auto_underline(16.0, None), (1.0, 1.0));
+        assert_eq!(TextDecoration::auto_underline(24.0, None), (1.0, 1.5));
+        assert_eq!(TextDecoration::auto_underline(48.0, None), (2.0, 3.0));
+        // A thickness of its own keeps the gap at half of it, at least 1.
+        assert_eq!(TextDecoration::auto_underline(16.0, Some(4.0)), (2.0, 4.0));
+        assert_eq!(TextDecoration::auto_underline(16.0, Some(0.0)), (1.0, 1.0));
+    }
+
+    #[test]
     fn an_underline_breaks_where_glyphs_cross_it() {
         use super::SkipInk;
         // A 1 pt line 1.5 pt below the baseline at 10 pt: the band is the
@@ -5242,6 +5287,8 @@ mod tests {
         band.push(&mut gaps, Some((5.0, 6.0)));
         band.push(&mut gaps, Some((2.0, 3.0)));
         band.push(&mut gaps, Some((7.0, 7.5)));
+        // A full-em glyph (CJK) is drawn over; a Latin one is skipped.
+        assert!(SkipInk::draws_over(16.0, 16.0) && !SkipInk::draws_over(9.0, 16.0));
         let near = |a: &[(f32, f32)], b: &[(f32, f32)]| {
             a.len() == b.len()
                 && a.iter()

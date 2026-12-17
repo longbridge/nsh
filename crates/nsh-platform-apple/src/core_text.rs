@@ -320,11 +320,21 @@ pub unsafe fn run_visual_span(
 }
 
 /// How far below the baseline the center of a solid underline of
-/// `thickness` goes in `font` when no offset is set: the font's own
+/// `thickness` goes when no offset is set: where the browser puts it
+/// (`nsh_core::TextDecoration::auto_underline`), not the font's own
 /// position. Where glyphs cross it, the line breaks ([`ink_gaps`]).
-pub fn underline_below(font: &CTFont, _thickness: CGFloat) -> CGFloat {
+pub fn underline_below(_font: &CTFont, thickness: CGFloat) -> CGFloat {
+    let (top, thickness) = nsh_core::TextDecoration::auto_underline(0.0, Some(thickness as f32));
+    CGFloat::from(top + thickness / 2.0)
+}
+
+/// The thickness of an underline in `font` without one of its own: a
+/// sixteenth of the font's size, as the browser draws it
+/// (`nsh_core::TextDecoration::auto_underline`).
+pub fn underline_thickness(font: &CTFont) -> CGFloat {
     // SAFETY: a metric of a live font.
-    -unsafe { font.underline_position() }
+    let size = unsafe { font.size() } as f32;
+    CGFloat::from(nsh_core::TextDecoration::auto_underline(size, None).1)
 }
 
 /// An underline of `style` from `x`, `width` long, centered on `y`, as
@@ -345,6 +355,7 @@ pub fn stroke_underline(
         stroke_decoration(cx, color, style, x, y, width, thickness, whole);
         return;
     }
+    let (y, thickness) = snap_line(cx, y, thickness);
     let mut gaps = ink_gaps(line, origin.y - y, thickness);
     let left = (x - origin.x) as f32;
     for (l, r) in nsh_core::SkipInk::pieces(left, left + width as f32, &mut gaps) {
@@ -360,6 +371,36 @@ pub fn stroke_underline(
             whole,
         );
     }
+}
+
+/// The center and thickness of a horizontal line centered on `y` and
+/// `thickness` thick, its edges moved to whole device pixels of `cx` (at
+/// least one pixel thick), as browsers and AppKit snap underlines: a
+/// 1 pt line at 2x covers two whole rows instead of greying three.
+fn snap_line(cx: &CGContext, y: CGFloat, thickness: CGFloat) -> (CGFloat, CGFloat) {
+    let c = Some(cx);
+    let rect = CGRect::new(
+        CGPoint::new(0.0, y - thickness / 2.0),
+        CGSize::new(1.0, thickness),
+    );
+    let device = CGContext::convert_rect_to_device_space(c, rect);
+    let (top, bottom) = (device.origin.y, device.origin.y + device.size.height);
+    if !(top.is_finite() && bottom.is_finite()) || device.size.width <= 0.0 {
+        return (y, thickness);
+    }
+    let top = top.round();
+    let bottom = bottom.round().max(top + 1.0);
+    let snapped = CGContext::convert_rect_to_user_space(
+        c,
+        CGRect::new(
+            CGPoint::new(device.origin.x, top),
+            CGSize::new(device.size.width, bottom - top),
+        ),
+    );
+    (
+        snapped.origin.y + snapped.size.height / 2.0,
+        snapped.size.height.abs(),
+    )
 }
 
 /// How far the bottom of an underline drawn by the backends (y-up text
@@ -384,8 +425,7 @@ pub fn run_underline(
     let thickness = if thickness > 0.0 {
         thickness
     } else {
-        // SAFETY: a metric of a live font.
-        unsafe { font.underline_thickness() }.max(1.0)
+        underline_thickness(font)
     };
     let center = if offset.is_nan() {
         underline_below(font, thickness)
@@ -483,7 +523,7 @@ pub fn line_underlines(line: &CTLine) -> Vec<Option<RunUnderline>> {
             }
             let default = offset.is_nan() && thickness <= 0.0;
             if thickness <= 0.0 {
-                thickness = font.underline_thickness().max(1.0);
+                thickness = underline_thickness(&font);
             }
             let shift = attributes
                 .get(objc2_core_text::kCTBaselineOffsetAttributeName)
@@ -531,8 +571,9 @@ pub fn line_underlines(line: &CTLine) -> Vec<Option<RunUnderline>> {
                 .map(|(u, ..)| u.below - u.thickness / 2.0)
                 .fold(CGFloat::MIN, CGFloat::max);
             // A gap narrower than this between runs is CoreText's spacing,
-            // not the text's: about a fifth of an em.
-            let gap = top * 0.8;
+            // not the text's: about a fifth of an em (a default line is a
+            // sixteenth of an em thick).
+            let gap = thickness * 16.0 / 5.0;
             for (u, o) in out[i..end].iter_mut().zip(&own[i..end]) {
                 let (Some(u), Some((.., (_, right)))) = (u, o) else {
                     continue;
@@ -606,8 +647,20 @@ pub fn ink_gaps(line: &CTLine, below: CGFloat, thickness: CGFloat) -> Vec<(f32, 
             };
             run.glyphs(all, NonNull::new_unchecked(glyphs.as_mut_ptr()));
             run.positions(all, NonNull::new_unchecked(positions.as_mut_ptr()));
-            let band = nsh_core::SkipInk::band(top, thickness as f32, font.size() as f32);
+            let size = font.size() as f32;
+            let band = nsh_core::SkipInk::band(top, thickness as f32, size);
             for (&glyph, p) in glyphs.iter().zip(&positions) {
+                // CJK glyphs are drawn over (`SkipInk::draws_over`): the
+                // font's own advance, not the spacing letter-spacing adds.
+                let advance = font.advances_for_glyphs(
+                    objc2_core_text::CTFontOrientation::Horizontal,
+                    NonNull::from(&glyph),
+                    std::ptr::null_mut(),
+                    1,
+                );
+                if nsh_core::SkipInk::draws_over(advance as f32, size) {
+                    continue;
+                }
                 // The band relative to the glyph's own baseline.
                 let dy = p.y as f32;
                 let at = nsh_core::SkipInk {
@@ -1960,22 +2013,19 @@ mod tests {
 
     use super::*;
 
-    /// A default underline stays at the font's own position and breaks
-    /// where the descenders of `g` and `y` cross it, as CoreText's own
-    /// and browsers' do; under `x` it runs whole.
+    /// A default underline sits where the browser puts it (a 1 pt line
+    /// whose top is 1 pt below the baseline at 16 pt, whatever the font)
+    /// and breaks where the descenders of `g` and `y` cross it, as
+    /// CoreText's own and browsers' do; under `x` it runs whole.
     #[test]
     fn an_underline_breaks_around_the_descenders() {
         for family in ["Helvetica", "PingFang SC", "Times New Roman"] {
             let name = CFString::from_str(family);
             // SAFETY: a font by name; no matrix.
             let font = unsafe { CTFont::with_name(&name, 16.0, std::ptr::null()) };
-            // SAFETY: metrics of a live font.
-            let (own, thickness) =
-                unsafe { (-font.underline_position(), font.underline_thickness()) };
-            assert!(
-                (underline_below(&font, thickness) - own).abs() < 1e-6,
-                "{family}"
-            );
+            let thickness = underline_thickness(&font);
+            let own = underline_below(&font, thickness);
+            assert_eq!((own, thickness), (1.5, 1.0), "{family}");
             let line = |text: &str| {
                 let text = CFString::from_str(text);
                 let attributes = CFDictionary::<CFString, CFType>::from_slices(
@@ -2005,14 +2055,13 @@ mod tests {
         let name = CFString::from_static_str("Apple Color Emoji");
         // SAFETY: as above.
         let emoji = unsafe { CTFont::with_name(&name, 16.0, std::ptr::null()) };
-        // SAFETY: as above.
-        let own = -unsafe { emoji.underline_position() };
-        assert!((underline_below(&emoji, 1.0) - own).abs() < 1e-3);
+        assert_eq!(underline_below(&emoji, 1.0), 1.5);
     }
 
     /// `中文 gypsy` in the system font: CoreText draws `中文` in a fallback font
-    /// whose own line sits elsewhere; the underlined runs share one line,
-    /// no higher and no thinner than any run's own.
+    /// whose own position (`underlinePosition`) sits elsewhere; the
+    /// underlined runs share the browser's one line, which does not depend
+    /// on the font.
     #[test]
     fn fallback_runs_share_one_underline() {
         let text = "中文 gypsy";
@@ -2073,10 +2122,9 @@ mod tests {
         for (u, font) in underlines.iter().zip(&fonts) {
             let u = u.expect("underlined");
             assert_eq!((u.below, u.thickness), (first.below, first.thickness));
-            // SAFETY: a metric of a live font.
-            let own = unsafe { font.underline_thickness() }.max(1.0);
+            let own = underline_thickness(font);
             assert!(u.thickness >= own);
-            assert!(u.below - u.thickness / 2.0 >= underline_below(font, own) - own / 2.0 - 1e-9);
+            assert_eq!(u.below, underline_below(font, own));
         }
         assert_eq!(line_underline_reach(&line), first.reach());
     }
