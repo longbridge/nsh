@@ -353,6 +353,7 @@ impl Testing {
             run,
             promise,
             not: false,
+            prefix: "",
         }
     }
 }
@@ -3598,14 +3599,18 @@ pub struct Expectation {
     /// `expect` was given a promise.
     promise: bool,
     not: bool,
+    /// Matcher prefix (`""` or `"resolves."`) for structured failure reporting.
+    prefix: &'static str,
 }
 
 /// What a matcher shows of the value it expected: the value as
-/// [`values::show`] writes it, and a note after it (why `toBe` failed when
-/// the values are equal but not the same).
+/// [`values::show`] writes it, a note after it (why `toBe` failed when
+/// the values are equal but not the same), and the first mismatching
+/// JSONPath-like path (`$.items[2].price`) for deep matchers.
 struct Want {
     shown: String,
     note: &'static str,
+    path: Option<String>,
 }
 
 #[class]
@@ -3618,6 +3623,7 @@ impl Expectation {
             run: self.run.clone(),
             promise: self.promise,
             not: !self.not,
+            prefix: self.prefix,
         }
     }
 
@@ -3654,7 +3660,7 @@ impl Expectation {
     /// it (a string), or matches it (a `RegExp`, run by the JS engine as
     /// `text.search(pattern)` runs it).
     pub fn to_match(&self, pattern: Pattern) -> Check {
-        self.verdict("to match", move |host, value| {
+        self.verdict("toMatch", "to match", move |host, value| {
             let holds = match value.as_string() {
                 Some(text) => pattern.matches(host, &text)?,
                 None => false,
@@ -3664,6 +3670,7 @@ impl Expectation {
                 Some(Want {
                     shown: pattern.describe(),
                     note: "",
+                    path: None,
                 }),
             ))
         })
@@ -3673,7 +3680,7 @@ impl Expectation {
     /// counts them), an array, a typed array, or any object with a numeric
     /// `length`.
     pub fn to_have_length(&self, length: f64) -> Check {
-        self.verdict("to have length", move |_, value| {
+        self.verdict("toHaveLength", "to have length", move |_, value| {
             let len = match value.kind() {
                 JsKind::String => value.as_string().map(|s| s.encode_utf16().count() as f64),
                 JsKind::Array | JsKind::Function | JsKind::Object => {
@@ -3686,6 +3693,7 @@ impl Expectation {
                 Some(Want {
                     shown: values::number(length),
                     note: "",
+                    path: None,
                 }),
             ))
         })
@@ -3693,21 +3701,21 @@ impl Expectation {
 
     /// The value is `null` (`toBeUndefined` checks for `undefined`).
     pub fn to_be_null(&self) -> Check {
-        self.verdict("to be null", |_, value| {
+        self.verdict("toBeNull", "to be null", |_, value| {
             Ok((value.kind() == JsKind::Null, None))
         })
     }
 
     /// The value is `undefined`.
     pub fn to_be_undefined(&self) -> Check {
-        self.verdict("to be undefined", |_, value| {
+        self.verdict("toBeUndefined", "to be undefined", |_, value| {
             Ok((value.kind() == JsKind::Undefined, None))
         })
     }
 
     /// The value is defined: anything but `undefined`, `null` included.
     pub fn to_be_defined(&self) -> Check {
-        self.verdict("to be defined", |_, value| {
+        self.verdict("toBeDefined", "to be defined", |_, value| {
             Ok((value.kind() != JsKind::Undefined, None))
         })
     }
@@ -3715,29 +3723,39 @@ impl Expectation {
     /// The value is `NaN`.
     #[allow(non_snake_case)]
     pub fn to_be_NaN(&self) -> Check {
-        self.verdict("to be NaN", |_, value| {
+        self.verdict("toBeNaN", "to be NaN", |_, value| {
             Ok((value.as_number().is_some_and(f64::is_nan), None))
         })
     }
 
     /// The value (a number) is more than `n`.
     pub fn to_be_greater_than(&self, n: f64) -> Check {
-        self.compare(n, "to be greater than", move |a| a > n)
+        self.compare(n, "toBeGreaterThan", "to be greater than", move |a| a > n)
     }
 
     /// The value (a number) is `n` or more.
     pub fn to_be_greater_than_or_equal(&self, n: f64) -> Check {
-        self.compare(n, "to be greater than or equal to", move |a| a >= n)
+        self.compare(
+            n,
+            "toBeGreaterThanOrEqual",
+            "to be greater than or equal to",
+            move |a| a >= n,
+        )
     }
 
     /// The value (a number) is less than `n`.
     pub fn to_be_less_than(&self, n: f64) -> Check {
-        self.compare(n, "to be less than", move |a| a < n)
+        self.compare(n, "toBeLessThan", "to be less than", move |a| a < n)
     }
 
     /// The value (a number) is `n` or less.
     pub fn to_be_less_than_or_equal(&self, n: f64) -> Check {
-        self.compare(n, "to be less than or equal to", move |a| a <= n)
+        self.compare(
+            n,
+            "toBeLessThanOrEqual",
+            "to be less than or equal to",
+            move |a| a <= n,
+        )
     }
 
     /// The function throws; given `expected`, an error that matches it: a
@@ -3769,18 +3787,26 @@ impl Expectation {
                 not,
                 "the function",
                 "to throw",
+                if not { "not.toThrow" } else { "toThrow" },
             )
         }))
     }
 
-    fn compare(&self, n: f64, what: &'static str, holds: impl Fn(f64) -> bool + 'static) -> Check {
-        self.verdict(what, move |_, value| {
+    fn compare(
+        &self,
+        n: f64,
+        matcher: &'static str,
+        what: &'static str,
+        holds: impl Fn(f64) -> bool + 'static,
+    ) -> Check {
+        self.verdict(matcher, what, move |_, value| {
             let holds = value.kind() == JsKind::Number && value.as_number().is_some_and(holds);
             Ok((
                 holds,
                 Some(Want {
                     shown: values::number(n),
                     note: "",
+                    path: None,
                 }),
             ))
         })
@@ -3789,11 +3815,18 @@ impl Expectation {
     /// The value is `expected`, as `Object.is` says (Jest's `toBe`): the
     /// same primitive (`NaN` is `NaN`, `0` is not `-0`), or the same object.
     pub fn to_be(&self, expected: Kept) -> Check {
-        self.verdict("to be", move |host, value| {
+        self.verdict("toBe", "to be", move |host, value| {
             let expected = expected.get(host)?;
             let expected = expected.get();
             if value.same_value(expected) {
-                return Ok((true, None));
+                return Ok((
+                    true,
+                    Some(Want {
+                        shown: values::show(expected),
+                        note: "",
+                        path: None,
+                    }),
+                ));
             }
             let note = if values::equals(value, expected).map_err(|e| e.0)? {
                 " (an equal value, not the same one: `toEqual` compares members)"
@@ -3805,6 +3838,7 @@ impl Expectation {
                 Some(Want {
                     shown: values::show(expected),
                     note,
+                    path: None,
                 }),
             ))
         })
@@ -3817,14 +3851,15 @@ impl Expectation {
     /// `ArrayBuffer`s and typed arrays by their bytes, errors by name and
     /// message; `NaN` equals `NaN`; classes are not compared.
     pub fn to_equal(&self, expected: Kept) -> Check {
-        self.verdict("to equal", move |host, value| {
+        self.verdict("toEqual", "to equal", move |host, value| {
             let expected = expected.get(host)?;
-            let holds = values::equals(value, expected.get()).map_err(|e| e.0)?;
+            let mismatch = values::first_mismatch(value, expected.get()).map_err(|e| e.0)?;
             Ok((
-                holds,
+                mismatch.is_none(),
                 Some(Want {
                     shown: values::show(expected.get()),
                     note: "",
+                    path: mismatch,
                 }),
             ))
         })
@@ -3836,15 +3871,16 @@ impl Expectation {
     /// item by item, all of them):
     /// `expect(app.dialogs()[0]).toMatchObject({ title: "Delete?" })`.
     pub fn to_match_object(&self, subset: Kept) -> Check {
-        self.verdict("to match object", move |host, value| {
+        self.verdict("toMatchObject", "to match object", move |host, value| {
             let subset = subset.get(host)?;
             subset_of(subset.get())?;
-            let holds = values::matches_object(value, subset.get()).map_err(|e| e.0)?;
+            let mismatch = values::first_subset_mismatch(value, subset.get()).map_err(|e| e.0)?;
             Ok((
-                holds,
+                mismatch.is_none(),
                 Some(Want {
                     shown: values::show(subset.get()),
                     note: "",
+                    path: mismatch,
                 }),
             ))
         })
@@ -3854,7 +3890,7 @@ impl Expectation {
     /// holds `item`, as `===` says (Jest's `toContain`); or (a string)
     /// contains it.
     pub fn to_contain(&self, item: Kept) -> Check {
-        self.verdict("to contain", move |host, value| {
+        self.verdict("toContain", "to contain", move |host, value| {
             let item = item.get(host)?;
             let holds = match (value.as_string(), item.get().as_string()) {
                 (Some(text), Some(part)) => text.contains(&part),
@@ -3868,6 +3904,7 @@ impl Expectation {
                 Some(Want {
                     shown: values::show(item.get()),
                     note: "",
+                    path: None,
                 }),
             ))
         })
@@ -3877,7 +3914,7 @@ impl Expectation {
     /// holds an item equal to `item`, as `toEqual` says (Jest's
     /// `toContainEqual`).
     pub fn to_contain_equal(&self, item: Kept) -> Check {
-        self.verdict("to contain equal", move |host, value| {
+        self.verdict("toContainEqual", "to contain equal", move |host, value| {
             let item = item.get(host)?;
             let mut holds = false;
             for i in items(value)? {
@@ -3891,6 +3928,7 @@ impl Expectation {
                 Some(Want {
                     shown: values::show(item.get()),
                     note: "",
+                    path: None,
                 }),
             ))
         })
@@ -3898,22 +3936,27 @@ impl Expectation {
 
     /// The value is truthy, as JS sees it.
     pub fn to_be_truthy(&self) -> Check {
-        self.verdict("to be truthy", |_, value| Ok((values::truthy(value), None)))
+        self.verdict("toBeTruthy", "to be truthy", |_, value| {
+            Ok((values::truthy(value), None))
+        })
     }
 
     /// The value is falsy, as JS sees it.
     pub fn to_be_falsy(&self) -> Check {
-        self.verdict("to be falsy", |_, value| Ok((!values::truthy(value), None)))
+        self.verdict("toBeFalsy", "to be falsy", |_, value| {
+            Ok((!values::truthy(value), None))
+        })
     }
 
     /// The check `holds` makes of the value, made as it goes back to JS:
     /// whether it holds, and what it expected, shown (`None`: nothing).
     fn verdict(
         &self,
+        matcher: &'static str,
         what: &'static str,
         holds: impl FnOnce(&dyn JsHost, JsIn<'_>) -> Result<(bool, Option<Want>), String> + 'static,
     ) -> Check {
-        let (value, not) = (self.value.clone(), self.not);
+        let (value, not, prefix) = (self.value.clone(), self.not, self.prefix);
         let hint = match (&self.run, self.promise) {
             (_, true) => {
                 "; `expect` was given a promise: check what it settles to with `resolves` or `rejects`"
@@ -3929,22 +3972,44 @@ impl Expectation {
             if holds != not {
                 return Ok(());
             }
-            let not = if not { "not " } else { "" };
+            let not_word = if not { "not " } else { "" };
+            let matcher_name = if not {
+                format!("{prefix}not.{matcher}")
+            } else {
+                format!("{prefix}{matcher}")
+            };
             let shown = values::show(value.get());
             let limit = crate::failure::SCREEN_TEXT_LIMIT;
-            Err(match wanted {
+            let (message, actual, expected, path) = match wanted {
                 Some(Want {
                     shown: expected,
                     note,
+                    path,
                 }) => {
                     let (shown, expected) = values::show_pair(&shown, &expected, limit);
-                    format!("expected {shown} {not}{what} {expected}{note}{hint}")
+                    let message =
+                        format!("expected {shown} {not_word}{what} {expected}{note}{hint}");
+                    (
+                        message,
+                        Some(shown),
+                        Some(expected),
+                        if not { None } else { path },
+                    )
                 }
-                None => format!(
-                    "expected {} {not}{what}{hint}",
-                    values::shorten(&shown, limit)
-                ),
-            })
+                None => {
+                    let shown = values::shorten(&shown, limit);
+                    let message = format!("expected {shown} {not_word}{what}{hint}");
+                    (message, Some(shown), None, None)
+                }
+            };
+            crate::run::record_assertion(crate::run::AssertionDetail {
+                message: message.clone(),
+                matcher: matcher_name,
+                expected,
+                actual,
+                path,
+            });
+            Err(message)
         })
     }
 }
@@ -3992,6 +4057,11 @@ impl Rejection {
                 not,
                 subject(promise),
                 "to reject",
+                if not {
+                    "rejects.not.toThrow"
+                } else {
+                    "rejects.toThrow"
+                },
             )
         }))
     }
@@ -4014,11 +4084,13 @@ impl Rejection {
                 Some(json) => Some(JsOwned::new(host, host.json(json).map_err(|e| e.0)?)),
                 None => None,
             };
-            let holds = match &error {
+            let (holds, mismatch) = match &error {
                 Some(error) => {
-                    values::matches_object(error.get(), subset.get()).map_err(|e| e.0)?
+                    let mismatch = values::first_subset_mismatch(error.get(), subset.get())
+                        .map_err(|e| e.0)?;
+                    (mismatch.is_none(), mismatch)
                 }
-                None => false,
+                None => (false, None),
             };
             if holds != not {
                 return Ok(());
@@ -4027,19 +4099,40 @@ impl Rejection {
             let subject = subject(promise);
             let limit = crate::failure::SCREEN_TEXT_LIMIT;
             let subset = values::show(subset.get());
-            Err(match error {
+            let (message, expected, actual, path) = match error {
                 Some(error) => {
                     let rejected = values::show(error.get());
                     let (subset, rejected) = values::show_pair(&subset, &rejected, limit);
-                    format!(
+                    let message = format!(
                         "expected {subject} {not_}to reject with a value matching {subset}; it rejected with {rejected}"
+                    );
+                    (
+                        message,
+                        Some(subset),
+                        Some(rejected),
+                        if not { None } else { mismatch },
                     )
                 }
-                None => format!(
-                    "expected {subject} {not_}to reject with a value matching {}; it resolved",
-                    values::shorten(&subset, limit)
-                ),
-            })
+                None => {
+                    let subset = values::shorten(&subset, limit);
+                    let message = format!(
+                        "expected {subject} {not_}to reject with a value matching {subset}; it resolved"
+                    );
+                    (message, Some(subset), None, None)
+                }
+            };
+            crate::run::record_assertion(crate::run::AssertionDetail {
+                message: message.clone(),
+                matcher: if not {
+                    "rejects.not.toMatchObject".into()
+                } else {
+                    "rejects.toMatchObject".into()
+                },
+                expected,
+                actual,
+                path,
+            });
+            Err(message)
         }))
     }
 }
@@ -4093,6 +4186,7 @@ async fn resolved(this: Instance<Resolution>) -> Result<Expectation, String> {
             run: None,
             promise: false,
             not,
+            prefix: "resolves.",
         }),
         Err(error) => Err(format!(
             "expected {} to resolve; it rejected with {}",
@@ -4143,6 +4237,7 @@ fn thrown(
     not: bool,
     subject: &str,
     what: &str,
+    matcher: &'static str,
 ) -> Result<(), String> {
     let holds = match (error, expected) {
         (Some(error), Some(expected)) => expected.matches(host, error)?,
@@ -4153,14 +4248,23 @@ fn thrown(
         return Ok(());
     }
     let not_ = if not { "not " } else { "" };
-    let wanted = expected.map_or(String::new(), |e| format!(" {}", e.describe()));
-    Err(match error {
-        Some(error) => format!(
-            "expected {subject} {not_}{what}{wanted}; it threw {}",
-            describe_error(error)
-        ),
+    let expected_desc = expected.map(ErrorMatch::describe);
+    let wanted = expected_desc
+        .as_deref()
+        .map_or(String::new(), |e| format!(" {e}"));
+    let actual_desc = error.map(describe_error);
+    let message = match &actual_desc {
+        Some(actual) => format!("expected {subject} {not_}{what}{wanted}; it threw {actual}"),
         None => format!("expected {subject} {not_}{what}{wanted}; it did not"),
-    })
+    };
+    crate::run::record_assertion(crate::run::AssertionDetail {
+        message: message.clone(),
+        matcher: matcher.to_owned(),
+        expected: expected_desc,
+        actual: actual_desc,
+        path: None,
+    });
+    Err(message)
 }
 
 /// `error` as failure messages say it: its class, message and `code`
