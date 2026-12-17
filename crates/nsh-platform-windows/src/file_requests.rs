@@ -185,9 +185,8 @@ unsafe fn show(dialog: &IFileDialog, owner: HWND) -> windows::core::Result<bool>
     }
 }
 
-/// `Picker.pickFiles` and `Picker.pickFolder`: the shell's open dialog for
-/// `request`, on a thread of its own as every request's; the files picked,
-/// or those in the folder picked, are read there and answer pick `id` as a
+/// `Picker.pickFiles`: the shell's open dialog for `request`, on a thread
+/// of its own as every request's; the files picked are read there and answer pick `id` as a
 /// root `Pick` event.
 pub(crate) fn pick_files(surface: &Rc<Surface>, id: u32, request: &FilePickRequest) {
     let mut control = None;
@@ -223,7 +222,7 @@ fn pick_paths(owner: HWND, request: &OpenDialog) -> windows::core::Result<Vec<Pa
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
         let mut options = dialog.GetOptions()? | FOS_FORCEFILESYSTEM;
-        let folders = !request.picks_files();
+        let folders = request.kind == nsh_core::file_dialog::OpenDialogKind::Folders;
         options |= if folders {
             FOS_PICKFOLDERS
         } else {

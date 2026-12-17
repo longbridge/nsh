@@ -1095,11 +1095,9 @@ pub fn pick_images(request: crate::picker::PickRequest) -> Answer<Vec<crate::pic
 /// Shows the system's picker for files of any type (the open dialog on the
 /// desktops, the document picker on iOS and Android, a file input on the web;
 /// TS: `Picker.pickFiles`), to await in a task: the files the user picked,
-/// their bytes as they are; none when cancelled ([`crate::picker`]). A
-/// request for a folder ([`FilePickRequest::folder`](crate::picker::FilePickRequest::folder);
-/// TS: `Picker.pickFolder`) gives the files in the folder the user picked,
-/// with their paths in it; none on iOS and Android, which pick no folder
-/// here.
+/// their bytes as they are; none when cancelled ([`crate::picker`]). To
+/// pick a folder, ask for its path ([`crate::file_dialog::FileDialog::open_folder`])
+/// and read it with the file system APIs.
 pub fn pick_files(
     request: crate::picker::FilePickRequest,
 ) -> Answer<Vec<crate::picker::PickedFile>> {

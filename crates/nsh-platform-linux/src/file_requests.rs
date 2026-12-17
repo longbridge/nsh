@@ -110,9 +110,8 @@ fn dialog(
     dialog
 }
 
-/// `Picker.pickFiles` and `Picker.pickFolder`: GTK's file dialog for
-/// `request`; the files picked, or those in the folder picked, are read on
-/// a thread of their own and answer pick `id` as a root `Pick` event.
+/// `Picker.pickFiles`: GTK's file dialog for `request`; the files picked
+/// are read on a thread of their own and answer pick `id` as a root `Pick` event.
 pub(crate) fn pick_files(
     surface: &Rc<Surface>,
     id: u32,
@@ -145,7 +144,7 @@ async fn pick_paths(
     request: &OpenDialog,
     window: Option<gtk::Window>,
 ) -> Result<Vec<PathBuf>, glib::Error> {
-    let folders = !request.picks_files();
+    let folders = request.kind == nsh_core::file_dialog::OpenDialogKind::Folders;
     let filters: &[FileFilter] = if folders { &[] } else { &request.filters };
     let dialog = dialog(
         request.title.as_deref(),

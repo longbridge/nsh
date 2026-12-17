@@ -191,7 +191,7 @@ let thumbnails = nsh_core::cache_dir().map(|dir| dir.join("thumbnails"));
 ```
 
 在桌面平台上，Rust 代码可以显示系统的文件对话框，并把本地路径交给系统处理，
-每个结果都在任务中等待：`file_dialog()`（`FileDialog::new()`）支持
+每个结果都在任务中等待：`file_dialog()` 支持
 `.open_file()`、`.open_files()`、`.open_folder()`、`.open_folders()` 和
 `.save_file()`，配合 `open_path`（用文件的默认应用打开）、`reveal_path`
 （在访达、文件资源管理器或文件管理器中选中该项）和 `move_to_trash`

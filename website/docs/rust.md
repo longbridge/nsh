@@ -218,7 +218,7 @@ let thumbnails = nsh_core::cache_dir().map(|dir| dir.join("thumbnails"));
 ```
 
 On the desktops, Rust code shows the system's file dialogs and hands local paths to
-the system, each answer awaited in a task: `file_dialog()` (`FileDialog::new()`)
+the system, each answer awaited in a task: `file_dialog()`
 with `.open_file()`, `.open_files()`, `.open_folder()`, `.open_folders()` and
 `.save_file()`, plus `open_path` (the file's default app), `reveal_path` (the item
 selected in Finder, File Explorer or the file manager) and `move_to_trash` (where the

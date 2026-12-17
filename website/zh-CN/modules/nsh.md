@@ -2210,8 +2210,7 @@ for (const { file, name } of picked) {
 嵌入 NSH、并且有自己选择器（比如带有应用自己的相册）的应用可以自己回答选取：在 Rust 中，把 `PickerBackend`
 （`nsh_core::picker`）交给引擎（`EngineConfig::picker`，GPUI 和 GPUI Kit 应用用 `AppView::set_picker`），它会收到每次选取的
 `PickRequest` 并返回文件，系统的选择器不会出现。它返回的文件和平台给的一样会被补全：截到请求的数量上限，大小、类型和
-扩展名从字节中读出。`pick_files` 以同样的方式回答 `pickFiles` 和 Rust 的文件夹选取（选文件夹的请求 `folder` 为 true，返回的文件带
-`relative_path`）；没有实现它的 backend 会取消这些选取，系统的选择器同样不会出现。
+扩展名从字节中读出。`pick_files` 以同样的方式回答 `pickFiles`；没有实现它的 backend 会取消这些选取，系统的选择器同样不会出现。
 
 ### 测试
 

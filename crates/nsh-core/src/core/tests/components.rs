@@ -8094,7 +8094,7 @@ fn file_requests(items: Vec<MountItem>) -> Vec<(u32, crate::file_dialog::FileReq
 
 #[test]
 fn the_platform_answers_file_requests() {
-    use crate::file_dialog::{FileFilter, FileRequest, OpenDialog};
+    use crate::file_dialog::{FileDialog, FileFilter, FileRequest, OpenDialogKind};
     let mut c = core();
     c.set_environment(crate::element::Environment {
         file_requests: true,
@@ -8102,9 +8102,9 @@ fn the_platform_answers_file_requests() {
     });
     let requests = file_requests(press_path_actions(&mut c));
     // The dialog gets the extensions as it takes them.
-    let expected = OpenDialog::files()
-        .multiple(true)
-        .filter(FileFilter::new("Markdown", ["md", "markdown"]));
+    let expected = FileDialog::new()
+        .filter(FileFilter::new("Markdown", ["md", "markdown"]))
+        .into_open_dialog(OpenDialogKind::Files, true);
     assert_eq!(requests.len(), 1);
     let (pick, request) = requests.into_iter().next().unwrap();
     assert_eq!(request, FileRequest::OpenDialog(expected));

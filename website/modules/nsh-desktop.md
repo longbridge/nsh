@@ -735,7 +735,9 @@ For the rest of the run, `fs/promises` automatically receives minimal access to 
 - `openFolder` / `openFolders`: read access to the chosen folder(s) and everything below them; writing still needs
   `capabilities.fs.write`.
 - `saveFile`: write and read access to the exact chosen destination file path (so `writeFile` and `revealPath` work
-  without declaring broad `capabilities.fs.write`). Sibling paths stay out of reach.
+  without declaring broad `capabilities.fs.write`). Sibling paths stay out of reach, so the "write `name.tmp` next to
+  it, then rename" pattern is refused for the temporary file: write the chosen path directly, or declare
+  `capabilities.fs.write` for the folder when the app needs atomic saves.
 
 ```tsx
 import { FileDialog, revealPath } from "nsh/desktop";

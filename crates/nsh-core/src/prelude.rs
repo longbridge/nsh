@@ -283,7 +283,8 @@ pub use crate::element::{
 pub use crate::element::{background, blocking};
 /// The app's host ([`crate::host_channel`]; TS: `nsh`'s `host`).
 pub use crate::element::{host_call, host_call_with, host_post, on_host_event};
-/// System file and folder dialogs ([`crate::file_dialog`]; TS: `nsh/desktop`'s `FileDialog`).
+/// System file and folder dialogs, started with [`file_dialog()`] ([`crate::file_dialog`]; TS:
+/// `nsh/desktop`'s `FileDialog`).
 pub use crate::file_dialog::{FileDialog, FileFilter};
 /// System media controls ([`crate::media_session`]; TS: `nsh`'s `MediaSession`).
 pub use crate::media_session::{MediaMetadata, MediaSessionAction, MediaSessionPlaybackState};

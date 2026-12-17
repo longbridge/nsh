@@ -698,7 +698,7 @@ interface SaveFileOptions {
 
 - `openFile` / `openFiles`：获得所选文件精确路径的读权限。
 - `openFolder` / `openFolders`：获得所选文件夹及其下全部子路径的读权限；写入仍需 `capabilities.fs.write`。
-- `saveFile`：获得用户明确选定的目标文件精确路径的写权限与读权限（因此无需声明宽泛的 `capabilities.fs.write`，即可直接 `writeFile` 和 `revealPath`）；同级其他文件仍不可访问。
+- `saveFile`：获得用户明确选定的目标文件精确路径的写权限与读权限（因此无需声明宽泛的 `capabilities.fs.write`，即可直接 `writeFile` 和 `revealPath`）；同级其他文件仍不可访问，所以“先在旁边写 `name.tmp` 再改名”的保存方式会因临时文件被拒绝：直接写入选定的路径，或在需要原子保存时为该文件夹声明 `capabilities.fs.write`。
 
 ```tsx
 import { FileDialog, revealPath } from "nsh/desktop";

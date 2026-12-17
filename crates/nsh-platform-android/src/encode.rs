@@ -2468,13 +2468,16 @@ mod tests {
         );
 
         assert_eq!(
-            ints(FileRequest::OpenDialog(file_dialog::OpenDialog::files())),
+            ints(FileRequest::OpenDialog(file_dialog::OpenDialog::default())),
             vec![COMMAND, 3, 57, 7, 0, 0, 0]
         );
         assert_eq!(
-            ints(FileRequest::OpenDialog(
-                file_dialog::OpenDialog::folders().multiple(true)
-            )),
+            ints(FileRequest::OpenDialog({
+                let mut dialog = file_dialog::OpenDialog::default();
+                dialog.kind = file_dialog::OpenDialogKind::Folders;
+                dialog.multiple = true;
+                dialog
+            })),
             vec![COMMAND, 3, 57, 7, 1, 1, 0]
         );
         // `Environment::file_requests` is set, so the core waits for an

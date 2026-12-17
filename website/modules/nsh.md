@@ -2287,9 +2287,8 @@ An app that embeds NSH and has a picker of its own (one with the app's own album
 Rust, a `PickerBackend` (`nsh_core::picker`) given to the engine (`EngineConfig::picker`, or `AppView::set_picker` in
 GPUI and GPUI Kit apps) receives every pick's `PickRequest` and returns the files, and the system's picker is not
 shown. The files it returns are completed as the platform's are: cut to the request's limit, their sizes, types and
-extensions read from their bytes. `pick_files` answers `pickFiles` and Rust's folder picks the same way (a request for a folder
-has `folder` set, and the files it returns carry their `relative_path`); a backend that does not implement it cancels
-those picks, and the system's picker is still not shown.
+extensions read from their bytes. `pick_files` answers `pickFiles` the same way; a backend that does not implement it cancels those picks, and the
+system's picker is still not shown.
 
 ### Tests
 

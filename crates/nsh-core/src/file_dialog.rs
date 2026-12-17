@@ -1,6 +1,6 @@
 //! The system's file dialogs and file manager for local paths: the open
-//! and save dialogs ([`FileDialog`], backed by [`OpenDialog`] and
-//! [`SaveDialog`]), opening a file or folder in its default app, showing
+//! and save dialogs ([`FileDialog`]; [`OpenDialog`] and [`SaveDialog`] are
+//! the requests it sends the platform), opening a file or folder in its default app, showing
 //! it in the file manager and moving it to the trash
 //! ([`crate::element::open_path`], [`crate::element::reveal_path`],
 //! [`crate::element::move_to_trash`]).
@@ -27,8 +27,8 @@
 //!
 //! The dialogs and local-path operations are exposed to TSX on
 //! `nsh/desktop` (`FileDialog`, `openPath`, `revealPath`, `moveToTrash`)
-//! behind the app's capabilities. Rust code calls [`FileDialog`] (or
-//! [`crate::prelude::file_dialog`]) directly without capability gates.
+//! behind the app's capabilities. Rust code starts one with
+//! [`crate::prelude::file_dialog`] directly, without capability gates.
 
 use std::path::{Path, PathBuf};
 
@@ -43,9 +43,6 @@ pub enum OpenDialogKind {
     Files,
     /// Folders.
     Folders,
-    /// Files and folders alike, where the platform's dialog can (macOS);
-    /// files elsewhere.
-    FilesAndFolders,
 }
 
 /// A group of file types a dialog offers, shown by its name: `Markdown`
@@ -200,7 +197,7 @@ impl FileDialog {
     }
 
     /// The [`OpenDialog`] request this dialog builds.
-    pub fn into_open_dialog(self, kind: OpenDialogKind, multiple: bool) -> OpenDialog {
+    pub(crate) fn into_open_dialog(self, kind: OpenDialogKind, multiple: bool) -> OpenDialog {
         OpenDialog {
             kind,
             multiple,
@@ -216,7 +213,7 @@ impl FileDialog {
     }
 
     /// The [`SaveDialog`] request this dialog builds.
-    pub fn into_save_dialog(self) -> SaveDialog {
+    pub(crate) fn into_save_dialog(self) -> SaveDialog {
         SaveDialog {
             file_name: self.file_name,
             filters: self.filters,
@@ -227,7 +224,8 @@ impl FileDialog {
     }
 }
 
-/// The open dialog command payload sent to the platform ([`FileDialog`]).
+/// The open dialog request a platform carries out, built by [`FileDialog`]
+/// (its `open_*` methods); backends read its fields.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct OpenDialog {
@@ -248,72 +246,8 @@ pub struct OpenDialog {
     pub directory: Option<PathBuf>,
 }
 
-impl OpenDialog {
-    /// A dialog picking a file.
-    pub fn files() -> Self {
-        Self::default()
-    }
-
-    /// A dialog picking a folder.
-    pub fn folders() -> Self {
-        Self::of(OpenDialogKind::Folders)
-    }
-
-    /// A dialog picking a file or a folder where the platform can (macOS),
-    /// a file elsewhere.
-    pub fn files_and_folders() -> Self {
-        Self::of(OpenDialogKind::FilesAndFolders)
-    }
-
-    fn of(kind: OpenDialogKind) -> Self {
-        OpenDialog {
-            kind,
-            ..Self::default()
-        }
-    }
-
-    /// Whether the user may pick several.
-    pub fn multiple(mut self, multiple: bool) -> Self {
-        self.multiple = multiple;
-        self
-    }
-
-    /// Offers the file types of `filter`, after those given before.
-    pub fn filter(mut self, filter: FileFilter) -> Self {
-        push_filter(&mut self.filters, filter);
-        self
-    }
-
-    /// The dialog's title.
-    pub fn title(mut self, title: impl Into<String>) -> Self {
-        self.title = Some(title.into());
-        self
-    }
-
-    /// The label of the button that confirms.
-    pub fn button_label(mut self, label: impl Into<String>) -> Self {
-        self.button_label = Some(label.into());
-        self
-    }
-
-    /// The folder the dialog starts in.
-    pub fn directory(mut self, directory: impl Into<PathBuf>) -> Self {
-        self.directory = Some(directory.into());
-        self
-    }
-
-    /// Whether the user picks folders (with files or not).
-    pub fn picks_folders(&self) -> bool {
-        self.kind != OpenDialogKind::Files
-    }
-
-    /// Whether the user picks files (with folders or not).
-    pub fn picks_files(&self) -> bool {
-        self.kind != OpenDialogKind::Folders
-    }
-}
-
-/// The save dialog command payload sent to the platform ([`FileDialog`]).
+/// The save dialog request a platform carries out, built by
+/// [`FileDialog::save_file`]; backends read its fields.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct SaveDialog {
@@ -328,43 +262,6 @@ pub struct SaveDialog {
     pub button_label: Option<String>,
     /// The folder the dialog starts in; `None`: the system's choice.
     pub directory: Option<PathBuf>,
-}
-
-impl SaveDialog {
-    /// A save dialog with the system's defaults.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// The file name suggested.
-    pub fn file_name(mut self, name: impl Into<String>) -> Self {
-        self.file_name = Some(name.into());
-        self
-    }
-
-    /// Offers the file types of `filter`, after those given before.
-    pub fn filter(mut self, filter: FileFilter) -> Self {
-        push_filter(&mut self.filters, filter);
-        self
-    }
-
-    /// The dialog's title.
-    pub fn title(mut self, title: impl Into<String>) -> Self {
-        self.title = Some(title.into());
-        self
-    }
-
-    /// The label of the button that confirms.
-    pub fn button_label(mut self, label: impl Into<String>) -> Self {
-        self.button_label = Some(label.into());
-        self
-    }
-
-    /// The folder the dialog starts in.
-    pub fn directory(mut self, directory: impl Into<PathBuf>) -> Self {
-        self.directory = Some(directory.into());
-        self
-    }
 }
 
 /// The file extensions of all `filters`, each once, for platforms whose
@@ -462,7 +359,7 @@ mod tests {
         assert!(filter.matches(Path::new("/a/B.Markdown")));
         assert!(!filter.matches(Path::new("/a/b.rs")));
 
-        let dialog = OpenDialog::files()
+        let dialog = FileDialog::new()
             .filter(filter)
             .filter(FileFilter::new("Nothing", [".", ""]))
             .filter(FileFilter::new("Text", ["TXT", "log"]));
@@ -481,10 +378,25 @@ mod tests {
     }
 
     #[test]
-    fn open_dialog_kinds() {
-        assert!(OpenDialog::files().picks_files() && !OpenDialog::files().picks_folders());
-        assert!(!OpenDialog::folders().picks_files() && OpenDialog::folders().picks_folders());
-        let both = OpenDialog::files_and_folders();
-        assert!(both.picks_files() && both.picks_folders());
+    fn folder_dialogs_offer_no_filters() {
+        let dialog = FileDialog::new()
+            .title("Open Workspace")
+            .filter(FileFilter::new("Markdown", ["md"]));
+        let files = dialog.clone().into_open_dialog(OpenDialogKind::Files, true);
+        assert_eq!(
+            (files.kind, files.multiple, files.filters.len()),
+            (OpenDialogKind::Files, true, 1)
+        );
+        let folders = dialog
+            .clone()
+            .into_open_dialog(OpenDialogKind::Folders, false);
+        assert_eq!(folders.kind, OpenDialogKind::Folders);
+        assert!(folders.filters.is_empty() && !folders.multiple);
+        assert_eq!(folders.title.as_deref(), Some("Open Workspace"));
+        let save = dialog.file_name("Report.md").into_save_dialog();
+        assert_eq!(
+            (save.file_name.as_deref(), save.filters.len()),
+            (Some("Report.md"), 1)
+        );
     }
 }
