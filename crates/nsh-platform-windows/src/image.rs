@@ -3158,8 +3158,10 @@ mod tests {
         }
         let t = Matrix3x2::translation(7.0, 9.0);
         // A bitmap that is not the destination's device pixels keeps the
-        // existing interpolation.
-        assert!(snapped_1to1_origin(t, (0.0, 0.0, 16.0, 16.0), (24.0, 24.0), 1.5).is_none());
+        // existing interpolation: a 1× bitmap stretched on a 1.5× display, and
+        // one a pixel short in one direction.
+        assert!(snapped_1to1_origin(t, (0.0, 0.0, 16.0, 16.0), (16.0, 16.0), 1.5).is_none());
+        assert!(snapped_1to1_origin(t, (0.0, 0.0, 16.0, 16.0), (24.0, 23.0), 1.5).is_none());
         // Scaled or rotated views stay on the existing path.
         let bitmap = (20.0, 20.0);
         let scaled = Matrix3x2 {
