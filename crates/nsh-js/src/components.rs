@@ -439,16 +439,15 @@ pub(crate) fn deliver(cx: *mut JsContext, event: JsEvent) -> Result<(), JsValue>
                 }
             };
             let data = Owned(cx, crate::classes::from_raw(data));
-            // SAFETY: the callback and its argument stay alive through the call.
-            let mut args = [data.1];
-            unsafe {
-                let result = Owned(
-                    cx,
-                    qjs::JS_Call(cx, handler.1, UNDEFINED, 1, args.as_mut_ptr()),
-                );
-                if qjs::JS_IsException(result.1) {
-                    return Err(qjs::JS_GetException(cx));
-                }
+            // One handler batch, as for a view's listener (#6525): the
+            // effects its writes queue run once, after it.
+            let threw = crate::reactive::call_listener(cx, handler.1, data.1);
+            // Its effects ran at the batch's end: what they threw reaches
+            // error boundaries (or this handler) now.
+            let failed = crate::reactive::finish_listener(cx);
+            if threw || failed {
+                // SAFETY: takes the pending exception.
+                return Err(unsafe { qjs::JS_GetException(cx) });
             }
             Ok(())
         }

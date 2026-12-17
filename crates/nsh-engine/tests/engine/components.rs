@@ -417,6 +417,64 @@ fn a_component_hears_after_the_apps_answer_to_its_event() {
     );
 }
 
+const BATCHED_PICK: &str = r#"import { effect, mount, signal, untracked, Text, View } from "nsh";
+import { Pick } from "test/ui";
+
+function App() {
+  const a = signal(0);
+  const b = signal(0);
+  const runs = signal(0);
+  effect(() => {
+    a();
+    b();
+    untracked(() => runs.update((n) => n + 1));
+  });
+  const write = () => {
+    a.update((n) => n + 1);
+    b.update((n) => n + 1);
+  };
+  return (
+    <View>
+      <Pick value={1} onChange={write} />
+      <Text>{`runs ${runs()}`}</Text>
+    </View>
+  );
+}
+
+mount(App);
+"#;
+
+/// A Rust component's event handler runs in one handler batch, as a
+/// view's listener does: the effect that reads both signals it writes
+/// runs once after it, not once per write (#6525).
+#[test]
+fn a_components_event_handler_runs_in_one_batch() {
+    let (engine, rx) = start(BATCHED_PICK);
+    let first = until(&rx, |b| shows(b, "runs 1"));
+    let pick = first
+        .iter()
+        .flat_map(|b| &b.items)
+        .find_map(|i| match i {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("the pick");
+    engine
+        .control()
+        .dispatch_event(pick, EventKind::Press, EventPayload::None);
+    let after = until(&rx, |b| shows(b, "runs 2") || shows(b, "runs 3"));
+    assert!(
+        after.iter().any(|b| shows(b, "runs 2")),
+        "the effect ran after the handler"
+    );
+    // Anything the press still sends.
+    let rest = until(&rx, |b| shows(b, "runs 3"));
+    assert!(
+        !after.iter().chain(&rest).any(|b| shows(b, "runs 3")),
+        "the effect ran once for both writes"
+    );
+}
+
 const LAZY_SHEET: &str = r#"import { mount, signal, untracked, Text } from "nsh";
 import { Sheet } from "test/ui";
 
