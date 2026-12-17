@@ -682,7 +682,9 @@ Things that were found the hard way. Read the section of the area you change bef
   blur (#4229). Software drawing cannot draw a WebView, a video, a view with a `RenderEffect` or on its own layer,
   nor the blur of a backdrop over this one; a backdrop holding any of those still records into the node directly
   (`Backdrop.needsRenderNodes`), and so does one whose content changes on frame after frame and takes over a
-  millisecond to draw in software (`Backdrop.COSTLY`). A blurred view's display list holds its
+  millisecond to draw in software, and longer than the RenderThread would take to walk the views behind
+  (`Backdrop.costly`): by time alone, a list of cards under several blurs went to the nodes too, and each backdrop
+  made the RenderThread walk its hundreds of views on every frame. A blurred view's display list holds its
   backdrop node, so a backdrop that records it holds everything behind it a second time, and hwui's `prepareTree`
   walks a node once for every display list that draws it: the five stacked layers of a progressive blur (the
   gallery's Styles page) walked the window 31 times a frame, 37 ms of a Pixel 10 Pro's RenderThread while scrolling
@@ -837,7 +839,9 @@ Things that were found the hard way. Read the section of the area you change bef
   pan and end at all.
 - **Android, `Dialog` content placement**: `Box.place` lays a view out at its core frame directly, so the status bar offset of a
   non-translucent `Dialog` (no `statusBarTranslucent`) is a content view inside the Android dialog's container, not an offset applied to the root's layout; the dialog
-  copies the activity's bar appearance (light / dark icons).
+  copies the activity's bar appearance (light / dark icons). `ModalHost` reads its window's own `SafeInsets` for dialogs
+  and sheets. The visible bars can omit a display cutout. Below API 30, limit the bottom system inset to the navigation
+  bar before merging the cutout, since only that system inset includes the keyboard.
 - **Android, nested scrolling**: scroll views enable nested scrolling, or an outer vertical ScrollView intercepts every vertical
   drag meant for an inner one.
 - **Android, a zoomed scroll view in a pager**: `HorizontalScrollView` intercepts a move past the touch slop before the

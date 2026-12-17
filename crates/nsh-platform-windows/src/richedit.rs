@@ -893,6 +893,11 @@ impl Editor {
         (result, hr == S_OK)
     }
 
+    /// Whether RichEdit has notifications waiting to be delivered (`NOTES_LATER`).
+    pub(crate) fn has_notes(&self) -> bool {
+        !self.host().notes.get().is_empty()
+    }
+
     /// Takes the notifications since the last time.
     pub(crate) fn take_notes(&self) -> Notes {
         self.host().notes.take()

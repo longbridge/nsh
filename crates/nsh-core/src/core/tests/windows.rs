@@ -2075,6 +2075,41 @@ fn a_page_zooms_from_the_shared_element_on_the_page_below() {
 }
 
 #[test]
+fn releasing_a_page_sends_only_a_changed_pop_animation_before_delete() {
+    for animation in [ScreenAnimation::Default, ScreenAnimation::Fade] {
+        let mut c = core();
+        hero_scene(&mut c);
+        push_hero(&mut c, ScreenAnimation::Default);
+        apply(
+            &mut c,
+            vec![
+                Op::SetProp {
+                    id: 5,
+                    prop: Prop::Screen(ScreenProp::Animation(animation)),
+                },
+                // A release can detach the page itself, without a Remove.
+                Op::Release { id: 5 },
+            ],
+        );
+        let batch = c.commit().unwrap();
+        let mut page = batch.items.iter().filter(|i| {
+            matches!(
+                i,
+                MountItem::ScreenConfig { id: 5, .. } | MountItem::Delete { id: 5 }
+            )
+        });
+        if animation == ScreenAnimation::Fade {
+            assert!(
+                matches!(page.next(), Some(MountItem::ScreenConfig { config, .. })
+                if config.animation == animation && config.header_height == px(44.0))
+            );
+        }
+        assert!(matches!(page.next(), Some(MountItem::Delete { id: 5 })));
+        assert!(page.next().is_none());
+    }
+}
+
+#[test]
 fn a_hero_page_grows_its_hero_out_of_the_source_below_and_back() {
     let mut c = core();
     hero_scene(&mut c);

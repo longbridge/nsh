@@ -108,7 +108,7 @@ error 2 tests: 1 passed, 1 failed (0.9s)
 
 每个测试文件在各自的引擎上运行，文件中的测试按顺序逐个运行。`open` 在另一个全新的引擎上启动应用，因此测试之间从不
 共享状态；测试结束时，它打开的应用会被关闭。测试在抛出异常、返回的 promise 被 reject 或超时时失败：超时默认 30 秒，
-也可以用 `test` 的第三个参数按毫秒指定（`test("syncs", body, 60_000)`）。带有自己
+也可以用 `test` 的第三个参数按毫秒指定（`test("syncs", body, 60_000)`）；`open` 等待平台 host 启动的时间（见[在真实平台上运行](#在真实平台上运行)）不计入超时。带有自己
 Rust crate 的应用（`nsh.json` 的 `"rust"`）以同样的方式，在 NSH 用这些 crate 构建的无界面运行器中运行测试；在 Rust 应用
 （`nsh.json` 的 `"root"`，[用 Rust 开发](./rust.md)）中，`open(".")` 启动它的根组件。加上 `--release` 会以
 `cargo test --release` 运行其 crate 测试，以优化模式（`--release`）构建无界面运行器和开发宿主，并对被测应用 bundle 压缩代码、去掉调试信息。
@@ -621,7 +621,7 @@ test("calls reach the page's host", async () => {
 
 ```sh
 nsh test --target macos                       # 在 macOS 窗口里运行应用的测试
-nsh test --target linux                       # 在 GTK 窗口里运行（没有显示器的机器上用 xvfb-run -a …）
+nsh test --target linux                       # 在 GTK 窗口里运行（没有显示器的机器上加 --headless）
 nsh test --target windows                     # 在 Win32 窗口里运行
 nsh test --target ios                         # 在 iOS 模拟器里运行
 nsh test --target android                     # 在 Android 设备或模拟器上运行（--device <serial>，否则第一台）
@@ -629,6 +629,7 @@ nsh test --target gpui                        # 在 GPUI 窗口里运行（macOS
 nsh test --target web                         # 在 headless 的 Chrome、Edge 或 Chromium 里运行
 nsh test --target tui                         # 在内存终端里运行
 nsh test tests/form.test.tsx --target macos   # 只运行一个文件
+nsh test --target macos --headless            # 屏幕上什么都不显示：每个平台都支持
 ```
 
 窗口按视口大小打开（除非 `open` 指定，否则为 390 × 844），并且不会超出屏幕（在 macOS 上，`setViewport` 改变大小后窗口也不会超出屏幕；比屏幕还大时，左上角留在屏幕内）；在 iOS 和 Android 上，应用以设备的尺寸占满屏幕。在 macOS、Windows、GPUI 和 Linux 上，应用在后台运行：窗口照常显示，键盘留在你正在输入的应用里，步骤的点击、按键和快捷键直接发给这些窗口（`--foreground` 让它们成为当前活跃的应用）。应用以目标平台运行（`platform.os`）。
@@ -671,6 +672,42 @@ UIKit 收到它们的方式与在设备上相同。`setColorScheme` 切换模拟
 运行 TSX 应用时也会传递）；`PATH`、`HOME`、`TMPDIR` 以及 Android 为每个应用设置的其他路径保持设备上的值。打包的应用
 （`nsh package --target android`）使用设备上的环境。
 
+### 不显示窗口
+
+加上 `--headless`，运行时屏幕上什么都不会出现，就像 headless 的 Chrome：没有窗口、对话框、菜单和文件面板，没有 Dock 图标和托盘图标，也没有
+Simulator 或 Android 模拟器的窗口。应用仍然运行在平台自己的开发 host 里，由它绘制、接收步骤的输入，`app.screenshot()` 也和有窗口时一样。
+因此你可以一边工作，一边用一条命令在每个平台上检查应用和它的截图，在无人值守的机器上也可以：
+
+```sh
+nsh test --target macos --headless
+nsh test --target ios --headless                            # 最新的 iPhone
+nsh test --target ios --headless --device "iPad mini (A17 Pro)"   # 其他型号
+nsh test --target android --headless
+nsh test --target linux --headless                          # 不需要显示器
+```
+
+| 平台 | 运行方式 | 需要 |
+|---|---|---|
+| `macos`、`windows`、`gpui` | 窗口以完整帧率绘制，但不在屏幕上。 | 已登录的会话 |
+| `linux`，以及 Linux 上的 `gpui` | 在 `nsh` 为这次运行启动的虚拟显示器上。 | Xvfb（`xvfb` 软件包） |
+| `ios` | 在 NSH 自己的模拟器里，和你的模拟器互不影响。 | 带 iOS runtime 的 Xcode |
+| `android` | 在 NSH 自己的无窗口模拟器里，或 `--device`、`ANDROID_SERIAL` 指定的已连接设备上。 | Android 模拟器和一个系统镜像 |
+| `web`、`tui` | 本来就不显示任何东西。 | |
+
+运行期间启动的东西（虚拟显示器、iOS 和 Android 模拟器）会随运行一起结束，按 Ctrl-C 也一样。两种模拟器保存在 NSH 的缓存目录里供下次使用：
+第一次要等系统完成初始化，时间较长，之后几秒即可启动。同时进行的多次运行各用一台。`--device` 写你的某台模拟器，
+运行所用的模拟器就和它同型号、同系统；Android 上可以写你的某个虚拟设备的名称，运行后它保持原样。
+
+如果要一步步操作应用，又不想每次都重新启动，可以让它 headless 地开着，再附着上去（[驱动正在运行的会话](#驱动正在运行的会话)）：
+
+```sh
+nsh run --target ios --headless               # 在一个终端里
+echo 'await app.press("text:+1"); await app.screenshot("now.png")' | nsh test --attach
+```
+
+不带 `--target` 时，`nsh test` 不依赖任何平台，只运行应用的逻辑和布局，是测试流程最快的方式；需要检查平台才有的部分（输入、文字和截图）时，
+再加上平台和 `--headless`。
+
 ### 从标准输入给出步骤
 
 如果传入的是应用的入口而不是测试，`nsh test` 会在真实网络下打开应用，让它运行 1.2 s，然后执行标准输入给出的步骤，
@@ -708,7 +745,7 @@ echo 'console.log(app.texts()); await app.press("text:+1"); await app.screenshot
   `ERR_NSH_TEST_UNSUPPORTED` 拒绝。
 - 步骤结束后应用照常运行，测试里关闭应用也不会让它退出。应用的请求照常走网络，所以 `app.requests()` 是空的。
 - 步骤看到的是应用已经创建的视图。长列表在行接近屏幕时才创建它们，所以靠下的行要先 `scroll` 才能找到。
-- `--target`、`--trace`、`--fps`、`--display` 和 `--foreground` 是给测试打开的应用做准备的，不能和 `--attach` 一起用。
+- `--target`、`--trace`、`--fps`、`--display`、`--foreground` 和 `--headless` 是给测试打开的应用做准备的，不能和 `--attach` 一起用。
 
 macOS、Linux、Windows、GPUI 和 iOS 的开发宿主接受附着的步骤。其他宿主（Android、终端和浏览器）会明确报告不接受。
 

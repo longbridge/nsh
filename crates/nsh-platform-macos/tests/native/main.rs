@@ -177,6 +177,8 @@ mod text_view_selection;
 #[cfg(target_os = "macos")]
 mod title_bar;
 #[cfg(target_os = "macos")]
+mod tooltip_hover;
+#[cfg(target_os = "macos")]
 mod transition_hover;
 #[cfg(target_os = "macos")]
 mod tray_access;
@@ -468,6 +470,8 @@ fn main() {
                 presenting::run();
             } else if std::env::var_os("NSH_UNBOUND_ANIMATION_CHECK_ONLY").is_some() {
                 unbound_animation::run();
+            } else if std::env::var_os("NSH_TOOLTIP_HOVER_CHECK_ONLY").is_some() {
+                tooltip_hover::run();
             } else {
                 quit_requests::run();
                 app_appearance::run();
@@ -554,6 +558,7 @@ fn main() {
                 #[cfg(feature = "dev")]
                 scroll_indicator_hold::run();
                 scroll_hover::run();
+                tooltip_hover::run();
                 transition_hover::run();
                 scroll_indicator_layout::run();
                 download_redirect::run();

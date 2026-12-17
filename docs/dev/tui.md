@@ -87,10 +87,11 @@ and disappear in one frame, and everything a pointer reveals is also reachable f
 apps (ratatui's, gitui, MS Edit) do is the reference; the desktop look and motion are not. `nsh-base`'s
 components branch on `terminal::is_terminal()` for this, so the desktops and mobile keep their own behavior.
 
-The viewport's bottom row is the status line (`crates/nsh-base/src/status_line.rs`): a toast's message and the
-tooltip of what the pointer or the focus the keyboard moved is on show there, one at a time. The components claim it
-(`claim`) and draw it (`line`) through that module, so they share its place and its rule: a toast wins over a hint,
-and of two claims of a kind the newer shows.
+A terminal `ToastStack` keeps a status line at the viewport's bottom (`crates/nsh-base/src/status_line.rs`).
+The newest claim shows and other stacks leave their rows invisible. Tooltips open next to their triggers.
+The root reports one Cell of bottom safe area while it hosts a status line (a `Summary` overlay), even when
+the stack is empty, so a footer using `paddingBottom: "env(safe-area-inset-bottom)"` stays put between toasts.
+A one-row terminal keeps its only row. This leaves the viewport unchanged. Pages and modals keep their own insets.
 
 A pressable mark of one Cell (a trigger's `▾`, a field's clear `×`, a mask toggle, a stepper's `−` / `+`) takes a slot
 of three Cells, ` ▾ `, and the whole slot takes the press, so a pointer need not land on the glyph itself. Slots

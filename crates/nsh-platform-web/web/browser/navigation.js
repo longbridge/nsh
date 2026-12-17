@@ -2,7 +2,9 @@
 // layout, back handling and modal surfaces remain in the Rust core/platform.
 export function createNavigation(reactive, dom, environment, animation) {
   const { signal, computed, effect, untracked, split, batch } = reactive;
-  const rt = dom.rt, pages = new WeakSet(), popped = new WeakMap();
+  const rt = dom.rt, pages = new WeakMap(), popped = new WeakMap();
+  // A stack state can drive several mounted stacks, each with its own page.
+  const animations = new WeakMap();
   const except = (props, keys) => split(props, keys)[1];
   // Removing a missing page must not publish a new array to onChange.
   function removeEntry(entries, match) {
@@ -20,7 +22,12 @@ export function createNavigation(reactive, dom, environment, animation) {
     const pop = count => {
       const current = untracked(entries);
       const keep = Math.max(1, current.length - count);
-      if (keep < current.length) entries.set(current.slice(0, keep));
+      if (keep >= current.length) return;
+      // Reconcile disposes the outgoing page before its render effects run.
+      // Read only its transition while the route still exists.
+      const bindings = animations.get(current.at(-1));
+      if (bindings) for (const read of bindings) untracked(read);
+      entries.set(current.slice(0, keep));
     };
     const state = {
       routes: computed(() => entries().map(entry => entry.route)),
@@ -48,8 +55,17 @@ export function createNavigation(reactive, dom, environment, animation) {
   }
   const withInsets = (insets, children) => environment.insets.Provider({ value: insets, get children() { return children(); } });
   function NavPage(props) {
-    const node = rt.element("screen"); pages.add(node);
-    rt.spread(node, except(props, ["children", "header", "headerLeft", "headerRight", "headerTitle", "onDismiss", "onBackPress", "onInsets"]));
+    const node = rt.element("screen");
+    rt.spread(node, except(props, ["children", "header", "headerLeft", "headerRight", "headerTitle", "animation", "onDismiss", "onBackPress", "onInsets"]));
+    // Merged props are a proxy. Read the value through it so a live spread
+    // follows the same graph as an explicit animation getter.
+    let read;
+    if ("animation" in props) read = computed(previous => {
+      const value = props.animation;
+      if (value !== previous) rt.prop(node, "animation", value);
+      return value;
+    });
+    pages.set(node, read);
     const [insets, onInsets] = nativeInsets(true);
     rt.prop(node, "onInsets", onInsets);
     dom.listen(node, "onDismiss", () => { popped.get(node)?.(); props.onDismiss?.(); });
@@ -82,6 +98,16 @@ export function createNavigation(reactive, dom, environment, animation) {
         // list of it: the page is the screen (as nsh-js's `sole_screen`).
         if (Array.isArray(rendered) && rendered.length === 1 && pages.has(rendered[0])) rendered = rendered[0];
         const page = pages.has(rendered) ? rendered : NavPage({ children: rendered });
+        const transition = pages.get(page);
+        if (transition) {
+          let bindings = animations.get(entry);
+          if (!bindings) {
+            bindings = new Set();
+            animations.set(entry, bindings);
+          }
+          bindings.add(transition);
+          reactive.cleanup(() => bindings.delete(transition));
+        }
         popped.set(page, () => removeEntry(entries, value => value === entry));
         return page;
       };

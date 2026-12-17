@@ -372,6 +372,25 @@ fn describe_hooks_skip_only_todo_and_timeouts_behave_as_jest_s() {
     );
 }
 
+#[test]
+fn the_time_a_platform_host_takes_to_start_is_not_the_test_s() {
+    use std::time::Duration;
+
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/slow-host");
+    let run = TestRun {
+        host: Some(std::sync::Arc::new(|_, _| {
+            std::thread::sleep(Duration::from_millis(400));
+            Err("no such device".to_owned())
+        })),
+        ..test_run(None)
+    };
+    let results = run_file(&run, &dir.join("App.test.ts"), &mut |_| {}).unwrap();
+    assert!(results[0].failure.is_none(), "{results:#?}");
+    let hung = results[1].failure.as_ref().unwrap();
+    assert_eq!(hung.message, "the test did not end in 200 ms");
+    assert!(results[1].elapsed < Duration::from_secs(5), "{results:#?}");
+}
+
 fn durations(filter: &str, file: &str, tests: usize) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/durations");
     let run = TestRun {
@@ -1127,6 +1146,20 @@ fn a_sheet_opened_from_tsx_focuses_its_first_control() {
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
     assert_eq!(results.len(), 12);
+}
+
+#[test]
+fn tree_item_press_reports_presses_with_their_clicks_from_tsx() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/tree-item-press");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 2);
 }
 
 #[test]

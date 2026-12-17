@@ -2463,6 +2463,8 @@ pub(crate) struct WindowFrame<'a> {
 /// views between the layers of its composition, its hosted items' own
 /// windows placed where their views were drawn.
 pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> FrameResult {
+    crate::shader::reveal();
+    crate::gpu_view::reveal();
     let WindowFrame {
         root,
         hwnd,
@@ -2900,6 +2902,8 @@ pub(crate) enum PopupDrawn {
 /// Its views keep what their window's pass recorded of them (this pass
 /// records nothing): their window leaves them out.
 pub(crate) fn popup_frame(surface: &Rc<Surface>, frame: PopupFrame<'_>) -> PopupDrawn {
+    crate::shader::reveal();
+    crate::gpu_view::reveal();
     let PopupFrame {
         view,
         hwnd,

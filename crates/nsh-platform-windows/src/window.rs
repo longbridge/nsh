@@ -1107,8 +1107,9 @@ unsafe extern "system" fn dispatch_proc(
 /// Keeps the window out of DWM's composition (cloaked) while its first
 /// background is prepared. A window shown without this is composited and
 /// animated with its default light client surface before the app paints.
+/// A headless app's windows stay so ([`crate::headless`]).
 pub(crate) fn set_cloaked(hwnd: HWND, cloaked: bool) {
-    let value: i32 = cloaked.into();
+    let value: i32 = (cloaked || crate::headless::is_enabled()).into();
     // SAFETY: a BOOL-sized attribute value.
     let _ = unsafe {
         DwmSetWindowAttribute(
@@ -1820,8 +1821,14 @@ fn handle(
             let (x, y) = point(lparam);
             // The window takes the keyboard when clicked (an embedded
             // child window does not get it by itself), unless a web view
-            // is clicked: it takes the keyboard itself.
-            if !crate::input::raw_at(surface, x, y) {
+            // is clicked (it takes the keyboard itself) or the window is
+            // not focusable: `SetFocus` would activate it, which its
+            // `WM_MOUSEACTIVATE` answer refused, and take the keyboard
+            // from the window that has it, as a submenu would from its
+            // menu.
+            if !crate::input::raw_at(surface, x, y)
+                && shell(hwnd).is_none_or(|s| s.attrs().focusable)
+            {
                 // SAFETY: plain call.
                 let _ = unsafe { SetFocus(Some(hwnd)) };
             }
