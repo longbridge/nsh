@@ -96,7 +96,7 @@ jobs:
       # QuickJS is C (bindgen needs libclang); none of these crates needs a
       # platform backend.
       - name: Install clang
-        run: sudo apt-get update && sudo apt-get install -y clang libclang-dev
+        run: (grep -rls packages.microsoft.com /etc/apt/sources.list.d || true) | xargs -r sudo rm -f && sudo apt-get update && sudo apt-get install -y clang libclang-dev
 
       - name: Setup Rust
         if: runner.environment == 'github-hosted'
