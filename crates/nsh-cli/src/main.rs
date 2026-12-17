@@ -247,10 +247,9 @@ enum Command {
         /// `-v`).
         #[arg(long)]
         fps: bool,
-        /// Output format for test results: `default` (terminal on stderr),
+        /// Output format for test results: `default` (terminal on stderr) or
         /// `json` (single versioned JSON document on stdout; conflicts with
-        /// `--trace`), or `github-actions` (GitHub Actions annotations on
-        /// stdout and Markdown summary in `GITHUB_STEP_SUMMARY`).
+        /// `--trace`).
         #[arg(long, value_enum, default_value_t)]
         reporter: test::Reporter,
         /// Also write the results to this file as a JUnit XML report, the
@@ -2568,14 +2567,6 @@ mod command_tests {
             json.command,
             Command::Test {
                 reporter: crate::test::Reporter::Json,
-                ..
-            }
-        ));
-        let gha = Cli::try_parse_from(["nsh", "test", "--reporter=github-actions"]).unwrap();
-        assert!(matches!(
-            gha.command,
-            Command::Test {
-                reporter: crate::test::Reporter::GithubActions,
                 ..
             }
         ));

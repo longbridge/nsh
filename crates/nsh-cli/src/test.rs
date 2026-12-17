@@ -435,7 +435,7 @@ pub(crate) fn test(
                 reporter::json_report(&tally.counts(), &tally.files, elapsed)
             );
         }
-        Reporter::Default | Reporter::GithubActions => {
+        Reporter::Default => {
             if let Some(limit) = bail_limit
                 && tally.failed >= limit
             {
@@ -471,21 +471,6 @@ pub(crate) fn test(
                 ui::error(summary);
             } else {
                 ui::done(summary);
-            }
-            if reporter == Reporter::GithubActions {
-                for line in reporter::github_actions_commands(&tally.files) {
-                    println!("{line}");
-                }
-                if let Some(summary_path) =
-                    std::env::var_os("GITHUB_STEP_SUMMARY").filter(|v| !v.is_empty())
-                {
-                    let summary_path = PathBuf::from(summary_path);
-                    let md = reporter::github_step_summary(&tally.counts(), &tally.files, elapsed);
-                    if let Err(error) = reporter::append_github_step_summary(&summary_path, &md) {
-                        ui::error(format!("write {}: {error}", ui::path(&summary_path)));
-                        failed = true;
-                    }
-                }
             }
         }
     }
