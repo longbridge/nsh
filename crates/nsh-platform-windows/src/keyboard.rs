@@ -326,7 +326,7 @@ pub(crate) fn focus_control_toward(
     if view.kind() == ViewKind::Input || view.id() == nsh_core::ROOT_ID || !is_stop(view) {
         return false;
     }
-    focus_view(surface, view, true, direction, true);
+    focus_view(surface, view, true, direction, Activation::Request);
     true
 }
 
@@ -344,7 +344,17 @@ pub(crate) fn restore_control(surface: &std::rc::Rc<Surface>, view: &NshView) ->
     let active = crate::text_input::window_active_in(surface, window)
         || (!crate::text_input::another_window_active(surface, window)
             && window_is_active_hwnd(surface, view));
-    focus_view(surface, view, true, FocusDirection::Programmatic, active);
+    focus_view(
+        surface,
+        view,
+        true,
+        FocusDirection::Programmatic,
+        if active {
+            Activation::Request
+        } else {
+            Activation::Defer
+        },
+    );
     true
 }
 
@@ -391,7 +401,13 @@ pub(crate) fn focus_target(surface: &Surface, view: &NshView) -> Option<NshView>
 /// view (the pointer is on it).
 pub(crate) fn focus_pointer(surface: &std::rc::Rc<Surface>, view: &NshView) {
     if is_stop(view) {
-        focus_view(surface, view, false, FocusDirection::Programmatic, true);
+        focus_view(
+            surface,
+            view,
+            false,
+            FocusDirection::Programmatic,
+            Activation::Request,
+        );
     }
 }
 
@@ -435,17 +451,34 @@ pub(crate) fn window_activated(surface: &std::rc::Rc<Surface>, from_child: bool)
     complete_activation(surface, window);
 }
 
-/// Moves the keyboard focus to `view` in its window, reporting the blur of
-/// the view that had it and the focus of the new one. When `activate` is
-/// false, the window is in the background, so native `SetFocus`, hosted child
-/// focus, and UIA focus events are skipped until `WM_SETFOCUS` (or a later
-/// activating focus call).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Activation {
+    Request,
+    Defer,
+    AlreadyFocused,
+}
+
+/// A hosted child already owns the keys. Record the stop for Tab and
+/// accessibility without moving focus out of the child and back.
+pub(crate) fn window_focused(surface: &std::rc::Rc<Surface>, view: &NshView) {
+    if is_stop(view) && !crate::system::dialog_shown_in(surface, window_of(surface, view)) {
+        focus_view(
+            surface,
+            view,
+            false,
+            FocusDirection::Programmatic,
+            Activation::AlreadyFocused,
+        );
+    }
+}
+
+/// Moves NSH focus and reports blur and focus in the view's own window.
 fn focus_view(
     surface: &std::rc::Rc<Surface>,
     view: &NshView,
     reveal: bool,
     direction: FocusDirection,
-    activate: bool,
+    activation: Activation,
 ) {
     let window = window_of(surface, view);
     if surface
@@ -455,17 +488,21 @@ fn focus_view(
         .get(&window)
         .is_some_and(|held| held == view)
     {
-        if activate
+        if activation != Activation::Defer
             && surface
                 .keyboard
                 .pending_activation
                 .borrow_mut()
                 .remove(&window)
         {
-            take_keyboard(surface, view);
+            if activation == Activation::Request {
+                take_keyboard(surface, view);
+            }
             crate::access::focus_changed(surface, view);
-            for item in hosted(view) {
-                item.focus(direction);
+            if activation == Activation::Request {
+                for item in hosted(view) {
+                    item.focus(direction);
+                }
             }
         }
         return;
@@ -478,7 +515,7 @@ fn focus_view(
         crate::text_input::blur(&field);
     }
     clear(surface, window);
-    if activate {
+    if activation == Activation::Request {
         take_keyboard(surface, view);
     }
     surface
@@ -491,12 +528,14 @@ fn focus_view(
     // Focused stops report it to assistive technologies, as fields do, when
     // their window is active; otherwise only clear stale explicit UIA focus in
     // that window and defer hosted focus / UIA notification to `WM_SETFOCUS`.
-    if activate {
+    if activation != Activation::Defer {
         crate::access::focus_changed(surface, view);
         // A native component's child window takes the keys from here on (after
         // `take_keyboard` gave them to the window).
-        for item in hosted(view) {
-            item.focus(direction);
+        if activation == Activation::Request {
+            for item in hosted(view) {
+                item.focus(direction);
+            }
         }
     } else {
         crate::access::clear_focus(surface, window);
@@ -1376,6 +1415,23 @@ mod tests {
         fn blur(&self) {
             self.0.borrow_mut().push(None);
         }
+    }
+
+    #[test]
+    fn native_focus_does_not_request_focus_again() {
+        let surface = surface();
+        let hosting = focusable(&surface, 2);
+        let after = focusable(&surface, 3);
+        let heard = std::rc::Rc::new(Heard::default());
+        let item: std::rc::Rc<dyn crate::view::Hosted> = heard.clone();
+        hosting.set_native(&item, rect(0.0, 0.0, 100.0, 40.0));
+        window_focused(&surface, &hosting);
+        window_focused(&surface, &hosting);
+        assert_eq!(focused_in(&surface, ROOT_ID).as_ref(), Some(&hosting));
+        assert!(heard.0.borrow().is_empty());
+        assert!(crate::input::tab_from(&surface, None, false));
+        assert_eq!(focused_in(&surface, ROOT_ID).as_ref(), Some(&after));
+        assert_eq!(*heard.0.borrow(), [None]);
     }
 
     /// Tab into a focusable view hosting a native component focuses the

@@ -649,6 +649,13 @@ as on iOS. Register before `AppView::load`. A registry belongs to one `AppView` 
 
 ## Registering on Windows (Rust)
 
+When a child window or one of its controls receives keyboard focus directly, call
+`ComponentContext::window_focused()` from its focus notification. Make the component's
+view `focusable`. NSH checks which window still owns the keys before recording the
+focus change. It leaves the native selection alone and skips the component's
+`focus` callback for this notification. Keep implementing `focus` for Tab and
+programmatic requests from NSH.
+
 On Windows NSH draws every view itself with Direct2D, so a component either draws into its container with Direct2D
 (`draw`) or brings a window of its own (`window`: a map control, a third-party view), registered on the
 [`AppView`](./windows.md#embedding-in-a-win32-app) of `nsh-platform-windows`:
