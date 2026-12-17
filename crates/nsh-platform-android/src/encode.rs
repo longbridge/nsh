@@ -2479,7 +2479,7 @@ mod tests {
         );
         // `Environment::file_requests` is set, so the core waits for an
         // answer to every request: op 30 fails the rest instead of leaving
-        // `pick_save_path`, `reveal_path` and `move_to_trash`
+        // `FileDialog::save_file`, `reveal_path` and `move_to_trash`
         // pending forever.
         for request in [
             FileRequest::SaveDialog(file_dialog::SaveDialog::default()),

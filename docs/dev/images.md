@@ -255,7 +255,7 @@
   file's `webkitRelativePath` sent after it (`nsh_picked_relative_path`). iOS and Android pick no folder here: the
   core answers a folder pick with no files there (no command sent), and `pickFolder` rejects with
   `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` in the call, before the core. Both platforms' open dialogs can pick folders as
-  app-owned copies (`pick_paths`); reading those copies for `pickFolder` is not wired.
+  app-owned copies (`FileDialog`); reading those copies for `FilePickRequest::folder` is not wired.
 - **Pixel-density variants**: an `ImageSource` carries `scales` (`ImageScales`, a `Copy` bitmask over `IMAGE_SCALES`,
   `[1, 1.5, 2, 3, 4]`) when a bundled asset ships `@Nx` siblings (of a JS `scales` list, the first `SCALES_READ`
   entries). The core picks the variant when it emits `MountItem::Image` (`ImageSource::uri_for`, for the source and the

@@ -78,7 +78,7 @@ fn answer(id: u32, owner: HWND, request: &FileRequest) -> EventPayload {
     let result = match request {
         FileRequest::OpenDialog(dialog) => pick_paths(owner, dialog),
         FileRequest::SaveDialog(dialog) => {
-            pick_save_path(owner, dialog).map(|p| p.into_iter().collect())
+            save_file(owner, dialog).map(|p| p.into_iter().collect())
         }
         FileRequest::OpenPath(path) => open(path).map(|()| Vec::new()),
         FileRequest::RevealPath(path) => reveal(path).map(|()| Vec::new()),
@@ -254,7 +254,7 @@ fn pick_paths(owner: HWND, request: &OpenDialog) -> windows::core::Result<Vec<Pa
 }
 
 /// The path chosen in the dialog; none when it was cancelled.
-fn pick_save_path(owner: HWND, request: &SaveDialog) -> windows::core::Result<Option<PathBuf>> {
+fn save_file(owner: HWND, request: &SaveDialog) -> windows::core::Result<Option<PathBuf>> {
     // SAFETY: COM calls on a dialog this thread owns until it returns; the
     // name outlives the call that reads it.
     unsafe {

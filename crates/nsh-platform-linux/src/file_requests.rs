@@ -27,7 +27,7 @@ pub(crate) fn request(surface: &Rc<Surface>, id: u32, request: &FileRequest) {
             FileRequest::OpenDialog(dialog) => answer(id, pick_paths(&dialog, window).await),
             FileRequest::SaveDialog(dialog) => answer(
                 id,
-                pick_save_path(&dialog, window)
+                save_file(&dialog, window)
                     .await
                     .map(|path| path.into_iter().collect()),
             ),
@@ -164,7 +164,7 @@ async fn pick_paths(
 }
 
 /// The path chosen (none when the dialog was dismissed), or why it failed.
-async fn pick_save_path(
+async fn save_file(
     request: &SaveDialog,
     window: Option<gtk::Window>,
 ) -> Result<Option<PathBuf>, glib::Error> {

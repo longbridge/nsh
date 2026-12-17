@@ -37,7 +37,7 @@ use crate::surface::Surface;
 pub(crate) fn request(surface: &Rc<Surface>, id: u32, request: &FileRequest) {
     let answer = match request {
         FileRequest::OpenDialog(dialog) => return pick_paths(surface, id, dialog),
-        FileRequest::SaveDialog(dialog) => return pick_save_path(surface, id, dialog),
+        FileRequest::SaveDialog(dialog) => return save_file(surface, id, dialog),
         FileRequest::OpenPath(path) => {
             if NSWorkspace::sharedWorkspace().openURL(&file_url(path)) {
                 EventPayload::file_answer(id, Vec::new())
@@ -276,7 +276,7 @@ fn open_panel(
     true
 }
 
-fn pick_save_path(surface: &Rc<Surface>, id: u32, request: &SaveDialog) {
+fn save_file(surface: &Rc<Surface>, id: u32, request: &SaveDialog) {
     let Some(control) = control(surface) else {
         return;
     };

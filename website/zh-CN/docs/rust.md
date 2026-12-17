@@ -191,36 +191,29 @@ let thumbnails = nsh_core::cache_dir().map(|dir| dir.join("thumbnails"));
 ```
 
 在桌面平台上，Rust 代码可以显示系统的文件对话框，并把本地路径交给系统处理，
-每个结果都在任务中等待：`pick_paths` 接受 `OpenDialog`
-（`OpenDialog::files()`、`::folders()` 或 `::files_and_folders()`），`pick_save_path`
-接受 `SaveDialog`，`open_path`（用文件的默认应用打开）、`reveal_path`
+每个结果都在任务中等待：`file_dialog()`（`FileDialog::new()`）支持
+`.open_file()`、`.open_files()`、`.open_folder()`、`.open_folders()` 和
+`.save_file()`，配合 `open_path`（用文件的默认应用打开）、`reveal_path`
 （在访达、文件资源管理器或文件管理器中选中该项）和 `move_to_trash`
-（macOS 告知时返回该项移到的位置）。用户取消时对话框返回 `Ok(None)`，
-无法显示时返回错误（Linux 上没有文件选择 portal 时，以及 iOS、Android 和 Web 上；
-在这些平台上 `open_path`、`reveal_path` 和 `move_to_trash` 也返回错误）。
-请求失败时一律返回错误，不返回 `false`。
+（macOS 告知时返回该项移到的位置）。用户取消时单选对话框返回 `Ok(None)`、
+多选对话框返回 `Ok(vec![])`，无法显示时返回错误（Linux 上没有文件选择 portal 时，
+以及没有文件对话框的平台上）。请求失败时一律返回错误，不返回 `false`。
 
 ```rust
-use nsh_core::{
-    file_dialog::{FileFilter, OpenDialog},
-    prelude::*,
-};
+use nsh_core::prelude::*;
 
 fn open_notes() {
-    let picked = pick_paths(
-        OpenDialog::files()
-            .multiple(true)
-            .filter(FileFilter::new("Markdown", ["md", "markdown"]))
-            .button_label("打开"),
-    );
+    let picked = file_dialog()
+        .filter(FileFilter::new("Markdown", ["md", "markdown"]))
+        .button_label("打开")
+        .open_files();
     spawn(async move {
         match picked.await {
-            Ok(Some(paths)) => {
+            Ok(paths) => {
                 for path in paths {
                     let _ = reveal_path(path).await;
                 }
             }
-            Ok(None) => {} // 用户取消。
             Err(error) => log::warn!("no file dialog: {error}"),
         }
     });

@@ -153,12 +153,15 @@ go elsewhere under these rules rather than into them.
   `img`, `video` and `iframe`), any other address is a `url` (`ImageAsset.url`, `WebViewNavigation.url`); never
   `source` or `{ uri }` wrappers. `onFileDrop({ uris })` keeps its name (decided by the user, 2026-10-21). Inline content has its own prop (`html`,
   with `baseUrl`, as `srcdoc`).
-- **Picked folders**: picking a folder is a function of its own, `Picker.pickFolder` (as the web's
-  `showDirectoryPicker` beside `showOpenFilePicker`, and `OpenDialog::folders()` beside `files()`), not an option of
-  `pickFiles`: a mode is never a boolean (`folder: true`), and `multiple` and `filters` mean nothing for one folder.
-  Rust keeps one call, `pick_files(FilePickRequest::folder(limit))`. A file's path in the folder is `relativePath`
-  (`PickedFile`, Rust `relative_path`): the DOM's `File.webkitRelativePath` without the vendor prefix, with the same
-  value (from the folder's own name, `/`-separated; `""` when no folder was picked).
+- **File dialogs**: native local-path dialogs live on `nsh/desktop` as `FileDialog` (Rust `nsh_core::prelude::file_dialog()` /
+  `FileDialog`), modeled on `rfd::AsyncFileDialog` and GTK 4's `GtkFileDialog`: `openFile`, `openFiles`, `openFolder`,
+  `openFolders`, and `saveFile` (Rust `open_file`, `open_files`, `open_folder`, `open_folders`, `save_file`). Splitting
+  single vs multiple and file vs folder vs save keeps every method's options exact (no `filters` on folder dialogs, no
+  `multiple` on save dialogs) and every return type unambiguous (`string | null` for single, `string[]` for multiple;
+  Rust `Option<PathBuf>` / `Vec<PathBuf>`). Each dialog grants `fs/promises` the matching run-scoped access (read for
+  opened files and opened folder subtrees; write and read for the exact saved file path). `Picker` (`nsh`) stays purely
+  cross-platform for `File`-based picks (`pickImages`, `pickFiles`) across all six targets. Rust's
+  `pick_files(FilePickRequest::folder(limit))` remains for native code that wants a folder's bytes.
 - **Environment**: a value that can change while the app runs is an accessor (`colorScheme()`, `pixelRatio()`,
   `locale()`), with `set<Value>(value | "system")` when the app may override it (`setColorScheme`, `setFontScale`); a value fixed for the life of the engine is a constant (`platform.os`). Never React Native's
   static objects (`Platform.OS`, `PixelRatio.get()`, `I18nManager.isRTL`).
