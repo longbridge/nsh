@@ -1,8 +1,8 @@
 ---
 title: 命令行
 description: NSH 的全部子命令与参数：init、build、test、check、dev、run、package，以及签名相关的 keygen、certify、publish、verify、symbolicate 和 revoke。
-order: 6
-group: start
+order: 10
+group: tools
 ---
 
 # 命令行
@@ -363,6 +363,22 @@ nsh component remove <NAME>...
 ```
 
 组件下载停滞时，命令会报告超时和下载 URL。
+
+## nsh compat record
+
+把 Rust nshm 的 API 记录写进它的 crate 的 `nsh-api/`：应用据以构建的 TypeScript 声明，以及每个声明和成员首次出现的版本（[记录它的 API](./nshm.md#recording-its-api)）。默认启用 crate 的全部 feature 来描述它，`--features` 可指定其中一些（`--features ""`：只用默认 feature）。
+
+```sh
+nsh compat record [DIR] [--features <FEATURE>,...]
+```
+
+## nsh compat check
+
+供 CI 检查 Rust nshm 的 API 记录：记录与 `nsh compat record` 现在写出的一致，`cargo package` 会把它随包发布，并且在一条兼容的版本线内，它保留了不高于 crate 当前版本的最高已发布版本的 API（[在 CI 中检查它](./nshm.md#checking-it-in-ci)）。`--features` 与 `record` 一样决定如何描述 crate。`--baseline` 改为与另一个已发布版本或某个目录中的 crate 比较。`--format json` 在 stdout 上把结果输出为一个带稳定代码的 JSON 文档。nshm 兼容或没有已发布的版本可比较时以 0 退出，不兼容时以 1 退出，读不到任何已发布版本时以 2 退出。
+
+```sh
+nsh compat check [DIR] [--features <FEATURE>,...] [--baseline <VERSION|PATH>] [--format json]
+```
 
 ## 签名命令
 

@@ -1,7 +1,7 @@
 ---
 title: Dev Server and Debugging
 description: Run TSX and Rust apps with nsh run and nsh dev, connect simulators, emulators and devices, and use rebuilds, hot module replacement, logs, the error overlay and source-mapped stacks.
-order: 60
+order: 20
 group: tools
 ---
 

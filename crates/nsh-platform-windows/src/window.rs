@@ -819,6 +819,7 @@ pub(crate) fn set_foreground(hwnd: HWND) {
     if let Some(surface) = surface_of(hwnd) {
         let _root = app_window_root(hwnd).and_then(|id| crate::app_window::enter(&surface, id));
         crate::text_input::window_focus(&surface, true);
+        crate::keyboard::window_activated(&surface, false);
     }
     for h in old.into_iter().chain([hwnd]) {
         let Some(surface) = surface_of(h) else {
@@ -1941,7 +1942,13 @@ fn handle(
         | WM_IME_REQUEST => {
             return crate::text_input::ime(surface, hwnd, msg, wparam, lparam);
         }
-        WM_SETFOCUS => crate::text_input::window_focus(surface, true),
+        WM_SETFOCUS => {
+            crate::text_input::window_focus(surface, true);
+            let prev = HWND(wparam.0 as *mut _);
+            // SAFETY: plain query on windows of this thread.
+            let from_child = !prev.is_invalid() && unsafe { IsChild(hwnd, prev).as_bool() };
+            crate::keyboard::window_activated(surface, from_child);
+        }
         WM_KILLFOCUS => crate::text_input::window_focus(surface, false),
         WM_GETOBJECT => return crate::access::get_object(surface, ROOT_ID, hwnd, wparam, lparam),
         // `WM_TIMECHANGE`: the time zone changed (`localeSettings()`).
@@ -2266,6 +2273,32 @@ fn touch_or_pen(
     );
     if matches!(kind, PointerKind::Up | PointerKind::Cancel) {
         crate::input::set_pen_sample(id + 2, None);
+    }
+    // Handled pointer messages never reach `DefWindowProc`, so a pen gets
+    // no `WM_SETCURSOR`: the resize arrow it showed over the frame would
+    // stay (#6362). Set the cursor of the view under the pen, as
+    // `WM_SETCURSOR` does for the mouse, only over the client area (a
+    // custom title bar's caption keeps the system's cursor).
+    if info.pointerType.0 == 3 && kind != PointerKind::Cancel {
+        let screen = info.ptPixelLocation;
+        // SAFETY: the window's own hit test, with plain values.
+        let hit = unsafe {
+            SendMessageW(
+                hwnd,
+                WM_NCHITTEST,
+                None,
+                Some(LPARAM(
+                    ((screen.y as u16 as isize) << 16) | screen.x as u16 as isize,
+                )),
+            )
+        };
+        if hit.0 as u32 == HTCLIENT {
+            set_cursor(crate::input::cursor(
+                surface,
+                p.x as f32 / scale,
+                p.y as f32 / scale,
+            ));
+        }
     }
     Some(LRESULT(0))
 }

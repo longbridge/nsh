@@ -45,6 +45,7 @@ mod list;
 mod list_bench;
 mod login_item;
 mod logs;
+mod media_session;
 mod menu_hold;
 mod native;
 mod net;
@@ -57,6 +58,7 @@ mod process;
 mod pump_bench;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod rich_editor_paste;
+mod roving;
 mod runtime;
 mod rust_animation;
 mod rust_app;

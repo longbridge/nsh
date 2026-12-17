@@ -67,6 +67,8 @@ pub(crate) struct Shared {
     pub(crate) system_updater: RefCell<Option<std::sync::Arc<dyn nsh_core::runtime::UpdaterHost>>>,
     /// The core's address (`UrlScheme.url()`).
     pub(crate) system_app_url: RefCell<nsh_core::url_scheme::AppUrlCell>,
+    /// The core's media session snapshot (`MediaSession`).
+    pub(crate) system_media_session: RefCell<nsh_core::media_session::MediaSessionCell>,
     pub(crate) system_data_dir: RefCell<Option<std::path::PathBuf>>,
     /// Where the app's bundled (`asset:/…`) files are on disk: a packaged
     /// desktop app's own. `process.run` of an `asset:/…` program resolves
@@ -890,6 +892,12 @@ impl Host {
         *self.shared.system_app_url.borrow_mut() = app_url;
     }
 
+    /// Shares the core's media session snapshot with the VM's modules
+    /// (`MediaSession`).
+    pub fn set_media_session(&self, media_session: nsh_core::media_session::MediaSessionCell) {
+        *self.shared.system_media_session.borrow_mut() = media_session;
+    }
+
     /// Installs the host WebSocket transport.
     pub fn set_websocket_transport(
         &self,
@@ -1183,6 +1191,15 @@ impl Host {
         });
     }
 
+    /// Whether JS committed ops nothing has taken yet ([`Host::take_ops`]):
+    /// what a host callback queued while the platform applied a batch, after
+    /// the pump that produced it returned.
+    pub fn has_pending_ops(&self) -> bool {
+        !self.shared.ops.borrow().is_empty()
+            || !self.shared.releases.borrow().is_empty()
+            || !self.shared.animation_releases.borrow().is_empty()
+    }
+
     /// Whether calls Rust queued wait for [`Host::run_posted`].
     pub fn has_posted(&self) -> bool {
         if !self.cx.is_live() {
@@ -1356,7 +1373,7 @@ impl Host {
                 return;
             }
             *self.shared.running_frames.borrow_mut() = callbacks.into();
-            self.cx.with(|cx| {
+            let now = self.cx.with(|cx| {
                 let now = (|| -> rquickjs::Result<f64> {
                     let performance: rquickjs::Object = cx.globals().get("performance")?;
                     performance.get::<_, Function>("now")?.call(())
@@ -1365,19 +1382,25 @@ impl Host {
                 // performance.now() and `at` are on the same clock: step
                 // back by how long ago the frame began.
                 let late = nsh_core::time::now().saturating_duration_since(at);
-                let now = (now - late.as_secs_f64() * 1000.0).max(0.0);
-                // Popped one at a time, with the borrow released before the
-                // call: a callback may cancel the ones after it.
-                loop {
-                    let Some((_, callback)) = self.shared.running_frames.borrow_mut().pop_front()
-                    else {
-                        break;
-                    };
+                (now - late.as_secs_f64() * 1000.0).max(0.0)
+            });
+            // Popped one at a time, with the borrow released before the
+            // call: a callback may cancel the ones after it. Each one, with
+            // the microtasks it queues, ends before the next starts.
+            loop {
+                let Some((_, callback)) = self.shared.running_frames.borrow_mut().pop_front()
+                else {
+                    break;
+                };
+                self.cx.with(|cx| {
                     let result = callback.restore(&cx).and_then(|f| f.call::<_, ()>((now,)));
                     self.report(&cx, result);
+                });
+                self.run_jobs();
+                if self.fatal().is_some() {
+                    break;
                 }
-            });
-            self.run_jobs();
+            }
         });
     }
 
@@ -2321,8 +2344,10 @@ mod tests {
             insert(view, Array.from({ length: 400 }, (_, i) => text(String(i))), after);"#,
         )
         .unwrap();
+        assert!(host.has_pending_ops());
         let mut ops = Vec::new();
         host.take_ops(&mut ops);
+        assert!(!host.has_pending_ops());
         let mut children = Vec::new();
         let mut texts = std::collections::HashMap::new();
         for op in ops {
@@ -4266,6 +4291,35 @@ const report = (v) => text(String(v));
         assert_eq!(reported(&host), ["first,third"]);
     }
 
+    /// The microtasks of a frame callback run before the next callback of
+    /// the frame, as the HTML standard's "run the animation frame callbacks"
+    /// invokes each callback with a microtask checkpoint after it.
+    #[test]
+    fn a_frame_callbacks_microtasks_run_before_the_next_callback() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            globalThis.log = [];
+            requestAnimationFrame(() => {
+                log.push("a");
+                queueMicrotask(() => log.push("a-micro"));
+                Promise.resolve().then(() => log.push("a-then"));
+            });
+            requestAnimationFrame(() => {
+                log.push("throws");
+                queueMicrotask(() => log.push("throws-micro"));
+                throw new Error("boom");
+            });
+            requestAnimationFrame(() => log.push("b"));
+            "#,
+        )
+        .unwrap();
+        host.run_frame();
+        host.eval_source(&format!("{REPORT}report(log.join(\",\"));"))
+            .unwrap();
+        assert_eq!(reported(&host), ["a,a-micro,a-then,throws,throws-micro,b"]);
+    }
+
     #[test]
     fn large_and_non_finite_timer_delays_do_not_panic() {
         let host = Host::new().unwrap();
@@ -4652,13 +4706,25 @@ const report = (v) => text(String(v));
             static LINES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
         }
 
+        thread_local! {
+            static WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        }
+
+        /// The reactive graph's debug warnings (`warn_write`).
+        fn reactive(metadata: &log::Metadata<'_>) -> bool {
+            metadata.target() == "nsh_core::reactive" && metadata.level() == log::Level::Warn
+        }
+
         impl log::Log for Capture {
             fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-                metadata.target() == "js" && metadata.level() == log::Level::Error
+                (metadata.target() == "js" && metadata.level() == log::Level::Error)
+                    || reactive(metadata)
             }
 
             fn log(&self, record: &log::Record<'_>) {
-                if self.enabled(record.metadata()) {
+                if reactive(record.metadata()) {
+                    WARNINGS.with_borrow_mut(|lines| lines.push(record.args().to_string()));
+                } else if self.enabled(record.metadata()) {
                     LINES.with_borrow_mut(|lines| lines.push(record.args().to_string()));
                 }
             }
@@ -4674,16 +4740,112 @@ const report = (v) => text(String(v));
             static INSTALL: std::sync::Once = std::sync::Once::new();
             INSTALL.call_once(|| {
                 if log::set_logger(&CAPTURE).is_ok() {
-                    log::set_max_level(log::LevelFilter::Error);
+                    log::set_max_level(log::LevelFilter::Warn);
                 }
             });
             LINES.with_borrow_mut(Vec::clear);
+            WARNINGS.with_borrow_mut(Vec::clear);
         }
 
         /// The lines logged since the last call.
         pub(super) fn take() -> Vec<String> {
             LINES.with_borrow_mut(std::mem::take)
         }
+
+        /// The reactive graph's warnings logged since the last call.
+        #[cfg(debug_assertions)]
+        pub(super) fn take_warnings() -> Vec<String> {
+            WARNINGS.with_borrow_mut(std::mem::take)
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn async_computeds_starting_a_load_are_no_signal_writes() {
+        logs::capture();
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+import {{ computed, effect, signal }} from "nsh";
+const id = signal(1);
+globalThis.id = id;
+const user = computed(async () => `user ${{id()}}`);
+effect(() => report(`${{user.state()}} ${{user() ?? "-"}}`));"#
+        ))
+        .unwrap();
+        host.run_jobs();
+        host.eval_source("id.set(2);").unwrap();
+        host.run_jobs();
+        assert_eq!(
+            reported(&host),
+            [
+                "pending -",
+                "ready user 1",
+                "refreshing user 1",
+                "ready user 2"
+            ]
+        );
+        assert_eq!(logs::take_warnings(), Vec::<String>::new());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn resources_made_in_an_effect_under_loading_are_no_signal_writes() {
+        logs::capture();
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+import {{ Loading, computed, effect, resource, signal }} from "nsh";
+const id = signal(1);
+globalThis.id = id;
+const view = Loading({{
+  fallback: "loading",
+  get children() {{
+    effect(() => {{
+      const user = computed(async () => `user ${{id()}}`);
+      const plain = resource(() => "plain");
+      effect(() => report(`${{user() ?? "-"}} ${{plain() ?? "-"}}`));
+    }});
+    return "loaded";
+  }},
+}});
+effect(() => report(String(view())));"#
+        ))
+        .unwrap();
+        host.run_jobs();
+        host.eval_source("id.set(2);").unwrap();
+        host.run_jobs();
+        let reports = reported(&host);
+        assert!(reports.contains(&"user 2 plain".to_string()), "{reports:?}");
+        assert_eq!(logs::take_warnings(), Vec::<String>::new());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn signals_written_in_an_effect_are_reported() {
+        logs::capture();
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"import { computed, effect, linkedSignal, signal } from "nsh";
+const source = signal(1);
+const copy = signal(0);
+// Computeds the write brings up to date are not reported along with it.
+const double = computed(() => copy() * 2);
+const quadruple = computed(() => double() * 2);
+effect(() => quadruple());
+effect(() => copy.set(source()));
+// A linked signal's `set` is the app's write: still reported.
+const picked = linkedSignal(() => source());
+effect(() => picked.set(source() + 1));
+source.set(2);"#,
+        )
+        .unwrap();
+        let warnings = logs::take_warnings();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings.iter().all(|w| w.contains("written in an effect")),
+            "{warnings:?}"
+        );
     }
 
     /// Lines about unhandled rejections among `lines`.

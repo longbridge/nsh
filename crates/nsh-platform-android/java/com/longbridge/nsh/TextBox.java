@@ -43,10 +43,43 @@ final class TextBox extends android.view.ViewGroup implements Node {
     /** An outer box shadow draws outside the bounds, and compositing the
      * view at alpha < 1 into the bounds-clipped offscreen buffer would cut
      * it; such a view reports no overlapping rendering, so the alpha
-     * applies per draw op and the shadow fades with the content. */
+     * applies per draw op and the shadow fades with the content.
+     *
+     * <p>A text that draws only its glyphs (no decor, span backgrounds,
+     * underlines, text shadow, inline views, selection or highlighted area)
+     * has nothing for them to overlap either: as a TextView without spans
+     * or background, it reports none, and its alpha applies to the glyphs
+     * without an offscreen layer on every frame it draws. */
     @Override
     public boolean hasOverlappingRendering() {
-        return !decor.hasOuterShadows();
+        if (decor.hasOuterShadows()) return false;
+        return overlaps
+                || decor.hasAnyDecoration()
+                || getChildCount() > 0
+                || selStart >= 0
+                || areaStart >= 0
+                || colored
+                || transitioning
+                || getForeground() != null
+                || (getBackground() != null && getBackground() != decor);
+    }
+
+    /**
+     * Whether the text draws more than its glyphs where they could overlap ({@link #hasOverlappingRendering}): span
+     * backgrounds, underlines or strikethroughs, attachments, or a text shadow (not known before API 29: assumed).
+     */
+    private boolean overlaps = true;
+
+    private boolean overlaps(Layout layout) {
+        if (decorated || android.os.Build.VERSION.SDK_INT < 29 || layout.getPaint().getShadowLayerRadius() > 0) {
+            return true;
+        }
+        CharSequence text = layout.getText();
+        if (!(text instanceof android.text.Spanned)) return false;
+        android.text.Spanned spanned = (android.text.Spanned) text;
+        int length = text.length();
+        return spanned.getSpans(0, length, TextLayouts.Background.class).length > 0
+                || spanned.getSpans(0, length, android.text.style.ReplacementSpan.class).length > 0;
     }
 
     final int id;
@@ -651,6 +684,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
         CharSequence text = layout.getText();
         decorated = text instanceof android.text.Spanned
                 && ((android.text.Spanned) text).getSpans(0, text.length(), TextLayouts.Decoration.class).length > 0;
+        overlaps = overlaps(layout);
         ink = measureInk(shown);
         invalidate();
         // Directly, as `Box.reportInside` does: the invalidation of an empty text, or one out of a window, reaches no
@@ -1009,7 +1043,8 @@ final class TextBox extends android.view.ViewGroup implements Node {
                     decorationPaint.setStrokeCap(android.graphics.Paint.Cap.ROUND);
                     break;
                 case 3:
-                    decorationPaint.setPathEffect(new android.graphics.DashPathEffect(new float[] {thickness * 3, thickness * 2}, 0));
+                    // Its dashes go by each line's length (`line`).
+                    decorationPaint.setPathEffect(null);
                     decorationPaint.setStrokeCap(android.graphics.Paint.Cap.BUTT);
                     break;
                 default:
@@ -1141,6 +1176,14 @@ final class TextBox extends android.view.ViewGroup implements Node {
                     decorationPath.lineTo(x1 + t, y + amplitude * (float) Math.sin(t / period * Math.PI * 2));
                 }
                 canvas.drawPath(decorationPath, decorationPaint);
+                break;
+            }
+            case 3: {
+                // Whole dashes at both ends.
+                float gap = TextLayouts.Decoration.dashGap(x2 - x1, thickness);
+                decorationPaint.setPathEffect(
+                        gap > 0 ? new android.graphics.DashPathEffect(new float[] {thickness * 3, gap}, 0) : null);
+                canvas.drawLine(x1, y, x2, y, decorationPaint);
                 break;
             }
             default:

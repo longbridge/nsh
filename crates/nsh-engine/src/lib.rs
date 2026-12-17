@@ -98,7 +98,6 @@ pub use nsh_js::BYTECODE_VERSION;
 #[cfg(feature = "js-core")]
 #[doc(hidden)]
 pub use nsh_js::with_inline_root;
-
 #[cfg(feature = "js-core")]
 #[doc(hidden)]
 pub use nsh_js::{CoverageSink, CoverageSnapshot};
@@ -3065,6 +3064,19 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
         self.driver.state.core.key_interest(id)
     }
 
+    /// Whether JS committed ops no pump has taken yet: what a host callback
+    /// queued while the platform applied the last batch, after the pump
+    /// that produced it returned. A host that applies batches outside the
+    /// pump (the web's deferred `flush`) checks this after applying, so the
+    /// queued ops go on in the next turn now instead of waiting for the
+    /// next scheduled wake.
+    pub fn has_pending_ops(&self) -> bool {
+        self.driver
+            .script
+            .as_ref()
+            .is_some_and(Script::has_pending_ops)
+    }
+
     /// Handles the input sent since the last call, runs what is due
     /// (timers, tasks) and commits. Returns when to call again at the
     /// latest (sooner if input arrives); `None`: only for input.
@@ -3344,6 +3356,8 @@ impl<M: TextEngine + 'static> Driver<M> {
         // Every VM reads the core's address where it is (`UrlScheme.url()`).
         #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
         let app_url = core.app_url_cell();
+        #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
+        let media_session = core.media_session_cell();
         core.set_audio(config.audio.clone());
         core.set_window_backend(config.windows.clone());
         core.set_login_item(config.login_item.clone());
@@ -3574,6 +3588,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                         ),
                         extensions,
                         app_url: app_url.clone(),
+                        media_session: media_session.clone(),
                         data_dir: data_dir(&config),
                         // Nowhere on the web, where no file runs.
                         #[cfg(not(target_arch = "wasm32"))]
@@ -5536,6 +5551,7 @@ fn ui_environment(env: &Environment, window: Size<Points>) -> nsh_core::element:
         file_requests: env.file_requests,
         notifications: env.notifications,
         audio: env.audio,
+        media_session: env.media_session,
         tab_bar: env.tab_bar,
         cell: env.cell,
         web_input: env.web_input,
@@ -7991,6 +8007,153 @@ mount(App);
                 "row {i} should be bound on Frame 1"
             );
         }
+    }
+
+    /// Rows of many views (a text and 38 more in 20 pt, about two views a
+    /// point) cap a JS `<List>`'s overscan near 250 pt: the 600 pt
+    /// viewport's rows bind first, and the cells laid out within the first
+    /// turn's budget set the cap the rest of the overscan binds within. So
+    /// about 55 cells are made, not the 90 the 600 pt of overscan of rows of
+    /// a few views needs (rows 0 to 89).
+    #[test]
+    fn initial_mount_js_list_of_costly_rows_caps_its_overscan() {
+        let texts = settle_js_app(
+            "costly-list",
+            r#"
+import { List, mount, Text, View } from "nsh";
+const rows = Array.from({ length: 1000 }, (_, i) => i);
+const marks = Array.from({ length: 38 }, (_, i) => i);
+function App() {
+  return (
+    <View style={{ flex: 1 }}>
+      <List each={rows} estimatedItemSize={20} style={{ flex: 1 }}>
+        {(row) => (
+          <View style={{ height: 20, flexDirection: "row" }}>
+            <Text>{`row ${row()}`}</Text>
+            {marks.map(() => <View style={{ width: 2 }} />)}
+          </View>
+        )}
+      </List>
+    </View>
+  );
+}
+mount(App);
+"#,
+        );
+        let rows = rows_shown(&texts);
+        for i in 0..50 {
+            assert!(rows.contains(&i), "row {i} is bound");
+        }
+        assert!(
+            (50..=65).contains(&rows.len()),
+            "{} cells, rows {:?}..{:?}",
+            rows.len(),
+            rows.iter().min(),
+            rows.iter().max()
+        );
+    }
+
+    /// The same costly rows in a Rust `list(..)`, bound in the core: its
+    /// first window binds the viewport, and the overscan a round of the
+    /// same commit later, within the cap the viewport's rows set. A dense
+    /// list opened at full size makes no cells past the cap, and its
+    /// overscan's views are paced over the display frames that follow, as
+    /// any list's are.
+    #[test]
+    fn initial_mount_rust_list_of_costly_rows_caps_its_overscan() {
+        use nsh_core::prelude::*;
+
+        struct CostlyRows;
+
+        impl Component for CostlyRows {
+            type Props = ();
+            type Event = NoEvent;
+
+            fn view(_: (), _: Scope<NoEvent>) -> impl IntoElement {
+                list(
+                    || 1000usize,
+                    move |at| {
+                        view()
+                            .h(px(20.0))
+                            .flex_row()
+                            .child(text(move || format!("row {}", at.index())))
+                            .children((0..38).map(|_| view().w(px(2.0))))
+                    },
+                )
+                .estimated_item_size(px(20.0))
+                .flex_1()
+            }
+        }
+
+        let mut config =
+            EngineConfig::new(App::Rust(nsh_core::element::Root::new::<CostlyRows>(|| ())));
+        config.viewport = Size::new(Points(400.0), Points(600.0));
+        config.content_culling = true;
+
+        let seen = Arc::new(Seen::default());
+        let mut engine = LocalEngine::start(config, ApproxTextEngine, FrameSink(seen.clone()))
+            .expect("the app starts");
+        let mut texts = FxHashMap::default();
+        let mut pressable = None;
+        receive(&seen, &mut texts, &mut pressable);
+        // Their views take more than a turn's budget: they come over the
+        // display frames the engine asks for.
+        let mut frames = 0;
+        while frame(&mut engine, &seen) {
+            frames += 1;
+            assert!(frames < 200, "still settling after {frames} frames");
+        }
+        receive(&seen, &mut texts, &mut pressable);
+        // The overscan's views are paced: not all in the first frame.
+        assert!(frames > 0, "the overscan's views came in the first frame");
+        let rows = rows_shown(&texts);
+        for i in 0..50 {
+            assert!(rows.contains(&i), "row {i} is bound");
+        }
+        assert!((50..=65).contains(&rows.len()), "{} cells", rows.len());
+    }
+
+    /// Starts the JS app `source` in a 400 by 600 pt viewport and runs the
+    /// display frames it asks for until it settles: the texts it shows.
+    fn settle_js_app(name: &str, source: &str) -> FxHashMap<NodeId, String> {
+        let dir = std::env::temp_dir().join(format!("nsh-engine-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("App.tsx");
+        std::fs::write(&entry, source).unwrap();
+        let bundled = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+            entry,
+            minify: false,
+            split: false,
+            ui_sets: vec![nsh_base::registry().into()],
+            ..Default::default()
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        let bytecode = nsh_js::compile_bytecode(&bundled.unwrap().code, false).unwrap();
+        // SAFETY: compiled just now by this runtime.
+        let mut config = EngineConfig::new(App::Js(unsafe { Bundle::bytecode(bytecode) }));
+        config.viewport = Size::new(Points(400.0), Points(600.0));
+        config.content_culling = true;
+
+        let seen = Arc::new(Seen::default());
+        let mut engine = LocalEngine::start(config, ApproxTextEngine, FrameSink(seen.clone()))
+            .expect("the app starts");
+        let mut texts = FxHashMap::default();
+        let mut pressable = None;
+        let mut frames = 0;
+        while frame(&mut engine, &seen) {
+            frames += 1;
+            assert!(frames < 200, "still settling after {frames} frames");
+        }
+        receive(&seen, &mut texts, &mut pressable);
+        texts
+    }
+
+    /// The rows the cells show (texts `row N`), each cell's last.
+    fn rows_shown(texts: &FxHashMap<NodeId, String>) -> Vec<u32> {
+        texts
+            .values()
+            .filter_map(|t| t.strip_prefix("row ")?.parse().ok())
+            .collect()
     }
 
     #[test]

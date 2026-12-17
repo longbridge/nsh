@@ -122,7 +122,7 @@ Layout is computed in Rust (flexbox and CSS grid). A view that sets no `display`
 | `flexWrap` | `"wrap" \| "nowrap" \| "wrap-reverse"` | `.flex_wrap()` | Whether children wrap onto several lines. Default `"nowrap"`. |
 | `flex` | `number` | `.flex_1()`, `.flex_auto()`, `.flex_none()` | One number, not the CSS shorthand: a positive number sets `flexGrow` to it, `flexShrink: 1` and `flexBasis: 0`; `0` makes the element inflexible; a negative number shrinks it down to its minimum size. |
 | `flexGrow` | `number` | `.flex_grow(f)` | How much of the free space the element takes. Default `0`. |
-| `flexShrink` | `number` | `.flex_shrink(f)`, `.flex_shrink_0()` | How much the element shrinks when space runs out. Default `0`, not `1` as in CSS. |
+| `flexShrink` | `number` | `.flex_shrink(f)`, `.flex_shrink_0()`, `.flex_shrink_1()` | How much the element shrinks when space runs out. Default `0`, not `1` as in CSS. |
 | `flexBasis` | `DimensionValue` | `.basis(…)` | The main-axis size before free space is distributed. |
 | `justifyContent` | `"flex-start" \| "flex-end" \| "start" \| "end" \| "center" \| "space-between" \| "space-around" \| "space-evenly" \| "stretch" \| "normal"` | `.justify_start()`, `.justify_center()`, `.justify_end()`, `.justify_between()`, `.justify_around()`, `.justify_evenly()` | Distribution of children along the main axis. Default `"normal"`: `"flex-start"` in flex containers; in grids, tracks sized `auto` stretch. |
 | `alignItems` | `"flex-start" \| "flex-end" \| "start" \| "end" \| "self-start" \| "self-end" \| "center" \| "stretch" \| "baseline" \| "normal"` | `.items_start()`, `.items_center()`, `.items_end()`, `.items_stretch()`, `.items_baseline()` | Alignment of children on the cross axis. Default `"stretch"`. |
@@ -176,8 +176,8 @@ view()
 | `height` | `DimensionValue` | `.h(…)`, `.h_full()` | Height. |
 | `minWidth` | `LengthValue` | `.min_w(…)` | Minimum width. |
 | `minHeight` | `LengthValue` | `.min_h(…)` | Minimum height. |
-| `maxWidth` | `LengthValue` | `.max_w(…)` | Maximum width. |
-| `maxHeight` | `LengthValue` | `.max_h(…)` | Maximum height. |
+| `maxWidth` | `LengthValue` | `.max_w(…)`, `.max_w_full()` | Maximum width. |
+| `maxHeight` | `LengthValue` | `.max_h(…)`, `.max_h_full()` | Maximum height. |
 | `aspectRatio` | `number \| "auto" \| "16 / 9"` | `.aspect_ratio(r)`, `.aspect_square()` | Width divided by height, a number (`1.5`) or CSS's ratio (`"16 / 9"`); the missing dimension is computed from the other one. `"auto"` sets none. |
 
 ### Margin
@@ -478,7 +478,7 @@ Text styles apply to `<Text>` and `<Input>`. They are also inherited, as in CSS:
 |---|---|---|---|
 | `textDecorationLine` | `"none" \| "underline" \| "line-through" \| "underline line-through"` | `.underline()`, `.line_through()`, `.no_underline()` | Lines drawn with the text. |
 | `textDecorationColor` | `ColorValue` | `.text_decoration_color(c)` | Color of the lines (default the text color). |
-| `textDecorationStyle` | `"solid" \| "double" \| "dotted" \| "dashed" \| "wavy"` | `.text_decoration_solid()`, `_double()`, `_dotted()`, `_dashed()`, `_wavy()` | Line style. |
+| `textDecorationStyle` | `"solid" \| "double" \| "dotted" \| "dashed" \| "wavy"` | `.text_decoration_solid()`, `_double()`, `_dotted()`, `_dashed()`, `_wavy()` | Line style. A dashed line starts and ends with a whole dash, its gaps evened out over its length, as in browsers. |
 | `textDecorationThickness` | `number \| "auto" \| "from-font"` | `.text_decoration_thickness(t)` | Line thickness. |
 | `textUnderlineOffset` | `number \| "auto"` | `.underline_offset(o)` | Distance of the underline from the baseline. |
 

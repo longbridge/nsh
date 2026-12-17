@@ -966,6 +966,38 @@ pub(crate) fn encode(
                         e.int(47);
                         audio_command(&mut e, command);
                     }
+                    // `MediaSessions.java` (`Mounter`'s op 71): the sub-opcode,
+                    // then the command's fields.
+                    Command::MediaSession(command) => {
+                        use nsh_core::media_session::{
+                            MediaSessionCommand as M, MediaSessionPlaybackState as S,
+                        };
+                        e.int(71);
+                        match command {
+                            M::SetMetadata(None) => e.int(0),
+                            M::SetMetadata(Some(meta)) => {
+                                e.int(1);
+                                e.string(meta.title);
+                                e.opt_string(meta.artist.as_deref());
+                                e.opt_string(meta.album.as_deref());
+                            }
+                            M::SetPlaybackState(state) => {
+                                e.int(2);
+                                e.int(match state {
+                                    S::Playing => 1,
+                                    S::Paused => 2,
+                                    _ => 0,
+                                });
+                            }
+                            M::SetActions(actions) => {
+                                e.int(3);
+                                e.bool(actions.play);
+                                e.bool(actions.pause);
+                                e.bool(actions.stop);
+                            }
+                            _ => e.int(-1),
+                        }
+                    }
                     Command::Notification(command) => {
                         use nsh_core::notifications::NotificationCommand as N;
                         e.int(44);

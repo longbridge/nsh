@@ -23,6 +23,7 @@ mod core;
 mod css;
 mod css_named;
 pub mod desktop;
+pub mod detach_batch;
 pub mod drag;
 mod effects;
 pub mod element;
@@ -45,6 +46,7 @@ pub mod keymap;
 pub mod list_diff;
 pub mod log_file;
 pub mod main_thread;
+pub mod media_session;
 pub mod mobile;
 mod mount;
 pub mod navigation;
@@ -180,12 +182,13 @@ pub use crate::{
         ViewProps,
     },
     style::{
-        BorderStyle, Borders, Color, CornerRadii, DecorationStyle, EllipsizeMode, EnvVar,
-        FamilyName, FontFamily, FontFeatureSettings, FontSmoothing, FontVariant, GridTemplateValue,
-        ImageRendering, LineHeight, ObjectPosition, PaintStyle, PositionAxis, PropertyValue, Style,
-        StyleDecl, StyleError, StyleKey, StylePatch, StyleValue, SvgPaint, TextAlign,
-        TextDecoration, TextShadow, TextStyle, TextTransform, TransformOrigin, TransformProperty,
-        VerticalAlign, ViewStyle, css_font_families, font_families, for_each_font_family,
+        BorderStyle, Borders, Color, CornerRadii, DecorationDashes, DecorationStyle, EllipsizeMode,
+        EnvVar, FamilyName, FontFamily, FontFeatureSettings, FontSmoothing, FontVariant,
+        GridTemplateValue, ImageRendering, LineHeight, ObjectPosition, PaintStyle, PositionAxis,
+        PropertyValue, Style, StyleDecl, StyleError, StyleKey, StylePatch, StyleValue, SvgPaint,
+        TextAlign, TextDecoration, TextShadow, TextStyle, TextTransform, TransformOrigin,
+        TransformProperty, VerticalAlign, ViewStyle, css_font_families, decoration_strokes,
+        font_families, for_each_font_family,
     },
     text::{
         ATTACHMENT_CHAR, Affinity, ApproxTextEngine, AttachmentAlignments, AttachmentCopyText,

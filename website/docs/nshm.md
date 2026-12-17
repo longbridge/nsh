@@ -1,8 +1,8 @@
 ---
 title: nshm
 description: "nshm (NSH modules): packages of components, modules and classes that any Native Shell app installs with nsh add, as Rust crates or pure TSX; versions, the lock file, the shared installation, platform nshm, and how to write and publish one."
-order: 5.7
-group: start
+order: 20
+group: rust
 ---
 
 # nshm
@@ -126,7 +126,7 @@ A Rust nshm is also added to the `[dependencies]` of the app's own crate when it
 
 The hosts of an app whose Rust comes from nshm only are built with the nsh that runs the app: a release with its crates from crates.io, a nightly with those of its own commit, an `nsh` built in a checkout with the checkout's. `nsh-extra` is released together with nsh, so an app that asks for it by version gets the `nsh-extra` of that same nsh (an app with a crate of its own, the one of the nsh its crate uses), and `nsh.lock` records which. A requirement written for an earlier nsh (`"^0.7"` under nsh 0.8) takes this nsh's, and `nsh update` moves the requirement to that version; one for a later nsh is an error that names both and asks to upgrade nsh with `nsh upgrade`, as `bun upgrade` upgrades Bun. A `"path"`, `"github"` or `"git"` entry for it is used as written.
 
-An app with a crate of its own can also depend on a Rust nshm in its `Cargo.toml` alone, as on any other crate, from crates.io, Git (a crate in a subdirectory of the repository too) or a path. `nsh` finds the Rust nshm among the crate's dependencies, direct or not, and links them as it links those of `"dependencies"`: their `#[native_module]` entries run when the app starts, with the features the crate turns on, in `nsh run`, `nsh test` and the packages alike, and TSX imports them by their specifiers. One listed in `"dependencies"` too is linked once.
+An app with a crate of its own can also depend on a Rust nshm in its `Cargo.toml` alone, as on any other crate, from crates.io, Git (a crate in a subdirectory of the repository too) or a path. `nsh` finds the Rust nshm among the crate's dependencies, direct or not, and links them as it links those of `"dependencies"`: their `#[native_module]` entries run when the app starts, with the features the crate turns on, in `nsh run`, `nsh test` and the packages alike, and TSX imports them by their specifiers. A signed package lists those its bundle imports among the nshm it needs, as it lists those of `nsh.lock` ([Signed packages](./signed-packages.md)). One listed in `"dependencies"` too is linked once.
 
 A crate that holds several modules keeps each behind a Cargo feature, so an app turns on only those it uses and pays
 only their size, permissions and store declarations. `--features` turns them on, and the entry takes the object form:
@@ -854,6 +854,50 @@ are checked against before it runs ([Signed packages](./signed-packages.md)). Pu
 what changed, as for any crate: an app linking `0.3.4` runs packages built against `0.3.0` up to `0.3.4`; publish
 `0.4.0` for a breaking change.
 `nsh-extra` and NSH's other own nshm go with the runtime's version, so a package's `minRuntime` covers them.
+
+### Recording its API
+
+A host links one version of an nshm and runs packages built against others, so each version of a Rust nshm says what it offers. `nsh compat record`, run in the nshm's crate, writes its API record:
+
+```text
+nsh-api/
+  types/my-gauge.d.ts   the declarations apps build against
+  since.txt             the version that first offered each declaration and member
+```
+
+```text
+my-gauge.d.ts: Gauge 0.1.0
+my-gauge.d.ts: GaugeProps 0.1.0
+my-gauge.d.ts: GaugeProps.size 0.2.0
+my-gauge.d.ts: GaugeProps.value 0.1.0
+```
+
+Record it after setting the version of a release, and commit it with the crate: a declaration keeps the version it was first recorded with, and a new one takes the crate's version. The record is part of the published crate, so a `Cargo.toml` `include` list names `nsh-api/`. The record describes the crate with all of its features, the API any app can link; `--features` names the ones to describe instead. The program that describes the crate is generated in its `.nsh/`, which stays out of version control as in an app.
+
+### Checking it in CI
+
+`nsh compat check`, run in the nshm's crate, fails when a release would break the packages built against the last one:
+
+1. **Fresh.** The committed `nsh-api/` is what `nsh compat record` writes from the sources now.
+2. **Shipped.** `cargo package` puts the record in the crate.
+3. **Compatible.** It compares the record with the one of the highest published version at or below the crate's. That version comes from crates.io, or from the version tags (`v0.3.1`) of the `repository` of a crate with `publish = false`, and is installed as `nsh add` installs nshm. Within a compatible version line, the one hosts accept (`0.3.0` to `0.3.4`), what shipped stays: nothing is removed, a declaration only widens (a union gains values, a parameter becomes optional), what apps pass in gains optional members only, and every name keeps its version. A new name has a version after the last release. A breaking version (`0.4.0`) lists what changed and does not fail. A removal made for security is listed in `nsh-api/closed.txt`, one `<name> -- <reason>` a line, with the name as the check reports it.
+
+It exits with 0 when the nshm is compatible or nothing is published to compare with, 1 when it breaks or the record is stale or left out, and 2 when no published version could be read (the registry or the network failed), so CI tells "unknown" from "broken". `--baseline 0.3.1` compares with that version, `--baseline <DIR>` with the crate in a directory, and `--format json` prints the result as JSON with stable codes.
+
+```yaml
+# .github/workflows/api.yml
+name: API
+on: [push, pull_request]
+jobs:
+  api:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: native-shell/setup-nsh@v1
+      - run: nsh compat check
+```
+
+A published version keeps the record it shipped, and a new name is dated with the crate's version when it is recorded. So set the version of the next release in `Cargo.toml` with its first API change, run `nsh compat record` and commit with each change, and publish.
 
 ### What the packaged app needs
 

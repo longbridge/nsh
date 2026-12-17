@@ -1,7 +1,7 @@
 ---
 title: Tailwind
 description: TSX 中以原生方式解析的 Tailwind CSS 类及其在 Rust 中的类型化写法：class 与 classList，按下状态、深色模式和断点等变体，nsh.json 中的主题，以及构建时的类名检查。
-order: 33
+order: 40
 group: ui
 demo: guide-tailwind
 ---

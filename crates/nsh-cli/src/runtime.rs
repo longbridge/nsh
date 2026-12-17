@@ -363,6 +363,10 @@ pub(crate) fn syntaxes_in(dir: &Path) -> Option<PathBuf> {
 /// there reads it with. A copy written after the workspace's lock file last
 /// changed is kept: the resolution is the same, and `cargo metadata` takes
 /// longer than an incremental build of a development runtime.
+///
+/// two-face is a dependency of `nsh-base` on the native platforms only, so
+/// the workspace is resolved for this machine's: a resolution for every
+/// platform downloads the crates of all of them, minutes on a slow network.
 pub(crate) fn write_syntaxes(manifest: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
     let to = dir.join(SYNTAXES);
     let modified = |path: &Path| fs::metadata(path).and_then(|m| m.modified()).ok();
@@ -373,7 +377,8 @@ pub(crate) fn write_syntaxes(manifest: &Path, dir: &Path) -> anyhow::Result<Path
     {
         return Ok(to);
     }
-    let package = package_dir(manifest, "two-face", None)?;
+    let host = rustc_host(manifest.parent());
+    let package = package_dir(manifest, "two-face", None, host.as_deref())?;
     let dump = package.join("generated/syntaxes-fancy-newlines.bin");
     // Written, not copied: a copy may keep the source's time, which is
     // what tells this copy's age.
@@ -383,15 +388,25 @@ pub(crate) fn write_syntaxes(manifest: &Path, dir: &Path) -> anyhow::Result<Path
 }
 
 /// The directory of package `name` (at `version`, when given) in the
-/// workspace of `manifest`, as `cargo metadata` resolves it.
+/// workspace of `manifest`, as `cargo metadata` resolves it for `triple`
+/// (`None`: every platform). Cargo downloads the packages of the platforms
+/// it resolves, and of this machine's for build scripts: every platform's
+/// are those of all the workspace's hosts and runners, hundreds of crates
+/// the build at hand never needs.
 pub(crate) fn package_dir(
     manifest: &Path,
     name: &str,
     version: Option<&str>,
+    triple: Option<&str>,
 ) -> anyhow::Result<PathBuf> {
     let cargo = env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
-    let output = Command::new(cargo)
-        .args(["metadata", "--format-version", "1", "--manifest-path"])
+    let mut command = Command::new(cargo);
+    command.args(["metadata", "--format-version", "1"]);
+    if let Some(triple) = triple {
+        command.args(["--filter-platform", triple]);
+    }
+    let output = command
+        .arg("--manifest-path")
         .arg(manifest)
         .output()
         .context("run cargo metadata")?;
@@ -420,9 +435,10 @@ pub(crate) fn package_dir(
                 .parent()
                 .map(Path::to_path_buf)
         })
-        .with_context(|| match version {
-            Some(version) => format!("{} resolves no {name} {version}", manifest.display()),
-            None => format!("{} resolves no {name}", manifest.display()),
+        .with_context(|| {
+            let version = version.map(|v| format!(" {v}")).unwrap_or_default();
+            let triple = triple.map(|t| format!(" for {t}")).unwrap_or_default();
+            format!("{} resolves no {name}{version}{triple}", manifest.display())
         })
 }
 
@@ -1549,5 +1565,27 @@ mod tests {
         touch("Cargo.lock", "", 3_000);
         assert!(super::write_syntaxes(&manifest, &dir).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A package is looked up in the platform asked about only: two-face,
+    /// which `nsh-base` depends on off the web, is this machine's, and the
+    /// web's resolution has none (so [`super::write_syntaxes`] asks for
+    /// this machine's).
+    #[test]
+    fn package_dir_looks_in_the_platform_asked_about() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
+        let host = super::rustc_host(None).unwrap();
+        let native = super::package_dir(&manifest, "two-face", None, Some(&host)).unwrap();
+        assert_eq!(
+            super::package_dir(&manifest, "two-face", None, None).unwrap(),
+            native
+        );
+        let web = super::package_dir(&manifest, "two-face", None, Some("wasm32-unknown-unknown"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            web.ends_with("resolves no two-face for wasm32-unknown-unknown"),
+            "{web}"
+        );
     }
 }

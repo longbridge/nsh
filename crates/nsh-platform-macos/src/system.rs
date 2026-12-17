@@ -1004,6 +1004,9 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
         Command::Notification(command) => {
             surface.control(|c| crate::notifications::command(c, command))
         }
+        Command::MediaSession(command) => {
+            surface.control(|c| crate::media_session::command(&surface.media_session, c, command))
+        }
         Command::FileRequest { id, request } => {
             crate::file_requests::request(surface, *id, request)
         }

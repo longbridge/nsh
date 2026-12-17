@@ -9,6 +9,7 @@ import android.os.Bundle;
 public final class AppActivity extends Activity {
     private NshView view;
     private ShareReceiver shares;
+    private final SamsungPen samsungPen = new SamsungPen();
 
     /** Created by the system from the manifest. */
     public AppActivity() {}
@@ -22,6 +23,12 @@ public final class AppActivity extends Activity {
             this.view = view;
             this.shares = shares;
         }
+    }
+
+    /** The S Pen's side button on Samsung devices, as the standard stylus button ({@link SamsungPen}). */
+    @Override
+    public boolean dispatchTouchEvent(android.view.MotionEvent e) {
+        return samsungPen.dispatch(e, super::dispatchTouchEvent);
     }
 
     @Override
@@ -53,6 +60,7 @@ public final class AppActivity extends Activity {
         // An app on its own, not a module embedded in another app: no limits.
         view.useStandaloneLimits();
         view.ownSystemBars();
+        view.setMediaSessionEnabled(true);
         setContentView(view);
         handleIntent(intent, state == null);
         if (rustApp()) view.runRustApp("nsh");

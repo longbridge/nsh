@@ -793,22 +793,30 @@ impl Host {
     }
 }
 
-/// Content that takes the keyboard (a dialog, a modal) comes over the
-/// views: a page that had the focus gives it back to the window, as a web
-/// view resigns first responder when something is presented over it.
-pub(crate) fn take_keyboard(surface: &Surface) {
-    use windows::Win32::UI::{
-        Input::KeyboardAndMouse::{GetFocus, SetFocus},
-        WindowsAndMessaging::IsChild,
+/// The window that receives keyboard focus back from a hosted child when a
+/// dialog or modal is presented over `window` (`ROOT_ID` for the main window,
+/// or an app window's root id), given the thread's currently focused `focus`.
+fn keyboard_target(surface: &Surface, window: NodeId, focus: HWND) -> Option<HWND> {
+    let hwnd = if window == nsh_core::ROOT_ID {
+        surface.hwnd()
+    } else {
+        crate::app_window::hwnd_of(surface, window).unwrap_or_default()
     };
-    let hwnd = surface.hwnd();
-    if hwnd.is_invalid() {
-        return;
+    if hwnd.is_invalid() || focus.is_invalid() || focus == hwnd {
+        return None;
     }
-    // SAFETY: plain calls on this thread's window.
+    // SAFETY: plain window-hierarchy query on live windows of this thread.
+    unsafe { IsChild(hwnd, focus).as_bool() }.then_some(hwnd)
+}
+
+/// Content that takes the keyboard (a dialog, a modal) comes over the
+/// views of `window`: a hosted page or native component inside that window
+/// that had the focus gives it back to `window`'s HWND, as a web view
+/// resigns first responder when something is presented over it.
+pub(crate) fn take_keyboard(surface: &Surface, window: NodeId) {
+    // SAFETY: plain calls on windows of this thread.
     unsafe {
-        let focus = GetFocus();
-        if !focus.is_invalid() && focus != hwnd && IsChild(hwnd, focus).as_bool() {
+        if let Some(hwnd) = keyboard_target(surface, window, GetFocus()) {
             let _ = SetFocus(Some(hwnd));
         }
     }
@@ -1461,7 +1469,11 @@ fn clip(surface: &Surface, owner: HWND, view: &NshView, rect: RECT) -> Option<(R
     }
     let radius = view.try_state().map_or(0.0, |s| {
         if s.clips() {
-            s.radii().into_iter().fold(0.0f32, f32::max)
+            s.radii()
+                .to_array()
+                .map(|r| r.0)
+                .into_iter()
+                .fold(0.0f32, f32::max)
         } else {
             0.0
         }
@@ -1994,5 +2006,73 @@ mod tests {
         // SAFETY: destroying the test's own windows.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd_b) };
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd_c) };
+    }
+
+    #[test]
+    fn take_keyboard_targets_the_owning_app_window() {
+        use windows::{
+            Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_CHILD,
+            },
+            core::w,
+        };
+
+        let make_child = |parent: HWND| {
+            // SAFETY: creating a temporary child window owned by `parent` on this thread.
+            unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    w!(""),
+                    WS_CHILD,
+                    0,
+                    0,
+                    10,
+                    10,
+                    Some(parent),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            }
+        };
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let hwnd7 = crate::app_window::tests::open_test_window(surface, 7, None);
+        let hwnd8 = crate::app_window::tests::open_test_window(surface, 8, None);
+        let host_child = make_child(surface.hwnd());
+        let child7 = make_child(hwnd7);
+        let grandchild7 = make_child(child7);
+        let child8 = make_child(hwnd8);
+
+        // App window 7 pulls focus back from both direct children and deeper
+        // descendants (such as a WebView2 host window), not from the hidden host.
+        assert_eq!(keyboard_target(surface, 7, child7), Some(hwnd7));
+        assert_eq!(keyboard_target(surface, 7, grandchild7), Some(hwnd7));
+        // Already focused on hwnd7 itself, or focused inside another window: no-op.
+        assert_eq!(keyboard_target(surface, 7, hwnd7), None);
+        assert_eq!(keyboard_target(surface, 7, child8), None);
+        assert_eq!(keyboard_target(surface, 7, host_child), None);
+        // Main window (ROOT_ID) targets surface.hwnd() only for its own children.
+        assert_eq!(
+            keyboard_target(surface, nsh_core::ROOT_ID, host_child),
+            Some(surface.hwnd())
+        );
+        assert_eq!(keyboard_target(surface, nsh_core::ROOT_ID, child7), None);
+        // Unknown or not-yet-opened window id: no-op.
+        assert_eq!(keyboard_target(surface, 999, child7), None);
+
+        // SAFETY: destroying the test's temporary child windows.
+        unsafe {
+            let _ = DestroyWindow(grandchild7);
+            let _ = DestroyWindow(child7);
+            let _ = DestroyWindow(child8);
+            let _ = DestroyWindow(host_child);
+        }
+        crate::app_window::close_all(surface);
+        // SAFETY: destroying the test app host window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
     }
 }

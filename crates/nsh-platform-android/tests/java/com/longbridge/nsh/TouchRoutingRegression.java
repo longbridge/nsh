@@ -4,11 +4,13 @@ import android.app.Activity;
 import android.app.Instrumentation;
 import android.content.Context;
 import android.content.Intent;
+import android.graphics.RectF;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.view.InputDevice;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.widget.FrameLayout;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -70,7 +72,8 @@ public final class TouchRoutingRegression extends Instrumentation {
                 expect("a press just above the " + kinds[i] + " goes to the backdrop", "backdrop");
             }
             if (android.os.Build.VERSION.SDK_INT >= 33) glass(dp);
-            result.putString("stream", "TouchRoutingRegression: PASS (covered siblings, text, image, stack, none, box-none, transparent, glass)\n");
+            interceptReset(dp);
+            result.putString("stream", "TouchRoutingRegression: PASS (covered siblings, text, image, stack, none, box-none, transparent, glass, disallow reset)\n");
         } catch (Throwable error) {
             result.putString("stream", "TouchRoutingRegression: FAIL " + android.util.Log.getStackTraceString(error));
             status = Activity.RESULT_CANCELED;
@@ -107,6 +110,66 @@ public final class TouchRoutingRegression extends Instrumentation {
         onMain(() -> scrolled.set(((View) host.list.content.getParent()).getScrollY()));
         require(scrolled.get() > 0, "a drag that starts on a glass header scrolls its list");
         touch(down, MotionEvent.ACTION_UP, at[0], at[1] - 80 * dp);
+    }
+
+    /**
+     * A touch a box hands to a child outside its bounds skips
+     * {@code ViewGroup.dispatchTouchEvent}, which normally clears the request
+     * children made not to intercept at each DOWN. The request must not stay
+     * set: the next child's request would stop at the box, short of a scroll
+     * view around it.
+     */
+    private void interceptReset(float dp) throws Exception {
+        onMain(() -> {
+            Mounter mounter = host.owner.mounter();
+            ProbeGroup group = new ProbeGroup(host);
+            Box box = new Box(host, mounter, 20);
+            Box field = new Box(host, mounter, 21);
+            Requesting child = new Requesting(host, mounter, 22);
+            int size = Math.round(200 * dp), half = Math.round(50 * dp);
+            // The field sits in the box's top-left corner and covers the
+            // whole box outside its own bounds; the child sits outside the
+            // field too, in the box's far corner.
+            field.overflow = new RectF(0, 0, size, size);
+            Box.Frame f = Box.frame(box);
+            f.right = size;
+            f.bottom = size;
+            f = Box.frame(field);
+            f.right = half;
+            f.bottom = half;
+            f = Box.frame(child);
+            f.left = size / 2;
+            f.top = size / 2;
+            f.right = size / 2 + half;
+            f.bottom = size / 2 + half;
+            group.addView(box);
+            box.addView(field);
+            field.addView(child);
+            Box.place(box);
+            float x = size * 0.6f, y = size * 0.6f;
+            long down = SystemClock.uptimeMillis();
+            MotionEvent e = MotionEvent.obtain(down, down, MotionEvent.ACTION_DOWN, x, y, 0);
+            require(group.dispatchTouchEvent(e), "the overflowing child did not take the first touch");
+            e.recycle();
+            require(child.downs == 1, "the child outside the field did not get the first DOWN");
+            require(!group.requests.isEmpty() && group.requests.get(group.requests.size() - 1),
+                    "the first touch's request did not reach the enclosing group");
+            e = MotionEvent.obtain(down, down + 10, MotionEvent.ACTION_UP, x, y, 0);
+            group.dispatchTouchEvent(e);
+            e.recycle();
+
+            group.requests.clear();
+            long next = down + 1000;
+            e = MotionEvent.obtain(next, next, MotionEvent.ACTION_DOWN, x, y, 0);
+            require(group.dispatchTouchEvent(e), "the overflowing child did not take the second touch");
+            e.recycle();
+            require(child.downs == 2, "the child outside the field did not get the second DOWN");
+            require(!group.requests.isEmpty() && group.requests.get(group.requests.size() - 1),
+                    "the second touch's request stopped at the box short of the enclosing group");
+            e = MotionEvent.obtain(next, next + 10, MotionEvent.ACTION_UP, x, y, 0);
+            group.dispatchTouchEvent(e);
+            e.recycle();
+        });
     }
 
     private void requireHeld(boolean held, String what) {
@@ -214,6 +277,39 @@ public final class TouchRoutingRegression extends Instrumentation {
             if (e.getActionMasked() == MotionEvent.ACTION_DOWN) taken.append(name);
             return true;
         }
+    }
+
+    /** A box that takes touches and asks its ancestors not to intercept them, as a panning or scrolling child does. */
+    static final class Requesting extends Box {
+        int downs;
+
+        Requesting(Context context, Mounter mounter, int id) {
+            super(context, mounter, id);
+        }
+
+        @Override public boolean onTouchEvent(MotionEvent e) {
+            if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                downs++;
+                if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
+            }
+            return true;
+        }
+    }
+
+    /** An enclosing view group that records the disallow-intercept requests passed up to it. */
+    static final class ProbeGroup extends ViewGroup {
+        final java.util.ArrayList<Boolean> requests = new java.util.ArrayList<>();
+
+        ProbeGroup(Context context) {
+            super(context);
+        }
+
+        @Override public void requestDisallowInterceptTouchEvent(boolean disallow) {
+            requests.add(disallow);
+            super.requestDisallowInterceptTouchEvent(disallow);
+        }
+
+        @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {}
     }
 
     /**

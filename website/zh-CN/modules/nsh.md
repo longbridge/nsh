@@ -6,7 +6,7 @@ order: 2
 
 # nsh
 
-`nsh` 是核心模块：响应式 API（signal、computed、effect、context）、`mount`、`token`、`setTheme`、宿主元素 `View`、`Text`、`Scroll` 和 `Overlay`，[可选择的视图](#selectable-views)、[安全区域与键盘](#safe-area-and-keyboard)，[动画](#animation)、[设备与环境](#device)、[`PanResponder`](#panresponder)、[剪贴板](#clipboard)、[照片选择器](#picker)、[声音](#sound)、[存储](#storage)、[宿主通道](#host)、[键盘快捷键](#keymap)、[原生组件与模块](#nativecomponent-and-nativemodule)、[GPU 视图](#gpuview)、[无障碍](#accessibility)，以及元素、样式和事件的 TypeScript 类型。响应式图本身以 Rust 原生运行；读取一个 signal 是一次对运行时的调用，只需几纳秒，只有你自己写的闭包会在 JavaScript 解释器中执行。
+`nsh` 是核心模块：响应式 API（signal、computed、effect、context）、`mount`、`token`、`setTheme`、宿主元素 `View`、`Text`、`Scroll` 和 `Overlay`，[可选择的视图](#selectable-views)、[安全区域与键盘](#safe-area-and-keyboard)，[动画](#animation)、[设备与环境](#device)、[`PanResponder`](#panresponder)、[剪贴板](#clipboard)、[照片选择器](#picker)、[声音](#sound)、[媒体会话](#mediasession)、[存储](#storage)、[宿主通道](#host)、[键盘快捷键](#keymap)、[原生组件与模块](#nativecomponent-and-nativemodule)、[GPU 视图](#gpuview)、[无障碍](#accessibility)，以及元素、样式和事件的 TypeScript 类型。响应式图本身以 Rust 原生运行；读取一个 signal 是一次对运行时的调用，只需几纳秒，只有你自己写的闭包会在 JavaScript 解释器中执行。
 
 ```ts
 import { batch, cleanup, computed, context, effect, ErrorBoundary, linkedSignal, Loading, mount, Overlay, Scroll, signal, split, Text, token, untracked, View } from "nsh";
@@ -84,7 +84,7 @@ full(); // "Ada Lovelace"
 function computed<T>(fn: (info: ResourceInfo) => Promise<T>, options?: ResourceOptions<T>): Resource<T>;
 ```
 
-传入 `async` 函数时得到的是一个 [resource](../docs/reactivity.md#resource)：它在第一个 `await` 之前读取的内容就是 source，新的运行会中止上一次（`info.signal`），结果有 `loading`、`error`、`state`、`refetch` 和 `mutate`。只识别 `async` 函数；返回 promise 的普通函数仍是普通 memo。Rust：`async_computed(f) -> Resource<T, E>`（[异步 computed](../docs/reactivity.md#异步-computed)）。
+传入 `async` 函数时得到的是一个 [resource](../docs/reactivity.md#resource)：它在第一个 `await` 之前读取的内容就是 source，新的运行会中止上一次（`info.signal`），结果有 `loading`、`error`、`state`、`refetch` 和 `mutate`。只识别 `async` 函数；返回 promise 的普通函数仍是普通 memo。写明值的类型时，`info` 的类型也要写：`computed<User>(async (info: ResourceInfo) => …)`。Rust：`async_computed(f) -> Resource<T, E>`（[异步 computed](../docs/reactivity.md#异步-computed)）。
 
 ## linkedSignal
 
@@ -2331,6 +2331,63 @@ async function signOut() {
 ### Notifications.permission
 
 `permission()` 只查询不询问，`requestPermission()` 首次会显示系统提示。两者的结果都是 `"default"`（尚未询问）、`"granted"`、`"denied"`（只能在系统设置里更改，`nsh/mobile` 的 [`AppSettings.open`](./nsh-mobile.md#appsettings) 可以把用户带过去）或 `"unavailable"`。在 Apple 平台上，`requestPermission()` 询问之后按系统设置里的权限返回：用户关掉了通知的应用得到 `"denied"`。
+
+## MediaSession
+
+`MediaSession` 向系统发布当前播放的曲目信息，并接收来自锁屏、控制中心、通知栏以及有线或蓝牙耳机媒体键的控制动作，接口形状与 W3C 的 `navigator.mediaSession` 一致：
+
+```tsx
+import { AudioPlayer, MediaSession } from "nsh";
+
+const player = new AudioPlayer("https://cdn.example.com/episode-12.mp3");
+
+MediaSession.metadata = {
+  title: "Episode 12: Layout Engines",
+  artist: "Native Shell",
+  album: "Field Notes",
+};
+MediaSession.playbackState = "playing";
+
+MediaSession.setActionHandler("play", () => {
+  void player.play();
+  MediaSession.playbackState = "playing";
+});
+MediaSession.setActionHandler("pause", () => {
+  player.pause();
+  MediaSession.playbackState = "paused";
+});
+MediaSession.setActionHandler("stop", () => {
+  player.pause();
+  void player.seek(0);
+  MediaSession.playbackState = "none";
+  MediaSession.metadata = null;
+});
+```
+
+Rust 代码使用 `nsh_core::prelude` 的 `media_metadata`、`set_media_metadata`、`media_playback_state`、`set_media_playback_state`、`set_media_action_handler` 和 `clear_media_action_handler`（类型为 `MediaMetadata`、`MediaSessionPlaybackState` 和 `MediaSessionAction`）。
+
+在 `nsh.json` 中声明了 `"capabilities"` 的应用需要授予 `"mediaSession": true`（见[沙箱与能力](../docs/sandbox-and-capabilities.md#mediasession)）。嵌入视图（`AppView`、`NshAppView`、`NshView`、嵌入模式的 `createPlayer`）不会占用宿主应用的媒体会话，仅独立应用与顶层网页会向系统发布。在 Web 上，未导入 `MediaSession` 的应用发布时会将对应绑定与编码器从主 Wasm 模块中拆分出去。
+
+| 平台 | 集成方式 |
+| --- | --- |
+| macOS、iOS | `MPNowPlayingInfoCenter` 与 `MPRemoteCommandCenter`（首次使用时按需加载 `MediaPlayer.framework`）；iOS 激活期间会将环境模式的 `AVAudioSession` 切换为 `.playback` |
+| Android | `android.media.session.MediaSession` 与静音的 `Notification.MediaStyle` 媒体通知（不启动前台服务） |
+| Windows | 绑定到应用顶层窗口的 `SystemMediaTransportControls`（`ISystemMediaTransportControlsInterop`） |
+| Linux | 会话 D-Bus 上的 MPRIS v2.2（`org.mpris.MediaPlayer2` 与 `org.mpris.MediaPlayer2.Player`） |
+| Web | `navigator.mediaSession` |
+| 终端、GPUI | 无操作（进程内仍可正常读写 `metadata` 和 `playbackState`） |
+
+### MediaSession.metadata
+
+`MediaSession.metadata` 保存 `{ title: string; artist?: string; album?: string }` 或 `null`。赋值为 `null` 会清空已发布的曲目元数据。
+
+### MediaSession.playbackState
+
+`MediaSession.playbackState` 为 `"playing"`、`"paused"` 或 `"none"`（初始为 `"none"`）。与音频或视频播放器同步更新它，以便系统媒体控件显示对应的播放或暂停按钮并准确派发播放/暂停切换键。
+
+### MediaSession.setActionHandler
+
+`MediaSession.setActionHandler(action, handler)` 为 `"play"`、`"pause"` 或 `"stop"` 注册或清除（传 `null`）处理函数。对同一动作再次调用会替换之前的处理函数。清除所有处理函数并将 `metadata` 设为 `null`、`playbackState` 设为 `"none"` 后会释放系统媒体会话。
 
 ## UrlScheme
 

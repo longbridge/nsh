@@ -248,6 +248,9 @@ fn ui_sets() -> Vec<Registry> {
         if let Some(audio) = audio_registry() {
             sets.push(audio);
         }
+        if let Some(media_session) = media_session_registry() {
+            sets.push(media_session);
+        }
     }
     sets
 }
@@ -590,6 +593,58 @@ pub(crate) fn decode_audio_payload(value: &serde_json::Value) -> nsh_core::Event
         Some(decode) => decode(value),
         None => nsh_core::EventPayload::None,
     }
+}
+
+#[cfg(feature = "browser-core")]
+type MediaSessionRegistryFn = fn() -> Registry;
+#[cfg(feature = "browser-core")]
+type EncodeMediaSessionFn =
+    fn(&mut encode::Out, u32, &nsh_core::media_session::MediaSessionCommand);
+
+#[cfg(feature = "browser-core")]
+thread_local! {
+    static MEDIA_SESSION_REGISTRY: Cell<Option<MediaSessionRegistryFn>> = const { Cell::new(None) };
+    static ENCODE_MEDIA_SESSION: Cell<Option<EncodeMediaSessionFn>> = const { Cell::new(None) };
+}
+
+/// Links `MediaSession` (`nsh_core::runtime::media_session`) together with the
+/// web runtime's media-session command encoder. Kept in the main module when
+/// the entry imports `MediaSession` (or `nsh` whole), in a side module when
+/// only a lazy chunk does, or omitted otherwise.
+#[cfg(feature = "browser-core")]
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_feature_media_session() {
+    MEDIA_SESSION_REGISTRY.with(|s| {
+        s.set(Some(std::hint::black_box(
+            nsh_core::runtime::media_session_registry as MediaSessionRegistryFn,
+        )))
+    });
+    ENCODE_MEDIA_SESSION.with(|s| {
+        s.set(Some(std::hint::black_box(
+            encode::encode_media_session as EncodeMediaSessionFn,
+        )))
+    });
+}
+
+/// The gated `MediaSession` registry when [`nsh_feature_media_session`] has run.
+#[cfg(feature = "browser-core")]
+pub(crate) fn media_session_registry() -> Option<Registry> {
+    MEDIA_SESSION_REGISTRY.with(Cell::get).map(|build| build())
+}
+
+/// Encodes a media-session command when linked (always in Rust-only apps;
+/// after [`nsh_feature_media_session`] in browser apps).
+pub(crate) fn encode_media_session_command(
+    out: &mut encode::Out,
+    id: u32,
+    command: &nsh_core::media_session::MediaSessionCommand,
+) {
+    #[cfg(feature = "browser-core")]
+    if let Some(encode) = ENCODE_MEDIA_SESSION.with(Cell::get) {
+        encode(out, id, command);
+    }
+    #[cfg(not(feature = "browser-core"))]
+    encode::encode_media_session(out, id, command);
 }
 
 /// `nsh/base` in the lite runtime (feature `base-full` off): its controls
@@ -1054,6 +1109,7 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
     env.screen_color = flag("screenColor").unwrap_or(env.screen_color);
     env.clipboard_write_result = flag("clipboardWriteResult").unwrap_or(env.clipboard_write_result);
     env.notifications = flag("notifications").unwrap_or(env.notifications);
+    env.media_session = flag("mediaSession").unwrap_or(env.media_session);
     env.audio = flag("audio").unwrap_or(env.audio);
     env.shaders = flag("shaders").unwrap_or(env.shaders);
     PAGE.with(|p| p.set(Some(env)));
@@ -1076,6 +1132,7 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
         e.screen_color = env.screen_color;
         e.clipboard_write_result = env.clipboard_write_result;
         e.notifications = env.notifications;
+        e.media_session = env.media_session;
         e.audio = env.audio;
         e.shaders = env.shaders;
         app.control.set_environment(app.environment);
@@ -1653,11 +1710,31 @@ fn request_frames() {
 
 /// Runs the engine; the delay (ms) until it is due again, or -1.
 fn pump() -> f64 {
-    let deadline = APP.with(|a| {
+    let mut deadline = APP.with(|a| {
         let mut app = a.borrow_mut();
         app.as_mut().map(|app| app.engine.pump())
     });
     flush();
+    // Applying the batch can queue JS ops (a host callback into the app
+    // during the apply): this platform applies after the pump returns, so
+    // the engine could not see them as leftover work, and they waited for
+    // the next scheduled wake — the engine's deadline, which can be the
+    // idle-GC deadline seconds away. Pump again while they remain, bounded
+    // like the engine's own rounds; what is left then waits for a frame.
+    for _ in 0..8 {
+        let pending = APP.with(|a| {
+            let mut app = a.borrow_mut();
+            app.as_mut().is_some_and(|app| app.engine.has_pending_ops())
+        });
+        if !pending {
+            break;
+        }
+        deadline = APP.with(|a| {
+            let mut app = a.borrow_mut();
+            app.as_mut().map(|app| app.engine.pump())
+        });
+        flush();
+    }
     match deadline.flatten() {
         Some(at) => {
             at.saturating_duration_since(nsh_core::time::Instant::now())
@@ -1698,6 +1775,9 @@ pub extern "C" fn nsh_frame(now: f64, drawn: u32) -> f64 {
             app.animation.tick(now / 1000.0, drawn != 0);
             let mut out = Out::new();
             app.animation.outputs(&mut out, false);
+            if drawn != 0 {
+                app.animation.handoff(now, &mut out);
+            }
             queue_submit(out);
             finish_animations(app);
         }

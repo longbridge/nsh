@@ -1547,6 +1547,11 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
     window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
     let view = AppView::new(mtm, options.clone());
     view.surface().standalone.set(true);
+    {
+        let mut env = view.surface().environment.get();
+        env.media_session = true;
+        view.surface().environment.set(env);
+    }
     // The application takes the app's appearance from its launch on.
     crate::system::apply_appearance(view.surface());
     if !shown {

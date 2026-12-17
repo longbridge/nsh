@@ -3319,11 +3319,22 @@ fn build_rendering_params(monitor: HMONITOR, symmetric: bool) -> Option<IDWriteR
     }
 }
 
+/// A run's stretch of one span, whose decoration lines `paint` draws once
+/// it has the line's all.
+struct DecorationPiece<'a> {
+    span: usize,
+    style: &'a ResolvedTextStyle,
+    font: &'a FontInfo,
+    x: f32,
+    width: f32,
+    baseline: f32,
+    over: Option<Color>,
+}
+
 /// Device resources text drawing shares (per device).
 struct Resources {
     generation: u64,
-    /// Dashes, round dots, square dots, round caps (wavy lines).
-    dashed: ID2D1StrokeStyle1,
+    /// Round dots, square dots, round caps (wavy lines).
     dots: ID2D1StrokeStyle1,
     square_dots: ID2D1StrokeStyle1,
     round: ID2D1StrokeStyle1,
@@ -3377,7 +3388,6 @@ fn resources(gfx: &Gfx) -> Option<Rc<Resources>> {
             unsafe { recorder.CreateSolidColorBrush(&crate::render::color_f(Color::BLACK), None)? };
         Ok(Resources {
             generation,
-            dashed: stroke(D2D1_CAP_STYLE_FLAT, Some(&[3.0, 2.0]))?,
             dots: stroke(D2D1_CAP_STYLE_ROUND, Some(&[0.0, 2.0]))?,
             square_dots: stroke(D2D1_CAP_STYLE_FLAT, Some(&[1.0, 1.0]))?,
             round: stroke(D2D1_CAP_STYLE_ROUND, None)?,
@@ -3512,6 +3522,9 @@ impl Painter<'_> {
                 .get(span_at(&text.spans, index))
                 .map_or(&default, |s| &s.style)
         };
+        // A line's decorated stretches, whose lines are drawn after its
+        // glyphs.
+        let mut pieces = Vec::new();
         for line in &layout.lines {
             // Shift the whole line by one sub-pixel delta so its left edge
             // lands on a whole device pixel without disturbing spacing between
@@ -3519,12 +3532,14 @@ impl Painter<'_> {
             // or inline spans).
             let line_left = ox + line.info.x.0;
             let line_ox = ox + (self.snap_x(line_left) - line_left);
+            pieces.clear();
             for run in &layout.runs[line.runs.clone()] {
                 let baseline = self.snap_y(oy + run.baseline);
                 let rtl = run.rtl();
                 let n = run.glyphs.len();
                 if let (Some(layers), None) = (&run.layers, over) {
-                    let s = style(run.indices.first().copied().unwrap_or(0));
+                    let first = run.indices.first().copied().unwrap_or(0);
+                    let s = style(first);
                     let draw_layers = |s: &ResolvedTextStyle| {
                         for l in layers.iter() {
                             self.glyphs(
@@ -3543,14 +3558,17 @@ impl Painter<'_> {
                     let hidden = |i: usize| style(run.indices[i]).hidden;
                     if !text.has_hidden() || !(0..n).any(hidden) {
                         draw_layers(s);
-                        self.decorate(
-                            s,
-                            &run.font,
-                            line_ox + run.left(),
-                            run.width(),
-                            baseline,
-                            None,
-                        );
+                        if !s.decoration.is_none() {
+                            pieces.push(DecorationPiece {
+                                span: span_at(&text.spans, first),
+                                style: s,
+                                font: &run.font,
+                                x: line_ox + run.left(),
+                                width: run.width(),
+                                baseline,
+                                over: None,
+                            });
+                        }
                         continue;
                     }
                     // Hidden runs draw nothing, and a color layer's glyphs (in
@@ -3579,7 +3597,17 @@ impl Painter<'_> {
                             draw_layers(s);
                             // SAFETY: as above.
                             unsafe { self.dc.PopAxisAlignedClip() };
-                            self.decorate(s, &run.font, line_ox + left, w, baseline, None);
+                            if !s.decoration.is_none() {
+                                pieces.push(DecorationPiece {
+                                    span: span_at(&text.spans, run.indices[i]),
+                                    style: s,
+                                    font: &run.font,
+                                    x: line_ox + left,
+                                    width: w,
+                                    baseline,
+                                    over: None,
+                                });
+                            }
                         }
                         pen += w;
                         i = j;
@@ -3616,29 +3644,51 @@ impl Painter<'_> {
                         over.unwrap_or(s.color),
                     );
                     let left = if rtl { origin - w } else { origin };
-                    self.decorate(s, &run.font, line_ox + left, w, baseline, over);
+                    if !s.decoration.is_none() {
+                        pieces.push(DecorationPiece {
+                            span,
+                            style: s,
+                            font: &run.font,
+                            x: line_ox + left,
+                            width: w,
+                            baseline,
+                            over,
+                        });
+                    }
                     pen += w;
                     i = j;
                 }
             }
+            // The pieces of one span side by side (its text in several
+            // fonts) make one line, whose dashes run on across them.
+            nsh_core::decoration_strokes(
+                &pieces,
+                |p| ((p.span, p.baseline), Points(p.x), Points(p.x + p.width)),
+                |run, left, right| {
+                    for piece in run {
+                        self.decorate(piece, (left.0, (right - left).0));
+                    }
+                },
+            );
         }
     }
 
-    /// Draws the underline / strikethrough of `width` points of text at
-    /// `(x, baseline)`.
+    /// Draws the underline / strikethrough of `piece`, part of a line
+    /// `extent` (left edge and width) its dashes are laid out over.
     ///
     /// Thicknesses, gaps and offsets are whole device pixels (at least
     /// one): a font's sub-pixel underline would otherwise blur the two
     /// lines of `double` into one, and dots and waves into a smudge.
-    fn decorate(
-        &self,
-        style: &ResolvedTextStyle,
-        font: &FontInfo,
-        x: f32,
-        width: f32,
-        baseline: f32,
-        over: Option<Color>,
-    ) {
+    fn decorate(&self, piece: &DecorationPiece<'_>, extent: (f32, f32)) {
+        let &DecorationPiece {
+            style,
+            font,
+            x,
+            width,
+            baseline,
+            over,
+            ..
+        } = piece;
         let d = style.decoration;
         if !d.underline && !d.line_through || width <= 0.0 {
             return;
@@ -3683,7 +3733,23 @@ impl Painter<'_> {
                         unsafe { self.dc.FillRectangle(&rect_f(x, y, width, t), brush) };
                     }
                 }
-                DecorationStyle::Dashed => stroke(&self.res.dashed),
+                DecorationStyle::Dashed => {
+                    // Whole dashes at both ends of the whole line; this
+                    // piece draws its part of them, their edges on whole
+                    // device pixels.
+                    let (left, length) = extent;
+                    let dashes = nsh_core::DecorationDashes::new(Points(length), Points(t));
+                    for (start, end) in dashes.within(Points(x - left), Points(x + width - left)) {
+                        let (start, end) = (self.snap_x(left + start.0), self.snap_x(left + end.0));
+                        if end > start {
+                            // SAFETY: as above.
+                            unsafe {
+                                self.dc
+                                    .FillRectangle(&rect_f(start, top, end - start, t), brush)
+                            };
+                        }
+                    }
+                }
                 // Round dots, a dot apart; thin dots stay square: round
                 // ones would only be antialiasing.
                 DecorationStyle::Dotted if t >= 3.0 * px => stroke(&self.res.dots),
@@ -4160,13 +4226,14 @@ pub(crate) fn window_pressed(surface: &crate::surface::Surface, x: f32, y: f32) 
     }) else {
         return;
     };
-    let inside = view
-        .to_root()
-        .and_then(|m| m.unproject(x, y))
-        .is_some_and(|(lx, ly)| {
-            let s = view.state();
-            lx >= 0.0 && ly >= 0.0 && lx < s.frame.size.width.0 && ly < s.frame.size.height.0
-        });
+    let inside = crate::navigation::in_input_scope(surface, &view)
+        && view
+            .to_root()
+            .and_then(|m| m.unproject(x, y))
+            .is_some_and(|(lx, ly)| {
+                let s = view.state();
+                lx >= 0.0 && ly >= 0.0 && lx < s.frame.size.width.0 && ly < s.frame.size.height.0
+            });
     if !inside {
         select(surface.key(), &view, None);
     }
@@ -4352,11 +4419,13 @@ fn selected_text(view: &NshView) -> Option<String> {
     Some(state.text.as_ref()?.text.copied_text(a..b)).filter(|t| !t.is_empty())
 }
 
-/// True when a text of `surface` has a selection, which [`key`] copies.
+/// True when a text of `surface`'s active window and modal scope has a
+/// selection, which [`key`] copies.
 pub(crate) fn has_selection(surface: &crate::surface::Surface) -> bool {
     SELECTED.with_borrow(|s| {
-        s.as_ref()
-            .is_some_and(|(key, v)| *key == surface.key() && v.attached())
+        s.as_ref().is_some_and(|(key, v)| {
+            *key == surface.key() && crate::navigation::in_input_scope(surface, v)
+        })
     })
 }
 
@@ -4375,7 +4444,9 @@ pub(crate) fn key(
     }
     let Some(view) = SELECTED.with_borrow(|s| {
         s.as_ref()
-            .filter(|(key, v)| *key == surface.key() && v.attached())
+            .filter(|(key, v)| {
+                *key == surface.key() && crate::navigation::in_input_scope(surface, v)
+            })
             .map(|(_, v)| v.clone())
     }) else {
         return false;
@@ -6476,5 +6547,145 @@ mod tests {
         })
         .join()
         .expect("isolated text selection teardown thread panicked");
+    }
+
+    #[test]
+    fn selection_keys_and_presses_stay_scoped_to_window_and_modal() {
+        std::thread::spawn(|| {
+            use nsh_core::{ModalAnimation, ModalConfig, ViewKind};
+
+            let app = crate::app::AppView::new(None, Default::default()).unwrap();
+            let surface = app.surface();
+            let _ = crate::app_window::tests::open_test_window(surface, 7, None);
+            let _ = crate::app_window::tests::open_test_window(surface, 8, None);
+            let win7 = crate::app_window::root_view(surface, 7).unwrap();
+
+            let engine = engine();
+            let text_a = NshView::new(70, ViewKind::Text);
+            text_a.state_mut().frame = crate::geom::rect(10.0, 10.0, 120.0, 40.0);
+            let mut content = text(&[("Hello selectable world", plain(15.0))]);
+            content.selectable = Some(true);
+            let content = Arc::new(content);
+            let (size, layout) = layout_of(&engine, &content, None);
+            set(
+                &text_a,
+                &content,
+                &layout,
+                Bounds::new(nsh_core::Point::default(), size),
+            );
+            text_a.insert_before(&win7, None);
+
+            let key_down = |vk: u16, ctrl: bool| crate::input::KeyEvent {
+                vk,
+                down: true,
+                repeat: false,
+                modifiers: crate::input::Modifiers {
+                    ctrl,
+                    ..Default::default()
+                },
+                scan: 0,
+                extended: false,
+                sys: false,
+                translated: false,
+                time: None,
+            };
+            let range = || view_selection(&text_a).unwrap().range.get();
+            let full_len = content.len_utf16();
+
+            select(surface.key(), &text_a, Some((0, 5)));
+            assert_eq!(range(), Some((0, 5)));
+
+            // 1. Keys in another app window must not see, copy, expand, or clear window 7's selection.
+            {
+                let _win8 = crate::app_window::enter(surface, 8);
+                assert!(
+                    !has_selection(surface),
+                    "window 8 must not treat window 7's text selection as its own"
+                );
+                assert!(!key(surface, &key_down(0x1B, false))); // Escape
+                assert!(!key(surface, &key_down(0x41, true))); // Ctrl+A
+                assert!(!key(surface, &key_down(0x43, true))); // Ctrl+C
+                assert_eq!(range(), Some((0, 5)));
+            }
+
+            // 2. Keys inside a modal over window 7 must not act on text behind the modal.
+            let modal = NshView::new(71, ViewKind::Modal);
+            modal.state_mut().frame = crate::geom::rect(0.0, 0.0, 400.0, 300.0);
+            crate::navigation::modal_config(
+                surface,
+                &modal,
+                &ModalConfig {
+                    window: 7,
+                    animation: ModalAnimation::None,
+                    ..Default::default()
+                },
+            );
+            crate::navigation::present(surface, &modal);
+            {
+                let _win7 = crate::app_window::enter(surface, 7);
+                assert!(
+                    !has_selection(surface),
+                    "selection behind an open modal must not be active for keys"
+                );
+                assert!(!key(surface, &key_down(0x1B, false)));
+                assert!(!key(surface, &key_down(0x41, true)));
+                assert!(!key(surface, &key_down(0x43, true)));
+                assert_eq!(range(), Some((0, 5)));
+
+                // Pressing on the modal at coordinates overlapping the obscured text clears it.
+                window_pressed(surface, 20.0, 20.0);
+                assert_eq!(range(), None);
+
+                // A selectable text inside the modal itself still works normally.
+                let modal_text = NshView::new(72, ViewKind::Text);
+                modal_text.state_mut().frame = crate::geom::rect(10.0, 10.0, 120.0, 40.0);
+                set(
+                    &modal_text,
+                    &content,
+                    &layout,
+                    Bounds::new(nsh_core::Point::default(), size),
+                );
+                modal_text.insert_before(&modal, None);
+                select(surface.key(), &modal_text, Some((0, 5)));
+                assert!(has_selection(surface));
+                window_pressed(surface, 20.0, 20.0);
+                assert_eq!(view_selection(&modal_text).unwrap().range.get(), Some((0, 5)));
+                assert!(key(surface, &key_down(0x1B, false)));
+                assert_eq!(view_selection(&modal_text).unwrap().range.get(), None);
+            }
+            crate::navigation::dismiss(surface, &modal);
+
+            // 3. Back in window 7 with no modal: inside press keeps it, overlapping press in window 8 clears it.
+            select(surface.key(), &text_a, Some((0, 5)));
+            {
+                let _win7 = crate::app_window::enter(surface, 7);
+                assert!(has_selection(surface));
+                window_pressed(surface, 20.0, 20.0);
+                assert_eq!(range(), Some((0, 5)));
+            }
+            {
+                let _win8 = crate::app_window::enter(surface, 8);
+                window_pressed(surface, 20.0, 20.0);
+                assert_eq!(
+                    range(),
+                    None,
+                    "pressing in window 8 at overlapping root coordinates must clear window 7's selection"
+                );
+            }
+
+            // 4. In window 7, Ctrl+A expands and Escape clears as expected.
+            select(surface.key(), &text_a, Some((0, 5)));
+            {
+                let _win7 = crate::app_window::enter(surface, 7);
+                assert!(key(surface, &key_down(0x41, true)));
+                assert_eq!(range(), Some((0, full_len)));
+                assert!(key(surface, &key_down(0x1B, false)));
+                assert_eq!(range(), None);
+            }
+
+            drop(app);
+        })
+        .join()
+        .expect("isolated text selection scoping thread panicked");
     }
 }

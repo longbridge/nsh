@@ -1,7 +1,7 @@
 ---
 title: Windows
 description: Run TSX and Rust NSH apps on Windows in Win32 windows drawn with Direct2D, package them, embed them in a Win32 app with AppView, and what differs on Windows.
-order: 14
+order: 60
 group: platforms
 ---
 
@@ -242,7 +242,7 @@ closes only that window, and closing the last one quits only when the app's quit
 | Return | In an `Input`, what `submitBehavior` says: submit (`onSubmit`), submit and leave the field, or a new line (multiline inputs) |
 | Shift+Return, Alt+Return | A new line in a multiline input whose return submits (Ctrl+Return submits) |
 | Tab, Shift+Tab | The next / previous text field, within the newest dialog; the field's text is selected, as in Windows' dialogs |
-| Escape | Leaves the focused field; else clears a text selection, then closes the newest dialog or goes back |
+| Escape | Leaves a focused field outside a dialog (a field inside the newest dialog hands Escape to that dialog); else clears a text selection, then closes the newest dialog or goes back |
 | Alt+Left, Browser Back key, mouse back button | Go back (also from a field) |
 | Ctrl+arrows, Home / End, Ctrl+Home / End, with Shift; Ctrl+Backspace / Delete | Move, select and delete by word and line in a field, as in every Windows app |
 | Ctrl+Z, Ctrl+Y, Ctrl+X / C / V / A; Shift+Delete, Ctrl+Insert, Shift+Insert | Undo, redo, cut, copy, paste, select all (a `masked` field refuses cut and copy); Ctrl+A / Ctrl+C select and copy selectable text |
@@ -263,8 +263,9 @@ Different, or not supported:
   page does not blur it. `baseUrl` takes `http(s)` URLs. A native component that brings a window of its own
   stays above everything NSH draws.
 - **Video**: the formats the installed codecs decode; the control bar always shows with `controls`.
-- **`mixBlendMode` and `backdropFilter`** are drawn, but not inside a view that has a `filter` or a 3D transform;
-  `borderCurve: "continuous"` draws circular corners.
+- **`mixBlendMode` and `backdropFilter`** are drawn, but not inside a view that has a `filter` or a 3D transform.
+- **`borderCurve: "continuous"`** smooths view backgrounds, borders, shadows and clips. Separate native surfaces
+  such as WebView2 keep circular corners.
 - **Text**: head and middle ellipses on a single line only (more lines get a tail ellipsis); color emoji from COLR
   fonts only; small caps only where the font has them.
 - **Text inputs**: keyboard types and autofill do not apply (there is no software keyboard); Tab moves between text

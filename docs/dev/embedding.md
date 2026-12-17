@@ -356,13 +356,14 @@
   positions, screens' and modals' `onInsets`, scroll offsets, sizes the platform reports, overlay areas, reapplying
   those stored lengths and `onInsets` when the scale changes), and `Core::scale_mount` converts each batch
   as it leaves (frames with their edges on device pixels, borders and outlines on whole device pixels and never under
-  one, radii, shadows, transforms' translations, scroll content, insets and snaps, canvases under a scale, headers and
-  sheet heights, inputs' text styles, scroll, edit-menu and popup-menu commands). Text is typeset by the platform's
+  one, radii, shadows, transforms' translations, scroll content, insets and snaps, canvases under a scale, view props'
+  hit slop, overlay anchors, pan offsets and ripple radii, headers and sheet heights, inputs' text styles, scroll,
+  edit-menu and popup-menu commands). Text is typeset by the platform's
   engine at the size it is drawn at (`UiScaled` wraps the engine: lengths go in times the scale, measurements come back
   divided), so glyphs are sharp and lines break as they show. Animated lengths (translations, sticky offsets) are bound
   through a node of the core's that multiplies the app's value by the scale (odd ids, released with the app's), and the
   values the platform feeds (scroll, pull, pan) are divided by it (`AnimationOp::SetInputScale`, `Graph::input_points`).
-  At 1.0 nothing is converted: the batches are byte for byte the ones without a scale (`core/ui_scale_tests.rs`).
+  At 1.0 nothing is converted: the batches are byte for byte the ones without a scale (`core/tests/ui_scale.rs`).
 
   A change lays the surface out again as `Core::remount` does (views, their state and focus stay) and scrolls each
   scroll view to the offset it had in the app's points, so the content at its start stays there. The app reads its
@@ -518,6 +519,10 @@ NSH draws (`src/layers.rs`).
   ones, other code's) never reach `press`; they go to the native handler of `set_foreign_handler`. On Android,
   `NshView.handleNotificationIntent` hands an intent without NSH's mark that may be another notification's press to
   `nsh::notifications::set_foreign_handler`'s handler in the same way.
+- **Media session.** System media controls (`nsh`'s `MediaSession`: Now Playing, SMTC, MPRIS, Android `MediaSession` +
+  `Notification.MediaStyle`, `navigator.mediaSession`) are process- or page-wide, so embedded views keep
+  `Environment::media_session` `false` while standalone hosts (`run_app`, `AppActivity`, `DevActivity`, top-level web
+  pages) turn it on: an embedded surface never claims its host app's media session.
 - **Caches.** An app's caches (today the images it downloads, `nsh_core::image::DiskCache`) live in
   `<root>/<app id>/<kind>`, which the engine opens from `EngineConfig::cache` (`nsh_engine::CacheOptions`: a
   `CacheLocation` (`System`, `Dir`, `Off`) and a `CachePolicy` per kind (`Default`, `MaxSize(ByteSize)`, `Off`),

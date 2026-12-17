@@ -873,6 +873,11 @@ fn run_on_this_thread(source: AppSource, options: AppOptions) -> std::process::E
         }
     };
     view.surface.standalone.set(true);
+    {
+        let mut env = view.surface.environment.get();
+        env.media_session = true;
+        view.surface.environment.set(env);
+    }
     crate::linking::launch(view.surface());
     match source {
         AppSource::Rust(root) => view.load(App::Rust(root)),

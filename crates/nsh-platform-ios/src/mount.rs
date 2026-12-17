@@ -788,6 +788,8 @@ pub(crate) struct Mounter {
     offscreen: crate::canvas::Offscreen,
     /// The engine's sounds and players ([`crate::audio`]).
     audio: crate::audio::Speaker,
+    /// Now Playing info and remote commands ([`crate::media_session`]).
+    media_session: crate::media_session::Session,
     /// What the app may reach (web view navigations check it).
     access: std::sync::Arc<nsh_engine::Access>,
     control: EngineControl,
@@ -1008,6 +1010,7 @@ impl Mounter {
             ),
             offscreen: Default::default(),
             audio: Default::default(),
+            media_session: Default::default(),
             control,
             access,
             shared,
@@ -2606,6 +2609,9 @@ impl Mounter {
             },
             (Command::Notification(command), _) if id == nsh_core::ROOT_ID => {
                 crate::notifications::command(&self.control, &command);
+            }
+            (Command::MediaSession(command), _) if id == nsh_core::ROOT_ID => {
+                crate::media_session::command(&self.media_session, &self.control, &command);
             }
             (
                 Command::PickFiles {
@@ -5530,6 +5536,31 @@ impl Mounter {
         stack.nav.viewControllers().count() > 1
             && stack.nav.transitionCoordinator().is_none()
             && top.unwrap_or(true)
+    }
+
+    /// Whether `other` is a mounted view's own plain (non-activated, non-edge)
+    /// pan gesture that accepts horizontal drags.
+    pub(crate) fn is_horizontal_plain_pan(&self, other: &UIGestureRecognizer) -> bool {
+        let Some(view) = other.view() else {
+            return false;
+        };
+        let tag = view.tag();
+        if tag < 0 {
+            return false;
+        }
+        let Some(s) = self.slot(tag as NodeId) else {
+            return false;
+        };
+        if !std::ptr::eq(s.native.view(), &*view) || s.pan_activation.is_some() {
+            return false;
+        }
+        let is_slot_pan = s.gestures.pan.as_ref().is_some_and(|p| {
+            let p: &UIGestureRecognizer = p;
+            std::ptr::eq(p, other)
+        });
+        // Vertical-only pans (`pan_y` without `pan_x`) do not compete with a
+        // horizontal swipe back.
+        is_slot_pan && !(s.values.pan_x.is_none() && s.values.pan_y.is_some())
     }
 
     // --- Split views (`crate::split`) -------------------------------------

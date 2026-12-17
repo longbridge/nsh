@@ -58,8 +58,9 @@ use std::{
 
 use anyhow::{Context as _, bail};
 pub(crate) use cargo_toml::relative;
-pub(crate) use dep::Added;
-use dep::{Dep, Origin};
+use dep::Dep;
+pub(crate) use dep::{Added, Origin, Ref};
+pub(crate) use fetch::{Candidate, Fetch, Net, Unpublished, git};
 use nsh_core::platform::Os;
 use resolve::{Lock, Locked, Resolved};
 
@@ -89,7 +90,7 @@ fn notice(verb: &str, what: impl std::fmt::Display) {
 }
 
 /// Where nshm are installed.
-fn root() -> anyhow::Result<PathBuf> {
+pub(crate) fn root() -> anyhow::Result<PathBuf> {
     nsh_bundler::nshm::installed_dir().context("no home directory to install nshm in: set NSH_HOME")
 }
 
@@ -193,7 +194,8 @@ pub(crate) fn left_out(entry: &Path, target: Option<Os>) -> anyhow::Result<Vec<S
         .collect())
 }
 
-/// A Rust nshm the lock of an app pins ([`locked_rust`]).
+/// A Rust nshm the lock of an app pins ([`locked_rust`]), or one its
+/// crates link through Cargo alone ([`crate::rust_app::nshm_linked_through_cargo`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LockedRust {
     /// Its package (crate) name.
@@ -201,7 +203,8 @@ pub(crate) struct LockedRust {
     /// The version the lock pins.
     pub version: String,
     /// Where it comes from as the lock says (`crates.io`, `git+<url>`);
-    /// `None` for a local directory.
+    /// `None` for a local directory, or for an nshm the app's crates link
+    /// through Cargo alone ([`crate::rust_app::nshm_linked_through_cargo`]).
     pub source: Option<String>,
     /// Its `#[native_module]` specifier; its submodules are under it.
     pub module: String,

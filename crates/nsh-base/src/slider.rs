@@ -222,7 +222,9 @@ pub struct SliderProps {
     pub track_style: Prop<Style>,
     /// The Tailwind classes of the indicator, inside the track: the rail
     /// whose length the values map onto (`h-1.5 rounded-full bg-muted`);
-    /// the range and the thumbs are placed on it.
+    /// the range and the thumbs are placed on it. It fills the track until
+    /// these classes size it, so a rail drawn on the track alone still has
+    /// its thumbs centered on it.
     pub indicator_class: Prop<Option<SharedString>>,
     /// The style of the indicator, over `indicatorClass`.
     #[prop(default)]
@@ -936,6 +938,10 @@ pub fn Slider(props: SliderProps, cx: Scope<SliderEvent>) -> impl IntoElement {
         .on_layout(move |frame: &Bounds<Points>| {
             ctl.rail.replace(*frame);
         })
+        // The track's box until `indicatorClass` sizes it: an app that draws
+        // the rail on the track alone keeps its thumbs centered on it, where
+        // an unsized indicator would hang them from the track's top edge.
+        .size_full()
         .app_class(props.indicator_class)
         .inline_style(props.indicator_style)
         .child(range)

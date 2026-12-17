@@ -2123,7 +2123,17 @@
 			URLSearchParams,
 			domainToASCII: (value) => invoke(902, ["domainToASCII", String(value)]),
 			domainToUnicode: (value) => invoke(902, ["domainToUnicode", String(value)]),
-			fileURLToPath: (value) => String(value).replace(/^(?:file:\/\/)+/, ""),
+			fileURLToPath(value) {
+				const parsed = new URL(String(value));
+				if (parsed.protocol !== "file:") throw new TypeError("The URL must be of scheme file");
+				if (parsed.hostname) throw new TypeError("File URL host must be \"localhost\" or empty on this platform");
+				if (/%2f/i.test(parsed.pathname)) throw new TypeError("File URL path must not include encoded / characters");
+				try {
+					return decodeURIComponent(parsed.pathname);
+				} catch {
+					throw new TypeError("URI malformed");
+				}
+			},
 			pathToFileURL(value) {
 				if (typeof value !== "string") throw new TypeError("path must be a string");
 				const result = new URL("file:///");
@@ -3671,11 +3681,14 @@
 							return call(201, [spec.id], this, args, spec.promise);
 						};
 						Object.defineProperty(fn, "name", { value: spec.name });
-						Object.defineProperty(object, spec.name, spec.getter ? {
-							get: fn,
-							enumerable: true,
-							configurable: true
-						} : {
+						if (spec.getter || spec.setter) {
+							const descriptor = Object.getOwnPropertyDescriptor(object, spec.name) ?? {
+								enumerable: true,
+								configurable: true
+							};
+							descriptor[spec.getter ? "get" : "set"] = fn;
+							Object.defineProperty(object, spec.name, descriptor);
+						} else Object.defineProperty(object, spec.name, {
 							value: fn,
 							writable: true,
 							enumerable: true,
@@ -4173,6 +4186,10 @@
 				"onNativeEvent",
 				true
 			]);
+			if (spec.events.some((name) => handler(name) in props)) {
+				invoke(316, [node, true]);
+				reactive.cleanup(() => invoke(316, [node, false]));
+			}
 			const disposeRender = (entry) => {
 				invoke(306, [node, entry.holder]);
 				entry.dispose();
@@ -5699,8 +5716,10 @@
 
 //#endregion
 //#region ../nsh-platform-web/web/browser/keymap.js
+	const ACTION_IDS = 4026531840;
 	function createKeymap(invoke, reactive, dom, platform, wake, hot) {
-		let next = 1, entries = [];
+		let next = 1, entries = [], nextHandler = 1, actionKeys = [];
+		const actions = /* @__PURE__ */ new Map(), handlers = [];
 		const call = (op, args) => {
 			try {
 				const result = invoke(op, args);
@@ -5710,16 +5729,45 @@
 				throw new TypeError(error.message);
 			}
 		};
-		const send = (list) => call(451, [list.map((e) => [
-			e.text,
-			e.id,
-			e.when,
-			e.repeat,
-			e.passThrough,
-			e.forFocus,
-			e.overFocused
-		]), !!platform.appleKeyboard]);
+		const send = (list) => {
+			const keys = [...actions.values()].filter((b) => b.context == null && b.name != null && handlers.some((h) => h.name === b.name)).map((b) => b.text);
+			const table = keys.map((text, i) => [
+				text,
+				ACTION_IDS + i,
+				void 0,
+				false,
+				false,
+				false,
+				false
+			]);
+			const result = call(451, [[...table, ...list.map((e) => [
+				e.text,
+				e.id,
+				e.when,
+				e.repeat,
+				e.passThrough,
+				e.forFocus,
+				e.overFocused
+			])], !!platform.appleKeyboard]);
+			actionKeys = keys;
+			return result;
+		};
+		const undo = (remove) => {
+			if (reactive.getOwner()) reactive.cleanup(remove);
+			else hot?.undoOnRerun(remove);
+		};
 		dom.rootProp("onKeyCommand", (id) => {
+			if (id >= ACTION_IDS) {
+				const keystroke = actionKeys[id - ACTION_IDS];
+				const action = [...actions.values()].find((b) => b.context == null && b.text === keystroke)?.name;
+				const handler = [...handlers].reverse().find((h) => h.name === action);
+				if (handler) handler.handler({
+					action,
+					args: void 0,
+					keystroke
+				});
+				return;
+			}
 			const entry = entries.find((entry) => entry.id === id);
 			if (entry) entry.handler({ keystroke: entry.text });
 		});
@@ -5728,6 +5776,28 @@
 				return call(450, [String(text), !!platform.appleKeyboard]);
 			},
 			bind(first, handler, options) {
+				if ((first === null || typeof first !== "object") && (typeof handler === "string" || handler === null)) {
+					if (first == null) throw new TypeError("keymap.bind: expected a keystroke or object of handlers");
+					if (handler === "") throw new TypeError("keymap.bind: an action name cannot be empty");
+					if (options != null && typeof options !== "object") throw new TypeError("keymap.bind: options must be an object");
+					const text = String(first), context = options?.context == null ? void 0 : String(options.context);
+					const key = `${context ?? ""}\0${call(450, [text, !!platform.appleKeyboard])}`;
+					const before = actions.has(key), previous = actions.get(key);
+					actions.delete(key);
+					actions.set(key, {
+						text,
+						name: handler,
+						context
+					});
+					try {
+						send(entries);
+					} catch (error) {
+						actions.delete(key);
+						if (before) actions.set(key, previous);
+						throw error;
+					}
+					return;
+				}
 				let pairs;
 				if (first !== null && typeof first === "object") {
 					pairs = Object.entries(first);
@@ -5766,9 +5836,29 @@
 					removed = true;
 					hot?.forgetUndo(unbind);
 				};
-				if (reactive.getOwner()) reactive.cleanup(unbind);
-				else hot?.undoOnRerun(unbind);
+				undo(unbind);
 				return unbind;
+			},
+			onAction(name, handler) {
+				if (typeof name !== "string" || name === "") throw new TypeError("keymap.onAction: expected an action name");
+				if (typeof handler !== "function") throw new TypeError("keymap.onAction: the handler is not a function");
+				const entry = {
+					id: nextHandler++,
+					name,
+					handler
+				};
+				handlers.push(entry);
+				send(entries);
+				let removed = false;
+				const remove = () => {
+					if (removed) return;
+					handlers.splice(handlers.indexOf(entry), 1);
+					send(entries);
+					removed = true;
+					hot?.forgetUndo(remove);
+				};
+				undo(remove);
+				return remove;
 			}
 		};
 	}

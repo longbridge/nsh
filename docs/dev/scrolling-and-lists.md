@@ -11,7 +11,7 @@
   shows moved, with a `ScrollBy` in the same batch, clamped to its content. Text above the viewport wrapping onto more
   lines moves nothing on screen, through a window's drag and when text that waited catches up (`docs/dev/text.md`).
   Lists keep their rows themselves.
-- **Content extent** (`scroll_extent` in `core/mod.rs`): a scroll view's content size is its content's own extent along
+- **Content extent** (`scroll_extent` in `core/text_measure.rs`): a scroll view's content size is its content's own extent along
   its axis, below the viewport too. A platform adds its own insets around the viewport (iOS's bars under a large
   title), so a floor there would leave it a range to scroll over content that fits. The cross axis keeps the
   viewport's length, which the content spans, except in a zoomable view with `centerContent`: there the content's own
@@ -94,11 +94,12 @@
   the innermost zoomable view around the pointer (`scroll.rs`'s `pinch`), wheels and trackpads scroll it both ways, and
   texts and canvases are drawn again at the zoomed resolution when a zoom ends. GPUI: the zoom is `nsh_core::scroll`'s
   (`ScrollState::zoom`, offsets along both axes, `pinch`, `zoomTo`), on for the backends that set
-  `ScrollState::can_zoom` (GPUI and Windows; Linux leaves it off and ignores the zoom props); the children are drawn
-  scaled by the zoom (`ViewState::child_matrix`, which hit tests follow), glyphs at the zoomed size every frame. Windows
-  draws, hit tests and exposes to UI Automation through the same matrix (`ViewState::child_place`); two fingers, a
-  precision touchpad's pinch and Ctrl + wheel zoom the innermost zoomable view around the pointer. Zoom
-  reports go to the core (`EngineControl::zoom`).
+  `ScrollState::can_zoom` (GPUI, Windows and Linux); the children are drawn scaled by the zoom (`ViewState::child_matrix`,
+  which hit tests follow), glyphs at the zoomed size every frame. Windows draws, hit tests and exposes to UI Automation
+  through the same matrix (`ViewState::child_place`); Linux puts the zoom in each child's GTK allocation transform, which
+  its picking, conversions, accessibility and snapshots follow, and draws scaled children without clip culling. On
+  Windows and Linux, two fingers, a touchpad's pinch and Ctrl + wheel zoom the innermost zoomable view around the
+  pointer. Zoom reports go to the core (`EngineControl::zoom`).
 - **Nested horizontal scroll views on iOS** (a table's columns in a page of a pager, `scroll_handoff.rs`, the rules in
   `nsh_core::scroll::handoff`): a drag on the inner view moves it while it can; one that reaches its edge moves the
   nearest horizontal scroll view around by the rest, and turning back moves that one back to where it was first, then
@@ -251,7 +252,16 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   own pay nothing (`crates/nsh-core/src/core/parent_viewport.rs`).
 - **List internals** (the window, binding cells, recycling): `crates/nsh-core/src/core/list.rs`; its rows under a
   layout animation (they slide though the core scrolls the list, a recycled cell appears in place): `core/list_motion.rs`
-  (`docs/dev/animation.md` "Layout animation").
+  (`docs/dev/animation.md` "Layout animation"). The render window is the viewport and one viewport of overscan on
+  each side, at most 1000 pt (`MAX_OVERSCAN`), less for costly rows: each item cell counts its native views when it is
+  laid out (`Core::views_in`), and `ListState::update_cost` spreads a budget of 512 views per side
+  (`OVERSCAN_VIEWS`) over the shown rows' views per point, down to 200 pt (`MIN_OVERSCAN`). Rows of a few views keep
+  the whole 1000 pt (a cap within an eighth of it is 1000 pt); a dense table's rows of dozens of views get about
+  200 pt. A list in a row counts as one view: its cells are its own layout roots. The runtime's lists bind the overscan
+  paced, nearest the viewport first, and the cells laid out meanwhile set the cap the rest binds within. A Rust
+  component's list binds its first window's viewport alone and its overscan in the next round of the same commit, within
+  the cap the viewport's rows set; the overscan's views are paced as any list's (`pace.rs`). So costly rows do not fill
+  the full window with cells first. Lowering the cap later keeps the cells made for a wider window for recycling.
 - **Paced binding** (the runtime's lists): what shows binds in the commit that assigns it (the viewport, sticky items,
   cells whose item moved); the rest of the overscan is bound by the engine over the following turns and frames
   within a budget. Cells assigned but not bound yet are moved out of sight like unassigned ones. Rust components'

@@ -6,7 +6,7 @@ order: 2
 
 # nsh
 
-`nsh` is the core module: the reactive API (signals, computed values, effects, context), `mount`, `token`, `setTheme`, the host elements `View`, `Text`, `Scroll` and `Overlay`, [selectable views](#selectable-views), [the safe area and the keyboard](#safe-area-and-keyboard), [animation](#animation), [the device and its environment](#device), [`PanResponder`](#panresponder), the [clipboard](#clipboard), the [photo picker](#picker), [sound](#sound), [storage](#storage), the [host channel](#host), [keyboard shortcuts](#keymap), [native components and modules](#nativecomponent-and-nativemodule), [GPU views](#gpuview), [accessibility](#accessibility), and the TypeScript types of elements, styles and events. The reactive graph itself runs natively in Rust; reading a signal is a call into the runtime that costs a few nanoseconds, and only your own closures run in the JavaScript interpreter.
+`nsh` is the core module: the reactive API (signals, computed values, effects, context), `mount`, `token`, `setTheme`, the host elements `View`, `Text`, `Scroll` and `Overlay`, [selectable views](#selectable-views), [the safe area and the keyboard](#safe-area-and-keyboard), [animation](#animation), [the device and its environment](#device), [`PanResponder`](#panresponder), the [clipboard](#clipboard), the [photo picker](#picker), [sound](#sound), the [media session](#mediasession), [storage](#storage), the [host channel](#host), [keyboard shortcuts](#keymap), [native components and modules](#nativecomponent-and-nativemodule), [GPU views](#gpuview), [accessibility](#accessibility), and the TypeScript types of elements, styles and events. The reactive graph itself runs natively in Rust; reading a signal is a call into the runtime that costs a few nanoseconds, and only your own closures run in the JavaScript interpreter.
 
 ```ts
 import { batch, cleanup, computed, context, effect, ErrorBoundary, linkedSignal, Loading, mount, Overlay, Scroll, signal, split, Text, token, untracked, View } from "nsh";
@@ -84,7 +84,7 @@ Use `computed` when a derivation is expensive or read in several places. For a c
 function computed<T>(fn: (info: ResourceInfo) => Promise<T>, options?: ResourceOptions<T>): Resource<T>;
 ```
 
-An `async` function makes a [resource](../docs/reactivity.md#resource) instead: what it reads before its first `await` is its source, a new run aborts the previous one (`info.signal`), and the result has `loading`, `error`, `state`, `refetch` and `mutate`. Only `async` functions are detected; a plain function returning a promise stays a memo. Rust: `async_computed(f) -> Resource<T, E>` ([Async computed](../docs/reactivity.md#async-computed)).
+An `async` function makes a [resource](../docs/reactivity.md#resource) instead: what it reads before its first `await` is its source, a new run aborts the previous one (`info.signal`), and the result has `loading`, `error`, `state`, `refetch` and `mutate`. Only `async` functions are detected; a plain function returning a promise stays a memo. When you give the value's type, give the info's too: `computed<User>(async (info: ResourceInfo) => …)`. Rust: `async_computed(f) -> Resource<T, E>` ([Async computed](../docs/reactivity.md#async-computed)).
 
 ## linkedSignal
 
@@ -2442,6 +2442,74 @@ Hidden windows stay hidden, and the app still receives `press` when there is no 
 `"default"` (not asked yet), `"granted"`, `"denied"` (only the system's settings change it; [`AppSettings.open`](./nsh-mobile.md#appsettings) of `nsh/mobile` takes the user there) or `"unavailable"`. On Apple
 platforms `requestPermission()` resolves with the permission the system's settings hold once it has asked: `"denied"` for
 an app the user turned notifications off for.
+
+## MediaSession
+
+`MediaSession` publishes what the app plays and connects transport actions from the lock screen, Control Center, the
+notification shade and hardware or Bluetooth headset media keys, with the shape of the W3C's `navigator.mediaSession`:
+
+```tsx
+import { AudioPlayer, MediaSession } from "nsh";
+
+const player = new AudioPlayer("https://cdn.example.com/episode-12.mp3");
+
+MediaSession.metadata = {
+  title: "Episode 12: Layout Engines",
+  artist: "Native Shell",
+  album: "Field Notes",
+};
+MediaSession.playbackState = "playing";
+
+MediaSession.setActionHandler("play", () => {
+  void player.play();
+  MediaSession.playbackState = "playing";
+});
+MediaSession.setActionHandler("pause", () => {
+  player.pause();
+  MediaSession.playbackState = "paused";
+});
+MediaSession.setActionHandler("stop", () => {
+  player.pause();
+  void player.seek(0);
+  MediaSession.playbackState = "none";
+  MediaSession.metadata = null;
+});
+```
+
+Rust code calls `media_metadata`, `set_media_metadata`, `media_playback_state`, `set_media_playback_state`,
+`set_media_action_handler` and `clear_media_action_handler` of `nsh_core::prelude` (types `MediaMetadata`,
+`MediaSessionPlaybackState` and `MediaSessionAction`).
+
+An app that declares `"capabilities"` in `nsh.json` grants `"mediaSession": true`
+([Sandbox and capabilities](../docs/sandbox-and-capabilities.md#mediasession)). Embedded views (`AppView`, `NshAppView`,
+`NshView`, embedded `createPlayer`) leave their host app's media session alone; standalone apps and top-level web pages
+publish to the system. On the web, `MediaSession`'s binding and encoder are split out of the main Wasm module when the
+app does not import it.
+
+| Platform | Integration |
+| --- | --- |
+| macOS, iOS | `MPNowPlayingInfoCenter` and `MPRemoteCommandCenter` (`MediaPlayer.framework`, loaded on first use); on iOS, promotes an ambient `AVAudioSession` to `.playback` while active |
+| Android | `android.media.session.MediaSession` and a silent `Notification.MediaStyle` notification (no foreground service) |
+| Windows | `SystemMediaTransportControls` (`ISystemMediaTransportControlsInterop`) attached to the app's top-level window |
+| Linux | MPRIS v2.2 (`org.mpris.MediaPlayer2` and `org.mpris.MediaPlayer2.Player`) on the session D-Bus |
+| Web | `navigator.mediaSession` |
+| Terminal, GPUI | Clean no-op (`metadata` and `playbackState` still read back in-process) |
+
+### MediaSession.metadata
+
+`MediaSession.metadata` holds `{ title: string; artist?: string; album?: string }` or `null`. Assigning `null` clears
+the published track metadata.
+
+### MediaSession.playbackState
+
+`MediaSession.playbackState` is `"playing"`, `"paused"` or `"none"` (`"none"` at start). Set it alongside your audio or
+video player so system transport controls show the matching play or pause button and route toggle keys accurately.
+
+### MediaSession.setActionHandler
+
+`MediaSession.setActionHandler(action, handler)` registers or clears (`null`) the callback for `"play"`, `"pause"` or
+`"stop"`. Registering another handler for the same action replaces the previous one. Clearing every handler alongside
+`metadata = null` and `playbackState = "none"` releases the platform media session.
 
 ## UrlScheme
 

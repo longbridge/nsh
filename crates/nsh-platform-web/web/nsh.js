@@ -1822,6 +1822,11 @@ class Player {
     // default only when the app is the page (in an iframe each push would
     // be an entry of the embedding page's history too).
     this.history = options.history ?? window.top === window;
+    // `navigator.mediaSession`: off when embedded so an embedded player never
+    // claims its host page's media controls.
+    this.mediaSession = !embedded
+      && typeof navigator !== "undefined"
+      && navigator.mediaSession != null;
     // `Dialog` and `AlertDialog` over the whole window rather than over the
     // container: popovers in the top layer, which every browser engine has
     // had since 2024 (Firefox 125).
@@ -3057,6 +3062,7 @@ class Player {
     if (this.storageListener) window.removeEventListener("storage", this.storageListener);
     this.storageListener = null;
     this.wasm?.nsh_stop();
+    this.mediaSessionDispose();
     this.releaseClasses();
     } finally { this.stopping = false; }
   }
@@ -3363,6 +3369,7 @@ class Player {
       // `writeClipboard` reports each write's result.
       clipboardWriteResult: true,
       notifications: typeof window.Notification === "function",
+      mediaSession: Boolean(this.mediaSession),
       audio: typeof (window.AudioContext ?? window.webkitAudioContext) === "function",
       // Shader views draw until the first one finds no WebGL 2 (`shaderGl`).
       shaders: this._shaderGl !== null,
@@ -4282,6 +4289,33 @@ class Player {
       el.classList.toggle("nsh-curve-clip", !!clips);
     }
     if (el._border) swapClass(el._border, "_cornerClass", name);
+  }
+
+  /**
+   * A view's bound opacity and transform, sampled by the animator from
+   * frame time `start` for `ms` (#6333): played as a Web Animation, which
+   * the compositor keeps moving while the main thread is held. The inline
+   * values `op_a` writes stay underneath it. `ms` 0 cancels it.
+   */
+  op_w([, id, start, ms, keyframes]) {
+    const el = this.view(id);
+    if (!el) return;
+    el._handoff?.cancel();
+    el._handoff = null;
+    // A screen or modal motion moving the view's transform inline
+    // (`setTransientTransform`) is not overridden.
+    if (!ms || !keyframes || !el.animate || el._transientTransform) return;
+    const a = el.animate(keyframes, { duration: ms, fill: "none" });
+    // Aligned with the frame the samples start at, not the next one. When a
+    // task held the frame, `start` can be later than the timeline's time;
+    // starting there keeps the animation in step with the graph (the inline
+    // values show until then) instead of running ahead of it (#6419).
+    if (start > 0) a.startTime = start;
+    a.onfinish = () => {
+      if (el._handoff === a) el._handoff = null;
+      a.cancel();
+    };
+    el._handoff = a;
   }
 
   op_a([, id, prop, value]) {
@@ -10372,6 +10406,9 @@ class Player {
         for (const notification of this.notifications?.values() ?? []) notification.close();
         this.notifications?.clear();
         break;
+      case "mediaSessionMetadata": this.setMediaSessionMetadata(args[0], args[1], args[2]); break;
+      case "mediaSessionPlaybackState": this.setMediaSessionPlaybackState(args[0]); break;
+      case "mediaSessionActions": this.setMediaSessionActions(args[0], args[1], args[2]); break;
       case "audioLoad": this.audioLoad(args[0], () => this.audioBytesFromBase64(args[1]), args[3]); break;
       case "audioLoadUrl": this.audioLoad(args[0], () => this.audioFetch(args[1], args[2]), args[3]); break;
       case "audioPlay": this.audioPlay(args[0], args[1], args[2]); break;
@@ -11021,6 +11058,64 @@ class Player {
   setBadge(count) {
     const set = count > 0 ? navigator.setAppBadge?.(count) : navigator.clearAppBadge?.();
     set?.catch?.((err) => console.warn(`[nsh] setBadge: ${err}`));
+  }
+
+  // `MediaSession` (`navigator.mediaSession`): metadata, playbackState and
+  // transport action handlers (`play`, `pause`, `stop`).
+  setMediaSessionMetadata(title, artist, album) {
+    if (!this.mediaSession || !navigator?.mediaSession) return;
+    this.mediaSessionDirty = true;
+    try {
+      if (title == null) {
+        navigator.mediaSession.metadata = null;
+        return;
+      }
+      const init = { title };
+      if (artist != null) init.artist = artist;
+      if (album != null) init.album = album;
+      navigator.mediaSession.metadata = typeof MediaMetadata === "function"
+        ? new MediaMetadata(init)
+        : init;
+    } catch (err) {
+      console.warn(`[nsh] mediaSession: ${err}`);
+    }
+  }
+
+  setMediaSessionPlaybackState(state) {
+    if (!this.mediaSession || !navigator?.mediaSession) return;
+    this.mediaSessionDirty = true;
+    try {
+      navigator.mediaSession.playbackState = state;
+    } catch (err) {
+      console.warn(`[nsh] mediaSession: ${err}`);
+    }
+  }
+
+  setMediaSessionActions(play, pause, stop) {
+    if (!this.mediaSession || !navigator?.mediaSession) return;
+    this.mediaSessionDirty = true;
+    const app = this.app;
+    for (const [action, enabled] of [["play", play], ["pause", pause], ["stop", stop]]) {
+      try {
+        navigator.mediaSession.setActionHandler(
+          action,
+          enabled ? () => { if (app === this.app) this.event(ROOT_ID, "onMediaSession", { action }); } : null,
+        );
+      } catch {
+        // Browsers throw TypeError for an action they do not support.
+      }
+    }
+  }
+
+  mediaSessionDispose() {
+    if (!this.mediaSessionDirty) return;
+    this.mediaSessionDirty = false;
+    if (typeof navigator === "undefined" || !navigator?.mediaSession) return;
+    try { navigator.mediaSession.metadata = null; } catch {}
+    try { navigator.mediaSession.playbackState = "none"; } catch {}
+    for (const action of ["play", "pause", "stop"]) {
+      try { navigator.mediaSession.setActionHandler(action, null); } catch {}
+    }
   }
 
   // `openUrl` (the URL passed nsh_core::open_url's check): a web page in a
@@ -12679,13 +12774,12 @@ class Player {
     if (plain && this.scrollKey(e, inRoot ? focus : null)) e.preventDefault();
   }
 
-  /** Tab (`back`: with Shift) in the newest modal: past its last stop (its
-   * first going back), or from outside it, the focus wraps around to the
-   * stop at its other end, as on the native targets; it never leaves for
-   * the page or the views behind. True when it moved the focus. */
+  /** Tab (`back`: with Shift) in the newest alert or modal: past its last
+   * stop (its first going back), or from outside it, the focus wraps around
+   * to the stop at its other end, as on the native targets; it never leaves
+   * for the page or the views behind. True when it moved the focus. */
   trapTab(back, focus) {
-    if (this.dialogs?.length) return false;
-    const modal = this.topModal();
+    const modal = this.dialogs?.[this.dialogs.length - 1] ?? this.topModal();
     if (!modal) return false;
     const stops = [...modal.querySelectorAll(TAB_STOPS)]
       .filter((el) => el.tabIndex >= 0 && !el.disabled && !el.closest("[inert]") && el.getClientRects().length > 0);
@@ -13880,7 +13974,7 @@ class Player {
       clearTimeout(leaveTimer);
       leaveTimer = 0;
       current = null;
-      if (target && target !== el && target._events.has("onFileDragLeave")) this.event(target._id, "onFileDragLeave");
+      if (target && (target !== el || !el?._events.has("onFileDrop")) && target._events.has("onFileDragLeave")) this.event(target._id, "onFileDragLeave");
       if (!el?._events.has("onFileDrop")) return;
       e.preventDefault();
       if (!hasFiles(e)) {

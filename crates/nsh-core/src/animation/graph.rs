@@ -2227,7 +2227,7 @@ impl Graph {
     /// Whether `node` reads `source`, directly or through other nodes
     /// (following `Interpolate.input`, `DiffClamp.input`, and `Math.{a, b}`
     /// within `MAX_DEPTH + 1` edges).
-    fn depends(&self, node: NodeId, source: NodeId) -> bool {
+    pub fn depends(&self, node: NodeId, source: NodeId) -> bool {
         if node == source {
             return true;
         }

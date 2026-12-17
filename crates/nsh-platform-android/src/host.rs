@@ -870,6 +870,31 @@ extern "system" fn Java_com_longbridge_nsh_Native_setContentCulling(
     host.set_content_culling(enabled != 0);
 }
 
+/// Whether loaded apps may claim an OS `MediaSession` and its playback
+/// notification (`NshView.setMediaSessionEnabled`).
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_setMediaSession(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    enabled: jboolean,
+) {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let enabled = enabled != 0;
+    let environment = {
+        let mut env = host.environment.lock().expect("environment");
+        if env.media_session == enabled {
+            return;
+        }
+        env.media_session = enabled;
+        *env
+    };
+    if let Some(control) = host.control() {
+        control.set_environment(environment);
+    }
+}
+
 /// The directory the storage of the apps loaded next is kept in (null: each
 /// app's own in the data directory).
 #[unsafe(no_mangle)]

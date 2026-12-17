@@ -85,9 +85,9 @@ Shared typesetting (`nsh-core` `core/mod.rs`, `text.rs`; `nsh-platform-macos` `t
 share one typesetting state, and a layout's new texts reach CoreText in one `prepare_batch` call. No timing is recorded for
 the batch yet; the counts below are what the tests hold.
 
-- `core::tests::equal_texts_in_a_commit_share_one_typesetting`: a list of 1,000 rows that all say the same prepares one
+- `core::tests::text_2::equal_texts_in_a_commit_share_one_typesetting`: a list of 1,000 rows that all say the same prepares one
   text, not one per row.
-- `core::tests::equal_texts_in_a_batch_share_one_request`: 24 texts of 3 distinct labels in one commit make one batch
+- `core::tests::text_2::equal_texts_in_a_batch_share_one_request`: 24 texts of 3 distinct labels in one commit make one batch
   request, of 3 texts.
 
 Encoded image disk cache (`nsh-core` `image/cache.rs`, 2026-12-10, Apple Silicon, macOS, optimized,
@@ -292,7 +292,7 @@ tree operations scaled quadratically on large containers (`Node` stays 304 B):
   removals now pop in O(1), small containers search from both ends, and bulk detaches on containers with >32 children
   defer vector compaction to one O(N) `retain` pass in both `Core` and `LayoutTree`.
 
-`cargo test --release -p nsh-core --lib core::tests::bench_tree_hot_paths -- --ignored --nocapture`
+`cargo test --release -p nsh-core --lib core::tests::tree_2::bench_tree_hot_paths -- --ignored --nocapture`
 (three alternating rounds of the saved baseline and optimized binaries, median range across rounds in µs):
 
 | Workload (2,000 / 10,000 children) | Before | After | Speedup |
@@ -353,7 +353,7 @@ with and cleared of 1,000 items: filling went from `653.3–669.4 ms` to `71.2�
 nodes both ways), and clearing went from `1,641.5–1,665.2 ms` to `7.2–8.5 ms` (4,000 ops, 19 items, 1,610 nodes both
 ways). The `examples/counter/App.tsx` control (eight presses of `+1`, three alternating debug runs) keeps identical
 counts (56 ops / 50 mount items / 15 nodes on open, 10–14 / 7–12 / 18–30 on each press; first commit `436–720` →
-`513–568 µs`). Regression probes in `core/host_children_tests.rs` pin coalesced flushes, linear nested-region
+`513–568 µs`). Regression probes in `core/tests/host_children.rs` pin coalesced flushes, linear nested-region
 placing/shifting, per-host region teardown, region list compaction, and zero-scan unkeyed component matching.
 
 Cross-platform selection `reading_order`, `unit_at` and `copy_offset` (`nsh-core` `selection.rs`, `text.rs`,
@@ -671,7 +671,7 @@ states are built from now only set two O(1) flags; inserting, moving or releasin
 subtree once per node. A commit that raised a flag runs one pass over the overlays: depths are precomputed once,
 the stable ordering puts outer overlays before inner ones, and the listener lists are rebuilt only when their inputs
 changed. Commits that raised neither flag skip both passes in O(1), and a count of shown overlays skips the placement
-pass when none are shown. `bench_hint_overlays_per_commit` (`core/tests.rs`, release, the best of five rounds of 200
+pass when none are shown. `bench_hint_overlays_per_commit` (`core/tests/events.rs`, release, the best of five rounds of 200
 commits that change nothing, tooltips twelve views deep):
 
 | Tooltips | Desktop before | Desktop after | Phone before | Phone after |
@@ -681,7 +681,7 @@ commits that change nothing, tooltips twelve views deep):
 | 2,000 | 141.652 µs | 4.032 µs | 129.513 µs | 3.896 µs |
 | 4,000 | 308.486 µs | 8.330 µs | 283.148 µs | 8.577 µs |
 
-`bench_overlay_tree_mount_and_move` (`core/tests.rs`, release, the best of five; one unrelated tooltip, rows six
+`bench_overlay_tree_mount_and_move` (`core/tests/overlays.rs`, release, the best of five; one unrelated tooltip, rows six
 views deep, the move one commit reinserting every row under another parent):
 
 | Rows | Mount before | Mount after | Move before | Move after |
@@ -732,7 +732,7 @@ Rust styles hashed by their values (`style.rs`, 2026-11-30, Linux x86_64, Ryzen 
 lengths, font sizes, line heights or keywords. Elements whose styles differ only there, as a chart's bars or a table's
 measured columns do, all hashed alike, so each lookup compared the style with every one cached before it (up to
 4,096). Every kind now hashes its value: floats as `OrderedFloat`s, taffy's lengths by the bits they compare by, lists
-by their length. `bench_bars_of_their_own_widths` (`core/tests.rs`, the best of five mounts of `n` views each
+by their length. `bench_bars_of_their_own_widths` (`core/tests/own_widths.rs`, the best of five mounts of `n` views each
 `w(px(1 + i))`, the first commit included):
 
 | Bars | Before | After |
@@ -754,7 +754,7 @@ Overlay watches compared in one pass (`core/overlay.rs`, 2026-11-29, Linux x86_6
 desktop that list holds the anchor of every hint in the view, one per link of a `TextView` or a `Link`. Each node of
 the old list was searched for in the new one and each of the new in the old, so a commit that changed nothing still
 compared every anchor with every other. Both lists are sorted, and are now walked side by side.
-`bench_hint_overlays_per_commit` (`core/tests.rs`, release, the best of five rounds of 200 commits that change
+`bench_hint_overlays_per_commit` (`core/tests/events.rs`, release, the best of five rounds of 200 commits that change
 nothing, tooltips twelve views deep):
 
 | Tooltips | Desktop before | Desktop after | Phone (no anchor listens), both |
@@ -1714,6 +1714,12 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   `Mounter.apply`, medians of 600 batches, four rounds each, alternated; `NshView.toUi`): the first 600 batches
   waited 9.7–12.1 → 0.10–0.19 ms. Later the device's buffer queue backs up (RenderThread's `dequeueBuffer` ~15 ms,
   the UI thread waiting for it in `postAndWait`, in both builds) and batches waited 19.5–20.8 → 12.4–14.2 ms.
+- Android, plain texts at an opacity (vivo V2505A, Android 17, packaged release, arm64; a scroll view of 300 rows,
+  each with two texts at `opacity` 0.55 and 0.4, flung up and down for 6 s under `atrace`, three rounds each,
+  alternated; `TextBox.hasOverlappingRendering`): HWUI's `alpha caused saveLayer` 62–63k → 0 (~97 a frame), render
+  passes (`OpsTask` executes) 1264–1277 → 688–705, RenderThread `DrawFrames` 2.60–2.67 → 2.00–2.17 ms a frame and its
+  `renderFrameImpl` 1.06–1.08 → 0.71–0.72 ms. Where two glyphs overlap (`ry` here) a few pixels draw up to 59/255
+  darker, as in a TextView without spans.
 - Android, going back (Pixel 10 Pro, 120 Hz, dev host, Text → the gallery's index with the back button, `gfxinfo
   framestats` over the 300 ms slide, three runs each): 23 → 33 frames, mean frame time ~35 → ~13 ms, RenderThread
   issue ~12 → ~5.5 ms a frame once the slides move by whole pixels; after a back gesture's release ~13–19 → ~4–5 ms.
@@ -2881,7 +2887,7 @@ medians of seven alternating runs:
 A drag inside the app (`core/drag.rs`) resolves the destination under the pointer on every move and, about once a
 frame (16 ms), steps the scroll view or list near whose edge the pointer is and resolves again. Nothing runs while
 no drag is in progress. `cargo test -p nsh-core --release --lib per_frame_cost -- --ignored --nocapture`
-(`core/drag_tests.rs`) holds a drag 4 points above the bottom edge of a scroll view of 2,000 destinations, each with a
+(`core/tests/drag.rs`) holds a drag 4 points above the bottom edge of a scroll view of 2,000 destinations, each with a
 horizontal scroll view of its own (10,004 nodes, 2,001 scroll views), for 300 frames while it scrolls. Linux x86_64,
 release:
 

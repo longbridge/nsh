@@ -128,7 +128,7 @@ impl Runtime {
             800..=807 => self.resources.call(op, args),
             900..=906 => self.standard.call(op, args),
             700..=702 => self.gestures.call(&self.bindings, op, args),
-            313..=315 => self.dom.call(op, args),
+            313..=316 => self.dom.call(op, args),
             600..=606 => canvas::call(&self.bindings, op, args),
             500..=507 => self.animation.call(&self.bindings, op, args),
             450..=451 => keymap::call(&self.bindings, op, args),
@@ -185,6 +185,7 @@ impl Runtime {
                         .cloned()
                         .chain(crate::fs_registry())
                         .chain(crate::audio_registry())
+                        .chain(crate::media_session_registry())
                         .collect();
                     self.modules.describe(&fallback)
                 } else {
@@ -477,6 +478,7 @@ pub(crate) extern "C" fn nsh_browser_initialize() {
     #[cfg(feature = "browser-tests")]
     {
         crate::nsh_feature_audio();
+        crate::nsh_feature_media_session();
         REACTIVE.with(|slot| {
             slot.borrow()
                 .as_ref()
@@ -489,6 +491,7 @@ pub(crate) extern "C" fn nsh_browser_initialize() {
                         .cloned()
                         .chain(crate::fs_registry())
                         .chain(crate::audio_registry())
+                        .chain(crate::media_session_registry())
                         .chain([fixtures::registry()]),
                 );
         });

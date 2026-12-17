@@ -658,6 +658,21 @@ fn typing_replaces_the_range_an_app_selected() {
     assert_eq!(results.len(), 2);
 }
 
+/// Each platform reports an edit's caret and text in its own order, the
+/// one an app that answers the edit sees.
+#[test]
+fn an_edit_reports_its_caret_and_text_in_the_platform_s_order() {
+    let run = TestRun {
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/edit-order");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 6);
+}
+
 #[test]
 fn escape_reaches_a_dialog_over_a_focused_field() {
     let run = TestRun {
@@ -1082,4 +1097,18 @@ fn a_test_turns_a_mouse_wheel_with_the_keys_it_holds() {
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
     assert_eq!(results.len(), 2);
+}
+
+#[test]
+fn a_sheet_opened_from_tsx_focuses_its_first_control() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/sheet-focus");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 12);
 }

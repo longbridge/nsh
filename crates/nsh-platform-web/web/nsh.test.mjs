@@ -734,6 +734,34 @@ test("pasted and dropped files cross one by one, each taken over by the engine",
   assert.equal(frees.length, 4);
 });
 
+test("a view that only highlights files dragged over it hears the drag leave when files are dropped on it", async () => {
+  const { player } = fakePlayer();
+  const listeners = new Map();
+  const root = { parentNode: null, addEventListener: (type, f) => listeners.set(type, f) };
+  const target = { _id: 96, _events: new Set(["onFileDragEnter", "onFileDragLeave"]), parentNode: root };
+  player.installFileDrop(root);
+  player.fileDrop = () => {};
+  const heard = [];
+  player.event = (id, name) => heard.push([id, name]);
+  const dataTransfer = { types: ["Files"], items: [] };
+  listeners.get("dragenter")({ target, dataTransfer, preventDefault() {} });
+  listeners.get("drop")({ target, dataTransfer, preventDefault() {} });
+  assert.deepEqual(heard, [[96, "onFileDragLeave"]]);
+
+  const dropListeners = new Map();
+  const dropRoot = { parentNode: null, addEventListener: (type, f) => dropListeners.set(type, f) };
+  const receiving = { _id: 97, _events: new Set(["onFileDragEnter", "onFileDragLeave", "onFileDrop"]), parentNode: dropRoot };
+  player.installFileDrop(dropRoot);
+  player.point = () => [12, 34];
+  player.fileDrop = (el, kind) => heard.push([el._id, kind === 1 ? "onFileDrop" : "onFileDragEnter"]);
+  heard.length = 0;
+  const dropEvent = { target: receiving, dataTransfer: { types: ["Files"], items: [] }, preventDefault() {} };
+  dropListeners.get("dragenter")(dropEvent);
+  dropListeners.get("drop")(dropEvent);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(heard, [[97, "onFileDragEnter"], [97, "onFileDrop"]]);
+});
+
 test("a directory-only file drop keeps the async microtask and current-app guard", async () => {
   const { player } = fakePlayer();
   const listeners = new Map();
@@ -5095,6 +5123,56 @@ test("closing a modal opened from another gives the focus back to what opened it
     assert.equal(document.activeElement, kept);
   } finally {
     [globalThis.document, globalThis.requestAnimationFrame, globalThis.setTimeout] = saved;
+  }
+});
+
+test("Tab wraps inside an open alert from its last button to its first and Shift+Tab back", () => {
+  const savedDocument = globalThis.document;
+  const { player } = fakePlayer();
+  const stop = () => {
+    const el = {
+      tabIndex: 0,
+      disabled: false,
+      closest: (s) => (s.includes("[tabindex]") ? el : null),
+      getClientRects: () => [{}],
+      focus() { document.activeElement = el; },
+    };
+    return el;
+  };
+  const first = stop();
+  const last = stop();
+  const dialog = {
+    querySelectorAll: () => [first, last],
+    contains: (el) => el === first || el === last,
+  };
+  globalThis.document = { activeElement: last, body: {} };
+  try {
+    player.root = { contains: () => true };
+    player.dialogs = [dialog];
+    player.wasm.nsh_key = () => -1;
+    player.keyInterest = () => false;
+    let prevented = false;
+    const pressTab = (target, shiftKey) => {
+      prevented = false;
+      player.keyDown({
+        key: "Tab",
+        shiftKey,
+        ctrlKey: false,
+        altKey: false,
+        metaKey: false,
+        composedPath: () => [target, player.root],
+        preventDefault: () => { prevented = true; },
+        stopPropagation() {},
+      });
+    };
+    pressTab(last, false);
+    assert.equal(prevented, true, "Tab past the last button stays in the alert");
+    assert.equal(document.activeElement, first, "and wraps to the first button");
+    pressTab(first, true);
+    assert.equal(prevented, true, "Shift+Tab before the first button stays in the alert");
+    assert.equal(document.activeElement, last, "and wraps to the last button");
+  } finally {
+    globalThis.document = savedDocument;
   }
 });
 
@@ -11411,4 +11489,128 @@ test("areaSelectionChanged avoids full-DOM scans and getComputedStyle per run", 
   assert.equal(rootQueries, 0, "selectionchange must not scan this.root for list markers");
   assert.equal(areaQueries, 1, "only selectionStart upTo should query area runs, stopping at lastRun");
   assert.ok(rectCalls <= 10, `expected bounded rect queries (stopped at run 5), got ${rectCalls}`);
+});
+
+test("a sampled motion plays as a Web Animation from its frame and a new one replaces it (#6333)", (t) => {
+  const { player } = fakePlayer();
+  const played = [];
+  const el = {
+    animate(keyframes, options) {
+      const a = { keyframes, options, cancelled: false, cancel() { this.cancelled = true; } };
+      played.push(a);
+      return a;
+    },
+  };
+  player.view = (id) => (id === 2 ? el : null);
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "document");
+  globalThis.document = { timeline: { currentTime: 1020 } };
+  t.after(() => (saved ? Object.defineProperty(globalThis, "document", saved) : delete globalThis.document));
+  const keys = [{ opacity: 0.25 }, { opacity: 1 }];
+  player.op_w(["w", 2, 1000, 300, keys]);
+  assert.equal(played.length, 1);
+  assert.deepEqual(played[0].keyframes, keys);
+  assert.equal(played[0].options.duration, 300);
+  assert.equal(played[0].startTime, 1000);
+  player.op_w(["w", 2, 1100, 200, keys]);
+  assert.ok(played[0].cancelled);
+  assert.equal(played[1].startTime, 1100, "starts at the sample clock, not clamped to the timeline (#6419)");
+  player.op_w(["w", 2, 0, 0, null]);
+  assert.ok(played[1].cancelled);
+  assert.equal(played.length, 2);
+  assert.equal(el._handoff, null);
+});
+
+test("mediaSession drives navigator.mediaSession, ignores unsupported actions, and cleans up on reset", () => {
+  const savedNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const savedMediaMetadata = globalThis.MediaMetadata;
+  try {
+    const handlers = new Map();
+    const session = {
+      metadata: null,
+      playbackState: "none",
+      setActionHandler(action, fn) {
+        if (action === "stop" && session.throwOnStop) {
+          throw new TypeError("unsupported action");
+        }
+        if (fn == null) handlers.delete(action);
+        else handlers.set(action, fn);
+      },
+    };
+    class FakeMediaMetadata {
+      constructor(init) {
+        this.title = init.title;
+        this.artist = init.artist ?? "";
+        this.album = init.album ?? "";
+      }
+    }
+    Object.defineProperty(globalThis, "navigator", {
+      value: { mediaSession: session },
+      configurable: true,
+      writable: true,
+    });
+    globalThis.MediaMetadata = FakeMediaMetadata;
+
+    const { player } = fakePlayer();
+    player.mediaSession = true;
+    player.app = 1;
+    resettable(player);
+    player.stop = () => player.mediaSessionDispose();
+    const events = [];
+    player.event = (id, name, payload) => events.push([id, name, payload]);
+
+    // Metadata (full, title-only, and clear).
+    player.op_cmd(["cmd", 1, "mediaSessionMetadata", "Blue Train", "John Coltrane", "Blue Train"]);
+    assert.ok(session.metadata instanceof FakeMediaMetadata);
+    assert.equal(session.metadata.title, "Blue Train");
+    assert.equal(session.metadata.artist, "John Coltrane");
+    assert.equal(session.metadata.album, "Blue Train");
+
+    player.op_cmd(["cmd", 1, "mediaSessionMetadata", "Naima", null, null]);
+    assert.equal(session.metadata.title, "Naima");
+    assert.equal(session.metadata.artist, "");
+    assert.equal(session.metadata.album, "");
+
+    player.op_cmd(["cmd", 1, "mediaSessionPlaybackState", "playing"]);
+    assert.equal(session.playbackState, "playing");
+
+    // Unsupported browser action ("stop" throwing TypeError) does not prevent play/pause registration.
+    session.throwOnStop = true;
+    player.op_cmd(["cmd", 1, "mediaSessionActions", true, true, true]);
+    assert.equal(handlers.has("play"), true);
+    assert.equal(handlers.has("pause"), true);
+    assert.equal(handlers.has("stop"), false);
+
+    handlers.get("play")();
+    handlers.get("pause")();
+    assert.deepEqual(events, [
+      [1, "onMediaSession", { action: "play" }],
+      [1, "onMediaSession", { action: "pause" }],
+    ]);
+
+    // Reset clears metadata, playbackState, and installed action handlers, and fences stale callbacks.
+    const stalePlay = handlers.get("play");
+    session.throwOnStop = false;
+    player.reset();
+    assert.equal(session.metadata, null);
+    assert.equal(session.playbackState, "none");
+    assert.equal(handlers.size, 0);
+
+    stalePlay();
+    assert.equal(events.length, 2, "stale callback from a replaced app must not fire");
+
+    // Embedded / disabled player never touches the host page's navigator.mediaSession.
+    session.metadata = { title: "Host Audio" };
+    session.playbackState = "playing";
+    player.mediaSession = false;
+    player.op_cmd(["cmd", 1, "mediaSessionMetadata", "Embedded", null, null]);
+    player.op_cmd(["cmd", 1, "mediaSessionPlaybackState", "paused"]);
+    player.reset();
+    assert.deepEqual(session.metadata, { title: "Host Audio" });
+    assert.equal(session.playbackState, "playing");
+  } finally {
+    if (savedNavigator) Object.defineProperty(globalThis, "navigator", savedNavigator);
+    else delete globalThis.navigator;
+    if (savedMediaMetadata === undefined) delete globalThis.MediaMetadata;
+    else globalThis.MediaMetadata = savedMediaMetadata;
+  }
 });

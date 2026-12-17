@@ -1,8 +1,8 @@
 ---
 title: Scrolling
 description: Scroll views in TSX and Rust - paging and snapping, zooming, pull to refresh, scroll events, scroll-linked effects with scrollValue, the keyboard in scroll views, and scrolling from code.
-order: 39
-group: ui
+order: 20
+group: interaction
 demo: guide-scrolling
 ---
 

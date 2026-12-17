@@ -115,6 +115,20 @@ impl Out {
     pub(crate) fn animation(&mut self, id: u32, prop: &str, value: &str) {
         self.item("a").num(id).str(prop).str(value).end();
     }
+
+    /// A view's bound opacity and transform handed to the compositor:
+    /// `["w", id, start, ms, keyframes]`, sampled from `start` (the frame
+    /// time, ms) for `ms`; `ms` 0 cancels it.
+    pub(crate) fn handoff(&mut self, id: u32, start: f64, ms: f64, keyframes: &str) {
+        self.item("w").num(id).num(start).num(ms);
+        self.s.push(',');
+        self.s.push_str(if keyframes.is_empty() {
+            "null"
+        } else {
+            keyframes
+        });
+        self.end();
+    }
 }
 
 /// New classes a view may define before its styles get rules of their own,
@@ -467,7 +481,7 @@ fn push_events(s: &mut String, events: EventMask) {
     s.push(']');
 }
 
-fn push_str(out: &mut String, v: &str) {
+pub(crate) fn push_str(out: &mut String, v: &str) {
     out.push('"');
     for c in v.chars() {
         match c {
@@ -2068,6 +2082,7 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
             }
         }
         Command::Audio(command) => crate::encode_audio_command(out, id, command),
+        Command::MediaSession(command) => crate::encode_media_session_command(out, id, command),
         Command::OpenUrl { id: request, url } => out
             .item("cmd")
             .num(id)
@@ -2253,6 +2268,56 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
             _ => nsh_core::platform::warn_unsupported("web", desktop),
         },
         other => nsh_core::platform::warn_unsupported("web", other),
+    }
+}
+
+/// A media-session command as `mediaSession*` items for `nsh.js`.
+pub(crate) fn encode_media_session(
+    out: &mut Out,
+    id: u32,
+    command: &nsh_core::media_session::MediaSessionCommand,
+) {
+    use nsh_core::media_session::MediaSessionCommand as M;
+    match command {
+        M::SetMetadata(None) => {
+            out.item("cmd")
+                .num(id)
+                .str("mediaSessionMetadata")
+                .raw("null")
+                .end();
+        }
+        M::SetMetadata(Some(meta)) => {
+            out.item("cmd")
+                .num(id)
+                .str("mediaSessionMetadata")
+                .str(&meta.title);
+            match &meta.artist {
+                Some(artist) => out.str(artist),
+                None => out.raw("null"),
+            };
+            match &meta.album {
+                Some(album) => out.str(album),
+                None => out.raw("null"),
+            };
+            out.end();
+        }
+        M::SetPlaybackState(state) => {
+            out.item("cmd")
+                .num(id)
+                .str("mediaSessionPlaybackState")
+                .str(state.as_str())
+                .end();
+        }
+        M::SetActions(actions) => {
+            out.item("cmd")
+                .num(id)
+                .str("mediaSessionActions")
+                .bool(actions.play)
+                .bool(actions.pause)
+                .bool(actions.stop)
+                .end();
+        }
+        _ => {}
     }
 }
 

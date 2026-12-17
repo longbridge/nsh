@@ -786,17 +786,25 @@ fn settle(cx: *mut JsContext, call: u32, result: JsResult) -> Result<(), JsValue
 /// A function of a module: one that runs in the JS call, or one sending
 /// what it runs to the core.
 pub(crate) fn module_function(cx: *mut JsContext, module: &ModuleSpec, function: &str) -> JsValue {
-    let Some(spec) = module.functions.iter().find(|f| f.name == function) else {
+    let Some(spec) = module
+        .functions
+        .iter()
+        .find(|f| !f.getter && !f.setter && f.name == function)
+    else {
         return UNDEFINED;
     };
+    module_function_spec(cx, spec)
+}
+
+fn module_function_spec(cx: *mut JsContext, spec: &nsh_core::element::FunctionSpec) -> JsValue {
     let length = spec.params.len();
     let (f, opaque): (qjs::JSCClosure, *const ()) = match spec.call {
-        FunctionCall::Sync(f) => return crate::classes::sync_function(cx, function, f, length),
+        FunctionCall::Sync(f) => return crate::classes::sync_function(cx, spec.name, f, length),
         FunctionCall::Op(make) => (Some(call_op), make as *const ()),
         FunctionCall::Async(start) => (Some(call_task), start as *const ()),
         FunctionCall::Start(start) => (Some(call_start), start as *const ()),
     };
-    let name = CString::new(function).unwrap_or_default();
+    let name = CString::new(spec.name).unwrap_or_default();
     // SAFETY: the opaque is the function's conversion (a function pointer,
     // as large as a data pointer on every target), which needs no
     // finalizer; the magic says whether it returns a promise.
@@ -888,29 +896,48 @@ pub(crate) fn module(cx: *mut JsContext, module: &ModuleSpec) -> JsValue {
     obj
 }
 
-/// Puts `module`'s functions, getters and constants on `obj`.
+/// Puts `module`'s functions, accessors and constants on `obj`.
 pub(crate) fn add_functions(cx: *mut JsContext, obj: JsValue, module: &ModuleSpec) {
+    let mut accessors: Vec<(&'static str, JsValue, JsValue)> = Vec::new();
     for f in &module.functions {
-        let func = module_function(cx, module, f.name);
-        let name = CString::new(f.name).unwrap_or_default();
-        if f.getter {
-            // SAFETY: an accessor of the object, which takes the getter.
-            unsafe {
-                let atom = qjs::JS_NewAtom(cx, name.as_ptr());
-                qjs::JS_DefinePropertyGetSet(
-                    cx,
-                    obj,
-                    atom,
-                    func,
-                    UNDEFINED,
-                    (qjs::JS_PROP_ENUMERABLE | qjs::JS_PROP_CONFIGURABLE) as c_int,
-                );
-                qjs::JS_FreeAtom(cx, atom);
-            }
+        let func = module_function_spec(cx, f);
+        if f.getter || f.setter {
+            let at = match accessors.iter().position(|a| a.0 == f.name) {
+                Some(at) => at,
+                None => {
+                    accessors.push((f.name, UNDEFINED, UNDEFINED));
+                    accessors.len() - 1
+                }
+            };
+            let slot = if f.getter {
+                &mut accessors[at].1
+            } else {
+                &mut accessors[at].2
+            };
+            // SAFETY: frees a replaced accessor function, if any.
+            unsafe { qjs::JS_FreeValue(cx, *slot) };
+            *slot = func;
             continue;
         }
+        let name = CString::new(f.name).unwrap_or_default();
         // SAFETY: the object takes the function.
         unsafe { qjs::JS_SetPropertyStr(cx, obj, name.as_ptr(), func) };
+    }
+    for (name, getter, setter) in accessors {
+        let name = CString::new(name).unwrap_or_default();
+        // SAFETY: an accessor of the object, which takes the getter and setter.
+        unsafe {
+            let atom = qjs::JS_NewAtom(cx, name.as_ptr());
+            qjs::JS_DefinePropertyGetSet(
+                cx,
+                obj,
+                atom,
+                getter,
+                setter,
+                (qjs::JS_PROP_ENUMERABLE | qjs::JS_PROP_CONFIGURABLE) as c_int,
+            );
+            qjs::JS_FreeAtom(cx, atom);
+        }
     }
     for constant in &module.constants {
         use nsh_core::element::ConstantValue;

@@ -1267,6 +1267,7 @@ pub const INTERNAL_EVENTS: &[EventKind] = &[
     EventKind::CanvasImage,
     EventKind::FileRequest,
     EventKind::Notification,
+    EventKind::MediaSession,
     EventKind::UrlScheme,
     EventKind::SecondInstance,
     EventKind::ShareText,

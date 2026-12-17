@@ -1,8 +1,8 @@
 ---
 title: 导航
 description: 用 createNavStack、NavStack 和 NavPage 构建原生导航栈，各平台的标题栏，用 popOnBack 把用户留在当前页面，对话框，以及 Android 返回键。
-order: 41
-group: ui
+order: 40
+group: interaction
 ---
 
 # 导航

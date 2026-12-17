@@ -1,7 +1,7 @@
 ---
 title: 快速开始
 description: 用 nsh init 以 TSX 创建应用，需要时用 Rust 扩展，在 iOS、Android、macOS、Windows、Linux 或 Web 上运行；把 TSX 模块承载到你的应用里并以签名包下发，或者把应用单独打包。
-order: 4
+order: 30
 group: start
 demo: guide-getting-started
 ---

@@ -411,6 +411,24 @@ fn screen_config(config: &mut ScreenConfig, s: f32) {
     config.header_height *= s;
 }
 
+fn view_props(props: &mut crate::props::ViewProps, s: f32, ratio: f32) {
+    props.hit_slop = edges(props.hit_slop, s);
+    if let Some(anchor) = &mut props.overlay_anchor {
+        // Root coordinates, rounded on device pixels like `MountItem::Frame` so
+        // the gap between the overlay and its anchor stays in whole pixels.
+        anchor.bounds = frame(anchor.bounds, s, ratio);
+    }
+    if let Some(ripple) = &mut props.ripple {
+        ripple.radius = ripple.radius.map(|r| r * s);
+    }
+    if let Some(pan) = &mut props.pan_activation {
+        pan.active_offset_x = pan.active_offset_x.map(|v| v * s);
+        pan.active_offset_y = pan.active_offset_y.map(|v| v * s);
+        pan.fail_offset_x = pan.fail_offset_x.map(|v| v * s);
+        pan.fail_offset_y = pan.fail_offset_y.map(|v| v * s);
+    }
+}
+
 fn command(command: &mut Command, s: f32) {
     match command {
         Command::ScrollTo { x, y, .. } => {
@@ -456,7 +474,7 @@ fn scale_item(item: &mut MountItem, s: f32, ratio: f32) {
         }
         M::ScrollBehavior { behavior, .. } => scroll_behavior(behavior, s),
         M::Canvas { drawing, .. } => *drawing = Arc::new(scale_drawing(drawing, s)),
-        M::ViewProps { props, .. } => props.hit_slop = edges(props.hit_slop, s),
+        M::ViewProps { props, .. } => view_props(props, s, ratio),
         M::Input { config, .. } => input_config(config, s),
         M::InputContent { content, .. } => *content *= s,
         M::ScreenConfig { config, .. } => screen_config(config, s),

@@ -1883,6 +1883,12 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Shrinks when the container runs short of space (`shrink`).
+    fn flex_shrink_1(mut self) -> Self {
+        self.style().number(StyleKey::FlexShrink, 1.0);
+        self
+    }
+
     /// Children at the cross axis' start.
     fn items_start(mut self) -> Self {
         self.style().value(
@@ -2094,6 +2100,16 @@ pub trait Styled: Sized {
     /// The parent's full size.
     fn size_full(self) -> Self {
         self.size(relative(1.0))
+    }
+
+    /// At most the parent's full width (`max-w-full`).
+    fn max_w_full(self) -> Self {
+        self.max_w(relative(1.0))
+    }
+
+    /// At most the parent's full height (`max-h-full`).
+    fn max_h_full(self) -> Self {
+        self.max_h(relative(1.0))
     }
 
     /// Width over height.
@@ -5398,6 +5414,10 @@ mod tests {
         same(s().col_span(2).row_span(2), "col-span-2 row-span-2");
         same(s().col_start(2).col_end(-1), "col-start-2 col-end-[-1]");
         same(s().flex_grow(2.0).flex_shrink(0.0), "grow-2 shrink-0");
+        same(
+            s().max_w_full().max_h_full().flex_shrink_1(),
+            "max-w-full max-h-full shrink",
+        );
         same(
             s().grid_rows(2).grid_flow_col(),
             "grid-rows-2 grid-flow-col",
