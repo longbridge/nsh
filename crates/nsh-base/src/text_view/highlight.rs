@@ -198,8 +198,10 @@ fn part_ends(code: &str) -> [usize; 2] {
 #[cfg(feature = "highlight")]
 mod syntect_highlighter {
     use std::{
+        cell::RefCell,
         ops::Range,
         sync::{Mutex, MutexGuard},
+        time::Duration,
     };
 
     use nsh_core::{prelude::*, time::Instant};
@@ -219,11 +221,50 @@ mod syntect_highlighter {
         rates: Vec::new(),
     });
 
-    /// How many blocks are remembered: more than a long reply holds.
-    const CACHE_SIZE: usize = 64;
+    /// How many blocks are remembered: covers long multi-turn agentic sessions.
+    const CACHE_SIZE: usize = 256;
 
-    /// The parsing a block may cost on the engine thread, in nanoseconds.
+    /// The parsing a single block may cost synchronously on the engine thread, in nanoseconds.
     const BUDGET: f64 = 2_000_000.0;
+
+    /// Total synchronous highlighting budget per 16 ms frame window on the engine thread,
+    /// so mounting many code blocks in one commit (e.g. history prepend) defers excess
+    /// blocks to background threads instead of stacking multi-block stalls.
+    const FRAME_BUDGET_NS: f64 = 4_000_000.0;
+    const FRAME_WINDOW: Duration = Duration::from_millis(16);
+
+    thread_local! {
+        static SYNC_WINDOW: RefCell<(Option<Instant>, f64)> = const { RefCell::new((None, 0.0)) };
+    }
+
+    fn sync_budget_remaining() -> f64 {
+        let now = Instant::now();
+        SYNC_WINDOW.with(|cell| {
+            let mut state = cell.borrow_mut();
+            let expired = state
+                .0
+                .is_none_or(|start| now.saturating_duration_since(start) >= FRAME_WINDOW);
+            if expired {
+                *state = (Some(now), 0.0);
+            }
+            (FRAME_BUDGET_NS - state.1).max(0.0)
+        })
+    }
+
+    fn record_sync_spend(elapsed_ns: f64) {
+        let now = Instant::now();
+        SYNC_WINDOW.with(|cell| {
+            let mut state = cell.borrow_mut();
+            let expired = state
+                .0
+                .is_none_or(|start| now.saturating_duration_since(start) >= FRAME_WINDOW);
+            if expired {
+                *state = (Some(now), elapsed_ns);
+            } else {
+                state.1 += elapsed_ns;
+            }
+        });
+    }
 
     /// The spans of a code block highlighted by the built-in highlighter,
     /// or `None` for a block it leaves plain (no language, or one syntect
@@ -272,11 +313,14 @@ mod syntect_highlighter {
         let cost = cache
             .rate(syntax)
             .map(|rate| rate * (code.len() - job.from) as f64);
-        if cost.is_none_or(|cost| cost > BUDGET) {
+        let allowed = BUDGET.min(sync_budget_remaining());
+        if cost.is_none_or(|cost| cost > allowed) {
             return Err(job.tokens);
         }
         drop(cache);
+        let started = Instant::now();
         job.run();
+        record_sync_spend(started.elapsed().as_nanos() as f64);
         Ok(lock().finish(job))
     }
 
