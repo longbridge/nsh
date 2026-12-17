@@ -282,7 +282,8 @@ translates the validated module with naga's GLSL back end to GLSL ES 3.00 once p
 and fragment shaders and the names of the built-ins' and uniforms' uniform blocks (bound to 0 and 1). Bounds checks
 are `Restrict`, so out-of-range indices read in range as they do under wgpu. `nsh-platform-web/src/shader.rs`
 encodes the layer for `nsh.js`'s `op_sh` as JSON: the program's key (its hash), both shaders, the block names, the
-words, the slots as `[word, kind]`, `animated` and `paused`.
+words, the slots as `[word, kind]`, `animated` and `paused`. For changes confined to constant words,
+`encode::ShaderLayers` sends only the changed offsets and bits. The DOM view keeps its live buffer, clock and pictures.
 
 `nsh.js` draws every shader view with one shared WebGL 2 context (`shaderGl`, on an `OffscreenCanvas` where there is
 one), since a page gets few contexts: programs are cached by key (`shaderProgram`), each view renders into the top-left
