@@ -79,6 +79,7 @@ import BaseTerminalOptions from "./base-terminal-options";
 import BaseTerminalProps from "./base-terminal-props";
 import BaseDiffProps from "./base-diff-props";
 import BaseDiffDecorations from "./base-diff-decorations";
+import BaseDiffVisibleRange from "./base-diff-visible-range";
 import BaseDiffReveal from "./base-diff-reveal";
 import BaseCommand from "./base-command";
 import BaseCommandParts from "./base-command-parts";
@@ -200,6 +201,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-terminal-props": BaseTerminalProps,
   "base-diff-props": BaseDiffProps,
   "base-diff-decorations": BaseDiffDecorations,
+  "base-diff-visible-range": BaseDiffVisibleRange,
   "base-diff-reveal": BaseDiffReveal,
   "base-command": BaseCommand,
   "base-command-parts": BaseCommandParts,
