@@ -1401,6 +1401,7 @@ fn commit_due(
 /// layer transforms showing the offsets meanwhile. The armed commits still
 /// run, and find nothing left to move.
 pub(crate) fn commit_pending(surface: &Surface) {
+    crate::resizing::commit(surface);
     let Ok(mounter) = surface.mounter.try_borrow() else {
         return;
     };
@@ -1424,6 +1425,9 @@ pub(crate) fn commit_pending(surface: &Surface) {
 /// [`commit_pending`] for the scroll views around `view` only (what
 /// AppKit's geometry of `view` depends on).
 pub(crate) fn commit_ancestors(view: &NshView) {
+    if let Some(surface) = view.surface() {
+        crate::resizing::commit(&surface);
+    }
     for v in std::iter::successors(Some(view.clone()), NshView::parent_view) {
         if v.state()
             .scroll

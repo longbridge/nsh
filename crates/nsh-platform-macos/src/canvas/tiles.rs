@@ -653,7 +653,7 @@ pub(crate) fn update(view: &NshView, full: bool) -> bool {
         }
     };
     let pixel_ratio = pixel_ratio.unwrap_or_else(|| view.tile_pixel_ratio() as f32);
-    let size = view.ns().frame().size;
+    let size = view.box_size();
     let host = view.ns().layer();
     let (jobs, settle) = {
         let Some(mut state) = view.try_state_mut() else {

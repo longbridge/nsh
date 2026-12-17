@@ -315,6 +315,8 @@ pub(crate) struct Surface {
     /// The app's address given to the system ([`crate::AppOptions::handoff`]):
     /// `None` while the app has not opted in.
     pub(crate) handoff: RefCell<Option<nsh_platform_apple::handoff::Activity>>,
+    /// Views resized frame after frame, shown by their layers meanwhile.
+    pub(crate) resizing: crate::resizing::Resizing,
     /// JS asked for a display frame.
     js_frame: Cell<bool>,
     /// Batches that arrived while animations run, and what came after
@@ -514,6 +516,7 @@ impl Surface {
             host_tokens: RefCell::new(None),
             launch_links: RefCell::new(Vec::new()),
             handoff: RefCell::new(None),
+            resizing: crate::resizing::Resizing::default(),
             js_frame: Cell::new(false),
             queued: RefCell::default(),
             frame_callbacks: RefCell::default(),
@@ -715,6 +718,7 @@ impl Surface {
         // The menu bar's ids are the stopped engine's.
         self.chrome.remove_menu(self.mtm);
         self.js_frame.set(false);
+        self.resizing.clear();
         self.queued.borrow_mut().clear();
         self.resize_late.set(false);
         self.frame_callbacks.borrow_mut().clear();
@@ -1097,6 +1101,7 @@ impl Surface {
             }
         }
         self.mounter.borrow_mut().end_batch(self);
+        crate::resizing::batch_applied(self);
         self.anim.borrow().invalidate_visibility();
         if was_suppressed && self.anim_wants_frames() {
             self.anim.borrow_mut().mark_bound_dirty();
@@ -2141,6 +2146,72 @@ mod tests {
         });
         view.set_nav_hidden(true);
         assert!(surface.anim_wants_frames());
+    }
+
+    /// Sizes that change batch after batch move the layers alone; AppKit's
+    /// frames follow when something asks for them (`crate::resizing`).
+    #[test]
+    fn a_run_of_resizes_holds_frames_until_they_are_asked_for() {
+        let _guard = detached_views_lock();
+        let surface = detached_surface();
+        let frame = |id, width: f32| MountItem::Frame {
+            id,
+            frame: Bounds::new(
+                Point::new(Points(width / 10.0), Points(0.0)),
+                nsh_core::Size::new(Points(width), Points(20.0)),
+            ),
+        };
+        let mut items = Vec::new();
+        for (id, parent) in [(10, nsh_core::ROOT_ID), (11, 10)] {
+            items.push(MountItem::Create {
+                id,
+                // A canvas keeps its `NSView`; a plain box is a leaf layer.
+                kind: ViewKind::Canvas,
+            });
+            items.push(MountItem::Insert {
+                parent,
+                child: id,
+                before: None,
+            });
+            items.push(frame(id, 100.0));
+        }
+        surface.apply(&MountBatch { items });
+        let view = surface.mounter.borrow().views.get(&10).cloned().unwrap();
+        assert!(
+            !view.is_leaf_layer(),
+            "the view has an `NSView` in the tree"
+        );
+        let resize = |width: f32| {
+            surface.apply(&MountBatch {
+                items: vec![frame(10, width)],
+            });
+        };
+        let shown = || {
+            let layer = view.ns().layer().expect("layer");
+            (layer.position().x, layer.bounds().size.width)
+        };
+
+        for width in [110.0, 120.0, 130.0, 140.0] {
+            resize(width);
+        }
+        assert!(view.held(), "the run goes on");
+        assert_eq!(shown(), (14.0, 140.0), "the layer shows the last frame");
+        assert!(view.ns().frame().size.width < 140.0, "AppKit's frame waits");
+        assert_eq!(view.box_size().width, 140.0);
+
+        crate::scroll::commit_ancestors(&view);
+        assert!(!view.held());
+        assert_eq!(view.ns().frame().origin.x, 14.0);
+        assert_eq!(view.ns().frame().size.width, 140.0);
+        assert_eq!(shown(), (14.0, 140.0));
+
+        // Held again, and back to the frame AppKit has.
+        for width in [150.0, 140.0] {
+            resize(width);
+        }
+        crate::resizing::commit(&surface);
+        assert_eq!(view.ns().frame().size.width, 140.0);
+        assert_eq!(shown(), (14.0, 140.0));
     }
 
     #[test]

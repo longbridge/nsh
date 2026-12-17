@@ -658,6 +658,9 @@ impl Mounter {
                     return;
                 }
                 let old = std::mem::replace(&mut view.state_mut().frame, *frame);
+                if old.size != frame.size {
+                    surface.resizing.resized();
+                }
                 // Plain views go through `place_shown`, which needs no
                 // answer from anything they contain. Not a view never
                 // placed: left at its parent's origin, what it holds would
@@ -674,6 +677,10 @@ impl Mounter {
                     }
                     crate::sight::moved();
                 } else {
+                    // In a live resize AppKit lays the window out anyway.
+                    if !self.live_resize && self.layout_animation.is_none() {
+                        surface.resizing.hold(view);
+                    }
                     view.moved();
                 }
                 crate::transition::frame_changed(
