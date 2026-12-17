@@ -804,6 +804,14 @@ impl InputState {
         };
         let layout = self.make_layout(&text, align, multiline)?;
         crate::text::apply_placeholder_typography(&layout, &style, text.len() as u32);
+        let family = style.font_family.map(|f| f.name());
+        crate::text::apply_variation_selectors_for_family(
+            &layout,
+            &text,
+            family.as_deref(),
+            style.font_weight,
+            style.italic,
+        );
         if !multiline {
             let width = self.size.get().0.max(1.0);
             // SAFETY: COM calls on the new layout.
