@@ -11,6 +11,11 @@
   shows moved, with a `ScrollBy` in the same batch, clamped to its content. Text above the viewport wrapping onto more
   lines moves nothing on screen, through a window's drag and when text that waited catches up (`docs/dev/text.md`).
   Lists keep their rows themselves.
+- **A component keeps what its scroll view shows** (`ElementRef::scroll_by`, `Command::ScrollBy`, doc-hidden): a
+  component that moves what is above the rows the user sees (a row above the top one changes its size) asks the same
+  relative scroll. The core resolves it in `commit.rs` through `ask_outer` (the asks of a commit sum, one
+  `MountItem::ScrollBy`), so no platform sees the command and a drag, a glide or an animation going on moves along;
+  a `ScrollTo` ends them.
 - **Content extent** (`scroll_extent` in `core/text_measure.rs`): a scroll view's content size is its content's own extent along
   its axis, below the viewport too. A platform adds its own insets around the viewport (iOS's bars under a large
   title), so a floor there would leave it a range to scroll over content that fits. The cross axis keeps the

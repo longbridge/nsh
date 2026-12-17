@@ -4869,3 +4869,63 @@ fn a_first_zoom_scale_follows_the_zoom_limits_of_a_page_in_a_pager() {
         .collect();
     assert_eq!(order, ["behavior", "zoom"]);
 }
+
+/// `ElementRef::scroll_by` moves a scroll view through the core's own
+/// anchoring: the platform gets a relative `ScrollBy` item (which keeps a
+/// drag or a glide going) and never the command; the asks of one commit are
+/// one scroll, counted once.
+#[test]
+fn a_scroll_by_command_is_one_relative_scroll_item() {
+    let ask = |c: &mut Core<FakeEngine>, id: NodeId, dx: f32, dy: f32| {
+        c.apply(Op::Command {
+            id,
+            command: Command::ScrollBy {
+                x: px(dx),
+                y: px(dy),
+            },
+        })
+        .unwrap();
+    };
+    let scrolls = |batch: &MountBatch| -> Vec<(f32, f32)> {
+        assert!(
+            !batch.items.iter().any(|i| matches!(
+                i,
+                MountItem::Command {
+                    command: Command::ScrollBy { .. },
+                    ..
+                }
+            )),
+            "the command is never mounted"
+        );
+        batch
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                MountItem::ScrollBy { id: 2, dx, dy } => Some((dx.0, dy.0)),
+                _ => None,
+            })
+            .collect()
+    };
+    for horizontal in [false, true] {
+        let mut c = padded_scroll(horizontal, 900.0, Vec::new());
+        c.commit().unwrap();
+        let key = c.key(2).unwrap();
+        let issued = |c: &Core<FakeEngine>| c.nodes[key as usize].scroll.as_ref().unwrap().issued;
+        // Only the distance along the view's axis counts.
+        let along = |v: f32| if horizontal { (v, 0.0) } else { (0.0, v) };
+        let start = issued(&c);
+        ask(&mut c, 2, 30.0, 30.0);
+        assert_eq!(scrolls(&c.commit().unwrap()), [along(30.0)]);
+        assert_eq!(issued(&c), start + 1);
+        // Two asks of one commit sum.
+        ask(&mut c, 2, 20.0, 20.0);
+        ask(&mut c, 2, -5.0, -5.0);
+        assert_eq!(scrolls(&c.commit().unwrap()), [along(15.0)]);
+        assert_eq!(issued(&c), start + 2);
+        // A view that does not scroll has nothing to move.
+        ask(&mut c, 3, 10.0, 10.0);
+        let batch = c.commit();
+        assert!(batch.is_none_or(|b| scrolls(&b).is_empty()));
+        assert_eq!(issued(&c), start + 2);
+    }
+}

@@ -726,6 +726,21 @@ impl<M: TextEngine> Core<M> {
                     };
                 }
                 Command::ScrollToIndex { .. } => continue,
+                // The view's own anchoring path (`ask_outer`) moves it:
+                // platforms keep a drag or a glide through it and never see
+                // the command. Other nodes have nothing to scroll.
+                Command::ScrollBy { x, y } => {
+                    let node = &self.nodes[key as usize];
+                    if node.kind == Kind::Scroll
+                        && let Some(scroll) = node.scroll.as_ref()
+                    {
+                        let by = if scroll.horizontal { x.0 } else { y.0 };
+                        if by != 0.0 {
+                            self.ask_outer(key, None, by);
+                        }
+                    }
+                    continue;
+                }
                 _ => {}
             }
             // Platforms count the scrolls they applied; lists count theirs.

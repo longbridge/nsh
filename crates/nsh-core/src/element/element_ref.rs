@@ -623,6 +623,19 @@ impl ElementRef {
         });
     }
 
+    /// Moves a scroll view's content by `delta` (along its axis), keeping a
+    /// drag, a glide or an animation going on: they move along, where
+    /// [`ElementRef::scroll_to`] ends them. For a component that changes
+    /// the size of what is above the rows the user sees and must keep them
+    /// where they are.
+    #[doc(hidden)]
+    pub fn scroll_by(&self, delta: Point<Points>) {
+        self.send(Command::ScrollBy {
+            x: delta.x,
+            y: delta.y,
+        });
+    }
+
     /// Scrolls a list to `offset` along its axis.
     pub fn scroll_to_offset(&self, offset: Points, animated: bool) {
         self.send(Command::ScrollTo {
