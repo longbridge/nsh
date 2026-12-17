@@ -579,6 +579,35 @@ pub(crate) fn resolve_family(family: Option<&str>, weight: u16, italic: bool) ->
     }
 }
 
+/// The DirectWrite family name of `font` (English when it has one): the
+/// name `fontFamily` and RichEdit's DirectWrite mode use, the same for every
+/// weight of the family.
+fn dwrite_family_name(font: &IDWriteFont) -> Option<String> {
+    // SAFETY: COM calls on live objects with local out values and sized buffers.
+    unsafe {
+        let strings = font.GetFontFamily().ok()?.GetFamilyNames().ok()?;
+        if strings.GetCount() == 0 {
+            return None;
+        }
+        let mut index = 0u32;
+        let mut found = BOOL(0);
+        if strings
+            .FindLocaleName(&HSTRING::from("en-us"), &mut index, &mut found)
+            .is_err()
+            || !found.as_bool()
+        {
+            index = 0;
+        }
+        let len = strings.GetStringLength(index).ok()? as usize;
+        if len == 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; len + 1];
+        strings.GetString(index, &mut buf).ok()?;
+        Some(String::from_utf16_lossy(&buf[..len]))
+    }
+}
+
 /// Text for DirectWrite's font fallback ([`fallback_faces`]): one
 /// left-to-right paragraph in one locale.
 #[implement(IDWriteTextAnalysisSource)]
@@ -661,7 +690,7 @@ impl IDWriteTextAnalysisSource_Impl for FallbackSource_Impl {
 }
 
 /// The runs of `text` (UTF-16) the first installed family of `family`
-/// lacks, each with the GDI face name of the font DirectWrite falls back
+/// lacks, each with the family name of the font DirectWrite falls back
 /// to for it, the way Text draws them: the rest of the stack, then the
 /// system's fallback for `locale` (empty: the user's). `(start, length,
 /// face)`, adjacent runs of one face merged.
@@ -727,7 +756,7 @@ pub(crate) fn fallback_faces(
                 break;
             }
             if let Some(font) = font
-                && let Some(name) = win32_family_name(&font)
+                && let Some(name) = dwrite_family_name(&font)
             {
                 let lower = name.to_lowercase();
                 if lower != primary && lower != gdi {
