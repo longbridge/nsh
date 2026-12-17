@@ -2407,4 +2407,91 @@ test("fail {i}", () => {{ throw new Error("boom {i}"); }});
             "{err}"
         );
     }
+
+    #[test]
+    fn json_reporter_reports_test_fails_and_to_be_close_to() {
+        let root = std::env::temp_dir().join(format!(
+            "nsh-test-json-fails-close-to-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("nsh.json"), "{}").unwrap();
+        std::fs::write(root.join("App.tsx"), "export {};\n").unwrap();
+        let file = root.join("FailsAndCloseTo.test.ts");
+        std::fs::write(
+            &file,
+            r#"import { expect, test } from "nsh/test";
+
+test("toBeCloseTo passes", () => {
+  expect(0.1 + 0.2).toBeCloseTo(0.3);
+});
+
+test.fails("expected failure passes", () => {
+  throw new Error("boom");
+});
+
+test.fails("unexpected pass fails", () => {
+  expect(1).toBe(1);
+});
+"#,
+        )
+        .unwrap();
+        let root = dunce::canonicalize(&root).unwrap();
+        let file = dunce::canonicalize(&file).unwrap();
+        let run = TestRun {
+            ui_sets: crate::own_sets().to_vec(),
+            compile: compiler(false, None, false, true),
+            work_dir: root.join(".nsh/test"),
+            filters: Vec::new(),
+            only_tests: None,
+            bail: None,
+            failures: None,
+            retry: 0,
+            trace: None,
+            host: None,
+            target: None,
+            page_host: None,
+        };
+        let mut tally = Tally {
+            reporter: Reporter::Json,
+            ..Default::default()
+        };
+        run_files(
+            &run,
+            &[file],
+            &HashMap::new(),
+            1,
+            &|p| p.file_name().unwrap().to_string_lossy().into_owned(),
+            &mut tally,
+        );
+        let json = reporter::json_report(
+            &tally.counts(),
+            &tally.files,
+            std::time::Duration::from_millis(5),
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["summary"]["passed"], 2);
+        assert_eq!(parsed["summary"]["failed"], 1);
+        assert_eq!(parsed["summary"]["skipped"], 0);
+        let tests = parsed["files"][0]["tests"].as_array().unwrap();
+        let summary: Vec<(&str, &str)> = tests
+            .iter()
+            .map(|t| (t["name"].as_str().unwrap(), t["status"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("toBeCloseTo passes", "passed"),
+                ("expected failure passes", "passed"),
+                ("unexpected pass fails", "failed"),
+            ]
+        );
+        assert_eq!(
+            tests[2]["failure"]["message"],
+            "expected test to fail, but it passed"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
