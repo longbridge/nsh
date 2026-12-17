@@ -283,7 +283,10 @@ pub use crate::{
         toolbar_group, toolbar_separator,
     },
     tooltip::{Tooltip, TooltipElement, TooltipEvent, TooltipProps, tooltip},
-    tree::{Tree, TreeApi, TreeElement, TreeEntry, TreeEvent, TreeItem, TreeProps, tree},
+    tree::{
+        Tree, TreeActivationMode, TreeApi, TreeElement, TreeEntry, TreeEvent, TreeItem, TreeProps,
+        tree,
+    },
 };
 #[cfg(feature = "editor")]
 pub use crate::{

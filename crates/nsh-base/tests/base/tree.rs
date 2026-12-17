@@ -23,7 +23,7 @@ use std::{
     time::Duration,
 };
 
-use nsh_base::{TreeApi, TreeEntry, TreeItem, button, tree};
+use nsh_base::{TreeActivationMode, TreeApi, TreeEntry, TreeItem, button, tree};
 use nsh_core::{
     Command, MountItem, NodeId, Size, ViewKind, element::Root, platform::Os, prelude::*,
 };
@@ -63,6 +63,8 @@ struct HarnessProps {
     custom: bool,
     /// Nothing expanded at first (else `src`).
     collapsed: bool,
+    /// Leaf press activation mode (`DoublePress` by default).
+    activation_mode: TreeActivationMode,
 }
 
 fn props() -> HarnessProps {
@@ -73,6 +75,7 @@ fn props() -> HarnessProps {
         disabled: false,
         custom: false,
         collapsed: false,
+        activation_mode: TreeActivationMode::DoublePress,
     }
 }
 
@@ -121,6 +124,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .items(move || items.get())
         .item_class("focus:opacity-50")
         .accessibility_label("Files")
+        .activation_mode(props.activation_mode)
         .disabled(disabled)
         .on_expanded_change(move |ids: &Vec<SharedString>| {
             push(format!("expanded={}", ids.join(",")));
@@ -1430,4 +1434,106 @@ fn swapping_loading_children_while_expanding_and_collapsing_reads_no_disposed_ro
         0,
         "a row read its state after it was disposed"
     );
+}
+
+#[test]
+fn single_press_activation_mode_acts_on_leaf_press_and_repress_once_per_double_press() {
+    let mut app = start(HarnessProps {
+        items: vec![
+            TreeItem::new("src", "src").child(TreeItem::new("src/lib.rs", "lib.rs")),
+            TreeItem::new("docs", "docs")
+                .child(TreeItem::new("docs/old.md", "old.md").disabled(true))
+                .child(TreeItem::new("docs/guide.md", "guide.md")),
+            TreeItem::new("lazy", "lazy").expandable(true),
+            TreeItem::new("vendor", "vendor")
+                .child(TreeItem::new("vendor/dep.rs", "dep.rs"))
+                .disabled(true),
+            TreeItem::new("README.md", "README.md"),
+        ],
+        activation_mode: TreeActivationMode::SinglePress,
+        ..props()
+    });
+
+    // Single press on a leaf selects it and fires onAction once.
+    app.press("role:treeitem[lib.rs]").unwrap();
+    app.wait_until("first leaf press action", Duration::from_secs(5), |s| {
+        s.texts()
+            .contains(&"log:selected=src/lib.rs action=src/lib.rs")
+    })
+    .unwrap();
+
+    // Re-pressing an already-selected leaf fires onAction again without duplicating SelectedChange.
+    single_press_pause(&mut app);
+    app.press("role:treeitem[lib.rs]").unwrap();
+    app.wait_until("leaf re-press action", Duration::from_secs(5), |s| {
+        s.texts()
+            .contains(&"log:selected=src/lib.rs action=src/lib.rs action=src/lib.rs")
+    })
+    .unwrap();
+
+    // Double press on a leaf fires onAction once (second press does not repeat it).
+    single_press_pause(&mut app);
+    app.press("role:treeitem[README.md]").unwrap();
+    app.press("role:treeitem[README.md]").unwrap();
+    app.wait_until("readme action", Duration::from_secs(5), |s| {
+        s.texts()
+            .iter()
+            .any(|t| t.ends_with("selected=README.md action=README.md"))
+    })
+    .unwrap();
+    app.press("role:treeitem[README.md]").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(
+        log(&app)
+            .ends_with("action=src/lib.rs action=src/lib.rs selected=README.md action=README.md")
+    );
+
+    // Keyboard navigation stays selection-only; Return still activates a leaf.
+    app.press_key("down").unwrap();
+    app.wait(Duration::from_millis(20)).unwrap();
+    see(&mut app, "selected:src");
+    assert!(log(&app).ends_with("selected=src"));
+    app.press_key("down").unwrap();
+    app.wait(Duration::from_millis(20)).unwrap();
+    see(&mut app, "selected:src/lib.rs");
+    assert!(log(&app).ends_with("selected=src/lib.rs"));
+    app.press_key("enter").unwrap();
+    app.wait_until("keyboard Return action", Duration::from_secs(5), |s| {
+        s.texts().iter().any(|t| t.ends_with("action=src/lib.rs"))
+    })
+    .unwrap();
+
+    // Single press on a populated folder or empty expandable folder only expands/collapses.
+    single_press_pause(&mut app);
+    app.press("role:treeitem[docs]").unwrap();
+    app.wait_for("role:treeitem[guide.md]").unwrap();
+    assert!(log(&app).ends_with("expanded=src,docs expand=docs"));
+    single_press_pause(&mut app);
+    app.press("role:treeitem[lazy]").unwrap();
+    app.wait_until("lazy expand", Duration::from_secs(5), |s| {
+        s.texts().iter().any(|t| t.ends_with("expand=lazy"))
+    })
+    .unwrap();
+    assert!(!log(&app).contains("action=docs"));
+    assert!(!log(&app).contains("action=lazy"));
+
+    // Double press on a folder still fires onAction after its expand/collapse events.
+    // `docs` is expanded now, so press 1 collapses it and press 2 re-expands it and acts.
+    single_press_pause(&mut app);
+    app.press("role:treeitem[docs]").unwrap();
+    app.press("role:treeitem[docs]").unwrap();
+    app.wait_until("folder double press action", Duration::from_secs(5), |s| {
+        s.texts().iter().any(|t| t.ends_with("action=docs"))
+    })
+    .unwrap();
+
+    // Disabled leaf and disabled tree never activate.
+    assert!(app.press("role:treeitem[vendor]").is_err());
+    app.wait_for("role:treeitem[old.md]").unwrap();
+    assert!(app.press("role:treeitem[old.md]").is_err());
+    key(&mut app, "f7");
+    assert!(app.press("role:treeitem[README.md]").is_err());
+    app.press_key("enter").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(log(&app).ends_with("action=docs"));
 }

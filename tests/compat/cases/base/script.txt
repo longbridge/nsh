@@ -5963,6 +5963,28 @@ expect Pinned files
 covers [props] Tree.header
 covers [props] Tree.empty
 
+# base-tree-activation-mode
+# `activationMode="singlePress"` fires `onAction` on every leaf tap (including
+# re-tapping the selected leaf), while folders only expand or collapse.
+tap id:case-base-tree-activation-mode
+expect Selected: none
+expect Actions: none
+tap label:lib.rs
+expect Selected: src/lib.rs
+expect Actions: src/lib.rs
+wait 600
+tap label:lib.rs
+expect Actions: src/lib.rs,src/lib.rs
+wait 600
+tap label:src
+expect Expanded:
+expect Actions: src/lib.rs,src/lib.rs
+wait 600
+tap label:lazy
+expect Expanded: lazy
+expect Actions: src/lib.rs,src/lib.rs
+covers [props] Tree.activationMode
+
 # base-host-accessibility
 # A component's host takes a view's accessibility props, as a view does.
 tap id:case-base-host-accessibility
