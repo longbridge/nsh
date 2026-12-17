@@ -216,6 +216,11 @@ impl Mounter {
                     {
                         crate::transition::deleted(&view);
                         self.detach(surface, &view);
+                        if crate::view::recycling()
+                            && !surface.selection.has_area(*id)
+                        {
+                            crate::view::recycle(view);
+                        }
                     }
                 }
             }

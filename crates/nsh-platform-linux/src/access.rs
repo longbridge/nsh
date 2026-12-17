@@ -163,6 +163,30 @@ pub(crate) fn deleted(surface: &Surface, id: NodeId) {
     }
 }
 
+/// Takes everything [`update`] gave GTK off a deleted, detached view so it
+/// can be reused as a blank one; false if it cannot be.
+pub(crate) fn blank(view: &NshView) -> bool {
+    let applied = std::mem::take(&mut view.state_mut().access);
+    if applied.activation.is_some() {
+        view.insert_action_group("nsh", None::<&gtk::gio::ActionGroup>);
+    }
+    if !applied.controls.is_empty() {
+        view.reset_relation(gtk::AccessibleRelation::Controls);
+    }
+    if applied.test_id.is_some() {
+        view.set_widget_name("NshView");
+    }
+    if let Some(old) = applied.spec {
+        let blank = spec_for(&Accessibility::default(), ViewKind::View, false, None, false);
+        if view.accessible_role() != blank.role {
+            // Detached, so its AT context is unrealized.
+            view.set_accessible_role(blank.role);
+        }
+        apply(view.upcast_ref(), Some(&old), &blank);
+    }
+    true
+}
+
 /// Clears all tracked `CONTROLS` relations when the surface stops.
 pub(crate) fn reset(surface: &Surface) {
     *surface.relations.borrow_mut() = Relations::default();

@@ -60,6 +60,13 @@ use crate::{
     view::NshView,
 };
 
+impl State {
+    /// Whether view `id` is a selectable area (its controllers are on it).
+    pub(crate) fn has_area(&self, id: NodeId) -> bool {
+        self.areas.borrow().contains_key(&id)
+    }
+}
+
 /// The selectable views of a surface and the mouse's gesture in one.
 #[derive(Default)]
 pub(crate) struct State {

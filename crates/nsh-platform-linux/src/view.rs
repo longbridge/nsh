@@ -2307,6 +2307,63 @@ pub(crate) fn warm_spares() {
     });
 }
 
+/// Whether deleted views go back to the spares (`NSH_NO_RECYCLE` turns it
+/// off, for comparing).
+pub(crate) fn recycling() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NSH_NO_RECYCLE").is_none())
+}
+
+/// How many spare widgets deleted views may fill the pool to.
+const RECYCLE_TARGET: usize = 1024;
+
+/// Puts a deleted, detached view back among the spares when nothing else
+/// holds it and it can be made exactly a blank one again.
+pub(crate) fn recycle(view: NshView) {
+    if view.parent().is_some()
+        || view.ref_count() != 1
+        || SPARE.with_borrow(|spare| spare.views.len() >= RECYCLE_TARGET)
+    {
+        return;
+    }
+    {
+        let s = view.state();
+        if !matches!(s.kind, ViewKind::View | ViewKind::Text)
+            || s.input.is_some()
+            || s.gpu.is_some()
+            || s.shader.is_some()
+            || s.canvas.is_some()
+            || !s.natives.is_empty()
+            || s.live.is_some()
+        {
+            return;
+        }
+    }
+    while let Some(child) = view.first_child() {
+        if child.downcast_ref::<NshView>().is_none() {
+            return;
+        }
+        child.unparent();
+    }
+    if !crate::access::blank(&view) {
+        return;
+    }
+    let imp = view.imp();
+    *imp.state.borrow_mut() = ViewState::new(0, ViewKind::View);
+    imp.resized.borrow_mut().take();
+    imp.damage.set((false, false));
+    imp.reader_focus.set(false);
+    imp.culled_descendants.borrow_mut().clear();
+    imp.last_size.set((0, 0));
+    imp.reading_order.borrow_mut().take();
+    view.set_cursor(None);
+    view.set_can_target(true);
+    view.set_focusable(false);
+    view.set_child_visible(true);
+    view.set_overflow(gtk::Overflow::Visible);
+    SPARE.with_borrow_mut(|spare| spare.views.push(view));
+}
+
 /// The spare widgets ready now.
 #[cfg(test)]
 pub(crate) fn spare_count() -> usize {
