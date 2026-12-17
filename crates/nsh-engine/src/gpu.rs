@@ -342,6 +342,9 @@ pub struct GpuViews {
     outbox: Arc<Mutex<Outbox>>,
     wake: Arc<Mutex<Option<Wake>>>,
     vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>,
+    /// The frames due were asked for by [`Self::flush`] and nothing changed
+    /// since: the next [`Self::tick`] only collects.
+    flushed: bool,
 }
 
 impl GpuViews {
@@ -363,6 +366,7 @@ impl GpuViews {
             outbox: Default::default(),
             wake: Default::default(),
             vulkan_guard,
+            flushed: false,
         }
     }
 
@@ -394,6 +398,7 @@ impl GpuViews {
     pub fn set(&mut self, id: NodeId, source: Option<GpuSource>) {
         let shared = self.views.entry(id).or_default().shared.clone();
         shared.due.store(source.is_some(), Ordering::Release);
+        self.flushed = false;
         self.send(Command::Set(id, shared, source));
     }
 
@@ -510,9 +515,21 @@ impl GpuViews {
         }
     }
 
-    fn mark_due(&self, id: NodeId) {
+    fn mark_due(&mut self, id: NodeId) {
         if let Some(view) = self.views.get(&id) {
             view.shared.due.store(true, Ordering::Release);
+            self.flushed = false;
+        }
+    }
+
+    /// Asks the render thread for the frames due now, before the next
+    /// [`Self::tick`]: a backend calls it once it applied a display frame's
+    /// changes, so the frames can be done by the time it ticks, which then
+    /// only collects them (without waiting). Prototype (T-J0786).
+    pub fn flush(&mut self) {
+        if !self.flushed && self.views.values().any(View::needs_render) {
+            self.send(Command::Frame);
+            self.flushed = true;
         }
     }
 
@@ -569,7 +586,7 @@ impl GpuViews {
                 }
             }
         }
-        if self.views.values().any(View::needs_render) {
+        if !std::mem::take(&mut self.flushed) && self.views.values().any(View::needs_render) {
             self.send(Command::Frame);
         }
     }
@@ -1208,6 +1225,79 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         panic!("no GPU view frame within five seconds");
+    }
+
+    /// What [`GpuViews::flush`] buys: the frames asked for right after a
+    /// change, `gap` of main-thread work before the tick, which only
+    /// collects. How often the new frame is there on that tick, and what
+    /// the flush and the tick cost the main thread:
+    /// `cargo test -p nsh-engine --features shader --lib bench_same_frame -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "measurement"]
+    fn bench_same_frame() {
+        let mut views = GpuViews::new(PixelFormat::Rgba);
+        let (source, _) = fill();
+        views.set(1, Some(source));
+        #[cfg(target_vendor = "apple")]
+        views.show_on_surfaces(1, true);
+        views.set_size(1, size(px(400.0), px(300.0)), 2.0);
+        if !wait_for_frame(&mut views) {
+            eprintln!("no GPU: skipped");
+            return;
+        }
+        let spin = |d: Duration| {
+            let start = Instant::now();
+            while start.elapsed() < d {
+                std::hint::spin_loop();
+            }
+        };
+        for kind in ["resize", "animated"] {
+            for (flush, gap_us) in [
+                (false, 0),
+                (true, 0),
+                (true, 250),
+                (true, 500),
+                (true, 1000),
+                (true, 2000),
+                (true, 4000),
+            ] {
+                let gap = Duration::from_micros(gap_us);
+                let (mut hits, mut ticks, mut flushes) = (0, Vec::new(), Vec::new());
+                for i in 0..200 {
+                    if kind == "resize" {
+                        let side = 400.0 + (i % 50) as f32;
+                        views.set_size(1, size(px(side), px(300.0)), 2.0);
+                    } else {
+                        views.set_animated(1, "red", AnimatedPropValue::Number(f64::from(i % 2)));
+                    }
+                    if flush {
+                        let start = Instant::now();
+                        views.flush();
+                        flushes.push(start.elapsed());
+                    }
+                    // The main thread's work between the change and the tick.
+                    spin(gap);
+                    let start = Instant::now();
+                    let mut new = false;
+                    views.tick(|id| new |= id == 1);
+                    ticks.push(start.elapsed());
+                    hits += usize::from(new);
+                    // The rest of a 120 Hz display frame, the frame collected.
+                    std::thread::sleep(Duration::from_millis(8));
+                    views.tick(|_| {});
+                }
+                ticks.sort();
+                flushes.sort();
+                let flush_cost = flushes
+                    .get(100)
+                    .map(|p50| format!(", flush p50 {p50:?} p95 {:?}", flushes[190]))
+                    .unwrap_or_default();
+                eprintln!(
+                    "BENCH {kind}, flush {flush}, gap {gap_us} us: new frame on the tick {hits}/200, tick p50 {:?} p95 {:?} max {:?}{flush_cost}",
+                    ticks[100], ticks[190], ticks[199]
+                );
+            }
+        }
     }
 
     #[test]
