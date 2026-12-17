@@ -5098,6 +5098,56 @@ test("closing a modal opened from another gives the focus back to what opened it
   }
 });
 
+test("Tab wraps inside an open alert from its last button to its first and Shift+Tab back", () => {
+  const savedDocument = globalThis.document;
+  const { player } = fakePlayer();
+  const stop = () => {
+    const el = {
+      tabIndex: 0,
+      disabled: false,
+      closest: (s) => (s.includes("[tabindex]") ? el : null),
+      getClientRects: () => [{}],
+      focus() { document.activeElement = el; },
+    };
+    return el;
+  };
+  const first = stop();
+  const last = stop();
+  const dialog = {
+    querySelectorAll: () => [first, last],
+    contains: (el) => el === first || el === last,
+  };
+  globalThis.document = { activeElement: last, body: {} };
+  try {
+    player.root = { contains: () => true };
+    player.dialogs = [dialog];
+    player.wasm.nsh_key = () => -1;
+    player.keyInterest = () => false;
+    let prevented = false;
+    const pressTab = (target, shiftKey) => {
+      prevented = false;
+      player.keyDown({
+        key: "Tab",
+        shiftKey,
+        ctrlKey: false,
+        altKey: false,
+        metaKey: false,
+        composedPath: () => [target, player.root],
+        preventDefault: () => { prevented = true; },
+        stopPropagation() {},
+      });
+    };
+    pressTab(last, false);
+    assert.equal(prevented, true, "Tab past the last button stays in the alert");
+    assert.equal(document.activeElement, first, "and wraps to the first button");
+    pressTab(first, true);
+    assert.equal(prevented, true, "Shift+Tab before the first button stays in the alert");
+    assert.equal(document.activeElement, last, "and wraps to the last button");
+  } finally {
+    globalThis.document = savedDocument;
+  }
+});
+
 test("a picture of an unchanged size draws into its canvas again without reallocating it", () => {
   const { player } = fakePlayer();
   const sizes = [];
