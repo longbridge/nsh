@@ -1299,11 +1299,13 @@ pub fn menu_bar(items: &[MenuItem], mac: bool) -> Vec<MenuItem> {
         }
         out
     }
+    // An added item carries its role's key, as an app's own role item
+    // does: the macOS bar takes a key equivalent only from the shortcut.
     let role = |role: MenuRole| {
         MenuItem::Action(MenuAction {
             id: 0,
             label: String::new(),
-            shortcut: None,
+            shortcut: role.shortcut(mac),
             enabled: true,
             checked: None,
             role: Some(role),
@@ -1719,6 +1721,48 @@ mod tests {
         // Complete already: nothing more.
         let done = titled(super::menu_bar(&file_menu(), true), &MenuLabels::default());
         assert_eq!(super::menu_bar(&done, true), done);
+    }
+
+    #[test]
+    fn the_added_menus_carry_their_roles_shortcuts() {
+        use super::{MenuItem, MenuRole as R};
+        fn shortcuts(items: &[MenuItem], out: &mut Vec<(R, Option<super::Shortcut>)>) {
+            for item in items {
+                match item {
+                    MenuItem::Action(a) => out.extend(a.role.map(|r| (r, a.shortcut))),
+                    MenuItem::Submenu { items, .. } => shortcuts(items, out),
+                    MenuItem::Separator => {}
+                }
+            }
+        }
+        for mac in [true, false] {
+            let mut out = Vec::new();
+            shortcuts(&super::menu_bar(&file_menu(), mac), &mut out);
+            for role in [
+                R::Undo,
+                R::Redo,
+                R::Cut,
+                R::Copy,
+                R::Paste,
+                R::SelectAll,
+                R::Quit,
+            ] {
+                let found = out.iter().filter(|(r, _)| *r == role).collect::<Vec<_>>();
+                assert!(!found.is_empty(), "{role:?} on mac: {mac}");
+                for (_, shortcut) in found {
+                    // The app's own Exit (Windows and Linux) keeps its own.
+                    if !mac && role == R::Quit {
+                        continue;
+                    }
+                    assert_eq!(*shortcut, role.shortcut(mac), "{role:?} on mac: {mac}");
+                }
+            }
+            if mac {
+                let close = out.iter().find(|(r, _)| *r == R::Close).unwrap();
+                assert_eq!(close.1, R::Close.shortcut(true));
+                assert!(close.1.is_some());
+            }
+        }
     }
 
     #[test]
