@@ -73,18 +73,21 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value as JsonValue;
 use windows::{
     Win32::{
-        Foundation::{HWND, RECT},
+        Foundation::{HWND, POINT, RECT},
         Graphics::{
             DirectComposition::{IDCompositionDesktopDevice, IDCompositionVisual2},
             Gdi::{
                 CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, RGN_AND, SetWindowRgn,
             },
         },
-        UI::Input::KeyboardAndMouse::{GetFocus, SetFocus},
-        UI::WindowsAndMessaging::{
-            GWL_STYLE, GetWindowLongPtrW, HWND_TOP, IsChild, SW_HIDE, SWP_NOACTIVATE, SWP_NOZORDER,
-            SWP_SHOWWINDOW, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_CHILD,
-            WS_CLIPSIBLINGS, WS_POPUP,
+        UI::{
+            Input::KeyboardAndMouse::{GetFocus, SetFocus},
+            WindowsAndMessaging::{
+                CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx,
+                GWL_STYLE, GetWindowLongPtrW, HWND_TOP, IsChild, SW_HIDE, SWP_NOACTIVATE,
+                SWP_NOZORDER, SWP_SHOWWINDOW, SetParent, SetWindowLongPtrW, SetWindowPos,
+                ShowWindow, WS_CHILD, WS_CLIPSIBLINGS, WS_POPUP,
+            },
         },
     },
     core::Interface,
@@ -791,6 +794,32 @@ impl Host {
             Host::Component(c) => HostRef::Component(c.clone()),
         }
     }
+}
+
+/// Find the direct child, even when a renderer nested inside it took
+/// the press. Its view may already have moved to another window before
+/// the next frame reparents the HWND.
+pub(crate) fn component_at(surface: &Surface, owner: HWND, at: POINT) -> Option<NodeId> {
+    // SAFETY: a hit test on this window without messaging the child.
+    let child = unsafe {
+        ChildWindowFromPointEx(
+            owner,
+            at,
+            CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT,
+        )
+    };
+    if child.is_invalid() || child == owner {
+        return None;
+    }
+    let root = surface.input_root();
+    let hosts = surface.native.hosts.try_borrow().ok()?;
+    hosts.values().find_map(|host| {
+        let item = host.component()?;
+        (item.window.get() == Some(child)
+            && item.parent.get() == Some(owner)
+            && item.view.upgrade()?.is_under(&root))
+        .then_some(item.id)
+    })
 }
 
 /// The window that receives keyboard focus back from a hosted child when a
@@ -2006,6 +2035,83 @@ mod tests {
         // SAFETY: destroying the test's own windows.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd_b) };
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd_c) };
+    }
+
+    #[test]
+    fn a_nested_child_press_reaches_the_owning_component_once() {
+        use windows::{
+            Win32::{
+                Foundation::{LPARAM, WPARAM},
+                UI::WindowsAndMessaging::{
+                    CreateWindowExW, DestroyWindow, SendMessageW, WINDOW_EX_STYLE, WM_CREATE,
+                    WM_LBUTTONDOWN, WM_PARENTNOTIFY, WM_XBUTTONDOWN, WS_CHILD, WS_VISIBLE,
+                },
+            },
+            core::w,
+        };
+
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let owner = crate::app_window::tests::open_test_window(surface, 7, None);
+        crate::window::fit_content(owner, (200, 120));
+        let child = |parent, x| {
+            // SAFETY: temporary children of the test's own windows.
+            unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    w!(""),
+                    WS_CHILD | WS_VISIBLE,
+                    x,
+                    0,
+                    40,
+                    40,
+                    Some(parent),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            }
+        };
+        let container = child(owner, 10);
+        let _renderer = child(container, 0);
+        let _unregistered = child(owner, 60);
+        let view = NshView::new(42, nsh_core::ViewKind::Native);
+        view.insert_before(&crate::app_window::root_view(surface, 7).unwrap(), None);
+        create(surface, &view);
+        let item = component_item(surface, 42).unwrap();
+        item.window.set(Some(container));
+        item.parent.set(Some(owner));
+        let press = |hwnd, event: u32, x: isize| {
+            // SAFETY: synchronous notification to this test's own window.
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_PARENTNOTIFY,
+                    Some(WPARAM(event as usize)),
+                    Some(LPARAM((20 << 16) | x)),
+                );
+            }
+        };
+        let take = || crate::input::NATIVE_PRESSES.with_borrow_mut(std::mem::take);
+        let scale = crate::window::dpi(owner) as f32 / 96.0;
+        press(owner, WM_LBUTTONDOWN, 30);
+        assert_eq!(take(), [(42, 30.0 / scale, 20.0 / scale)]);
+        press(owner, WM_XBUTTONDOWN | (1 << 16), 25);
+        assert_eq!(take(), [(42, 25.0 / scale, 20.0 / scale)]);
+        press(owner, WM_CREATE, 30);
+        press(owner, WM_LBUTTONDOWN, 70);
+        press(app.hwnd(), WM_LBUTTONDOWN, 30);
+        view.unparent();
+        view.insert_before(&surface.root, None);
+        press(owner, WM_LBUTTONDOWN, 30);
+        deleted(surface, &view);
+        press(owner, WM_LBUTTONDOWN, 30);
+        assert!(take().is_empty());
+        crate::app_window::close_all(surface);
+        // SAFETY: destroy this test's own host.
+        unsafe { DestroyWindow(app.hwnd()).unwrap() };
     }
 
     #[test]
