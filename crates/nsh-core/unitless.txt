@@ -529,3 +529,26 @@ element::rows::RowAccessor::values ->                                 # the app'
 element::rows::RowAccessor::values_now ->                             # the app's data: numbers of any unit, which a component scales
 
 style::TextStyle.line_height_em                                  # a line-height length in multiples of the element font size
+style::SkipInk::band(size)                                       # glyph outline geometry in points for platform text backends (doc-hidden skip-ink helper)
+style::SkipInk::band(thickness)                                  # glyph outline geometry in points for platform text backends (doc-hidden skip-ink helper)
+style::SkipInk::band(top)                                        # glyph outline geometry in points for platform text backends (doc-hidden skip-ink helper)
+style::SkipInk.bottom                                            # glyph outline geometry in points for platform text backends (doc-hidden skip-ink helper)
+style::SkipInk::draws_over(advance)                              # glyph outline geometry in points for platform text backends (doc-hidden skip-ink helper)
+style::SkipInk::draws_over(size)                                 # glyph outline geometry in points for platform text backends (doc-hidden skip-ink helper)
+style::SkipInk.pad                                               # glyph outline geometry in points for platform text backends (doc-hidden skip-ink helper)
+style::SkipInk::PAD_EM                                           # glyph outline geometry in points for platform text backends (doc-hidden skip-ink helper)
+style::SkipInk::pieces ->                                        # glyph outline geometry in points for platform text backends (doc-hidden skip-ink helper)
+style::SkipInk::pieces(gaps)                                     # glyph outline geometry in points for platform text backends (doc-hidden skip-ink helper)
+style::SkipInk::pieces(left)                                     # glyph outline geometry in points for platform text backends (doc-hidden skip-ink helper)
+style::SkipInk::pieces(right)                                    # glyph outline geometry in points for platform text backends (doc-hidden skip-ink helper)
+style::SkipInk::push(gaps)                                       # glyph outline geometry in points for platform text backends (doc-hidden skip-ink helper)
+style::SkipInk::push(span)                                       # glyph outline geometry in points for platform text backends (doc-hidden skip-ink helper)
+style::SkipInk::segment ->                                       # glyph outline geometry in points for platform text backends (doc-hidden skip-ink helper)
+style::SkipInk::segment(x0)                                      # glyph outline geometry in points for platform text backends (doc-hidden skip-ink helper)
+style::SkipInk::segment(x1)                                      # glyph outline geometry in points for platform text backends (doc-hidden skip-ink helper)
+style::SkipInk::segment(y0)                                      # glyph outline geometry in points for platform text backends (doc-hidden skip-ink helper)
+style::SkipInk::segment(y1)                                      # glyph outline geometry in points for platform text backends (doc-hidden skip-ink helper)
+style::SkipInk.top                                               # glyph outline geometry in points for platform text backends (doc-hidden skip-ink helper)
+style::TextDecoration::auto_underline ->                         # glyph geometry in points for platform text backends (the browser underline rule), not app-facing
+style::TextDecoration::auto_underline(size)                      # glyph geometry in points for platform text backends (the browser underline rule), not app-facing
+style::TextDecoration::auto_underline(thickness)                 # glyph geometry in points for platform text backends (the browser underline rule), not app-facing
