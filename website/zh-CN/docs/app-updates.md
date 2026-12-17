@@ -1,7 +1,7 @@
 ---
 title: 应用更新
 description: "让打包后的应用自我更新：从 GitHub Releases 或自己的服务器，清单签名，下载校验。"
-order: 20.5
+order: 40
 group: delivery
 ---
 

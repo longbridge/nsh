@@ -1,8 +1,8 @@
 ---
 title: 命令行
 description: NSH 的全部子命令与参数：init、build、test、check、dev、run、package，以及签名相关的 keygen、certify、publish、verify、symbolicate 和 revoke。
-order: 6
-group: start
+order: 10
+group: tools
 ---
 
 # 命令行

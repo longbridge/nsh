@@ -1,8 +1,8 @@
 ---
 title: CLI
 description: Every NSH subcommand and flag - init, build, test, check, dev, run, package, and the signing commands keygen, certify, publish, verify, symbolicate and revoke.
-order: 6
-group: start
+order: 10
+group: tools
 ---
 
 # CLI

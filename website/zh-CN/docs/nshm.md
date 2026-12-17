@@ -1,8 +1,8 @@
 ---
 title: nshm
 description: "nshm（NSH 模块）：任何 Native Shell 应用都能用 nsh add 安装的组件、模块和类，可以是 Rust crate 或纯 TSX；版本、锁文件、共享安装、平台 nshm，以及如何编写和发布。"
-order: 5.7
-group: start
+order: 20
+group: rust
 ---
 
 # nshm

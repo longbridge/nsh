@@ -1,8 +1,8 @@
 ---
 title: Native Components
 description: Use views of the host app (maps, players, any UIView or Android View) inside an NSH app, with props, events, commands and sizing.
-order: 18
-group: platforms
+order: 30
+group: rust
 ---
 
 # Native Components

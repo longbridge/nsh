@@ -1,7 +1,7 @@
 ---
 title: App Updates
 description: "Let a packaged app update itself: from GitHub Releases or your own host, with signed manifests and verified downloads."
-order: 20.5
+order: 40
 group: delivery
 ---
 

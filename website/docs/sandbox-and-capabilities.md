@@ -1,7 +1,7 @@
 ---
 title: Sandbox and Capabilities
 description: The limits every NSH app runs under (memory, time, nodes), the language hardening of release builds, and capabilities declared in nsh.json and granted by host apps.
-order: 21
+order: 60
 group: delivery
 ---
 

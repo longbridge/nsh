@@ -1,8 +1,8 @@
 ---
 title: nshm
 description: "nshm (NSH modules): packages of components, modules and classes that any Native Shell app installs with nsh add, as Rust crates or pure TSX; versions, the lock file, the shared installation, platform nshm, and how to write and publish one."
-order: 5.7
-group: start
+order: 20
+group: rust
 ---
 
 # nshm

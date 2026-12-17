@@ -1,7 +1,7 @@
 ---
 title: OTA Updates
 description: "Deliver a packaged app's TSX as a signed package, to iOS and Android too, without a new app build: keys, releases from CI, the in-app flow, trial runs and rollback."
-order: 20.7
+order: 30
 group: delivery
 ---
 

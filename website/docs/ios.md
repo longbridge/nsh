@@ -1,7 +1,7 @@
 ---
 title: iOS
 description: Run TSX and Rust NSH apps on iOS with UIKit views, in the simulator or on devices, package them as .app and .ipa, and embed them in an existing iOS app with AppView or NativeShell.xcframework's NshAppView.
-order: 11
+order: 30
 group: platforms
 ---
 

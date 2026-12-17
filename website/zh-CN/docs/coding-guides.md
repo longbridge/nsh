@@ -1,7 +1,7 @@
 ---
 title: 编码指南
 description: "构建可维护的 Native Shell 应用与组件库的架构、代码风格与命名规范，均附 TSX 与 Rust 示例。"
-order: 29.5
+order: 100
 group: ui
 ---
 

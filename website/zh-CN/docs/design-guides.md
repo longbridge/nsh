@@ -1,7 +1,7 @@
 ---
 title: 设计指南
 description: 面向 Native Shell 应用的产品、视觉与交互设计规范：层级、颜色与 token、间距、密度、组件、交互状态、浮层、动效、数据密集界面、界面用词与平台适配。
-order: 29
+order: 90
 group: ui
 ---
 

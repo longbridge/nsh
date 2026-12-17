@@ -1,8 +1,8 @@
 ---
 title: 原生组件
 description: 在 NSH 应用中使用宿主应用的视图（地图、播放器、任意 UIView 或 Android View），支持 props、事件、命令和尺寸上报。
-order: 18
-group: platforms
+order: 30
+group: rust
 ---
 
 # 原生组件

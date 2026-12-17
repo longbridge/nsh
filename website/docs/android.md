@@ -1,7 +1,7 @@
 ---
 title: Android
 description: Run TSX and Rust NSH apps on Android with Android views, on an emulator or a device, package them as an .apk, and embed them in an existing Android app with nsh.aar and NshView.
-order: 12
+order: 40
 group: platforms
 ---
 

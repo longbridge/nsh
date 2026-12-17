@@ -1,8 +1,8 @@
 ---
 title: Web view and video
 description: Showing web pages with WebView and playing video with Video - sources, messaging between the page and the app, navigation, playback control, refs and capabilities.
-order: 45
-group: ui
+order: 80
+group: interaction
 ---
 
 # Web view and video

@@ -1,7 +1,7 @@
 ---
 title: 开发服务器与调试
 description: 用 nsh run 和 nsh dev 运行 TSX 和 Rust 应用，连接模拟器、Android 模拟器和真机，并使用重新构建、模块热替换、日志、错误浮层和经 source map 映射的调用栈。
-order: 60
+order: 20
 group: tools
 ---
 

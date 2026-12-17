@@ -1,7 +1,7 @@
 ---
 title: Android
 description: 在 Android 上用 Android 视图运行 TSX 和 Rust 编写的 NSH 应用（模拟器或真机），打包成 .apk，并通过 nsh.aar 和 NshView 嵌入现有 Android 应用。
-order: 12
+order: 40
 group: platforms
 ---
 
