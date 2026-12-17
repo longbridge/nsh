@@ -2,7 +2,10 @@
 //! (or stacked) whose sizes the user changes by dragging the handles
 //! between them, with no look of their own.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 use nsh_core::{
     AccessibilityActionDef, AccessibilityValue,
@@ -116,16 +119,19 @@ pub fn ResizablePanelGroup(
         let group = group.clone();
         effect(move || {
             let axis = props.axis.get();
-            group.edit(|m| {
-                if m.axis != axis {
-                    // Handles are keyed by `(axis, index)` and drag/reset
-                    // snapshots belong to the old axis, so drop them when
-                    // switching axes.
-                    m.axis = axis;
-                    m.drag = None;
-                    m.expected = None;
-                    m.pending_reset = None;
-                }
+            // The initial axis is set in `GroupContext::new`; only later
+            // axis changes mutate the shared model and notify its readers.
+            if group.model.borrow().axis == axis {
+                return;
+            }
+            group.edit_untracked(|m| {
+                // Handles are keyed by `(axis, index)` and drag/reset
+                // snapshots belong to the old axis, so drop them when
+                // switching axes.
+                m.axis = axis;
+                m.drag = None;
+                m.expected = None;
+                m.pending_reset = None;
                 m.sync();
             });
         });
@@ -404,15 +410,22 @@ pub fn ResizablePanel(
     };
     let emit: Rc<dyn Fn(Points)> = Rc::new(move |size| cx.emit(ResizablePanelEvent::Resize(size)));
     {
-        let group = group.clone();
         let first = untracked(read);
-        group.edit(|m| m.register(id, first, emit));
+        group.model.borrow_mut().register(id, first, emit);
     }
     {
         let group = group.clone();
+        let notified = Cell::new(false);
         effect(move || {
             let panel = read();
-            group.edit(|m| m.set_props(id, panel));
+            let changed = group.model.borrow_mut().set_props(id, panel);
+            // The group hears of the panel once its body has run (and on
+            // later prop changes): writing the group's signal from the
+            // body or inside a tracked effect would run the graph again
+            // from inside a run.
+            if !notified.replace(true) || changed {
+                group.notify();
+            }
         });
     }
     {
@@ -480,12 +493,28 @@ impl GroupContext {
         out
     }
 
+    /// Like [`Self::edit`], with the version signal written untracked:
+    /// bookkeeping from an effect notifies the group's readers without
+    /// writing a signal inside a tracked run.
+    fn edit_untracked<R>(&self, f: impl FnOnce(&mut Model) -> R) -> R {
+        let out = f(&mut self.model.borrow_mut());
+        self.notify();
+        out
+    }
+
+    /// Tells readers of the model that it changed, untracked.
+    fn notify(&self) {
+        untracked(|| self.tick.update(|t| *t = t.wrapping_add(1)));
+    }
+
     /// [`Self::edit`], unless the group is gone.
     fn edit_if_live(&self, f: impl FnOnce(&mut Model)) {
         f(&mut self.model.borrow_mut());
-        if let Some(t) = self.tick.try_get() {
-            self.tick.try_set(t.wrapping_add(1));
-        }
+        untracked(|| {
+            if let Some(t) = self.tick.try_get() {
+                self.tick.try_set(t.wrapping_add(1));
+            }
+        });
     }
 }
 
@@ -684,13 +713,14 @@ impl Model {
     }
 
     /// The app's props of panel `id`: a new `size` is what it wants from
-    /// then on, over the size the user gave it.
-    fn set_props(&mut self, id: u64, props: PanelProps) {
+    /// then on, over the size the user gave it. Returns whether anything
+    /// changed.
+    fn set_props(&mut self, id: u64, props: PanelProps) -> bool {
         let Some(entry) = self.entry_mut(id) else {
-            return;
+            return false;
         };
         if entry.props == props {
-            return;
+            return false;
         }
         if entry.props.size != props.size {
             entry.dragged = None;
@@ -698,6 +728,7 @@ impl Model {
         entry.props = props;
         self.pending_reset = None;
         self.sync();
+        true
     }
 
     fn set_container(&mut self, frame: Bounds<Points>) -> Option<EndedDrag> {
