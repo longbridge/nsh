@@ -1486,6 +1486,7 @@ pub(crate) fn mouse_down(surface: &Surface, event: &NSEvent, x: f32, y: f32) -> 
 /// release still reach the app.
 pub(crate) fn drag_window(surface: &Surface, window: &NSWindow, event: &NSEvent) {
     if !follows_pointer_itself(window.styleMask()) {
+        crate::input::window_drag_started(surface, window);
         window.performWindowDragWithEvent(event);
         return;
     }

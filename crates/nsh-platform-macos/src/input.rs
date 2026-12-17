@@ -975,10 +975,48 @@ pub(crate) fn window_hidden(surface: &Surface, root: NodeId) {
     }
 }
 
-/// Cancels tracked non-primary mouse presses in `root` when its window resigns
-/// key status (`windowDidResignKey`).
+/// Cancels tracked non-primary mouse presses in `root` when its window is not
+/// key.
 pub(crate) fn window_deactivated(surface: &Surface, root: NodeId) {
     surface.input.aux_clicks.borrow_mut().cancel_surface(&root);
+}
+
+/// A window resigned key status (`windowDidResignKey`): cancels tracked
+/// non-primary presses and clears retained pointer/hover state unless key
+/// focus stayed inside one of the window's own overlay panels.
+pub(crate) fn window_resigned_key(surface: &Surface, root: NodeId) {
+    window_deactivated(surface, root);
+    let Some(view) = crate::window::root_view(surface, root) else {
+        return;
+    };
+    if view
+        .ns()
+        .window()
+        .is_some_and(|window| crate::popup::panel_owns_key(&window))
+    {
+        return;
+    }
+    clear_root_pointer(surface, &view);
+}
+
+/// The application resigned active (`NSApplicationDidResignActiveNotification`):
+/// clears retained pointer ownership and hover across every root so later
+/// commits (`content_moved` / `repick`) cannot re-hover stale coordinates
+/// while inactive or obscured by another application.
+pub(crate) fn app_deactivated(surface: &Surface) {
+    surface.input.window_press.borrow_mut().take();
+    clear_root_pointer(surface, &surface.root);
+    for root in crate::window::roots(surface) {
+        clear_root_pointer(surface, &root);
+    }
+}
+
+/// A native window-server drag (`performWindowDragWithEvent:`) started:
+/// AppKit runs the drag in a modal tracking loop without delivering mouse
+/// moves or exits to the root view, so clear retained hover up front.
+pub(crate) fn window_drag_started(surface: &Surface, window: &NSWindow) {
+    let root = root_in(surface, window);
+    clear_root_pointer(surface, &root);
 }
 
 fn pointer_root(surface: &Surface) -> Option<(PointerPosition, NshView)> {
