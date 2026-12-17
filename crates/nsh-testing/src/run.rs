@@ -9,11 +9,14 @@
 //! [`Session`] of the file being run: one at a time in a process.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     io::Write,
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::Poll,
     time::{Duration, Instant},
 };
@@ -80,6 +83,95 @@ pub enum Entry {
 /// Where batches are printed (`nsh test --trace`).
 pub type Output = Arc<Mutex<Box<dyn Write + Send>>>;
 
+/// Compiled `--filter` patterns for matching test names.
+///
+/// Each pattern is either:
+/// - `/pattern/flags` (explicit regex, supporting `i`, `m`, `s`, `u`, `g`, `y`,
+///   `d` flags; invalid syntax is an error), or
+/// - a plain string, which matches as a regex if valid OR as a literal
+///   substring (preserving backward compatibility with substring `--filter`
+///   containing regex metacharacters).
+///
+/// An empty filter matches every test; multiple patterns match if **any**
+/// pattern matches.
+#[derive(Debug, Clone, Default)]
+pub struct TestFilter {
+    patterns: Vec<FilterPattern>,
+}
+
+#[derive(Debug, Clone)]
+enum FilterPattern {
+    /// Explicit `/pattern/flags` regex.
+    Regex(regex::Regex),
+    /// Plain string that compiled as a regex: matches either by regex or as a
+    /// literal substring.
+    RegexOrSubstring { re: regex::Regex, literal: String },
+    /// Plain string that is not a valid regex: matches as a literal substring.
+    Substring(String),
+}
+
+impl FilterPattern {
+    fn parse(raw: &str) -> Result<Self, String> {
+        if let Some(rest) = raw.strip_prefix('/')
+            && let Some(end) = rest.rfind('/')
+        {
+            let (body, flags) = (&rest[..end], &rest[end + 1..]);
+            let mut inline = String::new();
+            for flag in flags.chars() {
+                match flag {
+                    'i' | 'm' | 's' => inline.push(flag),
+                    'u' | 'g' | 'y' | 'd' => {}
+                    other => {
+                        return Err(format!(
+                            "invalid filter regex `{raw}`: unknown flag `{other}`"
+                        ));
+                    }
+                }
+            }
+            let pattern = if inline.is_empty() {
+                body.to_owned()
+            } else {
+                format!("(?{inline}){body}")
+            };
+            let re = regex::Regex::new(&pattern)
+                .map_err(|e| format!("invalid filter regex `{raw}`: {e}"))?;
+            return Ok(Self::Regex(re));
+        }
+        match regex::Regex::new(raw) {
+            Ok(re) => Ok(Self::RegexOrSubstring {
+                re,
+                literal: raw.to_owned(),
+            }),
+            Err(_) => Ok(Self::Substring(raw.to_owned())),
+        }
+    }
+
+    fn matches(&self, name: &str) -> bool {
+        match self {
+            Self::Regex(re) => re.is_match(name),
+            Self::RegexOrSubstring { re, literal } => re.is_match(name) || name.contains(literal),
+            Self::Substring(literal) => name.contains(literal),
+        }
+    }
+}
+
+impl TestFilter {
+    /// Parses `patterns` into a [`TestFilter`].
+    pub fn parse<S: AsRef<str>>(patterns: &[S]) -> Result<Self, String> {
+        let patterns = patterns
+            .iter()
+            .map(|p| FilterPattern::parse(p.as_ref()))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self { patterns })
+    }
+
+    /// Whether `name` matches this filter (true when no patterns are set, or
+    /// when any pattern matches).
+    pub fn matches(&self, name: &str) -> bool {
+        self.patterns.is_empty() || self.patterns.iter().any(|p| p.matches(name))
+    }
+}
+
 /// How test files run: the app they test and what is shown of the run.
 #[derive(Clone)]
 pub struct TestRun {
@@ -91,8 +183,20 @@ pub struct TestRun {
     pub compile: Compile,
     /// Where the entries made for test files go (`<app>/.nsh/test`).
     pub work_dir: PathBuf,
-    /// Runs only the tests whose name contains this.
-    pub filter: Option<String>,
+    /// Runs only the tests whose name matches any of these filter patterns
+    /// (regex or substring); empty runs all tests.
+    pub filters: Vec<String>,
+    /// When `Some`, runs only tests whose full name is in this list (used by
+    /// `--only-failed`), in addition to [`Self::filters`].
+    pub only_tests: Option<Vec<String>>,
+    /// Stop running remaining tests once this many failures have occurred
+    /// (`--bail`).
+    pub bail: Option<usize>,
+    /// Shared failure count across parallel file workers for [`Self::bail`].
+    /// When `None`, `run_file` uses a per-file counter.
+    pub failures: Option<Arc<AtomicUsize>>,
+    /// Retry failed tests up to this many additional times (`--retry`).
+    pub retry: u32,
     /// Prints each batch of the apps the tests open, under the step it came
     /// in, and logs their commits' timings.
     pub trace: Option<Output>,
@@ -223,6 +327,10 @@ impl nsh_dev::protocol::TestNetwork for HostRoutes {
     }
 }
 
+fn default_attempts() -> u32 {
+    1
+}
+
 /// How a test ended.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
@@ -236,6 +344,10 @@ pub struct TestResult {
     /// Why it failed (`None` unless its status is
     /// [`TestStatus::Failed`]).
     pub failure: Option<Failure>,
+    /// How many times the test ran (`1` normally, `> 1` when retried, `0` when
+    /// skipped or todo).
+    #[serde(default = "default_attempts")]
+    pub attempts: u32,
 }
 
 impl TestResult {
@@ -247,11 +359,16 @@ impl TestResult {
         status: TestStatus,
         failure: Option<Failure>,
     ) -> TestResult {
+        let attempts = match status {
+            TestStatus::Skipped | TestStatus::Todo => 0,
+            TestStatus::Passed | TestStatus::Failed => 1,
+        };
         TestResult {
             name: name.into(),
             elapsed,
             status,
             failure,
+            attempts,
         }
     }
 }
@@ -288,12 +405,24 @@ pub fn run_file(
     file: &Path,
     report: &mut dyn FnMut(&TestResult),
 ) -> Result<Vec<TestResult>, String> {
+    let filter = TestFilter::parse(&run.filters)?;
+    let only_tests = run
+        .only_tests
+        .as_ref()
+        .map(|names| names.iter().cloned().collect::<HashSet<_>>());
+    let failures = run
+        .failures
+        .clone()
+        .unwrap_or_else(|| Arc::new(AtomicUsize::new(0)));
     let file = dunce::canonicalize(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let (bundle, source_map, asset_root) = compile_test_file(run, &file)?;
     let (events, results) = crossbeam_channel::unbounded();
     let session = Arc::new(Session {
         dir: file.parent().unwrap_or(Path::new(".")).to_path_buf(),
         run: run.clone(),
+        filter,
+        only_tests,
+        failures,
         built: Mutex::new(HashMap::new()),
         apps: Mutex::new(Vec::new()),
         clocks: Mutex::new(Vec::new()),
@@ -706,6 +835,9 @@ pub(crate) struct Session {
     /// The test file's directory: `open`'s entries are relative to it.
     dir: PathBuf,
     run: TestRun,
+    filter: TestFilter,
+    only_tests: Option<HashSet<String>>,
+    failures: Arc<AtomicUsize>,
     /// The apps built so far, by entry.
     built: Mutex<HashMap<PathBuf, Built>>,
     /// The apps the running test opened, in order.
@@ -1104,7 +1236,18 @@ impl Session {
     }
 
     fn wants(&self, name: &str) -> bool {
-        self.run.filter.as_deref().is_none_or(|f| name.contains(f))
+        if let Some(only) = &self.only_tests
+            && !only.contains(name)
+        {
+            return false;
+        }
+        self.filter.matches(name)
+    }
+
+    fn bailed(&self) -> bool {
+        self.run
+            .bail
+            .is_some_and(|limit| self.failures.load(Ordering::Acquire) >= limit)
     }
 }
 
@@ -1311,6 +1454,9 @@ impl Run {
         cx: &'a Context<'a>,
     ) -> std::pin::Pin<Box<dyn Future<Output = ()> + 'a>> {
         Box::pin(async move {
+            if self.session.bailed() {
+                return;
+            }
             let inner = cx.inside(suite);
             let runs = self.any_runs(suite, cx);
             let mark = self.session.open_apps();
@@ -1325,6 +1471,9 @@ impl Run {
                 }
             }
             for item in &suite.items {
+                if self.session.bailed() {
+                    break;
+                }
                 match item {
                     Item::Suite(child) => match &setup {
                         // Its tests fail as this block's do.
@@ -1336,7 +1485,7 @@ impl Run {
                         if self.runs(case, &inner) {
                             match &setup {
                                 Some(failure) => {
-                                    self.report(name, Duration::ZERO, Err(failure.clone()))
+                                    self.report(name, Duration::ZERO, Err(failure.clone()), 1)
                                 }
                                 None => self.case(case, name, &inner).await,
                             }
@@ -1362,6 +1511,7 @@ impl Run {
                         cx.name(&suite.name_or("afterAll")),
                         start.elapsed(),
                         Err(failure),
+                        1,
                     );
                 }
             } else {
@@ -1375,9 +1525,12 @@ impl Run {
     fn fail_all(&self, suite: &Suite, cx: &Context<'_>, failure: &Failure) {
         let cx = cx.inside(suite);
         for item in &suite.items {
+            if self.session.bailed() {
+                break;
+            }
             match item {
                 Item::Test(case) if self.runs(case, &cx) => {
-                    self.report(cx.name(&case.name), Duration::ZERO, Err(failure.clone()));
+                    self.report(cx.name(&case.name), Duration::ZERO, Err(failure.clone()), 1);
                 }
                 Item::Test(_) => {}
                 Item::Suite(inner) => self.fail_all(inner, &cx, failure),
@@ -1386,39 +1539,49 @@ impl Run {
     }
 
     /// Runs `case` (named `name`) with the `beforeEach` and `afterEach`
-    /// hooks around it, then closes the apps they opened.
+    /// hooks around it, then closes the apps they opened, retrying up to
+    /// `self.session.run.retry` additional times on failure.
     async fn case(&self, case: &Case, name: String, cx: &Context<'_>) {
         let start = Instant::now();
-        let mark = self.session.open_apps();
-        let mut failed = None;
-        'before: for (before, _) in &cx.hooks {
-            for hook in *before {
-                if let Err(failure) = self.hook("beforeEach", hook).await {
-                    failed = Some(failure);
-                    break 'before;
+        let max_attempts = self.session.run.retry.saturating_add(1);
+        let mut attempts = 0u32;
+        let mut outcome = Ok(());
+        for attempt in 1..=max_attempts {
+            attempts = attempt;
+            let mark = self.session.open_apps();
+            let mut failed = None;
+            'before: for (before, _) in &cx.hooks {
+                for hook in *before {
+                    if let Err(failure) = self.hook("beforeEach", hook).await {
+                        failed = Some(failure);
+                        break 'before;
+                    }
                 }
             }
-        }
-        if failed.is_none()
-            && let Some(body) = &case.body
-        {
-            failed = run(body, case.timeout, "the test").await.err();
-        }
-        for (_, after) in cx.hooks.iter().rev() {
-            for hook in *after {
-                if let Err(failure) = self.hook("afterEach", hook).await {
-                    failed.get_or_insert(failure);
+            if failed.is_none()
+                && let Some(body) = &case.body
+            {
+                failed = run(body, case.timeout, "the test").await.err();
+            }
+            for (_, after) in cx.hooks.iter().rev() {
+                for hook in *after {
+                    if let Err(failure) = self.hook("afterEach", hook).await {
+                        failed.get_or_insert(failure);
+                    }
                 }
             }
+            // The apps go before the next attempt (or next test) starts,
+            // whatever this one left running.
+            let closed = self.session.close_apps_since(mark).await;
+            outcome = match closed.failure(failed) {
+                None => Ok(()),
+                Some(failure) => Err(failure),
+            };
+            if outcome.is_ok() {
+                break;
+            }
         }
-        // The apps go before the next test starts, whatever this one left
-        // running.
-        let closed = self.session.close_apps_since(mark).await;
-        let outcome = match closed.failure(failed) {
-            None => Ok(()),
-            Some(failure) => Err(failure),
-        };
-        self.report(name, start.elapsed(), outcome);
+        self.report(name, start.elapsed(), outcome, attempts);
     }
 
     /// Runs `hook`, a `what` hook.
@@ -1431,16 +1594,20 @@ impl Run {
             })
     }
 
-    fn report(&self, name: String, elapsed: Duration, outcome: Result<(), Failure>) {
+    fn report(&self, name: String, elapsed: Duration, outcome: Result<(), Failure>, attempts: u32) {
         let (status, failure) = match outcome {
             Ok(()) => (TestStatus::Passed, None),
-            Err(failure) => (TestStatus::Failed, Some(failure)),
+            Err(failure) => {
+                self.session.failures.fetch_add(1, Ordering::AcqRel);
+                (TestStatus::Failed, Some(failure))
+            }
         };
         let _ = self.session.events.send(Event::Result(TestResult {
             name,
             elapsed,
             status,
             failure,
+            attempts,
         }));
     }
 
@@ -1450,6 +1617,7 @@ impl Run {
             elapsed: Duration::ZERO,
             status,
             failure: None,
+            attempts: 0,
         }));
     }
 }
@@ -1864,5 +2032,44 @@ mod tests {
             dunce::canonicalize(&test_file).unwrap()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_filter_supports_substring_regex_and_multiple_patterns() {
+        let empty = TestFilter::parse::<&str>(&[]).unwrap();
+        assert!(empty.matches("anything"));
+
+        // Plain substring and regex patterns.
+        let sub = TestFilter::parse(&["offline"]).unwrap();
+        assert!(sub.matches("is offline without the network"));
+        assert!(!sub.matches("adds a todo"));
+
+        // Backward-compatible substring with regex metacharacters.
+        let parens = TestFilter::parse(&["foo(bar)"]).unwrap();
+        assert!(parens.matches("test foo(bar) works"));
+
+        let unclosed = TestFilter::parse(&["[draft"]).unwrap();
+        assert!(unclosed.matches("item [draft]"));
+
+        // Regex without slashes.
+        let anchored = TestFilter::parse(&["^Cart › (adds|removes)$"]).unwrap();
+        assert!(anchored.matches("Cart › adds"));
+        assert!(anchored.matches("Cart › removes"));
+        assert!(!anchored.matches("Cart › clears"));
+
+        // Explicit /pattern/flags regex.
+        let ci = TestFilter::parse(&["/offline/i"]).unwrap();
+        assert!(ci.matches("IS OFFLINE"));
+        assert!(!ci.matches("online"));
+
+        // Explicit invalid regex or unknown flag is an error.
+        assert!(TestFilter::parse(&["/[unclosed/"]).is_err());
+        assert!(TestFilter::parse(&["/offline/z"]).is_err());
+
+        // Multiple patterns match any (OR).
+        let multi = TestFilter::parse(&["^adds", "/offline/i"]).unwrap();
+        assert!(multi.matches("adds a todo"));
+        assert!(multi.matches("IS OFFLINE"));
+        assert!(!multi.matches("fails with what is on screen"));
     }
 }

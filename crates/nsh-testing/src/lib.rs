@@ -97,8 +97,8 @@ pub use self::{
         ViewStyle, registry,
     },
     run::{
-        Built, Compile, Entry, Failure, HostOptions, HostTarget, Output, StartHost, TestResult,
-        TestRun, TestStatus, run_file,
+        Built, Compile, Entry, Failure, HostOptions, HostTarget, Output, StartHost, TestFilter,
+        TestResult, TestRun, TestStatus, run_file,
     },
     runner::{PROTOCOL, Reply, RunnerMessage, TestRequest, runner},
 };
