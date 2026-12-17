@@ -2707,6 +2707,10 @@ pub(crate) mod tests {
     }
 
     fn open_test_panel(surface: &Rc<Surface>, id: NodeId) -> HWND {
+        open_panel(surface, id, true)
+    }
+
+    fn open_panel(surface: &Rc<Surface>, id: NodeId, focusable: bool) -> HWND {
         use nsh_core::{
             Command, MountItem,
             desktop::{WindowKind, WindowOptions},
@@ -2716,7 +2720,7 @@ pub(crate) mod tests {
         opts.options.kind = WindowKind::Panel;
         opts.options.attributes = WindowAttributes::for_kind(WindowKind::Panel);
         opts.options.attributes.activate = Some(false);
-        opts.options.attributes.focusable = Some(true);
+        opts.options.attributes.focusable = Some(focusable);
         let mut m = surface.mounter.borrow_mut();
         for item in [
             MountItem::Create {
@@ -2886,6 +2890,47 @@ pub(crate) mod tests {
             close_all(surface);
             // SAFETY: test app host window.
             let _ = unsafe { DestroyWindow(app.hwnd()) };
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn a_press_in_a_window_that_is_not_focusable_leaves_the_keyboard_where_it_is() {
+        use windows::Win32::UI::{
+            Input::KeyboardAndMouse::{GetFocus, SetFocus},
+            WindowsAndMessaging::{SendMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP},
+        };
+
+        // A thread of its own: the keyboard focus is the thread's.
+        std::thread::spawn(|| {
+            let app = crate::app::AppView::new(None, Default::default()).unwrap();
+            let surface = app.surface();
+            // A menu that has the keyboard and its submenu, which must not
+            // take it: a press in the submenu would close the menu.
+            let menu = open_panel(surface, 8, true);
+            first_show(surface, &get(surface, 8).unwrap());
+            let submenu = open_panel(surface, 9, false);
+            first_show(surface, &get(surface, 9).unwrap());
+            // SAFETY: plain calls on this thread's live test windows.
+            let focused = unsafe {
+                let _ = SetFocus(Some(menu));
+                assert_eq!(GetFocus(), menu);
+                let at = LPARAM((5 << 16) | 5);
+                SendMessageW(
+                    submenu,
+                    WM_LBUTTONDOWN,
+                    Some(WPARAM(0x0001)), // MK_LBUTTON
+                    Some(at),
+                );
+                SendMessageW(submenu, WM_LBUTTONUP, Some(WPARAM(0)), Some(at));
+                GetFocus()
+            };
+
+            close_all(surface);
+            // SAFETY: test app host window.
+            let _ = unsafe { DestroyWindow(app.hwnd()) };
+            assert_eq!(focused, menu);
         })
         .join()
         .unwrap();
