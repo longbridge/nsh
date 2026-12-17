@@ -196,7 +196,7 @@ enum Command {
         /// The entry of the app `paths` are part of (set from them).
         #[arg(skip)]
         entry: PathBuf,
-        /// Run only the tests whose name matches this regex or substring
+        /// Run only the tests whose name contains this substring
         /// (repeatable; multiple filters match any; `cargo test`'s too).
         #[arg(long, value_name = "PATTERN")]
         filter: Vec<String>,
