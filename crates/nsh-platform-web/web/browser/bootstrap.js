@@ -2123,7 +2123,17 @@
 			URLSearchParams,
 			domainToASCII: (value) => invoke(902, ["domainToASCII", String(value)]),
 			domainToUnicode: (value) => invoke(902, ["domainToUnicode", String(value)]),
-			fileURLToPath: (value) => String(value).replace(/^(?:file:\/\/)+/, ""),
+			fileURLToPath(value) {
+				const parsed = new URL(String(value));
+				if (parsed.protocol !== "file:") throw new TypeError("The URL must be of scheme file");
+				if (parsed.hostname) throw new TypeError("File URL host must be \"localhost\" or empty on this platform");
+				if (/%2f/i.test(parsed.pathname)) throw new TypeError("File URL path must not include encoded / characters");
+				try {
+					return decodeURIComponent(parsed.pathname);
+				} catch {
+					throw new TypeError("URI malformed");
+				}
+			},
 			pathToFileURL(value) {
 				if (typeof value !== "string") throw new TypeError("path must be a string");
 				const result = new URL("file:///");
