@@ -9,8 +9,11 @@
 
 use std::{
     rc::Rc,
-    sync::atomic::{AtomicU32, Ordering},
-    time::Duration,
+    sync::{
+        Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use gpui::{App, Context, Window, WindowHandle};
@@ -36,12 +39,60 @@ const CLICK: Duration = Duration::from_millis(60);
 const FRAME: Duration = Duration::from_millis(16);
 /// How far one scroll event moves at most, in points.
 const SCROLL_STEP: f32 = 20.0;
+/// How soon a press follows the last one to be its next click: the
+/// platforms' default double-click time, as headless tests count presses.
+/// Not the system's setting: the input layer reads only the count a press
+/// carries, and a test that presses twice double clicks on every machine.
+const CLICK_INTERVAL: Duration = Duration::from_millis(500);
+/// How far a press may land from the last one, along each axis, in points,
+/// and still be its next click, as headless tests count presses.
+const CLICK_DISTANCE: f32 = 5.0;
+
+/// A quick primary press: the window it went to (by root node), where and
+/// when, and its place in a run of clicks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Click {
+    window: NodeId,
+    at: Point<Points>,
+    /// Moved forward by each automatic settle since the press
+    /// ([`Native::did_settle`]).
+    time: Instant,
+    count: u32,
+}
+
+impl Click {
+    /// A quick primary press in `window` at `at` at `time`, after `last`:
+    /// its next click when it lands in the same window within
+    /// [`CLICK_INTERVAL`] and [`CLICK_DISTANCE`] of it (on and on, as GPUI
+    /// counts real presses), else the first of a new run.
+    fn after(last: Option<Click>, window: NodeId, at: Point<Points>, time: Instant) -> Click {
+        let count = match last {
+            Some(last)
+                if last.window == window
+                    && time.saturating_duration_since(last.time) < CLICK_INTERVAL
+                    && (at.x.0 - last.at.x.0).abs() <= CLICK_DISTANCE
+                    && (at.y.0 - last.at.y.0).abs() <= CLICK_DISTANCE =>
+            {
+                last.count + 1
+            }
+            _ => 1,
+        };
+        Click {
+            window,
+            at,
+            time,
+            count,
+        }
+    }
+}
 
 /// The surface the agent acts on, by key (its calls must be `Send`).
 pub(crate) struct GpuiNative {
     key: u64,
     /// The root node of the window pointer input goes to.
     target: AtomicU32,
+    /// The last quick primary press, which the next one may follow.
+    last_click: Mutex<Option<Click>>,
 }
 
 /// The window showing the surface `key`.
@@ -60,11 +111,27 @@ impl GpuiNative {
         GpuiNative {
             key,
             target: AtomicU32::new(ROOT_ID),
+            last_click: Mutex::new(None),
         }
     }
 
     fn target(&self) -> NodeId {
         self.target.load(Ordering::Relaxed)
+    }
+
+    /// The click count of a quick primary press at `at` now, in the window
+    /// pointer input goes to: GPUI's window stamps it on real presses, and
+    /// the input layer tells double and triple clicks by it.
+    fn click_count(&self, at: Point<Points>) -> u32 {
+        let mut last = self.last_click.lock().unwrap_or_else(|e| e.into_inner());
+        let click = Click::after(*last, self.target(), at, Instant::now());
+        *last = Some(click);
+        click.count
+    }
+
+    /// Starts a new run of clicks: the next press is a first click.
+    fn forget_click(&self) {
+        *self.last_click.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// `f` with the surface and the app on the main thread, outside any
@@ -220,10 +287,11 @@ impl GpuiNative {
         self.on_main(move |view, _, _| f(&view.surface().clone()))
     }
 
-    /// A press or release of the mouse's `button` at `at`, or a move to it
-    /// with `button` held when `held`; a press first focuses the window's
-    /// view, as a real one does ([`crate::events`]).
-    fn mouse(&self, kind: PointerKind, at: Point<Points>, button: u8, held: bool) {
+    /// A press or release of the mouse's `button` at `at` that is click
+    /// `clicks` of a run there, or a move to it with `button` held when
+    /// `held`; a press first focuses the window's view, as a real one does
+    /// ([`crate::events`]).
+    fn mouse(&self, kind: PointerKind, at: Point<Points>, button: u8, held: bool, clicks: u32) {
         let (x, y) = (at.x.0, at.y.0);
         let event = move |surface: &Surface| PointerEvent {
             kind,
@@ -235,7 +303,7 @@ impl GpuiNative {
             pen: false,
             time: surface.clock(),
             modifiers: Modifiers::default(),
-            clicks: 1,
+            clicks,
             pressed_button: held.then_some(button),
         };
         let down = kind == PointerKind::Down;
@@ -281,9 +349,17 @@ impl GpuiNative {
     }
 
     fn click(&self, at: Point<Points>, hold: Duration, button: u8) {
-        self.mouse(PointerKind::Down, at, button, false);
+        // Quick primary presses in a row are a double or triple click; a
+        // held one (a long press) or another button starts none.
+        let clicks = if button == 0 && hold <= CLICK {
+            self.click_count(at)
+        } else {
+            self.forget_click();
+            1
+        };
+        self.mouse(PointerKind::Down, at, button, false, clicks);
         std::thread::sleep(hold);
-        self.mouse(PointerKind::Up, at, button, false);
+        self.mouse(PointerKind::Up, at, button, false, clicks);
     }
 }
 
@@ -369,16 +445,18 @@ impl Native for GpuiNative {
         options: nsh_testing::DragOptions,
     ) -> Result<(), String> {
         nsh_testing::agent::refuse_custom_drag("drag", options)?;
-        self.mouse(PointerKind::Move, from, 0, false);
-        self.mouse(PointerKind::Down, from, 0, false);
+        // A drag starts no double click, nor continues one.
+        self.forget_click();
+        self.mouse(PointerKind::Move, from, 0, false, 1);
+        self.mouse(PointerKind::Down, from, 0, false, 1);
         std::thread::sleep(nsh_testing::agent::LANDING);
         let mut last = from;
         for at in nsh_testing::agent::drag_path(from, to) {
             std::thread::sleep(FRAME);
-            self.mouse(PointerKind::Move, at, 0, true);
+            self.mouse(PointerKind::Move, at, 0, true, 1);
             last = at;
         }
-        self.mouse(PointerKind::Up, last, 0, false);
+        self.mouse(PointerKind::Up, last, 0, false, 1);
         Ok(())
     }
 
@@ -461,7 +539,7 @@ impl Native for GpuiNative {
     }
 
     fn hover(&self, at: Point<Points>) -> Result<(), String> {
-        self.mouse(PointerKind::Move, at, 0, false);
+        self.mouse(PointerKind::Move, at, 0, false, 1);
         Ok(())
     }
 
@@ -532,6 +610,16 @@ impl Native for GpuiNative {
             .unwrap_or_else(|| Err("the window is gone".into()))?;
         self.click(point(Points(x), Points(y)), CLICK, 0);
         Ok(())
+    }
+
+    fn did_settle(&self, elapsed: Duration) {
+        // Waiting for the app is the agent's time, not the user's between
+        // two presses: a transition the first press starts does not split
+        // a double click.
+        let mut last = self.last_click.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(last) = last.as_mut() {
+            last.time += elapsed;
+        }
     }
 
     fn animating(&self) -> bool {
@@ -643,4 +731,44 @@ fn mapped_bounds(
         point(Points(x0), Points(y0)),
         Size::new(Points(x1 - x0), Points(y1 - y0)),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const INTERVAL: Duration = CLICK_INTERVAL;
+
+    fn press(last: Option<Click>, window: NodeId, x: f32, time: Instant) -> Click {
+        Click::after(last, window, point(Points(x), Points(10.0)), time)
+    }
+
+    #[test]
+    fn quick_presses_at_one_place_count_on_and_on() {
+        let start = Instant::now();
+        let first = press(None, ROOT_ID, 10.0, start);
+        let second = press(Some(first), ROOT_ID, 10.0, start + INTERVAL / 2);
+        let third = press(
+            Some(second),
+            ROOT_ID,
+            10.0 + CLICK_DISTANCE,
+            start + INTERVAL,
+        );
+        let fourth = press(Some(third), ROOT_ID, 10.0, start + INTERVAL * 3 / 2);
+        // Not back to 1 after a triple click.
+        assert_eq!(
+            [first.count, second.count, third.count, fourth.count],
+            [1, 2, 3, 4]
+        );
+    }
+
+    #[test]
+    fn a_late_far_or_other_window_press_starts_a_new_run() {
+        let start = Instant::now();
+        let first = press(None, ROOT_ID, 10.0, start);
+        assert_eq!(press(Some(first), ROOT_ID, 10.0, start + INTERVAL).count, 1);
+        let far = 10.0 + CLICK_DISTANCE + 1.0;
+        assert_eq!(press(Some(first), ROOT_ID, far, start).count, 1);
+        assert_eq!(press(Some(first), ROOT_ID + 1, 10.0, start).count, 1);
+    }
 }

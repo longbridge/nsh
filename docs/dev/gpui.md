@@ -418,7 +418,10 @@ per-thread counts above.
 The development host takes the steps of `nsh/test` tests (`docs/dev/tooling.md`, "On a real platform"): `agent.rs`
 implements `nsh_testing::agent::Native`. Each call goes to the main thread (`rt::invoke`, then `rt::on_app` for the
 app), finds the window whose `AppView` shows the surface, and acts through the handlers real input goes through
-(`synth.rs`): a press is a mouse down and up at the view's middle (the window's view focused first), a scroll precise
+(`synth.rs`): a press is a mouse down and up at the view's middle (the window's view focused first), carrying the
+click count a real press does: quick presses in a row in one window, each within 500 ms and 5 points of the last
+(the time spent waiting for the app to settle not counted), double and triple click as in headless tests, and a long
+press, another button or a drag starts a new run. A scroll is precise
 touchpad events a frame apart, typing `text_input::char_input`, select all the platform's command key with A, back
 the mouse's back button (it goes back from wherever the focus is), a dialog's answer a click at its button's laid-out
 middle (`system::dialog_point`), a screenshot `synth::frame` as a PNG. A key step (`app.press("mod+k")`,
