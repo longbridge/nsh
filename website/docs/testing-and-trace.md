@@ -537,8 +537,13 @@ frame. These waits share 2 s of real time
 from the start of settling, on top of the usual time. After that, frames go on without waiting for answers.
 What another thread answers (an `nsh/host` call, the app's own
 file I/O, a Rust task's work on a thread) arrives after the step resolves: `waitFor` what it shows.
-An animation that loops
-forever, such as a loading spinner, keeps running in the background while steps and `waitFor` go on, as an infinite
+
+A long finite animation, such as a song's progress bar, can use up the 2 s wait on each step. The animation keeps
+running after the step returns. To check the app during playback in a headless test, open it with a [manual clock](#controlling-time)
+and call `app.clock!.pause()` before starting playback. This holds the whole app's clock. Use `await app.clock!.runFor(ms)`
+to advance it by a chosen interval.
+
+An animation that loops forever, such as a loading spinner, keeps running in the background while steps and `waitFor` go on, as an infinite
 CSS animation does in a browser's tests. A step rejects, failing the test, when nothing matches its selector (the error lists the texts on
 screen), when the app threw an exception meanwhile, and when the app asked for what only a real platform answers.
 
