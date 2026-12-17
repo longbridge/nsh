@@ -501,27 +501,75 @@ pub(super) fn check_checkout(
     rev: Option<&str>,
     built: &str,
 ) -> anyhow::Result<()> {
+    check_checkout_on(checkout, rev, built, env!("NSH_CHANNEL") == "nightly")
+}
+
+/// [`check_checkout`] for a build of this `nsh` on the nightly channel or
+/// not, for tests.
+pub(super) fn check_checkout_on(
+    checkout: &Path,
+    rev: Option<&str>,
+    built: &str,
+    nightly: bool,
+) -> anyhow::Result<()> {
     let rev = rev.map(str::to_owned).or_else(|| checkout_rev(checkout));
     match (rev.as_deref(), built) {
         (Some(rev), built) if built != "unknown" => {
             if rev != built {
+                let pinned = checkout_version(checkout).ok();
                 bail!(
-                    "this app pins nsh at {rev}, but this nsh is built from {built}; \
-                     update the pin to this nsh's revision, or build the pinned revision"
+                    "{}",
+                    pin_mismatch(pinned.as_deref(), Some(rev), Some(built), nightly)
                 );
             }
         }
         _ => {
             let version = checkout_version(checkout)?;
             if version != VERSION {
+                let built = (built != "unknown").then_some(built);
                 bail!(
-                    "this app pins nsh at a checkout of {version}, but this nsh is {VERSION}; \
-                     update the pin to this nsh's revision, or build the pinned revision"
+                    "{}",
+                    pin_mismatch(Some(&version), rev.as_deref(), built, nightly)
                 );
             }
         }
     }
     Ok(())
+}
+
+/// What stops a Git pin this `nsh` cannot honor (#6516): each side's
+/// version, the pinned checkout's (`pinned`, its `[workspace.package]`) and
+/// [`VERSION`], with the short revision that tells two builds of one version
+/// apart, or the pinned revision alone when the checkout has no version;
+/// and the `Cargo.toml` change that points the app at this `nsh`: its
+/// revision when known (a build of a stable version need not be its tag's
+/// commit), else its version's release tag, which the version check takes.
+fn pin_mismatch(
+    pinned: Option<&str>,
+    rev: Option<&str>,
+    built: Option<&str>,
+    nightly: bool,
+) -> String {
+    let short = |rev: &str| rev.get(..7).unwrap_or(rev).to_owned();
+    let app = match (pinned, rev) {
+        (Some(version), Some(rev)) => format!("nsh {version} ({})", short(rev)),
+        (Some(version), None) => format!("nsh {version}"),
+        (None, Some(rev)) => format!("nsh at revision {}", short(rev)),
+        (None, None) => "another nsh".to_owned(),
+    };
+    let channel = if nightly { " nightly" } else { "" };
+    let this = match built {
+        Some(built) => format!("{VERSION}{channel} ({})", short(built)),
+        None => format!("{VERSION}{channel}"),
+    };
+    let pin = match built {
+        Some(built) => format!("rev = \"{built}\""),
+        None => format!("tag = \"v{VERSION}\""),
+    };
+    format!(
+        "this app pins {app}, but this nsh is {this}; to build it with this nsh, \
+         set its nsh Git dependencies in Cargo.toml to `{pin}`, or run it with {app}"
+    )
 }
 
 /// The revision of the Git checkout `dir` (`git rev-parse HEAD`), when it is
