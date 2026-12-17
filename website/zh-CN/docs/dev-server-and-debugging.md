@@ -325,6 +325,8 @@ error Mac Catalyst: uncaught exception: Error: tap boom
 - **某些操作很慢**：用 [`nsh test --trace`](./testing-and-trace.md) 以无界面方式复现，它会打印每一个原生视图操作；
   或者给 TSX 应用加上 `--trace` 运行。
 - **编辑器中出现类型错误**：`nsh run` 和 `nsh dev` 会保持 `.nsh/types` 为最新；参见[项目结构](./project-structure.md)。
+- **网页视图里的页面行为不对**：在 `nsh run` 和 `nsh dev` 中用网页引擎的开发者工具打开它（见[检查页面](./web-view-and-video.md#检查页面)）；
+  打包后的应用，页面不能被检查。
 
 ## 另请参阅
 

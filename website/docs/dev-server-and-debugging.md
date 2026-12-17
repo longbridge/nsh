@@ -373,6 +373,8 @@ with `nsh symbolicate` ([Errors from published packages](./signed-packages.md#er
   native view operation, or run a TSX app with `--trace`.
 - **Type errors in the editor**: `nsh run` and `nsh dev` keep `.nsh/types` up to date; see
   [Project structure](./project-structure.md).
+- **A page in a web view misbehaves**: in `nsh run` and `nsh dev`, open it in the web engine's developer tools
+  ([Inspecting the page](./web-view-and-video.md#inspecting-the-page)); packaged apps' pages cannot be inspected.
 
 ## See also
 
