@@ -2848,28 +2848,28 @@ fn sink(rv: Rv) -> impl IntoElement {
             rv.layout_rev.get();
             let anchor = sink_anchor(&rv);
             let size = rv.viewport.get();
-            let y = anchor.y - rv.scroll_y.get();
-            Point::new(
-                anchor.x.min(size.width - px(1.0)).max(px(0.0)),
-                y.min(size.height - px(1.0)).max(px(0.0)),
-            )
+            let position = Point::new(anchor.x, anchor.y - rv.scroll_y.get());
+            let at = Point::new(
+                position.x.min(size.width - px(1.0)).max(px(0.0)),
+                position.y.min(size.height - px(1.0)).max(px(0.0)),
+            );
+            (at, anchor + (at - position))
         })
     };
-    // Relative to the sink, which moves with the caret and the scroll: a
-    // scroll moves both alike, so it changes neither the rects nor the
-    // value (the platform places them by the sink's frame).
+    // The sink's origin in the content box changes on scroll only when
+    // clamped. While it follows the caret, reuse the selection rects.
+    let sink_origin = computed(move || at.get().1);
     let text_selection_rects = {
         let rv = rv.clone();
         computed(move || {
             rv.sel_rev.get();
             rv.layout_rev.get();
-            let origin = sink_anchor(&rv);
+            let origin = sink_origin.get();
             let rects: Vec<Bounds<Points>> = rv
                 .accessible_selection_rects()
                 .into_iter()
                 .map(|mut b| {
-                    b.origin.x -= origin.x;
-                    b.origin.y -= origin.y;
+                    b.origin -= origin;
                     b
                 })
                 .collect();
@@ -2937,8 +2937,8 @@ fn sink(rv: Rv) -> impl IntoElement {
         .element_ref(&rv.input)
         .focusable(true)
         .absolute()
-        .left(move || Length::from(at.get().x))
-        .top(move || Length::from(at.get().y))
+        .left(move || Length::from(at.get().0.x))
+        .top(move || Length::from(at.get().0.y))
         .w(px(1.0))
         .h(px(SINK_HEIGHT))
         .pointer_events(PointerEvents::None)
