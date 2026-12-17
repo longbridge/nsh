@@ -329,10 +329,12 @@ method) runs with `--foreground` on such a display. On a virtual display nobody 
 runs as in the foreground, with real key events. The code is in `window.rs` ("Running in the background").
 
 `dev.rs` hands the model to the surface on the server's test session (idle sources keep their order, so it comes
-before the first bundle). On a machine without a display, the tests run on a virtual one:
+before the first bundle). `--headless` runs them on a virtual display the CLI starts (`nsh-cli/src/headless.rs`
+`VirtualDisplay`: Xvfb on a display number it picks itself, with a cookie of the run's own, ended with the run), with
+or without a desktop, so a machine without a display needs nothing around the command but Xvfb:
 
 ```sh
-xvfb-run -a ./target/debug/nsh test examples/gallery --target linux
+./target/debug/nsh test examples/gallery --target linux --headless
 echo 'await app.screenshot("a.png"); await app.press("label:Navigation"); await app.screenshot("b.png")' \
   | xvfb-run -a ./target/debug/nsh test examples/gallery/App.tsx --target linux   # steps from stdin
 ```

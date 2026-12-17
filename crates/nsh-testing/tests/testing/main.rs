@@ -372,6 +372,25 @@ fn describe_hooks_skip_only_todo_and_timeouts_behave_as_jest_s() {
     );
 }
 
+#[test]
+fn the_time_a_platform_host_takes_to_start_is_not_the_test_s() {
+    use std::time::Duration;
+
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/slow-host");
+    let run = TestRun {
+        host: Some(std::sync::Arc::new(|_, _| {
+            std::thread::sleep(Duration::from_millis(400));
+            Err("no such device".to_owned())
+        })),
+        ..test_run(None)
+    };
+    let results = run_file(&run, &dir.join("App.test.ts"), &mut |_| {}).unwrap();
+    assert!(results[0].failure.is_none(), "{results:#?}");
+    let hung = results[1].failure.as_ref().unwrap();
+    assert_eq!(hung.message, "the test did not end in 200 ms");
+    assert!(results[1].elapsed < Duration::from_secs(5), "{results:#?}");
+}
+
 fn durations(filter: &str, file: &str, tests: usize) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/durations");
     let run = TestRun {

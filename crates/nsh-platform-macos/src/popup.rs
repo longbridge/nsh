@@ -187,7 +187,7 @@ fn work_area(root: &NshView) -> Option<Bounds<Points>> {
         screen.frame(),
         screen.visibleFrame(),
         screen.safeAreaInsets(),
-        window.level(),
+        nsh_platform_apple::headless::shown_level(window.level()),
     );
     let in_window = window.convertRectFromScreen(area);
     let r = root.ns().convertRect_fromView(in_window, None);
