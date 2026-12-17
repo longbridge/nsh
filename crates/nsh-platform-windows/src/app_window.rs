@@ -2433,6 +2433,22 @@ pub(crate) mod tests {
         get(surface, id).unwrap().scale.set(scale);
     }
 
+    pub(crate) fn paint_test_window(surface: &Rc<Surface>, id: NodeId, size: (u32, u32)) {
+        let win = get(surface, id).expect("test app window");
+        win.show_state.set(ShowState::Opened);
+        win.positioned.set(true);
+        win.pixels.set(size);
+        win.view.state_mut().frame = Bounds::new(
+            nsh_core::Point::new(Points(0.0), Points(0.0)),
+            Size::new(Points(size.0 as f32), Points(size.1 as f32)),
+        );
+        if let Some(chain) = win.swap.borrow().as_ref() {
+            let _ = chain.wait_ready();
+        }
+        win.damage.whole();
+        paint(surface, &win);
+    }
+
     /// F11 toggles the window the key went to, and only it: the main
     /// window while another of the app's is open, that other window, and
     /// in a dialog nothing (the key goes on to the app), not the dialog's
