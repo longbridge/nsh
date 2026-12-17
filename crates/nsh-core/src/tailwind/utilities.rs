@@ -883,6 +883,24 @@ impl Parts {
 
 // --- Values -----------------------------------------------------------------
 
+/// Unquotes a single quoted family name (`'Fira Code'` -> `Fira Code`),
+/// keeping quotes on comma-separated fallback stacks (`'JetBrains Mono',
+/// monospace`), names with commas or escapes (`'ACME, Inc'`, `"A\"B"`),
+/// and quoted CSS generic keywords (`"serif"`).
+fn unquote_single_family(value: &str) -> &str {
+    let bytes = value.as_bytes();
+    if bytes.len() >= 2 && matches!(bytes[0], b'"' | b'\'') && bytes[bytes.len() - 1] == bytes[0] {
+        let quote = bytes[0] as char;
+        let inner = &value[1..value.len() - 1];
+        if !inner.contains([quote, ',', '\\'])
+            && !crate::style::is_css_generic_keyword(inner.trim())
+        {
+            return inner;
+        }
+    }
+    value
+}
+
 /// `[...]` contents with `_` as spaces (`\_` stays an underscore).
 fn arbitrary(v: &str) -> Option<Cow<'_, str>> {
     let inner = v.strip_prefix('[')?.strip_suffix(']')?;
@@ -2533,11 +2551,11 @@ static PREFIXES: &[(&str, Handler)] = &[
         }
         let a = arbitrary(v)?;
         if let Some(family) = arbitrary_hinted(&a, "family-name") {
-            return one(sets(K::FontFamily, family.trim_matches(['"', '\''])));
+            return one(sets(K::FontFamily, unquote_single_family(family)));
         }
         match arbitrary_num(&a) {
             Some(w) => one(setn(K::FontWeight, w)),
-            None => one(sets(K::FontFamily, a.trim_matches(['"', '\'']))),
+            None => one(sets(K::FontFamily, unquote_single_family(&a))),
         }
     }),
     ("text-shadow", |t, v, _| {

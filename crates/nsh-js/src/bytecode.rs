@@ -250,6 +250,21 @@ mod tests {
         assert!(!bytes.is_empty());
     }
 
+    // #6350: the release minifier can name any variable `of`; dividing it
+    // inside parentheses must compile and not leave a pending error that
+    // fails the bundle at an unrelated position.
+    #[test]
+    fn variable_named_of_divides_inside_parentheses() {
+        let source = r#"const of = 4;
+            const half = () => ({ width: of / 2, label: `rounded-[4px]` });
+            for (let i = of / 2; i < of; i++) {}
+            globalThis.result = half().width;"#;
+        let bytes = compile_bytecode(source, false).unwrap();
+        let host = crate::Host::new().unwrap();
+        host.eval_bytecode(&bytes).unwrap();
+        assert!(host.eval_script("check", "globalThis.result === 2").unwrap());
+    }
+
     #[test]
     fn standard_and_native_modules_share_runtime_loader() {
         let host = crate::Host::new().unwrap();

@@ -72,10 +72,10 @@ pub struct ResizablePanelGroupProps {
 /// The events of a [`ResizablePanelGroup`].
 #[derive(Debug, Clone, PartialEq, Event)]
 pub enum ResizablePanelGroupEvent {
-    /// A drag, keyboard step or accessibility action moved a handle.
-    /// Reports every visible panel's size along the axis in layout order
-    /// (left to right, top to bottom). Pass the sizes back to keep the layout
-    /// (when the app makes the group again, saved with its settings).
+    /// A drag, double-click reset, keyboard step or accessibility action moved
+    /// a handle. Reports every visible panel's size along the axis in layout
+    /// order (left to right, top to bottom). Pass the sizes back to keep the
+    /// layout (when the app makes the group again, saved with its settings).
     /// A main-axis resize of the group also ends an active drag and reports
     /// its last applied sizes, so the app retains the user's preference.
     #[args(sizes)]
@@ -107,6 +107,7 @@ pub fn ResizablePanelGroup(
     props: ResizablePanelGroupProps,
     cx: Scope<ResizablePanelGroupEvent>,
 ) -> impl IntoElement {
+    let owner = Owner::current();
     let group = GroupContext::new(props.axis.get_untracked());
     provide_context(group.clone());
     let shows_handles = use_context::<ShowHandles>().is_none_or(|show| show.0);
@@ -124,11 +125,13 @@ pub fn ResizablePanelGroup(
                 return;
             }
             group.edit_untracked(|m| {
-                // Handles are keyed by `(axis, index)` and drag snapshots
-                // belong to the old axis, so drop them when switching axes.
+                // Handles are keyed by `(axis, index)` and drag/reset
+                // snapshots belong to the old axis, so drop them when
+                // switching axes.
                 m.axis = axis;
                 m.drag = None;
                 m.expected = None;
+                m.pending_reset = None;
                 m.sync();
             });
         });
@@ -212,8 +215,23 @@ pub fn ResizablePanelGroup(
                 // The terminal band and desktop key bindings set their own.
                 .when(!terminal && !desktop_keys, |band| band.focusable(false))
                 .on_press(move |press: &PressEvent| {
-                    if press.clicks == 2 && !props.disabled.get_untracked() {
-                        reset.edit(|model| model.reset_at(index));
+                    if press.clicks == 2
+                        && !props.disabled.get_untracked()
+                        && reset.edit(|model| model.reset_at(index))
+                    {
+                        // Wait for this commit's flex layout to update the
+                        // panels' frames, then report the restored sizes.
+                        let finish = reset.clone();
+                        nsh_core::element::after_render(move || {
+                            if finish.tick.try_get().is_some() {
+                                owner.run(|| {
+                                    after_answer(move || {
+                                        let ended = finish.model.borrow_mut().finish_reset();
+                                        report(ended);
+                                    });
+                                });
+                            }
+                        });
                     }
                 })
                 .when(desktop_keys, |band| {
@@ -358,8 +376,8 @@ pub struct ResizablePanelProps {
 /// The events of a [`ResizablePanel`].
 #[derive(Debug, Clone, PartialEq, Event)]
 pub enum ResizablePanelEvent {
-    /// A drag, keyboard step or accessibility action changed this
-    /// panel's size. Pass the new size back as `size` to keep it.
+    /// A drag, double-click reset, keyboard step or accessibility action
+    /// changed this panel's size. Pass the new size back as `size` to keep it.
     #[args(size)]
     Resize(Points),
 }
@@ -628,6 +646,13 @@ impl LayoutSummary {
     }
 }
 
+/// Snapshot captured before a handle double-click reset clears overrides,
+/// compared against the laid-out frames once that reset's layout settles.
+struct PendingReset {
+    before_ids: Vec<u64>,
+    before_sizes: Vec<Points>,
+}
+
 /// The group's panels, the sizes a drag decided and the drag going on.
 ///
 /// The layout is flexbox's: a panel's size is what it wants (its basis),
@@ -644,6 +669,7 @@ struct Model {
     /// The group's frame, once laid out.
     container: Option<Bounds<Points>>,
     drag: Option<DragState>,
+    pending_reset: Option<PendingReset>,
     summary: LayoutSummary,
 }
 
@@ -655,6 +681,7 @@ impl Default for Model {
             expected: None,
             container: None,
             drag: None,
+            pending_reset: None,
             summary: LayoutSummary::default(),
         }
     }
@@ -699,6 +726,7 @@ impl Model {
             entry.dragged = None;
         }
         entry.props = props;
+        self.pending_reset = None;
         self.sync();
         true
     }
@@ -715,6 +743,7 @@ impl Model {
         let ended = self.end_drag_with_handle();
         // The captured offsets and expected sizes belong to the old main-axis extent.
         self.expected = None;
+        self.pending_reset = None;
         ended
     }
 
@@ -789,6 +818,7 @@ impl Model {
         if reordered || self.summary.visible != previous {
             self.expected = None;
             self.drag = None;
+            self.pending_reset = None;
         }
     }
 
@@ -905,15 +935,62 @@ impl Model {
 
     /// Forget the two neighboring panels' overrides. Flex lays them out
     /// from their declared sizes, including the case where both share space.
-    fn reset_at(&mut self, ix: usize) {
-        let Some([before, after]) = self.entries[..self.summary.visible].get_mut(ix..=ix + 1)
-        else {
-            return;
+    /// Returns whether a deferred post-layout resize report was armed.
+    fn reset_at(&mut self, ix: usize) -> bool {
+        let Some([before, after]) = self.visible().get(ix..=ix + 1) else {
+            return false;
+        };
+        if before.dragged.is_none() && after.dragged.is_none() {
+            return false;
+        }
+        let armed = if self.pending_reset.is_none()
+            && let Some(before_sizes) = self.current_sizes()
+        {
+            let before_ids = self.visible().iter().map(|e| e.id).collect();
+            self.pending_reset = Some(PendingReset {
+                before_ids,
+                before_sizes,
+            });
+            true
+        } else {
+            false
+        };
+        let [before, after] = &mut self.entries[ix..=ix + 1] else {
+            unreachable!();
         };
         before.dragged = None;
         after.dragged = None;
         self.expected = None;
         self.refresh_layout_summary();
+        armed
+    }
+
+    /// Completes a double-click reset once the reset's layout pass has updated
+    /// the panels' frames: every visible panel's size, and each panel whose
+    /// size changed with its new one; nothing when no panel changed size.
+    fn finish_reset(&mut self) -> Option<Report> {
+        let pending = self.pending_reset.take()?;
+        if self.drag.is_some() {
+            return None;
+        }
+        let visible = self.visible();
+        if visible.len() != pending.before_ids.len()
+            || visible
+                .iter()
+                .zip(&pending.before_ids)
+                .any(|(entry, &id)| entry.id != id)
+        {
+            return None;
+        }
+        let sizes = self.current_sizes()?;
+        let changed = visible
+            .iter()
+            .zip(&sizes)
+            .zip(&pending.before_sizes)
+            .filter(|((_, now), before)| now != before)
+            .map(|((entry, &now), _)| (entry.emit.clone(), now))
+            .collect::<Vec<_>>();
+        (!changed.is_empty()).then_some((sizes, changed))
     }
 
     /// The handle after panel `ix` moved by `by` at once, as a whole drag
@@ -926,6 +1003,7 @@ impl Model {
 
     /// A drag of the handle after panel `ix` begins, from the sizes now.
     fn start_drag(&mut self, ix: usize, handle: Option<Signal<ResizeHandleState>>) {
+        self.pending_reset = None;
         if ix + 1 >= self.summary.visible {
             return;
         }
@@ -1529,12 +1607,68 @@ mod tests {
         assert_eq!(m.flex(0).grow, 300.0);
 
         // `reset_at`, `unregister`, and `register` keep `all_sized` in sync.
-        m.reset_at(1);
+        assert!(m.reset_at(1));
         assert_eq!(m.flex(0).grow, 0.0);
         m.unregister(1);
         m.unregister(2);
         assert_eq!(m.flex(0).grow, 300.0);
         add(&mut m, 3, None, 100.0, None);
         assert_eq!(m.flex(0).grow, 0.0);
+    }
+
+    #[test]
+    fn reset_at_arms_and_reports_only_changed_panels_after_layout() {
+        let mut m = model();
+        // No dragged override: reset does nothing and arms no report.
+        assert!(!m.reset_at(0));
+        assert!(m.finish_reset().is_none());
+
+        // Drag panel 0 from 200 to 260, lay out, then reset.
+        m.step(0, px(60.0)).expect("step resized");
+        set_frames(&mut m, &[(0, 0.0, 260.0), (1, 260.0, 340.0)]);
+        assert!(m.reset_at(0));
+        assert_eq!(m.entry(0).unwrap().dragged, None);
+
+        // If layout somehow kept the same frames, finish_reset reports nothing.
+        assert!(m.finish_reset().is_none());
+
+        // Drag again, lay out, reset, and apply the restored frames.
+        m.step(0, px(60.0)).expect("step resized");
+        set_frames(&mut m, &[(0, 0.0, 260.0), (1, 260.0, 340.0)]);
+        assert!(m.reset_at(0));
+        set_frames(&mut m, &[(0, 0.0, 200.0), (1, 200.0, 400.0)]);
+        let (sizes, changed) = m.finish_reset().expect("reset changed both panels");
+        assert_eq!(sizes, [px(200.0), px(400.0)]);
+        assert_eq!(changed.len(), 2);
+        assert!(m.finish_reset().is_none());
+    }
+
+    #[test]
+    fn pending_reset_is_cleared_by_superseded_interactions() {
+        // Container main-axis resize cancels a pending reset.
+        let mut m = model();
+        m.step(0, px(50.0)).expect("step resized");
+        set_frames(&mut m, &[(0, 0.0, 250.0), (1, 250.0, 350.0)]);
+        assert!(m.reset_at(0));
+        let _ = m.set_container(rect(0.0, 0.0, 700.0, 100.0));
+        set_frames(&mut m, &[(0, 0.0, 200.0), (1, 200.0, 500.0)]);
+        assert!(m.finish_reset().is_none());
+
+        // Starting a drag cancels a pending reset.
+        let mut m = model();
+        m.step(0, px(50.0)).expect("step resized");
+        set_frames(&mut m, &[(0, 0.0, 250.0), (1, 250.0, 350.0)]);
+        assert!(m.reset_at(0));
+        m.start_drag(0, None);
+        assert!(m.finish_reset().is_none());
+
+        // App prop update cancels a pending reset.
+        let mut m = model();
+        m.step(0, px(50.0)).expect("step resized");
+        set_frames(&mut m, &[(0, 0.0, 250.0), (1, 250.0, 350.0)]);
+        assert!(m.reset_at(0));
+        m.set_props(0, panel(Some(220.0), 200.0, Some(400.0), true));
+        set_frames(&mut m, &[(0, 0.0, 220.0), (1, 220.0, 380.0)]);
+        assert!(m.finish_reset().is_none());
     }
 }

@@ -358,7 +358,12 @@ the parts of components it makes by type register before it starts, and a compon
 (`ComponentElement::by_name`) loads with its part when first made, like a part of `nsh/base`; the generated library
 tells the runtime which component each such part registers (`ui_set_parts_on_demand`). A set whose only component
 in a part of its own is the root, always made by type, registers whole, and only a runtime with a part to load on
-demand is built with `nsh-platform-web`'s `rust-app-parts`, so the others link none of that path. This is the Rust
+demand is built with `nsh-platform-web`'s `rust-app-parts`, so the others link none of that path. A TSX entry
+whose Rust code makes a component of the app's own sets only by name (a Rust shell picking its pages) gets the same
+boundary: the TSX runtime's library exports `nsh_feature_app_parts` (the table, and the requester, feature
+`app-parts`), and `nsh package` splits off, of the parts the JS imports leave out, those whose component the code it
+links makes by name (`web::tsx_app_parts`, `prune::unused_app_parts`), keeping that gate in the main module only
+then; `nsh/base`'s parts still follow the imports. This is the Rust
 counterpart of a TSX app's `import()`: the boundary is a component of the app's set, so a screen's own code moves with
 the components it makes by type. A component made by name reads the same context and takes the same Rust props as
 one made by type, also when its part loads after its element was built. A part whose download failed is loaded again
@@ -664,7 +669,8 @@ on the native backends, which draw inside a view's bounds (a CSS border-box is n
 children still show. Native animation items stay in Rust (`src/animation.rs`); bound properties are applied after each
 batch and each `requestAnimationFrame` tick (or a frame a deadline runs without one: "Animation" below).
 
-Shader views (`["sh", id, layer]`) draw with one WebGL 2 context (`docs/dev/shaders.md`, "The web"); effects and
+Shader views (`["sh", id, layer]`) draw with one WebGL 2 context (`docs/dev/shaders.md`, "The web").
+When only constants change, `["sh", id, word, bits, ...]` patches their 32-bit words in place. Effects and
 transitions (`["sht"]`, `["shi"]`, `["shn"]`) take pictures of the DOM with a 2D canvas (`paintTree`), and pages and
 dialogs come and go through their shaders on an overlay (`shaderNav`): `docs/dev/shaders.md`, "On the web".
 

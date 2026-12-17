@@ -13,9 +13,9 @@
 //! largest); a `<text>` with different radii is masked.
 
 use nsh_core::{
-    BorderStyle, Borders, Color, CornerRadii, ImageRendering, ObjectPosition, ResizeMode,
-    ViewStyle,
-    geometry::{px, size},
+    BorderStyle, Borders, Color, CornerRadii, ImageRendering, ObjectPosition, Points, ResizeMode,
+    SharedResize, ViewStyle,
+    geometry::{Point, px, size},
 };
 use nsh_platform_apple::border_parts::parts_path;
 use objc2::{
@@ -26,8 +26,8 @@ use objc2_core_graphics::{CGColor, CGImage, CGMutablePath};
 use objc2_foundation::{NSArray, NSNumber, NSString, ns_string};
 use objc2_quartz_core::{
     CABasicAnimation, CACornerMask, CALayer, CAMediaTiming, CAShapeLayer, CATransaction,
-    kCACornerCurveCircular, kCACornerCurveContinuous, kCAFillRuleEvenOdd, kCAFilterLinear,
-    kCAFilterNearest, kCAGravityResize, kCALineCapRound,
+    CATransform3D, kCACornerCurveCircular, kCACornerCurveContinuous, kCAFillRuleEvenOdd,
+    kCAFilterLinear, kCAFilterNearest, kCAGravityResize, kCALineCapRound,
 };
 use objc2_ui_kit::{UIBezierPath, UIColor, UIImage, UIView, UIViewAutoresizing};
 
@@ -92,6 +92,14 @@ pub(crate) struct Decor {
     sized: bool,
     /// Layered shadows, gradients, outline, backdrop blur.
     visual: crate::visual::Visual,
+    /// A shared element's move runs (`MountItem::FrameContent`): the
+    /// children clip to the moving bounds whatever the view's `overflow`,
+    /// and to be scaled they sit in [`Decor::content`]
+    /// ([`Decor::scale_content`]).
+    follow: Option<SharedResize>,
+    /// The last of the moves [`Decor::follow`] went with, so the end of an
+    /// earlier one ([`Decor::follow_ended`]) leaves a later one running.
+    follows: u64,
 }
 
 impl Decor {
@@ -376,6 +384,75 @@ impl Decor {
         });
     }
 
+    /// A shared element's move (`run`, a number of its own) starts
+    /// (`Some`) or ends: the next shaping ([`Decor::apply`]) clips the
+    /// children, and holds them in the content view to scale them, or goes
+    /// back to the view's own `overflow`.
+    pub(crate) fn follow(&mut self, resize: Option<SharedResize>, run: u64) {
+        self.follow = resize;
+        self.follows = run;
+    }
+
+    /// The move `run` ended: true (and it no longer follows) unless a later
+    /// frame already took over ([`Decor::follow`]).
+    pub(crate) fn follow_ended(&mut self, run: u64) -> bool {
+        let ended = self.follow.is_some() && self.follows == run;
+        if ended {
+            self.follow = None;
+        }
+        ended
+    }
+
+    /// Whether a shared element's move is running ([`Decor::follow`]).
+    pub(crate) fn following(&self) -> bool {
+        self.follow.is_some()
+    }
+
+    /// Scales the children of a shared element's move from `from` to `to`
+    /// (their scale and where their top left corner goes) on the timing of
+    /// the view's own frame animation, which keeps the scale in step with
+    /// the bounds. Both ends are linear in the bounds' size, as is what
+    /// that animation interpolates. Nothing unless they are held in the
+    /// content view ([`Decor::follow`]).
+    pub(crate) fn scale_content(
+        &self,
+        view: &UIView,
+        from: Option<(f32, Point<Points>)>,
+        to: Option<(f32, Point<Points>)>,
+    ) {
+        let Some(content) = &self.content else { return };
+        let layer = content.layer();
+        if from == to {
+            quiet(|| layer.setSublayerTransform(content_transform(to)));
+            return;
+        }
+        let key = ns_string!("sublayerTransform");
+        let timing = frame_animation(&view.layer());
+        let from = quiet(|| {
+            layer.setSublayerTransform(content_transform(from));
+            crate::interaction::value(&layer, key)
+        });
+        quiet(|| layer.setSublayerTransform(content_transform(to)));
+        let (Some(timing), Some(from), Some(to)) =
+            (timing, from, crate::interaction::value(&layer, key))
+        else {
+            return;
+        };
+        // SAFETY: CAAnimation conforms to NSCopying; the copy is ours.
+        let a: Retained<CABasicAnimation> = unsafe { msg_send![&*timing, copy] };
+        a.setKeyPath(Some(key));
+        // SAFETY: values of the property this animation drives; no
+        // delegate (UIKit's own is told when the view's animation ends).
+        unsafe {
+            a.setFromValue(Some(&from));
+            a.setToValue(Some(&to));
+            a.setDelegate(None);
+        }
+        a.setAdditive(false);
+        a.setRemovedOnCompletion(true);
+        layer.addAnimation_forKey(&a, Some(key));
+    }
+
     /// Shapes `view` after `style` at its current size. `background` is the
     /// current (possibly animated) background.
     pub(crate) fn apply(
@@ -526,6 +603,17 @@ impl Decor {
         mtm: MainThreadMarker,
     ) {
         let layer = view.layer();
+        // A shared element's move clips its children to its moving bounds.
+        let clipped;
+        let style = match self.follow {
+            Some(_) if !style.overflow_hidden => {
+                let mut s = style.clone();
+                s.overflow_hidden = true;
+                clipped = s;
+                &clipped
+            }
+            _ => style,
+        };
         // Interactive glass holds the children and the paint behind them;
         // it clips them to its shape, so the view itself does not clip (a
         // press swells the glass past the view's bounds).
@@ -564,10 +652,13 @@ impl Decor {
         let outside = crate::visual::draws_outside(style);
         // A clip path's mask takes the view's own layer, so the children
         // clip in the content view.
+        // So does the scale of a shared element's move: the view's own
+        // sublayers (its paint) stay unscaled.
+        let scaling = self.follow == Some(SharedResize::Scale);
         let content = kind == Kind::View
             && !glass
             && style.overflow_hidden
-            && (outside || style.clip_path().is_some());
+            && (outside || style.clip_path().is_some() || scaling);
 
         // Text draws into the layer's own contents, below every sublayer: it
         // cannot have a fill layer, so its odd corners clip it instead.
@@ -852,6 +943,9 @@ impl Decor {
         match (wanted, &self.content) {
             (true, None) => {
                 let content = UIView::new(mtm);
+                // Its sublayer transform ([`Decor::scale_content`]) is then
+                // about its top left corner, which stays put as it resizes.
+                content.layer().setAnchorPoint(CGPoint::ZERO);
                 let children = view.subviews();
                 view.addSubview(&content);
                 // The backdrop blur is the view's own, below its background:
@@ -979,6 +1073,31 @@ fn frame_animation(layer: &CALayer) -> Option<Retained<CABasicAnimation>> {
         let a = unsafe { layer.animationForKey(key) }?;
         a.downcast::<CABasicAnimation>().ok()
     })
+}
+
+/// `p ↦ k·p + at`, a scale of the children of a shared element's move
+/// ([`Decor::scale_content`]); the identity for `None`.
+fn content_transform(scale: Option<(f32, Point<Points>)>) -> CATransform3D {
+    let (k, x, y) = scale.map_or((1.0, 0.0, 0.0), |(k, at)| (k, at.x.0, at.y.0));
+    let (k, x, y) = (k as CGFloat, x as CGFloat, y as CGFloat);
+    CATransform3D {
+        m11: k,
+        m12: 0.0,
+        m13: 0.0,
+        m14: 0.0,
+        m21: 0.0,
+        m22: k,
+        m23: 0.0,
+        m24: 0.0,
+        m31: 0.0,
+        m32: 0.0,
+        m33: 1.0,
+        m34: 0.0,
+        m41: x,
+        m42: y,
+        m43: 0.0,
+        m44: 1.0,
+    }
 }
 
 /// Runs `f` without Core Animation's implicit animations (standalone

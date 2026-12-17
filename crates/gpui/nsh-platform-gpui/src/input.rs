@@ -2032,7 +2032,8 @@ fn pick_in(view: &NshView, x: f32, y: f32, items: bool) -> Option<Hit> {
         kids.iter().rev().find_map(|child| {
             let (cx, cy) = {
                 let c = child.state();
-                if c.transform().is_none() && s.child_scale() == 1.0 {
+                if c.transform().is_none() && s.child_scale() == 1.0 && s.content_scale().is_none()
+                {
                     let (ox, oy) = s.child_origin(c.frame, c.shift);
                     (x - ox, y - oy)
                 } else {
@@ -2248,12 +2249,38 @@ fn down(
         input.js_block.set(false);
     }
     let views = chain(&hit.view);
-    if !native
-        && let Some(target) = views
+    if !native {
+        // A press outside the focused field ends its editing, as on macOS,
+        // Linux, Windows and the web: a button, a row or blank space takes
+        // the keys from it, so the app's keymap (`when: "notEditing"`)
+        // hears them again. A press that starts a text selection keeps the
+        // field (Cmd/Ctrl + C copies around a chat's composer), and so does
+        // one inside the field or in a `focusable={false}` view (a
+        // completion list, a format toolbar, a field's clear button).
+        // Touch keeps the field as it did: a finger never selects text, and
+        // a tap or pan over the text around a composer leaves it editing.
+        let leaves_field = !touch
+            && !selects
+            && !views.iter().any(|view| {
+                let state = view.state();
+                state.kind == ViewKind::Input || state.props.focusable == Some(false)
+            });
+        // The field of the window pressed in: one in another of the app's
+        // windows keeps editing, as each window keeps its own on macOS.
+        if leaves_field
+            && crate::text_input::focused(surface).is_some_and(|field| {
+                crate::window::root_of(surface, &field)
+                    == crate::window::root_of(surface, &hit.view)
+            })
+        {
+            crate::text_input::blur_all(surface);
+        }
+        if let Some(target) = views
             .iter()
             .find(|view| view.state().props.focusable == Some(true))
-    {
-        crate::key_focus::focus(surface, target);
+        {
+            crate::key_focus::focus(surface, target);
+        }
     }
     // The gate follows the first pointer only, as on the other platforms.
     let first = input.pointers.borrow().is_empty();
@@ -4484,6 +4511,42 @@ mod tests {
         let inner = view(&field, 8, ViewKind::Text, rect(0.0, 0.0, 50.0, 30.0));
         blur_field_for_selection(&surface, &inner);
         assert!(focused_is(&surface, &field));
+        crate::text_input::surface_stopped(surface.key());
+    }
+
+    /// A press on a button, or on blank space, ends the focused field's
+    /// editing as on the other desktops (#6513); one in a
+    /// `focusable={false}` view (a toolbar over the field) keeps it.
+    #[test]
+    fn a_press_outside_the_field_ends_its_editing() {
+        let (surface, field, _) = field_and_text(false);
+        let button = view(
+            &surface.root,
+            8,
+            ViewKind::View,
+            rect(0.0, 200.0, 100.0, 30.0),
+        );
+        button.state_mut().events.set(EventKind::Press, true);
+        let toolbar = view(
+            &surface.root,
+            10,
+            ViewKind::View,
+            rect(0.0, 250.0, 100.0, 30.0),
+        );
+        toolbar.state_mut().props.focusable = Some(false);
+        let tool = view(&toolbar, 12, ViewKind::View, rect(0.0, 0.0, 30.0, 30.0));
+        tool.state_mut().events.set(EventKind::Press, true);
+
+        press_and_drag(&surface, Key::Mouse, 210.0, 1, false);
+        assert!(!focused_is(&surface, &field), "a button took the keys");
+
+        crate::text_input::focus_for_test(&surface, &field);
+        press_and_drag(&surface, Key::Mouse, 350.0, 1, false);
+        assert!(!focused_is(&surface, &field), "blank space took the keys");
+
+        crate::text_input::focus_for_test(&surface, &field);
+        press_and_drag(&surface, Key::Mouse, 260.0, 1, false);
+        assert!(focused_is(&surface, &field), "a focusable={{false}} view");
         crate::text_input::surface_stopped(surface.key());
     }
 

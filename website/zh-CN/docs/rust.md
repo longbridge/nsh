@@ -191,36 +191,29 @@ let thumbnails = nsh_core::cache_dir().map(|dir| dir.join("thumbnails"));
 ```
 
 在桌面平台上，Rust 代码可以显示系统的文件对话框，并把本地路径交给系统处理，
-每个结果都在任务中等待：`pick_paths` 接受 `OpenDialog`
-（`OpenDialog::files()`、`::folders()` 或 `::files_and_folders()`），`pick_save_path`
-接受 `SaveDialog`，`open_path`（用文件的默认应用打开）、`reveal_path`
+每个结果都在任务中等待：`file_dialog()` 支持
+`.open_file()`、`.open_files()`、`.open_folder()`、`.open_folders()` 和
+`.save_file()`，配合 `open_path`（用文件的默认应用打开）、`reveal_path`
 （在访达、文件资源管理器或文件管理器中选中该项）和 `move_to_trash`
-（macOS 告知时返回该项移到的位置）。用户取消时对话框返回 `Ok(None)`，
-无法显示时返回错误（Linux 上没有文件选择 portal 时，以及 iOS、Android 和 Web 上；
-在这些平台上 `open_path`、`reveal_path` 和 `move_to_trash` 也返回错误）。
-请求失败时一律返回错误，不返回 `false`。
+（macOS 告知时返回该项移到的位置）。用户取消时单选对话框返回 `Ok(None)`、
+多选对话框返回 `Ok(vec![])`，无法显示时返回错误（Linux 上没有文件选择 portal 时，
+以及没有文件对话框的平台上）。请求失败时一律返回错误，不返回 `false`。
 
 ```rust
-use nsh_core::{
-    file_dialog::{FileFilter, OpenDialog},
-    prelude::*,
-};
+use nsh_core::prelude::*;
 
 fn open_notes() {
-    let picked = pick_paths(
-        OpenDialog::files()
-            .multiple(true)
-            .filter(FileFilter::new("Markdown", ["md", "markdown"]))
-            .button_label("打开"),
-    );
+    let picked = file_dialog()
+        .filter(FileFilter::new("Markdown", ["md", "markdown"]))
+        .button_label("打开")
+        .open_files();
     spawn(async move {
         match picked.await {
-            Ok(Some(paths)) => {
+            Ok(paths) => {
                 for path in paths {
                     let _ = reveal_path(path).await;
                 }
             }
-            Ok(None) => {} // 用户取消。
             Err(error) => log::warn!("no file dialog: {error}"),
         }
     });
@@ -578,7 +571,7 @@ fn the_module_formats_money() {
 - 你的主题叠加在默认主题之上，只需列出要修改的部分。`light` 设置而 `dark` 省略的值在两种外观中都使用。
 - 值按 CSS 的写法书写。颜色可以是任意 CSS 颜色（`#7c3aed`、`rgb(…)`、`hsl(…)`、`oklch(…)`、`white`）、
   `color-mix(in oklab, var(--primary) 80%, white)`，或同一外观的另一个令牌 `var(--primary)`（可带后备值：`var(--brand, #7c3aed)`）。
-  数值和长度使用 `rem`（16 点）、`px`（点）、纯数字、`var(--radius)`（可带后备值：`var(--radius-sm, 4px)`），或使用 `+`、`-`、`*`、`/` 和比较函数 `min()`、`max()`、`clamp()` 的 `calc()`（例如 `calc(var(--radius) - 4px)`，或减到零为止的 `max(var(--radius) - 8px, 0px)`）。`font-*` 名称是字体，`font-weight-*` 除外：它和 Tailwind 4 一样是数值（`"font-weight-medium": "500"`）。字体是字体族列表：使用其中第一个非通用的字体族，第一个是通用字体族（`system-ui`、`sans-serif`）时使用系统字体。
+  数值和长度使用 `rem`（16 点）、`px`（点）、纯数字、`var(--radius)`（可带后备值：`var(--radius-sm, 4px)`），或使用 `+`、`-`、`*`、`/` 和比较函数 `min()`、`max()`、`clamp()` 的 `calc()`（例如 `calc(var(--radius) - 4px)`，或减到零为止的 `max(var(--radius) - 8px, 0px)`）。`font-*` 名称是字体，`font-weight-*` 除外：它和 Tailwind 4 一样是数值（`"font-weight-medium": "500"`）。字体是 CSS 字体族回退列表：与 `fontFamily` 一样保留完整列表，只包含通用无衬线/衬线字体族（`system-ui`、`sans-serif`、`serif`）时使用系统字体。
 - **应用自己的令牌。** 其他任何名称都是应用的令牌，就像 Tailwind `@theme` 中的变量：上例的 `"up"` 在 Rust 中是 `theme().color("up")`，
   在类名中是 `bg-up` / `text-up/70`，在 TSX 中是 `token("up")`（[主题 token](./tailwind.md#主题-token)）。数值如 `"radius-card": "14px"`
   是 `theme().number("radius-card")` 和 `rounded-(--radius-card)`。

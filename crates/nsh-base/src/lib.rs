@@ -283,7 +283,9 @@ pub use crate::{
         toolbar_group, toolbar_separator,
     },
     tooltip::{Tooltip, TooltipElement, TooltipEvent, TooltipProps, tooltip},
-    tree::{Tree, TreeApi, TreeElement, TreeEntry, TreeEvent, TreeItem, TreeProps, tree},
+    tree::{
+        Tree, TreeApi, TreeElement, TreeEntry, TreeEvent, TreeItem, TreeItemPress, TreeProps, tree,
+    },
 };
 #[cfg(feature = "editor")]
 pub use crate::{
@@ -292,7 +294,7 @@ pub use crate::{
         DiffHunkBounds, DiffIndicators, DiffInline, DiffLayout, DiffLine, DiffLineRange,
         DiffRevealOptions, DiffSeparator, DiffSide, DiffStats, DiffStatsOptions, DiffView,
         DiffViewApi, DiffViewClasses, DiffViewElement, DiffViewEvent, DiffViewPart, DiffViewProps,
-        DiffViewStyles, diff_view,
+        DiffViewStyles, DiffVisibleLines, DiffVisibleRange, diff_view,
     },
     editor::{
         Editor, EditorApi, EditorBlock, EditorBlockPlacement, EditorBounds, EditorClasses,

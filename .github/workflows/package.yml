@@ -76,7 +76,7 @@ jobs:
       - uses: actions/checkout@v6
 
       - name: Install clang, GTK 4, WebKitGTK and GStreamer
-        run: sudo apt-get update && sudo apt-get install -y clang libclang-dev libgtk-4-dev libwebkitgtk-6.0-dev
+        run: (grep -rls packages.microsoft.com /etc/apt/sources.list.d || true) | xargs -r sudo rm -f && sudo apt-get update && sudo apt-get install -y clang libclang-dev libgtk-4-dev libwebkitgtk-6.0-dev
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable

@@ -15,6 +15,10 @@
 //!   active app and its window shows without taking the keyboard from the
 //!   app the user works in (`nsh test --target gpui` passes it; the test
 //!   agent's input goes to the window directly).
+//! - `--headless` keeps the app off the screen: its windows are drawn and
+//!   answer input as shown ones do, with `--background`'s effects (`nsh test
+//!   --target gpui --headless` passes it, but on Linux, where it starts the host on a virtual
+//!   display).
 //! - `--display <n>` centers the windows on display `n`: 1 is the primary
 //!   display (on macOS the one with the menu bar), 2 the next, and so on;
 //!   the primary one when there is no such display. `--display secondary`
@@ -76,6 +80,7 @@ pub fn main() -> std::process::ExitCode {
             }
             "--fps" => options.fps = true,
             "--background" => options.background = true,
+            "--headless" => options.headless = true,
             // A test's windows keep off the screen in use, at the size the
             // test asks for.
             "--display" => match args.next().as_deref() {

@@ -532,6 +532,12 @@ pub(crate) struct Rv {
     /// what the core reveals in the editor's scroll view and the scroll
     /// views around it (`Rv::scroll_into_view`).
     pub(crate) reveal_target: ElementRef,
+    /// Where `reveal_target` stands: the rect the last selection reveal
+    /// brought into view. Set by the reveal itself, not derived from the
+    /// layout: an edit renders the changed block anew before its text is
+    /// measured, and a box read from the geometry then would stand at the
+    /// content's origin when the core reveals it.
+    pub(crate) reveal_rect: Signal<Bounds<Points>>,
     pub(crate) scroll_y: Signal<Points>,
     /// `scroll_y` outside the reactive graph, for the page queries JS
     /// asks (`pageCoordsAtPos`, `posAtPageCoords`).
@@ -654,6 +660,7 @@ impl Rv {
             scroll: element_ref(),
             content: element_ref(),
             reveal_target: element_ref(),
+            reveal_rect: signal(Bounds::default()),
             scroll_y: signal(px(0.0)),
             scrolled: Rc::default(),
             viewport: signal(Size::default()),
@@ -4455,7 +4462,9 @@ impl Rv {
         // An editor without a height scrolls nothing of its own, and the
         // scroll views around it can clip the caret too. Reveal the same
         // box in them as well, nearest edge first and without animation,
-        // as the scroll above.
+        // as the scroll above. The box moves there in this commit, before
+        // the core turns the reveal into scrolls.
+        self.reveal_rect.set(caret);
         self.reveal_target.reveal(
             RevealOptions::default()
                 .vertical(ScrollAlignment::Nearest)

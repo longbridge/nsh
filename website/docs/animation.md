@@ -946,11 +946,11 @@ view()
     .shared_transition(Some(LayoutTransition::spring(Spring::from_stiffness(380.0))))
 ```
 
-While it moves, the view draws above the views around it, then goes back to its place in the stacking order when the move settles. A scroll view it is in, or a parent with `overflow: hidden`, still clips it.
+While it moves, the view draws above the views around it, then goes back to its place in the stacking order when the move settles. When two moves start in the same update and cross each other, as a photo going back into its row while another opens, the one that ends larger draws in front. A scroll view it is in, or a parent with `overflow: hidden`, still clips it.
 
 Pairs form only between views that show: a source that a list recycled or a scroll view scrolled out does not pair, and the new view appears in place. Views pair within a `Dialog` or an overlay, but not across one: the core does not know where the platform puts it, so a view in a `Dialog` does not pair with one outside it. With reduced motion the new view is placed at once. Views without a key cost nothing.
 
-When the two ends differ in content, a card opening into its detail, key them with `sharedBounds` instead. The bounds move the same way, with `sharedTransition`, while the content crossfades: the new view fades in and its corners go from the old view's radius to its own, and the old view fades out as its frame moves onto the new bounds (its content keeps its own layout). The old view shows from the first frame where it was, above the views around it, even when it goes with a parent that is removed, so one of the two ends always shows.
+When the two ends differ in content, a card opening into its detail, key them with `sharedBounds` instead. The bounds move the same way, with `sharedTransition`, while the content crossfades: the new view fades in and its corners go from the old view's radius to its own, and the old view fades out as its frame moves onto the new bounds (its content follows as `sharedResize` says, below). The old view shows from the first frame where it was, above the views around it, even when it goes with a parent that is removed, so one of the two ends always shows.
 
 ```tsx tabs
 <View sharedBounds={`card-${id}`} sharedTransition={spring} style={{ borderRadius: 18 }} onPress={() => open.set(id)} />;
@@ -962,10 +962,69 @@ When the two ends differ in content, a card opening into its detail, key them wi
 view().shared_bounds(Some(format!("card-{id}").into()))
 ```
 
-Pairs form within one update, so a view on a page pushed onto a `NavStack` does not pair with the one on the page below, which stays. On iOS 18 and later, give the pushed `NavPage` `ios={{ zoomTransition: key }}` (`.ios_zoom_transition(..)`) to zoom it in from that view with UIKit's own transition, and back into it with the swipe back.
+A plain `sharedElement` moves its corners too: from the radius of the view it came from to its own.
+
+`sharedResize` sets how the content of a moving view follows the frame, on `sharedElement` and `sharedBounds` views and on the views of a `NavPage` with `animation="shared"`:
+
+- `"layout"` (the default): the content is laid out at both ends, and every view in it moves from where it is at one end to where it is at the other, with the frame and on the same curve. A photo that fills its view keeps filling it at every step, as its `objectFit` says, and a label stays at its corner. Text keeps the size it has at the end it moves to, so its lines never break anew mid-move, and slides from where the other end puts it, held by the edge its `textAlign` holds. A `ScrollView` in it moves as a whole: what it scrolls keeps its layout. Content that cannot fit an end (smaller than its minimum sizes) shows as the view's `overflow` says.
+- `"clip"`: the content keeps the layout of the end it moves to and is clipped to the moving frame, whatever the view's `overflow`. The view's own `overflow` comes back when the move ends.
+- `"scale"`: the content keeps that layout and is scaled with the frame, filling its width and centered vertically, so a thumbnail grows into its large view as one picture. The view's background, border and corners are not scaled: they follow the frame as it moves.
+
+```tsx tabs
+<View sharedElement={`photo-${id}`} sharedResize="scale" style={{ borderRadius: 12 }}>
+  <Image source={photo} style={{ width: "100%", aspectRatio: 4 / 3 }} />
+  <Text>{caption}</Text>
+</View>
+```
+
+```rust tabs
+use nsh_core::SharedResize;
+
+view()
+    .shared_element(Some(format!("photo-{id}").into()))
+    .shared_resize(SharedResize::Scale)
+```
+
+For `sharedBounds`, each end follows its own `sharedResize`: with `"layout"`, the old content moves to its layout at the new size as it fades out, and the new content moves from its layout at the old size as it fades in. A `sharedElement` inside a `sharedBounds` view (a photo in a card opening into its detail) moves on its own, from where its pair showed in the card as the card starts: the photo flies as one piece while the text around it crossfades.
+
+```tsx tabs
+<View sharedBounds={`card-${id}`} style={{ borderRadius: 18, overflow: "hidden" }}>
+  <Image sharedElement={`photo-${id}`} source={photo} style={{ flex: 1, objectFit: "cover" }} />
+  <Text>{title}</Text>
+</View>
+```
+
+```rust tabs
+use nsh_core::ResizeMode;
+
+view()
+    .shared_bounds(Some(format!("card-{id}").into()))
+    .rounded(px(18.0))
+    .overflow_hidden()
+    .child(
+        view()
+            .shared_element(Some(format!("photo-{id}").into()))
+            .flex_1()
+            .child(image(photo).size_full().object_fit(ResizeMode::Cover)),
+    )
+    .child(text(title))
+```
+
+A key is unique within its scope. When the same item shows in two places at once, such as a photo in both a "Recent" row and a "Favorites" row, give each group a `sharedScope` (`.shared_scope(..)`): views pair only when both the key and the scope match. A view's scope is the nearest `sharedScope` set on it or on a view around it; the nearest one wins, and scopes do not combine. Views without a scope pair as described above. Setting or changing a scope does not move anything.
+
+```tsx tabs
+<View sharedScope="recent">{recent.map((p) => <Image sharedElement={`photo-${p.id}`} source={p.thumb} />)}</View>
+<View sharedScope="favorites">{favorites.map((p) => <Image sharedElement={`photo-${p.id}`} source={p.thumb} />)}</View>
+```
+
+```rust tabs
+view().shared_scope(Some("favorites".into())).children(/* the favorites' thumbnails */)
+```
+
+Pairs form within one update, so a view on a page pushed onto a `NavStack` does not pair with the one on the page below, which stays, unless the page has `animation="shared"`: then its views grow out of those below and shrink back into them ([NavStack](../elements/nav-stack.md#shared-element-transitions)). On iOS 18 and later, give the pushed `NavPage` `ios={{ zoomTransition: key }}` (`.ios_zoom_transition(..)`) to zoom it in from that view with UIKit's own transition, and back into it with the swipe back. Both look for the view in the page's scope: give the pushed page the `sharedScope` of the group it was opened from.
 
 ```tsx
-<NavPage title="Photo" ios={{ zoomTransition: `photo-${id}` }}>
+<NavPage title="Photo" sharedScope={from} ios={{ zoomTransition: `photo-${id}` }}>
   <View sharedElement={`photo-${id}`} style={{ height: 240 }} />
 </NavPage>
 ```

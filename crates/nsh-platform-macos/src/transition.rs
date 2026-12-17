@@ -30,7 +30,8 @@ use std::rc::Rc;
 
 pub(crate) use nsh_core::transition::Live;
 use nsh_core::{
-    AttributedText, Bounds, LayoutAnimation, Matrix, Points, TransformKind, ViewKind, ViewStyle,
+    AttributedText, Bounds, LayoutAnimation, Matrix, Points, SharedResize, Size, TransformKind,
+    ViewKind, ViewStyle,
     canvas::Damage,
     transition::{self, Extra},
 };
@@ -180,11 +181,17 @@ pub(crate) fn frame_target(view: &NshView) -> Option<Bounds<Points>> {
 }
 
 /// `view`'s frame changed from `old` (the new one is in its state).
+///
+/// `content`: a shared element's move (`MountItem::FrameContent`), whose
+/// children are clipped to its moving frame, or scaled to it, while it
+/// animates ([`Live::follow_content`]): [`crate::view::ViewState::clips`]
+/// says so, and [`NshView::moved`] scales its container's sublayers.
 pub(crate) fn frame_changed(
     surface: &Rc<Surface>,
     view: &NshView,
     old: Bounds<Points>,
     animation: Option<&LayoutAnimation>,
+    content: Option<(SharedResize, Size<Points>)>,
 ) {
     // A view's first frame (from the zero rect) does not animate.
     let update = animation
@@ -192,14 +199,25 @@ pub(crate) fn frame_changed(
         .filter(|_| old != Bounds::default() && !reduce_motion(surface) && !navigated(view));
     let Some(t) = update else {
         // The new frame applies at once, stopping a running animation.
-        if let Some(live) = view.state_mut().live.as_deref_mut() {
+        let followed = view.state_mut().live.as_deref_mut().is_some_and(|live| {
+            let followed = live.clips_content();
             live.stop_frame();
+            followed
+        });
+        // Its children show as its style says again.
+        if followed {
+            view.moved();
         }
         return;
     };
     // The old frame shows until the first frame of the animation.
     let to = std::mem::replace(&mut view.state_mut().frame, old);
-    animate(surface, view, |live| live.move_frame(old, to, t));
+    animate(surface, view, |live| {
+        live.move_frame(old, to, t);
+        if let Some((resize, size)) = content {
+            live.follow_content(resize, size);
+        }
+    });
     view.moved();
 }
 

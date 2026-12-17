@@ -3110,6 +3110,18 @@ impl View {
         self
     }
 
+    /// The scope of the shared element keys on it and in it (TS:
+    /// `sharedScope`): views pair, and a hero page or a zooming page finds
+    /// its source, only with the same key in the same scope, the nearest
+    /// one set around a view (itself included) being its scope. Two lists
+    /// showing the same items keep their keys apart this way; a page set
+    /// to the scope of one of them grows out of that one. Changing it moves
+    /// nothing. `None` (the default): keys pair as they do without scopes.
+    pub fn shared_scope(mut self, scope: impl IntoReactive<Option<std::sync::Arc<str>>>) -> Self {
+        super::host::bind_prop(&mut self.0, scope, Prop::SharedScope);
+        self
+    }
+
     /// How it moves as a shared element (TS: `sharedTransition`); `None`
     /// (the default) eases in and out over 300ms.
     pub fn shared_transition(
@@ -3117,6 +3129,29 @@ impl View {
         transition: impl IntoReactive<Option<crate::LayoutTransition>>,
     ) -> Self {
         super::host::bind_prop(&mut self.0, transition, Prop::SharedTransition);
+        self
+    }
+
+    /// How its content follows its bounds while it moves as a shared
+    /// element (TS: `sharedResize`). [`SharedResize::Layout`] (the
+    /// default) lays it out at both ends and moves each view in it from one
+    /// layout to the other with the bounds; [`SharedResize::Clip`] keeps
+    /// the layout of where it is going and clips it to the moving bounds,
+    /// [`SharedResize::Scale`] scales that layout to them, evenly, filling
+    /// their width (Compose's `ScaleToBounds`). Its own background, border
+    /// and corners follow the bounds either way, and once they settle the
+    /// content shows as its `overflow` says.
+    ///
+    /// ```
+    /// # use nsh_core::{SharedResize, element::view};
+    /// let photo = view().shared_resize(SharedResize::Scale);
+    /// ```
+    ///
+    /// [`SharedResize::Layout`]: crate::SharedResize::Layout
+    /// [`SharedResize::Clip`]: crate::SharedResize::Clip
+    /// [`SharedResize::Scale`]: crate::SharedResize::Scale
+    pub fn shared_resize(mut self, resize: impl IntoReactive<crate::SharedResize>) -> Self {
+        super::host::bind_prop(&mut self.0, resize, Prop::SharedResize);
         self
     }
 }

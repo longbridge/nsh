@@ -1001,36 +1001,40 @@ pub fn register_font(data: impl Into<Vec<u8>>) -> Answer<Result<String, String>>
     answer
 }
 
-/// Shows the system's open dialog and gives the files (or folders,
-/// [`OpenDialog::folders`](crate::file_dialog::OpenDialog::folders)) the
-/// user picked, to await in a task: `None` when cancelled, the error when
-/// the dialog could not show (on Linux without a file chooser portal, or
-/// on a platform without file dialogs, such as the web;
-/// [`crate::platform::Environment::file_requests`]). GPUI's
-/// `prompt_for_paths`. On iOS and Android, returns app-owned copies without
-/// loading the files into memory or imposing a size limit. Android copies
-/// into the app cache; move files you need to keep to persistent storage.
-/// Android's folder picker selects one folder at a time. Mobile pickers use
-/// the system's title, button label and initial location.
-pub fn pick_paths(
+/// Starts a system file or folder dialog builder ([`crate::file_dialog::FileDialog`]):
+/// `.open_file()`, `.open_files()`, `.open_folder()`, `.open_folders()` or
+/// `.save_file()` (TS: `nsh/desktop`'s `FileDialog`).
+pub fn file_dialog() -> crate::file_dialog::FileDialog {
+    crate::file_dialog::FileDialog::new()
+}
+
+/// Shows the open dialog for a single file or folder (`None` when cancelled).
+pub(crate) fn open_dialog_single(
     dialog: crate::file_dialog::OpenDialog,
-) -> Answer<Result<Option<Vec<PathBuf>>, String>> {
+) -> Answer<Result<Option<PathBuf>, String>> {
     file_request(
         crate::file_dialog::FileRequest::OpenDialog(dialog),
-        FileAnswer::OpenDialog,
+        FileAnswer::SinglePath,
     )
 }
 
-/// Shows the system's save dialog and gives the path the user chose to
-/// save to, to await in a task: `None` when cancelled, the error when the
-/// dialog could not show ([`pick_paths`]). The file is not created. GPUI's
-/// `prompt_for_new_path`.
-pub fn pick_save_path(
+/// Shows the open dialog for multiple files or folders (empty when cancelled).
+pub(crate) fn open_dialog_multiple(
+    dialog: crate::file_dialog::OpenDialog,
+) -> Answer<Result<Vec<PathBuf>, String>> {
+    file_request(
+        crate::file_dialog::FileRequest::OpenDialog(dialog),
+        FileAnswer::MultiplePaths,
+    )
+}
+
+/// Shows the save dialog (`None` when cancelled). The file is not created.
+pub(crate) fn save_dialog(
     dialog: crate::file_dialog::SaveDialog,
 ) -> Answer<Result<Option<PathBuf>, String>> {
     file_request(
         crate::file_dialog::FileRequest::SaveDialog(dialog),
-        FileAnswer::SaveDialog,
+        FileAnswer::SinglePath,
     )
 }
 
@@ -1091,11 +1095,9 @@ pub fn pick_images(request: crate::picker::PickRequest) -> Answer<Vec<crate::pic
 /// Shows the system's picker for files of any type (the open dialog on the
 /// desktops, the document picker on iOS and Android, a file input on the web;
 /// TS: `Picker.pickFiles`), to await in a task: the files the user picked,
-/// their bytes as they are; none when cancelled ([`crate::picker`]). A
-/// request for a folder ([`FilePickRequest::folder`](crate::picker::FilePickRequest::folder);
-/// TS: `Picker.pickFolder`) gives the files in the folder the user picked,
-/// with their paths in it; none on iOS and Android, which pick no folder
-/// here.
+/// their bytes as they are; none when cancelled ([`crate::picker`]). To
+/// pick a folder, ask for its path ([`crate::file_dialog::FileDialog::open_folder`])
+/// and read it with the file system APIs.
 pub fn pick_files(
     request: crate::picker::FilePickRequest,
 ) -> Answer<Vec<crate::picker::PickedFile>> {

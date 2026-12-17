@@ -337,19 +337,19 @@ pub fn application(dir: &std::path::Path) -> Result<Option<String>, BundleError>
 /// How bare imports resolve: the `"resolve"` of the app's `nsh.json`,
 /// checked.
 #[derive(Debug, Default)]
-struct ResolveSetup {
+pub(crate) struct ResolveSetup {
     /// The export conditions of npm packages (`None`: `browser`).
-    conditions: Option<Vec<String>>,
+    pub(crate) conditions: Option<Vec<String>>,
     /// Specifiers replaced: by a path or another specifier (`None`: an
     /// empty module).
-    alias: Vec<(String, Vec<Option<String>>)>,
+    pub(crate) alias: Vec<(String, Vec<Option<String>>)>,
     /// The Rust modules of the app's nshm (`nsh.lock`,
     /// [`crate::nshm::modules`]): package and specifier.
-    nshm_modules: Vec<(String, String)>,
+    pub(crate) nshm_modules: Vec<(String, String)>,
 }
 
 impl ResolveSetup {
-    fn read(dir: &std::path::Path) -> Result<Self, BundleError> {
+    pub(crate) fn read(dir: &std::path::Path) -> Result<Self, BundleError> {
         let Some(text) = config_text(dir)? else {
             return Ok(Self::default());
         };
@@ -413,7 +413,7 @@ impl ResolveSetup {
     /// The TSX the app's nshm export (`nsh.lock`, [`crate::nshm`]),
     /// imported by their specifiers as the app's own modules are; an alias
     /// of `nsh.json` `"resolve"` wins.
-    fn with_nshm(mut self, dir: &std::path::Path) -> Result<Self, BundleError> {
+    pub(crate) fn with_nshm(mut self, dir: &std::path::Path) -> Result<Self, BundleError> {
         for (specifier, file) in crate::nshm::exports(dir).map_err(BundleError::other)? {
             if self.alias.iter().any(|(from, _)| *from == specifier) {
                 continue;
@@ -4541,13 +4541,19 @@ mod tests {
             };
             let uses = &bundle.native_use;
             assert_eq!(
-                uses.props.get("nsh/base").and_then(|e| e.get("Button")).cloned(),
+                uses.props
+                    .get("nsh/base")
+                    .and_then(|e| e.get("Button"))
+                    .cloned(),
                 names(&["disabled", "onClick", "title"]),
                 "{}",
                 bundle.code
             );
             assert_eq!(
-                uses.members.get("nsh").and_then(|e| e.get("platform")).cloned(),
+                uses.members
+                    .get("nsh")
+                    .and_then(|e| e.get("platform"))
+                    .cloned(),
                 names(&["os"]),
                 "{}",
                 bundle.code

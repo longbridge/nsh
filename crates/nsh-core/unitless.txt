@@ -238,6 +238,7 @@ ops::ScrollProp::EventThrottle.0                                 # time
 ops::ScrollProp::MaxZoom.0                                       # a zoom scale factor
 ops::ScrollProp::MinZoom.0                                       # a zoom scale factor
 ops::ScrollProp::Zoom.0                                          # a zoom scale factor
+ops::SharedResize::scale_to ->                                   # a scale factor of a shared element's content (with its offset in points)
 ops::TouchEvent.timestamp                                        # time
 ops::TouchPoint.pressure                                         # a pressure, 0..1 as the DOM PointerEvent's
 ops::TouchPoint.tilt_x                                           # a pen tilt in degrees, as the DOM PointerEvent's tiltX / tiltY
@@ -357,6 +358,7 @@ transform::Transform::push(value)                                # a transform o
 transform::TransformKind::identity ->                            # a transform operand (any of its kinds' units)
 transform::TransformOp.value                                     # a transform operand (any of its kinds' units)
 transition::Extra.scale                                          # a scale factor
+transition::Live::content_scale ->                               # a scale factor of a shared element's content (with its offset in points)
 transition::Live::opacity ->                                     # an opacity factor
 transition::Live::deadline ->                                    # time
 transition::Live::deadline(now)                                  # time

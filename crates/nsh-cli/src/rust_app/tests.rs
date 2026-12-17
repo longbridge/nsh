@@ -2749,6 +2749,21 @@ fn the_web_runtime_gates_a_set_made_of_parts_part_by_part() {
     ] {
         assert!(lib.contains(&line), "no {line:?} in\n{lib}");
     }
+    // Which part registers each component, for Rust code that makes one
+    // only by name (#6538): a gate of its own, which `nsh package` keeps
+    // only when such a part is split off.
+    assert!(
+        lib.contains(&format!(
+            "{wasm}#[unsafe(no_mangle)]\n{wasm}pub extern \"C\" fn nsh_feature_app_parts() {{\n    \
+             nsh_platform_web::ui_set_parts_on_demand(&[\n        \
+             (\"Button\", \"nsh_ui_set_app_ui__button\"),\n        \
+             (\"DatePicker\", \"nsh_ui_set_app_ui__date_picker\"),\n        \
+             (\"Type\", \"nsh_ui_set_app_ui__type\"),\n    ]);\n}}\n"
+        )),
+        "{lib}"
+    );
+    let web = std::fs::read_to_string(app.workspace.join("web/Cargo.toml")).unwrap();
+    assert!(web.contains("features = [\"app-parts\"]"), "{web}");
     // The whole set's gate and function would link every part.
     assert!(!lib.contains("nsh_ui_set_app_ui,"), "{lib}");
     assert!(!lib.contains("set_app_ui()"), "{lib}");
@@ -2760,6 +2775,10 @@ fn the_web_runtime_gates_a_set_made_of_parts_part_by_part() {
     ui.write_web_lib(&ui.workspace, &described[..1]).unwrap();
     let lib = std::fs::read_to_string(ui.workspace.join("web/lib.rs")).unwrap();
     assert!(!lib.contains("fn set_app_"), "{lib}");
+    // No set made of parts: no table.
+    ui.write_web_lib(&ui.workspace, &described[1..]).unwrap();
+    let none = std::fs::read_to_string(ui.workspace.join("web/lib.rs")).unwrap();
+    assert!(!none.contains("nsh_feature_app_parts"), "{none}");
     assert!(!lib.contains("no_native_module"), "{lib}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -3863,7 +3882,68 @@ fn a_patched_crates_io_dependency_uses_the_patched_checkout() {
     let error = Nsh::of_with(std::slice::from_ref(&app_crate), &"0".repeat(40))
         .unwrap_err()
         .to_string();
-    assert!(error.contains(rev.as_str()), "{error}");
+    // The message names the pinned revision by its short hash.
+    assert!(error.contains(&rev[..7]), "{error}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unresolved_git_dependencies_do_not_count_as_crates_io() {
+    let dir = std::env::temp_dir().join(format!("nsh-rust-git-unresolved-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let repo = dir.join("repo");
+    write_crate(&repo.join("crates/nsh-core"), "nsh-core", "", "");
+    write_crate(&repo.join("crates/nsh-base"), "nsh-base", "", "");
+    std::fs::write(repo.join("Cargo.toml"), format!(
+        "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"3\"\n[workspace.package]\nversion = {:?}\n", super::VERSION
+    )).unwrap();
+    for args in [
+        vec!["init"],
+        vec!["add", "."],
+        vec![
+            "-c",
+            "user.name=NSH test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "fixture",
+        ],
+    ] {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let repo_path = dunce::canonicalize(&repo).unwrap();
+    let url = format!(
+        "{}{}",
+        if cfg!(windows) { "file:///" } else { "file://" },
+        repo_path.to_string_lossy().replace('\\', "/")
+    );
+    let native = dir.join("app/native");
+    // nsh-base is optional with no feature enabling it, and gated to a
+    // target that is never built: Cargo resolves neither.
+    write_crate(
+        &native,
+        "gated-app",
+        "",
+        &format!(
+            "nsh-core = {{ git = {url:?} }}\n\n[target.'cfg(target_os = \"none\")'.dependencies]\nnsh-base = {{ git = {url:?}, optional = true }}\n"
+        ),
+    );
+    let app_crate = AppCrate::new("gated-app".into(), native);
+    let nsh = Nsh::resolve(std::slice::from_ref(&app_crate))
+        .expect("an unresolved Git dependency is not taken from crates.io");
+    assert!(matches!(nsh, Nsh::Git { .. }), "{nsh:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -3938,7 +4018,7 @@ fn git_dependencies_use_the_locked_checkout_and_patch_both_sources() {
     let built = "0".repeat(40);
     let error = Nsh::of_with(std::slice::from_ref(&app_crate), &built).unwrap_err();
     let message = error.to_string();
-    assert!(message.contains(resolved_rev), "{message}");
+    assert!(message.contains(&resolved_rev[..7]), "{message}");
     assert!(message.contains(&built), "{message}");
     assert!(matches!(
         Nsh::of_with(std::slice::from_ref(&app_crate), resolved_rev),
@@ -3974,6 +4054,72 @@ fn git_dependencies_use_the_locked_checkout_and_patch_both_sources() {
     let host = std::fs::read_to_string(app.workspace.join("ios-host/Cargo.toml")).unwrap();
     assert!(host.contains("nsh-ios-host = { path ="), "{host}");
     assert!(!host.contains("version = \"="), "{host}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_git_pin_mismatch_names_both_versions_and_the_change_that_fixes_it() {
+    let dir = std::env::temp_dir().join(format!("nsh-rust-git-mismatch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let pinned = "24aaed6cad66d4456cbaae5145694dd9c1aafae0";
+    let built = "138a434c038b0d7604eb8eaf82719aeb882629b2";
+    let version = super::VERSION;
+    // The checkout has a version: both sides are named by theirs (#6516),
+    // with the short revision, and the pin moves to this nsh's revision.
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace.package]\nversion = \"0.9.0\"\n",
+    )
+    .unwrap();
+    let message = super::check_checkout_on(&dir, Some(pinned), built, false)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        message,
+        format!(
+            "this app pins nsh 0.9.0 (24aaed6), but this nsh is {version} (138a434); \
+             to build it with this nsh, set its nsh Git dependencies in Cargo.toml to \
+             `rev = \"{built}\"`, or run it with nsh 0.9.0 (24aaed6)"
+        )
+    );
+    // A nightly says so.
+    let message = super::check_checkout_on(&dir, Some(pinned), built, true)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        message.contains(&format!("this nsh is {version} nightly (138a434)")),
+        "{message}"
+    );
+    // This nsh's revision unknown: versions alone are compared, and the
+    // pin moves to its version's release tag.
+    let message = super::check_checkout_on(&dir, Some(pinned), "unknown", false)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        message,
+        format!(
+            "this app pins nsh 0.9.0 (24aaed6), but this nsh is {version}; \
+             to build it with this nsh, set its nsh Git dependencies in Cargo.toml to \
+             `tag = \"v{version}\"`, or run it with nsh 0.9.0 (24aaed6)"
+        )
+    );
+    // A checkout with no version to read: the pinned side falls back to
+    // its short revision.
+    std::fs::remove_file(dir.join("Cargo.toml")).unwrap();
+    let message = super::check_checkout_on(&dir, Some(pinned), built, false)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        message,
+        format!(
+            "this app pins nsh at revision 24aaed6, but this nsh is {version} (138a434); \
+             to build it with this nsh, set its nsh Git dependencies in Cargo.toml to \
+             `rev = \"{built}\"`, or run it with nsh at revision 24aaed6"
+        )
+    );
+    // The same revision is no mismatch.
+    assert!(super::check_checkout_on(&dir, Some(built), built, false).is_ok());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -5019,7 +5165,7 @@ fn the_cli_reads_the_description_of_the_app_s_crates() {
             .starts_with("the description of the Rust crates: the description is in format 0")
     );
     // A specifier of nsh's own or of another crate.
-    for nsh in ["nsh/base", "nsh", "nsh/mobile"] {
+    for nsh in ["nsh/base", "nsh/base/plot", "nsh", "nsh/mobile"] {
         let error = read(&text(vec![set(nsh)]), &["charts"]).unwrap_err();
         assert!(
             error.contains(&format!(
@@ -5035,6 +5181,127 @@ fn the_cli_reads_the_description_of_the_app_s_crates() {
     .unwrap_err();
     assert!(
         error.contains("the crates charts and storage are both imported as \"app/charts\""),
+        "{error}"
+    );
+}
+
+/// A crate whose set serves submodules (`Registry::submodule`) is
+/// described with them, as the describe program writes them: they are the
+/// crate's, nested ones too, and the specifier of a crate's set may still
+/// be a path under another crate's.
+#[test]
+fn a_crate_with_a_submodule_is_described() {
+    use nsh_core::element::{
+        Registry,
+        description::{Split, describe_split},
+    };
+    fn ui() -> Registry {
+        let mut sub = Registry::ui_set("app/ui/sub");
+        sub.submodule(Registry::ui_set("app/ui/sub/deep"));
+        let mut set = Registry::ui_set("app/ui");
+        set.submodule(sub);
+        set
+    }
+    fn extra() -> Registry {
+        Registry::ui_set("app/ui/extra")
+    }
+    fn whole() -> Option<Split> {
+        None
+    }
+    let crates: Vec<AppCrate> = ["ui", "extra"]
+        .iter()
+        .map(|p| AppCrate::new((*p).into(), PathBuf::from("/app").join(p)))
+        .collect();
+    let text = describe_split(&[ui, extra], &[whole, whole]);
+    let (sets, splits) = super::read_description(&text, &crates, "the Rust crates").unwrap();
+    // Every set is served, each by its specifier.
+    let specifiers: Vec<&str> = sets.iter().map(|s| s.specifier.as_str()).collect();
+    assert_eq!(
+        specifiers,
+        ["app/ui", "app/ui/sub", "app/ui/sub/deep", "app/ui/extra"]
+    );
+    // One split per crate, with the submodules its set serves.
+    let split: Vec<(&str, Vec<&str>)> = splits
+        .iter()
+        .map(|s| {
+            let subs = s.submodules.iter().map(String::as_str).collect();
+            (s.specifier.as_str(), subs)
+        })
+        .collect();
+    assert_eq!(
+        split,
+        [
+            ("app/ui", vec!["app/ui/sub", "app/ui/sub/deep"]),
+            ("app/ui/extra", vec![])
+        ]
+    );
+    // Still one set per crate.
+    let error = super::read_description(&text, &crates[..1], "the Rust crates").unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "the description of the Rust crates has 2 UI sets for 1 crates"
+    );
+    // A submodule that does not follow the set of the list serving it.
+    let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    value["sets"][3]["submodule_of"] = "app/ui/sub".into();
+    let error =
+        super::read_description(&value.to_string(), &crates[..1], "the Rust crates").unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("lists the submodule \"app/ui/extra\" of \"app/ui/sub\" out of place"),
+        "{error}"
+    );
+}
+
+/// A submodule is imported by its specifier too: one that is another
+/// crate's set, or another submodule, is refused, naming both.
+#[test]
+fn a_submodule_imported_as_another_set_is_refused() {
+    use nsh_core::element::{
+        Registry,
+        description::{Split, describe_split},
+    };
+    fn ui() -> Registry {
+        let mut set = Registry::ui_set("app/ui");
+        set.submodule(Registry::ui_set("app/ui/charts"));
+        set
+    }
+    fn charts() -> Registry {
+        Registry::ui_set("app/ui/charts")
+    }
+    fn twice() -> Registry {
+        let mut set = Registry::ui_set("app/ui");
+        set.submodule(Registry::ui_set("app/ui/charts"))
+            .submodule(Registry::ui_set("app/ui/charts"));
+        set
+    }
+    fn whole() -> Option<Split> {
+        None
+    }
+    let crates: Vec<AppCrate> = ["ui", "charts"]
+        .iter()
+        .map(|p| AppCrate::new((*p).into(), PathBuf::from("/app").join(p)))
+        .collect();
+    let read = |text: &str, crates: &[AppCrate]| {
+        super::read_description(text, crates, "the Rust crates")
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    };
+    let error = read(&describe_split(&[ui, charts], &[whole, whole]), &crates).unwrap_err();
+    assert!(
+        error.contains("the submodule \"app/ui/charts\" of the crate ui and the crate charts are both imported as \"app/ui/charts\""),
+        "{error}"
+    );
+    // The crate's set first: the submodule is named second.
+    let error = read(&describe_split(&[charts, ui], &[whole, whole]), &crates).unwrap_err();
+    assert!(
+        error.contains("the crate ui and the submodule \"app/ui/charts\" of the crate charts are both imported as \"app/ui/charts\""),
+        "{error}"
+    );
+    let error = read(&describe_split(&[twice], &[whole]), &crates[..1]).unwrap_err();
+    assert!(
+        error.contains("the submodule \"app/ui/charts\" of the crate ui and the submodule \"app/ui/charts\" of the crate ui are both imported"),
         "{error}"
     );
 }
@@ -5226,8 +5493,9 @@ fn nshm_linked_through_cargo_are_listed_by_their_sets_crates() {
         krate("acme-bare", Link::Cargo(None)),
         krate("nsh-extra", Link::Nsh("version = \"0.10.0\"".into())),
     ];
-    let set = |specifier: &'static str| -> nsh_core::element::description::SetDescription {
-        nsh_core::element::Registry::ui_set(specifier).into()
+    let set = |specifier: &str| crate::web::SetSplit {
+        specifier: specifier.into(),
+        ..crate::web::SetSplit::default()
     };
     let sets = [
         set("app/native"),

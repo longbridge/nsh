@@ -295,6 +295,9 @@ drew once they have needed less for a second (`fitSharedCanvas`). `shaderFrame` 
 views that are connected, in sight (an `IntersectionObserver`) and dirty or running, one callback at a time
 (`shaderFrameQueued`); animated values arrive as `op_a`'s `canvas:N` props and are written by `shaderSlot`.
 
+When only constant uniforms change, `encode::ShaderLayers` sends the changed word offsets and bits in one
+`sh` item. The DOM view updates its live buffer in place and keeps its clock, animated slots and pictures.
+
 ## Effects, transitions and pictures
 
 Effects, transitions and page shaders sit on the same program, layer and renderer (`ShaderRole` on the layer):

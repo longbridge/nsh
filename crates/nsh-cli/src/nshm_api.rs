@@ -4,25 +4,21 @@
 //!
 //! The bundle tells what the app uses ([`nsh_bundler::NativeUse`]): the
 //! exports it imports, the props it passes each component and the members
-//! it reads off each export. Each use is spelled as the record names it,
-//! by the names the declarations generator gives (`<file>` is
-//! `<specifier>.d.ts`):
-//!
-//! - export `X`: `<file>: X`;
-//! - prop or event `p` of `X`: `<file>: XProps.p`, and every member of
-//!   `<file>: XRef` for a `ref`;
-//! - member `m` of `X`: `<file>: X.m` (a namespace, a class) or
-//!   `<file>: XModule.m`.
-//!
-//! A use the record has no name for (a prop of the host's, a member
-//! declared inline) counts as the export's own. What the bundle cannot
-//! tell (a spread, a computed key, a module taken whole) counts as every
-//! name there, so the lowest version can only come out higher, never
-//! lower. It is the newest version among the names used, and no lower than
-//! the oldest version of the line a requirement takes (`^0.3.4` takes
-//! `0.3.0` and newer): hosts on another line refuse the package anyway (a
-//! caret on the version numbers), so a name dated before the line began
-//! counts from its start.
+//! it reads off each export. Each use is looked up in the declarations the
+//! record ships (`nsh-api/types/`) by the names the declarations generator
+//! gives them, together with the types it takes and returns: an object a
+//! function returns or an event hands over may be used in any way, so
+//! those types count whole, and so does a class, whose objects escape
+//! through its members. What the bundle cannot tell (a spread, a computed
+//! key, a module taken whole) counts as every name there, and a file the
+//! record has no declarations for as every name of it. The lowest version
+//! is the newest version among the names used, and no lower than the
+//! oldest version of the line a requirement takes (`^0.3.4` takes `0.3.0`
+//! and newer): hosts on another line refuse the package anyway (a caret on
+//! the version numbers), so a name dated before the line began counts
+//! from its start. A record cannot date what it has no name for (a member
+//! declared inline counts as its export's, a value added to an existing
+//! type), nor a change in behavior.
 //!
 //! `nsh publish` fails when a package requires less than that lowest
 //! version, and says when it could require less ([`check_requires`]).
@@ -44,48 +40,214 @@ use semver::Version;
 
 use crate::{compat, nshm::LockedRust};
 
-/// The API record of an nshm: the version that first offered each name.
+/// The API record of an nshm: the version that first offered each name,
+/// and the declarations it names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Record {
     since: BTreeMap<String, Version>,
+    /// The declarations of each file of `nsh-api/types/`, by path
+    /// (`<specifier>.d.ts`).
+    files: BTreeMap<String, BTreeMap<String, Declared>>,
+}
+
+/// A declaration of the record, by the names it refers to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Declared {
+    /// What it is ([`nsh_js::surface::Declaration::kind`]).
+    kind: &'static str,
+    /// What its head refers to (`extends`).
+    head: BTreeSet<String>,
+    /// What each member refers to; a declaration that is not a container
+    /// has itself as its only member, `""`.
+    members: BTreeMap<String, BTreeSet<String>>,
+    /// What each member of the object types written inline in a constant
+    /// refers to (`const X: … & { m(): T }`), which the record has no
+    /// names for.
+    inline: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl Declared {
+    /// Whether it is a type that what an app uses may refer to.
+    fn is_type(&self) -> bool {
+        matches!(self.kind, "interface" | "class" | "type" | "enum")
+    }
+
+    /// Whether it is a value an app may import.
+    fn is_value(&self) -> bool {
+        matches!(self.kind, "const" | "function" | "class" | "enum")
+    }
+
+    /// Its members named `member`, an accessor's and a static's too
+    /// (`get m`, `static m`).
+    fn members_named<'d>(
+        &'d self,
+        member: &'d str,
+    ) -> impl Iterator<Item = (&'d str, &'d BTreeSet<String>)> {
+        self.members.iter().filter_map(move |(name, refers)| {
+            let bare = name.rsplit(' ').next().unwrap_or(name);
+            (bare == member).then_some((name.as_str(), refers))
+        })
+    }
+}
+
+/// The declarations of `text`, a declaration file, by what they refer to.
+fn declared(text: &str) -> BTreeMap<String, Declared> {
+    nsh_js::surface::declarations(text)
+        .into_iter()
+        .map(|(name, d)| {
+            let members: BTreeMap<String, BTreeSet<String>> = d
+                .members
+                .iter()
+                .map(|(member, texts)| {
+                    (
+                        member.clone(),
+                        texts.iter().flat_map(|t| words(t)).collect(),
+                    )
+                })
+                .collect();
+            let inline = match (d.kind, d.members.get("")) {
+                ("const", Some(texts)) => texts.iter().flat_map(|t| inline_members(t)).collect(),
+                _ => BTreeMap::new(),
+            };
+            let declared = Declared {
+                kind: d.kind,
+                head: words(&d.header),
+                members,
+                inline,
+            };
+            (name, declared)
+        })
+        .collect()
+}
+
+/// The identifiers `text` spells outside its strings.
+fn words(text: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut word = String::new();
+    let mut quote = None;
+    let mut escaped = false;
+    for c in text.chars().chain([' ']) {
+        if let Some(q) = quote {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                _ if c == q => quote = None,
+                _ => {}
+            }
+            continue;
+        }
+        if c.is_alphanumeric() || c == '_' || c == '$' {
+            word.push(c);
+            continue;
+        }
+        if word.starts_with(|c: char| !c.is_ascii_digit()) {
+            out.insert(std::mem::take(&mut word));
+        }
+        word.clear();
+        if matches!(c, '"' | '\'' | '`') {
+            quote = Some(c);
+        }
+    }
+    out
+}
+
+/// The members of the object types written inline in `text`, a constant's
+/// declaration, by what each refers to.
+fn inline_members(text: &str) -> BTreeMap<String, BTreeSet<String>> {
+    let mut bodies = String::new();
+    let (mut depth, mut start, mut quote) = (0usize, 0, None);
+    for (i, c) in text.char_indices() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' | '`' => quote = Some(c),
+            '{' => {
+                if depth == 0 {
+                    start = i + 1;
+                }
+                depth += 1;
+            }
+            '}' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    bodies.push_str(&text[start..i]);
+                    bodies.push_str(";\n");
+                }
+            }
+            _ => {}
+        }
+    }
+    if bodies.is_empty() {
+        return BTreeMap::new();
+    }
+    let object = format!("interface Inline {{\n{bodies}}}\n");
+    nsh_js::surface::declarations(&object)
+        .remove("Inline")
+        .map(|d| {
+            d.members
+                .into_iter()
+                .map(|(member, texts)| (member, texts.iter().flat_map(|t| words(t)).collect()))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 impl Record {
     /// The record the crate in `dir` ships: `None` when it has none.
     pub(crate) fn read(dir: &Path) -> anyhow::Result<Option<Self>> {
-        let path = dir.join(compat::DIR).join(compat::SINCE);
+        let dir = dir.join(compat::DIR);
+        let path = dir.join(compat::SINCE);
         let text = match fs::read_to_string(&path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
         };
-        Self::parse(&text)
+        let mut types = Vec::new();
+        let types_dir = dir.join(compat::TYPES);
+        if types_dir.is_dir() {
+            compat::read_types(&types_dir, "", &mut types)?;
+        }
+        Self::parse(&text, &types)
             .with_context(|| crate::ui::path(&path))
             .map(Some)
     }
 
-    fn parse(text: &str) -> anyhow::Result<Self> {
-        let since = compat::parse_since(text)?
+    /// The record of `since.txt`'s text `since`, which names the
+    /// declarations of `types` (`nsh-api/types/`, by path).
+    fn parse(since: &str, types: &[(String, String)]) -> anyhow::Result<Self> {
+        let since = compat::parse_since(since)?
             .into_iter()
             .map(|(name, version)| {
                 let version = Version::parse(&version).expect("parse_since checks versions");
                 (name, numbers(&version))
             })
             .collect();
-        Ok(Record { since })
+        let files = types
+            .iter()
+            .map(|(path, text)| (path.clone(), declared(text)))
+            .collect();
+        Ok(Record { since, files })
     }
 
     /// The names of the record that a bundle using `uses` uses of the
     /// nshm whose specifier is `module` (its submodules are under it).
     fn used(&self, module: &str, uses: &NativeUse) -> BTreeSet<&str> {
-        let mut out = BTreeSet::new();
+        let mut walk = Walk {
+            record: self,
+            out: BTreeSet::new(),
+            whole: BTreeSet::new(),
+        };
         for (specifier, imported) in &uses.imports {
             if !(specifier == module || is_under(specifier, module)) {
                 continue;
             }
-            let file = format!("{specifier}.d.ts: ");
+            let file = format!("{specifier}.d.ts");
             let Imported::Names(exports) = imported else {
-                out.extend(self.under(&file));
+                walk.file(&file);
                 continue;
             };
             for export in exports {
@@ -95,75 +257,10 @@ impl Record {
                         .cloned()
                         .unwrap_or(Imported::All)
                 };
-                self.export(
-                    &mut out,
-                    &file,
-                    export,
-                    &used(&uses.props),
-                    &used(&uses.members),
-                );
+                walk.export(&file, export, &used(&uses.props), &used(&uses.members));
             }
         }
-        out
-    }
-
-    /// Adds the names of `out` that export `export` of `file` (`<file>: `)
-    /// uses with props `props` and members `members`.
-    fn export<'r>(
-        &'r self,
-        out: &mut BTreeSet<&'r str>,
-        file: &str,
-        export: &str,
-        props: &Imported,
-        members: &Imported,
-    ) {
-        let name = format!("{file}{export}");
-        out.extend(self.name(&name));
-        let containers = |suffix: &str| format!("{file}{export}{suffix}");
-        match props {
-            Imported::All => {
-                for container in [containers("Props"), containers("Ref")] {
-                    out.extend(self.name(&container));
-                    out.extend(self.under(&format!("{container}.")));
-                }
-            }
-            Imported::Names(props) => {
-                if !props.is_empty() {
-                    out.extend(self.name(&containers("Props")));
-                }
-                for p in props {
-                    out.extend(self.name(&format!("{}.{p}", containers("Props"))));
-                }
-                if props.contains("ref") {
-                    out.extend(self.name(&containers("Ref")));
-                    out.extend(self.under(&format!("{}.", containers("Ref"))));
-                }
-            }
-        }
-        match members {
-            Imported::All => {
-                out.extend(self.under(&format!("{name}.")));
-                out.extend(self.name(&containers("Module")));
-                out.extend(self.under(&format!("{}.", containers("Module"))));
-            }
-            Imported::Names(members) => {
-                for m in members {
-                    let own = format!("{name}.{m}");
-                    let module = format!("{}.{m}", containers("Module"));
-                    match (self.name(&own), self.name(&module)) {
-                        (Some(own), _) => {
-                            out.insert(own);
-                        }
-                        (None, Some(module)) => {
-                            out.insert(module);
-                            out.extend(self.name(&containers("Module")));
-                        }
-                        // Declared inline: the export's own.
-                        (None, None) => {}
-                    }
-                }
-            }
-        }
+        walk.out
     }
 
     /// `name`, when the record has it.
@@ -183,6 +280,55 @@ impl Record {
             .collect()
     }
 
+    /// Declaration `key` of `file`.
+    fn declared(&self, file: &str, key: &str) -> Option<&Declared> {
+        self.files.get(file)?.get(key)
+    }
+
+    /// The declarations of `file` named `name` (`X`, `X (namespace)`) that
+    /// `keep` keeps, by key.
+    fn named<'r>(
+        &'r self,
+        file: &str,
+        name: &str,
+        keep: impl Fn(&Declared) -> bool,
+    ) -> Vec<&'r str> {
+        let Some(declarations) = self.files.get(file) else {
+            return Vec::new();
+        };
+        declarations
+            .range::<str, _>((std::ops::Bound::Included(name), std::ops::Bound::Unbounded))
+            .take_while(|(key, _)| key.starts_with(name))
+            .filter(|(key, d)| {
+                (key.len() == name.len() || key[name.len()..].starts_with(" (")) && keep(d)
+            })
+            .map(|(key, _)| key.as_str())
+            .collect()
+    }
+
+    /// The types named `name` that declarations of `file` refer to, by file
+    /// and key: in `file`, else in another file of the nshm, which `file`
+    /// imports it from.
+    fn types_named<'r>(&'r self, file: &str, name: &str) -> Vec<(&'r str, &'r str)> {
+        let of = |file: &'r str| {
+            self.named(file, name, Declared::is_type)
+                .into_iter()
+                .map(move |key| (file, key))
+        };
+        let Some((own, _)) = self.files.get_key_value(file) else {
+            return Vec::new();
+        };
+        let found: Vec<_> = of(own).collect();
+        if !found.is_empty() {
+            return found;
+        }
+        self.files
+            .keys()
+            .filter(|f| *f != own)
+            .flat_map(|f| of(f))
+            .collect()
+    }
+
     /// The lowest version of nshm `module` that offers what `uses` uses of
     /// it, for a requirement on `declared`'s line ([`floor`]).
     pub(crate) fn lowest(&self, module: &str, uses: &NativeUse, declared: &Version) -> Lowest {
@@ -198,6 +344,196 @@ impl Record {
             .unwrap_or_else(|| Version::new(0, 0, 0))
             .max(floor(declared));
         Lowest { version, used }
+    }
+}
+
+/// The names of a record that a bundle uses, as they are found.
+struct Walk<'r> {
+    record: &'r Record,
+    out: BTreeSet<&'r str>,
+    /// The declarations counted whole, as `<file>: <key>`.
+    whole: BTreeSet<String>,
+}
+
+impl<'r> Walk<'r> {
+    /// Name `name` of `file`, when the record has it.
+    fn name(&mut self, file: &str, name: &str) {
+        if let Some(name) = self.record.name(&format!("{file}: {name}")) {
+            self.out.insert(name);
+        }
+    }
+
+    /// Every name of `file`.
+    fn file(&mut self, file: &str) {
+        let record = self.record;
+        self.out.extend(record.under(&format!("{file}: ")));
+    }
+
+    /// Export `export` of `file`, used with props `props` and members
+    /// `members` ([`NativeUse`]).
+    fn export(&mut self, file: &str, export: &str, props: &Imported, members: &Imported) {
+        let record = self.record;
+        if !record.files.contains_key(file) {
+            // Nothing tells what its names are.
+            self.file(file);
+            return;
+        }
+        if export == "default" {
+            // The generator's `declare const defaultExport: …; export
+            // default defaultExport;`.
+            self.name(file, export);
+            self.value(file, "defaultExport", members, true);
+            return;
+        }
+        self.name(file, export);
+        let Some(key) = record
+            .named(file, export, Declared::is_value)
+            .first()
+            .copied()
+        else {
+            // Not declared by the nshm (a host prop's, a value of nsh's).
+            return;
+        };
+        let declared = &record.files[file][key];
+        match declared.kind {
+            // Its objects escape through its members and the functions
+            // that make them: all of it.
+            "class" => self.whole(file, key),
+            "function" => {
+                // What it takes and returns, and the members it has as a
+                // namespace of the same name.
+                for refers in declared.members.values() {
+                    self.refer(file, refers);
+                }
+                let namespace = format!("{export} (namespace)");
+                match members {
+                    Imported::All => self.whole(file, &namespace),
+                    Imported::Names(members) => {
+                        for m in members {
+                            self.member(file, &namespace, m);
+                        }
+                    }
+                }
+            }
+            _ => {
+                let component = format!("{export}Props");
+                if record.declared(file, &component).is_some() {
+                    match props {
+                        Imported::All => self.whole(file, &component),
+                        Imported::Names(props) => {
+                            for p in props {
+                                self.member(file, &component, p);
+                            }
+                        }
+                    }
+                }
+                self.value(file, key, members, false);
+            }
+        }
+    }
+
+    /// The members `members` of constant `key` of `file`, found in the
+    /// types it refers to (`const Haptics: HapticsModule`) or in the object
+    /// types written inline in it. For the default export (`default`), a
+    /// member is the flat module's export of its name first, and nothing
+    /// that tells what it is counts every name of the file.
+    fn value(&mut self, file: &str, key: &str, members: &Imported, default: bool) {
+        let record = self.record;
+        let Some(declared) = record.declared(file, key) else {
+            if default {
+                self.file(file);
+            }
+            return;
+        };
+        self.name(file, key);
+        let types: Vec<(&str, &str)> = declared
+            .members
+            .values()
+            .flatten()
+            .flat_map(|name| record.types_named(file, name))
+            .collect();
+        let export = |m: &str| default && !record.named(file, m, Declared::is_value).is_empty();
+        match members {
+            Imported::All => {
+                for (file, key) in types {
+                    self.whole(file, key);
+                }
+                for (m, refers) in &declared.inline {
+                    if export(m) {
+                        self.export(file, m, &Imported::All, &Imported::All);
+                    }
+                    self.refer(file, refers);
+                }
+            }
+            Imported::Names(members) => {
+                for m in members {
+                    let mut found = false;
+                    for &(file, key) in &types {
+                        let of = &record.files[file][key];
+                        if of.kind == "class" {
+                            self.whole(file, key);
+                            found = true;
+                        } else if of.members_named(m).next().is_some() {
+                            self.member(file, key, m);
+                            found = true;
+                        }
+                    }
+                    if found {
+                        continue;
+                    }
+                    if export(m) {
+                        self.export(file, m, &Imported::All, &Imported::All);
+                    } else if let Some(refers) = declared.inline.get(m.as_str()) {
+                        // Declared inline: the record dates it as its
+                        // export, and what it refers to.
+                        self.refer(file, refers);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Declaration `key` of `file`, every member of it, and the types they
+    /// refer to.
+    fn whole(&mut self, file: &str, key: &str) {
+        if !self.whole.insert(format!("{file}: {key}")) {
+            return;
+        }
+        let record = self.record;
+        self.name(file, key);
+        self.out.extend(record.under(&format!("{file}: {key}.")));
+        if let Some(declared) = record.declared(file, key) {
+            self.refer(file, &declared.head);
+            for refers in declared.members.values().chain(declared.inline.values()) {
+                self.refer(file, refers);
+            }
+        }
+    }
+
+    /// Member `member` of declaration `key` of `file` (an accessor's and a
+    /// static's too), and the types it refers to: an object it returns or
+    /// hands an event handler may be used in any way.
+    fn member(&mut self, file: &str, key: &str, member: &str) {
+        let record = self.record;
+        self.name(file, key);
+        let Some(declared) = record.declared(file, key) else {
+            return;
+        };
+        for (name, refers) in declared.members_named(member) {
+            self.name(file, &format!("{key}.{name}"));
+            self.refer(file, refers);
+        }
+    }
+
+    /// The types of the names `names`, which a declaration of `file` refers
+    /// to, whole.
+    fn refer(&mut self, file: &str, names: &BTreeSet<String>) {
+        let record = self.record;
+        for name in names {
+            for (file, key) in record.types_named(file, name) {
+                self.whole(file, key);
+            }
+        }
     }
 }
 
@@ -513,31 +849,199 @@ impl<T, F: FnOnce() -> Option<T>> Lazy<T, F> {
 mod tests {
     use std::path::PathBuf;
 
-    use nsh_core::element::description::{ExportDescription, ExportKind, SetDescription};
+    use nsh_core::element::description::SetDescription;
 
     use super::*;
 
-    /// The record of `my-gauge` 0.3.1 (`website/docs/nshm.md`), with a
-    /// submodule.
-    const SINCE: &str = "# The version of my-gauge that first offered each declaration\n\
-        my-gauge.d.ts: Gauge 0.1.0\n\
-        my-gauge.d.ts: GaugeProps 0.1.0\n\
-        my-gauge.d.ts: GaugeProps.onChange 0.2.0\n\
-        my-gauge.d.ts: GaugeProps.size 0.3.0\n\
-        my-gauge.d.ts: GaugeProps.value 0.1.0\n\
-        my-gauge.d.ts: GaugeRef 0.2.0\n\
-        my-gauge.d.ts: GaugeRef.reset 0.3.1\n\
-        my-gauge.d.ts: Haptics 0.2.0\n\
-        my-gauge.d.ts: HapticsModule 0.2.0\n\
-        my-gauge.d.ts: HapticsModule.impact 0.2.0\n\
-        my-gauge.d.ts: HapticsModule.selection 0.3.0\n\
-        my-gauge.d.ts: Store 0.1.0\n\
-        my-gauge.d.ts: Store.get 0.1.0\n\
-        my-gauge.d.ts: Store.keys 0.3.0\n\
-        my-gauge/charts.d.ts: Chart 0.3.1\n";
+    /// The nshm `my-gauge`, as the declarations generator declares it: a
+    /// component with a ref, a module, a class, a flat module that is also
+    /// the default export with a function that has members and one that
+    /// returns an object, and a submodule.
+    mod my_gauge {
+        use nsh_core::{element::Registry, prelude::*};
+
+        #[derive(Default)]
+        pub(crate) struct Gauge;
+
+        /// What `Gauge` shows.
+        #[derive(Clone, PartialEq, Props)]
+        pub(crate) struct GaugeProps {
+            /// The value.
+            value: f64,
+            /// Its size.
+            size: Option<f64>,
+        }
+
+        // Only declared: nothing runs the component.
+        #[allow(dead_code)]
+        #[derive(Event)]
+        pub(crate) enum GaugeEvent {
+            /// The value changed.
+            Change { value: f64 },
+        }
+
+        struct GaugeApi;
+
+        #[methods]
+        impl GaugeApi {
+            /// Starts over.
+            pub(crate) fn reset(&self) {}
+        }
+
+        impl Component for Gauge {
+            type Props = GaugeProps;
+            type Event = GaugeEvent;
+            const METHODS: Methods = Methods::of::<GaugeApi>();
+            const DOC: &'static str = "Shows a value.";
+
+            fn view(_: GaugeProps, _: Scope<GaugeEvent>) -> impl IntoElement {
+                view()
+            }
+        }
+
+        /// Haptic feedback.
+        #[module]
+        pub(crate) struct Haptics;
+
+        #[module]
+        impl Haptics {
+            /// A tap.
+            pub(crate) fn impact() {}
+
+            /// A tick.
+            pub(crate) fn selection() {}
+        }
+
+        /// A count.
+        #[class]
+        pub(crate) struct Tally {
+            count: u32,
+        }
+
+        #[class]
+        impl Tally {
+            /// The count `text` spells.
+            pub(crate) fn parse(text: String) -> Instance<Tally> {
+                Instance::new(Tally {
+                    count: text.parse().unwrap_or(0),
+                })
+            }
+
+            /// The count.
+            #[getter]
+            pub(crate) fn count(&self) -> u32 {
+                self.count
+            }
+
+            /// Starts over.
+            pub(crate) fn reset(&mut self) {
+                self.count = 0;
+            }
+        }
+
+        /// An open session.
+        #[class(interface)]
+        pub(crate) struct Session;
+
+        #[class]
+        impl Session {
+            /// Ends it.
+            pub(crate) fn close(&self) {}
+        }
+
+        /// The device.
+        #[module]
+        pub(crate) struct Device;
+
+        #[module(flat, default)]
+        impl Device {
+            /// Vibrates.
+            pub(crate) fn vibrate() {}
+
+            /// Opens a session.
+            pub(crate) fn open() -> Instance<Session> {
+                Instance::new(Session)
+            }
+        }
+
+        /// The kinds of vibration.
+        #[module]
+        pub(crate) struct Vibrations;
+
+        #[module(name = "vibrate")]
+        impl Vibrations {
+            /// A strong one.
+            pub(crate) fn strong() {}
+        }
+
+        /// Charts.
+        #[module]
+        pub(crate) struct Charts;
+
+        #[module(flat)]
+        impl Charts {
+            /// Draws.
+            pub(crate) fn draw() {}
+        }
+
+        /// `my-gauge` and `my-gauge/charts`.
+        pub(crate) fn registries() -> Vec<Registry> {
+            let mut root = Registry::ui_set("my-gauge");
+            root.register::<Gauge>()
+                .module::<Haptics>()
+                .class::<Tally>()
+                .module::<Device>()
+                .module::<Vibrations>();
+            let mut charts = Registry::ui_set("my-gauge/charts");
+            charts.module::<Charts>();
+            vec![root, charts]
+        }
+    }
+
+    fn sets() -> Vec<SetDescription> {
+        my_gauge::registries()
+            .iter()
+            .map(|r| SetDescription::of(r).unwrap())
+            .collect()
+    }
+
+    /// The versions of the names of `my-gauge`'s record that are not 0.1.0.
+    const NEWER: &[(&str, &str)] = &[
+        ("my-gauge.d.ts: GaugeProps.onChange", "0.2.0"),
+        ("my-gauge.d.ts: GaugeProps.ref", "0.2.0"),
+        ("my-gauge.d.ts: GaugeProps.size", "0.3.0"),
+        ("my-gauge.d.ts: GaugeRef", "0.2.0"),
+        ("my-gauge.d.ts: GaugeRef.node", "0.2.0"),
+        ("my-gauge.d.ts: GaugeRef.reset", "0.3.1"),
+        ("my-gauge.d.ts: Haptics", "0.2.0"),
+        ("my-gauge.d.ts: HapticsModule", "0.2.0"),
+        ("my-gauge.d.ts: HapticsModule.impact", "0.2.0"),
+        ("my-gauge.d.ts: HapticsModule.selection", "0.3.0"),
+        ("my-gauge.d.ts: Session.close", "0.3.1"),
+        ("my-gauge.d.ts: Tally.static parse", "0.3.0"),
+        ("my-gauge.d.ts: vibrate (namespace)", "0.3.0"),
+        ("my-gauge.d.ts: vibrate (namespace).strong", "0.3.0"),
+        ("my-gauge/charts.d.ts: draw", "0.3.1"),
+    ];
+
+    /// The record `nsh compat record` writes for `my-gauge`: its
+    /// declarations (`nsh-api/types/`) and `since.txt`, with [`NEWER`].
+    fn recorded() -> (Vec<(String, String)>, String) {
+        let files = compat::files(&sets());
+        let mut since = String::from("# The version of my-gauge that first offered each one\n");
+        for name in compat::names(&files) {
+            let version = NEWER
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map_or("0.1.0", |(_, v)| v);
+            since.push_str(&format!("{name} {version}\n"));
+        }
+        (files, since)
+    }
 
     fn record() -> Record {
-        Record::parse(SINCE).unwrap()
+        let (files, since) = recorded();
+        Record::parse(&since, &files).unwrap()
     }
 
     fn uses(code: &str) -> NativeUse {
@@ -559,16 +1063,36 @@ mod tests {
             .collect()
     }
 
+    /// The lowest version for a bundle on `^0.2.4`.
+    fn lowest(code: &str) -> Version {
+        record()
+            .lowest("my-gauge", &uses(code), &v("0.2.4"))
+            .version
+    }
+
     const RT: &str = r#"import { component as c, merge as m } from "nsh:rt";"#;
+
+    #[test]
+    fn the_record_names_what_the_generator_declares() {
+        let (_, since) = recorded();
+        for (name, _) in NEWER {
+            assert!(
+                since
+                    .lines()
+                    .any(|l| l.rsplit_once(' ').unwrap().0 == *name),
+                "{name} is not in\n{since}"
+            );
+        }
+    }
 
     #[test]
     fn uses_are_named_as_the_record_names_them() {
         // An export, the props passed (one the record lacks is the
-        // export's own), the members read off a module or a namespace.
+        // export's own), the members read off a module.
         assert_eq!(
             used(&format!(
-                r#"{RT} import {{ Gauge, Haptics, Store }} from "my-gauge";
-                c(Gauge, {{ value: 1, style: s }}); Haptics.impact(); Store.get("k");"#
+                r#"{RT} import {{ Gauge, Haptics }} from "my-gauge";
+                c(Gauge, {{ value: 1, style: s }}); Haptics.impact();"#
             )),
             [
                 "Gauge",
@@ -577,8 +1101,6 @@ mod tests {
                 "Haptics",
                 "HapticsModule",
                 "HapticsModule.impact",
-                "Store",
-                "Store.get"
             ]
         );
         // A `ref` reaches every method of the component's ref.
@@ -586,15 +1108,154 @@ mod tests {
             used(&format!(
                 r#"{RT} import {{ Gauge }} from "my-gauge"; c(Gauge, {{ ref(r) {{ g = r; }} }});"#
             )),
-            ["Gauge", "GaugeProps", "GaugeRef", "GaugeRef.reset"]
+            [
+                "Gauge",
+                "GaugeProps",
+                "GaugeProps.ref",
+                "GaugeRef",
+                "GaugeRef.node",
+                "GaugeRef.reset"
+            ]
         );
         // A submodule's names are in its file.
         assert_eq!(
-            used(r#"import { Chart } from "my-gauge/charts"; use(Chart);"#),
-            ["my-gauge/charts.d.ts: Chart"]
+            used(r#"import { draw } from "my-gauge/charts"; draw();"#),
+            ["my-gauge/charts.d.ts: draw"]
         );
         // Another module's are not the nshm's.
         assert!(used(r#"import { Gauge } from "my-gaugex"; use(Gauge);"#).is_empty());
+    }
+
+    /// The default export is the flat module's object: a member is the
+    /// export of its name.
+    #[test]
+    fn a_default_imports_members_are_the_flat_modules_exports() {
+        let code = r#"import device from "my-gauge"; device.vibrate();"#;
+        assert_eq!(
+            used(code),
+            [
+                "default",
+                "defaultExport",
+                "vibrate",
+                "vibrate (namespace)",
+                "vibrate (namespace).strong"
+            ]
+        );
+        assert_eq!(lowest(code), v("0.3.0"));
+        assert_eq!(
+            lowest(r#"import device from "my-gauge"; device.open().close();"#),
+            v("0.3.1")
+        );
+    }
+
+    /// A class counts whole: its statics and accessors, and what its
+    /// objects offer, as they escape through its members.
+    #[test]
+    fn a_class_counts_whole() {
+        for code in [
+            r#"import { Tally } from "my-gauge"; Tally.parse("1");"#,
+            r#"import { Tally } from "my-gauge"; const t = Tally.parse("1"); t.reset();"#,
+        ] {
+            assert_eq!(
+                used(code),
+                // As `nsh_js::surface` names the members.
+                [
+                    "Tally",
+                    "Tally.[Symbol.dispose",
+                    "Tally.dispose",
+                    "Tally.get count",
+                    "Tally.private",
+                    "Tally.reset",
+                    "Tally.static parse"
+                ],
+                "{code}"
+            );
+            assert_eq!(lowest(code), v("0.3.0"), "{code}");
+        }
+    }
+
+    /// A flat module's function with members: a namespace of its name.
+    #[test]
+    fn a_functions_members_are_its_namespaces() {
+        let code = r#"import { vibrate } from "my-gauge"; vibrate.strong();"#;
+        assert_eq!(
+            used(code),
+            [
+                "vibrate",
+                "vibrate (namespace)",
+                "vibrate (namespace).strong"
+            ]
+        );
+        assert_eq!(lowest(code), v("0.3.0"));
+        assert_eq!(
+            used(r#"import { vibrate } from "my-gauge"; vibrate();"#),
+            ["vibrate"]
+        );
+    }
+
+    /// What a function returns may be used in any way.
+    #[test]
+    fn an_object_a_function_returns_counts_whole() {
+        let code = r#"import { open } from "my-gauge"; open().close();"#;
+        assert_eq!(used(code), ["Session", "Session.close", "open"]);
+        assert_eq!(lowest(code), v("0.3.1"));
+    }
+
+    /// A module that is the default export, as the generator declares
+    /// one that is not flat, read by hand-written declarations.
+    #[test]
+    fn a_default_imports_members_are_its_modules() {
+        let dts = "export interface HapticsModule {\n  impact(): void;\n  selection(): void;\n}\n\n\
+                   export declare const Haptics: HapticsModule;\n\n\
+                   declare const defaultExport: HapticsModule;\nexport default defaultExport;\n";
+        let record = record_of(dts, &["HapticsModule.selection"]);
+        for code in [
+            r#"import { Haptics } from "my-gauge"; Haptics.selection();"#,
+            r#"import H from "my-gauge"; H.selection();"#,
+        ] {
+            let lowest = record.lowest("my-gauge", &uses(code), &v("0.2.4")).version;
+            assert_eq!(lowest, v("0.3.0"), "{code}");
+        }
+    }
+
+    /// The record of hand-written declarations `dts` of `my-gauge`, as
+    /// `compat::names` names them: every name at 0.2.0, `newer` at 0.3.0.
+    fn record_of(dts: &str, newer: &[&str]) -> Record {
+        let files = vec![("my-gauge.d.ts".to_owned(), dts.to_owned())];
+        let mut since = String::new();
+        for name in compat::names(&files) {
+            let bare = name.strip_prefix("my-gauge.d.ts: ").unwrap();
+            let version = if newer.contains(&bare) {
+                "0.3.0"
+            } else {
+                "0.2.0"
+            };
+            since.push_str(&format!("{name} {version}\n"));
+        }
+        Record::parse(&since, &files).unwrap()
+    }
+
+    /// A class's static, and a member of an object a static makes, by
+    /// hand-written declarations.
+    #[test]
+    fn a_classs_statics_and_its_objects_members_are_used() {
+        let dts = "export declare class Tally {\n  private constructor();\n  \
+                   static parse(text: string): Tally;\n  reset(): void;\n  dispose(): void;\n}\n";
+        for (newer, code) in [
+            (
+                "Tally.static parse",
+                r#"import { Tally } from "my-gauge"; Tally.parse("1");"#,
+            ),
+            (
+                "Tally.reset",
+                r#"import { Tally } from "my-gauge"; const t = Tally.parse("1"); t.reset();"#,
+            ),
+        ] {
+            let lowest = record_of(dts, &[newer])
+                .lowest("my-gauge", &uses(code), &v("0.2.4"))
+                .version;
+            assert_eq!(lowest, v("0.3.0"), "{code}");
+        }
     }
 
     #[test]
@@ -608,9 +1269,11 @@ mod tests {
                 "Gauge",
                 "GaugeProps",
                 "GaugeProps.onChange",
+                "GaugeProps.ref",
                 "GaugeProps.size",
                 "GaugeProps.value",
                 "GaugeRef",
+                "GaugeRef.node",
                 "GaugeRef.reset",
                 "Haptics",
                 "HapticsModule",
@@ -619,17 +1282,29 @@ mod tests {
             ]
         );
         // The module taken whole: every name of its file.
+        let (files, since) = recorded();
+        let in_root = compat::names(&files)
+            .iter()
+            .filter(|n| n.starts_with("my-gauge.d.ts: "))
+            .count();
         assert_eq!(
             used(r#"import * as g from "my-gauge"; use(g);"#).len(),
-            SINCE.lines().count() - 2
+            in_root
         );
         // An export with no entry for its props or members (a uses made
         // by an older bundler): every one.
-        let mut old = uses(r#"import { Store } from "my-gauge"; Store.get();"#);
+        let mut old = uses(r#"import { Haptics } from "my-gauge"; Haptics.impact();"#);
         old.members.clear();
         let record = record();
         let names = record.used("my-gauge", &old);
-        assert!(names.contains("my-gauge.d.ts: Store.keys"), "{names:?}");
+        assert!(
+            names.contains("my-gauge.d.ts: HapticsModule.selection"),
+            "{names:?}"
+        );
+        // A record without declarations: every name of the file used.
+        let bare = Record::parse(&since, &[]).unwrap();
+        let code = uses(r#"import { Haptics } from "my-gauge"; Haptics.impact();"#);
+        assert_eq!(bare.used("my-gauge", &code).len(), in_root);
     }
 
     #[test]
@@ -645,7 +1320,7 @@ mod tests {
             "GaugeProps.size (since 0.3.0), HapticsModule.selection (since 0.3.0)"
         );
         // Names older than the requirement's line count from its start.
-        let old = uses(r#"import { Store } from "my-gauge"; Store.get();"#);
+        let old = uses(r#"import { Haptics } from "my-gauge"; Haptics.impact();"#);
         assert_eq!(
             record().lowest("my-gauge", &old, &v("0.3.1")).version,
             v("0.3.0")
@@ -657,7 +1332,7 @@ mod tests {
         let lowest = record().lowest("my-gauge", &all, &v("0.3.1"));
         assert_eq!(lowest.version, v("0.3.1"));
         assert!(
-            lowest.newer_than(&v("0.1.0")).ends_with(", 6 more"),
+            lowest.newer_than(&v("0.1.0")).ends_with(" more"),
             "{}",
             lowest.newer_than(&v("0.1.0"))
         );
@@ -694,9 +1369,15 @@ mod tests {
         dir
     }
 
+    /// Writes `my-gauge`'s record into crate `dir`.
     fn with_record(dir: &Path) {
-        fs::create_dir_all(dir.join("nsh-api")).unwrap();
-        fs::write(dir.join("nsh-api/since.txt"), SINCE).unwrap();
+        let (files, since) = recorded();
+        for (path, text) in &files {
+            let path = dir.join("nsh-api/types").join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        fs::write(dir.join("nsh-api/since.txt"), since).unwrap();
     }
 
     #[test]
@@ -862,30 +1543,11 @@ mod tests {
              mount(() => { Haptics.impact(\"light\"); return <Gauge value={0.5} size=\"sm\" />; });\n",
         )
         .unwrap();
-        let set = SetDescription {
-            specifier: "my-gauge".to_owned(),
-            exports: vec![
-                ExportDescription {
-                    name: "Gauge".to_owned(),
-                    kind: ExportKind::Component,
-                },
-                ExportDescription {
-                    name: "Haptics".to_owned(),
-                    kind: ExportKind::Module,
-                },
-            ],
-            declarations: String::new(),
-            reexported_values: Vec::new(),
-            reexported_types: Vec::new(),
-            native_values: Vec::new(),
-            assets: Vec::new(),
-            undocumented: Vec::new(),
-        };
         for minify in [false, true] {
             let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
                 entry: app.join("App.tsx"),
                 minify,
-                ui_sets: vec![set.clone()],
+                ui_sets: sets(),
                 ..Default::default()
             })
             .unwrap();

@@ -15,16 +15,12 @@ fn OuterScroll(props: OuterScrollProps) -> impl IntoElement {
     view()
         .size_full()
         .child(
-            scroll()
-                .test_id("outer")
-                .w(px(300.0))
-                .h(px(120.0))
-                .child(
-                    view()
-                        .test_id("editor")
-                        .w(px(300.0))
-                        .child(rich_editor().editor(session)),
-                ),
+            scroll().test_id("outer").w(px(300.0)).h(px(120.0)).child(
+                view()
+                    .test_id("editor")
+                    .w(px(300.0))
+                    .child(rich_editor().editor(session)),
+            ),
         )
         .child(text("Ready"))
 }
@@ -32,11 +28,11 @@ fn OuterScroll(props: OuterScrollProps) -> impl IntoElement {
 fn start(doc: Value) -> Headless {
     let mut config = EngineConfig {
         viewport: Size::new(px(800.0), px(900.0)),
-        ..EngineConfig::new(nsh_testing::windowed_root_with::<OuterScroll>(
-            move || OuterScrollProps {
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<OuterScroll>(move || {
+            OuterScrollProps {
                 session: Some(session(doc.clone())),
-            },
-        ))
+            }
+        }))
     };
     config.environment.os = Os::Linux;
     config.environment.apple_keyboard = false;

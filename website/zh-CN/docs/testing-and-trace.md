@@ -108,7 +108,7 @@ error 2 tests: 1 passed, 1 failed (0.9s)
 
 每个测试文件在各自的引擎上运行，文件中的测试按顺序逐个运行。`open` 在另一个全新的引擎上启动应用，因此测试之间从不
 共享状态；测试结束时，它打开的应用会被关闭。测试在抛出异常、返回的 promise 被 reject 或超时时失败：超时默认 30 秒，
-也可以用 `test` 的第三个参数按毫秒指定（`test("syncs", body, 60_000)`）。带有自己
+也可以用 `test` 的第三个参数按毫秒指定（`test("syncs", body, 60_000)`）；`open` 等待平台 host 启动的时间（见[在真实平台上运行](#在真实平台上运行)）不计入超时。带有自己
 Rust crate 的应用（`nsh.json` 的 `"rust"`）以同样的方式，在 NSH 用这些 crate 构建的无界面运行器中运行测试；在 Rust 应用
 （`nsh.json` 的 `"root"`，[用 Rust 开发](./rust.md)）中，`open(".")` 启动它的根组件。加上 `--release` 会以
 `cargo test --release` 运行其 crate 测试，以优化模式（`--release`）构建无界面运行器和开发宿主，并对被测应用 bundle 压缩代码、去掉调试信息。
@@ -386,7 +386,7 @@ fn autosaves() {
 |---|---|
 | `id:<testID>` | 设置了该 `testID` 的视图。 |
 | `label:<label>` | 设置了该 `accessibilityLabel` 的视图。 |
-| `text:<text>` | 内容为该文字的文本（忽略首尾空格）、文本中可以按的片段（嵌套的 `<Text onPress>`、`TextView` 的链接），或者内容为该文字、空着时占位文字为该文字的输入框。 |
+| `text:<text>` | 内容为该文字的文本（忽略首尾空格）、文本中可以按的片段（嵌套的 `<Text onPress>`、`TextView` 的链接），或者内容为该文字、空着时占位文字为该文字的输入框。文字颜色透明的输入框（组件不可见的键盘输入框，例如 `RichEditor` 的）不按其内容匹配。 |
 | `role:<role>`、`role:<role>[<name>]` | 设置了该 `role` 的视图（`role:button`），并且名称为 `<name>`：它的标签，没有标签时取它内部的文字（`role:button[Save]`）。 |
 | `view:<id>` | `--trace` 输出中该 id 的视图。 |
 | 其他写法 | 依次按 `testID`、标签、文字匹配。 |
@@ -445,7 +445,7 @@ fn autosaves() {
 | `await app.forward()` | 像浏览器的前进按钮那样在浏览器历史中前进。仅限 `--target web`；其他情况下以 `ERR_NSH_TEST_UNSUPPORTED` reject。 |
 | `app.onDialog(handler)` | 回答应用之后弹出的对话框（`Alert.alert`、操作表）：`handler` 接收对话框（`title`、`message`、`buttons`、`cancelable`、`sheet`），返回要按的按钮文字，返回 `null` 则不按按钮直接关闭。 |
 | `app.dialogs()` | 应用弹出过的对话框，按顺序排列。 |
-| `app.onPick(handler)` | 回答应用之后发起的选取（`Picker.pickImages`、`Picker.pickFiles`、`Picker.pickFolder`）：`handler` 接收这次选取的要求（`kind`：`"images"`、`"files"` 或 `"folder"`，`multiple`、`limit`、`maxDimension`、`quality`、`format`、`filters`、`maxSize`），返回用户选中的文件（`{ name, type?, data: Uint8Array, relativePath? }`，原样交给应用；`relativePath` 是文件夹中文件在该文件夹里的路径，如 `"skills/review/SKILL.md"`；超过 `maxSize` 的文件到应用时不带内容，`status` 为 `"tooLarge"`），返回 `null` 则取消。`pickFolder` 在 iOS 和 Android（无界面运行的默认平台）上会 reject：要回答它，用 `platform: "macos"` 或 `"web"` 打开应用。没有 handler 时选取都会被取消。仅限无界面运行。 |
+| `app.onPick(handler)` | 回答应用之后发起的选取（`Picker.pickImages`、`Picker.pickFiles`）：`handler` 接收这次选取的要求（`kind`：`"images"` 或 `"files"`，`multiple`、`limit`、`maxDimension`、`quality`、`format`、`filters`、`maxSize`），返回用户选中的文件（`{ name, type?, data: Uint8Array }`，原样交给应用；超过 `maxSize` 的文件到应用时不带内容，`status` 为 `"tooLarge"`），返回 `null` 则取消。没有 handler 时选取都会被取消。仅限无界面运行。 |
 | `app.picks()` | 应用发起过的选取，按顺序排列。 |
 | `await app.fake(name, method, args?)` | 按名称调用原生模块在无界面运行中代替设备的模拟实现，`args` 是一个数组，应用静止后 resolve 为它的 JSON 回答。模拟实现有哪些方法由模块自己的文档说明：`nsh-extra` 的语音识别器是 `"nsh-extra/speech"`（[`Speech`](./nshm.md#speech)：`app.fake("nsh-extra/speech", "hear", ["hello"])` 代替用户说话），分享面板是 `"nsh-extra/share"`（[`Share`](./nshm.md#share)：`app.fake("nsh-extra/share", "answer", [{ action: "shared" }])` 代替用户作答）。仅限无界面运行。 |
 | `app.audio()` | 应用对扬声器发出的请求（`Sound`、`AudioPlayer`），按顺序：`command`（`"load"`、`"play"`、`"stop"`、`"unload"`、`"open"`、`"preload"`、`"resume"`、`"pause"`、`"seek"`、`"set"`、`"close"`）、`src`，以及适用时的 `volume`、`rate`、`position`。仅限无界面运行。 |
@@ -486,7 +486,13 @@ fn autosaves() {
 `open` 中的路由函数返回。等待期间，手动时钟保持不动。驱动会先按当前时钟时间处理返回结果，再推进下一帧。这些等待共用
 2 s，从开始等待应用空闲时算起，不占用原有的等待时间。2 s 后，驱动继续推进帧，不再等路由函数返回。由其他线程应答的结果
 （`nsh/host` 调用、应用自己的文件读写、Rust 任务在线程上做的工作）在步骤
-resolve 之后才到，用 `waitFor` 等待它显示的内容。无限循环的动画（比如加载
+resolve 之后才到，用 `waitFor` 等待它显示的内容。
+
+歌曲进度条这类持续很久的有限动画，可能让每个步骤都等满 2 s。步骤返回后，动画会继续运行。
+要在无界面测试中检查播放期间的应用状态，可以用[手动时钟](#控制时间)打开应用，在开始播放前调用
+`app.clock!.pause()`。这会暂停整个应用的时钟。用 `await app.clock!.runFor(ms)` 按需推进时间。
+
+无限循环的动画（比如加载
 指示器）在后台持续运行，步骤和 `waitFor` 照常进行，就像浏览器测试中的无限 CSS 动画一样。选择器没有匹配到任何视图
 （错误信息会列出屏幕上的文字）、应用在此期间抛出了异常，或者应用请求了只有真实平台才能回答的内容时，步骤会 reject，
 测试随之失败。
@@ -546,7 +552,7 @@ expect(app.spanStyle("id:title")).toMatchObject({ fontSize: 20, lineHeight: 28, 
 - **页面的宿主应答 `host`**：应用的 `nsh.json` 在 `web.host` 中指定了宿主时（[页面的宿主](#页面的宿主)）。
 - **应用在它的能力下运行**：`nsh.json` 的 `capabilities` 与设备上一样生效，没有声明的都会被拒绝。
 - **URL 只被记录**：应用打开的 URL 以“已打开”回报（测试用 `app.failOpenUrls` 让它失败的除外），`app.openedUrls()` 列出它们。
-- **选取会被回答**：用测试给的文件（`onPick`），否则视为取消，`Picker.pickImages`、`Picker.pickFiles` 和 `Picker.pickFolder` resolve 为 `[]`。
+- **选取会被回答**：用测试给的文件（`onPick`），否则视为取消，`Picker.pickImages` 和 `Picker.pickFiles` resolve 为 `[]`。
 - **原生模块运行在模拟实现上**：会访问设备的模块在无界面运行中提供一个模拟实现代替设备，由测试驱动（`app.fake`）。开启 `nsh-extra` 的 `speech` 时，`Speech.available()` resolve 为 `true`，会话立即开始，听到模拟实现的 `hear` 说的内容。开启它的 `share` 时，模拟实现的 `answer` 给出分享面板后，每次分享都按它的回答；在此之前 `Share.available()` resolve 为 `false`。模拟实现在整个进程内生效，所以启动带模拟实现模块的 `Headless` 应用的 Rust 测试在同一进程里轮流运行；用同一个 registry 的克隆启动的应用可以同时运行。
 - **声音交给假扬声器**：音效按 WAV 解码（时长取自文件头，其他字节以 `decode` 失败），播放器立即播放其源的一分钟，在 `endAudio()` 时播到结尾。
 - **模态窗口立即出现**：弹出时就会触发 `onShow`。
@@ -621,7 +627,7 @@ test("calls reach the page's host", async () => {
 
 ```sh
 nsh test --target macos                       # 在 macOS 窗口里运行应用的测试
-nsh test --target linux                       # 在 GTK 窗口里运行（没有显示器的机器上用 xvfb-run -a …）
+nsh test --target linux                       # 在 GTK 窗口里运行（没有显示器的机器上加 --headless）
 nsh test --target windows                     # 在 Win32 窗口里运行
 nsh test --target ios                         # 在 iOS 模拟器里运行
 nsh test --target android                     # 在 Android 设备或模拟器上运行（--device <serial>，否则第一台）
@@ -629,6 +635,7 @@ nsh test --target gpui                        # 在 GPUI 窗口里运行（macOS
 nsh test --target web                         # 在 headless 的 Chrome、Edge 或 Chromium 里运行
 nsh test --target tui                         # 在内存终端里运行
 nsh test tests/form.test.tsx --target macos   # 只运行一个文件
+nsh test --target macos --headless            # 屏幕上什么都不显示：每个平台都支持
 ```
 
 窗口按视口大小打开（除非 `open` 指定，否则为 390 × 844），并且不会超出屏幕（在 macOS 上，`setViewport` 改变大小后窗口也不会超出屏幕；比屏幕还大时，左上角留在屏幕内）；在 iOS 和 Android 上，应用以设备的尺寸占满屏幕。在 macOS、Windows、GPUI 和 Linux 上，应用在后台运行：窗口照常显示，键盘留在你正在输入的应用里，步骤的点击、按键和快捷键直接发给这些窗口（`--foreground` 让它们成为当前活跃的应用）。应用以目标平台运行（`platform.os`）。
@@ -671,6 +678,42 @@ UIKit 收到它们的方式与在设备上相同。`setColorScheme` 切换模拟
 运行 TSX 应用时也会传递）；`PATH`、`HOME`、`TMPDIR` 以及 Android 为每个应用设置的其他路径保持设备上的值。打包的应用
 （`nsh package --target android`）使用设备上的环境。
 
+### 不显示窗口
+
+加上 `--headless`，运行时屏幕上什么都不会出现，就像 headless 的 Chrome：没有窗口、对话框、菜单和文件面板，没有 Dock 图标和托盘图标，也没有
+Simulator 或 Android 模拟器的窗口。应用仍然运行在平台自己的开发 host 里，由它绘制、接收步骤的输入，`app.screenshot()` 也和有窗口时一样。
+因此你可以一边工作，一边用一条命令在每个平台上检查应用和它的截图，在无人值守的机器上也可以：
+
+```sh
+nsh test --target macos --headless
+nsh test --target ios --headless                            # 最新的 iPhone
+nsh test --target ios --headless --device "iPad mini (A17 Pro)"   # 其他型号
+nsh test --target android --headless
+nsh test --target linux --headless                          # 不需要显示器
+```
+
+| 平台 | 运行方式 | 需要 |
+|---|---|---|
+| `macos`、`windows`、`gpui` | 窗口以完整帧率绘制，但不在屏幕上。 | 已登录的会话 |
+| `linux`，以及 Linux 上的 `gpui` | 在 `nsh` 为这次运行启动的虚拟显示器上。 | Xvfb（`xvfb` 软件包） |
+| `ios` | 在 NSH 自己的模拟器里，和你的模拟器互不影响。 | 带 iOS runtime 的 Xcode |
+| `android` | 在 NSH 自己的无窗口模拟器里，或 `--device`、`ANDROID_SERIAL` 指定的已连接设备上。 | Android 模拟器和一个系统镜像 |
+| `web`、`tui` | 本来就不显示任何东西。 | |
+
+运行期间启动的东西（虚拟显示器、iOS 和 Android 模拟器）会随运行一起结束，按 Ctrl-C 也一样。两种模拟器保存在 NSH 的缓存目录里供下次使用：
+第一次要等系统完成初始化，时间较长，之后几秒即可启动。同时进行的多次运行各用一台。`--device` 写你的某台模拟器，
+运行所用的模拟器就和它同型号、同系统；Android 上可以写你的某个虚拟设备的名称，运行后它保持原样。
+
+如果要一步步操作应用，又不想每次都重新启动，可以让它 headless 地开着，再附着上去（[驱动正在运行的会话](#驱动正在运行的会话)）：
+
+```sh
+nsh run --target ios --headless               # 在一个终端里
+echo 'await app.press("text:+1"); await app.screenshot("now.png")' | nsh test --attach
+```
+
+不带 `--target` 时，`nsh test` 不依赖任何平台，只运行应用的逻辑和布局，是测试流程最快的方式；需要检查平台才有的部分（输入、文字和截图）时，
+再加上平台和 `--headless`。
+
 ### 从标准输入给出步骤
 
 如果传入的是应用的入口而不是测试，`nsh test` 会在真实网络下打开应用，让它运行 1.2 s，然后执行标准输入给出的步骤，
@@ -708,7 +751,7 @@ echo 'console.log(app.texts()); await app.press("text:+1"); await app.screenshot
   `ERR_NSH_TEST_UNSUPPORTED` 拒绝。
 - 步骤结束后应用照常运行，测试里关闭应用也不会让它退出。应用的请求照常走网络，所以 `app.requests()` 是空的。
 - 步骤看到的是应用已经创建的视图。长列表在行接近屏幕时才创建它们，所以靠下的行要先 `scroll` 才能找到。
-- `--target`、`--trace`、`--fps`、`--display` 和 `--foreground` 是给测试打开的应用做准备的，不能和 `--attach` 一起用。
+- `--target`、`--trace`、`--fps`、`--display`、`--foreground` 和 `--headless` 是给测试打开的应用做准备的，不能和 `--attach` 一起用。
 
 macOS、Linux、Windows、GPUI 和 iOS 的开发宿主接受附着的步骤。其他宿主（Android、终端和浏览器）会明确报告不接受。
 

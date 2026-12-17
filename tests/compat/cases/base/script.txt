@@ -532,9 +532,23 @@ event text:"Detail page" onTransitionStart closing=true
 expect Heard: start true
 event text:"Detail page" onGestureCancel closing=true
 expect Heard: cancel true
+# Change the animation and pop together. The engine test checks the
+# leaving page's config, which the headless script can no longer query.
+tap text:Fade back
+expect List page
+absent Detail page
 covers [events] onTransitionStart
 covers [events] onTransitionEnd
 covers [events] onGestureCancel
+# base-nav-shared-scope
+tap id:case-base-nav-shared-scope
+# Two groups carry the same keys in scopes of their own; the page opened
+# from one sets its scope, so its hero grows out of that group's view. The
+# headless runtime runs no motion and no step reads where a move starts,
+# so the script checks that the scoped pages mount and push.
+expect List page
+tap text:Open favorites
+expect Detail from favorites
 # base-nav-header-items
 tap id:case-base-nav-header-items
 # iOS bar buttons at both ends (`ios.headerLeftItems`, `ios.headerRightItems`)
@@ -5291,6 +5305,7 @@ expect Schema: doc,paragraph,text 0 doc
 expect Parse: 2 heading
 expect References: [Guide](/guide)
 expect Code span: [ a ]
+expect Heading hashes: Issue ###
 expect Serialize: a|b
 expect Check: 1
 expect Plugin: watch true
@@ -5880,6 +5895,17 @@ style span:"let more" color #0a0a0aff
 covers [props] DiffView.decorations
 covers [props] DiffView.highlighting
 
+# base-diff-visible-range
+tap id:case-base-diff-visible-range
+# Once laid out: rows 0 to 4 of 20 points in a viewport of 100.
+expect Visible: old 0-4 new 0-4
+# Scrolled to 470: rows 23 (partly) to 28 (row 29 starts below).
+tap id:scroll-down
+expect Visible: old 23-28 new 23-28
+tap id:read-visible
+expect Read: old 23-28 new 23-28
+covers [events] DiffView.onVisibleRangeChange
+
 # base-diff-reveal
 tap id:case-base-diff-reveal
 expect line 1 changed
@@ -5962,6 +5988,24 @@ absent No files
 expect Pinned files
 covers [props] Tree.header
 covers [props] Tree.empty
+
+# base-tree-item-press
+# `onItemPress` reports each tap of an enabled row with its clicks, a tap on
+# the selected row too, and a folder's after it expands.
+tap id:case-base-tree-item-press
+expect Selected: none
+expect Presses: none
+tap label:lib.rs
+expect Selected: src/lib.rs
+expect Presses: src/lib.rs:1
+wait 600
+tap label:lib.rs
+expect Presses: src/lib.rs:1,src/lib.rs:1
+wait 600
+tap label:lazy
+expect Expanded: src,lazy
+expect Presses: src/lib.rs:1,src/lib.rs:1,lazy:1
+covers [events] Tree.onItemPress
 
 # base-host-accessibility
 # A component's host takes a view's accessibility props, as a view does.

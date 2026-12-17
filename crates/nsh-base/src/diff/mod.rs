@@ -319,6 +319,39 @@ impl DiffDecoration {
     }
 }
 
+/// Lines of one side of a [`DiffView`] in its viewport, one after another
+/// (`visibleRange()`): `start` to `end`, both included.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, JsObject)]
+#[non_exhaustive]
+pub struct DiffVisibleLines {
+    /// With a `patch`, the file they are in: its `path`, as `files()`
+    /// gives it. They then count in that file's lines (their line numbers
+    /// less one), as a [`DiffDecoration`]'s range does. None for two
+    /// texts.
+    #[prop(skip_none)]
+    pub path: Option<SharedString>,
+    /// The first line, from 0.
+    pub start: u32,
+    /// The last line (`start` or after).
+    pub end: u32,
+}
+
+/// The lines of each side a [`DiffView`] shows in its viewport
+/// (`visibleRange()`, `onVisibleRangeChange`), the lines of rows partly
+/// shown included: what an app decorating only the lines in view
+/// decorates. Each side's lines are runs of consecutive lines, in the
+/// order of their rows: collapsed lines, a patch's hunk header or file
+/// header between rows start a new run, so a run never covers lines that
+/// do not show. Before the view is laid out, both are empty.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, JsObject)]
+#[non_exhaustive]
+pub struct DiffVisibleRange {
+    /// The old text's lines in view.
+    pub old: Vec<DiffVisibleLines>,
+    /// The new text's lines in view.
+    pub new: Vec<DiffVisibleLines>,
+}
+
 /// How [`DiffViewApi::reveal_line`] finds a line and where it puts it.
 ///
 /// ```
@@ -576,6 +609,14 @@ pub enum DiffViewEvent {
     /// out). An overview ruler redraws its marks from it.
     #[args(hunk_bounds)]
     HunkBoundsChange(Vec<DiffHunkBounds>),
+    /// The lines in the viewport (`visibleRange()`'s) changed: the rows
+    /// scrolled, the viewport resized, or the rows changed (other texts,
+    /// layout or wrapping, a file or separator expanded or collapsed, an
+    /// annotation laid out), when they differ from those reported last
+    /// (first once the view is laid out). A scroll within the same rows
+    /// reports nothing.
+    #[args(visible_range)]
+    VisibleRangeChange(DiffVisibleRange),
 }
 
 /// The methods of a [`DiffView`]'s ref.
@@ -729,6 +770,13 @@ impl DiffViewApi {
     /// of a collapsed file have none.
     pub fn hunk_bounds(&self) -> Vec<DiffHunkBounds> {
         self.dv.hunk_bounds()
+    }
+
+    /// The lines of each side in the viewport, the lines of rows partly
+    /// shown included (`onVisibleRangeChange` reports them as they
+    /// change).
+    pub fn visible_range(&self) -> DiffVisibleRange {
+        self.dv.visible_range()
     }
 
     /// How far the rows are scrolled down (`x` is always 0: each side

@@ -946,11 +946,11 @@ view()
     .shared_transition(Some(LayoutTransition::spring(Spring::from_stiffness(380.0))))
 ```
 
-移动过程中，这个视图画在周围视图的上面，移动结束后回到原来的层级位置。它所在的滚动视图或设了 `overflow: hidden` 的父视图仍会裁剪它。
+移动过程中，这个视图画在周围视图的上面，移动结束后回到原来的层级位置。同一次更新里开始的两段移动互相交叉时（例如一张照片缩回所在的行，同时另一张展开），结束时更大的那个画在前面。它所在的滚动视图或设了 `overflow: hidden` 的父视图仍会裁剪它。
 
 只有正在显示的视图才会配对：被列表回收或滚出视口的源视图不配对，新视图直接出现在原位。同一个 `Dialog` 或浮层内的视图可以配对，但不能跨越它们配对：核心不知道平台把它放在哪里，所以 `Dialog` 中的视图不会与外部的视图配对。开启减少动态效果时，新视图直接放到终点。没有 key 的视图没有任何额外开销。
 
-两端内容不同时（例如卡片展开成详情），改用 `sharedBounds` 标记。边界按同样的方式移动，曲线同样由 `sharedTransition` 指定，内容则交叉淡化：新视图淡入，圆角从旧视图的半径过渡到自己的半径；旧视图一边淡出，一边把边框移到新视图的位置和尺寸（内部内容保持原有布局）。旧视图从第一帧起就显示在原来的位置，位于周围视图之上；即使它随父视图一起被移除也是如此，因此两端中总有一端可见。
+两端内容不同时（例如卡片展开成详情），改用 `sharedBounds` 标记。边界按同样的方式移动，曲线同样由 `sharedTransition` 指定，内容则交叉淡化：新视图淡入，圆角从旧视图的半径过渡到自己的半径；旧视图一边淡出，一边把边框移到新视图的位置和尺寸（内部内容按下文的 `sharedResize` 跟随）。旧视图从第一帧起就显示在原来的位置，位于周围视图之上；即使它随父视图一起被移除也是如此，因此两端中总有一端可见。
 
 ```tsx tabs
 <View sharedBounds={`card-${id}`} sharedTransition={spring} style={{ borderRadius: 18 }} onPress={() => open.set(id)} />;
@@ -962,10 +962,69 @@ view()
 view().shared_bounds(Some(format!("card-{id}").into()))
 ```
 
-配对只在同一次更新里发生，所以推入 `NavStack` 的页面里的视图不会和下层页面里（仍然保留）的视图配对。在 iOS 18 及以上，给推入的 `NavPage` 设 `ios={{ zoomTransition: key }}`（`.ios_zoom_transition(..)`），页面会用 UIKit 自带的转场从那个视图放大进入，滑动返回时缩回到它。
+普通的 `sharedElement` 也会过渡圆角：从它来自的那个视图的圆角，过渡到自己的圆角。
+
+`sharedResize` 决定移动中视图的内容怎样跟随边框，可用于 `sharedElement`、`sharedBounds` 视图，以及 `animation="shared"` 的 `NavPage` 里的视图：
+
+- `"layout"`（默认）：内容在两端各布局一次，其中每个视图都随边框、按同一条曲线，从它在一端的位置移动到在另一端的位置。铺满视图的照片在每一步都按自己的 `objectFit` 铺满，角落里的标签始终待在角落。文字保持它在目标一端的尺寸，移动中不会重新换行，从另一端布局给它的位置滑过去，按 `textAlign` 对齐的那条边定位。其中的 `ScrollView` 作为一个整体移动，它滚动的内容保持原有布局。某一端放不下的内容（比最小尺寸还小）按视图的 `overflow` 显示。
+- `"clip"`：内容保持目标一端的布局，裁剪在移动中的边框内，不论视图的 `overflow` 是什么。移动结束后恢复视图自己的 `overflow`。
+- `"scale"`：内容保持那个布局，随边框缩放，宽度铺满、垂直居中，缩略图会作为一张完整的画面放大成大图。视图自己的背景、边框和圆角不缩放，跟着边框一起移动。
+
+```tsx tabs
+<View sharedElement={`photo-${id}`} sharedResize="scale" style={{ borderRadius: 12 }}>
+  <Image source={photo} style={{ width: "100%", aspectRatio: 4 / 3 }} />
+  <Text>{caption}</Text>
+</View>
+```
+
+```rust tabs
+use nsh_core::SharedResize;
+
+view()
+    .shared_element(Some(format!("photo-{id}").into()))
+    .shared_resize(SharedResize::Scale)
+```
+
+对 `sharedBounds`，两端各自按自己的 `sharedResize`：用 `"layout"` 时，旧内容一边淡出一边移动到它按新尺寸的布局，新内容一边淡入一边从它按旧尺寸的布局移动过来。`sharedBounds` 视图里的 `sharedElement`（卡片里的照片，卡片展开成详情）单独移动，从它的配对视图在卡片起点时所在的位置出发：照片整体飞过去，周围的文字交叉淡化。
+
+```tsx tabs
+<View sharedBounds={`card-${id}`} style={{ borderRadius: 18, overflow: "hidden" }}>
+  <Image sharedElement={`photo-${id}`} source={photo} style={{ flex: 1, objectFit: "cover" }} />
+  <Text>{title}</Text>
+</View>
+```
+
+```rust tabs
+use nsh_core::ResizeMode;
+
+view()
+    .shared_bounds(Some(format!("card-{id}").into()))
+    .rounded(px(18.0))
+    .overflow_hidden()
+    .child(
+        view()
+            .shared_element(Some(format!("photo-{id}").into()))
+            .flex_1()
+            .child(image(photo).size_full().object_fit(ResizeMode::Cover)),
+    )
+    .child(text(title))
+```
+
+键在自己的作用域内唯一。同一个条目同时显示在两处时（例如同一张照片既在“最近”一行，又在“收藏”一行），给每组设一个 `sharedScope`（`.shared_scope(..)`）：只有键和作用域都相同的视图才会配对。视图的作用域是它自身或外层视图上最近的那个 `sharedScope`；最近的优先，作用域之间不会拼接。没有作用域的视图按上面的规则配对。设置或修改作用域不会让任何视图移动。
+
+```tsx tabs
+<View sharedScope="recent">{recent.map((p) => <Image sharedElement={`photo-${p.id}`} source={p.thumb} />)}</View>
+<View sharedScope="favorites">{favorites.map((p) => <Image sharedElement={`photo-${p.id}`} source={p.thumb} />)}</View>
+```
+
+```rust tabs
+view().shared_scope(Some("favorites".into())).children(/* 收藏的缩略图 */)
+```
+
+配对只在同一次更新里发生，所以推入 `NavStack` 的页面里的视图不会和下层页面里（仍然保留）的视图配对，除非页面设了 `animation="shared"`：这时它的视图从下层的视图展开，返回时再缩回去（见 [NavStack](../elements/nav-stack.md#共享元素转场)）。在 iOS 18 及以上，给推入的 `NavPage` 设 `ios={{ zoomTransition: key }}`（`.ios_zoom_transition(..)`），页面会用 UIKit 自带的转场从那个视图放大进入，滑动返回时缩回到它。两者都在页面的作用域里找这个视图：给推入的页面设上它所来自那一组的 `sharedScope`。
 
 ```tsx
-<NavPage title="Photo" ios={{ zoomTransition: `photo-${id}` }}>
+<NavPage title="Photo" sharedScope={from} ios={{ zoomTransition: `photo-${id}` }}>
   <View sharedElement={`photo-${id}`} style={{ height: 240 }} />
 </NavPage>
 ```

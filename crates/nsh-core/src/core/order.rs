@@ -317,7 +317,7 @@ impl<M: TextEngine> Core<M> {
         if self.track_tree_order
             && !self.z_restacked
             && node.z_index != 0
-            && node.z_index != shared::LIFTED
+            && !shared::is_lifted(node.z_index)
             && !node.decoration
         {
             // From now on the native order may differ from the tree's.

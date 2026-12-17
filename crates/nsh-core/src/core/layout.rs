@@ -591,13 +591,7 @@ impl<M: TextEngine> Core<M> {
             _ => None,
         };
         if let Some(screen) = screen {
-            let id = self.nodes[screen as usize].id;
-            if let Some(config) = self.screen_config(screen) {
-                self.mount.push(MountItem::ScreenConfig {
-                    id,
-                    config: Box::new(config),
-                });
-            }
+            self.emit_screen_config(screen);
         }
     }
 
@@ -675,10 +669,11 @@ impl<M: TextEngine> Core<M> {
         let root = node.root.as_ref().filter(|_| node.kind == Kind::Screen)?;
         let mut config = root.screen.clone();
         config.header_height = Points(root.laid_out.map_or(0.0, |(_, h)| h));
-        config.zoom_source = root
-            .zoom_transition
-            .as_deref()
-            .and_then(|name| self.shared_source(name, key));
+        config.zoom_source = root.zoom_transition.as_deref().and_then(|name| {
+            // In the page's own scope, as a hero's source is.
+            let scope = self.shared_scope(key).map(|s| &**s);
+            self.shared_source(name, scope, key)
+        });
         for &c in &node.children {
             let child = &self.nodes[c as usize];
             if child.kind != Kind::HeaderItem || !child.created {
