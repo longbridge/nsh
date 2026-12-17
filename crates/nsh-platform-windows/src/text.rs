@@ -1220,6 +1220,18 @@ pub(crate) fn fallback_faces(
                 Err(_) => return out,
             },
         };
+        // `MapCharacters` looks the base family up only in the collection
+        // it is given: unlike a text format's, a missing collection is not
+        // the system's, and every character then went to the fallback
+        // (ASCII included), so a field's own face lost the text it covers.
+        let collection = match &family.collection {
+            Some(c) => Some(c.clone()),
+            None => {
+                let mut system = None;
+                let _ = factory.GetSystemFontCollection(&mut system, false);
+                system
+            }
+        };
         let mut locale_w: Vec<u16> = locale.encode_utf16().collect();
         locale_w.push(0);
         let source: IDWriteTextAnalysisSource = FallbackSource {
@@ -1240,7 +1252,7 @@ pub(crate) fn fallback_faces(
                     &source,
                     pos,
                     len - pos,
-                    family.collection.as_ref(),
+                    collection.as_ref(),
                     &family.name,
                     DWRITE_FONT_WEIGHT(i32::from(weight)),
                     font_style(italic),
