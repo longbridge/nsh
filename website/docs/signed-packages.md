@@ -162,6 +162,11 @@ minimum runtime still applies).
   `import()` is marked optional: on a host without it, the `import()` rejects and the package
   [handles that](./nshm.md#using-an-nshm). One it imports statically (`import … from`) is required. NSH's own nshm, such as `nsh-extra`, are not: they are released with the runtime at its
   version, which the minimum runtime already covers.
+  When an nshm ships an [API record](./nshm.md#recording-its-api), `nsh publish` also checks the version against what
+  the package uses of it: the components and their props, the members of its modules, its classes and the types of what
+  it passes and gets back. It refuses to sign a package that requires a version older than the one that first offered
+  all of them, naming what it uses, and notes when an older version would do. The default stays the version the bundle
+  was compiled against. An nshm without a record is listed as before, with a note.
 - `parts` lists the parts whose modules the bundle imports: `editor` for an `Editor`, `diff` for a `DiffView`,
   `rich-editor`, `plot`, `term`, `emoji-picker`, the `zlib` and `crypto` modules, and `extra-<module>` for each module
   of `nsh-extra` (`extra-camera` for `Camera`, `extra-speech` for `Speech`).
@@ -180,6 +185,9 @@ It prints them after the package:
 A host describes what it offers as a host profile: its runtime version, the nshm it links and the runtime parts it
 has. Rust hosts and distribution services compare a profile with a package's
 requirements through `nsh_package::HostProfile::check`, which names every requirement the host does not meet.
+A host app that fetches its packages itself can send its profile, as JSON, to the service it fetches them from, so
+the service offers only packages that build runs: Rust hosts serialize `host_profile()`, iOS apps read
+`NshTrust.hostProfile` and Android apps `NshTrust.getHostProfile()`.
 
 A host app refuses a package whose native code it does not have, before any of its code runs, and says what is
 missing:

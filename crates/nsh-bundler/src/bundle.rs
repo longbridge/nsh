@@ -4514,6 +4514,54 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// The props the compiled JSX passes a native component and the
+    /// members read off a native export, once bundled, minified or not.
+    #[test]
+    fn native_use_names_the_props_and_members_used() {
+        let dir = single(
+            "props",
+            "import { Button } from \"nsh/base\";\n\
+             import { mount, platform } from \"nsh\";\n\
+             const big = () => platform.os === \"ios\";\n\
+             mount(() => <Button title=\"Hi\" disabled={big()} onClick={() => {}} />);\n",
+        );
+        for minify in [false, true] {
+            let bundle = bundle(&BundleOptions {
+                entry: dir.join("App.tsx"),
+                minify,
+                split: false,
+                ui_sets: vec![nsh_base::registry().into()],
+                ..Default::default()
+            })
+            .unwrap();
+            let names = |list: &[&str]| {
+                Some(crate::Imported::Names(
+                    list.iter().map(|s| s.to_string()).collect(),
+                ))
+            };
+            let uses = &bundle.native_use;
+            assert_eq!(
+                uses.props
+                    .get("nsh/base")
+                    .and_then(|e| e.get("Button"))
+                    .cloned(),
+                names(&["disabled", "onClick", "title"]),
+                "{}",
+                bundle.code
+            );
+            assert_eq!(
+                uses.members
+                    .get("nsh")
+                    .and_then(|e| e.get("platform"))
+                    .cloned(),
+                names(&["os"]),
+                "{}",
+                bundle.code
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// An app that reads an export off a namespace, so that shells without
     /// it still run it, uses that export only: once bundled and minified.
     #[test]

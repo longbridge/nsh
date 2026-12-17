@@ -52,11 +52,11 @@ use windows::{
                 D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
                 D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ,
                 D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
-                D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1,
-                D2D1_LAYER_OPTIONS1_IGNORE_ALPHA, D2D1_LAYER_OPTIONS1_INITIALIZE_FROM_BACKGROUND,
-                D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_MAP_OPTIONS_READ,
-                D2D1_ROUNDED_RECT, ID2D1Bitmap1, ID2D1Brush, ID2D1DeviceContext, ID2D1Geometry,
-                ID2D1Image, ID2D1SolidColorBrush,
+                D2D1_INTERPOLATION_MODE_LINEAR, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                D2D1_LAYER_OPTIONS1, D2D1_LAYER_OPTIONS1_IGNORE_ALPHA,
+                D2D1_LAYER_OPTIONS1_INITIALIZE_FROM_BACKGROUND, D2D1_LAYER_OPTIONS1_NONE,
+                D2D1_LAYER_PARAMETERS1, D2D1_MAP_OPTIONS_READ, D2D1_ROUNDED_RECT, ID2D1Bitmap1,
+                ID2D1Brush, ID2D1DeviceContext, ID2D1Geometry, ID2D1Image, ID2D1SolidColorBrush,
             },
             DirectWrite::IDWriteRenderingParams,
             Dxgi::{
@@ -80,7 +80,7 @@ pub(crate) use self::motion_cache::{motion_cache_bypassed_for_test, motion_cache
 use crate::{
     compose::{Composition, Placement},
     geom::Mat4,
-    gfx::{self, Gfx},
+    gfx::{self, Gfx, SwapChain},
     surface::Surface,
     view::{Hosted, NshView, ViewState},
 };
@@ -1342,7 +1342,7 @@ fn own_area(state: &ViewState) -> D2D_RECT_F {
         left: -o,
         top: -o,
         right: w + o,
-        // Underlines moved below the descenders reach under the frame.
+        // Underlines below the line's descent reach under the frame.
         bottom: h + o + crate::text::underline_overflow(state),
     };
     for native in &state.natives {
@@ -1499,7 +1499,7 @@ pub(super) fn draw_content_inner(
     } else if content {
         // The view's own content stays inside it, as a UIKit view's drawing
         // stays in its backing store.
-        // Underlines moved below the descenders may reach under it.
+        // Underlines below the line's descent may reach under it.
         let below = crate::text::underline_overflow(&state);
         cx.push_clip_rect(0.0, 0.0, w, h + below);
     }
@@ -2463,6 +2463,8 @@ pub(crate) struct WindowFrame<'a> {
 /// views between the layers of its composition, its hosted items' own
 /// windows placed where their views were drawn.
 pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> FrameResult {
+    crate::shader::reveal();
+    crate::gpu_view::reveal();
     let WindowFrame {
         root,
         hwnd,
@@ -2529,6 +2531,37 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Fra
     if !ready {
         return FrameResult::Deferred;
     }
+    let backdrops = base.is_some_and(Composition::has_backdrops);
+    let window = Some((root, size));
+    let fps = surface.fps();
+    let started = fps.as_ref().map(|_| std::time::Instant::now());
+    // A plain window that changed size draws its new frame offscreen first,
+    // while its swap chain still shows the last one: `ResizeBuffers` discards
+    // that frame at once, so drawing after it leaves the blank new buffer on
+    // screen whenever drawing and Present overrun one refresh. Between the
+    // resize and Present then only a GPU copy stands.
+    let mut prepainted: Option<ID2D1Bitmap1> = None;
+    let mut offscreen_drawn: Option<Drawn> = None;
+    let mut painted: Option<std::time::Duration> = None;
+    if resized && composition.is_none() && !backdrops {
+        match resize_target(&gfx, chain, scale, size) {
+            Ok(offscreen) => {
+                match draw_into(surface, &gfx, &offscreen, scale, false, None, None, window) {
+                    Ok(drawn) => {
+                        painted = started.map(|s| s.elapsed());
+                        offscreen_drawn = Some(drawn);
+                        prepainted = Some(offscreen);
+                    }
+                    Err(err) => {
+                        log::warn!("drawing a resized window offscreen failed: {err}");
+                    }
+                }
+            }
+            Err(err) => {
+                log::warn!("cannot make an offscreen target for a resized window: {err}");
+            }
+        }
+    }
     if let Err(err) = chain.resize(&gfx, size) {
         log::error!("cannot resize a window's swap chain: {err}");
         *swap = None;
@@ -2563,7 +2596,6 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Fra
     };
     // What changed, in pixels (`None`: everything), as the main window's
     // ([`frame`]): a window with web views or backdrops draws whole.
-    let backdrops = base.is_some_and(Composition::has_backdrops);
     let changed = damage
         .take_for(root)
         .filter(|_| !resized && composition.is_none() && !backdrops)
@@ -2585,20 +2617,34 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Fra
         with_backdrops(merged(rects), readers)
     });
     let areas = redraw.as_deref().map(|rects| dip_rects(rects, scale));
-    let window = Some((root, size));
-    let fps = surface.fps();
-    let started = fps.as_ref().map(|_| std::time::Instant::now());
-    let drawn = draw_into(
-        surface,
-        &gfx,
-        &target,
-        scale,
-        false,
-        composition,
-        areas.as_deref(),
-        window,
-    );
-    let painted = started.map(|s| s.elapsed());
+    let drawn = match offscreen_drawn {
+        Some(drawn) => match copy_prepainted(
+            &gfx,
+            &target,
+            prepainted
+                .as_ref()
+                .expect("prepainted frame has its target"),
+            scale,
+            size,
+        ) {
+            Ok(()) => Ok(drawn),
+            Err(err) => Err(err),
+        },
+        None => {
+            let drawn = draw_into(
+                surface,
+                &gfx,
+                &target,
+                scale,
+                false,
+                composition,
+                areas.as_deref(),
+                window,
+            );
+            painted = started.map(|s| s.elapsed());
+            drawn
+        }
+    };
     match drawn {
         Ok(drawn) => {
             if let Some(c) = composition
@@ -2675,6 +2721,71 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Fra
                 FrameResult::Failed
             }
         }
+    }
+}
+
+/// An offscreen bitmap a resized plain window draws its new frame into before
+/// its swap chain is resized ([`window_frame`]): the window's target
+/// properties, without `CANNOT_DRAW` so the blob can be drawn from again.
+fn resize_target(
+    gfx: &Gfx,
+    chain: &SwapChain,
+    scale: f32,
+    size: (u32, u32),
+) -> windows::core::Result<ID2D1Bitmap1> {
+    let props = D2D1_BITMAP_PROPERTIES1 {
+        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+        ..gfx::target_properties(scale, chain.premultiplied())
+    };
+    // SAFETY: a COM call on the live context with valid properties.
+    unsafe {
+        gfx.dc.CreateBitmap(
+            D2D_SIZE_U {
+                width: size.0.max(1),
+                height: size.1.max(1),
+            },
+            None,
+            0,
+            &props,
+        )
+    }
+}
+
+/// Copies the frame drawn offscreen at the window's `scale` into the swap
+/// chain's new back buffer `target`: the only drawing between
+/// `ResizeBuffers` and Present.
+fn copy_prepainted(
+    gfx: &Gfx,
+    target: &ID2D1Bitmap1,
+    source: &ID2D1Bitmap1,
+    scale: f32,
+    size: (u32, u32),
+) -> windows::core::Result<()> {
+    let dest = rect_f(
+        0.0,
+        0.0,
+        size.0.max(1) as f32 / scale,
+        size.1.max(1) as f32 / scale,
+    );
+    // SAFETY: COM calls between BeginDraw and EndDraw on the live context
+    // and target; the target's DPI is the window's scale, so `dest` covers
+    // its pixels exactly, and the target is unset before returning.
+    unsafe {
+        gfx.dc.SetTarget(target);
+        gfx.dc.SetDpi(96.0 * scale, 96.0 * scale);
+        gfx.dc.BeginDraw();
+        gfx.dc.SetTransform(&Matrix3x2::identity());
+        gfx.dc.DrawBitmap(
+            source,
+            Some(&dest),
+            1.0,
+            D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+            None,
+            None,
+        );
+        let ended = gfx.dc.EndDraw(None, None);
+        gfx.dc.SetTarget(None);
+        ended
     }
 }
 
@@ -2791,6 +2902,8 @@ pub(crate) enum PopupDrawn {
 /// Its views keep what their window's pass recorded of them (this pass
 /// records nothing): their window leaves them out.
 pub(crate) fn popup_frame(surface: &Rc<Surface>, frame: PopupFrame<'_>) -> PopupDrawn {
+    crate::shader::reveal();
+    crate::gpu_view::reveal();
     let PopupFrame {
         view,
         hwnd,

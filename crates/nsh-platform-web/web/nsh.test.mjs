@@ -2528,6 +2528,44 @@ test("a view laid out at no size, as in a display none subtree, is no Tab stop, 
   }
 });
 
+test("an input hidden from assistive technologies is no Tab stop, and is one again when shown", () => {
+  const { player } = fakePlayer();
+  globalThis.document = { activeElement: null };
+  try {
+    const attrs = new Map([["tabindex", "0"]]);
+    const field = {
+      tagName: "INPUT",
+      tabIndex: 0,
+      getAttribute: (name) => attrs.get(name) ?? null,
+      setAttribute: (name, value) => attrs.set(name, value),
+      removeAttribute: (name) => attrs.delete(name),
+    };
+    const el = {
+      _id: 95,
+      _kind: "input",
+      _field: field,
+      _events: new Set(),
+      _frame: [0, 0, 100, 20],
+      localName: "div",
+      dataset: {},
+      classList: { toggle() {} },
+      style: { removeProperty() {} },
+      hasAttribute: () => false,
+      removeAttribute() {},
+      setAttribute() {},
+      getAttribute: () => null,
+      matches: () => false,
+    };
+    player.views = new Map([[95, el]]);
+    player.op_vp([, 95, { hidden: true }]);
+    assert.equal(field.tabIndex, -1);
+    player.op_vp([, 95, {}]);
+    assert.equal(field.getAttribute("tabindex"), null, "a shown field keeps the browser's Tab stop");
+  } finally {
+    delete globalThis.document;
+  }
+});
+
 test("setAccessibilityFocus leaves the keyboard focus in a field the user is typing in", async () => {
   const { player } = fakePlayer();
   player.live = { textContent: "" };
@@ -3064,6 +3102,28 @@ test("Return and Space press the focused control unless the focus binds them", (
   key(button, { key: "Enter" });
   assert.deepEqual(pressed, [button, button, button]);
   assert.deepEqual(fired, [7, 7, 7, 7, 9]);
+});
+
+test("Space and the arrow keys stay with a focused video inside a scroll view", () => {
+  const { player } = keyPlayer({ interest: () => false });
+  const video = keyFocus(player);
+  player.scrollKey = () => true;
+  try {
+    video.closest = (selector) => (selector.includes("video") ? video : null);
+    let prevented = false;
+    player.keyDown(keyEvent({ key: " ", code: "Space", preventDefault() { prevented = true; }, stopPropagation() {} }));
+    assert.equal(prevented, false);
+    prevented = false;
+    player.keyDown(keyEvent({ key: "ArrowRight", code: "ArrowRight", preventDefault() { prevented = true; }, stopPropagation() {} }));
+    assert.equal(prevented, false);
+    // The same key on the page still scrolls the view as before.
+    video.closest = () => null;
+    prevented = false;
+    player.keyDown(keyEvent({ key: " ", code: "Space", preventDefault() { prevented = true; }, stopPropagation() {} }));
+    assert.equal(prevented, true);
+  } finally {
+    delete globalThis.document;
+  }
 });
 
 test("a key a field's own handler took is not the page's shortcut as well", () => {
@@ -10355,6 +10415,108 @@ test("point, corner, wheel, context menu, pinch, and scrollbar drag undo ancesto
     if (savedStyle === undefined) delete globalThis.getComputedStyle;
     else globalThis.getComputedStyle = savedStyle;
   }
+});
+
+test("after a two-finger transform gesture ends, the remaining finger reports its touch moves and end", () => {
+  const { player, sent } = fakePlayer();
+  player.root = { getBoundingClientRect: () => ({ left: 0, top: 0 }) };
+  player.ancestors = () => [];
+  player.stopZoom = () => {};
+  const phases = [];
+  const states = [];
+  const pans = [];
+  const scrolls = [];
+  const view = (id, events = [], props = {}) => ({
+    _id: id,
+    _events: new Set(events),
+    _props: props,
+    _tracked: 1,
+    _states: 1,
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 100, bottom: 100 }),
+  });
+  const press = view(3, ["onPressIn", "onPressOut", "onPress"]);
+  const state = view(4);
+  const pan = view(5, [], { panActivation: [20, null, null, null, null, null] });
+  const scroll = { _id: 6, _kind: "scroll", _events: new Set(), _behavior: {}, scrollLeft: 0, scrollTop: 0 };
+  player.wasm.nsh_pan = (...args) => (pans.push(args), -1);
+  player.wasm.nsh_states = (id, next) => (states.push([id, next]), -1);
+  player.wasm.nsh_scroll_ended = () => -1;
+  player.event = (id, name) => sent.push([name, id]);
+  player.scrollEvent = (el, name) => scrolls.push([el._id, name]);
+  const a = { touchPath: [1], states: [], x: 0, y: 0 };
+  const b = {
+    touchPath: [2], states: [state], x: 10, y: 0, startX: 10, startY: 0,
+    layer: null, t: 0, vx: 0, vy: 0, pointerType: "touch", pressure: 0.5, tiltX: 0, tiltY: 0,
+    press, longPress: press, pressed: true,
+    pan, panScrolls: [scroll], scroll, scrolls: [scroll],
+    zoom: scroll, pinch: pan, gate: pan, gateScrolls: [scroll], gateState: 0, mode: null,
+  };
+  player.pointers = new Map([[1, a], [2, b]]);
+  player.twoFinger = { el: { _gestures: {} } };
+  player.touchEvent = (phase, id) => phases.push([phase, id]);
+  player.pointerUp({ pointerId: 1, pointerType: "touch" }, false);
+  player.pointerMove({ pointerId: 2, pointerType: "touch", clientX: 80, clientY: 60, preventDefault() {} });
+  player.pointerUp({ pointerId: 2, pointerType: "touch" }, false);
+  assert.deepEqual(phases, [[2, 1], [1, 2], [2, 2]]);
+  assert.equal(player.twoFinger, null);
+  assert.equal(player.pointers.size, 0);
+  assert.deepEqual(states, [[4, 0]], "the remaining finger's pressed state clears");
+  assert.deepEqual(sent, [], "the remaining finger presses nothing");
+  assert.deepEqual(pans, [], "the remaining finger starts no pan");
+  assert.deepEqual(scrolls, [], "the remaining finger starts no scroll");
+});
+
+test("after a two-finger pinch zoom ends, the remaining finger reports its touch moves and end", () => {
+  const { player, sent } = fakePlayer();
+  player.root = { getBoundingClientRect: () => ({ left: 0, top: 0 }) };
+  player.ancestors = () => [];
+  player.stopZoom = () => {};
+  const phases = [];
+  const states = [];
+  const pans = [];
+  const scrolls = [];
+  const zoomEnds = [];
+  const view = (id, events = [], props = {}) => ({
+    _id: id,
+    _events: new Set(events),
+    _props: props,
+    _tracked: 1,
+    _states: 1,
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 100, bottom: 100 }),
+  });
+  const press = view(3, ["onPressIn", "onPressOut", "onPress"]);
+  const state = view(4);
+  const pan = view(5, [], { panActivation: [20, null, null, null, null, null] });
+  const scroll = { _id: 6, _kind: "scroll", _events: new Set(), _behavior: {}, scrollLeft: 0, scrollTop: 0 };
+  const zoom = { _id: 7, clientWidth: 200, clientHeight: 100 };
+  player.wasm.nsh_pan = (...args) => (pans.push(args), -1);
+  player.wasm.nsh_states = (id, next) => (states.push([id, next]), -1);
+  player.wasm.nsh_scroll_ended = () => -1;
+  player.event = (id, name) => sent.push([name, id]);
+  player.scrollEvent = (el, name) => scrolls.push([el._id, name]);
+  player.zoomEnded = (el, fx, fy) => zoomEnds.push([el, fx, fy]);
+  const a = { touchPath: [1], states: [], x: 0, y: 0 };
+  const b = {
+    touchPath: [2], states: [state], x: 10, y: 0, startX: 10, startY: 0,
+    layer: null, t: 0, vx: 0, vy: 0, pointerType: "touch", pressure: 0.5, tiltX: 0, tiltY: 0,
+    press, longPress: press, pressed: true,
+    pan, panScrolls: [scroll], scroll, scrolls: [scroll],
+    zoom: scroll, pinch: pan, gate: pan, gateScrolls: [scroll], gateState: 0, mode: null,
+  };
+  player.pointers = new Map([[1, a], [2, b]]);
+  player.twoFinger = { zoom };
+  player.touchEvent = (phase, id) => phases.push([phase, id]);
+  player.pointerUp({ pointerId: 1, pointerType: "touch" }, false);
+  player.pointerMove({ pointerId: 2, pointerType: "touch", clientX: 80, clientY: 60, preventDefault() {} });
+  player.pointerUp({ pointerId: 2, pointerType: "touch" }, false);
+  assert.deepEqual(phases, [[2, 1], [1, 2], [2, 2]]);
+  assert.deepEqual(zoomEnds, [[zoom, 100, 50]]);
+  assert.equal(player.twoFinger, null);
+  assert.equal(player.pointers.size, 0);
+  assert.deepEqual(states, [[4, 0]], "the remaining finger's pressed state clears");
+  assert.deepEqual(sent, [], "the remaining finger presses nothing");
+  assert.deepEqual(pans, [], "the remaining finger starts no pan");
+  assert.deepEqual(scrolls, [], "the remaining finger starts no scroll");
 });
 
 

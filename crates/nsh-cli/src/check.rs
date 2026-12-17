@@ -281,6 +281,43 @@ pub(crate) fn warn_classes(entry: &Path) {
     }
 }
 
+/// Warns when the app's `nsh.json` accepts versions of a Rust nshm older
+/// than the lowest that has what the app uses of it, by the API record the
+/// nshm ships, and of a Git nshm locked at a commit that is not its
+/// version's tag ([`crate::nshm_api::check_dependencies`]). The app is
+/// bundled for it only when an nshm ships a record.
+pub(crate) fn warn_nshm_api(entry: &Path) -> anyhow::Result<()> {
+    let app = nsh_bundler::app_dir::app_dir_of(entry);
+    let linked = crate::nshm::locked_rust(&app)?;
+    if linked.is_empty() {
+        return Ok(());
+    }
+    let found = crate::nshm_api::check_dependencies(&app, &linked, || {
+        // A Rust app has no bundle.
+        if crate::rust_app::is_root(entry) {
+            return None;
+        }
+        match crate::build::native_use(entry) {
+            Ok(uses) => Some(uses),
+            // The type check reports what fails to build.
+            Err(e) => {
+                crate::ui::debug(format!(
+                    "the nshm requirements are not checked: {:#}",
+                    e.into_error(entry)
+                ));
+                None
+            }
+        }
+    })?;
+    for w in found {
+        warning(
+            Diagnostic::warning(w.code, "nsh").at("nsh.json", None),
+            w.message,
+        );
+    }
+    Ok(())
+}
+
 /// Warns about each `capabilities.fs` root of the app's `nsh.json` that
 /// grants nothing on some platform because it names a path only another
 /// one has (#4851).

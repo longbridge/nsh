@@ -146,6 +146,9 @@ nsh publish App.tsx --key keys/release.secret --cert keys/release.cert --min-run
   `import()` 加载的 nshm 标为可选：在没有它的宿主上，`import()` 会 reject，由包自己[处理](./nshm.md#使用-nshm)。静态导入
   （`import … from`）的 nshm 是必需的。NSH 自己的 nshm（例如 `nsh-extra`）不列出：它们随
   运行时以运行时的版本发布，最低运行时版本已经覆盖了它们。
+  nshm 附带了 [API 记录](./nshm.md#recording-its-api)时，`nsh publish` 还会把版本和包对它的使用相比对：用到的组件及其
+  props、模块的成员、类，以及它传入和拿到的值的类型。包要求的版本早于首次提供这些内容的版本时，它拒绝签名，并指出用到了什么；更早的版本也够用时
+  会给出提示。默认仍取 bundle 编译时用的版本。没有记录的 nshm 照旧列出，并附一条提示。
 - `parts` 列出 bundle 导入了其模块的部件：`Editor` 对应 `editor`，`DiffView` 对应 `diff`，以及 `rich-editor`、`plot`、
   `term`、`emoji-picker`，`zlib` 和 `crypto` 模块，还有 `nsh-extra` 的每个模块对应的 `extra-<module>`（`Camera` 对应
   `extra-camera`，`Speech` 对应 `extra-speech`）。
@@ -164,6 +167,8 @@ nsh publish App.tsx --key keys/release.secret --cert keys/release.cert --min-run
 宿主用宿主描述（host profile）说明自己提供什么：运行时版本、链接的 nshm、具备的运行时部件。Rust 宿主和分发服务用
 `nsh_package::HostProfile::check` 把宿主描述
 与包的需求相比较，它会列出宿主没有满足的每一项。
+自己下载包的宿主应用可以把宿主描述以 JSON 发给提供包的服务，服务就只给出这个构建能运行的包：Rust 宿主序列化
+`host_profile()`，iOS 应用读取 `NshTrust.hostProfile`，Android 应用调用 `NshTrust.getHostProfile()`。
 
 宿主应用缺少包需要的原生代码时，会在运行包的任何代码之前拒绝它，并说明缺了什么：
 

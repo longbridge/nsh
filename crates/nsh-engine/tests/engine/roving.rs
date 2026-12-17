@@ -13,6 +13,7 @@ use crate::{
 const APP: &str = r#"import { mount, signal, Text } from "nsh";
 import { Button, Radio, RadioGroup, Tab, Tabs, Toggle, ToggleGroup, Toolbar } from "nsh/base";
 import { Window } from "nsh/desktop";
+console.log("roving app starts");
 const tab = signal("a");
 const radio = signal("x");
 const bold = signal(false);
@@ -56,6 +57,9 @@ fn roving_groups_mount_without_signal_write_warnings() {
         batches.iter().any(|b| shows(b, "Roving mounted")),
         "the app mounted"
     );
-    let warned = logs::lines_containing("a signal was written in");
+    // Only this engine's lines: the engines of other tests in this process
+    // can write signals in effects and warn of it.
+    let warned =
+        logs::lines_containing_on_thread_of("roving app starts", "a signal was written in");
     assert!(warned.is_empty(), "{warned:?}");
 }

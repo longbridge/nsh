@@ -670,8 +670,9 @@ pub(super) fn stamp(program: &Path) -> anyhow::Result<String> {
 
 /// The sets of `crates` (`what` the steps call them) in `text`, the output
 /// of their describe program: a description of this nsh's format and
-/// version, one set per crate, each imported by a specifier of its own;
-/// and how each is split ([`SetSplit`], of the crates' own sets).
+/// version, one set per crate, each imported by a specifier of its own and
+/// followed by the submodules it serves; and how each crate's set is split
+/// ([`SetSplit`], one per crate, in their order).
 pub(super) fn read_description(
     text: &str,
     crates: &[AppCrate],
@@ -685,107 +686,133 @@ pub(super) fn read_description(
             description.nsh
         );
     }
-    if description.sets.len() != crates.len() {
+    let submodule_of = nsh_core::element::description::submodules_from_json(text)
+        .map_err(|e| anyhow::anyhow!("the description of {what}: {e}"))?;
+    let parts = nsh_core::element::description::parts_from_json(text)
+        .map_err(|e| anyhow::anyhow!("the description of {what}: {e}"))?;
+    // Each crate's set, then the submodules it serves.
+    let mut splits: Vec<SetSplit> = Vec::new();
+    for (set, served_by) in description.sets.iter().zip(&submodule_of) {
+        match (served_by, splits.last_mut()) {
+            (None, _) => {
+                let parts = parts.iter().find(|p| p.specifier == set.specifier);
+                splits.push(SetSplit {
+                    specifier: set.specifier.clone(),
+                    parts: parts.map(|p| p.parts.clone()).unwrap_or_default(),
+                    split_changes: parts.is_some_and(|p| p.split_changes),
+                    submodules: Vec::new(),
+                    foreign: false,
+                });
+            }
+            (Some(parent), Some(split)) if *parent == split.specifier => {
+                split.submodules.push(set.specifier.clone());
+            }
+            (Some(parent), _) => bail!(
+                "the description of {what} lists the submodule {:?} of {parent:?} out of place",
+                set.specifier
+            ),
+        }
+    }
+    if splits.len() != crates.len() {
         bail!(
             "the description of {what} has {} UI sets for {} crates",
-            description.sets.len(),
+            splits.len(),
             crates.len()
         );
     }
-    let parts = nsh_core::element::description::parts_from_json(text)
-        .map_err(|e| anyhow::anyhow!("the description of {what}: {e}"))?;
-    let splits: Vec<SetSplit> = description
-        .sets
-        .iter()
-        .map(|set| {
-            let parts = parts.iter().find(|p| p.specifier == set.specifier);
-            SetSplit {
-                specifier: set.specifier.clone(),
-                parts: parts.map(|p| p.parts.clone()).unwrap_or_default(),
-                split_changes: parts.is_some_and(|p| p.split_changes),
-                foreign: false,
-            }
-        })
-        .collect();
-    check_specifiers(crates, &description.sets, &splits)?;
+    check_specifiers(crates, &splits)?;
     Ok((description.sets, splits))
 }
 
 /// The nshm of `crates` linked through Cargo alone ([`Link::Cargo`]), by
 /// the crate each one's set records in `defined` (`sets` are those of
-/// `crates`, in their order). No prebuilt runner serves them: an app
-/// whose crates link them builds its hosts, so they carry no source.
+/// `crates`, one per crate in their order, [`read_description`]). No
+/// prebuilt runner serves them: an app whose crates link them builds its
+/// hosts, so they carry no source.
 pub(super) fn linked_through_cargo(
     crates: &[AppCrate],
-    sets: &[SetDescription],
+    sets: &[SetSplit],
     defined: &[nsh_core::element::description::SetCrateDescription],
 ) -> Vec<crate::nshm::LockedRust> {
-    // The describe program writes one top-level set per crate, in the
-    // crates' order, and `read_description` refuses any other count: set
-    // `i` is crate `i`'s.
     debug_assert_eq!(crates.len(), sets.len());
     crates
         .iter()
         .zip(sets)
         .filter(|(krate, _)| matches!(krate.link, Link::Cargo(_)))
-        .filter_map(|(_, set)| {
+        .filter_map(|(app_crate, set)| {
             let krate = defined.iter().find(|c| c.specifier == set.specifier)?;
             Some(crate::nshm::LockedRust {
                 name: krate.name.clone(),
                 version: krate.version.clone(),
                 source: None,
                 module: set.specifier.clone(),
+                dir: Some(app_crate.dir.clone()),
+                commit: None,
             })
         })
         .collect()
 }
 
-/// Checks the specifiers of `sets` (those of `crates`, in their order):
-/// each is imported by its specifier, so none may be one of nsh's modules
-/// or another crate's.
-pub(super) fn check_specifiers(
-    crates: &[AppCrate],
-    sets: &[SetDescription],
-    splits: &[SetSplit],
-) -> anyhow::Result<()> {
+/// Checks the specifiers of `sets` (those of `crates`, one per crate in
+/// their order): each set and each submodule it serves is imported by its
+/// specifier, so none may be one of nsh's modules or another set's.
+pub(super) fn check_specifiers(crates: &[AppCrate], sets: &[SetSplit]) -> anyhow::Result<()> {
     let nsh: Vec<&str> = nsh_core::js::NATIVE_MODULES
         .iter()
         .copied()
         .chain(
             nsh_core::runtime::registries()
                 .iter()
+                .flat_map(nsh_core::element::Registry::sets)
                 .filter_map(|r| r.specifier()),
         )
-        .chain(crate::own_sets().iter().filter_map(|r| r.specifier()))
+        .chain(
+            crate::own_sets()
+                .iter()
+                .flat_map(nsh_core::element::Registry::sets)
+                .filter_map(|r| r.specifier()),
+        )
         .collect();
-    for (i, (krate, set)) in crates.iter().zip(sets).enumerate() {
-        let specifier = set.specifier.as_str();
-        if nsh.contains(&specifier) {
-            bail!(
-                "the crate {} is imported as {specifier:?}, one of nsh's own modules: give its `#[native_module(\"…\")]` a specifier of its own",
-                krate.package
-            );
-        }
-        if let Some((other, _)) = crates
-            .iter()
-            .zip(sets)
-            .take(i)
-            .find(|(_, s)| s.specifier == specifier)
-        {
-            bail!(
-                "the crates {} and {} are both imported as {specifier:?}: give each crate of the app a `#[native_module(\"…\")]` specifier of its own",
-                other.package,
-                krate.package
-            );
+    // Each specifier imported so far, with its crate and whether it is
+    // one of the crate's submodules.
+    let mut imported: Vec<(&str, &AppCrate, bool)> = Vec::new();
+    for (krate, set) in crates.iter().zip(sets) {
+        let specifiers = std::iter::once((&set.specifier, false))
+            .chain(set.submodules.iter().map(|s| (s, true)));
+        for (specifier, submodule) in specifiers {
+            let specifier = specifier.as_str();
+            let named = |krate: &AppCrate, submodule: bool| match submodule {
+                false => format!("the crate {}", krate.package),
+                true => format!("the submodule {specifier:?} of the crate {}", krate.package),
+            };
+            if nsh.contains(&specifier) {
+                bail!(
+                    "{} is imported as {specifier:?}, one of nsh's own modules: give its `#[native_module(\"…\")]` a specifier of its own",
+                    named(krate, submodule)
+                );
+            }
+            match imported.iter().find(|(s, _, _)| *s == specifier) {
+                Some((_, other, false)) if !submodule => bail!(
+                    "the crates {} and {} are both imported as {specifier:?}: give each crate of the app a `#[native_module(\"…\")]` specifier of its own",
+                    other.package,
+                    krate.package
+                ),
+                Some((_, other, other_submodule)) => bail!(
+                    "{} and {} are both imported as {specifier:?}: give each its own specifier",
+                    named(other, *other_submodule),
+                    named(krate, submodule)
+                ),
+                None => imported.push((specifier, krate, submodule)),
+            }
         }
     }
-    // The web runtime exports a gate per set, or per part of a set
-    // registered in parts, named after its specifier and the part's name
-    // (`crate::web::ui_set_gate`), which writes some characters alike: two
-    // of them must still differ.
+    // The web runtime exports a gate per crate's set, which serves its
+    // submodules, or per part of a set registered in parts, named after
+    // its specifier and the part's name (`crate::web::ui_set_gate`), which
+    // writes some characters alike: two of them must still differ.
     let mut gates: Vec<(String, String)> = Vec::new();
-    for ((krate, set), split) in crates.iter().zip(sets).zip(splits) {
-        let specifier = &set.specifier;
+    for (krate, split) in crates.iter().zip(sets) {
+        let specifier = &split.specifier;
         let named: Vec<(String, String)> = if split.parts.is_empty() {
             vec![(
                 crate::web::ui_set_gate(specifier),

@@ -106,9 +106,12 @@
   is made. `PRESETS` (the `presets!` table: name, `MotionKind`, one-line doc,
   timing, tracks) is `MotionPreset`, `motions` in JS (`js::animation::tables`), the `MotionName` declarations, and the
   docs' list; `presets_are_well_formed` checks each kind (enter ends at rest, exit starts at rest, attention does both,
-  loops are endless) and the offsets. JS sends `{ type: "keyframes", node, ... }` and `{ type: "motion", nodes,
+  loops are endless) and the offsets. QuickJS sends `{ type: "keyframes", node, ... }` and `{ type: "motion", channels,
   motion, reduced }` composite specs that `nsh-js` `protocol.rs` decodes through `js::animation`
   (`keyframes_composite`, `motion_spec`: a preset's name, channels' keyframes, or WAAPI-style frames placed by index).
+  QuickJS snapshots a motion's initial numbers at creation. A channel gets its native value on the first read or
+  when a composite starts a track on it. Reading one transform scale step also makes its product. Binding the
+  full `motion.style` reads all nine channels and both products, ready for any later `play` without rebinding.
   Reduced motion is decided in the faces (`createMotion`'s `play` reads the environment, Rust's `Motion::play` reads
   `reduce_motion()`; `ignoreReduceMotion` / `play_ignoring_reduce_motion` opt out): a reduced motion is a zero-duration
   `Timing` per channel to where it ends (`keyframe_ends`). `Animated`, `timing` and `keyframes` play as written.
@@ -201,10 +204,21 @@
 A page comes and goes with its `animation`. `"shared"` is a fade around the page's shared elements (heroes):
 `core/shared.rs` pairs each one keyed in the commit that pushes the page on top with `shared_source` on the page
 below, noted as leaving without leaving, and on the pop that source with the leaving hero, as same-commit pairs
-(`pair_heroes`). The backends only fade the page. The pages hear `onTransitionStart` / `onTransitionEnd` /
-`onGestureCancel` (payload `navigation::transition_payload`) from the backend that runs the motion: `Nav::start` /
-`end` on the desktops, `moveScreens` on the web, `StackBox` on Android, the navigation delegate's `willShow` and its
-coordinator on iOS; a change at once sends start and end together.
+(`pair_heroes`). Every pairing, and the iOS zoom source (`screen_config`), matches the key within one layout root
+and one `sharedScope`: the nearest one around the view, or for a zoom, the page's. The backends only fade the page.
+The pages hear `onTransitionStart` / `onTransitionEnd` / `onGestureCancel` (payload `navigation::transition_payload`)
+from the backend that runs the motion: `Nav::start` / `end` on the desktops, `moveScreens` on the web, `StackBox` on
+Android, the navigation delegate's `willShow` and its coordinator on iOS; a change at once sends start and end
+together.
+
+## Shared moves and their content
+
+A shared element's content is laid out once, at its own size; `sharedResize` says how it follows the moving frame
+(clipped to it, or scaled to it). The core sends that with the move's frames (`MountItem::FrameContent`, before the
+frame it applies to) and does nothing per frame: each backend clips and scales the children in step with the frame
+animation it already runs (the shared stepper `transition::Live` on the desktops), and gives the view its own
+`overflow` back when the move ends or another frame replaces it. The view's own paint (background, border, corners,
+shadow) follows the frame unscaled.
 
 ## Pointer-driven motion follows the pointer
 

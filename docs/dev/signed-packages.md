@@ -50,6 +50,16 @@ For code an app downloads (first-party updates, third-party mini apps): `nsh_pac
   global (a missing global fails the call, not the load). Only what the imports tell is listed, as listing more would
   refuse hosts that run the package: a computed `import()`, or `nsh/base` or `nsh-extra` taken whole, adds nothing and
   `nsh publish` warns (`Needs::uncovered`).
+- **Checking them against API records** (`nsh-cli` `nshm_api.rs`): an nshm that ships an API record
+  (`nsh compat record`, docs/dev/compatibility.md "Rust nshm") says which version first offered each name. The bundle's
+  `NativeUse` also tells the props passed to each component and the members read off each export; each use is looked up in the
+  declarations the record ships, by the declaration generator's names, in the record of the copy the app builds against
+  (the locked install, a path nshm's directory, or the crate Cargo resolved). The types a use takes or returns count
+  whole, as does a class, so objects that escape through them are covered. `nsh publish` fails when a requirement is
+  below the newest of those versions and notes when it could be lower; it never lowers `requires` itself. `nsh check`
+  warns (`nsh-nshm-requirement`) when `nsh.json` accepts a lower version. Both warn of a Git nshm locked at a commit
+  other than its version's tag (`nsh-nshm-untagged`). Whatever cannot be told counts as every name, and an nshm without
+  a record changes nothing but a note.
 - **A host's profile** (`nsh_engine::host_profile`, `crates/nsh-engine/src/host_profile.rs`): built from the UI sets a
   host serves, so every platform that runs signed packages (not web) and every embedder gets it the same way. Linked
   nshm come from the crate each `#[native_module]` set records (`Registry::defining_crate`: package name and version
@@ -113,7 +123,9 @@ For code an app downloads (first-party updates, third-party mini apps): `nsh_pac
   `NshTrust(stateDir)` / `addRoot` / `updateRevocations` / `openPackage(file) throws NshPackage.RefusedException`
   (any thread) and `NshView.runPackage(pkg)`; GPUI (Rust) `nsh_platform_gpui::verify_package` /
   `load_package` with `host_profile()` (off the main thread),
-  `AppView::run_package(&package)` (the package's assets become the view's asset base) and `accept_package`. A refused package throws; the running app stays. To try a package on a simulator / emulator: `nsh-ios-host --package <file> --root <root.pub>`, or
+  `AppView::run_package(&package)` (the package's assets become the view's asset base) and `accept_package`. Swift's
+  and Java's static `NshTrust.hostProfile` / `getHostProfile()` give the profile `openPackage` checks against as
+  JSON, for the service such an app fetches packages from. A refused package throws; the running app stays. To try a package on a simulator / emulator: `nsh-ios-host --package <file> --root <root.pub>`, or
   `DevActivity` with the `package` (path on the device) and `root` (base64) extras; their trust state persists in
   the temporary / cache directory, so older builds are refused there too.
 - **OTA updates of packaged apps' own code** (`nsh_engine::updates`, `docs/dev/updater.md` "OTA updates"): a packaged

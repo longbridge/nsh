@@ -358,7 +358,7 @@ for checks of the layout itself: what overflows its parent, is cut by a view tha
 Both are Rust API of `nsh-testing` for `cargo test`; the TSX `nsh/test` module has no counterpart yet.
 
 The steps name views with selectors (`headless/selector.rs`, Playwright's manner): `id:<testID>`,
-`label:<accessibilityLabel>`, `text:<text>` (an input's text or, while it is empty, its placeholder too), `role:<role>`
+`label:<accessibilityLabel>`, `text:<text>` (an input's text unless it is transparent, or, while it is empty, its placeholder too), `role:<role>`
 with an optional `[<name>]` (the label, else the texts inside), `view:<id>` or a bare string (testID, then label, then
 text); `label:`, `text:` and names take `/regex/flags` (Rust's `regex` syntax, flags `i`, `m`, `s`: a selector is
 a string the driver matches on its own thread, or a real host's agent on the device, away from any JS engine), ` >> `
@@ -618,7 +618,7 @@ Headless runs play the platform's part NSH's protocol defines, and refuse what o
   `Headless::on_screen_color(color)`: then `Command::PickScreenColor` is answered with `onScreenColor`, that color (or
   none, a cancel);
 - the platform has no file dialogs, file manager or trash (`Environment::file_requests` false: every request fails
-  at once) until a Rust test calls `Headless::on_pick_paths(paths)` or `Headless::on_pick_save_path(path)`: then each
+  at once) until a Rust test calls `Headless::on_open_dialog(paths)` or `Headless::on_save_dialog(path)`: then each
   `Command::FileRequest` is recorded (`Screen::file_requests`), never carried out, and answered with `onFileRequest`:
   the open dialog with those paths,
   the save dialog with that path (none, a cancel), opening, revealing and trashing with success;
@@ -796,6 +796,35 @@ makes their window point the agent's), so the tests run the same on any display.
 `DevServer::step` sends a `ServerMessage::Step` with an id to the test host that connected last and blocks for the
 `ClientMessage::StepDone` with that id; a host that leaves fails its waiting steps.
 
+**Headless (`--headless`, `nsh test --target` and `nsh run`).** The platform's own host, with nothing of it on this
+machine's screen and nothing left running after it. Headless is how the host is started, never another renderer: the
+windows, input and pictures are the ones a run in windows has, so a test passes in both or in neither. Each platform
+does it where the system allows it:
+
+- macOS (`nsh_platform_apple::headless`, the AppKit and the GPUI host): every window's level is kept below the desktop
+  picture's and its `occlusionState` reads as visible, so it draws at full rate; `docs/dev/macos.md` "Headless".
+- Windows (`nsh_platform_windows::headless`): a thread hook cloaks every top-level window before it shows;
+  `docs/dev/windows.md` "Headless". GPUI's windows get an empty region instead (`nsh_platform_gpui::headless`,
+  `docs/dev/gpui.md`).
+- Linux, GTK and GPUI: the CLI starts one Xvfb for the run (`headless::VirtualDisplay`) and gives the hosts its
+  `DISPLAY`, without `WAYLAND_DISPLAY`. The hosts have no flag for it.
+- iOS: a simulator in a device set of NSH's own (`headless::Simulator`), which no Simulator app shows, made like the one
+  `--device` names. Every `simctl` call goes through `Simulator::simctl`, which names the set.
+- Android: an emulator with `-no-window` on an AVD of NSH's own (`headless::AndroidDevice`), started from its snapshot
+  and quit through its console so it saves one. A connected device `--device` or `ANDROID_SERIAL` names is used as it is.
+- `web` and `tui` show nothing either way; `nsh test` without `--target` too. The flag is accepted there.
+
+The devices live in NSH's cache directory (`headless/simulators`, `headless/avd`) and runs at the same time take one
+each (`headless::Slot`, a file lock the system releases with the process). What a run starts registers with
+`headless::OnStop` as it starts, not once it is ready: Ctrl-C and SIGTERM stop it, a boot under way too, and so does the
+end of the command (`stop_all`), whatever a timed-out test still holds. A test's desktop host ends with a killed `nsh` too
+(`quit_with_parent` on macOS, a job object on Windows, the display's end on Linux); a device a killed run left is taken
+over by the next one. `--headless` implies `--background`, and does not
+go with `--foreground` or `--attach`.
+
+**Time limits.** A test's 30 s do not count the time `StartHost` takes (`run.rs` `Starts`): launching an app in a
+simulator that just booted can take longer, and a start has limits of its own (`LAUNCH`, `CONNECT`).
+
 **Attached sessions (`nsh test --attach`).** A developer's `nsh run` window can get into a state a fresh test run
 never reaches (a long session, many hot updates), and an agent cannot see that window. `--attach` takes the same steps
 there. `test_attach.rs` finds the session: the port `--attach=<port>` gives, else the `dev-sessions/*.attach` files
@@ -808,7 +837,7 @@ the steps-taking host that connected last. The test runs as under `--target` (`S
 whose `Quit` does nothing, so closing the app leaves it running). `HostTarget::attached` makes `open` refuse every
 option that sets an app up (`failure::unsupported_attached`, `ERR_NSH_TEST_UNSUPPORTED`). Given a directory or an
 entry, `--attach` takes the steps of standard input with `open(entry)` and no 1.2 s wait (`steps_file`). Flags that
-set an app up (`--target`, `--trace`, `--fps`, `--display`, `--foreground`, `--browser`, `--web-host`) are refused.
+set an app up (`--target`, `--trace`, `--fps`, `--display`, `--foreground`, `--headless`, `--browser`, `--web-host`) are refused.
 
 The security boundary is this machine's user. `/attach` sits behind `addresses_only` (an IP or `localhost` `Host`).
 `attach_upgrade` takes only loopback peers (`ConnectInfo`, `into_make_service_with_connect_info`) and no `Origin`,
@@ -1151,9 +1180,11 @@ program that describes them, builds the hosts and runners with them, and does ev
   requirements must accept, or by path from the checkout the app's crates depend on (nsh's own examples, as
   `examples/gallery-rs`, through the workspace's path dependencies), which must be of that version, with the app's
   crates.io dependencies on nsh patched to it. A direct Git dependency Cargo resolves to a checkout uses it, and its
-  locked revision must be this `nsh`’s revision: another revision stops the command, naming both, instead of
-  rewriting the app’s manifests. When either revision is unknown, the checkout’s workspace version is compared
-  instead. The generated workspaces patch both crates.io and the Git repository to that checkout, so the app and its
+  locked revision must be this `nsh`’s revision: another revision stops the command, naming both by version and
+  short revision with the `Cargo.toml` change that points the app at this `nsh` (its revision, or its
+  release tag when the revision is unknown), instead of rewriting the app’s manifests. When either revision is unknown, the checkout’s workspace
+  version is compared instead.
+  The generated workspaces patch both crates.io and the Git repository to that checkout, so the app and its
   hosts share the same core and native module types. The checkout keeps the spelling the app's crates give it,
   symlinks unresolved: Cargo identifies a path dependency by its path, and builds two copies of nsh's crates for two
   spellings of one directory.
@@ -1176,8 +1207,9 @@ program that describes them, builds the hosts and runners with them, and does ev
 - Before a command on the app (`build`, `test`, `dev`, `run`, `package`, `publish`, `check`) `nsh` builds `describe`
   ("building the Rust crate …": Cargo decides whether the app's Rust code changed) and runs it when the program is
   new, keeping its output in `.nsh/rust/description.json` with the program's size and time (`RustApp::describe`). The
-  description must be in this `nsh`'s format and of its version, with one set per crate and a specifier each that is
-  neither one of nsh's modules (`nsh`, `nsh/...`, the runtime's registries, `nsh/base`) nor another crate's; a
+  description must be in this `nsh`'s format and of its version, with one set per crate, followed by the submodules it
+  serves (`Registry::submodule`, each marked with its crate's set), and a specifier each that is neither one of nsh's
+  modules (`nsh`, `nsh/...`, the runtime's registries, `nsh/base`) nor another set's; a
   program that panics (a component registered twice) fails the command with its output. From then on the command
   runs in the prebuilt `nsh` with `nsh/base` and those sets (`main.rs` `set_app_sets`): the bundler keeps their
   imports and hints at their components, bytecode links against their exports' names (`ModuleTable::compiling`,
@@ -1262,6 +1294,8 @@ for the release runner in both. The test runner links QuickJS, so the first `nsh
 program of a workspace with that crate alone (`rust_app::for_crate`), named as `nsh_js::surface` names breaks
 (docs/dev/compatibility.md, "Rust nshm"). `nsh compat check` runs four steps on it (fresh, packaged, the baseline
 fetched through `nshm::fetch::Fetch`, compared by `nsh_js::surface`); its tests use a stand-in `Fetch`.
+`crates/nsh-cli/src/nshm_api.rs` reads those records for `nsh publish` and `nsh check`
+(docs/dev/signed-packages.md).
 
 - `dep.rs`: `"dependencies"` entries by package name (`"^1.2"`, `{ github|git, tag|rev, version, features, targets }`,
   `{ path }`) and `nsh add` arguments (`crate[@req]`, `github:owner/repo[@req]`, Git URLs, `--path`). The

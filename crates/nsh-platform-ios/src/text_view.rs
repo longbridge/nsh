@@ -6,7 +6,7 @@ use nsh_core::{
 };
 use nsh_platform_apple::core_text::{
     RunUnderline, decoration_key, is_attachment_run, line_underlines, run_visual_span,
-    strikethrough_key, stroke_decoration, underline_key,
+    strikethrough_key, stroke_decoration, stroke_underline, underline_key,
 };
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
@@ -133,8 +133,8 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine) {
             if let Some(color) = strike {
                 piece.strike = Some((color, line.origin.y + shift + font.x_height() / 2.0));
             }
-            // Below the baseline: under the font's descenders, or the
-            // offset (`line_underlines`).
+            // Below the baseline: the browser's position, or the offset
+            // (`line_underlines`).
             if let Some((color, u)) = under.zip(underlines.get(i as usize).copied().flatten()) {
                 piece.under = Some((color, line.origin.y + u.shift - u.below, u));
             }
@@ -172,7 +172,8 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine) {
                 }
                 if let Some((color, y, u)) = &p.under {
                     let width = p.width + u.extend;
-                    stroke_decoration(cx, color, u.style, p.x, *y, width, u.thickness, extent);
+                    let at = (p.x, *y, width, u.thickness);
+                    stroke_underline(cx, color, u.style, at, extent, &line.line, line.origin);
                 }
             }
         },
@@ -756,8 +757,7 @@ impl TextView {
             }
         };
         let size = self.bounds().size;
-        // Underlines moved below the descenders reach under a box sized
-        // to its text: drawn there too, as a browser draws decorations
+        // Underlines can reach under a box sized to its text: drawn there too, as a browser draws decorations
         // outside the box (`overflow-hidden` still clips them).
         let under = {
             let layout = self.ivars().layout.borrow();

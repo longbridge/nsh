@@ -16,6 +16,7 @@ mod dev;
 mod dev_port;
 mod entry;
 mod extension;
+mod headless;
 mod icon_resize;
 mod init;
 mod ios_device;
@@ -27,6 +28,7 @@ mod msix;
 mod native_features;
 mod nsh_lock;
 mod nshm;
+mod nshm_api;
 mod package;
 mod platforms;
 mod play;
@@ -316,6 +318,17 @@ enum Command {
         /// except on a display nobody types on, such as Xvfb).
         #[arg(long)]
         foreground: bool,
+        /// With `--target`: nothing of the apps shows on this machine's
+        /// screen, and nothing the run started is left running after it.
+        /// The hosts and their rendering are the platform's own, pictures
+        /// included. On macOS, Windows and GPUI the windows stay off the
+        /// screen; on Linux they open on a virtual display (Xvfb); on iOS
+        /// and Android the apps run in a simulator or emulator of NSH's own
+        /// without a window, like the one `--device` names, else the newest.
+        /// Runs without `--target`, and on `web` and `tui`, never show
+        /// anything.
+        #[arg(long, conflicts_with_all = ["foreground", "attach"])]
+        headless: bool,
         /// Drive the app of a development session that runs already (`nsh
         /// run`, `nsh dev`) in the window it shows, as it is, instead of
         /// opening one: the session on this port, else the one running on
@@ -480,6 +493,13 @@ enum Command {
         /// (TSX entries).
         #[arg(long)]
         background: bool,
+        /// Nothing of the app shows on this machine's screen: it runs as
+        /// `nsh test --target <platform> --headless` runs its apps, for an
+        /// agent or a script that drives it (`nsh test --attach`). With
+        /// `--target macos`, `linux`, `windows`, `gpui`, `ios` or `android`
+        /// and a TSX entry.
+        #[arg(long)]
+        headless: bool,
         /// Code signing identity for the macOS host (`--target macos`), as
         /// `nsh package --sign` takes it, e.g. "Apple Development: …": the
         /// host's signature then stays the same across rebuilds, so what
@@ -1100,6 +1120,8 @@ fn main() -> ExitCode {
         check::collect();
     }
     let result = run(cli.command);
+    // What a thread still holds (a test that timed out) is not dropped.
+    headless::stop_all();
     if json_check {
         ui::exit_if_stopped();
         return check::finish(&result);
@@ -1597,7 +1619,10 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
         }
         Command::Check {
             entry, tsc, args, ..
-        } => check::check(&entry, tsc.as_deref(), &args),
+        } => {
+            check::warn_nshm_api(&entry)?;
+            check::check(&entry, tsc.as_deref(), &args)
+        }
         Command::Test {
             paths,
             entry,
@@ -1621,6 +1646,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             profile,
             display,
             foreground,
+            headless,
             attach,
         } => {
             ios_device::set_signing(sign, profile);
@@ -1645,6 +1671,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                 device.as_deref(),
                 display.map(|n| n as usize),
                 foreground,
+                headless,
                 attach,
             );
         }
@@ -1755,6 +1782,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             size,
             display,
             background,
+            headless,
             points_per_cell,
             sign,
             profile,
@@ -1791,6 +1819,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                     size: size.as_deref(),
                     display: display.map(|n| n as usize),
                     background,
+                    headless,
                 },
             )
         }

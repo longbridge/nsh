@@ -1,4 +1,3 @@
-
 use serde_json::json;
 
 use super::*;
@@ -512,6 +511,47 @@ fn after_answer_follows_a_rust_owners_render() {
     assert!(c.has_due_answers());
     assert!(c.commit().is_none(), "the holder's value stays");
     assert_eq!(ANSWERED.with(|a| a.borrow().clone()), [2]);
+}
+
+thread_local! {
+    /// How often `PickTwice`'s effect ran.
+    static PICK_RUNS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Writes two signals in its `Pick`'s change handler; an effect reads both.
+#[component]
+fn PickTwice() -> impl IntoElement {
+    let a = signal(0u32);
+    let b = signal(0u32);
+    crate::element::effect(move || {
+        let _ = (a.get(), b.get());
+        PICK_RUNS.with(|r| r.set(r.get() + 1));
+    });
+    pick().on_change(move |_: &u32| {
+        a.update(|n| *n += 1);
+        b.update(|n| *n += 1);
+    })
+}
+
+/// A Rust owner's handler of a component's event runs in one batch, as a
+/// view's listener: two writes run a dependent effect once (#6525).
+#[test]
+fn a_rust_owners_component_event_handler_runs_in_one_batch() {
+    PICK_RUNS.with(|r| r.set(0));
+    let mut c = core();
+    c.mount_root(&crate::element::Root::new::<PickTwice>(|| ()));
+    let batch = c.commit().unwrap();
+    let pick = batch
+        .items
+        .iter()
+        .find_map(|i| match i {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("the pick");
+    let before = PICK_RUNS.with(|r| r.get());
+    assert!(c.component_event(pick, EventKind::Press, &EventPayload::None));
+    assert_eq!(PICK_RUNS.with(|r| r.get()) - before, 1);
 }
 
 fn core_with_tally() -> Core<FakeEngine> {
@@ -8049,17 +8089,12 @@ fn PathActions() -> impl IntoElement {
     view()
         .child(text(move || format!("paths {}", shown.get())))
         .child(view().h(px(10.0)).on_press(move |_: &()| {
-            let picked = pick_paths(
-                crate::file_dialog::OpenDialog::files()
-                    .multiple(true)
-                    .filter(crate::file_dialog::FileFilter::new(
-                        "Markdown",
-                        [".MD", "markdown"],
-                    )),
-            );
+            let picked = file_dialog()
+                .filter(FileFilter::new("Markdown", [".MD", "markdown"]))
+                .open_files();
             spawn(async move {
                 let picked = picked.await;
-                let paths = picked.as_ref().ok().cloned().flatten().unwrap_or_default();
+                let paths = picked.as_ref().ok().cloned().unwrap_or_default();
                 let trashed = match paths.first() {
                     Some(first) => Some(move_to_trash(first.clone()).await),
                     None => None,
@@ -8100,7 +8135,7 @@ fn file_requests(items: Vec<MountItem>) -> Vec<(u32, crate::file_dialog::FileReq
 
 #[test]
 fn the_platform_answers_file_requests() {
-    use crate::file_dialog::{FileFilter, FileRequest, OpenDialog};
+    use crate::file_dialog::{FileDialog, FileFilter, FileRequest, OpenDialogKind};
     let mut c = core();
     c.set_environment(crate::element::Environment {
         file_requests: true,
@@ -8108,9 +8143,9 @@ fn the_platform_answers_file_requests() {
     });
     let requests = file_requests(press_path_actions(&mut c));
     // The dialog gets the extensions as it takes them.
-    let expected = OpenDialog::files()
-        .multiple(true)
-        .filter(FileFilter::new("Markdown", ["md", "markdown"]));
+    let expected = FileDialog::new()
+        .filter(FileFilter::new("Markdown", ["md", "markdown"]))
+        .into_open_dialog(OpenDialogKind::Files, true);
     assert_eq!(requests.len(), 1);
     let (pick, request) = requests.into_iter().next().unwrap();
     assert_eq!(request, FileRequest::OpenDialog(expected));
@@ -8140,7 +8175,7 @@ fn the_platform_answers_file_requests() {
     assert_eq!(
         shown.last().unwrap(),
         &format!(
-            r#"paths Ok(Some({picked:?})) Some(Err("no trash on this volume")) Err("`notes.md` is not an absolute path")"#
+            r#"paths Ok({picked:?}) Some(Err("no trash on this volume")) Err("`notes.md` is not an absolute path")"#
         )
     );
 }
@@ -8171,7 +8206,7 @@ fn a_cancelled_dialog_is_no_error() {
     let shown = run_until(&mut c, |s| s.iter().any(|t| t.starts_with("paths O")));
     assert_eq!(
         shown.last().unwrap(),
-        r#"paths Ok(None) None Err("`notes.md` is not an absolute path")"#
+        r#"paths Ok([]) None Err("`notes.md` is not an absolute path")"#
     );
 }
 

@@ -291,19 +291,29 @@ impl ViewState {
                 -m,
                 -m,
                 self.frame.size.width.0 + 2.0 * m,
-                // Underlines moved below the descenders reach under it.
+                // Underlines below the line's descent reach under it.
                 self.frame.size.height.0 + 2.0 * m + crate::text::underline_overflow(self),
             ),
         );
     }
 
-    /// True if its children are clipped to its rounded bounds.
+    /// True if its children are clipped to its rounded bounds: by its
+    /// `overflow`, its kind, or a shared element's move
+    /// ([`nsh_core::transition::Live::clips_content`]).
     pub(crate) fn clips(&self) -> bool {
         self.style.overflow_hidden
             || matches!(
                 self.kind,
                 ViewKind::Scroll | ViewKind::Image | ViewKind::Stack | ViewKind::Input
             )
+            || self.live.as_ref().is_some_and(|l| l.clips_content())
+    }
+
+    /// While a shared element's move scales its children
+    /// ([`nsh_core::transition::Live::content_scale`]): their scale and
+    /// where their top left corner goes, at its current frame.
+    pub(crate) fn content_scale(&self) -> Option<(f32, nsh_core::geometry::Point<Points>)> {
+        self.live.as_ref()?.content_scale(self.frame.size)
     }
 
     /// True if GTK's own widget overflow clip (`gtk::Overflow::Hidden`)
@@ -596,7 +606,40 @@ fn surface_scale(widget: &impl IsA<gtk::Widget>) -> f32 {
     widget
         .native()
         .and_then(|n| n.surface())
-        .map_or(widget.scale_factor() as f64, |s| s.scale()) as f32
+        .map_or_else(|| widget.scale_factor() as f64, |s| s.scale()) as f32
+}
+
+thread_local! {
+    /// The surface scale of the view whose snapshot or allocation is
+    /// running, which its child views (on the same surface) reuse instead
+    /// of each walking up to their native again: that walk is O(depth) a
+    /// view, and was about a quarter of NSH's own snapshot time (T-15722).
+    static SCALE: Cell<Option<f32>> = const { Cell::new(None) };
+}
+
+/// The scale of `widget`'s surface: the one its parent view is drawing or
+/// placing at, else looked up. A root looks it up, as a root of another
+/// window may be drawn while one window's views are.
+fn inherited_scale(widget: &NshView, root: bool) -> f32 {
+    match SCALE.get() {
+        Some(scale) if !root => scale,
+        _ => surface_scale(widget),
+    }
+}
+
+/// Keeps a scale for child views until dropped.
+struct ScaleScope(Option<f32>);
+
+impl ScaleScope {
+    fn enter(scale: f32) -> Self {
+        Self(SCALE.replace(Some(scale)))
+    }
+}
+
+impl Drop for ScaleScope {
+    fn drop(&mut self) {
+        SCALE.set(self.0);
+    }
 }
 
 /// How far text may paint outside its node's bounds (points): GSK bounds a
@@ -810,7 +853,7 @@ mod imp {
             // drawing stays in its backing store: a cell the core has not
             // placed yet (no frame) draws nothing.
             if !clip {
-                // Underlines moved below the descenders may reach under it.
+                // Underlines below the line's descent may reach under it.
                 let below = crate::text::underline_overflow(&state);
                 snapshot.push_clip(&graphene::Rect::new(
                     0.0,
@@ -823,7 +866,7 @@ mod imp {
             crate::gpu::draw(snapshot, &state);
             crate::text::draw(snapshot, &state);
             // The surface's own scale, fractional ones included.
-            let scale = surface_scale(&*obj) as f64;
+            let scale = inherited_scale(&obj, self.resized.borrow().is_some()) as f64;
             crate::image::draw(snapshot, &state, scale as f32);
             if state.canvas.is_some() {
                 crate::canvas::draw(snapshot, &obj, &state, scale);
@@ -868,10 +911,24 @@ mod imp {
             } else {
                 set_clip_current(None)
             };
+            // A shared element's move scales its children
+            // ([`ViewState::content_scale`]), over their places.
+            let scale = state.content_scale();
             drop(state);
+            if let Some((k, at)) = scale {
+                snapshot.save();
+                snapshot.translate(&graphene::Point::new(at.x.0, at.y.0));
+                snapshot.scale(k, k);
+            }
             // An effect's children are its shader's content.
             if !effect || !crate::shader::draw_effect(snapshot, &obj) {
+                // Scaled, the children are not culled against the clip,
+                // which is in unscaled coordinates (as for a zoom).
+                let _unclipped = scale.is_some().then(|| set_clip_current(None));
                 obj.snapshot_children(snapshot);
+            }
+            if scale.is_some() {
+                snapshot.restore();
             }
             drop(clip_guard);
             let state = self.state.borrow();
@@ -980,7 +1037,8 @@ mod imp {
             .then_some(state.frame.size.width.0);
             let natives: Vec<Native> = state.natives.clone();
             drop(state);
-            let scale = surface_scale(&*self.obj());
+            let scale = inherited_scale(&self.obj(), self.resized.borrow().is_some());
+            let _inherit = ScaleScope::enter(scale);
             let mut child = self.obj().first_child();
             while let Some(widget) = child {
                 child = widget.next_sibling();
@@ -1050,6 +1108,7 @@ mod imp {
                 crate::window::root_drawing(&self.obj());
             }
             let started = (root && crate::fps::measuring()).then(nsh_core::time::Instant::now);
+            let _inherit = ScaleScope::enter(inherited_scale(&self.obj(), root));
             self.draw(snapshot);
             if let Some(started) = started {
                 crate::fps::snapshotted(started.elapsed());

@@ -721,6 +721,13 @@ my-gauge.d.ts: GaugeProps.value 0.1.0
 
 在设定好一次发布的版本号之后记录，并和 crate 一起提交：已记录的声明保留首次记录时的版本，新的声明取 crate 当前的版本。记录随 crate 一起发布，所以 `Cargo.toml` 的 `include` 列表要包含 `nsh-api/`。记录默认用 crate 的全部 feature 描述它，也就是任何应用都能链接到的 API；`--features` 可改为只描述指定的 feature。描述 crate 的程序生成在它的 `.nsh/` 里，和应用一样不纳入版本控制。
 
+应用读取它锁定版本的记录。包要求的版本早于首次提供包所用内容（组件及其 props、模块的成员、类，以及它传入和拿到的值的类型）
+的版本时，`nsh publish` 拒绝签名；应用的 `nsh.json` 接受这样的版本时，`nsh check` 给出警告
+（[签名包](./signed-packages.md#native-code-a-package-needs)）。bundle 看不出的用法（例如用展开传入的 props）一律按全部
+计算，类和函数返回的对象也是如此，因为包可能用到它们的任何成员。内联声明的成员（按所属导出计算）、给已有 prop 或参数的类型
+新增的取值在记录里没有自己的版本，记录也不描述行为：检查看不到这些地方的变化。来自 Git 的 nshm 只按版本号区分：给每个版本打标签
+（`v0.3.0`），打标签之后再改版本号；锁定的提交不是其版本标签时，`nsh publish` 和 `nsh check` 会给出警告。
+
 ### 在 CI 中检查它
 
 在 nshm 的 crate 里运行 `nsh compat check`，当一次发布会让针对上个版本构建的包失效时，它会失败：

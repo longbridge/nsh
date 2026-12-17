@@ -524,7 +524,7 @@ impl RustApp {
             .map_err(|e| anyhow::anyhow!("the description of {what}: {e}"))?;
         set_cargo_nshm(
             &self.dir,
-            linked_through_cargo(&self.crates, &sets, &defined),
+            linked_through_cargo(&self.crates, &splits, &defined),
         );
         for (split, krate) in splits.iter_mut().zip(&self.crates) {
             split.foreign = self.shared

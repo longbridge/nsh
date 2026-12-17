@@ -41,6 +41,13 @@ test("a shared element tile opens into the large view and goes back", async () =
   await app.press("id:shared-large");
   await app.waitFor("id:shared-tile-2");
   expect(app.shows("Tap a photo")).toBe(true);
+  // Clipped rather than scaled, it opens and goes back the same way.
+  await app.press("role:tab[Clip]");
+  expect(app.shows('sharedResize="clip"')).toBe(true);
+  await app.press("id:shared-tile-0");
+  await app.waitFor("id:shared-large");
+  await app.press("id:shared-large");
+  await app.waitFor("id:shared-tile-0");
 });
 
 test("a shared bounds card opens into its detail and goes back", async () => {
@@ -53,4 +60,20 @@ test("a shared bounds card opens into its detail and goes back", async () => {
   await app.press("id:bounds-detail");
   await app.waitFor("id:bounds-card-3");
   expect(app.count("id:bounds-detail")).toBe(0);
+});
+
+test("a photo in two scoped rows opens out of the row it was tapped in", async () => {
+  const app = await open("../App.tsx");
+  await app.press("label:Animations");
+  await app.waitFor("Shared scope");
+  expect(app.shows("Tap a photo in either row")).toBe(true);
+  await app.press("id:scope-favorites-moon");
+  await app.waitFor("id:scope-large");
+  expect(app.shows("From Favorites")).toBe(true);
+  // Only the tapped row's photo goes; the other row keeps its own.
+  expect(app.count("id:scope-favorites-moon")).toBe(0);
+  expect(app.count("id:scope-recent-moon")).toBe(1);
+  await app.press("id:scope-large");
+  await app.waitFor("id:scope-favorites-moon");
+  expect(app.shows("Tap a photo in either row")).toBe(true);
 });

@@ -2530,6 +2530,52 @@ pub enum HeaderTitleAlign {
     Center,
 }
 
+/// How a shared element's content follows its bounds while they move
+/// (`sharedResize`, `View::shared_resize`): its content is laid out once,
+/// for where it is going, and only its bounds move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, PropEnum)]
+#[non_exhaustive]
+pub enum SharedResize {
+    /// The content keeps the layout it has at its end and is clipped to
+    /// the moving bounds; once they settle it shows as its `overflow` says.
+    #[default]
+    Clip,
+    /// The content is scaled from the size it is laid out at to the
+    /// moving bounds, as Compose's `ScaleToBounds` does: evenly, filling
+    /// their width, centered in them, and clipped to them. The element's
+    /// own background, border and corners follow the bounds unscaled.
+    Scale,
+}
+
+impl SharedResize {
+    /// Where [`SharedResize::Scale`] draws content laid out at `content`
+    /// in bounds of size `bounds`: the scale (the same on both axes, the
+    /// bounds' width over the content's) and where the content's top left
+    /// corner goes in the bounds, centering it. `None` when the content
+    /// has no width (it is drawn as it is). As the scale is linear in the
+    /// bounds' size, a platform may also animate it from where it starts to
+    /// where it ends on the frame's curve.
+    pub fn scale_to(content: Size<Points>, bounds: Size<Points>) -> Option<(f32, Point<Points>)> {
+        let (w, h) = (content.width.0, content.height.0);
+        if !(w > 0.0 && w.is_finite() && h.is_finite()) {
+            return None;
+        }
+        let s = bounds.width.0 / w;
+        if !s.is_finite() {
+            return None;
+        }
+        let x = (bounds.width.0 - w * s) / 2.0;
+        let y = (bounds.height.0 - h * s) / 2.0;
+        Some((
+            s,
+            Point {
+                x: Points(x),
+                y: Points(y),
+            },
+        ))
+    }
+}
+
 /// A screen option (`<NavPage title headerVisible ...>`).
 #[derive(Debug, Clone, PartialEq, HostProps)]
 pub enum ScreenProp {
@@ -3916,11 +3962,25 @@ pub enum Prop {
     /// (`View::shared_bounds`, `core/shared.rs`); `null` is none.
     #[prop(js = "sharedBounds")]
     SharedBounds(Option<std::sync::Arc<str>>),
+    /// `sharedScope`: the scope of the shared element keys on the view and
+    /// in it (the nearest one set wins, scopes do not nest): two views pair,
+    /// and a hero page or an `ios={{ zoomTransition }}` page finds its
+    /// source, only with the same key in the same scope; the page's own
+    /// scope is theirs (`View::shared_scope`, `core/shared.rs`); `null` is
+    /// none (keys pair as when no scope is set).
+    #[prop(js = "sharedScope", on = ALL | SCREEN)]
+    SharedScope(Option<std::sync::Arc<str>>),
     /// `sharedTransition`: how a shared element moves from its pair's
     /// frame, as a layout animation's phase (`{ type, duration, stiffness,
     /// damping, mass, bezier }`); `null`: ease in and out over 300ms.
     #[prop(js = "sharedTransition", with = crate::js::host_values::shared_transition, reset = Prop::SharedTransition(None), ts = "LayoutAnimationAnimation | null")]
     SharedTransition(Option<crate::LayoutTransition>),
+    /// `sharedResize`: how a shared element's content follows its bounds
+    /// while they move: `"clip"` (the default) keeps the content's layout
+    /// and clips it to them, `"scale"` scales it to them
+    /// (`View::shared_resize`, `core/shared.rs`).
+    #[prop(js = "sharedResize")]
+    SharedResize(SharedResize),
     /// `uniforms` (shaders): the values of the members of the shader's
     /// `struct Uniforms`, by name: numbers, colors, lists of them (vectors,
     /// arrays of `vec4f`) and animated values, which move it natively.
@@ -4277,6 +4337,7 @@ pub enum Prop {
     /// A page header's colors as typed styles lowered as classes are (Rust:
     /// `Screen::header_style_with`), in place of `headerClass`;
     /// `headerStyle` wins over them. Set by components, never by JS.
+    #[prop(reset = Prop::HeaderClassList(None))]
     HeaderClassList(Option<std::rc::Rc<crate::tailwind::ClassList>>),
     /// The surface lays out right to left (on the root, from the user's
     /// language).

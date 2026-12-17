@@ -54,12 +54,16 @@ fn char_starts(text: &str, want: &TextMatch) -> Vec<u32> {
 const FIRST_CANVAS_NODE: NodeId = NodeId::MAX;
 
 /// Whether view `v` shows a text `want` matches: its own, or an input's
-/// (what it holds, or while empty its placeholder).
+/// (what it holds, or while empty its placeholder). An input whose text
+/// color is transparent shows none of what it holds: a component's
+/// invisible keyboard input (a `RichEditor`'s, an `OtpInput`'s) holds the
+/// keyboard's recent text while the component draws its content itself.
 fn shows_text(v: &View, want: &TextMatch) -> bool {
     v.text.as_deref().is_some_and(|t| want.matches(t))
         || v.span.as_ref().is_some_and(|s| want.matches(&s.text))
         || v.input.as_ref().is_some_and(|i| {
-            want.matches(&i.text) || (i.text.is_empty() && want.matches(&i.config.placeholder))
+            (!i.config.style.color.is_transparent() && want.matches(&i.text))
+                || (i.text.is_empty() && want.matches(&i.config.placeholder))
         })
 }
 
@@ -214,7 +218,7 @@ pub struct Screen {
     /// The screen colors asked for (`pick_screen_color`), to answer.
     screen_colors: Vec<u32>,
     /// The requests on local paths that reached the platform
-    /// (`pick_paths`, `open_path`, ...), in order.
+    /// (`FileDialog`, `open_path`, ...), in order.
     file_requests: Vec<nsh_core::file_dialog::FileRequest>,
     /// Those to answer.
     file_answers: Vec<(u32, nsh_core::file_dialog::FileRequest)>,
@@ -2395,7 +2399,7 @@ impl Screen {
     }
 
     /// The requests on local paths that reached the platform, in order
-    /// (`pick_paths`, `pick_save_path`, `open_path`, `reveal_path`,
+    /// (`FileDialog`, `open_path`, `reveal_path`,
     /// `move_to_trash`; only once the environment has
     /// [`nsh_core::platform::Environment::file_requests`]).
     pub fn file_requests(&self) -> &[nsh_core::file_dialog::FileRequest] {
@@ -5087,6 +5091,36 @@ mod tests {
         // One line: where it is.
         screen.input_mut(2).unwrap().text = "a".into();
         assert_eq!(screen.input_caret(2).unwrap().origin.y.0, 6.0);
+    }
+
+    #[test]
+    fn text_matches_what_an_input_holds_only_while_it_draws_it() {
+        let mut screen = Screen::default();
+        // A field, and a component's invisible keyboard input (a
+        // `RichEditor`'s) that holds the same recent typing.
+        let mut sink = nsh_core::InputConfig::default();
+        sink.style.color = nsh_core::Color(0);
+        screen.apply(&batch(vec![
+            create(2, ViewKind::Input),
+            frame(2, 0.0, 0.0, 60.0, 20.0),
+            MountItem::Input {
+                id: 2,
+                config: Box::default(),
+            },
+            insert(1, 2),
+            create(3, ViewKind::Input),
+            frame(3, 0.0, 30.0, 1.0, 16.0),
+            MountItem::Input {
+                id: 3,
+                config: Box::new(sink),
+            },
+            insert(1, 3),
+        ]));
+        for id in [2, 3] {
+            screen.input_mut(id).unwrap().text = "Last line".into();
+        }
+        assert_eq!(screen.count("text:Last line"), Ok(1));
+        assert_eq!(screen.id("text:Last line"), Ok(2));
     }
 
     #[test]

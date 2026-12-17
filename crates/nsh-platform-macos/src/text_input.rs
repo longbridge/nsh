@@ -3360,6 +3360,24 @@ define_class!(
     unsafe impl NSObjectProtocol for InputPad {}
 
     impl InputPad {
+        // The system's secure field editor, unlike FieldEditor, cannot
+        // wrap mouseDown: in track_press. Route a primary click on it
+        // through the pad so NSH sees the release its tracking loop takes.
+        #[unsafe(method_id(hitTest:))]
+        fn hit_test(&self, point: NSPoint) -> Option<Retained<NSView>> {
+            // SAFETY: NSView's own hit test.
+            let hit: Option<Retained<NSView>> = unsafe { msg_send![super(self), hitTest: point] };
+            if let Some(mtm) = MainThreadMarker::new()
+                && !self.ivars().forwarding.get()
+                && hit.as_deref().is_some_and(secure_editor)
+                && crate::view::left_pressing(mtm)
+            {
+                Some(Retained::from(self as &NSView))
+            } else {
+                hit
+            }
+        }
+
         #[unsafe(method(isFlipped))]
         fn is_flipped(&self) -> bool {
             true
@@ -3413,6 +3431,15 @@ define_class!(
     }
 );
 
+fn secure_editor(view: &NSView) -> bool {
+    view.downcast_ref::<NSTextView>()
+        .and_then(|text| text.delegate())
+        .is_some_and(|delegate| {
+            let object: &AnyObject = ProtocolObject::as_ref(&*delegate);
+            object.downcast_ref::<SecureField>().is_some()
+        })
+}
+
 impl InputPad {
     fn create(mtm: MainThreadMarker, owner: &NshView, cx: Ctx) -> Retained<NSView> {
         let this = Self::alloc(mtm).set_ivars(PadState {
@@ -3457,6 +3484,13 @@ impl InputPad {
             }
         };
         let p = self.convertPoint_fromView(event.locationInWindow(), None);
+        // A click on the editor itself needs no clamping or refocusing.
+        if editor.downcast_ref::<SecureField>().is_some()
+            && let Some(hit) = editor.hitTest(p)
+            && hit.downcast_ref::<NSTextView>().is_some()
+        {
+            return hit.mouseDown(event);
+        }
         let f = editor.frame();
         if f.size.width < 2.0 || f.size.height < 2.0 {
             return focus();

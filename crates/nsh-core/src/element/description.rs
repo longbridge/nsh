@@ -493,6 +493,12 @@ fn describe_with(
                 value["crate"] = json!({ "name": krate.name, "version": krate.version });
             }
         }
+        // The set's submodules follow it, each saying the set that serves
+        // it: a set of `sets` may be imported by a path under another's
+        // specifier too, so the paths alone cannot tell.
+        for value in values.iter_mut().skip(1) {
+            value["submodule_of"] = json!(described[0].specifier);
+        }
         if let Some(split) = split.get(i).and_then(|split| split()) {
             if parted(i).is_some_and(|parted| parted == compared(&set)) {
                 values[0]["parts"] = parts_of(split, &described)
@@ -608,6 +614,30 @@ pub fn parts_from_json(text: &str) -> Result<Vec<SetParts>, String> {
         });
     }
     Ok(out)
+}
+
+/// For each set of a description [`describe_split`] wrote, in order, the
+/// specifier of the set of its list that serves it as a submodule
+/// ([`Registry::submodule`], directly or under another submodule); `None`
+/// for a set of the list itself.
+///
+/// For nsh's tools; it may change.
+#[doc(hidden)]
+pub fn submodules_from_json(text: &str) -> Result<Vec<Option<String>>, String> {
+    let value: Value = serde_json::from_str(text).map_err(|e| format!("not JSON: {e}"))?;
+    let doc = object(&value, "the description")?;
+    array(doc, "sets", "the description")?
+        .iter()
+        .enumerate()
+        .map(|(i, set)| {
+            let at = format!("sets[{i}]");
+            let set = object(set, &at)?;
+            match set.get("submodule_of") {
+                None => Ok(None),
+                Some(_) => string(set, "submodule_of", &at).map(Some),
+            }
+        })
+        .collect()
 }
 
 /// The crate a set of a description comes from ([`describe_split`],
@@ -1083,6 +1113,52 @@ mod tests {
             .unwrap()
             .remove("name");
         assert!(crates_from_json(&broken.to_string()).is_err());
+    }
+
+    /// Each submodule says the set of the list that serves it, nested ones
+    /// too, so a set of the list imported by a path under another's
+    /// specifier is still a set of its own; a description without
+    /// submodules has none.
+    #[test]
+    fn submodules_say_the_set_that_serves_them() {
+        fn nested() -> Registry {
+            let mut deep = Registry::ui_set("test/split/charts/deep");
+            deep.register::<Plain>();
+            let mut charts = Registry::ui_set("test/split/charts");
+            charts.submodule(deep);
+            let mut set = Registry::ui_set("test/split");
+            set.submodule(charts);
+            set
+        }
+        fn under() -> Registry {
+            Registry::ui_set("test/split/extra")
+        }
+        fn none() -> Option<Split> {
+            None
+        }
+        let json = describe(&[nested, under, whole], &[none, none, split]);
+        let of = |s: &str| Some(s.to_owned());
+        assert_eq!(
+            submodules_from_json(&json).unwrap(),
+            [
+                None,
+                of("test/split"),
+                of("test/split"),
+                None,
+                None,
+                of("test/split"),
+            ]
+        );
+        // What any reader of the format reads.
+        assert_eq!(
+            Description::from_json(&json).unwrap(),
+            Description::of(&[nested(), under(), whole()])
+        );
+        let plain = Description::of(&[whole()]).to_json();
+        assert_eq!(submodules_from_json(&plain).unwrap(), [None, None]);
+        let mut broken: serde_json::Value = serde_json::from_str(&json).unwrap();
+        broken["sets"][1]["submodule_of"] = 1.into();
+        assert!(submodules_from_json(&broken.to_string()).is_err());
     }
 
     /// A part written without what a later format added reads as one with

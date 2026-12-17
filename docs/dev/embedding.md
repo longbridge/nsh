@@ -95,7 +95,11 @@
 - Fonts the host ships: `NshView.registerFont(byte[])` and `NshAppView.registerFont(_:)` register a TrueType, OpenType, WOFF or WOFF2 file with the view, before a load or while an app runs. Apps then set `fontFamily` to the family name in the file and do not import it, so the file is not packed into each bundle. The same file registered again is kept once.
 - Embedding: iOS apps link `NativeShell.xcframework` and `import NativeShell` (Swift: `NshAppView`, a `UIView`;
   `NshTrust`, `NshPackage`, `NshLimits`, `NshError`); Android apps add `nsh.aar` and use `com.longbridge.nsh.NshView`.
-  `*Dev` / `-dev` variants can also load from a dev server. See `examples/embed-*`. Rust desktop apps use the platform
+  `*Dev` / `-dev` variants can also load from a dev server. See `examples/embed-*`. An app that fetches packages itself
+  reads the host profile its trust store checks them against (`signed-packages.md` "A host's profile"), to tell the
+  service it fetches from which builds it runs: Swift `NshTrust.hostProfile` and Java `NshTrust.getHostProfile()`
+  (static, over `nsh_host_profile` and `Native.hostProfile`) return the platform's `host_profile()` of the UI sets its
+  engines serve, serialized as `HostProfile` is, so no model of it is kept in Swift or Java. Rust desktop apps use the platform
   crate itself: `nsh_platform_linux::AppView` (a GTK widget), `nsh_platform_macos::AppView` (an `NSView`) or
   `nsh_platform_windows::AppView` (a child window of the app's `HWND`, run by the app's message loop; `windows.md`).
   An embedded macOS view draws no window background of its own: to show what is behind the window (a
@@ -306,8 +310,8 @@
   the apps' `Picker.pickImages` with it: `EngineConfig::picker` (GPUI: `AppView::set_picker`, from the next load) gets
   every pick's `PickRequest` and returns a future of `PickedFile`s (bytes as `ImageData`, which may come from any
   thread), and the core resolves the pick with them (cut to the limit, sizes, types and extensions filled in from the
-  bytes), sending no `Command::PickImages`. `PickerBackend::pick_files` answers `Picker.pickFiles` and, with the request's `folder` set,
-  `Picker.pickFolder` the same way (a backend that does not implement it cancels those picks; the platform's picker is still not shown). The capability check comes first, so a pick the app is not granted never
+  bytes), sending no `Command::PickImages`. `PickerBackend::pick_files` answers `Picker.pickFiles`
+  the same way (a backend that does not implement it cancels those picks; the platform's picker is still not shown). The capability check comes first, so a pick the app is not granted never
   reaches it. Where no backend is set, the platform's picker shows (`images.md` "Picked images"): on iOS and Android it
   needs nothing of the embedding app (PhotosUI is loaded on first use; Android's result comes to a headless fragment of
   the view's activity).

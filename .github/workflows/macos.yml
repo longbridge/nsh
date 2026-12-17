@@ -91,6 +91,8 @@ jobs:
         run: cargo build -p nsh-cli --locked
       - name: Run the smoke set in AppKit windows
         run: ./target/debug/nsh test examples/gallery/tests/smoke.test.tsx --target macos
+      - name: Run the smoke set in AppKit windows off the screen
+        run: ./target/debug/nsh test examples/gallery/tests/smoke.test.tsx --target macos --headless
       # The default keymap with AppKit's key input: the platform's defaults,
       # an app's rebinding and unbinding (Windows and Linux run it in their
       # examples jobs).

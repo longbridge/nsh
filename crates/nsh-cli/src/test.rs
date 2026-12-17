@@ -92,6 +92,7 @@ pub(crate) fn test(
     device: Option<&str>,
     display: Option<usize>,
     foreground: bool,
+    headless: bool,
     attach: Option<Option<u16>>,
 ) -> anyhow::Result<ExitCode> {
     if paths.is_empty() {
@@ -333,7 +334,8 @@ pub(crate) fn test(
                 .filter(|_| !files.is_empty() && !already_bailed)
                 .map(|target| {
                     crate::test_host::starter(
-                        target, browser, &work_dir, fps, device, display, foreground, release,
+                        target, browser, &work_dir, fps, device, display, foreground, headless,
+                        release,
                     )
                 })
                 .transpose()?;
@@ -1812,6 +1814,7 @@ test src/lib.rs - App (line 3) ... ok
             Some("iPhone 16"),
             None,
             false,
+            false,
             None,
         )
         .err();
@@ -2230,6 +2233,7 @@ test("b passes", () => { expect(2).toBe(2); });
             None,
             None,
             false,
+            false,
             None,
         )
         .unwrap();
@@ -2275,6 +2279,7 @@ test("fails first", () => { expect(1).toBe(1); });
             None,
             None,
             false,
+            false,
             None,
         )
         .unwrap();
@@ -2303,6 +2308,7 @@ test("fails first", () => { expect(1).toBe(1); });
             None,
             None,
             None,
+            false,
             false,
             None,
         )
@@ -2391,6 +2397,7 @@ test("fail {i}", () => {{ throw new Error("boom {i}"); }});
             None,
             None,
             None,
+            false,
             false,
             None,
         )

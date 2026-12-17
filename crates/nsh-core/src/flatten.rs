@@ -514,6 +514,7 @@ fn subject(item: &MountItem) -> Option<NodeId> {
         | M::Remove { id }
         | M::Delete { id }
         | M::Frame { id, .. }
+        | M::FrameContent { id, .. }
         | M::Overflow { id, .. }
         | M::ViewStyle { id, .. }
         | M::Text { id, .. }

@@ -23,6 +23,15 @@
 //! view it was in: the nearest view it was in that stays holds it, and
 //! its deletion waits until the move settles.
 //!
+//! Its content is laid out once, for where it goes (the old view of a
+//! `sharedBounds` pair keeps its own), and follows the moving bounds as its
+//! `sharedResize` says: clipped to them, or scaled to them, evenly and
+//! filling their width (Compose's `ScaleToBounds`). The batch says so with
+//! a `MountItem::FrameContent` before the frame that moves it; the platform
+//! clips and scales on the frames it draws the move on, and the content
+//! shows as its style says once the move settles. The core does nothing
+//! per frame.
+//!
 //! While it moves, the view draws above the views around it: it and each
 //! view it is in that its move goes out of go on top of their siblings (as
 //! a `zIndex` above every other one would put them, through the same
@@ -32,9 +41,18 @@
 //! over a view another move goes into. Views that clip it (a scroll view it is in, a
 //! parent with `overflow: hidden`) still do.
 //!
+//! A key is unique within its scope (`sharedScope`, `View::shared_scope`):
+//! the nearest scope set around a view, the view included, or none. Views
+//! pair, a hero finds its source and a zooming page its own, only with the
+//! same key in the same scope and layout root. Scopes are names, not places
+//! in the tree, so a pushed page refers to a list's scope by setting it too.
+//! A scope only separates keys: setting or changing one moves nothing.
+//!
 //! Nothing runs while no view carries a key: the keys are kept beside the
 //! nodes, removing a view looks at them only while there is one (or a
 //! move still lifts views), and the commit returns at once on empty lists.
+//! While no view sets a scope, a keyed view's scope costs one look at an
+//! empty table.
 
 use std::sync::Arc;
 
@@ -42,8 +60,8 @@ use rustc_hash::FxHashMap;
 
 use super::{Core, Key, NO_KEY};
 use crate::{
-    LayoutAnimation, LayoutCurve, LayoutProperty, LayoutTransition, MountItem, NodeId, Transition,
-    TransitionProps,
+    LayoutAnimation, LayoutCurve, LayoutProperty, LayoutTransition, MountItem, NodeId,
+    SharedResize, Transition, TransitionProps,
     element::task::{Action, Task, act_after},
     geometry::{Bounds, Point, Points, point, px, size},
     style::ViewStyle,
@@ -63,6 +81,15 @@ pub(super) struct Shared {
     transition: Option<LayoutTransition>,
     /// Keyed with `sharedBounds`: its content crossfades with its pair's.
     bounds: bool,
+    /// How its content follows its bounds while it moves.
+    pub(super) resize: SharedResize,
+}
+
+impl Shared {
+    /// Nothing is set but defaults: the view is no longer kept.
+    fn unset(&self) -> bool {
+        self.key.is_none() && self.transition.is_none() && self.resize == SharedResize::Clip
+    }
 }
 
 /// A keyed view taken out in this commit.
@@ -82,8 +109,13 @@ struct Leaving {
     taken: NodeId,
     /// Its style as mounted (corners for `sharedBounds`).
     style: Box<ViewStyle>,
+    /// How its content follows its bounds as it fades (`sharedBounds`).
+    resize: SharedResize,
     /// The layout root it was in ([`Core::shared_root`]).
     root: NodeId,
+    /// Its scope ([`Core::shared_scope`]): taken as it leaves, while the
+    /// views it was in are still around it.
+    scope: Option<Arc<str>>,
     /// It leaves with a hero page being popped: the shared element of its
     /// key on the page below, which it goes back into.
     reverse: Option<NodeId>,
@@ -98,6 +130,8 @@ pub(crate) const DEFAULT_SHARED_TRANSITION: LayoutTransition =
 pub(super) struct SharedElements {
     /// The views that carry a key or a transition.
     pub(super) views: FxHashMap<Key, Shared>,
+    /// The views that set a scope (`sharedScope`), with it.
+    pub(super) scopes: FxHashMap<Key, Arc<str>>,
     /// Keyed views taken out in this commit, with where they showed.
     leaving: Vec<Leaving>,
     /// Views keyed in this commit (made with a key, or given one).
@@ -166,7 +200,7 @@ impl<M: TextEngine> Core<M> {
                     return;
                 };
                 s.bounds = false;
-                if s.transition.is_none() {
+                if s.unset() {
                     self.shared.views.remove(&key);
                 }
             }
@@ -194,10 +228,65 @@ impl<M: TextEngine> Core<M> {
             None => {
                 if let Some(s) = self.shared.views.get_mut(&key) {
                     s.transition = None;
-                    if s.key.is_none() {
+                    if s.unset() {
                         self.shared.views.remove(&key);
                     }
                 }
+            }
+        }
+    }
+
+    /// How the content of the shared element `key` follows its bounds
+    /// while it moves.
+    pub(super) fn set_shared_resize(&mut self, key: Key, resize: SharedResize) {
+        if resize != SharedResize::Clip {
+            self.shared.views.entry(key).or_default().resize = resize;
+        } else if let Some(s) = self.shared.views.get_mut(&key) {
+            s.resize = resize;
+            if s.unset() {
+                self.shared.views.remove(&key);
+            }
+        }
+    }
+
+    /// The views in `key` (itself included) have their keys in `scope`, or
+    /// in the scope around it with none. Nothing moves; the pages zooming
+    /// look for their sources again (any of them may name it).
+    pub(super) fn set_shared_scope(&mut self, key: Key, scope: Option<Arc<str>>) {
+        let changed = match scope {
+            Some(scope) => match self.shared.scopes.insert(key, scope.clone()) {
+                Some(old) => old != scope,
+                None => true,
+            },
+            None => self.shared.scopes.remove(&key).is_some(),
+        };
+        if changed {
+            self.zoom_scopes_changed();
+        }
+    }
+
+    /// The scope of `key`'s shared element key: the nearest `sharedScope`
+    /// set on it or around it, or none.
+    pub(super) fn shared_scope(&self, key: Key) -> Option<&Arc<str>> {
+        if self.shared.scopes.is_empty() {
+            return None;
+        }
+        let mut k = key;
+        while k != NO_KEY {
+            if let Some(scope) = self.shared.scopes.get(&k) {
+                return Some(scope);
+            }
+            k = self.nodes[k as usize].parent;
+        }
+        None
+    }
+
+    /// A scope was set, changed or let go: every page zooming may find
+    /// another source (rare, so they all look again).
+    fn zoom_scopes_changed(&mut self) {
+        for &k in &self.shared.zooming {
+            if !self.shared.zoom_changed.contains(&k) {
+                self.shared.zoom_changed.push(k);
             }
         }
     }
@@ -214,7 +303,12 @@ impl<M: TextEngine> Core<M> {
                     pending.push(c);
                 }
             }
-            let Some(name) = self.shared.views.get(&k).and_then(|s| s.key.clone()) else {
+            let Some((name, resize)) = self
+                .shared
+                .views
+                .get(&k)
+                .and_then(|s| Some((s.key.clone()?, s.resize)))
+            else {
                 continue;
             };
             if let Some(frame) = self.window_frame(k) {
@@ -238,11 +332,12 @@ impl<M: TextEngine> Core<M> {
                     );
                 }
                 let style = self.mounted_view_style(k);
+                let scope = self.shared_scope(k).cloned();
                 let reverse = if self.shared.heroes.is_empty() {
                     None
                 } else {
                     self.hero_page(k, Some(key))
-                        .and_then(|page| self.shared_source(&name, page))
+                        .and_then(|page| self.shared_source(&name, scope.as_deref(), page))
                 };
                 let root = self.shared_root(k);
                 self.shared.leaving.push(Leaving {
@@ -253,7 +348,9 @@ impl<M: TextEngine> Core<M> {
                     subtree,
                     taken,
                     style,
+                    resize,
                     root,
+                    scope,
                     reverse,
                 });
             }
@@ -271,6 +368,9 @@ impl<M: TextEngine> Core<M> {
             && !self.shared.zooming.is_empty()
         {
             self.zoom_sources_changed(&name);
+        }
+        if !self.shared.scopes.is_empty() && self.shared.scopes.remove(&key).is_some() {
+            self.zoom_scopes_changed();
         }
         let id = self.nodes[key as usize].id;
         // Nothing to put back on it, and the moves still lifting it pass
@@ -319,14 +419,16 @@ impl<M: TextEngine> Core<M> {
             // Only within one layout root: a modal is placed by the
             // platform, so frames in two roots do not compare.
             let root = self.shared_root(key);
+            let scope = self.shared_scope(key).map(|s| &**s);
             let Some(at) = leaving
                 .iter()
-                .position(|l| &l.name == name && l.root == root)
+                .position(|l| &l.name == name && l.root == root && l.scope.as_deref() == scope)
             else {
                 continue;
             };
             let transition = s.transition.unwrap_or(DEFAULT_SHARED_TRANSITION);
             let bounds = s.bounds;
+            let resize = s.resize;
             let old = leaving.swap_remove(at);
             let from = old.frame;
             if reduce {
@@ -350,9 +452,16 @@ impl<M: TextEngine> Core<M> {
             let before = self.current_layout_animation();
             self.mount
                 .retain(|m| !matches!(m, MountItem::Frame { id: f, .. } if *f == id));
+            // Its content, laid out for where it goes, follows the moving
+            // bounds: clipped to them, or scaled to them.
             self.mount.extend([
                 MountItem::LayoutAnimation(LayoutAnimation::default()),
                 MountItem::Frame { id, frame: start },
+                MountItem::FrameContent {
+                    id,
+                    resize,
+                    size: target.size,
+                },
                 MountItem::LayoutAnimation(LayoutAnimation {
                     update: Some(transition),
                     ..LayoutAnimation::default()
@@ -404,9 +513,6 @@ impl<M: TextEngine> Core<M> {
             let Some(name) = self.shared.views.get(&key).and_then(|s| s.key.clone()) else {
                 continue;
             };
-            if self.shared.leaving.iter().any(|l| l.name == name) {
-                continue;
-            }
             let Some(page) = self
                 .hero_page(key, None)
                 .filter(|page| pushed.contains(page))
@@ -418,7 +524,22 @@ impl<M: TextEngine> Core<M> {
             if stack == NO_KEY || self.nodes[stack as usize].children.last() != Some(&page) {
                 continue;
             }
-            let Some(source) = self.shared_source(&name, page) else {
+            let scope = self.shared_scope(key).cloned();
+            // A view of its key leaving in this commit pairs with it
+            // instead, only within its root and scope: one leaving a
+            // dialog, or another scope, leaves the hero to its source.
+            if self.shared.leaving.iter().any(|l| l.name == name) {
+                let root = self.shared_root(key);
+                if self
+                    .shared
+                    .leaving
+                    .iter()
+                    .any(|l| l.name == name && l.root == root && l.scope == scope)
+                {
+                    continue;
+                }
+            }
+            let Some(source) = self.shared_source(&name, scope.as_deref(), page) else {
                 continue;
             };
             let Ok(sk) = self.key(source) else { continue };
@@ -434,7 +555,10 @@ impl<M: TextEngine> Core<M> {
                 subtree: Vec::new(),
                 taken: source,
                 style: self.mounted_view_style(sk),
+                resize: SharedResize::Clip,
                 root: self.shared_root(sk),
+                // The source's: it was found in the hero's scope.
+                scope,
                 reverse: None,
             });
         }
@@ -673,6 +797,13 @@ impl<M: TextEngine> Core<M> {
                 id: old.id,
                 frame: start,
             },
+            // Its content keeps its own layout, clipped to (or scaled
+            // with) the bounds it moves through.
+            MountItem::FrameContent {
+                id: old.id,
+                resize: old.resize,
+                size: start.size,
+            },
             MountItem::LayoutAnimation(fade),
             MountItem::Frame {
                 id: old.id,
@@ -697,9 +828,14 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// The view a page `screen` zooms from (`ios={{ zoomTransition }}`):
-    /// the shared element `name` laid out outside `screen`, on the page
-    /// nearest below it when several carry the key, or none.
-    pub(super) fn shared_source(&self, name: &str, screen: Key) -> Option<NodeId> {
+    /// the shared element `name` in `scope` laid out outside `screen`, on
+    /// the page nearest below it when several carry the key, or none.
+    pub(super) fn shared_source(
+        &self,
+        name: &str,
+        scope: Option<&str>,
+        screen: Key,
+    ) -> Option<NodeId> {
         let stack = self.nodes[screen as usize].parent;
         let below = |k: Key| -> Option<Option<usize>> {
             // The page it is on, and that page's place in `screen`'s
@@ -727,7 +863,9 @@ impl<M: TextEngine> Core<M> {
         self.shared
             .views
             .iter()
-            .filter(|(_, s)| s.key.as_deref() == Some(name))
+            .filter(|&(&k, s)| {
+                s.key.as_deref() == Some(name) && self.shared_scope(k).map(|s| &**s) == scope
+            })
             .filter_map(|(&k, _)| {
                 // Laid out (a view scrolled away still counts: the page
                 // zooms back into it once the system scrolls it in).

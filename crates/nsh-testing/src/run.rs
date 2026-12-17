@@ -561,6 +561,7 @@ pub fn run_file(
         built: Mutex::new(HashMap::new()),
         apps: Mutex::new(Vec::new()),
         clocks: Mutex::new(Vec::new()),
+        starts: Starts::default(),
         events: events.clone(),
     });
     let ended = drive(
@@ -987,7 +988,56 @@ pub(crate) struct Session {
     /// started, on a host `None`. What `performance.now()` reads in the
     /// test file ([`Session::performance_now`]).
     clocks: Mutex<Vec<(OpenApp, Option<AppClock>)>>,
+    /// The time platform hosts took to start.
+    starts: Starts,
     events: Sender<Event>,
+}
+
+/// The time spent starting platform hosts, which is not the test's: how long
+/// a simulator takes to launch an app says nothing of the app, and a start
+/// has a limit of its own ([`StartHost`]).
+#[derive(Default)]
+struct Starts(Mutex<StartTimes>);
+
+#[derive(Default)]
+struct StartTimes {
+    /// The starts under way, and since when there has been one.
+    under_way: Option<(usize, Instant)>,
+    /// The time of the ones before, each moment once.
+    past: Duration,
+}
+
+impl Starts {
+    /// Runs `start`, a host's.
+    fn time<T>(&self, start: impl FnOnce() -> T) -> T {
+        {
+            let mut times = self.times();
+            let (count, since) = times.under_way.unwrap_or((0, Instant::now()));
+            times.under_way = Some((count + 1, since));
+        }
+        let result = start();
+        let mut times = self.times();
+        if let Some((count, since)) = times.under_way {
+            times.under_way = (count > 1).then_some((count - 1, since));
+            if times.under_way.is_none() {
+                times.past += since.elapsed();
+            }
+        }
+        result
+    }
+
+    /// The time so far, the starts under way included.
+    fn total(&self) -> Duration {
+        let times = self.times();
+        times.past
+            + times
+                .under_way
+                .map_or(Duration::ZERO, |(_, since)| since.elapsed())
+    }
+
+    fn times(&self) -> std::sync::MutexGuard<'_, StartTimes> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 thread_local! {
@@ -1276,7 +1326,10 @@ impl Session {
             environment,
             trace,
         };
-        let host = start(path, &options).map_err(|e| format!("open({entry:?}): {e}"))?;
+        let host = self
+            .starts
+            .time(|| start(path, &options))
+            .map_err(|e| format!("open({entry:?}): {e}"))?;
         let remote = Remote::new(host, step, manual_clock);
         remote.take(nsh_dev::protocol::TestStep::Ready {
             timeout_ms: WAIT.as_millis() as u64 * 2,
@@ -1706,7 +1759,9 @@ impl Run {
             if failed.is_none()
                 && let Some(body) = &case.body
             {
-                failed = run(body, case.timeout, "the test").await.err();
+                failed = run(body, case.timeout, "the test", &self.session.starts)
+                    .await
+                    .err();
             }
             for (_, after) in cx.hooks.iter().rev() {
                 for hook in *after {
@@ -1731,7 +1786,7 @@ impl Run {
 
     /// Runs `hook`, a `what` hook.
     async fn hook(&self, what: &str, hook: &Hook) -> Result<(), Box<Failure>> {
-        run(&hook.body, hook.timeout, what)
+        run(&hook.body, hook.timeout, what, &self.session.starts)
             .await
             .map_err(|mut failure| {
                 failure.message = format!("{what}: {}", failure.message);
@@ -1825,11 +1880,17 @@ impl Closed {
     }
 }
 
-/// Calls `body`, `what` (the test, a hook), bounded by `timeout`; the
-/// screen of the failure is the caller's.
-async fn run(body: &Callback, timeout: Duration, what: &str) -> Result<(), Box<Failure>> {
+/// Calls `body`, `what` (the test, a hook), bounded by `timeout` without the
+/// time hosts took to start meanwhile; the screen of the failure is the
+/// caller's.
+async fn run(
+    body: &Callback,
+    timeout: Duration,
+    what: &str,
+    starts: &Starts,
+) -> Result<(), Box<Failure>> {
     clear_assertion();
-    match within(timeout, body.call_async_traced(())).await {
+    match within(timeout, starts, body.call_async_traced(())).await {
         Some(Ok(())) => {
             clear_assertion();
             Ok(())
@@ -1874,16 +1935,25 @@ fn shown_duration(time: Duration) -> String {
     }
 }
 
-/// `future`'s output, or `None` once `time` passed.
-async fn within<T>(time: Duration, future: impl Future<Output = T>) -> Option<T> {
+/// `future`'s output, or `None` once `time` passed besides what `starts`
+/// took meanwhile.
+async fn within<T>(time: Duration, starts: &Starts, future: impl Future<Output = T>) -> Option<T> {
+    let began = Instant::now();
+    let started = starts.total();
     let mut future = std::pin::pin!(future);
-    let mut delay = std::pin::pin!(timer(time));
+    let mut delay = Box::pin(timer(time));
     std::future::poll_fn(|cx| {
         if let Poll::Ready(value) = future.as_mut().poll(cx) {
             return Poll::Ready(Some(value));
         }
-        if delay.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(None);
+        while delay.as_mut().poll(cx).is_ready() {
+            let allowed = time + (starts.total() - started);
+            let left = allowed.saturating_sub(began.elapsed());
+            if left.is_zero() {
+                return Poll::Ready(None);
+            }
+            // A start under way takes its time with it: look again soon.
+            delay = Box::pin(timer(left.max(Duration::from_millis(10))));
         }
         Poll::Pending
     })

@@ -71,6 +71,7 @@ final class Mounter {
     private static final int SHADER_INPUT = 37;
     private static final int NAV_SHADER = 38;
     private static final int GPU_VIEW = 39;
+    private static final int FRAME_CONTENT = 40;
     /** The surface lays out right to left: native widgets mirror. */
     boolean rtl;
     /** The app's appearance (`nsh_core::platform::Appearance`): 0 the system's, 1 light, 2 dark. */
@@ -378,6 +379,13 @@ final class Mounter {
     long accessibilityClickedAt;
     /** Layout animation of the batch being applied: create, update, delete. */
     private Transition[] layoutAnimation;
+    /**
+     * How the children of a view follow its next frame (`MountItem::FrameContent`): the view (-1: none), whether
+     * they scale, and the size (dp) they are laid out at.
+     */
+    private int frameContentId = -1;
+    private boolean frameContentScale;
+    private float frameContentWidth, frameContentHeight;
     /** Views created by the batch being applied. */
     private final java.util.HashSet<Integer> created = new java.util.HashSet<>();
     /**
@@ -840,6 +848,12 @@ final class Mounter {
                     if (v instanceof Box) ((Box) v).setShader(on, role, overflow, inputs);
                     break;
                 }
+                case FRAME_CONTENT:
+                    frameContentId = b.getInt();
+                    frameContentScale = b.getInt() != 0;
+                    frameContentWidth = b.getFloat();
+                    frameContentHeight = b.getFloat();
+                    break;
                 case GPU_VIEW: {
                     // The renderer and its props stay in libnsh, whose render
                     // thread presents its frames to the box's texture (`gpu.rs`).
@@ -909,6 +923,7 @@ final class Mounter {
         if (layoutAnimation != null) {
             appear(layoutAnimation[0]);
             layoutAnimation = null;
+            frameContentId = -1;
         }
         created.clear();
         staleValues.clear();
@@ -1421,6 +1436,9 @@ final class Mounter {
     }
 
     private void frame(int id, float x, float y, float w, float h) {
+        // What `FrameContent` said holds for this frame alone.
+        boolean follows = frameContentId == id;
+        frameContentId = -1;
         View v = views.get(id);
         if (v == null || id == 1) return;
         if (v instanceof StackBox.ScreenBox) {
@@ -1477,10 +1495,16 @@ final class Mounter {
                 @Override
                 public void onAnimationEnd(Animator animation) {
                     if (f.mover == animation) f.mover = null;
+                    if (v instanceof Box) ((Box) v).followEnded(animation);
                 }
             });
+            // A shared element's children follow its move until it ends; any other frame ends that.
+            if (v instanceof Box) {
+                ((Box) v).follow(follows ? a : null, frameContentScale, px(frameContentWidth), px(frameContentHeight));
+            }
             start(a, t);
         } else {
+            if (v instanceof Box) ((Box) v).follow(null, false, 0, 0);
             f.mover = null;
             f.left = to[0];
             f.top = to[1];
@@ -1591,8 +1615,7 @@ final class Mounter {
         }
         if (v instanceof Box) {
             // Interactive glass clips its content to its shape whatever `overflow` says, as on iOS and macOS.
-            ((Box) v).clip = overflow || decor != null && decor.pressesGlass();
-            ((Box) v).updateClip();
+            ((Box) v).setStyleClip(overflow || decor != null && decor.pressesGlass());
         } else if (v instanceof ScrollBox) {
             decor.clip(v, true);
         } else if (v instanceof TextBox || v instanceof InputBox) {

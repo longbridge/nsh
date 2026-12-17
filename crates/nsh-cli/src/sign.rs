@@ -215,6 +215,7 @@ pub(crate) fn publish(options: PublishOptions<'_>) -> anyhow::Result<()> {
     let linked = crate::requires::linked(&nsh_bundler::app_dir::app_dir_of(&entry))?;
     let needs = crate::requires::needs(built.native_use.as_ref(), &linked);
     needs.warn();
+    crate::nshm_api::check_requires(built.native_use.as_ref(), &linked, &needs.requires)?;
     let mut assets = Vec::with_capacity(built.assets.len());
     for asset in &built.assets {
         let bytes = fs::read(&asset.source).with_context(|| format!("read {}", asset.path))?;
