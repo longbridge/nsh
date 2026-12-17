@@ -954,6 +954,7 @@ fn drawn_font(family: SharedString, size: Points, line_height: Points) -> Font {
     Font {
         family,
         size: size * scale,
+        weight: FontWeight::NORMAL,
         line_height: crate::terminal::row_height(line_height * scale),
     }
 }
@@ -2120,6 +2121,7 @@ mod tests {
             Font {
                 family: "monospace".into(),
                 size: px(12.0),
+                weight: FontWeight::NORMAL,
                 line_height: px(18.0),
             },
             px(8.0),
@@ -2373,6 +2375,7 @@ mod tests {
             font: Font {
                 family: "monospace".into(),
                 size: px(12.0),
+                weight: FontWeight::NORMAL,
                 line_height: px(18.0),
             },
             column: px(8.0),
@@ -2500,6 +2503,7 @@ mod tests {
         let font = Font {
             family: "monospace".into(),
             size: px(14.0),
+            weight: FontWeight::NORMAL,
             line_height: px(20.0),
         };
         for &(split, action_rows) in &[(true, false), (false, false), (true, true), (false, true)] {
@@ -2587,6 +2591,7 @@ mod tests {
         let font = Font {
             family: "monospace".into(),
             size: px(14.0),
+            weight: FontWeight::NORMAL,
             line_height: px(20.0),
         };
 
@@ -2658,6 +2663,7 @@ mod tests {
         let font = Font {
             family: "monospace".into(),
             size: px(14.0),
+            weight: FontWeight::NORMAL,
             line_height: px(20.0),
         };
         let mut st = State::new(font, px(8.0));
@@ -2688,6 +2694,7 @@ mod tests {
         let font = Font {
             family: "monospace".into(),
             size: px(14.0),
+            weight: FontWeight::NORMAL,
             line_height: px(20.0),
         };
         let mut st = State::new(font, px(8.0));

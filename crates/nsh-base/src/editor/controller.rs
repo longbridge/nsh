@@ -2155,6 +2155,7 @@ pub(crate) fn drawn_font(family: SharedString, size: Points, line_height: Points
     Font {
         family,
         size: size * scale,
+        weight: FontWeight::NORMAL,
         line_height: crate::terminal::row_height(line_height * scale),
     }
 }

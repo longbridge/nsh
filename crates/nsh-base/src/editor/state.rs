@@ -10,7 +10,10 @@ use std::{
     rc::Rc,
 };
 
-use nsh_core::geometry::{Bounds, Point as Pt, Points, Size, px};
+use nsh_core::{
+    element::FontWeight,
+    geometry::{Bounds, Point as Pt, Points, Size, px},
+};
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 
 use super::{
@@ -38,6 +41,7 @@ pub(crate) const MATCH_LIMIT: usize = 10_000;
 pub(crate) struct Font {
     pub(crate) family: nsh_core::element::SharedString,
     pub(crate) size: Points,
+    pub(crate) weight: FontWeight,
     pub(crate) line_height: Points,
 }
 
@@ -45,15 +49,16 @@ impl Font {
     /// The CSS `font` shorthand `measure_text` takes.
     pub(crate) fn css(&self) -> String {
         let families = nsh_core::css_font_families(self.family.as_str());
-        format!(
-            "{}px {}",
-            self.size.0,
-            if families.is_empty() {
-                "system-ui"
-            } else {
-                &families
-            }
-        )
+        let family = if families.is_empty() {
+            "system-ui"
+        } else {
+            &families
+        };
+        if self.weight == FontWeight::NORMAL {
+            format!("{}px {family}", self.size.0)
+        } else {
+            format!("{} {}px {family}", self.weight.0, self.size.0)
+        }
     }
 }
 
@@ -61,16 +66,17 @@ impl Font {
 /// ([`face_font`]).
 pub(crate) type MeasureFont = Rc<dyn Fn(&Font) -> Rc<dyn Fn(&str) -> Points>>;
 
-/// The font of a decoration's text (`family` and / or `size` set, the
-/// editor's `base` otherwise), as drawn: its size grown by the user's text
-/// size (`scale`) as the editor's is. A row with larger text is taller in
-/// proportion: the editor's row height times the sizes' ratio, in whole
-/// points, never less than the editor's.
+/// The font of a decoration's text (`family`, `size` and / or `weight`
+/// set, the editor's `base` otherwise), as drawn: its size grown by the
+/// user's text size (`scale`) as the editor's is. A row with larger text
+/// is taller in proportion: the editor's row height times the sizes'
+/// ratio, in whole points, never less than the editor's.
 pub(crate) fn face_font(
     base: &Font,
     scale: f32,
     family: Option<&nsh_core::element::SharedString>,
     size: Option<Points>,
+    weight: Option<FontWeight>,
 ) -> Font {
     let size = size.map_or(base.size, |size| size * scale);
     let line_height = if size > base.size && base.size.0 > 0.0 {
@@ -81,6 +87,7 @@ pub(crate) fn face_font(
     Font {
         family: family.cloned().unwrap_or_else(|| base.family.clone()),
         size,
+        weight: weight.unwrap_or(base.weight),
         line_height,
     }
 }
@@ -95,11 +102,17 @@ pub(crate) type LabelKey = (u64, u64);
 pub(crate) struct SpanFont {
     pub(crate) family: nsh_core::element::SharedString,
     pub(crate) size: Points,
+    pub(crate) weight: FontWeight,
 }
 
 /// A decoration's font size when it is one (finite, above zero).
 fn valid_size(size: Option<Points>) -> Option<Points> {
     size.filter(|s| s.0.is_finite() && s.0 > 0.0)
+}
+
+/// A decoration's font weight when it is one (100–900).
+fn valid_weight(weight: Option<FontWeight>) -> Option<FontWeight> {
+    weight.filter(|w| (100..=900).contains(&w.0))
 }
 
 /// A span of a row's text and what styles it.
@@ -468,10 +481,10 @@ impl State {
     }
 
     /// The fonts the decorations set and the stretches of text in them:
-    /// at each byte, the innermost decoration's family and size (the latest
-    /// starting; of those the shortest; of equal ranges the last), each
-    /// falling back to the editor's. None in a terminal, whose text is in
-    /// its Cells.
+    /// at each byte, the innermost decoration's family, size and weight
+    /// (the latest starting; of those the shortest; of equal ranges the
+    /// last), each falling back to the editor's. None in a terminal, whose
+    /// text is in its Cells.
     fn font_runs(&self) -> (Vec<Font>, Vec<FontRun>) {
         let mut fonts: Vec<Font> = Vec::new();
         let mut runs: Vec<FontRun> = Vec::new();
@@ -484,9 +497,11 @@ impl State {
             .iter()
             .filter(|m| !m.range.is_empty())
             .filter(|m| {
-                items
-                    .get(m.item)
-                    .is_some_and(|d| d.font_family.is_some() || valid_size(d.font_size).is_some())
+                items.get(m.item).is_some_and(|d| {
+                    d.font_family.is_some()
+                        || valid_size(d.font_size).is_some()
+                        || valid_weight(d.font_weight).is_some()
+                })
             })
             .collect();
         let mut cuts: Vec<usize> = marks
@@ -523,7 +538,9 @@ impl State {
                 innermost(&|d| d.font_family.is_some()).and_then(|d| d.font_family.as_ref());
             let size = innermost(&|d| valid_size(d.font_size).is_some())
                 .and_then(|d| valid_size(d.font_size));
-            let font = face_font(&self.font, self.font_scale, family, size);
+            let weight = innermost(&|d| valid_weight(d.font_weight).is_some())
+                .and_then(|d| valid_weight(d.font_weight));
+            let font = face_font(&self.font, self.font_scale, family, size, weight);
             if font == self.font {
                 continue;
             }
@@ -1196,6 +1213,7 @@ impl State {
                 let font = SpanFont {
                     family: font.family.clone(),
                     size: font.size / scale,
+                    weight: font.weight,
                 };
                 (r, font)
             })
@@ -1508,9 +1526,11 @@ impl State {
         self.label_widths.retain(|key, _| keys.contains(&key.0));
         self.decorations = marks;
         let had_fonts = self.has_fonts;
-        self.has_fonts = items
-            .iter()
-            .any(|d| d.font_family.is_some() || valid_size(d.font_size).is_some());
+        self.has_fonts = items.iter().any(|d| {
+            d.font_family.is_some()
+                || valid_size(d.font_size).is_some()
+                || valid_weight(d.font_weight).is_some()
+        });
         self.decoration_items = items;
         let fonts_changed = if self.has_fonts || had_fonts {
             self.update_fonts()
@@ -1718,6 +1738,7 @@ impl State {
         self.display.font_at(at).map(|font| SpanFont {
             family: font.family.clone(),
             size: font.size / scale,
+            weight: font.weight,
         })
     }
 
@@ -1729,6 +1750,7 @@ impl State {
             let mut hasher = FxHasher::default();
             font.family.as_str().hash(&mut hasher);
             font.size.0.to_bits().hash(&mut hasher);
+            font.weight.0.hash(&mut hasher);
             hasher.finish()
         });
         (look, font)
@@ -2310,6 +2332,7 @@ mod bench {
         let font = Font {
             family: "monospace".into(),
             size: px(13.0),
+            weight: FontWeight::NORMAL,
             line_height: px(20.0),
         };
         let measure: Rc<dyn Fn(&str) -> Points> =
@@ -2452,6 +2475,7 @@ mod tests {
         let font = Font {
             family: "monospace".into(),
             size: px(13.0),
+            weight: FontWeight::NORMAL,
             line_height: px(20.0),
         };
         let measure: Rc<dyn Fn(&str) -> Points> =
@@ -2830,6 +2854,7 @@ mod tests {
         let big = Some(SpanFont {
             family: "monospace".into(),
             size: px(26.0),
+            weight: FontWeight::NORMAL,
         });
         let compose = |st: &mut State, at: usize| {
             st.selections = Selections::single(Selection::caret(at));
@@ -3209,11 +3234,13 @@ mod tests {
         let font = Font {
             family: "SF Mono, Menlo, PingFang SC".into(),
             size: Points(13.0),
+            weight: FontWeight::NORMAL,
             line_height: Points(20.0),
         };
         let css = font.css();
         assert_eq!(css, "13px \"SF Mono\", \"Menlo\", \"PingFang SC\"");
         let parsed = nsh_core::canvas::CanvasFont::parse(&css).expect("valid CSS font");
+        assert_eq!(parsed.weight, 400);
         assert_eq!(
             nsh_core::font_families(parsed.family.as_deref().unwrap()).collect::<Vec<_>>(),
             vec![
@@ -3222,6 +3249,19 @@ mod tests {
                 nsh_core::FamilyName::Named("PingFang SC"),
             ]
         );
+
+        let semibold = Font {
+            weight: FontWeight::SEMIBOLD,
+            ..font
+        };
+        let semibold_css = semibold.css();
+        assert_eq!(
+            semibold_css,
+            "600 13px \"SF Mono\", \"Menlo\", \"PingFang SC\""
+        );
+        let parsed_semibold =
+            nsh_core::canvas::CanvasFont::parse(&semibold_css).expect("valid semibold CSS font");
+        assert_eq!(parsed_semibold.weight, 600);
     }
 
     /// "due @2026-11-25 ok": the date (bytes 4..15) a label.
@@ -3641,6 +3681,7 @@ mod tests {
         let big = SpanFont {
             family: "monospace".into(),
             size: px(26.0),
+            weight: FontWeight::NORMAL,
         };
         // One unit in the heading's font (16 points a char) until its box
         // reports its width; the row as tall as the heading's.
@@ -3701,6 +3742,7 @@ mod tests {
         let big = Some(SpanFont {
             family: "monospace".into(),
             size: px(26.0),
+            weight: FontWeight::NORMAL,
         });
         assert_eq!(content.spans.len(), 1);
         assert_eq!(content.spans[0].font, big);
@@ -3715,6 +3757,7 @@ mod tests {
         let menlo = Some(SpanFont {
             family: "Menlo".into(),
             size: px(13.0),
+            weight: FontWeight::NORMAL,
         });
         assert_eq!(
             fonts,
@@ -3770,6 +3813,7 @@ mod tests {
             Some(SpanFont {
                 family: family.into(),
                 size: px(26.0),
+                weight: FontWeight::NORMAL,
             })
         };
         assert_eq!(
@@ -3790,6 +3834,7 @@ mod tests {
         st.font = Font {
             family: "monospace".into(),
             size: px(26.0),
+            weight: FontWeight::NORMAL,
             line_height: px(40.0),
         };
         st.font_scale = 2.0;
@@ -3811,7 +3856,127 @@ mod tests {
             Some(SpanFont {
                 family: "monospace".into(),
                 size: px(26.0),
+                weight: FontWeight::NORMAL,
             })
+        );
+    }
+
+    #[test]
+    fn decorations_set_font_weight_for_measurement_labels_and_composition() {
+        let mut st = state("ab @x end\n");
+        st.set_measure_font(Rc::new(|font: &Font| {
+            let per_char = if font.weight.0 >= 700 {
+                16.0
+            } else if font.weight.0 >= 600 {
+                12.0
+            } else {
+                8.0
+            };
+            Rc::new(move |text: &str| px(text.chars().count() as f32 * per_char))
+        }));
+        let semibold = EditorDecoration {
+            font_weight: Some(FontWeight::SEMIBOLD),
+            ..decoration(0, 0, 9)
+        };
+        decorate(&mut st, vec![semibold, labeled(0, 3, 5, "Tag")]);
+
+        // Measured at 12pt/char instead of base 8pt/char, without growing rows.
+        assert_eq!(st.display.row_height(0), px(20.0));
+        assert_eq!(st.display.row_top(1), px(20.0));
+        assert_eq!(st.row_content(0, None).line_height, None);
+        assert_eq!(st.caret_point(3).x, px(36.0));
+        assert_eq!(st.caret_point(9).x, px(120.0));
+        st.selections = Selections::single(Selection {
+            anchor: 0,
+            head: 9,
+            ..Selection::caret(9)
+        });
+        assert_eq!(st.selection_rects(0..1)[0].size.width, px(120.0));
+        assert_eq!(st.offset_at(Pt::new(px(118.0), px(10.0))), 9);
+
+        let span_font = SpanFont {
+            family: "monospace".into(),
+            size: px(13.0),
+            weight: FontWeight::SEMIBOLD,
+        };
+        assert_eq!(st.label_font(3), Some(span_font.clone()));
+        let normal_font = SpanFont {
+            weight: FontWeight::NORMAL,
+            ..span_font.clone()
+        };
+        assert_ne!(
+            st.label_key(1, Some(&span_font)),
+            st.label_key(1, Some(&normal_font))
+        );
+        let spans = st.row_content(0, None).spans;
+        assert_eq!(spans[0].font, Some(span_font.clone()));
+
+        // Composition inside a semibold run takes that weight.
+        st.selections = Selections::single(Selection::caret(1));
+        st.composition = Some("ni".to_owned());
+        assert_eq!(st.composing().map(|c| c.width), Some(px(24.0)));
+        assert_eq!(
+            st.row_content(0, st.composing().as_ref()).spans[1].font,
+            Some(span_font)
+        );
+    }
+
+    #[test]
+    fn the_innermost_decoration_sets_font_weight_independently() {
+        let mut st = state("aaaaaaaaaa\n");
+        let outer = EditorDecoration {
+            font_size: Some(px(26.0)),
+            font_weight: Some(FontWeight::SEMIBOLD),
+            ..decoration(0, 0, 10)
+        };
+        let inner_family = EditorDecoration {
+            font_family: Some("Menlo".into()),
+            ..decoration(0, 2, 4)
+        };
+        let inner_normal = EditorDecoration {
+            font_weight: Some(FontWeight::NORMAL),
+            ..decoration(0, 4, 6)
+        };
+        // Invalid weights are ignored, keeping the outer weight.
+        let invalid_zero = EditorDecoration {
+            font_weight: Some(FontWeight(0)),
+            ..decoration(0, 6, 8)
+        };
+        let invalid_high = EditorDecoration {
+            font_weight: Some(FontWeight(1000)),
+            ..decoration(0, 8, 10)
+        };
+        decorate(
+            &mut st,
+            vec![
+                outer,
+                inner_family,
+                inner_normal,
+                invalid_zero,
+                invalid_high,
+            ],
+        );
+        let fonts: Vec<(String, Option<SpanFont>)> = st
+            .row_content(0, None)
+            .spans
+            .into_iter()
+            .map(|s| (s.text, s.font))
+            .collect();
+        let sf = |family: &'static str, weight: FontWeight| {
+            Some(SpanFont {
+                family: family.into(),
+                size: px(26.0),
+                weight,
+            })
+        };
+        assert_eq!(
+            fonts,
+            vec![
+                ("aa".to_owned(), sf("monospace", FontWeight::SEMIBOLD)),
+                ("aa".to_owned(), sf("Menlo", FontWeight::SEMIBOLD)),
+                ("aa".to_owned(), sf("monospace", FontWeight::NORMAL)),
+                ("aaaa".to_owned(), sf("monospace", FontWeight::SEMIBOLD)),
+            ]
         );
     }
 
@@ -4015,6 +4180,7 @@ mod tests {
         let font = Font {
             family: "monospace".into(),
             size: px(13.0),
+            weight: FontWeight::NORMAL,
             line_height: px(20.0),
         };
         let measure: Rc<dyn Fn(&str) -> Points> = Rc::new(move |text: &str| {
@@ -4349,6 +4515,7 @@ mod tests {
         let menlo = SpanFont {
             family: "Menlo".into(),
             size: px(13.0),
+            weight: FontWeight::NORMAL,
         };
         // Reassemble all wrapped rows of line 0 and verify exact text + whole-file decoration.
         let mut joined = String::new();
