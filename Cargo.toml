@@ -10,6 +10,7 @@ members = [
     "tests/compat/rust/app-dirs/native",
     "tests/compat/rust/generic-maps/native",
     "tests/compat/rust/tagged-enum/native",
+    "tests/web/by-name/native",
     "tests/web/gpu-view/native",
 ]
 # The GPUI backend is a workspace of its own (`crates/gpui/Cargo.toml`).

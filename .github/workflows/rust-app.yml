@@ -42,6 +42,7 @@ on:
       - "examples/extra/**"
       - "tests/compat/rust/generic-maps/**"
       - "tests/compat/rust/tagged-enum/**"
+      - "tests/web/by-name/**"
       - ".github/ci/wasi-test.mjs"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -223,6 +224,19 @@ jobs:
             echo "The Rust app's web runtime unexpectedly carries JS"
             exit 1
           fi
+      # A TSX entry whose Rust code makes a component of its own UI set only
+      # by name (#6538): the packaged page has the component's part as a
+      # side module and loads it, in Chrome, when the component is first made.
+      # The browser test drives Chrome through Node's built-in `WebSocket`
+      # (Node 22 or later).
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Publish a TSX entry that makes its own components by name
+        run: |
+          ./target/debug/nsh package tests/web/by-name --target web -o target/by-name-web
+          CHROME=google-chrome NSH_BY_NAME_SITE="target/by-name-web/By Name Web" \
+            node --test crates/nsh-platform-web/web/by-name-browser.test.mjs
       - name: Test the Rust app and check that it builds no JS engine, bundler or WebKitGTK
         run: |
           # `nsh` describes the app's crates with the generated `describe`
