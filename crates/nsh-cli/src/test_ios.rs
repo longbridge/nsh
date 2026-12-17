@@ -26,7 +26,11 @@ use nsh_testing::{Host, HostOptions, StartHost};
 
 use crate::{headless::Simulator, run::BUNDLE_ID};
 
-/// How long the host may take to launch and connect.
+/// How long the simulator may take to launch the host: `simctl` waits for it
+/// without a limit, and one that just started on a busy Mac takes long.
+const LAUNCH: Duration = Duration::from_secs(180);
+
+/// How long the launched host may take to connect.
 const CONNECT: Duration = Duration::from_secs(90);
 
 /// Starts the apps tests open in a simulator (`device`, by name or UDID;
@@ -66,9 +70,8 @@ pub(crate) fn starter(
             crate::run::SimulatorWindow::Behind,
         )?)
     });
-    if headless {
-        crate::headless::on_stop(&simulator, Simulator::shut_down);
-    }
+    // Runs at the same time build and install one host.
+    let _lock = crate::rust_app::lock_file(&work.join("ios.lock"))?;
     // The host runs every app the tests open: no one app's strings.
     let app = crate::run::package_ios(
         &work.join("ios"),
@@ -157,21 +160,37 @@ fn start(
     let data = crate::test_host::fresh_data_dir()?;
     let data_arg = data.path().to_string_lossy().into_owned();
     let mut launch = vec![
-        "launch",
-        "--terminate-running-process",
-        &simulator.udid,
-        BUNDLE_ID,
-        "--dev-server",
-        &url,
-        "--data-dir",
-        &data_arg,
+        "launch".to_owned(),
+        "--terminate-running-process".to_owned(),
+        simulator.udid.clone(),
+        BUNDLE_ID.to_owned(),
+        "--dev-server".to_owned(),
+        url,
+        "--data-dir".to_owned(),
+        data_arg,
     ];
     if fps {
-        launch.push("--fps");
+        launch.push("--fps".to_owned());
     }
     let config = crate::package::read_config(entry).map_err(|e| format!("{e:#}"))?;
-    simulator
-        .simctl_with_env(&launch, &crate::run::simctl_app_env(&config))
+    let (launched, answer) = std::sync::mpsc::channel();
+    std::thread::spawn({
+        let simulator = simulator.clone();
+        move || {
+            let launch: Vec<&str> = launch.iter().map(String::as_str).collect();
+            let result = simulator.simctl_with_env(&launch, &crate::run::simctl_app_env(&config));
+            // Nobody waits any more after `LAUNCH`.
+            let _ = launched.send(result);
+        }
+    });
+    answer
+        .recv_timeout(LAUNCH)
+        .map_err(|_| {
+            format!(
+                "the simulator did not launch the development host in {} s",
+                LAUNCH.as_secs()
+            )
+        })?
         .map_err(|e| format!("cannot launch the development host: {e:#}"))?;
     let deadline = Instant::now() + CONNECT;
     while !server.has_tester() {

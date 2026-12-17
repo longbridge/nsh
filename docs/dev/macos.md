@@ -752,6 +752,18 @@ space, so the matrix sits between `CILinearToSRGBToneCurve` and `CISRGBToneCurve
 values, as CSS does (on a window, 50% grey at 2 drew 176 without them and 255 with them). Those pictures ignore the filter, so a view drawn with it is
 shown without the change in them; only the window server's composited screenshot shows it.
 
+**Headless.** `--headless` (`AppOptions::headless`, `nsh_platform_apple::headless`) keeps everything the process shows
+off the screen. It replaces `NSWindow`'s ordering and level methods for the process, so a window of any class (the
+app's, an alert's, a menu's, an open panel's) keeps its level relative to the others but below the desktop picture's,
+and reports itself visible in `occlusionState`. The window server composites such a window as a shown one, so the
+display link, animations, `WKWebView` and `app.screenshot()` work at full rate; a window ordered out, off every screen or
+transparent would lose one of them. Status items are made invisible (`tray.rs`) and notifications passive and silent.
+Full screen is a space of the system's that the user's screen would switch to, so a
+headless window fills its screen instead, with AppKit's notifications and style, and returns to its frame.
+It implies `--background`. Code that asks for a window's level by number uses `headless::shown_level`, which gives the
+level the window would have on the screen. Check a change with a window list taken while the app runs
+(`CGWindowListCopyWindowInfo`): no window of the host may have a layer at or above `kCGDesktopWindowLevel`.
+
 Tests run while the screen is locked (an agent can run them while the user is away), as they run unlocked: nothing
 the agent does goes through the window server's input or screen capture. Input is posted to the
 app's own event queue or handed to its window, keys go to the window whether or not it is key (`synth::key_event`),

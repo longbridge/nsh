@@ -435,6 +435,12 @@ user types in. The window that would have the keyboard is kept in `window.rs` ("
 app sees of the focus (`WindowState.focused`, a focused field's caret, the title bar's controls) follows it, and the
 agent's input goes to it directly. `lifecycle()` stays `inactive`, as on macOS.
 
+`--headless` (`AppOptions::headless`, `headless.rs`) keeps the app's windows off the screen: on macOS with
+`nsh_platform_apple::headless`, as the AppKit host. On Windows a hook gives GPUI's windows an empty region, which shows none of
+them, and an owner that never shows, so they have no taskbar button; GPUI stops the frames of a cloaked window
+(`is_window_presentable`), so only the system's windows (menus, message boxes) are cloaked. On
+Linux the CLI gives the host a virtual display instead. It implies `--background`.
+
 `nsh test` also passes `--display` (the display `nsh test --display` names, else `secondary`) and
 `--keep-window-size` (`AppOptions::display`, `AppOptions::keep_size`), so a test run keeps off the screen in use and
 a test's window keeps the size the test asked for, as with the macOS host. `window.rs` ("Where windows open") places

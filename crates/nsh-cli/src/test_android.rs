@@ -47,9 +47,8 @@ pub(crate) fn starter(
     } else {
         AndroidDevice::connected(&sdk, device)?
     });
-    if device.started() {
-        crate::headless::on_stop(&device, AndroidDevice::quit);
-    }
+    // Runs at the same time build and install one host.
+    let _lock = crate::rust_app::lock_file(&work.join("android.lock"))?;
     let abis = crate::android::dev_abis(&sdk, &device.serial)?;
     // Tests of many apps share the host: it takes their crates' Java
     // libraries, not one app's `nsh.json` ones: their placeholders are left

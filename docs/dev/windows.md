@@ -387,6 +387,16 @@ through NSH's hit testing to web views, as real input does):
 `dev.rs` hands the model to the surface on the server's test session (posted messages keep their order, so it comes
 before the first bundle).
 
+**Headless.** `--headless` (`AppOptions::headless`, `headless.rs`) keeps every window the process shows off the screen:
+a `WH_CALLWNDPROC` hook on each thread that makes windows cloaks a top-level window (`DWMWA_CLOAK`) as it is created
+and before it shows, the system's dialogs, menus and tooltips included. A cloaked window is a shown one to the app and
+to DWM: it lays out, presents and is captured as ever, and only the composition on the screen leaves it out. A thread
+that shows a system dialog of its own (`picker.rs`, `file_requests.rs`) holds `headless::cover_thread()`
+while it does. What is not a window is kept back where it is asked for: the tray icon is added hidden, a notification
+goes to the notification center without its banner, the taskbar button does not flash, and a fatal error is logged
+rather than shown in a message box. New code that puts something on the screen without a window of the process checks
+`headless::is_enabled()`.
+
 `nsh test` starts the host with `--background` unless `--foreground` (`AppOptions::background`): the app's windows
 show without activating and nothing brings them to the foreground, so the keyboard stays with the app the user types
 in. The window that would have the keyboard is kept in `window.rs` ("Running in the background"): its fields show

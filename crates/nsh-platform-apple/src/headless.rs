@@ -12,22 +12,32 @@
 //! AppKit opens windows of its own for an app (alerts, menus, file panels,
 //! tooltips), so the levels are kept where every window passes, in
 //! `NSWindow`'s own methods, rather than where the backend makes windows.
+//! Full screen is a space of its own, which the user's screen would switch
+//! to, so a headless window only fills its screen and says it is in it.
 //! Only an app that called [`enable`] has them replaced.
 
 use std::sync::OnceLock;
 
+use dispatch2::{DispatchQueue, MainThreadBound};
 use objc2::{
     ClassType, MainThreadMarker, msg_send,
+    rc::Retained,
     runtime::{AnyObject, Bool, Imp, Sel},
     sel,
 };
 use objc2_app_kit::{
-    NSApplication, NSApplicationOcclusionState, NSWindow, NSWindowLevel, NSWindowOcclusionState,
+    NSApplication, NSApplicationOcclusionState, NSScreen, NSWindow,
+    NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification, NSWindowLevel,
+    NSWindowOcclusionState, NSWindowStyleMask, NSWindowWillEnterFullScreenNotification,
+    NSWindowWillExitFullScreenNotification,
 };
 use objc2_core_graphics::{
     CGWindowLevelForKey, CGWindowLevelKey, kCGDockWindowLevel, kCGMainMenuWindowLevel,
 };
-use objc2_foundation::{NSActivityOptions, NSInteger, NSProcessInfo, NSRect, NSString, NSUInteger};
+use objc2_foundation::{
+    NSActivityOptions, NSInteger, NSNotificationCenter, NSNotificationName, NSProcessInfo, NSRect,
+    NSString, NSUInteger, NSValue,
+};
 
 /// The levels headless windows have, from the lowest up, each with the
 /// lowest level of a visible app's it stands for. They keep the order of
@@ -61,6 +71,8 @@ struct Originals {
     order_front_regardless: Imp,
     occlusion: Imp,
     app_occlusion: Imp,
+    style: Imp,
+    set_style: Imp,
 }
 
 static ORIGINALS: OnceLock<Originals> = OnceLock::new();
@@ -111,6 +123,23 @@ pub fn enable(_mtm: MainThreadMarker) {
                     sel!(occlusionState),
                     std::mem::transmute::<StateFn, Imp>(app_occlusion_state),
                 ),
+                style: {
+                    replace(
+                        window,
+                        sel!(toggleFullScreen:),
+                        std::mem::transmute::<ActionFn, Imp>(toggle_full_screen),
+                    );
+                    replace(
+                        window,
+                        sel!(styleMask),
+                        std::mem::transmute::<StateFn, Imp>(style_mask),
+                    )
+                },
+                set_style: replace(
+                    window,
+                    sel!(setStyleMask:),
+                    std::mem::transmute::<SetStateFn, Imp>(set_style_mask),
+                ),
             }
         }
     });
@@ -121,6 +150,33 @@ pub fn enable(_mtm: MainThreadMarker) {
     );
     // For as long as the process runs.
     std::mem::forget(activity);
+}
+
+/// Ends this process when the one that started it ends, however it does: a
+/// development host nobody sees must not outlive the command that started
+/// it. A packaged app's parent is the system.
+pub fn quit_with_parent() {
+    // SAFETY: plain system calls; the event is a local the calls only read
+    // and write while they run.
+    std::thread::spawn(|| unsafe {
+        let parent = libc::getppid();
+        let queue = libc::kqueue();
+        let mut event: libc::kevent = std::mem::zeroed();
+        event.ident = parent as usize;
+        event.filter = libc::EVFILT_PROC;
+        event.flags = libc::EV_ADD | libc::EV_ONESHOT;
+        event.fflags = libc::NOTE_EXIT;
+        let added = libc::kevent(queue, &event, 1, std::ptr::null_mut(), 0, std::ptr::null());
+        // One that ended before the event was added is this one's no more.
+        if added == 0 && libc::getppid() == parent {
+            while libc::kevent(queue, std::ptr::null(), 0, &mut event, 1, std::ptr::null()) < 1 {
+                if *libc::__error() != libc::EINTR {
+                    return;
+                }
+            }
+        }
+        std::process::exit(0);
+    });
 }
 
 /// The level of a visible app's window that headless level `level` stands
@@ -167,7 +223,9 @@ type InitFn = unsafe extern "C-unwind" fn(
 type SetLevelFn = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, NSWindowLevel);
 type OrderFn = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, NSInteger, NSInteger);
 type PlainFn = unsafe extern "C-unwind" fn(*mut AnyObject, Sel);
+type ActionFn = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject);
 type StateFn = unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> NSUInteger;
+type SetStateFn = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, NSUInteger);
 
 /// Puts `new` in the place of `class`'s method `selector`; returns the
 /// implementation it had.
@@ -279,6 +337,121 @@ unsafe extern "C-unwind" fn app_occlusion_state(this: *mut AnyObject, sel: Sel) 
     unsafe {
         let original: StateFn = std::mem::transmute(originals().app_occlusion);
         original(this, sel) | NSApplicationOcclusionState::Visible.0
+    }
+}
+
+/// The key of the frame a window in full screen returns to (an `NSValue`
+/// associated with it): the static's address.
+static FULL_SCREEN: u8 = 0;
+
+/// Takes a window into full screen or out of it without a space, with the
+/// notifications AppKit posts: the first at once, the second on a later turn
+/// of the main queue.
+unsafe extern "C-unwind" fn toggle_full_screen(
+    this: *mut AnyObject,
+    _sel: Sel,
+    _sender: *mut AnyObject,
+) {
+    // SAFETY: the receiver is a live window, on the main thread as AppKit
+    // requires of its windows.
+    let (Some(window), Some(mtm)) = (
+        unsafe { Retained::retain(this.cast::<NSWindow>()) },
+        MainThreadMarker::new(),
+    ) else {
+        return;
+    };
+    let key = (&raw const FULL_SCREEN).cast();
+    // SAFETY: the value this function associates, read back.
+    let returns_to = unsafe {
+        objc2::ffi::objc_getAssociatedObject(this, key)
+            .cast::<NSValue>()
+            .as_ref()
+            .map(|value| value.get::<NSRect>())
+    };
+    let post = |name: &NSNotificationName, window: &NSWindow| {
+        // SAFETY: AppKit's own notification, with its object.
+        unsafe {
+            NSNotificationCenter::defaultCenter().postNotificationName_object(name, Some(window));
+        }
+    };
+    let enters = returns_to.is_none();
+    // SAFETY: AppKit's names are set from its load on.
+    post(
+        unsafe {
+            if enters {
+                NSWindowWillEnterFullScreenNotification
+            } else {
+                NSWindowWillExitFullScreenNotification
+            }
+        },
+        &window,
+    );
+    let (frame, saved) = match returns_to {
+        Some(frame) => (frame, None),
+        None => {
+            let screen = window.screen().or_else(|| NSScreen::mainScreen(mtm));
+            let frame = screen.map_or(window.frame(), |screen| screen.frame());
+            // SAFETY: a plain structure the value copies.
+            (frame, Some(NSValue::new(window.frame())))
+        }
+    };
+    // SAFETY: the window keeps the value for as long as it lives.
+    unsafe {
+        objc2::ffi::objc_setAssociatedObject(
+            this,
+            key,
+            saved.as_ref().map_or(std::ptr::null_mut(), |v| {
+                Retained::as_ptr(v).cast_mut().cast()
+            }),
+            objc2::ffi::OBJC_ASSOCIATION_RETAIN,
+        );
+    }
+    window.setFrame_display(frame, true);
+    let window = MainThreadBound::new(window, mtm);
+    DispatchQueue::main().exec_async(move || {
+        if let Some(mtm) = MainThreadMarker::new() {
+            // SAFETY: as above.
+            let did = unsafe {
+                if enters {
+                    NSWindowDidEnterFullScreenNotification
+                } else {
+                    NSWindowDidExitFullScreenNotification
+                }
+            };
+            post(did, window.get(mtm));
+        }
+    });
+}
+
+/// Whether a headless window is in full screen.
+fn in_full_screen(window: *mut AnyObject) -> bool {
+    // SAFETY: a query on a live object.
+    unsafe {
+        !objc2::ffi::objc_getAssociatedObject(window, (&raw const FULL_SCREEN).cast()).is_null()
+    }
+}
+
+/// A window's style says it is in full screen.
+unsafe extern "C-unwind" fn style_mask(this: *mut AnyObject, sel: Sel) -> NSUInteger {
+    // SAFETY: the original method.
+    let style = unsafe {
+        let original: StateFn = std::mem::transmute(originals().style);
+        original(this, sel)
+    };
+    if in_full_screen(this) {
+        style | NSWindowStyleMask::FullScreen.0
+    } else {
+        style
+    }
+}
+
+/// A style made from the one read back: AppKit takes full screen's bit only
+/// from its own transitions.
+unsafe extern "C-unwind" fn set_style_mask(this: *mut AnyObject, sel: Sel, style: NSUInteger) {
+    // SAFETY: the original method with a style of its type.
+    unsafe {
+        let original: SetStateFn = std::mem::transmute(originals().set_style);
+        original(this, sel, style & !NSWindowStyleMask::FullScreen.0);
     }
 }
 

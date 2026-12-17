@@ -1485,6 +1485,9 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
     // nsh.json `window`: known before the window is made, so its first
     // frame has it.
     let dev_host = source.is_dev_server();
+    if dev_host && nsh_platform_apple::headless::is_enabled() {
+        nsh_platform_apple::headless::quit_with_parent();
+    }
     #[cfg(feature = "dev")]
     let dev_server = match &source {
         AppSource::DevServer(url) => Some(url.clone()),

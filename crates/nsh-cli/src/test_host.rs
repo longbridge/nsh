@@ -10,7 +10,7 @@
 use std::{
     path::Path,
     process::{Child, Command, Stdio},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -204,7 +204,14 @@ pub(crate) fn host_target(target: Target) -> nsh_testing::HostTarget {
 /// A host running one app for a test.
 struct TestHost {
     server: DevServer,
-    child: Child,
+    child: Arc<Mutex<Child>>,
+    /// A run that is stopped takes the host with it.
+    #[expect(dead_code, reason = "held while the host runs")]
+    on_stop: crate::headless::OnStop,
+    /// One that is killed too.
+    #[cfg(windows)]
+    #[expect(dead_code, reason = "held while the host runs")]
+    job: Option<crate::run::KillOnClose>,
     /// The app's data directory, fresh for it and removed after it: as it
     /// drops, once `drop` has seen the host go.
     #[expect(dead_code, reason = "kept for its Drop guard")]
@@ -227,13 +234,12 @@ impl Drop for TestHost {
         // Its data directory goes after this, either way (`DataDir`).
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
-            if let Ok(Some(_)) = self.child.try_wait() {
+            if let Ok(Some(_)) = lock(&self.child).try_wait() {
                 return;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        end(&self.child);
     }
 }
 
@@ -332,11 +338,18 @@ fn start(
             &format!("{}x{}", size.width.0, size.height.0),
         ]);
     }
-    let (mut child, output) =
+    let (child, output) =
         ui::quiet(&mut command).map_err(|e| format!("cannot start {}: {e}", host.display()))?;
+    #[cfg(windows)]
+    let job = crate::run::KillOnClose::assign(&child);
+    let child = Arc::new(Mutex::new(child));
+    let on_stop = crate::headless::OnStop::new({
+        let child = child.clone();
+        move || end(&child)
+    });
     let deadline = Instant::now() + CONNECT;
     while !server.has_tester() {
-        if let Ok(Some(status)) = child.try_wait() {
+        if let Ok(Some(status)) = lock(&child).try_wait() {
             return Err(format!(
                 "the host exited with {status} before it connected{}",
                 indented(&output.text())
@@ -344,8 +357,7 @@ fn start(
         }
         if Instant::now() >= deadline {
             // Gone before its data directory is.
-            let _ = child.kill();
-            let _ = child.wait();
+            end(&child);
             return Err(format!(
                 "the host did not connect in {} s{}",
                 CONNECT.as_secs(),
@@ -357,8 +369,22 @@ fn start(
     Ok(TestHost {
         server,
         child,
+        on_stop,
+        #[cfg(windows)]
+        job,
         data,
     })
+}
+
+fn lock(child: &Mutex<Child>) -> std::sync::MutexGuard<'_, Child> {
+    child.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Ends the host at once.
+fn end(child: &Mutex<Child>) {
+    let mut child = lock(child);
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// The entry `open` names (a file, or an app's directory: its entry, or
@@ -754,7 +780,10 @@ mod tests {
         .unwrap();
         drop(TestHost {
             server,
-            child,
+            child: Arc::new(Mutex::new(child)),
+            on_stop: crate::headless::OnStop::new(|| {}),
+            #[cfg(windows)]
+            job: None,
             data,
         });
         assert!(!path.exists());

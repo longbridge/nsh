@@ -1375,6 +1375,10 @@ pub fn run_app(source: AppSource, options: AppOptions) -> std::process::ExitCode
         let background = options.background || options.headless;
         if options.headless {
             crate::headless::enable();
+            #[cfg(all(feature = "dev", target_os = "macos"))]
+            if matches!(source, AppSource::DevServer(_)) {
+                nsh_platform_apple::headless::quit_with_parent();
+            }
         }
         if background {
             crate::window::run_in_background(cx);

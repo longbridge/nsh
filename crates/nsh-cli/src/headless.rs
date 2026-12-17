@@ -21,7 +21,10 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::Arc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -77,24 +80,72 @@ fn home() -> anyhow::Result<PathBuf> {
     Ok(crate::check::cache()?.join("headless"))
 }
 
-/// Until `device` is gone, has Ctrl-C and SIGTERM run `stop` on it before
-/// they end this process, which a headless device would outlive unseen.
-pub(crate) fn on_stop<T: Send + Sync + 'static>(device: &Arc<T>, stop: fn(&T)) {
-    let device = Arc::downgrade(device);
-    let stoppable = ui::Stoppable::new();
-    std::thread::spawn(move || {
-        while device.strong_count() > 0 {
-            if ui::stop_requested() {
-                if let Some(device) = device.upgrade() {
-                    stop(&device);
+/// What to stop before a signal ends this process, in the order it started.
+static STOPS: Mutex<Vec<(usize, Stop)>> = Mutex::new(Vec::new());
+
+type Stop = Box<dyn Fn() + Send>;
+
+/// Until dropped, Ctrl-C and SIGTERM run a closure before they end this
+/// process, which what it started would outlive, unseen. A command that ends
+/// by itself when asked to ([`ui::Stoppable`]) undoes it as it returns
+/// instead.
+pub(crate) struct OnStop {
+    id: usize,
+    _stoppable: ui::Stoppable,
+}
+
+impl OnStop {
+    pub(crate) fn new(stop: impl Fn() + Send + 'static) -> OnStop {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        static WATCH: std::sync::Once = std::sync::Once::new();
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let mut stops = stops();
+        stops.push((id, Box::new(stop)));
+        let stoppable = ui::Stoppable::new();
+        drop(stops);
+        WATCH.call_once(|| {
+            std::thread::spawn(|| {
+                loop {
+                    std::thread::sleep(Duration::from_millis(50));
+                    if !ui::stop_requested() {
+                        continue;
+                    }
+                    // Held to the end: what is dropped meanwhile waits.
+                    let stops = self::stops();
+                    if stops.is_empty() || ui::stoppables() > stops.len() {
+                        continue;
+                    }
+                    run_stops(&stops);
+                    ui::exit_if_stopped();
                 }
-                ui::exit_if_stopped();
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(50));
+            });
+        });
+        OnStop {
+            id,
+            _stoppable: stoppable,
         }
-        drop(stoppable);
-    });
+    }
+}
+
+impl Drop for OnStop {
+    fn drop(&mut self) {
+        stops().retain(|(id, _)| *id != self.id);
+    }
+}
+
+/// Stops what is still there as the command ends.
+pub(crate) fn stop_all() {
+    run_stops(&stops());
+}
+
+fn run_stops(stops: &[(usize, Stop)]) {
+    for (_, stop) in stops.iter().rev() {
+        stop();
+    }
+}
+
+fn stops() -> std::sync::MutexGuard<'static, Vec<(usize, Stop)>> {
+    STOPS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 // --- iOS -----------------------------------------------------------------------------------
@@ -104,8 +155,17 @@ pub(crate) struct Simulator {
     pub(crate) udid: String,
     /// The device set it is in; `None`: the user's.
     set: Option<PathBuf>,
-    /// A headless one's place: it is shut down as this drops.
-    slot: Option<Slot>,
+    /// A headless one, shut down as this drops.
+    booted: Option<Booted>,
+}
+
+/// A headless simulator from its boot on.
+struct Booted {
+    /// Whether it still runs.
+    running: Arc<Mutex<bool>>,
+    _on_stop: OnStop,
+    /// Its place, given back last.
+    _slot: Slot,
 }
 
 #[derive(Deserialize)]
@@ -130,7 +190,7 @@ impl Simulator {
         Simulator {
             udid,
             set: None,
-            slot: None,
+            booted: None,
         }
     }
 
@@ -152,13 +212,19 @@ impl Simulator {
             key(kind),
             key(&runtime)
         )))?;
-        let name = slot.name(&like.name);
+        // Named after its model, whatever the user's is named: the place is
+        // the model's.
+        let name = slot.name(&key(kind).replace('-', " "));
         let made = list(Some(&set))?
             .devices
             .remove(&runtime)
             .unwrap_or_default()
             .into_iter()
-            .find(|d| d.name == name && d.is_available);
+            .find(|d| {
+                d.name == name
+                    && d.device_type_identifier.as_deref() == Some(kind)
+                    && d.is_available
+            });
         let in_set = |args: &[&str]| crate::run::simctl_in(Some(&set), args, &[]);
         let first = made.is_none();
         let (udid, state) = match made {
@@ -168,10 +234,19 @@ impl Simulator {
                 (udid.trim().to_owned(), "Shutdown".to_owned())
             }
         };
+        let running = Arc::new(Mutex::new(true));
+        let on_stop = OnStop::new({
+            let (set, udid, running) = (set.clone(), udid.clone(), running.clone());
+            move || shut_down(&set, &udid, &running)
+        });
         let simulator = Simulator {
             udid,
             set: Some(set.clone()),
-            slot: Some(slot),
+            booted: Some(Booted {
+                running,
+                _on_stop: on_stop,
+                _slot: slot,
+            }),
         };
         let step = ui::Step::start(if first {
             format!("booting a headless {} for the first time", like.name)
@@ -208,7 +283,7 @@ impl Simulator {
     /// keeps what an earlier run installed while it is the same: copying a
     /// host of hundreds of megabytes takes longer than booting the simulator.
     pub(crate) fn install(&self, app: &Path, id: &str) -> anyhow::Result<()> {
-        let (Some(_), Some(set)) = (&self.slot, &self.set) else {
+        let (Some(_), Some(set)) = (&self.booted, &self.set) else {
             self.simctl(&["install", &self.udid, &app.to_string_lossy()])?;
             return Ok(());
         };
@@ -225,20 +300,24 @@ impl Simulator {
         self.simctl(&["install", &self.udid, &app.to_string_lossy()])?;
         fs::write(&record, build).with_context(|| format!("write {}", record.display()))
     }
-
-    /// Shuts a headless one down.
-    pub(crate) fn shut_down(&self) {
-        if self.slot.is_some()
-            && let Err(err) = self.simctl(&["shutdown", &self.udid])
-        {
-            ui::warn(format!("the headless simulator is still running: {err:#}"));
-        }
-    }
 }
 
 impl Drop for Simulator {
     fn drop(&mut self) {
-        self.shut_down();
+        if let (Some(booted), Some(set)) = (&self.booted, &self.set) {
+            shut_down(set, &self.udid, &booted.running);
+        }
+    }
+}
+
+/// Shuts a headless simulator down, once.
+fn shut_down(set: &Path, udid: &str, running: &Mutex<bool>) {
+    let mut running = running.lock().unwrap_or_else(|e| e.into_inner());
+    if !std::mem::take(&mut *running) {
+        return;
+    }
+    if let Err(err) = crate::run::simctl_in(Some(set), &["shutdown", udid], &[]) {
+        ui::warn(format!("the headless simulator is still running: {err:#}"));
     }
 }
 
@@ -319,6 +398,7 @@ const FIRST_PORT: u16 = 5600;
 pub(crate) struct AndroidDevice {
     pub(crate) serial: String,
     /// The emulator started for the run, if one was.
+    #[expect(dead_code, reason = "quits as it drops")]
     emulator: Option<Emulator>,
 }
 
@@ -351,27 +431,24 @@ impl AndroidDevice {
             emulator: Some(emulator),
         })
     }
-
-    /// Whether the run started it.
-    pub(crate) fn started(&self) -> bool {
-        self.emulator.is_some()
-    }
-
-    /// Asks the emulator started for the run to quit.
-    pub(crate) fn quit(&self) {
-        if let Some(emulator) = &self.emulator {
-            emulator.adb(&["emu", "kill"]);
-        }
-    }
 }
 
 /// An emulator without a window, quit as this drops.
 struct Emulator {
     serial: String,
+    process: Arc<EmulatorProcess>,
+    _on_stop: OnStop,
+    /// Its place, given back last.
+    _slot: Slot,
+}
+
+struct EmulatorProcess {
     adb: PathBuf,
-    child: Child,
-    #[expect(dead_code, reason = "held while it runs")]
-    slot: Slot,
+    serial: String,
+    child: Mutex<Child>,
+    /// The record of a virtual device of NSH's own that runs
+    /// ([`quit_leftover`]).
+    record: Option<PathBuf>,
 }
 
 impl Emulator {
@@ -385,9 +462,17 @@ impl Emulator {
         let name = format!("nsh-{}-{}-{}", image.api, image.tag, slot.number + 1);
         let avds = home.join("avd");
         write_avd(&avds, &name, &image)?;
+        let record = avds.join(format!("{name}.running"));
+        quit_leftover(sdk, &name, &record)?;
         let mut command = emulator(sdk)?;
         command.env("ANDROID_AVD_HOME", &avds).args(["-avd", &name]);
-        Emulator::start(sdk, command, slot, &format!("Android {}", image.api))
+        Emulator::start(
+            sdk,
+            command,
+            slot,
+            Some(record),
+            &format!("Android {}", image.api),
+        )
     }
 
     /// Starts one on the user's virtual device `avd`, which keeps the state
@@ -406,10 +491,16 @@ impl Emulator {
         let slot = Slot::take(&home()?.join("locks").join("android"))?;
         let mut command = emulator(sdk)?;
         command.args(["-avd", avd, "-read-only", "-no-snapshot-save"]);
-        Emulator::start(sdk, command, slot, avd)
+        Emulator::start(sdk, command, slot, None, avd)
     }
 
-    fn start(sdk: &Sdk, mut command: Command, slot: Slot, shown: &str) -> anyhow::Result<Emulator> {
+    fn start(
+        sdk: &Sdk,
+        mut command: Command,
+        slot: Slot,
+        record: Option<PathBuf>,
+        shown: &str,
+    ) -> anyhow::Result<Emulator> {
         let port = free_port(FIRST_PORT + 2 * slot.number as u16)?;
         command.args([
             "-port",
@@ -418,17 +509,36 @@ impl Emulator {
             "-no-audio",
             "-no-boot-anim",
         ]);
+        // Ctrl-C in the terminal reaches this process only, which has it save
+        // its state and quit.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
         let step = ui::Step::start(format!("starting a headless {shown} emulator"));
         let (child, output) = ui::quiet(&mut command).context("run the Android emulator")?;
-        let mut emulator = Emulator {
-            serial: format!("emulator-{port}"),
+        let serial = format!("emulator-{port}");
+        let pid = child.id();
+        let process = Arc::new(EmulatorProcess {
             adb: sdk.adb(),
-            child,
-            slot,
+            serial: serial.clone(),
+            child: Mutex::new(child),
+            record,
+        });
+        let emulator = Emulator {
+            serial: serial.clone(),
+            _on_stop: OnStop::new({
+                let process = process.clone();
+                move || process.quit()
+            }),
+            process,
+            _slot: slot,
         };
+        if let Some(record) = &emulator.process.record {
+            fs::write(record, format!("{serial} {pid}"))
+                .with_context(|| format!("write {}", record.display()))?;
+        }
         let deadline = Instant::now() + EMULATOR_BOOT;
-        while !emulator.booted() {
-            if let Some(status) = emulator.child.try_wait()? {
+        while !emulator.process.booted() {
+            if let Some(status) = emulator.process.child().try_wait()? {
                 bail!(
                     "the Android emulator exited with {status}\n{}",
                     output.text().trim()
@@ -446,40 +556,101 @@ impl Emulator {
         step.done(format!("started a headless {shown} emulator"));
         Ok(emulator)
     }
-
-    fn adb(&self, args: &[&str]) -> Option<String> {
-        let output = Command::new(&self.adb)
-            .args(["-s", &self.serial])
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
-            .ok()?;
-        output
-            .status
-            .success()
-            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-    }
-
-    fn booted(&self) -> bool {
-        self.adb(&["shell", "getprop", "sys.boot_completed"])
-            .is_some_and(|v| v == "1")
-    }
 }
 
 impl Drop for Emulator {
     fn drop(&mut self) {
-        // Asked to, it saves its state before it quits.
-        if self.adb(&["emu", "kill"]).is_some() {
-            let deadline = Instant::now() + EMULATOR_QUIT;
-            while Instant::now() < deadline {
-                if !matches!(self.child.try_wait(), Ok(None)) {
-                    return;
+        self.process.quit();
+    }
+}
+
+impl EmulatorProcess {
+    fn child(&self) -> std::sync::MutexGuard<'_, Child> {
+        self.child.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn booted(&self) -> bool {
+        adb(
+            &self.adb,
+            &self.serial,
+            &["shell", "getprop", "sys.boot_completed"],
+        )
+        .is_some_and(|v| v == "1")
+    }
+
+    /// Asks it to quit and waits until it has: it saves its state first.
+    fn quit(&self) {
+        let mut child = self.child();
+        if matches!(child.try_wait(), Ok(None)) {
+            if adb(&self.adb, &self.serial, &["emu", "kill"]).is_some() {
+                let deadline = Instant::now() + EMULATOR_QUIT;
+                while Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
+                    std::thread::sleep(Duration::from_millis(50));
                 }
-                std::thread::sleep(Duration::from_millis(50));
+            }
+            if matches!(child.try_wait(), Ok(None)) {
+                let _ = child.kill();
+                let _ = child.wait();
             }
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(record) = &self.record {
+            let _ = fs::remove_file(record);
+        }
+    }
+}
+
+/// `adb <args>` on the device `serial`: its output, if it succeeds.
+fn adb(adb: &Path, serial: &str, args: &[&str]) -> Option<String> {
+    let output = Command::new(adb)
+        .args(["-s", serial])
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// Has the emulator a killed run left on NSH's virtual device `name` quit,
+/// as `record` tells: a virtual device runs once. The place is this run's,
+/// so no other run uses it.
+fn quit_leftover(sdk: &Sdk, name: &str, record: &Path) -> anyhow::Result<()> {
+    let Ok(left) = fs::read_to_string(record) else {
+        return Ok(());
+    };
+    if let Some((serial, pid)) = left.split_once(' ') {
+        let path = sdk.adb();
+        // The port may be another emulator's by now.
+        let is_it = adb(&path, serial, &["emu", "avd", "name"])
+            .is_some_and(|answer| answer.lines().next().is_some_and(|l| l.trim() == name));
+        if is_it {
+            let step = ui::Step::start("stopping the emulator an earlier run left");
+            let _ = adb(&path, serial, &["emu", "kill"]);
+            let deadline = Instant::now() + EMULATOR_QUIT;
+            let pid = pid.trim().parse().ok();
+            while Instant::now() < deadline
+                && (pid.is_some_and(is_running)
+                    || adb(&path, serial, &["emu", "avd", "name"]).is_some())
+            {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            step.finish();
+        }
+    }
+    fs::remove_file(record).with_context(|| format!("remove {}", record.display()))
+}
+
+/// Whether the process `pid` runs (Windows: not known, so `false`).
+fn is_running(pid: u32) -> bool {
+    #[cfg(unix)]
+    // SAFETY: signal 0 only asks whether the process is there.
+    return unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
     }
 }
 
@@ -639,6 +810,8 @@ pub(crate) struct VirtualDisplay {
     child: Child,
     display: String,
     cookie: PathBuf,
+    /// The server quits with this process; its cookie's file does not.
+    _on_stop: OnStop,
 }
 
 /// How long the X server may take to start.
@@ -676,6 +849,10 @@ impl VirtualDisplay {
                 }
             },
             display: String::new(),
+            _on_stop: OnStop::new({
+                let cookie = cookie.clone();
+                move || drop(fs::remove_file(&cookie))
+            }),
             cookie,
         };
         let out = server.child.stdout.take().context("Xvfb's output")?;

@@ -1619,6 +1619,15 @@ pub(crate) fn package_ios_with(
         &app.join("nsh-ios-host"),
         &app.with_extension("binary"),
     )?;
+    // Unsigned from the first change until `sign` succeeds, so that a failure
+    // in between is signed again.
+    let unsign = || match fs::remove_dir_all(app.join("_CodeSignature")) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
+        _ => Ok(()),
+    };
+    if installed || info_changed || icon_changed || strings_changed {
+        unsign()?;
+    }
     let (extensions, extensions_changed) = dev_host_extensions(config, &app, &info)?;
     // When the simulator host was built through `RustApp`, it already embeds
     // the unified simulated entitlements in Mach-O `__TEXT,__entitlements`.
@@ -1651,11 +1660,7 @@ pub(crate) fn package_ios_with(
         || entitlements_changed
         || !app.join("_CodeSignature").exists()
     {
-        // Unsigned until this succeeds, so that a failure is signed again.
-        match fs::remove_dir_all(app.join("_CodeSignature")) {
-            Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
-            _ => {}
-        }
+        unsign()?;
         sign(&app, &extensions, &entitlements_file)?;
     }
     Ok(app)
@@ -1818,6 +1823,8 @@ fn install_binary(host: &Path, dest: &Path, record: &Path) -> anyhow::Result<boo
     if dest.exists() && fs::read_to_string(record).is_ok_and(|last| last == build) {
         return Ok(false);
     }
+    // Nothing is known of a copy this does not finish.
+    let _ = fs::remove_file(record);
     // Copy then rename: overwriting in place would modify the file a
     // running host (another session) maps, and the kernel kills processes
     // whose code no longer matches its cached signature.

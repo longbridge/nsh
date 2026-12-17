@@ -1095,6 +1095,8 @@ fn main() -> ExitCode {
         check::collect();
     }
     let result = run(cli.command);
+    // What a thread still holds (a test that timed out) is not dropped.
+    headless::stop_all();
     if json_check {
         ui::exit_if_stopped();
         return check::finish(&result);
