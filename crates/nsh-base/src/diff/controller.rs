@@ -428,6 +428,9 @@ impl State {
             (&mut self.new, new, numbers.1, segments.1),
         ] {
             side.highlighter = None;
+            // The segments highlight the side now. A rope kept from the texts
+            // would stay unused: `replace_text` keeps it when the text is the same.
+            side.rope = std::cell::OnceCell::new();
             files::retain_highlighters(&mut side.segments, &mut segments);
             side.replace_text(&text);
             side.numbers = numbers;
@@ -2270,6 +2273,24 @@ mod tests {
         assert!(state.set_syntax(Syntax::Plain));
         state.make_highlighters();
         assert!(state.new.tokens(0).is_empty());
+    }
+
+    #[cfg(feature = "highlight")]
+    #[test]
+    fn a_patch_drops_the_rope_of_a_side_it_highlights_by_segments() {
+        // The patch's sides have the texts' lines, so `replace_text` finds
+        // the same text and keeps the rope it made for the texts.
+        let mut state = rust_diff("old\n", "new\n");
+        assert!(state.old.rope.get().is_some());
+        assert!(state.new.rope.get().is_some());
+        let joined = files::join(
+            "--- a/main.rs\n+++ b/main.rs\n@@ -1 +1 @@\n-old\n+new\n",
+            Some("rs"),
+            false,
+        );
+        state.set_patch(joined, false);
+        assert!(state.old.rope.get().is_none());
+        assert!(state.new.rope.get().is_none());
     }
 
     #[test]
