@@ -2852,6 +2852,19 @@ fn content_delegate_mtm(_view: &ViewObj) -> MainThreadMarker {
     MainThreadMarker::from(_view)
 }
 
+/// Where a text view's dedicated selection `CAShapeLayer` attaches so that it
+/// always composites strictly behind the text's glyphs.
+pub(crate) struct SelectionPlacement {
+    pub(crate) host: Retained<CALayer>,
+    pub(crate) below: Option<Retained<CALayer>>,
+    pub(crate) position: CGPoint,
+    pub(crate) size: CGSize,
+    pub(crate) z: CGFloat,
+    pub(crate) transform: CATransform3D,
+    pub(crate) opacity: f32,
+    pub(crate) hidden: bool,
+}
+
 impl NshView {
     /// A new, detached view of node `id`.
     pub(crate) fn new(mtm: MainThreadMarker, id: NodeId, kind: ViewKind) -> Self {
@@ -3126,7 +3139,7 @@ impl NshView {
         if let Some(c) = self.container_view() {
             return c;
         }
-        let mtm = self.mtm();
+        let mtm = content_delegate_mtm(&self.0);
         let c = Container::new(mtm, self.ns().bounds());
         setup(&c);
         let children = self.child_views();
@@ -3371,19 +3384,47 @@ impl NshView {
         crate::text::clear_selection_layer(self);
     }
 
-    /// The host layer, z-position and flipped-coordinates flag for a text
-    /// view's dedicated selection `CAShapeLayer`.
-    pub(crate) fn selection_host(
-        &self,
-        over_content: bool,
-    ) -> Option<(Retained<CALayer>, CGFloat, bool)> {
-        if !self.is_leaf_layer() && !over_content {
-            let host = self.with_body(NSView::layer)?;
-            return Some((host, crate::decor::BEHIND * 0.75, true));
+    /// Placement for a text view's dedicated selection `CAShapeLayer`, always
+    /// strictly behind the text's glyphs (below `content_layer` in the parent's
+    /// layer for a leaf text, or at `decor::BEHIND * 0.75` behind
+    /// `content_layer` in the view's own layer for a non-leaf text).
+    pub(crate) fn selection_placement(&self) -> Option<SelectionPlacement> {
+        if self.is_leaf_layer() {
+            let content = self
+                .ivars()
+                .content
+                .borrow()
+                .as_deref()
+                .map(|(l, _)| l.clone())?;
+            let host = content.superlayer()?;
+            return Some(SelectionPlacement {
+                host,
+                position: content.position(),
+                size: content.bounds().size,
+                z: content.zPosition(),
+                transform: content.transform(),
+                opacity: content.opacity(),
+                hidden: content.isHidden(),
+                below: Some(content),
+            });
         }
-        let (layer, _) = self.content_layer()?;
-        let flipped = layer.contentsAreFlipped();
-        Some((layer, 0.0, flipped))
+        let host = self.with_body(NSView::layer)?;
+        let below = self
+            .ivars()
+            .content
+            .borrow()
+            .as_deref()
+            .map(|(l, _)| l.clone());
+        Some(SelectionPlacement {
+            size: host.bounds().size,
+            host,
+            below,
+            position: CGPoint::ZERO,
+            z: crate::decor::BEHIND * 0.75,
+            transform: IDENTITY,
+            opacity: 1.0,
+            hidden: false,
+        })
     }
 
     /// Draws its content (text, canvas) again, if it draws any.
@@ -4259,6 +4300,13 @@ impl NshView {
         if layer.isHidden() != hidden {
             layer.setHidden(hidden);
         }
+        if self.is_leaf_layer()
+            && self
+                .try_state()
+                .is_some_and(|s| s.text.as_ref().is_some_and(|t| t.has_selection_layer()))
+        {
+            crate::surface::quiet(|| crate::text::sync_selection_geometry(self));
+        }
         if rescaled {
             self.sharpen();
         }
@@ -4541,6 +4589,12 @@ impl NshView {
         // do for a view.
         crate::sight::moved();
         self.place();
+        if self
+            .try_state()
+            .is_some_and(|s| s.text.as_ref().is_some_and(|t| t.shows_selection()))
+        {
+            crate::surface::quiet(|| crate::text::sync_selection(self));
+        }
         self.sharpen();
         if parent.in_window() {
             self.rescale_leaves();
@@ -4761,6 +4815,12 @@ impl NshView {
         for leaf in self.leaf_children() {
             if let Some(l) = leaf.shown_layer() {
                 b.addSublayer(&l);
+            }
+            if leaf
+                .try_state()
+                .is_some_and(|s| s.text.as_ref().is_some_and(|t| t.shows_selection()))
+            {
+                crate::surface::quiet(|| crate::text::sync_selection(&leaf));
             }
         }
         *self.ivars().cell_box.borrow_mut() = Some(b.clone());
@@ -5138,6 +5198,7 @@ impl NshView {
             p.forget_order(self);
         }
         if self.ivars().leaf_of.replace(0) != 0 {
+            crate::surface::quiet(|| crate::text::clear_selection_layer(self));
             let parent = self.ivars().parent.borrow_mut().take();
             self.ivars().parent_id.set(None);
             if let Some(parent) = parent.and_then(|p| p.load()).map(NshView) {

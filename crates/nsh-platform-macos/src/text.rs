@@ -505,7 +505,6 @@ impl CoreTextLayout {
     /// whitespace they end in: the box measures them without it
     /// ([`Prepared::frame_size`]), so a line that wrapped at a space
     /// hangs that space past the box.
-    #[cfg(test)]
     pub(crate) fn hanging_reach(&self) -> CGFloat {
         self.lines.iter().fold(0.0, |reach: CGFloat, line| {
             // SAFETY: the line's own typographic bounds, no out pointers.
@@ -2223,6 +2222,19 @@ impl DrawnText {
     pub(crate) fn shows_selection(&self) -> bool {
         self.selected_range().is_some()
     }
+
+    /// Whether this text holds an active dedicated selection `CAShapeLayer`.
+    pub(crate) fn has_selection_layer(&self) -> bool {
+        self.selection_layer.borrow().is_some()
+    }
+
+    /// Whether this text's selection must paint inside its content layer
+    /// rather than a separate `CAShapeLayer`: inline span backgrounds are
+    /// baked into the content bitmap beneath the glyphs, so the selection
+    /// tint must paint between those backgrounds and the glyphs.
+    fn paints_selection_inline(&self) -> bool {
+        self.text.has_backgrounds()
+    }
 }
 
 /// A text view got new text or a new layout, and the picture of it the
@@ -2304,6 +2316,7 @@ pub(crate) fn draws_the_same(
         && std::sync::Arc::ptr_eq(&drawn.layout.0, &layout.0)
         && drawn.content.origin == content.origin
         && drawn.content.size.height == content.size.height
+        && !drawn.shows_selection()
 }
 
 /// What of `view` draws otherwise with these ([`Damage`], view coordinates,
@@ -2334,7 +2347,8 @@ pub(crate) fn damage(
     };
     let partial = std::sync::Arc::ptr_eq(&drawn.layout.0, &layout.0)
         && drawn.content == content
-        && !drawn.cut.get();
+        && !drawn.cut.get()
+        && !(drawn.paints_selection_inline() && drawn.shows_selection());
     if !partial {
         return Damage::All;
     }
@@ -2486,8 +2500,9 @@ pub(crate) fn show_raster(view: &crate::view::NshView, layer: &objc2_quartz_core
     let Some(raster) = drawn.raster.take() else {
         return false;
     };
-    let plain =
-        state.anim().color.is_none() && state.live.as_ref().and_then(|l| l.text_color()).is_none();
+    let plain = !(drawn.paints_selection_inline() && drawn.shows_selection())
+        && state.anim().color.is_none()
+        && state.live.as_ref().and_then(|l| l.text_color()).is_none();
     if !plain || !raster::show(layer, &raster) {
         return false;
     }
@@ -2528,11 +2543,17 @@ pub(crate) fn drop_raster(view: &crate::view::NshView) {
     }
 }
 
+#[cfg(test)]
+pub(crate) static DRAW_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Draws a text view's text (in its content layer's `drawLayer:inContext:`;
 /// the context is y down). `layer` is that layer's size, which says whether
 /// the picture holds all of the text; the context's clip does not, as a
 /// redraw of a few recolored lines ([`damage`]) clips to them.
 pub(crate) fn draw(cx: &CGContext, state: &crate::view::ViewState, layer: CGSize) {
+    #[cfg(test)]
+    DRAW_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let Some(drawn) = &state.text else { return };
     let Some(text) = drawn.layout.downcast::<CoreTextLayout>() else {
         return;
@@ -2543,7 +2564,11 @@ pub(crate) fn draw(cx: &CGContext, state: &crate::view::ViewState, layer: CGSize
         .anim()
         .color
         .or_else(|| state.live.as_ref()?.text_color());
-    paint(cx, &drawn.text, text, drawn.content, None, color);
+    let selected = drawn
+        .paints_selection_inline()
+        .then(|| drawn.selected_range())
+        .flatten();
+    paint(cx, &drawn.text, text, drawn.content, selected, color);
 }
 
 /// Removes `view`'s selection highlight layer without touching its text glyphs.
@@ -2558,14 +2583,99 @@ pub(crate) fn clear_selection_layer(view: &crate::view::NshView) {
     }
 }
 
+fn is_below_in_host(
+    host: &objc2_quartz_core::CALayer,
+    layer: &objc2_quartz_core::CALayer,
+    below: &objc2_quartz_core::CALayer,
+) -> bool {
+    if !layer
+        .superlayer()
+        .is_some_and(|parent| std::ptr::eq(&*parent, host))
+    {
+        return false;
+    }
+    // SAFETY: main-thread read of the host's sublayers.
+    let Some(sublayers) = (unsafe { host.sublayers() }) else {
+        return false;
+    };
+    let mut seen_layer = false;
+    for sub in sublayers.iter() {
+        if std::ptr::eq(&*sub, layer) {
+            seen_layer = true;
+        } else if std::ptr::eq(&*sub, below) {
+            return seen_layer;
+        }
+    }
+    false
+}
+
+/// Keeps a leaf text's selection `CAShapeLayer` aligned with its content
+/// layer's position, transform, visibility and opacity without recomputing
+/// selection rects.
+pub(crate) fn sync_selection_geometry(view: &crate::view::NshView) {
+    let Some(placement) = view.selection_placement() else {
+        clear_selection_layer(view);
+        return;
+    };
+    let Some(state) = view.try_state() else {
+        return;
+    };
+    let Some(drawn) = &state.text else {
+        return;
+    };
+    let slot = drawn.selection_layer.borrow();
+    let Some(layer) = slot.as_ref() else {
+        return;
+    };
+    if let Some(below) = &placement.below {
+        if !is_below_in_host(&placement.host, layer, below) {
+            layer.removeFromSuperlayer();
+            placement.host.insertSublayer_below(layer, Some(below));
+        }
+    } else if !layer
+        .superlayer()
+        .is_some_and(|parent| std::ptr::eq(&*parent, &*placement.host))
+    {
+        layer.removeFromSuperlayer();
+        placement.host.addSublayer(layer);
+    }
+    if layer.position() != placement.position {
+        layer.setPosition(placement.position);
+    }
+    if layer.transform() != placement.transform {
+        layer.setTransform(placement.transform);
+    }
+    if layer.zPosition() != placement.z {
+        layer.setZPosition(placement.z);
+    }
+    if layer.opacity() != placement.opacity {
+        layer.setOpacity(placement.opacity);
+    }
+    if layer.isHidden() != placement.hidden {
+        layer.setHidden(placement.hidden);
+    }
+}
+
 /// Synchronizes `view`'s dedicated selection `CAShapeLayer` with its current
 /// selection range without invalidating the off-thread glyph `IOSurface`.
+///
+/// The layer is always placed strictly behind the text's glyphs (below the
+/// content layer in the parent's layer for leaf text, or at `decor::BEHIND *
+/// 0.75` behind the content layer in the view's own layer for non-leaf text).
+/// Texts with inline span backgrounds paint selection inline between those
+/// backgrounds and the glyphs instead.
 pub(crate) fn sync_selection(view: &crate::view::NshView) {
     let info = {
         let state = view.state();
         let Some(drawn) = &state.text else {
             return;
         };
+        if drawn.paints_selection_inline() {
+            if let Some(layer) = drawn.selection_layer.borrow_mut().take() {
+                layer.removeFromSuperlayer();
+            }
+            return;
+        }
         let Some(range) = drawn.selected_range() else {
             if let Some(layer) = drawn.selection_layer.borrow_mut().take() {
                 layer.removeFromSuperlayer();
@@ -2592,37 +2702,20 @@ pub(crate) fn sync_selection(view: &crate::view::NshView) {
             }
             return;
         }
-        (
-            drawn.text.has_backgrounds(),
-            selection_tint(&drawn.text),
-            rects,
-        )
+        let extra_width = if !state.clips() && !drawn.text.no_wrap {
+            Some(hanging_width(drawn.content, layout.hanging_reach(), 0.0))
+        } else {
+            None
+        };
+        (selection_tint(&drawn.text), rects, extra_width)
     };
-    let (over_content, tint, rects) = info;
-    let Some((host, z, flipped)) = view.selection_host(over_content) else {
-        let state = view.state();
-        if let Some(drawn) = &state.text
-            && let Some(layer) = drawn.selection_layer.borrow_mut().take()
-        {
-            layer.removeFromSuperlayer();
-        }
+    let (tint, rects, extra_width) = info;
+    let Some(placement) = view.selection_placement() else {
+        clear_selection_layer(view);
         return;
     };
-    let bounds = host.bounds();
-    let h = bounds.size.height;
-    let path = CGMutablePath::new();
-    for r in rects {
-        let rect = if flipped {
-            r
-        } else {
-            CGRect::new(
-                CGPoint::new(r.origin.x, h - (r.origin.y + r.size.height)),
-                r.size,
-            )
-        };
-        // SAFETY: valid mutable path and rect, no transform.
-        unsafe { CGMutablePath::add_rect(Some(&path), std::ptr::null(), rect) };
-    }
+    let width = extra_width.map_or(placement.size.width, |w| placement.size.width.max(w));
+    let height = placement.size.height;
     let state = view.state();
     let Some(drawn) = &state.text else {
         return;
@@ -2634,19 +2727,50 @@ pub(crate) fn sync_selection(view: &crate::view::NshView) {
         l.setStrokeColor(None);
         l
     });
-    if !layer
+    if let Some(below) = &placement.below {
+        if !is_below_in_host(&placement.host, layer, below) {
+            layer.removeFromSuperlayer();
+            placement.host.insertSublayer_below(layer, Some(below));
+        }
+    } else if !layer
         .superlayer()
-        .is_some_and(|parent| std::ptr::eq(&*parent, &*host))
+        .is_some_and(|parent| std::ptr::eq(&*parent, &*placement.host))
     {
         layer.removeFromSuperlayer();
-        host.addSublayer(layer);
+        placement.host.addSublayer(layer);
     }
-    let frame = CGRect::new(CGPoint::ZERO, bounds.size);
-    if layer.frame() != frame {
-        layer.setFrame(frame);
+    let bounds = CGRect::new(CGPoint::ZERO, CGSize::new(width, height));
+    if layer.bounds() != bounds {
+        layer.setBounds(bounds);
     }
-    if layer.zPosition() != z {
-        layer.setZPosition(z);
+    if layer.position() != placement.position {
+        layer.setPosition(placement.position);
+    }
+    if layer.transform() != placement.transform {
+        layer.setTransform(placement.transform);
+    }
+    if layer.zPosition() != placement.z {
+        layer.setZPosition(placement.z);
+    }
+    if layer.opacity() != placement.opacity {
+        layer.setOpacity(placement.opacity);
+    }
+    if layer.isHidden() != placement.hidden {
+        layer.setHidden(placement.hidden);
+    }
+    let flipped = layer.contentsAreFlipped();
+    let path = CGMutablePath::new();
+    for r in rects {
+        let rect = if flipped {
+            r
+        } else {
+            CGRect::new(
+                CGPoint::new(r.origin.x, height - (r.origin.y + r.size.height)),
+                r.size,
+            )
+        };
+        // SAFETY: valid mutable path and rect, no transform.
+        unsafe { CGMutablePath::add_rect(Some(&path), std::ptr::null(), rect) };
     }
     layer.setFillColor(Some(&cg_color(tint)));
     layer.setPath(Some(path.as_ref()));
@@ -2657,17 +2781,24 @@ pub(crate) fn sync_selection(view: &crate::view::NshView) {
 /// (`content`) shows past it, as `overflow` is visible, unless the view
 /// clips.
 ///
-/// A selected wrapping text's layer also takes in the whitespace its lines
-/// hang past the box, so the highlight of a space a line wrapped at shows
-/// (DiffView's soft-wrapped parts, #6110): unselected, that whitespace
-/// draws nothing.
+/// A selected wrapping text painted inline (`has_backgrounds`) also takes in
+/// the whitespace its lines hang past the box, so the highlight of a space a
+/// line wrapped at shows (DiffView's soft-wrapped parts, #6110). Plain text
+/// expands its dedicated selection `CAShapeLayer` in [`sync_selection`]
+/// without resizing or redrawing the glyph layer.
 pub(crate) fn drawn_width(drawn: &DrawnText, width: CGFloat, clips: bool) -> CGFloat {
-    overflow_width(&drawn.text, drawn.content, width, clips)
+    let width = overflow_width(&drawn.text, drawn.content, width, clips);
+    if clips || drawn.text.no_wrap || !drawn.paints_selection_inline() || !drawn.shows_selection() {
+        return width;
+    }
+    let Some(layout) = drawn.layout.downcast::<CoreTextLayout>() else {
+        return width;
+    };
+    hanging_width(drawn.content, layout.hanging_reach(), width)
 }
 
 /// The width of a layer `width` wide that takes in lines reaching `reach`
 /// past the left edge of the box `content`.
-#[cfg(test)]
 fn hanging_width(
     content: nsh_core::Bounds<nsh_core::Points>,
     reach: CGFloat,
@@ -3385,11 +3516,27 @@ fn with_selection<R>(
     Some(f(drawn.selection.as_ref()?, drawn))
 }
 
+fn update_selection_visual(view: &crate::view::NshView) {
+    let inline = view
+        .state()
+        .text
+        .as_ref()
+        .is_some_and(|t| t.paints_selection_inline());
+    if inline {
+        crate::surface::quiet(|| {
+            clear_selection_layer(view);
+            view.redraw();
+        });
+    } else {
+        crate::surface::quiet(|| sync_selection(view));
+    }
+}
+
 /// Sets `view`'s selection (`None` or empty clears it).
 fn select(view: &crate::view::NshView, range: Option<(u32, u32)>) {
     let range = range.filter(|(a, b)| a < b);
     if with_selection(view, |s, _| s.range.replace(range) != range) == Some(true) {
-        crate::surface::quiet(|| sync_selection(view));
+        update_selection_visual(view);
     }
 }
 
@@ -3403,16 +3550,8 @@ pub(crate) fn set_area_range(view: &crate::view::NshView, range: Option<(u32, u3
         .as_ref()
         .is_some_and(|t| t.area_range.replace(range) != range);
     if changed {
-        crate::surface::quiet(|| sync_selection(view));
+        update_selection_visual(view);
     }
-}
-
-/// Whether a single-text selection drag is currently active on `surface`.
-pub(crate) fn is_dragging(surface: &crate::surface::Surface) -> bool {
-    surface
-        .selection
-        .get()
-        .is_some_and(|v| with_selection(&v, |s, _| s.dragging.get()) == Some(true))
 }
 
 /// Clears the surface's selection (a text's or an area's).
@@ -8674,5 +8813,437 @@ mod fit_content {
             assert_eq!(starts, [0, 1, 2, 3], "left {left}");
             assert_eq!(size.width, han.width, "left {left}");
         }
+    }
+}
+
+#[cfg(test)]
+mod selection_layer_tests {
+    use std::rc::Rc;
+    use std::sync::{Arc, Mutex, MutexGuard};
+
+    use nsh_core::{
+        AttributedText, Bounds, Color, MountBatch, MountItem, Point, Points, ROOT_ID,
+        ResolvedTextStyle, Size, TextBackground, TextEngine, ViewKind, ViewStyle,
+    };
+    use nsh_engine::Environment;
+    use objc2::MainThreadMarker;
+    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+    use objc2_core_graphics::{
+        CGBitmapContextCreate, CGBitmapContextGetBytesPerRow, CGBitmapContextGetData,
+        CGBitmapContextGetHeight, CGBitmapContextGetWidth, CGColorSpace, CGImageAlphaInfo,
+        CGImageByteOrderInfo, CGPath, kCGColorSpaceSRGB,
+    };
+    use objc2_quartz_core::CALayer;
+
+    use super::{CoreTextEngine, UNIT_RECT, is_below_in_host, raster, set_area_range};
+
+    fn lock_detached() -> MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn mounted_surface(width: f32, height: f32) -> Rc<crate::surface::Surface> {
+        // SAFETY: detached view hierarchy confined to the test thread.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let surface = crate::surface::Surface::detached_for_tests(mtm, Environment::default());
+        surface.root.set_test_top_shown(true);
+        let frame = CGRect::new(CGPoint::ZERO, CGSize::new(width as f64, height as f64));
+        surface.root.ns().setFrame(frame);
+        surface.root.state_mut().frame =
+            Bounds::new(Point::default(), Size::new(Points(width), Points(height)));
+        surface
+    }
+
+    fn submit(
+        surface: &Rc<crate::surface::Surface>,
+        batch: &MountBatch,
+        state: &mut raster::State,
+    ) {
+        let rasters = raster::prerender(batch, 2.0, state);
+        {
+            let mut mounter = surface.mounter.borrow_mut();
+            mounter.rasters = rasters;
+            mounter.begin_batch(&batch.items);
+            for item in &batch.items {
+                mounter.apply(surface, item);
+            }
+            mounter.end_batch(surface);
+        }
+        surface.revisit();
+    }
+
+    fn frame_item(id: u32, x: f32, y: f32, w: f32, h: f32) -> MountItem {
+        MountItem::Frame {
+            id,
+            frame: Bounds::new(
+                Point::new(Points(x), Points(y)),
+                Size::new(Points(w), Points(h)),
+            ),
+        }
+    }
+
+    fn render_bgra(layer: &CALayer) -> (usize, usize, Vec<u8>) {
+        let size = layer.bounds().size;
+        let (w, h) = (
+            size.width.ceil().max(1.0) as usize,
+            size.height.ceil().max(1.0) as usize,
+        );
+        // SAFETY: CoreGraphics constant and owned bitmap context.
+        let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB })).unwrap();
+        let cx = unsafe {
+            CGBitmapContextCreate(
+                std::ptr::null_mut(),
+                w,
+                h,
+                8,
+                w * 4,
+                Some(&space),
+                CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0,
+            )
+        }
+        .expect("bitmap context");
+        layer.renderInContext(&cx);
+        let stride = CGBitmapContextGetBytesPerRow(Some(&cx));
+        let width = CGBitmapContextGetWidth(Some(&cx));
+        let height = CGBitmapContextGetHeight(Some(&cx));
+        let ptr = CGBitmapContextGetData(Some(&cx)).cast::<u8>();
+        assert!(!ptr.is_null());
+        // SAFETY: `cx` owns `height * stride` bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, height * stride) };
+        let mut out = Vec::with_capacity(width * height * 4);
+        for row in 0..height {
+            let start = row * stride;
+            out.extend_from_slice(&bytes[start..start + width * 4]);
+        }
+        (width, height, out)
+    }
+
+    fn has_pure_red_glyph_and_blue_selection(
+        width: usize,
+        bgra: &[u8],
+        x_range: std::ops::Range<usize>,
+        y_range: std::ops::Range<usize>,
+    ) -> (bool, bool) {
+        let mut pure_red = false;
+        let mut blue_tint = false;
+        for y in y_range {
+            for x in x_range.clone() {
+                let i = (y * width + x) * 4;
+                let (b, g, r, a) = (bgra[i], bgra[i + 1], bgra[i + 2], bgra[i + 3]);
+                if a >= 245 && r >= 235 && g <= 15 && b <= 15 {
+                    pure_red = true;
+                }
+                if a >= 30 && b > r.saturating_add(20) {
+                    blue_tint = true;
+                }
+            }
+        }
+        (pure_red, blue_tint)
+    }
+
+    /// Selection highlight must composite strictly behind text glyphs in every
+    /// rendering path: leaf `Text` (below content layer in parent), non-leaf
+    /// `Text` (at `decor::BEHIND * 0.75`), and inline span-background `Text`
+    /// (inline `paint()` fallback between span backgrounds and glyphs).
+    #[test]
+    fn selection_composites_behind_glyphs_for_leaf_non_leaf_and_span_backgrounds() {
+        let _lock = lock_detached();
+        let engine = CoreTextEngine::default();
+        let surface = mounted_surface(300.0, 200.0);
+        let mut state = raster::State::default();
+
+        const LEAF_HOST: u32 = 9;
+        const LEAF: u32 = 10;
+        const NON_LEAF: u32 = 11;
+        const SPAN_BG: u32 = 12;
+
+        let make_text = |id: u32, with_span_bg: bool| -> MountItem {
+            let mut text = AttributedText::default();
+            text.push(
+                "MMMMM",
+                ResolvedTextStyle {
+                    font_size: Points(20.0),
+                    line_height: Points(28.0),
+                    color: Color::rgba(255, 0, 0, 255),
+                    background: with_span_bg.then_some(TextBackground {
+                        color: Color::rgba(220, 220, 220, 255),
+                        radius: Points(0.0),
+                        node: 99,
+                        top: Points(0.0),
+                        bottom: Points(0.0),
+                    }),
+                    ..ResolvedTextStyle::default()
+                },
+            );
+            let text = Arc::new(text);
+            let prepared = engine.prepare(&text);
+            let size = engine.measure(&prepared, Some(Points(200.0)));
+            let layout = engine.layout(&prepared, size);
+            MountItem::Text {
+                id,
+                text,
+                layout,
+                content: Bounds::new(Point::default(), size),
+            }
+        };
+
+        let mut non_leaf_style = Box::<ViewStyle>::default();
+        non_leaf_style.background_color = Color::rgba(255, 255, 255, 255);
+
+        let batch = MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: LEAF_HOST,
+                    kind: ViewKind::View,
+                },
+                frame_item(LEAF_HOST, 0.0, 0.0, 200.0, 32.0),
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: LEAF_HOST,
+                    before: None,
+                },
+                MountItem::Create {
+                    id: LEAF,
+                    kind: ViewKind::Text,
+                },
+                frame_item(LEAF, 0.0, 0.0, 200.0, 32.0),
+                MountItem::Insert {
+                    parent: LEAF_HOST,
+                    child: LEAF,
+                    before: None,
+                },
+                make_text(LEAF, false),
+                MountItem::Create {
+                    id: NON_LEAF,
+                    kind: ViewKind::Text,
+                },
+                frame_item(NON_LEAF, 0.0, 40.0, 200.0, 32.0),
+                MountItem::ViewStyle {
+                    id: NON_LEAF,
+                    style: non_leaf_style,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: NON_LEAF,
+                    before: None,
+                },
+                make_text(NON_LEAF, false),
+                MountItem::Create {
+                    id: SPAN_BG,
+                    kind: ViewKind::Text,
+                },
+                frame_item(SPAN_BG, 0.0, 80.0, 200.0, 32.0),
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: SPAN_BG,
+                    before: None,
+                },
+                make_text(SPAN_BG, true),
+            ],
+        };
+        submit(&surface, &batch, &mut state);
+
+        let leaf_host = surface
+            .mounter
+            .borrow()
+            .views
+            .get(&LEAF_HOST)
+            .unwrap()
+            .clone();
+        let leaf = surface.mounter.borrow().views.get(&LEAF).unwrap().clone();
+        let non_leaf = surface
+            .mounter
+            .borrow()
+            .views
+            .get(&NON_LEAF)
+            .unwrap()
+            .clone();
+        let span_bg = surface
+            .mounter
+            .borrow()
+            .views
+            .get(&SPAN_BG)
+            .unwrap()
+            .clone();
+        assert!(leaf.is_leaf_layer(), "bare text should be a leaf layer");
+        assert!(
+            !non_leaf.is_leaf_layer(),
+            "styled text should not be a leaf"
+        );
+
+        let leaf_content = leaf.shown_layer().expect("leaf content layer");
+        assert_ne!(
+            leaf_content.contentsRect(),
+            UNIT_RECT,
+            "leaf text starts in shared off-thread IOSurface atlas"
+        );
+
+        // Select all three texts.
+        set_area_range(&leaf, Some((0, 5)));
+        set_area_range(&non_leaf, Some((0, 5)));
+        set_area_range(&span_bg, Some((0, 5)));
+
+        // 1. Leaf text: selection layer lives in parent strictly below content
+        // layer, atlas stays intact, and glyphs remain pure unwashed red.
+        let leaf_sel = leaf
+            .state()
+            .text
+            .as_ref()
+            .unwrap()
+            .selection_layer
+            .borrow()
+            .clone()
+            .expect("leaf selection layer");
+        let leaf_host_layer = leaf_host.ns().layer().expect("leaf host layer");
+        assert!(
+            is_below_in_host(&leaf_host_layer, &leaf_sel, &leaf_content),
+            "leaf selection layer must sit strictly below content layer in parent"
+        );
+        assert_ne!(
+            leaf_content.contentsRect(),
+            UNIT_RECT,
+            "selecting leaf text must not evict its off-thread IOSurface atlas"
+        );
+        assert!(
+            !leaf_content.needsDisplay(),
+            "selecting leaf text must not invalidate its glyph layer"
+        );
+        let (lw, _, leaf_px) = render_bgra(&leaf_host_layer);
+        let (red, blue) = has_pure_red_glyph_and_blue_selection(lw, &leaf_px, 0..140, 0..32);
+        assert!(
+            red,
+            "leaf glyphs must stay pure unwashed red above selection"
+        );
+        assert!(blue, "leaf selection tint must appear behind glyphs");
+
+        // 2. Non-leaf text: selection layer sits at decor::BEHIND * 0.75 behind
+        // content layer, and glyphs remain pure unwashed red.
+        let non_leaf_sel = non_leaf
+            .state()
+            .text
+            .as_ref()
+            .unwrap()
+            .selection_layer
+            .borrow()
+            .clone()
+            .expect("non-leaf selection layer");
+        assert!(
+            non_leaf_sel.zPosition() < crate::decor::BEHIND / 2.0,
+            "non-leaf selection layer must sit strictly behind content layer"
+        );
+        let non_leaf_layer = non_leaf.ns().layer().expect("non-leaf layer");
+        let (nw, _, nl_px) = render_bgra(&non_leaf_layer);
+        let (red, blue) = has_pure_red_glyph_and_blue_selection(nw, &nl_px, 0..140, 0..32);
+        assert!(
+            red,
+            "non-leaf glyphs must stay pure unwashed red above selection"
+        );
+        assert!(blue, "non-leaf selection tint must appear behind glyphs");
+
+        // 3. Inline span-background text: falls back to inline paint() so
+        // paint order remains span background -> selection -> pure red glyphs.
+        assert!(
+            !span_bg.state().text.as_ref().unwrap().has_selection_layer(),
+            "inline span-background text must paint selection inline, not over glyphs"
+        );
+        let span_content = span_bg.shown_layer().expect("span content layer");
+        span_content.displayIfNeeded();
+        let (sw, _, span_px) = render_bgra(&span_content);
+        let (red, blue) = has_pure_red_glyph_and_blue_selection(sw, &span_px, 0..140, 0..28);
+        assert!(red, "span-background glyphs must stay pure unwashed red");
+        assert!(
+            blue,
+            "selection tint must paint over inline span background"
+        );
+    }
+
+    /// Selecting a wrapped line's hanging trailing space (#6110) must extend
+    /// the dedicated selection `CAShapeLayer` past the text box width without
+    /// invalidating the glyph layer.
+    #[test]
+    fn hanging_whitespace_selection_extends_selection_layer_past_box() {
+        let _lock = lock_detached();
+        let engine = CoreTextEngine::default();
+        let surface = mounted_surface(300.0, 200.0);
+        let mut state = raster::State::default();
+
+        const TEXT_ID: u32 = 20;
+        let mut text = AttributedText::default();
+        text.push(
+            "time zone ",
+            ResolvedTextStyle {
+                font_size: Points(13.0),
+                ..ResolvedTextStyle::default()
+            },
+        );
+        let text = Arc::new(text);
+        let prepared = engine.prepare(&text);
+        let size = engine.measure(&prepared, None);
+        let layout = engine.layout(&prepared, size);
+        let box_width = size.width.0.ceil() as f64;
+
+        let batch = MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: TEXT_ID,
+                    kind: ViewKind::Text,
+                },
+                frame_item(
+                    TEXT_ID,
+                    0.0,
+                    0.0,
+                    size.width.0.ceil(),
+                    size.height.0.ceil().max(20.0),
+                ),
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: TEXT_ID,
+                    before: None,
+                },
+                MountItem::Text {
+                    id: TEXT_ID,
+                    text,
+                    layout,
+                    content: Bounds::new(Point::default(), size),
+                },
+            ],
+        };
+        submit(&surface, &batch, &mut state);
+
+        let view = surface
+            .mounter
+            .borrow()
+            .views
+            .get(&TEXT_ID)
+            .unwrap()
+            .clone();
+        let content_layer = view.shown_layer().expect("content layer");
+        set_area_range(&view, Some((0, 10)));
+
+        assert!(
+            !content_layer.needsDisplay(),
+            "selecting hanging whitespace must not redraw the glyph layer"
+        );
+        let sel_layer = view
+            .state()
+            .text
+            .as_ref()
+            .unwrap()
+            .selection_layer
+            .borrow()
+            .clone()
+            .expect("selection layer");
+        assert!(
+            sel_layer.bounds().size.width > box_width + 2.0,
+            "selection layer bounds ({}) must extend past box width ({box_width}) for hanging trailing space",
+            sel_layer.bounds().size.width
+        );
+        let path = sel_layer.path().expect("selection CGPath");
+        let bbox = CGPath::bounding_box(Some(&path));
+        assert!(
+            bbox.origin.x + bbox.size.width > box_width + 2.0,
+            "selection path max_x ({}) must cover hanging trailing space past {box_width}",
+            bbox.origin.x + bbox.size.width
+        );
     }
 }

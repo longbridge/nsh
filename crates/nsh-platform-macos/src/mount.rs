@@ -66,6 +66,39 @@ pub(crate) struct Mounter {
     selection_dirty: Cell<bool>,
 }
 
+/// Items known never to change tree structure, layout geometry, scroll
+/// offsets, visibility, transforms, text content, or `selectable_view`.
+/// Everything else — including any future `MountItem` variant — marks the
+/// active area selection dirty so cached hit-test geometry cannot go stale.
+fn item_keeps_selection_geometry(item: &MountItem) -> bool {
+    matches!(
+        item,
+        MountItem::TrackStates { .. }
+            | MountItem::ProjectStates { .. }
+            | MountItem::Events { .. }
+            | MountItem::Image { .. }
+            | MountItem::Refreshing { .. }
+            | MountItem::Canvas { .. }
+            | MountItem::Shader { .. }
+            | MountItem::GpuView { .. }
+            | MountItem::ShaderTransition { .. }
+            | MountItem::NavShader { .. }
+            | MountItem::ShaderInput { .. }
+            | MountItem::Appearance { .. }
+            | MountItem::Keymap(_)
+            | MountItem::AccessibilityLabel { .. }
+            | MountItem::LayoutAnimation(_)
+            | MountItem::Animation(_)
+            | MountItem::AnimationBindings { .. }
+            | MountItem::Gestures { .. }
+            | MountItem::InputValue { .. }
+            | MountItem::ComponentPropSlots { .. }
+            | MountItem::ComponentProps { .. }
+            | MountItem::ViewStyle { .. }
+            | MountItem::ViewProps { .. }
+    )
+}
+
 /// The time a frame spends releasing deleted views ([`release_later`]).
 const RELEASE_TIME: std::time::Duration = std::time::Duration::from_millis(1);
 
@@ -326,28 +359,11 @@ impl Mounter {
     /// subtree leaves its window with its root alone.
     pub(crate) fn begin_batch(&mut self, items: &[MountItem]) {
         self.batching.set(true);
-        self.selection_dirty.set(items.iter().any(|item| {
-            matches!(
-                item,
-                MountItem::Create { .. }
-                    | MountItem::Insert { .. }
-                    | MountItem::Remove { .. }
-                    | MountItem::Delete { .. }
-                    | MountItem::Frame { .. }
-                    | MountItem::Text { .. }
-                    | MountItem::ScrollBy { .. }
-                    | MountItem::ScrollConfig { .. }
-                    | MountItem::ScrollBehavior { .. }
-                    | MountItem::StickyCells { .. }
-                    | MountItem::LayoutDirection { .. }
-                    | MountItem::Command {
-                        command: Command::ScrollTo { .. }
-                            | Command::ScrollToEnd { .. }
-                            | Command::ZoomTo { .. },
-                        ..
-                    }
-            )
-        }));
+        self.selection_dirty.set(
+            items
+                .iter()
+                .any(|item| !item_keeps_selection_geometry(item)),
+        );
         // The cells of the batch (#2066): their role comes after their
         // `Insert`, as the mount is bottom-up.
         crate::view::CELL_IDS.with_borrow_mut(|ids| {

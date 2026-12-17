@@ -1345,21 +1345,15 @@ pub(crate) fn event(surface: &Rc<Surface>, event: &NSEvent) {
                 .borrow_mut()
                 .move_pointer(&root.id(), &0, point(Points(x), Points(y)));
             // Entered and left before the move, as in the DOM: a view the
-            // drag came over hears it move there — except during an active
-            // text-selection drag, where hover transitions and hover-driven
-            // state updates across scrolled rows would churn batches mid-drag.
+            // drag came over hears it move there.
             let mouse = Mouse::of(event);
-            let selecting = ty == NSEventType::LeftMouseDragged && is_selecting_drag(surface);
-            if !selecting {
-                hover(surface, &root, x, y, mouse);
-            }
+            hover(surface, &root, x, y, mouse);
             mouse_moved(surface, x, y, mouse);
             motion(surface, x, y, time);
         }
         NSEventType::LeftMouseUp => {
             remember_pointer(surface, position, event);
             let mouse = Mouse::of(event);
-            let was_selecting = is_selecting_drag(surface);
             let button = if input.control_click.replace(false) {
                 MouseButton::Right
             } else {
@@ -1370,9 +1364,6 @@ pub(crate) fn event(surface: &Rc<Surface>, event: &NSEvent) {
                 aux_click_up(surface, &root, x, y, mouse.modifiers, AuxClickButton::Right);
             }
             up(surface, x, y, time);
-            if was_selecting {
-                hover(surface, &root, x, y, mouse);
-            }
             set_cursor_at(surface, &root, x, y, true);
             let control = input.window_control.borrow_mut().take();
             if let Some((view, control)) = control
@@ -1433,13 +1424,6 @@ pub(crate) fn event(surface: &Rc<Surface>, event: &NSEvent) {
         NSEventType::Rotate => rotate(surface, event, x, y),
         _ => {}
     }
-}
-
-fn is_selecting_drag(surface: &Surface) -> bool {
-    surface.input.pointer.borrow().as_ref().is_some_and(|p| {
-        matches!(p.mode, Mode::Select(_))
-            && (crate::selectable_view::is_dragging(surface) || crate::text::is_dragging(surface))
-    })
 }
 
 fn context_link(links: &[nsh_core::TextLink], at: u32) -> Option<nsh_core::TextLink> {
