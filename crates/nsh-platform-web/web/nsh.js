@@ -12704,13 +12704,12 @@ class Player {
     if (plain && this.scrollKey(e, inRoot ? focus : null)) e.preventDefault();
   }
 
-  /** Tab (`back`: with Shift) in the newest modal: past its last stop (its
-   * first going back), or from outside it, the focus wraps around to the
-   * stop at its other end, as on the native targets; it never leaves for
-   * the page or the views behind. True when it moved the focus. */
+  /** Tab (`back`: with Shift) in the newest alert or modal: past its last
+   * stop (its first going back), or from outside it, the focus wraps around
+   * to the stop at its other end, as on the native targets; it never leaves
+   * for the page or the views behind. True when it moved the focus. */
   trapTab(back, focus) {
-    if (this.dialogs?.length) return false;
-    const modal = this.topModal();
+    const modal = this.dialogs?.[this.dialogs.length - 1] ?? this.topModal();
     if (!modal) return false;
     const stops = [...modal.querySelectorAll(TAB_STOPS)]
       .filter((el) => el.tabIndex >= 0 && !el.disabled && !el.closest("[inert]") && el.getClientRects().length > 0);
