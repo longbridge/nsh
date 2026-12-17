@@ -582,7 +582,7 @@ Unit tests verify JWT signatures and claims, request bodies, IPA and package met
 range validation. A real upload requires a macOS machine, an App Store-signed package and an owner's App Store Connect
 team API key; local tests do not prove Apple's signing validation or TestFlight processing.
 
-## Proposal for discussion only — desktop helpers in an nshm
+## Proposal for discussion only - desktop helpers in an nshm
 
 This is a proposed contract for [#6588](https://github.com/longbridge/nsh/issues/6588).
 The CLI does not read these keys today.
