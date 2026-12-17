@@ -1351,7 +1351,7 @@ mod tests {
             }
         };
         for kind in ["resize", "animated"] {
-            for flush in [false, true] {
+            {
                 let (mut ticks, mut latencies, mut commit_costs, mut reported) =
                     (Vec::new(), Vec::new(), Vec::new(), 0);
                 for i in 0..400 {
@@ -1362,9 +1362,6 @@ mod tests {
                         views.set_size(1, size(px(side), px(300.0)), 2.0);
                     } else {
                         views.set_animated(1, "red", AnimatedPropValue::Number(f64::from(i % 2)));
-                    }
-                    if flush {
-                        views.flush();
                     }
                     let start = Instant::now();
                     let mut new = false;
@@ -1393,7 +1390,7 @@ mod tests {
                         .count()
                 };
                 eprintln!(
-                    "BENCH present {kind}, flush {flush}: tick p50 {:?} p95 {:?} max {:?}; presented {n}/400, reported to main {reported}; change->commit p50 {:?} p95 {:?} max {:?}; commit p50 {:?} p95 {:?}; within 1/2/4/8 ms {}/{}/{}/{}",
+                    "BENCH present {kind}: tick p50 {:?} p95 {:?} max {:?}; presented {n}/400, reported to main {reported}; change->commit p50 {:?} p95 {:?} max {:?}; commit p50 {:?} p95 {:?}; within 1/2/4/8 ms {}/{}/{}/{}",
                     pct(&ticks, 50),
                     pct(&ticks, 95),
                     ticks[399],
