@@ -3714,6 +3714,7 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-io-surface",
  "objc2-metal",
+ "objc2-quartz-core",
  "oxc_sourcemap",
  "pollster",
  "rustc-hash 2.1.3",

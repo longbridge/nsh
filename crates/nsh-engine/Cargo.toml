@@ -103,3 +103,7 @@ tokio-tungstenite.workspace = true
 [[test]]
 name = "engine"
 required-features = ["js"]
+
+# Apple: a layer the GPU views' bench shows frames on from the render thread.
+[target.'cfg(target_vendor = "apple")'.dev-dependencies]
+objc2-quartz-core.workspace = true

@@ -104,15 +104,62 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, source: Option<GpuSourc
             gpu.shown.push(view.clone());
         }
         let on = source.is_some();
+        let layer = view.state().gpu.as_ref().map(|g| g.layer.clone());
         let views = gpu.views(surface.key());
         views.set(view.id(), source);
         if on {
             views.show_on_surfaces(view.id(), true);
+            if let Some(layer) = layer {
+                views.present_on_render_thread(view.id(), Some(presenter(layer)));
+            }
         }
     }
     // The decoration shapes the layer and adds it to the view's.
     view.restyle();
     start(surface);
+}
+
+/// A layer the render thread sets the contents of.
+struct RenderLayer(Retained<CALayer>);
+
+// SAFETY: only `contents` is set from the render thread, inside an explicit
+// `CATransaction` of its own (Core Animation's layer properties are thread
+// safe within a transaction); the main thread lays the layer out.
+unsafe impl Send for RenderLayer {}
+
+impl RenderLayer {
+    /// The layer (a method, so closures capture the whole `Send` wrapper).
+    fn get(&self) -> &CALayer {
+        &self.0
+    }
+}
+
+/// Shows a view's frames from the render thread, as soon as each is
+/// scheduled on the GPU, in a transaction of its own: committed about a
+/// millisecond after the main thread's (which laid the view out on the same
+/// display frame), so both reach the same composite without the main thread
+/// waiting (T-J0787). `NSH_GPU_PRESENT_TRACE` logs each commit's lead on the
+/// display link's `targetTimestamp` of the frame that asked.
+fn presenter(layer: Retained<CALayer>) -> nsh_engine::gpu::Presenter {
+    let layer = RenderLayer(layer);
+    let trace = std::env::var_os("NSH_GPU_PRESENT_TRACE").is_some();
+    Box::new(move |surface| {
+        let contents = surface.map(crate::shader::surface_object);
+        objc2_quartz_core::CATransaction::begin();
+        objc2_quartz_core::CATransaction::setDisableActions(true);
+        // SAFETY: an IOSurface is a valid `contents` object (none clears it).
+        unsafe { layer.get().setContents(contents.as_deref()) };
+        objc2_quartz_core::CATransaction::commit();
+        if trace {
+            let now = objc2_quartz_core::CACurrentMediaTime();
+            let (target, main_done) = crate::surface::last_target();
+            eprintln!(
+                "NSH_GPU_PRESENT commit lead {:.3} ms (main commit lead {:.3} ms)",
+                (target - now) * 1e3,
+                (target - main_done) * 1e3
+            );
+        }
+    })
 }
 
 /// Whether view `id` is a GPU view.
