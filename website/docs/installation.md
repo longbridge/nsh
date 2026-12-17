@@ -187,7 +187,7 @@ Use [native-shell/setup-nsh](https://github.com/native-shell/setup-nsh) to insta
 |---|---|---|
 | `version` | `stable` | `stable`, `nightly`, partial (`0.10`), or exact tag (`v0.10.0`); `native-shell/setup-nsh@nightly` selects `nightly` without setting `version` |
 | `components` | empty | Comma- or space-separated [components](#components) to preinstall |
-| `cache` | `true` | Cache the distribution and components |
+| `cache` | `true` | Cache the distribution and components via `RUNNER_TOOL_CACHE` and `actions/cache` |
 | `token` | `github.token` | Token used to resolve partial versions |
 
 Outputs: `version`, `nsh-version`, `tag`, `channel`, `cachekey`, and `cache-hit`.
@@ -200,7 +200,7 @@ Install from `main` with Git, Rust and the [platform tools](#platform-tools):
 curl -fsSL https://nsh.dev/install.sh | sh -s -- --source
 ```
 
-It keeps the checkout in `~/.nsh/source`, builds the CLI and links it into `~/.local/bin`; run it again to update. Contributors working on NSH itself can build `./target/debug/nsh` with `cargo build -p nsh-cli`; see [docs/dev/commands.md](../../docs/dev/commands.md) for building native runtimes and `cargo xtask dist`.
+It keeps the checkout in `~/.nsh/source`, builds the CLI and links it into `~/.local/bin`. Run it again to update. Contributors working on NSH itself can build `./target/debug/nsh` with `cargo build -p nsh-cli`, and see [docs/dev/commands.md](https://github.com/longbridge/nsh/blob/main/docs/dev/commands.md) for building native runtimes and `cargo xtask dist`.
 
 ## What works where
 

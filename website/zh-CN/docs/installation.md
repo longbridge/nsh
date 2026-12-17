@@ -187,7 +187,7 @@ $env:NSH_VERSION = 'nightly'; irm https://nsh.dev/install.ps1 | iex
 |---|---|---|
 | `version` | `stable` | `stable`、`nightly`、部分版本（`0.10`）或精确标签（`v0.10.0`）；使用 `native-shell/setup-nsh@nightly` 会直接选择 `nightly`，无需指定 `version` |
 | `components` | 空 | 预安装的[组件](#组件)，用逗号或空格分隔 |
-| `cache` | `true` | 缓存发行版与已安装组件 |
+| `cache` | `true` | 通过 `RUNNER_TOOL_CACHE` 和 `actions/cache` 缓存发行版与已安装组件 |
 | `token` | `github.token` | 解析部分版本号使用的 GitHub Token |
 
 输出值：`version`、`nsh-version`、`tag`、`channel`、`cachekey`、`cache-hit`。
@@ -200,7 +200,7 @@ $env:NSH_VERSION = 'nightly'; irm https://nsh.dev/install.ps1 | iex
 curl -fsSL https://nsh.dev/install.sh | sh -s -- --source
 ```
 
-脚本会将源码保留在 `~/.nsh/source`，构建 CLI 并软链到 `~/.local/bin`，再次运行即可更新。参与 NSH 本身开发可在仓库根目录运行 `cargo build -p nsh-cli` 得到 `./target/debug/nsh`；各平台运行时及 `cargo xtask dist` 命令见 [docs/dev/commands.md](../../../docs/dev/commands.md)。
+脚本会将源码保留在 `~/.nsh/source`，构建 CLI 并软链到 `~/.local/bin`，再次运行即可更新。参与 NSH 本身开发可在仓库根目录运行 `cargo build -p nsh-cli` 得到 `./target/debug/nsh`，各平台运行时及 `cargo xtask dist` 命令见 [docs/dev/commands.md](https://github.com/longbridge/nsh/blob/main/docs/dev/commands.md)。
 
 ## 各平台可用的命令
 
