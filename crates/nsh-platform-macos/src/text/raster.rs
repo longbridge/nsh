@@ -502,9 +502,16 @@ fn paint_batch(batch: &MountBatch, scale: CGFloat, state: &mut State) -> Rasters
             MountItem::AnimationBindings { id, .. } => {
                 state.transformed.insert(*id);
             }
-            MountItem::ScrollBy { id, .. } => {
-                state.scrolls.insert(*id, (f32::NAN, f32::NAN));
-            }
+            MountItem::ScrollBy { id, dx, dy } => match state.scrolls.get_mut(id) {
+                Some((sx, sy)) if sx.is_finite() && sy.is_finite() => {
+                    *sx += dx.0;
+                    *sy += dy.0;
+                }
+                Some(_) => {}
+                None => {
+                    state.scrolls.insert(*id, (dx.0, dy.0));
+                }
+            },
             MountItem::Command { id, command } => match command {
                 Command::Desktop(cmd) if matches!(&**cmd, DesktopCommand::OpenWindow(_)) => {
                     state.parents.remove(id);
@@ -3225,6 +3232,75 @@ mod tests {
         assert!(
             alpha_before(&shown, 70),
             "the text is drawn again at the left"
+        );
+    }
+
+    #[test]
+    fn scroll_by_preserves_offscreen_text_culling() {
+        let engine = CoreTextEngine::default();
+        let mut state = State::default();
+        const SCROLL: u32 = 801;
+        const VISIBLE: u32 = 802;
+        const OFFSCREEN_ABOVE: u32 = 803;
+
+        let setup = MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: SCROLL,
+                    kind: ViewKind::Scroll,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: SCROLL,
+                    before: None,
+                },
+                frame_item(SCROLL, 0.0, 0.0, 400.0, 300.0),
+                MountItem::Create {
+                    id: VISIBLE,
+                    kind: ViewKind::Text,
+                },
+                MountItem::Insert {
+                    parent: SCROLL,
+                    child: VISIBLE,
+                    before: None,
+                },
+                frame_item(VISIBLE, 0.0, 1050.0, 300.0, 40.0),
+                MountItem::Create {
+                    id: OFFSCREEN_ABOVE,
+                    kind: ViewKind::Text,
+                },
+                MountItem::Insert {
+                    parent: SCROLL,
+                    child: OFFSCREEN_ABOVE,
+                    before: None,
+                },
+                frame_item(OFFSCREEN_ABOVE, 0.0, 50.0, 300.0, 40.0),
+            ],
+        };
+        let _ = prerender(&setup, 2.0, &mut state);
+
+        // Simulate a live scroll offset of y=500 followed by a prepend anchor
+        // ScrollBy(+500) in the same batch that mounts both visible and far-above text.
+        state.scrolls.insert(SCROLL, (0.0, 500.0));
+        let prepend = MountBatch {
+            items: vec![
+                MountItem::ScrollBy {
+                    id: SCROLL,
+                    dx: Points(0.0),
+                    dy: Points(500.0),
+                },
+                positioned_text_item(&engine, VISIBLE, "visible row", 0.0),
+                positioned_text_item(&engine, OFFSCREEN_ABOVE, "prepended far above", 0.0),
+            ],
+        };
+        let rasters = prerender(&prepend, 2.0, &mut state);
+        assert!(
+            rasters.0.contains_key(&VISIBLE),
+            "visible text at y=1050 (scroll y=1000) should still prerender"
+        );
+        assert!(
+            !rasters.0.contains_key(&OFFSCREEN_ABOVE),
+            "offscreen prepended text at y=50 (scroll y=1000) must stay culled after ScrollBy"
         );
     }
 }
