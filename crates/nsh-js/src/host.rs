@@ -1373,7 +1373,7 @@ impl Host {
                 return;
             }
             *self.shared.running_frames.borrow_mut() = callbacks.into();
-            self.cx.with(|cx| {
+            let now = self.cx.with(|cx| {
                 let now = (|| -> rquickjs::Result<f64> {
                     let performance: rquickjs::Object = cx.globals().get("performance")?;
                     performance.get::<_, Function>("now")?.call(())
@@ -1382,19 +1382,25 @@ impl Host {
                 // performance.now() and `at` are on the same clock: step
                 // back by how long ago the frame began.
                 let late = nsh_core::time::now().saturating_duration_since(at);
-                let now = (now - late.as_secs_f64() * 1000.0).max(0.0);
-                // Popped one at a time, with the borrow released before the
-                // call: a callback may cancel the ones after it.
-                loop {
-                    let Some((_, callback)) = self.shared.running_frames.borrow_mut().pop_front()
-                    else {
-                        break;
-                    };
+                (now - late.as_secs_f64() * 1000.0).max(0.0)
+            });
+            // Popped one at a time, with the borrow released before the
+            // call: a callback may cancel the ones after it. Each one, with
+            // the microtasks it queues, ends before the next starts.
+            loop {
+                let Some((_, callback)) = self.shared.running_frames.borrow_mut().pop_front()
+                else {
+                    break;
+                };
+                self.cx.with(|cx| {
                     let result = callback.restore(&cx).and_then(|f| f.call::<_, ()>((now,)));
                     self.report(&cx, result);
+                });
+                self.run_jobs();
+                if self.fatal().is_some() {
+                    break;
                 }
-            });
-            self.run_jobs();
+            }
         });
     }
 
@@ -4285,6 +4291,35 @@ const report = (v) => text(String(v));
         assert_eq!(reported(&host), ["first,third"]);
     }
 
+    /// The microtasks of a frame callback run before the next callback of
+    /// the frame, as the HTML standard's "run the animation frame callbacks"
+    /// invokes each callback with a microtask checkpoint after it.
+    #[test]
+    fn a_frame_callbacks_microtasks_run_before_the_next_callback() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            globalThis.log = [];
+            requestAnimationFrame(() => {
+                log.push("a");
+                queueMicrotask(() => log.push("a-micro"));
+                Promise.resolve().then(() => log.push("a-then"));
+            });
+            requestAnimationFrame(() => {
+                log.push("throws");
+                queueMicrotask(() => log.push("throws-micro"));
+                throw new Error("boom");
+            });
+            requestAnimationFrame(() => log.push("b"));
+            "#,
+        )
+        .unwrap();
+        host.run_frame();
+        host.eval_source(&format!("{REPORT}report(log.join(\",\"));"))
+            .unwrap();
+        assert_eq!(reported(&host), ["a,a-micro,a-then,throws,throws-micro,b"]);
+    }
+
     #[test]
     fn large_and_non_finite_timer_delays_do_not_panic() {
         let host = Host::new().unwrap();
@@ -4783,6 +4818,34 @@ effect(() => report(String(view())));"#
         let reports = reported(&host);
         assert!(reports.contains(&"user 2 plain".to_string()), "{reports:?}");
         assert_eq!(logs::take_warnings(), Vec::<String>::new());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn signals_written_in_an_effect_are_reported() {
+        logs::capture();
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"import { computed, effect, linkedSignal, signal } from "nsh";
+const source = signal(1);
+const copy = signal(0);
+// Computeds the write brings up to date are not reported along with it.
+const double = computed(() => copy() * 2);
+const quadruple = computed(() => double() * 2);
+effect(() => quadruple());
+effect(() => copy.set(source()));
+// A linked signal's `set` is the app's write: still reported.
+const picked = linkedSignal(() => source());
+effect(() => picked.set(source() + 1));
+source.set(2);"#,
+        )
+        .unwrap();
+        let warnings = logs::take_warnings();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings.iter().all(|w| w.contains("written in an effect")),
+            "{warnings:?}"
+        );
     }
 
     /// Lines about unhandled rejections among `lines`.

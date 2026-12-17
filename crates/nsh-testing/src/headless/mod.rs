@@ -1797,6 +1797,15 @@ impl Headless {
             control.resize(size);
             control.set_environment(self.environment);
         }
+        // `windowSize()` is the app's primary window's size, as on a
+        // desktop platform; the hidden host's only while it shows none.
+        if let Some(windows) = &self.windows {
+            let size = windows.primary_size().unwrap_or(self.viewport);
+            if size != self.environment.window {
+                self.environment.window = size;
+                control.set_environment(self.environment);
+            }
+        }
     }
 
     /// A pointer acts in the window view `id` is in: the platform activates
@@ -7453,7 +7462,12 @@ mod tests {
         nsh_core::element::desktop::window()
             .id("main")
             .default_size(Size::new(px(1280.0), px(820.0)))
-            .content(|| view().flex_1().test_id("root"))
+            .content(|| {
+                view().flex_1().test_id("root").child(text(|| {
+                    let size = nsh_core::element::window();
+                    format!("window {}x{}", size.width.0, size.height.0)
+                }))
+            })
     }
 
     /// Waits for view `selector` to be laid out at `want`, and fails with
@@ -7486,12 +7500,15 @@ mod tests {
         // No size given: the window's own default size.
         let mut app = start(false);
         laid_out_at(&mut app, "id:root", Size::new(px(1280.0), px(820.0)));
+        // `windowSize()` is that window's, not the hidden host's.
+        reports_window(&mut app, "window 1280x820");
 
         // A size given: the window is that size, as laid out and as the
         // platform reports it.
         let mut app = start(true);
         let viewport = Size::new(px(1440.0), px(1200.0));
         laid_out_at(&mut app, "id:root", viewport);
+        reports_window(&mut app, "window 1440x1200");
         let state = app.window_state("main").unwrap().unwrap();
         assert_eq!(state.content_bounds.size, viewport);
 
@@ -7499,6 +7516,17 @@ mod tests {
         let short = Size::new(px(1440.0), px(700.0));
         app.set_viewport(short).unwrap();
         laid_out_at(&mut app, "id:root", short);
+        reports_window(&mut app, "window 1440x700");
+    }
+
+    /// Waits for the app to show `want` (its `windowSize()`), and fails with
+    /// what it shows.
+    fn reports_window(app: &mut Headless, want: &str) {
+        let selector = format!("text:{want}");
+        let waited = app.wait_until(&selector, Duration::from_secs(2), |s| {
+            s.layout(&selector).ok().flatten().is_some()
+        });
+        assert!(waited.is_ok(), "the app does not show {want:?}");
     }
 
     /// `root` on Linux, the platform whose views get the keyboard focus

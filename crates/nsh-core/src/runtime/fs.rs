@@ -415,9 +415,14 @@ pub(crate) struct Stats {
     symlink: bool,
 }
 
-/// Milliseconds since the Unix epoch as a time.
+/// Milliseconds since the Unix epoch (negative before it) as a time.
 fn time(millis: f64) -> std::time::SystemTime {
-    std::time::UNIX_EPOCH + std::time::Duration::from_secs_f64(millis.max(0.0) / 1000.0)
+    let since = std::time::Duration::from_secs_f64(millis.abs() / 1000.0);
+    if millis < 0.0 {
+        std::time::UNIX_EPOCH - since
+    } else {
+        std::time::UNIX_EPOCH + since
+    }
 }
 
 #[class]
@@ -1797,9 +1802,14 @@ pub(crate) mod confined {
 
     pub(super) fn stats(meta: Metadata) -> super::Stats {
         let millis = |time: io::Result<cap_std::time::SystemTime>| {
-            time.ok()
-                .and_then(|t| t.into_std().duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0.0, |t| t.as_secs_f64() * 1000.0)
+            // A time before the epoch is negative; one the file system does
+            // not keep is 0.
+            time.ok().map_or(0.0, |t| {
+                match t.into_std().duration_since(std::time::UNIX_EPOCH) {
+                    Ok(after) => after.as_secs_f64() * 1000.0,
+                    Err(before) => -before.duration().as_secs_f64() * 1000.0,
+                }
+            })
         };
         #[cfg(unix)]
         let mode = {

@@ -122,6 +122,10 @@ struct Run {
 type Bar = (NodeId, Option<crate::ScrollbarSetting>);
 
 const NO_KEY: Key = Key::MAX;
+/// The commits after its own a dialog that opened with no control in it
+/// waits for its content to give it the keyboard focus
+/// (`Core::focus_opened_modals`).
+const MODAL_CONTENT_COMMITS: u8 = 2;
 
 /// Rounds of binding the components' own lists per commit, at most.
 const MAX_VIRTUAL_ROUNDS: u32 = 8;
@@ -1935,6 +1939,10 @@ struct ReorderBatch {
     positions: rustc_hash::FxHashMap<Key, usize>,
 }
 
+/// A modal that opened with no control in it yet: its key and id, the
+/// focus when it opened, and the commits left to wait for its content.
+type AwaitingModal = (Key, NodeId, Option<(Key, NodeId)>, u8);
+
 /// The shadow tree of one surface.
 ///
 /// Feed it [`Op`]s with [`Core::apply`], then call [`Core::commit`] once per
@@ -2329,6 +2337,11 @@ pub struct Core<M: TextEngine> {
     /// Modals made in this commit: each gives the keyboard focus to its
     /// first control as it opens (`focus_opened_modals`).
     modals_opened: Vec<(Key, NodeId)>,
+    /// Modals that opened with no control in them yet, with the focus
+    /// then and the commits left to wait: content a TSX app passes a
+    /// component (its JSX children) comes in a later commit than the
+    /// modal the component made, as a sheet's panel content does (#6398).
+    modals_awaiting_content: Vec<AwaitingModal>,
     /// The control an opening dialog gave the focus to, until the focus
     /// is reported there or the user acts: that focus shows no hint, as
     /// a desktop dialog's first control shows no tooltip when it opens,
@@ -2697,6 +2710,7 @@ impl<M: TextEngine> Core<M> {
             pointer_keymap: None,
             restoring_modal_focus: false,
             modals_opened: Vec::new(),
+            modals_awaiting_content: Vec::new(),
             modal_focus_given: None,
             focus_visible_on: None,
             focus_visible_moved: false,
@@ -11049,11 +11063,23 @@ impl<M: TextEngine> Core<M> {
     /// Desktops and the web only: a phone would raise its keyboard for a
     /// field.
     fn focus_opened_modals(&mut self) {
-        let opened = std::mem::take(&mut self.modals_opened);
+        // Waiting ones go first; one that opened again starts over.
+        let fresh = std::mem::take(&mut self.modals_opened);
+        let focus = self.focus;
+        let mut opened: Vec<_> = std::mem::take(&mut self.modals_awaiting_content)
+            .into_iter()
+            .filter(|&(modal, id, was, _)| was == focus && !fresh.contains(&(modal, id)))
+            .map(|(modal, id, _, left)| (modal, id, left))
+            .collect();
+        opened.extend(
+            fresh
+                .into_iter()
+                .map(|(modal, id)| (modal, id, MODAL_CONTENT_COMMITS)),
+        );
         if !self.has_window() {
             return;
         }
-        for (modal, id) in opened {
+        for (modal, id, left) in opened {
             // Opened and removed again in the same commit.
             let Some(node) = self.nodes.get(modal as usize).filter(|n| n.id == id) else {
                 continue;
@@ -11094,9 +11120,18 @@ impl<M: TextEngine> Core<M> {
                 continue;
             }
             // A field that focuses itself (`autoFocus`) is `Err`.
-            if let Ok(Some(id)) = self.first_control(modal) {
-                self.commands.push((id, Command::Focus));
-                self.modal_focus_given = Some(id);
+            match self.first_control(modal) {
+                Ok(Some(id)) => {
+                    self.commands.push((id, Command::Focus));
+                    self.modal_focus_given = Some(id);
+                }
+                // Nothing to focus yet: its content may come in a later
+                // commit, while the focus stays where it was.
+                Ok(None) if left > 0 => {
+                    self.modals_awaiting_content
+                        .push((modal, id, self.focus, left - 1));
+                }
+                _ => {}
             }
         }
     }
