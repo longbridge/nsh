@@ -167,6 +167,8 @@ nsh publish App.tsx --key keys/release.secret --cert keys/release.cert --min-run
 宿主用宿主描述（host profile）说明自己提供什么：运行时版本、链接的 nshm、具备的运行时部件。Rust 宿主和分发服务用
 `nsh_package::HostProfile::check` 把宿主描述
 与包的需求相比较，它会列出宿主没有满足的每一项。
+自己下载包的宿主应用可以把宿主描述以 JSON 发给提供包的服务，服务就只给出这个构建能运行的包：Rust 宿主序列化
+`host_profile()`，iOS 应用读取 `NshTrust.hostProfile`，Android 应用调用 `NshTrust.getHostProfile()`。
 
 宿主应用缺少包需要的原生代码时，会在运行包的任何代码之前拒绝它，并说明缺了什么：
 
