@@ -253,6 +253,31 @@ pub(crate) fn shows(batch: &MountBatch, wanted: &str) -> bool {
     text_ids(batch, wanted).is_some()
 }
 
+#[test]
+fn editor_prop_changes_do_not_write_signals_in_effects() {
+    crate::logs::capture();
+    let (_engine, rx) = start(
+        r#"import { mount, signal, Text, View } from "nsh";
+import { Editor } from "nsh/base";
+const value = signal("one");
+mount(() => (
+  <View>
+    <Editor value={value()} highlighting={false} folding={false}
+      search={{ query: "two" }}
+      onSearchChange={({ result }) => console.log("editor matches", result.count)} />
+    <Text>{() => value() === "two" ? "Replaced" : "Ready"}</Text>
+  </View>
+));
+setTimeout(() => value.set("two"), 0);
+"#,
+    );
+    let batches = until(&rx, |b| shows(b, "Replaced"));
+    assert!(batches.iter().any(|b| shows(b, "Replaced")));
+    assert!(!crate::logs::lines_containing("editor matches 1").is_empty());
+    let warned = crate::logs::lines_containing("a signal was written in");
+    assert!(warned.is_empty(), "{warned:?}");
+}
+
 /// `key` as pressed in the window the table's bindings belong to (a
 /// binding made in the app root is app-wide).
 fn find_in_any(
