@@ -258,6 +258,11 @@ public class NshView extends FrameLayout {
                 mounter.components.put(name, c -> new RustComponent(this, handle, c, name));
             }
         }
+        // The app starts as the view is first sized, before its first layout
+        // reports the environment. In a window already open no insets come
+        // sooner either, and what an app reads once as it starts (`platform`)
+        // would keep the defaults: version 0, and a phone.
+        publishEnvironment(null);
     }
 
     /**
