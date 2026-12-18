@@ -205,11 +205,11 @@ expect Update: null
 expect Runtime update: null
 expect Check: null
 expect Download: rejected
-expect Restart: rejected
-expect Install on quit: rejected
+expect Restart: Error ERR_FEATURE_UNAVAILABLE_ON_PLATFORM
+expect Install on quit: Error ERR_FEATURE_UNAVAILABLE_ON_PLATFORM
 expect Prompt: resolved
 expect Download update: rejected
-expect Install and restart: rejected
+expect Install and restart: Error ERR_FEATURE_UNAVAILABLE_ON_PLATFORM
 expect Extensions: 0
 expect Extension: null
 expect Download extension: rejected

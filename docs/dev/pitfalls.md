@@ -518,6 +518,12 @@ Things that were found the hard way. Read the section of the area you change bef
 
 ## Android
 
+- **Android, thread-local keys**: Rust has no native thread-locals on Android (`rustc --print cfg` has no
+  `target_thread_local`), so std's `thread_local!` makes one `pthread_key_create` key per static, the first time any
+  thread reads it, and never frees it. The process has 128 keys (`PTHREAD_KEYS_MAX`), shared with ART, the system's
+  libraries and the graphics drivers; when they run out std aborts (`out of TLS keys`, SIGABRT in
+  `LazyKey::lazy_init`) at whichever static comes next, so the crash moves around. NSH's statics share one key
+  (`nsh_core::pooled_thread_local!`, see [engineering](engineering.md#code-conventions)).
 - **Android, the stack's `Toolbar` and the views it holds**: `Toolbar` lays its own title out before the views it
   holds, whatever their gravity, so a `headerLeft` added as a `START` view showed after a plain `title`. It measures
   the views it holds in child order but lays the `START` ones out in reverse in RTL, so no order of separate views puts
@@ -539,6 +545,12 @@ Things that were found the hard way. Read the section of the area you change bef
   to the new one, so nothing keeps the old activity. Windows of the activity's own (modal dialogs, alerts, menus,
   date pickers) must leave the old activity before it is destroyed, or they leak with it (`WindowLeaked`); code that
   needs the `Activity` unwraps the context (`SystemUi.activity`), never tests `instanceof Activity`.
+- **Android, borders and paths on the render thread**: Skia draws a rectangle or a round rectangle (`drawRect`,
+  `drawRoundRect`, a path made by `addRoundRect`) as an analytic op, but any other path (an outer-minus-inner ring, a
+  continuous corner) as `TriangulatingPathOp`, antialiased through a path atlas that a page of them fills
+  (`Atlas full` in a `gfx` trace) on every frame it draws. `Decor.drawBorders` fills square solid sides of one color
+  as rectangles: a list row's separator or a table cell's border was such a ring. Opaque bands overlap at the corners
+  (no antialiased seam where they meet); a translucent color takes the bands for one side only.
 - **Android, API levels and lint**: hosts that compile the Java runtime run Android Lint over it (NewApi,
   WrongConstant), while NSH's own build runs only javac. A class or helper reached only behind `SDK_INT >= N` carries
   `@TargetApi(N)`, as `Backdrop` does; a guard lint cannot see through (a helper that returns the check) is written at
@@ -682,7 +694,9 @@ Things that were found the hard way. Read the section of the area you change bef
   blur (#4229). Software drawing cannot draw a WebView, a video, a view with a `RenderEffect` or on its own layer,
   nor the blur of a backdrop over this one; a backdrop holding any of those still records into the node directly
   (`Backdrop.needsRenderNodes`), and so does one whose content changes on frame after frame and takes over a
-  millisecond to draw in software (`Backdrop.COSTLY`). A blurred view's display list holds its
+  millisecond to draw in software, and longer than the RenderThread would take to walk the views behind
+  (`Backdrop.costly`): by time alone, a list of cards under several blurs went to the nodes too, and each backdrop
+  made the RenderThread walk its hundreds of views on every frame. A blurred view's display list holds its
   backdrop node, so a backdrop that records it holds everything behind it a second time, and hwui's `prepareTree`
   walks a node once for every display list that draws it: the five stacked layers of a progressive blur (the
   gallery's Styles page) walked the window 31 times a frame, 37 ms of a Pixel 10 Pro's RenderThread while scrolling
@@ -837,7 +851,9 @@ Things that were found the hard way. Read the section of the area you change bef
   pan and end at all.
 - **Android, `Dialog` content placement**: `Box.place` lays a view out at its core frame directly, so the status bar offset of a
   non-translucent `Dialog` (no `statusBarTranslucent`) is a content view inside the Android dialog's container, not an offset applied to the root's layout; the dialog
-  copies the activity's bar appearance (light / dark icons).
+  copies the activity's bar appearance (light / dark icons). `ModalHost` reads its window's own `SafeInsets` for dialogs
+  and sheets. The visible bars can omit a display cutout. Below API 30, limit the bottom system inset to the navigation
+  bar before merging the cutout, since only that system inset includes the keyboard.
 - **Android, nested scrolling**: scroll views enable nested scrolling, or an outer vertical ScrollView intercepts every vertical
   drag meant for an inner one.
 - **Android, a zoomed scroll view in a pager**: `HorizontalScrollView` intercepts a move past the touch slop before the

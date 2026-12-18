@@ -254,7 +254,7 @@ impl Context {
     }
 }
 
-thread_local! {
+crate::pooled_thread_local! {
     /// What the core's own loads on this thread (its engine's) go through.
     static CONTEXT: std::cell::RefCell<Context> = std::cell::RefCell::default();
 }

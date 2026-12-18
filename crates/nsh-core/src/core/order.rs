@@ -307,6 +307,7 @@ impl<M: TextEngine> Core<M> {
     /// Keeps `key`'s parent's [`Rare::ranked_children`] in sync with `key`'s
     /// current [`Node::stack_rank`].
     pub(super) fn sync_rank(&mut self, key: Key, hint_pos: Option<usize>) {
+        self.hit_epoch += 1;
         let node = &self.nodes[key as usize];
         let parent = node.parent;
         if parent == NO_KEY {
@@ -317,7 +318,7 @@ impl<M: TextEngine> Core<M> {
         if self.track_tree_order
             && !self.z_restacked
             && node.z_index != 0
-            && node.z_index != shared::LIFTED
+            && !shared::is_lifted(node.z_index)
             && !node.decoration
         {
             // From now on the native order may differ from the tree's.
@@ -364,6 +365,10 @@ impl<M: TextEngine> Core<M> {
         if rare.ranked_children.is_empty() {
             return;
         }
+        self.hit_epoch += 1;
+        let Some(rare) = self.nodes[parent as usize].rare.as_deref_mut() else {
+            return;
+        };
         if rare.ranked_children.last() == Some(&child) {
             rare.ranked_children.pop();
         } else if let Some(i) = rare.ranked_children.iter().position(|&c| c == child) {

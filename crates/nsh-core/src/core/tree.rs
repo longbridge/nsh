@@ -785,6 +785,15 @@ impl<M: TextEngine> Core<M> {
     /// Unlinks `key` from its parent's children, layout and (optionally)
     /// native hierarchy.
     pub(super) fn unlink(&mut self, key: Key, emit_remove: bool) {
+        // Stacks read the leaving page's animation. Send a pending change
+        // before Remove or Delete, while its header and zoom source are
+        // still attached. The regular dirty pass may find the page gone.
+        let node = &self.nodes[key as usize];
+        if node.created && node.dirty & dirty::SCREEN_ANIMATION != 0 {
+            self.flush_detached_node(key);
+            self.emit_screen_config(key);
+            self.nodes[key as usize].dirty &= !(dirty::SCREEN | dirty::SCREEN_ANIMATION);
+        }
         self.unlink_inner(key, emit_remove, false, true)
     }
 
@@ -1014,6 +1023,7 @@ impl<M: TextEngine> Core<M> {
             }
             rare.ranked_children = ranked;
         }
+        self.hit_epoch += 1;
         if let Some(parent_layout) = layout {
             self.layout.flush_detached(parent_layout);
         }

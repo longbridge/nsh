@@ -258,6 +258,11 @@ public class NshView extends FrameLayout {
                 mounter.components.put(name, c -> new RustComponent(this, handle, c, name));
             }
         }
+        // The app starts as the view is first sized, before its first layout
+        // reports the environment. In a window already open no insets come
+        // sooner either, and what an app reads once as it starts (`platform`)
+        // would keep the defaults: version 0, and a phone.
+        publishEnvironment(null);
     }
 
     /**
@@ -512,29 +517,25 @@ public class NshView extends FrameLayout {
 
     /**
      * Runs {@code dir/bundle.nshc} from the APK's assets; app assets come
-     * from {@code dir/assets/}.
+     * from {@code dir/assets/}. When the bundle ships an updater
+     * configuration ({@code dir/assets/nsh-updater.json}, from
+     * {@code nsh.json}'s {@code "updater"}), a newer signed package of the
+     * app's code it downloaded ({@code nsh/updater}'s
+     * {@code downloadPackage}) runs instead, as in a packaged app: a new
+     * package runs on trial, and one that fails is reported to the error
+     * listener and not run again.
      *
      * @param dir the directory in the APK's assets
      * @return false (reported to the error listener) if it cannot be read
      */
     public boolean loadAssetBundle(String dir) {
-        return loadAssetBundle(dir, false);
-    }
-
-    /**
-     * {@link #loadAssetBundle(String)} for the activity of packaged apps
-     * ({@link AppActivity}): with {@code packages}, a newer signed package of
-     * the app's code it downloaded ({@code nsh/updater}'s
-     * {@code downloadPackage}) runs instead, when the app's
-     * {@code assets/nsh-updater.json} trusts package roots.
-     */
-    boolean loadAssetBundle(String dir, boolean packages) {
         try {
             byte[] code = Net.readAll(getContext().getAssets().open(dir + "/bundle.nshc"));
             // Null when the app declares no capabilities / has no id.
             String capabilities = readAssetText(dir + "/capabilities.json");
             String app = readAssetText(dir + "/app.json");
-            String updater = packages ? readAssetText(dir + "/assets/nsh-updater.json") : null;
+            // Null when the app takes no updates: the shipped bundle runs.
+            String updater = readAssetText(dir + "/assets/nsh-updater.json");
             assetHttp = null;
             assetDir = null;
             assetApk = dir + "/assets/";

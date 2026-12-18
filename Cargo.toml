@@ -10,6 +10,7 @@ members = [
     "tests/compat/rust/app-dirs/native",
     "tests/compat/rust/generic-maps/native",
     "tests/compat/rust/tagged-enum/native",
+    "tests/web/by-name/native",
     "tests/web/gpu-view/native",
 ]
 # The GPUI backend is a workspace of its own (`crates/gpui/Cargo.toml`).
@@ -191,8 +192,10 @@ two-face = { version = "0.4.5", default-features = false, features = ["syntect-f
 jni = "0.21"
 ndk-context = "0.1.1"
 # Browser APIs from Rust on the web (`nsh-extra`'s modules), features per crate. `nsh`
-# runs the wasm-bindgen CLI of the exact version a runtime links: the pin keeps it.
-wasm-bindgen = "=0.2.129"
+# runs the wasm-bindgen CLI of the exact version a runtime links: Cargo.lock keeps it
+# for this workspace. Not `=`: nsh-extra and nsh-gpu are published, and an exact
+# version there conflicts with the newer wasm-bindgen an app's lock may already hold.
+wasm-bindgen = "0.2.129"
 js-sys = "0.3.106"
 web-sys = "0.3.106"
 windows-sys = "0.61"
@@ -278,12 +281,12 @@ tokio = { version = "1", default-features = false }
 # The same QuickJS binding and standard modules run on every platform; the JIT
 # stays disabled on wasm, preserving the native compiler's bytecode format.
 # `full` is avoided on purpose: it enables `dyn-load` (dlopen2), which does not build for iOS / Catalyst.
-rquickjs = { package = "quickjs-jit", version = "=0.15.0", default-features = false, features = ["std", "futures", "loader", "macro"] }
+rquickjs = { package = "quickjs-jit", version = "=0.15.1", default-features = false, features = ["std", "futures", "loader", "macro"] }
 
 # The standard modules `buffer`, `crypto`, `path`, `url` and `zlib` (all targets): LLRT d9fd873e,
 # vendored by quickjs-jit-stdlib, on NSH's exact QuickJS VM. Privileged I/O stays behind NSH grants.
 # `crypto` and `zlib` are `nsh-js`'s features of those names.
-quickjs-jit-stdlib = { version = "=0.15.0", default-features = false, features = ["buffer", "path"] }
+quickjs-jit-stdlib = { version = "=0.15.1", default-features = false, features = ["buffer", "path"] }
 # 0.4.4: earlier 0.4 releases do not compile the custom backend (the web runtime's) beside the
 # `wasm_js` feature an app's crate may enable (#4711, rust-random/getrandom#876).
 getrandom-stdlib = { package = "getrandom", version = "0.4.4", default-features = false }

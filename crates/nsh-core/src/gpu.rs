@@ -83,7 +83,7 @@ pub mod web {
         fn set_event_sink(&self, sink: EventSink);
     }
 
-    thread_local! {
+    crate::pooled_thread_local! {
         static RUNTIME: Cell<Option<&'static dyn WebGpuViews>> = const { Cell::new(None) };
     }
 

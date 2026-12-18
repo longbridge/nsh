@@ -2194,7 +2194,56 @@ fn font_tokens_are_tailwinds_sans_and_mono() {
             .font_family,
         Some(FontFamily::new("Fira Code"))
     );
+    assert_eq!(
+        styled_in(&theme, "font-['Fira_Code']").text.font_family,
+        Some(FontFamily::new("Fira Code"))
+    );
     assert_ne!(parse(&theme, "font-sans").deps() & deps::THEME, 0);
+
+    // Fallback stacks with quotes, commas inside quotes, and underscores stay intact.
+    let mut stacks = crate::element::Tokens::default();
+    stacks.set_font(
+        crate::element::FONT_SANS,
+        "\"Inter\", \"Noto Sans SC\", sans-serif",
+    );
+    stacks.set_font(
+        crate::element::FONT_MONO,
+        "'JetBrains Mono', Menlo, monospace",
+    );
+    stacks.set_font("font-display", "'ACME, Inc', My_Font, serif");
+    theme.set_tokens(&stacks);
+    assert_eq!(
+        styled_in(&theme, "font-sans").text.font_family,
+        Some(FontFamily::new("\"Inter\", \"Noto Sans SC\", sans-serif"))
+    );
+    assert_eq!(
+        styled_in(&theme, "font-mono").text.font_family,
+        Some(FontFamily::new("'JetBrains Mono', Menlo, monospace"))
+    );
+    assert_eq!(
+        styled_in(&theme, "font-(family-name:--font-mono)")
+            .text
+            .font_family,
+        Some(FontFamily::new("'JetBrains Mono', Menlo, monospace"))
+    );
+    assert_eq!(
+        styled_in(&theme, "font-display").text.font_family,
+        Some(FontFamily::new("'ACME, Inc', My_Font, serif"))
+    );
+    assert_eq!(
+        styled_in(&theme, "font-(family-name:--font-display)")
+            .text
+            .font_family,
+        Some(FontFamily::new("'ACME, Inc', My_Font, serif"))
+    );
+    assert_eq!(
+        styled_in(&theme, "font-['ACME,_Inc']").text.font_family,
+        Some(FontFamily::new("'ACME, Inc'"))
+    );
+    assert_eq!(
+        styled_in(&theme, "font-['serif']").text.font_family,
+        Some(FontFamily::new("'serif'"))
+    );
 }
 
 /// `rounded-<step>` and `text-<step>` read the numbers `radius-<step>` and

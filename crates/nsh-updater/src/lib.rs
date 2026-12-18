@@ -959,21 +959,19 @@ fn decode32(text: &str, what: &str) -> Result<[u8; 32], Error> {
 
 /// HTTPS only, or plain HTTP to this machine (a local test).
 fn check_url(url: &str) -> Result<(), String> {
-    let loopback = ["http://127.0.0.1", "http://localhost", "http://[::1]"]
-        .iter()
-        .any(|prefix| {
-            url.strip_prefix(prefix).is_some_and(|rest| {
-                // A `:` is a port only when digits end the authority: in
-                // `http://localhost:80@evil.dev` it starts the user info.
-                rest.is_empty()
-                    || rest.starts_with('/')
-                    || rest.strip_prefix(':').is_some_and(|port| {
-                        let end = port.find(['/', '?', '#']).unwrap_or(port.len());
-                        port[..end].bytes().all(|b| b.is_ascii_digit())
-                    })
-            })
-        });
-    if url.starts_with("https://") || loopback {
+    let Some((scheme, authority)) = authority(url) else {
+        return Err(format!("{url:?} is not an https:// URL"));
+    };
+    if authority.contains('@') {
+        return Err(format!(
+            "{url:?} carries a user name or password (update requests carry no credentials)"
+        ));
+    }
+    let Some((host, _)) = host_port(&authority) else {
+        return Err(format!("{url:?} is not an https:// URL"));
+    };
+    let loopback = scheme == "http" && matches!(host, "127.0.0.1" | "localhost" | "[::1]");
+    if scheme == "https" || loopback {
         Ok(())
     } else {
         Err(format!("{url:?} is not an https:// URL"))
@@ -993,19 +991,60 @@ fn authority(url: &str) -> Option<(String, String)> {
     Some((scheme.to_ascii_lowercase(), authority.to_ascii_lowercase()))
 }
 
-/// The origin (`http://host:port`) of a plain-HTTP `url` without user
-/// info; `None` for any other URL.
-fn http_origin(url: &str) -> Option<String> {
-    match authority(url)? {
-        (scheme, authority) if scheme == "http" && !authority.contains('@') => {
-            Some(format!("http://{authority}"))
+/// Splits an authority without user info into `(host, port)`. An empty port
+/// (`host:`) counts as none; a non-numeric or out-of-range port is rejected.
+fn host_port(authority: &str) -> Option<(&str, Option<u16>)> {
+    let (host, port) = if authority.starts_with('[') {
+        let close = authority.find(']')?;
+        let inner = &authority[1..close];
+        if inner.is_empty() || inner.contains('[') {
+            return None;
         }
-        _ => None,
+        let host = &authority[..=close];
+        let tail = &authority[close + 1..];
+        if tail.is_empty() {
+            (host, None)
+        } else {
+            (host, Some(tail.strip_prefix(':')?))
+        }
+    } else if let Some((host, port)) = authority.split_once(':') {
+        if host.is_empty() || host.contains(['[', ']']) {
+            return None;
+        }
+        (host, Some(port))
+    } else {
+        if authority.contains(['[', ']']) {
+            return None;
+        }
+        (authority, None)
+    };
+    let port = match port {
+        None | Some("") => None,
+        Some(digits) if digits.bytes().all(|b| b.is_ascii_digit()) => {
+            Some(digits.parse::<u16>().ok()?)
+        }
+        Some(_) => return None,
+    };
+    Some((host, port))
+}
+
+/// The origin (`http://host` or `http://host:port`) of a plain-HTTP `url`
+/// without user info, with the default HTTP port (`:80`) and empty ports
+/// omitted; `None` for any other URL.
+fn http_origin(url: &str) -> Option<String> {
+    let (scheme, authority) = authority(url)?;
+    if scheme != "http" || authority.contains('@') {
+        return None;
+    }
+    let (host, port) = host_port(&authority)?;
+    match port {
+        None | Some(80) => Some(format!("http://{host}")),
+        Some(port) => Some(format!("http://{host}:{port}")),
     }
 }
 
 /// `url` as an absolute URL, relative ones next to `base` (an absolute path
-/// on `base`'s origin).
+/// on `base`'s origin, or a protocol-relative `//…` URL with `base`'s scheme).
 fn resolve(base: &str, url: &str) -> String {
     // Only a scheme before `://` makes a URL absolute, not one in its query.
     if url.split_once("://").is_some_and(|(scheme, _)| {
@@ -1018,13 +1057,18 @@ fn resolve(base: &str, url: &str) -> String {
     }
     let path_end = base.find(['?', '#']).unwrap_or(base.len());
     let base = &base[..path_end];
+    if url.starts_with("//")
+        && let Some((scheme, _)) = base.split_once("://")
+        && !scheme.is_empty()
+    {
+        return format!("{scheme}:{url}");
+    }
     if let Some((_, rest)) = base.split_once("://")
         && !rest.contains('/')
     {
         return format!("{base}/{}", url.trim_start_matches('/'));
     }
     if url.starts_with('/')
-        && !url.starts_with("//")
         && let Some((scheme, rest)) = base.split_once("://")
     {
         let origin_end = rest.find('/').unwrap_or(rest.len());
@@ -1301,6 +1345,14 @@ mod tests {
             "http://localhost:80@evil.dev/latest.json",
             "http://127.0.0.1:x@evil.dev/a.tar.gz",
             "http://[::1]:80@evil.dev/",
+            "HTTP://LOCALHOST:80@evil.dev/latest.json",
+            "http://user@localhost/a",
+            "https://user@host/a.tar.gz",
+            "HTTPS://user:pass@cdn.example.com/a",
+            "https:///a",
+            "http://[::1]evil.dev/a",
+            "http://localhost:bad/a",
+            "http://localhost:+80/a",
         ] {
             assert!(check_url(url).is_err(), "{url}");
         }
@@ -1309,6 +1361,20 @@ mod tests {
             "http://localhost:8080/latest.json",
             "http://127.0.0.1/a",
             "http://[::1]:3000/a",
+            "HTTPS://cdn.example.com/a",
+            "Https://CDN.Example.COM:8443/a?b=1#c",
+            "https://cdn.example.com/pkg@1.2.3/app.tar.gz",
+            "http://LOCALHOST:8080/a",
+            "HTTP://LocalHost/latest.json",
+            "HTTP://127.0.0.1:8080/a",
+            "HTTP://[::1]:3000/a",
+            "http://localhost?feed=1",
+            "http://localhost#top",
+            "http://127.0.0.1?feed=1",
+            "http://[::1]?feed=1",
+            "http://[::1]#frag",
+            "http://localhost:8080?feed=1",
+            "http://localhost:/a",
         ] {
             assert!(check_url(url).is_ok(), "{url}");
         }
@@ -2258,16 +2324,91 @@ mod tests {
         );
         assert!(check(package_at(5, "HTTP://10.0.0.2:8080/p/app-5.nshpkg", None)).is_ok());
         assert!(check(package_at(5, "https://cdn.example/app-5.nshpkg", None)).is_ok());
+        let proto_rel = check(package_at(5, "//10.0.0.2:8080/p/app-5.nshpkg", None))
+            .unwrap()
+            .unwrap();
+        assert_eq!(proto_rel.url, "http://10.0.0.2:8080/p/app-5.nshpkg");
         for elsewhere in [
             "http://10.0.0.3:8080/app-5.nshpkg",
             "http://10.0.0.2/app-5.nshpkg",
             "http://10.0.0.2:8080@evil.dev/app-5.nshpkg",
+            "//evil.dev/app-5.nshpkg",
+            "//user@10.0.0.2:8080/app-5.nshpkg",
+            "//localhost:80@evil.dev/app-5.nshpkg",
         ] {
             assert!(
                 check(package_at(5, elsewhere, None)).is_err(),
                 "{elsewhere}"
             );
         }
+        // Pathless plain-HTTP feed also rejects cross-origin protocol-relative assets.
+        let pathless = runtime_feeds(true)
+            .package_feed("http://10.0.0.2:8080")
+            .unwrap();
+        let off_origin = package_at(5, "//evil.dev/app-5.nshpkg", None);
+        let signature = signed(&off_origin);
+        assert!(
+            pathless
+                .check_package(&off_origin, Some(signature.as_bytes()), 3, &runtime_only())
+                .is_err()
+        );
+        // Default HTTP port (:80) and empty port (:) normalize to the same origin.
+        let default_port_feed = runtime_feeds(true)
+            .package_feed("http://10.0.0.2/latest.json")
+            .unwrap();
+        for same_origin in [
+            "http://10.0.0.2:80/app-5.nshpkg",
+            "http://10.0.0.2:080/app-5.nshpkg",
+            "http://10.0.0.2:/app-5.nshpkg",
+            "HTTP://10.0.0.2:80/app-5.nshpkg",
+            "//10.0.0.2:80/app-5.nshpkg",
+        ] {
+            let manifest = package_at(5, same_origin, None);
+            let signature = signed(&manifest);
+            assert!(
+                default_port_feed
+                    .check_package(&manifest, Some(signature.as_bytes()), 3, &runtime_only())
+                    .is_ok(),
+                "{same_origin}"
+            );
+        }
+        for other_port in [
+            "http://10.0.0.2:8080/app-5.nshpkg",
+            "http://10.0.0.2:+80/app-5.nshpkg",
+        ] {
+            let manifest = package_at(5, other_port, None);
+            let signature = signed(&manifest);
+            assert!(
+                default_port_feed
+                    .check_package(&manifest, Some(signature.as_bytes()), 3, &runtime_only())
+                    .is_err(),
+                "{other_port}"
+            );
+        }
+        let explicit_80_feed = runtime_feeds(true)
+            .package_feed("http://10.0.0.2:80/latest.json")
+            .unwrap();
+        for same_origin in [
+            "http://10.0.0.2/app-5.nshpkg",
+            "http://10.0.0.2:/app-5.nshpkg",
+        ] {
+            let manifest = package_at(5, same_origin, None);
+            let signature = signed(&manifest);
+            assert!(
+                explicit_80_feed
+                    .check_package(&manifest, Some(signature.as_bytes()), 3, &runtime_only())
+                    .is_ok(),
+                "{same_origin}"
+            );
+        }
+        assert_eq!(
+            http_origin("http://[::1]:80/a"),
+            http_origin("http://[::1]/a")
+        );
+        assert_eq!(
+            http_origin("http://[::1]:/a"),
+            http_origin("http://[::1]/a")
+        );
         assert!(check(package_at(5, "a.nshpkg", Some("http://evil.dev/ja.md"))).is_err());
         // An HTTPS feed gets no plain-HTTP downloads from the opt-in.
         let secure = runtime_feeds(true)
@@ -2342,6 +2483,47 @@ mod tests {
         assert_eq!(
             resolve(base, "app.tar?from=https://mirror.example.com/a"),
             "https://example.com/app/app.tar?from=https://mirror.example.com/a"
+        );
+        // Protocol-relative URLs inherit the manifest's scheme for both
+        // path-bearing and pathless bases.
+        assert_eq!(
+            resolve(base, "//cdn.example.com/app.tar"),
+            "https://cdn.example.com/app.tar"
+        );
+        assert_eq!(
+            resolve("https://example.com", "//cdn.example.com/app.tar"),
+            "https://cdn.example.com/app.tar"
+        );
+        assert_eq!(
+            resolve("https://example.com?feed=1", "//cdn.example.com/app.tar"),
+            "https://cdn.example.com/app.tar"
+        );
+        assert_eq!(
+            resolve("http://10.0.0.2/app/latest.json", "//evil.dev/a.nshpkg"),
+            "http://evil.dev/a.nshpkg"
+        );
+        assert_eq!(
+            resolve("http://10.0.0.2", "//evil.dev/a.nshpkg"),
+            "http://evil.dev/a.nshpkg"
+        );
+        assert_eq!(
+            resolve(
+                base,
+                "//cdn.example.com/a.tar?from=https://mirror.example.com/a"
+            ),
+            "https://cdn.example.com/a.tar?from=https://mirror.example.com/a"
+        );
+        // Protocol-relative URLs with user info or empty host are still rejected.
+        assert!(check_url(&resolve(base, "//user@host/a.tar.gz")).is_err());
+        assert!(check_url(&resolve(base, "///evil.dev/a.tar.gz")).is_err());
+        assert!(
+            config()
+                .check(
+                    &manifest("2.0.0", "//user@host/a.tar.gz"),
+                    None,
+                    "linux-x86_64"
+                )
+                .is_err()
         );
     }
 

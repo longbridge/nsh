@@ -13,7 +13,7 @@ use nsh_core::{
     geometry::px,
 };
 use nsh_engine::{
-    AppError, AppErrorKind, Engine, EngineConfig, MountSink,
+    AppError, AppErrorKind, Engine, EngineConfig, LocalEngine, MainThreadTask, MountSink,
     package::{
         App, Contents, HostProfile, LinkedNshm, NshmRequirement, SecretKey, TrustStore, build,
         certify,
@@ -567,6 +567,105 @@ impl nsh_engine::Trial for Decided {
     fn failed(&self, _: &AppError) {
         self.0.lock().unwrap().get_or_insert(false);
     }
+}
+
+impl Decided {
+    fn decision(&self) -> Option<bool> {
+        *self.0.lock().unwrap()
+    }
+}
+
+/// A platform whose main thread hangs: the functions the engine hands it
+/// wait in the channel and never run.
+struct HungMainThread(crossbeam_channel::Sender<MainThreadTask>);
+
+impl MountSink for HungMainThread {
+    fn submit(&self, _batch: MountBatch) {}
+
+    fn run_on_main_thread(&self, task: MainThreadTask) {
+        let _ = self.0.send(task);
+    }
+}
+
+/// Starts an app on `trial`, on a manual clock, its batches and main-thread
+/// functions going to `sink`.
+fn start_on_trial(trial: &Arc<Decided>, sink: impl MountSink) -> Engine {
+    let mut bundle = nsh_engine::Bundle::source("globalThis.started = true;".into());
+    bundle.trial = Some(trial.clone());
+    let mut config = config(bundle, Vec::new());
+    config.clock = nsh_engine::Clock::manual(std::time::SystemTime::now());
+    Engine::start(config, || ApproxTextEngine, sink).unwrap()
+}
+
+/// Moves `engine`'s clock by `by` and waits until it got there.
+fn advance(engine: &Engine, by: Duration) {
+    let (tx, rx) = mpsc::channel();
+    engine.control().advance_clock(by, move || {
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(10)).unwrap();
+}
+
+/// An app on trial is healthy once `TRIAL_PERIOD` passed on the engine's
+/// clock, not before. The sink runs main-thread functions where it is
+/// given them, as a host without a main thread of its own does; their
+/// answer comes back through the engine's queue, which the next move of
+/// the clock waits behind.
+#[test]
+fn a_trial_is_healthy_once_its_period_passes_and_the_host_runs_main_thread_tasks() {
+    let trial = Arc::new(Decided::default());
+    let (tx, _batches) = crossbeam_channel::unbounded();
+    let engine = start_on_trial(&trial, ChannelSink(tx));
+    advance(&engine, nsh_engine::TRIAL_PERIOD - Duration::from_millis(1));
+    advance(&engine, Duration::ZERO);
+    assert_eq!(trial.decision(), None, "still on trial");
+    advance(&engine, Duration::from_millis(1));
+    advance(&engine, Duration::ZERO);
+    assert_eq!(trial.decision(), Some(true), "healthy");
+}
+
+/// On the system's clock the trial's end wakes an idle engine: what it
+/// waits for at the latest is the end of the period.
+#[test]
+fn an_idle_app_on_trial_wakes_at_the_end_of_its_period() {
+    let trial = Arc::new(Decided::default());
+    let mut bundle = nsh_engine::Bundle::source("globalThis.started = true;".into());
+    bundle.trial = Some(trial.clone());
+    let (tx, _batches) = crossbeam_channel::unbounded();
+    let started = std::time::Instant::now();
+    let mut engine = LocalEngine::start(
+        config(bundle, Vec::new()),
+        ApproxTextEngine,
+        ChannelSink(tx),
+    )
+    .unwrap();
+    let wake = engine.pump().expect("a deadline: the trial's end");
+    assert!(
+        wake <= started + nsh_engine::TRIAL_PERIOD + Duration::from_secs(1),
+        "woken by the trial's end"
+    );
+    assert_eq!(trial.decision(), None, "still on trial");
+}
+
+/// A main thread that hangs never runs the function that tells the trial:
+/// past its period the package is still on trial, so the next launch goes
+/// back. The function is what decides: run, the trial is healthy.
+#[test]
+fn a_trial_stays_undecided_while_the_main_thread_hangs() {
+    let trial = Arc::new(Decided::default());
+    let (tx, tasks) = crossbeam_channel::unbounded();
+    let engine = start_on_trial(&trial, HungMainThread(tx));
+    advance(&engine, nsh_engine::TRIAL_PERIOD * 2);
+    advance(&engine, Duration::ZERO);
+    assert_eq!(trial.decision(), None, "still on trial");
+    let queued: Vec<MainThreadTask> = tasks.try_iter().collect();
+    assert_eq!(queued.len(), 1, "the trial's end asks the main thread once");
+    for task in queued {
+        task.run();
+    }
+    advance(&engine, Duration::ZERO);
+    assert_eq!(trial.decision(), Some(true), "healthy");
+    drop(engine);
 }
 
 /// Loading a build the host does not meet changes nothing: it is refused,

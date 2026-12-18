@@ -19,8 +19,15 @@ fn Counter() -> impl IntoElement {
 }
 
 pub(super) fn surface() -> (AppView, crossbeam_channel::Receiver<()>) {
+    surface_with_cells(Default::default())
+}
+
+pub(super) fn surface_with_cells(
+    cells: nsh_platform_tui::CellSize,
+) -> (AppView, crossbeam_channel::Receiver<()>) {
     let (tx, rx) = crossbeam_channel::unbounded();
     let mut options = AppOptions::default();
+    options.cells = cells;
     options.wake = Some(Arc::new(move || {
         let _ = tx.send(());
     }));

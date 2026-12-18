@@ -431,6 +431,9 @@ pub(crate) struct Surface {
     /// frame until they are done, each with its deadline ([`Next::At`]; a
     /// new one's is when it was added).
     frame_clients: RefCell<Vec<(FrameClient, Option<f64>)>>,
+    /// Number of clients asking for a lower rate this frame and their
+    /// highest rate. A single other client needs the display's full rate.
+    capped_frames: Cell<(usize, f32)>,
     /// The deadline the scheduled timer waits for
     /// ([`Surface::keep_deadline`]).
     keeper: Cell<Option<f64>>,
@@ -583,6 +586,7 @@ impl Surface {
             js_frame: Cell::new(false),
             ticker: RefCell::new(None),
             frame_clients: RefCell::default(),
+            capped_frames: Cell::default(),
             keeper: Cell::new(None),
             #[cfg(feature = "dev")]
             test_model: RefCell::default(),
@@ -911,6 +915,7 @@ impl Surface {
         let fps = Rc::new(crate::fps::Fps::new());
         self.control(|c| c.set_perf_monitor(Some(fps.monitor.clone())));
         *self.fps.borrow_mut() = Some(fps);
+        self.uncap();
         self.ensure_ticking();
     }
 
@@ -1222,7 +1227,26 @@ impl Surface {
             f(width, height);
         }
         self.await_layout(ROOT_ID, Size::new(Points(width), Points(height)));
+        if scale_changed {
+            self.scale_changed_in(&self.root, scale);
+        }
         self.invalidate();
+    }
+
+    /// Notifies views in `root`'s tree that their window's display scale
+    /// changed (`WM_DPICHANGED`, moving between monitors, or restoring after a
+    /// DPI change) so images and canvas SVG bitmaps re-rasterize for `scale`.
+    pub(crate) fn scale_changed_in(self: &Rc<Self>, root: &NshView, scale: f32) {
+        let mut stack = vec![root.clone()];
+        while let Some(view) = stack.pop() {
+            let kind = view.state().kind;
+            match kind {
+                nsh_core::ViewKind::Image => crate::image::scale_changed(self, &view),
+                nsh_core::ViewKind::Canvas => crate::canvas::scale_changed(self, &view, scale),
+                _ => {}
+            }
+            stack.extend(view.child_views());
+        }
     }
 
     /// Waits for the engine's layout of root `id` at `size` and applies what
@@ -1720,7 +1744,10 @@ impl Surface {
                     f(&message);
                 }
             }
-            Message::Frame => self.js_frame.set(true),
+            Message::Frame => {
+                self.js_frame.set(true);
+                self.uncap();
+            }
             Message::HotUpdateFailed => {
                 if let Some(f) = &*self.on_hot_update_failed.borrow() {
                     f();
@@ -1741,6 +1768,9 @@ impl Surface {
             .items
             .iter()
             .any(|item| matches!(item, MountItem::Animation(_)));
+        if has_anim_ops {
+            self.uncap();
+        }
         if was_suppressed && has_anim_ops {
             self.anim.borrow_mut().tick(now);
         }
@@ -1863,6 +1893,7 @@ impl Surface {
         self.frame_clients
             .borrow_mut()
             .push((Box::new(f), deadline));
+        self.uncap();
         self.ensure_ticking();
     }
 
@@ -1959,6 +1990,40 @@ impl Surface {
             || self.js_frame.get()
             || self.anim_wants_frames()
             || !self.frame_clients.borrow().is_empty()
+    }
+
+    /// A new animation or frame client gets the next display frame.
+    pub(crate) fn uncap(&self) {
+        if let Some(t) = &*self.ticker.borrow() {
+            t.uncap();
+        }
+    }
+
+    /// Called once by each surviving keyframe-only client.
+    pub(crate) fn cap_frame(&self, hz: f32) {
+        let (n, highest) = self.capped_frames.get();
+        self.capped_frames.set((n + 1, highest.max(hz)));
+    }
+
+    /// Fold the graph's request with those of the frame clients. Scroll,
+    /// transitions, JS frame requests and the FPS monitor all run full speed.
+    fn frame_rate(&self) -> Option<f32> {
+        let (capped, highest) = self.capped_frames.get();
+        if self.js_frame.get()
+            || self.fps.borrow().is_some()
+            || self.frame_clients.borrow().len() != capped
+        {
+            return None;
+        }
+        let clients = (capped > 0).then_some(highest);
+        if !self.anim_wants_frames() {
+            return clients;
+        }
+        let graph = self.anim.borrow().frame_rate();
+        match clients {
+            Some(_) => nsh_core::animation::highest_frame_rate(graph, clients),
+            None => graph,
+        }
     }
 
     /// Runs the frame ticker while animations run or JS wants a frame and at
@@ -2086,7 +2151,9 @@ impl Surface {
                 return;
             }
             surface.keeper.set(None);
-            if surface.now.get() < at {
+            if surface.now.get() < at
+                && (!testing || surface.ticker.borrow().as_ref().is_none_or(|t| t.due()))
+            {
                 surface.frame(false);
                 // Nothing composes, so no tick of the ticker's would pause
                 // it: this frame does when it leaves nothing to do.
@@ -2105,7 +2172,10 @@ impl Surface {
         self.frame(true);
         if let Some(t) = &*self.ticker.borrow() {
             if self.wants_frames() && self.composing() {
-                t.ticked();
+                t.ticked(self.frame_rate().map(|hz| {
+                    let now = self.clock();
+                    (hz, self.deadline(now).map(|at| at - now))
+                }));
             } else {
                 t.pause();
             }
@@ -2147,6 +2217,7 @@ impl Surface {
         if self.js_frame.replace(false) {
             self.control(|c| c.frame());
         }
+        self.capped_frames.set((0, 0.0));
         let mut clients = std::mem::take(&mut *self.frame_clients.borrow_mut());
         clients.retain_mut(|(f, deadline)| {
             *deadline = match f(self, now) {
@@ -2531,6 +2602,87 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn capped_frames_yield_to_faster_animations_and_other_clients() {
+        use nsh_core::{
+            KeyframeAnimation, Keyframes, ViewKind, ViewStyle,
+            animation::{AnimationOp, AnimationProp, Driver, Easing},
+        };
+
+        let surface = Surface::new(Environment::default());
+        let timing = |frame_rate| {
+            MountItem::Animation(AnimationOp::Start {
+                node: 2,
+                driver: Driver::Timing {
+                    to: 1.0,
+                    duration_ms: 1000.0,
+                    easing: Easing::Linear,
+                    delay_ms: 0.0,
+                    frame_rate,
+                },
+                animation: 2,
+            })
+        };
+        surface.apply(&MountBatch {
+            items: vec![
+                MountItem::Animation(AnimationOp::CreateValue {
+                    node: 2,
+                    value: 0.0,
+                }),
+                MountItem::Create {
+                    id: 2,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                MountItem::AnimationBindings {
+                    id: 2,
+                    bindings: vec![(AnimationProp::Opacity, 2)],
+                },
+                timing(Some(10.0)),
+            ],
+        });
+        surface.frame(true);
+        assert_eq!(surface.frame_rate(), Some(10.0));
+        let view = surface.mounter.borrow().views.get(2).unwrap();
+        view.state_mut().style.animation =
+            Some(KeyframeAnimation::new(Keyframes::Spin).frame_rate(24.0));
+        crate::transition::style_changed(&surface, &view, &ViewStyle::default());
+        surface.frame(true);
+        assert_eq!(surface.frame_rate(), Some(24.0));
+        surface.js_frame.set(true);
+        assert_eq!(surface.frame_rate(), None);
+        surface.frame(true);
+        assert_eq!(surface.frame_rate(), Some(24.0));
+        surface.on_draw_frame(|_, _| false);
+        assert_eq!(surface.frame_rate(), None);
+        surface.frame(true);
+        assert_eq!(surface.frame_rate(), Some(24.0));
+        surface.anim.borrow_mut().apply(&timing(Some(60.0)));
+        assert_eq!(surface.frame_rate(), Some(60.0));
+        surface.anim.borrow_mut().apply(&timing(None));
+        assert_eq!(surface.frame_rate(), None);
+    }
+
+    #[test]
+    fn a_js_frame_request_does_not_wait_for_a_slow_ticker() {
+        let surface = Surface::new(Environment::default());
+        let window = TestWindow(
+            crate::window::create(&surface, "NSH frame request", (320, 240), None, false).unwrap(),
+        );
+        let ticker = crate::window::Ticker::start(window.0).unwrap();
+        ticker.pause();
+        // Keep the thread parked. Only the main thread's schedule matters.
+        ticker.ticked(Some((0.1, None)));
+        assert!(!ticker.due());
+        *surface.ticker.borrow_mut() = Some(ticker);
+        surface.handle(Message::Frame);
+        assert!(surface.ticker.borrow().as_ref().unwrap().due());
+    }
 
     #[test]
     fn a_message_age_counts_across_the_tick_wrap() {
@@ -4340,6 +4492,40 @@ mod tests {
         assert!(!surface.retry_armed.get());
         assert_eq!(surface.retry_count.get(), 0);
         let _ = window;
+    }
+
+    #[test]
+    fn select_highlight_updates_the_trigger_without_repainting_it() {
+        let surface = Surface::new(Default::default());
+        surface.without_shader_renderer();
+        let apply = |item| surface.mounter.borrow_mut().apply(&surface, &item);
+        apply(MountItem::Create {
+            id: 2,
+            kind: nsh_core::ViewKind::View,
+        });
+        apply(MountItem::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        });
+        let trigger = surface.view(2).expect("mounted trigger");
+        let before = trigger.changes();
+        let mut props = trigger.state().props.clone();
+        for row in [Some(4), Some(6), None] {
+            props.accessibility.active_descendant = row;
+            apply(MountItem::ViewProps {
+                id: 2,
+                props: props.clone(),
+            });
+            assert_eq!(trigger.state().props.accessibility.active_descendant, row);
+            assert_eq!(trigger.changes(), before);
+        }
+
+        // A visual change in the same batch must still invalidate the view.
+        props.accessibility.active_descendant = Some(4);
+        props.beyond_root = true;
+        apply(MountItem::ViewProps { id: 2, props });
+        assert_ne!(trigger.changes(), before);
     }
 
     #[test]

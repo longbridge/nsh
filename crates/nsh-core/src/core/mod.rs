@@ -37,6 +37,7 @@ mod scrollbars;
 mod selection_ends;
 mod services;
 mod shared;
+mod shared_layout;
 mod slots;
 mod sticky;
 mod style;
@@ -202,6 +203,8 @@ mod dirty {
     /// Measure an input whose view is not made yet
     /// ([`super::Core::measure_input`]).
     pub(super) const INPUT_MEASURE: u32 = 1 << 21;
+    /// The screen's pending config changes its pop transition.
+    pub(super) const SCREEN_ANIMATION: u32 = 1 << 22;
 }
 
 /// A layout root other than the surface's: screens, modals and header
@@ -1169,7 +1172,7 @@ impl Default for Rare {
     }
 }
 
-thread_local! {
+crate::pooled_thread_local! {
     /// What a node without its [`Rare`] parts reads of them.
     static NO_RARE: &'static Rare = Box::leak(Box::default());
 }
@@ -1218,10 +1221,14 @@ impl Node {
             .is_some_and(|r| !r.ranked_children.is_empty())
     }
 
-    fn ranked_children(&self) -> &[Key] {
+    pub(super) fn ranked_children(&self) -> &[Key] {
         self.rare
             .as_deref()
             .map_or(&[], |r| r.ranked_children.as_slice())
+    }
+
+    pub(super) fn ranked_ordered(&self) -> bool {
+        self.rare.as_deref().is_none_or(|r| r.ranked_ordered)
     }
 
     /// Its `scrollbar`, for a view that may show a built-in bar.
@@ -1723,6 +1730,36 @@ impl<P> TextContext<P> {
             pretty: None,
         }
     }
+    /// A context measuring as this one does, for a copy of its node laid
+    /// out at another size (`LayoutTree::copy_subtree`): what it measured
+    /// and how it is typeset, none of what was sent for its view.
+    fn copy_for_layout(&self) -> Self {
+        Self {
+            text: self.text.clone(),
+            alignments: self.alignments.clone(),
+            options: self.options,
+            spacers: self.spacers.clone(),
+            layout_hash: self.layout_hash,
+            prepared: self.prepared.clone(),
+            min_content: self.min_content,
+            min_content_walk: None,
+            field: self.field.as_deref().map(|f| Box::new(f.copy_for_layout())),
+            cache: self.cache,
+            baseline: self.baseline,
+            same_lines: self.same_lines,
+            no_ahead: self.no_ahead,
+            near_screen: self.near_screen,
+            held: false,
+            kept: false,
+            deferred: self.deferred,
+            estimated: self.estimated,
+            laid_out: None,
+            attachment_width: self.attachment_width,
+            metadata_changed: false,
+            pretty: self.pretty.as_ref().map(|_| Box::new(Pretty::new())),
+        }
+    }
+
     /// Remount metadata in the same box, keeping any fitted font sizes.
     fn remount_metadata(
         &mut self,
@@ -1760,6 +1797,18 @@ enum LeafContext<P> {
     Image(Option<Size<Points>>),
     /// A registered native component's own size, once it reported one.
     Native(Option<Size<Points>>),
+}
+
+impl<P> LeafContext<P> {
+    /// A context measuring as this one does, for a copy of its node
+    /// ([`TextContext::copy_for_layout`]).
+    fn copy_for_layout(&self) -> Self {
+        match self {
+            LeafContext::Text(t) => LeafContext::Text(Box::new(t.copy_for_layout())),
+            LeafContext::Image(size) => LeafContext::Image(*size),
+            LeafContext::Native(size) => LeafContext::Native(*size),
+        }
+    }
 }
 
 /// A request for the JS runtime to render list items into cells.
@@ -2062,6 +2111,13 @@ pub struct Core<M: TextEngine> {
     /// parent, as of [`Core::cull_epoch`] `columns_epoch` (`cull.rs`).
     columns: rustc_hash::FxHashMap<Key, cull::Column>,
     columns_epoch: u64,
+    /// Raised when a property affecting [`Core::find_hit_child`] ordering or
+    /// hit clipping (`zIndex`, `sticky`, `overflow_hidden`, `fixed_view`)
+    /// changes without a [`Core::cull_epoch`] bump.
+    hit_epoch: u64,
+    /// Cached hit-testing indices for large parents, as of
+    /// `(cull_epoch, hit_epoch)` (`measure.rs`).
+    hit_columns: std::cell::RefCell<measure::HitColumns>,
     /// How far the animation graph's values may go: how far an animated
     /// transform may move a view culling looks at
     /// (`animation/reach.rs`).
@@ -2499,6 +2555,12 @@ pub struct Core<M: TextEngine> {
     /// The launch defaults were given to the first window that opened this
     /// run: a later window after every window closed is not the first.
     launch_defaults_applied: bool,
+    /// Content size override for the first `WindowKind::Normal` app window
+    /// opened this run ([`Core::__set_first_window_size`]): set by
+    /// `nsh test --target` when `open(entry, { width, height })` gave both
+    /// sides, overriding `<Window defaultSize>` and `nsh.json`'s
+    /// `window.defaultSize` unless the window restores kept bounds.
+    first_window_size: Option<Size<Points>>,
     /// The main window's placement is kept (nsh.json `window.restoreBounds`,
     /// [`Core::set_main_window`]).
     keep_main_placement: bool,

@@ -483,8 +483,9 @@ view()
     .child(text("💾"))
 ```
 
-The `Tooltip` sets its own look, placement, delay and events, as GPUI's `.tooltip(..)` takes one. An app with many
-tooltips keeps one small component of its own that wraps a text in its `Tooltip`.
+The `Tooltip` sets its own look, placement, delay and events, as GPUI's `.tooltip(..)` takes one. Text alone is not
+an element: `tooltip="Save"` shows nothing and logs a warning. An app with many tooltips keeps one small component
+of its own that wraps a text in its `Tooltip`.
 
 ### Context menus
 

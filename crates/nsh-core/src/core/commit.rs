@@ -109,12 +109,15 @@ impl<M: TextEngine> Core<M> {
                 self.flush_dirty();
             }
         }
-        // The typesetting states equal texts shared in this commit's rounds
-        // go once it is laid out, as each block's own went in its round.
+        // The shared elements pair once the commit is laid out: the copies
+        // of their content laid out at their other ends take the states
+        // equal texts shared in its rounds.
+        self.pair_shared_elements();
+        // Those states go once it is laid out, as each block's own went in
+        // its round.
         if self.measure_cache.resizing.is_none() {
             self.measure_cache.shared.clear();
         }
-        self.pair_shared_elements();
         if !self.shared.zoom_changed.is_empty() {
             self.send_zoom_sources();
         }
@@ -261,10 +264,11 @@ impl<M: TextEngine> Core<M> {
             self.sync_key_parents();
             self.sync_key_contents();
         }
-        // The rows holding the focus or an open overlay stay rendered,
-        // before the lists update their windows.
+        // The rows holding the focus, an open overlay or a drag's source
+        // stay rendered, before the lists update their windows.
         if self.focus.is_some()
             || !self.overlay_state.shown_overlays.is_empty()
+            || self.drag.source().is_some()
             || !self.kept_lists.is_empty()
         {
             self.sync_kept();

@@ -206,21 +206,40 @@ pub(crate) fn reveal() {
 /// Whether some of `view` may show: false only when it lies wholly
 /// outside a clipping ancestor (a scroll view, `overflow: hidden`) or the
 /// window.
+///
+/// Its box is carried up one widget at a time: a shared element's move
+/// draws its children scaled ([`crate::view::ViewState::content_scale`])
+/// in its snapshot, which GTK's transforms do not know, while their
+/// allocations stay the ones they are laid out at.
 pub(crate) fn in_sight(view: &NshView) -> bool {
-    let mut widget = view.parent();
-    while let Some(ancestor) = widget {
-        widget = ancestor.parent();
-        let Some(a) = ancestor.downcast_ref::<NshView>() else {
-            continue;
-        };
-        // The root's bounds are the window's.
-        let root = widget.as_ref().is_none_or(|p| !p.is::<NshView>());
-        if !(root || a.state().clips()) {
-            continue;
-        }
-        let Some(b) = view.compute_bounds(a) else {
+    let mut b = graphene::Rect::new(0.0, 0.0, view.width() as f32, view.height() as f32);
+    let mut at: gtk::Widget = view.clone().upcast();
+    while let Some(ancestor) = at.parent() {
+        let Some(m) = at.compute_transform(&ancestor) else {
             return true;
         };
+        b = m.transform_bounds(&b);
+        at = ancestor;
+        let Some(a) = at.downcast_ref::<NshView>() else {
+            continue;
+        };
+        let (clips, scale) = {
+            let s = a.state();
+            (s.clips(), s.content_scale())
+        };
+        if let Some((k, o)) = scale {
+            b = graphene::Rect::new(
+                o.x.0 + k * b.x(),
+                o.y.0 + k * b.y(),
+                k * b.width(),
+                k * b.height(),
+            );
+        }
+        // The root's bounds are the window's.
+        let root = at.parent().is_none_or(|p| !p.is::<NshView>());
+        if !(root || clips) {
+            continue;
+        }
         let (w, h) = (a.width() as f32, a.height() as f32);
         if b.x() >= w || b.y() >= h || b.x() + b.width() <= 0.0 || b.y() + b.height() <= 0.0 {
             return false;
@@ -3101,6 +3120,78 @@ mod tests {
                 }],
             );
             assert!(crate::gtk_test::wait_until(|| !hidden(&view)));
+        });
+    }
+
+    /// A shared element's scaled move draws its children where the scale
+    /// puts them, not where they are laid out: a canvas laid out beyond the
+    /// moving bounds, but scaled into them, is in sight.
+    #[test]
+    fn a_canvas_scaled_into_a_shared_move_is_in_sight() {
+        use nsh_core::{LayoutCurve, LayoutTransition, MountItem, ROOT_ID, SharedResize, ViewKind};
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            surface.root.state_mut().frame = crate::gtk_test::frame(0.0, 0.0, 200.0, 200.0);
+            let (card, near, far) = (9020, 9021, 9022);
+            let canvas = |id, y| {
+                [
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::Canvas,
+                    },
+                    MountItem::Insert {
+                        parent: card,
+                        child: id,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id,
+                        frame: crate::gtk_test::frame(0.0, y, 100.0, 40.0),
+                    },
+                ]
+            };
+            let mut items = vec![
+                MountItem::Create {
+                    id: card,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: card,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: card,
+                    frame: crate::gtk_test::frame(0.0, 0.0, 100.0, 50.0),
+                },
+            ];
+            items.extend(canvas(near, 120.0));
+            items.extend(canvas(far, 180.0));
+            crate::gtk_test::apply(&surface, &items);
+            let (card, near, far) = (
+                crate::gtk_test::view(&surface, card),
+                crate::gtk_test::view(&surface, near),
+                crate::gtk_test::view(&surface, far),
+            );
+            let _window = crate::gtk_test::show(&surface);
+            assert!(crate::gtk_test::wait_until(|| {
+                near.is_mapped() && near.width() > 0 && card.height() > 0
+            }));
+            // Its content is laid out for 200 × 200 and shown at 100 × 50:
+            // half size, moved up 25 points to center it. The near canvas
+            // (laid out at 120..160) shows at 35..55, in the card's 50
+            // points; the far one (180..220) at 65..85, below them.
+            let mut live = crate::transition::Live::default();
+            live.move_frame(
+                crate::gtk_test::frame(0.0, 0.0, 100.0, 50.0),
+                crate::gtk_test::frame(0.0, 0.0, 200.0, 200.0),
+                LayoutTransition::new(LayoutCurve::Linear, 1000.0),
+            );
+            live.follow_content(SharedResize::Scale, size(Points(200.0), Points(200.0)));
+            card.state_mut().live = Some(Box::new(live));
+            assert!(card.state().clips());
+            assert!(in_sight(&near), "a canvas scaled into the bounds shows");
+            assert!(!in_sight(&far), "a canvas scaled below the bounds does not");
         });
     }
 }

@@ -649,6 +649,17 @@ as on iOS. Register before `AppView::load`. A registry belongs to one `AppView` 
 
 ## Registering on Windows (Rust)
 
+For middle-button panning, implement `hit` over the viewport and check
+`Pointer::button` in `pointer`. Return `true` on middle-button down to keep
+receiving moves outside the viewport until release or cancellation. Return
+`false` on other non-primary presses to keep the view's usual handling.
+
+A component that returns a child window from `window()` can implement
+`window_placed(&mut self, at: Option<WindowPlacement>)`. NSH calls it when the placement
+changes. The full `bounds` and the clipped rectangle `visible` are in the parent window's
+client pixels. Divide by `scale` for points. The host rounds the corners by `radius` pixels.
+Pause the renderer on `None` and resume on `Some`. NSH moves and clips the window itself.
+
 On Windows NSH draws every view itself with Direct2D, so a component either draws into its container with Direct2D
 (`draw`) or brings a window of its own (`window`: a map control, a third-party view), registered on the
 [`AppView`](./windows.md#embedding-in-a-win32-app) of `nsh-platform-windows`:
