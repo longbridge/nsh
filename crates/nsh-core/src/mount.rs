@@ -511,6 +511,18 @@ pub struct ScreenConfig {
     /// }}`, iOS 18+): the shared element of that key showing outside the
     /// page, as the core found it when it sent the options.
     pub zoom_source: Option<NodeId>,
+    /// The heroes of a page with `animation="shared"` and the views they go
+    /// back into when the page is popped, as the core pairs them for a pop
+    /// it makes (in the order they stack, the lowest first). A platform
+    /// that pops the page itself, following the user's back gesture or a
+    /// back button, can move each hero into its source along its own
+    /// transition, and then tells the engine so before the page's
+    /// [`crate::EventKind::Dismiss`] (`EngineControl::heroes_returned`):
+    /// the core does not move them again when the app takes the page out.
+    /// Empty on other pages, with reduced motion, and while no hero has a
+    /// source. Sent again when a key, a scope or the pages under the page
+    /// change; not when views only move.
+    pub hero_links: Vec<HeroLink>,
     /// Leading header item view.
     pub left: Option<NodeId>,
     /// Trailing header item view.
@@ -566,6 +578,7 @@ impl Default for ScreenConfig {
             prevent_back: false,
             animation: ScreenAnimation::Default,
             zoom_source: None,
+            hero_links: Vec::new(),
             left: None,
             right: None,
             right_system_item: None,
@@ -577,6 +590,39 @@ impl Default for ScreenConfig {
             title_view: None,
             header_view: None,
             header_height: Points::ZERO,
+        }
+    }
+}
+
+/// A hero of a page with `animation="shared"` and the view of its key it
+/// goes back into when the page is popped ([`ScreenConfig::hero_links`]).
+/// A hero inside another listed hero is not listed: it moves with that one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct HeroLink {
+    /// The shared element on the page.
+    pub hero: NodeId,
+    /// The view it goes back into, outside the page (on a page below it).
+    pub source: NodeId,
+    /// The source is keyed with `sharedBounds`: the bounds move, and the
+    /// hero's content fades out as the source's fades in.
+    pub bounds: bool,
+    /// How the hero's content follows the moving bounds (`sharedResize`).
+    pub hero_resize: crate::SharedResize,
+    /// How the source's content follows them.
+    pub source_resize: crate::SharedResize,
+}
+
+impl HeroLink {
+    /// Hero `hero` goes back into `source`; neither is keyed with
+    /// `sharedBounds`, and both lay their content out at both ends.
+    pub fn new(hero: NodeId, source: NodeId) -> Self {
+        Self {
+            hero,
+            source,
+            bounds: false,
+            hero_resize: crate::SharedResize::default(),
+            source_resize: crate::SharedResize::default(),
         }
     }
 }

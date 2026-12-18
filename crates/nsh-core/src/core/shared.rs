@@ -179,6 +179,10 @@ pub(super) struct SharedElements {
     /// its heroes out of the page below, not one already on top whose hero
     /// view comes later (an image shown once it loads).
     pub(super) pushed: Vec<Key>,
+    /// The hero pages whose heroes the platform moved back into their
+    /// sources itself, by node id ([`Core::heroes_returned`]): taking one
+    /// out moves none of them again.
+    returned: Vec<NodeId>,
     /// How many keyed views were noted leaving: a view is noted once
     /// however it is taken out (tests).
     #[cfg(test)]
@@ -437,6 +441,20 @@ impl<M: TextEngine> Core<M> {
                     reverse,
                 });
             }
+        }
+    }
+
+    /// The platform popped page `id` itself and moved its heroes back into
+    /// their sources ([`crate::ScreenConfig::hero_links`]): taking the page
+    /// out moves none of them again. Comes before the page's `Dismiss`;
+    /// ignored for a view that is not a live page.
+    #[doc(hidden)]
+    pub fn heroes_returned(&mut self, id: NodeId) {
+        let Ok(key) = self.key(id) else { return };
+        if self.nodes[key as usize].kind == super::Kind::Screen
+            && !self.shared.returned.contains(&id)
+        {
+            self.shared.returned.push(id);
         }
     }
 

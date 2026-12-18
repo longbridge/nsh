@@ -1595,6 +1595,25 @@ fn screen_config(e: &mut Encoded, c: &ScreenConfig) {
         HeaderTitleAlign::Center => 1,
     });
     e.bool(c.hides_bottom_bar_when_pushed);
+    // The heroes and the views they go back into, five words each
+    // (`Mounter.ScreenOptions.heroLinks`).
+    e.int(c.hero_links.len() as i32);
+    for link in &c.hero_links {
+        e.int(link.hero as i32);
+        e.int(link.source as i32);
+        e.bool(link.bounds);
+        e.int(shared_resize(link.hero_resize));
+        e.int(shared_resize(link.source_resize));
+    }
+}
+
+/// A `sharedResize` mode: 0 layout, 1 clip, 2 scale.
+fn shared_resize(resize: nsh_core::SharedResize) -> i32 {
+    match resize {
+        nsh_core::SharedResize::Clip => 1,
+        nsh_core::SharedResize::Scale => 2,
+        _ => 0,
+    }
 }
 
 fn view_props(e: &mut Encoded, p: &ViewProps) {

@@ -2063,6 +2063,9 @@ enum Message {
     /// A press on a view's native content ([`EngineControl::press_on_native`]).
     PressOnNative(NodeId, nsh_core::Point<Points>),
     ScreenHeader(NodeId, Option<Points>),
+    /// The platform moved the heroes of page `id` back into their sources
+    /// itself ([`EngineControl::heroes_returned`]).
+    HeroesReturned(NodeId),
     /// A display frame, stamped with when it began ([`EngineControl::frame`]).
     Frame(Instant),
     States(NodeId, u16),
@@ -2465,6 +2468,16 @@ impl EngineControl {
     /// its header (`None`: let the core estimate it).
     pub fn set_screen_header(&self, id: NodeId, height: Option<Points>) {
         let _ = self.tx.send(Message::ScreenHeader(id, height));
+    }
+
+    /// The platform popped page `id` itself (the user's back gesture or a
+    /// back button) and moved its heroes back into their sources along its
+    /// own transition (`ScreenConfig::hero_links`): when the app takes the
+    /// page out, the core moves none of them again. Sent before the page's
+    /// `Dismiss` event, on the same queue, so it arrives first.
+    #[doc(hidden)]
+    pub fn heroes_returned(&self, id: NodeId) {
+        let _ = self.tx.send(Message::HeroesReturned(id));
     }
 
     /// Applies a development update in place. When it cannot be applied,
@@ -6217,6 +6230,7 @@ fn handle<M: TextEngine>(
             press_outside(script, &mut state.core, pressed);
         }
         Message::ScreenHeader(id, height) => state.core.set_screen_header(id, height),
+        Message::HeroesReturned(id) => state.core.heroes_returned(id),
         Message::Frame(at) => {
             state.frame_requested = false;
             state.frame_turn = true;
