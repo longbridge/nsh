@@ -355,11 +355,10 @@ impl JsValue for crate::geometry::Radians {
     }
 }
 
-/// A font weight: `"normal"` (400), `"bold"` (700), or an integer 100–900
-/// (or its string form).
+/// A font weight: `"normal"` (400), `"bold"` (700), or an integer 100–900.
 impl JsValue for super::FontWeight {
     fn ts_type(_types: &mut TsTypes) -> String {
-        "\"normal\" | \"bold\" | number | `${number}`".into()
+        "\"normal\" | \"bold\" | number".into()
     }
 
     fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
@@ -370,15 +369,10 @@ impl JsValue for super::FontWeight {
             return Err(value.expected("a font weight (\"normal\", \"bold\", or 100–900)"));
         }
         if let Some(s) = value.as_string() {
-            let trimmed = s.trim();
-            let weight = match trimmed {
+            let weight = match s.as_str() {
                 "normal" => Some(Self::NORMAL),
                 "bold" => Some(Self::BOLD),
-                other => other
-                    .parse::<u16>()
-                    .ok()
-                    .filter(|w| (100..=900).contains(w))
-                    .map(Self),
+                _ => None,
             };
             return weight
                 .ok_or_else(|| value.expected("a font weight (\"normal\", \"bold\", or 100–900)"));
@@ -1345,7 +1339,7 @@ mod tests {
 
         assert_eq!(
             FontWeight::ts_type(&mut TsTypes::default()),
-            "\"normal\" | \"bold\" | number | `${number}`"
+            "\"normal\" | \"bold\" | number"
         );
         assert_eq!(
             from_json::<FontWeight>(&serde_json::json!(600)).unwrap(),
@@ -1357,14 +1351,6 @@ mod tests {
         );
         assert_eq!(
             from_json::<FontWeight>(&serde_json::json!("bold")).unwrap(),
-            FontWeight::BOLD
-        );
-        assert_eq!(
-            from_json::<FontWeight>(&serde_json::json!("600")).unwrap(),
-            FontWeight::SEMIBOLD
-        );
-        assert_eq!(
-            from_json::<FontWeight>(&serde_json::json!(" 700 ")).unwrap(),
             FontWeight::BOLD
         );
         assert_eq!(
@@ -1381,6 +1367,7 @@ mod tests {
             serde_json::json!(901),
             serde_json::json!(600.5),
             serde_json::json!("semibold"),
+            serde_json::json!("600"),
             serde_json::json!(""),
             serde_json::json!({}),
             serde_json::json!(null),
