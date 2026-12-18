@@ -5,6 +5,8 @@
 //! always on character boundaries; JS sees UTF-16 units (converted by the
 //! helpers at the end).
 
+use unicode_properties::emoji::{is_regional_indicator, is_tag_character};
+
 /// How far a caret movement or a deletion goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unit {
@@ -409,38 +411,93 @@ fn extends(c: char) -> bool {
         | 0x200C..=0x200D
         | 0x20D0..=0x20FF
         | 0x3099..=0x309A
-        | 0xFE00..=0xFE0F
-        | 0xFE20..=0xFE2F
-        | 0x1F3FB..=0x1F3FF
-        | 0xE0020..=0xE007F
-        | 0xE0100..=0xE01EF)
+        | 0xFE20..=0xFE2F)
+        || is_skin_tone(c)
+        || is_tag_character(c)
+        || is_variation_selector(c)
 }
 
-fn regional(c: char) -> bool {
-    (0x1F1E6..=0x1F1FF).contains(&(c as u32))
+/// A standard or supplementary variation selector attached to the preceding scalar.
+fn is_variation_selector(c: char) -> bool {
+    matches!(c, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}')
+}
+
+fn is_skin_tone(c: char) -> bool {
+    matches!(c, '\u{1F3FB}'..='\u{1F3FF}')
+}
+
+/// Emoji that can participate in a ZWJ sequence, excluding keycap bases,
+/// regional indicators and standalone skin tones.
+fn is_emoji_zwj_base(ch: char) -> bool {
+    use unicode_properties::UnicodeEmoji;
+    !ch.is_ascii() && !is_regional_indicator(ch) && !is_skin_tone(ch) && ch.is_emoji_char()
 }
 
 /// The end of the cluster starting at `at`.
 pub fn next_cluster(s: &str, at: usize) -> usize {
-    let mut chars = s[at..].char_indices().peekable();
+    at + cluster_end(s[at..].char_indices(), s.len() - at, |_, _| true)
+}
+
+/// Length in UTF-16 units and presentation of a candidate font cluster.
+/// Keep joiners between emoji, but never pull adjacent text into the emoji font.
+#[doc(hidden)]
+pub fn emoji_cluster_utf16(units: &[u16]) -> (usize, bool) {
+    use unicode_properties::UnicodeEmoji;
+
+    fn decode(s: &[u16]) -> impl Iterator<Item = char> + '_ {
+        char::decode_utf16(s.iter().copied()).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+    }
+    let mut scalars = decode(units);
+    let Some(base) = scalars.next() else {
+        return (0, false);
+    };
+    if !base.is_emoji_char() {
+        return (base.len_utf16(), false);
+    }
+    let mut at = 0;
+    let chars = std::iter::once(base).chain(scalars).map(|ch| {
+        let start = at;
+        at += ch.len_utf16();
+        (start, ch)
+    });
+    let len = cluster_end(chars, units.len(), |i, c| {
+        if c != '\u{200D}' {
+            return is_variation_selector(c) || c.is_emoji_char_or_emoji_component();
+        }
+        let mut right = decode(&units[i + 1..]);
+        is_emoji_zwj_base(base)
+            && right.next().is_some_and(is_emoji_zwj_base)
+            && right.next() != Some('\u{FE0E}')
+    });
+    (
+        len,
+        crate::text::is_emoji_presentation(decode(&units[..len])),
+    )
+}
+
+fn cluster_end(
+    mut chars: impl Iterator<Item = (usize, char)>,
+    len: usize,
+    include_mark: impl Fn(usize, char) -> bool,
+) -> usize {
     let Some((_, first)) = chars.next() else {
-        return s.len();
+        return len;
     };
     let mut prev = first;
     // Two regional indicators make one flag.
-    let mut flag = regional(first);
-    while let Some(&(i, c)) = chars.peek() {
-        let joined = prev == '\u{200D}' || extends(c) || (flag && regional(c));
+    let mut flag = is_regional_indicator(first);
+    for (i, c) in chars {
+        let regional = is_regional_indicator(c);
+        let joined = prev == '\u{200D}' || (extends(c) && include_mark(i, c)) || (flag && regional);
         if !joined {
-            return at + i;
+            return i;
         }
-        if regional(c) {
+        if regional {
             flag = false;
         }
         prev = c;
-        chars.next();
     }
-    s.len()
+    len
 }
 
 /// The start of the cluster ending at `at`.
@@ -813,6 +870,27 @@ mod tests {
         m.insert("pasted", None);
         m.undo();
         assert_eq!(m.text(), "ac");
+    }
+
+    #[test]
+    fn emoji_cluster_utf16_stops_before_adjacent_text_and_emoji() {
+        for (input, len, emoji) in [
+            ("⚽A", 1, true),
+            ("⚠\u{FE0E}", 2, false),
+            ("⚠\u{FE0F}", 2, true),
+            ("1", 1, false),
+            ("1\u{FE0F}", 2, true),
+            ("#\u{FE0F}", 2, true),
+            ("*\u{FE0F}", 2, true),
+            ("1\u{FE0F}\u{20E3}", 3, true),
+            ("❤\u{FE0F}\u{200D}🔥", 5, true),
+            ("🇨🇳🇯🇵", 4, true),
+            ("☝🏽中", 3, true),
+            ("😀\u{200D}A", 2, true),
+        ] {
+            let units: Vec<_> = input.encode_utf16().collect();
+            assert_eq!(emoji_cluster_utf16(&units), (len, emoji), "{input:?}");
+        }
     }
 
     #[test]
