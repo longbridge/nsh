@@ -1,7 +1,7 @@
 // The post editor, headless: the suggestions of the three triggers, the
 // trend menu of a stock tag, a tag deleted whole, and the HTML going out
 // and coming back.
-import { expect, open, test } from "nsh/test";
+import { type OpenOptions, expect, open, test } from "nsh/test";
 
 const SAMPLE =
   '<p>看多 <span type="security-tag" counter_id="ST/US/NVDA" name="NVIDIA" trend="1"></span> ' +
@@ -15,8 +15,8 @@ function html(app: Awaited<ReturnType<typeof open>>): string {
 }
 
 /** Opens the page with the caret at the end of the post. */
-async function start() {
-  const app = await open("./App.tsx");
+async function start(options?: OpenOptions) {
+  const app = await open("./App.tsx", options);
   await app.press(PARAGRAPH);
   await app.keyboard.press("mod+End");
   return app;
@@ -46,6 +46,35 @@ test("$ finds a stock, and Enter makes it a tag in the web's format", async () =
   await app.keyboard.press("enter");
   await app.waitFor("id:suggestions", { state: "gone" });
   expect(html(app)).toContain('<span type="security-tag" counter_id="ST/US/TSLA" name="Tesla"></span>');
+});
+
+for (const key of ["enter", "tab"]) {
+  test(`${key} cannot pick a stock from the previous query`, async () => {
+    const app = await start({ clock: {} });
+    await app.type(EDITOR, " $");
+    await app.waitFor("TSLA.US");
+
+    // Hold the reply for $7 until after the key press.
+    app.clock!.pause();
+    await app.type(EDITOR, "7");
+    await app.keyboard.press(key);
+    expect(html(app)).toContain(" $7</p>");
+    expect(app.shows("id:suggestions")).toBe(false);
+
+    app.clock!.resume();
+    await app.waitFor("700.HK");
+    await app.keyboard.press(key);
+    expect(html(app)).toContain('counter_id="ST/HK/700"');
+  });
+}
+
+test("only an empty reply shows that there are no matches", async () => {
+  const app = await start({ clock: {} });
+  app.clock!.pause();
+  await app.type(EDITOR, " $zzzz");
+  expect(app.shows("没有结果")).toBe(false);
+  app.clock!.resume();
+  await app.waitFor("没有结果");
 });
 
 test("@ finds a member, picked by the arrow keys", async () => {
