@@ -109,7 +109,8 @@ final class HeroFlight {
     /** Moves the heroes {@code t} of the way (0: on the page, 1: in their sources). */
     void progress(float t) {
         this.t = t;
-        if (ended) return;
+        // Resolved with nothing that shows on both pages: nothing flies, nothing to draw again.
+        if (ended || (resolved && heroes.isEmpty())) return;
         // The stack draws the flight (and records it, the first time): it re-records only its own short list.
         stack.invalidate();
         if (!resolved) return;
@@ -294,6 +295,9 @@ final class HeroFlight {
             node.setPivotY(0);
             RecordingCanvas c = node.beginRecording(w, h);
             try {
+                // As the view records its own node: what it draws, its background and its children, assumes its
+                // scroll offset is already applied.
+                c.translate(-view.getScrollX(), -view.getScrollY());
                 view.draw(c);
             } finally {
                 node.endRecording();

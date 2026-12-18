@@ -139,6 +139,7 @@ final class StackBox extends FrameLayout implements Node {
                 // gesture goes on following the finger and ends this pop,
                 // whether the finger lets go or gives up ({@link #backCancelled}).
                 orphaned = leaving;
+                outgoing = gestureUpper;
                 syncBottomBar(true);
                 return;
             }
@@ -351,7 +352,11 @@ final class StackBox extends FrameLayout implements Node {
                 if (!cancelled) settle(leaving);
                 // Ended, or cut short by the next change: its motion is over.
                 tell(upper, Native.TRANSITION_END, !push);
-                if (!push) flightEnded(upper);
+                if (!push) {
+                    if (outgoing == upper) outgoing = null;
+                    flightEnded(upper);
+                    mounter.dropKept();
+                }
             }
         });
         place(lower, upper, push ? 1 : progress, w, fade);
@@ -559,6 +564,11 @@ final class StackBox extends FrameLayout implements Node {
     private ScreenBox gestureUpper, gestureLower;
     /** The app took the gesture's page out while it ran ({@link #reconcile}): the screens it leaves. */
     private List<ScreenBox> orphaned;
+    /**
+     * That page, still shown leaving: with the finger, then on its own to the end of its pop. The app deleting its
+     * views meanwhile leaves them in place until it is gone ({@link #keeps}).
+     */
+    private ScreenBox outgoing;
     /** The app took the dragged page out along with others: the gesture's end pops nothing ({@link #backInvoked}). */
     private boolean dragGone;
     /** The pages going back into place after the user gave up a back gesture. */
@@ -599,7 +609,10 @@ final class StackBox extends FrameLayout implements Node {
         place(gestureLower, gestureUpper, fade ? progress : progress * 0.4f, getWidth(), fade);
     }
 
-    /** Predictive back: the gesture was abandoned. */
+    /**
+     * Predictive back: the gesture was abandoned, or let go without popping this stack (a modal or the app's
+     * listener took the press, or the page keeps the user): the page goes back into place.
+     */
     void backCancelled() {
         dragGone = false;
         if (backProgress < 0) return;
@@ -657,15 +670,68 @@ final class StackBox extends FrameLayout implements Node {
         ScreenBox upper = gestureUpper;
         backProgress = -1;
         gestureUpper = gestureLower = null;
-        orphaned = null;
+        dropOrphaned();
         if (upper != null) flightEnded(upper);
+        mounter.dropKept();
     }
 
-    /** Starts the flight of `upper`'s heroes into `lower`, ending one still running first. */
+    /**
+     * Another change of the stack (the app's, or a pop) comes while the gesture still moves a page the app took
+     * out: that page leaves at once, as a settled pop leaves it, and letting go pops nothing more.
+     */
+    private void dropOrphaned() {
+        if (orphaned == null) return;
+        for (ScreenBox s : orphaned) {
+            // One the app brought back is shown again: the change places it.
+            if (shown.contains(s)) continue;
+            s.setLayerType(LAYER_TYPE_NONE, null);
+            removeView(s);
+        }
+        orphaned = null;
+        outgoing = null;
+        dragGone = true;
+    }
+
+    /**
+     * Whether {@code page} still shows leaving although the app may have taken it out: it follows the back gesture
+     * after the app took it out, or its heroes fly. The mounter detaches the views the app deletes meanwhile only
+     * once it is gone ({@link Mounter#dropKept}): the page would vanish mid-motion, and a flight records the views
+     * a hero holds by reference, so they would vanish from it too.
+     */
+    boolean keeps(ScreenBox page) {
+        return page == outgoing || (flight != null && flight.page == page);
+    }
+
+    /** Whether it keeps any page ({@link #keeps}). */
+    boolean keepsAny() {
+        return outgoing != null || flight != null;
+    }
+
+    /**
+     * Out of the window mid-gesture (its view moved to another activity), the gesture may never hear its end: it is
+     * given up, and with a flight still running it ends at once, the real views shown again.
+     */
+    @Override
+    protected void onDetachedFromWindow() {
+        if (backProgress >= 0) backCancelled();
+        if (backCancel != null) backCancel.end();
+        if (flight != null && transition != null) transition.end();
+        if (flight != null) flightEnded(flight.page);
+        mounter.dropKept();
+        super.onDetachedFromWindow();
+    }
+
+    /**
+     * Starts the flight of `upper`'s heroes into `lower`, ending one still running first. None flies before
+     * Android 10 (render nodes are not public) or for a page that leaves through its `transitionShader`, which
+     * takes the place of its animation: there the core moves the sources once the app takes the page out, as for
+     * a pop the app makes.
+     */
     private void startFlight(ScreenBox upper, ScreenBox lower) {
         if (flight != null) flightEnded(flight.page);
-        // Render nodes are public from Android 10: before, the core moves the sources once the app takes the page out.
-        flight = android.os.Build.VERSION.SDK_INT >= 29 ? HeroFlight.start(this, upper, lower) : null;
+        flight = android.os.Build.VERSION.SDK_INT >= 29 && !NavTransition.wanted(mounter, upper.id)
+                ? HeroFlight.start(this, upper, lower)
+                : null;
     }
 
     /**
@@ -684,6 +750,7 @@ final class StackBox extends FrameLayout implements Node {
             mounter.heroesReturned(page.id);
             mounter.event(page.id, Native.DISMISS);
         }
+        mounter.dropKept();
     }
 
     /** The back button (or a completed back gesture): pops the top screen. */
@@ -700,7 +767,7 @@ final class StackBox extends FrameLayout implements Node {
         float progress = gesture ? placed : 0;
         backProgress = -1;
         gestureUpper = gestureLower = null;
-        orphaned = null;
+        dropOrphaned();
         shown.remove(shown.size() - 1);
         popped.add(upper.id);
         List<ScreenBox> leaving = new ArrayList<>();

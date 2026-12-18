@@ -31,14 +31,31 @@ import java.util.function.BooleanSupplier;
  * nothing shows twice, whatever alpha the mounter sets on them. Before, the page slid 40% with the finger and the
  * hero with it, jumped back into place when the finger let go and faded, and the core moved the source again only
  * after the app took the page out.
+ *
+ * <p>Each way a pop ends is checked for what the core hears: the signal, then the page's dismissal, once each, after
+ * a flight the stack made itself; nothing after a cancel or the app's own pop; the dismissal alone where nothing
+ * flies. So are the ways a gesture or flight is cut short: the app changing the stack again, a release that pops
+ * nothing, the stack leaving the window, the app deleting the page while it still shows leaving.
  */
 public final class HeroFlightRegression extends Instrumentation {
     private static final int STACK = 2, LIST = 3, PAGE = 4, DETAIL = 5;
-    /** On the list: the sources (C lies below the stack's bottom, as a row scrolled away). */
-    private static final int SOURCE_A = 10, SOURCE_B = 11, SOURCE_C = 12;
-    /** On the page: the heroes. */
-    private static final int HERO_A = 20, HERO_B = 21, HERO_C = 22;
-    private static final int BLUE = 0xff1e88e5, YELLOW = 0xfffdd835, MAGENTA = 0xffd81b60;
+    /**
+     * On the list: the sources. C lies below the stack's bottom; E lies outside the box with `overflow: hidden`
+     * that holds it ({@link #CLIP_E}); F is the first row of a list scrolled past it ({@link #SCROLL_F}).
+     */
+    private static final int SOURCE_A = 10, SOURCE_B = 11, SOURCE_C = 12, SOURCE_D = 13, SOURCE_E = 14,
+            SOURCE_F = 15, SOURCE_G = 16, SOURCE_H = 17, CLIP_E = 18, SCROLL_F = 19;
+    /** On the page: the heroes. D shows its content scrolled ({@link #CHILD_D}); H lies in G. */
+    private static final int HERO_A = 20, HERO_B = 21, HERO_C = 22, HERO_D = 23, HERO_E = 24, HERO_F = 25,
+            HERO_G = 26, HERO_H = 27, CHILD_D = 28;
+    private static final int BLUE = 0xff1e88e5, YELLOW = 0xfffdd835, MAGENTA = 0xffd81b60, GREEN = 0xff43a047,
+            PURPLE = 0xff8e24aa, ORANGE = 0xfffb8c00;
+    /** The links the page has by default: A and B fly, C's source does not show. */
+    private static final int[] LINKS = {
+        HERO_A, SOURCE_A, 0, 0, 0,
+        HERO_B, SOURCE_B, 1, 1, 2,
+        HERO_C, SOURCE_C, 0, 2, 2,
+    };
     private HostActivity host;
     private HandlerThread copies;
     private File frames;
@@ -85,6 +102,30 @@ public final class HeroFlightRegression extends Instrumentation {
             passed.add("app pops two pages during the gesture");
             appChangesDeeperPagesDuringGesture();
             passed.add("app changes the pages under the gesture's");
+            appChangesAgainAfterTakingTheDraggedPage();
+            passed.add("app changes the stack again after taking the dragged page out");
+            appGoesBackAfterTakingTheDraggedPage();
+            passed.add("app goes back after taking the dragged page out");
+            pageWithoutHeroes();
+            passed.add("a page without heroes is dismissed at once");
+            twoPopsInARow();
+            passed.add("two pops in a row");
+            shaderPage();
+            passed.add("a page with a transition shader");
+            scrolledHero();
+            passed.add("a scrolled hero");
+            nestedHeroes();
+            passed.add("nested heroes");
+            hiddenSources();
+            passed.add("sources clipped or scrolled away");
+            releaseThatPopsNothing();
+            passed.add("a release that pops nothing");
+            detachedDuringGesture();
+            passed.add("the stack leaves the window during the gesture");
+            deletedWhileShown(false);
+            passed.add("the app deletes the page while the back button's flight runs");
+            deletedWhileShown(true);
+            passed.add("the app deletes the page it took out during the gesture");
             result.putString("stream", "HeroFlightRegression: PASS (" + String.join(", ", passed) + ")\n"
                     + releaseFrames);
         } catch (Throwable error) {
@@ -106,6 +147,7 @@ public final class HeroFlightRegression extends Instrumentation {
     private void midGesture() throws Exception {
         routes(LIST, PAGE);
         settled(PAGE);
+        sent();
         onMain(() -> {
             host.stack.backStarted();
             host.stack.backProgressed(0.5f);
@@ -180,6 +222,7 @@ public final class HeroFlightRegression extends Instrumentation {
             }
             require(host.stack.top() == host.screens[PAGE] && host.stack.popped.isEmpty(), "the page stays");
         });
+        nothingSent("giving the gesture up");
     }
 
     /**
@@ -216,6 +259,7 @@ public final class HeroFlightRegression extends Instrumentation {
             RectF now = host.stack.flight().bounds(0);
             require(near(now.top, before[1]) && near(now.width(), before[2]),
                     "the hero goes on from where the finger left it (" + now + ")");
+            require(host.sent.isEmpty(), "the page is dismissed once its heroes land, not before (" + host.sent + ")");
         });
         for (int i = 0; i < 4; i++) {
             Thread.sleep(40);
@@ -249,6 +293,7 @@ public final class HeroFlightRegression extends Instrumentation {
             }
             require(host.stack.popped.contains(PAGE), "the stack popped the page itself");
         });
+        returnedThenDismissed(PAGE);
         shot("release-landed");
     }
 
@@ -256,6 +301,7 @@ public final class HeroFlightRegression extends Instrumentation {
     private void backButton() throws Exception {
         routes(LIST, PAGE);
         settled(PAGE);
+        sent();
         float[] first = {-1};
         android.view.ViewTreeObserver.OnDrawListener record = () -> {
             HeroFlight f = host.stack.flight();
@@ -265,6 +311,7 @@ public final class HeroFlightRegression extends Instrumentation {
             host.stack.getViewTreeObserver().addOnDrawListener(record);
             host.stack.pop();
             require(host.stack.flight() != null, "the back button flies the heroes");
+            require(host.sent.isEmpty(), "the page is dismissed once its heroes land, not before (" + host.sent + ")");
         });
         try {
             settled(LIST);
@@ -278,6 +325,7 @@ public final class HeroFlightRegression extends Instrumentation {
                 require(host.views[id].getTransitionAlpha() == 1, "source " + id + " shows once its hero landed");
             }
         });
+        returnedThenDismissed(PAGE);
     }
 
     /**
@@ -288,6 +336,7 @@ public final class HeroFlightRegression extends Instrumentation {
     private void appPopsDuringBackButtonFlight() throws Exception {
         routes(LIST, PAGE);
         settled(PAGE);
+        sent();
         onMain(() -> host.stack.pop());
         await(() -> host.stack.flight() != null && host.stack.flight().flying() > 0);
         // The core's move of the source from the hero's frame, as the app's pop sends it.
@@ -311,6 +360,7 @@ public final class HeroFlightRegression extends Instrumentation {
             require(!running, "the core's move of the source ends when the hero lands");
             require(host.views[SOURCE_A].getTransitionAlpha() == 1, "the source shows once the hero landed");
         });
+        nothingSent("a page the app took out during its flight");
     }
 
     /** The mounter's running layout animations (the core's moves), by node id. */
@@ -332,6 +382,7 @@ public final class HeroFlightRegression extends Instrumentation {
     private void appPopsDuringGesture(boolean letGo) throws Exception {
         routes(LIST, PAGE);
         settled(PAGE);
+        sent();
         onMain(() -> {
             host.stack.backStarted();
             host.stack.backProgressed(0.3f);
@@ -355,6 +406,7 @@ public final class HeroFlightRegression extends Instrumentation {
             require(host.views[SOURCE_A].getTransitionAlpha() == 1, "the source shows once the hero landed");
             require(host.stack.top() == host.screens[LIST], "only the app's pop happened");
         });
+        nothingSent("the app's pop during the gesture");
     }
 
     /**
@@ -364,6 +416,7 @@ public final class HeroFlightRegression extends Instrumentation {
     private void appPopsFurtherDuringGesture() throws Exception {
         routes(LIST, DETAIL, PAGE);
         settled(PAGE);
+        sent();
         onMain(() -> {
             host.stack.backStarted();
             host.stack.backProgressed(0.3f);
@@ -380,6 +433,7 @@ public final class HeroFlightRegression extends Instrumentation {
                 require(host.views[id].getTransitionAlpha() == 1, "view " + id + " shows again");
             }
         });
+        nothingSent("the app's pop of two pages during the gesture");
     }
 
     /**
@@ -389,6 +443,7 @@ public final class HeroFlightRegression extends Instrumentation {
     private void appChangesDeeperPagesDuringGesture() throws Exception {
         routes(DETAIL, LIST, PAGE);
         settled(PAGE);
+        sent();
         onMain(() -> {
             host.stack.backStarted();
             host.stack.backProgressed(0.3f);
@@ -408,9 +463,425 @@ public final class HeroFlightRegression extends Instrumentation {
         await(() -> host.stack.flight() == null);
         onMain(() -> require(host.views[SOURCE_A].getTransitionAlpha() == 1
                 && host.views[HERO_A].getTransitionAlpha() == 1, "the views show again"));
+        nothingSent("a gesture given up while the app changed the pages under it");
+    }
+
+    /**
+     * The app takes the dragged page out, then changes the stack again while the finger still holds it: the page
+     * leaves at once (before, it stayed in the stack half faded, a layer nobody removed) and letting go pops nothing
+     * more (before, it popped the page the app just pushed).
+     */
+    private void appChangesAgainAfterTakingTheDraggedPage() throws Exception {
+        routes(LIST, PAGE);
+        settled(PAGE);
+        sent();
+        onMain(() -> {
+            host.stack.backStarted();
+            host.stack.backProgressed(0.4f);
+        });
+        await(() -> host.stack.flight() != null && host.stack.flight().flying() > 0);
+        onMain(() -> {
+            setRoutes(LIST);
+            require(host.stack.flight() != null, "the flight goes on after the app pops the page");
+            setRoutes(LIST, DETAIL);
+            require(host.stack.indexOfChild(host.screens[PAGE]) < 0, "the dragged page the app took out leaves");
+            require(host.stack.flight() == null, "its flight ends");
+            require(host.stack.backInvoked(), "letting go pops nothing more");
+        });
+        settled(DETAIL);
+        onMain(() -> {
+            require(host.stack.top() == host.screens[DETAIL] && host.stack.depth() == 2, "only the app's changes happened");
+            for (int id : new int[] {HERO_A, HERO_B, SOURCE_A, SOURCE_B}) {
+                require(host.views[id].getTransitionAlpha() == 1, "view " + id + " shows again");
+            }
+        });
+        nothingSent("the app's changes during the gesture");
+    }
+
+    /**
+     * The app takes the dragged page out, then goes back itself ({@code Command::Back}) while the finger still holds
+     * it: the dragged page leaves, the app's back pops the page it uncovered, and letting go pops nothing more.
+     */
+    private void appGoesBackAfterTakingTheDraggedPage() throws Exception {
+        routes(DETAIL, LIST, PAGE);
+        settled(PAGE);
+        sent();
+        onMain(() -> {
+            host.stack.backStarted();
+            host.stack.backProgressed(0.4f);
+        });
+        await(() -> host.stack.flight() != null && host.stack.flight().flying() > 0);
+        onMain(() -> {
+            setRoutes(DETAIL, LIST);
+            // `Command::Back` without a modal: the innermost stack goes back.
+            host.stack.back();
+            require(host.stack.indexOfChild(host.screens[PAGE]) < 0, "the dragged page the app took out leaves");
+            require(host.stack.top() == host.screens[DETAIL], "the app's back pops the page it uncovered");
+            require(host.stack.backInvoked(), "letting go pops nothing more");
+        });
+        settled(DETAIL);
+        onMain(() -> require(host.stack.depth() == 1, "only the app's back popped"));
+        require(sent().equals(List.of(dismissed(LIST))), "only the page the app's back popped is dismissed");
+    }
+
+    /** A page without heroes is dismissed as it pops, without a signal. */
+    private void pageWithoutHeroes() throws Exception {
+        routes(LIST, DETAIL);
+        settled(DETAIL);
+        sent();
+        onMain(() -> {
+            host.stack.pop();
+            require(host.stack.flight() == null, "nothing flies");
+            require(host.sent.equals(List.of(dismissed(DETAIL))), "the page is dismissed at once (" + host.sent + ")");
+            host.sent.clear();
+        });
+        settled(LIST);
+        nothingSent("the end of a pop without heroes");
+    }
+
+    /**
+     * A second pop while the heroes of the first fly ends that flight first: its page hears the signal and its
+     * dismissal then, once, before the second page's.
+     */
+    private void twoPopsInARow() throws Exception {
+        routes(DETAIL, LIST, PAGE);
+        settled(PAGE);
+        sent();
+        onMain(() -> host.stack.pop());
+        await(() -> host.stack.flight() != null && host.stack.flight().flying() > 0);
+        onMain(() -> {
+            require(host.sent.isEmpty(), "the first page waits for its heroes (" + host.sent + ")");
+            host.stack.pop();
+            require(host.sent.equals(List.of(returned(PAGE), dismissed(PAGE), dismissed(LIST))),
+                    "the first flight ends, then the second page goes (" + host.sent + ")");
+            host.sent.clear();
+        });
+        settled(DETAIL);
+        await(() -> host.stack.getChildCount() == 1);
+        onMain(() -> {
+            for (int id : new int[] {HERO_A, HERO_B, SOURCE_A, SOURCE_B}) {
+                require(host.views[id].getTransitionAlpha() == 1, "view " + id + " shows again");
+            }
+        });
+        nothingSent("the end of two pops");
+    }
+
+    /**
+     * A page that leaves through its `transitionShader` flies no heroes, as a pop the app makes: the shader takes
+     * the place of its animation. It is dismissed at once, without a signal, so the core moves the sources back.
+     */
+    private void shaderPage() throws Exception {
+        routes(LIST, PAGE);
+        settled(PAGE);
+        sent();
+        onMain(() -> host.mounter.navShaders.put(PAGE, true));
+        try {
+            onMain(() -> {
+                host.stack.backStarted();
+                host.stack.backProgressed(0.4f);
+                require(host.stack.flight() == null, "the gesture flies nothing");
+                host.stack.backCancelled();
+            });
+            settled(PAGE);
+            onMain(() -> {
+                host.stack.pop();
+                require(host.stack.flight() == null, "the back button flies nothing");
+                require(host.sent.equals(List.of(dismissed(PAGE))), "the page is dismissed at once (" + host.sent + ")");
+                host.sent.clear();
+            });
+            settled(LIST);
+            onMain(() -> {
+                for (int id : new int[] {HERO_A, HERO_B, SOURCE_A, SOURCE_B}) {
+                    require(host.views[id].getTransitionAlpha() == 1, "view " + id + " stays shown");
+                }
+            });
+        } finally {
+            onMain(() -> host.mounter.navShaders.delete(PAGE));
+        }
+        nothingSent("the end of a shader page's pop");
+    }
+
+    /**
+     * A hero that shows its content scrolled flies it scrolled: its child, scrolled into its upper half, flies
+     * there (before, the recording missed the scroll: the child flew in the lower half, its background shifted).
+     */
+    private void scrolledHero() throws Exception {
+        routes(LIST, PAGE);
+        settled(PAGE);
+        links(new int[] {HERO_D, SOURCE_D, 0, 1, 1});
+        try {
+            onMain(() -> require(host.views[HERO_D].getScrollY() > 0, "the hero is scrolled"));
+            onMain(host.stack::backStarted);
+            await(() -> host.stack.flight() != null && host.stack.flight().flying() > 0);
+            Bitmap shot = shot("scrolled-hero");
+            onMain(() -> {
+                HeroFlight f = host.stack.flight();
+                RectF at = f.bounds(0), from = f.from(0);
+                require(near(at.top, from.top) && near(at.height(), from.height()), "the hero is on its page: " + at);
+                int[] origin = origin();
+                int upper = pixel(shot, origin, at.centerX(), at.top + at.height() / 4);
+                require(isGreen(upper), "the child scrolled into the hero's upper half flies there (" + hex(upper) + ")");
+                int lower = pixel(shot, origin, at.centerX(), at.top + at.height() * 3 / 4);
+                require(isYellow(lower), "the hero's own background flies under it (" + hex(lower) + ")");
+                host.stack.backCancelled();
+            });
+            await(() -> host.stack.flight() == null);
+            settled(PAGE);
+        } finally {
+            links(LINKS);
+        }
+    }
+
+    /**
+     * A hero inside another, each with its own source: the inner one flies on its own, and the outer one's
+     * recording, which holds the inner one's view, does not show it again.
+     */
+    private void nestedHeroes() throws Exception {
+        routes(LIST, PAGE);
+        settled(PAGE);
+        links(new int[] {HERO_G, SOURCE_G, 0, 0, 0, HERO_H, SOURCE_H, 0, 0, 0});
+        try {
+            onMain(() -> {
+                host.stack.backStarted();
+                host.stack.backProgressed(0.5f);
+            });
+            await(() -> host.stack.flight() != null && host.stack.flight().flying() > 0);
+            onMain(() -> {
+                require(host.stack.flight().flying() == 2, "both fly (" + host.stack.flight().flying() + ")");
+                for (int id : new int[] {HERO_G, HERO_H, SOURCE_G, SOURCE_H}) {
+                    require(host.views[id].getTransitionAlpha() == 0, "view " + id + " is hidden while its hero flies");
+                }
+            });
+            Bitmap shot = shot("nested-heroes");
+            onMain(() -> {
+                HeroFlight f = host.stack.flight();
+                RectF outer = f.bounds(0), inner = f.bounds(1);
+                View h = host.views[HERO_H];
+                // Where the inner hero lies in the outer one (both ends the same size: no scale).
+                float x = outer.left + h.getLeft() + h.getWidth() / 2f, y = outer.top + h.getTop() + h.getHeight() / 2f;
+                int[] origin = origin();
+                int inOuter = pixel(shot, origin, x, y);
+                require(isGreen(inOuter), "the outer hero flies without the inner one (" + hex(inOuter) + ")");
+                int alone = pixel(shot, origin, inner.centerX(), inner.centerY());
+                require(isPurple(alone), "the inner hero flies on its own (" + hex(alone) + ")");
+                require(!RectF.intersects(inner, new RectF(x - 4, y - 4, x + 4, y + 4)), "the two flights are apart");
+                host.stack.backCancelled();
+            });
+            await(() -> host.stack.flight() == null);
+            settled(PAGE);
+            onMain(() -> {
+                for (int id : new int[] {HERO_G, HERO_H, SOURCE_G, SOURCE_H}) {
+                    require(host.views[id].getTransitionAlpha() == 1, "view " + id + " shows again");
+                }
+            });
+        } finally {
+            links(LINKS);
+        }
+    }
+
+    /**
+     * A source that `overflow: hidden` clips away, and one in a row the list scrolled past, do not show: their heroes
+     * stay on the page, and the views stay shown. The hero whose source shows flies.
+     */
+    private void hiddenSources() throws Exception {
+        routes(LIST, PAGE);
+        settled(PAGE);
+        links(new int[] {HERO_A, SOURCE_A, 0, 0, 0, HERO_E, SOURCE_E, 0, 0, 0, HERO_F, SOURCE_F, 0, 0, 0});
+        try {
+            onMain(() -> require(host.scroll.hostScrollY() > 0, "the list is scrolled past its first row"));
+            onMain(() -> {
+                host.stack.backStarted();
+                host.stack.backProgressed(0.3f);
+            });
+            await(() -> host.stack.flight() != null && host.stack.flight().flying() > 0);
+            onMain(() -> {
+                require(host.stack.flight().flying() == 1, "only the hero whose source shows flies ("
+                        + host.stack.flight().flying() + ")");
+                for (int id : new int[] {HERO_E, SOURCE_E, HERO_F, SOURCE_F}) {
+                    require(host.views[id].getTransitionAlpha() == 1, "view " + id + " stays shown");
+                }
+                require(host.views[HERO_A].getTransitionAlpha() == 0, "the hero that flies is hidden");
+                host.stack.backCancelled();
+            });
+            await(() -> host.stack.flight() == null);
+            settled(PAGE);
+        } finally {
+            links(LINKS);
+        }
+    }
+
+    /**
+     * The finger lets go, but the press pops nothing (here the page came to keep the user, `popOnBack` false, during
+     * the gesture; as when a modal shown meanwhile or the app's listener takes it): the page and its heroes go back
+     * as for a cancel (before, the page stayed half faded and the heroes half way, the real views hidden).
+     */
+    private void releaseThatPopsNothing() throws Exception {
+        routes(LIST, PAGE);
+        settled(PAGE);
+        sent();
+        android.window.OnBackAnimationCallback callback =
+                (android.window.OnBackAnimationCallback) BackCallbacks.create(host.owner, host.mounter);
+        onMain(() -> stacks().add(host.stack));
+        try {
+            onMain(() -> {
+                callback.onBackStarted(new android.window.BackEvent(0, 500, 0, android.window.BackEvent.EDGE_LEFT));
+                callback.onBackProgressed(new android.window.BackEvent(0, 500, 0.4f, android.window.BackEvent.EDGE_LEFT));
+                host.screens[PAGE].preventBack = true;
+            });
+            await(() -> host.stack.flight() != null && host.stack.flight().flying() > 0);
+            onMain(callback::onBackInvoked);
+            await(() -> host.stack.flight() == null);
+            settled(PAGE);
+            onMain(() -> {
+                require(host.stack.top() == host.screens[PAGE] && host.stack.popped.isEmpty(), "the page stays");
+                for (int id : new int[] {HERO_A, HERO_B, SOURCE_A, SOURCE_B}) {
+                    require(host.views[id].getTransitionAlpha() == 1, "view " + id + " shows again");
+                }
+            });
+        } finally {
+            onMain(() -> {
+                host.screens[PAGE].preventBack = false;
+                stacks().remove(host.stack);
+            });
+        }
+        nothingSent("a release that pops nothing");
+    }
+
+    /**
+     * The stack leaves the window while the finger drags (its view moved to another activity), where the gesture
+     * may never hear its end: it is given up at once, the views shown again.
+     */
+    private void detachedDuringGesture() throws Exception {
+        routes(LIST, PAGE);
+        settled(PAGE);
+        sent();
+        onMain(() -> {
+            host.stack.backStarted();
+            host.stack.backProgressed(0.4f);
+        });
+        await(() -> host.stack.flight() != null && host.stack.flight().flying() > 0);
+        onMain(() -> {
+            android.view.ViewGroup root = (android.view.ViewGroup) host.stack.getParent();
+            root.removeView(host.stack);
+            try {
+                require(host.stack.flight() == null, "the flight ends");
+                require(host.screens[PAGE].getAlpha() == 1, "the page is back in place");
+                for (int id : new int[] {HERO_A, HERO_B, SOURCE_A, SOURCE_B}) {
+                    require(host.views[id].getTransitionAlpha() == 1, "view " + id + " shows again");
+                }
+            } finally {
+                root.addView(host.stack, new FrameLayout.LayoutParams(-1, -1));
+            }
+        });
+        settled(PAGE);
+        nothingSent("a gesture given up out of the window");
+    }
+
+    /**
+     * The app deletes the page (and a hero in it) while it still shows leaving: during the back button's flight
+     * after the app popped it, or ({@code gesture}) while the finger drags it after the app took it out. Its views
+     * stay in place until it is gone (before, the page vanished at once, and the views its heroes hold with it).
+     */
+    private void deletedWhileShown(boolean gesture) throws Exception {
+        routes(LIST, PAGE);
+        settled(PAGE);
+        sent();
+        View page = host.screens[PAGE], hero = host.views[HERO_A];
+        android.view.ViewGroup heroParent = (android.view.ViewGroup) hero.getParent();
+        onMain(() -> {
+            if (gesture) {
+                host.stack.backStarted();
+                host.stack.backProgressed(0.3f);
+            } else {
+                host.stack.pop();
+            }
+        });
+        await(() -> host.stack.flight() != null && host.stack.flight().flying() > 0);
+        // As the mounter's own stacks are.
+        onMain(() -> stacks().add(host.stack));
+        try {
+            onMain(() -> {
+                // The app takes the page out, then deletes its views (here, the page and one hero).
+                host.stack.screens.remove((Integer) PAGE);
+                host.stack.popped.remove((Integer) PAGE);
+                host.stack.reconcile();
+                host.mounter.delete(HERO_A);
+                host.mounter.delete(PAGE);
+                require(host.stack.indexOfChild(page) >= 0, "the page stays while it leaves");
+                require(hero.getParent() == heroParent && hero.isAttachedToWindow(), "the hero stays in it");
+                if (gesture) {
+                    host.stack.backProgressed(0.6f);
+                    require(near(page.getAlpha(), 0.4f), "the page still follows the finger");
+                    require(host.stack.backInvoked(), "letting go ends the app's pop");
+                }
+            });
+            settled(LIST);
+            await(() -> host.stack.flight() == null);
+            onMain(() -> {
+                require(host.stack.indexOfChild(page) < 0, "the page is gone once it left");
+                require(hero.getParent() == null, "the deleted hero is taken down once its page left");
+                require(host.views[SOURCE_A].getTransitionAlpha() == 1, "the source shows");
+            });
+        } finally {
+            onMain(() -> {
+                stacks().remove(host.stack);
+                // Back as the next scenario expects them.
+                host.mounter.views.put(PAGE, host.screens[PAGE]);
+                host.mounter.views.put(HERO_A, hero);
+                if (hero.getParent() == null) heroParent.addView(hero, 0);
+            });
+        }
+        nothingSent("a page the app took out and deleted");
     }
 
     // --- Helpers ----------------------------------------------------------------
+
+    /** What went to the engine since the last call: hero signals and dismissals, in order. */
+    private List<String> sent() {
+        List<String> out = new ArrayList<>();
+        onMain(() -> {
+            out.addAll(host.sent);
+            host.sent.clear();
+        });
+        return out;
+    }
+
+    private void nothingSent(String what) {
+        List<String> sent = sent();
+        require(sent.isEmpty(), what + " sends no signal and no dismissal (" + sent + ")");
+    }
+
+    /** The core heard the heroes are back, then the page's dismissal, once each. */
+    private void returnedThenDismissed(int page) {
+        List<String> sent = sent();
+        require(sent.equals(List.of(returned(page), dismissed(page))),
+                "the signal, then the dismissal, once each (" + sent + ")");
+    }
+
+    private static String returned(int page) {
+        return "heroesReturned " + page;
+    }
+
+    private static String dismissed(int page) {
+        return "event " + page + " " + Native.DISMISS;
+    }
+
+    /** Gives the page these hero links (hero, source, bounds, the hero's and the source's resize). */
+    private void links(int[] links) {
+        onMain(() -> host.screens[PAGE].heroLinks = links);
+    }
+
+    /** The mounter's stacks: the back button and gesture go to them. */
+    @SuppressWarnings("unchecked")
+    private List<StackBox> stacks() {
+        try {
+            java.lang.reflect.Field field = Mounter.class.getDeclaredField("stacks");
+            field.setAccessible(true);
+            return (List<StackBox>) field.get(host.mounter);
+        } catch (ReflectiveOperationException error) {
+            throw new AssertionError(error);
+        }
+    }
 
     private static float mid(float a, float b) {
         return (a + b) / 2;
@@ -423,6 +894,18 @@ public final class HeroFlightRegression extends Instrumentation {
     /** Blue shows there, even at half alpha over white (the page background is white, the yellow red-heavy). */
     private static boolean isBlue(int c) {
         return Color.blue(c) - Color.red(c) > 60;
+    }
+
+    private static boolean isGreen(int c) {
+        return Color.green(c) - Color.red(c) > 60 && Color.green(c) - Color.blue(c) > 60;
+    }
+
+    private static boolean isYellow(int c) {
+        return Color.red(c) > 200 && Color.green(c) > 180 && Color.blue(c) < 120;
+    }
+
+    private static boolean isPurple(int c) {
+        return Color.red(c) - Color.green(c) > 60 && Color.blue(c) - Color.green(c) > 60;
     }
 
     private static String hex(int c) {
@@ -515,13 +998,21 @@ public final class HeroFlightRegression extends Instrumentation {
         NshView owner;
         Mounter mounter;
         StackBox stack;
+        /** The list scrolled past its first row ({@link #SOURCE_F}). */
+        ScrollBox scroll;
         final StackBox.ScreenBox[] screens = new StackBox.ScreenBox[DETAIL + 1];
-        final View[] views = new View[HERO_C + 1];
+        final View[] views = new View[CHILD_D + 1];
+        /** What the mounter sent the engine: hero signals and dismissals ({@link Mounter#sends}). */
+        final List<String> sent = new ArrayList<>();
 
         @Override public void onCreate(Bundle state) {
             super.onCreate(state);
             owner = new NshView(this);
             mounter = owner.mounter();
+            mounter.sends = what -> {
+                String[] parts = what.split(" ");
+                if (parts[0].equals("heroesReturned") || Integer.parseInt(parts[2]) == Native.DISMISS) sent.add(what);
+            };
             FrameLayout root = new FrameLayout(this);
             stack = new StackBox(this, mounter, STACK);
             mounter.views.put(STACK, stack);
@@ -544,16 +1035,36 @@ public final class HeroFlightRegression extends Instrumentation {
             box(page, HERO_A, w / 20, h * 15 / 100, w * 9 / 10, w * 6 / 10, BLUE, 0);
             box(page, HERO_B, w * 3 / 10, h * 15 / 100 + w / 10, w * 4 / 10, w * 4 / 10, YELLOW, 0);
             box(page, HERO_C, w * 6 / 10, h / 2 + w / 5, w / 5, w / 5, MAGENTA, 0);
+            // A hero showing its content scrolled: its child lies in its lower half, scrolled into the upper.
+            Box d = box(page, HERO_D, w * 5 / 100, h * 78 / 100, w * 4 / 10, w * 4 / 10, YELLOW, 0);
+            box(d, CHILD_D, 0, w * 2 / 10, w * 4 / 10, w * 2 / 10, GREEN, 0);
+            d.scrollTo(0, w * 2 / 10);
+            box(list, SOURCE_D, w * 6 / 10, h * 5 / 100, w / 5, w / 5, GREEN, 0);
+            // A source outside the box with `overflow: hidden` holding it.
+            Box clip = box(list, CLIP_E, w * 5 / 100, h * 3 / 10, w / 5, w / 5, 0, 0);
+            clip.clip = true;
+            box(clip, SOURCE_E, 0, w / 4, w / 10, w / 10, ORANGE, 0);
+            box(page, HERO_E, w * 5 / 100, h * 47 / 100, w / 10, w / 10, ORANGE, 0);
+            // A source in the first row of a list scrolled past it.
+            scroll = new ScrollBox(this, mounter, SCROLL_F);
+            mounter.views.put(SCROLL_F, scroll);
+            frame(scroll, w * 5 / 100, h * 42 / 100, w * 3 / 10, h * 15 / 100);
+            list.addView(scroll);
+            box(scroll.content, SOURCE_F, 0, 0, w / 5, w / 5, ORANGE, 0);
+            scroll.setContentSize(w * 3 / 10, h * 2);
+            scroll.scrollToPx(0, h, false);
+            box(page, HERO_F, w * 2 / 10, h * 47 / 100, w / 10, w / 10, ORANGE, 0);
+            // A hero in another, with sources apart: each flies on its own.
+            Box g = box(page, HERO_G, w * 55 / 100, h * 78 / 100, w * 4 / 10, w * 4 / 10, GREEN, 0);
+            box(g, HERO_H, w * 2 / 10, w * 2 / 10, w * 15 / 100, w * 15 / 100, PURPLE, 0);
+            box(list, SOURCE_G, w * 55 / 100, h * 15 / 100, w * 4 / 10, w * 4 / 10, GREEN, 0);
+            box(list, SOURCE_H, w * 5 / 100, h * 5 / 100, w * 15 / 100, w * 15 / 100, PURPLE, 0);
             screens[PAGE].animation = 1;
             // hero, source, bounds, the hero's and the source's resize (0 layout, 1 clip, 2 scale).
-            screens[PAGE].heroLinks = new int[] {
-                HERO_A, SOURCE_A, 0, 0, 0,
-                HERO_B, SOURCE_B, 1, 1, 2,
-                HERO_C, SOURCE_C, 0, 2, 2,
-            };
+            screens[PAGE].heroLinks = LINKS;
         }
 
-        private void box(Box parent, int id, int x, int y, int w, int h, int color, float radius) {
+        private Box box(Box parent, int id, int x, int y, int w, int h, int color, float radius) {
             Box b = new Box(this, mounter, id);
             mounter.views.put(id, b);
             views[id] = b;
@@ -561,6 +1072,7 @@ public final class HeroFlightRegression extends Instrumentation {
             Arrays.fill(b.decor.radii, radius);
             frame(b, x, y, w, h);
             parent.addView(b);
+            return b;
         }
 
         private static void frame(View v, int x, int y, int w, int h) {
