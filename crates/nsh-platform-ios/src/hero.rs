@@ -350,6 +350,29 @@ fn drawn(view: &UIView) -> Option<Retained<UIView>> {
     }
 }
 
+/// A picture of `hero` as it shows, without the heroes of `going` in it:
+/// those move on their own (a hero in another whose source is not in the
+/// other's source).
+fn picture(hero: &UIView, going: &[(Hero, CGRect)]) -> Option<Retained<UIView>> {
+    let inner: Vec<Retained<CALayer>> = going
+        .iter()
+        .filter(|(h, _)| !std::ptr::eq::<UIView>(&*h.hero, hero) && h.hero.isDescendantOfView(hero))
+        .map(|(h, _)| h.hero.layer())
+        .collect();
+    if inner.is_empty() {
+        return hero.snapshotViewAfterScreenUpdates(false);
+    }
+    // A snapshot is of what the screen shows, which the hidden heroes are
+    // still in until a commit; a drawing of the layers is of their model:
+    // hidden in it for the drawing only, put back before the transaction
+    // ends, so it never shows.
+    let was: Vec<bool> = inner.iter().map(|l| l.isHidden()).collect();
+    crate::decor::quiet(|| inner.iter().for_each(|l| l.setHidden(true)));
+    let picture = drawn(hero);
+    crate::decor::quiet(|| inner.iter().zip(&was).for_each(|(l, &h)| l.setHidden(h)));
+    picture
+}
+
 /// Where content of size `content` goes in bounds of size `bounds`:
 /// clipped at its size from their corner, or scaled to fill their width,
 /// centered (`sharedResize="layout"` is scaled: a picture cannot be laid
@@ -380,8 +403,10 @@ pub(crate) fn fly(
 ) -> bool {
     let page_rect = showing(page, None);
     let hidden = hidden_key();
-    // Measured and pictured before the transition moves anything.
-    let flights: Vec<Flight> = heroes
+    // Measured and pictured before the transition moves anything: first
+    // which heroes go, before this pop hides any of them (a hero hidden
+    // then is another pop's).
+    let going: Vec<(Hero, CGRect)> = heroes
         .into_iter()
         .filter_map(|h| {
             let page_rect = page_rect?;
@@ -394,15 +419,21 @@ pub(crate) fn fly(
             let window = h.hero.window()?;
             let from = presented(&h.hero, &window);
             intersection(from, page_rect)?;
-            let picture = h.hero.snapshotViewAfterScreenUpdates(false)?;
+            Some((h, from))
+        })
+        .collect();
+    let flights: Vec<Flight> = going
+        .iter()
+        .filter_map(|(h, from)| {
+            let picture = picture(&h.hero, &going)?;
             Some(Flight {
                 radius: radius(&h.hero),
                 fill: Fill::of(&h.hero, mtm),
                 hidden: hidden.clone(),
-                hero: h.hero,
-                source: h.source,
+                hero: h.hero.clone(),
+                source: h.source.clone(),
                 link: h.link,
-                from,
+                from: *from,
                 size: from.size,
                 picture,
                 frame: None,

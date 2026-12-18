@@ -300,17 +300,40 @@ test("heroes stack as their sources' sizes say, the bigger one on top", async ()
   expect(mid.cyan.count).toBeLessThan(50);
 }, 120_000);
 
-test("a hero in another moves with it", async () => {
+test("a hero in another whose source is not in the other's source moves on its own", async () => {
   const app = await open("./Hero.tsx");
+  await app.waitFor("text:Open photo");
+  await app.wait(400);
+  const badge = (await look(app)).cyan;
   await openHero(app, "nested");
-  await app.dragAndHold("id:edge", { x: 150, y: 0 });
+  await app.dragAndHold("id:edge", { x: 250, y: 0 });
   let mid: Picture;
   try {
     mid = await look(app, "hero-nested-mid");
   } finally {
     await app.drop();
   }
-  console.log(`mid photo ${box(mid.magenta)}, badge in it ${mid.cyanInMagenta}`);
+  // Not in the photo's picture: it moves under the photo (the smaller
+  // source's below), into its own source.
+  console.log(`mid photo ${box(mid.magenta)}, badge ${box(mid.cyan)}, in the photo ${mid.cyanInMagenta}`);
+  expect(mid.cyanInMagenta).toBeLessThan(50);
+  await app.waitFor("text:depth:1");
+  const landed = await look(app, "hero-nested-landed");
+  console.log(`landed badge ${box(landed.cyan)}, source ${box(badge)}`);
+  expect(same(landed.cyan, badge)).toBe(true);
+}, 120_000);
+
+test("a hero in another whose source is in the other's source moves in it", async () => {
+  const app = await open("./Hero.tsx");
+  await openHero(app, "inner");
+  await app.dragAndHold("id:edge", { x: 150, y: 0 });
+  let mid: Picture;
+  try {
+    mid = await look(app, "hero-inner-mid");
+  } finally {
+    await app.drop();
+  }
+  console.log(`mid photo ${box(mid.magenta)}, dot in it ${mid.cyanInMagenta}`);
   expect(mid.cyanInMagenta).toBeGreaterThan(1000);
 }, 120_000);
 

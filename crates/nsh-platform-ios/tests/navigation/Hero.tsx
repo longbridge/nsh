@@ -6,8 +6,8 @@
 import { host, mount, Scroll, type ScrollRef, signal, Text, View } from "nsh";
 import { createNavStack, NavPage, NavStack } from "nsh/base";
 
-type Route = "list" | "photo" | "bounds" | "pair" | "nested" | "drop" | "away" | "wide" | "tint" | "bare" | "deep" | "more";
-const routes: Route[] = ["photo", "bounds", "pair", "nested", "drop", "away", "wide", "tint", "bare", "deep"];
+type Route = "list" | "photo" | "bounds" | "pair" | "nested" | "drop" | "away" | "wide" | "tint" | "bare" | "deep" | "more" | "inner";
+const routes: Route[] = ["photo", "bounds", "pair", "nested", "drop", "away", "wide", "tint", "bare", "deep", "inner"];
 const magenta = "#ff00ff";
 const cyan = "#00ffff";
 const yellow = "#ffff00";
@@ -27,6 +27,9 @@ function App() {
   // must stay hidden.
   const restyled = signal(false);
   const deep = signal(false);
+  // The photo on the list holds a view of its own key, for the page whose
+  // photo holds one too.
+  const dotted = signal(false);
   let list: ScrollRef | undefined;
   const hear = (event: string) => log.update((l) => [...l, event]);
   return (
@@ -41,7 +44,9 @@ function App() {
               <Scroll ref={(s) => (list = s)} style={{ flex: 1, backgroundColor: "#ffffff" }}>
                 <View style={{ height: 120, flexDirection: "row", alignItems: "center", paddingLeft: 24 }}>
                   <View sharedElement="photo" sharedTransition={deep() ? slower : slow}
-                    style={{ width: 80, height: 80, borderRadius: 16, backgroundColor: magenta, opacity: restyled() ? 0.96 : 1 }} />
+                    style={{ width: 80, height: 80, borderRadius: 16, backgroundColor: magenta, opacity: restyled() ? 0.96 : 1, alignItems: "center", justifyContent: "center" }}>
+                    {dotted() ? <View sharedElement="dot" style={{ width: 20, height: 20, backgroundColor: cyan }} /> : null}
+                  </View>
                   <View sharedBounds="card" sharedTransition={slow}
                     style={{ position: "absolute", left: 180, top: 20, width: 80, height: 80, borderRadius: 16, backgroundColor: yellow }} />
                   <View sharedElement="badge" sharedTransition={slow}
@@ -54,6 +59,7 @@ function App() {
                         log.set([]);
                         restyled.set(false);
                         deep.set(r() === "deep");
+                        dotted.set(r() === "inner");
                         nav.push(r());
                       }}>
                       <Text>{`Open ${r()}`}</Text>
@@ -138,10 +144,19 @@ function Hero(props: { route: Route }) {
       // is as around it.
       return <View sharedElement="photo" style={{ ...photo, height: 300, backgroundColor: "rgba(255, 0, 255, 0.5)" }} />;
     case "nested":
-      // The badge in the photo moves with it.
+      // The badge in the photo, whose source is not in the photo's:
+      // it moves on its own.
       return (
         <View sharedElement="photo" style={{ ...photo, alignItems: "center", justifyContent: "center" }}>
           <View sharedElement="badge" style={{ width: 100, height: 100, backgroundColor: cyan }} />
+        </View>
+      );
+    case "inner":
+      // A view in the photo whose source is in the photo's source: it
+      // moves in the photo.
+      return (
+        <View sharedElement="photo" style={{ ...photo, alignItems: "center", justifyContent: "center" }}>
+          <View sharedElement="dot" style={{ width: 100, height: 100, backgroundColor: cyan }} />
         </View>
       );
     case "more":
