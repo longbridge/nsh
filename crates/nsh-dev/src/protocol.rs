@@ -293,6 +293,17 @@ pub struct TestEnvironment {
     /// and iOS and Android their devices whatever this says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idiom: Option<TestIdiom>,
+    /// The content size in points (`[width, height]`) that the test gave
+    /// `open()` when both `width` and `height` were set: on a desktop host,
+    /// the app's first `WindowKind::Normal` window opens at this size
+    /// instead of its `defaultSize` (unless it restores kept bounds),
+    /// matching headless runs. `None` when either side was omitted.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "float::option_f32x2"
+    )]
+    pub viewport: Option<[f32; 2]>,
 }
 
 /// The idiom a test starts its app in ([`TestEnvironment::idiom`]).
@@ -1347,6 +1358,12 @@ mod float {
         Option::<Float>::deserialize(d).map(|f| f.map(|f| f.0))
     }
 
+    pub(super) fn option_f32x2<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<[f32; 2]>, D::Error> {
+        Option::<[Float; 2]>::deserialize(d).map(|f| f.map(|f| f.map(|f| f.0 as f32)))
+    }
+
     pub(super) fn option_f32x4<'de, D: Deserializer<'de>>(
         d: D,
     ) -> Result<Option<[f32; 4]>, D::Error> {
@@ -1716,6 +1733,7 @@ mod tests {
                 environment: TestEnvironment {
                     safe_area: Some([47.5, 0.0, 34.25, 0.1]),
                     clock: Some(1_761_475_200_000.5),
+                    viewport: Some([1440.5, 900.25]),
                     ..TestEnvironment::default()
                 },
             },
@@ -1829,6 +1847,39 @@ mod tests {
         let odd =
             r#"{"type":"step","id":1,"step":{"step":"set_viewport","width":{"w":1},"height":2}}"#;
         assert!(serde_json::from_str::<ServerMessage>(odd).is_err());
+    }
+
+    #[test]
+    fn test_environment_viewport_is_optional_and_additive() {
+        let default_msg = ServerMessage::TestSetup {
+            storage: vec![],
+            trace: false,
+            environment: TestEnvironment::default(),
+        };
+        let encoded = serde_json::to_string(&default_msg).unwrap();
+        assert!(!encoded.contains("viewport"), "{encoded}");
+
+        // An older server omitting `viewport` decodes with `viewport: None`.
+        let legacy = r#"{"type":"test_setup","storage":[],"environment":{}}"#;
+        assert_eq!(
+            serde_json::from_str::<ServerMessage>(legacy).unwrap(),
+            default_msg
+        );
+
+        let sized = ServerMessage::TestSetup {
+            storage: vec![],
+            trace: false,
+            environment: TestEnvironment {
+                viewport: Some([900.0, 600.0]),
+                ..TestEnvironment::default()
+            },
+        };
+        let encoded = serde_json::to_string(&sized).unwrap();
+        assert!(encoded.contains(r#""viewport":[900.0,600.0]"#), "{encoded}");
+        assert_eq!(
+            serde_json::from_str::<ServerMessage>(&encoded).unwrap(),
+            sized
+        );
     }
 }
 

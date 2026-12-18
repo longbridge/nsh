@@ -1295,6 +1295,12 @@ impl Session {
         // Its sockets and WebSockets reach the host's network only so too.
         environment.live_network = live.then_some(true);
         environment.idiom = launch_idiom(launch.platform);
+        // A size the test gave (both sides) is the size of a desktop app's
+        // first `Normal` window, overriding `<Window defaultSize>` and
+        // `nsh.json`'s `window.defaultSize`, matching headless runs. With one
+        // or neither, nothing overrides it (a missing side would otherwise
+        // come from the phone-sized default viewport).
+        environment.viewport = launch.width.zip(launch.height).map(|(w, h)| [w.0, h.0]);
         let requests = RecordingNetwork::new(inner);
         let storage: Vec<(String, String)> = launch.storage.0.into_iter().collect();
         let size = match (launch.width, launch.height) {

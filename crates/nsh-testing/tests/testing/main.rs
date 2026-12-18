@@ -898,6 +898,85 @@ fn a_desktop_window_opens_at_the_size_the_test_gives() {
 }
 
 #[test]
+fn a_remote_host_gets_viewport_only_when_open_gives_both_sides() {
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    use nsh_core::geometry::{Points, Size};
+    use nsh_dev::protocol::TestStep;
+    use nsh_testing::{Host, HostOptions, HostTarget, Platform};
+
+    struct StubHost;
+
+    impl Host for StubHost {
+        fn step(&self, step: TestStep, _timeout: Duration) -> Result<serde_json::Value, String> {
+            Ok(match step {
+                TestStep::Texts => serde_json::json!([]),
+                _ => serde_json::Value::Null,
+            })
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("nsh-remote-viewport-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("nsh.json"), "{}").unwrap();
+    std::fs::write(dir.join("App.tsx"), "export {};\n").unwrap();
+    let file = dir.join("App.test.ts");
+    std::fs::write(
+        &file,
+        r#"import { open, test } from "nsh/test";
+
+test("passes viewport only when width and height are both given", async () => {
+  await open("./App.tsx", { platform: "windows", width: 900, height: 600 });
+  await open("./App.tsx", { platform: "windows" });
+  await open("./App.tsx", { platform: "windows", width: 900 });
+});
+"#,
+    )
+    .unwrap();
+
+    type SeenOpenSizes = Vec<(Option<Size<Points>>, Option<[f32; 2]>)>;
+    let seen: Arc<Mutex<SeenOpenSizes>> = Arc::default();
+    let recorded = seen.clone();
+    let mut target = HostTarget::default();
+    target.name = "windows".into();
+    target.platform = Platform::Windows;
+    target.sized = true;
+
+    let run = TestRun {
+        work_dir: dir.join(".nsh/test"),
+        host: Some(Arc::new(move |_entry: &Path, options: &HostOptions| {
+            recorded
+                .lock()
+                .unwrap()
+                .push((options.size, options.environment.viewport));
+            Ok(Box::new(StubHost) as Box<dyn Host>)
+        })),
+        target: Some(target),
+        ..test_run(None)
+    };
+    let results = run_file(&run, &file, &mut |_| {}).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(results.len(), 1, "{results:#?}");
+    assert_eq!(results[0].failure, None, "{results:#?}");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            (
+                Some(Size::new(Points(900.0), Points(600.0))),
+                Some([900.0, 600.0])
+            ),
+            (Some(Size::new(Points(390.0), Points(844.0))), None),
+            (Some(Size::new(Points(900.0), Points(844.0))), None),
+        ]
+    );
+}
+
+#[test]
 fn a_desktop_app_root_renders_in_the_implicit_first_window() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/app-root");
     let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
