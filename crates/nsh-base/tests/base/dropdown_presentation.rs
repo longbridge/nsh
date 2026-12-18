@@ -359,6 +359,27 @@ fn presentation_is_declared_for_the_dropdowns() {
 }
 
 #[test]
+fn on_position_is_declared_for_select_and_combobox_like_menu_and_popover() {
+    let declarations = nsh_core::element::declarations(&nsh_base::registry(), &[]);
+    let on_position_line = |component: &str| {
+        let start = declarations
+            .find(&format!("interface {component} "))
+            .unwrap_or_else(|| panic!("{component} declared"));
+        let body = &declarations[start..];
+        let body = &body[..body.find("\n}").expect("its end")];
+        body.lines()
+            .find(|line| line.trim_start().starts_with("onPosition?:"))
+            .unwrap_or_else(|| panic!("{component} missing onPosition:\n{body}"))
+            .trim()
+            .to_owned()
+    };
+    let menu = on_position_line("MenuProps");
+    assert_eq!(menu, on_position_line("PopoverProps"));
+    assert_eq!(on_position_line("SelectProps"), menu);
+    assert_eq!(on_position_line("ComboboxProps"), menu);
+}
+
+#[test]
 fn a_combobox_popup_closes_from_its_trigger_button_on_a_phone_too() {
     for (os, idiom, presentation) in [
         (Os::MacOs, Idiom::Desktop, MenuPresentation::Auto),

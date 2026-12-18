@@ -266,6 +266,7 @@ tap text:SelectTrigger
 expect Kiwi
 style parent:scroll:label:Kiwi opacity 0
 style parent:scroll:label:Kiwi backgroundColor #ff0000ff
+expect Side: select bottom 100 true
 wait 100
 nostyle parent:scroll:label:Kiwi opacity
 nostyle parent:scroll:label:Kiwi backgroundColor
@@ -281,11 +282,13 @@ covers [props] Select.popupStartingClass
 covers [props] Select.popupStartingStyle
 covers [props] Select.popupEndingClass
 covers [props] Select.popupEndingStyle
+covers [events] Select.onPosition
 # A combobox's list, the same.
 tap text:ComboTrigger
 expect Lime
 style parent:scroll:label:Lime opacity 0
 style parent:scroll:label:Lime backgroundColor #ff0000ff
+expect Side: combobox bottom 200 true
 wait 100
 nostyle parent:scroll:label:Lime opacity
 tap text:ComboTrigger
@@ -298,6 +301,7 @@ covers [props] Combobox.popupStartingClass
 covers [props] Combobox.popupStartingStyle
 covers [props] Combobox.popupEndingClass
 covers [props] Combobox.popupEndingStyle
+covers [events] Combobox.onPosition
 # A date picker's calendar, the same.
 tap text:DateTrigger
 expect Someday
