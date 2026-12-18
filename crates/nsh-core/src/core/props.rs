@@ -2511,12 +2511,30 @@ impl<M: TextEngine> Core<M> {
                     // `disabled:` classes, on any element.
                     self.set_disabled(key, d);
                 }
-                let node = &mut self.nodes[key as usize];
                 // The platforms make a web view with its website data store
-                // and the URL schemes it serves, from its first props.
-                if node.created
-                    && let Some(NativeProps::WebView(p)) = node.rare().control.as_deref()
-                {
+                // and the URL schemes it serves, from its first props: once
+                // they have, those cannot change. A view whose `Create` is
+                // still in this batch (a component's root, its host made
+                // before its view's props are applied: #6734) still takes
+                // them, in the props the platform makes it from.
+                let node = &self.nodes[key as usize];
+                let id = node.id;
+                let read_at_make = node.created
+                    && node.kind == Kind::WebView
+                    && matches!(
+                        prop,
+                        NativeProp::Incognito(_)
+                            | NativeProp::Zoomable(_)
+                            | NativeProp::UrlSchemes(_)
+                    );
+                // Sent: the platform made it in an earlier batch.
+                let sent = read_at_make
+                    && !self
+                        .mount
+                        .iter()
+                        .any(|m| matches!(m, MountItem::Create { id: n, .. } if *n == id));
+                let node = &mut self.nodes[key as usize];
+                if sent && let Some(NativeProps::WebView(p)) = node.rare().control.as_deref() {
                     let changed = match &prop {
                         NativeProp::Incognito(on) => Some(("`incognito` is", *on != p.incognito)),
                         NativeProp::Zoomable(on) => Some(("`zoomable` is", *on != p.zoomable)),
@@ -2544,6 +2562,24 @@ impl<M: TextEngine> Core<M> {
                 if let Some(control) = node.rare.as_deref_mut().and_then(|r| r.control.as_mut()) {
                     apply_native(control, prop);
                     flags |= dirty::NATIVE;
+                    // Props already queued for the view in this batch are the
+                    // first it is made from: they take these too (only these:
+                    // their URLs were checked as they were queued; in place,
+                    // as `Core::drop_retagged` counts the items by position).
+                    if read_at_make && let NativeProps::WebView(now) = &**control {
+                        for item in &mut self.mount {
+                            if let MountItem::NativeProps {
+                                id: n,
+                                props: NativeProps::WebView(queued),
+                            } = item
+                                && *n == id
+                            {
+                                queued.incognito = now.incognito;
+                                queued.zoomable = now.zoomable;
+                                queued.url_schemes = now.url_schemes.clone();
+                            }
+                        }
+                    }
                 }
             }
             Prop::Value(value) => {

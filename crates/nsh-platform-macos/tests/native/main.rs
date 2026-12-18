@@ -201,6 +201,8 @@ mod web_file_input;
 #[cfg(target_os = "macos")]
 mod web_load_wait;
 #[cfg(target_os = "macos")]
+mod web_url_scheme_component;
+#[cfg(target_os = "macos")]
 mod window_alert;
 #[cfg(target_os = "macos")]
 mod window_backdrop;
@@ -428,6 +430,8 @@ fn main() {
                 download_redirect::run();
             } else if std::env::var_os("NSH_WEB_LOAD_WAIT_CHECK_ONLY").is_some() {
                 web_load_wait::run();
+            } else if std::env::var_os("NSH_WEB_URL_SCHEME_COMPONENT_CHECK_ONLY").is_some() {
+                web_url_scheme_component::run();
             } else if std::env::var_os("NSH_WEB_BACKGROUND_CHECK_ONLY").is_some() {
                 web_background::run();
             } else if std::env::var_os("NSH_INPUT_LAYER_SCROLL_CHECK_ONLY").is_some() {
@@ -583,6 +587,7 @@ fn main() {
                 scroll_indicator_layout::run();
                 download_redirect::run();
                 web_load_wait::run();
+                web_url_scheme_component::run();
                 web_background::run();
                 mount::run();
                 multi_view::run();
