@@ -5691,15 +5691,18 @@ mod tests {
         let latin = format_at(0);
         let typed = format_at(1);
         assert_ne!(typed, latin, "typed Chinese leaves the Latin run's font");
-        // A paste, as `paste_content` makes it: the insertion, then the
-        // edit processed (which gives characters the field's font lacks
-        // their fallback face).
+        // A paste of the same character, as `paste_content` makes it: the
+        // insertion, then the edit processed (which gives characters the
+        // field's font lacks their fallback face). The same character: each
+        // one falls back on its own, as Text draws it, so another Han
+        // character may get another face (on an en-US system, 诊 falls back
+        // to Microsoft JhengHei UI and 信 to Yu Gothic UI).
         input.send(EM_SETSEL, 3, 3);
-        replace_selection(&input, "信");
+        replace_selection(&input, "诊");
         process(&surface, &view, &input);
         let pasted = format_at(3);
         eprintln!("#5631 latin={latin:?} typed={typed:?} pasted={pasted:?}");
-        assert_eq!(input.text(), "a诊断信");
+        assert_eq!(input.text(), "a诊断诊");
         assert_eq!(
             typed.1, pasted.1,
             "typed Chinese has the pasted text's face"
