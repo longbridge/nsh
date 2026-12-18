@@ -724,9 +724,10 @@ pub(crate) fn start_transition(
         // The mask hides the children now, and the run's first frame comes
         // back from the GPU a few display frames later: until then its
         // layer shows `from`, so no frame shows neither (#6654). A run that
-        // starts over a running one shows that one's frame already.
+        // starts over a running one shows that one's frame already; a run
+        // already over at `now` never masks, so it shows nothing.
         if let Some(from) = from
-            && shader.view.has_transition()
+            && shader.view.is_transitioning(now)
             && !shader.masked
         {
             place_over(&shader.layer, size, overflow.0);
