@@ -9,7 +9,7 @@ use oxc::{
         AstKind,
         ast::{
             BinaryOperator, BindingPattern, Expression, JSXAttributeItem, JSXAttributeName,
-            JSXAttributeValue, JSXElementName, JSXOpeningElement, ObjectPropertyKind, Program,
+            JSXAttributeValue, JSXElementName, JSXOpeningElement, Program,
         },
     },
     semantic::{Semantic, SemanticBuilder},
@@ -18,7 +18,7 @@ use oxc::{
 
 use crate::jsx::{Compiled, imported_primitives};
 
-/// An invalid static shader found by [`crate::check_jsx`].
+/// An invalid static shader found by [`crate::internal::check_jsx`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct InvalidShaderAt {
@@ -93,53 +93,19 @@ pub(crate) fn check(
             Some(JSXAttributeValue::StringLiteral(s)) => validate(s.span.start, &s.value),
             Some(JSXAttributeValue::ExpressionContainer(c)) => {
                 if let Some(expr) = c.expression.as_expression() {
-                    sources(&semantic, expr, |e| {
-                        let at = e.span().start;
-                        if seen.insert(at)
-                            && let Some(wgsl) = shader_string(&semantic, e)
-                        {
-                            validate(at, &wgsl);
-                        }
-                    });
+                    let expr = initializer(&semantic, expr)
+                        .unwrap_or(expr)
+                        .get_inner_expression();
+                    let at = expr.span().start;
+                    if seen.insert(at)
+                        && let Some(wgsl) = shader_string(&semantic, expr)
+                    {
+                        validate(at, &wgsl);
+                    }
                 }
             }
             _ => {}
         }
-    }
-}
-
-/// For `source={effects[key]}`, the key need not select every property.
-/// Check only entries explicitly marked as complete WGSL programs.
-fn sources<'a>(
-    semantic: &Semantic<'a>,
-    expr: &'a Expression<'a>,
-    mut visit: impl FnMut(&Expression<'_>),
-) {
-    let expr = initializer(semantic, expr)
-        .unwrap_or(expr)
-        .get_inner_expression();
-    if let Expression::ComputedMemberExpression(member) = expr
-        && let Some(Expression::TSAsExpression(table)) = initializer(semantic, &member.object)
-        && table.type_annotation.is_const_type_reference()
-        && let Expression::ObjectExpression(obj) = table.expression.without_parentheses()
-    {
-        for property in &obj.properties {
-            if let ObjectPropertyKind::ObjectProperty(p) = property
-                && !p.computed
-                && !p.method
-                && !p.shorthand
-                && semantic
-                    .comments_range(p.key.span().end..p.value.span().start)
-                    .any(|c| {
-                        c.is_block()
-                            && c.content_span().source_text(semantic.source_text()).trim() == "wgsl"
-                    })
-            {
-                visit(&p.value);
-            }
-        }
-    } else {
-        visit(expr);
     }
 }
 

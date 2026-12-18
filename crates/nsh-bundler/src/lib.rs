@@ -38,9 +38,7 @@ mod types;
 #[cfg(feature = "bundle")]
 pub use bundle::*;
 #[cfg(feature = "bundle")]
-pub use classes::{
-    JsxDiagnostics, UnknownClassAt, check_jsx, unknown_class_warnings, unknown_classes,
-};
+pub use classes::{UnknownClassAt, unknown_class_warnings, unknown_classes};
 #[cfg(feature = "bundle")]
 pub use link::rewrite_imports;
 #[cfg(feature = "bundle")]
@@ -48,7 +46,14 @@ pub use minify::minify_module;
 #[cfg(feature = "bundle")]
 pub use natives::{Imported, NativeUse};
 #[cfg(feature = "bundle")]
-pub use shaders::InvalidShaderAt;
+#[doc(hidden)]
+pub mod internal {
+    //! Source diagnostics shared with nsh-cli only.
+    pub use crate::{
+        classes::{JsxDiagnostics, check_jsx},
+        shaders::InvalidShaderAt,
+    };
+}
 #[cfg(feature = "bundle")]
 pub use types::{
     TSCONFIG, TSCONFIG_BASE, tokens_declaration, translation_warnings, translations_declaration,

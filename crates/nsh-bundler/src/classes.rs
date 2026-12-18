@@ -80,7 +80,7 @@ pub struct JsxDiagnostics {
     /// Classes absent from the app's theme and Tailwind.
     pub unknown_classes: Vec<UnknownClassAt>,
     /// WGSL sources rejected by the shader compiler.
-    pub invalid_shaders: Vec<crate::InvalidShaderAt>,
+    pub invalid_shaders: Vec<crate::shaders::InvalidShaderAt>,
 }
 
 /// Checks the same files and theme as [`unknown_classes`]. Pass the core's

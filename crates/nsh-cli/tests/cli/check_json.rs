@@ -157,22 +157,16 @@ fn check_validates_static_shader_sources_with_the_runtime_compiler() {
         "check-shaders",
         r#"import { Shader as Fx, ShaderEffect } from "nsh";
 import { Shader } from "./other";
-const HEAD = /* wgsl */ `fn shade(uv: vec2f) -> vec4f {`;
+const HEAD = `fn shade(uv: vec2f) -> vec4f {`;
 const TAIL = "return vec4f(uv, 0., 1.); }";
-const BAD = /* wgsl */ `${HEAD}\nreturn mystery; }` as const;
-const LIGHTS = {
-  good: /* wgsl */ `${HEAD}${TAIL}`,
-  bad: /* wgsl */ `${HEAD}return missing; }`,
-  label: "metadata",
-  dynamic: /* wgsl */ `${HEAD}${body()}`,
-} as const;
+const BAD = `${HEAD}\nreturn mystery; }` as const;
+const LIGHTS = { bad: "invalid" } as const;
 const LOOP = LOOP;
 let mutable = "not WGSL";
 const ui = <>
   <Fx source={HEAD + TAIL} />
   <Fx source={BAD} />
   <Fx source={BAD} />
-  <Fx source={LIGHTS[props.effect]} />
   <Fx source={LIGHTS[props.effect]} />
   <ShaderEffect source="invalid" />
   <Fx source={`partial ${body()}`} />
@@ -200,8 +194,8 @@ function parameter(BAD) { return <Fx source={BAD} />; }
         .iter()
         .filter(|d| d["code"] == "nsh-invalid-shader")
         .collect();
-    assert_eq!(shaders.len(), 3, "{report}");
-    for (shader, line) in shaders.iter().zip([5, 8, 20]) {
+    assert_eq!(shaders.len(), 2, "{report}");
+    for (shader, line) in shaders.iter().zip([5, 14]) {
         assert_eq!(shader["severity"], "warning");
         assert_eq!(shader["file"], "App.tsx");
         assert_eq!(shader["line"], line);

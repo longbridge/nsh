@@ -342,9 +342,7 @@ A shader takes the props of a [view](./view.md) plus:
 Run [`nsh check`](../docs/cli.md#nsh-check) to catch WGSL compilation errors before launching the app. It checks the
 `source` of `Shader`, `ShaderEffect`, `ShaderTransition`, `ScreenEffect` and `ScreenTransition` imported from `nsh`.
 It reads literal strings, `const` strings in the same file, and strings built from them by concatenation or template
-interpolation. When `source={effects[key]}` selects a shader from an `as const` object in the same file, mark each
-complete program to check with `/* wgsl */`, as in `{ glow: /* wgsl */ GLOW } as const`. Sources that depend on
-runtime values are checked when set.
+interpolation.
 
 NSH checks every shader when its source is set, before it reaches the GPU. A shader that does not compile logs a
 warning with the line and column in its source and what is wrong, for example:

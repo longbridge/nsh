@@ -298,7 +298,7 @@ pub(crate) fn warn_jsx(entry: &Path) {
         Some(d) if !d.as_os_str().is_empty() => d,
         _ => Path::new("."),
     };
-    match nsh_bundler::check_jsx(&app, root, Some(nsh_core::shader::Shader::compile)) {
+    match nsh_bundler::internal::check_jsx(&app, root, Some(nsh_core::shader::Shader::compile)) {
         Ok(found) => {
             for u in found.unknown_classes {
                 let text = format!(
