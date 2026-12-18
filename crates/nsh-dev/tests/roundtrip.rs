@@ -543,6 +543,56 @@ fn a_test_session_asks_its_host_for_steps_and_hears_their_outcomes() {
     );
 }
 
+#[test]
+fn a_step_taken_after_a_build_is_published_reaches_the_host_after_it() {
+    use nsh_dev::protocol::{StepOutcome, TestStep};
+
+    let server = DevServer::start("127.0.0.1:0".parse().unwrap(), "bc-1", None, |_| {}).unwrap();
+    server.test_session();
+    let url = format!("ws://{}{WS_PATH}", server.local_addr());
+    let client = std::sync::Arc::new(std::sync::OnceLock::<DevClient>::new());
+    let answering = client.clone();
+    // The host answers each step with the build it got last.
+    let mut latest = 0;
+    let started =
+        DevClient::start(
+            url,
+            stepping_host("tester", "bc-1", false),
+            move |event| match event {
+                DevEvent::Bundle { version, .. } => latest = version,
+                DevEvent::Step { id, .. } => answering.get().expect("client").step_done(
+                    id,
+                    StepOutcome::Done {
+                        value: serde_json::json!(latest),
+                    },
+                ),
+                _ => {}
+            },
+        )
+        .unwrap();
+    let _ = client.set(started);
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while !server.has_tester() {
+        assert!(std::time::Instant::now() < deadline, "the host never came");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for build in 1..=50 {
+        server.publish(
+            Vec::new(),
+            format!("source v{build}"),
+            None,
+            AppInfo::default(),
+            None,
+            Vec::new(),
+        );
+        assert_eq!(
+            server.step(TestStep::Texts, TIMEOUT),
+            Ok(serde_json::json!(build)),
+            "the step of build {build}"
+        );
+    }
+}
+
 /// A host on `server` that takes steps `nsh test --attach` sends, answering
 /// `texts` with its name, once it heard it may ([`DevEvent::Attachable`]).
 fn attached_host(

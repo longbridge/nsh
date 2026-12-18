@@ -339,6 +339,9 @@ struct State {
     batches: u64,
     /// When the last one was.
     last: Option<Instant>,
+    /// `batches` when the running app's engine was set up: those before
+    /// are an app it replaced (a build loaded since).
+    started_at: u64,
     /// What the app threw since the last step looked: the latest
     /// [`KEPT_ERRORS`], as a development session's app may run long
     /// without a step looking.
@@ -489,6 +492,7 @@ impl Model {
             if state.batches > 0 {
                 state.screen = state.screen.restarted();
             }
+            state.started_at = state.batches;
         }
         let mut setup = self.setup.lock().unwrap_or_else(|e| e.into_inner());
         let Some(setup) = &mut *setup else { return };
@@ -868,6 +872,10 @@ pub struct Activity {
     pub batches: u64,
     /// How long ago the last one was (`None`: none yet).
     pub since_last: Option<Duration>,
+    /// The batches applied before the running app's engine was set up:
+    /// those of an app it replaced. A scene asked through the host
+    /// ([`RemoteScene`]: the web) does not know them and gives 0.
+    pub batches_before_app: u64,
 }
 
 /// Waits until `engine` ran what was sent to it before this call (an
@@ -1110,6 +1118,7 @@ impl Scene for Model {
         Ok(Activity {
             batches: state.batches,
             since_last: state.last.map(|t| t.elapsed()),
+            batches_before_app: state.started_at,
         })
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -1582,6 +1591,7 @@ impl Scene for RemoteScene {
                 Duration::try_from_secs_f64(ms.max(0.0) / 1000.0)
                     .unwrap_or(crate::duration::LONGEST_WAIT)
             }),
+            batches_before_app: 0,
         })
     }
     fn take_errors(&self) -> Result<Vec<String>, String> {
@@ -2805,11 +2815,14 @@ impl Agent {
         }
     }
 
-    /// Waits for the first render, `timeout` at most, then until the app
-    /// is quiet.
+    /// Waits for the first render of the app the last build loaded (not
+    /// the one it replaced), `timeout` at most, then until the app is quiet.
     fn ready(&self, timeout: Duration) -> Result<(), String> {
-        self.scene.wait_for_batch(0, timeout);
-        let rendered = self.scene.activity()?.batches > 0;
+        // The app the last build loaded: not the one it replaced, whose
+        // batches came before.
+        let before = self.scene.activity()?.batches_before_app;
+        self.scene.wait_for_batch(before, timeout);
+        let rendered = self.scene.activity()?.batches > before;
         self.check()?;
         if !rendered {
             return Err(crate::failure::rendered_nothing(timeout));
@@ -4970,6 +4983,42 @@ mod tests {
     }
 
     #[test]
+    fn ready_waits_for_the_app_a_new_build_loads() {
+        let model = Arc::new(Model::default());
+        let start = |model: &Arc<Model>| {
+            let mut config = EngineConfig::new(crate::windowed_root::<Tally>());
+            model.set_up_engine(&mut config);
+            let (engine, batches) = crate::start(config).unwrap();
+            let feeding = model.clone();
+            std::thread::spawn(move || {
+                while let Ok(batch) = batches.recv() {
+                    feeding.apply(&batch);
+                }
+            });
+            engine
+        };
+        let agent = Agent::new(
+            model.clone(),
+            Box::new(SystemDrawn(Arc::new(Mutex::new(Vec::new())))),
+        );
+        let ok = StepOutcome::Done {
+            value: serde_json::Value::Null,
+        };
+        let first = start(&model);
+        assert_eq!(agent.take(TestStep::Ready { timeout_ms: 5000 }), ok);
+        drop(first);
+        // A build loaded: its engine is set up, and has drawn nothing yet.
+        let mut config = EngineConfig::new(crate::windowed_root::<Tally>());
+        model.set_up_engine(&mut config);
+        assert!(matches!(
+            agent.take(TestStep::Ready { timeout_ms: 200 }),
+            StepOutcome::Failed { .. }
+        ));
+        let _second = start(&model);
+        assert_eq!(agent.take(TestStep::Ready { timeout_ms: 5000 }), ok);
+    }
+
+    #[test]
     fn the_agent_presses_and_chooses_from_what_the_platform_draws() {
         let (engine, batches) =
             crate::start(EngineConfig::new(crate::windowed_root::<Tally>())).unwrap();
@@ -5655,6 +5704,7 @@ mod tests {
         let quiet = Activity {
             batches: 5,
             since_last: Some(QUIET),
+            batches_before_app: 0,
         };
         assert!(is_still(Some(5), quiet, false));
 
@@ -5667,6 +5717,7 @@ mod tests {
             Activity {
                 batches: 6,
                 since_last: Some(QUIET),
+                batches_before_app: 0,
             },
             false,
         ));
@@ -5677,6 +5728,7 @@ mod tests {
             Activity {
                 batches: 5,
                 since_last: Some(QUIET.saturating_sub(Duration::from_millis(1))),
+                batches_before_app: 0,
             },
             false,
         ));
@@ -5685,6 +5737,7 @@ mod tests {
             Activity {
                 batches: 5,
                 since_last: None,
+                batches_before_app: 0,
             },
             false,
         ));
