@@ -1202,7 +1202,7 @@ program that describes them, builds the hosts and runners with them, and does ev
   NSH tries to start a new generated workspace with a copy of the app's `Cargo.lock`. Cargo can reuse compatible
   versions and resolve additional host dependencies. Later changes to the app lock do not replace the generated lock.
   Every crate those workspaces depend on
-  is published by `release-crate.yml`, the hosts and runners included; the binaries are named after the app
+  is published to crates.io by the release (publisher `nsh.yml`), the hosts and runners included; the binaries are named after the app
   (`nsh-app-<package>-describe`; with several crates the first one's package and the first 8 hex digits of the SHA-256
   of all their packages, sorted, `nsh-app-charts-ef5aa537-test`, so the names stay short for Windows' 260-character
   paths), and so are the libraries (the web runtime's, the Android `cdylib`s: `libnsh_app_charts_android.so`,
