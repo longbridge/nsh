@@ -209,8 +209,8 @@ below, noted as leaving without leaving, and on the pop that source with the lea
 and one `sharedScope`: the nearest one around the view, or for a zoom, the page's. The backends only fade the page.
 The pages hear `onTransitionStart` / `onTransitionEnd` / `onGestureCancel` (payload `navigation::transition_payload`)
 from the backend that runs the motion: `Nav::start` / `end` on the desktops, `moveScreens` on the web, `StackBox` on
-Android, the navigation delegate's `willShow` and its coordinator on iOS; a change at once sends start and end
-together.
+Android, the navigation delegate's `willShow`, `didShow` and its coordinator on iOS; a change at once sends start and
+end together.
 
 ## Shared moves and their content
 
