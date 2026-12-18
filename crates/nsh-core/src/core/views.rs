@@ -827,12 +827,18 @@ impl<M: TextEngine> Core<M> {
                     RegionElement::Kept(key) => NewChild::Kept(key),
                 })
                 .collect();
-            // A `when` flipping, while some view shows with a shared
-            // element key (none of the old ones can otherwise).
+            // A `when` flipping, while a shared element's move can have
+            // an end: some view shows with a key, or one was taken out in
+            // this commit. The old end may already be gone when the flip
+            // is matched (a card in another region released first, as a
+            // list's card opens as a detail); its new end, made anew, still
+            // pairs with it, so it must take over no other view either.
+            // Otherwise no old view carries a key and a new keyed one has
+            // nothing to move from: they all match as before.
             let flip = branch.is_some()
                 && state.branch.is_some()
                 && branch != state.branch
-                && !self.shared.views.is_empty();
+                && self.has_shared_ends();
             let flipping = std::mem::replace(&mut self.components.flipping, flip);
             let matched = if stay == 0 {
                 self.match_children(parent, children, new, host, &mut inst)

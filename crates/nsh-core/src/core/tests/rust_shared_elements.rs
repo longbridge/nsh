@@ -796,6 +796,175 @@ fn a_shared_element_with_a_bound_key_a_when_flips_to_takes_over_no_view() {
     assert_a_new_shared_element_is_made_anew::<FlippingBoundPhotoOutOfItsView>();
 }
 
+/// A list's card opening as a detail elsewhere, in a row of two 50-wide
+/// cells: a 20×20 card keyed `card` with `sharedBounds` in a `when` of its
+/// own in one cell, and in the other a `when` flipping from the body alone
+/// to a 40×40 card before the body; the detail's cell first when
+/// `detail_first`. A press flips both.
+fn card_and_detail(detail_first: bool) -> AnyElement {
+    let open = signal(false);
+    let card = |size: f32| {
+        view()
+            .w(px(size))
+            .h(px(size))
+            .shared_bounds(Some("card".into()))
+            .into_element()
+    };
+    let list = view()
+        .w(px(50.0))
+        .child(when(move || !open.get(), move || vec![card(20.0)]));
+    let detail = view()
+        .w(px(50.0))
+        .child(when(open, move || vec![card(40.0), body()]).otherwise(|| vec![body()]));
+    let row = view()
+        .flex_row()
+        .h(px(100.0))
+        .on_press(move |_: &()| open.update(|o| *o = !*o));
+    if detail_first {
+        row.child(detail).child(list)
+    } else {
+        row.child(list).child(detail)
+    }
+    .into_element()
+}
+
+/// [`card_and_detail`], the list's cell first: its card is
+/// released before the detail's flip is matched.
+#[component]
+fn CardOpeningBeforeTheBody() -> impl IntoElement {
+    card_and_detail(false)
+}
+
+/// [`card_and_detail`], the detail's cell first: its flip is
+/// matched while the list's card still shows.
+#[component]
+fn CardOpeningBeforeTheBodyOfAnEarlierCell() -> impl IntoElement {
+    card_and_detail(true)
+}
+
+/// The card opens from the list's cell into the detail's (cell `detail`)
+/// before the body: the body keeps its node and what is in it, and the
+/// card is made anew, moving from where the list's card showed (`from`,
+/// in the detail's cell).
+fn assert_the_card_opens_before_the_body<C: Component>(detail: usize, from: Bounds<Points>)
+where
+    C::Props: Default,
+{
+    let (mut c, host, cells) = mount::<C>();
+    let [old_card] = children(&c, cells[1 - detail])[..] else {
+        panic!("the list's card");
+    };
+    let [old_body] = children(&c, cells[detail])[..] else {
+        panic!("the body");
+    };
+    let inner = children(&c, old_body)[0];
+    c.component_event(host, EventKind::Press, &EventPayload::None);
+    let batch = c.commit().unwrap();
+    let [new_card, new_body] = children(&c, cells[detail])[..] else {
+        panic!("the card and the body");
+    };
+    assert_eq!(new_body, old_body);
+    assert_eq!(children(&c, new_body), vec![inner]);
+    assert_ne!(new_card, old_body);
+    assert_ne!(new_card, old_card);
+    assert_eq!(
+        frames_of(&batch, new_card),
+        vec![(from, None), (rect(0.0, 0.0, 40.0, 40.0), MOVE)]
+    );
+}
+
+/// The list's card is gone when the flip is matched (no view shows with a
+/// key then): the new card, pairing with it, still takes over no view.
+#[test]
+fn a_view_with_no_key_keeps_its_node_as_a_card_released_first_opens_before_it() {
+    assert_the_card_opens_before_the_body::<CardOpeningBeforeTheBody>(
+        1,
+        rect(-50.0, 0.0, 20.0, 20.0),
+    );
+}
+
+#[test]
+fn a_view_with_no_key_keeps_its_node_as_a_card_released_after_opens_before_it() {
+    assert_the_card_opens_before_the_body::<CardOpeningBeforeTheBodyOfAnEarlierCell>(
+        0,
+        rect(50.0, 0.0, 20.0, 20.0),
+    );
+}
+
+/// Views keyed `a` by [`Element::key`]: one keyed `photo` with
+/// `sharedElement`, then one with no shared element key, opening as a
+/// view keyed `a` alone; `filler` more keyed views follow in both
+/// branches (more than 16 views are looked up by an index).
+fn views_keyed_a(filler: usize) -> AnyElement {
+    let open = signal(false);
+    let fill =
+        move || (0..filler).map(|i| view().key(format!("fill-{i}")).h(px(1.0)).into_element());
+    view()
+        .h(px(100.0))
+        .on_press(move |_: &()| open.update(|o| *o = !*o))
+        .child(
+            when(open, move || {
+                std::iter::once(view().key("a").w(px(40.0)).h(px(40.0)).into_element())
+                    .chain(fill())
+                    .collect::<Vec<_>>()
+            })
+            .otherwise(move || {
+                [
+                    view()
+                        .key("a")
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .shared_element(Some("photo".into()))
+                        .into_element(),
+                    view().key("a").w(px(10.0)).h(px(10.0)).into_element(),
+                ]
+                .into_iter()
+                .chain(fill())
+                .collect::<Vec<_>>()
+            }),
+        )
+        .into_element()
+}
+
+#[component]
+fn PhotoKeyedABeforeAViewKeyedA() -> impl IntoElement {
+    views_keyed_a(0)
+}
+
+#[component]
+fn PhotoKeyedABeforeAViewKeyedAAndMore() -> impl IntoElement {
+    views_keyed_a(20)
+}
+
+/// The lookup by key passes over the old view with a shared element key:
+/// the new view keyed `a` takes the next one's node, the views after it
+/// keep theirs, and the old photo goes (nothing pairs with it).
+fn assert_a_lookup_by_key_passes_over_a_shared_element<C: Component>()
+where
+    C::Props: Default,
+{
+    let (mut c, host, shown) = mount::<C>();
+    let [old_photo, old_view, ref fill @ ..] = shown[..] else {
+        panic!("the photo and the view");
+    };
+    c.component_event(host, EventKind::Press, &EventPayload::None);
+    let batch = c.commit().unwrap();
+    let now = children(&c, host);
+    assert_eq!(now[0], old_view);
+    assert_eq!(&now[1..], fill);
+    assert!(deleted(&batch, old_photo));
+}
+
+#[test]
+fn a_view_found_by_its_key_across_a_flip_is_no_shared_element() {
+    assert_a_lookup_by_key_passes_over_a_shared_element::<PhotoKeyedABeforeAViewKeyedA>();
+}
+
+#[test]
+fn a_view_found_by_its_key_in_an_index_across_a_flip_is_no_shared_element() {
+    assert_a_lookup_by_key_passes_over_a_shared_element::<PhotoKeyedABeforeAViewKeyedAAndMore>();
+}
+
 thread_local! {
     /// [`ReleasedRows`]: 0, no view carries a key; 1, a view beside the
     /// rows does; 2, each row does.

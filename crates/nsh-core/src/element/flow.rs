@@ -344,8 +344,13 @@ impl If {
 /// in either branch, is left out of the matching: the old one leaves and
 /// the new one is made anew, taking no other view's node, so the two move
 /// as one shared element, as TSX's branches, always made anew, do; the
-/// views without a key match past it. A component in a branch is always
-/// made anew.
+/// views without a key match past it. That holds at any depth, inside a
+/// view without a key that both branches keep too, so such a view's own
+/// state (a scroll position, the text being typed) is not kept. It holds
+/// while some view shows with a shared element key or one leaves in the
+/// same update; with none, a new view with a key has nothing to move from
+/// and is matched as one without. A component in a branch is always made
+/// anew.
 ///
 /// GPUI has no counterpart: its views render again on every change, so a
 /// branch there is decided in each render, with `FluentBuilder::when` /
