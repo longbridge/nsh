@@ -8089,6 +8089,37 @@ mod tests {
         );
     }
 
+    /// A `tooltip` that is no element shows nothing. Text, given as it is
+    /// or by a function, and numbers also warn: the type lets them through.
+    /// The falsy values `cond && <Tooltip>…</Tooltip>` gives while `cond`
+    /// is falsy stay quiet.
+    #[test]
+    fn a_tooltip_that_is_no_element_shows_nothing_and_text_warns() {
+        const WARNING: &str = "`tooltip` takes an element: text goes in a `Tooltip` of `nsh/base`";
+        for (value, warns) in [
+            (r#""Save""#, true),
+            (r#"() => "Save""#, true),
+            ("42", true),
+            ("false", false),
+            (r#""""#, false),
+            ("0", false),
+            ("null", false),
+            ("undefined", false),
+        ] {
+            let host = Host::new().unwrap();
+            host.eval_source(&format!(
+                r#"
+                import {{ element, prop }} from "nsh:rt";
+                prop(element("view"), "tooltip", {value});
+                "#
+            ))
+            .unwrap();
+            let set = tooltips(&host);
+            assert!(set.iter().all(|t| t == "None"), "{value}: {set:?}");
+            assert_eq!(host.warned(WARNING), warns, "{value}");
+        }
+    }
+
     /// The tooltips the ops since the last call set.
     fn tooltips(host: &Host) -> Vec<String> {
         let mut ops = Vec::new();
