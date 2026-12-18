@@ -2690,6 +2690,474 @@ fn a_scroll_view_keeps_what_it_shows_through_a_resize() {
     assert_eq!(scrolled(&batch), 0.0);
 }
 
+/// Newly inserted text above the viewport (within `OVERSCAN`) is held back for
+/// Round 1 and realized at the end of the same commit. When its real baseline
+/// or wrapped height disagrees with Round 1's estimate, Round 2 must not
+/// anchor against Round 1's transient frame or emit a spurious `ScrollBy`.
+#[test]
+fn inserting_culled_text_in_overscan_above_viewport_does_not_scroll() {
+    /// Engine whose `"x"` sample has a smaller baseline than actual multi-char
+    /// text (modeling CJK/fallback glyphs whose real baseline differs from the
+    /// cached single-character sample).
+    struct FallbackBaselineEngine;
+
+    impl TextEngine for FallbackBaselineEngine {
+        type Prepared = AttributedText;
+        fn prepare(&self, text: &AttributedText) -> Self::Prepared {
+            text.clone()
+        }
+        fn measure(&self, prepared: &Self::Prepared, _max_width: Option<Points>) -> Size<Points> {
+            let size = prepared.spans.first().map_or(14.0, |s| s.style.font_size.0);
+            Size::new(
+                Points(prepared.text.len() as f32 * size * 0.6),
+                Points(size * 1.25),
+            )
+        }
+        fn first_baseline(&self, prepared: &Self::Prepared, _width: Points) -> Option<Points> {
+            let size = prepared.spans.first().map_or(14.0, |s| s.style.font_size.0);
+            if prepared.text == "x" {
+                Some(Points(size * 0.7))
+            } else {
+                Some(Points(size * 1.0))
+            }
+        }
+        fn layout(&self, _: &Self::Prepared, _: Size<Points>) -> TextLayout {
+            TextLayout(Arc::new(()))
+        }
+        fn lines(&self, _: &TextLayout) -> Vec<crate::TextLine> {
+            Vec::new()
+        }
+    }
+
+    let scrolled = |batch: &MountBatch| -> f32 {
+        batch
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                MountItem::ScrollBy { id: 2, dy, .. } => Some(dy.0),
+                _ => None,
+            })
+            .sum()
+    };
+
+    // Part 1: recreating a Text inside an `items-baseline` row above the
+    // viewport (in OVERSCAN) when real baseline differs from the `"x"` sample.
+    let mut c = Core::new(FallbackBaselineEngine, size_pt(320.0, 200.0));
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Scroll,
+            },
+            style_op(2, &[("height", StyleValue::Number(200.0))]),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            class_op(3, "flex-row items-baseline"),
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::Text,
+            },
+            class_op(4, "text-[16px]"),
+            Op::CreateText {
+                id: 5,
+                text: "Heading".into(),
+            },
+            Op::Insert {
+                parent: 4,
+                child: 5,
+                before: None,
+            },
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+            Op::Create {
+                id: 6,
+                tag: Tag::View,
+            },
+            style_op(6, &[("height", StyleValue::Number(140.0))]),
+            Op::Insert {
+                parent: 2,
+                child: 6,
+                before: None,
+            },
+            Op::Create {
+                id: 7,
+                tag: Tag::View,
+            },
+            style_op(7, &[("height", StyleValue::Number(400.0))]),
+            Op::Insert {
+                parent: 2,
+                child: 7,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+    // Scroll past row 3 (row 3 is at y=0, within OVERSCAN = 200pt above offset 150).
+    c.set_scroll_offset(2, point(Points::ZERO, Points(150.0)), 0);
+    c.commit();
+
+    // Repeatedly replace a newly inserted Text inside row 3.
+    for step in 0..3u32 {
+        let tid = 20 + step * 2;
+        let mut ops = Vec::new();
+        if step > 0 {
+            ops.push(Op::Remove {
+                parent: 3,
+                child: tid - 2,
+            });
+        }
+        ops.extend([
+            Op::Create {
+                id: tid,
+                tag: Tag::Text,
+            },
+            class_op(tid, "text-[12px]"),
+            Op::CreateText {
+                id: tid + 1,
+                text: "Detail".into(),
+            },
+            Op::Insert {
+                parent: tid,
+                child: tid + 1,
+                before: None,
+            },
+            Op::Insert {
+                parent: 3,
+                child: tid,
+                before: None,
+            },
+        ]);
+        apply(&mut c, ops);
+        let batch = c.commit().unwrap();
+        assert_eq!(
+            scrolled(&batch),
+            0.0,
+            "step {step} must not emit spurious ScrollBy"
+        );
+    }
+
+    // Part 2: inserting a wrapping Text in OVERSCAN above the viewport whose
+    // real wrapped height differs from `estimate_text` matches culling off.
+    let run_wrap = |culling: bool| -> f32 {
+        let mut c = Core::new(
+            WordsEngine {
+                greedy: true,
+                ..WordsEngine::default()
+            },
+            size_pt(120.0, 200.0),
+        );
+        c.set_content_culling(culling);
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::Scroll,
+                },
+                style_op(2, &[("height", StyleValue::Number(200.0))]),
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                Op::Create {
+                    id: 3,
+                    tag: Tag::View,
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: 3,
+                    before: None,
+                },
+                Op::Create {
+                    id: 4,
+                    tag: Tag::View,
+                },
+                style_op(4, &[("height", StyleValue::Number(140.0))]),
+                Op::Insert {
+                    parent: 2,
+                    child: 4,
+                    before: None,
+                },
+                Op::Create {
+                    id: 5,
+                    tag: Tag::View,
+                },
+                style_op(5, &[("height", StyleValue::Number(400.0))]),
+                Op::Insert {
+                    parent: 2,
+                    child: 5,
+                    before: None,
+                },
+            ],
+        );
+        c.commit().unwrap();
+        c.set_scroll_offset(2, point(Points::ZERO, Points(150.0)), 0);
+        c.commit();
+
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 10,
+                    tag: Tag::Text,
+                },
+                Op::CreateText {
+                    id: 11,
+                    text: "aaaaaaaa bbbbbbbb cccccccc dddddddd eeeeeeee ffffffff".into(),
+                },
+                Op::Insert {
+                    parent: 10,
+                    child: 11,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: 3,
+                    child: 10,
+                    before: None,
+                },
+            ],
+        );
+        let batch = c.commit().unwrap();
+        scrolled(&batch)
+    };
+    assert_eq!(run_wrap(true), 0.0);
+    assert_eq!(run_wrap(true), run_wrap(false));
+}
+
+/// Scrolling into a previously-committed culled Text whose real height differs
+/// from its committed estimate still anchors visible content via `ScrollBy`.
+#[test]
+fn scrolling_to_previously_committed_culled_text_still_anchors() {
+    let mut c = Core::new(
+        WordsEngine {
+            greedy: true,
+            ..WordsEngine::default()
+        },
+        size_pt(100.0, 100.0),
+    );
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Scroll,
+            },
+            style_op(2, &[("height", StyleValue::Number(100.0))]),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            // Far below initial viewport (y = 600, beyond OVERSCAN = 100..200)
+            // so id=4 stays deferred and committed at its estimated height.
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            style_op(3, &[("height", StyleValue::Number(600.0))]),
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 5,
+                text: "aaaaaaaa bbbbbbbb cccccccc dddddddd eeeeeeee ffffffff".into(),
+            },
+            Op::Insert {
+                parent: 4,
+                child: 5,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 4,
+                before: None,
+            },
+            Op::Create {
+                id: 6,
+                tag: Tag::View,
+            },
+            style_op(6, &[("height", StyleValue::Number(600.0))]),
+            Op::Insert {
+                parent: 2,
+                child: 6,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+    let est_y = c.measure(6).unwrap().frame.origin.y.0;
+
+    // Jump below id=4 (within OVERSCAN above offset 720) so id=4 materializes
+    // above the viewport in a later commit and anchors id=6 in place.
+    c.set_scroll_offset(2, point(Points::ZERO, Points(720.0)), 0);
+    let batch = c.commit().unwrap();
+    let real_y = c.measure(6).unwrap().frame.origin.y.0;
+    let delta = real_y - est_y;
+    assert!(
+        delta.abs() > 1.0,
+        "expected real height to differ from estimate: {delta}"
+    );
+    let scrolled: f32 = batch
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            MountItem::ScrollBy { id: 2, dy, .. } => Some(dy.0),
+            _ => None,
+        })
+        .sum();
+    assert!(
+        (scrolled - delta).abs() < 0.05,
+        "scrolled={scrolled}, delta={delta}"
+    );
+}
+
+/// When a viewport resize and a newly inserted culled Text in OVERSCAN occur
+/// in the same commit, the anchor reconciles against the pre-commit frame so
+/// only the true resize delta (and no residual estimation error) is scrolled.
+#[test]
+fn resize_with_new_culled_text_in_overscan_anchors_only_for_resize() {
+    let run = |culling: bool| -> f32 {
+        let mut c = Core::new(
+            WordsEngine {
+                greedy: true,
+                ..WordsEngine::default()
+            },
+            size_pt(200.0, 200.0),
+        );
+        c.set_content_culling(culling);
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::Scroll,
+                },
+                style_op(2, &[("height", StyleValue::Number(200.0))]),
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                Op::Create {
+                    id: 3,
+                    tag: Tag::Text,
+                },
+                Op::CreateText {
+                    id: 4,
+                    text: "aaaaaaaaaa bbbbbbbbbb cccccccccc dddddddddd".into(),
+                },
+                Op::Insert {
+                    parent: 3,
+                    child: 4,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: 3,
+                    before: None,
+                },
+                Op::Create {
+                    id: 5,
+                    tag: Tag::View,
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: 5,
+                    before: None,
+                },
+                Op::Create {
+                    id: 6,
+                    tag: Tag::View,
+                },
+                style_op(6, &[("height", StyleValue::Number(140.0))]),
+                Op::Insert {
+                    parent: 2,
+                    child: 6,
+                    before: None,
+                },
+                Op::Create {
+                    id: 7,
+                    tag: Tag::View,
+                },
+                style_op(7, &[("height", StyleValue::Number(600.0))]),
+                Op::Insert {
+                    parent: 2,
+                    child: 7,
+                    before: None,
+                },
+            ],
+        );
+        c.commit().unwrap();
+        c.set_scroll_offset(2, point(Points::ZERO, Points(210.0)), 0);
+        c.commit();
+
+        // Same commit: shrink viewport width AND insert a new wrapping Text
+        // inside id=5 (above viewport, inside OVERSCAN).
+        c.set_viewport(size_pt(100.0, 200.0));
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 10,
+                    tag: Tag::Text,
+                },
+                Op::CreateText {
+                    id: 11,
+                    text: "aaaaaaaa bbbbbbbb cccccccc dddddddd eeeeeeee ffffffff".into(),
+                },
+                Op::Insert {
+                    parent: 10,
+                    child: 11,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: 5,
+                    child: 10,
+                    before: None,
+                },
+            ],
+        );
+        let batch = c.commit().unwrap();
+        batch
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                MountItem::ScrollBy { id: 2, dy, .. } => Some(dy.0),
+                _ => None,
+            })
+            .sum()
+    };
+    let with_culling = run(true);
+    let without_culling = run(false);
+    assert!(
+        (with_culling - without_culling).abs() < 0.05,
+        "with_culling={with_culling}, without_culling={without_culling}"
+    );
+}
+
 /// A scroll view with more in sight than a turn's budget: what shows is
 /// made at once, the overscan around it [`pace::PACE_VIEWS`] a turn.
 #[test]

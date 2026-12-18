@@ -1556,10 +1556,11 @@ struct TextContext<P> {
     /// In a scroll view's content far from its viewport, with no view yet
     /// (`cull.rs`): measured by an estimate, not typeset.
     deferred: bool,
-    /// Its size, minimum width, or baseline in the layout came from a
-    /// deferred estimate or omission (`cull.rs`): measured for real once
-    /// its view is made.
-    estimated: bool,
+    /// Earliest `commit_seq` (`> 0`) in which this text's size, minimum width,
+    /// or baseline in layout came from a deferred estimate or omission
+    /// (`cull.rs`); `0` when not estimated. Measured for real once its view is
+    /// made, and only anchors scroll views when estimated in an earlier commit.
+    estimated_at: u64,
     /// Last final layout sent to the platform and the content box it was
     /// made for (where in the view the text goes).
     laid_out: Option<LaidText>,
@@ -1716,7 +1717,7 @@ impl<P> TextContext<P> {
             held: false,
             kept: false,
             deferred: false,
-            estimated: false,
+            estimated_at: 0,
             min_content: None,
             min_content_walk: None,
             field: None,
@@ -1750,11 +1751,20 @@ impl<P> TextContext<P> {
             held: false,
             kept: false,
             deferred: self.deferred,
-            estimated: self.estimated,
+            estimated_at: self.estimated_at,
             laid_out: None,
             attachment_width: self.attachment_width,
             metadata_changed: false,
             pretty: self.pretty.as_ref().map(|_| Box::new(Pretty::new())),
+        }
+    }
+
+    /// Records that this text used a deferred estimate in `commit_seq`,
+    /// preserving the earliest commit in which its layout was estimated.
+    #[inline]
+    pub(super) fn mark_estimated(&mut self, commit_seq: u64) {
+        if self.estimated_at == 0 {
+            self.estimated_at = commit_seq.max(1);
         }
     }
 
@@ -2125,9 +2135,10 @@ pub struct Core<M: TextEngine> {
     /// Lists' rows under this turn's layout animation (`list_motion.rs`).
     list_motion: list_motion::ListMotion,
     /// The placeholders of `<Each>` rows ([`Op::Placeholder`]), with their
-    /// ids (a key may be another node's by now) and the size each had
-    /// before it was last sized (`Core::size_placeholders`).
-    placeholders: Vec<(Key, NodeId, Option<taffy::Size<taffy::Dimension>>)>,
+    /// ids (a key may be another node's by now), the size each had before it
+    /// was last sized (`Core::size_placeholders`), and the commit sequence in
+    /// which each placeholder was created.
+    placeholders: Vec<(Key, NodeId, Option<taffy::Size<taffy::Dimension>>, u64)>,
     /// The placeholders whose rows JS is asked to render next
     /// ([`crate::element::JsEvent::Rows`]).
     asked_rows: Vec<NodeId>,

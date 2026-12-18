@@ -276,7 +276,9 @@ impl<M: TextEngine> Core<M> {
 
         // Tear down the replaced placeholder without deferring a detach pass.
         let old_row_asked = self.nodes[old_key as usize].row_asked;
-        self.resize_settling |= old_row_asked;
+        if old_row_asked && self.placeholder_from_earlier_commit(old_key, old_id) {
+            self.resize_settling = true;
+        }
         if !self.shared.views.is_empty() {
             self.shared_leaving(old_key);
         }
@@ -919,8 +921,11 @@ impl<M: TextEngine> Core<M> {
         let node = &self.nodes[key as usize];
         let (inline, layout, created, id) = (node.inline, node.layout, node.created, node.id);
         // Replaced by its row, of another size: the scroll views keep what
-        // they show in place (`resize_anchor.rs`).
-        self.resize_settling |= node.row_asked;
+        // they show in place (`resize_anchor.rs`) when the placeholder was
+        // committed in an earlier batch.
+        if node.row_asked && self.placeholder_from_earlier_commit(key, id) {
+            self.resize_settling = true;
+        }
         if inline {
             self.mark_text_block(parent);
             return;

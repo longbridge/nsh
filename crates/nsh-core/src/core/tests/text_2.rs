@@ -555,6 +555,105 @@ fn text_a_scroll_makes_as_it_was_estimated_lays_nothing_out_again() {
     assert_eq!(c.layout.computed, 0);
 }
 
+/// Culled `items-baseline` rows whose single-style texts match their cached
+/// sample baseline lay nothing out again as scrolling materializes them.
+#[test]
+fn baseline_rows_a_scroll_makes_as_estimated_lay_nothing_out_again() {
+    let mut c = Core::new(BaselineEngine, size_pt(320.0, 480.0));
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::Scroll,
+        },
+        style_op(2, &[("height", StyleValue::Number(100.0))]),
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        },
+    ];
+    for i in 0..200u32 {
+        let row = 10 + 5 * i;
+        let label = row + 1;
+        let label_run = row + 2;
+        let value = row + 3;
+        let value_run = row + 4;
+        ops.extend([
+            Op::Create {
+                id: row,
+                tag: Tag::View,
+            },
+            class_op(row, "flex-row items-baseline"),
+            Op::Create {
+                id: label,
+                tag: Tag::Text,
+            },
+            class_op(label, "w-[80px] text-[12px]"),
+            Op::CreateText {
+                id: label_run,
+                text: format!("L{i}"),
+            },
+            Op::Insert {
+                parent: label,
+                child: label_run,
+                before: None,
+            },
+            Op::Create {
+                id: value,
+                tag: Tag::Text,
+            },
+            class_op(value, "flex-1 text-[19px]"),
+            Op::CreateText {
+                id: value_run,
+                text: format!("V{i}"),
+            },
+            Op::Insert {
+                parent: value,
+                child: value_run,
+                before: None,
+            },
+            Op::Insert {
+                parent: row,
+                child: label,
+                before: None,
+            },
+            Op::Insert {
+                parent: row,
+                child: value,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: row,
+                before: None,
+            },
+        ]);
+    }
+    apply(&mut c, ops);
+    c.commit().unwrap();
+
+    c.layout.computed = 0;
+    for step in 1..=20 {
+        c.set_scroll_offset(2, point(Points::ZERO, Points(50.0 * step as f32)), 0);
+        let batch = c.commit().unwrap();
+        assert!(
+            !batch
+                .items
+                .iter()
+                .any(|item| matches!(item, MountItem::ScrollBy { id: 2, .. })),
+            "step {step} should not emit ScrollBy when baseline matched estimate"
+        );
+    }
+    assert_eq!(c.layout.computed, 0);
+    // Spot-check a scrolled-in row's baseline alignment (19 * 0.95 - 12 * 0.95 = 6.65).
+    let label_y = c.measure(10 + 5 * 40 + 1).unwrap().frame.origin.y.0;
+    let value_y = c.measure(10 + 5 * 40 + 3).unwrap().frame.origin.y.0;
+    assert!(
+        (label_y - value_y - 6.65).abs() < 0.5,
+        "label={label_y}, value={value_y}"
+    );
+}
+
 #[test]
 fn span_test_ids_reuse_fitted_and_hidden_layouts() {
     for (fit, hidden) in [(true, false), (false, true)] {
