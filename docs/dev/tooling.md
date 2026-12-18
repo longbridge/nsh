@@ -1321,7 +1321,10 @@ for the release runner in both. The test runner links QuickJS, so the first `nsh
   and renamed, never changed once there.
 - `resolve.rs`: a depth-first search over the app's dependencies and each chosen nshm's, one version per package,
   trying the locked version first (unless the command upgrades that package), then the others newest first, and
-  backtracking out of dead ends. The app's entry decides a package's origin; two nshm naming different origins
+  backtracking out of dead ends. A locked Git commit that no version tag named installs again by its commit, as the
+  search installed it, not by the version its `nsh.json` says (other commits say it too); the lock's `dir` counts
+  only while it is that directory (`Locked::candidate`, `fetch::installs_at`). The app's entry decides a package's
+  origin; two nshm naming different origins
   without one is an error. Published nshm cannot depend on directories. It also rejects two packages exporting one
   specifier or platform, and specifiers of NSH's own. `nsh.lock` v2 holds each package's version, source, commit,
   checksum, installed `dir` (or `path`), `module`, `exports`, `platform` and dependency names; an earlier format is
