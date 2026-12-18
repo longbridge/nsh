@@ -1522,7 +1522,7 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
                 aux,
             );
         }
-        // A drag in a web view still moves over the views around it.
+        // A captured drag still moves over the views around it.
         if mouse_move {
             surface.input.aux_clicks.borrow_mut().move_pointer(
                 &surface.input_root().id(),
@@ -1682,7 +1682,7 @@ pub(crate) fn press_on_native(surface: &Surface, id: NodeId, x: f32, y: f32) {
     surface.control(|c| c.press_on_native(id, point(Points(x), Points(y))));
 }
 
-/// Gives `event` to the raw item (a web view) its pointer went down on, or
+/// Gives `event` to the raw item its pointer went down on, or
 /// the one it goes down on: every button, moves and the release, as they
 /// come. False when no raw item takes it (moves of the mouse over one
 /// reach it as hover moves, [`set_hover_item`]).
@@ -1710,7 +1710,16 @@ fn raw_pointer(surface: &Rc<Surface>, key: Key, event: &PointerEvent) -> bool {
                 return false;
             };
             match hit.item {
-                Some(native) if native.item.raw() => (Item::Hosted(hit.view, native), 0),
+                Some(native)
+                    if native.item.raw()
+                        || (key == Key::Mouse
+                            && !event.pen
+                            && event.button != 0
+                            && event.buttons & 1 == 0
+                            && native.item.accepts_aux_buttons()) =>
+                {
+                    (Item::Hosted(hit.view, native), 0)
+                }
                 _ => return false,
             }
         }
@@ -1718,14 +1727,18 @@ fn raw_pointer(surface: &Rc<Surface>, key: Key, event: &PointerEvent) -> bool {
     let Item::Hosted(view, native) = &item else {
         return false;
     };
-    if event.kind == PointerKind::Down {
+    let offer = buttons == 0 && !native.item.raw();
+    let notify_press = || {
         // A press anywhere clears a text selection.
         crate::text::window_pressed(surface, x, y);
         crate::selectable_view::window_pressed(surface, x, y);
         press_on_native(surface, view.id(), x, y);
+    };
+    if !offer && event.kind == PointerKind::Down {
+        notify_press();
     }
     let (lx, ly) = local(view, x, y);
-    native.item.pointer(&ItemPointer {
+    let handled = native.item.pointer(&ItemPointer {
         kind: event.kind,
         x: lx - native.rect.origin.x.0,
         y: ly - native.rect.origin.y.0,
@@ -1736,6 +1749,12 @@ fn raw_pointer(surface: &Rc<Surface>, key: Key, event: &PointerEvent) -> bool {
         touch: event.touch,
         pen: event.pen,
     });
+    if offer {
+        if !handled {
+            return false;
+        }
+        notify_press();
+    }
     let bit = 1u8 << event.button.min(7);
     let held = match event.kind {
         PointerKind::Down => buttons | bit,
@@ -3483,7 +3502,7 @@ fn aux_click_up(
 }
 
 /// The `MouseButton` of [`PointerEvent::button`] (its index).
-fn released_button(button: u8) -> Option<MouseButton> {
+pub(crate) fn released_button(button: u8) -> Option<MouseButton> {
     match button {
         0 => Some(MouseButton::Left),
         1 => Some(MouseButton::Right),

@@ -332,6 +332,14 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Whether a view could be an end of a shared element's move in this
+    /// commit: some view carries a key or a transition, or a keyed view
+    /// was taken out in it (released before what else changes in the
+    /// commit is matched).
+    pub(super) fn has_shared_ends(&self) -> bool {
+        !self.shared.views.is_empty() || !self.shared.leaving.is_empty()
+    }
+
     /// Whether view `key` shows with a shared element key.
     pub(super) fn has_shared_key(&self, key: Key) -> bool {
         self.shared.views.get(&key).is_some_and(|s| s.key.is_some())
