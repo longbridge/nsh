@@ -1262,6 +1262,23 @@ final class Decor extends Drawable {
             p.setStrokeCap(Paint.Cap.BUTT);
             return;
         }
+        // Square solid sides of one color are bands along the edges: filled as
+        // rectangles, which Skia draws as such. The ring below is a path it
+        // triangulates again on every frame: a list's rows with a bottom
+        // border (a separator) cost one each.
+        if (!rounded() && borderStyle == 0 && bandsFit(b)) {
+            int color = 0;
+            for (int i = 0; i < 4; i++) if (borderWidths[i] > 0) color = borderColors[i];
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(color);
+            float t = borderWidths[0], r = borderWidths[1], bo = borderWidths[2], l = borderWidths[3];
+            // Opaque bands overlap at the corners, so no antialiased seam shows where they meet.
+            if (t > 0) canvas.drawRect(b.left, b.top, b.right, b.top + t, p);
+            if (bo > 0) canvas.drawRect(b.left, b.bottom - bo, b.right, b.bottom, p);
+            if (l > 0) canvas.drawRect(b.left, b.top, b.left + l, b.bottom, p);
+            if (r > 0) canvas.drawRect(b.right - r, b.top, b.right, b.bottom, p);
+            return;
+        }
         // Sides differ: fill the ring between the outer and inner edges, each
         // color within its sides' parts of the box.
         float width = borderWidths[0];
@@ -1316,6 +1333,23 @@ final class Decor extends Drawable {
             }
             if (clip != null) canvas.restore();
         }
+    }
+
+    /**
+     * Whether the sides with a width all have one color and fit in {@code b} without meeting: their bands
+     * then cover the ring exactly, with no join between colors to cut diagonally. Bands of a translucent
+     * color would show where they overlap, so it takes one side.
+     */
+    private boolean bandsFit(Rect b) {
+        int color = 0, sides = 0;
+        for (int i = 0; i < 4; i++) {
+            if (borderWidths[i] <= 0) continue;
+            if (sides > 0 && borderColors[i] != color) return false;
+            color = borderColors[i];
+            sides++;
+        }
+        if (sides == 0 || sides > 1 && Color.alpha(color) != 255) return false;
+        return borderWidths[0] + borderWidths[2] <= b.height() && borderWidths[1] + borderWidths[3] <= b.width();
     }
 
     private float[] partIn;

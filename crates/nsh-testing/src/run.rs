@@ -1738,9 +1738,22 @@ impl Run {
             if failed.is_none()
                 && let Some(body) = &case.body
             {
-                failed = run(body, case.timeout, "the test", &self.session.starts)
-                    .await
-                    .err();
+                let result = run(body, case.timeout, "the test", &self.session.starts).await;
+                failed = if case.expected_failure {
+                    match result {
+                        Ok(()) => Some(Box::new(Failure::new(
+                            "expected test to fail, but it passed",
+                        ))),
+                        Err(failure)
+                            if failure.code.as_deref() == Some(crate::failure::TIMED_OUT) =>
+                        {
+                            Some(failure)
+                        }
+                        Err(_) => None,
+                    }
+                } else {
+                    result.err()
+                };
             }
             for (_, after) in cx.hooks.iter().rev() {
                 for hook in *after {

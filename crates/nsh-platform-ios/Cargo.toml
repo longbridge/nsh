@@ -23,6 +23,11 @@ dev = ["js", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "r
 # the static library `cargo xtask dist` builds with `cargo rustc --crate-type
 # staticlib`. Off for nsh-ios-host / nsh-ios-app, so they export nothing.
 embed = ["js"]
+# Serve the UI sets of `ui_sets!`: the switch of `cargo xtask ios-embed
+# --runtime`, which builds an embedding app's own runtime crate (it calls
+# `ui_sets!` once) with it. Apps do not enable it: it makes the library need
+# that call to link.
+app-ui-sets = []
 # Shaders (`Shader`, `ShaderEffect`, `ShaderTransition`, the shader transitions
 # of pages and dialogs), on naga and wgpu. Without it they draw nothing.
 shader = ["nsh-engine/shader"]

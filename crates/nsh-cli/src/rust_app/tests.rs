@@ -3334,8 +3334,7 @@ fn the_app_s_crates_say_where_nsh_comes_from() {
 #[cfg(unix)]
 #[test]
 fn generated_hosts_spell_a_symlinked_checkout_as_the_app_does() {
-    let dir =
-        std::env::temp_dir().join(format!("nsh-symlink-checkout-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("nsh-symlink-checkout-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let dir = dunce::canonicalize(&dir).unwrap();

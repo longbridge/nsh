@@ -4,6 +4,45 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Backdrop shader invalidation (`mark_shader_inputs`) and hit-testing (`find_hit_child`) (`nsh-core`
+`core/{mod,config,props,style,order,tree,measure,overlay}.rs`, 2026-12-16, Linux x86_64, release, against `2a2d83bb3`):
+
+- **`mark_shader_inputs` (`props.rs`)**: `draws_before` previously ran per backdrop `K` × per changed view `M` and
+  called `stacks_before`, scanning the LCA's `children` twice (`O(K · M · N)`). Since pre-order draw order in a single
+  tree is a strict total order, `mark_backdrop_readers` now reduces `changed` to its single earliest-drawn view `c*` (or
+  marks all backdrops immediately when `changed` spans multiple roots), memoizes shared backdrop ancestor walks, and
+  resolves rank ties in at most one pass per LCA level (`O(N + K + M)` worst-case and `O(D)` when untouched subtrees
+  are large). Subtree effect marking also indexes `subtrees` by `Key` and stops walking once an ancestor has been
+  visited.
+- **`find_hit_child` (`measure.rs`)**: whenever a container had even a single ranked child (`zIndex != 0`,
+  `position: sticky`, or a built-in scroll bar), every pointer hit/hover allocated a `Vec<Key>` of all `N` children and
+  ran a full `sort_by_key` (`O(N log N)`). `find_hit_child` now tests positive ranked children via `Rare::ranked_children`
+  (zero-alloc stack buffer up to 32), then plain children (`stack_rank == (0, false)`), then negative ranked children.
+  For large parents (`>= 64` children), a `(cull_epoch, hit_epoch)`-cached `HitColumn` indexes monotonic plain children
+  by exact 1D descendant hit bounds (`starts` + prefix-max `max_ends`) and binary-searches `lo..hi` in `O(log N)` with
+  zero per-frame heap allocations.
+
+Three alternating rounds of saved baseline and optimized release binaries (`cargo test --release -p nsh-core --lib
+bench_find_hit_child -- --ignored --nocapture` and `bench_backdrop_shader_inputs`, min–max and median speedup):
+
+| Workload | Before | After | Speedup (median) |
+|---|---:|---:|---:|
+| `find_hit_child` 10k rows + 1 sticky (`120×` hover / press) | 24.49–25.43 / 25.36–26.09 ms | 10.1–10.3 / 10.0–10.1 µs | 2,410× / 2,516× |
+| `find_hit_child` 10k rows + 1 `zIndex` (`120×` hover / press) | 16.58–16.68 / 17.39–17.55 ms | 10.1–10.3 / 10.0–10.2 µs | 1,629× / 1,723× |
+| `find_hit_child` 10k rows + 5 unordered sticky (`120×` hover / press) | 33.63–35.55 / 34.23–34.65 ms | 15.3–15.4 / 15.5–15.6 µs | 2,222× / 2,212× |
+| `find_hit_child` 10k plain rows (`120×` hover / press) | 9.77–9.85 / 10.21–10.85 ms | 8.3–8.4 / 8.6–8.8 µs | 1,184× / 1,231× |
+| `backdrop` commit (`N=4k, K=64, M=256`, changed after) | 12.11–12.88 ms | 37.4–39.6 µs | 318× |
+| `backdrop` commit (`N=10k, K=64, M=256`, changed after) | 30.63–30.79 ms | 53.0–73.1 µs | 578× |
+| `backdrop` commit (`N=10k, K=64, M=256`, mixed) | 12.14–12.34 ms | 61.3–63.9 µs | 192× |
+| `backdrop` commit (10k untouched branch + `K=1, M=1` touched) | 0.5–0.5 µs | 0.4–0.4 µs | 1.25× |
+
+`nsh test examples/counter/App.tsx --trace` (debug) keeps its exact counts (50 ops, 50 mount items, 15 nodes; first
+commit 543 µs, first frame 4,252 µs). `backdrop_marking_matches_reference_across_random_trees_and_z_indices`,
+`backdrop_and_subtree_effect_on_same_node_marks_once`, and
+`find_hit_child_matches_reference_across_ranked_stacked_walked_and_nested` pin exact equivalence with the reference
+definitions across random trees, z-index/sticky ties, overflowing descendants, nested large containers, and
+`ranked_ordered == false`.
+
 Indexed component event handlers, responders, regions, and `O(released)` `forget_released` (`nsh-core`
 `core/{components,views,slots}.rs`, 2026-12-15, Linux x86_64, release, against `06b6d3bef`):
 
@@ -1686,6 +1725,15 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   progressive-blur cards (ten drags in ~11 s, three rounds): 21 → 558 frames, p50 3400 → 29 ms, p99 3450 → 48–81 ms;
   the RenderThread's `prepareTree` 1669 → 0.96 ms a frame, its `Drawing` 24 → 13 ms. Stocks and the rest of a
   13-page `gallery_sweep` are unchanged within run-to-run noise.
+- Android, square one-color borders as rectangles (Pixel 10 Pro, Android 17, 120 Hz, packaged release builds, arm64;
+  fresh processes, builds alternated, three rounds each; `Decor.drawBorders`, `docs/dev/pitfalls.md`). A box whose sides
+  differ (a row's `borderBottomWidth`, a table cell's right and bottom borders) filled its border as an outer-minus-inner
+  ring path, which Skia triangulates (`TriangulatingPathOp`) and whose antialiasing fills its path atlas; square solid
+  sides of one color are now filled as rectangles. `listbench` (10,000 rows, each with a bottom border; atrace `gfx`
+  ops per frame while dragging): `TriangulatingPathOp` 22.9 → 0, `Atlas full` 1.45 → 0, `FillRectOp` 6.9 → 4.0; six
+  back-and-forth drags (`/proc` CPU): RenderThread 3.26–3.34 → 3.09–3.18 s, the process 6.01–6.10 → 5.68–5.96 s; ten
+  flings: RenderThread 4.94–5.20 → 4.85–4.99 s. The gallery's DataTable dragged up and down: `TriangulatingPathOp`
+  94.4 → 2.0 a frame, RenderThread 3.52–3.91 → 3.38–3.71 s; frames and p99 within run-to-run noise.
 - Android, a canvas's paths kept between replays (Pixel 10 Pro, Android 17, 120 Hz, packaged release gallery,
   arm64; fresh processes; `CanvasPainter.stable`, `docs/dev/pitfalls.md`). The Stocks watchlist idle (each row's
   sparkline replays on every frame for its pulsing ring; 10 s of `top -H`, builds alternated): texture uploads 29 →

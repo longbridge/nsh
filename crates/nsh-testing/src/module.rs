@@ -95,6 +95,9 @@ pub(crate) struct Case {
     pub(crate) body: Option<Callback>,
     pub(crate) mode: Mode,
     pub(crate) timeout: Duration,
+    /// `test.fails`: passes when `body` throws or rejects, fails when it
+    /// completes without error.
+    pub(crate) expected_failure: bool,
 }
 
 /// A `beforeAll`, `afterAll`, `beforeEach` or `afterEach` function.
@@ -151,6 +154,7 @@ fn declare_test(
     body: Option<Callback>,
     mode: Mode,
     timeout: Option<f64>,
+    expected_failure: bool,
 ) -> Result<(), String> {
     let timeout = milliseconds(timeout)?;
     declare("`test`", |suite| {
@@ -159,6 +163,7 @@ fn declare_test(
             body,
             mode,
             timeout,
+            expected_failure,
         }));
     })
 }
@@ -213,7 +218,7 @@ impl Testing {
     /// after `timeout` milliseconds (30 000). The apps it opened are closed
     /// when it ends.
     pub fn test(name: String, body: Callback, timeout: Option<f64>) -> Result<(), String> {
-        declare_test(name, Some(body), Mode::Run, timeout)
+        declare_test(name, Some(body), Mode::Run, timeout, false)
     }
 
     /// Groups the tests and blocks `body` declares (at once) under `name`:
@@ -366,18 +371,24 @@ pub(crate) struct TestVariants;
 impl TestVariants {
     /// Declares a test that does not run: it is reported as skipped.
     pub(crate) fn skip(name: String, body: Callback, timeout: Option<f64>) -> Result<(), String> {
-        declare_test(name, Some(body), Mode::Skip, timeout)
+        declare_test(name, Some(body), Mode::Skip, timeout, false)
     }
 
     /// Declares a test that runs while the file's other tests, but those
     /// declared with `only`, are skipped: to focus on it for a while.
     pub(crate) fn only(name: String, body: Callback, timeout: Option<f64>) -> Result<(), String> {
-        declare_test(name, Some(body), Mode::Only, timeout)
+        declare_test(name, Some(body), Mode::Only, timeout, false)
     }
 
     /// Declares a test still to write: it is reported as one.
     pub(crate) fn todo(name: String) -> Result<(), String> {
-        declare_test(name, None, Mode::Todo, None)
+        declare_test(name, None, Mode::Todo, None, false)
+    }
+
+    /// Declares a test expected to fail: it passes when `body` throws or
+    /// rejects, and fails if `body` completes without error.
+    pub(crate) fn fails(name: String, body: Callback, timeout: Option<f64>) -> Result<(), String> {
+        declare_test(name, Some(body), Mode::Run, timeout, true)
     }
 }
 
@@ -3758,6 +3769,33 @@ impl Expectation {
         )
     }
 
+    /// The value (a number) is close to `n` within `numDigits` decimal digits
+    /// (2 by default: `|actual - n| < 10^(-numDigits) / 2`).
+    pub fn to_be_close_to(&self, n: f64, num_digits: Option<f64>) -> Check {
+        let digits = num_digits.unwrap_or(2.0);
+        self.verdict("toBeCloseTo", "to be close to", move |_, value| {
+            let holds = value.as_number().is_some_and(|actual| {
+                if actual.is_infinite() && n.is_infinite() {
+                    actual.is_sign_positive() == n.is_sign_positive()
+                } else {
+                    (actual - n).abs() < 10_f64.powf(-digits) / 2.0
+                }
+            });
+            Ok((
+                holds,
+                Some(Want {
+                    shown: format!(
+                        "{} (within {} digits)",
+                        values::number(n),
+                        values::number(digits)
+                    ),
+                    note: "",
+                    path: None,
+                }),
+            ))
+        })
+    }
+
     /// The function throws; given `expected`, an error that matches it: a
     /// message containing a string or matching a `RegExp` (run by the JS
     /// engine), an error class (the error's `name` is the class's,
@@ -4786,6 +4824,24 @@ const fails = (f, message) => {{
             expect("3").not.toBeGreaterThan(2);
             fails(() => expect(3).toBeLessThan(2.5), "expected 3 to be less than 2.5");
             fails(() => expect(3).toBeLessThan(2), "expected 3 to be less than 2");
+            expect(0.1 + 0.2).toBeCloseTo(0.3);
+            expect(0.1 + 0.2).toBeCloseTo(0.3, 5);
+            expect(0.1 + 0.2).not.toBeCloseTo(0.3, 20);
+            expect(100.4).toBeCloseTo(100, 0);
+            expect(104).toBeCloseTo(100, -1);
+            expect(Infinity).toBeCloseTo(Infinity);
+            expect(-Infinity).toBeCloseTo(-Infinity);
+            expect(Infinity).not.toBeCloseTo(-Infinity);
+            expect(NaN).not.toBeCloseTo(NaN);
+            expect("0.3").not.toBeCloseTo(0.3);
+            fails(
+                () => expect(0.1 + 0.2).toBeCloseTo(0.4),
+                "expected 0.30000000000000004 to be close to 0.4 (within 2 digits)",
+            );
+            fails(
+                () => expect(0.1 + 0.2).not.toBeCloseTo(0.3, 5),
+                "expected 0.30000000000000004 not to be close to 0.3 (within 5 digits)",
+            );
         "#);
     }
 

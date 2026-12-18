@@ -6615,15 +6615,16 @@ mod tests {
         assert_eq!(face.name.to_string(), "Pacifico");
         assert!(face.custom);
         assert!(face.fallback.is_some());
+        an_inline_system_span_is_set_in_the_system_collection(&engine);
     }
 
     /// An inline span whose family is a system font is looked up in the
     /// system collection, not the registered one the paragraph came from.
-    #[test]
-    fn an_inline_system_span_is_set_in_the_system_collection() {
-        let engine = engine();
-        let data = include_bytes!("../../../examples/gallery/fonts/Pacifico-Regular.ttf");
-        engine.register_font(data).expect("registered");
+    ///
+    /// Part of `registered_fonts_lay_out`, after it registers Pacifico:
+    /// registering is process-wide, so a test of its own registering the font
+    /// in parallel would change what that test measures before registering.
+    fn an_inline_system_span_is_set_in_the_system_collection(engine: &DWriteTextEngine) {
         let family = |name: &str| ResolvedTextStyle {
             font_family: Some(nsh_core::FontFamily::new(name)),
             font_size: px(20.0),

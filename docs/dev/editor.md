@@ -93,7 +93,7 @@ graphemes, never inside one. A replacing decoration's label is one unit that nev
 around an object replacement character (U+FFFC), except between ASCII neighbours, where the ASCII rule keeps it with
 the code beside it. A line's continuation rows start at its indentation unless that is over half the width. A folded line
 shows as one row and the
-lines it hides as none. An edit lays out only the lines it touched. A decoration's `fontFamily` / `fontSize` measure
+lines it hides as none. An edit lays out only the lines it touched. A decoration's `fontFamily`, `fontSize` and `fontWeight` measure
 its text in that font (as drawn, grown by `fontScale`), and a row is as tall as its largest text needs, never shorter
 than `lineHeight`; every place that turns rows into points (carets, selections, presses, the rows made, scrolling,
 `minRows` / `maxRows`, the overview ruler) asks the display map for a row's top and height rather than multiplying
@@ -378,8 +378,8 @@ Kit draws it: the spans are cut at its bounds and carry the most serious severit
 engine draws the line; an empty range marks the character after it (the one before it at a line's end), and on an
 empty line a short line a space wide is drawn under the row (`diagnostic_rects`). A decoration's `class` / `style` style its text (the spans are cut at its
 bounds), its `lineClass` / `lineStyle` the rows of its lines behind the text (a range ending at a line's start, after the
-break before it, does not reach that line, as its gutter and ruler marks do not), its `fontFamily` / `fontSize` the font
-the text is measured and drawn in (the innermost decoration's family and size, each on its own; fields rather than
+break before it, does not reach that line, as its gutter and ruler marks do not), its `fontFamily` / `fontSize` / `fontWeight` the font
+the text is measured and drawn in (the innermost decoration's family, size and weight, each on its own; fields rather than
 classes, as the editor's own font is props: the editor must measure it). A row looks for its decorations in two
 buckets (`app_highlight::near`): the short ones (at most `SHORT_LIMIT`, 256 bytes) by two binary searches over the
 marks (sorted by start), those starting from 256 bytes before the row up to its end, and the few long ones before

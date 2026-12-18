@@ -631,6 +631,8 @@ impl<M: TextEngine> Core<M> {
         self.set_inline(key, false);
         let node = &mut self.nodes[key as usize];
         node.fixed_view = true;
+        self.hit_epoch += 1;
+        let node = &mut self.nodes[key as usize];
         node.root = Some(Box::default());
         let layout = node.layout.expect("a view has a layout");
         let style = self.layout.style(layout).clone();
@@ -671,6 +673,8 @@ impl<M: TextEngine> Core<M> {
         self.queue_overlays_in(key, true);
         let node = &mut self.nodes[key as usize];
         node.fixed_view = false;
+        self.hit_epoch += 1;
+        let node = &mut self.nodes[key as usize];
         node.root = None;
         if let Some(base) = node.rare().base_layout.as_deref() {
             self.layout.set_style(layout, base.clone());
