@@ -3174,8 +3174,15 @@ class Player {
    */
   keepDeadline() {
     if (this.trapped || !this.wasm?.nsh_deadline) return;
+    // Through `call` like every other entry: run inside another call into
+    // the engine (a microtask or timer reached from a batch being applied),
+    // the engine still holds its state, so the query waits until it returns.
+    this.call((wasm) => this.keepDeadlineAt(wasm));
+  }
+
+  keepDeadlineAt(wasm) {
     const now = performance.now();
-    const at = this.wasm.nsh_deadline(now);
+    const at = wasm.nsh_deadline(now);
     if (at < 0) return;
     // One timer at a time: the one waiting for an earlier deadline
     // schedules the next when it fires.
