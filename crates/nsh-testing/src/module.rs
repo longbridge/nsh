@@ -1773,15 +1773,6 @@ pub struct LayoutTreeNode {
     pub children: Vec<LayoutTreeNode>,
 }
 
-fn view_type(kind: nsh_core::ViewKind) -> String {
-    let name = format!("{kind:?}");
-    let mut chars = name.chars();
-    chars
-        .next()
-        .map(|c| c.to_ascii_lowercase().to_string() + chars.as_str())
-        .unwrap_or_default()
-}
-
 /// Builds the tree of [`crate::Screen::layout_nodes`], which lists every
 /// view after the view it is in.
 fn layout_tree(nodes: &[crate::screen::LayoutNode]) -> Vec<LayoutTreeNode> {
@@ -1817,7 +1808,7 @@ fn layout_tree(nodes: &[crate::screen::LayoutNode]) -> Vec<LayoutTreeNode> {
             clip
         };
         LayoutTreeNode {
-            kind: view_type(node.kind),
+            kind: crate::screen::view_kind_name(node.kind).to_owned(),
             test_id: node.test_id.as_deref().map(str::to_owned),
             frame: LayoutFrame {
                 x: f64::from(x),
@@ -3105,7 +3096,6 @@ impl App {
     /// `type`, `testID` (absent without one), `frame` in the window's
     /// points, `hidden`, `clipped` and the nodes inside it (`children`).
     /// Styles are not here: read them with `viewStyle` and `spanStyle`.
-    /// Headless runs only.
     pub fn layout_tree(&self) -> Result<Vec<LayoutTreeNode>, JsError> {
         self.with(|app| app.layout_nodes().map(|nodes| layout_tree(&nodes)))
     }
@@ -3167,8 +3157,8 @@ impl App {
     /// `Picker.pickFiles`; the request's `kind` says which):
     /// `handler` gets what the pick asks and returns the files the user
     /// picks, given as they are (no scaling or conversion), or `null` to
-    /// cancel. Without a handler, every pick is cancelled. Headless runs
-    /// only: a real platform shows its picker.
+    /// cancel. Without a handler, every pick is cancelled. Works headless and
+    /// on every `--target`, without opening a system picker dialog.
     pub fn on_pick(&mut self, #[args(pick)] handler: Callback<PickRequest, Option<Vec<PickFile>>>) {
         *self.steps.pick.borrow_mut() = Some(handler);
     }
@@ -3502,8 +3492,7 @@ impl App {
     }
 
     /// The item on the clipboard now, `{ text, html? }` (`Clipboard.write`;
-    /// text alone has no `html`), `null` when it holds none. Headless tests
-    /// only.
+    /// text alone has no `html`), `null` when it holds none.
     pub fn clipboard_item(&self) -> Result<Option<ClipboardItem>, JsError> {
         self.with(|app| app.clipboard_item())
     }
@@ -3878,10 +3867,17 @@ impl Expectation {
     /// The value is `expected`, as `Object.is` says (Jest's `toBe`): the
     /// same primitive (`NaN` is `NaN`, `0` is not `-0`), or the same object.
     pub fn to_be(&self, expected: Kept) -> Check {
+        let not = self.not;
         self.verdict("toBe", "to be", move |host, value| {
             let expected = expected.get(host)?;
             let expected = expected.get();
-            if value.same_value(expected) {
+            let same = value.same_value(expected);
+            // Describing the operands reads their members, getters included:
+            // only a failing check does it (#6673).
+            if same != not {
+                return Ok((same, None));
+            }
+            if same {
                 return Ok((
                     true,
                     Some(Want {
@@ -4569,6 +4565,11 @@ const fails = (f, message) => {{
             expect(o).toBe(o);
             const f = () => 1;
             expect(f).toBe(f);
+            let reads = 0;
+            const lazy = { get updated() { reads++; return 1; } };
+            expect(lazy).toBe(lazy);
+            expect(lazy).not.toBe({ updated: 1 });
+            expect(reads).toBe(0);
             fails(() => expect({}).toBe({}), "expected {} to be {} (an equal value, not the same one: `toEqual` compares members)");
             fails(() => expect([1]).toBe([2]), "expected [1] to be [2]");
             fails(() => expect(1).toBe("1"), 'expected 1 to be "1"');

@@ -79,6 +79,27 @@ fn a_file_that_throws_as_it_loads_fails() {
     assert!(error.contains("the file is broken"), "{error}");
 }
 
+/// An app the file's top level opens that does not build ends the run
+/// with its error, rather than leaving it waiting for tests that never
+/// run (#6674).
+#[test]
+fn a_file_whose_top_level_open_fails_ends_with_the_error() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/broken-open");
+    let (done, ended) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(run_file(
+            &test_run(None),
+            &dir.join("App.test.tsx"),
+            &mut |_| {},
+        ));
+    });
+    let result = ended
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the run ended");
+    let error = result.unwrap_err();
+    assert!(error.contains("does-not-exist"), "{error}");
+}
+
 #[test]
 fn headless_preserves_environment_and_data_and_stops_on_process_exit() {
     use std::time::{Duration, Instant};

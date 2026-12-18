@@ -13,7 +13,8 @@
 //! pointer, with cascading submenus, and a press outside closes a popup and
 //! goes on to what is under it; on phones and tablets a menu is a sheet at
 //! the bottom of the screen whose submenus replace its items (a tablet in a
-//! regular width shows the desktops' popup: `menu.rs`'s `as_sheet`), and a
+//! regular width and a foldable iPhone's inner screen show the desktops'
+//! popup: `menu.rs`'s `as_sheet`), and a
 //! press outside a popup only closes it (a transparent backdrop takes it).
 //! A menu and a dropdown take the app's `presentation`
 //! ([`crate::MenuPresentation`]) over that: a host's convention may want

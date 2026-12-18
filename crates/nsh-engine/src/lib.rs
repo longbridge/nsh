@@ -462,15 +462,20 @@ pub struct UnloadedExtension {
 }
 
 /// How long an app on [`Bundle::trial`] runs past its first frame without
-/// a fatal error to be healthy.
+/// a fatal error, its engine and the platform's main thread still running,
+/// to be healthy.
 pub const TRIAL_PERIOD: Duration = Duration::from_secs(10);
 
 /// A run on trial ([`Bundle::trial`]): the engine tells it once whether
 /// the app is healthy or failed (later calls are its to ignore). A crash
-/// of the process tells it nothing.
+/// of the process tells it nothing, nor does an engine or a main thread
+/// that hangs.
 pub trait Trial: Send + Sync + std::fmt::Debug + 'static {
     /// The app ran [`TRIAL_PERIOD`] past its first frame, or its engine
-    /// stopped after the first frame, without a fatal error.
+    /// stopped after the first frame, without a fatal error. Past the
+    /// period, the engine queues a task for the platform's main thread and
+    /// calls it once that task has run, so both still run work. It is
+    /// called on the engine thread.
     fn healthy(&self);
     /// The app did not start, or its VM was stopped ([`AppError::is_fatal`]).
     fn failed(&self, error: &AppError);
@@ -1290,6 +1295,20 @@ impl UpdaterOverNetwork {
     }
 }
 
+// `nsh-core/updater` without `nsh-engine/updater` leaves the override of
+// `UpdaterHost::host_profile` below out, so `checkForPackage` would check a
+// package against the default profile (no runtime parts) while the launcher
+// runs it against `host_profile(ui_sets)` (#6671). Platforms turn on both.
+#[cfg(all(
+    feature = "js-core",
+    not(feature = "updater"),
+    not(target_arch = "wasm32")
+))]
+const _: () = assert!(
+    !nsh_core::runtime::UPDATER,
+    "nsh-core's `updater` feature is on without nsh-engine's: enable `nsh-engine/updater` too"
+);
+
 impl nsh_core::runtime::UpdaterHost for UpdaterOverNetwork {
     fn config(&self) -> Option<Vec<u8>> {
         if let Some(config) = &self.config {
@@ -2036,6 +2055,11 @@ enum Message {
     /// The platform found no GPU to draw shader views with
     /// ([`EngineControl::shaders_unavailable`]).
     ShadersUnavailable,
+    /// The platform's main thread ran the task the trial's end queued
+    /// ([`Driver::trial_ends`]): the app is healthy, told on the engine
+    /// thread so the trial's files stay off the main thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    TrialHealthy(Arc<dyn Trial>),
     ShaderPipelineRefused(NodeId, u64),
     ShaderFirstFrame(NodeId, u64),
     /// The displays (desktops).
@@ -2863,26 +2887,6 @@ fn run<M: TextEngine + 'static, F: FnOnce() -> M, S: MountSink>(
     with_autorelease_pool(|| drop(driver));
 }
 
-/// Tells `trial` the app is healthy [`TRIAL_PERIOD`] after its first frame
-/// (it ignores this after a fatal error).
-fn start_trial(trial: Arc<dyn Trial>) {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let spawned = std::thread::Builder::new()
-            .name("nsh-trial".into())
-            .spawn(move || {
-                std::thread::sleep(TRIAL_PERIOD);
-                trial.healthy();
-            });
-        if let Err(err) = spawned {
-            log::error!("cannot time the app's trial: {err}");
-        }
-    }
-    // WebAssembly runs no packaged apps' updates.
-    #[cfg(target_arch = "wasm32")]
-    drop(trial);
-}
-
 /// Runs the engine's loop until it stops.
 #[cfg(not(target_arch = "wasm32"))]
 fn drive<M: TextEngine + 'static>(driver: &mut Driver<M>, rx: &Receiver<Message>) {
@@ -3229,11 +3233,21 @@ struct Driver<M: TextEngine + 'static> {
     /// The engine's attachment to the embedding app's channel: its events
     /// come here while the engine runs.
     host_attachment: host_channel::HostAttachment,
-    /// [`Bundle::trial`], told the app is healthy when the engine stops
-    /// after its first frame. Only the native engine thread ([`run`]) stops
-    /// that way; WebAssembly has no such stop.
+    /// [`Bundle::trial`], told the app is healthy by the main thread once
+    /// [`TRIAL_PERIOD`] passed ([`Driver::trial_ends`]), or when the engine
+    /// stops after its first frame. Only the native engine thread ([`run`])
+    /// stops that way; WebAssembly runs no trial.
     #[cfg(not(target_arch = "wasm32"))]
     trial: Option<Arc<dyn Trial>>,
+    /// When the trial's period ends, on the engine's clock: [`TRIAL_PERIOD`]
+    /// after the first frame. `None` once the main thread was asked, or
+    /// without a trial.
+    #[cfg(not(target_arch = "wasm32"))]
+    trial_ends: Option<Instant>,
+    /// The engine's own queue, which the main thread answers the trial's
+    /// end on ([`Message::TrialHealthy`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    trial_tx: Sender<Message>,
     /// Tells the dropping [`Engine`] whether the app has quit listeners.
     quit_listeners: Arc<std::sync::atomic::AtomicBool>,
     /// The quit listeners run ([`Driver::quit`]): frames are not submitted
@@ -3287,6 +3301,8 @@ impl<M: TextEngine + 'static> Driver<M> {
     ) -> Option<Self> {
         config.pinned.apply(&mut config.environment);
         drawn_shaders(&mut config.environment, false);
+        // WebAssembly runs no packaged apps' updates.
+        #[cfg(not(target_arch = "wasm32"))]
         let trial = match &config.app {
             App::Js(bundle) => bundle.trial.clone(),
             App::Rust(_) => None,
@@ -3296,6 +3312,8 @@ impl<M: TextEngine + 'static> Driver<M> {
         #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
         let host_bridge = config.host.bridge(tx.clone());
         let host_tx = tx.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        let trial_tx = tx.clone();
         let text_engine = Rc::new(text_engine);
         let access = resources.access;
         // The app is laid out in its own points: the platform's divided by
@@ -3604,7 +3622,11 @@ impl<M: TextEngine + 'static> Driver<M> {
             clock_held: None,
             host_attachment: config.host.attach(host_tx, rx.clone()),
             #[cfg(not(target_arch = "wasm32"))]
-            trial: trial.clone(),
+            trial,
+            #[cfg(not(target_arch = "wasm32"))]
+            trial_ends: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            trial_tx,
             quit_listeners: Arc::default(),
             quitting: false,
         };
@@ -3712,8 +3734,9 @@ impl<M: TextEngine + 'static> Driver<M> {
             );
         }
         state.run_on_main_thread(&**sink);
-        if let Some(trial) = trial {
-            start_trial(trial);
+        #[cfg(not(target_arch = "wasm32"))]
+        if driver.trial.is_some() {
+            driver.trial_ends = Some(nsh_core::time::now() + TRIAL_PERIOD);
         }
         // A resize that came while the app started is in the first frame:
         // reported as a turn reports it, or a platform waiting for the
@@ -3739,7 +3762,13 @@ impl<M: TextEngine + 'static> Driver<M> {
         let due = if self.clock.is_manual() {
             None
         } else {
-            [self.due(), self.state.text_kept_until]
+            // So does the trial's end: on a manual clock, the turn that
+            // ends a move of it sees it.
+            #[cfg(not(target_arch = "wasm32"))]
+            let trial_ends = self.trial_ends;
+            #[cfg(target_arch = "wasm32")]
+            let trial_ends = None;
+            [self.due(), self.state.text_kept_until, trial_ends]
                 .into_iter()
                 .flatten()
                 .min()
@@ -4157,6 +4186,24 @@ impl<M: TextEngine + 'static> Driver<M> {
                 start.elapsed().as_micros(),
                 tasks.as_micros(),
             );
+        }
+        // The trial's period is over: the main thread answers after this
+        // turn's batch, and the answer tells the trial the app is healthy
+        // here. An engine or a main thread that hangs never answers, so the
+        // package stays on trial and the next launch goes back, as after a
+        // crash.
+        #[cfg(not(target_arch = "wasm32"))]
+        if self
+            .trial_ends
+            .is_some_and(|ends| ends <= nsh_core::time::now())
+        {
+            self.trial_ends = None;
+            if let Some(trial) = self.trial.clone() {
+                let tx = self.trial_tx.clone();
+                state.core.queue_main_thread_task(move || {
+                    let _ = tx.send(Message::TrialHealthy(trial));
+                });
+            }
         }
         state.run_on_main_thread(&**sink);
         self.after_submit();
@@ -6329,6 +6376,8 @@ fn handle<M: TextEngine>(
         Message::Advance(..) | Message::Flush(..) | Message::HoldClock(..) => {
             unreachable!("the driver moves the clock")
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        Message::TrialHealthy(trial) => trial.healthy(),
         Message::Shutdown => return false,
     }
     true
@@ -7005,6 +7054,31 @@ mod updater_range_tests {
     use nsh_core::runtime::UpdaterHost as _;
 
     use super::*;
+
+    /// `checkForPackage` checks a package against the profile the launcher
+    /// runs it against: the runtime parts of the app's UI sets and
+    /// standard modules, not the default (runtime only) profile (#6671).
+    #[cfg(all(feature = "js-core", feature = "updater", not(target_arch = "wasm32")))]
+    #[test]
+    fn checks_packages_against_the_launchers_host_profile() {
+        let (net, _) = host_with(|_| Vec::new());
+        let bundle = Bundle {
+            updater_config: Some(Arc::from(&b"{}"[..])),
+            ..Default::default()
+        };
+        let sets = [nsh_base::registry()];
+        let updater =
+            UpdaterOverNetwork::host(Some(net), None, &bundle, ExtensionStates::default(), &sets)
+                .expect("an updater with a network and a configuration");
+        let checked = updater.host_profile();
+        assert_eq!(checked, host_profile(&sets));
+        for part in ["diff", "zlib"] {
+            assert!(
+                checked.parts.contains(part),
+                "the check-time profile lacks `{part}`"
+            );
+        }
+    }
 
     #[test]
     fn parses_content_range_headers() {

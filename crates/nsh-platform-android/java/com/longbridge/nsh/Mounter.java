@@ -832,7 +832,13 @@ final class Mounter {
                     if (v instanceof InputBox) ((InputBox) v).setContent(px(x), px(y), px(x + w) - px(x), px(y + h) - px(y));
                     break;
                 }
-                case COMMAND: command(b, objects, seq); break;
+                case COMMAND:
+                    command(b, objects, seq);
+                    // A command can make the host destroy this view
+                    // synchronously (e.g. a page closing itself), which
+                    // frees the native host: stop touching it.
+                    if (handle() == 0) return;
+                    break;
                 case COMPONENT: {
                     int id = b.getInt();
                     component(id, string(objects, b.getInt()));

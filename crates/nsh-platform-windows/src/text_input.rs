@@ -3810,6 +3810,16 @@ fn copy_is_elsewhere(surface: &Surface, input: &InputState) -> bool {
         && (crate::text::has_selection(surface) || crate::selectable_view::has_selection(surface))
 }
 
+/// Whether Copy and Select All take the text selected around the field
+/// with the keyboard focus in `window` rather than the bindings of their
+/// keys: the field has none of its own selected, as an Editor's keyboard
+/// sink never has (nsh#6663).
+pub(crate) fn copies_around(surface: &Surface, window: NodeId) -> bool {
+    focused_in(surface, window)
+        .and_then(|view| input_of(&view))
+        .is_some_and(|input| copy_is_elsewhere(surface, &input))
+}
+
 /// A key for the focused field; true when handled.
 pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     if !event.down {

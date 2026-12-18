@@ -75,8 +75,11 @@ update" means the dev server's reload on save (`nsh run`) and is not used for it
    back), and so does a package whose requirements the engine's own UI sets do not meet, which runs no code (the
    launcher checked it against the profile of the same sets, so only an embedder running other sets gets there, and
    the engine's updater does not download it again); `TRIAL_PERIOD` (10 s) after the first frame, or the engine stopping before (the user quit), it is healthy:
-   its build is accepted in the trust store (`updates/trust`) and it becomes `current.nshpkg`. A process crash tells
-   nothing, so the file stays and the next launch goes back.
+   its build is accepted in the trust store (`updates/trust`) and it becomes `current.nshpkg`. Past the period the
+   engine thread, on its own clock, hands the platform a main-thread task (`MountSink::run_on_main_thread`) whose
+   answer (`Message::TrialHealthy`) tells the trial on the engine thread, so both threads must still run work. A
+   process crash tells nothing, nor does an engine or a main thread that hangs (the task never runs), so the file
+   stays and the next launch goes back.
 7. With the updater enabled, `restartToPackage` rejects with `ERR_NSH_UPDATE_NOT_DOWNLOADED` if there is no
    `next.nshpkg`. With a package ready, it restarts as `Application.restart()` on the desktop. iOS and Android
    reject with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` and the package runs at the next cold start.
