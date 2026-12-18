@@ -3853,10 +3853,17 @@ impl Expectation {
     /// The value is `expected`, as `Object.is` says (Jest's `toBe`): the
     /// same primitive (`NaN` is `NaN`, `0` is not `-0`), or the same object.
     pub fn to_be(&self, expected: Kept) -> Check {
+        let not = self.not;
         self.verdict("toBe", "to be", move |host, value| {
             let expected = expected.get(host)?;
             let expected = expected.get();
-            if value.same_value(expected) {
+            let same = value.same_value(expected);
+            // Describing the operands reads their members, getters included:
+            // only a failing check does it (#6673).
+            if same != not {
+                return Ok((same, None));
+            }
+            if same {
                 return Ok((
                     true,
                     Some(Want {
@@ -4544,6 +4551,11 @@ const fails = (f, message) => {{
             expect(o).toBe(o);
             const f = () => 1;
             expect(f).toBe(f);
+            let reads = 0;
+            const lazy = { get updated() { reads++; return 1; } };
+            expect(lazy).toBe(lazy);
+            expect(lazy).not.toBe({ updated: 1 });
+            expect(reads).toBe(0);
             fails(() => expect({}).toBe({}), "expected {} to be {} (an equal value, not the same one: `toEqual` compares members)");
             fails(() => expect([1]).toBe([2]), "expected [1] to be [2]");
             fails(() => expect(1).toBe("1"), 'expected 1 to be "1"');
