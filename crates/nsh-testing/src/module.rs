@@ -1704,6 +1704,26 @@ impl From<crate::screen::NativeComponent> for NativeComponent {
     }
 }
 
+/// A command a registered native component was sent (`ref.command`), as
+/// `app.nativeCommands` reports it.
+#[derive(Debug, Clone, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct NativeCommand {
+    /// The command's name.
+    pub name: String,
+    /// Its arguments, as JSON.
+    pub args: JsonValue,
+}
+
+impl From<crate::screen::NativeCommand> for NativeCommand {
+    fn from(command: crate::screen::NativeCommand) -> Self {
+        NativeCommand {
+            name: command.name.to_string(),
+            args: command.args,
+        }
+    }
+}
+
 /// Where layout placed a view (`app.layout`), in the root's points.
 #[derive(Debug, Clone, PartialEq, JsObject)]
 #[non_exhaustive]
@@ -3081,6 +3101,20 @@ impl App {
         self.with(|app| {
             app.native_component(&selector)
                 .map(|n| n.map(NativeComponent::from))
+        })
+    }
+
+    /// The commands the registered native component the view `selector`
+    /// names was sent (`ref.command`) since it mounted, in order: each
+    /// its `name` and `args`. Reading does not clear the log. `null` when
+    /// no view matches, and empty when it was sent none. Throws when the
+    /// view hosts no native component or the selector is ambiguous.
+    /// Headless runs only (`ERR_NSH_TEST_UNSUPPORTED` with `--target`).
+    pub fn native_commands(&self, selector: String) -> Result<Option<Vec<NativeCommand>>, JsError> {
+        self.with(|app| {
+            app.native_commands(&selector).map(|commands| {
+                commands.map(|commands| commands.into_iter().map(NativeCommand::from).collect())
+            })
         })
     }
 
