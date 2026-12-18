@@ -59,6 +59,8 @@ struct HarnessProps {
     loading: bool,
     /// Start with no items (`f7` loads a remote result `Zig`).
     empty_items: bool,
+    /// Custom items; defaults to [`tags`].
+    items: Option<Vec<SelectItem>>,
 }
 
 fn props() -> HarnessProps {
@@ -79,6 +81,7 @@ fn props() -> HarnessProps {
         filterable: true,
         loading: false,
         empty_items: false,
+        items: None,
     }
 }
 
@@ -129,7 +132,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     let items = signal(if props.empty_items {
         Vec::new()
     } else {
-        tags()
+        props.items.clone().unwrap_or_else(tags)
     });
     on_key("f7", move |_| {
         items.set(vec![SelectItem::new("zig", "Zig")]);
@@ -1775,4 +1778,48 @@ fn on_position_does_not_fire_in_sheet_presentation() {
     app.press("text:Pick").unwrap();
     app.wait_for("text:Pos: Bottom 20,70 200x90 avail=390x774 held=true")
         .unwrap();
+}
+
+#[test]
+fn typing_filters_by_item_keywords() {
+    let items = vec![
+        SelectItem::new("rust", "Rust")
+            .group("Systems")
+            .keywords(["cargo", "borrow"]),
+        SelectItem::new("ruby", "Ruby")
+            .group("Scripting")
+            .keywords(["gems"]),
+        SelectItem::new("swift", "Swift")
+            .group("Systems")
+            .keywords(["apple"]),
+    ];
+    // Single-select: keyword opens, filters case-insensitively, drops empty
+    // sections, highlights the first match and chooses on Return.
+    let mut app = start(HarnessProps {
+        controlled: true,
+        items: Some(items.clone()),
+        ..props()
+    });
+    app.type_text("role:combobox", "CARGO").unwrap();
+    app.wait_for("role:listbox").unwrap();
+    app.see_row(">Rust");
+    app.see("Systems");
+    assert!(!app.shows("Scripting"));
+    assert_eq!(app.screen().count("role:option").unwrap(), 1);
+    app.key("enter");
+    app.gone("role:listbox");
+    app.see("Value: rust");
+
+    // Multi-select: keyword filters and toggles while keeping the list open.
+    let mut app = start(HarnessProps {
+        items: Some(items),
+        ..multiple()
+    });
+    app.type_text("role:combobox", "gems").unwrap();
+    app.wait_for("role:listbox").unwrap();
+    app.see_row(">Ruby");
+    assert_eq!(app.screen().count("role:option").unwrap(), 1);
+    app.key("enter");
+    app.log_ends("change:ruby");
+    assert_eq!(app.screen().count("role:listbox").unwrap(), 1);
 }

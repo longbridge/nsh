@@ -128,14 +128,7 @@ fn is_text_command(event: &KeyEvent) -> bool {
     const VK_C: u16 = 0x43;
     const VK_INSERT: u16 = 0x2D;
     let m = event.modifiers;
-    m.ctrl
-        && !m.alt
-        && !m.meta
-        && match event.vk {
-            VK_A | VK_C => true,
-            VK_INSERT => !m.shift,
-            _ => false,
-        }
+    m.ctrl && !m.shift && !m.alt && !m.meta && matches!(event.vk, VK_A | VK_C | VK_INSERT)
 }
 
 /// What the bindings of typed characters do with a key no binding took:

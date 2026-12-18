@@ -93,6 +93,7 @@ impl<M: TextEngine> Core<M> {
             pace: pace::Pace::default(),
             list_motion: list_motion::ListMotion::default(),
             placeholders: Vec::new(),
+            placeholder_born: rustc_hash::FxHashMap::default(),
             asked_rows: Vec::new(),
             rust_rows: rustc_hash::FxHashMap::default(),
             rust_asked: Vec::new(),

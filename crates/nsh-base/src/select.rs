@@ -79,6 +79,10 @@ pub struct SelectItem {
     /// screen readers say, what search and typeahead match, and the
     /// trigger's value for screen readers while it is chosen.
     pub title: SharedString,
+    /// More words search matches besides the title (`CommandItem::keywords`):
+    /// synonyms, an English name for a translated title.
+    #[prop(default)]
+    pub keywords: Vec<SharedString>,
     /// It cannot be chosen: the keys pass over it, presses do nothing,
     /// `disabled:` styles apply and screen readers say it is dimmed.
     #[prop(default)]
@@ -97,6 +101,16 @@ impl SelectItem {
             title: title.into(),
             ..Self::default()
         }
+    }
+
+    /// More words search matches ([`SelectItem::keywords`]).
+    pub fn keywords<I, S>(mut self, keywords: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<SharedString>,
+    {
+        self.keywords.extend(keywords.into_iter().map(Into::into));
+        self
     }
 
     /// Whether it cannot be chosen ([`SelectItem::disabled`]).
@@ -239,8 +253,8 @@ pub struct SelectProps {
     /// trigger shows it, muted, where the app gives no `trigger`; screen
     /// readers hear it as the trigger's value then.
     pub placeholder: Prop<Option<SharedString>>,
-    /// A search field above the items filters them by title (ignoring
-    /// case); `empty` shows while none matches.
+    /// A search field above the items filters them by title and keywords
+    /// (ignoring case); `empty` shows while none matches.
     #[prop(default)]
     pub searchable: Prop<bool>,
     /// The search field's placeholder.

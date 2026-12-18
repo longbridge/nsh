@@ -1038,7 +1038,8 @@ impl<M: TextEngine> Core<M> {
             return;
         };
         cx.deferred = false;
-        if !std::mem::take(&mut cx.estimated) {
+        let estimated_at = std::mem::take(&mut cx.estimated_at);
+        if estimated_at == 0 {
             return;
         }
         cx.cache = None;
@@ -1050,11 +1051,17 @@ impl<M: TextEngine> Core<M> {
         // a final layout, laid out again with the rest.
         let attachments =
             !cx.alignments.is_empty() || !self.nodes[key as usize].rare().attached.is_empty();
+        let commit_seq = self.measure_cache.commit_seq;
         let measure = super::leaf_measure(&self.text_engine, &mut self.measure_cache);
         if attachments || !self.layout.measures_as_before(layout, measure) {
             self.layout.mark_dirty(layout);
             self.needs_layout = true;
-            self.resize_settling = true;
+            // Only an estimate committed in an earlier batch was shown on
+            // screen; a brand-new text held back and realized in the same
+            // commit must not anchor against Round 1's transient estimate.
+            if estimated_at < commit_seq {
+                self.resize_settling = true;
+            }
         }
     }
 
@@ -1282,7 +1289,10 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         node.placeholder = true;
-        self.placeholders.push((key, node.id, None));
+        let id = node.id;
+        let born = self.measure_cache.commit_seq;
+        self.placeholders.push((key, id, None));
+        self.placeholder_born.insert(id, born);
         if let Some(layout) = node.layout {
             let mut style = self.layout.style(layout).clone();
             style.size.height = taffy::Dimension::length(PLACEHOLDER_HEIGHT);
@@ -1331,6 +1341,15 @@ impl<M: TextEngine> Core<M> {
         });
     }
 
+    /// Whether placeholder `id` was created in an earlier commit and
+    /// therefore had its estimated height shown before being replaced.
+    /// Removes the record as the placeholder is torn down.
+    pub(super) fn take_placeholder_from_earlier_commit(&mut self, id: crate::NodeId) -> bool {
+        self.placeholder_born
+            .remove(&id)
+            .is_none_or(|born| born < self.measure_cache.commit_seq)
+    }
+
     /// Sizes each placeholder as the rows rendered beside it are on
     /// average (as lists estimate rows not measured); whether any changed
     /// (then laid out again).
@@ -1345,6 +1364,7 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn size_placeholders(&mut self) -> bool {
         let mut sizes: Vec<(Key, Option<(f32, f32)>)> = Vec::new();
         let mut changed = false;
+        let mut settle_anchor = false;
         let mut i = 0;
         while i < self.placeholders.len() {
             let (key, id, before) = self.placeholders[i];
@@ -1355,6 +1375,7 @@ impl<M: TextEngine> Core<M> {
                 .is_some_and(|n| n.id == id && n.placeholder)
             {
                 self.rust_rows.remove(&id);
+                self.placeholder_born.remove(&id);
                 self.placeholders.swap_remove(i);
                 continue;
             }
@@ -1396,12 +1417,19 @@ impl<M: TextEngine> Core<M> {
             };
             self.layout.set_style(layout, style);
             changed = true;
+            settle_anchor |= self
+                .placeholder_born
+                .get(&id)
+                .is_none_or(|&born| born < self.measure_cache.commit_seq);
         }
         if changed {
             self.needs_layout = true;
             self.placeholders_resized = true;
-            // What the scroll views show stays where it is.
-            self.resize_settling = true;
+            // What the scroll views show stays where it is when previously
+            // committed placeholders settle to their siblings' average size.
+            if settle_anchor {
+                self.resize_settling = true;
+            }
         }
         changed
     }

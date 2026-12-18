@@ -126,8 +126,8 @@ fn tag_picker() -> impl IntoElement {
 
 `Combobox` comes from [`nsh/base`](../modules/nsh-base.md), the `nsh-base` crate in Rust. In Rust, `combobox()` makes
 one with a setter per prop (`.items(..)`, `.value(..)`, `.multiple(..)`) and a listener per event (`.on_change(..)`).
-Its items are `Select`'s: `SelectItem::new(value, title)`, with `.disabled(..)` and `.group(..)`, in sections as a
-select's are (see [Items](./select.md#items)).
+Its items are `Select`'s: `SelectItem::new(value, title)`, with `.keywords(..)`, `.disabled(..)` and `.group(..)`, in
+sections as a select's are (see [Items](./select.md#items)).
 
 ## Value
 
@@ -155,7 +155,7 @@ The trigger is a text input in the combobox's row (its `class` and `style`: the 
 app's `prefix` before it (the chosen items as chips, an icon) and, after it, the clear button, the app's
 `triggerButton` (a chevron) and `suffix`.
 
-- Typing opens the list and filters the items by title, ignoring case; `empty` shows while nothing matches. Down and
+- Typing opens the list and filters the items by title and `keywords`, ignoring case. `empty` shows while nothing matches. Down and
   Up open it too, and a press on the trigger button opens and closes it. So does a press on the input, unless a typed
   query is showing: that press only places the caret. On touch screens the tap that focuses the input opens it.
 - With one value, the input shows the chosen item's title (`placeholder` while there is none). It is selected when
@@ -164,7 +164,7 @@ app's `prefix` before it (the chosen items as chips, an icon) and, after it, the
 
 The query is the combobox's own, starting each opening from `defaultQuery` (else empty), or the app's with `query`:
 `onQueryChange({ query })` reports what is typed, and the app sets `query` to follow it, to filter its own way or to
-suggest a starting point. With `filterable={false}`, the combobox skips its built-in title filter and shows every item
+suggest a starting point. With `filterable={false}`, the combobox skips its built-in filter and shows every item
 in `items` as given (a new query still highlights the first enabled item), so the app can answer the query from a
 server or custom matcher in `onQueryChange`; set `loading` while results are on their way so `empty` waits and the
 list is busy for screen readers.
