@@ -59,6 +59,7 @@ impl Host for Runtime {
         Ok(())
     }
     fn take_ops(&self, out: &mut Vec<Op>) {
+        self.dom.flush_releases();
         out.append(&mut self.bindings.ops.borrow_mut());
     }
     fn dispatch_event(&self, id: NodeId, event: EventKind, payload: &EventPayload) {

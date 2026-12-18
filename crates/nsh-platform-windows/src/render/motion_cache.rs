@@ -852,7 +852,7 @@ fn blit_cached(
             let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
             let radii = state.radii();
             let clip_inset = if external_frame {
-                crate::decor::under_border(&state, radii)
+                crate::decor::under_border(&state, radii, scale)
             } else {
                 0.0
             };
