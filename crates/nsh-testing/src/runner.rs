@@ -16,17 +16,14 @@ use std::{
     io::{BufRead as _, Write as _},
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
 
 use nsh_core::element::{Registry, Root};
 use nsh_engine::Bundle;
 use serde::{Deserialize, Serialize};
 
-use crate::run::{Built, Entry, TestResult, TestRun, run_file};
+use crate::run::{BailCounter, Built, Entry, TestResult, TestRun, run_file};
 
 /// The version of the [`TestRequest`], [`RunnerMessage`] and [`Reply`]
 /// formats: `nsh` and the runner it built speak the same.
@@ -44,8 +41,8 @@ pub struct TestRequest {
     pub files: Vec<PathBuf>,
     /// Where the entries made for test files go ([`TestRun::work_dir`]).
     pub work_dir: PathBuf,
-    /// Runs only the tests whose name matches any of these filter patterns
-    /// (regex or substring; empty runs all).
+    /// Runs only the tests whose name contains any of these literal substrings
+    /// (empty runs all).
     #[serde(default)]
     pub filters: Vec<String>,
     /// Per-file exact test name allowlist (`--only-failed`): when a file is
@@ -296,7 +293,7 @@ pub fn runner(ui_sets: Vec<Registry>, root: Option<fn() -> Root>) -> ExitCode {
             Reply::Failed { message } => Err(message),
         }
     };
-    let failures = Arc::new(AtomicUsize::new(0));
+    let bail = request.bail.map(|limit| BailCounter::new(limit, 0));
     let base_run = TestRun {
         ui_sets,
         compile: Arc::new(compile),
@@ -304,7 +301,6 @@ pub fn runner(ui_sets: Vec<Registry>, root: Option<fn() -> Root>) -> ExitCode {
         filters: request.filters,
         only_tests: None,
         bail: request.bail,
-        failures: Some(failures.clone()),
         retry: request.retry,
         trace: request
             .trace
@@ -316,10 +312,7 @@ pub fn runner(ui_sets: Vec<Registry>, root: Option<fn() -> Root>) -> ExitCode {
         page_host: request.page_host,
     };
     for file in &request.files {
-        if request
-            .bail
-            .is_some_and(|limit| failures.load(Ordering::Acquire) >= limit)
-        {
+        if bail.as_ref().is_some_and(BailCounter::is_reached) {
             break;
         }
         let mut run = base_run.clone();
@@ -334,8 +327,14 @@ pub fn runner(ui_sets: Vec<Registry>, root: Option<fn() -> Root>) -> ExitCode {
                 result: result.clone(),
             });
         };
-        if let Err(message) = run_file(&run, file, &mut report) {
-            failures.fetch_add(1, Ordering::AcqRel);
+        let ran = match &bail {
+            Some(counter) => counter.run_file(&run, file, &mut report),
+            None => run_file(&run, file, &mut report),
+        };
+        if let Err(message) = ran {
+            if let Some(counter) = &bail {
+                counter.record_failure();
+            }
             send(&RunnerMessage::Failed {
                 file: file.clone(),
                 message,

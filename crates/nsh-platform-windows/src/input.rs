@@ -1074,12 +1074,27 @@ pub(crate) fn batch_applied(surface: &Rc<Surface>) {
 
 /// `SetJsResponder` / `ClearJsResponder`. Runs while the mounter applies a
 /// batch: it must not write animations (that borrows the mounter).
-pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
+/// `responder` is the view of the responder that took the touches.
+pub(crate) fn command(surface: &Rc<Surface>, responder: Option<&NshView>, command: &Command) {
     match command {
         Command::SetJsResponder { block } => {
             surface.input.js_block.set(*block);
             let mut pointers = std::mem::take(&mut *surface.input.pointers.borrow_mut());
             for p in &mut pointers {
+                // A responder inside the view the press selects in (a scroll
+                // bar's thumb or track over a `TextView`, a slider in a
+                // selectable view) took the drag: it drags that control and
+                // selects no text. The grant comes from the core thread, so
+                // a selection the first moves started goes again here.
+                if let Some(item @ (Item::Text(_) | Item::Area(..))) = &p.item
+                    && responder.is_some_and(|r| holds(item.view(), r))
+                {
+                    let item = item.clone();
+                    item.send(surface, PointerKind::Cancel, (p.x, p.y), 1, p.modifiers);
+                    crate::selectable_view::clear();
+                    crate::text::clear_selected();
+                    p.item = None;
+                }
                 // Granted on a move: the JS gesture takes over from the native
                 // press (a grant when the finger lands leaves inner presses be,
                 // as they would have won the negotiation in React Native).
@@ -1654,6 +1669,19 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static NATIVE_PRESSES: RefCell<Vec<(NodeId, f32, f32)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Native content took the press. Overlays outside its path still hear
+/// it, without picking or dispatching the press a second time.
+pub(crate) fn press_on_native(surface: &Surface, id: NodeId, x: f32, y: f32) {
+    #[cfg(test)]
+    NATIVE_PRESSES.with_borrow_mut(|log| log.push((id, x, y)));
+    surface.control(|c| c.press_on_native(id, point(Points(x), Points(y))));
+}
+
 /// Gives `event` to the raw item (a web view) its pointer went down on, or
 /// the one it goes down on: every button, moves and the release, as they
 /// come. False when no raw item takes it (moves of the mouse over one
@@ -1694,12 +1722,7 @@ fn raw_pointer(surface: &Rc<Surface>, key: Key, event: &PointerEvent) -> bool {
         // A press anywhere clears a text selection.
         crate::text::window_pressed(surface, x, y);
         crate::selectable_view::window_pressed(surface, x, y);
-        // The page takes the press, not the core's picking: the overlays
-        // watching presses that the web view is outside of (an open menu)
-        // hear `onPressOutside`, as for a press on any other view.
-        let id = view.id();
-        let page = nsh_core::prelude::point(nsh_core::Points(x), nsh_core::Points(y));
-        surface.control(|c| c.press_on_native(id, page));
+        press_on_native(surface, view.id(), x, y);
     }
     let (lx, ly) = local(view, x, y);
     native.item.pointer(&ItemPointer {
@@ -3939,6 +3962,60 @@ mod tests {
         let input = view(&area, 12, ViewKind::Input, rect(0.0, 60.0, 200.0, 20.0));
         input.state_mut().events.set(EventKind::ContextMenu, true);
         assert!(menu_area(&input).is_none());
+    }
+
+    /// A JS responder inside the selectable view the mouse selects in (an
+    /// app scroll bar's thumb over a `TextView`) takes the drag: the press
+    /// stops selecting, as on macOS. One around the area leaves it be.
+    #[test]
+    fn a_responder_inside_the_selection_stops_selecting() {
+        let surface = Surface::new(nsh_core::platform::Environment::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 400.0);
+        let area = view(
+            &surface.root,
+            4,
+            ViewKind::View,
+            rect(0.0, 0.0, 200.0, 200.0),
+        );
+        area.state_mut().props.selectable_view = true;
+        let scroll = view(&area, 6, ViewKind::View, rect(0.0, 0.0, 200.0, 200.0));
+        let bar = view(&scroll, 8, ViewKind::View, rect(188.0, 0.0, 12.0, 200.0));
+        let event = |kind, x: f32, y: f32| PointerEvent {
+            kind,
+            x,
+            y,
+            button: 0,
+            buttons: if kind == PointerKind::Up { 0 } else { 1 },
+            pointer: 1,
+            touch: false,
+            pen: false,
+            time: 0.0,
+            clicks: 1,
+            modifiers: Modifiers::default(),
+        };
+        let selecting = || {
+            surface
+                .input
+                .pointers
+                .borrow()
+                .iter()
+                .any(|p| matches!(p.item, Some(Item::Area(..) | Item::Text(_))))
+        };
+        for (responder, stops) in [(&bar, true), (&surface.root.clone(), false)] {
+            pointer(&surface, event(PointerKind::Down, 194.0, 20.0));
+            pointer(&surface, event(PointerKind::Move, 194.0, 60.0));
+            assert!(selecting());
+            command(
+                &surface,
+                Some(responder),
+                &Command::SetJsResponder { block: true },
+            );
+            assert_eq!(selecting(), !stops, "responder {}", responder.id());
+            pointer(&surface, event(PointerKind::Move, 194.0, 100.0));
+            assert_eq!(selecting(), !stops, "responder {}", responder.id());
+            pointer(&surface, event(PointerKind::Up, 194.0, 100.0));
+            command(&surface, None, &Command::ClearJsResponder);
+        }
     }
 
     /// A click on a text field starts a press on its `Input` when it

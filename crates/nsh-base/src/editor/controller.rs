@@ -483,7 +483,7 @@ impl Ed {
             }
             let composing = ed.st.borrow().composing();
             if ed.composing.with_untracked(|c| *c != composing) {
-                ed.composing.set(composing);
+                untracked(|| ed.composing.set(composing));
             }
         });
     }
@@ -2161,6 +2161,7 @@ pub(crate) fn drawn_font(family: SharedString, size: Points, line_height: Points
     Font {
         family,
         size: size * scale,
+        weight: FontWeight::NORMAL,
         line_height: crate::terminal::row_height(line_height * scale),
     }
 }

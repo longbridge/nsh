@@ -196,7 +196,7 @@ enum Command {
         /// The entry of the app `paths` are part of (set from them).
         #[arg(skip)]
         entry: PathBuf,
-        /// Run only the tests whose name matches this regex or substring
+        /// Run only the tests whose name contains this substring
         /// (repeatable; multiple filters match any; `cargo test`'s too).
         #[arg(long, value_name = "PATTERN")]
         filter: Vec<String>,
@@ -903,7 +903,7 @@ struct PackageArgs {
     /// Build number.
     #[arg(long)]
     build: Option<u32>,
-    /// App icon: an SVG or a square PNG, ideally 1024×1024.
+    /// App icon: an SVG, a square PNG (ideally 1024×1024), or an Icon Composer .icon on iOS and macOS.
     #[arg(long)]
     icon: Option<PathBuf>,
     /// Code signing identity for iOS devices or macOS packages, e.g.

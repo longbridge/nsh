@@ -658,14 +658,41 @@ pub(crate) fn style_changed(_view: &NshView) {
     // The cursor is read when the window asks for it.
 }
 
+/// Whether `inner` is `outer` or inside it.
+fn within(inner: &NshView, outer: &NshView) -> bool {
+    let mut current = Some(inner.clone());
+    while let Some(v) = current {
+        if &v == outer {
+            return true;
+        }
+        current = v.parent_view();
+    }
+    false
+}
+
 /// `SetJsResponder` / `ClearJsResponder`. Runs while the mounter applies a
 /// batch: it must not write animations (that borrows the mounter).
-pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
+/// `responder` is the view of the responder that took the touches.
+pub(crate) fn command(surface: &Rc<Surface>, responder: Option<&NshView>, command: &Command) {
     match command {
         Command::SetJsResponder { block } => {
             surface.input.js_block.set(*block);
             let mut pointers = std::mem::take(&mut *surface.input.pointers.borrow_mut());
             for p in &mut pointers {
+                // A responder inside the view the press selects in (a scroll
+                // bar's thumb or track over a `TextView`, a slider in a
+                // selectable view) took the drag: it drags that control and
+                // selects no text. The grant comes from the core thread, so
+                // a selection the first moves started goes again here.
+                if let Some(item @ (Item::Text(_) | Item::Area(_))) = &p.item
+                    && responder.is_some_and(|r| within(r, item.view()))
+                {
+                    let item = item.clone();
+                    item.send(surface, PointerKind::Cancel, (p.x, p.y), 1, p.modifiers);
+                    crate::selectable_view::clear_all();
+                    crate::text::clear_selection();
+                    p.item = None;
+                }
                 // Granted on a move: the JS gesture takes over from the native
                 // press (a grant when the finger lands leaves inner presses be,
                 // as they would have won the negotiation in React Native).
@@ -4490,6 +4517,79 @@ mod tests {
             assert!(!focused_is(&surface, &field), "area: {area}");
             crate::text_input::surface_stopped(surface.key());
         }
+    }
+
+    /// A JS responder inside the selectable view the mouse selects in (an
+    /// app scroll bar's thumb over a `TextView`) takes the drag: the press
+    /// stops selecting and the selection clears, as on macOS.
+    #[test]
+    fn a_responder_inside_the_selection_stops_selecting() {
+        for area in [false, true] {
+            let (surface, _, text) = field_and_text(area);
+            let bar = view(&text, 7, ViewKind::View, rect(90.0, 0.0, 10.0, 30.0));
+            down(
+                &surface,
+                Key::Mouse,
+                10.0,
+                110.0,
+                1.0,
+                1,
+                Modifiers::default(),
+            );
+            motion(&surface, Key::Mouse, 50.0, 110.0, 1.1);
+            let selecting = |surface: &Surface| {
+                surface
+                    .input
+                    .pointers
+                    .borrow()
+                    .iter()
+                    .any(|p| matches!(p.item, Some(Item::Text(_) | Item::Area(_))))
+            };
+            assert!(selecting(&surface), "area: {area}");
+            command(
+                &surface,
+                Some(&bar),
+                &Command::SetJsResponder { block: true },
+            );
+            assert!(!selecting(&surface), "area: {area}");
+            motion(&surface, Key::Mouse, 80.0, 110.0, 1.2);
+            assert!(!selecting(&surface), "area: {area}");
+            up(&surface, Key::Mouse, Some((80.0, 110.0)), 1.3, false);
+            crate::text_input::surface_stopped(surface.key());
+        }
+    }
+
+    /// A responder around the selecting text (a pan view around a
+    /// `TextView`) leaves the selection be.
+    #[test]
+    fn a_responder_around_the_selection_keeps_selecting() {
+        let (surface, _, _) = field_and_text(true);
+        down(
+            &surface,
+            Key::Mouse,
+            10.0,
+            110.0,
+            1.0,
+            1,
+            Modifiers::default(),
+        );
+        motion(&surface, Key::Mouse, 50.0, 110.0, 1.1);
+        let root = surface.root.clone();
+        command(
+            &surface,
+            Some(&root),
+            &Command::SetJsResponder { block: true },
+        );
+        assert!(
+            surface
+                .input
+                .pointers
+                .borrow()
+                .iter()
+                .any(|p| matches!(p.item, Some(Item::Area(_))))
+        );
+        up(&surface, Key::Mouse, Some((50.0, 110.0)), 1.2, false);
+        crate::text_input::surface_stopped(surface.key());
     }
 
     #[test]

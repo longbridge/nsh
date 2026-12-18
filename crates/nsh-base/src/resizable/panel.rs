@@ -936,12 +936,22 @@ impl Model {
     /// Forget the two neighboring panels' overrides. Flex lays them out
     /// from their declared sizes, including the case where both share space.
     /// Returns whether a deferred post-layout resize report was armed.
+    ///
+    /// The double-click's own press went down on the handle, which began a
+    /// drag there, and its release may come after the reset has been laid
+    /// out (the platform reports the press before the finger lifts). The
+    /// press is a click, not a drag: the reset ends that drag, so nothing
+    /// of it outlives the reset (its sizes are from before), and the
+    /// release finds no drag to end.
     fn reset_at(&mut self, ix: usize) -> bool {
         let Some([before, after]) = self.visible().get(ix..=ix + 1) else {
             return false;
         };
         if before.dragged.is_none() && after.dragged.is_none() {
             return false;
+        }
+        if self.drag.as_ref().is_some_and(|drag| drag.ix == ix) {
+            self.drag = None;
         }
         let armed = if self.pending_reset.is_none()
             && let Some(before_sizes) = self.current_sizes()
@@ -968,6 +978,8 @@ impl Model {
     /// Completes a double-click reset once the reset's layout pass has updated
     /// the panels' frames: every visible panel's size, and each panel whose
     /// size changed with its new one; nothing when no panel changed size.
+    /// A drag begun since has dropped it ([`Self::start_drag`]); one of
+    /// another handle, begun before, decides the sizes until it ends.
     fn finish_reset(&mut self) -> Option<Report> {
         let pending = self.pending_reset.take()?;
         if self.drag.is_some() {
@@ -1640,6 +1652,47 @@ mod tests {
         let (sizes, changed) = m.finish_reset().expect("reset changed both panels");
         assert_eq!(sizes, [px(200.0), px(400.0)]);
         assert_eq!(changed.len(), 2);
+        assert!(m.finish_reset().is_none());
+    }
+
+    #[test]
+    fn a_reset_laid_out_before_its_press_is_released_still_reports() {
+        let mut m = model();
+        m.step(0, px(60.0)).expect("step resized");
+        set_frames(&mut m, &[(0, 0.0, 260.0), (1, 260.0, 340.0)]);
+        // The double-click's press went down on the handle (a drag begins
+        // there), is reported, and the reset is laid out before the finger
+        // lifts.
+        m.start_drag(0, None);
+        assert!(m.reset_at(0));
+        set_frames(&mut m, &[(0, 0.0, 200.0), (1, 200.0, 400.0)]);
+        let (sizes, changed) = m.finish_reset().expect("reset changed both panels");
+        assert_eq!(sizes, [px(200.0), px(400.0)]);
+        assert_eq!(changed.len(), 2);
+        // The release ends no drag and reports nothing again.
+        assert!(m.end_drag().is_none());
+        assert_eq!(m.entry(0).unwrap().dragged, None);
+
+        // A drag of another handle, begun before the reset, still decides
+        // the sizes: the reset does not end it and reports nothing.
+        let mut m = Model::default();
+        m.set_container(rect(0.0, 0.0, 600.0, 100.0));
+        for id in 0..3 {
+            add(&mut m, id, Some(200.0), 100.0, None);
+        }
+        set_frames(
+            &mut m,
+            &[(0, 0.0, 200.0), (1, 200.0, 200.0), (2, 400.0, 200.0)],
+        );
+        m.step(0, px(40.0)).expect("step resized");
+        set_frames(
+            &mut m,
+            &[(0, 0.0, 240.0), (1, 240.0, 160.0), (2, 400.0, 200.0)],
+        );
+        m.start_drag(1, None);
+        m.drag(px(20.0));
+        assert!(m.reset_at(0));
+        assert!(m.drag.is_some());
         assert!(m.finish_reset().is_none());
     }
 

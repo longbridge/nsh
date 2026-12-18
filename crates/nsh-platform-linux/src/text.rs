@@ -3316,6 +3316,27 @@ impl Selection {
     }
 }
 
+/// A JS responder at `responder` took the pointer: selectable text around
+/// it (a code block's scroll bar in a `TextView`) stops its drag and selects
+/// nothing, as the control drags instead.
+pub(crate) fn responder_granted(responder: &NshView) {
+    let mut current = Some(responder.clone());
+    while let Some(view) = current {
+        if let Some(s) = view_selection(&view) {
+            // Not dragging first: the reset's `drag-end` must not copy the
+            // partial selection to the primary selection.
+            s.dragging.set(false);
+            if let Some(drag) = s.controllers[1].downcast_ref::<gtk::Gesture>() {
+                drag.reset();
+            }
+            if s.range.get().is_some() {
+                select(&view, None);
+            }
+        }
+        current = view.parent_view();
+    }
+}
+
 /// The selection of `view`'s text, if it is selectable.
 fn view_selection(view: &NshView) -> Option<Rc<Selection>> {
     view.state().text.as_ref()?.selection.clone()

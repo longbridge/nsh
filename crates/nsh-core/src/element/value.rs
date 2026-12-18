@@ -355,6 +355,36 @@ impl JsValue for crate::geometry::Radians {
     }
 }
 
+/// A font weight: `"normal"` (400), `"bold"` (700), or an integer 100–900.
+impl JsValue for super::FontWeight {
+    fn ts_type(_types: &mut TsTypes) -> String {
+        "\"normal\" | \"bold\" | number".into()
+    }
+
+    fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
+        if let Some(n) = value.as_number() {
+            if n.is_finite() && n.fract() == 0.0 && (100.0..=900.0).contains(&n) {
+                return Ok(Self(n as u16));
+            }
+            return Err(value.expected("a font weight (\"normal\", \"bold\", or 100–900)"));
+        }
+        if let Some(s) = value.as_string() {
+            let weight = match s.as_str() {
+                "normal" => Some(Self::NORMAL),
+                "bold" => Some(Self::BOLD),
+                _ => None,
+            };
+            return weight
+                .ok_or_else(|| value.expected("a font weight (\"normal\", \"bold\", or 100–900)"));
+        }
+        Err(value.expected("a font weight (\"normal\", \"bold\", or 100–900)"))
+    }
+
+    fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
+        self.0.to_js(host)
+    }
+}
+
 /// A fraction, a number (`0.35` is 35%, as `opacity` takes it).
 impl JsValue for crate::geometry::Percentage {
     fn ts_type(_types: &mut TsTypes) -> String {
@@ -1301,6 +1331,49 @@ mod tests {
         assert_eq!(percent("50px"), None);
         assert_eq!(percent("%"), None);
         assert_eq!(percent("NaN%"), None);
+    }
+
+    #[test]
+    fn font_weight_reads_strings_and_numbers() {
+        use crate::element::{FontWeight, TsTypes, from_json, to_json};
+
+        assert_eq!(
+            FontWeight::ts_type(&mut TsTypes::default()),
+            "\"normal\" | \"bold\" | number"
+        );
+        assert_eq!(
+            from_json::<FontWeight>(&serde_json::json!(600)).unwrap(),
+            FontWeight::SEMIBOLD
+        );
+        assert_eq!(
+            from_json::<FontWeight>(&serde_json::json!("normal")).unwrap(),
+            FontWeight::NORMAL
+        );
+        assert_eq!(
+            from_json::<FontWeight>(&serde_json::json!("bold")).unwrap(),
+            FontWeight::BOLD
+        );
+        assert_eq!(
+            to_json(&FontWeight::SEMIBOLD).unwrap(),
+            serde_json::json!(600)
+        );
+        let host = JsonHost::default();
+        assert!(
+            FontWeight::from_js(JsIn::new(&host, host.value(serde_json::json!(f64::NAN)))).is_err()
+        );
+        for bad in [
+            serde_json::json!(0),
+            serde_json::json!(99),
+            serde_json::json!(901),
+            serde_json::json!(600.5),
+            serde_json::json!("semibold"),
+            serde_json::json!("600"),
+            serde_json::json!(""),
+            serde_json::json!({}),
+            serde_json::json!(null),
+        ] {
+            assert!(from_json::<FontWeight>(&bad).is_err(), "{bad}");
+        }
     }
 
     /// Generic `BTreeMap<String, V>` and `HashMap<String, V, S>` convert
