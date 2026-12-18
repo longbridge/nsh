@@ -7549,8 +7549,8 @@ impl<M: TextEngine> Core<M> {
     /// of its parent ([`Self::release_expanded`]); not an alias (its node
     /// is the host's, which stays). Returns the fill holder it left: the
     /// slot's props follow what is left once it is released
-    /// ([`Self::release_id_in`]), not before, which would send them to a
-    /// node about to be deleted.
+    /// ([`Self::release_id_in`]), not before, which would apply them to a
+    /// node about to be deleted and take them back.
     fn take_out_released(&mut self, e: &Expanded) -> Option<NodeId> {
         if !matches!(e.part, Part::Node | Part::Component(_) | Part::VirtualList)
             || self.is_alias(e.id)
