@@ -790,7 +790,9 @@ impl<M: TextEngine> Core<M> {
             let resized = list_state.cells_cross != cross;
             list_state.resized |= resized;
             list_state.cells_cross = cross;
+            let fit_cross = list_state.parent && list_state.fit_cross;
             let cells = std::mem::take(&mut self.nodes[key as usize].children);
+            let mut max_cross = 0.0_f32;
             for &cell in &cells {
                 let node = &self.nodes[cell as usize];
                 // Its built-in bar: laid out by `layout_scrollbars`.
@@ -802,7 +804,8 @@ impl<M: TextEngine> Core<M> {
                     Some(_) => extra_cross,
                 };
                 self.layout.set_host(cell_layout, list_layout);
-                if resized || self.layout.dirty(cell_layout) {
+                let cell_dirty = self.layout.dirty(cell_layout);
+                if resized || cell_dirty {
                     self.layout_root(cell_layout, available(c));
                     self.nodes[cell as usize].relaid = true;
                     // What its row costs sets the list's overscan.
@@ -811,9 +814,44 @@ impl<M: TextEngine> Core<M> {
                         let list = self.nodes[key as usize].list.as_mut().expect("list");
                         list.cell_laid_out(slot, views);
                     }
+                    if fit_cross && cell_dirty {
+                        let active = match self.nodes[cell as usize].slot {
+                            Some(CellSlot::Item(slot)) => self.nodes[key as usize]
+                                .list
+                                .as_ref()
+                                .expect("list")
+                                .slots
+                                .get(slot as usize)
+                                .is_some_and(|s| s.ready().is_some()),
+                            _ => true,
+                        };
+                        if active {
+                            let measure = leaf_measure(&self.text_engine, &mut self.measure_cache);
+                            let natural =
+                                self.layout
+                                    .max_content_extent(cell_layout, !horizontal, measure);
+                            if natural.is_finite() {
+                                max_cross = max_cross.max(natural.ceil());
+                            }
+                        }
+                    }
                 }
             }
             self.nodes[key as usize].children = cells;
+            if fit_cross && max_cross > 0.0 {
+                let grew = {
+                    let list = self.nodes[key as usize].list.as_mut().expect("list");
+                    if max_cross > list.content_cross {
+                        list.content_cross = max_cross;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if grew {
+                    self.sync_spacer(key, false);
+                }
+            }
         }
     }
 

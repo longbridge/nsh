@@ -154,24 +154,46 @@ pub(super) struct OuterInput {
     pub(super) cross: f32,
 }
 
-/// The layout style of a list's spacer: `len` along its main axis.
-fn spacer_style(horizontal: bool, len: f32) -> taffy::Style {
-    let len = taffy::Dimension::length(len.max(0.0));
+/// The layout style of a list's spacer: `len` along its main axis, and
+/// `cross` across when positive (`fit_cross` dropdown lists).
+fn spacer_style(horizontal: bool, len: f32, cross: f32) -> taffy::Style {
+    let main = taffy::Dimension::length(len.max(0.0));
+    let cross = if cross > 0.0 {
+        taffy::Dimension::length(cross)
+    } else {
+        taffy::Dimension::auto()
+    };
     taffy::Style {
         size: if horizontal {
             taffy::Size {
-                width: len,
-                height: taffy::Dimension::auto(),
+                width: main,
+                height: cross,
             }
         } else {
             taffy::Size {
-                width: taffy::Dimension::auto(),
-                height: len,
+                width: cross,
+                height: main,
             }
         },
         flex_shrink: 0.0,
         ..Default::default()
     }
+}
+
+/// Cross-axis size a parent-viewport list's spacer should ask for: the widest
+/// natural cross size measured among its mounted cells plus cross-axis content
+/// padding when `fit_cross` is set, else `0.0` (auto).
+fn spacer_cross(list: &super::list::ListState) -> f32 {
+    if !list.fit_cross || list.content_cross <= 0.0 {
+        return 0.0;
+    }
+    let p = list.content.padding;
+    let pad = if list.horizontal {
+        p.top.0 + p.bottom.0
+    } else {
+        p.left.0 + p.right.0
+    };
+    list.content_cross + pad
 }
 
 /// The main-axis offset a plain scroll view's lists virtualize against:
@@ -238,13 +260,16 @@ impl<M: TextEngine> Core<M> {
         let list = self.nodes[key as usize].list.as_mut().expect("list");
         if parent {
             let len = list.content_len();
-            let spacer = self.layout.new_leaf(spacer_style(list.horizontal, len));
+            let cross = spacer_cross(list);
+            let spacer = self
+                .layout
+                .new_leaf(spacer_style(list.horizontal, len, cross));
             self.layout.add_child(layout, spacer);
-            list.spacer = Some((spacer, len));
+            list.spacer = Some((spacer, len, cross));
             self.parent_lists.push(key);
             self.outer_moved = true;
         } else {
-            if let Some((spacer, _)) = list.spacer.take() {
+            if let Some((spacer, _, _)) = list.spacer.take() {
                 self.layout.remove(spacer);
             }
             self.parent_lists.retain(|&k| k != key);
@@ -277,22 +302,24 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// Gives list `key`'s spacer its content length (and its axis, with
-    /// `axis`); a change lays the page out again in this commit.
+    /// Gives list `key`'s spacer its content length (and its natural cross
+    /// size when `fit_cross` is set; and its axis, with `axis`); a change lays
+    /// the page out again in this commit.
     pub(super) fn sync_spacer(&mut self, key: Key, axis: bool) {
         let Some(list) = self.nodes[key as usize].list.as_mut() else {
             return;
         };
-        let Some((spacer, len)) = list.spacer else {
+        let Some((spacer, len, cross)) = list.spacer else {
             return;
         };
         let new = list.content_len();
-        if new == len && !axis {
+        let new_cross = spacer_cross(list);
+        if new == len && new_cross == cross && !axis {
             return;
         }
-        list.spacer = Some((spacer, new));
+        list.spacer = Some((spacer, new, new_cross));
         self.layout
-            .set_style(spacer, spacer_style(list.horizontal, new));
+            .set_style(spacer, spacer_style(list.horizontal, new, new_cross));
         self.needs_layout = true;
         self.extent_changed = true;
     }

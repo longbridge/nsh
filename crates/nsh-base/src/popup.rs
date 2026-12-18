@@ -918,16 +918,16 @@ fn dropdown_is_sheet(presentation: MenuPresentation) -> bool {
     }
 }
 
-/// A dropdown while it is open (`Select`'s list, `DatePicker`'s calendar):
-/// a popup anchored to the trigger `anchor` names, `width` wide (the
-/// trigger's, once it is laid out: a list, as shadcn/ui's and
-/// `gpui-component`'s, unless the app's popup style sets a width) or at
-/// least that wide (`fit`: a calendar, as wide as it needs), never past the
-/// room on its side; or a sheet at the bottom over a backdrop, as the
-/// frame's `presentation` has it ([`dropdown_is_sheet`]). It holds what
-/// `content` makes (`true` in a sheet). The popup comes in and goes with
-/// the app's transitions between its look and its states' looks
-/// ([`PopupPresence`]), the sheet with its motion.
+/// A dropdown while it is open (`Select`'s and `Combobox`'s list,
+/// `DatePicker`'s calendar): a popup anchored to the trigger `anchor` names,
+/// at least `width` wide (the trigger's, once it is laid out), expanding to
+/// fit its content and never past the room on its side (unless the app's
+/// popup style overrides its width constraints); or a sheet at the bottom
+/// over a backdrop, as the frame's `presentation` has it
+/// ([`dropdown_is_sheet`]). It holds what `content` makes (`true` in a
+/// sheet). The popup comes in and goes with the app's transitions between
+/// its look and its states' looks ([`PopupPresence`]), the sheet with its
+/// motion.
 ///
 /// A change of presentation applies at its next opening: while it is open
 /// or on its way out it stays as it is, so its lifecycle (`open` once it
@@ -936,7 +936,6 @@ fn dropdown_is_sheet(presentation: MenuPresentation) -> bool {
 pub(crate) fn dropdown(
     anchor: ElementRef,
     width: Signal<Option<Points>>,
-    fit: bool,
     cover: Option<Cover>,
     frame: DropdownFrame,
     presence: Presence,
@@ -979,7 +978,6 @@ pub(crate) fn dropdown(
                 sheet,
                 anchor,
                 width,
-                fit,
                 cover,
                 frame,
                 presence.clone(),
@@ -993,12 +991,10 @@ pub(crate) fn dropdown(
 }
 
 /// [`dropdown`] as a sheet or as a popup.
-#[allow(clippy::too_many_arguments)]
 fn presented(
     sheet: bool,
     anchor: ElementRef,
     width: Signal<Option<Points>>,
-    fit: bool,
     cover: Option<Cover>,
     frame: DropdownFrame,
     presence: Presence,
@@ -1110,60 +1106,59 @@ fn presented(
                 .children(content);
             return vec![backdrop.into_element(), panel.into_element()];
         }
-        let room = signal(None::<Points>);
+        let room = signal(None::<Size<Points>>);
         let dismiss = presence.dismiss.clone();
-        // A terminal's trigger is only as wide as its value: a list there
-        // is at least that wide, so its rows keep what is beside their
-        // titles (the chosen item's mark).
-        let terminal = crate::terminal::is_terminal();
-        let fit = fit || terminal;
         // A terminal draws a popup's line a Cell outside its box on each
         // side (the core places it with that frame): the list there is two
         // Cells narrower than the trigger, so its frame, lines included,
         // runs from the trigger's first column to its last, whichever side
         // it is aligned on.
-        let ring = if terminal {
+        let ring = if crate::terminal::is_terminal() {
             crate::terminal::cell_width() * 2.0
         } else {
             Points::ZERO
         };
+        let room_w = move || room.get().map_or_else(|| window().width, |r| r.width);
+        let room_h = move || room.get().map_or_else(|| window().height, |r| r.height);
         let least = move || {
             let width = width.get().unwrap_or_default();
-            if width > ring {
+            let base = if width > ring {
                 width - ring
             } else {
                 Points::ZERO
-            }
+            };
+            base.min(room_w())
         };
         let popup = popup
-            .part(overlay())
-            // The trigger itself: in a TSX app the app's element, whose
-            // box is what shows (not the slot's view, which a column
-            // stretches).
-            .anchor(&anchor)
-            .placement(frame.placement)
-            .align(frame.align)
-            .offset(frame.offset)
-            .margin(frame.margin)
-            // A list as wide as the trigger, unless the app's popup style
-            // sets a width (`gpui-component`'s `menu_width`); a calendar
-            // at least that wide.
-            .when(fit, |p| p.min_w(move || Length::from(least())))
-            .when(!fit, |p| {
-                p.w(move || Length::from(width.get().unwrap_or_default()))
-            })
-            // A view inside over the trigger (a select's selected item);
-            // on a side of it while there is none.
-            .when_some(cover, |p, cover| {
-                p.cover(&cover.view, move || cover.on.get() && cover.shown.get())
-            })
-            // Never past the room on its side: its rows scroll. Until
-            // the core says where it went, the window bounds it, so the
-            // first layout already gives the rows a viewport to
-            // virtualize against (unbounded, a list of thousands would
-            // make every row).
-            .max_h(move || Length::from(room.get().unwrap_or_else(|| window().height)))
-            .on_position(move |p: &OverlayPosition| room.set(Some(p.available.height)))
+            .part(
+                overlay()
+                    // The trigger itself: in a TSX app the app's element, whose
+                    // box is what shows (not the slot's view, which a column
+                    // stretches).
+                    .anchor(&anchor)
+                    .placement(frame.placement)
+                    .align(frame.align)
+                    .offset(frame.offset)
+                    .margin(frame.margin)
+                    // At least as wide as the trigger, expanding to fit its
+                    // content (bounded by the room on its side), unless the
+                    // app's popup class or style overrides the width
+                    // constraints.
+                    .min_w(move || Length::from(least()))
+                    // A view inside over the trigger (a select's selected
+                    // item); on a side of it while there is none.
+                    .when_some(cover, |p, cover| {
+                        p.cover(&cover.view, move || cover.on.get() && cover.shown.get())
+                    })
+                    // Never past the room on its side: its rows scroll or clip.
+                    // Until the core says where it went, the window bounds it,
+                    // so the first layout already gives the rows a viewport to
+                    // virtualize against (unbounded, a list of thousands would
+                    // make every row).
+                    .max_w(move || Length::from(room_w()))
+                    .max_h(move || Length::from(room_h())),
+            )
+            .on_position(move |p: &OverlayPosition| room.set(Some(p.available)))
             .on_press_outside(move |_: &Point<Points>| dismiss(OpenChangeReason::PressOutside))
             .on_cancel(cancel)
             .children(content);

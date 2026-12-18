@@ -1640,3 +1640,131 @@ fn empty_shows_while_nothing_matches_but_not_while_loading() {
     app.see("Zig");
     assert!(!app.shows("No results"));
 }
+
+#[derive(Clone, PartialEq, Props)]
+struct ComboboxWidthProps {
+    items: Vec<SelectItem>,
+    field_width: f32,
+    popup_class: Option<String>,
+}
+
+#[component]
+fn ComboboxWidthHarness(props: ComboboxWidthProps) -> impl IntoElement {
+    let mut el = combobox()
+        .items(props.items.clone())
+        .default_open(true)
+        .accessibility_label("Model")
+        .w(px(props.field_width))
+        .h(px(30.0));
+    if let Some(class) = props.popup_class.clone() {
+        el = el.popup_class(SharedString::from(class));
+    }
+    view().pt(px(100.0)).pl(px(40.0)).child(el)
+}
+
+fn combobox_popup_width(
+    props: ComboboxWidthProps,
+    viewport: Size<Points>,
+    wait_for: &str,
+) -> Bounds<Points> {
+    let frames = Arc::new(Mutex::new(std::collections::HashMap::<
+        NodeId,
+        Bounds<Points>,
+    >::new()));
+    let parents = Arc::new(Mutex::new(
+        std::collections::HashMap::<NodeId, NodeId>::new(),
+    ));
+    let mut config = EngineConfig {
+        viewport,
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<ComboboxWidthHarness>(
+            move || props.clone(),
+        ))
+    };
+    config.environment.os = Os::Windows;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    let (into_frames, into_parents) = (frames.clone(), parents.clone());
+    app.observe(move |_, batch| {
+        let mut f = into_frames.lock().unwrap();
+        let mut p = into_parents.lock().unwrap();
+        for item in &batch.items {
+            match *item {
+                MountItem::Frame { id, frame } => {
+                    f.insert(id, frame);
+                }
+                MountItem::Insert { parent, child, .. } => {
+                    p.insert(child, parent);
+                }
+                _ => {}
+            }
+        }
+    });
+    app.first_render().unwrap();
+    app.wait_for(wait_for).unwrap();
+    app.idle(Duration::from_millis(100)).unwrap();
+    let list = app.screen().id("role:listbox").unwrap();
+    let popup = parents.lock().unwrap()[&list];
+    frames.lock().unwrap()[&popup]
+}
+
+#[test]
+fn desktop_popup_is_at_least_field_width_and_expands_for_wider_items() {
+    let viewport = Size::new(px(800.0), px(600.0));
+
+    // Wide field with short items stays at the field's width.
+    let short_popup = combobox_popup_width(
+        ComboboxWidthProps {
+            items: vec![
+                SelectItem::new("rust", "Rust"),
+                SelectItem::new("zig", "Zig"),
+            ],
+            field_width: 200.0,
+            popup_class: None,
+        },
+        viewport,
+        "role:option[Zig]",
+    );
+    assert_eq!(
+        short_popup.size.width,
+        px(200.0),
+        "short items keep the field's width: {short_popup:?}"
+    );
+
+    // Narrow field with long model IDs expands to fit items.
+    let long_title = "anthropic/claude-sonnet-4-5-20250929";
+    let wide_popup = combobox_popup_width(
+        ComboboxWidthProps {
+            items: vec![
+                SelectItem::new("claude", long_title),
+                SelectItem::new("gpt", "openai/gpt-5.4"),
+            ],
+            field_width: 80.0,
+            popup_class: None,
+        },
+        viewport,
+        &format!("role:option[{long_title}]"),
+    );
+    assert!(
+        wide_popup.size.width > px(150.0),
+        "combobox popup expands beyond a narrow field to fit wider items: {wide_popup:?}"
+    );
+
+    // Explicit `popupClass` `max-w-*` bounds expansion.
+    let capped_popup = combobox_popup_width(
+        ComboboxWidthProps {
+            items: vec![
+                SelectItem::new("claude", long_title),
+                SelectItem::new("gpt", "openai/gpt-5.4"),
+            ],
+            field_width: 80.0,
+            popup_class: Some("max-w-[140px]".into()),
+        },
+        viewport,
+        &format!("role:option[{long_title}]"),
+    );
+    assert_eq!(
+        capped_popup.size.width,
+        px(140.0),
+        "explicit popupClass max-w-* caps combobox popup width: {capped_popup:?}"
+    );
+}

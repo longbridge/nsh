@@ -672,6 +672,7 @@ pub struct ListConfig {
     pub(crate) follow_end_animated: Option<bool>,
     pub(crate) alignment: Option<crate::ListAlignment>,
     pub(crate) viewport: Option<crate::ListViewport>,
+    pub(crate) fit_cross: Option<bool>,
 }
 
 impl ListConfig {
@@ -711,6 +712,9 @@ impl ListConfig {
         }
         if self.viewport != old.viewport {
             out.push(Prop::ListViewport(self.viewport.unwrap_or_default()));
+        }
+        if self.fit_cross != old.fit_cross {
+            out.push(Prop::ListFitCross(self.fit_cross.unwrap_or(false)));
         }
     }
 }

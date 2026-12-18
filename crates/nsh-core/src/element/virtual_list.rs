@@ -280,6 +280,15 @@ impl List {
         }
     }
 
+    /// Internal: for a [`ListViewport::Parent`] list, let its layout spacer
+    /// carry the widest natural cross-axis size of its mounted cells so a
+    /// shrink-to-fit container (a dropdown popup) expands to fit its rows.
+    #[doc(hidden)]
+    pub fn fit_cross(mut self, fit: bool) -> Self {
+        self.list().config.fit_cross = Some(fit);
+        self
+    }
+
     /// One of the list's own cells (header, footer, empty), outside the
     /// recycling: made with the view, kept while the view has it.
     fn extra(mut self, slot: CellSlot, key: &'static str, content: AnyElement) -> Self {

@@ -929,8 +929,15 @@ pub(super) struct ListState {
     /// Parent mode: the list offsets its view can scroll to.
     limits: (f32, f32),
     /// Parent mode: the spacer that gives the list its length in layout,
-    /// and the length it was given.
-    pub(super) spacer: Option<(taffy::NodeId, f32)>,
+    /// and the length (and natural cross size, when [`Self::fit_cross`] is
+    /// set) it was given.
+    pub(super) spacer: Option<(taffy::NodeId, f32, f32)>,
+    /// Parent mode: the spacer also carries the widest natural cross size
+    /// measured among mounted cells (a dropdown popup fitting its rows).
+    pub(super) fit_cross: bool,
+    /// Widest natural cross size measured among mounted cells while
+    /// [`Self::fit_cross`] is set.
+    pub(super) content_cross: f32,
     /// What parent mode turned off (`inverted`, `follow_end`), given back
     /// if the list goes back to its own scroll view before it is made.
     set_aside: Option<Box<SetAside>>,
@@ -1008,6 +1015,8 @@ impl ListState {
             outer_start: f32::NAN,
             limits: (0.0, 0.0),
             spacer: None,
+            fit_cross: false,
+            content_cross: 0.0,
             set_aside: None,
             ignored: 0,
             warned: 0,

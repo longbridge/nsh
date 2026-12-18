@@ -4108,6 +4108,11 @@ pub enum Prop {
     /// list is made.
     #[prop(js = "viewport", on = LIST)]
     ListViewport(ListViewport),
+    /// Internal: a `viewport="parent"` list's spacer also carries the widest
+    /// natural cross-axis size of its mounted cells, so a shrink-to-fit
+    /// container around it (a dropdown popup) expands to fit its rows.
+    #[doc(hidden)]
+    ListFitCross(bool),
     /// `contentStyle`: padding and gaps of the content.
     #[prop(js = "contentStyle", on = LIST)]
     ListContent(ListContentStyle),

@@ -1274,6 +1274,52 @@ impl<C> LayoutTree<C> {
         })
     }
 
+    /// `node`'s unconstrained natural (max-content) extent along one axis
+    /// (`horizontal`, else vertical): a measuring pass (`RunMode::ComputeSize`,
+    /// `AvailableSpace::MaxContent`) that leaves `node`'s last full layout
+    /// untouched while keeping measuring answers cached.
+    pub(crate) fn max_content_extent<M>(
+        &mut self,
+        node: NodeId,
+        horizontal: bool,
+        measure: M,
+    ) -> f32
+    where
+        M: FnMut(LayoutInput, NodeId, Option<&mut C>, &Style, Aligned) -> LayoutOutput,
+    {
+        let input = LayoutInput {
+            run_mode: RunMode::ComputeSize,
+            sizing_mode: SizingMode::InherentSize,
+            axis: if horizontal {
+                RequestedAxis::Horizontal
+            } else {
+                RequestedAxis::Vertical
+            },
+            known_dimensions: Size::NONE,
+            known_dimensions_are_definite: Size {
+                width: false,
+                height: false,
+            },
+            parent_size: Size::NONE,
+            available_space: Size {
+                width: AvailableSpace::MaxContent,
+                height: AvailableSpace::MaxContent,
+            },
+            vertical_margins_are_collapsible: taffy::Line::FALSE,
+        };
+        let mut view = View {
+            tree: self,
+            measure,
+            framed: false,
+        };
+        let output = view.compute_child_layout(node, input, None);
+        if horizontal {
+            output.size.width
+        } else {
+            output.size.height
+        }
+    }
+
     /// A detached copy of the subtree under `node`, to lay out at another
     /// size ([`Self::layout_copy`]) without touching the original's layouts
     /// or caches: the same styles (shared), holders laid out through as
