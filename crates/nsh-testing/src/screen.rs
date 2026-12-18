@@ -48,9 +48,9 @@ fn char_starts(text: &str, want: &TextMatch) -> Vec<u32> {
     ranges.into_iter().map(|at| utf16_at(text, at)).collect()
 }
 
-/// The ids the model gives a canvas's nodes ([`nsh_core::canvas::CanvasNode`]),
-/// counting down from the top of the id space, where the core and JS
-/// never reach.
+/// The ids the model gives the views it makes itself (a canvas's nodes,
+/// [`nsh_core::canvas::CanvasNode`]; a system bar's titles), counting down
+/// from the top of the id space, where the core and JS never reach.
 const FIRST_CANVAS_NODE: NodeId = NodeId::MAX;
 
 /// Whether view `v` shows a text `want` matches: its own, or an input's
@@ -266,7 +266,8 @@ pub struct Screen {
     /// minimized): its views are not found, those of the windows of the
     /// app's own are.
     main_hidden: bool,
-    /// The id the next canvas node gets.
+    /// The id the next view the model makes gets (a canvas node, a system
+    /// bar's title).
     next_canvas_node: NodeId,
     /// The bar the platform draws over its stacks' screens (iOS, Android),
     /// whose header items the model places as it does; `None` where NSH
@@ -279,6 +280,9 @@ pub struct Screen {
     native_header: Option<bool>,
     /// The header items of each screen, from its options.
     headers: HashMap<NodeId, ScreenHeader>,
+    /// Under a system bar: the text the bar shows as each screen's title
+    /// (its `title`, without a title item), a view of the model's own.
+    system_titles: HashMap<NodeId, NodeId>,
     /// Without a system bar: the `header` item of each screen, from its
     /// options. The platforms show that item alone, so its leading,
     /// trailing and title items are not on screen ([`Screen::unplaced`]).
@@ -846,6 +850,7 @@ impl Screen {
                 self.taken_out(*id);
                 self.drop_spans(*id);
                 self.canvas(*id, &[]);
+                self.system_title(*id, None);
                 self.detach(*id);
                 self.nodes.remove(id);
                 self.children.remove(id);
@@ -865,12 +870,21 @@ impl Screen {
             },
             MountItem::ScreenConfig { id, config } => {
                 self.nodes.entry(*id).or_default().prevent_back = config.prevent_back;
+                // The bar shows the `title` itself where no title item
+                // stands in for it (`headerTitle`).
+                let system_title = self.system_title(
+                    *id,
+                    config
+                        .title
+                        .as_deref()
+                        .filter(|_| config.title_view.is_none()),
+                );
                 self.headers.insert(
                     *id,
                     ScreenHeader {
                         left: config.left,
                         right: config.right,
-                        title: config.title_view,
+                        title: config.title_view.or(system_title),
                         header_view: config.header_view,
                         header_visible: config.header_visible,
                         height: config.header_height,
@@ -1093,6 +1107,46 @@ impl Screen {
             .or_default()
             .extend(ids.iter().copied());
         self.canvas_nodes.insert(id, ids);
+    }
+
+    /// The text a system bar shows as screen `id`'s title: `title` under a
+    /// system bar (iOS, Android), as a view of the model's own the bar
+    /// places ([`Screen::place_header`]); none without a bar or a title.
+    /// iOS's navigation bar marks its title a header; Android's toolbar
+    /// shows it as plain text.
+    fn system_title(&mut self, id: NodeId, title: Option<&str>) -> Option<NodeId> {
+        let (Some(bar), Some(title)) = (self.system_bar, title) else {
+            if let Some(old) = self.system_titles.remove(&id) {
+                self.detach(old);
+                self.nodes.remove(&old);
+            }
+            return None;
+        };
+        let node = match self.system_titles.get(&id) {
+            Some(node) => *node,
+            None => {
+                if self.next_canvas_node == 0 {
+                    self.next_canvas_node = FIRST_CANVAS_NODE;
+                }
+                let node = self.next_canvas_node;
+                self.next_canvas_node -= 1;
+                // First among the screen's views: the bar comes before the
+                // content in reading order, and under it.
+                self.children.entry(id).or_default().insert(0, node);
+                self.system_titles.insert(id, node);
+                node
+            }
+        };
+        let view = self.nodes.entry(node).or_default();
+        view.kind = Some(ViewKind::Text);
+        view.parent = Some(id);
+        view.text = Some(title.to_owned());
+        view.role = if bar.toolbar {
+            AccessibilityRole::None
+        } else {
+            AccessibilityRole::Header
+        };
+        Some(node)
     }
 
     /// What a platform view does with `command`, as far as the model
@@ -1935,7 +1989,9 @@ impl Screen {
     /// middle of its row: the leading one at its start (after the back
     /// button on Android, instead of it on iOS, as the core budgets the
     /// title's room), the trailing one at its end, the title centered on
-    /// iOS between them, and on Android right after the leading ones.
+    /// iOS between them, and on Android right after the leading ones. The
+    /// bar's own title ([`Screen::system_title`]) takes the room the title
+    /// has: the model measures no text, and the bar fits it there.
     fn place_header(&mut self, bar: SystemBar, screen: NodeId) {
         /// iOS's bar: its inset at either end and after an item, its back
         /// button (inset included) and one of its buttons (the core's
@@ -1964,9 +2020,20 @@ impl Screen {
             let id = id?;
             Some((id, self.nodes.get(&id)?.frame.size))
         };
-        let (left, title, right) = (size(header.left), size(header.title), size(header.right));
+        let system_title = self
+            .system_titles
+            .get(&screen)
+            .copied()
+            .filter(|t| header.title == Some(*t));
+        let (left, right) = (size(header.left), size(header.right));
+        let title = if system_title.is_some() {
+            None
+        } else {
+            size(header.title)
+        };
         let mut places = Vec::with_capacity(3);
-        if bar.toolbar {
+        // The bar's own title: where it starts, and its room's width.
+        let room = if bar.toolbar {
             let mut leading = if back { START_AFTER_UP } else { START };
             if let Some((id, size)) = left {
                 places.push((id, leading, size));
@@ -1975,9 +2042,15 @@ impl Screen {
             if let Some((id, size)) = title {
                 places.push((id, leading, size));
             }
-            if let Some((id, size)) = right {
-                places.push((id, width - END - size.width.0, size));
-            }
+            let trailing = match right {
+                Some((id, size)) => {
+                    let x = width - END - size.width.0;
+                    places.push((id, x, size));
+                    x
+                }
+                None => width - END,
+            };
+            (leading, trailing - leading)
         } else {
             let leading = match left {
                 Some((id, size)) => {
@@ -2002,7 +2075,14 @@ impl Screen {
                 let x = ((width - w) / 2.0).min(trailing - w).max(leading);
                 places.push((id, x, size));
             }
-        }
+            if header.large_title {
+                // A large title has the row under the bar's, inset at both
+                // ends.
+                (INSET, width - 2.0 * INSET)
+            } else {
+                (leading, trailing - leading)
+            }
+        };
         // The bar's row: the top of the header, below the system UI (a
         // large title's row is under it). A hidden header has no height:
         // its row is above the screen.
@@ -2017,6 +2097,20 @@ impl Screen {
                 let y = top + (bar.heights.0.0 - size.height.0) / 2.0;
                 item.frame.origin = Point::new(Points(x), Points(y));
             }
+        }
+        if let Some(id) = system_title
+            && let Some(item) = self.nodes.get_mut(&id)
+        {
+            let (x, w) = room;
+            let (y, h) = if header.large_title && !bar.toolbar {
+                (top + bar.heights.0.0, bar.heights.1.0 - bar.heights.0.0)
+            } else {
+                (top, bar.heights.0.0)
+            };
+            item.frame = Bounds::new(
+                Point::new(Points(x), Points(y)),
+                Size::new(Points(w.max(0.0)), Points(h)),
+            );
         }
     }
 
