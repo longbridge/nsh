@@ -332,6 +332,11 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Whether view `key` shows with a shared element key.
+    pub(super) fn has_shared_key(&self, key: Key) -> bool {
+        self.shared.views.get(&key).is_some_and(|s| s.key.is_some())
+    }
+
     /// View `key` is taken out of its parent: where the shared elements
     /// in its subtree show is noted for views coming with their keys in
     /// this commit.

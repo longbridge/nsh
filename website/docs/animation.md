@@ -972,7 +972,7 @@ when(move || open.get() == Some(id), move || {
 })
 ```
 
-In Rust, give each end a `when` of its own, as above: one releases its view as the other makes one. The two branches of one `when(..).otherwise(..)`, and the runs of a `dynamic`, keep a view of the same kind and change it in place, which keeps its state (a scroll position, the text being typed); a view changed in place is one view, not two ends, so it does not move as a shared element.
+In Rust, the two ends can each be in a `when` of their own, as above, or be the two branches of one `when(..).otherwise(..)`: when it flips, a view with a `sharedBounds` or `sharedElement` key, in either branch, is not changed into another view and takes no other view's place: it is made anew, so the two move as a shared element, as TSX's branches do. A view without a key is changed in place only when the other branch has a view of the same kind in the same place, in order among the views without a key, which keeps its state (a scroll position, the text being typed); otherwise it is made anew too. The runs of a `dynamic` change every view of the same kind in place, keyed or not, so its views never move as shared elements from one run to the next.
 
 A plain `sharedElement` moves its corners too: from the radius of the view it came from to its own.
 

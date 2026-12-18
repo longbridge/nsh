@@ -231,8 +231,9 @@ place among its siblings.
 
 Rust components end a pair as JS does: while a view on the page carries a shared element key, a released view
 leaves the tree before what is in it is released (`release_expanded`), so the old end is noted with all it holds;
-with no key, views are released as before. A region's run keeps the views of the same kind the last one made (both
-branches of a `when`, a `dynamic`), so a pair's two ends are in regions of their own.
+with no key, views are released as before. A region's run keeps the views of the same kind the last one made, except
+across a `when`'s flip, which makes a view with a key anew (as JS makes each branch), so a pair's two ends can be its
+two branches; a `dynamic`'s runs keep every view.
 
 ## Pointer-driven motion follows the pointer
 
