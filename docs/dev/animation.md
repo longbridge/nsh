@@ -193,7 +193,8 @@
   `transition::Live::frame_rate` a view's keyframes while they run alone. Platforms that can lower their frame rate
   honor it while nothing else wants frames (macOS: `macos.md` "Frames"; iOS: the graph's display link and Core
   Animation's keyframes; Android: `Native.tick` skips intermediate `Choreographer` frames without touching views, and
-  a style keyframe animation's `ValueAnimator` sets its view once a period of the animation clock, `Mounter.keyframes`);
+  a style keyframe animation's `ValueAnimator` sets its view once a period of the animation clock, `Mounter.keyframes`;
+  Windows: the [ticker](windows.md) skips intermediate `WM_NSH_TICK` messages for both kinds of animation);
   the others run at the screen's rate.
 
 ## Page transitions
