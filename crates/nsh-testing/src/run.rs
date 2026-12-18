@@ -83,92 +83,68 @@ pub enum Entry {
 /// Where batches are printed (`nsh test --trace`).
 pub type Output = Arc<Mutex<Box<dyn Write + Send>>>;
 
-/// Compiled `--filter` patterns for matching test names.
-///
-/// Each pattern is either:
-/// - `/pattern/flags` (explicit regex, supporting `i`, `m`, `s`, `u`, `g`, `y`,
-///   `d` flags; invalid syntax is an error), or
-/// - a plain string, which matches as a regex if valid OR as a literal
-///   substring (preserving backward compatibility with substring `--filter`
-///   containing regex metacharacters).
+/// Literal substring `--filter` patterns for matching test names.
 ///
 /// An empty filter matches every test; multiple patterns match if **any**
-/// pattern matches.
-#[derive(Debug, Clone, Default)]
+/// pattern is a literal substring of the test name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TestFilter {
-    patterns: Vec<FilterPattern>,
-}
-
-#[derive(Debug, Clone)]
-enum FilterPattern {
-    /// Explicit `/pattern/flags` regex.
-    Regex(regex::Regex),
-    /// Plain string that compiled as a regex: matches either by regex or as a
-    /// literal substring.
-    RegexOrSubstring { re: regex::Regex, literal: String },
-    /// Plain string that is not a valid regex: matches as a literal substring.
-    Substring(String),
-}
-
-impl FilterPattern {
-    fn parse(raw: &str) -> Result<Self, String> {
-        if let Some(rest) = raw.strip_prefix('/')
-            && let Some(end) = rest.rfind('/')
-        {
-            let (body, flags) = (&rest[..end], &rest[end + 1..]);
-            let mut inline = String::new();
-            for flag in flags.chars() {
-                match flag {
-                    'i' | 'm' | 's' => inline.push(flag),
-                    'u' | 'g' | 'y' | 'd' => {}
-                    other => {
-                        return Err(format!(
-                            "invalid filter regex `{raw}`: unknown flag `{other}`"
-                        ));
-                    }
-                }
-            }
-            let pattern = if inline.is_empty() {
-                body.to_owned()
-            } else {
-                format!("(?{inline}){body}")
-            };
-            let re = regex::Regex::new(&pattern)
-                .map_err(|e| format!("invalid filter regex `{raw}`: {e}"))?;
-            return Ok(Self::Regex(re));
-        }
-        match regex::Regex::new(raw) {
-            Ok(re) => Ok(Self::RegexOrSubstring {
-                re,
-                literal: raw.to_owned(),
-            }),
-            Err(_) => Ok(Self::Substring(raw.to_owned())),
-        }
-    }
-
-    fn matches(&self, name: &str) -> bool {
-        match self {
-            Self::Regex(re) => re.is_match(name),
-            Self::RegexOrSubstring { re, literal } => re.is_match(name) || name.contains(literal),
-            Self::Substring(literal) => name.contains(literal),
-        }
-    }
+    patterns: Vec<String>,
 }
 
 impl TestFilter {
-    /// Parses `patterns` into a [`TestFilter`].
-    pub fn parse<S: AsRef<str>>(patterns: &[S]) -> Result<Self, String> {
-        let patterns = patterns
-            .iter()
-            .map(|p| FilterPattern::parse(p.as_ref()))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self { patterns })
+    /// Creates a [`TestFilter`] from literal substring `patterns`.
+    pub fn new<S: AsRef<str>>(patterns: &[S]) -> Self {
+        Self {
+            patterns: patterns.iter().map(|p| p.as_ref().to_owned()).collect(),
+        }
     }
 
     /// Whether `name` matches this filter (true when no patterns are set, or
-    /// when any pattern matches).
+    /// when any pattern is a literal substring of `name`).
     pub fn matches(&self, name: &str) -> bool {
-        self.patterns.is_empty() || self.patterns.iter().any(|p| p.matches(name))
+        self.patterns.is_empty() || self.patterns.iter().any(|p| name.contains(p.as_str()))
+    }
+}
+
+/// Opaque failure counter for coordinating [`TestRun::bail`] across multiple
+/// [`run_file`] calls (for example, parallel file workers).
+#[derive(Debug, Clone)]
+pub struct BailCounter {
+    limit: usize,
+    failures: Arc<AtomicUsize>,
+}
+
+impl BailCounter {
+    /// Creates a counter that trips once `limit` failures have occurred,
+    /// starting with `initial_failures` already recorded.
+    pub fn new(limit: usize, initial_failures: usize) -> Self {
+        Self {
+            limit,
+            failures: Arc::new(AtomicUsize::new(initial_failures)),
+        }
+    }
+
+    /// Whether the failure limit has been reached.
+    pub fn is_reached(&self) -> bool {
+        self.failures.load(Ordering::Acquire) >= self.limit
+    }
+
+    /// Records one failure (for example, a file that failed to compile or
+    /// load).
+    pub fn record_failure(&self) {
+        self.failures.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Runs `file` like [`run_file`], sharing this counter's failure count and
+    /// limit across workers.
+    pub fn run_file(
+        &self,
+        run: &TestRun,
+        file: &Path,
+        report: &mut dyn FnMut(&TestResult),
+    ) -> Result<Vec<TestResult>, String> {
+        run_file_inner(run, file, Some(self), report)
     }
 }
 
@@ -183,8 +159,8 @@ pub struct TestRun {
     pub compile: Compile,
     /// Where the entries made for test files go (`<app>/.nsh/test`).
     pub work_dir: PathBuf,
-    /// Runs only the tests whose name matches any of these filter patterns
-    /// (regex or substring); empty runs all tests.
+    /// Runs only the tests whose name contains any of these literal substrings;
+    /// empty runs all tests.
     pub filters: Vec<String>,
     /// When `Some`, runs only tests whose full name is in this list (used by
     /// `--only-failed`), in addition to [`Self::filters`].
@@ -192,9 +168,6 @@ pub struct TestRun {
     /// Stop running remaining tests once this many failures have occurred
     /// (`--bail`).
     pub bail: Option<usize>,
-    /// Shared failure count across parallel file workers for [`Self::bail`].
-    /// When `None`, `run_file` uses a per-file counter.
-    pub failures: Option<Arc<AtomicUsize>>,
     /// Retry failed tests up to this many additional times (`--retry`).
     pub retry: u32,
     /// Prints each batch of the apps the tests open, under the step it came
@@ -540,15 +513,23 @@ pub fn run_file(
     file: &Path,
     report: &mut dyn FnMut(&TestResult),
 ) -> Result<Vec<TestResult>, String> {
-    let filter = TestFilter::parse(&run.filters)?;
+    run_file_inner(run, file, None, report)
+}
+
+fn run_file_inner(
+    run: &TestRun,
+    file: &Path,
+    bail: Option<&BailCounter>,
+    report: &mut dyn FnMut(&TestResult),
+) -> Result<Vec<TestResult>, String> {
+    let filter = TestFilter::new(&run.filters);
     let only_tests = run
         .only_tests
         .as_ref()
         .map(|names| names.iter().cloned().collect::<HashSet<_>>());
-    let failures = run
-        .failures
-        .clone()
-        .unwrap_or_else(|| Arc::new(AtomicUsize::new(0)));
+    let bail = bail
+        .cloned()
+        .or_else(|| run.bail.map(|limit| BailCounter::new(limit, 0)));
     let file = dunce::canonicalize(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let (bundle, source_map, asset_root) = compile_test_file(run, &file)?;
     let (events, results) = crossbeam_channel::unbounded();
@@ -557,7 +538,7 @@ pub fn run_file(
         run: run.clone(),
         filter,
         only_tests,
-        failures,
+        bail,
         built: Mutex::new(HashMap::new()),
         apps: Mutex::new(Vec::new()),
         clocks: Mutex::new(Vec::new()),
@@ -978,7 +959,7 @@ pub(crate) struct Session {
     run: TestRun,
     filter: TestFilter,
     only_tests: Option<HashSet<String>>,
-    failures: Arc<AtomicUsize>,
+    bail: Option<BailCounter>,
     /// The apps built so far, by entry.
     built: Mutex<HashMap<PathBuf, Built>>,
     /// The apps the running test opened, in order.
@@ -1438,9 +1419,7 @@ impl Session {
     }
 
     fn bailed(&self) -> bool {
-        self.run
-            .bail
-            .is_some_and(|limit| self.failures.load(Ordering::Acquire) >= limit)
+        self.bail.as_ref().is_some_and(BailCounter::is_reached)
     }
 }
 
@@ -1817,7 +1796,9 @@ impl Run {
         let (status, failure) = match outcome {
             Ok(()) => (TestStatus::Passed, None),
             Err(failure) => {
-                self.session.failures.fetch_add(1, Ordering::AcqRel);
+                if let Some(bail) = &self.session.bail {
+                    bail.record_failure();
+                }
                 (TestStatus::Failed, Some(*failure))
             }
         };
@@ -2290,41 +2271,41 @@ mod tests {
     }
 
     #[test]
-    fn test_filter_supports_substring_regex_and_multiple_patterns() {
-        let empty = TestFilter::parse::<&str>(&[]).unwrap();
+    fn test_filter_matches_literal_substrings_and_multiple_patterns() {
+        let empty = TestFilter::new::<&str>(&[]);
         assert!(empty.matches("anything"));
 
-        // Plain substring and regex patterns.
-        let sub = TestFilter::parse(&["offline"]).unwrap();
+        // Plain literal substring.
+        let sub = TestFilter::new(&["offline"]);
         assert!(sub.matches("is offline without the network"));
+        assert!(!sub.matches("IS OFFLINE"));
         assert!(!sub.matches("adds a todo"));
 
-        // Backward-compatible substring with regex metacharacters.
-        let parens = TestFilter::parse(&["foo(bar)"]).unwrap();
-        assert!(parens.matches("test foo(bar) works"));
+        // Slash-delimited paths must match literally, never as /regex/flags.
+        let settings = TestFilter::new(&["/settings/save"]);
+        assert!(settings.matches("route /settings/save persists"));
+        assert!(!settings.matches("settings"));
 
-        let unclosed = TestFilter::parse(&["[draft"]).unwrap();
+        let api = TestFilter::new(&["/api/users"]);
+        assert!(api.matches("GET /api/users"));
+        assert!(!api.matches("api"));
+
+        // Regex metacharacters must match literally, never as regex syntax.
+        let dot = TestFilter::new(&["a.b"]);
+        assert!(dot.matches("case a.b"));
+        assert!(!dot.matches("axb"));
+
+        let parens = TestFilter::new(&["save (draft)"]);
+        assert!(parens.matches("can save (draft)"));
+        assert!(!parens.matches("can save draft"));
+
+        let unclosed = TestFilter::new(&["[draft"]);
         assert!(unclosed.matches("item [draft]"));
 
-        // Regex without slashes.
-        let anchored = TestFilter::parse(&["^Cart › (adds|removes)$"]).unwrap();
-        assert!(anchored.matches("Cart › adds"));
-        assert!(anchored.matches("Cart › removes"));
-        assert!(!anchored.matches("Cart › clears"));
-
-        // Explicit /pattern/flags regex.
-        let ci = TestFilter::parse(&["/offline/i"]).unwrap();
-        assert!(ci.matches("IS OFFLINE"));
-        assert!(!ci.matches("online"));
-
-        // Explicit invalid regex or unknown flag is an error.
-        assert!(TestFilter::parse(&["/[unclosed/"]).is_err());
-        assert!(TestFilter::parse(&["/offline/z"]).is_err());
-
         // Multiple patterns match any (OR).
-        let multi = TestFilter::parse(&["^adds", "/offline/i"]).unwrap();
+        let multi = TestFilter::new(&["adds", "offline"]);
         assert!(multi.matches("adds a todo"));
-        assert!(multi.matches("IS OFFLINE"));
+        assert!(multi.matches("is offline without the network"));
         assert!(!multi.matches("fails with what is on screen"));
     }
 
@@ -2411,7 +2392,6 @@ test("caught expect does not leak into later throw", () => {
             filters: Vec::new(),
             only_tests: None,
             bail: None,
-            failures: None,
             retry: 0,
             trace: None,
             host: None,

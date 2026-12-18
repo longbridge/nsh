@@ -134,8 +134,7 @@ fn compress_one(path: &Path, encoding: Encoding) -> anyhow::Result<()> {
         let mut name = path.as_os_str().to_owned();
         name.push(".");
         name.push(ext);
-        fs::write(&name, out)
-            .with_context(|| format!("write {}", Path::new(&name).display()))?;
+        fs::write(&name, out).with_context(|| format!("write {}", Path::new(&name).display()))?;
     }
     Ok(())
 }

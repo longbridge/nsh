@@ -17,7 +17,6 @@ fn test_run(filter: Option<&str>) -> TestRun {
         filters: filter.into_iter().map(str::to_owned).collect(),
         only_tests: None,
         bail: None,
-        failures: None,
         retry: 0,
         trace: None,
         host: None,
@@ -1386,9 +1385,9 @@ describe("bail", () => {
 }
 
 #[test]
-fn filters_support_repeatable_regex_and_exact_only_tests() {
+fn filters_support_repeatable_literal_substrings_and_exact_only_tests() {
     let run = TestRun {
-        filters: vec!["^adds".into(), "/offline/i".into()],
+        filters: vec!["adds".into(), "offline".into()],
         ..test_run(None)
     };
     let results = run_file(&run, &todo().join("App.test.tsx"), &mut |_| {}).unwrap();
@@ -1409,6 +1408,57 @@ fn filters_support_repeatable_regex_and_exact_only_tests() {
             .collect::<Vec<_>>(),
         ["adds a todo"]
     );
+}
+
+#[test]
+fn filters_match_slashes_and_metacharacters_literally() {
+    let dir = std::env::temp_dir().join(format!("nsh-filter-literal-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("nsh.json"), "{}").unwrap();
+    std::fs::write(dir.join("App.tsx"), "export {};\n").unwrap();
+    let file = dir.join("Literal.test.ts");
+    std::fs::write(
+        &file,
+        r#"import { test } from "nsh/test";
+
+test("/settings/save persists", () => {});
+test("settings", () => {});
+test("a.b literal", () => {});
+test("axb regex traps", () => {});
+test("save (draft)", () => {});
+test("save draft", () => {});
+"#,
+    )
+    .unwrap();
+
+    let slash_run = TestRun {
+        filters: vec!["/settings/save".into()],
+        ..test_run(None)
+    };
+    let slash_results = run_file(&slash_run, &file, &mut |_| {}).unwrap();
+    assert_eq!(
+        slash_results
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect::<Vec<_>>(),
+        ["/settings/save persists"]
+    );
+
+    let dot_run = TestRun {
+        filters: vec!["a.b".into(), "save (draft)".into()],
+        ..test_run(None)
+    };
+    let dot_results = run_file(&dot_run, &file, &mut |_| {}).unwrap();
+    assert_eq!(
+        dot_results
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect::<Vec<_>>(),
+        ["a.b literal", "save (draft)"]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

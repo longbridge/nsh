@@ -357,7 +357,7 @@ impl Ctl {
             Some((n, text)) if Some(n) == value => text,
             _ => value.map(numeric::number_text).unwrap_or_default(),
         };
-        self.text.set(shown);
+        untracked(|| self.text.set(shown));
     }
 
     /// What screen readers get of the field: the number it reads as

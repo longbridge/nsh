@@ -1812,7 +1812,7 @@ pub fn component_body<H: Host, R>(h: H, f: impl FnOnce() -> R) -> R {
 /// date, and only the signal written first is the app's.
 #[cfg(debug_assertions)]
 #[inline(never)]
-fn warn_write<H: Host>(h: H, id: u32) {
+pub(crate) fn warn_write<H: Host>(h: H, id: u32) {
     let graph = g(h);
     let Some(node) = graph.slot(id) else {
         return;
