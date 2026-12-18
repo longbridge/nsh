@@ -1671,7 +1671,7 @@ fn intersect(a: RECT, b: RECT) -> Option<RECT> {
     (r.right > r.left && r.bottom > r.top).then_some(r)
 }
 
-/// Where a video's source is.
+/// Where a video or audio player's source is.
 #[derive(Debug, PartialEq)]
 #[cfg_attr(not(feature = "media"), allow(dead_code))]
 pub(crate) enum Location {
@@ -1695,17 +1695,14 @@ impl Location {
 /// Resolves `source` (`asset:/` URIs against `base`).
 #[cfg_attr(not(feature = "media"), allow(dead_code))]
 pub(crate) fn locate(source: &str, base: Option<&AssetBase>) -> Option<Location> {
-    if let Some(path) = source.strip_prefix("asset:/") {
-        let path = path.trim_start_matches('/');
-        return match base {
-            Some(dirs @ (AssetBase::Directory(_) | AssetBase::Directories(_))) => {
-                dirs.file(path).map(Location::Path)
-            }
-            Some(AssetBase::Http(url)) => Some(Location::Url(format!(
-                "{}/{path}",
-                url.trim_end_matches('/')
-            ))),
-            None => None,
+    if source.starts_with("asset:/") {
+        use nsh_core::image::loader;
+
+        // As for images, a query or fragment belongs to the URL, not the file name.
+        return match loader::resolve(source, base)? {
+            loader::Location::File(path) => Some(Location::Path(path)),
+            loader::Location::Url(url) => Some(Location::Url(url)),
+            _ => None,
         };
     }
     if source.contains("://") {
@@ -1904,6 +1901,30 @@ mod tests {
             Some(Location::Path(r"C:\Videos\a.mp4".into()))
         );
         assert_eq!(locate("", None), None);
+    }
+
+    #[test]
+    fn media_asset_queries_and_fragments_stay_out_of_file_names() {
+        let dir = AssetBase::Directory(r"C:\app\assets".into());
+        let http = AssetBase::Http("http://localhost:8790/assets/".into());
+        let url = |uri, base| locate(uri, Some(base)).unwrap().url();
+        assert_eq!(
+            url("asset:/clips/intro.mp4?v=2", &dir),
+            "file:///C:/app/assets/clips/intro.mp4"
+        );
+        assert_eq!(
+            url("asset:/tap.wav#start", &dir),
+            "file:///C:/app/assets/tap.wav"
+        );
+        assert_eq!(
+            url("asset:/clips/intro.mp4?v=2#start", &http),
+            "http://localhost:8790/assets/clips/intro.mp4?v=2#start"
+        );
+        // A raw Windows path can contain a literal '#'.
+        assert_eq!(
+            url(r"C:\clips\intro#2.mp4", &dir),
+            "file:///C:/clips/intro%232.mp4"
+        );
     }
 
     #[test]
