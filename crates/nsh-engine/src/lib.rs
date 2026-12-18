@@ -1295,6 +1295,20 @@ impl UpdaterOverNetwork {
     }
 }
 
+// `nsh-core/updater` without `nsh-engine/updater` leaves the override of
+// `UpdaterHost::host_profile` below out, so `checkForPackage` would check a
+// package against the default profile (no runtime parts) while the launcher
+// runs it against `host_profile(ui_sets)` (#6671). Platforms turn on both.
+#[cfg(all(
+    feature = "js-core",
+    not(feature = "updater"),
+    not(target_arch = "wasm32")
+))]
+const _: () = assert!(
+    !nsh_core::runtime::UPDATER,
+    "nsh-core's `updater` feature is on without nsh-engine's: enable `nsh-engine/updater` too"
+);
+
 impl nsh_core::runtime::UpdaterHost for UpdaterOverNetwork {
     fn config(&self) -> Option<Vec<u8>> {
         if let Some(config) = &self.config {
@@ -7040,6 +7054,31 @@ mod updater_range_tests {
     use nsh_core::runtime::UpdaterHost as _;
 
     use super::*;
+
+    /// `checkForPackage` checks a package against the profile the launcher
+    /// runs it against: the runtime parts of the app's UI sets and
+    /// standard modules, not the default (runtime only) profile (#6671).
+    #[cfg(all(feature = "js-core", feature = "updater", not(target_arch = "wasm32")))]
+    #[test]
+    fn checks_packages_against_the_launchers_host_profile() {
+        let (net, _) = host_with(|_| Vec::new());
+        let bundle = Bundle {
+            updater_config: Some(Arc::from(&b"{}"[..])),
+            ..Default::default()
+        };
+        let sets = [nsh_base::registry()];
+        let updater =
+            UpdaterOverNetwork::host(Some(net), None, &bundle, ExtensionStates::default(), &sets)
+                .expect("an updater with a network and a configuration");
+        let checked = updater.host_profile();
+        assert_eq!(checked, host_profile(&sets));
+        for part in ["diff", "zlib"] {
+            assert!(
+                checked.parts.contains(part),
+                "the check-time profile lacks `{part}`"
+            );
+        }
+    }
 
     #[test]
     fn parses_content_range_headers() {
