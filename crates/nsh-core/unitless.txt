@@ -466,6 +466,7 @@ element::audio::Sound::play(rate)                                     # a playba
 element::audio::Sound::play(volume)                                   # audio volume, 0..1
 element::builder::Image::fade_duration(ms)                            # time
 element::builder::Interactive::long_press_delay(ms)                   # time
+element::builder::ListElement::load_more_at_start_threshold(viewports) # in viewport lengths (a ratio)
 element::builder::Text::max_font_size_multiplier(multiplier)          # a font scale factor
 element::builder::Text::shrink_to_fit(min_scale)                      # a font scale factor
 element::element_ref::ElementRef::seek(seconds)                       # time
