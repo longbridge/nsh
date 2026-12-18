@@ -135,6 +135,11 @@ impl DragState {
         self.active.as_ref().map(|d| d.session)
     }
 
+    /// The view the drag going on started from.
+    pub(super) fn source(&self) -> Option<NodeId> {
+        self.active.as_ref().map(|d| d.source)
+    }
+
     /// The window whose Escape cancels the drag going on.
     pub(super) fn escape_window(&self) -> Option<NodeId> {
         self.active.as_ref().map(|d| d.window)
