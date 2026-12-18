@@ -77,7 +77,7 @@ const SUBMENU_OPEN_DELAY: Duration = Duration::from_millis(120);
 /// between, as AppKit's menus let it, and reaching the submenu keeps it.
 const SUBMENU_CLOSE_DELAY: Duration = Duration::from_millis(300);
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     /// The finger (its id) whose hold a context menu's trigger took, and
     /// that trigger. A touch reaches every trigger around the finger,
     /// innermost first: the triggers outside the one that took it start no
@@ -172,6 +172,15 @@ struct MenuContext {
     /// one for the whole menu ([`Intent`]).
     intent: Intent,
 }
+
+/// What a submenu's trigger sees, the menu's context being the one of the
+/// level the trigger is in: a `MenuItem` that sees the context of level
+/// `0` here is the trigger, which its submenu makes an item of that level,
+/// not an item of its own (a second stop for the keys, a press that
+/// chooses it and closes the menu). The submenu's items see the
+/// submenu's context, provided where they are placed.
+#[derive(Clone, Copy)]
+struct SubmenuTrigger(u32);
 
 impl MenuContext {
     /// Its level, as its items and submenus close the others.
@@ -3334,6 +3343,9 @@ pub enum MenuItemEvent {
 #[component]
 pub fn MenuItem(props: MenuItemProps, cx: Scope<MenuItemEvent>) -> impl IntoElement {
     let menu = use_context::<MenuContext>();
+    let trigger_in = use_context::<SubmenuTrigger>().map(|SubmenuTrigger(level)| level);
+    let is_trigger = menu.as_ref().is_some_and(|m| trigger_in == Some(m.level));
+    let menu = menu.filter(|_| !is_trigger);
     let hover = menu.clone();
     let chosen = menu.clone();
     let laid_out = menu.clone();
@@ -3499,6 +3511,10 @@ pub fn MenuItem(props: MenuItemProps, cx: Scope<MenuItemEvent>) -> impl IntoElem
             v.on_mouse_leave(move |_: &MouseEvent| items.unpoint(key, node))
         })
         .on_press(move |e: &PressEvent| {
+            // A submenu's trigger opens it (the submenu's own press).
+            if is_trigger {
+                return;
+            }
             // A Return or Space typed ahead of a key move selects the item
             // the keys move to.
             if let (Some(m), Some(key)) = (&chosen, key)
@@ -3645,7 +3661,9 @@ pub struct SubmenuProps {
     /// As a popup: the gap between the menu around it and its popup.
     #[prop(default)]
     pub offset: Prop<Points>,
-    /// The item that opens it, among its menu's items.
+    /// The item that opens it, among its menu's items: content, or a
+    /// `MenuItem` styled as the other items, which opens it and is not
+    /// chosen.
     pub trigger: Prop<Option<Slot>>,
     /// As a sheet: the row above its items that returns to the items it
     /// is among (Escape and back do too).
@@ -3818,7 +3836,9 @@ pub fn Submenu(props: SubmenuProps, cx: Scope<SubmenuEvent>) -> impl IntoElement
         leave: (!sheet).then(|| leave.clone()),
         ..menu.clone()
     };
-    provide_context(inner.clone());
+    // Its trigger sees the menu's context still; its items see `inner`
+    // where they are placed.
+    provide_context(SubmenuTrigger(level));
     if sheet {
         // The app's value is the path's: a submenu it opens shows its
         // items in place of the ones around it.
@@ -3879,7 +3899,10 @@ pub fn Submenu(props: SubmenuProps, cx: Scope<SubmenuEvent>) -> impl IntoElement
                             },
                         )
                         .into_element(),
-                        props.children.into_element(),
+                        {
+                            provide_context(inner.clone());
+                            props.children.into_element()
+                        },
                     ]
                 },
             ))
@@ -4160,7 +4183,10 @@ pub fn Submenu(props: SubmenuProps, cx: Scope<SubmenuEvent>) -> impl IntoElement
                     .max_h(move || Length::from(room.get().unwrap_or_else(|| window().height)))
                     .on_position(move |p: &OverlayPosition| room.set(Some(p.available.height)))
                     .on_cancel(cancel.clone())
-                    .child(items_scroll(&items, id, props.children))
+                    .child({
+                        provide_context(inner.clone());
+                        items_scroll(&items, id, props.children)
+                    })
             },
         ))
         .into_element()

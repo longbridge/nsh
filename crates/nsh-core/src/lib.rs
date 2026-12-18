@@ -23,6 +23,7 @@ mod core;
 mod css;
 mod css_named;
 pub mod desktop;
+pub mod detach_batch;
 pub mod drag;
 mod effects;
 pub mod element;
@@ -54,6 +55,9 @@ mod ops;
 pub mod overlay;
 pub mod picker;
 pub mod platform;
+#[doc(hidden)]
+#[cfg(any(target_os = "android", all(test, unix)))]
+pub mod pooled_tls;
 pub mod prelude;
 mod props;
 pub mod reactive;
@@ -97,6 +101,51 @@ macro_rules! __require_svg {
              `nsh-platform-*` dependency has it on by default; `default-features = \
              false` turns it off)"
         );
+    };
+}
+
+/// Declares thread-local statics as std's `thread_local!` does; on Android
+/// they share one OS key (`pooled_tls`). NSH's crates that an Android app
+/// links declare every thread-local with it.
+#[doc(hidden)]
+#[macro_export]
+#[cfg(target_os = "android")]
+macro_rules! pooled_thread_local {
+    ($($tt:tt)*) => {
+        $crate::__pooled_statics!($($tt)*);
+    };
+}
+#[doc(hidden)]
+#[macro_export]
+#[cfg(not(target_os = "android"))]
+macro_rules! pooled_thread_local {
+    ($($tt:tt)*) => {
+        ::std::thread_local!($($tt)*);
+    };
+}
+/// `pooled_thread_local!` on Android, here on every target so that the
+/// host's tests expand it too.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __pooled_statics {
+    () => {};
+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = const $init:block; $($rest:tt)*) => {
+        $(#[$attr])* $vis static $name: $crate::pooled_tls::LocalKey<$t> =
+            $crate::pooled_tls::LocalKey::new(|| $init);
+        $crate::__pooled_statics!($($rest)*);
+    };
+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = const $init:block) => {
+        $(#[$attr])* $vis static $name: $crate::pooled_tls::LocalKey<$t> =
+            $crate::pooled_tls::LocalKey::new(|| $init);
+    };
+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr; $($rest:tt)*) => {
+        $(#[$attr])* $vis static $name: $crate::pooled_tls::LocalKey<$t> =
+            $crate::pooled_tls::LocalKey::new(|| $init);
+        $crate::__pooled_statics!($($rest)*);
+    };
+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr) => {
+        $(#[$attr])* $vis static $name: $crate::pooled_tls::LocalKey<$t> =
+            $crate::pooled_tls::LocalKey::new(|| $init);
     };
 }
 pub mod tailwind;
@@ -183,8 +232,8 @@ pub use crate::{
         BorderStyle, Borders, Color, CornerRadii, DecorationDashes, DecorationStyle, EllipsizeMode,
         EnvVar, FamilyName, FontFamily, FontFeatureSettings, FontSmoothing, FontVariant,
         GridTemplateValue, ImageRendering, LineHeight, ObjectPosition, PaintStyle, PositionAxis,
-        PropertyValue, Style, StyleDecl, StyleError, StyleKey, StylePatch, StyleValue, SvgPaint,
-        TextAlign, TextDecoration, TextShadow, TextStyle, TextTransform, TransformOrigin,
+        PropertyValue, SkipInk, Style, StyleDecl, StyleError, StyleKey, StylePatch, StyleValue,
+        SvgPaint, TextAlign, TextDecoration, TextShadow, TextStyle, TextTransform, TransformOrigin,
         TransformProperty, VerticalAlign, ViewStyle, css_font_families, decoration_strokes,
         font_families, for_each_font_family,
     },

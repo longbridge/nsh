@@ -31,6 +31,12 @@ pub mod core_text;
 #[doc(hidden)]
 pub mod generations;
 pub mod handoff;
+// Keeping every window of an AppKit app off the screen while it draws, for
+// the macOS and GPUI development hosts' `--headless`, no API of apps': hidden
+// from the docs, so it stays out of what NSH keeps compatible.
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub mod headless;
 // Which images of a decoded file the macOS and iOS backends show, no API of
 // apps': hidden from the docs, so it stays out of what NSH keeps compatible.
 #[doc(hidden)]

@@ -605,3 +605,175 @@ fn popup_menu_anchor_scales_back_to_the_platforms_points() {
         );
     }
 }
+
+#[test]
+fn view_props_pan_activation_and_ripple_scale_with_ui_scale() {
+    use crate::props::{PanActivation, PanDirection, Ripple};
+
+    let mut c = approx();
+    at_ratio(&mut c, 2.0, 1.0);
+    add(&mut c, 2, Tag::View, ROOT_ID, &[]);
+    add(&mut c, 3, Tag::View, ROOT_ID, &[]);
+    apply(
+        &mut c,
+        vec![
+            Op::SetProp {
+                id: 2,
+                prop: Prop::PanActivation(Some(PanActivation {
+                    active_offset_x: Some(px(12.0)),
+                    active_offset_y: Some(px(16.0)),
+                    fail_offset_x: Some(px(8.0)),
+                    fail_offset_y: Some(px(20.0)),
+                    direction: Some(PanDirection::Right),
+                    edge: None,
+                })),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Ripple(Some(Ripple {
+                    color: None,
+                    borderless: false,
+                    radius: Some(px(24.0)),
+                    foreground: false,
+                })),
+            },
+            Op::SetProp {
+                id: 3,
+                prop: Prop::PanActivation(Some(PanActivation {
+                    active_offset_x: Some(px(10.0)),
+                    active_offset_y: None,
+                    fail_offset_x: None,
+                    fail_offset_y: Some(px(6.0)),
+                    direction: None,
+                    edge: None,
+                })),
+            },
+            Op::SetProp {
+                id: 3,
+                prop: Prop::Ripple(Some(Ripple {
+                    color: None,
+                    borderless: true,
+                    radius: None,
+                    foreground: true,
+                })),
+            },
+        ],
+    );
+
+    let props_of = |batch: &MountBatch, target: NodeId| {
+        batch.items.iter().rev().find_map(|item| match item {
+            MountItem::ViewProps { id, props } if *id == target => Some((**props).clone()),
+            _ => None,
+        })
+    };
+
+    for scale in [1.0, 1.25, 0.8] {
+        at_ratio(&mut c, 2.0, scale);
+        c.set_ui_scale(scale);
+        let batch = c.commit().unwrap();
+
+        let p2 = props_of(&batch, 2).expect("view 2 ViewProps");
+        assert_eq!(
+            p2.pan_activation,
+            Some(PanActivation {
+                active_offset_x: Some(px(12.0 * scale)),
+                active_offset_y: Some(px(16.0 * scale)),
+                fail_offset_x: Some(px(8.0 * scale)),
+                fail_offset_y: Some(px(20.0 * scale)),
+                direction: Some(PanDirection::Right),
+                edge: None,
+            }),
+            "scale {scale}"
+        );
+        assert_eq!(
+            p2.ripple.and_then(|r| r.radius),
+            Some(px(24.0 * scale)),
+            "scale {scale}"
+        );
+
+        let p3 = props_of(&batch, 3).expect("view 3 ViewProps");
+        assert_eq!(
+            p3.pan_activation,
+            Some(PanActivation {
+                active_offset_x: Some(px(10.0 * scale)),
+                active_offset_y: None,
+                fail_offset_x: None,
+                fail_offset_y: Some(px(6.0 * scale)),
+                direction: None,
+                edge: None,
+            }),
+            "scale {scale}"
+        );
+        assert_eq!(p3.ripple.and_then(|r| r.radius), None, "scale {scale}");
+    }
+}
+
+#[test]
+fn overlay_anchor_bounds_scale_with_ui_scale_and_remount() {
+    use StyleValue::Number;
+
+    let mut c = approx();
+    at_ratio(&mut c, 2.0, 1.0);
+    add(
+        &mut c,
+        4,
+        Tag::View,
+        ROOT_ID,
+        &[
+            ("width", Number(80.0)),
+            ("height", Number(40.0)),
+            ("marginLeft", Number(120.0)),
+            ("marginTop", Number(40.0)),
+        ],
+    );
+    // Overlay has no `node.props` of its own: its `overlay_anchor` comes
+    // purely from `OverlayState::native_anchor`.
+    add(&mut c, 10, Tag::Overlay, 4, &[]);
+    add(
+        &mut c,
+        12,
+        Tag::View,
+        10,
+        &[("width", Number(160.0)), ("height", Number(80.0))],
+    );
+    apply(
+        &mut c,
+        vec![
+            Op::SetProp {
+                id: 10,
+                prop: Prop::Overlay(crate::OverlayProp::Anchor(
+                    crate::overlay::OverlayAnchor::Node(4),
+                )),
+            },
+            Op::SetProp {
+                id: 10,
+                prop: Prop::Overlay(crate::OverlayProp::Align(crate::overlay::Align::Start)),
+            },
+        ],
+    );
+    c.set_root_overlay_room(ROOT_ID, Some(size_pt(1920.0, 1080.0)));
+
+    let anchor_bounds = |batch: &MountBatch| {
+        batch.items.iter().rev().find_map(|item| match item {
+            MountItem::ViewProps { id: 10, props } => props.overlay_anchor.map(|a| a.bounds),
+            _ => None,
+        })
+    };
+
+    for scale in [1.0, 1.25, 0.8] {
+        at_ratio(&mut c, 2.0, scale);
+        c.set_ui_scale(scale);
+        let batch = c.commit().unwrap();
+        let view4_frame = frame_of(&batch, 4).expect("anchor frame");
+        assert_eq!(
+            anchor_bounds(&batch),
+            Some(view4_frame),
+            "overlay_anchor.bounds should match anchor's mounted frame at scale {scale}"
+        );
+        assert_eq!(
+            view4_frame,
+            rect(120.0 * scale, 40.0 * scale, 80.0 * scale, 40.0 * scale),
+            "scale {scale}"
+        );
+    }
+}

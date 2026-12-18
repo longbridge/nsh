@@ -58,6 +58,36 @@ fn a_signal_reuses_its_value_unless_a_reader_still_holds_it() {
 }
 
 #[test]
+fn a_panicking_update_keeps_the_signal_readable_and_notifies() {
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let log = seen.clone();
+    run(
+        move || {
+            let list = signal(vec![1]);
+            effect(move || log.borrow_mut().push(list.get()));
+            list
+        },
+        |list| {
+            let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                list.update(|v| {
+                    v.push(2);
+                    panic!("update failed");
+                });
+            }));
+            assert!(failed.is_err());
+            assert_eq!(
+                list.get_untracked(),
+                [1, 2],
+                "the change made before the panic stays"
+            );
+            assert_eq!(*seen.borrow(), [vec![1], vec![1, 2]], "readers see it");
+            list.update(|v| v.push(3));
+            assert_eq!(list.get_untracked(), [1, 2, 3]);
+        },
+    );
+}
+
+#[test]
 fn equality_disposing_a_signal_cannot_write_its_replacement() {
     #[derive(Clone, Default)]
     struct OnCompare(Option<Rc<dyn Fn() -> bool>>);

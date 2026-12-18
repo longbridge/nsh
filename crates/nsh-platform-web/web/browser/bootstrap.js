@@ -868,6 +868,8 @@
 				case "base64":
 				case "ucs2":
 				case "ucs-2":
+				case "utf16be":
+				case "utf-16be":
 				case "utf16le":
 				case "utf-16le": return true;
 				default: return false;
@@ -913,7 +915,9 @@
 				case "ucs2":
 				case "ucs-2":
 				case "utf16le":
-				case "utf-16le": return len * 2;
+				case "utf-16le":
+				case "utf16be":
+				case "utf-16be": return len * 2;
 				case "hex": return len >>> 1;
 				case "base64": return base64ToBytes(string).length;
 				default:
@@ -945,6 +949,8 @@
 				case "ucs-2":
 				case "utf16le":
 				case "utf-16le": return utf16leSlice(this, start, end);
+				case "utf16be":
+				case "utf-16be": return new TextDecoder("utf-16be", { ignoreBOM: true }).decode(this.subarray(start, end));
 				default:
 					if (loweredCase) throw new TypeError("Unknown encoding: " + encoding);
 					encoding = (encoding + "").toLowerCase();
@@ -1070,7 +1076,7 @@
 			let valLength = val.length;
 			if (encoding !== void 0) {
 				encoding = String(encoding).toLowerCase();
-				if (encoding === "ucs2" || encoding === "ucs-2" || encoding === "utf16le" || encoding === "utf-16le") {
+				if (encoding === "ucs2" || encoding === "ucs-2" || encoding === "utf16be" || encoding === "utf-16be" || encoding === "utf16le" || encoding === "utf-16le") {
 					if (arr.length < 2 || val.length < 2) return -1;
 					indexSize = 2;
 					arrLength /= 2;
@@ -1142,7 +1148,7 @@
 			return blitBuffer(base64ToBytes(string), buf, offset, length);
 		}
 		function ucs2Write(buf, string, offset, length) {
-			return blitBuffer(utf16leToBytes(string, buf.length - offset), buf, offset, length);
+			return blitBuffer(utf16ToBytes(string, buf.length - offset), buf, offset, length);
 		}
 		Buffer.prototype.write = function write(string, offset, length, encoding) {
 			if (offset === void 0) {
@@ -1180,6 +1186,8 @@
 				case "ucs-2":
 				case "utf16le":
 				case "utf-16le": return ucs2Write(this, string, offset, length);
+				case "utf16be":
+				case "utf-16be": return blitBuffer(utf16ToBytes(string, this.length - offset, true), this, offset, length);
 				default:
 					if (loweredCase) throw new TypeError("Unknown encoding: " + encoding);
 					encoding = ("" + encoding).toLowerCase();
@@ -1889,7 +1897,7 @@
 			for (let i = 0; i < str.length; ++i) byteArray.push(str.charCodeAt(i) & 255);
 			return byteArray;
 		}
-		function utf16leToBytes(str, units) {
+		function utf16ToBytes(str, units, bigEndian = false) {
 			let c, hi, lo;
 			const byteArray = [];
 			for (let i = 0; i < str.length; ++i) {
@@ -1897,8 +1905,8 @@
 				c = str.charCodeAt(i);
 				hi = c >> 8;
 				lo = c % 256;
-				byteArray.push(lo);
-				byteArray.push(hi);
+				byteArray.push(bigEndian ? hi : lo);
+				byteArray.push(bigEndian ? lo : hi);
 			}
 			return byteArray;
 		}
@@ -2020,7 +2028,7 @@
 		const crypto = {
 			createHash: (name) => hash(name),
 			createHmac: (name, key) => hash(name, bytes(key)),
-			randomUUID: () => nativeCrypto.randomUUID ? nativeCrypto.randomUUID() : randomUUID(),
+			randomUUID: nativeCrypto.randomUUID?.bind(nativeCrypto) ?? randomUUID,
 			getRandomValues: (target) => nativeCrypto.getRandomValues(target),
 			randomBytes(n, cb) {
 				const result = () => randomFillSync(Buffer$1.alloc(size(n)));
@@ -2123,7 +2131,17 @@
 			URLSearchParams,
 			domainToASCII: (value) => invoke(902, ["domainToASCII", String(value)]),
 			domainToUnicode: (value) => invoke(902, ["domainToUnicode", String(value)]),
-			fileURLToPath: (value) => String(value).replace(/^(?:file:\/\/)+/, ""),
+			fileURLToPath(value) {
+				const parsed = new URL(String(value));
+				if (parsed.protocol !== "file:") throw new TypeError("The URL must be of scheme file");
+				if (parsed.hostname) throw new TypeError("File URL host must be \"localhost\" or empty on this platform");
+				if (/%2f/i.test(parsed.pathname)) throw new TypeError("File URL path must not include encoded / characters");
+				try {
+					return decodeURIComponent(parsed.pathname);
+				} catch {
+					throw new TypeError("URI malformed");
+				}
+			},
 			pathToFileURL(value) {
 				if (typeof value !== "string") throw new TypeError("path must be a string");
 				const result = new URL("file:///");
@@ -4173,6 +4191,10 @@
 				"onNativeEvent",
 				true
 			]);
+			if (spec.events.some((name) => handler(name) in props)) {
+				invoke(316, [node, true]);
+				reactive.cleanup(() => invoke(316, [node, false]));
+			}
 			const disposeRender = (entry) => {
 				invoke(306, [node, entry.holder]);
 				entry.dispose();
@@ -4325,7 +4347,7 @@
 			...responderNames
 		]);
 		const handlers = /* @__PURE__ */ new WeakMap(), owners = /* @__PURE__ */ new WeakMap(), gated = /* @__PURE__ */ new WeakSet(), paths = /* @__PURE__ */ new Map();
-		let responder = null, blocks = false, nextState = 0;
+		let responder = null, grants = 0, nextState = 0;
 		const call = (op, args) => {
 			if (!live()) throw new Error("the app was disposed");
 			const result = invoke(op, args);
@@ -4359,9 +4381,8 @@
 			value
 		]);
 		const release = () => {
-			responder = null;
-			if (blocks) {
-				blocks = false;
+			if (responder !== null) {
+				responder = null;
 				command(1, "clearJsResponder");
 			}
 		};
@@ -4374,10 +4395,9 @@
 				run(responder, "onResponderTerminate", event);
 			}
 			responder = id;
+			const grant = ++grants;
 			const block = run(id, "onResponderGrant", event) === true;
-			if (block) command(id, "setJsResponder", true);
-			else if (blocks) command(1, "clearJsResponder");
-			blocks = block;
+			if (responder === id && grants === grant) command(id, "setJsResponder", block);
 		};
 		const negotiate = (kind, path, event) => {
 			let from = 0;
@@ -4430,6 +4450,7 @@
 			event.nativeEvent = event;
 			const path = paths.get(changed[0].identifier) ?? [];
 			if (touch.phase === "start" || touch.phase === "move") negotiation = update(gesture, event, touch.phase === "start" && touch.points.length === 1);
+			const grant = grants;
 			try {
 				const name = {
 					start: "onTouchStart",
@@ -4464,6 +4485,7 @@
 				}
 			} finally {
 				if (lifted) for (const p of changed) paths.delete(p.identifier);
+				if (grants === grant && (touch.phase === "cancel" || touch.phase === "end" && !down.length)) release();
 			}
 		}));
 		return {
@@ -5699,8 +5721,10 @@
 
 //#endregion
 //#region ../nsh-platform-web/web/browser/keymap.js
+	const ACTION_IDS = 4026531840;
 	function createKeymap(invoke, reactive, dom, platform, wake, hot) {
-		let next = 1, entries = [];
+		let next = 1, entries = [], nextHandler = 1, actionKeys = [];
+		const actions = /* @__PURE__ */ new Map(), handlers = [];
 		const call = (op, args) => {
 			try {
 				const result = invoke(op, args);
@@ -5710,16 +5734,45 @@
 				throw new TypeError(error.message);
 			}
 		};
-		const send = (list) => call(451, [list.map((e) => [
-			e.text,
-			e.id,
-			e.when,
-			e.repeat,
-			e.passThrough,
-			e.forFocus,
-			e.overFocused
-		]), !!platform.appleKeyboard]);
+		const send = (list) => {
+			const keys = [...actions.values()].filter((b) => b.context == null && b.name != null && handlers.some((h) => h.name === b.name)).map((b) => b.text);
+			const table = keys.map((text, i) => [
+				text,
+				ACTION_IDS + i,
+				void 0,
+				false,
+				false,
+				false,
+				false
+			]);
+			const result = call(451, [[...table, ...list.map((e) => [
+				e.text,
+				e.id,
+				e.when,
+				e.repeat,
+				e.passThrough,
+				e.forFocus,
+				e.overFocused
+			])], !!platform.appleKeyboard]);
+			actionKeys = keys;
+			return result;
+		};
+		const undo = (remove) => {
+			if (reactive.getOwner()) reactive.cleanup(remove);
+			else hot?.undoOnRerun(remove);
+		};
 		dom.rootProp("onKeyCommand", (id) => {
+			if (id >= ACTION_IDS) {
+				const keystroke = actionKeys[id - ACTION_IDS];
+				const action = [...actions.values()].find((b) => b.context == null && b.text === keystroke)?.name;
+				const handler = [...handlers].reverse().find((h) => h.name === action);
+				if (handler) handler.handler({
+					action,
+					args: void 0,
+					keystroke
+				});
+				return;
+			}
 			const entry = entries.find((entry) => entry.id === id);
 			if (entry) entry.handler({ keystroke: entry.text });
 		});
@@ -5728,6 +5781,28 @@
 				return call(450, [String(text), !!platform.appleKeyboard]);
 			},
 			bind(first, handler, options) {
+				if ((first === null || typeof first !== "object") && (typeof handler === "string" || handler === null)) {
+					if (first == null) throw new TypeError("keymap.bind: expected a keystroke or object of handlers");
+					if (handler === "") throw new TypeError("keymap.bind: an action name cannot be empty");
+					if (options != null && typeof options !== "object") throw new TypeError("keymap.bind: options must be an object");
+					const text = String(first), context = options?.context == null ? void 0 : String(options.context);
+					const key = `${context ?? ""}\0${call(450, [text, !!platform.appleKeyboard])}`;
+					const before = actions.has(key), previous = actions.get(key);
+					actions.delete(key);
+					actions.set(key, {
+						text,
+						name: handler,
+						context
+					});
+					try {
+						send(entries);
+					} catch (error) {
+						actions.delete(key);
+						if (before) actions.set(key, previous);
+						throw error;
+					}
+					return;
+				}
 				let pairs;
 				if (first !== null && typeof first === "object") {
 					pairs = Object.entries(first);
@@ -5766,9 +5841,29 @@
 					removed = true;
 					hot?.forgetUndo(unbind);
 				};
-				if (reactive.getOwner()) reactive.cleanup(unbind);
-				else hot?.undoOnRerun(unbind);
+				undo(unbind);
 				return unbind;
+			},
+			onAction(name, handler) {
+				if (typeof name !== "string" || name === "") throw new TypeError("keymap.onAction: expected an action name");
+				if (typeof handler !== "function") throw new TypeError("keymap.onAction: the handler is not a function");
+				const entry = {
+					id: nextHandler++,
+					name,
+					handler
+				};
+				handlers.push(entry);
+				send(entries);
+				let removed = false;
+				const remove = () => {
+					if (removed) return;
+					handlers.splice(handlers.indexOf(entry), 1);
+					send(entries);
+					removed = true;
+					hot?.forgetUndo(remove);
+				};
+				undo(remove);
+				return remove;
 			}
 		};
 	}

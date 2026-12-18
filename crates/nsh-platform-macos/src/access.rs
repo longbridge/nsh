@@ -492,7 +492,10 @@ struct AxState {
     /// The value and its description, as one comparable pair: a range's
     /// `text` changes without `now` changing.
     value: (ValueKind, Option<String>),
-    enabled: bool,
+    /// `None` until first written, so the first value always reaches AppKit:
+    /// a view has no `AXEnabled` until one is set, and a client reads that
+    /// as neither enabled nor disabled.
+    enabled: Option<bool>,
     selected: bool,
     expanded: bool,
     /// The content is invalid (`AXInvalid`, which [`invalid`] answers).
@@ -1273,7 +1276,7 @@ fn apply(view: &NSView, spec: &Spec, was: &AxState) -> AxState {
             description.as_deref().map(NSString::from_str).as_deref(),
         );
     }
-    if was.enabled != enabled {
+    if was.enabled != Some(enabled) {
         view.setAccessibilityEnabled(enabled);
     }
     if was.selected != selected {
@@ -1303,7 +1306,7 @@ fn apply(view: &NSView, spec: &Spec, was: &AxState) -> AxState {
         help,
         label,
         value: (value_kind(&spec.value), description),
-        enabled,
+        enabled: Some(enabled),
         selected,
         expanded,
         invalid,

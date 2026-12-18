@@ -120,11 +120,11 @@ use windows::{
                 EM_GETSCROLLPOS, EM_REDO, EM_SETCHARFORMAT, EM_SETEDITSTYLE, EM_SETEDITSTYLEEX,
                 EM_SETEVENTMASK, EM_SETLANGOPTIONS, EM_SETSCROLLPOS, EM_SETTEXTMODE,
                 EM_SETTYPOGRAPHYOPTIONS, EM_STOPGROUPTYPING, ENM_CHANGE, ENM_ENDCOMPOSITION,
-                ENM_SELCHANGE, ENM_STARTCOMPOSITION, IMF_IMEALWAYSSENDNOTIFY, IMF_SPELLCHECKING,
-                IMF_TKBPREDICTION, PFA_CENTER, PFA_JUSTIFY, PFA_LEFT, PFA_RIGHT, PFM_ALIGNMENT,
-                PFM_LINESPACING, PFM_RTLPARA, SCF_ALL, SCF_DEFAULT, SES_EX_NOACETATESELECTION,
-                SES_USECTF, TM_MULTICODEPAGE, TM_MULTILEVELUNDO, TM_RICHTEXT,
-                TO_ADVANCEDTYPOGRAPHY, TXTBIT_AUTOWORDSEL, TXTBIT_CHARFORMATCHANGE,
+                ENM_SELCHANGE, ENM_STARTCOMPOSITION, IMF_DUALFONT, IMF_IMEALWAYSSENDNOTIFY,
+                IMF_SPELLCHECKING, IMF_TKBPREDICTION, PFA_CENTER, PFA_JUSTIFY, PFA_LEFT, PFA_RIGHT,
+                PFM_ALIGNMENT, PFM_LINESPACING, PFM_RTLPARA, SCF_ALL, SCF_DEFAULT,
+                SES_EX_NOACETATESELECTION, SES_USECTF, TM_MULTICODEPAGE, TM_MULTILEVELUNDO,
+                TM_RICHTEXT, TO_ADVANCEDTYPOGRAPHY, TXTBIT_AUTOWORDSEL, TXTBIT_CHARFORMATCHANGE,
                 TXTBIT_CLIENTRECTCHANGE, TXTBIT_D2DDWRITE, TXTBIT_DISABLEDRAG, TXTBIT_EXTENTCHANGE,
                 TXTBIT_HIDESELECTION, TXTBIT_MAXLENGTHCHANGE, TXTBIT_MULTILINE,
                 TXTBIT_PARAFORMATCHANGE, TXTBIT_READONLY, TXTBIT_RICHTEXT, TXTBIT_SCROLLBARCHANGE,
@@ -330,6 +330,11 @@ pub(crate) struct InputState {
     /// Committed UTF-16 range waiting for `set_range_lcid` until no IME
     /// composition is active (e.g. a commit coalesced with the next composition).
     pending_inserted: Cell<Option<(u32, u32)>>,
+    /// The runs last given a fallback face (`crate::text::fallback_faces`):
+    /// characters the field's font has no glyph for (#6452).
+    fallback_faces: RefCell<Vec<(u32, u32, String)>>,
+    /// The UTF-16 length of the text `fallback_faces` was applied to.
+    fallback_len: Cell<u32>,
     /// The placeholder, laid out, with its measured height (points).
     placeholder: RefCell<Option<(IDWriteTextLayout, f32)>>,
     /// What RichEdit drew last (in the content box's points), reused across
@@ -392,12 +397,14 @@ fn make_editor(
         // Without `IMF_IMEALWAYSSENDNOTIFY`, RichEdit suppresses `EN_CHANGE`
         // and `EN_SELCHANGE` while an IME composes undetermined text, leaving
         // `onCompositionChange` (and a rich editor's inline preedit) empty
-        // until commit.
+        // until commit. Clear `IMF_DUALFONT` (while keeping `IMF_AUTOFONT`
+        // so CJK fallback still binds its charset) so RichEdit does not split
+        // typed ASCII digits and letters into a separate Latin face/size.
         let (lang, _) = e.send(EM_GETLANGOPTIONS, 0, 0);
         e.send(
             EM_SETLANGOPTIONS,
             0,
-            (lang.0 as u32 | IMF_IMEALWAYSSENDNOTIFY) as isize,
+            ((lang.0 as u32 | IMF_IMEALWAYSSENDNOTIFY) & !IMF_DUALFONT) as isize,
         );
         e.send(
             EM_SETTYPOGRAPHYOPTIONS,
@@ -459,6 +466,8 @@ impl InputState {
                 font_generation: Cell::new(crate::text::font_generation()),
                 applied_lcid: Cell::new(None),
                 pending_inserted: Cell::new(None),
+                fallback_faces: RefCell::new(Vec::new()),
+                fallback_len: Cell::new(0),
                 placeholder: RefCell::new(None),
                 drawn: RefCell::new(None),
                 accessible_utf16: RefCell::new(AccessibleUtf16Cache::Empty),
@@ -795,6 +804,14 @@ impl InputState {
         };
         let layout = self.make_layout(&text, align, multiline)?;
         crate::text::apply_placeholder_typography(&layout, &style, text.len() as u32);
+        let family = style.font_family.map(|f| f.name());
+        crate::text::apply_variation_selectors_for_family(
+            &layout,
+            &text,
+            family.as_deref(),
+            style.font_weight,
+            style.italic,
+        );
         if !multiline {
             let width = self.size.get().0.max(1.0);
             // SAFETY: COM calls on the new layout.
@@ -1114,6 +1131,61 @@ impl InputState {
         let (generation, resolved) = self.resolve_font();
         self.ensure_editor_mode(resolved.gdi_custom);
         self.with_editor(|e| self.apply_formats_to(e, &resolved, generation));
+        // The default format may have reset every run's face.
+        self.fallback_faces.borrow_mut().clear();
+        self.apply_fallback_faces_with(&resolved);
+    }
+
+    /// Gives the characters the field's font has no glyph for the font
+    /// DirectWrite falls back to, as Text draws them: RichEdit keeps one
+    /// face, and a Japanese face first showed boxes for Simplified Chinese
+    /// (#6452). Not while composing: the IME owns those runs.
+    fn apply_fallback_faces(&self) {
+        let ascii = self.text().bytes().all(|b| b < 0x80);
+        if ascii && self.fallback_faces.borrow().is_empty() {
+            return;
+        }
+        let (_, resolved) = self.resolve_font();
+        self.apply_fallback_faces_with(&resolved);
+    }
+
+    fn apply_fallback_faces_with(&self, resolved: &crate::text::ResolvedFamily) {
+        if self.is_composing() || self.editor.borrow().is_none() {
+            return;
+        }
+        let text: Vec<u16> = self.text().encode_utf16().collect();
+        let runs = {
+            let config = self.config.borrow();
+            let locale = config
+                .locale
+                .map(|l| l.as_str().to_owned())
+                .unwrap_or_default();
+            crate::text::fallback_faces(
+                &text,
+                resolved,
+                config.style.font_weight,
+                config.style.italic,
+                &locale,
+            )
+        };
+        let len = text.len() as u32;
+        let mut applied = self.fallback_faces.borrow_mut();
+        // Same runs over a longer or shorter text still need the reset:
+        // a character typed after a fallback run takes that run's face.
+        let same_len = self.fallback_len.replace(len) == len;
+        if *applied == runs && same_len {
+            return;
+        }
+        self.with_editor(|e| {
+            // Typed text takes the face before it: start from the field's.
+            if !applied.is_empty() {
+                e.set_range_face(0, len, &resolved.gdi_name, true);
+            }
+            for (start, n, face) in &runs {
+                e.set_range_face(*start, start + n, face, false);
+            }
+        });
+        *applied = runs;
     }
 
     fn apply_formats_to(
@@ -2182,6 +2254,18 @@ pub(crate) fn composing_focused_in(surface: &Surface, window: NodeId) -> bool {
         .is_some_and(|input| input.is_composing())
 }
 
+/// Flushes pending RichEdit notifications (`NOTES_LATER`) on the focused field
+/// in `window` so deferred text, selection, or composition updates are emitted
+/// before a subsequent `KeyCommand`.
+pub(crate) fn flush_focused_in(surface: &Surface, window: NodeId) {
+    if let Some(view) = focused_in(surface, window)
+        && let Some(input) = input_of(&view)
+        && input.with_editor(Editor::has_notes).unwrap_or(false)
+    {
+        process(surface, &view, &input);
+    }
+}
+
 /// Whether the focused field currently has an active IME composition.
 #[cfg(test)]
 pub(crate) fn composing_focused(surface: &Surface) -> bool {
@@ -2859,6 +2943,9 @@ fn process(surface: &Surface, view: &NshView, input: &InputState) -> bool {
             input.pending_inserted.set(None);
         }
     }
+    if (notes.changed || notes.composition_end) && !input.is_composing() {
+        input.apply_fallback_faces();
+    }
     input.record_retries.set(0);
     if notes.changed || notes.composition_end {
         input.with_editor(Editor::invalidate_empty);
@@ -3112,6 +3199,8 @@ fn set_value(view: &NshView, input: &InputState, text: &str, count: u32) {
         let len = text.encode_utf16().count() as u32;
         input.with_editor(|e| e.set_range_lcid(0, len, lcid));
     }
+    // `process` below may not run (no surface yet, e.g. the first value).
+    input.apply_fallback_faces();
     input.send(EM_SETSEL, usize::MAX >> 1, -1);
     input.programmatic.set(false);
     input.reported_text.replace(input.text());
@@ -5604,13 +5693,28 @@ mod tests {
         char_input(&surface, "a诊断");
         let latin = format_at(0);
         let typed = format_at(1);
+        assert_ne!(typed, latin, "typed Chinese leaves the Latin run's font");
+        // A paste of the same character, as `paste_content` makes it: the
+        // insertion, then the edit processed (which gives characters the
+        // field's font lacks their fallback face). The same character: each
+        // one falls back on its own, as Text draws it, so another Han
+        // character may get another face (on an en-US system, 诊 falls back
+        // to Microsoft JhengHei UI and 信 to Yu Gothic UI).
         input.send(EM_SETSEL, 3, 3);
-        replace_selection(&input, "信");
+        replace_selection(&input, "诊");
+        process(&surface, &view, &input);
         let pasted = format_at(3);
         eprintln!("#5631 latin={latin:?} typed={typed:?} pasted={pasted:?}");
-        assert_eq!(input.text(), "a诊断信");
-        assert_eq!(typed, pasted, "typed Chinese has the pasted text's font");
-        assert_ne!(typed, latin, "typed Chinese leaves the Latin run's font");
+        assert_eq!(input.text(), "a诊断诊");
+        assert_eq!(
+            typed.1, pasted.1,
+            "typed Chinese has the pasted text's face"
+        );
+        assert_eq!(
+            format_at(1),
+            pasted,
+            "typed and pasted Chinese end in one format"
+        );
     }
 
     /// A selection JS sets with a value the field drops as stale (the user
@@ -6907,6 +7011,100 @@ mod tests {
                 EventKind::KeyCommand,
                 EventPayload::Value(PayloadValue::Number(2.0)),
             )]
+        );
+        stopped(&surface);
+    }
+
+    /// RichEdit notifications raised outside a window message (such as a TSF
+    /// commit) wait on `NOTES_LATER`. Dispatching a keymap shortcut before
+    /// that timer fires must flush the pending text and composition events
+    /// ahead of `KeyCommand`.
+    #[test]
+    fn keymap_flushes_pending_richedit_notes_before_key_command() {
+        use nsh_core::{
+            EventKind, EventPayload, PayloadValue, ROOT_ID,
+            keymap::{KeyBinding, Keymap, Keystroke, When},
+            platform::Os,
+        };
+
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        let view = NshView::new(41, nsh_core::ViewKind::Input);
+        view.state_mut()
+            .events
+            .set(EventKind::CompositionChange, true);
+        view.insert_before(&surface.root, None);
+        create(&surface, &view);
+        config(&surface, &view, &InputConfig::default());
+        focus(&view);
+        let input = input_of(&view).unwrap();
+
+        let ctrl_b = Keystroke::parse("ctrl+b", Os::Windows).unwrap();
+        crate::keymap::set(
+            &surface,
+            Arc::new(Keymap::new(vec![KeyBinding::new(
+                7,
+                ctrl_b,
+                When::Always,
+                false,
+            )])),
+        );
+
+        // Start a composition and settle it.
+        input.with_editor(Editor::start_composition);
+        replace_selection(&input, "da");
+        process(&surface, &view, &input);
+        surface.take_events();
+
+        // Simulate a TSF commit arriving outside a window message: RichEdit
+        // updates text and marks `composition_end` in `Host.notes`, waiting
+        // for `NOTES_LATER` without `process()` having run yet.
+        input.send(EM_SETSEL, 0, 2);
+        replace_selection(&input, "大");
+        input.with_editor(Editor::end_composition);
+        assert!(input.with_editor(Editor::has_notes).unwrap_or(false));
+
+        let ctrl_b_event = crate::input::KeyEvent {
+            vk: b'B' as u16,
+            down: true,
+            repeat: false,
+            modifiers: crate::input::Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+            scan: 0,
+            extended: false,
+            sys: false,
+            translated: false,
+            time: None,
+        };
+        assert!(crate::keymap::key(&surface, &ctrl_b_event));
+        assert!(!input.with_editor(Editor::has_notes).unwrap_or(false));
+
+        let events = surface.take_events();
+        let change_idx = events
+            .iter()
+            .position(|(id, kind, payload)| {
+                *id == 41
+                    && *kind == EventKind::ChangeText
+                    && matches!(payload, EventPayload::Text { text, .. } if text == "大")
+            })
+            .expect("pending ChangeText must be flushed before KeyCommand");
+        let comp_end_idx = events
+            .iter()
+            .position(|(id, kind, _)| *id == 41 && *kind == EventKind::CompositionChange)
+            .expect("pending CompositionChange end must be flushed before KeyCommand");
+        let cmd_idx = events
+            .iter()
+            .position(|(id, kind, payload)| {
+                *id == ROOT_ID
+                    && *kind == EventKind::KeyCommand
+                    && *payload == EventPayload::Value(PayloadValue::Number(7.0))
+            })
+            .expect("KeyCommand must fire after flushing pending notes");
+        assert!(
+            change_idx < cmd_idx && comp_end_idx < cmd_idx,
+            "expected ChangeText ({change_idx}) and Composition ({comp_end_idx}) before KeyCommand ({cmd_idx}): {events:?}"
         );
         stopped(&surface);
     }

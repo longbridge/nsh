@@ -5,6 +5,7 @@
 // end when the script taps Resolve. `<Loading>` shows its fallback until the
 // first load ends and keeps its content on a refetch. Its script checks each.
 import { Loading, Text, View, computed, linkedSignal, signal, untracked } from "nsh";
+import type { ResourceInfo } from "nsh";
 
 const id = signal(1);
 const loads = signal(0);
@@ -27,6 +28,20 @@ function User() {
   );
 }
 
+// An async computed with its load's info, its type given or not, and with an
+// initial value.
+function Infos() {
+  const plain = computed(async (info) => `refetching ${info.refetching}`);
+  const typed = computed<string>(async () => "typed");
+  const informed = computed<string>(async (info: ResourceInfo) => `aborted ${info.signal.aborted}`);
+  const initial = computed<string>(async () => "loaded", { initialValue: "initial" });
+  return (
+    <Text>
+      Infos: {plain()}, {typed()}, {informed()}, {initial()}
+    </Text>
+  );
+}
+
 function App() {
   const options = signal(["a", "b"]);
   const selected = linkedSignal(() => options()[0]);
@@ -34,6 +49,7 @@ function App() {
     <View style={{ flex: 1, paddingTop: 64 }}>
       <Text>Selected: {selected()}</Text>
       <Text>Loads: {loads()}</Text>
+      <Infos />
       <Loading fallback={<Text>Waiting</Text>}>
         <User />
       </Loading>

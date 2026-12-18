@@ -94,7 +94,7 @@ fn is_heading(line: &str) -> bool {
 /// The TS doc of `lines`: one line, rustdoc links as code spans.
 fn finish_docs(lines: Vec<String>) -> String {
     // Rustdoc links (`[`Button`]`) read as code spans in TypeScript.
-    lines.join(" ").trim().replace("[`", "`").replace("`]", "`")
+    escape_jsdoc(&lines.join(" ").trim().replace("[`", "`").replace("`]", "`"))
 }
 
 /// A variant's doc for TypeScript: its first paragraph (the others are for
@@ -117,7 +117,7 @@ fn ts_doc(attrs: &[Attribute]) -> String {
             lines.push(line);
         }
     }
-    let doc = lines.join(" ").replace("[`", "`").replace("`]", "`");
+    let doc = escape_jsdoc(&lines.join(" ").replace("[`", "`").replace("`]", "`"));
     if !doc.starts_with('`') {
         return doc;
     }
@@ -2258,6 +2258,8 @@ fn ts_prop_key(key: &str) -> String {
     }
 }
 
+/// `doc` for the inside of a `/** .. */` comment: a `*/` in it (a glob such
+/// as `src/**/*.rs`) would end the comment early.
 fn escape_jsdoc(doc: &str) -> String {
     doc.replace("*/", r"*\/")
 }
@@ -2349,7 +2351,7 @@ fn js_object_enum(input: &DeriveInput, data: &syn::DataEnum) -> syn::Result<Toke
             .collect::<Vec<_>>()
             .join(" | ");
         let tag_pat = quote!(#(#all_tags)|*);
-        let v_doc = escape_jsdoc(&docs(&variant.attrs));
+        let v_doc = docs(&variant.attrs);
         let v_doc_prefix = if v_doc.is_empty() {
             String::new()
         } else {
@@ -2528,7 +2530,7 @@ fn js_object_enum(input: &DeriveInput, data: &syn::DataEnum) -> syn::Result<Toke
             .join(" | ")
     );
     let type_name = name.to_string();
-    let doc = escape_jsdoc(&docs(&input.attrs));
+    let doc = docs(&input.attrs);
     let head = if doc.is_empty() {
         format!("export type {type_name} =")
     } else {
@@ -3401,6 +3403,19 @@ mod tests {
             ]),
             "A list: ``` # use x; ``` #[ignore] and #1."
         );
+    }
+
+    /// Every doc text lands in a `/** .. */` of the declarations: a `*/` in
+    /// it (`src/**/*.rs`) must not end that comment early.
+    #[test]
+    fn a_comment_end_in_a_doc_stays_inside_the_declaration_comment() {
+        let doc = ts(&[" Matches `src/**/*.rs`."]);
+        assert!(!doc.contains("*/"), "{doc}");
+        assert_eq!(doc, r"Matches `src/**\/*.rs`.");
+        let attrs: Vec<syn::Attribute> =
+            vec![syn::parse_quote!(#[doc = " `glob`: matches `src/**/*.rs`."])];
+        let doc = super::ts_doc(&attrs);
+        assert!(!doc.contains("*/"), "{doc}");
     }
 
     fn js_object_err(code: &str) -> String {

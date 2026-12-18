@@ -783,11 +783,11 @@ impl Environment {
     /// At 1.0 it is this environment.
     pub fn at_ui_scale(&self) -> Environment {
         let s = clamp_ui_scale(self.ui_scale);
-        if s == 1.0 {
-            return *self;
-        }
         let mut env = *self;
         env.ui_scale = s;
+        if s == 1.0 {
+            return env;
+        }
         env.window = self.window / s;
         env.safe_area = self.safe_area.map(|e| *e / s);
         env.reserved_regions = self.reserved_regions.scaled(1.0 / s);
@@ -2561,6 +2561,24 @@ mod tests {
         // At 1.0 it is the platform's.
         env.ui_scale = 1.0;
         assert_eq!(env.at_ui_scale(), env);
+    }
+
+    #[test]
+    fn a_scale_that_is_not_valid_is_held_to_1_in_the_apps_environment() {
+        use crate::geometry::{Points, Size};
+        // A platform reports its scale as it has it (Android's `NshView`
+        // passes a float): the app's environment holds the scale the core
+        // lays out at, so the engine never divides the surface by it.
+        for scale in [0.0, -2.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let env = Environment {
+                window: Size::new(Points(400.0), Points(800.0)),
+                ui_scale: scale,
+                ..Environment::default()
+            };
+            let app = env.at_ui_scale();
+            assert_eq!(app.ui_scale, 1.0, "{scale}");
+            assert!(app.window.width.0.is_finite(), "{scale}");
+        }
     }
 
     #[test]

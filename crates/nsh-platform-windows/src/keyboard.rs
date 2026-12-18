@@ -49,7 +49,7 @@ use nsh_core::{
     EventKind, EventPayload, FocusDirection, NodeId, PointerEvents, ViewKind,
     element::SharedString, keymap::Keystroke,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 #[cfg(test)]
 use windows::Win32::UI::Input::KeyboardAndMouse::SetKeyboardState;
 use windows::Win32::UI::{
@@ -73,11 +73,16 @@ pub(crate) struct Keyboard {
     /// The focused custom view of each native window, by the window's root
     /// node ([`ROOT_ID`](nsh_core::ROOT_ID) for the main window).
     focus: RefCell<FxHashMap<NodeId, NshView>>,
+    /// Windows whose custom-view focus was restored while inactive, so UIA
+    /// announcement and hosted child focus wait for the next `WM_SETFOCUS`
+    /// (or an explicit `focus()`).
+    pending_activation: RefCell<FxHashSet<NodeId>>,
 }
 
 /// The app stopped: its views are gone with it.
 pub(crate) fn reset(surface: &Surface) {
     surface.keyboard.focus.borrow_mut().clear();
+    surface.keyboard.pending_activation.borrow_mut().clear();
 }
 
 /// Whether Tab stops at `view`: it takes presses or is `focusable`, it has
@@ -328,7 +333,9 @@ pub(crate) fn focus_control_toward(
 /// Restores custom-control focus after a modal leaves. When `view`'s window is
 /// not active (for example, the user is typing in another window), records the
 /// NSH focus and `FOCUSED` state without calling `SetFocus`, focusing a hosted
-/// child window, or raising a UIA focus event on it.
+/// child window, or raising a UIA focus event on it, and defers the hosted
+/// child focus and UIA announcement until the window receives `WM_SETFOCUS`
+/// (or an explicit `focus()`).
 pub(crate) fn restore_control(surface: &std::rc::Rc<Surface>, view: &NshView) -> bool {
     if !is_stop(view) {
         return false;
@@ -388,10 +395,51 @@ pub(crate) fn focus_pointer(surface: &std::rc::Rc<Surface>, view: &NshView) {
     }
 }
 
+/// Completes deferred UIA announcement and hosted child focus for `window`
+/// once it is active and no dialog covers it.
+pub(crate) fn complete_activation(surface: &std::rc::Rc<Surface>, window: NodeId) {
+    if crate::system::dialog_shown_in(surface, window) {
+        return;
+    }
+    if !surface
+        .keyboard
+        .pending_activation
+        .borrow_mut()
+        .remove(&window)
+    {
+        return;
+    }
+    let Some(view) = focused_in(surface, window) else {
+        return;
+    };
+    crate::access::focus_changed(surface, &view);
+    for item in hosted(&view) {
+        item.focus(FocusDirection::Programmatic);
+    }
+}
+
+/// The input window just received `WM_SETFOCUS`. When custom-control focus was
+/// restored while the window was in the background, complete the deferred UIA
+/// announcement and hosted child focus once — unless focus is returning from
+/// one of this window's own child windows or a dialog currently covers it.
+pub(crate) fn window_activated(surface: &std::rc::Rc<Surface>, from_child: bool) {
+    let window = surface.input_root().id();
+    if from_child {
+        surface
+            .keyboard
+            .pending_activation
+            .borrow_mut()
+            .remove(&window);
+        return;
+    }
+    complete_activation(surface, window);
+}
+
 /// Moves the keyboard focus to `view` in its window, reporting the blur of
 /// the view that had it and the focus of the new one. When `activate` is
 /// false, the window is in the background, so native `SetFocus`, hosted child
-/// focus, and UIA focus events are skipped.
+/// focus, and UIA focus events are skipped until `WM_SETFOCUS` (or a later
+/// activating focus call).
 fn focus_view(
     surface: &std::rc::Rc<Surface>,
     view: &NshView,
@@ -407,6 +455,19 @@ fn focus_view(
         .get(&window)
         .is_some_and(|held| held == view)
     {
+        if activate
+            && surface
+                .keyboard
+                .pending_activation
+                .borrow_mut()
+                .remove(&window)
+        {
+            take_keyboard(surface, view);
+            crate::access::focus_changed(surface, view);
+            for item in hosted(view) {
+                item.focus(direction);
+            }
+        }
         return;
     }
     // A field of this window that edits leaves the focus to the custom
@@ -429,7 +490,7 @@ fn focus_view(
     surface.event(view.id(), EventKind::Focus, EventPayload::None);
     // Focused stops report it to assistive technologies, as fields do, when
     // their window is active; otherwise only clear stale explicit UIA focus in
-    // that window.
+    // that window and defer hosted focus / UIA notification to `WM_SETFOCUS`.
     if activate {
         crate::access::focus_changed(surface, view);
         // A native component's child window takes the keys from here on (after
@@ -439,6 +500,11 @@ fn focus_view(
         }
     } else {
         crate::access::clear_focus(surface, window);
+        surface
+            .keyboard
+            .pending_activation
+            .borrow_mut()
+            .insert(window);
     }
     if reveal {
         crate::scroll::reveal(surface, view);
@@ -472,6 +538,11 @@ pub(crate) fn blur(surface: &Surface, view: &NshView) {
         .get(&window)
         .is_some_and(|held| held == view);
     if holds {
+        surface
+            .keyboard
+            .pending_activation
+            .borrow_mut()
+            .remove(&window);
         surface.keyboard.focus.borrow_mut().remove(&window);
         blur_view(surface, view);
     }
@@ -494,6 +565,11 @@ pub(crate) fn blur_within(surface: &Surface, ancestor: &NshView) {
             .collect()
     };
     for (window, view) in affected {
+        surface
+            .keyboard
+            .pending_activation
+            .borrow_mut()
+            .remove(&window);
         surface.keyboard.focus.borrow_mut().remove(&window);
         blur_view(surface, &view);
     }
@@ -502,15 +578,22 @@ pub(crate) fn blur_within(surface: &Surface, ancestor: &NshView) {
 /// `view` (or one of its views) is gone: forget the focus without an
 /// event (a removed view has no one to tell).
 pub(crate) fn forget(surface: &Surface, view: &NshView) {
+    let mut focus = surface.keyboard.focus.borrow_mut();
+    focus.retain(|_, focused| &*focused != view && !within(focused, view));
     surface
         .keyboard
-        .focus
+        .pending_activation
         .borrow_mut()
-        .retain(|_, focused| &*focused != view && !within(focused, view));
+        .retain(|window| focus.contains_key(window));
 }
 
 /// The window showing dialog root `window` was destroyed.
 pub(crate) fn forget_window(surface: &Surface, window: NodeId) {
+    surface
+        .keyboard
+        .pending_activation
+        .borrow_mut()
+        .remove(&window);
     surface.keyboard.focus.borrow_mut().remove(&window);
 }
 
@@ -551,6 +634,11 @@ fn blur_view(surface: &Surface, view: &NshView) {
 
 /// Clears the focus held in `window`, reporting the blur.
 fn clear(surface: &Surface, window: NodeId) {
+    surface
+        .keyboard
+        .pending_activation
+        .borrow_mut()
+        .remove(&window);
     let view = surface.keyboard.focus.borrow_mut().remove(&window);
     if let Some(view) = view {
         blur_view(surface, &view);

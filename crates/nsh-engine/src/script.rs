@@ -463,6 +463,10 @@ mod imp {
             self.host.has_posted()
         }
 
+        pub(crate) fn has_pending_ops(&self) -> bool {
+            self.host.has_pending_ops()
+        }
+
         pub(crate) fn next_timer(&self) -> Option<Instant> {
             self.host.next_timer()
         }
@@ -537,6 +541,10 @@ mod imp {
 
         pub(crate) fn heap_usage(&self) -> (u64, u64) {
             self.host.heap_usage()
+        }
+
+        pub(crate) fn heap_bytes(&self) -> u64 {
+            self.host.heap_bytes()
         }
 
         pub(crate) fn fatal(&self) -> Option<String> {
@@ -656,6 +664,10 @@ mod stub {
             match *self {}
         }
 
+        pub(crate) fn has_pending_ops(&self) -> bool {
+            match *self {}
+        }
+
         pub(crate) fn next_timer(&self) -> Option<Instant> {
             match *self {}
         }
@@ -729,6 +741,10 @@ mod stub {
         }
 
         pub(crate) fn heap_usage(&self) -> (u64, u64) {
+            match *self {}
+        }
+
+        pub(crate) fn heap_bytes(&self) -> u64 {
             match *self {}
         }
 

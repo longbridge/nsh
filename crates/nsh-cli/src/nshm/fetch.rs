@@ -537,6 +537,15 @@ pub(crate) fn installed_dir(
     })
 }
 
+/// Whether `rel`, relative to the installation root, is where
+/// [`Fetch::install`] puts `candidate` of `name` from `origin`: its
+/// [`installed_dir`] or, for one of nsh's own nshm, its crate there.
+pub(crate) fn installs_at(name: &str, origin: &Origin, candidate: &Candidate, rel: &str) -> bool {
+    installed_dir(name, origin, candidate).is_ok_and(|base| {
+        rel == base || own_crate(name, origin).is_some_and(|sub| rel == format!("{base}/{sub}"))
+    })
+}
+
 /// Where the repository `url` goes below the root: `github.com/acme/ui`
 /// for `https://github.com/acme/ui(.git)` and `git@github.com:acme/ui.git`.
 pub(crate) fn repo_dir(url: &str) -> String {
@@ -625,7 +634,7 @@ fn tag_versions(text: &str) -> Vec<Candidate> {
 }
 
 /// The version a tag names: `1.4.0` or `v1.4.0`.
-fn tag_version(tag: &str) -> Option<semver::Version> {
+pub(crate) fn tag_version(tag: &str) -> Option<semver::Version> {
     semver::Version::parse(tag.strip_prefix('v').unwrap_or(tag)).ok()
 }
 

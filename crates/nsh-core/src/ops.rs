@@ -4272,6 +4272,7 @@ pub enum Prop {
     /// A page header's colors as typed styles lowered as classes are (Rust:
     /// `Screen::header_style_with`), in place of `headerClass`;
     /// `headerStyle` wins over them. Set by components, never by JS.
+    #[prop(reset = Prop::HeaderClassList(None))]
     HeaderClassList(Option<std::rc::Rc<crate::tailwind::ClassList>>),
     /// The surface lays out right to left (on the root, from the user's
     /// language).
@@ -4397,7 +4398,8 @@ pub enum Prop {
     /// pointer leaves or presses it, never on touch screens; it never takes
     /// the pointer. The element is shown as it is; a `Tooltip` of
     /// `nsh/base` is the tooltip itself, with its placement, delay and
-    /// events.
+    /// events. Text alone is no element: it shows nothing and logs a
+    /// warning (it goes in a `Tooltip`).
     #[prop(js = "tooltip", with = crate::js::host_values::tooltip, reset = Prop::Tooltip(TooltipContent::None), ts = "JSX.Element")]
     Tooltip(TooltipContent),
     /// `dragValue`: the view is a drag source carrying this value to the

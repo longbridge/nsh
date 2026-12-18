@@ -254,7 +254,7 @@ impl Context {
     }
 }
 
-thread_local! {
+crate::pooled_thread_local! {
     /// What the core's own loads on this thread (its engine's) go through.
     static CONTEXT: std::cell::RefCell<Context> = std::cell::RefCell::default();
 }
@@ -314,7 +314,7 @@ impl Location {
             Location::Data(uri) => uri.clone(),
             Location::Memory(uri, _) => uri.to_string(),
             // An engine's reader resolves for that engine's app alone.
-            Location::Asset(uri, read) => format!("{uri}#{:p}", Arc::as_ptr(read)),
+            Location::Asset(uri, read) => format!("{uri}#{}", reader_id(read)),
         }
     }
 
@@ -341,6 +341,31 @@ impl Location {
     fn in_memory(&self) -> bool {
         matches!(self, Location::Memory(..) | Location::Data(_))
     }
+}
+
+/// A number that names `read` for as long as the process runs. Its address
+/// would name it only while it lives: the caches keyed by a source key (L3,
+/// the decoded images, the remembered failures) outlive an engine and its
+/// reader, and the next engine's reader may be allocated at the same address,
+/// whose `asset:/` URIs would then find the earlier app's bytes.
+fn reader_id(read: &ReadAsset) -> u64 {
+    type Weak = std::sync::Weak<dyn Fn(&str) -> Result<Vec<u8>, String> + Send + Sync>;
+    /// The last id given, and the readers alive with theirs. A reader that
+    /// ended is forgotten, which frees what its weak reference kept: until
+    /// then no other reader can take its address.
+    static READERS: Mutex<(u64, Vec<(Weak, u64)>)> = Mutex::new((0, Vec::new()));
+    let mut readers = lock(&READERS);
+    let (last, alive) = &mut *readers;
+    alive.retain(|(weak, _)| weak.strong_count() > 0);
+    if let Some((_, id)) = alive
+        .iter()
+        .find(|(weak, _)| std::ptr::addr_eq(weak.as_ptr(), Arc::as_ptr(read)))
+    {
+        return *id;
+    }
+    *last += 1;
+    alive.push((Arc::downgrade(read), *last));
+    *last
 }
 
 /// Resolves `uri`: `asset:/…` against `base`, `http(s)://`, `file://`, an

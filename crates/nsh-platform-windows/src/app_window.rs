@@ -351,6 +351,22 @@ pub(crate) fn window_showing(surface: &Surface, view: &NshView) -> (HWND, f32) {
     }
 }
 
+/// The scale of the window `view` shows in, or `None` when its root view's
+/// state is currently borrowed (for example during a nested message loop).
+/// Kept separate from [`window_showing`] because `gpu_view::sync` cannot borrow
+/// view state unconditionally while walking parent views.
+pub(crate) fn try_scale_showing(surface: &Surface, view: &NshView) -> Option<f32> {
+    let mut top = view.clone();
+    while let Some(p) = top.parent_view() {
+        top = p;
+    }
+    if top == surface.root {
+        return Some(surface.scale());
+    }
+    let id = top.try_state()?.id;
+    Some(get(surface, id).map_or_else(|| surface.scale(), |w| w.scale.get()))
+}
+
 /// The native window `view` shows in (the main window's when it is in
 /// none of the app's own).
 pub(crate) fn hwnd_showing(surface: &Surface, view: &NshView) -> HWND {
@@ -443,6 +459,9 @@ pub(crate) fn command(
                 crate::shell::request(hwnd, request);
             }
             request => {
+                if let WindowRequest::SetBounds(frame) = request {
+                    prepare_growth(surface, &window, frame);
+                }
                 crate::shell::request(hwnd, request);
             }
         },
@@ -523,7 +542,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         swap: RefCell::new(None),
         target_scale: Cell::new(0.0),
         pixels: Cell::new((0, 0)),
-        scale: Cell::new(1.0),
+        scale: Cell::new(surface.scale()),
         prepared_size: Cell::new(None),
         invalid: Cell::new(false),
         painting: Cell::new(false),
@@ -986,11 +1005,11 @@ fn resize_to(surface: &Rc<Surface>, window: &AppWindow, pixels: (u32, u32)) {
     }
     let scale = crate::window::dpi(window.hwnd) as f32 / 96.0;
     window.pixels.set(pixels);
-    window.scale.set(scale);
     // Minimized: the root keeps its size.
     if pixels.0 == 0 || pixels.1 == 0 {
         return;
     }
+    let scale_changed = (window.scale.replace(scale) - scale).abs() > f32::EPSILON;
     let size = Size::new(
         Points(pixels.0 as f32 / scale),
         Points(pixels.1 as f32 / scale),
@@ -998,6 +1017,11 @@ fn resize_to(surface: &Rc<Surface>, window: &AppWindow, pixels: (u32, u32)) {
     let frame = Bounds::new(Default::default(), size);
     if std::mem::replace(&mut window.view.state_mut().frame, frame) != frame {
         window.view.moved();
+    }
+    if scale_changed {
+        crate::shader::scale_changed(&window.view);
+        crate::gpu_view::scale_changed(surface);
+        surface.scale_changed_in(&window.view, scale);
     }
     if window.reported.replace(Some(size)) != Some(size) {
         surface.control(|c| c.set_root_size(window.id, size, EdgeInsets::default()));
@@ -1043,6 +1067,58 @@ pub(crate) fn prepare_resize(surface: &Rc<Surface>, id: NodeId, mut rect: RECT, 
     window.prepared_size.set(None);
     resize_to(surface, &window, pixels);
     paint(surface, &window);
+    let swap = window.swap.borrow();
+    if swap
+        .as_ref()
+        .is_some_and(|chain| chain.size == pixels && chain.shows_a_frame())
+    {
+        window.prepared_size.set(Some(pixels));
+    }
+}
+
+/// Draws and presents `window` at the size `frame` is about to give it
+/// *before* `SetWindowPos` grows the window (`WindowRequest::SetBounds`): the
+/// swap chain then already holds the big frame while the window is still
+/// small (DWM clips it), so the pixels it reveals on growing are never the
+/// uncovered area past a small frame. Shrinking needs none of this: the old
+/// frame is simply clipped to the smaller window.
+fn prepare_growth(
+    surface: &Rc<Surface>,
+    window: &AppWindow,
+    frame: &nsh_core::desktop::WindowFrame,
+) {
+    if !window.is_opened() || !crate::window::is_paintable(window.hwnd) {
+        return;
+    }
+    // Composed (web view) windows place their own content; leave them be.
+    if window.web.borrow().upgrade().is_some() {
+        return;
+    }
+    let hwnd = window.hwnd;
+    // Maximized / full screen: `set_bounds` restores the window first.
+    // SAFETY: plain query of a live window.
+    if unsafe { IsZoomed(hwnd) }.as_bool() || crate::window::is_full_screen(hwnd) {
+        return;
+    }
+    let Some(mut rect) = crate::window_state::target_visible_rect(hwnd, frame) else {
+        return;
+    };
+    let frameless = crate::window::shell(hwnd).is_none_or(|s| s.attrs().frameless());
+    if !frameless {
+        let (left, top, right, bottom) = crate::window::frame_extents(hwnd);
+        rect.left += left;
+        rect.top += top;
+        rect.right -= right;
+        rect.bottom -= bottom;
+    }
+    let pixels = rect_pixels(rect);
+    let current = window.pixels.get();
+    if pixels == current || pixels.0 < current.0 || pixels.1 < current.1 {
+        return;
+    }
+    window.prepared_size.set(None);
+    resize_to(surface, window, pixels);
+    paint(surface, window);
     let swap = window.swap.borrow();
     if swap
         .as_ref()
@@ -2357,6 +2433,22 @@ pub(crate) mod tests {
         get(surface, id).unwrap().scale.set(scale);
     }
 
+    pub(crate) fn paint_test_window(surface: &Rc<Surface>, id: NodeId, size: (u32, u32)) {
+        let win = get(surface, id).expect("test app window");
+        win.show_state.set(ShowState::Opened);
+        win.positioned.set(true);
+        win.pixels.set(size);
+        win.view.state_mut().frame = Bounds::new(
+            nsh_core::Point::new(Points(0.0), Points(0.0)),
+            Size::new(Points(size.0 as f32), Points(size.1 as f32)),
+        );
+        if let Some(chain) = win.swap.borrow().as_ref() {
+            let _ = chain.wait_ready();
+        }
+        win.damage.whole();
+        paint(surface, &win);
+    }
+
     /// F11 toggles the window the key went to, and only it: the main
     /// window while another of the app's is open, that other window, and
     /// in a dialog nothing (the key goes on to the app), not the dialog's
@@ -2615,6 +2707,10 @@ pub(crate) mod tests {
     }
 
     fn open_test_panel(surface: &Rc<Surface>, id: NodeId) -> HWND {
+        open_panel(surface, id, true)
+    }
+
+    fn open_panel(surface: &Rc<Surface>, id: NodeId, focusable: bool) -> HWND {
         use nsh_core::{
             Command, MountItem,
             desktop::{WindowKind, WindowOptions},
@@ -2624,7 +2720,7 @@ pub(crate) mod tests {
         opts.options.kind = WindowKind::Panel;
         opts.options.attributes = WindowAttributes::for_kind(WindowKind::Panel);
         opts.options.attributes.activate = Some(false);
-        opts.options.attributes.focusable = Some(true);
+        opts.options.attributes.focusable = Some(focusable);
         let mut m = surface.mounter.borrow_mut();
         for item in [
             MountItem::Create {
@@ -2794,6 +2890,47 @@ pub(crate) mod tests {
             close_all(surface);
             // SAFETY: test app host window.
             let _ = unsafe { DestroyWindow(app.hwnd()) };
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn a_press_in_a_window_that_is_not_focusable_leaves_the_keyboard_where_it_is() {
+        use windows::Win32::UI::{
+            Input::KeyboardAndMouse::{GetFocus, SetFocus},
+            WindowsAndMessaging::{SendMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP},
+        };
+
+        // A thread of its own: the keyboard focus is the thread's.
+        std::thread::spawn(|| {
+            let app = crate::app::AppView::new(None, Default::default()).unwrap();
+            let surface = app.surface();
+            // A menu that has the keyboard and its submenu, which must not
+            // take it: a press in the submenu would close the menu.
+            let menu = open_panel(surface, 8, true);
+            first_show(surface, &get(surface, 8).unwrap());
+            let submenu = open_panel(surface, 9, false);
+            first_show(surface, &get(surface, 9).unwrap());
+            // SAFETY: plain calls on this thread's live test windows.
+            let focused = unsafe {
+                let _ = SetFocus(Some(menu));
+                assert_eq!(GetFocus(), menu);
+                let at = LPARAM((5 << 16) | 5);
+                SendMessageW(
+                    submenu,
+                    WM_LBUTTONDOWN,
+                    Some(WPARAM(0x0001)), // MK_LBUTTON
+                    Some(at),
+                );
+                SendMessageW(submenu, WM_LBUTTONUP, Some(WPARAM(0)), Some(at));
+                GetFocus()
+            };
+
+            close_all(surface);
+            // SAFETY: test app host window.
+            let _ = unsafe { DestroyWindow(app.hwnd()) };
+            assert_eq!(focused, menu);
         })
         .join()
         .unwrap();

@@ -611,7 +611,7 @@ mod tests {
         let args = ["--app-id".to_owned(), "a%b".to_owned()];
         let e = entry("com.a.b", "B", exe, &args, &types(&["b", "bb"], &[]), None);
         assert!(
-            e.contains("Exec=\"/opt/my \\\\\"b\\\\\"/b\" \"--app-id\" \"a%%b\" %u\n"),
+            e.contains("Exec=\"/opt/my \\\\\"b\\\\\"/b\" --app-id \"a%%b\" %u\n"),
             "{e}"
         );
         assert_eq!(
@@ -637,10 +637,14 @@ mod tests {
         );
         assert_eq!(
             e,
-            "[Desktop Entry]\nType=Application\nName=B C\nExec=\"/opt/b/b\" %U\n\
+            "[Desktop Entry]\nType=Application\nName=B C\nExec=/opt/b/b %U\n\
              TryExec=/opt/b/b\nIcon=/opt/b/com.a.b.png\nStartupWMClass=com.a.b\n\
              Terminal=false\nMimeType=x-scheme-handler/b;video/mp4;\nX-NSH-Generated=true\n"
         );
+        // A plain path stays unquoted: xdg-open's generic launcher runs the
+        // first word as written, so a quoted one names no program (#6609).
+        let e = entry("a", "A", Path::new("/home/me/app/app"), &[], &types, None);
+        assert!(e.contains("\nExec=/home/me/app/app %U\n"), "{e}");
     }
 
     #[test]

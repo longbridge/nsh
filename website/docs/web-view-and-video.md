@@ -518,6 +518,13 @@ function Preview(props: { url: string }) {
 }
 ```
 
+### Inspecting the page
+
+While the app runs in a development host (`nsh run`, `nsh dev`), its pages open in the web engine's developer tools:
+F12 or the context menu's Inspect on Windows, Safari's Develop menu on macOS (13.3 and later) and iOS (16.4 and
+later), Inspect Element in the context menu on Linux, `chrome://inspect` on Android. A packaged app's pages cannot be
+inspected, so a signed-in page's cookies, storage and scripts, and its bridge to the app, stay out of a user's reach.
+
 ### When the page's process ends
 
 A web view's page runs in a process of its own, which can end while the app runs: it crashed, or the system took

@@ -449,12 +449,10 @@ const KEYFRAMES = `
    the first one shows at once. */
 @starting-style { .nsh-bar.nsh-faded > div { opacity: 0; } }
 .nsh-dark .nsh-bar > div { background: rgba(255,255,255,.55); }
-/* Underlines unbroken, as the native backends draw them (skipping
-   descenders left a link's "gp" without one), and clear of the text: a
-   browser's auto position touches the baseline. A run's own
-   textUnderlineOffset (its style class) replaces the offset. */
-.nsh-run { position: absolute; white-space: pre; text-decoration-skip-ink: none;
-  text-underline-offset: 0.2em; }
+/* Underlines take the browser's own position and skip the descenders
+   they cross (text-decoration-skip-ink: auto), as the native backends draw
+   them. A run's own textUnderlineOffset (its style class) sets the offset. */
+.nsh-run { position: absolute; white-space: pre; }
 .nsh-run.nsh-rtl { direction: rtl; unicode-bidi: bidi-override; }
 .nsh-run-bg { position: absolute; pointer-events: none; }
 .nsh-border { position: absolute; inset: 0; pointer-events: none; }
@@ -3176,8 +3174,15 @@ class Player {
    */
   keepDeadline() {
     if (this.trapped || !this.wasm?.nsh_deadline) return;
+    // Through `call` like every other entry: run inside another call into
+    // the engine (a microtask or timer reached from a batch being applied),
+    // the engine still holds its state, so the query waits until it returns.
+    this.call((wasm) => this.keepDeadlineAt(wasm));
+  }
+
+  keepDeadlineAt(wasm) {
     const now = performance.now();
-    const at = this.wasm.nsh_deadline(now);
+    const at = wasm.nsh_deadline(now);
     if (at < 0) return;
     // One timer at a time: the one waiting for an earlier deadline
     // schedules the next when it fires.
@@ -4284,6 +4289,33 @@ class Player {
     if (el._border) swapClass(el._border, "_cornerClass", name);
   }
 
+  /**
+   * A view's bound opacity and transform, sampled by the animator from
+   * frame time `start` for `ms` (#6333): played as a Web Animation, which
+   * the compositor keeps moving while the main thread is held. The inline
+   * values `op_a` writes stay underneath it. `ms` 0 cancels it.
+   */
+  op_w([, id, start, ms, keyframes]) {
+    const el = this.view(id);
+    if (!el) return;
+    el._handoff?.cancel();
+    el._handoff = null;
+    // A screen or modal motion moving the view's transform inline
+    // (`setTransientTransform`) is not overridden.
+    if (!ms || !keyframes || !el.animate || el._transientTransform) return;
+    const a = el.animate(keyframes, { duration: ms, fill: "none" });
+    // Aligned with the frame the samples start at, not the next one. When a
+    // task held the frame, `start` can be later than the timeline's time;
+    // starting there keeps the animation in step with the graph (the inline
+    // values show until then) instead of running ahead of it (#6419).
+    if (start > 0) a.startTime = start;
+    a.onfinish = () => {
+      if (el._handoff === a) el._handoff = null;
+      a.cancel();
+    };
+    el._handoff = a;
+  }
+
   op_a([, id, prop, value]) {
     const el = this.view(id);
     if (!el) return;
@@ -4975,14 +5007,15 @@ class Player {
   }
 
   /** Input `el`'s field is a Tab stop while its view and its content box
-   * have an area (`seenByKeys`) and neither it nor a view it is in is
+   * have an area (`seenByKeys`), its view is not hidden from assistive
+   * technologies (`props.hidden`), and neither it nor a view it is in is
    * disabled (`keysOff`); one that hides or is disabled with the focus in
    * it gives the focus up, as a hidden Tab stop does. */
   fieldStop(el) {
     const field = el._field;
     if (!field) return;
     const c = el._content;
-    const seen = this.seenByKeys(el) && (!c || (c[2] > 0 && c[3] > 0)) && !this.keysOff(el);
+    const seen = this.seenByKeys(el) && (!c || (c[2] > 0 && c[3] > 0)) && !el._props?.hidden && !this.keysOff(el);
     if (seen) field.removeAttribute("tabindex");
     else field.tabIndex = -1;
     if (!seen && document.activeElement === field) field.blur();
@@ -5441,9 +5474,21 @@ class Player {
   // uniforms, animated slots, pictures) or, reading the time or running a
   // transition, on every animation frame while it is in sight.
 
-  op_sh([, id, layer]) {
+  op_sh(item) {
+    const [, id, layer] = item;
     const el = this.view(id);
     if (!el) return;
+    // Changed constant words only. The live buffer also holds the latest
+    // animated values, and the view keeps its clock and pictures.
+    if (typeof layer === "number") {
+      const s = el._shader;
+      if (!s) return;
+      for (let i = 2; i < item.length; i += 2) s.words[item[i]] = item[i + 1];
+      // A new layer also retries a refused frame and restores its effect.
+      if (s.failed) return this.op_sh(["sh", id, { ...s.layer, words: s.words }]);
+      this.shaderDirty(el);
+      return;
+    }
     if (!layer) {
       this.dropShader(el);
       return;
@@ -12676,16 +12721,15 @@ class Player {
       if (this.back()) e.preventDefault();
       return;
     }
-    if (plain && this.scrollKey(e, inRoot ? focus : null)) e.preventDefault();
+    if (plain && !focus?.closest?.("video") && this.scrollKey(e, inRoot ? focus : null)) e.preventDefault();
   }
 
-  /** Tab (`back`: with Shift) in the newest modal: past its last stop (its
-   * first going back), or from outside it, the focus wraps around to the
-   * stop at its other end, as on the native targets; it never leaves for
-   * the page or the views behind. True when it moved the focus. */
+  /** Tab (`back`: with Shift) in the newest alert or modal: past its last
+   * stop (its first going back), or from outside it, the focus wraps around
+   * to the stop at its other end, as on the native targets; it never leaves
+   * for the page or the views behind. True when it moved the focus. */
   trapTab(back, focus) {
-    if (this.dialogs?.length) return false;
-    const modal = this.topModal();
+    const modal = this.dialogs?.[this.dialogs.length - 1] ?? this.topModal();
     if (!modal) return false;
     const stops = [...modal.querySelectorAll(TAB_STOPS)]
       .filter((el) => el.tabIndex >= 0 && !el.disabled && !el.closest("[inert]") && el.getClientRects().length > 0);
@@ -13880,7 +13924,7 @@ class Player {
       clearTimeout(leaveTimer);
       leaveTimer = 0;
       current = null;
-      if (target && target !== el && target._events.has("onFileDragLeave")) this.event(target._id, "onFileDragLeave");
+      if (target && (target !== el || !el?._events.has("onFileDrop")) && target._events.has("onFileDragLeave")) this.event(target._id, "onFileDragLeave");
       if (!el?._events.has("onFileDrop")) return;
       e.preventDefault();
       if (!hasFiles(e)) {
@@ -14650,11 +14694,11 @@ class Player {
     p.pressure = 0;
     if (p.touchPath.length) this.touchEvent(cancelled ? 3 : 2, e.pointerId);
     this.pointers.delete(e.pointerId);
+    for (const v of p.states) this.setState(v, PRESSED, false);
     if (this.twoFinger) {
       this.endTwoFinger();
       return;
     }
-    for (const v of p.states) this.setState(v, PRESSED, false);
     if (p.mode === "pan") {
       // Released after a pause: no speed left.
       this.track(p, performance.now());
@@ -14829,14 +14873,31 @@ class Player {
     if (t.zoom) {
       const f = t.focus ?? [t.zoom.clientWidth / 2, t.zoom.clientHeight / 2];
       this.zoomEnded(t.zoom, f[0], f[1]);
-      this.pointers.clear();
-      return;
+    } else {
+      const scale = t.scale ?? 1;
+      const rotation = t.rotation ?? 0;
+      if (t.el._gestures?.pinch) this.call((w) => w.nsh_transform_gesture(t.el._id, 0, 2, scale));
+      if (t.el._gestures?.rotation) this.call((w) => w.nsh_transform_gesture(t.el._id, 1, 2, rotation));
     }
-    const scale = t.scale ?? 1;
-    const rotation = t.rotation ?? 0;
-    if (t.el._gestures?.pinch) this.call((w) => w.nsh_transform_gesture(t.el._id, 0, 2, scale));
-    if (t.el._gestures?.rotation) this.call((w) => w.nsh_transform_gesture(t.el._id, 1, 2, rotation));
-    this.pointers.clear();
+    // Fingers still down stay tracked so their own lift or cancel reports
+    // their touch end, but they no longer press, pan or scroll.
+    for (const p of this.pointers.values()) {
+      p.press = null;
+      p.longPress = null;
+      p.pressed = false;
+      clearTimeout(p.longTimer);
+      p.pan = null;
+      p.panScrolls = null;
+      p.scroll = null;
+      p.scrolls = null;
+      p.zoom = null;
+      p.pinch = null;
+      p.gate = null;
+      p.gateScrolls = null;
+      p.mode = null;
+      for (const v of p.states ?? []) this.setState(v, PRESSED, false);
+      p.states = [];
+    }
   }
 }
 

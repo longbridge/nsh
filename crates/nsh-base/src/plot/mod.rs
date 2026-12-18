@@ -46,7 +46,7 @@ mod series;
 mod treemap;
 mod tween;
 
-use std::{ops::Deref, rc::Rc};
+use std::{cell::RefCell, ops::Deref, rc::Rc};
 
 use nsh_core::{
     AccessibilityActionDef, AccessibilityValue,
@@ -583,18 +583,38 @@ impl PlotContext {
         plot
     }
 
+    /// Appends `entry` to `list` once the child's component body has run
+    /// and removes matching entries when the child's owner ends.
+    fn register_entry<T: Clone + 'static>(
+        list: Signal<Vec<T>>,
+        entry: T,
+        matches: impl Fn(&T) -> bool + 'static,
+    ) {
+        let entry = RefCell::new(Some(entry));
+        // The plot hears of the child once its body has run: a write from
+        // the body to the plot's signal would run the graph again from
+        // inside the run.
+        effect(move || {
+            if let Some(entry) = entry.borrow_mut().take() {
+                untracked(|| list.update(|all| all.push(entry)));
+            }
+        });
+        cleanup(move || {
+            if let Some(mut all) = list.try_get() {
+                let before = all.len();
+                all.retain(|item| !matches(item));
+                if all.len() != before {
+                    untracked(|| list.try_set(all));
+                }
+            }
+        });
+    }
+
     /// Adds `mark` while the current owner lives; its key.
     fn add(&self, make: impl FnOnce(u64) -> Mark) -> u64 {
         let key = self.next.get();
         self.next.replace(key + 1);
-        let marks = self.marks;
-        marks.update(|all| all.push(make(key)));
-        cleanup(move || {
-            if let Some(mut all) = marks.try_get() {
-                all.retain(|m| m.key != key);
-                marks.try_set(all);
-            }
-        });
+        Self::register_entry(self.marks, make(key), move |m| m.key == key);
         key
     }
 
@@ -604,14 +624,20 @@ impl PlotContext {
     fn add_inset(&self, need: Memo<[f32; 2]>) {
         let key = self.next.get();
         self.next.replace(key + 1);
-        let insets = self.insets;
-        insets.update(|all| all.push((key, need)));
-        cleanup(move || {
-            if let Some(mut all) = insets.try_get() {
-                all.retain(|(k, _)| *k != key);
-                insets.try_set(all);
-            }
-        });
+        Self::register_entry(self.insets, (key, need), move |(k, _)| *k == key);
+    }
+
+    /// Adds a bar series entry while the current owner lives.
+    fn add_bar(&self, entry: BarEntry, matches: impl Fn(&BarEntry) -> bool + 'static) {
+        Self::register_entry(self.bars, entry, matches);
+    }
+
+    /// Adds a cell series entry while the current owner lives; its key.
+    fn add_cell(&self, make: impl FnOnce(u64) -> CellEntry) -> u64 {
+        let key = self.next.get();
+        self.next.replace(key + 1);
+        Self::register_entry(self.cells, make(key), move |c| c.key == key);
+        key
     }
 
     /// Tests what is under the pointer with `at` while the current owner
@@ -635,21 +661,16 @@ impl PlotContext {
     ) {
         let key = self.next.get();
         self.next.replace(key + 1);
-        let hits = self.hits;
-        hits.update(|all| {
-            all.push(Hit {
+        Self::register_entry(
+            self.hits,
+            Hit {
                 key,
                 at: Rc::new(at),
                 center: Rc::new(center),
                 grid,
-            })
-        });
-        cleanup(move || {
-            if let Some(mut all) = hits.try_get() {
-                all.retain(|h| h.key != key);
-                hits.try_set(all);
-            }
-        });
+            },
+            move |h| h.key == key,
+        );
     }
 
     /// Records the clip of the appear while it runs (before what a mark
@@ -1930,7 +1951,7 @@ struct Drawings {
     observer: std::cell::RefCell<Option<DrawingObserver>>,
 }
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     static DRAWINGS: Drawings = const {
         Drawings {
             next: std::cell::Cell::new(0),

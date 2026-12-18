@@ -311,11 +311,8 @@ impl ViewState {
 
     /// The corner radii (top left, top right, bottom right, bottom left),
     /// clamped as CSS clamps them to the box.
-    pub(crate) fn radii(&self) -> [f32; 4] {
-        let s = &self.style;
-        let corners = s.corner_radius.to_array();
-        let r: [f32; 4] = std::array::from_fn(|i| corners[i].unwrap_or(s.border_radius).0);
-        crate::geom::fit_radii(self.frame.size.width.0, self.frame.size.height.0, r)
+    pub(crate) fn radii(&self) -> nsh_core::CornerRadii {
+        self.style.radii().fit(self.frame.size)
     }
 
     /// True if its children are clipped to its rounded bounds.
@@ -1230,6 +1227,7 @@ impl NshView {
         if attached.is_empty() {
             return;
         }
+        bump_state_stamp();
         let mut old_painted = None;
         let mut has_natives = false;
         for child in &attached {
@@ -1298,6 +1296,7 @@ impl NshView {
     /// Drops parent/child links and motion caches on a view that is already
     /// detached from any live root (used by `Mounter::clear` in $O(1)$ per view).
     pub(crate) fn clear_detached_links(&self) {
+        bump_state_stamp();
         if self.has_motion_cache() {
             crate::render::drop_view_motion_cache(self);
         }
@@ -1475,7 +1474,9 @@ mod tests {
         kept.insert_before(&parent, None);
         detached_rects.borrow_mut().clear();
 
+        let stamp_before = state_stamp();
         parent.unparent_children(&kids);
+        assert_ne!(state_stamp(), stamp_before);
 
         assert_eq!(parent.child_views(), vec![kept.clone()]);
         for child in &kids {
@@ -1488,5 +1489,9 @@ mod tests {
         assert_eq!(rects[0].top, 0.0);
         assert_eq!(rects[0].right, 100.0);
         assert_eq!(rects[0].bottom, 20.0);
+
+        let stamp_before_clear = state_stamp();
+        parent.clear_detached_links();
+        assert_ne!(state_stamp(), stamp_before_clear);
     }
 }

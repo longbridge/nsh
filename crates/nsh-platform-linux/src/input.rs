@@ -514,10 +514,27 @@ pub(crate) fn style_changed(view: &NshView) {
 
 /// `SetJsResponder` / `ClearJsResponder`. Runs while the mounter applies a
 /// batch: it must not write animations (that borrows the mounter).
-pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
+/// `responder` is the view of the responder that took the touches.
+pub(crate) fn command(surface: &Rc<Surface>, responder: Option<&NshView>, command: &Command) {
     match command {
         Command::SetJsResponder { block } => {
             surface.input.js_block.set(*block);
+            // A responder inside the view the mouse selects in (a scroll
+            // bar's thumb or track over a `TextView`, a slider in a
+            // selectable view) took the drag: it drags that control and
+            // selects no text. The grant comes from the core thread, so a
+            // selection the first moves started goes again here.
+            if let Some(responder) = responder
+                && surface
+                    .input
+                    .pointers
+                    .borrow()
+                    .iter()
+                    .any(|p| p.key == Key::Mouse)
+            {
+                crate::selectable_view::responder_granted(surface, responder);
+                crate::text::responder_granted(responder);
+            }
             let mut pointers = std::mem::take(&mut *surface.input.pointers.borrow_mut());
             for p in &mut pointers {
                 // Granted on a move: the JS gesture takes over from the native

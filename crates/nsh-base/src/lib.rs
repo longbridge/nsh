@@ -926,7 +926,7 @@ mod web_gates {
 
     use crate::parts::{self, Part};
 
-    thread_local! {
+    nsh_core::pooled_thread_local! {
         static GATED: RefCell<Vec<Part>> = const { RefCell::new(Vec::new()) };
     }
 

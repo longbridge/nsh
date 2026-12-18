@@ -319,6 +319,10 @@ impl SinkText {
 }
 
 impl Term {
+    fn screen_size(&self, emu: &dyn TerminalEmulator) -> TerminalSize {
+        emu.screen_size().or(self.size.get()).unwrap_or_default()
+    }
+
     fn focus(&self) {
         if !self.read_only.get_untracked() {
             self.pending_focus.set(true);
@@ -724,7 +728,7 @@ fn row(
             let emu = term.emu.borrow();
             let first_screen = emu
                 .line_count()
-                .checked_sub(term.size.get().unwrap_or_default().rows as usize)?;
+                .checked_sub(term.screen_size(emu.as_ref()).rows as usize)?;
             let at_cursor = emu.cursor_position();
             (at.index() == first_screen + at_cursor.row as usize).then_some(at_cursor.col)
         })
@@ -745,7 +749,7 @@ fn row(
         }
         term.rev.get();
         let emu = term.emu.borrow();
-        let rows = term.size.get().unwrap_or_default().rows;
+        let rows = term.screen_size(emu.as_ref()).rows;
         let first_screen = emu.line_count().checked_sub(rows as usize)?;
         let cursor = emu.cursor()?;
         (at.index() == first_screen + cursor.row as usize).then_some(cursor)
@@ -965,7 +969,7 @@ fn segments(line: &TerminalLine, cell: f32, mut advance: impl FnMut(&str) -> f32
     out.into_iter().map(|(_, _, segment)| segment).collect()
 }
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     /// Graphemes' advances by font, as the platform's text engine measures
     /// them.
     static ADVANCES: RefCell<HashMap<(String, String), f32>> = RefCell::new(HashMap::new());
@@ -1153,10 +1157,11 @@ fn sink(
         let term = term.clone();
         computed(move || {
             term.rev.get();
-            let at = term.emu.borrow().cursor_position();
+            let emu = term.emu.borrow();
+            let at = emu.cursor_position();
             let frame = term.rows_frame.get();
             let lh = lh.get();
-            let rows = term.size.get().unwrap_or_default().rows as f32;
+            let rows = term.screen_size(emu.as_ref()).rows as f32;
             let above = (frame.size.height - lh * rows).max(Points(0.0));
             point(
                 frame.origin.x + cell_width.get() * at.col as f32,

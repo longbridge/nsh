@@ -10,6 +10,9 @@ mod actions;
 #[path = "accessibility/editor.rs"]
 mod editor;
 #[cfg(target_os = "macos")]
+#[path = "accessibility/initial_disabled.rs"]
+mod initial_disabled;
+#[cfg(target_os = "macos")]
 #[path = "accessibility/input_confirm.rs"]
 mod input_confirm;
 #[cfg(target_os = "macos")]
@@ -39,6 +42,7 @@ fn main() {
     rich_editor::run();
     editor::run();
     other_thread::run();
+    initial_disabled::run();
 }
 
 #[cfg(not(target_os = "macos"))]

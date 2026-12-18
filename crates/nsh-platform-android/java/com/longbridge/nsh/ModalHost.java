@@ -216,14 +216,13 @@ final class ModalHost {
             window.setWindowAnimations(0);
             window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
             window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
-            window.setStatusBarColor(0);
-            window.setNavigationBarColor(0);
+            if (!WindowSetup.systemDrawsEdgeToEdge(Build.VERSION.SDK_INT, context.getApplicationInfo().targetSdkVersion)) {
+                LegacySystemBars.edgeToEdge(window);
+            }
             // With three-button navigation the system lays a translucent scrim
             // over a transparent navigation bar (API 29+): a grey band across
             // the bottom of the app's popup, which reaches under the bar.
             if (Build.VERSION.SDK_INT >= 29) window.setNavigationBarContrastEnforced(false);
-            if (Build.VERSION.SDK_INT >= 30) window.setDecorFitsSystemWindows(false);
-            else window.getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
         }
         // No background of NSH's own: the app's popup (and backdrop) has its look.
         container.setBackgroundColor(0);
@@ -380,7 +379,6 @@ final class ModalHost {
     }
 
     /** The dialog's bar icons as the activity's. */
-    @SuppressWarnings("deprecation")
     private void matchSystemBars(Window window) {
         android.app.Activity activity = SystemUi.activity(mounter.context);
         if (window == null || activity == null) return;
@@ -392,10 +390,9 @@ final class ModalHost {
                     | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
             to.setSystemBarsAppearance(from.getSystemBarsAppearance() & mask, mask);
         } else {
-            int mask = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
-            View decor = window.getDecorView();
-            int own = activity.getWindow().getDecorView().getSystemUiVisibility() & mask;
-            decor.setSystemUiVisibility(decor.getSystemUiVisibility() & ~mask | own);
+            int mask = LegacySystemBars.LIGHT_BARS;
+            int own = LegacySystemBars.lightBars(activity.getWindow().getDecorView(), mask);
+            LegacySystemBars.setLightBars(window.getDecorView(), own, mask);
         }
     }
 
@@ -661,7 +658,8 @@ final class ModalHost {
     /** Reports the window's size and insets: the content is laid out at them. */
     @SuppressLint("ViewConstructor")
     private final class Container extends ViewGroup {
-        private int[] reported = {0, 0, 0, 0, 0, 0};
+        private int[] reported;
+        private int reportedWidth, reportedHeight;
 
         private final TouchTracker touches;
 
@@ -825,37 +823,23 @@ final class ModalHost {
         }
 
         private void report() {
-            WindowInsets insets = getRootWindowInsets();
-            int top = 0, right = 0, bottom = 0, left = 0;
-            if (insets != null) {
-                if (Build.VERSION.SDK_INT >= 30) {
-                    android.graphics.Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-                    top = bars.top;
-                    right = bars.right;
-                    bottom = bars.bottom;
-                    left = bars.left;
-                } else {
-                    top = insets.getSystemWindowInsetTop();
-                    right = insets.getSystemWindowInsetRight();
-                    bottom = insets.getSystemWindowInsetBottom();
-                    left = insets.getSystemWindowInsetLeft();
-                    // Below Android 11 the keyboard shares the bottom inset with
-                    // the navigation bar: keep only the bar as a safe area.
-                    int navigation = navigationBarHeight();
-                    if (bottom > navigation) bottom = navigation;
-                }
-            }
+            int width = getWidth();
+            if (width == 0) return;
+            int[] edges = SafeInsets.from(getRootWindowInsets(),
+                    Build.VERSION.SDK_INT < 30 ? navigationBarHeight() : Integer.MAX_VALUE);
             int below = statusBar();
-            top = Math.max(0, top - below);
+            edges[0] = SafeInsets.modalTop(edges[0], below);
             // The root keeps the window's whole height: the keyboard is the
             // app's to lay out around, through `env(keyboard-inset-height)`
             // (reported by `keyboardFromModal`). Shrinking here as well would
             // lift everything that already pads for the keyboard a second time.
-            int[] now = {getWidth(), Math.max(0, getHeight() - below), top, right, bottom, left};
-            if (now[0] == 0 || java.util.Arrays.equals(now, reported)) return;
-            reported = now;
+            int height = Math.max(0, getHeight() - below);
+            if (width == reportedWidth && height == reportedHeight && java.util.Arrays.equals(edges, reported)) return;
+            reported = edges;
+            reportedWidth = width;
+            reportedHeight = height;
             float d = mounter.density;
-            mounter.rootSize(id, now[0] / d, now[1] / d, top / d, right / d, bottom / d, left / d);
+            mounter.rootSize(id, width / d, height / d, edges[0] / d, edges[1] / d, edges[2] / d, edges[3] / d);
         }
     }
 }

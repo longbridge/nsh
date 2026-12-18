@@ -54,7 +54,7 @@ struct ByName {
     caller: crate::element::Owner,
 }
 
-thread_local! {
+crate::pooled_thread_local! {
     /// What asks the platform for the part that registers a component
     /// made by name ([`set_part_requester`]).
     static PART_REQUESTER: std::cell::Cell<Option<fn(&str)>> = const { std::cell::Cell::new(None) };
@@ -965,8 +965,7 @@ impl Expanded {
                 .attrs
                 .rare
                 .as_ref()
-                .and_then(|r| r.element_ref.as_ref())
-                .is_none()
+                .is_none_or(|r| r.element_ref.is_none() && r.component_ref.is_none())
     }
 }
 
@@ -4563,6 +4562,7 @@ impl<M: TextEngine> Core<M> {
     /// its root takes them.
     pub(super) fn set_given(&mut self, host: NodeId, mut attrs: Attrs) {
         attrs.set_element_ref(None);
+        attrs.set_component_ref(None);
         let given = (attrs != Attrs::default()).then(|| Box::new(attrs));
         let Some(inst) = self.components.instances.get_mut(&host) else {
             return;
@@ -4702,13 +4702,18 @@ impl<M: TextEngine> Core<M> {
             let empty = crate::element::builder::RareAttrs::default();
             let nr = new.rare.as_deref().unwrap_or(&empty);
             let or = old.rare.as_deref().unwrap_or(&empty);
-            if or.element_ref != nr.element_ref
-                && let Some(r) = &or.element_ref
-            {
-                r.detach(node);
-            }
-            if let Some(r) = &nr.element_ref {
-                r.attach(node);
+            for (old, new) in [
+                (&or.element_ref, &nr.element_ref),
+                (&or.component_ref, &nr.component_ref),
+            ] {
+                if old != new
+                    && let Some(r) = old
+                {
+                    r.detach(node);
+                }
+                if let Some(r) = new {
+                    r.attach(node);
+                }
             }
             if nr.render != or.render {
                 self.update_render(node, or.render.as_ref(), nr.render.as_ref());
@@ -6648,15 +6653,22 @@ impl<M: TextEngine> Core<M> {
             }
             // Made again, it hears this run's listeners only.
             self.set_event_handlers(inst, id, c.on_event, kept);
-            // Its `ComponentRef`.
+            // Its refs: an `ElementRef` and its `ComponentRef`, both naming
+            // its node.
             let element_ref = el.attrs.take_element_ref();
-            if old_attrs.element_ref() != element_ref.as_ref()
-                && let Some(r) = old_attrs.element_ref()
-            {
-                r.detach(id);
-            }
-            if let Some(r) = &element_ref {
-                r.attach(id);
+            let component_ref = el.attrs.take_component_ref();
+            for (old, new) in [
+                (old_attrs.element_ref(), element_ref.as_ref()),
+                (old_attrs.component_ref(), component_ref.as_ref()),
+            ] {
+                if old != new
+                    && let Some(r) = old
+                {
+                    r.detach(id);
+                }
+                if let Some(r) = new {
+                    r.attach(id);
+                }
             }
             // The tooltip it gives the root: an element of this view, which
             // the root's node shows as it shows JS's.
@@ -6726,6 +6738,7 @@ impl<M: TextEngine> Core<M> {
             children.extend(tooltip);
             let mut kept_attrs = Attrs::default();
             kept_attrs.set_element_ref(element_ref);
+            kept_attrs.set_component_ref(component_ref);
             return Expanded {
                 id,
                 tag: el.tag,
@@ -7460,8 +7473,13 @@ impl<M: TextEngine> Core<M> {
                 }
             }
         }
-        if let Some(r) = e.attrs.rare.as_ref().and_then(|r| r.element_ref.as_ref()) {
-            r.detach(e.id);
+        if let Some(rare) = e.attrs.rare.as_ref() {
+            for r in [&rare.element_ref, &rare.component_ref]
+                .into_iter()
+                .flatten()
+            {
+                r.detach(e.id);
+            }
         }
         for c in e.children {
             self.release_expanded(c);
@@ -7547,13 +7565,13 @@ impl<M: TextEngine> Core<M> {
                 self.release_expanded(root);
             } else {
                 let node = self.native_id(host);
-                if let Some(r) = root
-                    .attrs
-                    .rare
-                    .as_ref()
-                    .and_then(|r| r.element_ref.as_ref())
-                {
-                    r.detach(node);
+                if let Some(rare) = root.attrs.rare.as_ref() {
+                    for r in [&rare.element_ref, &rare.component_ref]
+                        .into_iter()
+                        .flatten()
+                    {
+                        r.detach(node);
+                    }
                 }
                 if root.part == Part::VirtualList {
                     self.release_virtual_list(node);
@@ -10437,7 +10455,13 @@ impl<M: TextEngine> Core<M> {
                     .and_then(|inst| inst.event_handlers.of(host).get(from).cloned())
                 {
                     from += 1;
-                    if let Err(message) = caught(|| listener.call(event.as_any())) {
+                    // One batch per handler, as a view's listener (#6525):
+                    // the emit is delivered after the event's own batch.
+                    let called =
+                        crate::reactive::handler_batch(crate::element::reactive::Rust, || {
+                            caught(|| listener.call(event.as_any()))
+                        });
+                    if let Err(message) = called {
                         self.component_failed(owner, message);
                     }
                     self.apply_actions();

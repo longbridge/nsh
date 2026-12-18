@@ -1797,6 +1797,15 @@ impl Headless {
             control.resize(size);
             control.set_environment(self.environment);
         }
+        // `windowSize()` is the app's primary window's size, as on a
+        // desktop platform; the hidden host's only while it shows none.
+        if let Some(windows) = &self.windows {
+            let size = windows.primary_size().unwrap_or(self.viewport);
+            if size != self.environment.window {
+                self.environment.window = size;
+                control.set_environment(self.environment);
+            }
+        }
     }
 
     /// A pointer acts in the window view `id` is in: the platform activates
@@ -1974,6 +1983,21 @@ impl Headless {
         Some(batch)
     }
 
+    /// Once the quiet window has elapsed, a finite animation can end only
+    /// on a frame or with another batch. On the system clock, passing the
+    /// elapsed deadline to `pump` would poll and flush the engine between
+    /// frames. A manual clock takes its frames immediately.
+    fn quiet_deadline(&self, quiet_at: Instant, end: Instant) -> Instant {
+        match self.animator.next_frame() {
+            Some(frame)
+                if frame > quiet_at && !self.clock.is_manual() && self.animator.finishing() =>
+            {
+                frame.min(end)
+            }
+            _ => quiet_at.min(end),
+        }
+    }
+
     /// Applies batches until none comes for `quiet` and no native
     /// animation that ends by itself runs, or for `limit` at most: false if
     /// the limit ended it.
@@ -1986,7 +2010,7 @@ impl Headless {
             if self.clock.is_manual() && self.clock.now() >= clock_end {
                 return false;
             }
-            match self.pump((last + quiet).min(end)) {
+            match self.pump(self.quiet_deadline(last + quiet, end)) {
                 Pumped::Batch => last = Instant::now(),
                 Pumped::Error | Pumped::Exited => return true,
                 Pumped::Timeout => {
@@ -2253,7 +2277,7 @@ impl Headless {
                 Some(at) if !framing => at,
                 _ => now + FRAME,
             };
-            match self.pump(wake.min(last + QUIET).min(end)) {
+            match self.pump(self.quiet_deadline(last + QUIET, wake.min(end))) {
                 Pumped::Batch => last = Instant::now(),
                 Pumped::Error | Pumped::Exited => return true,
                 Pumped::Timeout => {}
@@ -3447,13 +3471,13 @@ impl Headless {
 
     /// The user's edit of input `id`: `onChangeText` with `payload` and
     /// the caret it leaves ([`Self::report_selection`]), in the order the
-    /// platform reports them. AppKit tells of the selection
-    /// (`textViewDidChangeSelection:`) before the text (`textDidChange:`),
-    /// so an app reads the caret against the text it set last, not against
-    /// the value it sets for this edit; GTK and Win32 report the text
-    /// first.
+    /// platform reports them. AppKit and UIKit tell of the selection
+    /// (`textViewDidChangeSelection:`) before the text (`textDidChange:`,
+    /// `textViewDidChange:`), so an app reads the caret against the text it
+    /// set last, not against the value it sets for this edit; Android, GTK
+    /// and Win32 report the text first.
     pub(crate) fn report_edit(&self, id: NodeId, payload: EventPayload) {
-        let selection_first = self.environment.os == Os::MacOs;
+        let selection_first = matches!(self.environment.os, Os::MacOs | Os::Ios);
         if selection_first {
             self.report_selection(id);
         }
@@ -3489,6 +3513,12 @@ impl Headless {
         let Some(input) = self.screen.input(id) else {
             return;
         };
+        // The platforms give a Return during a composition to the input
+        // method: it commits what is composed and submits nothing.
+        if input.composition.is_some() {
+            self.commit_composition(id);
+            return;
+        }
         let behavior = input.config.submit();
         let payload = EventPayload::Text {
             text: input.text.clone(),
@@ -3770,6 +3800,51 @@ mod tests {
             .child(text("the guide").test_id("guide").underline())
             .child(" or ")
             .child(text("this").test_id("marked").bg(rgb(0xfde68a)))
+    }
+
+    #[test]
+    fn a_long_animation_waits_for_frames_past_the_quiet_window() {
+        use nsh_core::animation::{AnimationOp, Driver, Easing};
+
+        let mut app = Headless::start(EngineConfig::new(crate::windowed_root::<Linked>())).unwrap();
+        app.first_render().unwrap();
+        let quiet_at = Instant::now();
+        let end = quiet_at + SETTLE;
+        assert_eq!(app.quiet_deadline(quiet_at, end), quiet_at);
+        // A progress bar that runs for the length of a song.
+        app.animator
+            .apply(&MountItem::Animation(AnimationOp::CreateValue {
+                node: 1,
+                value: 0.0,
+            }));
+        app.animator
+            .apply(&MountItem::Animation(AnimationOp::Start {
+                node: 1,
+                animation: 1,
+                driver: Driver::Timing {
+                    to: 1.0,
+                    duration_ms: 240_000.0,
+                    easing: Easing::Linear,
+                    delay_ms: 0.0,
+                    frame_rate: None,
+                },
+            }));
+        app.animator.tick(&mut app.screen);
+        let frame = app.animator.next_frame().unwrap();
+        assert!(frame > quiet_at);
+        assert_eq!(app.quiet_deadline(quiet_at, end), frame.min(end));
+        assert_eq!(app.quiet_deadline(quiet_at, quiet_at), quiet_at);
+
+        // Both ways of settling still respect their limits and leave the
+        // animation running for the next step.
+        let limit = QUIET + FRAME * 2;
+        let started = Instant::now();
+        assert!(!app.idle_on_system_clock(limit));
+        assert!(started.elapsed() >= limit);
+        let started = Instant::now();
+        assert!(!app.quiet(QUIET, limit));
+        assert!(started.elapsed() >= limit);
+        assert!(app.animator.finishing());
     }
 
     #[test]
@@ -6225,9 +6300,8 @@ mod tests {
             }))
     }
 
-    /// One Escape in a dialog's focused field closes the dialog on macOS,
-    /// Linux and the web, as native dialogs do; on Windows it only leaves
-    /// the field, and the next one closes the dialog.
+    /// One Escape in a dialog's focused field closes the dialog on the
+    /// desktops and the web, as native dialogs do.
     #[test]
     fn escape_in_a_dialogs_field_closes_the_dialog() {
         for os in [Os::MacOs, Os::Windows, Os::Linux, Os::Web] {
@@ -6245,12 +6319,6 @@ mod tests {
             };
             assert_eq!(app.screen().focused(), Some(field), "{os:?}");
             app.press_key("escape").unwrap();
-            if os == Os::Windows {
-                app.wait(Duration::from_millis(100)).unwrap();
-                assert_eq!(app.screen().focused(), None, "{os:?}: the field is left");
-                assert_eq!(app.screen().count("id:field"), Ok(1), "{os:?}");
-                app.press_key("escape").unwrap();
-            }
             app.wait_for_gone("id:field", Duration::from_secs(2))
                 .unwrap_or_else(|e| panic!("{os:?}: {e}"));
         }
@@ -7460,7 +7528,12 @@ mod tests {
         nsh_core::element::desktop::window()
             .id("main")
             .default_size(Size::new(px(1280.0), px(820.0)))
-            .content(|| view().flex_1().test_id("root"))
+            .content(|| {
+                view().flex_1().test_id("root").child(text(|| {
+                    let size = nsh_core::element::window();
+                    format!("window {}x{}", size.width.0, size.height.0)
+                }))
+            })
     }
 
     /// Waits for view `selector` to be laid out at `want`, and fails with
@@ -7493,12 +7566,15 @@ mod tests {
         // No size given: the window's own default size.
         let mut app = start(false);
         laid_out_at(&mut app, "id:root", Size::new(px(1280.0), px(820.0)));
+        // `windowSize()` is that window's, not the hidden host's.
+        reports_window(&mut app, "window 1280x820");
 
         // A size given: the window is that size, as laid out and as the
         // platform reports it.
         let mut app = start(true);
         let viewport = Size::new(px(1440.0), px(1200.0));
         laid_out_at(&mut app, "id:root", viewport);
+        reports_window(&mut app, "window 1440x1200");
         let state = app.window_state("main").unwrap().unwrap();
         assert_eq!(state.content_bounds.size, viewport);
 
@@ -7506,6 +7582,17 @@ mod tests {
         let short = Size::new(px(1440.0), px(700.0));
         app.set_viewport(short).unwrap();
         laid_out_at(&mut app, "id:root", short);
+        reports_window(&mut app, "window 1440x700");
+    }
+
+    /// Waits for the app to show `want` (its `windowSize()`), and fails with
+    /// what it shows.
+    fn reports_window(app: &mut Headless, want: &str) {
+        let selector = format!("text:{want}");
+        let waited = app.wait_until(&selector, Duration::from_secs(2), |s| {
+            s.layout(&selector).ok().flatten().is_some()
+        });
+        assert!(waited.is_ok(), "the app does not show {want:?}");
     }
 
     /// `root` on Linux, the platform whose views get the keyboard focus

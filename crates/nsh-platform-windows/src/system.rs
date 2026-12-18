@@ -1146,10 +1146,8 @@ pub(crate) fn window_resized(surface: &Surface, id: NodeId, width: f32, height: 
 
 /// Hosts a new overlay over `surface`'s views and fades it in.
 fn add_overlay(surface: &Rc<Surface>, serial: u64, kind: OverlayKind) {
-    if matches!(kind, OverlayKind::Dialog(_)) {
-        // Its keys (Return, Escape) are the window's, not a page's.
-        crate::native::take_keyboard(surface);
-    }
+    let OverlayKind::Dialog(d) = &kind;
+    let window = d.window;
     let env = surface.environment.get();
     place(surface, &kind, env.window.width.0, env.window.height.0);
     OVERLAYS.with(|o| {
@@ -1159,6 +1157,8 @@ fn add_overlay(surface: &Rc<Surface>, serial: u64, kind: OverlayKind) {
             kind: kind.clone(),
         })
     });
+    // Its keys (Return, Escape) are the window's, not a page's.
+    crate::native::take_keyboard(surface, window);
     if env.reduce_motion {
         kind.opacity().set(1.0);
     } else {
@@ -1210,11 +1210,15 @@ fn remove_overlay(surface: &Rc<Surface>, serial: u64) {
         return;
     };
     let OverlayKind::Dialog(d) = &kind;
+    let window = d.window;
     d.closing.set(true);
     if surface.environment.get().reduce_motion {
         drop_overlay(surface, serial);
     } else {
         fade(surface, serial, 0.0, FADE_OUT, true);
+    }
+    if crate::text_input::window_active_in(surface, window) {
+        crate::keyboard::complete_activation(surface, window);
     }
 }
 
@@ -1304,6 +1308,13 @@ impl Label {
             let layout = factory
                 .CreateTextLayout(&units, &format, 100_000.0, 100_000.0)
                 .ok()?;
+            crate::text::apply_variation_selectors_for_family(
+                &layout,
+                &units,
+                None,
+                weight as u16,
+                false,
+            );
             Some(Label { layout })
         }
     }
@@ -1982,7 +1993,7 @@ impl Hosted for DialogItem {
         }
         if let (Some(footer), Some(card)) = (g.footer, g.cards.first()) {
             // The footer's band, its bottom corners the card's.
-            cx.push_clip_rounded_shapes(*card, [RADIUS; 4]);
+            cx.push_clip_rounded_shapes(*card, nsh_core::CornerRadii::all(Points(RADIUS)));
             // SAFETY: a COM call between BeginDraw and EndDraw.
             unsafe {
                 cx.dc.FillRectangle(
@@ -2274,12 +2285,8 @@ pub(crate) fn dialog_point(
     }
 }
 
-/// Whether a dialog shows over the app: it owns the keyboard, so a view
-/// under it hears no key releases either.
-pub(crate) fn dialog_shown(surface: &Surface) -> bool {
-    // The dialog is modal over the window that showed it, not the app:
-    // another window's keyboard is its own.
-    let window = surface.input_root().id();
+/// Whether a dialog shows over `window` (and is not already closing).
+pub(crate) fn dialog_shown_in(surface: &Surface, window: NodeId) -> bool {
     OVERLAYS.with(|overlays| {
         overlays.borrow().iter().any(|overlay| {
             overlay.key == surface.key()
@@ -2287,6 +2294,14 @@ pub(crate) fn dialog_shown(surface: &Surface) -> bool {
                     if d.window == window && !d.closing.get())
         })
     })
+}
+
+/// Whether a dialog shows over the app: it owns the keyboard, so a view
+/// under it hears no key releases either.
+pub(crate) fn dialog_shown(surface: &Surface) -> bool {
+    // The dialog is modal over the window that showed it, not the app:
+    // another window's keyboard is its own.
+    dialog_shown_in(surface, surface.input_root().id())
 }
 
 /// Keys while a dialog shows over the app (it is modal: every key goes to

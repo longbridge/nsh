@@ -189,7 +189,7 @@
   the child's animated steps move by those five, `perspective_steps`). iOS, macOS, the web and the desktops draw it
   exactly; Android decomposes the matrix into its view properties, a camera distance about the child's own pivot. The
   `perspective()` function of a `transform` (and a `{ perspective }` step of its list) stays a step of the view's own
-  transform, as in CSS.
+  transform, as in CSS; transitions interpolate a perspective step in `1/d`, so it eases in from none.
 - **Boxes** (kept, documented in the guide): `overflow-x-hidden` / `overflow-y-hidden` clip both axes and never scroll
   (views are no scroll containers; CSS's other axis would be scrollable); `invisible` hides the subtree (`setHidden`,
   `View.INVISIBLE`; CSS's `visible` child would show); `mix-blend-*` blends with everything drawn behind (no stacking
@@ -394,11 +394,12 @@
   colors per side, margin / padding sides and axes, `rowGap` / `columnGap`, `flexGrow` / `flexShrink` / `flexBasis`,
   grid start / end): a shorthand set after its longhands is recorded before them and they apply again, and a `null`
   longhand of a shorthand in the same object is dropped (unset, as in Yoga). Corner radii keep their own fields
-  (`corner_radius` over `border_radius`), start / end properties are placed after the physical ones
-  (`apply_direction`). Between layers (classes, then the inline style; a Rust component's own style, then the app's)
-  order still decides, and classes keep "later wins". `outlineStyle: "none"` hides the outline whatever the width, and
-  the `animation*` timing keys apply with or before `animationName` (`Style::pending` keeps them); `transition*` keys
-  already combine in any order (`transitionProperty` defaults to `all`). Text adds `textShadow` (CSS's `text-shadow`; several layers draw as the widest, as
+  (`corner_radius` over `border_radius`); within one style object, logical `start` / `end` properties win over
+  shorthands (`StyleKey::longhands`) and physical horizontal sides (`StylePatch::set`). Between layers (classes,
+  then the inline style; a Rust component's own style, then the app's) and within classes, declaration order
+  decides on colliding physical sides (`Pending::logical_overrides`, consumed by `apply_direction`), and classes keep
+  "later wins". `outlineStyle: "none"` hides the outline whatever the width, and the `animation*` timing keys apply with
+  or before `animationName` (`Style::pending` keeps them); `transition*` keys already combine in any order (`transitionProperty` defaults to `all`). Text adds `textShadow` (CSS's `text-shadow`; several layers draw as the widest, as
   `text-shadow-*` do),
   `fontVariant` (OpenType `smcp` / `onum` / `lnum` / `tnum` / `pnum`: CoreText feature settings, `Paint.setFontFeatureSettings`)
   and `writingDirection`.
@@ -470,9 +471,9 @@ as tall as its lines at 40 columns).
   Horizontal padding and margins are one Cell from 8pt and two from 24pt (at most one on a
   control or a box of text), and one from 4pt on a side where the box lies against its parent's border with no
   padding of the parent's there (a tree's list inside its bordered box: its rows never start or end on the line); the margins of a box of layers (all its content absolute: a chart, whose axes' labels
-  overflow it into them) are gutters of their size, whole Cells and rows, inside a bordered box too; vertical padding is a row from 24pt, none on a control or a box of text. So a bordered
+  overflow it into them) are gutters of their size, whole Cells and rows, inside a bordered box too; vertical padding is a row from 12pt, none on a control or a box of text. So a bordered
   40pt button is one row, its label and a column each side, a badge is its text, and a card keeps its border without
-  padding rows.
+  padding rows. Bottom padding from `env(safe-area-inset-bottom)` keeps the status line's row even on short Cells.
 - **Surfaces.** A filled container is a surface, at every color depth: where the terminal shows a fill as a band of
   its own color (256 colors or more and a known background) the band is its face, and elsewhere it is laid out the
   same, so the color depth never moves anything. Its fill is above 3% alpha and unlike the

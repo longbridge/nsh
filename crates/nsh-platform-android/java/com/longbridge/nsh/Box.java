@@ -1670,6 +1670,15 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         }
         if (action == MotionEvent.ACTION_DOWN) {
             overflowTarget = null;
+            // ViewGroup clears the request its children made not to
+            // intercept at each DOWN. A touch this box hands a child itself
+            // (below) skips that, so the last such gesture's request stays
+            // set here, and the next request from a child stops at this box
+            // (Android assumes its ancestors have it too), short of a scroll
+            // view around it. A clipped box's content wrapper holds a
+            // request of its own.
+            requestDisallowInterceptTouchEvent(false);
+            if (container() != this) container().requestDisallowInterceptTouchEvent(false);
             // ViewGroup only delivers a touch to a child that contains it: a
             // touch on a descendant placed outside its parent (a dropdown
             // under its field) goes to the child whose area holds it, and

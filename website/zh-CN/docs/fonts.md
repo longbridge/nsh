@@ -187,7 +187,7 @@ text("Bold Inter").font_family(INTER.family).font_weight(FontWeight::BOLD)
 }
 ```
 
-列表中第一个非通用的字体族就是所用的字体；第一个是通用字体族（`system-ui`、`sans-serif`）时使用系统字体。字体也可以设置在容器上，内部的文字会继承它。
+完整的回退列表都会保留，与 `fontFamily` 一致（[回退列表](#回退列表)）；列表只包含通用无衬线/衬线字体族（`system-ui`、`sans-serif`、`serif`）时使用系统字体。字体也可以设置在容器上，内部的文字会继承它。
 
 ```tsx tabs
 import { mount, View } from "nsh";

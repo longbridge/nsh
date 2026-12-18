@@ -225,6 +225,9 @@ impl Host for Runtime {
     fn has_posted(&self) -> bool {
         self.bindings.posts.borrow().has_calls()
     }
+    fn has_pending_ops(&self) -> bool {
+        !self.bindings.ops.borrow().is_empty()
+    }
     fn set_environment(&self, e: &Environment) {
         super::set_apple_keyboard(e.apple_keyboard);
         let data = serde_json::json!({

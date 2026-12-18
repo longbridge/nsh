@@ -846,7 +846,11 @@ impl Surface {
     pub(crate) fn set_environment(&self, mut environment: Environment) {
         // The embedding app's settings over the system's.
         self.host_environment.get().apply(&mut environment);
-        if self.environment.replace(environment) != environment {
+        let previous = self.environment.replace(environment);
+        if previous != environment {
+            if previous.color_scheme != environment.color_scheme {
+                self.nav.borrow().refresh_background(self);
+            }
             self.control(|c| c.set_environment(environment));
             crate::system::environment_applied(self);
         }

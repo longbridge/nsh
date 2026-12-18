@@ -734,6 +734,34 @@ test("pasted and dropped files cross one by one, each taken over by the engine",
   assert.equal(frees.length, 4);
 });
 
+test("a view that only highlights files dragged over it hears the drag leave when files are dropped on it", async () => {
+  const { player } = fakePlayer();
+  const listeners = new Map();
+  const root = { parentNode: null, addEventListener: (type, f) => listeners.set(type, f) };
+  const target = { _id: 96, _events: new Set(["onFileDragEnter", "onFileDragLeave"]), parentNode: root };
+  player.installFileDrop(root);
+  player.fileDrop = () => {};
+  const heard = [];
+  player.event = (id, name) => heard.push([id, name]);
+  const dataTransfer = { types: ["Files"], items: [] };
+  listeners.get("dragenter")({ target, dataTransfer, preventDefault() {} });
+  listeners.get("drop")({ target, dataTransfer, preventDefault() {} });
+  assert.deepEqual(heard, [[96, "onFileDragLeave"]]);
+
+  const dropListeners = new Map();
+  const dropRoot = { parentNode: null, addEventListener: (type, f) => dropListeners.set(type, f) };
+  const receiving = { _id: 97, _events: new Set(["onFileDragEnter", "onFileDragLeave", "onFileDrop"]), parentNode: dropRoot };
+  player.installFileDrop(dropRoot);
+  player.point = () => [12, 34];
+  player.fileDrop = (el, kind) => heard.push([el._id, kind === 1 ? "onFileDrop" : "onFileDragEnter"]);
+  heard.length = 0;
+  const dropEvent = { target: receiving, dataTransfer: { types: ["Files"], items: [] }, preventDefault() {} };
+  dropListeners.get("dragenter")(dropEvent);
+  dropListeners.get("drop")(dropEvent);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(heard, [[97, "onFileDragEnter"], [97, "onFileDrop"]]);
+});
+
 test("a directory-only file drop keeps the async microtask and current-app guard", async () => {
   const { player } = fakePlayer();
   const listeners = new Map();
@@ -2500,6 +2528,44 @@ test("a view laid out at no size, as in a display none subtree, is no Tab stop, 
   }
 });
 
+test("an input hidden from assistive technologies is no Tab stop, and is one again when shown", () => {
+  const { player } = fakePlayer();
+  globalThis.document = { activeElement: null };
+  try {
+    const attrs = new Map([["tabindex", "0"]]);
+    const field = {
+      tagName: "INPUT",
+      tabIndex: 0,
+      getAttribute: (name) => attrs.get(name) ?? null,
+      setAttribute: (name, value) => attrs.set(name, value),
+      removeAttribute: (name) => attrs.delete(name),
+    };
+    const el = {
+      _id: 95,
+      _kind: "input",
+      _field: field,
+      _events: new Set(),
+      _frame: [0, 0, 100, 20],
+      localName: "div",
+      dataset: {},
+      classList: { toggle() {} },
+      style: { removeProperty() {} },
+      hasAttribute: () => false,
+      removeAttribute() {},
+      setAttribute() {},
+      getAttribute: () => null,
+      matches: () => false,
+    };
+    player.views = new Map([[95, el]]);
+    player.op_vp([, 95, { hidden: true }]);
+    assert.equal(field.tabIndex, -1);
+    player.op_vp([, 95, {}]);
+    assert.equal(field.getAttribute("tabindex"), null, "a shown field keeps the browser's Tab stop");
+  } finally {
+    delete globalThis.document;
+  }
+});
+
 test("setAccessibilityFocus leaves the keyboard focus in a field the user is typing in", async () => {
   const { player } = fakePlayer();
   player.live = { textContent: "" };
@@ -3036,6 +3102,28 @@ test("Return and Space press the focused control unless the focus binds them", (
   key(button, { key: "Enter" });
   assert.deepEqual(pressed, [button, button, button]);
   assert.deepEqual(fired, [7, 7, 7, 7, 9]);
+});
+
+test("Space and the arrow keys stay with a focused video inside a scroll view", () => {
+  const { player } = keyPlayer({ interest: () => false });
+  const video = keyFocus(player);
+  player.scrollKey = () => true;
+  try {
+    video.closest = (selector) => (selector.includes("video") ? video : null);
+    let prevented = false;
+    player.keyDown(keyEvent({ key: " ", code: "Space", preventDefault() { prevented = true; }, stopPropagation() {} }));
+    assert.equal(prevented, false);
+    prevented = false;
+    player.keyDown(keyEvent({ key: "ArrowRight", code: "ArrowRight", preventDefault() { prevented = true; }, stopPropagation() {} }));
+    assert.equal(prevented, false);
+    // The same key on the page still scrolls the view as before.
+    video.closest = () => null;
+    prevented = false;
+    player.keyDown(keyEvent({ key: " ", code: "Space", preventDefault() { prevented = true; }, stopPropagation() {} }));
+    assert.equal(prevented, true);
+  } finally {
+    delete globalThis.document;
+  }
 });
 
 test("a key a field's own handler took is not the page's shortcut as well", () => {
@@ -4457,6 +4545,35 @@ test("animated uniform values sent before the shader mounts are written once it 
   assert.equal(el._slots, undefined);
 });
 
+test("one shader update patches constant words and keeps live slots and pictures", () => {
+  const { player, el } = shaderPlayer();
+  // A program the backend could not translate mounted as a null layer.
+  player.op_sh(["sh", 2, 0, 1]);
+  assert.equal(el._shader, undefined);
+  const layer = { ...shaderLayer(1), words: [0, 0, 9, 0], slots: [[1, 0]], progressSlot: -1 };
+  withCanvases(() => player.op_sh(["sh", 2, layer]));
+  player.shaderSlot(el, 0, "0.75");
+  const s = el._shader;
+  const live = s.words;
+  s.stale = 3;
+  let dirty = 0;
+  player.shaderDirty = () => dirty++;
+  player.op_sh(["sh", 2, 0, 0xffffffff, 3, 42]);
+  assert.equal(el._shader, s);
+  assert.equal(s.words, live);
+  assert.equal(s.stale, 3);
+  assert.equal(s.words[0], 0xffffffff);
+  assert.equal(s.f32[1], 0.75);
+  assert.deepEqual([...s.words.slice(2)], [9, 42]);
+  assert.equal(dirty, 1);
+  s.failed = true;
+  player.op_sh(["sh", 2, 0, 1]);
+  assert.ok(!el._shader.failed);
+  assert.equal(el._shader.words[0], 1);
+  assert.equal(new Float32Array(el._shader.words.buffer)[1], 0.75);
+  assert.equal(el._shader.words[3], 42);
+});
+
 test("an effect without WebGL 2 shows its children as they are", () => {
   const { player, el } = shaderPlayer({ gl: null });
   withCanvases(() => player.op_sh(["sh", 2, shaderLayer(1)]));
@@ -5095,6 +5212,56 @@ test("closing a modal opened from another gives the focus back to what opened it
     assert.equal(document.activeElement, kept);
   } finally {
     [globalThis.document, globalThis.requestAnimationFrame, globalThis.setTimeout] = saved;
+  }
+});
+
+test("Tab wraps inside an open alert from its last button to its first and Shift+Tab back", () => {
+  const savedDocument = globalThis.document;
+  const { player } = fakePlayer();
+  const stop = () => {
+    const el = {
+      tabIndex: 0,
+      disabled: false,
+      closest: (s) => (s.includes("[tabindex]") ? el : null),
+      getClientRects: () => [{}],
+      focus() { document.activeElement = el; },
+    };
+    return el;
+  };
+  const first = stop();
+  const last = stop();
+  const dialog = {
+    querySelectorAll: () => [first, last],
+    contains: (el) => el === first || el === last,
+  };
+  globalThis.document = { activeElement: last, body: {} };
+  try {
+    player.root = { contains: () => true };
+    player.dialogs = [dialog];
+    player.wasm.nsh_key = () => -1;
+    player.keyInterest = () => false;
+    let prevented = false;
+    const pressTab = (target, shiftKey) => {
+      prevented = false;
+      player.keyDown({
+        key: "Tab",
+        shiftKey,
+        ctrlKey: false,
+        altKey: false,
+        metaKey: false,
+        composedPath: () => [target, player.root],
+        preventDefault: () => { prevented = true; },
+        stopPropagation() {},
+      });
+    };
+    pressTab(last, false);
+    assert.equal(prevented, true, "Tab past the last button stays in the alert");
+    assert.equal(document.activeElement, first, "and wraps to the first button");
+    pressTab(first, true);
+    assert.equal(prevented, true, "Shift+Tab before the first button stays in the alert");
+    assert.equal(document.activeElement, last, "and wraps to the last button");
+  } finally {
+    globalThis.document = savedDocument;
   }
 });
 
@@ -10279,6 +10446,108 @@ test("point, corner, wheel, context menu, pinch, and scrollbar drag undo ancesto
   }
 });
 
+test("after a two-finger transform gesture ends, the remaining finger reports its touch moves and end", () => {
+  const { player, sent } = fakePlayer();
+  player.root = { getBoundingClientRect: () => ({ left: 0, top: 0 }) };
+  player.ancestors = () => [];
+  player.stopZoom = () => {};
+  const phases = [];
+  const states = [];
+  const pans = [];
+  const scrolls = [];
+  const view = (id, events = [], props = {}) => ({
+    _id: id,
+    _events: new Set(events),
+    _props: props,
+    _tracked: 1,
+    _states: 1,
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 100, bottom: 100 }),
+  });
+  const press = view(3, ["onPressIn", "onPressOut", "onPress"]);
+  const state = view(4);
+  const pan = view(5, [], { panActivation: [20, null, null, null, null, null] });
+  const scroll = { _id: 6, _kind: "scroll", _events: new Set(), _behavior: {}, scrollLeft: 0, scrollTop: 0 };
+  player.wasm.nsh_pan = (...args) => (pans.push(args), -1);
+  player.wasm.nsh_states = (id, next) => (states.push([id, next]), -1);
+  player.wasm.nsh_scroll_ended = () => -1;
+  player.event = (id, name) => sent.push([name, id]);
+  player.scrollEvent = (el, name) => scrolls.push([el._id, name]);
+  const a = { touchPath: [1], states: [], x: 0, y: 0 };
+  const b = {
+    touchPath: [2], states: [state], x: 10, y: 0, startX: 10, startY: 0,
+    layer: null, t: 0, vx: 0, vy: 0, pointerType: "touch", pressure: 0.5, tiltX: 0, tiltY: 0,
+    press, longPress: press, pressed: true,
+    pan, panScrolls: [scroll], scroll, scrolls: [scroll],
+    zoom: scroll, pinch: pan, gate: pan, gateScrolls: [scroll], gateState: 0, mode: null,
+  };
+  player.pointers = new Map([[1, a], [2, b]]);
+  player.twoFinger = { el: { _gestures: {} } };
+  player.touchEvent = (phase, id) => phases.push([phase, id]);
+  player.pointerUp({ pointerId: 1, pointerType: "touch" }, false);
+  player.pointerMove({ pointerId: 2, pointerType: "touch", clientX: 80, clientY: 60, preventDefault() {} });
+  player.pointerUp({ pointerId: 2, pointerType: "touch" }, false);
+  assert.deepEqual(phases, [[2, 1], [1, 2], [2, 2]]);
+  assert.equal(player.twoFinger, null);
+  assert.equal(player.pointers.size, 0);
+  assert.deepEqual(states, [[4, 0]], "the remaining finger's pressed state clears");
+  assert.deepEqual(sent, [], "the remaining finger presses nothing");
+  assert.deepEqual(pans, [], "the remaining finger starts no pan");
+  assert.deepEqual(scrolls, [], "the remaining finger starts no scroll");
+});
+
+test("after a two-finger pinch zoom ends, the remaining finger reports its touch moves and end", () => {
+  const { player, sent } = fakePlayer();
+  player.root = { getBoundingClientRect: () => ({ left: 0, top: 0 }) };
+  player.ancestors = () => [];
+  player.stopZoom = () => {};
+  const phases = [];
+  const states = [];
+  const pans = [];
+  const scrolls = [];
+  const zoomEnds = [];
+  const view = (id, events = [], props = {}) => ({
+    _id: id,
+    _events: new Set(events),
+    _props: props,
+    _tracked: 1,
+    _states: 1,
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 100, bottom: 100 }),
+  });
+  const press = view(3, ["onPressIn", "onPressOut", "onPress"]);
+  const state = view(4);
+  const pan = view(5, [], { panActivation: [20, null, null, null, null, null] });
+  const scroll = { _id: 6, _kind: "scroll", _events: new Set(), _behavior: {}, scrollLeft: 0, scrollTop: 0 };
+  const zoom = { _id: 7, clientWidth: 200, clientHeight: 100 };
+  player.wasm.nsh_pan = (...args) => (pans.push(args), -1);
+  player.wasm.nsh_states = (id, next) => (states.push([id, next]), -1);
+  player.wasm.nsh_scroll_ended = () => -1;
+  player.event = (id, name) => sent.push([name, id]);
+  player.scrollEvent = (el, name) => scrolls.push([el._id, name]);
+  player.zoomEnded = (el, fx, fy) => zoomEnds.push([el, fx, fy]);
+  const a = { touchPath: [1], states: [], x: 0, y: 0 };
+  const b = {
+    touchPath: [2], states: [state], x: 10, y: 0, startX: 10, startY: 0,
+    layer: null, t: 0, vx: 0, vy: 0, pointerType: "touch", pressure: 0.5, tiltX: 0, tiltY: 0,
+    press, longPress: press, pressed: true,
+    pan, panScrolls: [scroll], scroll, scrolls: [scroll],
+    zoom: scroll, pinch: pan, gate: pan, gateScrolls: [scroll], gateState: 0, mode: null,
+  };
+  player.pointers = new Map([[1, a], [2, b]]);
+  player.twoFinger = { zoom };
+  player.touchEvent = (phase, id) => phases.push([phase, id]);
+  player.pointerUp({ pointerId: 1, pointerType: "touch" }, false);
+  player.pointerMove({ pointerId: 2, pointerType: "touch", clientX: 80, clientY: 60, preventDefault() {} });
+  player.pointerUp({ pointerId: 2, pointerType: "touch" }, false);
+  assert.deepEqual(phases, [[2, 1], [1, 2], [2, 2]]);
+  assert.deepEqual(zoomEnds, [[zoom, 100, 50]]);
+  assert.equal(player.twoFinger, null);
+  assert.equal(player.pointers.size, 0);
+  assert.deepEqual(states, [[4, 0]], "the remaining finger's pressed state clears");
+  assert.deepEqual(sent, [], "the remaining finger presses nothing");
+  assert.deepEqual(pans, [], "the remaining finger starts no pan");
+  assert.deepEqual(scrolls, [], "the remaining finger starts no scroll");
+});
+
 
 test("a registered native component fills its view, takes props and commands and emits events", () => {
   const log = [];
@@ -11411,4 +11680,33 @@ test("areaSelectionChanged avoids full-DOM scans and getComputedStyle per run", 
   assert.equal(rootQueries, 0, "selectionchange must not scan this.root for list markers");
   assert.equal(areaQueries, 1, "only selectionStart upTo should query area runs, stopping at lastRun");
   assert.ok(rectCalls <= 10, `expected bounded rect queries (stopped at run 5), got ${rectCalls}`);
+});
+
+test("a sampled motion plays as a Web Animation from its frame and a new one replaces it (#6333)", (t) => {
+  const { player } = fakePlayer();
+  const played = [];
+  const el = {
+    animate(keyframes, options) {
+      const a = { keyframes, options, cancelled: false, cancel() { this.cancelled = true; } };
+      played.push(a);
+      return a;
+    },
+  };
+  player.view = (id) => (id === 2 ? el : null);
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "document");
+  globalThis.document = { timeline: { currentTime: 1020 } };
+  t.after(() => (saved ? Object.defineProperty(globalThis, "document", saved) : delete globalThis.document));
+  const keys = [{ opacity: 0.25 }, { opacity: 1 }];
+  player.op_w(["w", 2, 1000, 300, keys]);
+  assert.equal(played.length, 1);
+  assert.deepEqual(played[0].keyframes, keys);
+  assert.equal(played[0].options.duration, 300);
+  assert.equal(played[0].startTime, 1000);
+  player.op_w(["w", 2, 1100, 200, keys]);
+  assert.ok(played[0].cancelled);
+  assert.equal(played[1].startTime, 1100, "starts at the sample clock, not clamped to the timeline (#6419)");
+  player.op_w(["w", 2, 0, 0, null]);
+  assert.ok(played[1].cancelled);
+  assert.equal(played.length, 2);
+  assert.equal(el._handoff, null);
 });

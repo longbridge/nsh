@@ -459,6 +459,8 @@ fn app_split<'a>(
                 on_demand.join(", ")
             ));
         }
+    } else if exports.iter().any(|e| e == APP_PARTS_GATE) {
+        tsx_app_parts(plan, linkable, exports, &mut keep, &mut lazy)?;
     }
     if !keep.contains(&SHADER_GATE) && !lazy.contains(&SHADER_GATE) {
         keep.retain(|name| {
@@ -466,6 +468,56 @@ fn app_split<'a>(
         });
     }
     Ok((keep, lazy))
+}
+
+/// The gate of a TSX app's runtime that tells it which parts of the app's
+/// own UI sets register which components and installs the requester that
+/// loads them (`nsh_platform_web::ui_set_parts_on_demand`).
+pub(crate) const APP_PARTS_GATE: &str = "nsh_feature_app_parts";
+
+/// For a TSX app's runtime, [`app_split`] of the parts of the app's own UI
+/// sets its imports do not link ([`GatePlan::app_parts`]): those whose
+/// component the code the plan links (`keep` and `lazy`) makes by name
+/// (`ComponentElement::by_name`), and so do the parts that stay, are split
+/// off as side modules the page loads the first time one is made, with
+/// [`APP_PARTS_GATE`] in the main module; the others stay out, as before.
+/// An app whose Rust code makes none of them by name links nothing more.
+/// The parts of `nsh/base` and the shader gate still follow the app's
+/// imports ([`prune::unused_app_parts`]).
+fn tsx_app_parts<'a>(
+    plan: &GatePlan,
+    linkable: &[u8],
+    exports: &'a [String],
+    keep: &mut Vec<&'a str>,
+    lazy: &mut Vec<&'a str>,
+) -> anyhow::Result<()> {
+    let parts: Vec<&str> = exports
+        .iter()
+        .map(String::as_str)
+        .filter(|e| plan.app_parts.iter().any(|g| g == e))
+        .filter(|e| !keep.contains(e) && !lazy.contains(e))
+        .collect();
+    if parts.is_empty() {
+        return Ok(());
+    }
+    let linked: Vec<&str> = keep.iter().chain(lazy.iter()).copied().collect();
+    let unused = prune::unused_app_parts(linkable, &linked, &parts)?;
+    let on_demand: Vec<&str> = parts
+        .into_iter()
+        .filter(|g| !unused.iter().any(|u| u == g))
+        .collect();
+    if on_demand.is_empty() {
+        return Ok(());
+    }
+    ui::debug(format!(
+        "web runtime: loads the parts of the app's UI sets its Rust code makes by name on demand: {}",
+        on_demand.join(", ")
+    ));
+    lazy.extend(on_demand);
+    if let Some(gate) = exports.iter().find(|e| *e == APP_PARTS_GATE) {
+        keep.push(gate);
+    }
+    Ok(())
 }
 
 /// The URLs of side modules `names` of the page's `sides`, each after the
@@ -981,8 +1033,9 @@ struct GatePlan {
     /// side module the runtime asks for with the first such font, unless
     /// `main` has it ([`GatePlan::place_woff`]).
     woff_later: bool,
-    /// A Rust app's runtime: the gates of the parts of its own UI sets it
-    /// may load on demand ([`rust_on_demand_parts`]).
+    /// The gates of the parts of the app's own UI sets its runtime may load
+    /// on demand ([`GatePlan::on_demand_parts`]): in a TSX app's, those its
+    /// imports do not link.
     app_parts: Vec<String>,
 }
 
@@ -1187,12 +1240,9 @@ impl GatePlan {
                 unmatched,
                 kept_with_set: kept_with_set(&uses, app_sets),
                 woff_later: false,
-                app_parts: if built.rust_root {
-                    rust_on_demand_parts(app_sets)
-                } else {
-                    Vec::new()
-                },
+                app_parts: Vec::new(),
             };
+            plan.app_parts = plan.on_demand_parts(built, app_sets);
             plan.place_woff(built, &uses, app_sets, false);
             return plan;
         };
@@ -1271,14 +1321,27 @@ impl GatePlan {
             unmatched,
             kept_with_set,
             woff_later: false,
-            app_parts: if built.rust_root {
-                rust_on_demand_parts(app_sets)
-            } else {
-                Vec::new()
-            },
+            app_parts: Vec::new(),
         };
+        plan.app_parts = plan.on_demand_parts(built, app_sets);
         plan.place_woff(built, &every, app_sets, true);
         plan
+    }
+
+    /// [`GatePlan::app_parts`] for `built`, whose own UI sets are
+    /// `app_sets`: every part a component of which its code may make only
+    /// by name ([`rust_on_demand_parts`]) in a Rust app's runtime; in a TSX
+    /// app's, those the plan does not link already, in `main` or with a
+    /// chunk, by the app's imports. Which of them Rust code does make by
+    /// name, the runtime's code tells ([`app_split`]).
+    fn on_demand_parts(&self, built: &Built, app_sets: &[AppSet]) -> Vec<String> {
+        let mut parts = rust_on_demand_parts(app_sets);
+        if !built.rust_root {
+            parts.retain(|gate| {
+                !self.main.contains(gate) && !self.chunks.values().flatten().any(|g| g == gate)
+            });
+        }
+        parts
     }
 
     /// Places the WOFF decoder's gate ([`WOFF_GATE`]) for `built`, whose
@@ -2715,10 +2778,69 @@ mod tests {
         assert!(plan.main.iter().any(|g| g == "nsh_ui_set_app_ui__Editor"));
         let published = BTreeSet::from(["nsh_ui_set_app_ui__Editor".to_owned()]);
         assert!(plan.entry_sides(&published, true).is_empty());
-        // A TSX app links the parts it imports: none is on demand.
+        // A TSX app whose imports are not known links every part: none is
+        // on demand.
         let mut tsx = crate::build::rust_root();
         tsx.rust_root = false;
-        assert!(GatePlan::with_sets(&tsx, &[set]).app_parts.is_empty());
+        assert!(
+            GatePlan::with_sets(&tsx, std::slice::from_ref(&set))
+                .app_parts
+                .is_empty()
+        );
+        // One that imports the part links it in `main`: not on demand either.
+        tsx.entry_native_use = Some(uses(&[("app/ui", Some(&["Editor"]))]));
+        let plan = GatePlan::with_sets(&tsx, std::slice::from_ref(&set));
+        assert!(plan.main.iter().any(|g| g == "nsh_ui_set_app_ui__Editor"));
+        assert!(plan.app_parts.is_empty());
+        // One that does not import it may still make it by name from Rust
+        // code (#6538): a candidate, which `app_split` keeps when it does.
+        tsx.entry_native_use = Some(uses(&[("nsh", Some(&["View"]))]));
+        let plan = GatePlan::with_sets(&tsx, &[set]);
+        assert_eq!(plan.app_parts, ["nsh_ui_set_app_ui__Editor"]);
+    }
+
+    #[test]
+    fn a_tsx_app_loads_the_parts_of_its_own_sets_rust_code_makes_by_name_on_demand() {
+        let gate = "nsh_ui_set_app_ui__Editor";
+        let editor = format!(
+            "nsh_core::element::component::{}::<app::Editor>",
+            nsh_core::element::__private::TYPE_ID_MARKER
+        );
+        let mut tsx = crate::build::rust_root();
+        tsx.rust_root = false;
+        tsx.entry_native_use = Some(uses(&[("nsh", Some(&["View"]))]));
+        let plan = GatePlan::with_sets(&tsx, &[rust_app_set()]);
+        // The runtime as `write_web_lib` makes it: the part's gate, the
+        // requester's gate and the code the app links (`a`), which makes
+        // the part's component by name.
+        let split = |wasm: &[u8]| {
+            let mut exports = prune::exports(wasm).unwrap();
+            exports.push(APP_PARTS_GATE.to_owned());
+            let (keep, lazy) = app_split(&tsx, &plan, wasm, &exports).unwrap();
+            let own = |v: Vec<&str>| v.into_iter().map(str::to_owned).collect::<Vec<_>>();
+            (own(keep), own(lazy))
+        };
+        let wasm = prune::tests::module_linking(gate, "a", &editor, true, true);
+        let (keep, lazy) = split(&wasm);
+        assert_eq!(keep, ["a", APP_PARTS_GATE]);
+        assert_eq!(lazy, [gate]);
+        // The part loads when the component is first made, not at the start.
+        let published = BTreeSet::from([gate.to_owned()]);
+        assert!(plan.entry_sides(&published, false).is_empty());
+        assert!(plan.chunk_sides(&published).is_empty());
+        // Nothing makes it by name: the part and the requester stay out, as
+        // before.
+        let wasm = prune::tests::module_linking(gate, "a", &editor, true, false);
+        let (keep, lazy) = split(&wasm);
+        assert_eq!(keep, ["a"]);
+        assert!(lazy.is_empty());
+        // A runtime without the requester's gate (built before it) has no
+        // way to load it: nothing changes.
+        let wasm = prune::tests::module_linking(gate, "a", &editor, true, true);
+        let exports = prune::exports(&wasm).unwrap();
+        let (keep, lazy) = app_split(&tsx, &plan, &wasm, &exports).unwrap();
+        assert_eq!(keep, ["a"]);
+        assert!(lazy.is_empty());
     }
 
     #[test]
@@ -4625,6 +4747,36 @@ mod tests {
         assert!(
             html.contains("<link rel=\"manifest\" href=\"/apps/counter/manifest.webmanifest\">")
         );
+    }
+
+    /// iOS Safari zooms the page into a focused field whose text is under
+    /// 16px (a 14px `Input`), and while zoomed the keyboard inset is 0, so
+    /// content docked above the keyboard went under it (#6401).
+    /// `maximum-scale=1` turns that zoom off; a pinch could not zoom the
+    /// page anyway (`touch-action: none` on the root).
+    #[test]
+    fn the_pages_do_not_zoom_into_a_focused_field() {
+        let html = page(&PageParts {
+            name: "A",
+            appearance: Appearance::Light,
+            base: None,
+            icons: &Icons::default(),
+            runtime: "./nsh.0123456789.js",
+            wasm: "nsh.0123456789.wasm",
+            entry_sides: &[],
+            glue: None,
+            code: "app.1.js",
+            fonts: &[],
+            app: &serde_json::json!({}),
+            connect: None,
+            style: "nsh-page.1.css",
+            prefetch: "nsh-prefetch.1.js",
+            start: "nsh-start.1.js",
+        });
+        let viewport = "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover\">";
+        assert!(html.contains(viewport), "{html}");
+        assert!(DEV_PAGE.contains(viewport));
+        assert!(include_str!("../../nsh-platform-web/web/index.html").contains(viewport));
     }
 
     #[test]

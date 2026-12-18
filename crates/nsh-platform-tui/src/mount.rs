@@ -4,7 +4,10 @@ use std::{
 };
 
 use nsh_core::{
-    Command, MountBatch, MountItem, NodeId, Points, ROOT_ID, ViewKind, id_table::IdTable,
+    AccessibilityRole, Command, MountBatch, MountItem, NodeId, PointerEvents, Points, ROOT_ID,
+    ViewKind,
+    detach_batch::{DetachBatch, is_removal},
+    id_table::IdTable,
 };
 
 use crate::{Appearance, Components, canvas::CanvasView, view::NshView};
@@ -31,6 +34,8 @@ pub(crate) struct Mounter {
     pub(crate) scrolled: Vec<NodeId>,
     pub(crate) dirty_stacks: Vec<NodeId>,
     pub(crate) dirty_screens: Vec<NodeId>,
+    /// A root overlay came, went or changed its status line role.
+    pub(crate) status_line_dirty: bool,
     pub(crate) modals: Vec<NodeId>,
     pub(crate) pending_modals: Vec<NodeId>,
     pub(crate) back_requests: usize,
@@ -78,6 +83,7 @@ impl Default for Mounter {
             scrolled: Vec::new(),
             dirty_stacks: Vec::new(),
             dirty_screens: Vec::new(),
+            status_line_dirty: false,
             modals: Vec::new(),
             pending_modals: Vec::new(),
             back_requests: 0,
@@ -126,7 +132,26 @@ impl Mounter {
         }
     }
 
+    /// As in the painter, a summary overlay is the terminal's status
+    /// line. Only overlays hosted by the surface affect its safe area.
+    pub(crate) fn has_status_line(&self) -> bool {
+        self.get(ROOT_ID).is_some_and(|root| {
+            root.children.iter().any(|&id| {
+                self.get(id).is_some_and(|view| {
+                    view.props.accessibility.role == AccessibilityRole::Summary
+                        && view.props.pointer_events == PointerEvents::BoxNone
+                        && view.props.focusable == Some(false)
+                        && view.props.overlay_anchor.is_some_and(|a| a.node.is_none())
+                })
+            })
+        })
+    }
+
     fn children_changed(&mut self, parent: NodeId) {
+        if parent == ROOT_ID {
+            self.status_line_dirty = true;
+            return;
+        }
         if self
             .get(parent)
             .is_some_and(|view| view.kind == ViewKind::Stack)
@@ -164,9 +189,29 @@ impl Mounter {
         }
     }
 
+    fn queue_detach(
+        &mut self,
+        id: NodeId,
+        pending_children: &mut DetachBatch<NodeId, (), NodeId>,
+        pending_modals: &mut HashSet<NodeId>,
+    ) {
+        if !self.modals.is_empty() || !self.pending_modals.is_empty() {
+            pending_modals.insert(id);
+        }
+        let parent = self.get_mut(id).and_then(|view| {
+            if matches!(view.kind, ViewKind::Screen | ViewKind::HeaderItem) {
+                view.concealed = true;
+            }
+            view.parent.take()
+        });
+        if let Some(parent) = parent {
+            pending_children.push(parent, || (), id);
+        }
+    }
+
     fn flush_detaches(
         &mut self,
-        pending_children: &mut HashMap<NodeId, HashSet<NodeId>>,
+        pending_children: &mut DetachBatch<NodeId, (), NodeId>,
         pending_modals: &mut HashSet<NodeId>,
     ) {
         if !pending_modals.is_empty() {
@@ -179,15 +224,18 @@ impl Mounter {
             }
             pending_modals.clear();
         }
-        if pending_children.is_empty() {
-            return;
-        }
-        for (parent, removed) in pending_children.drain() {
+        pending_children.flush(|parent, (), removed| {
             if let Some(view) = self.get_mut(parent) {
-                view.children.retain(|id| !removed.contains(id));
+                if removed.len() == 1 {
+                    let gone = removed[0];
+                    view.children.retain(|&id| id != gone);
+                } else {
+                    let removed: HashSet<NodeId> = removed.into_iter().collect();
+                    view.children.retain(|id| !removed.contains(id));
+                }
             }
             self.children_changed(parent);
-        }
+        });
     }
 
     pub(crate) fn clear(&mut self) {
@@ -211,6 +259,7 @@ impl Mounter {
         self.scrolled.clear();
         self.dirty_stacks.clear();
         self.dirty_screens.clear();
+        self.status_line_dirty = false;
         self.modals.clear();
         self.pending_modals.clear();
         self.back_requests = 0;
@@ -226,10 +275,10 @@ impl Mounter {
         let mut stale_values: Vec<NodeId> = Vec::new();
         // Coalesce consecutive `Remove` / `Delete` items per parent so bulk
         // unmounts compact `children` and modal lists in one $O(N)$ pass.
-        let mut pending_children: HashMap<NodeId, HashSet<NodeId>> = HashMap::new();
+        let mut pending_children: DetachBatch<NodeId, (), NodeId> = DetachBatch::new();
         let mut pending_modals: HashSet<NodeId> = HashSet::new();
         for item in batch.items {
-            if !matches!(item, MountItem::Remove { .. } | MountItem::Delete { .. }) {
+            if !is_removal(&item) {
                 self.flush_detaches(&mut pending_children, &mut pending_modals);
             }
             self.animator.apply(&item);
@@ -313,33 +362,11 @@ impl Mounter {
                     }
                 }
                 MountItem::Remove { id } => {
-                    if !self.modals.is_empty() || !self.pending_modals.is_empty() {
-                        pending_modals.insert(id);
-                    }
-                    let parent = self.get_mut(id).and_then(|view| {
-                        if matches!(view.kind, ViewKind::Screen | ViewKind::HeaderItem) {
-                            view.concealed = true;
-                        }
-                        view.parent.take()
-                    });
-                    if let Some(parent) = parent {
-                        pending_children.entry(parent).or_default().insert(id);
-                    }
+                    self.queue_detach(id, &mut pending_children, &mut pending_modals);
                 }
                 MountItem::Delete { id } => {
-                    if !self.modals.is_empty() || !self.pending_modals.is_empty() {
-                        pending_modals.insert(id);
-                    }
-                    let parent = self.get_mut(id).and_then(|view| {
-                        if matches!(view.kind, ViewKind::Screen | ViewKind::HeaderItem) {
-                            view.concealed = true;
-                        }
-                        view.parent.take()
-                    });
-                    if let Some(parent) = parent {
-                        pending_children.entry(parent).or_default().insert(id);
-                    }
-                    pending_children.remove(&id);
+                    self.queue_detach(id, &mut pending_children, &mut pending_modals);
+                    pending_children.discard_parent(&id);
                     self.views.remove(id as usize);
                 }
                 MountItem::Frame { id, frame } => {
@@ -363,7 +390,11 @@ impl Mounter {
                 }
                 MountItem::ViewProps { id, props } => {
                     if let Some(view) = self.get_mut(id) {
+                        let line = view.parent == Some(ROOT_ID)
+                            && (view.props.accessibility.role == AccessibilityRole::Summary
+                                || props.accessibility.role == AccessibilityRole::Summary);
                         view.props = *props;
+                        self.status_line_dirty |= line;
                     }
                 }
                 MountItem::Keymap(keymap) => self.keymap = keymap,

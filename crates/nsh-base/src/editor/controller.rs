@@ -191,6 +191,12 @@ pub(crate) struct Ed {
     owner: Owner,
 }
 
+/// Prop effects track their inputs. Publishing the resulting change to the
+/// rows is bookkeeping for the editor's mutable state.
+fn bump_revision(revision: Signal<u64>) {
+    untracked(|| revision.update(|r| *r += 1));
+}
+
 impl Ed {
     /// Spawns `task` under the editor's owner (see `owner`).
     pub(crate) fn spawn(&self, task: impl Future<Output = ()> + 'static) {
@@ -374,7 +380,7 @@ impl Ed {
                 if on {
                     ed.load_syntaxes();
                 }
-                ed.hl_rev.update(|r| *r += 1);
+                bump_revision(ed.hl_rev);
             }
         });
         let ed = self.clone();
@@ -425,7 +431,7 @@ impl Ed {
                 st.set_search(search);
                 st.search_result()
             };
-            ed.marks_rev.update(|r| *r += 1);
+            bump_revision(ed.marks_rev);
             ed.cx.emit(EditorEvent::SearchChange(result));
         });
         let ed = self.clone();
@@ -436,7 +442,7 @@ impl Ed {
                 let marks = diagnostics::resolve(&st.buffer, &items, |d| d.range);
                 st.set_diagnostics(marks);
             }
-            ed.marks_rev.update(|r| *r += 1);
+            bump_revision(ed.marks_rev);
         });
         let ed = self.clone();
         effect(move || {
@@ -447,7 +453,7 @@ impl Ed {
                 let marks = diagnostics::resolve(&st.buffer, &indexes, |i| items[*i].range);
                 st.set_decorations(marks, items)
             };
-            ed.marks_rev.update(|r| *r += 1);
+            bump_revision(ed.marks_rev);
             if relaid {
                 ed.bump_text();
             }
@@ -516,7 +522,7 @@ impl Ed {
             changes
         };
         if !changes.is_empty() {
-            self.after_text_replaced(false);
+            untracked(|| self.after_text_replaced(false));
         }
     }
 
@@ -547,7 +553,7 @@ impl Ed {
     // Revisions.
 
     pub(crate) fn bump_text(&self) {
-        self.text_rev.update(|r| *r += 1);
+        bump_revision(self.text_rev);
     }
 
     /// The selections changed: a label they now touch or no longer touch
@@ -1445,6 +1451,8 @@ impl Ed {
             let mut st = self.st.borrow_mut();
             let before = st.selections.clone();
             let changes = st.buffer.set_text(text, &before, &before);
+            st.unechoed.clear();
+            st.reported_pending = false;
             st.changed(&changes);
             changes
         };

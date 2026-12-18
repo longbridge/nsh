@@ -64,6 +64,8 @@ pub(crate) fn request(surface: &Rc<Surface>, id: u32, request: &FileRequest) {
 
 /// Runs `f` in a single-threaded COM apartment of this thread.
 pub(crate) fn with_com<T>(f: impl FnOnce() -> T) -> windows::core::Result<T> {
+    // Dialogs open on it.
+    let _cover = crate::headless::cover_thread();
     // SAFETY: COM is initialized for this thread and uninitialized after
     // `f`, which released every interface it made.
     unsafe {

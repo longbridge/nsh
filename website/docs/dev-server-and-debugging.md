@@ -55,7 +55,7 @@ What each target does:
 - **`ios`** installs the development host in the simulator, launches it pointed at the dev server and keeps watching.
   The simulator shares the Mac's network, so the host reaches the server on `127.0.0.1`. Stopping `nsh run` (Ctrl-C)
   closes the host, which would otherwise join the next session. Requires Xcode.
-- **`android`** installs the development host APK (again only when the runtime changed), runs
+- **`android`** installs the development host APK (rebuilt when the runtime or its manifest changes), runs
   `adb reverse tcp:<port> tcp:<port>` so the device's own `127.0.0.1` reaches the server, and starts it. Works with an
   emulator or a USB device. Requires the Android SDK (`ANDROID_HOME`). When `nsh run` ends (Ctrl-C too), it stops the
   host and removes that port forwarding, so the host does not join the next session.
@@ -373,6 +373,8 @@ with `nsh symbolicate` ([Errors from published packages](./signed-packages.md#er
   native view operation, or run a TSX app with `--trace`.
 - **Type errors in the editor**: `nsh run` and `nsh dev` keep `.nsh/types` up to date; see
   [Project structure](./project-structure.md).
+- **A page in a web view misbehaves**: in `nsh run` and `nsh dev`, open it in the web engine's developer tools
+  ([Inspecting the page](./web-view-and-video.md#inspecting-the-page)); packaged apps' pages cannot be inspected.
 
 ## See also
 

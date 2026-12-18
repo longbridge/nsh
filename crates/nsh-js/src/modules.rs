@@ -134,7 +134,15 @@ const NSH: &[Item] = &[
         Export::Function(reactive::computed, 2),
         Ts::function(
             "A value derived from signals, computed again when they change (and read). An `async`\n`fn` makes a resource: what it reads before its first `await` loads it again when it\nchanges, only the latest run counts (the one it supersedes is aborted, `info.signal`),\nand the value stays while loading again, as `resource` does.",
+            // The first is the last for a `T` the app names (`never` when it
+            // does not, which no `fn` is): TypeScript types `fn` by the first
+            // overload it tries, so `computed<T>(...)` would otherwise take
+            // `previous` for a load's info and widen the literals `fn` returns.
+            // Its `fn` returns no promise: a `void`, `unknown` or `any` takes one
+            // too, and would make an `async` `fn` a value (`0 extends 1 & T` is
+            // `any`, which an intersection would leave `any`).
             &[
+                "<T = never>(fn: ((previous: T | undefined) => (0 extends 1 & T ? unknown : NoInfer<T>) & (string | number | bigint | boolean | symbol | null | undefined | void | (object & { then?: never }))) & ([T] extends [never] ? never : unknown), options?: SignalOptions<T>): Accessor<T>",
                 "<T>(fn: (info: ResourceInfo) => Promise<T>, options: ResourceOptions<T> & { initialValue: T }): InitializedResource<T>",
                 "<T>(fn: (info: ResourceInfo) => Promise<T>, options?: ResourceOptions<T>): Resource<T>",
                 "<T>(fn: (previous: T | undefined) => T, options?: SignalOptions<T>): Accessor<T>",

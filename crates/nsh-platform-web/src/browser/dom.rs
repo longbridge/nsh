@@ -443,6 +443,14 @@ impl Dom {
                     .push(Op::Command { id, command });
                 Ok(Value(0))
             }
+            316 => {
+                let host = Self::id(&args.index(0)?)?;
+                self.bindings.ops.borrow_mut().push(Op::SetListened {
+                    host,
+                    listened: args.index(1)?.truthy(),
+                });
+                Ok(Value(0))
+            }
             313 => {
                 let ancestor = args.index(0)?.as_number().unwrap_or(0.0) as u32;
                 let mut child = args.index(1)?.as_number().unwrap_or(0.0) as u32;

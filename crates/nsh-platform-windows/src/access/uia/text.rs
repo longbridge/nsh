@@ -45,13 +45,28 @@ fn is_start(unit: TextUnit, w: &[u16], i: usize) -> bool {
     }
 }
 
+// A field has one page. Jump straight to its edges for document-sized
+// units, even when the caret is in the middle of a long input.
+fn whole(unit: TextUnit) -> bool {
+    !matches!(
+        unit,
+        TextUnit_Character | TextUnit_Word | TextUnit_Line | TextUnit_Paragraph
+    )
+}
+
 fn next_start(unit: TextUnit, w: &[u16], i: usize) -> usize {
+    if whole(unit) {
+        return w.len();
+    }
     (i + 1..=w.len())
         .find(|&j| is_start(unit, w, j))
         .unwrap_or(w.len())
 }
 
 fn prev_start(unit: TextUnit, w: &[u16], i: usize) -> usize {
+    if whole(unit) {
+        return 0;
+    }
     (0..i.min(w.len()))
         .rev()
         .find(|&j| is_start(unit, w, j))
@@ -211,13 +226,6 @@ impl Range_Impl {
         self.start.set(start as u32);
         self.end.set(end.max(start) as u32);
     }
-
-    fn whole(unit: TextUnit) -> bool {
-        !matches!(
-            unit,
-            TextUnit_Character | TextUnit_Word | TextUnit_Line | TextUnit_Paragraph
-        )
-    }
 }
 
 impl ITextRangeProvider_Impl for Range_Impl {
@@ -242,12 +250,8 @@ impl ITextRangeProvider_Impl for Range_Impl {
 
     fn ExpandToEnclosingUnit(&self, unit: TextUnit) -> Result<()> {
         let (_, w) = self.text()?;
-        if Self::whole(unit) {
-            self.set(0, w.len());
-        } else {
-            let (s, e) = enclosing(unit, &w, self.start.get() as usize);
-            self.set(s, e);
-        }
+        let (s, e) = enclosing(unit, &w, self.start.get() as usize);
+        self.set(s, e);
         Ok(())
     }
 
@@ -346,12 +350,9 @@ impl ITextRangeProvider_Impl for Range_Impl {
             return Ok(0);
         }
         let degenerate = self.start.get() == self.end.get();
-        if Self::whole(unit) {
-            return Ok(0);
-        }
-        let (start, _) = enclosing(unit, &w, self.start.get() as usize);
-        let from = if count > 0 || degenerate {
-            self.start.get() as usize
+        let start = self.start.get() as usize;
+        let from = if !degenerate && count < 0 {
+            enclosing(unit, &w, start).0
         } else {
             start
         };
@@ -371,6 +372,10 @@ impl ITextRangeProvider_Impl for Range_Impl {
         } else {
             move_by(unit, &w, from, count)
         };
+        // A failed Move must leave even a partial unit unchanged.
+        if moved == 0 {
+            return Ok(0);
+        }
         if degenerate {
             self.set(at, at);
         } else {
@@ -388,17 +393,7 @@ impl ITextRangeProvider_Impl for Range_Impl {
     ) -> Result<i32> {
         let (_, w) = self.text()?;
         let at = endpoint(e, (self.start.get(), self.end.get())) as usize;
-        let (to, moved) = if Self::whole(unit) {
-            if count > 0 && at < w.len() {
-                (w.len(), 1)
-            } else if count < 0 && at > 0 {
-                (0, -1)
-            } else {
-                (at, 0)
-            }
-        } else {
-            move_by(unit, &w, at, count)
-        };
+        let (to, moved) = move_by(unit, &w, at, count);
         self.place(e, to as u32);
         Ok(moved)
     }
@@ -461,6 +456,60 @@ mod tests {
 
     fn w(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn move_at_document_boundaries() {
+        use nsh_core::{MountItem, ROOT_ID, ViewKind};
+
+        use crate::surface::Surface;
+
+        let surface = Surface::new(Default::default());
+        let id = 2;
+        for item in [
+            MountItem::Create {
+                id,
+                kind: ViewKind::Input,
+            },
+            MountItem::Insert {
+                parent: ROOT_ID,
+                child: id,
+                before: None,
+            },
+        ] {
+            surface.mounter.borrow_mut().apply(&surface, &item);
+        }
+        crate::text_input::value(&surface.view(id).unwrap(), "first last", 0);
+
+        let selection = range(surface.key(), id, 1, 3);
+        let caret = range(surface.key(), id, 3, 3);
+        // SAFETY: calls on live ranges of this thread's mounted input.
+        unsafe {
+            assert_eq!(selection.Move(TextUnit_Word, -1).unwrap(), 0);
+            assert_eq!(selection.GetText(-1).unwrap().to_string(), "ir");
+            assert_eq!(selection.Move(TextUnit_Word, 4).unwrap(), 1);
+            assert_eq!(selection.GetText(-1).unwrap().to_string(), "last");
+            assert_eq!(selection.Move(TextUnit_Document, -1).unwrap(), 0);
+            assert_eq!(selection.GetText(-1).unwrap().to_string(), "last");
+            let partial = range(surface.key(), id, 7, 9);
+            assert_eq!(partial.Move(TextUnit_Word, -1).unwrap(), -1);
+            assert_eq!(partial.GetText(-1).unwrap().to_string(), "first ");
+
+            let end = range(surface.key(), id, 10, 10);
+            assert_eq!(caret.Move(TextUnit_Document, 1).unwrap(), 1);
+            assert!(caret.Compare(&end).unwrap().as_bool());
+            assert_eq!(caret.Move(TextUnit_Document, 1).unwrap(), 0);
+            assert_eq!(caret.Move(TextUnit_Page, -2).unwrap(), -1);
+            let start = range(surface.key(), id, 0, 0);
+            assert!(caret.Compare(&start).unwrap().as_bool());
+            caret.ExpandToEnclosingUnit(TextUnit_Document).unwrap();
+            assert_eq!(caret.GetText(-1).unwrap().to_string(), "first last");
+            let moved = caret
+                .MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Document, -1)
+                .unwrap();
+            assert_eq!(moved, -1);
+            assert!(caret.Compare(&start).unwrap().as_bool());
+        }
     }
 
     #[test]

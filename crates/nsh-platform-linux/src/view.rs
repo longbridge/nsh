@@ -285,7 +285,7 @@ impl ViewState {
                 -m,
                 -m,
                 self.frame.size.width.0 + 2.0 * m,
-                // Underlines moved below the descenders reach under it.
+                // Underlines below the line's descent reach under it.
                 self.frame.size.height.0 + 2.0 * m + crate::text::underline_overflow(self),
             ),
         );
@@ -566,7 +566,40 @@ fn surface_scale(widget: &impl IsA<gtk::Widget>) -> f32 {
     widget
         .native()
         .and_then(|n| n.surface())
-        .map_or(widget.scale_factor() as f64, |s| s.scale()) as f32
+        .map_or_else(|| widget.scale_factor() as f64, |s| s.scale()) as f32
+}
+
+thread_local! {
+    /// The surface scale of the view whose snapshot or allocation is
+    /// running, which its child views (on the same surface) reuse instead
+    /// of each walking up to their native again: that walk is O(depth) a
+    /// view, and was about a quarter of NSH's own snapshot time (T-15722).
+    static SCALE: Cell<Option<f32>> = const { Cell::new(None) };
+}
+
+/// The scale of `widget`'s surface: the one its parent view is drawing or
+/// placing at, else looked up. A root looks it up, as a root of another
+/// window may be drawn while one window's views are.
+fn inherited_scale(widget: &NshView, root: bool) -> f32 {
+    match SCALE.get() {
+        Some(scale) if !root => scale,
+        _ => surface_scale(widget),
+    }
+}
+
+/// Keeps a scale for child views until dropped.
+struct ScaleScope(Option<f32>);
+
+impl ScaleScope {
+    fn enter(scale: f32) -> Self {
+        Self(SCALE.replace(Some(scale)))
+    }
+}
+
+impl Drop for ScaleScope {
+    fn drop(&mut self) {
+        SCALE.set(self.0);
+    }
 }
 
 /// How far text may paint outside its node's bounds (points): GSK bounds a
@@ -780,7 +813,7 @@ mod imp {
             // drawing stays in its backing store: a cell the core has not
             // placed yet (no frame) draws nothing.
             if !clip {
-                // Underlines moved below the descenders may reach under it.
+                // Underlines below the line's descent may reach under it.
                 let below = crate::text::underline_overflow(&state);
                 snapshot.push_clip(&graphene::Rect::new(
                     0.0,
@@ -793,7 +826,7 @@ mod imp {
             crate::gpu::draw(snapshot, &state);
             crate::text::draw(snapshot, &state);
             // The surface's own scale, fractional ones included.
-            let scale = surface_scale(&*obj) as f64;
+            let scale = inherited_scale(&obj, self.resized.borrow().is_some()) as f64;
             crate::image::draw(snapshot, &state, scale as f32);
             if state.canvas.is_some() {
                 crate::canvas::draw(snapshot, &obj, &state, scale);
@@ -943,7 +976,8 @@ mod imp {
                 .then_some(state.frame.size.width.0);
             let natives: Vec<Native> = state.natives.clone();
             drop(state);
-            let scale = surface_scale(&*self.obj());
+            let scale = inherited_scale(&self.obj(), self.resized.borrow().is_some());
+            let _inherit = ScaleScope::enter(scale);
             let mut child = self.obj().first_child();
             while let Some(widget) = child {
                 child = widget.next_sibling();
@@ -1003,6 +1037,7 @@ mod imp {
                 crate::window::root_drawing(&self.obj());
             }
             let started = (root && crate::fps::measuring()).then(nsh_core::time::Instant::now);
+            let _inherit = ScaleScope::enter(inherited_scale(&self.obj(), root));
             self.draw(snapshot);
             if let Some(started) = started {
                 crate::fps::snapshotted(started.elapsed());

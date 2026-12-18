@@ -717,6 +717,9 @@ mod win {
     }
 
     pub(crate) fn request_attention(window: &Window, critical: bool) {
+        if !crate::headless::owner().is_null() {
+            return;
+        }
         let Some(hwnd) = hwnd(window) else { return };
         let info = FLASHWINFO {
             cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
@@ -742,7 +745,8 @@ mod win {
         _kind: WindowKind,
     ) {
         let Some(child) = hwnd(window) else { return };
-        let owner = parent.and_then(hwnd).unwrap_or(std::ptr::null_mut());
+        // A headless app's window always has one (`headless`).
+        let owner = parent.and_then(hwnd).unwrap_or_else(crate::headless::owner);
         // SAFETY: a plain call on a live window; the owner outlives it or
         // is cleared before it closes.
         unsafe { SetWindowLongPtrW(child, GWLP_HWNDPARENT, owner as isize) };

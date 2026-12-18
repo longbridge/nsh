@@ -806,8 +806,8 @@ where `dark` leaves them out). Values are CSS: colors (hex, `rgb()`, `hsl()`, `o
 `color-mix()`, `var(--x[, fallback])` of the same appearance's tokens, the file's or the default's), numbers and
 lengths (`rem` is 16 pt, `px`, `var(--x[, fallback])`, and `calc()` with `+`, `-`, `*`, `/`, `min()`, `max()` and
 `clamp()` over `px`, `rem`, unitless numbers and `var()`, which `min()`, `max()` and `clamp()` also are standalone)
-and font family lists for `font-*` names (the first family that is not generic, `system-ui` /
-`sans-serif` / ... meaning the system's), but for `font-weight-*`, numbers as in Tailwind 4; values of no kind a token has (shadows, letter spacing) are left out. A
+and font family lists for `font-*` names (preserved as CSS fallback stacks; lists that are empty or name only generic
+sans/serif families such as `system-ui` / `sans-serif` / `serif` leave the font to the system), but for `font-weight-*`, numbers as in Tailwind 4; values of no kind a token has (shadows, letter spacing) are left out. A
 value written as a color, `var()`, or `calc()` that cannot be read (`#zz`, `lab()`, a `var()` that names no color or
 number, an unsupported or malformed `calc()`) is left out and reported, and so
 is one that is no color in one appearance where the other's is a color (that color is both's): `nsh build` warns of
@@ -1600,7 +1600,8 @@ springs whose response is the motion's `duration` (`spring_of`). Distances from 
 
 In a terminal the stack is the status line's (`terminal_stack`, docs/dev/tui.md "Interaction"): its children stay
 mounted in the line's row (`status_line::row`, at the viewport's bottom), each hidden but the newest, so a newer
-toast replaces the one there; it claims the line (`Claim::Toast`, over a tooltip's hint) while it holds a child, takes
+toast replaces the one there. The stack keeps the root's bottom safe area at one Cell even when empty
+(`docs/dev/tui.md`). It claims the line (`Claim::Toast`) while it holds a child, takes
 no Cell where the app places it, hears Escape (not the back button), and neither expands nor moves. A `Toast` there
 applies no state classes, so it shows and goes in one frame.
 

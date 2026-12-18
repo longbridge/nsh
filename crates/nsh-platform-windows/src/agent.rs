@@ -428,6 +428,11 @@ impl Native for WindowsNative {
         Ok(())
     }
 
+    fn press_button(&self, at: Point<Points>, button: nsh_core::MouseButton) -> Result<(), String> {
+        self.click(at, CLICK, mouse_button_index(button));
+        Ok(())
+    }
+
     fn choose_menu_item(&self, path: &[String]) -> Result<(), String> {
         let path = path.to_vec();
         self.on_main(move |s| crate::chrome::choose_open_menu(s, &path))
@@ -611,6 +616,18 @@ fn activate(surface: &Surface, window: NodeId) {
     crate::window::set_foreground(hwnd);
 }
 
+/// Maps a `MouseButton` to the Windows pointer button index used by
+/// [`crate::synth`] and [`crate::input`].
+fn mouse_button_index(button: nsh_core::MouseButton) -> u8 {
+    match button {
+        nsh_core::MouseButton::Left => 0,
+        nsh_core::MouseButton::Right => 1,
+        nsh_core::MouseButton::Middle => 2,
+        nsh_core::MouseButton::Back => 3,
+        nsh_core::MouseButton::Forward => 4,
+    }
+}
+
 /// The box `(x, y, width, height)` of a view (in its coordinates) in the
 /// root's, through `map`, the view's transform to the root: the box
 /// around its mapped corners.
@@ -648,7 +665,17 @@ mod tests {
     };
     use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
 
-    use super::focused_window_id;
+    use super::{focused_window_id, mouse_button_index};
+
+    #[test]
+    fn mouse_button_index_matches_windows_pointer_indices() {
+        use nsh_core::MouseButton;
+        assert_eq!(mouse_button_index(MouseButton::Left), 0);
+        assert_eq!(mouse_button_index(MouseButton::Right), 1);
+        assert_eq!(mouse_button_index(MouseButton::Middle), 2);
+        assert_eq!(mouse_button_index(MouseButton::Back), 3);
+        assert_eq!(mouse_button_index(MouseButton::Forward), 4);
+    }
 
     #[test]
     fn focused_window_id_respects_surfaces_foreground_and_falls_back_when_unfocused() {
