@@ -5530,3 +5530,46 @@ fn nshm_linked_through_cargo_are_listed_by_their_sets_crates() {
     );
     assert!(listed.iter().all(|n| n.source.is_none()));
 }
+
+/// The app's `[patch]` tables reach the generated root, the only manifest
+/// Cargo reads them from (#6636); nsh's own patches win.
+#[test]
+fn workspace_carries_the_apps_patch_tables() {
+    let dir = std::env::temp_dir().join(format!("nsh-rust-app-patch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let checkout = dir.join("nsh");
+    std::fs::create_dir_all(checkout.join("crates/nsh-core")).unwrap();
+    std::fs::write(checkout.join("crates/nsh-core/Cargo.toml"), "").unwrap();
+    let mut app = app(&dir, &[], None);
+    app.nsh = Nsh::Source(checkout.clone());
+    std::fs::write(
+        app.dir.join("Cargo.toml"),
+        "[package]\nname = \"app\"\n\n[patch.crates-io]\nwgpu-hal = { path = \"forks/wgpu-hal\" }\nnsh-core = { path = \"mine\" }\n\n[patch.\"https://github.com/o/r\"]\ndep = { git = \"https://github.com/me/r\" }\n",
+    )
+    .unwrap();
+    app.write_workspace().unwrap();
+    let manifest = std::fs::read_to_string(app.workspace.join("Cargo.toml")).unwrap();
+    assert_eq!(
+        manifest.matches("[patch.crates-io]").count(),
+        1,
+        "{manifest}"
+    );
+    let hal = format!(
+        "wgpu-hal = {{ path = {:?} }}",
+        app.dir.join("forks/wgpu-hal").to_string_lossy()
+    );
+    assert!(manifest.contains(&hal), "{manifest}");
+    let core = format!(
+        "nsh-core = {{ path = {:?} }}",
+        checkout.join("crates/nsh-core").to_string_lossy()
+    );
+    assert!(manifest.contains(&core), "{manifest}");
+    assert!(!manifest.contains("\"mine\""), "{manifest}");
+    assert!(
+        manifest.contains(
+            "[patch.\"https://github.com/o/r\"]\ndep = { git = \"https://github.com/me/r\" }\n"
+        ),
+        "{manifest}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
