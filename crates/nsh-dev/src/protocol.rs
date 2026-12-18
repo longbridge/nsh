@@ -770,6 +770,18 @@ pub enum TestStep {
         /// The view.
         selector: String,
     },
+    /// Turns a mouse wheel over the view by `x`, `y` points, with DOM's
+    /// signs (`app.wheel`).
+    Wheel {
+        /// The view.
+        selector: String,
+        /// Horizontal delta in points (`deltaX`).
+        #[serde(deserialize_with = "float::f32")]
+        x: f32,
+        /// Vertical delta in points (`deltaY`).
+        #[serde(deserialize_with = "float::f32")]
+        y: f32,
+    },
     /// The mouse's secondary button over the view (`app.rightClick`).
     RightClick {
         /// The view.
@@ -1741,6 +1753,11 @@ mod tests {
                 selector: "id:list".into(),
                 distance: -120.5,
             }),
+            step(TestStep::Wheel {
+                selector: "id:canvas".into(),
+                x: -12.5,
+                y: 48.25,
+            }),
             step(TestStep::PressButton {
                 selector: "id:tab".into(),
                 button: TestMouseButton::Forward,
@@ -1815,6 +1832,24 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<ServerMessage>(&encoded).unwrap(),
             middle
+        );
+        // Wheel deltas encode as plain numbers.
+        let wheel = ServerMessage::Step {
+            id: 3,
+            step: TestStep::Wheel {
+                selector: "id:canvas".into(),
+                x: -12.5,
+                y: 48.25,
+            },
+        };
+        let encoded = serde_json::to_string(&wheel).unwrap();
+        assert_eq!(
+            encoded,
+            r#"{"type":"step","id":3,"step":{"step":"wheel","selector":"id:canvas","x":-12.5,"y":48.25}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<ServerMessage>(&encoded).unwrap(),
+            wheel
         );
     }
 

@@ -1527,12 +1527,12 @@ pub trait Native: Send + Sync {
     /// call: the one whose root node is `window` ([`nsh_core::ROOT_ID`]:
     /// the main window). The points [`Native::press`],
     /// [`Native::long_press`], [`Native::scroll`], [`Native::drag`],
-    /// [`Native::hover`], [`Native::right_click`], [`Native::press_button`],
-    /// [`Native::drag_and_hold`], [`Native::drop_files`] and
-    /// [`Native::drop_at`] get are in that window's content, and their input
-    /// goes to that window (which a press activates, as a click does). The
-    /// agent names it before each step on a view. A platform without
-    /// windows of the app's own acts in the main window only.
+    /// [`Native::hover`], [`Native::wheel`], [`Native::right_click`],
+    /// [`Native::press_button`], [`Native::drag_and_hold`],
+    /// [`Native::drop_files`] and [`Native::drop_at`] get are in that window's
+    /// content, and their input goes to that window (which a press activates,
+    /// as a click does). The agent names it before each step on a view. A
+    /// platform without windows of the app's own acts in the main window only.
     fn target_window(&self, window: NodeId) -> Result<(), String> {
         if window == nsh_core::ROOT_ID {
             Ok(())
@@ -1618,6 +1618,17 @@ pub trait Native: Send + Sync {
     fn hover(&self, at: Point<Points>) -> Result<(), String> {
         let _ = at;
         Err("this platform has no mouse".into())
+    }
+    /// Turns a mouse wheel at `at` by `delta` points (positive: content moves
+    /// up / left, as DOM's `deltaY`/`deltaX`), carrying any held modifier
+    /// keys ([`Native::hold_keys`]). Only asked when the platform has a mouse
+    /// ([`Native::mouse`]).
+    fn wheel(&self, at: Point<Points>, delta: Point<Points>) -> Result<(), String> {
+        let _ = (at, delta);
+        Err(crate::failure::unsupported_here(
+            "wheel",
+            "it runs headless and on Windows for now",
+        ))
     }
     /// The mouse's secondary button pressed and released at `at` (a
     /// context menu). Only asked when the platform has a mouse.
@@ -2204,6 +2215,7 @@ impl Agent {
                 hold_ms,
             } => done(self.drag(&selector, x, y, DragOptions::from_ms(hold_ms)?)),
             TestStep::Hover { selector } => done(self.hover(&selector)),
+            TestStep::Wheel { selector, x, y } => done(self.wheel(&selector, point(px(x), px(y)))),
             TestStep::RightClick { selector } => done(self.right_click(&selector)),
             TestStep::Paste {
                 selector,
@@ -3215,6 +3227,19 @@ impl Agent {
         }
         let (_, at) = self.find(selector, "view", PickTarget::View)?;
         self.native.hover(at)?;
+        self.settled()
+    }
+
+    fn wheel(&self, selector: &str, delta: Point<Points>) -> Result<(), String> {
+        if !self.native.mouse() {
+            return Err(
+                "this platform has no mouse to turn a wheel with: run the test headless as a \
+                 desktop (`platform`), or on Windows"
+                    .into(),
+            );
+        }
+        let (_, at) = self.find(selector, "view", PickTarget::View)?;
+        self.native.wheel(at, delta)?;
         self.settled()
     }
 
@@ -5823,6 +5848,201 @@ mod tests {
                 (
                     point(Points(add_id as f32 * 100.0 + 4.0), Points(16.0)),
                     MouseButton::Forward
+                ),
+            ]
+        );
+        drop(engine);
+    }
+
+    #[test]
+    fn wheel_routes_to_native_and_preserves_unsupported_and_no_mouse_errors() {
+        type RecordedWheels = Arc<Mutex<Vec<(Point<Points>, Point<Points>)>>>;
+
+        struct DesktopStub {
+            fake: Fake,
+            recorded: Option<RecordedWheels>,
+        }
+
+        impl Native for DesktopStub {
+            fn bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
+                Some(Bounds::new(
+                    point(Points(id as f32 * 100.0), Points(10.0)),
+                    Size::new(Points(80.0), Points(40.0)),
+                ))
+            }
+            fn viewport(&self) -> Size<Points> {
+                self.fake.viewport()
+            }
+            fn mouse(&self) -> bool {
+                true
+            }
+            fn press(&self, at: Point<Points>) {
+                self.fake.press(at);
+            }
+            fn wheel(&self, at: Point<Points>, delta: Point<Points>) -> Result<(), String> {
+                match &self.recorded {
+                    Some(log) => {
+                        log.lock().unwrap().push((at, delta));
+                        Ok(())
+                    }
+                    None => self.fake.wheel(at, delta),
+                }
+            }
+            fn long_press(&self, at: Point<Points>, hold: Duration) {
+                self.fake.long_press(at, hold);
+            }
+            fn scroll(&self, at: Point<Points>, delta: Point<Points>) {
+                self.fake.scroll(at, delta);
+            }
+            fn drag(
+                &self,
+                from: Point<Points>,
+                to: Point<Points>,
+                options: DragOptions,
+            ) -> Result<(), String> {
+                self.fake.drag(from, to, options)
+            }
+            fn type_text(&self, text: &str) {
+                self.fake.type_text(text);
+            }
+            fn key(&self, key: Key) {
+                self.fake.key(key);
+            }
+            fn input_text(&self, id: NodeId) -> Option<String> {
+                self.fake.input_text(id)
+            }
+            fn back(&self) -> Result<(), String> {
+                self.fake.back()
+            }
+            fn answer_dialog(&self, label: Option<&str>) -> Result<(), String> {
+                self.fake.answer_dialog(label)
+            }
+            fn animating(&self) -> bool {
+                false
+            }
+            fn screenshot(&self) -> Result<Vec<u8>, String> {
+                Ok(Vec::new())
+            }
+            fn resize(&self, w: Points, h: Points) -> Result<(), String> {
+                self.fake.resize(w, h)
+            }
+            fn set_dark(&self, dark: bool) -> Result<(), String> {
+                self.fake.set_dark(dark)
+            }
+            fn quit(&self) {}
+        }
+
+        let ok = StepOutcome::Done {
+            value: serde_json::Value::Null,
+        };
+
+        // 1. Phone (`mouse() == false`) rejects with "no mouse".
+        let (engine, batches) =
+            crate::start(EngineConfig::new(crate::windowed_root::<Tally>())).unwrap();
+        let model = Arc::new(Model::default());
+        let agent = Agent::new(
+            model.clone(),
+            Box::new(Fake(engine.control(), Arc::default(), Some(model.clone()))),
+        );
+        let apply = model.clone();
+        std::thread::spawn(move || {
+            while let Ok(batch) = batches.recv() {
+                apply.apply(&batch);
+            }
+        });
+        assert_eq!(agent.take(TestStep::Ready { timeout_ms: 5000 }), ok);
+        match agent.take(TestStep::Wheel {
+            selector: "Add".into(),
+            x: 0.0,
+            y: 120.0,
+        }) {
+            StepOutcome::Failed { message } => {
+                assert!(message.contains("no mouse"), "unexpected error: {message}");
+            }
+            other => panic!("expected phone failure, got {other:?}"),
+        }
+        drop(engine);
+
+        // 2. Desktop without `Native::wheel` rejects with the `unsupported_here` error.
+        let (engine, batches) =
+            crate::start(EngineConfig::new(crate::windowed_root::<Tally>())).unwrap();
+        let model = Arc::new(Model::default());
+        let agent = Agent::new(
+            model.clone(),
+            Box::new(DesktopStub {
+                fake: Fake(engine.control(), Arc::default(), Some(model.clone())),
+                recorded: None,
+            }),
+        );
+        let apply = model.clone();
+        std::thread::spawn(move || {
+            while let Ok(batch) = batches.recv() {
+                apply.apply(&batch);
+            }
+        });
+        assert_eq!(agent.take(TestStep::Ready { timeout_ms: 5000 }), ok);
+        assert_eq!(
+            agent.take(TestStep::Wheel {
+                selector: "Add".into(),
+                x: 0.0,
+                y: 120.0,
+            }),
+            StepOutcome::Failed {
+                message: crate::failure::unsupported_here(
+                    "wheel",
+                    "it runs headless and on Windows for now",
+                ),
+            }
+        );
+        drop(engine);
+
+        // 3. Desktop supporting `Native::wheel` forwards view center and signed deltas.
+        let (engine, batches) =
+            crate::start(EngineConfig::new(crate::windowed_root::<Tally>())).unwrap();
+        let model = Arc::new(Model::default());
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let agent = Agent::new(
+            model.clone(),
+            Box::new(DesktopStub {
+                fake: Fake(engine.control(), Arc::default(), Some(model.clone())),
+                recorded: Some(recorded.clone()),
+            }),
+        );
+        let apply = model.clone();
+        std::thread::spawn(move || {
+            while let Ok(batch) = batches.recv() {
+                apply.apply(&batch);
+            }
+        });
+        assert_eq!(agent.take(TestStep::Ready { timeout_ms: 5000 }), ok);
+        let (add_id, _) = agent.find("Add", "view", PickTarget::View).unwrap();
+        assert_eq!(
+            agent.take(TestStep::Wheel {
+                selector: "Add".into(),
+                x: 0.0,
+                y: 120.0,
+            }),
+            ok
+        );
+        assert_eq!(
+            agent.take(TestStep::Wheel {
+                selector: "Add".into(),
+                x: -12.5,
+                y: -48.25,
+            }),
+            ok
+        );
+        let log = recorded.lock().unwrap();
+        assert_eq!(
+            *log,
+            vec![
+                (
+                    point(Points(add_id as f32 * 100.0 + 40.0), Points(30.0)),
+                    point(Points(0.0), Points(120.0))
+                ),
+                (
+                    point(Points(add_id as f32 * 100.0 + 40.0), Points(30.0)),
+                    point(Points(-12.5), Points(-48.25))
                 ),
             ]
         );
