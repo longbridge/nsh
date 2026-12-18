@@ -29,7 +29,7 @@ use objc2_foundation::{NSNumber, NSObjectProtocol, NSString, ns_string};
 use objc2_quartz_core::{CAAnimation, CABasicAnimation, CALayer, CAMediaTiming, kCAFillModeBoth};
 use objc2_ui_kit::{
     UIScrollView, UITransitionContextToViewControllerKey, UITransitionContextToViewKey, UIView,
-    UIViewAnimationOptions, UIViewControllerTransitionCoordinator,
+    UIViewAnimationOptions, UIViewAutoresizing, UIViewControllerTransitionCoordinator,
     UIViewControllerTransitionCoordinatorContext,
 };
 
@@ -352,7 +352,8 @@ fn drawn(view: &UIView) -> Option<Retained<UIView>> {
 
 /// A picture of `hero` as it shows, without the heroes of `going` in it:
 /// those move on their own (a hero in another whose source is not in the
-/// other's source).
+/// other's source), or, when theirs does not show, go back in it
+/// ([`put_back`]).
 fn picture(hero: &UIView, going: &[(Hero, CGRect)]) -> Option<Retained<UIView>> {
     let inner: Vec<Retained<CALayer>> = going
         .iter()
@@ -558,6 +559,15 @@ fn take_off(
             hide(&f.source, &f.hidden);
             f.frame = Some(frame);
         }
+        // A hero that does not move (its source does not show) but was
+        // left out of the picture of one it is in would show in neither:
+        // it goes back where it was in that picture and scales with it.
+        let flights = flights.borrow();
+        for f in flights.iter().filter(|f| f.frame.is_none()) {
+            if let Some(outer) = outer(f, &flights) {
+                put_back(f, outer);
+            }
+        }
     });
     UIView::performWithoutAnimation(&start, mtm);
     // Animated by the transition, on its time line.
@@ -568,6 +578,55 @@ fn take_off(
         frame.layer().setCornerRadius(f.to_radius);
         lay_out(f, f.to.size, true);
     }
+}
+
+/// The flight of the innermost other hero that `f`'s hero is in: every
+/// such one's picture leaves `f`'s hero out.
+fn outer<'a>(f: &Flight, flights: &'a [Flight]) -> Option<&'a Flight> {
+    flights
+        .iter()
+        .filter(|o| {
+            !std::ptr::eq::<UIView>(&*o.hero, &*f.hero) && f.hero.isDescendantOfView(&o.hero)
+        })
+        .reduce(|a, b| {
+            if b.hero.isDescendantOfView(&a.hero) {
+                b
+            } else {
+                a
+            }
+        })
+}
+
+/// Puts `f`'s picture into `outer`'s where its hero is in `outer`'s hero,
+/// at the picture's present scale, to follow it as it is laid out.
+fn put_back(f: &Flight, outer: &Flight) {
+    let bounds = outer.hero.bounds();
+    let into = outer.picture.bounds();
+    if bounds.size.width <= 0.0 || bounds.size.height <= 0.0 {
+        return;
+    }
+    let kx = into.size.width / bounds.size.width;
+    let ky = into.size.height / bounds.size.height;
+    let r = f
+        .hero
+        .convertRect_toView(f.hero.bounds(), Some(&outer.hero));
+    f.picture.setFrame(CGRect::new(
+        CGPoint::new(
+            into.origin.x + (r.origin.x - bounds.origin.x) * kx,
+            into.origin.y + (r.origin.y - bounds.origin.y) * ky,
+        ),
+        CGSize::new(r.size.width * kx, r.size.height * ky),
+    ));
+    f.picture.setAutoresizingMask(
+        UIViewAutoresizing::FlexibleLeftMargin
+            | UIViewAutoresizing::FlexibleWidth
+            | UIViewAutoresizing::FlexibleRightMargin
+            | UIViewAutoresizing::FlexibleTopMargin
+            | UIViewAutoresizing::FlexibleHeight
+            | UIViewAutoresizing::FlexibleBottomMargin,
+    );
+    outer.picture.setAutoresizesSubviews(true);
+    outer.picture.addSubview(&f.picture);
 }
 
 /// Places what flight `f`'s frame holds in it at `size`: the pictures as

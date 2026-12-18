@@ -305,7 +305,7 @@ test("a hero in another whose source is not in the other's source moves on its o
   await app.waitFor("text:Open photo");
   await app.wait(400);
   const badge = (await look(app)).cyan;
-  await openHero(app, "nested");
+  const { source, hero } = await openHero(app, "nested");
   await app.dragAndHold("id:edge", { x: 250, y: 0 });
   let mid: Picture;
   try {
@@ -313,10 +313,14 @@ test("a hero in another whose source is not in the other's source moves on its o
   } finally {
     await app.drop();
   }
-  // Not in the photo's picture: it moves under the photo (the smaller
-  // source's below), into its own source.
-  console.log(`mid photo ${box(mid.magenta)}, badge ${box(mid.cyan)}, in the photo ${mid.cyanInMagenta}`);
-  expect(mid.cyanInMagenta).toBeLessThan(50);
+  // Not in the photo's picture, but above the photo, into its own source:
+  // one badge, all of it showing, as large as it is at the photo's
+  // progress (100 points on the page, 20 on the list).
+  const side = (width(badge) / 20) * (100 - 80 * progress(mid.magenta, hero, source));
+  console.log(`mid photo ${box(mid.magenta)}, badge ${box(mid.cyan)}, ${Math.round(side)} wide at its progress`);
+  expect(Math.abs(width(mid.cyan) - side)).toBeLessThan(side * 0.15);
+  expect(filled(mid.cyan)).toBeGreaterThan(0.85);
+  expect(mid.cyan.count).toBeGreaterThan(side * side * 0.8);
   await app.waitFor("text:depth:1");
   const landed = await look(app, "hero-nested-landed");
   console.log(`landed badge ${box(landed.cyan)}, source ${box(badge)}`);
@@ -334,6 +338,22 @@ test("a hero in another whose source is in the other's source moves in it", asyn
     await app.drop();
   }
   console.log(`mid photo ${box(mid.magenta)}, dot in it ${mid.cyanInMagenta}`);
+  expect(mid.cyanInMagenta).toBeGreaterThan(1000);
+}, 120_000);
+
+test("a hero in another whose source does not show moves in it", async () => {
+  const app = await open("./Hero.tsx");
+  await openHero(app, "aside");
+  await app.dragAndHold("id:edge", { x: 150, y: 0 });
+  let mid: Picture;
+  try {
+    mid = await look(app, "hero-aside-mid");
+  } finally {
+    await app.drop();
+  }
+  // Left out of the photo's picture to move on its own, but its source
+  // is out of the list's sight: back in the photo, where it was.
+  console.log(`mid photo ${box(mid.magenta)}, view in it ${mid.cyanInMagenta}`);
   expect(mid.cyanInMagenta).toBeGreaterThan(1000);
 }, 120_000);
 

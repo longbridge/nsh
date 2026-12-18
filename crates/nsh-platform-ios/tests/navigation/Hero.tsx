@@ -6,8 +6,8 @@
 import { host, mount, Scroll, type ScrollRef, signal, Text, View } from "nsh";
 import { createNavStack, NavPage, NavStack } from "nsh/base";
 
-type Route = "list" | "photo" | "bounds" | "pair" | "nested" | "drop" | "away" | "wide" | "tint" | "bare" | "deep" | "more" | "inner";
-const routes: Route[] = ["photo", "bounds", "pair", "nested", "drop", "away", "wide", "tint", "bare", "deep", "inner"];
+type Route = "list" | "photo" | "bounds" | "pair" | "nested" | "drop" | "away" | "wide" | "tint" | "bare" | "deep" | "more" | "inner" | "aside";
+const routes: Route[] = ["photo", "bounds", "pair", "nested", "drop", "away", "wide", "tint", "bare", "deep", "inner", "aside"];
 const magenta = "#ff00ff";
 const cyan = "#00ffff";
 const yellow = "#ffff00";
@@ -51,6 +51,9 @@ function App() {
                     style={{ position: "absolute", left: 180, top: 20, width: 80, height: 80, borderRadius: 16, backgroundColor: yellow }} />
                   <View sharedElement="badge" sharedTransition={slow}
                     style={{ position: "absolute", left: 300, top: 50, width: 20, height: 20, backgroundColor: cyan }} />
+                  {/* Past the list's right edge: out of sight. */}
+                  <View sharedElement="aside"
+                    style={{ position: "absolute", left: 500, top: 50, width: 20, height: 20, backgroundColor: cyan }} />
                 </View>
                 <Each of={routes}>
                   {(r) => (
@@ -157,6 +160,13 @@ function Hero(props: { route: Route }) {
       return (
         <View sharedElement="photo" style={{ ...photo, alignItems: "center", justifyContent: "center" }}>
           <View sharedElement="dot" style={{ width: 100, height: 100, backgroundColor: cyan }} />
+        </View>
+      );
+    case "aside":
+      // The same, of a view whose source does not show.
+      return (
+        <View sharedElement="photo" style={{ ...photo, alignItems: "center", justifyContent: "center" }}>
+          <View sharedElement="aside" style={{ width: 100, height: 100, backgroundColor: cyan }} />
         </View>
       );
     case "more":
