@@ -188,20 +188,12 @@ pub(crate) trait Driver: Send {
     /// The oldest dialog not answered yet.
     fn pending_dialog(&mut self) -> Option<AlertDialogRequest>;
     fn answer_dialog(&mut self, answer: DialogAnswer) -> Result<(), String>;
-    /// The oldest pick (`Picker.pickImages`, `Picker.pickFiles`) not answered yet; a real
-    /// platform shows its picker and has none to answer.
-    fn pending_pick(&mut self) -> Option<nsh_core::picker::Pick> {
-        None
-    }
+    /// The oldest pick (`Picker.pickImages`, `Picker.pickFiles`) not answered yet.
+    fn pending_pick(&mut self) -> Option<nsh_core::picker::Pick>;
     /// Answers the oldest pick with `files`.
-    fn answer_pick(&mut self, files: Vec<nsh_core::picker::PickedFile>) -> Result<(), String> {
-        drop(files);
-        Err(headless_only("answering a pick"))
-    }
+    fn answer_pick(&mut self, files: Vec<nsh_core::picker::PickedFile>) -> Result<(), String>;
     /// The picks the app asked for, in order.
-    fn picks(&mut self) -> Result<Vec<nsh_core::picker::Pick>, String> {
-        Err(headless_only("`picks()`"))
-    }
+    fn picks(&mut self) -> Result<Vec<nsh_core::picker::Pick>, String>;
     /// Calls `method` of the fake a native module gives headless runs
     /// (`nsh_core::fake`), named `name`, with `args`; its answer.
     fn call_fake(
@@ -261,9 +253,7 @@ pub(crate) trait Driver: Send {
     fn layout(&mut self, selector: &str) -> Result<Option<nsh_dev::protocol::ViewLayout>, String>;
     /// The views on screen with their frames, in tree order
     /// (`app.layoutTree`).
-    fn layout_nodes(&mut self) -> Result<Vec<crate::screen::LayoutNode>, String> {
-        Err(headless_only("`layoutTree()`"))
-    }
+    fn layout_nodes(&mut self) -> Result<Vec<crate::screen::LayoutNode>, String>;
     fn accessibility(
         &mut self,
         selector: Option<&str>,
@@ -813,6 +803,7 @@ fn step_name(step: &TestStep) -> Option<String> {
         TestStep::SetColorScheme { dark } => {
             format!("setColorScheme({})", if *dark { "dark" } else { "light" })
         }
+        TestStep::AnswerPick { .. } => "answerPick".to_owned(),
         _ => return None,
     })
 }
@@ -1084,6 +1075,25 @@ impl Driver for Remote {
         };
         self.action(TestStep::AnswerDialog { button })
     }
+    fn pending_pick(&mut self) -> Option<nsh_core::picker::Pick> {
+        let pick: Option<nsh_dev::protocol::TestPick> =
+            self.query(TestStep::PendingPick).ok().flatten();
+        pick.map(crate::pick_protocol::from_wire_pick)
+    }
+    fn answer_pick(&mut self, files: Vec<nsh_core::picker::PickedFile>) -> Result<(), String> {
+        let files = files
+            .iter()
+            .map(crate::pick_protocol::to_wire_picked_file)
+            .collect();
+        self.action(TestStep::AnswerPick { files })
+    }
+    fn picks(&mut self) -> Result<Vec<nsh_core::picker::Pick>, String> {
+        let picks: Vec<nsh_dev::protocol::TestPick> = self.query(TestStep::Picks)?;
+        Ok(picks
+            .into_iter()
+            .map(crate::pick_protocol::from_wire_pick)
+            .collect())
+    }
     fn texts(&mut self) -> Result<Vec<String>, String> {
         self.query(TestStep::Texts)
     }
@@ -1116,6 +1126,13 @@ impl Driver for Remote {
         self.query(TestStep::Layout {
             selector: selector.into(),
         })
+    }
+    fn layout_nodes(&mut self) -> Result<Vec<crate::screen::LayoutNode>, String> {
+        let nodes: Vec<nsh_dev::protocol::LayoutNode> = self.query(TestStep::LayoutTree)?;
+        nodes
+            .into_iter()
+            .map(crate::screen::from_protocol_layout_node)
+            .collect()
     }
     fn accessibility(
         &mut self,
@@ -1221,6 +1238,8 @@ impl Drop for Remote {
 mod tests {
     use std::sync::{Arc, Mutex};
 
+    use nsh_core::{ViewKind, geometry::Bounds};
+
     use super::*;
 
     struct StubHost(Arc<Mutex<Value>>);
@@ -1229,6 +1248,7 @@ mod tests {
         fn step(&self, step: TestStep, _: Duration) -> Result<Value, String> {
             match step {
                 TestStep::ClipboardItem => Ok(self.0.lock().unwrap().clone()),
+                TestStep::LayoutTree => Ok(self.0.lock().unwrap().clone()),
                 TestStep::Quit => Ok(Value::Null),
                 other => Err(format!("unexpected step: {other:?}")),
             }
@@ -1258,5 +1278,78 @@ mod tests {
         rich.text = "a b".into();
         rich.html = Some("<p>a <b>b</b></p>".into());
         assert_eq!(remote.clipboard_item(), Ok(Some(rich)));
+    }
+
+    #[test]
+    fn remote_layout_nodes_converts_protocol_nodes() {
+        let mut remote = Remote::new(
+            Box::new(StubHost(Arc::new(Mutex::new(serde_json::json!([
+                {
+                    "id": 2,
+                    "kind": "scroll",
+                    "test_id": "list",
+                    "parent": 1,
+                    "x": 0.0,
+                    "y": 10.5,
+                    "width": 320.0,
+                    "height": 400.0,
+                    "scroll": true
+                },
+                {
+                    "id": 4,
+                    "kind": "text",
+                    "parent": 2,
+                    "x": 16.0,
+                    "y": 24.5,
+                    "width": 100.0,
+                    "height": 20.0,
+                    "hidden": true,
+                    "clips": true
+                }
+            ]))))),
+            Arc::new(Mutex::new(String::new())),
+            false,
+        );
+        let nodes = remote.layout_nodes().unwrap();
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].id, 2);
+        assert_eq!(nodes[0].kind, ViewKind::Scroll);
+        assert_eq!(nodes[0].test_id.as_deref(), Some("list"));
+        assert_eq!(nodes[0].parent, 1);
+        assert_eq!(
+            nodes[0].bounds,
+            Bounds::new(
+                Point::new(Points(0.0), Points(10.5)),
+                Size::new(Points(320.0), Points(400.0)),
+            )
+        );
+        assert!(!nodes[0].hidden);
+        assert!(!nodes[0].clips);
+        assert!(nodes[0].scroll.is_some());
+
+        assert_eq!(nodes[1].id, 4);
+        assert_eq!(nodes[1].kind, ViewKind::Text);
+        assert!(nodes[1].test_id.is_none());
+        assert_eq!(nodes[1].parent, 2);
+        assert!(nodes[1].hidden);
+        assert!(nodes[1].clips);
+        assert!(nodes[1].scroll.is_none());
+
+        let mut bad = Remote::new(
+            Box::new(StubHost(Arc::new(Mutex::new(serde_json::json!([
+                {
+                    "id": 2,
+                    "kind": "unknownKind",
+                    "parent": 1,
+                    "x": 0.0,
+                    "y": 0.0,
+                    "width": 10.0,
+                    "height": 10.0
+                }
+            ]))))),
+            Arc::new(Mutex::new(String::new())),
+            false,
+        );
+        assert!(bad.layout_nodes().is_err());
     }
 }
