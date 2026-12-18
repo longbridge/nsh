@@ -18,7 +18,6 @@ pub(super) struct ResizeAnchor {
     view: Key,
     anchor: Key,
     at: f32,
-    base_offset: f32,
     applied_by: f32,
 }
 
@@ -43,7 +42,6 @@ impl<M: TextEngine> Core<M> {
                     view,
                     anchor,
                     at,
-                    base_offset: offset,
                     applied_by: 0.0,
                 })
             })
@@ -110,7 +108,9 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Scrolls by as much as the anchors moved from their pre-commit positions,
-    /// reconciling across multiple layout rounds within the same commit.
+    /// applying incremental deltas against the live offset so other writes in
+    /// the same commit (such as [`Core::keep_edge_pins`]) stay in sync with
+    /// emitted `ScrollBy` items.
     pub(super) fn keep_resize_anchors(&mut self, anchors: &mut [ResizeAnchor]) {
         for entry in anchors {
             let Some(y) = self
@@ -125,19 +125,23 @@ impl<M: TextEngine> Core<M> {
                 continue;
             };
             let content = scroll.content.map_or(0.0, |c| c.height.0);
-            let to = (entry.base_offset + y - entry.at)
-                .min(content - viewport)
-                .max(0.0);
-            let want_by = to - entry.base_offset;
-            let want_by = if want_by.abs() < 0.01 { 0.0 } else { want_by };
-            let delta = want_by - entry.applied_by;
-            if delta == 0.0 {
+            let current = scroll.offset.1;
+            let want_total = y - entry.at;
+            let want_total = if want_total.abs() < 0.01 {
+                0.0
+            } else {
+                want_total
+            };
+            let desired_delta = want_total - entry.applied_by;
+            let to = (current + desired_delta).min(content - viewport).max(0.0);
+            let delta = to - current;
+            if delta == 0.0 || (entry.applied_by == 0.0 && delta.abs() < 0.01) {
                 continue;
             }
             entry.applied_by += delta;
             // Reports of the platform follow; what the next commit picks
             // should not wait for them.
-            scroll.offset.1 = entry.base_offset + entry.applied_by;
+            scroll.offset.1 = to;
             self.ask_outer(entry.view, None, delta);
         }
     }

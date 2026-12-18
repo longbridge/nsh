@@ -717,6 +717,9 @@ fn estimated_baseline<M: TextEngine>(
     if let Some(baseline) = cache.line_baseline(&span.style, &text.paragraph_strut) {
         return baseline;
     }
+    if !cache.can_cache_line(&span.style, &text.paragraph_strut) {
+        return None;
+    }
     let started = cache.timing.then(crate::time::Instant::now);
     let one = line_sample(span.style, text.paragraph_strut);
     cache.prepares += 1;

@@ -1212,8 +1212,10 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         node.placeholder = true;
+        let id = node.id;
         let born = self.measure_cache.commit_seq;
-        self.placeholders.push((key, node.id, None, born));
+        self.placeholders.push((key, id, None));
+        self.placeholder_born.insert(id, born);
         if let Some(layout) = node.layout {
             let mut style = self.layout.style(layout).clone();
             style.size.height = taffy::Dimension::length(PLACEHOLDER_HEIGHT);
@@ -1262,13 +1264,13 @@ impl<M: TextEngine> Core<M> {
         });
     }
 
-    /// Whether placeholder `(key, id)` was created in an earlier commit and
+    /// Whether placeholder `id` was created in an earlier commit and
     /// therefore had its estimated height shown before being replaced.
-    pub(super) fn placeholder_from_earlier_commit(&self, key: Key, id: crate::NodeId) -> bool {
-        self.placeholders
-            .iter()
-            .find(|&&(k, pid, _, _)| k == key && pid == id)
-            .is_none_or(|&(_, _, _, born)| born < self.measure_cache.commit_seq)
+    /// Removes the record as the placeholder is torn down.
+    pub(super) fn take_placeholder_from_earlier_commit(&mut self, id: crate::NodeId) -> bool {
+        self.placeholder_born
+            .remove(&id)
+            .is_none_or(|born| born < self.measure_cache.commit_seq)
     }
 
     /// Sizes each placeholder as the rows rendered beside it are on
@@ -1288,7 +1290,7 @@ impl<M: TextEngine> Core<M> {
         let mut settle_anchor = false;
         let mut i = 0;
         while i < self.placeholders.len() {
-            let (key, id, before, born) = self.placeholders[i];
+            let (key, id, before) = self.placeholders[i];
             // Released (its key may be another node's now).
             if !self
                 .nodes
@@ -1296,6 +1298,7 @@ impl<M: TextEngine> Core<M> {
                 .is_some_and(|n| n.id == id && n.placeholder)
             {
                 self.rust_rows.remove(&id);
+                self.placeholder_born.remove(&id);
                 self.placeholders.swap_remove(i);
                 continue;
             }
@@ -1337,7 +1340,10 @@ impl<M: TextEngine> Core<M> {
             };
             self.layout.set_style(layout, style);
             changed = true;
-            settle_anchor |= born < self.measure_cache.commit_seq;
+            settle_anchor |= self
+                .placeholder_born
+                .get(&id)
+                .is_none_or(|&born| born < self.measure_cache.commit_seq);
         }
         if changed {
             self.needs_layout = true;

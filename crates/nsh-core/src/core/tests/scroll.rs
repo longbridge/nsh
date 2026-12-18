@@ -3158,6 +3158,145 @@ fn resize_with_new_culled_text_in_overscan_anchors_only_for_resize() {
     );
 }
 
+/// When an edge-pinned scroll view moves in Round 1 via `keep_edge_pins` and a
+/// previously-committed placeholder settles in Round 2 of the same commit,
+/// `keep_resize_anchors` applies an incremental delta to the live offset so
+/// `scroll.offset.1` stays in sync with emitted `ScrollBy` and `keep_edge_pins`
+/// does not double-scroll.
+#[test]
+fn edge_pinned_scroll_keeps_offset_in_sync_when_round_two_reconciles_anchor() {
+    let mut c = Core::new(
+        WordsEngine {
+            greedy: true,
+            ..WordsEngine::default()
+        },
+        size_pt(200.0, 100.0),
+    );
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Scroll,
+            },
+            style_op(2, &[("height", StyleValue::Number(100.0))]),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 4,
+                text: "aaaaaaaaaa bbbbbbbbbb cccccccccc dddddddddd".into(),
+            },
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            Op::Create {
+                id: 10,
+                tag: Tag::View,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 10,
+                before: None,
+            },
+            Op::Create {
+                id: 5,
+                tag: Tag::View,
+            },
+            Op::Placeholder { id: 5 },
+            Op::Insert {
+                parent: 10,
+                child: 5,
+                before: None,
+            },
+            Op::Create {
+                id: 7,
+                tag: Tag::View,
+            },
+            style_op(7, &[("height", StyleValue::Number(200.0))]),
+            Op::Insert {
+                parent: 2,
+                child: 7,
+                before: None,
+            },
+            Op::Create {
+                id: 8,
+                tag: Tag::View,
+            },
+            style_op(8, &[("height", StyleValue::Number(120.0))]),
+            Op::Insert {
+                parent: 2,
+                child: 8,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let initial_content = scroll_content_size(&batch, 2).unwrap().height.0;
+    let initial_offset = initial_content - 100.0;
+    // Pin scroll view 2 at its end (edge = End, target = None).
+    c.set_scroll_offset(2, point(Points::ZERO, Points(initial_offset)), 0);
+    c.commit();
+
+    // Same commit:
+    // 1. Narrow viewport -> triggers resize anchoring and wraps id=3 (+32pt).
+    // 2. Grow bottom row id=8 (+80pt) -> keep_edge_pins advances offset in Round 1.
+    // 3. Insert an 80pt rendered sibling in id=10 -> size_placeholders resizes
+    //    earlier-commit placeholder id=5 (44pt -> 80pt) and triggers Round 2.
+    c.set_viewport(size_pt(100.0, 100.0));
+    apply(
+        &mut c,
+        vec![
+            style_op(8, &[("height", StyleValue::Number(200.0))]),
+            Op::Create {
+                id: 11,
+                tag: Tag::View,
+            },
+            style_op(11, &[("height", StyleValue::Number(80.0))]),
+            Op::Insert {
+                parent: 10,
+                child: 11,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let final_content = scroll_content_size(&batch, 2).unwrap().height.0;
+    let expected_end = final_content - 100.0;
+    let scrolled: f32 = batch
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            MountItem::ScrollBy { id: 2, dy, .. } => Some(dy.0),
+            _ => None,
+        })
+        .sum();
+    let key = c.key(2).unwrap();
+    let core_offset = c.nodes[key as usize].scroll.as_ref().unwrap().offset.1;
+    let platform_offset = initial_offset + scrolled;
+    assert!(
+        (core_offset - expected_end).abs() < 0.05,
+        "core_offset={core_offset}, expected_end={expected_end}"
+    );
+    assert!(
+        (platform_offset - core_offset).abs() < 0.05,
+        "platform_offset={platform_offset}, core_offset={core_offset}, scrolled={scrolled}"
+    );
+}
+
 /// A scroll view with more in sight than a turn's budget: what shows is
 /// made at once, the overscan around it [`pace::PACE_VIEWS`] a turn.
 #[test]

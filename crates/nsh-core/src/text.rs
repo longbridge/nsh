@@ -2860,6 +2860,21 @@ impl<P> MeasureCache<P> {
         }
     }
 
+    /// Whether `(style, strut)` is already in [`Self::lines`] or there is room
+    /// to store it, so deferred baseline estimation never prepares a sample
+    /// that cannot be cached.
+    pub(crate) fn can_cache_line(
+        &self,
+        style: &ResolvedTextStyle,
+        strut: &Option<ResolvedTextStyle>,
+    ) -> bool {
+        self.lines.len() < Self::LINES
+            || self
+                .lines
+                .iter()
+                .any(|entry| entry.style == *style && entry.strut == *strut)
+    }
+
     /// The first-line baseline of text in `style` under `strut`, when already
     /// measured and kept by [`MeasureCache::learn_line_baseline`].
     pub(crate) fn line_baseline(
