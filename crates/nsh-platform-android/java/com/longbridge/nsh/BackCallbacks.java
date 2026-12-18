@@ -83,7 +83,11 @@ final class BackCallbacks {
             // and then hears the press.
             if (following) mounter.backProgress("end", progress, edge);
             following = false;
+            StackBox popping = stack;
             stack = null;
+            // The app already took the page out during the gesture: the
+            // gesture only ends that pop, it pops nothing more.
+            if (popping != null && popping.backInvoked()) return;
             view.handleBack();
         }
 

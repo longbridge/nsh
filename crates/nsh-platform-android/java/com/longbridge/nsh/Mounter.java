@@ -1773,6 +1773,24 @@ final class Mounter {
     }
 
     /**
+     * Ends the layout and style animations running on {@code view} and the views in it, at their ends: what the core
+     * set them to. A hero flight that kept them hidden drops the moves the core sent meanwhile ({@link HeroFlight}).
+     */
+    void finishMotion(View view) {
+        if (view instanceof Node) {
+            int id = ((Node) view).nodeId();
+            Animator move = layoutAnimators.get(id);
+            if (move != null) move.end();
+            ValueAnimator style = transitions.get(id);
+            if (style != null) style.end();
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = group.getChildCount() - 1; i >= 0; i--) finishMotion(group.getChildAt(i));
+        }
+    }
+
+    /**
      * Stops the transition and keyframe animation of `id`, which is gone: an
      * endless keyframe animation (a pulsing placeholder) would otherwise run
      * on unseen, and the animation handler keep its view and this mounter.
@@ -2751,6 +2769,7 @@ final class Mounter {
                     if (sv instanceof StackBox.ScreenBox && so != null) {
                         ((StackBox.ScreenBox) sv).animation = so.animation;
                         ((StackBox.ScreenBox) sv).hidesBottomBar = so.hidesBottomBar;
+                        ((StackBox.ScreenBox) sv).heroLinks = so.heroLinks;
                     }
                 }
                 stack.reconcile();
@@ -2767,6 +2786,7 @@ final class Mounter {
             boolean canGoBack = index > 0;
             // The up arrow is named after the screen it leads back to.
             ScreenOptions below = canGoBack ? screenOptions.get(((StackBox) stack).screens.get(index - 1)) : null;
+            ((StackBox.ScreenBox) v).heroLinks = o.heroLinks;
             ((StackBox.ScreenBox) v).configure(this, o.title, o.shown, o.transparent, o.backgroundOnScroll,
                     o.tint, o.background, o.titleColor, o.backVisible, o.gesture, o.preventBack, o.animation,
                     o.left, o.right, o.titleView, o.headerHeight, o.centerTitle, o.hidesBottomBar, canGoBack,
@@ -4885,6 +4905,16 @@ final class Mounter {
         long handle = handle();
         if (handle == 0) return;
         Native.event(handle, id, kind, text, count, x, y);
+    }
+
+    /**
+     * The stack popped page {@code id} itself and moved its heroes back into their sources ({@link HeroFlight}): the
+     * core moves none of them again when the app takes the page out. Sent before the page's {@code DISMISS}.
+     */
+    void heroesReturned(int id) {
+        long handle = handle();
+        if (handle == 0) return;
+        Native.heroesReturned(handle, id);
     }
 
     void zoom(int id, float scale) {

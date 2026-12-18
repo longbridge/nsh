@@ -133,6 +133,30 @@ final class StackBox extends FrameLayout implements Node {
         if (!pushing && oldTop != null && leaving.contains(oldTop)) oldTop.bringToFront();
         shown.clear();
         shown.addAll(desired);
+        if (backProgress >= 0) {
+            if (oldTop == gestureUpper && newTop == gestureLower && leaving.contains(oldTop)) {
+                // The app took out the page the user is dragging back: the
+                // gesture goes on following the finger and ends this pop,
+                // whether the finger lets go or gives up ({@link #backCancelled}).
+                orphaned = leaving;
+                syncBottomBar(true);
+                return;
+            }
+            if (oldTop == gestureUpper && newTop == gestureUpper && desired.size() > 1
+                    && desired.get(desired.size() - 2) == gestureLower) {
+                // Only pages under the two the gesture moves changed: it goes on.
+                for (ScreenBox s : leaving) {
+                    s.setLayerType(LAYER_TYPE_NONE, null);
+                    removeView(s);
+                }
+                syncBottomBar(false);
+                return;
+            }
+            // Any other change ends the gesture's preview where it is. When
+            // the dragged page went with it, letting go pops nothing more.
+            dragGone = leaving.contains(gestureUpper);
+            abandonGesture();
+        }
         if (transition != null) transition.cancel();
         if (oldTop == newTop || oldTop == null || newTop == null) {
             settle(leaving);
@@ -327,6 +351,7 @@ final class StackBox extends FrameLayout implements Node {
                 if (!cancelled) settle(leaving);
                 // Ended, or cut short by the next change: its motion is over.
                 tell(upper, Native.TRANSITION_END, !push);
+                if (!push) flightEnded(upper);
             }
         });
         place(lower, upper, push ? 1 : progress, w, fade);
@@ -341,6 +366,9 @@ final class StackBox extends FrameLayout implements Node {
      * shadow the screens draw again, frame after frame.
      */
     private void place(View lower, View upper, float t, float w, boolean fade) {
+        placed = t;
+        // The heroes move with the value that moves the pages, in the same frame.
+        if (flight != null && flight.page == upper) flight.progress(t);
         if (fade) {
             upper.setTranslationX(0);
             lower.setTranslationX(0);
@@ -389,6 +417,20 @@ final class StackBox extends FrameLayout implements Node {
     /** The scrim and edge shadow's strength now (0: none), for tests. */
     float depthAmount() {
         return depthUpper == null ? 0 : 1 - Math.max(0, Math.min(1, depthT));
+    }
+
+    /** The heroes of a page the stack pops itself fly over both pages ({@link HeroFlight}). */
+    @Override
+    protected void dispatchDraw(Canvas canvas) {
+        // Laid out for this frame: the page below the pop shows its views where they are.
+        if (flight != null) flight.resolve();
+        super.dispatchDraw(canvas);
+        if (flight != null) flight.draw(canvas);
+    }
+
+    /** The heroes flying now (tests): null when none. */
+    HeroFlight flight() {
+        return flight;
     }
 
     @Override
@@ -511,76 +553,178 @@ final class StackBox extends FrameLayout implements Node {
         if (!top.preventBack) pop();
     }
 
+    /** The finger's progress in the back gesture under way, or -1 when none is. */
     private float backProgress = -1;
+    /** The pages of the back gesture under way: the one it drags away and the one it uncovers. */
+    private ScreenBox gestureUpper, gestureLower;
+    /** The app took the gesture's page out while it ran ({@link #reconcile}): the screens it leaves. */
+    private List<ScreenBox> orphaned;
+    /** The app took the dragged page out along with others: the gesture's end pops nothing ({@link #backInvoked}). */
+    private boolean dragGone;
+    /** The pages going back into place after the user gave up a back gesture. */
+    private Animator backCancel;
+    /** Where the pages were last placed ({@link #place}'s `t`): how far a pop that goes on from there already is. */
+    private float placed;
+    /** The heroes flying with the page being popped, if any. */
+    private HeroFlight flight;
 
-    /** Predictive back: the gesture started. */
+    /**
+     * Predictive back: the gesture started. A page that fades (`fade`, `shared`) fades with the finger, the
+     * others slide part of the way; the heroes of a `shared` page start back into their sources.
+     */
     void backStarted() {
+        dragGone = false;
+        if (backCancel != null) backCancel.end();
         if (!canSwipe() || transition != null || navTransition != null || navPending != null) return;
         backProgress = 0;
-        ScreenBox lower = shown.get(shown.size() - 2);
+        ScreenBox lower = shown.get(shown.size() - 2), upper = top();
+        gestureUpper = upper;
+        gestureLower = lower;
         lower.setVisibility(VISIBLE);
         lower.setAlpha(1);
         // As in `animate`: the screens follow the finger as layers.
         slideLayer(lower);
-        slideLayer(top());
-        place(lower, top(), 0, getWidth(), false);
-        tell(top(), Native.TRANSITION_START, true);
+        slideLayer(upper);
+        startFlight(upper, lower);
+        place(lower, upper, 0, getWidth(), upper.animation == 1);
+        tell(upper, Native.TRANSITION_START, true);
     }
 
     /** Predictive back: the finger moved (`progress` 0..1). */
     void backProgressed(float progress) {
         if (backProgress < 0) return;
         backProgress = progress;
-        // Follow the finger part of the way, like the system animation.
-        place(shown.get(shown.size() - 2), top(), progress * 0.4f, getWidth(), false);
+        // A fade follows the finger all the way; a slide part of the way, like the system animation.
+        boolean fade = gestureUpper.animation == 1;
+        place(gestureLower, gestureUpper, fade ? progress : progress * 0.4f, getWidth(), fade);
     }
 
     /** Predictive back: the gesture was abandoned. */
     void backCancelled() {
+        dragGone = false;
         if (backProgress < 0) return;
         backProgress = -1;
+        ScreenBox lower = gestureLower, upper = gestureUpper;
+        gestureUpper = gestureLower = null;
+        boolean fade = upper.animation == 1;
+        if (orphaned != null) {
+            // The app already took the page out: it goes on leaving, from
+            // where the finger left it, and its heroes with it.
+            List<ScreenBox> leaving = orphaned;
+            orphaned = null;
+            animate(lower, upper, false, fade, placed, leaving, true);
+            return;
+        }
         List<ScreenBox> none = new ArrayList<>();
-        ScreenBox lower = shown.get(shown.size() - 2), upper = top();
-        android.animation.ValueAnimator a = android.animation.ValueAnimator.ofFloat(upper.getTranslationX() / Math.max(1, getWidth()), 0);
+        android.animation.ValueAnimator a = android.animation.ValueAnimator.ofFloat(placed, 0);
         a.setDuration(200);
-        a.addUpdateListener(x -> place(lower, upper, (float) x.getAnimatedValue(), getWidth(), false));
+        a.addUpdateListener(x -> place(lower, upper, (float) x.getAnimatedValue(), getWidth(), fade));
         a.addListener(new AnimatorListenerAdapter() {
             @Override
             public void onAnimationEnd(Animator animation) {
+                if (backCancel == animation) backCancel = null;
+                flightEnded(upper);
                 settle(none);
             }
         });
+        backCancel = a;
         a.start();
         tell(upper, Native.GESTURE_CANCEL, true);
     }
 
+    /**
+     * Predictive back: the finger let go to go back. When the app already took the gesture's page out, this ends
+     * that pop, or nothing when the app's change went further (true); otherwise the press goes on as the back
+     * button's.
+     */
+    boolean backInvoked() {
+        if (dragGone) {
+            dragGone = false;
+            return true;
+        }
+        if (backProgress < 0 || orphaned == null) return false;
+        backProgress = -1;
+        ScreenBox lower = gestureLower, upper = gestureUpper;
+        gestureUpper = gestureLower = null;
+        List<ScreenBox> leaving = orphaned;
+        orphaned = null;
+        animate(lower, upper, false, upper.animation == 1, placed, leaving, true);
+        return true;
+    }
+
+    /** A change of the app's stack during a back gesture: the preview stops where it is and the gesture is over. */
+    private void abandonGesture() {
+        ScreenBox upper = gestureUpper;
+        backProgress = -1;
+        gestureUpper = gestureLower = null;
+        orphaned = null;
+        if (upper != null) flightEnded(upper);
+    }
+
+    /** Starts the flight of `upper`'s heroes into `lower`, ending one still running first. */
+    private void startFlight(ScreenBox upper, ScreenBox lower) {
+        if (flight != null) flightEnded(flight.page);
+        // Render nodes are public from Android 10: before, the core moves the sources once the app takes the page out.
+        flight = android.os.Build.VERSION.SDK_INT >= 29 ? HeroFlight.start(this, upper, lower) : null;
+    }
+
+    /**
+     * The flight of `page`'s heroes is over (landed, back on the page, or cut short): the real views show again. A
+     * pop the stack made itself then tells the core the heroes are back, and the page that it was dismissed, in
+     * that order. A page the app took out during the flight moved its sources from the heroes meanwhile: those moves
+     * end at once.
+     */
+    private void flightEnded(ScreenBox page) {
+        HeroFlight f = flight;
+        if (f == null || f.page != page) return;
+        flight = null;
+        f.end(!f.returning && !popped.contains(page.id) && !screens.contains(page.id));
+        if (f.returning) {
+            mounter.heroesReturned(page.id);
+            mounter.event(page.id, Native.DISMISS);
+        }
+    }
+
     /** The back button (or a completed back gesture): pops the top screen. */
     void pop() {
+        if (backCancel != null) backCancel.end();
         if (!canPop()) return;
         // A change through a shader still running ends first.
         finishNav();
         ScreenBox upper = top();
         ScreenBox lower = shown.get(shown.size() - 2);
         mounter.hideKeyboardIn(upper);
-        boolean gesture = backProgress >= 0;
-        float progress = gesture ? upper.getTranslationX() / Math.max(1, getWidth()) : 0;
+        boolean gesture = backProgress >= 0 && upper == gestureUpper;
+        // From where the gesture left the pages: a fade's alpha, a slide's offset.
+        float progress = gesture ? placed : 0;
         backProgress = -1;
+        gestureUpper = gestureLower = null;
+        orphaned = null;
         shown.remove(shown.size() - 1);
         popped.add(upper.id);
         List<ScreenBox> leaving = new ArrayList<>();
         leaving.add(upper);
-        if (progress == 0 && shaderAnimate(lower, upper, false, leaving, gesture)) {
+        // The back button and the toolbar's arrow fly the heroes too.
+        if (!gesture) startFlight(upper, lower);
+        else if (flight != null && flight.page != upper) flightEnded(flight.page);
+        HeroFlight heroes = flight;
+        if (heroes != null) heroes.returning = true;
+        if (heroes == null && progress == 0 && shaderAnimate(lower, upper, false, leaving, gesture)) {
             syncBottomBar(true);
         } else if (upper.animation == 2) {
             settle(leaving);
             if (gesture) tell(upper, Native.TRANSITION_END, true);
             else tellAtOnce(upper, true);
+            flightEnded(upper);
             syncBottomBar(false);
         } else {
             animate(lower, upper, false, upper.animation == 1, progress, leaving, gesture);
             syncBottomBar(true);
         }
-        mounter.event(upper.id, Native.DISMISS);
+        // With heroes in flight the page is dismissed when they land
+        // (`flightEnded`): it stays for the app until then, so the app
+        // taking it out cannot pull the views the flight draws.
+        if (heroes == null) mounter.event(upper.id, Native.DISMISS);
     }
 
     // --- Screens --------------------------------------------------------------
@@ -593,6 +737,8 @@ final class StackBox extends FrameLayout implements Node {
         final Toolbar toolbar;
         int animation;
         boolean hidesBottomBar;
+        /** `ScreenOptions.heroLinks`: the heroes a pop of this page flies back ({@link HeroFlight}). */
+        int[] heroLinks = Mounter.NO_HERO_LINKS;
         boolean gestureEnabled = true;
         /** `popOnBack` false: the back buttons only send `onBackPress`. */
         boolean preventBack;
