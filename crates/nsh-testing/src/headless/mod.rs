@@ -4462,6 +4462,101 @@ mod tests {
         }
     }
 
+    /// Two titled pages in a stack, the second over the first with a
+    /// button at the bar's end, and a page with a title item and one with
+    /// its header hidden.
+    #[component]
+    fn TitledPages() -> impl IntoElement {
+        let page = signal("message");
+        nsh_core::element::stack()
+            .flex_1()
+            .child(
+                nsh_core::element::screen()
+                    .title("Inbox")
+                    .child(text("inbox list")),
+            )
+            .child(dynamic(move || match page.get() {
+                "message" => nsh_core::element::screen()
+                    .title("Message")
+                    .header_right(
+                        view()
+                            .test_id("reply")
+                            .size(px(44.0))
+                            .on_press(move || page.set("titled")),
+                    )
+                    .child(text("message body"))
+                    .into_element(),
+                "titled" => nsh_core::element::screen()
+                    .title("Thread")
+                    .header_title(text("Thread item"))
+                    .child(
+                        view()
+                            .test_id("hide")
+                            .size(px(44.0))
+                            .on_press(move || page.set("bare")),
+                    )
+                    .into_element(),
+                _ => nsh_core::element::screen()
+                    .title("Bare")
+                    .header_visible(false)
+                    .child(text("bare body"))
+                    .into_element(),
+            }))
+    }
+
+    /// iOS's and Android's bars show a page's `title` themselves: headless
+    /// runs show it in the bar's row, a header on iOS (as its navigation
+    /// bar marks it) and plain text on Android, unless a title item stands
+    /// in for it or the header is hidden. Desktops show the page's own
+    /// header only.
+    #[test]
+    fn a_system_bar_shows_the_page_title() {
+        for os in [Os::Ios, Os::Android] {
+            let mut config = EngineConfig::new(Root::of::<TitledPages>());
+            config.viewport = Size::new(px(390.0), px(800.0));
+            config.environment.os = os;
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            let screen = app.screen();
+            assert!(screen.shows("Message"), "{os:?}: {:?}", screen.texts());
+            assert!(!screen.shows("Inbox"), "{os:?}: {:?}", screen.texts());
+            assert_eq!(
+                screen.count("role:header[Message]").unwrap(),
+                usize::from(os == Os::Ios),
+                "{os:?}"
+            );
+            // In the bar's row, before the button at its end.
+            let title = screen.layout("text:Message").unwrap().expect("the title");
+            let reply = screen.layout("id:reply").unwrap().expect("the button");
+            assert_eq!(title.bounds.size.height, px(44.0), "{os:?}: {title:?}");
+            assert_eq!(title.bounds.origin.y, px(0.0), "{os:?}: {title:?}");
+            assert!(
+                title.bounds.origin.x + title.bounds.size.width <= reply.bounds.origin.x,
+                "{os:?}: {title:?} {reply:?}"
+            );
+            // A title item stands in for the bar's title.
+            app.press("id:reply").unwrap();
+            app.wait_for("Thread item").unwrap();
+            assert!(!app.shows("Thread"), "{os:?}: {:?}", app.screen().texts());
+            // A hidden header shows no title.
+            app.press("id:hide").unwrap();
+            app.wait_for("bare body").unwrap();
+            assert!(!app.shows("Bare"), "{os:?}: {:?}", app.screen().texts());
+            // Back on the first page, its title is in the bar.
+            app.back().unwrap();
+            app.wait_for("inbox list").unwrap();
+            assert!(app.shows("Inbox"), "{os:?}: {:?}", app.screen().texts());
+        }
+        let mut config = EngineConfig::new(crate::windowed_root::<TitledPages>());
+        config.viewport = Size::new(px(390.0), px(800.0));
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        assert!(app.shows("message body"), "{:?}", app.screen().texts());
+        assert!(!app.shows("Message"), "{:?}", app.screen().texts());
+    }
+
     /// A press whose task finishes a turn later, with no time passing.
     #[component]
     fn Deferred() -> impl IntoElement {

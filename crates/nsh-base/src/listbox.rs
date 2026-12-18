@@ -8,20 +8,20 @@
 //! So the unstyled state machine is here:
 //!
 //! - **The model** (pure, tested on its own): the rows the items show for
-//!   a query ([`Shown`]: a case-insensitive substring of the titles, in
-//!   their order; adjacent items of one `group` form a section under a
-//!   header, and a section with no match goes), the moves of the highlight
-//!   between the enabled items ([`Shown::step`]: around the ends, by a
-//!   page, to the first or the last), typeahead ([`Typeahead`],
-//!   [`Shown::find_typed`]: the next enabled item whose title starts with
-//!   what was typed in the last second) and where the highlight goes when
-//!   the items change ([`Shown::follow`]).
-//! - **Its cost**: what every query needs of the items (their titles in
-//!   lower case, their sections, their rows' keys hashed) is made once per
-//!   change of the items ([`Index`]); a query that holds the last one (a
-//!   character typed) searches only its matches; a row's item and the
-//!   highlight's moves are looked up by bisection; a move of the highlight
-//!   notifies the two rows it leaves and reaches
+//!   a query ([`Shown`]: a case-insensitive substring of the titles or
+//!   keywords, in their order; adjacent items of one `group` form a
+//!   section under a header, and a section with no match goes), the moves
+//!   of the highlight between the enabled items ([`Shown::step`]: around
+//!   the ends, by a page, to the first or the last), typeahead
+//!   ([`Typeahead`], [`Shown::find_typed`]: the next enabled item whose
+//!   title starts with what was typed in the last second) and where the
+//!   highlight goes when the items change ([`Shown::follow`]).
+//! - **Its cost**: what every query needs of the items (their titles and
+//!   keywords in lower case, their sections, their rows' keys hashed) is
+//!   made once per change of the items ([`Index`]); a query that holds the
+//!   last one (a character typed) searches only its matches; a row's item
+//!   and the highlight's moves are looked up by bisection; a move of the
+//!   highlight notifies the two rows it leaves and reaches
 //!   ([`Listbox::is_highlighted`]).
 //! - **[`Listbox`]**: that state in signals, the keys bound while the list
 //!   is open ([`Listbox::bind_keys`]), revealing the highlighted row once
@@ -106,7 +106,9 @@ pub(crate) enum Row {
 /// hashes no key.
 #[derive(Debug)]
 struct Index {
-    /// The titles in lower case, as queries and typeahead match them.
+    /// Each item's title, then each of its keywords on a line of its own,
+    /// in lower case: what queries match (a query is one line, so it never
+    /// spans two of them) and typeahead (which starts on the title).
     folded: Box<[Box<str>]>,
     /// The first item of each item's section (adjacent items of one
     /// `group`).
@@ -128,11 +130,19 @@ impl Index {
                 start
             })
             .collect();
+        let folded = items
+            .iter()
+            .map(|item| {
+                let mut text = item.title.to_lowercase();
+                for keyword in &item.keywords {
+                    text.push('\n');
+                    text.push_str(&keyword.to_lowercase());
+                }
+                text.into_boxed_str()
+            })
+            .collect();
         Self {
-            folded: items
-                .iter()
-                .map(|i| i.title.to_lowercase().into())
-                .collect(),
+            folded,
             section,
             keys: items.iter().map(|i| hash(&(1u8, &i.value))).collect(),
         }
@@ -156,7 +166,7 @@ fn hash(value: &impl Hash) -> u64 {
     h.finish()
 }
 
-/// The items whose folded title holds `query` (folded; every item for an
+/// The items whose folded text holds `query` (folded; every item for an
 /// empty one), in their order: among `among` when given (the matches of a
 /// query this one holds, which hold all of its matches).
 fn matching(index: &Index, query: &str, among: Option<&[u32]>) -> Vec<u32> {
@@ -179,10 +189,11 @@ struct Narrow {
 /// look up in them.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Shown {
-    /// The rows: the items whose title holds the query, ignoring case
-    /// (every item for an empty one), in their order; a header before the
-    /// first shown item of each section (adjacent items of the same
-    /// `group`), none for a section with no item shown or no group.
+    /// The rows: the items whose title or a keyword holds the query,
+    /// ignoring case (every item for an empty one), in their order; a
+    /// header before the first shown item of each section (adjacent items
+    /// of the same `group`), none for a section with no item shown or no
+    /// group.
     pub(crate) rows: Vec<Row>,
     /// The items shown, `(row, item)`, in order (both increase).
     items: Vec<(u32, u32)>,
@@ -1182,6 +1193,8 @@ pub(crate) struct Hooks {
     /// The desktops: it closed and starts to go; where the keyboard focus
     /// goes from the popup it is given ([`Presence::back`]).
     pub(crate) back: Rc<dyn Fn(ElementRef)>,
+    /// As a popup: the popup was placed (`Overlay::on_position`).
+    pub(crate) position: Rc<dyn Fn(&OverlayPosition)>,
 }
 
 /// The list while it is open, in its component's dropdown
@@ -1209,6 +1222,7 @@ pub(crate) fn present(
             })
         },
         back: hooks.back.clone(),
+        position: Some(hooks.position.clone()),
     };
     popup::dropdown(
         anchor,
@@ -1669,6 +1683,59 @@ mod tests {
         );
         assert_eq!(rows(&items, "rice"), [Row::Item(5)]);
         assert!(rows(&items, "zucchini").is_empty());
+    }
+
+    #[test]
+    fn a_query_matches_keywords_as_well_as_titles_and_never_spans_them() {
+        let items = vec![
+            item("apple", "Apple")
+                .group("Fruits")
+                .keywords(["orchard", "Honeycrisp"]),
+            item("carrot", "Carrot")
+                .group("Vegetables")
+                .keywords(["root", "orange"]),
+            item("rice", "Rice").keywords(["grain"]),
+        ];
+        // Case-insensitive match against keywords; empty sections go.
+        assert_eq!(
+            rows(&items, "ROOT"),
+            [header("Vegetables", 1), Row::Item(1)]
+        );
+        assert_eq!(rows(&items, "honey"), [header("Fruits", 0), Row::Item(0)]);
+        // Matches across both title ("Carrot") and keywords ("orchard") keep
+        // item order.
+        assert_eq!(
+            rows(&items, "ar"),
+            [
+                header("Fruits", 0),
+                Row::Item(0),
+                header("Vegetables", 1),
+                Row::Item(1),
+            ]
+        );
+        // A query never spans a title and a keyword, or two keywords.
+        assert!(rows(&items, "carrot root").is_empty());
+        assert!(rows(&items, "root orange").is_empty());
+        // Narrowing stays exact when matching keywords.
+        let index = Index::new(&items);
+        let first = matching(&index, "r", None);
+        assert_eq!(
+            matching(&index, "root", Some(&first)),
+            matching(&index, "root", None)
+        );
+        assert_eq!(matching(&index, "root", Some(&first)), [1]);
+    }
+
+    #[test]
+    fn typeahead_starts_on_the_title_and_ignores_keywords() {
+        let items = vec![
+            item("apple", "Apple").keywords(["orchard"]),
+            item("carrot", "Carrot").keywords(["root", "orange"]),
+        ];
+        let (shown, index) = (Shown::of(&items, ""), Index::new(&items));
+        assert_eq!(shown.find_typed(&index.folded, None, "c"), Some(1));
+        assert_eq!(shown.find_typed(&index.folded, None, "ro"), None);
+        assert_eq!(shown.find_typed(&index.folded, None, "or"), None);
     }
 
     #[test]

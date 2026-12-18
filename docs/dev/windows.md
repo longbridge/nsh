@@ -527,6 +527,18 @@ change a pixel, and ask for the cached damage of the slots that changed when the
 `DamageScan` scans otherwise); views without content of their own push no clip, and views out of sight are not drawn,
 under any clipping ancestor.
 
+### Static Canvas backgrounds
+
+Partial frames that intersect the same dense vector drawing repeatedly can reuse a device bitmap
+(`canvas/raster.rs`). After three partial draws at the same pixel size and DPI, a list of at least
+1,024 operations qualifies if it starts with a solid or linear-gradient fill covering the canvas
+opaquely and has no animated slots, text, images, clears or composite operations. Only integer
+pixel translations at the original scale use the bitmap. Full frames, snapshots, other transforms
+and allocation failures use the command list.
+
+A new recording (including a device change) discards the bitmap. The BGRA8 pixel budget is 16 MiB
+per canvas and 32 MiB per UI thread. A canvas exceeding either limit keeps replaying its vectors.
+
 ### Motion-scoped subtree cache
 
 While a qualifying subtree undergoes a pure 2D translation — a style `transform` transition touching only `TranslateX` /

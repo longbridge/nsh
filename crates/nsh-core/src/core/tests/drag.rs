@@ -796,3 +796,74 @@ fn per_frame_cost_of_a_drag_on_a_dense_page() {
         .offset;
     assert!(offset.1 > 0.0, "it scrolled: {offset:?}");
 }
+
+/// A list row dragged with no preview and scrolled out of the window
+/// keeps its cell (as the focus does): `dragging` stays on the row being
+/// dragged, not on the row another cell would show (#6704).
+#[test]
+fn a_list_row_dragged_out_of_the_window_keeps_its_cell() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::List,
+            },
+            style_op(2, &[("height", StyleValue::Number(400.0))]),
+            Op::SetProp {
+                id: 2,
+                prop: Prop::EstimatedItemSize(px(40.0)),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Count(1000),
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    let (mut next_id, mut cells) = (100, Vec::new());
+    render_binds(&mut c, &mut next_id, &mut cells, 40.0);
+    c.commit();
+    let source = cell_showing(&c, 2, 3);
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: source,
+            prop: Prop::DragValue(Some(DragValue::new(3u32))),
+        }],
+    );
+    c.commit();
+    let at = |phase, y| touch(phase, PointerType::Mouse, 10.0, y, &[source, 2, ROOT_ID]);
+    c.component_event(ROOT_ID, EventKind::Touch, &at(TouchPhase::Start, 130.0));
+    c.component_event(ROOT_ID, EventKind::Touch, &at(TouchPhase::Move, 30.0));
+    c.commit();
+    assert_eq!(data(&c, source), ["dragging"]);
+
+    // Scrolled far down: every other cell is bound to another row.
+    c.set_scroll_offset(2, point(px(0.0), px(20_000.0)), u32::MAX);
+    c.commit();
+    render_binds(&mut c, &mut next_id, &mut cells, 40.0);
+    c.commit();
+    assert_eq!(cell_showing(&c, 2, 3), source, "the source's cell is kept");
+    for &cell in &cells {
+        if cell != source {
+            assert!(
+                data(&c, cell).is_empty(),
+                "cell {cell}: {:?}",
+                data(&c, cell)
+            );
+        }
+    }
+    assert_eq!(data(&c, source), ["dragging"]);
+
+    // Once the drag ends, its cell is free to show another row.
+    c.component_event(ROOT_ID, EventKind::Touch, &at(TouchPhase::End, 30.0));
+    c.commit();
+    assert!(data(&c, source).is_empty());
+}

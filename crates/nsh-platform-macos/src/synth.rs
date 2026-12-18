@@ -289,6 +289,18 @@ pub(crate) fn modifier(name: &str) -> Option<NSEventModifierFlags> {
     })
 }
 
+/// The AppKit function character and the same virtual key code the
+/// shortcut matcher reads from a physical keyboard.
+fn function_key(name: &str) -> Option<(char, u16)> {
+    // The test agent names Insert after the Help key on Apple keyboards.
+    if name == "Help" {
+        return Some(('\u{f746}', 114));
+    }
+    let n = name.strip_prefix('F')?.parse::<u8>().ok()?;
+    let code = crate::keymap::function_key_code(n)?;
+    Some((char::from_u32(0xf703 + u32::from(n))?, code))
+}
+
 pub(crate) fn key(surface: &Rc<Surface>, window: &NSWindow, name: &str) {
     let mut flags = NSEventModifierFlags::empty();
     let mut name = name;
@@ -316,18 +328,12 @@ pub(crate) fn key(surface: &Rc<Surface>, window: &NSWindow, name: &str) {
         "Home" => ("\u{f729}".into(), 115),
         "End" => ("\u{f72b}".into(), 119),
         "Delete" => ("\u{f728}".into(), 117),
-        // F1 to F12 (`F5`).
-        f if f.len() > 1
-            && f.starts_with('F')
-            && let Some(n) = f[1..].parse::<u16>().ok().filter(|n| (1..=12).contains(n)) =>
-        {
-            const CODES: [u16; 12] = [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111];
+        f if let Some((c, code)) = function_key(f) => {
             // With the Function flag, as a keyboard's function keys have it:
             // without it AppKit does not match one to a menu item's key
             // equivalent.
             flags |= NSEventModifierFlags::Function;
-            let c = char::from_u32(0xf703 + u32::from(n)).unwrap_or('\0');
-            (c.to_string(), CODES[usize::from(n - 1)])
+            (c.to_string(), code)
         }
         // Shift types the shifted character, which menus' key
         // equivalents match (`cmd+shift+z` is Redo's `Z`). A character's
@@ -634,7 +640,7 @@ fn composited(window: &NSWindow) -> Result<Vec<u8>, String> {
 /// `window`, its sheets and its visible child windows (popups: overlays,
 /// menus, tooltips, select lists), frontmost first (the order the window
 /// server composites them in).
-fn front_to_back(window: &NSWindow, windows: &mut Vec<Retained<NSWindow>>) {
+pub(crate) fn front_to_back(window: &NSWindow, windows: &mut Vec<Retained<NSWindow>>) {
     if let Some(sheet) = window.attachedSheet() {
         front_to_back(&sheet, windows);
     }
@@ -919,6 +925,21 @@ pub(crate) fn order_by_z(layer: &objc2_quartz_core::CALayer) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn insert_sends_the_help_function_key() {
+        assert_eq!(function_key("Help"), Some(('\u{f746}', 114)));
+    }
+
+    #[test]
+    fn function_keys_use_the_keyboard_codes_through_f20() {
+        assert_eq!(function_key("F1"), Some(('\u{f704}', 122)));
+        assert_eq!(function_key("F12"), Some(('\u{f70f}', 111)));
+        assert_eq!(function_key("F13"), Some(('\u{f710}', 105)));
+        assert_eq!(function_key("F20"), Some(('\u{f717}', 90)));
+        assert_eq!(function_key("F21"), None);
+        assert_eq!(function_key("F"), None);
+    }
 
     /// A left press at `(x, y)` (window points) stamped `at`.
     fn press(x: f64, y: f64, at: f64) -> Retained<NSEvent> {

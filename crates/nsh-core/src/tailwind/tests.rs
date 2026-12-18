@@ -2111,6 +2111,120 @@ fn negative_arbitrary_tracking() {
 }
 
 #[test]
+fn pointer_events() {
+    use crate::props::PointerEvents as P;
+    let resolve = |classes: &str, env: ClassEnvironment, states: u16| {
+        styled_with(classes, env, (390.0, 844.0), states)
+            .1
+            .pointer_events
+    };
+    let default_env = ClassEnvironment::default();
+    assert_eq!(
+        resolve("pointer-events-none", default_env, 0),
+        Some(P::None)
+    );
+    assert_eq!(
+        resolve("pointer-events-auto", default_env, 0),
+        Some(P::Auto)
+    );
+    assert_eq!(
+        resolve("pointer-events-box-none", default_env, 0),
+        Some(P::BoxNone)
+    );
+    // Later class wins.
+    assert_eq!(
+        resolve(
+            "pointer-events-none pointer-events-box-none",
+            default_env,
+            0
+        ),
+        Some(P::BoxNone)
+    );
+    assert_eq!(
+        resolve(
+            "pointer-events-box-none pointer-events-auto",
+            default_env,
+            0
+        ),
+        Some(P::Auto)
+    );
+    // Variants apply conditionally.
+    assert_eq!(
+        resolve("hover:pointer-events-box-none", default_env, 0),
+        None
+    );
+    assert_eq!(
+        resolve("hover:pointer-events-box-none", default_env, state::HOVERED),
+        Some(P::BoxNone)
+    );
+    let dark_env = ClassEnvironment {
+        dark: true,
+        ..default_env
+    };
+    assert_eq!(
+        resolve("dark:pointer-events-box-none", default_env, 0),
+        None
+    );
+    assert_eq!(
+        resolve("dark:pointer-events-box-none", dark_env, 0),
+        Some(P::BoxNone)
+    );
+    // Inline style wins over plain classes; `!` wins over inline style.
+    let theme = themed();
+    let apply_inline = |classes: &str, inline: P| {
+        let list = parse(&theme, classes);
+        assert!(
+            list.unknown().is_empty(),
+            "unknown classes: {:?}",
+            list.unknown()
+        );
+        let mut style = Style::default();
+        let mut props = ClassProps::default();
+        let group = |_: &str| 0;
+        let context = Context {
+            env: default_env,
+            window: crate::geometry::size_pt(390.0, 844.0),
+            rtl: false,
+            states: 0,
+            position: 0,
+            group: &group,
+        };
+        list.apply(&context, &theme, &mut style, &mut props, |s| {
+            let _ = s.apply_value(
+                crate::style::StyleKey::PointerEvents,
+                &crate::style::PropertyValue::PointerEvents(Some(inline)),
+            );
+        });
+        style.node_props(&mut props);
+        props.pointer_events
+    };
+    assert_eq!(
+        apply_inline("pointer-events-box-none", P::None),
+        Some(P::None)
+    );
+    assert_eq!(
+        apply_inline("!pointer-events-box-none", P::Auto),
+        Some(P::BoxNone)
+    );
+    assert_eq!(
+        apply_inline("pointer-events-box-none!", P::Auto),
+        Some(P::BoxNone)
+    );
+    // Negated or invalid forms are rejected.
+    for invalid in [
+        "-pointer-events-box-none",
+        "pointer-events-box",
+        "pointer-events-[box-none]",
+    ] {
+        assert_eq!(
+            parse(&theme, invalid).unknown(),
+            [Box::<str>::from(invalid)].as_slice(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
 fn placeholder_and_props() {
     let (style, props) = styled_with(
         "placeholder:text-zinc-400 selection:bg-blue-500 caret-blue-500 line-clamp-2 pointer-events-none object-contain select-none",

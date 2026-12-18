@@ -1437,9 +1437,14 @@ pub(crate) struct StackDelegateIvars {
     /// The end of a change without UIKit's animation, waiting for its
     /// motion (`end_after`): the page, `closing`, and which wait it is.
     pending_end: RefCell<Option<(Retained<UIViewController>, bool, u64)>>,
-    /// Counts the waits, so a wait whose end already went out finds
-    /// another one pending (or none) and leaves it.
+    /// Counts the waits (`pending_end`'s and `coordinated_end`'s), so a
+    /// wait whose end already went out finds another one pending (or none)
+    /// and leaves it.
     ends: Cell<u64>,
+    /// The end of a change with UIKit's animation, until its coordinator's
+    /// completion or `didShow`, whichever comes first, sends it: the page,
+    /// `closing`, and which wait it is (counted with `ends`).
+    coordinated_end: RefCell<Option<(Retained<UIViewController>, bool, u64)>>,
 }
 
 define_class!(
@@ -1464,9 +1469,10 @@ define_class!(
             // the transition starts, with a live `transitionCoordinator` — the
             // place a `UITabBarController` moves its bar from.
             update_bottom_bar(nav, BottomBarUpdate::AlongsideTransition);
-            // A swipe back that the user cancels ends without `didShow`, so the
-            // bar has to be put back where the stack now says it belongs once
-            // the interaction ends (a completed one lands on the same value).
+            // A swipe back that the user cancels may end without `didShow`, so
+            // the bar has to be put back where the stack now says it belongs
+            // once the interaction ends (a completed one lands on the same
+            // value).
             if let Some(coordinator) = nav.transitionCoordinator() {
                 let nav = unsafe {
                     Retained::retain(
@@ -1529,6 +1535,10 @@ define_class!(
             // is over. Reconcile the bar directly against the final stack.
             update_bottom_bar(nav, BottomBarUpdate::Settled);
             *self.ivars().top.borrow_mut() = Some(Weak::new(controller));
+            // UIKit tells `didShow` before the coordinator's completion: the
+            // end goes out first, as the page that left is reported popped
+            // next and the app removes it then.
+            self.end_shown(nav, controller);
             let stack = self.ivars().stack;
             self.with_mounter(|m| m.stack_did_show(stack));
             // UIKit installs its own pop delegate while loading the navigation
@@ -2326,6 +2336,7 @@ impl StackDelegate {
             top: RefCell::new(None),
             pending_end: RefCell::new(None),
             ends: Cell::new(0),
+            coordinated_end: RefCell::new(None),
         });
         // SAFETY: NSObject's designated initializer.
         unsafe { msg_send![super(this), init] }
@@ -2378,29 +2389,86 @@ impl StackDelegate {
         // A change made before the motion of the last one was over: that
         // one ends now, before this one starts.
         self.flush_end();
+        let unsent = self.ivars().coordinated_end.borrow_mut().take();
+        if let Some((page, closing, _)) = unsent {
+            screen_transition_event(&page, EventKind::TransitionEnd, closing);
+        }
         screen_transition_event(&page, EventKind::TransitionStart, closing);
         let Some(coordinator) = coordinator else {
             self.end_after(page, closing, settles_in);
             return;
         };
+        let wait = self.next_wait();
+        *self.ivars().coordinated_end.borrow_mut() = Some((page.clone(), closing, wait));
+        let delegate = Weak::from_retained(&self.retain());
         let ending = page.clone();
         let block = RcBlock::new(
             move |context: NonNull<
                 ProtocolObject<dyn UIViewControllerTransitionCoordinatorContext>,
             >| {
-                // SAFETY: UIKit passes a live context to the completion.
-                let cancelled = unsafe { context.as_ref() }.isCancelled();
-                let kind = if cancelled {
-                    EventKind::GestureCancel
-                } else {
-                    EventKind::TransitionEnd
+                // A stack already gone has no page left to tell.
+                let Some(delegate) = delegate.load() else {
+                    return;
                 };
-                screen_transition_event(&ending, kind, closing);
+                // Still this change's end, unless `didShow` (or the next
+                // change) sent it.
+                let unsent = delegate.take_coordinated_end(wait);
+                // SAFETY: UIKit passes a live context to the completion.
+                if unsafe { context.as_ref() }.isCancelled() {
+                    screen_transition_event(&ending, EventKind::GestureCancel, closing);
+                } else if unsent {
+                    screen_transition_event(&ending, EventKind::TransitionEnd, closing);
+                }
             },
         );
         if !coordinator.animateAlongsideTransition_completion(None, Some(&block)) {
+            self.take_coordinated_end(wait);
             screen_transition_event(&page, EventKind::TransitionEnd, closing);
         }
+    }
+
+    /// `didShow`: the page of a change with UIKit's animation hears its end
+    /// now if the change completed — the page that left is neither
+    /// `controller` nor still in the stack, or the one that came is
+    /// `controller`. A swipe the user lets go shows the page that stays
+    /// again: its coordinator's completion tells the cancel.
+    fn end_shown(&self, nav: &UINavigationController, controller: &UIViewController) {
+        let completed = match self.ivars().coordinated_end.borrow().as_ref() {
+            Some((page, true, _)) => {
+                !std::ptr::eq::<UIViewController>(&**page, controller)
+                    && !nav
+                        .viewControllers()
+                        .iter()
+                        .any(|c| std::ptr::eq::<UIViewController>(&*c, &**page))
+            }
+            Some((page, false, _)) => std::ptr::eq::<UIViewController>(&**page, controller),
+            None => false,
+        };
+        if !completed {
+            return;
+        }
+        let pending = self.ivars().coordinated_end.borrow_mut().take();
+        if let Some((page, closing, _)) = pending {
+            screen_transition_event(&page, EventKind::TransitionEnd, closing);
+        }
+    }
+
+    /// Takes the coordinated end still waiting if it is `wait`'s: whether
+    /// it was.
+    fn take_coordinated_end(&self, wait: u64) -> bool {
+        let mut pending = self.ivars().coordinated_end.borrow_mut();
+        let due = pending.as_ref().is_some_and(|p| p.2 == wait);
+        if due {
+            *pending = None;
+        }
+        due
+    }
+
+    /// The number of the next wait for an end.
+    fn next_wait(&self) -> u64 {
+        let wait = self.ivars().ends.get().wrapping_add(1);
+        self.ivars().ends.set(wait);
+        wait
     }
 
     /// Tells `page` that its transition ended, `seconds` from now (at once
@@ -2411,8 +2479,7 @@ impl StackDelegate {
             screen_transition_event(&page, EventKind::TransitionEnd, closing);
             return;
         }
-        let wait = self.ivars().ends.get().wrapping_add(1);
-        self.ivars().ends.set(wait);
+        let wait = self.next_wait();
         *self.ivars().pending_end.borrow_mut() = Some((page, closing, wait));
         let mtm = self.mtm();
         let delegate = MainThreadBound::new(Weak::from_retained(&self.retain()), mtm);
