@@ -114,6 +114,10 @@ public final class HeroFlightRegression extends Instrumentation {
             passed.add("app brings the dragged page back, then takes it out again");
             appGoesBackThenBringsTheDraggedPageBack();
             passed.add("app goes back, then brings the dragged page back");
+            releasedThroughCallbacks();
+            passed.add("a release through the back callback pops one page");
+            appGoesBackDuringTheGesture();
+            passed.add("app goes back during the gesture");
             pageWithoutHeroes();
             passed.add("a page without heroes is dismissed at once");
             twoPopsInARow();
@@ -665,6 +669,91 @@ public final class HeroFlightRegression extends Instrumentation {
             onMain(() -> stacks().remove(host.stack));
         }
         returnedThenDismissed(PAGE);
+    }
+
+    /**
+     * The finger lets go through the back callback: the press goes on as the back button's and pops the dragged page,
+     * once, and the gesture keeps nothing for a later release.
+     */
+    private void releasedThroughCallbacks() throws Exception {
+        routes(DETAIL, LIST, PAGE);
+        settled(PAGE);
+        sent();
+        android.window.OnBackAnimationCallback callback =
+                (android.window.OnBackAnimationCallback) BackCallbacks.create(host.owner, host.mounter);
+        onMain(() -> {
+            stacks().add(host.stack);
+            host.pressed = null;
+        });
+        try {
+            onMain(() -> {
+                callback.onBackStarted(new android.window.BackEvent(0, 500, 0, android.window.BackEvent.EDGE_LEFT));
+                callback.onBackProgressed(new android.window.BackEvent(0, 500, 0.4f, android.window.BackEvent.EDGE_LEFT));
+                require(host.stack.flight() != null, "the gesture moves the page");
+            });
+            await(() -> host.stack.flight() != null && host.stack.flight().flying() > 0);
+            onMain(callback::onBackInvoked);
+            onMain(() -> {
+                require(Boolean.TRUE.equals(host.pressed), "the press was handled (" + host.pressed + ")");
+                require(dragEnded() == null, "the gesture keeps nothing for a later release");
+            });
+            settled(LIST);
+            await(() -> host.stack.flight() == null);
+            onMain(() -> require(host.stack.depth() == 2 && host.stack.popped.contains(PAGE), "one page popped"));
+        } finally {
+            onMain(() -> stacks().remove(host.stack));
+        }
+        returnedThenDismissed(PAGE);
+    }
+
+    /**
+     * The app goes back itself ({@code Command::Back}) while the finger drags the page: its back pops the dragged
+     * page from where the finger left it, and letting go then pops nothing more (before, it popped the page under
+     * it too).
+     */
+    private void appGoesBackDuringTheGesture() throws Exception {
+        routes(DETAIL, LIST, PAGE);
+        settled(PAGE);
+        sent();
+        android.window.OnBackAnimationCallback callback =
+                (android.window.OnBackAnimationCallback) BackCallbacks.create(host.owner, host.mounter);
+        onMain(() -> {
+            stacks().add(host.stack);
+            host.pressed = null;
+        });
+        try {
+            onMain(() -> {
+                callback.onBackStarted(new android.window.BackEvent(0, 500, 0, android.window.BackEvent.EDGE_LEFT));
+                callback.onBackProgressed(new android.window.BackEvent(0, 500, 0.4f, android.window.BackEvent.EDGE_LEFT));
+                require(host.stack.flight() != null, "the gesture moves the page");
+            });
+            await(() -> host.stack.flight() != null && host.stack.flight().flying() > 0);
+            onMain(() -> {
+                host.stack.back();
+                require(host.stack.popped.contains(PAGE), "the app's back pops the dragged page");
+            });
+            settled(LIST);
+            await(() -> host.stack.flight() == null);
+            onMain(callback::onBackInvoked);
+            onMain(() -> {
+                require(host.pressed == null, "letting go pops nothing more (" + host.pressed + ")");
+                require(host.stack.top() == host.screens[LIST] && host.stack.depth() == 2, "only the app's back popped");
+            });
+        } finally {
+            onMain(() -> stacks().remove(host.stack));
+        }
+        returnedThenDismissed(PAGE);
+    }
+
+    /** The page of a gesture the app's change or back ended, kept for the release, or null. */
+    private StackBox.ScreenBox dragEnded() {
+        try {
+            java.lang.reflect.Field field = StackBox.class.getDeclaredField("dragEnded");
+            field.setAccessible(true);
+            return (StackBox.ScreenBox) field.get(host.stack);
+        } catch (ReflectiveOperationException error) {
+            throw new AssertionError(error);
+        }
     }
 
     /** A page without heroes is dismissed as it pops, without a signal. */

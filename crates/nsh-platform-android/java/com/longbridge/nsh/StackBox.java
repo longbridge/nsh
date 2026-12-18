@@ -777,6 +777,9 @@ final class StackBox extends FrameLayout implements Node {
         backProgress = -1;
         gestureUpper = gestureLower = null;
         dropOrphaned(dragged);
+        // The gesture's page goes: the app's back (`Command::Back`) ended the gesture, and letting go then pops
+        // nothing more. A release that comes here itself cancels the gesture right after (`backCancelled`).
+        if (gesture) dragEnded = upper;
         shown.remove(shown.size() - 1);
         popped.add(upper.id);
         List<ScreenBox> leaving = new ArrayList<>();
