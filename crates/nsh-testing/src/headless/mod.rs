@@ -3599,7 +3599,7 @@ impl Headless {
                 .map_or(Points::ZERO, |s| if s.horizontal { s.x } else { s.y })
         };
         let start = at(&self.screen);
-        let target = (start + distance).clamp(Points::ZERO, self.screen.scroll_end(id));
+        let mut target = (start + distance).clamp(Points::ZERO, self.screen.scroll_end(id));
         if (target - start).abs() < px(0.5) {
             return Err(format!(
                 "`{selector}` cannot scroll by {}: it is at {} of {}",
@@ -3613,11 +3613,13 @@ impl Headless {
             EventPayload::Scroll(s.map_or(Point::default(), |s| point(s.x, s.y)))
         };
         self.send(id, EventKind::ScrollDragStart, offset(&self.screen));
-        // The core may shift the offset meanwhile (`ScrollBy`): each frame
-        // moves on from where the view is.
+        // The core or the app may shift the offset meanwhile (`ScrollBy`,
+        // `scrollTo`): as under a finger, the drag's end moves with it.
         let mut frames = ((target - start).abs() / SCROLL_STEP).ceil() as usize * 2 + 10;
+        let mut set = start;
         loop {
             let now = at(&self.screen);
+            target = (target + now - set).clamp(Points::ZERO, self.screen.scroll_end(id));
             if (target - now).abs() < px(0.5) || frames == 0 {
                 break;
             }
@@ -3627,6 +3629,7 @@ impl Headless {
             } else {
                 (now - SCROLL_STEP).max(target)
             };
+            set = next;
             let Some(scroll) = self.screen.scroll_mut(id) else {
                 break;
             };
@@ -5513,6 +5516,44 @@ mod tests {
             error.starts_with("`id:rows` cannot scroll by 10: it is at "),
             "{error}"
         );
+    }
+
+    /// Rows whose app moves the list 1000 points on as it passes 100 and
+    /// 3000, as a chat does when older messages land above.
+    #[component]
+    fn ShiftedRows() -> impl IntoElement {
+        let rows = element_ref();
+        scroll()
+            .test_id("rows")
+            .flex_1()
+            .element_ref(&rows)
+            .on_scroll(move |e: &ScrollEvent| {
+                let y = e.offset.y.0;
+                if (100.0..200.0).contains(&y) || (3000.0..3100.0).contains(&y) {
+                    rows.scroll_to(point(px(0.0), e.offset.y + px(1000.0)), false);
+                }
+            })
+            .children((0..100).map(|i| view().h(px(50.0)).child(text(format!("Row {i}")))))
+    }
+
+    #[test]
+    fn a_drag_keeps_the_offset_the_app_moved_meanwhile() {
+        let mut app =
+            Headless::start(EngineConfig::new(crate::windowed_root::<ShiftedRows>())).unwrap();
+        app.first_render().unwrap();
+        let Pick::One(rows) = app
+            .screen()
+            .scroll_view(&Selector::parse("id:rows").unwrap())
+        else {
+            panic!("one list");
+        };
+        let y = |app: &Headless| app.screen().scroll(rows).unwrap().y;
+        // The drag moves 500 on its own, the app 1000 more.
+        app.scroll("id:rows", px(500.0)).unwrap();
+        assert_eq!(y(&app), px(1500.0));
+        // Not past the end: 2000 on its own and 1000 from the app pass it.
+        app.scroll("id:rows", px(2000.0)).unwrap();
+        assert_eq!(y(&app), app.screen().scroll_end(rows));
     }
 
     /// A card that pans, a button, a pad listening to touches and a list
