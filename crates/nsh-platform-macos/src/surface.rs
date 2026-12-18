@@ -51,8 +51,8 @@ use crossbeam_channel::{Receiver, Sender};
 use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, GlobalQueueIdentifier};
 use nsh_core::{EventKind, EventPayload, MountBatch, MountItem, NodeId, Points, ROOT_ID, Size};
 use nsh_engine::{
-    Chunk, Engine, EngineConfig, EngineControl, EngineThreadLost, Environment, MainThreadTask,
-    MountSink, perf::PerfMonitor,
+    Chunk, Engine, EngineConfig, EngineControl, Environment, MainThreadTask, MountSink,
+    perf::PerfMonitor,
 };
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, sel,
@@ -670,11 +670,12 @@ impl Surface {
         crate::image::install_transport();
         // A standalone app's engine panic has to end the process on the main
         // thread. Quit and Dock reopen both used to run on `nsh-engine`, so a
-        // dead thread left a Dock icon that could not open a window.
+        // dead thread left a Dock icon that could not open a window. An
+        // embedded view does not install the hook, so the host process stays.
         if self.standalone.get() {
-            config.context = config.context.clone().with(EngineThreadLost::new(|| {
+            config.__on_engine_panic(|| {
                 crate::app::engine_thread_lost();
-            }));
+            });
         }
         match Engine::start_with(config, CoreTextEngine::default, sink, setup) {
             Ok(engine) => {
@@ -745,7 +746,7 @@ impl Surface {
         self.engine
             .borrow()
             .as_ref()
-            .is_some_and(|engine| engine.running())
+            .is_some_and(|engine| engine.__reading_input())
     }
 
     /// A handle to the engine's events that stays usable after this surface
