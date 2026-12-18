@@ -649,13 +649,6 @@ as on iOS. Register before `AppView::load`. A registry belongs to one `AppView` 
 
 ## Registering on Windows (Rust)
 
-When a child window or one of its controls receives keyboard focus directly, call
-`ComponentContext::window_focused()` from its focus notification. Make the component's
-view `focusable`. NSH checks which window still owns the keys before recording the
-focus change. It leaves the native selection alone and skips the component's
-`focus` callback for this notification. Keep implementing `focus` for Tab and
-programmatic requests from NSH.
-
 A component that returns a child window from `window()` can implement
 `window_placed(&mut self, at: Option<WindowPlacement>)`. NSH calls it when the placement
 changes. The full `bounds` and the clipped rectangle `visible` are in the parent window's

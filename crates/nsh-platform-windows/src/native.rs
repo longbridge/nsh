@@ -427,45 +427,6 @@ impl ComponentContext {
             .set_component_size(self.id, Size::new(Points(width), Points(height)));
     }
 
-    /// Reports that the component's own window or a descendant took focus.
-    /// May be called from any thread. On the UI thread NSH verifies the
-    /// current foreground focus before updating the focusable view. It
-    /// does not move Win32 focus or call [`NativeComponent::focus`] again.
-    pub fn window_focused(&self) {
-        let (key, id) = (self.surface, self.id);
-        self.ui.invoke(move || {
-            let Some(surface) = Surface::by_key(key) else {
-                return;
-            };
-            let Some(view) = surface.view(id).filter(NshView::attached) else {
-                return;
-            };
-            let Some(child) = component_item(&surface, id).and_then(|item| item.window.get())
-            else {
-                return;
-            };
-            use windows::Win32::UI::WindowsAndMessaging::{GUITHREADINFO, GetGUIThreadInfo};
-            let mut info = GUITHREADINFO {
-                cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
-                ..Default::default()
-            };
-            // SAFETY: a live output buffer and a read-only ancestry check.
-            // Thread zero queries the foreground queue, including a renderer
-            // whose controls live on another UI thread.
-            unsafe {
-                if GetGUIThreadInfo(0, &mut info).is_err()
-                    || info.hwndFocus.is_invalid()
-                    || (info.hwndFocus != child && !IsChild(child, info.hwndFocus).as_bool())
-                {
-                    return;
-                }
-            }
-            let window = crate::app_window::window_of(&surface, &view);
-            let _root = crate::app_window::enter(&surface, window);
-            crate::keyboard::window_focused(&surface, &view);
-        });
-    }
-
     /// Moves NSH's keyboard focus to the stop after the component's view,
     /// as Tab from it would (from any thread): the component's own window
     /// calls it when Tab leaves its last control, as a WinUI island raises
