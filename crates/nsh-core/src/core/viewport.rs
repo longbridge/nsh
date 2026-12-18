@@ -197,6 +197,18 @@ impl<M: TextEngine> Core<M> {
     /// while its estimates settle, or releases the earlier key target.
     pub fn key_scrolled(&mut self, id: NodeId, key_move: crate::scroll::KeyMove) {
         let Ok(key) = self.key(id) else { return };
+        // The user moves the view: what listens to its drag start hears a
+        // key too, as it hears the wheel (a key the platform scrolls reaches
+        // the view under the pointer, whoever has the focus).
+        let node = &self.nodes[key as usize];
+        if node.mounted_events().contains(EventKind::ScrollDragStart) {
+            let offset = node.scroll.as_ref().map_or((0.0, 0.0), |s| s.offset);
+            self.component_event(
+                id,
+                EventKind::ScrollDragStart,
+                &EventPayload::Scroll(crate::geometry::point(Points(offset.0), Points(offset.1))),
+            );
+        }
         let env = &self.components.environment;
         if env.os.is_desktop() && env.platform.is_none() {
             if self.key_edge(key, key_move) {

@@ -219,7 +219,7 @@ events! {
     ViewableItemsChange = "onViewableItemsChange": "The range of visible list items changed (payload: `first`, `last`).",
     BackPress = "onBackPress" as "": "The Android back button was pressed and nothing native handled it (root only).",
     Scroll = "onScroll": "A scroll view moved, coalesced within a scroll phase (payload: `x`, `y`, `contentWidth`, `contentHeight`, `width`, `height`).",
-    ScrollDragStart = "onScrollDragStart": "The user started dragging a scroll view (payload: [`EventPayload::Scroll`]).",
+    ScrollDragStart = "onScrollDragStart": "The user started dragging a scroll view, or scrolled it with a key the platform applies (payload: [`EventPayload::Scroll`]).",
     ScrollDragEnd = "onScrollDragEnd": "The user let go of a scroll view (payload: [`EventPayload::Scroll`]).",
     MomentumStart = "onMomentumStart": "A scroll view started gliding after a fling (payload: [`EventPayload::Scroll`]).",
     MomentumEnd = "onMomentumEnd": "A scroll view stopped gliding (payload: [`EventPayload::Scroll`]).",

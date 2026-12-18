@@ -4975,3 +4975,35 @@ fn scroll_by_and_scroll_to_of_one_commit_keep_their_order() {
     ask(&mut c, by(-20.0));
     assert_eq!(ends_at(&c.commit().unwrap()), 80.0);
 }
+
+/// A batch without a `ScrollBy` goes out in the order it always had: the
+/// scroll of a list in its parent's viewport comes last, so an app's own
+/// `ScrollTo` of the view asked before it does not win over it.
+#[test]
+fn a_batch_without_scroll_by_sends_the_scroll_of_a_list_in_the_viewport_last() {
+    let mut c = core();
+    page(&mut c, 100.0, &[100]);
+    c.commit();
+    c.apply(Op::Command {
+        id: 2,
+        command: Command::ScrollTo {
+            x: px(0.0),
+            y: px(200.0),
+            animated: false,
+        },
+    })
+    .unwrap();
+    c.apply(Op::Command {
+        id: 4,
+        command: Command::ScrollToIndex {
+            index: 15,
+            animated: false,
+            view_position: crate::geometry::Percentage(0.0),
+            view_offset: px(0.0),
+        },
+    })
+    .unwrap();
+    let batch = c.commit().unwrap();
+    // The header and 15 rows of 50 are above the row.
+    assert_eq!(page_scrolls(&batch).last(), Some(&(true, 850.0)));
+}

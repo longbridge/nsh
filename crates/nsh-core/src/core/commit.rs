@@ -507,6 +507,8 @@ impl<M: TextEngine> Core<M> {
         }
         // On laid out views; dropped for views that were never shown.
         let mut kept = Vec::new();
+        // The views a `ScrollBy` of this batch asked something of.
+        let mut by_asked: Vec<Key> = Vec::new();
         for (id, mut command) in std::mem::take(&mut self.commands) {
             // Answered here, with this commit's layout (null for views that
             // are gone or not shown).
@@ -737,6 +739,7 @@ impl<M: TextEngine> Core<M> {
                         let by = if scroll.horizontal { x.0 } else { y.0 };
                         if by != 0.0 {
                             self.ask_outer(key, None, by);
+                            by_asked.push(key);
                         }
                     }
                     continue;
@@ -761,12 +764,14 @@ impl<M: TextEngine> Core<M> {
                 {
                     self.edge_released(key);
                 }
-                // What was asked of the view before this command goes out
-                // before it (an edge asked waits for the end of the commit).
-                if !self.nodes[key as usize]
-                    .scroll
-                    .as_ref()
-                    .is_some_and(|s| s.asked.is_some_and(|a| a.key))
+                // What a `ScrollBy` asked of the view before this command goes
+                // out before it (an edge asked waits for the end of the
+                // commit). A batch without one sends in the order it had.
+                if by_asked.contains(&key)
+                    && !self.nodes[key as usize]
+                        .scroll
+                        .as_ref()
+                        .is_some_and(|s| s.asked.is_some_and(|a| a.key))
                 {
                     self.send_outer_scroll(key);
                 }
