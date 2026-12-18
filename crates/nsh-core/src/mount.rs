@@ -513,15 +513,17 @@ pub struct ScreenConfig {
     pub zoom_source: Option<NodeId>,
     /// The heroes of a page with `animation="shared"` and the views they go
     /// back into when the page is popped, as the core pairs them for a pop
-    /// it makes (in the order they stack, the lowest first). A platform
-    /// that pops the page itself, following the user's back gesture or a
-    /// back button, can move each hero into its source along its own
-    /// transition, and then tells the engine so before the page's
-    /// [`crate::EventKind::Dismiss`] (`EngineControl::heroes_returned`):
-    /// the core does not move them again when the app takes the page out.
-    /// Empty on other pages, with reduced motion, and while no hero has a
-    /// source. Sent again when a key, a scope or the pages under the page
-    /// change; not when views only move.
+    /// it makes (in the order they stack, the lowest first, as the views'
+    /// sizes were when the links were last sent: sizes changing alone do
+    /// not send them again). A platform that pops the page itself, following
+    /// the user's back gesture or a back button, can move each hero into
+    /// its source along its own transition, and then tells the engine so
+    /// before the page's [`crate::EventKind::Dismiss`]
+    /// (`EngineControl::heroes_returned`): the core does not move them
+    /// again when the app takes the page out. Empty on other pages, with
+    /// reduced motion, and while no hero has a source. Sent again when a
+    /// key, a scope, a source's place or the pages under the page change;
+    /// not when views only move.
     pub hero_links: Vec<HeroLink>,
     /// Leading header item view.
     pub left: Option<NodeId>,
@@ -596,8 +598,10 @@ impl Default for ScreenConfig {
 
 /// A hero of a page with `animation="shared"` and the view of its key it
 /// goes back into when the page is popped ([`ScreenConfig::hero_links`]).
-/// A hero inside another listed hero is not listed: it moves with that one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A hero inside another listed hero whose source is inside that one's
+/// source is not listed: it moves with that one. The default links no views
+/// (both ids 0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct HeroLink {
     /// The shared element on the page.
@@ -1221,8 +1225,11 @@ pub enum MountItem {
         /// Content box relative to the view.
         content: Bounds<Points>,
     },
-    /// Configure a screen (sent before the screen is inserted into its
-    /// stack, and on every change).
+    /// Configure a screen: in the batch that inserts it into its stack, and
+    /// in each batch that changes its options. Its place in the batch is not
+    /// fixed (it may come after the screen's `Insert`, at the end of the
+    /// batch): a platform applies the stack's changes once the batch is
+    /// applied, with the options the batch left each screen.
     ScreenConfig {
         /// Screen.
         id: NodeId,

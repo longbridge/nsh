@@ -522,30 +522,262 @@ fn a_mark_for_no_live_hero_page_is_ignored() {
     assert!(c.commit().is_none_or(|b| !flies_back(&b)));
 }
 
-#[test]
-fn a_mark_before_the_app_pops_two_pages_together_moves_nothing() {
-    let mut c = core();
-    hero_scene(&mut c);
-    push_hero(&mut c, ScreenAnimation::Shared);
-    c.heroes_returned(5);
-    // Back to an empty stack: the source goes too.
-    let batch = commit(
-        &mut c,
+/// Pushes hero page 9 over page 5, holding the photo 10 (100×100), keyed
+/// `photo` too.
+fn push_second_hero(c: &mut Core<FakeEngine>) {
+    use StyleValue::Number;
+    let mut ops = vec![
+        Op::Create {
+            id: 9,
+            tag: Tag::Screen,
+        },
+        set(
+            9,
+            Prop::Screen(ScreenProp::Animation(ScreenAnimation::Shared)),
+        ),
+    ];
+    ops.extend(view(
+        10,
+        9,
+        &[("width", Number(100.0)), ("height", Number(100.0))],
+    ));
+    ops.extend([
+        set(10, Prop::SharedElement(Some("photo".into()))),
+        Op::Insert {
+            parent: 2,
+            child: 9,
+            before: None,
+        },
+    ]);
+    commit(c, ops);
+}
+
+/// Pops pages 9 and 5 together, the top one first, keeping the source.
+fn pop_both(c: &mut Core<FakeEngine>) -> MountBatch {
+    commit(
+        c,
         vec![
+            Op::Remove {
+                parent: 2,
+                child: 9,
+            },
             Op::Remove {
                 parent: 2,
                 child: 5,
             },
-            Op::Remove {
-                parent: 2,
-                child: 3,
-            },
+            Op::Release { id: 10 },
+            Op::Release { id: 9 },
             Op::Release { id: 6 },
             Op::Release { id: 5 },
-            Op::Release { id: 4 },
-            Op::Release { id: 3 },
         ],
-    );
-    assert!(!flies_back(&batch));
+    )
+}
+
+#[test]
+fn two_hero_pages_the_platform_popped_move_nothing_back() {
+    let mut c = core();
+    hero_scene(&mut c);
+    push_hero(&mut c, ScreenAnimation::Shared);
+    push_second_hero(&mut c);
+    // One user action took both pages away: the platform marks each.
+    c.heroes_returned(9);
+    c.heroes_returned(5);
+    let batch = pop_both(&mut c);
+    assert!(!flies_back(&batch), "{:?}", batch.items);
     assert!(c.shared.returned.is_empty());
+}
+
+#[test]
+fn a_source_goes_back_into_the_unmarked_hero_it_left_not_a_marked_one() {
+    let mut c = core();
+    hero_scene(&mut c);
+    push_hero(&mut c, ScreenAnimation::Shared);
+    push_second_hero(&mut c);
+    // Only the top page is marked: the page under it moves its source back
+    // from its own photo, never from the top page's (taken out first).
+    c.heroes_returned(9);
+    let batch = pop_both(&mut c);
+    assert_eq!(
+        frames_of(&batch, 4),
+        vec![rect(0.0, 44.0, 200.0, 200.0), rect(10.0, 64.0, 40.0, 40.0)]
+    );
+}
+
+#[test]
+fn two_hero_pages_the_app_pops_move_their_source_back_once() {
+    let mut c = core();
+    hero_scene(&mut c);
+    push_hero(&mut c, ScreenAnimation::Shared);
+    push_second_hero(&mut c);
+    // Both go back into the thumbnail: it comes back once, from the photo
+    // that showed (the top page's).
+    let batch = pop_both(&mut c);
+    assert_eq!(
+        frames_of(&batch, 4),
+        vec![rect(0.0, 44.0, 100.0, 100.0), rect(10.0, 64.0, 40.0, 40.0)]
+    );
+}
+
+#[test]
+fn a_mark_for_a_page_the_app_took_out_is_ignored() {
+    let mut c = core();
+    hero_scene(&mut c);
+    push_hero(&mut c, ScreenAnimation::Shared);
+    // R6: the app took the page out (kept, not released) before the
+    // platform's mark came.
+    commit(
+        &mut c,
+        vec![Op::Remove {
+            parent: 2,
+            child: 5,
+        }],
+    );
+    c.heroes_returned(5);
+    assert!(c.shared.returned.is_empty());
+    // Pushed again and popped by the app: its source comes back.
+    commit(
+        &mut c,
+        vec![Op::Insert {
+            parent: 2,
+            child: 5,
+            before: None,
+        }],
+    );
+    let batch = pop_hero(&mut c);
+    assert!(flies_back(&batch));
+}
+
+#[test]
+fn taking_out_another_view_keeps_the_mark() {
+    use StyleValue::Number;
+    let mut c = core();
+    hero_scene(&mut c);
+    push_hero(&mut c, ScreenAnimation::Shared);
+    commit(
+        &mut c,
+        view(7, 3, &[("width", Number(10.0)), ("height", Number(10.0))]),
+    );
+    c.heroes_returned(5);
+    // A view below is taken out (kept) before the app pops the page.
+    commit(
+        &mut c,
+        vec![Op::Remove {
+            parent: 3,
+            child: 7,
+        }],
+    );
+    let batch = pop_hero(&mut c);
+    assert!(!flies_back(&batch), "{:?}", batch.items);
+}
+
+#[test]
+fn a_source_in_a_dialog_is_not_linked() {
+    use StyleValue::Number;
+    let mut c = core();
+    hero_scene(&mut c);
+    // The only view of the key is in a dialog: another layout root.
+    let mut ops = vec![
+        set(4, Prop::SharedElement(None)),
+        Op::Create {
+            id: 20,
+            tag: Tag::Modal,
+        },
+    ];
+    ops.extend(view(
+        21,
+        20,
+        &[("width", Number(30.0)), ("height", Number(30.0))],
+    ));
+    ops.extend([
+        set(21, Prop::SharedElement(Some("photo".into()))),
+        Op::Insert {
+            parent: 1,
+            child: 20,
+            before: None,
+        },
+    ]);
+    commit(&mut c, ops);
+    let batch = push_hero(&mut c, ScreenAnimation::Shared);
+    assert!(
+        links_sent(&batch, 5).iter().all(Vec::is_empty),
+        "{:?}",
+        links_sent(&batch, 5)
+    );
+}
+
+#[test]
+fn a_source_taken_out_drops_the_link_and_put_back_restores_it() {
+    let mut c = core();
+    hero_scene(&mut c);
+    push_hero(&mut c, ScreenAnimation::Shared);
+    // Kept by the app, out of the window.
+    let batch = commit(
+        &mut c,
+        vec![Op::Remove {
+            parent: 3,
+            child: 4,
+        }],
+    );
+    assert_eq!(links_sent(&batch, 5), vec![vec![]]);
+    let batch = commit(
+        &mut c,
+        vec![Op::Insert {
+            parent: 3,
+            child: 4,
+            before: None,
+        }],
+    );
+    assert_eq!(links_sent(&batch, 5), vec![vec![HeroLink::new(6, 4)]]);
+}
+
+#[test]
+fn a_nested_hero_going_back_outside_the_outer_source_is_linked() {
+    use StyleValue::Number;
+    let mut c = core();
+    hero_scene(&mut c);
+    // Below: the avatar in the page's header row, not in the thumbnail.
+    let mut ops = view(20, 3, &[("width", Number(30.0)), ("height", Number(5.0))]);
+    ops.push(set(20, Prop::SharedElement(Some("avatar".into()))));
+    commit(&mut c, ops);
+    push_hero(&mut c, ScreenAnimation::Shared);
+    // Above: the avatar inside the photo.
+    let mut ops = view(22, 6, &[("width", Number(100.0)), ("height", Number(20.0))]);
+    ops.push(set(22, Prop::SharedElement(Some("avatar".into()))));
+    let batch = commit(&mut c, ops);
+    // It flies on its own, under the photo (its source is smaller).
+    assert_eq!(
+        links_sent(&batch, 5),
+        vec![vec![HeroLink::new(22, 20), HeroLink::new(6, 4)]]
+    );
+}
+
+#[test]
+fn a_hero_page_put_back_with_its_stack_looks_for_its_links_again() {
+    let mut c = core();
+    hero_scene(&mut c);
+    push_hero(&mut c, ScreenAnimation::Shared);
+    // The whole stack is taken out (kept), and the source renamed while
+    // it is out.
+    commit(
+        &mut c,
+        vec![Op::Remove {
+            parent: 1,
+            child: 2,
+        }],
+    );
+    let batch = commit(
+        &mut c,
+        vec![set(4, Prop::SharedElement(Some("other".into())))],
+    );
+    assert!(links_sent(&batch, 5).is_empty());
+    // Back: the page sends what changed meanwhile.
+    let batch = commit(
+        &mut c,
+        vec![Op::Insert {
+            parent: 1,
+            child: 2,
+            before: None,
+        }],
+    );
+    assert_eq!(links_sent(&batch, 5), vec![vec![]]);
 }
