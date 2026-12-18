@@ -60,6 +60,9 @@ use windows::Win32::UI::{
     WindowsAndMessaging::{MSG, WM_KEYDOWN, WM_SYSKEYDOWN},
 };
 
+mod child_focus;
+pub(crate) use child_focus::FocusWatch;
+
 use crate::{app_window::window_of, input::KeyEvent, surface::Surface, view::NshView};
 
 /// `ToUnicodeEx`'s "keyboard state is not changed" flag (Windows 10
@@ -460,7 +463,7 @@ enum Activation {
 
 /// A hosted child already owns the keys. Record the stop for Tab and
 /// accessibility without moving focus out of the child and back.
-pub(crate) fn window_focused(surface: &std::rc::Rc<Surface>, view: &NshView) {
+fn child_focused(surface: &std::rc::Rc<Surface>, view: &NshView) {
     if view.state().props.focusable == Some(true)
         && is_stop(view)
         && !crate::system::dialog_shown_in(surface, window_of(surface, view))
@@ -1422,19 +1425,71 @@ mod tests {
 
     #[test]
     fn native_focus_does_not_request_focus_again() {
-        let surface = surface();
-        let hosting = focusable(&surface, 2);
-        let after = focusable(&surface, 3);
+        use windows::{
+            Win32::UI::{
+                Accessibility::NotifyWinEvent,
+                WindowsAndMessaging::{
+                    CreateWindowExW, DestroyWindow, DispatchMessageW, EVENT_OBJECT_FOCUS,
+                    OBJID_CLIENT, PM_REMOVE, PeekMessageW, WINDOW_EX_STYLE, WS_CHILD,
+                },
+            },
+            core::w,
+        };
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 400.0);
+        let hosting = focusable(surface, 2);
+        let after = focusable(surface, 3);
         let heard = std::rc::Rc::new(Heard::default());
         let item: std::rc::Rc<dyn crate::view::Hosted> = heard.clone();
         hosting.set_native(&item, rect(0.0, 0.0, 100.0, 40.0));
-        window_focused(&surface, &hosting);
-        window_focused(&surface, &hosting);
-        assert_eq!(focused_in(&surface, ROOT_ID).as_ref(), Some(&hosting));
+        let child = |parent| {
+            // SAFETY: temporary child windows on the test thread.
+            unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("EDIT"),
+                    w!(""),
+                    WS_CHILD,
+                    0,
+                    0,
+                    40,
+                    20,
+                    Some(parent),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            }
+        };
+        let container = child(app.hwnd());
+        let editor = child(container);
+        let watch = FocusWatch::new(surface, &hosting, container).unwrap();
+        // SAFETY: focus and dispatch messages on the test thread's own windows.
+        unsafe {
+            let _ = SetFocus(Some(editor));
+            assert_eq!(GetFocus(), editor);
+            // A renderer can also announce focus on its accessible client.
+            NotifyWinEvent(EVENT_OBJECT_FOCUS, editor, OBJID_CLIENT.0, 0);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let mut msg = MSG::default();
+            while focused_in(surface, ROOT_ID).is_none() && std::time::Instant::now() < deadline {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert_eq!(GetFocus(), editor);
+        }
+        assert_eq!(focused_in(surface, ROOT_ID).as_ref(), Some(&hosting));
         assert!(heard.0.borrow().is_empty());
-        assert!(crate::input::tab_from(&surface, None, false));
-        assert_eq!(focused_in(&surface, ROOT_ID).as_ref(), Some(&after));
+        assert!(crate::input::tab_from(surface, None, false));
+        assert_eq!(focused_in(surface, ROOT_ID).as_ref(), Some(&after));
         assert_eq!(*heard.0.borrow(), [None]);
+        drop(watch);
+        // SAFETY: destroying the test host also destroys its children.
+        unsafe { DestroyWindow(app.hwnd()).unwrap() };
     }
 
     /// Tab into a focusable view hosting a native component focuses the
