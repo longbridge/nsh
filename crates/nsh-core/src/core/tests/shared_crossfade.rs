@@ -609,16 +609,79 @@ fn an_opaque_old_view_is_not_drawn_over_the_root() {
     assert!(fades_in(&batch, 6), "{:?}", batch.items);
 }
 
+/// A plain view `id` in `parent`, with no background and no clipping.
+fn wrapper(id: NodeId, parent: NodeId) -> Vec<Op> {
+    vec![
+        Op::Create { id, tag: Tag::View },
+        Op::Insert {
+            parent,
+            child: id,
+            before: None,
+        },
+    ]
+}
+
 /// A cover and an avatar fly from one card into one pane: the cover's move
 /// lifts the pane above the avatar's, so the old avatar, put under what
 /// the cover lifts, would go under its own new view. It stays where it
-/// was, and both avatars fade.
+/// was, and both avatars fade. The same when the new avatar is in a view
+/// of its own in the pane, which only the avatar's move lifts.
 #[test]
 fn an_old_view_is_not_put_under_its_pair_lifted_by_a_larger_move() {
+    for wrapped in [false, true] {
+        let mut c = core();
+        let mut setup = keyed_card(10, 3, "cover", 60.0, 40.0, &[]);
+        setup.extend(keyed_card(11, 3, "avatar", 20.0, 20.0, &[]));
+        pane_scene(&mut c, Tag::View, Tag::View, setup);
+        let mut ops = Vec::new();
+        for id in [10, 11] {
+            ops.extend([
+                Op::Remove {
+                    parent: 3,
+                    child: id,
+                },
+                Op::Release { id },
+            ]);
+        }
+        ops.extend(keyed_card(20, 4, "cover", 140.0, 100.0, &[]));
+        let avatar_in = if wrapped {
+            ops.extend(wrapper(22, 4));
+            22
+        } else {
+            4
+        };
+        ops.extend(keyed_card(21, avatar_in, "avatar", 40.0, 40.0, &[]));
+        apply(&mut c, ops);
+        let batch = c.commit().unwrap();
+        assert!(!fades_in(&batch, 20), "{wrapped} {:?}", batch.items);
+        assert_eq!(
+            fade_holder(&batch, 10),
+            Some(2),
+            "{wrapped} {:?}",
+            batch.items
+        );
+        assert!(fades_in(&batch, 21), "{wrapped} {:?}", batch.items);
+        assert_eq!(
+            fade_holder(&batch, 11),
+            Some(3),
+            "{wrapped} {:?}",
+            batch.items
+        );
+    }
+}
+
+/// The new avatar comes in the view holding both ends itself, which only
+/// its own move lifts: its old view goes over it, below the pane the cover
+/// lifts higher.
+#[test]
+fn an_old_view_goes_over_its_pair_held_by_the_view_holding_both() {
+    use StyleValue::{Number, Str};
     let mut c = core();
     let mut setup = keyed_card(10, 3, "cover", 60.0, 40.0, &[]);
     setup.extend(keyed_card(11, 3, "avatar", 20.0, 20.0, &[]));
     pane_scene(&mut c, Tag::View, Tag::View, setup);
+    let mut tree = rustc_hash::FxHashMap::default();
+    tree.insert(2, vec![3, 4]);
     let mut ops = Vec::new();
     for id in [10, 11] {
         ops.extend([
@@ -630,7 +693,114 @@ fn an_old_view_is_not_put_under_its_pair_lifted_by_a_larger_move() {
         ]);
     }
     ops.extend(keyed_card(20, 4, "cover", 140.0, 100.0, &[]));
-    ops.extend(keyed_card(21, 4, "avatar", 40.0, 40.0, &[]));
+    ops.extend(keyed_card(
+        21,
+        2,
+        "avatar",
+        40.0,
+        40.0,
+        &[
+            ("position", Str("absolute")),
+            ("left", Number(200.0)),
+            ("top", Number(150.0)),
+        ],
+    ));
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    play(&mut tree, &batch);
+    assert!(
+        !fades_in(&batch, 20) && !fades_in(&batch, 21),
+        "{:?}",
+        batch.items
+    );
+    assert_eq!(fade_holder(&batch, 11), Some(2), "{:?}", batch.items);
+    // The column, the new avatar, its old view over it, then the pane the
+    // cover lifts and the old cover on top.
+    assert_eq!(tree[&2], vec![3, 21, 11, 4, 10], "{:?}", batch.items);
+}
+
+/// Two panes swap their cards: the card going right ends smaller, and the
+/// one going left lifts the left pane above it. Put under that pane, the
+/// old card would start hidden by its background: it stays in it, and
+/// both ends of the smaller pair fade. The same when the card was in a
+/// view of its own in the pane. A card that was in the view holding both
+/// itself starts under nothing and goes over its pair.
+#[test]
+fn an_old_view_does_not_start_under_its_side_lifted_by_a_larger_move() {
+    use StyleValue::{Number, Str};
+    for at in ["pane", "wrapper", "holder"] {
+        let mut c = core();
+        let mut setup = vec![style_op(
+            3,
+            &[
+                ("width", Number(150.0)),
+                ("height", Number(200.0)),
+                ("backgroundColor", OPAQUE),
+            ],
+        )];
+        let (from, more) = match at {
+            "pane" => (3, vec![]),
+            "wrapper" => {
+                setup.extend(wrapper(12, 3));
+                (12, vec![])
+            }
+            _ => (
+                2,
+                vec![
+                    ("position", Str("absolute")),
+                    ("left", Number(160.0)),
+                    ("top", Number(150.0)),
+                ],
+            ),
+        };
+        setup.extend(keyed_card(10, from, "a", 60.0, 40.0, &more));
+        setup.extend(keyed_card(11, 4, "b", 60.0, 40.0, &[]));
+        pane_scene(&mut c, Tag::View, Tag::View, setup);
+        let mut ops = Vec::new();
+        for (parent, id) in [(from, 10), (4, 11)] {
+            ops.extend([Op::Remove { parent, child: id }, Op::Release { id }]);
+        }
+        ops.extend(keyed_card(20, 4, "a", 40.0, 40.0, &[]));
+        ops.extend(keyed_card(21, 3, "b", 140.0, 100.0, &[]));
+        apply(&mut c, ops);
+        let batch = c.commit().unwrap();
+        // The larger pair goes over, its old view in the view holding both.
+        assert!(!fades_in(&batch, 21), "{at} {:?}", batch.items);
+        assert_eq!(fade_holder(&batch, 11), Some(2), "{at} {:?}", batch.items);
+        let (holder, both_fade) = if at == "holder" {
+            (2, false)
+        } else {
+            (from, true)
+        };
+        assert_eq!(
+            fade_holder(&batch, 10),
+            Some(holder),
+            "{at} {:?}",
+            batch.items
+        );
+        assert_eq!(fades_in(&batch, 20), both_fade, "{at} {:?}", batch.items);
+    }
+}
+
+/// A card that does not clip its content opens with a shared photo in it:
+/// the photo moves with the card, which lifts the pane above the photo's
+/// pair. The photo fades both ways in its old column; the card goes over.
+#[test]
+fn a_shared_view_in_an_unclipped_moving_card_fades_both_ways() {
+    let mut c = core();
+    let mut setup = keyed_card(10, 3, "card", 100.0, 80.0, &[]);
+    setup.extend(keyed_card(11, 10, "photo", 40.0, 30.0, &[]));
+    pane_scene(&mut c, Tag::View, Tag::View, setup);
+    let mut ops = vec![
+        Op::Remove {
+            parent: 3,
+            child: 10,
+        },
+        Op::Release { id: 11 },
+        Op::Release { id: 10 },
+    ];
+    ops.extend(keyed_card(20, 4, "card", 140.0, 160.0, &[]));
+    ops.extend(keyed_card(21, 20, "photo", 80.0, 60.0, &[]));
     apply(&mut c, ops);
     let batch = c.commit().unwrap();
     assert!(!fades_in(&batch, 20), "{:?}", batch.items);

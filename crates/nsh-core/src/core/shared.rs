@@ -136,7 +136,7 @@ struct Leaving {
     style: Box<ViewStyle>,
     /// It hides all that is behind its bounds ([`Core::covers_its_bounds`]).
     opaque: bool,
-    /// Which of `ancestors` clip their children or place them on its own
+    /// Which of `ancestors` clip their children or place them on their own
     /// ([`Core::keeps_apart`], `sharedBounds`): it is drawn within the
     /// first of them still in the window ([`Core::holder_over`]).
     apart: Vec<usize>,
@@ -1141,7 +1141,7 @@ impl<M: TextEngine> Core<M> {
     /// (a scroll view, a list, `overflow: hidden`, a page), that one is
     /// a list, a stack or a top-level view (the window's root, a page, a
     /// modal: overlays show in those, above their content), or another
-    /// move lifts the pair's side of it above `z`.
+    /// move lifts the view in it on either end's side above `z`.
     fn holder_over(&self, key: Key, old: &Leaving, z: i32) -> Option<Holder> {
         let n = &self.nodes[key as usize];
         if !n.created || n.layout.is_none() || n.inline || n.is_overlay() || n.kind.is_root() {
@@ -1188,14 +1188,22 @@ impl<M: TextEngine> Core<M> {
         {
             return None;
         }
-        // The view in it that holds the new one: lifted above `z` by
-        // another move, the old view would go under its own pair.
+        // The views in it that hold the new one and held the old one:
+        // either lifted above `z` by another move, the old view would go
+        // under its own pair, or start under the view it showed in.
+        let above = |k: Key| {
+            let n = &self.nodes[k as usize];
+            is_lifted(n.z_index) && n.z_index > z
+        };
         let new_side = match around.iter().position(|&k| k == holder) {
             Some(i) if i > 0 => around[i - 1],
             _ => key,
         };
-        let side = &self.nodes[new_side as usize];
-        if is_lifted(side.z_index) && side.z_index > z {
+        let old_side = at
+            .checked_sub(1)
+            .map(|i| old.ancestors[i])
+            .filter(|ka| live(ka) && self.nodes[ka.0 as usize].parent == holder);
+        if above(new_side) || old_side.is_some_and(|(k, _)| above(k)) {
             return None;
         }
         // Below the views another move of the commit lifts higher.
