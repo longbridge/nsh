@@ -86,7 +86,9 @@ export function createBrowserHost(player) {
         typeof value === "function" && name !== "nsh_browser_trace"
           ? (...args) => {
             const app = current;
-            return app?.values ? app.values.boundary(() => value(...args), () => wasm.nsh_browser_trace()) : value(...args);
+            return app?.values
+              ? app.values.boundary(() => value(...args), () => wasm.nsh_browser_trace(), name !== "nsh_browser_read" && name !== "nsh_browser_write")
+              : value(...args);
           } : value,
       ]));
     },

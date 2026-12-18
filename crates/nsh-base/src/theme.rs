@@ -57,7 +57,7 @@ impl std::fmt::Display for ThemeError {
 
 impl std::error::Error for ThemeError {}
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     /// The theme of the tokens last read: `theme()` makes one only when
     /// the tokens change.
     static CURRENT: std::cell::RefCell<Option<Arc<Theme>>> = const { std::cell::RefCell::new(None) };

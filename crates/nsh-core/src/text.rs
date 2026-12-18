@@ -4150,7 +4150,7 @@ impl TextGeometry {
     }
 }
 
-thread_local! {
+crate::pooled_thread_local! {
     static GEOMETRY: std::cell::RefCell<Option<TextGeometry>> =
         const { std::cell::RefCell::new(None) };
 }

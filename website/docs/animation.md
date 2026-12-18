@@ -959,8 +959,20 @@ When the two ends differ in content, a card opening into its detail, key them wi
 ```
 
 ```rust tabs
-view().shared_bounds(Some(format!("card-{id}").into()))
+// In the grid
+when(move || open.get() != Some(id), move || {
+    view()
+        .shared_bounds(Some(format!("card-{id}").into()))
+        .rounded(px(18.0))
+        .on_press(move |_: &()| open.set(Some(id)))
+})
+// The detail, made instead of the card
+when(move || open.get() == Some(id), move || {
+    view().shared_bounds(Some(format!("card-{id}").into())).flex_1().rounded(px(6.0))
+})
 ```
+
+In Rust, the two ends can each be in a `when` of their own, as above, or be the two branches of one `when(..).otherwise(..)`: when it flips, a view with a `sharedBounds` or `sharedElement` key, in either branch, is not changed into another view and takes no other view's place: it is made anew, so the two move as a shared element, as TSX's branches do. A view without a key is changed in place only when the other branch has a view of the same kind in the same place, in order among the views without a key, which keeps its state (a scroll position, the text being typed); otherwise it is made anew too. The runs of a `dynamic` change every view of the same kind in place, keyed or not, so its views never move as shared elements from one run to the next.
 
 A plain `sharedElement` moves its corners too: from the radius of the view it came from to its own.
 
@@ -1066,7 +1078,7 @@ opacity.timing_with(1.0, Timing::new(600.0, Easing::Linear).frame_rate(30.0));
 glow.keyframes([Keyframe::new(0.4), Keyframe::new(1.0), Keyframe::new(0.4)], KeyframeTiming::new(1600.0).infinite().frame_rate(24.0));
 ```
 
-The screen runs at the highest rate anything on it needs: an animation without `frameRate`, a transition, a scroll, a gesture or a `requestAnimationFrame` loop brings it back to the full rate while it runs, and a composite runs at the highest rate of its steps. The animation's timing is the same at any rate: it ends when it would at the full rate. macOS and iOS lower the screen's rate for these requests, and Android skips intermediate animation frames so views only redraw at the requested rate; the other platforms run every animation at the screen's rate.
+The screen runs at the highest rate anything on it needs: an animation without `frameRate`, a transition, a scroll, a gesture or a `requestAnimationFrame` loop brings it back to the full rate while it runs, and a composite runs at the highest rate of its steps. The animation's timing is the same at any rate: it ends when it would at the full rate. macOS and iOS lower the screen's rate for these requests. Android and Windows skip intermediate animation frames so views only redraw at the requested rate. Other platforms run every animation at the screen's rate.
 
 ## Reduced motion
 

@@ -1393,6 +1393,9 @@ fn spans(ed: Ed, slot: ReadSignal<(usize, usize)>, content: RowContent) -> Vec<A
                 el = el
                     .font_family(font.family)
                     .text_size(Length::from(font.size));
+                if font.weight != FontWeight::NORMAL {
+                    el = el.font_weight(font.weight);
+                }
             }
             let tags = span.tags;
             if span.composition {
@@ -1484,6 +1487,9 @@ fn label_box(
         outer = outer
             .font_family(font.family)
             .text_size(Length::from(font.size));
+        if font.weight != FontWeight::NORMAL {
+            outer = outer.font_weight(font.weight);
+        }
     }
     outer = outer
         .align_middle()
@@ -1922,6 +1928,7 @@ mod tests {
         let font = Font {
             family: "monospace".into(),
             size: px(13.0),
+            weight: FontWeight::NORMAL,
             line_height: px(20.0),
         };
         let measure: Rc<dyn Fn(&str) -> Points> =

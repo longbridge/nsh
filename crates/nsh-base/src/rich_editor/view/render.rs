@@ -2460,7 +2460,7 @@ fn leaf(
                     }
                     None => false,
                 };
-                selected.set(is_sel);
+                untracked(|| selected.set(is_sel));
             });
         }
         // What its position follows: the document (its block moving) and
@@ -2562,14 +2562,15 @@ fn node_view_block(
                 if !untracked(|| view.update(&it.node, &list)) {
                     generation.update(|g| *g += 1);
                 }
-                node.set(it.node.clone());
+                untracked(|| node.set(it.node.clone()));
             }
-            decorations.set(list);
+            untracked(|| decorations.set(list));
         });
     }
     {
         effect(move || {
-            selected.set(active.get().0);
+            let on = active.get().0;
+            untracked(|| selected.set(on));
         });
     }
     {

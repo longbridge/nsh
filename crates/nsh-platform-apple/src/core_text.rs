@@ -694,10 +694,12 @@ fn glyph_crossing(font: &CTFont, glyph: u16, top: f32, bottom: f32) -> Option<(f
 
     use objc2_core_foundation::Type;
     type Key = (usize, u16, u32, u32);
+    type Spans = HashMap<Key, Option<(f32, f32)>>;
+    type Fonts = HashMap<usize, CFRetained<CTFont>>;
     thread_local! {
         // By font address, the font kept alive with the cache so that the
         // address is not reused while its entries are here.
-        static CACHE: RefCell<(HashMap<Key, Option<(f32, f32)>>, HashMap<usize, CFRetained<CTFont>>)> =
+        static CACHE: RefCell<(Spans, Fonts)> =
             RefCell::new((HashMap::new(), HashMap::new()));
     }
     let key = (

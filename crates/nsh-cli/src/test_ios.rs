@@ -33,6 +33,21 @@ const LAUNCH: Duration = Duration::from_secs(180);
 /// How long the launched host may take to connect.
 const CONNECT: Duration = Duration::from_secs(90);
 
+/// One installation serves the suite: take only its Composer icon, never
+/// a test app's bundle ID, entitlements or signing identity.
+fn host_config(work: &Path) -> anyhow::Result<crate::package::AppConfig> {
+    let entry = nsh_bundler::app_dir::app_dir(work).join("nsh.json");
+    let project = crate::package::read_config_or_default_on_parse_error(&entry)?;
+    let mut config = crate::package::AppConfig::default();
+    if project
+        .icon(crate::package::PackageTarget::Ios)
+        .is_some_and(crate::package::is_composer_icon)
+    {
+        config.icon = project.icon;
+    }
+    Ok(config)
+}
+
 /// Starts the apps tests open in a simulator (`device`, by name or UDID;
 /// else a booted one, else the newest iPhone, booted first), installing the
 /// development host there; `fps` has it log its performance monitor's
@@ -45,6 +60,7 @@ pub(crate) fn starter(
     headless: bool,
     release: bool,
 ) -> anyhow::Result<StartHost> {
+    let config = host_config(work)?;
     // A paired iPhone or iPad `--device` names, rather than a simulator.
     if let Some(wanted) = device
         && !crate::run::is_simulator(wanted)?
@@ -56,7 +72,7 @@ pub(crate) fn starter(
                 device.name
             );
         }
-        return device_starter(work, fps, device, release);
+        return device_starter(work, fps, device, release, &config);
     }
     crate::ios_device::warn_unused_signing();
     let host = crate::runtime::test_host(crate::runtime::Platform::IphoneSimulator)?;
@@ -72,12 +88,7 @@ pub(crate) fn starter(
     });
     // Runs at the same time build and install one host.
     let _lock = crate::rust_app::lock_file(&work.join("ios.lock"))?;
-    // The host runs every app the tests open: no one app's strings.
-    let app = crate::run::package_ios(
-        &work.join("ios"),
-        &host,
-        &crate::package::AppConfig::default(),
-    )?;
+    let app = crate::run::package_ios(&work.join("ios"), &host, &config)?;
     let step = crate::ui::Step::start("installing the development host in the simulator");
     simulator.install(&app, BUNDLE_ID)?;
     step.finish();
@@ -220,13 +231,10 @@ fn device_starter(
     fps: bool,
     device: crate::ios_device::Device,
     release: bool,
+    config: &crate::package::AppConfig,
 ) -> anyhow::Result<StartHost> {
     let host = crate::runtime::test_host(crate::runtime::Platform::IphoneOs)?;
-    let (app, id) = crate::ios_device::package(
-        &work.join("ios"),
-        &host,
-        &crate::package::AppConfig::default(),
-    )?;
+    let (app, id) = crate::ios_device::package(&work.join("ios"), &host, config)?;
     let step = crate::ui::Step::start(format!(
         "installing the development host on {}",
         device.name
@@ -287,8 +295,7 @@ fn start_on_device(
         release,
         crate::run::Target::Ios,
     )?;
-    let url = crate::ios_device::dev_server_url(server.local_addr().port())
-        .map_err(|e| format!("{e:#}"))?;
+    let url = crate::ios_device::dev_server_url(device, &server).map_err(|e| format!("{e:#}"))?;
     let data = format!(
         "nsh-test-{}-{}",
         std::process::id(),
@@ -328,3 +335,80 @@ fn start_on_device(
 
 /// The apps started on a device so far: each gets a data directory of its own.
 static NEXT_APP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use std::fs;
+
+    #[test]
+    #[ignore = "requires Xcode 26 or later"]
+    fn composer_layers_refresh_the_shared_host_without_changing_its_identity() {
+        let dir = std::env::temp_dir().join(format!("nsh-ios-composer-{}", std::process::id()));
+        let work = dir.join(".nsh/test");
+        let doc = dir.join("Notes.icon");
+        fs::create_dir_all(doc.join("Assets")).unwrap();
+        fs::write(
+            dir.join("nsh.json"),
+            r#"{"id":"com.example.notes","icon":{"ios":"Notes.icon"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            doc.join("icon.json"),
+            r#"{
+                "fill":{"solid":"srgb:0.2,0.5,0.9,1"},
+                "groups":[{"layers":[{"image-name":"dot.svg"}]}],
+                "supported-platforms":{"squares":["iOS"]}
+            }"#,
+        )
+        .unwrap();
+        let layer = doc.join("Assets/dot.svg");
+        let draw = |color: &str| {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+                <circle cx="50" cy="50" r="35" fill="{color}"/>
+            </svg>"#
+            );
+            fs::write(&layer, svg).unwrap();
+        };
+        draw("red");
+        let host = dir.join("host");
+        fs::write(&host, "host").unwrap();
+        let config = super::host_config(&work).unwrap();
+        assert!(config.id.is_none());
+        let signs = std::cell::Cell::new(0);
+        let package = || {
+            crate::run::package_ios_with(
+                &work,
+                "ios",
+                &host,
+                &config,
+                super::BUNDLE_ID,
+                &Default::default(),
+                false,
+                &Default::default(),
+                |app, _, _| {
+                    signs.set(signs.get() + 1);
+                    fs::create_dir_all(app.join("_CodeSignature"))?;
+                    Ok(())
+                },
+            )
+            .unwrap()
+        };
+        let app = package();
+        let catalog = app.join("Assets.car");
+        let png = app.join("AppIcon60x60@2x.png");
+        assert!(catalog.is_file() && png.is_file());
+        let red = fs::read(&png).unwrap();
+        package();
+        assert_eq!(signs.get(), 1);
+        draw("blue");
+        package();
+        assert_eq!(signs.get(), 2);
+        assert_ne!(red, fs::read(&png).unwrap());
+        fs::remove_dir_all(&doc).unwrap();
+        package();
+        assert_eq!(signs.get(), 3);
+        assert!(!catalog.exists() && !png.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
