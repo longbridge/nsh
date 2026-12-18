@@ -1596,19 +1596,17 @@ define_class!(
         // go down the children clients read instead.
         #[unsafe(method_id(accessibilityHitTest:))]
         fn accessibility_hit_test(&self, point: NSPoint) -> Option<Retained<AnyObject>> {
-            let child = self.accessibilityChildren().and_then(|children| {
-                children.iter().find(|c| {
+            crate::access::on_main(|| {
+                let child = self.accessibilityChildren().and_then(|children| {
+                    crate::access::drawn_at(&NshView(self.retain()), &children, point)
+                });
+                match child {
                     // SAFETY: an accessibility child implements NSAccessibility.
-                    let frame: NSRect = unsafe { msg_send![&**c, accessibilityFrame] };
-                    objc2_foundation::NSPointInRect(point, frame)
-                })
-            });
-            match child {
-                // SAFETY: as above.
-                Some(child) => unsafe { msg_send![&*child, accessibilityHitTest: point] },
-                // SAFETY: NSView's own hit test, which ends at an ancestor.
-                None => unsafe { msg_send![super(self), accessibilityHitTest: point] },
-            }
+                    Some(child) => unsafe { msg_send![&*child, accessibilityHitTest: point] },
+                    // SAFETY: NSView's own hit test, which ends at an ancestor.
+                    None => unsafe { msg_send![super(self), accessibilityHitTest: point] },
+                }
+            })
         }
 
         // What VoiceOver reaches of the children ([`crate::access::reached`]),
