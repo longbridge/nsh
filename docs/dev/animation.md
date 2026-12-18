@@ -211,6 +211,8 @@ A pop the platform makes itself (a back gesture or back button) cannot wait for 
 pairs ahead, as `ScreenConfig::hero_links` (by the same rule as its own pop, sent again only when keys, scopes or the
 stack change); the platform moves the heroes along its own transition and tells the engine before the page's
 `Dismiss` (`EngineControl::heroes_returned`), and the core then moves nothing back when the app takes the page out.
+On iOS, the navigation delegate's `willShow` flies them above both pages alongside UIKit's transition (the finger,
+then UIKit's own curve), and the page's `Dismiss` follows once it completes.
 The pages hear `onTransitionStart` / `onTransitionEnd` / `onGestureCancel` (payload `navigation::transition_payload`)
 from the backend that runs the motion: `Nav::start` / `end` on the desktops, `moveScreens` on the web, `StackBox` on
 Android, the navigation delegate's `willShow` and its coordinator on iOS; a change at once sends start and end
