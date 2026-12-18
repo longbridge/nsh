@@ -137,9 +137,7 @@ final class HeroFlight {
             }
             h.hero.setTransitionAlpha(1);
             h.source.setTransitionAlpha(1);
-            h.frame.discardDisplayList();
-            h.heroContent.discardDisplayList();
-            if (h.sourceContent != null) h.sourceContent.discardDisplayList();
+            h.discard();
         }
         heroes.clear();
         stack.invalidate();
@@ -186,17 +184,22 @@ final class HeroFlight {
      * clips to one radius (a round rect outline); corners that differ round to their mean while it moves.
      */
     private static float radius(View view, RectF bounds) {
-        Decor decor = view instanceof Box ? ((Box) view).decor
-                : view instanceof ImageBox ? ((ImageBox) view).decor
-                : view instanceof TextBox ? ((TextBox) view).decor
-                : view instanceof ScrollBox ? ((ScrollBox) view).decor
-                : view instanceof InputBox ? ((InputBox) view).decor
-                : null;
+        Decor decor = decor(view);
         if (decor == null) return 0;
         float r = (decor.radii[0] + decor.radii[1] + decor.radii[2] + decor.radii[3]) / 4;
         // The view's own scale: its bounds here include it, its radii do not.
         float scale = view.getWidth() > 0 ? bounds.width() / view.getWidth() : 1;
         return Math.min(r * scale, Math.min(bounds.width(), bounds.height()) / 2);
+    }
+
+    /** The look NSH draws for {@code view} (its background, corners, borders), or null for a view of another kind. */
+    private static Decor decor(View view) {
+        return view instanceof Box ? ((Box) view).decor
+                : view instanceof ImageBox ? ((ImageBox) view).decor
+                : view instanceof TextBox ? ((TextBox) view).decor
+                : view instanceof ScrollBox ? ((ScrollBox) view).decor
+                : view instanceof InputBox ? ((InputBox) view).decor
+                : null;
     }
 
     private static float lerp(float a, float b, float t) {
@@ -214,6 +217,12 @@ final class HeroFlight {
         float fromRadius, toRadius;
         /** The moving bounds, clipping the content; inside it the hero's content, and the source's for bounds. */
         RenderNode frame, heroContent, sourceContent;
+        /**
+         * Each view's background color filling the moving bounds under its content (null: none). As in the core's
+         * moves, a view's own paint follows the bounds and only what it holds is clipped or scaled: scaled content
+         * that no longer fills the bounds shows the view's background around it, not a gap.
+         */
+        RenderNode heroFill, sourceFill;
         private final Outline outline = new Outline();
         private float heroAlpha, sourceAlpha;
         /** The size (px) each view's content was recorded at. */
@@ -233,21 +242,48 @@ final class HeroFlight {
             heroWidth = hero.getWidth();
             heroHeight = hero.getHeight();
             heroContent = content(hero, "hero");
+            heroFill = fill(hero);
             if (bounds) {
                 sourceAlpha = source.getAlpha();
                 sourceWidth = source.getWidth();
                 sourceHeight = source.getHeight();
                 sourceContent = content(source, "hero source");
+                sourceFill = fill(source);
             }
             frame = new RenderNode("hero flight");
             frame.setClipToBounds(true);
             RecordingCanvas c = frame.beginRecording();
             try {
+                if (heroFill != null) c.drawRenderNode(heroFill);
                 c.drawRenderNode(heroContent);
+                if (sourceFill != null) c.drawRenderNode(sourceFill);
                 if (sourceContent != null) c.drawRenderNode(sourceContent);
             } finally {
                 frame.endRecording();
             }
+        }
+
+        /** {@code view}'s background color as a node that fills whatever bounds it is given, or null for none. */
+        private static RenderNode fill(View view) {
+            Decor decor = decor(view);
+            if (decor == null || android.graphics.Color.alpha(decor.fill) == 0) return null;
+            RenderNode node = new RenderNode("hero fill");
+            // A color fills the node's bounds as they are when drawn: recorded once, resized by setPosition.
+            RecordingCanvas c = node.beginRecording();
+            try {
+                c.drawColor(decor.fill);
+            } finally {
+                node.endRecording();
+            }
+            return node;
+        }
+
+        void discard() {
+            frame.discardDisplayList();
+            heroContent.discardDisplayList();
+            if (sourceContent != null) sourceContent.discardDisplayList();
+            if (heroFill != null) heroFill.discardDisplayList();
+            if (sourceFill != null) sourceFill.discardDisplayList();
         }
 
         private static RenderNode content(View view, String name) {
@@ -286,12 +322,19 @@ final class HeroFlight {
                 frame.setClipToOutline(false);
             }
             fit(heroContent, heroWidth, heroHeight, heroResize, width, height);
+            float heroShows = sourceContent != null ? heroAlpha * (1 - t) : heroAlpha;
+            heroContent.setAlpha(heroShows);
+            if (heroFill != null) {
+                heroFill.setPosition(0, 0, width, height);
+                heroFill.setAlpha(heroShows);
+            }
             if (sourceContent != null) {
                 fit(sourceContent, sourceWidth, sourceHeight, sourceResize, width, height);
-                heroContent.setAlpha(heroAlpha * (1 - t));
                 sourceContent.setAlpha(sourceAlpha * t);
-            } else {
-                heroContent.setAlpha(heroAlpha);
+                if (sourceFill != null) {
+                    sourceFill.setPosition(0, 0, width, height);
+                    sourceFill.setAlpha(sourceAlpha * t);
+                }
             }
         }
 
