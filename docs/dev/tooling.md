@@ -933,9 +933,10 @@ clock that moves with frames (`Clock::moves_with_frames`) is the display's pace 
 platform shows moves it to a frame after the last (`nsh_core::time::FRAME`, 1/60 s) before it runs, and while the
 engine moves it (`Driver::advance` with `frames`) the frames the app waits for run on the way, a frame apart, as a
 headless display's do; the platform's own animations run in real time, as do stubbed responses' delays (the test's
-side holds them, outside the app's clock). While a test holds the clock (`Scene::clock_held`) the agent's waits move it no more, and settling does not wait for the animations, which stand: on Windows and Linux the
-surface times them by the engine's clock meanwhile (`Surface::clock`; Linux leaves image fades and animated images on
-real time), and lets them go on from where they stood once
+side holds them, outside the app's clock). While a test holds the clock (`Scene::clock_held`) the agent's waits move it no more, and settling does not wait for the animations, which stand: on Windows, Linux and macOS
+the surface times them by the engine's clock meanwhile (`Surface::clock`; Linux and macOS leave image fades and
+animated images on real time, macOS's being Core Animation's own; macOS's real-time timers, a scroll offset's commit
+and the pointer's repick, keep real time too), and lets them go on from where they stood once
 the hold ends (`Model::take_release`); the other platforms answer `clock.pause` with an error. `open`'s locale, reduced motion and safe area, when it gives them (a
 default value too: `Launch` keeps them optional, so a test's `reducedMotion: false` or zero insets hold on a device
 set otherwise), and its text size (`TestEnvironment::font_scale`, 1 unless the test gives one, none

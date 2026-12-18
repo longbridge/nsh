@@ -1143,8 +1143,8 @@ languages. This is a test-driver extension without a corresponding GPUI control 
 already follow: Playwright's `pauseAt(time)` jumps to `time` and pauses there; NSH's `pause()` takes no time and
 pauses where the clock stands (a test that wants a jump first calls `fastForward` or `runFor`). As there, a frame the
 app asks for while paused waits for the next explicit move. Rust's `Headless::pause_clock` / `resume_clock`. On
-Windows and Linux the agent takes both, its surface timing its animations by the held clock; the other native agents
-reject both for now. A test-driver extension without a corresponding GPUI control API.
+Windows, Linux and macOS the agent takes both, its surface timing its animations by the held clock; the other native
+agents reject both for now. A test-driver extension without a corresponding GPUI control API.
 
 ## Test stub response parts
 
