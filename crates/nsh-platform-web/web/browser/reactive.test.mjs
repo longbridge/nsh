@@ -168,7 +168,7 @@ async function fixture() {
     const dom = createDom(invoke, values, api, () => live, () => {});
     const components = createComponents(invoke, values, api, dom);
     const close = () => { if (live) { wasm.nsh_browser_dispose(); live = false; values.dispose(); } };
-    return { api, values, invoke, dom, components, get valueCalls() { return valueCalls; }, resetValueCalls() { valueCalls = 0; }, mouseEvents: () => values.result(wasm.nsh_browser_test_mouse_events()), newSignal: () => values.result(wasm.nsh_browser_test_new_signal()), fileDropEvents: () => values.result(wasm.nsh_browser_test_file_drop_events()), touchEvents: () => values.result(wasm.nsh_browser_test_touch_events()), keyEvent: () => values.result(wasm.nsh_browser_test_key_event()), videoLoadEvent: () => values.result(wasm.nsh_browser_test_video_load_event()), modules: () => createModules(invoke, values, () => live, () => {}, components.make), close,
+    return { api, values, invoke, dom, components, get valueCalls() { return valueCalls; }, resetValueCalls() { valueCalls = 0; }, mouseEvents: () => values.result(wasm.nsh_browser_test_mouse_events()), newSignal: () => values.result(wasm.nsh_browser_test_new_signal()), fileDropEvents: () => values.result(wasm.nsh_browser_test_file_drop_events()), touchEvents: () => values.result(wasm.nsh_browser_test_touch_events()), keyEvent: () => values.result(wasm.nsh_browser_test_key_event()), videoLoadEvent: () => values.result(wasm.nsh_browser_test_video_load_event()), live: () => live, modules: () => createModules(invoke, values, () => live, () => {}, components.make), close,
       restart() { close(); return start(); } };
   };
   return start();
@@ -679,7 +679,7 @@ test("a pop reads the outgoing page's animation before the route disappears", { 
   const dom = createDom((op, args) => {
     if (op === 303 && args[1] === "animation") changes.push([args[0], args[2]]);
     return f.invoke(op, args);
-  }, f.values, f.api, () => true, () => {});
+  }, f.values, f.api, f.live, () => {});
   const env = createEnvironment(f.api, f.invoke, dom);
   const { createNavStack, NavStack, NavPage } = createNavigation(f.api, dom, env);
   for (const method of ["pop", "popToRoot"]) {
@@ -726,7 +726,7 @@ test("a route's page made by nested hot components is the stack's own screen", {
     if (op === 308) shown.set(args[0], result);
     return result;
   };
-  const dom = createDom(invoke, f.values, f.api, () => true, () => {});
+  const dom = createDom(invoke, f.values, f.api, f.live, () => {});
   const env = createEnvironment(f.api, f.invoke, dom);
   const { createNavStack, NavStack, NavPage } = createNavigation(f.api, dom, env);
   // A development bundle's components: each a proxy returning an accessor, here one around the next.
@@ -778,8 +778,8 @@ test("touch dispatch captures, grants, tracks the Rust pan, and releases", { ski
 
 test("virtualized lists recycle owners and preserve the last item while data shrinks", { skip: !path }, async () => {
   const { createLists } = await import("./list.js");
-  const { api, invoke, values, dom, close } = await fixture();
-  const lists = createLists(invoke, values, api, dom, () => true, () => {});
+  const { api, invoke, values, dom, close, live } = await fixture();
+  const lists = createLists(invoke, values, api, dom, live, () => {});
   const data = api.signal([{ id: "a" }, { id: "b" }, { id: "c" }]);
   const rows = [], reports = [];
   let node, dispose, cleaned = 0;
@@ -929,8 +929,8 @@ test("a keyed row a filter leaves at another index lives in one cell", () => {
 
 test("list cells keep their items when items are inserted before them", { skip: !path }, async () => {
   const { createLists } = await import("./list.js");
-  const { api, invoke, values, dom, close } = await fixture();
-  const lists = createLists(invoke, values, api, dom, () => true, () => {});
+  const { api, invoke, values, dom, close, live } = await fixture();
+  const lists = createLists(invoke, values, api, dom, live, () => {});
   const data = api.signal([{ id: "a" }, { id: "b" }]);
   const shown = [], indices = [];
   let node, dispose;
@@ -953,8 +953,8 @@ test("list cells keep their items when items are inserted before them", { skip: 
 
 test("list header, footer and empty that are one If or Each follow their conditions", { skip: !path }, async () => {
   const { createLists } = await import("./list.js");
-  const { api, invoke, values, dom, close } = await fixture();
-  const lists = createLists(invoke, values, api, dom, () => true, () => {});
+  const { api, invoke, values, dom, close, live } = await fixture();
+  const lists = createLists(invoke, values, api, dom, live, () => {});
   const on = api.signal(false), shown = [];
   const reader = name => () => () => { shown.push(name); return name; };
   let dispose;
@@ -974,8 +974,8 @@ test("list header, footer and empty that are one If or Each follow their conditi
 
 test("a list separator that is one If follows its condition after rows move", { skip: !path }, async () => {
   const { createLists } = await import("./list.js");
-  const { api, invoke, values, dom, close } = await fixture();
-  const lists = createLists(invoke, values, api, dom, () => true, () => {});
+  const { api, invoke, values, dom, close, live } = await fixture();
+  const lists = createLists(invoke, values, api, dom, live, () => {});
   const on = api.signal(false), data = api.signal(["a", "b", "c"]);
   let reads = 0, node, dispose;
   api.root(stop => {
@@ -999,8 +999,8 @@ test("a list separator that is one If follows its condition after rows move", { 
 
 test("list reads props.each once per reactive change across empty, separator and viewability", { skip: !path }, async () => {
   const { createLists } = await import("./list.js");
-  const { api, invoke, values, dom, close } = await fixture();
-  const lists = createLists(invoke, values, api, dom, () => true, () => {});
+  const { api, invoke, values, dom, close, live } = await fixture();
+  const lists = createLists(invoke, values, api, dom, live, () => {});
   const data = api.signal([{ id: "a" }, { id: "b" }, { id: "c" }]);
   const reports = [];
   let reads = 0, node, dispose;
@@ -1091,8 +1091,8 @@ test("a list diffs rebuilt rows by keyExtractor keys and treats key errors as ch
 
 test("resources cancel superseded loads, retain values, and ignore settlement after disposal", { skip: !path }, async () => {
   const { createResource } = await import("./resource.js");
-  const { api, invoke, close } = await fixture();
-  const resource = createResource(invoke, api, () => true, () => {});
+  const { api, invoke, close, live } = await fixture();
+  const resource = createResource(invoke, api, live, () => {});
   const source = api.signal(1), requests = [];
   let result, dispose;
   api.root(stop => {
@@ -1117,8 +1117,8 @@ test("resources cancel superseded loads, retain values, and ignore settlement af
 
 test("list binding continues after a row failure and teardown finishes after cleanup throws", { skip: !path }, async () => {
   const { createLists } = await import("./list.js");
-  const { api, invoke, values, dom, close } = await fixture();
-  const lists = createLists(invoke, values, api, dom, () => true, () => {});
+  const { api, invoke, values, dom, close, live } = await fixture();
+  const lists = createLists(invoke, values, api, dom, live, () => {});
   let node, dispose, made = [], cleaned = [];
   api.root(stop => {
     dispose = stop;
@@ -1140,8 +1140,8 @@ test("list binding continues after a row failure and teardown finishes after cle
 
 test("readonly list sources bind lazily, replace without scanning keys, and support spliceFrom and viewability", { skip: !path }, async () => {
   const { createLists } = await import("./list.js");
-  const { api, invoke, values, dom, close } = await fixture();
-  const lists = createLists(invoke, values, api, dom, () => true, () => {});
+  const { api, invoke, values, dom, close, live } = await fixture();
+  const lists = createLists(invoke, values, api, dom, live, () => {});
   const reads = [];
   const makeSource = (prefix, len, spliceFrom) => ({
     length: len,
@@ -1357,7 +1357,7 @@ test("readonly list sources bind lazily, replace without scanning keys, and supp
       },
     },
   };
-  const recLists = createLists(invoke, values, api, recDom, () => true, () => {});
+  const recLists = createLists(invoke, values, api, recDom, live, () => {});
   let closed = false;
   const closedPrev = {
     get length() { if (closed) throw new Error("source closed"); return 2; },
@@ -1416,8 +1416,8 @@ test("readonly list sources bind lazily, replace without scanning keys, and supp
 
 test("standard utilities retain Buffer, hash, compression, and virtual path behavior", { skip: !path }, async () => {
   const { createStandard } = await import("./standard.js");
-  const { invoke, close } = await fixture();
-  const modules = createStandard(invoke, () => true), { Buffer } = modules.get("buffer"), crypto = modules.get("crypto"), zlib = modules.get("zlib"), paths = modules.get("path"), url = modules.get("url");
+  const { invoke, close, live } = await fixture();
+  const modules = createStandard(invoke, live), { Buffer } = modules.get("buffer"), crypto = modules.get("crypto"), zlib = modules.get("zlib"), paths = modules.get("path"), url = modules.get("url");
   const native = await import("node:crypto");
   const bytes = Buffer.from("Native Shell");
   assert.equal(bytes.toString("base64"), "TmF0aXZlIFNoZWxs");
@@ -1456,8 +1456,8 @@ test("symbol and bigint keyed rows reuse identity and release symbol intern entr
 
 test("hash updates consume ArrayBuffers immediately and HMAC refuses CRC", { skip: !path }, async () => {
   const { createStandard } = await import("./standard.js");
-  const { invoke, close } = await fixture();
-  const crypto = createStandard(invoke, () => true).get("crypto");
+  const { invoke, close, live } = await fixture();
+  const crypto = createStandard(invoke, live).get("crypto");
   const input = new Uint8Array([1, 2]), key = new Uint8Array([3, 4]);
   const hash = crypto.createHash("sha256").update(input.buffer), hmac = crypto.createHmac("sha256", key.buffer).update(input.buffer);
   input.fill(0); key.fill(0);
@@ -1572,9 +1572,9 @@ test("an on* prop NSH does not know is skipped, as QuickJS skips it", { skip: !p
 
 test("host events preserve order, owner cleanup and platform calls", { skip: !path }, async () => {
   const { createHost } = await import("./host.js");
-  const { api, invoke, dom, close } = await fixture();
+  const { api, invoke, dom, close, live } = await fixture();
   const calls = [], heard = [], posts = [];
-  const channel = createHost(invoke, api, dom, { host: () => true }, () => true, { call: async (...args) => { calls.push(args); return 42; }, post: (...args) => posts.push(args) });
+  const channel = createHost(invoke, api, dom, { host: () => true }, live, { call: async (...args) => { calls.push(args); return 42; }, post: (...args) => posts.push(args) });
   assert.equal(channel.host.available(), true);
   channel.event("ready", 1);
   let dispose;
@@ -1586,7 +1586,7 @@ test("host events preserve order, owner cleanup and platform calls", { skip: !pa
   channel.host.post("note", { b: 2 });
   assert.deepEqual(posts, [["note", { b: 2 }]]);
   // Without the page's host, posts go nowhere.
-  createHost(invoke, api, dom, { host: () => false }, () => true, { post: () => assert.fail("posted without a host") }).host.post("note");
+  createHost(invoke, api, dom, { host: () => false }, live, { post: () => assert.fail("posted without a host") }).host.post("note");
   dispose(); channel.event("ready", 3); assert.deepEqual(heard, [1, 2]);
   const top = [];
   channel.host.on("top", value => top.push(value));
@@ -2263,9 +2263,9 @@ test("linked signals follow their source until set, as in nsh-js", { skip: !path
 });
 
 test("loading boundaries show their fallback until first loads end and async computeds track their reads", { skip: !path }, async () => {
-  const { api, invoke, close } = await fixture();
+  const { api, invoke, close, live } = await fixture();
   const { createResource } = await import("./resource.js");
-  const resource = createResource(invoke, api, () => true, () => {});
+  const resource = createResource(invoke, api, live, () => {});
   const read = v => typeof v === "function" ? read(v()) : v;
   const loads = [], aborted = [];
   let output, dispose, id, user;
