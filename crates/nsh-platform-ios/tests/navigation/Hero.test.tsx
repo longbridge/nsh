@@ -206,9 +206,8 @@ test("an edge swipe moves the hero with the page, frame by frame, and it lands o
   const landed = await look(app, "hero-swipe-landed");
   console.log(`landed ${box(landed.magenta)}`);
   expect(same(landed.magenta, source)).toBe(true);
-  // The page's `onTransitionEnd` can still be lost behind its `Dismiss`
-  // (UIKit tells that the page went before the transition ends), so the
-  // test waits for the page to be gone.
+  // The page hears its transition end, then goes.
+  await app.waitFor("text:log:start:false,end:false,start:true,end:true");
   await app.waitFor("text:dismissed:1");
 }, 120_000);
 
