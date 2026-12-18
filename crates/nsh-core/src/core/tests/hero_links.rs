@@ -525,27 +525,33 @@ fn a_mark_for_no_live_hero_page_is_ignored() {
 /// Pushes hero page 9 over page 5, holding the photo 10 (100×100), keyed
 /// `photo` too.
 fn push_second_hero(c: &mut Core<FakeEngine>) {
+    push_hero_page(c, 2, 9, 10, 100.0);
+}
+
+/// Pushes hero page `page` onto stack `stack`, holding the photo `photo`
+/// (`side` square), keyed `photo`.
+fn push_hero_page(c: &mut Core<FakeEngine>, stack: NodeId, page: NodeId, photo: NodeId, side: f32) {
     use StyleValue::Number;
     let mut ops = vec![
         Op::Create {
-            id: 9,
+            id: page,
             tag: Tag::Screen,
         },
         set(
-            9,
+            page,
             Prop::Screen(ScreenProp::Animation(ScreenAnimation::Shared)),
         ),
     ];
     ops.extend(view(
-        10,
-        9,
-        &[("width", Number(100.0)), ("height", Number(100.0))],
+        photo,
+        page,
+        &[("width", Number(side)), ("height", Number(side))],
     ));
     ops.extend([
-        set(10, Prop::SharedElement(Some("photo".into()))),
+        set(photo, Prop::SharedElement(Some("photo".into()))),
         Op::Insert {
-            parent: 2,
-            child: 9,
+            parent: stack,
+            child: page,
             before: None,
         },
     ]);
@@ -609,6 +615,165 @@ fn a_source_goes_back_into_the_unmarked_hero_it_left_not_a_marked_one() {
             "{top_first}"
         );
     }
+}
+
+#[test]
+fn only_the_page_under_the_top_marked_moves_the_source_back_from_the_top() {
+    for top_first in [true, false] {
+        let mut c = core();
+        hero_scene(&mut c);
+        push_hero(&mut c, ScreenAnimation::Shared);
+        push_second_hero(&mut c);
+        // The platform ran no hero transition for the top page, and marks
+        // the page under it, which never showed: the thumbnail comes back
+        // from the top page's photo, whichever the app takes out first.
+        c.heroes_returned(5);
+        let batch = pop_both(&mut c, top_first);
+        assert_eq!(
+            frames_of(&batch, 4),
+            vec![rect(0.0, 44.0, 100.0, 100.0), rect(10.0, 64.0, 40.0, 40.0)],
+            "{top_first}"
+        );
+    }
+}
+
+#[test]
+fn a_source_found_through_marked_pages_skips_their_heroes() {
+    let mut c = core();
+    hero_scene(&mut c);
+    push_hero(&mut c, ScreenAnimation::Shared);
+    push_hero_page(&mut c, 2, 7, 8, 150.0);
+    push_second_hero(&mut c);
+    // The platform marks the two pages under the top one; the app takes
+    // out one of them, then the top one, then the other. The top photo
+    // goes back through the marked page 5 into the thumbnail, which comes
+    // back from it, not from a marked page's photo taken out before it.
+    c.heroes_returned(5);
+    c.heroes_returned(7);
+    let batch = commit(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 2,
+                child: 7,
+            },
+            Op::Remove {
+                parent: 2,
+                child: 9,
+            },
+            Op::Remove {
+                parent: 2,
+                child: 5,
+            },
+            Op::Release { id: 10 },
+            Op::Release { id: 9 },
+            Op::Release { id: 8 },
+            Op::Release { id: 7 },
+            Op::Release { id: 6 },
+            Op::Release { id: 5 },
+        ],
+    );
+    assert_eq!(
+        frames_of(&batch, 4),
+        vec![rect(0.0, 44.0, 100.0, 100.0), rect(10.0, 64.0, 40.0, 40.0)]
+    );
+}
+
+#[test]
+fn pages_popped_together_after_an_earlier_pop_compare_where_they_are_now() {
+    let mut c = core();
+    hero_scene(&mut c);
+    push_hero(&mut c, ScreenAnimation::Shared);
+    push_second_hero(&mut c);
+    // One page popped, then two pushed and popped together, as a list of
+    // pages drops them (the lower one first).
+    commit(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 2,
+                child: 9,
+            },
+            Op::Release { id: 10 },
+            Op::Release { id: 9 },
+        ],
+    );
+    push_hero_page(&mut c, 2, 11, 12, 200.0);
+    push_hero_page(&mut c, 2, 13, 14, 100.0);
+    let batch = commit(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 2,
+                child: 11,
+            },
+            Op::Remove {
+                parent: 2,
+                child: 13,
+            },
+            Op::Release { id: 14 },
+            Op::Release { id: 13 },
+            Op::Release { id: 12 },
+            Op::Release { id: 11 },
+        ],
+    );
+    // The photo of page 5 comes back from the top page's (100×100).
+    assert_eq!(
+        frames_of(&batch, 6).first(),
+        Some(&rect(0.0, 44.0, 100.0, 100.0))
+    );
+}
+
+#[test]
+fn heroes_popped_from_two_stacks_do_not_compare_their_places() {
+    use StyleValue::Number;
+    let mut c = core();
+    hero_scene(&mut c);
+    push_hero(&mut c, ScreenAnimation::Shared);
+    // A second stack beside the first, with a hero page of the same key.
+    commit(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 30,
+                tag: Tag::Stack,
+            },
+            style_op(30, &[("flex", Number(1.0))]),
+            Op::Insert {
+                parent: 1,
+                child: 30,
+                before: None,
+            },
+        ],
+    );
+    push_hero_page(&mut c, 30, 31, 32, 100.0);
+    // Both pages go in one commit, the second stack's first: both heroes
+    // go back into the thumbnail. Page 5 is higher in its stack than page
+    // 31 in its own, but places in two stacks do not compare: the hero
+    // taken out first pairs.
+    let batch = commit(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 30,
+                child: 31,
+            },
+            Op::Remove {
+                parent: 2,
+                child: 5,
+            },
+            Op::Release { id: 32 },
+            Op::Release { id: 31 },
+            Op::Release { id: 6 },
+            Op::Release { id: 5 },
+        ],
+    );
+    let frames = frames_of(&batch, 4);
+    assert_eq!(
+        frames.first().map(|f| (f.size.width.0, f.size.height.0)),
+        Some((100.0, 100.0)),
+        "{frames:?}"
+    );
 }
 
 #[test]
