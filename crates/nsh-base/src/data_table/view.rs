@@ -321,8 +321,7 @@ fn range_drag(dt: Dt, hit_view: ElementRef) -> impl Fn(&TouchEvent) + Clone {
         let dt = dt.clone();
         move |range| {
             hit_view.cancel_press();
-            hit_view.focus();
-            dt.set_focus(true);
+            dt.take_focus();
             dt.select_drag_range(range);
         }
     };
