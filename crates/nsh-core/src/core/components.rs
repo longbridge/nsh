@@ -1102,6 +1102,25 @@ impl OldKeys {
     }
 }
 
+/// Whether element `el` is a shared element or container now: its key
+/// read from its props, static or bound (a bound one read once, untracked;
+/// its binding reads it again when the node takes it).
+fn carries_shared_key(el: &ElNode) -> bool {
+    let carries = |attrs: &Attrs| {
+        attrs.props.iter().any(|p| {
+            matches!(
+                p,
+                Prop::SharedElement(Some(_)) | Prop::SharedBounds(Some(_))
+            )
+        })
+    };
+    if el.bound_attrs.is_empty() {
+        carries(&el.attrs)
+    } else {
+        crate::element::untracked(|| carries(&el.resolved_attrs()))
+    }
+}
+
 /// Whether a slot's place only places it: no styles, props, listeners or
 /// children of its own (what fills it then needs no node around it).
 fn is_plain(el: &ElNode) -> bool {
@@ -1534,7 +1553,7 @@ pub(super) struct Components {
     pub(super) filling: Option<(NodeId, &'static str)>,
     /// While the elements of the branch a `when` flipped to are matched
     /// with the other's, down through the nodes they take over: a view
-    /// showing with a shared element key is not taken over
+    /// with a shared element key, old or new, takes part in no matching
     /// ([`Core::match_child`]).
     pub(super) flipping: bool,
     /// The parents nodes moved out of and into since the order watches
@@ -5700,13 +5719,26 @@ impl<M: TextEngine> Core<M> {
                     ElKind::Raw => Part::Raw,
                     _ => Part::Node,
                 };
+                // Across a `when`'s flip, views with a shared element key
+                // are the ends of a shared element's move, as TSX's branches
+                // made anew are: they take part in no matching. A new one is
+                // made anew, and an old one is no candidate (it takes no
+                // place of what has no key, which keeps its node in order),
+                // so it leaves with what is not matched.
+                let flipping = self.components.flipping;
                 // A component made again is a new one, as in TSX: it runs
                 // once, so an old instance cannot take a new element (its
                 // view would keep what it made from the old props).
-                let at = if matches!(part, Part::Component(_)) {
+                let at = if matches!(part, Part::Component(_))
+                    || (flipping && carries_shared_key(&el))
+                {
                     None
                 } else {
-                    let matches = |o: &Expanded| o.tag == el.tag && o.part == part;
+                    let matches = |o: &Expanded| {
+                        o.tag == el.tag
+                            && o.part == part
+                            && !(flipping && self.key(o.id).is_ok_and(|k| self.has_shared_key(k)))
+                    };
                     match &el.key {
                         Some(k) => keys.find(old, k, matches),
                         None if keys.is_missed_unkeyed(el.tag, part) => None,
@@ -5730,18 +5762,6 @@ impl<M: TextEngine> Core<M> {
                         }
                     }
                 };
-                // Across a `when`'s flip, a view showing with a shared
-                // element key leaves, and the element is made anew in its
-                // place (the next ones still match from after it): the two
-                // are the ends of a shared element's move, as TSX's
-                // branches made anew are. What has no key keeps its node
-                // and state.
-                let at = at.filter(|&j| {
-                    !self.components.flipping
-                        || !old[j]
-                            .as_ref()
-                            .is_some_and(|o| self.key(o.id).is_ok_and(|k| self.has_shared_key(k)))
-                });
                 let prev = at.and_then(|j| old[j].take());
                 let made = prev.is_none();
                 let e = if wrapper {

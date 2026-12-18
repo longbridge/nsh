@@ -635,6 +635,167 @@ fn a_dynamic_run_again_keeps_its_shared_bounds_view() {
     );
 }
 
+/// A `size` square keyed `photo` with `sharedElement`.
+fn photo(size: f32) -> AnyElement {
+    view()
+        .w(px(size))
+        .h(px(size))
+        .shared_element(Some("photo".into()))
+        .into_element()
+}
+
+/// A 10×10 view with no key holding a view that fills it (a detail's
+/// text, whose state is the app's).
+fn body() -> AnyElement {
+    view()
+        .w(px(10.0))
+        .h(px(10.0))
+        .child(view().flex_1())
+        .into_element()
+}
+
+/// The photo then the body, opening as the body then a larger photo, in
+/// the two branches of one `when`.
+#[component]
+fn FlippingPhotoAfterTheBody() -> impl IntoElement {
+    let open = signal(false);
+    view()
+        .h(px(100.0))
+        .on_press(move |_: &()| open.update(|o| *o = !*o))
+        .child(when(open, || vec![body(), photo(40.0)]).otherwise(|| vec![photo(20.0), body()]))
+}
+
+/// The photo then the body, opening as the body alone.
+#[component]
+fn FlippingToTheBodyAlone() -> impl IntoElement {
+    let open = signal(false);
+    view()
+        .h(px(100.0))
+        .on_press(move |_: &()| open.update(|o| *o = !*o))
+        .child(when(open, || vec![body()]).otherwise(|| vec![photo(20.0), body()]))
+}
+
+/// The photo in a view padded down 10, opening as a larger photo alone;
+/// the larger photo's key is bound when `bound`.
+fn photo_out_of_its_view(bound: bool) -> AnyElement {
+    let open = signal(false);
+    let large = move || {
+        let square = view().w(px(40.0)).h(px(40.0));
+        if bound {
+            square.shared_element(|| Some(std::sync::Arc::<str>::from("photo")))
+        } else {
+            square.shared_element(Some("photo".into()))
+        }
+        .into_element()
+    };
+    view()
+        .h(px(100.0))
+        .on_press(move |_: &()| open.update(|o| *o = !*o))
+        .child(
+            when(open, move || vec![large()])
+                .otherwise(|| vec![view().pt(px(10.0)).child(photo(20.0)).into_element()]),
+        )
+        .into_element()
+}
+
+/// [`photo_out_of_its_view`], its new key static.
+#[component]
+fn FlippingPhotoOutOfItsView() -> impl IntoElement {
+    photo_out_of_its_view(false)
+}
+
+/// [`photo_out_of_its_view`], its new key bound.
+#[component]
+fn FlippingBoundPhotoOutOfItsView() -> impl IntoElement {
+    photo_out_of_its_view(true)
+}
+
+/// The keyed photo before the body takes no place of the body's: the body
+/// keeps its node (and what is in it) though the two swap places, and the
+/// photo is made anew, moving from where the old one showed.
+#[test]
+fn a_view_with_no_key_after_a_shared_element_keeps_its_node_across_a_flip() {
+    let (mut c, host, shown) = mount::<FlippingPhotoAfterTheBody>();
+    let [old_photo, old_body] = shown[..] else {
+        panic!("the photo and the body");
+    };
+    let inner = children(&c, old_body)[0];
+    c.component_event(host, EventKind::Press, &EventPayload::None);
+    let batch = c.commit().unwrap();
+    let [new_body, new_photo] = children(&c, host)[..] else {
+        panic!("the body and the photo");
+    };
+    assert_eq!(new_body, old_body);
+    assert_eq!(children(&c, new_body), vec![inner]);
+    assert_ne!(new_photo, old_photo);
+    assert_ne!(new_photo, old_body);
+    assert!(deleted(&batch, old_photo));
+    assert!(!deleted(&batch, inner));
+    assert_eq!(
+        frames_of(&batch, new_photo),
+        vec![
+            (rect(0.0, 0.0, 20.0, 20.0), None),
+            (rect(0.0, 10.0, 40.0, 40.0), MOVE)
+        ]
+    );
+}
+
+/// A branch with fewer views: the body keeps its node, and the photo,
+/// with no view to pair with, goes.
+#[test]
+fn a_view_with_no_key_keeps_its_node_as_a_shared_element_beside_it_goes() {
+    let (mut c, host, shown) = mount::<FlippingToTheBodyAlone>();
+    let [old_photo, old_body] = shown[..] else {
+        panic!("the photo and the body");
+    };
+    let inner = children(&c, old_body)[0];
+    c.component_event(host, EventKind::Press, &EventPayload::None);
+    let batch = c.commit().unwrap();
+    assert_eq!(children(&c, host), vec![old_body]);
+    assert_eq!(children(&c, old_body), vec![inner]);
+    assert!(deleted(&batch, old_photo));
+}
+
+/// A new shared element takes over no node, not even one with no key: the
+/// view the old photo was in goes with it, and the new photo moves from
+/// where the old one showed.
+fn assert_a_new_shared_element_is_made_anew<C: Component>()
+where
+    C::Props: Default,
+{
+    let (mut c, host, shown) = mount::<C>();
+    let [around] = shown[..] else {
+        panic!("the view around the photo");
+    };
+    let old_photo = children(&c, around)[0];
+    c.component_event(host, EventKind::Press, &EventPayload::None);
+    let batch = c.commit().unwrap();
+    let [new_photo] = children(&c, host)[..] else {
+        panic!("the photo");
+    };
+    assert_ne!(new_photo, around);
+    assert_ne!(new_photo, old_photo);
+    assert!(deleted(&batch, around));
+    assert_eq!(
+        frames_of(&batch, new_photo),
+        vec![
+            (rect(0.0, 10.0, 20.0, 20.0), None),
+            (rect(0.0, 0.0, 40.0, 40.0), MOVE)
+        ]
+    );
+}
+
+#[test]
+fn a_shared_element_a_when_flips_to_takes_over_no_view() {
+    assert_a_new_shared_element_is_made_anew::<FlippingPhotoOutOfItsView>();
+}
+
+/// Its key is read from its binding before it has a node.
+#[test]
+fn a_shared_element_with_a_bound_key_a_when_flips_to_takes_over_no_view() {
+    assert_a_new_shared_element_is_made_anew::<FlippingBoundPhotoOutOfItsView>();
+}
+
 thread_local! {
     /// [`ReleasedRows`]: 0, no view carries a key; 1, a view beside the
     /// rows does; 2, each row does.

@@ -339,12 +339,13 @@ impl If {
 /// Their nodes are matched with the other branch's as the runs of a
 /// [`dynamic`] are: an element takes over the node of the same kind (tag,
 /// and key) in its place, changing it in place, so the view keeps its state
-/// (a scroll position, the text being typed). A view showing with a shared
-/// element key ([`super::View::shared_element`],
-/// [`super::View::shared_bounds`]) is not taken over: it leaves, and the
-/// element in its place is made anew, so the two move as one shared element,
-/// as TSX's branches, always made anew, do. A component in a branch is
-/// always made anew.
+/// (a scroll position, the text being typed). A view with a shared element
+/// key ([`super::View::shared_element`], [`super::View::shared_bounds`]),
+/// in either branch, is left out of the matching: the old one leaves and
+/// the new one is made anew, taking no other view's node, so the two move
+/// as one shared element, as TSX's branches, always made anew, do; the
+/// views without a key match past it. A component in a branch is always
+/// made anew.
 ///
 /// GPUI has no counterpart: its views render again on every change, so a
 /// branch there is decided in each render, with `FluentBuilder::when` /
