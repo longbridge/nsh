@@ -295,8 +295,7 @@ fn start_on_device(
         release,
         crate::run::Target::Ios,
     )?;
-    let url = crate::ios_device::dev_server_url(server.local_addr().port())
-        .map_err(|e| format!("{e:#}"))?;
+    let url = crate::ios_device::dev_server_url(device, &server).map_err(|e| format!("{e:#}"))?;
     let data = format!(
         "nsh-test-{}-{}",
         std::process::id(),
