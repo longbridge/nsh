@@ -75,6 +75,30 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     let found = keystroke.map_or(KeyMatch::None, |keystroke| {
         table.find_at(window, keystroke, editing, control, event.repeat)
     });
+    // Copy and Select All act on the text selected around a focused field
+    // (an Editor's sink) rather than by the focus' bindings of their keys:
+    // the user selected it after the field's own text (nsh#6663). A key the
+    // field edits or selects by (typing, Shift+Left, the editor's own
+    // bindings) makes the field's text the newer: the selection around it
+    // goes.
+    if keystroke.is_some() && crate::text_input::copies_around(surface, window) {
+        if matches!(found, KeyMatch::Fire(_)) && is_text_command(event) {
+            let done =
+                crate::text::key(surface, event) || crate::selectable_view::key(surface, event);
+            if done && event.translated {
+                drop_char(surface);
+            }
+            return done;
+        }
+        let edits = match found.fired() {
+            Some(id) => table.bindings().iter().any(|b| b.id == id && b.for_focus),
+            None => !crate::keyboard::holds_shortcut(event),
+        };
+        if edits && !is_text_command(event) {
+            crate::text::clear_selected();
+            crate::selectable_view::clear();
+        }
+    }
     if let Some(id) = found.fired() {
         surface.event(
             ROOT_ID,
@@ -94,6 +118,24 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
         drop_char(surface);
     }
     found.consumed()
+}
+
+/// Whether `event` is Copy's or Select All's key (Ctrl+C, Ctrl+Insert,
+/// Ctrl+A), which selected text answers ([`crate::text::key`],
+/// [`crate::selectable_view::key`]).
+fn is_text_command(event: &KeyEvent) -> bool {
+    const VK_A: u16 = 0x41;
+    const VK_C: u16 = 0x43;
+    const VK_INSERT: u16 = 0x2D;
+    let m = event.modifiers;
+    m.ctrl
+        && !m.alt
+        && !m.meta
+        && match event.vk {
+            VK_A | VK_C => true,
+            VK_INSERT => !m.shift,
+            _ => false,
+        }
 }
 
 /// What the bindings of typed characters do with a key no binding took:

@@ -7,16 +7,18 @@
 //! iOS backend answers without JS, its children the menu elsewhere.
 //!
 //! One structure for every device, presented as it suits (`popup.rs`): on
-//! the desktops, and on a tablet (an iPad, an Android tablet, a touch
-//! tablet's browser) whose window is regular in width, a popup
+//! the desktops, on a tablet (an iPad, an Android tablet, a touch tablet's
+//! browser) whose window is regular in width, and on an iPhone whose window
+//! is regular in both width and height (a foldable's inner screen), a popup
 //! at the trigger (or the pointer) whose submenus cascade beside the item
 //! that opens them, on hover or press; on phones, and on a tablet in a
 //! compact width, a sheet at the bottom of the screen,
 //! over a backdrop, whose submenus replace its items (a submenu's `back`
 //! row, and Escape or the back button, return to the items above). The
 //! iPad follows UIKit's horizontal size class, as UIKit's own menus and
-//! popovers adapt to it, the other tablets their window's width: a window
-//! resized across it presents the menu the other way ([`as_sheet`]). The
+//! popovers adapt to it, and the iPhone both of its classes, the other
+//! tablets their window's width: a window resized, or a phone turned or
+//! folded, across it presents the menu the other way ([`as_sheet`]). The
 //! items reach their menu through context, so the app arranges them freely (groups, labels,
 //! conditions). An item with `checked` is checkable (a setting, or one
 //! choice of a group by its `role`): the value is the app's, its indicator
@@ -1663,7 +1665,9 @@ fn items_scroll(items: &Items, level: u32, children: Prop<Children>) -> AnyEleme
 pub enum MenuPresentation {
     /// Follows the device (the default): a popup on the desktops, a bottom
     /// sheet on phones and tablets. A menu also follows a tablet's size
-    /// class: a popup in a regular width, a sheet in a compact one.
+    /// class: a popup in a regular width, a sheet in a compact one; and an
+    /// iPhone's, a popup only while it is regular in both width and height
+    /// (a foldable's inner screen).
     #[default]
     Auto,
     /// Always a popup anchored at the trigger or pointer.
@@ -1747,22 +1751,30 @@ struct Asked {
 /// while its window is compact in width. An iPad goes by UIKit's horizontal
 /// size class (Slide Over, a narrow Split View or Stage Manager window), as
 /// UIKit's own menus and popovers are anchored in a regular width and adapt
-/// to a sheet in a compact one; an Android tablet (split screen, a freeform
+/// to a sheet in a compact one; an iPhone by both of its classes, so that a
+/// foldable's inner screen, regular in both as an iPad's window is, gets the
+/// popup while a large iPhone in landscape (regular in width, compact in
+/// height) keeps the sheet. An Android tablet (split screen, a freeform
 /// window) and a touch tablet's browser follow it by the window's width.
 /// Mac Catalyst keeps the sheet. Read in a binding, it follows the size
-/// class as the window is resized.
+/// classes as the window is resized or the phone turned or folded.
 fn as_sheet() -> bool {
     if is_desktop() {
         return false;
     }
-    // An Android tablet follows the iPad by its window's width (Material's
-    // menus stay at their anchor), and so does a touch tablet's browser:
-    // the page cannot reliably tell an iPad from another tablet. Android's
-    // idiom follows the window's smallest width and may change after its
-    // size: both are read reactively, so either one rebuilds the menu.
-    let pad = idiom() == Idiom::Pad
-        && ((os() == Os::Ios && !is_catalyst()) || os() == Os::Android || os() == Os::Web);
-    !(pad && horizontal_size_class() == SizeClass::Regular)
+    // A foldable iPhone's inner screen keeps the phone idiom, but UIKit
+    // reports it regular in both classes, as an iPad's window: a menu there
+    // has an iPad's room. An Android tablet follows the iPad by its window's
+    // width (Material's menus stay at their anchor), and so does a touch
+    // tablet's browser: the page cannot reliably tell an iPad from another
+    // tablet. Android's idiom follows the window's smallest width and may
+    // change after its size: both are read reactively, so either one
+    // rebuilds the menu.
+    let ios = os() == Os::Ios
+        && !is_catalyst()
+        && (idiom() == Idiom::Pad || vertical_size_class() == SizeClass::Regular);
+    let tablet = idiom() == Idiom::Pad && (os() == Os::Android || os() == Os::Web);
+    !((ios || tablet) && horizontal_size_class() == SizeClass::Regular)
 }
 
 /// Whether a menu is presented as a bottom sheet for `presentation`.
@@ -1776,7 +1788,7 @@ fn presents_as_sheet(presentation: MenuPresentation) -> bool {
 
 /// The menu's popup or sheet, as [`presents_as_sheet`] has it: made again
 /// the other way when that changes (a tablet's window resized across its
-/// size class, or `presentation` updated), an open menu staying open in its
+/// size class, an iPhone folded or opened out, or `presentation` updated), an open menu staying open in its
 /// new presentation.
 fn presented(
     open: OpenState,
@@ -2251,9 +2263,10 @@ pub struct MenuProps {
     #[prop(default)]
     pub default_open: Prop<bool>,
     /// How the menu presents itself: `"auto"` (default, a popup on desktops
-    /// and tablets in a regular width, a bottom sheet on phones and tablets
-    /// in a compact width), `"popover"` (always anchored), or `"sheet"`
-    /// (always a bottom sheet over a backdrop).
+    /// and tablets in a regular width and on a foldable iPhone's inner
+    /// screen, a bottom sheet on phones and tablets in a compact width),
+    /// `"popover"` (always anchored), or `"sheet"` (always a bottom sheet
+    /// over a backdrop).
     #[prop(default)]
     pub presentation: Prop<MenuPresentation>,
     /// As a popup: the side of the trigger it goes on (default
@@ -2420,10 +2433,11 @@ impl From<MenuEvent> for ContextMenuEvents {
     }
 }
 
-/// A menu its trigger opens: a popup at the trigger on the desktops and on
-/// a tablet whose window is regular in width (an iPad's by UIKit's
-/// horizontal size class), a sheet at the bottom of the screen (over a
-/// backdrop) on phones and on a tablet in a compact width, whose items
+/// A menu its trigger opens: a popup at the trigger on the desktops, on a
+/// tablet whose window is regular in width (an iPad's by UIKit's
+/// horizontal size class) and on a foldable iPhone's inner screen, a sheet
+/// at the bottom of the screen (over a backdrop) on phones and on a tablet
+/// in a compact width, whose items
 /// are `MenuItem`s, `MenuSeparator`s and `Submenu`s (cascading popups
 /// beside a popup's items, the sheet's next items in a sheet). Choosing an
 /// item, a press outside, Escape and the Android back button close it.
@@ -2598,8 +2612,9 @@ pub struct ContextMenuProps {
     #[prop(default)]
     pub disabled: Prop<bool>,
     /// How the drawn menu presents itself: `"auto"` (default, a popup on
-    /// desktops and tablets in a regular width, a bottom sheet on phones
-    /// and tablets in a compact width), `"popover"` (always anchored), or
+    /// desktops and tablets in a regular width and on a foldable iPhone's
+    /// inner screen, a bottom sheet on phones and tablets in a compact
+    /// width), `"popover"` (always anchored), or
     /// `"sheet"` (always a bottom sheet over a backdrop). Ignored when iOS
     /// or Android shows the system menu (`items`).
     #[prop(default)]
@@ -2717,9 +2732,9 @@ pub struct ContextMenuProps {
 /// A menu about its trigger: the secondary button (a right click, a
 /// two-finger click) opens it where the pointer is on the desktops; a
 /// finger held on the trigger opens it on touch screens, as a popup where
-/// the finger is on a tablet in a regular width, as a sheet at the bottom
-/// of the screen on phones and on a tablet in a compact width (`Menu`'s
-/// presentations). While it is open, a secondary click outside it, on the trigger or elsewhere, only closes it: it opens no
+/// the finger is on a tablet in a regular width or a foldable iPhone's inner
+/// screen, as a sheet at the bottom of the screen on phones and on a tablet
+/// in a compact width (`Menu`'s presentations). While it is open, a secondary click outside it, on the trigger or elsewhere, only closes it: it opens no
 /// other menu, the app's or the platform's (with `closeOnPressOutside`
 /// false it opens that menu, and another `ContextMenu`'s or this one's
 /// again at the pointer in place of this one). Shift+F10 or the Menu key on the focused

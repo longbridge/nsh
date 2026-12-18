@@ -1210,7 +1210,8 @@ pub struct PasteContent {
     pub text: Option<String>,
     /// The same content as HTML, as a browser or an office suite copies it.
     pub html: Option<String>,
-    /// Paths of files whose bytes are pasted (a screenshot: an image file),
+    /// Files whose bytes are pasted (a screenshot: an image file), as
+    /// filesystem paths or `file:` URLs (`new URL("./shot.png", import.meta.url).href`),
     /// each a `File` of `onPaste`, its type from its extension.
     pub files: Option<Vec<String>>,
     /// `file:` URLs of local files, as a file manager copies them.
@@ -1222,19 +1223,43 @@ impl PasteContent {
     fn read(self) -> Result<nsh_core::PasteEvent, String> {
         let mut paste = nsh_core::PasteEvent::new(self.text.unwrap_or_default());
         paste.html = self.html.unwrap_or_default();
-        for path in self.files.unwrap_or_default() {
-            let data = std::fs::read(&path).map_err(|e| format!("paste: {path}: {e}"))?;
-            let name = std::path::Path::new(&path)
-                .file_name()
-                .map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
-            paste.files.push(nsh_core::PastedFile::new(
-                name.clone(),
-                mime_of(&name),
-                data,
-            ));
+        for entry in self.files.unwrap_or_default() {
+            let path = paste_file_path(&entry)?;
+            let data = std::fs::read(&path).map_err(|e| format!("paste: {entry}: {e}"))?;
+            let name = path.file_name().map_or_else(
+                || path.to_string_lossy().into_owned(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            let mime = mime_of(&name);
+            paste
+                .files
+                .push(nsh_core::PastedFile::new(name, mime, data));
         }
         paste.uris = self.uris.unwrap_or_default();
         Ok(paste)
+    }
+}
+
+/// Resolves one entry of [`PasteContent::files`]: a `file:` URL becomes its
+/// local path; anything else stays a filesystem path as written.
+fn paste_file_path(entry: &str) -> Result<std::path::PathBuf, String> {
+    if entry
+        .get(..5)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"))
+    {
+        let url =
+            url::Url::parse(entry).map_err(|e| format!("paste: {entry}: invalid file URL: {e}"))?;
+        if let Some(host) = url.host_str()
+            && !host.eq_ignore_ascii_case("localhost")
+        {
+            return Err(format!(
+                "paste: {entry}: file URL must name a local file (got host `{host}`)"
+            ));
+        }
+        url.to_file_path()
+            .map_err(|()| format!("paste: {entry}: file URL does not name a local file"))
+    } else {
+        Ok(std::path::PathBuf::from(entry))
     }
 }
 
@@ -2752,8 +2777,8 @@ impl App {
     /// points (positive `y`: content moves up, as DOM's `deltaY`). The
     /// nearest view there listening hears `onWheel`, with the modifier keys
     /// `keyboard.down` holds (Ctrl-wheel zoom); otherwise the scroll view
-    /// the platform's rule picks moves. Headless only for now; elsewhere it
-    /// rejects (`ERR_NSH_TEST_UNSUPPORTED`).
+    /// the platform's rule picks moves. Desktops and the web, headless and on
+    /// Windows for now; elsewhere it rejects (`ERR_NSH_TEST_UNSUPPORTED`).
     pub async fn wheel(this: Instance<Self>, selector: String, by: WheelBy) -> Result<(), JsError> {
         let delta = nsh_core::geometry::point(by.x, by.y);
         step(&this, move |app| app.wheel(&selector, delta)).await
@@ -2861,9 +2886,9 @@ impl App {
 
     /// Pastes `content` into the input `selector` names (or the first input
     /// in it), as the user's paste does with it on the clipboard: the input
-    /// takes the focus and hears `onPaste` (`files` are paths whose bytes
-    /// it gets as `File`s), then its text goes in as `pasteBehavior` says.
-    /// The machine's clipboard stays as it was.
+    /// takes the focus and hears `onPaste` (`files` are filesystem paths or
+    /// `file:` URLs whose bytes it gets as `File`s), then its text goes in
+    /// as `pasteBehavior` says. The machine's clipboard stays as it was.
     pub async fn paste(
         this: Instance<Self>,
         selector: String,
@@ -4925,5 +4950,112 @@ const fails = (f, message) => {{
             stub_response(&json!({ "open": 1 })).unwrap_err().0,
             "expected a boolean, got 1"
         );
+    }
+
+    #[test]
+    fn paste_file_path_accepts_plain_paths_and_local_file_urls() {
+        assert_eq!(
+            paste_file_path("fixtures/shot 1.png").unwrap(),
+            std::path::PathBuf::from("fixtures/shot 1.png")
+        );
+        assert_eq!(
+            paste_file_path("100% real.png").unwrap(),
+            std::path::PathBuf::from("100% real.png")
+        );
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                paste_file_path("file:///tmp/shot%201.png").unwrap(),
+                std::path::PathBuf::from("/tmp/shot 1.png")
+            );
+            assert_eq!(
+                paste_file_path("FILE:///tmp/%E4%B8%AD%E6%96%87.txt").unwrap(),
+                std::path::PathBuf::from("/tmp/中文.txt")
+            );
+            assert_eq!(
+                paste_file_path("file://localhost/tmp/a.png").unwrap(),
+                std::path::PathBuf::from("/tmp/a.png")
+            );
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                paste_file_path("file:///C:/Users/me/shot%201.png").unwrap(),
+                std::path::PathBuf::from(r"C:\Users\me\shot 1.png")
+            );
+            assert_eq!(
+                paste_file_path("FILE:///D:/My%20Docs/%E4%B8%AD%E6%96%87.txt").unwrap(),
+                std::path::PathBuf::from(r"D:\My Docs\中文.txt")
+            );
+            assert_eq!(
+                paste_file_path("file://localhost/C:/a.png").unwrap(),
+                std::path::PathBuf::from(r"C:\a.png")
+            );
+            let missing_drive = paste_file_path("file:///tmp/a.png").unwrap_err();
+            assert!(
+                missing_drive.contains("does not name a local file"),
+                "{missing_drive}"
+            );
+        }
+        let remote = paste_file_path("file://example.com/tmp/a.png").unwrap_err();
+        assert!(remote.contains("local file"), "{remote}");
+        assert!(remote.contains("example.com"), "{remote}");
+        let malformed = paste_file_path("file://[::1").unwrap_err();
+        assert!(malformed.contains("invalid file URL"), "{malformed}");
+    }
+
+    #[test]
+    fn paste_content_read_loads_paths_and_decoded_file_urls() {
+        let dir = std::env::temp_dir().join(format!("nsh-paste-file-urls-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("my shot.png");
+        let bytes = b"\x89PNG-fixture".to_vec();
+        std::fs::write(&file, &bytes).unwrap();
+        let file_url = url::Url::from_file_path(&file).unwrap().to_string();
+        assert!(file_url.contains("my%20shot.png"), "{file_url}");
+        let upper_url = file_url.replacen("file:", "FILE:", 1);
+
+        let from_path = PasteContent {
+            files: Some(vec![file.to_string_lossy().into_owned()]),
+            ..Default::default()
+        }
+        .read()
+        .unwrap();
+        assert_eq!(from_path.files.len(), 1);
+        assert_eq!(from_path.files[0].name, "my shot.png");
+        assert_eq!(from_path.files[0].mime, "image/png");
+        assert_eq!(from_path.files[0].data, bytes);
+
+        for url in [file_url, upper_url] {
+            let from_url = PasteContent {
+                files: Some(vec![url]),
+                ..Default::default()
+            }
+            .read()
+            .unwrap();
+            assert_eq!(from_url.files.len(), 1);
+            assert_eq!(from_url.files[0].name, "my shot.png");
+            assert_eq!(from_url.files[0].mime, "image/png");
+            assert_eq!(from_url.files[0].data, bytes);
+        }
+
+        let err = PasteContent {
+            files: Some(vec!["file://example.com/my%20shot.png".to_owned()]),
+            ..Default::default()
+        }
+        .read()
+        .unwrap_err();
+        assert!(err.contains("local file"), "{err}");
+
+        let err = PasteContent {
+            files: Some(vec!["file://[::1".to_owned()]),
+            ..Default::default()
+        }
+        .read()
+        .unwrap_err();
+        assert!(err.contains("invalid file URL"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

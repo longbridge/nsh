@@ -15,7 +15,7 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::Poll,
     time::{Duration, Instant},
@@ -544,6 +544,7 @@ fn run_file_inner(
         clocks: Mutex::new(Vec::new()),
         starts: Starts::default(),
         events: events.clone(),
+        running: AtomicBool::new(false),
     });
     let ended = drive(
         run,
@@ -632,6 +633,11 @@ fn drive(
             Ok(Event::Done) => return Ok(out),
             Ok(Event::Error(error)) => match error.kind {
                 AppErrorKind::Load | AppErrorKind::Stopped => return Err(error.to_string()),
+                // The file's top level threw past an `await`: it did not
+                // load, and its tests will never run.
+                AppErrorKind::Uncaught if !session.running.load(Ordering::Relaxed) => {
+                    return Err(error.to_string());
+                }
                 _ => log::error!(target: "js", "{error}"),
             },
             Err(_) => return Err("the test file's engine stopped".into()),
@@ -981,6 +987,10 @@ pub(crate) struct Session {
     /// The time platform hosts took to start.
     starts: Starts,
     events: Sender<Event>,
+    /// The file's top level ended and its tests run: before, an
+    /// exception that escapes (a rejected top-level `await open()`) means
+    /// the file did not load, and its tests never would run (#6674).
+    running: AtomicBool,
 }
 
 /// The time spent starting platform hosts, which is not the test's: how long
@@ -1295,6 +1305,12 @@ impl Session {
         // Its sockets and WebSockets reach the host's network only so too.
         environment.live_network = live.then_some(true);
         environment.idiom = launch_idiom(launch.platform);
+        // A size the test gave (both sides) is the size of a desktop app's
+        // first `Normal` window, overriding `<Window defaultSize>` and
+        // `nsh.json`'s `window.defaultSize`, matching headless runs. With one
+        // or neither, nothing overrides it (a missing side would otherwise
+        // come from the phone-sized default viewport).
+        environment.viewport = launch.width.zip(launch.height).map(|(w, h)| [w.0, h.0]);
         let requests = RecordingNetwork::new(inner);
         let storage: Vec<(String, String)> = launch.storage.0.into_iter().collect();
         let size = match (launch.width, launch.height) {
@@ -1572,6 +1588,7 @@ pub(crate) async fn run_tests() {
     let Ok(session) = Session::current() else {
         return;
     };
+    session.running.store(true, Ordering::Relaxed);
     let suite = crate::module::take_suite();
     let run = Run {
         only: suite.has_only(),

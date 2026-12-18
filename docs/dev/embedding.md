@@ -53,6 +53,12 @@
   `<stem>.zip`. No tools are needed; `--run` launches the executable.
   GPUI is the backend for embedding in GPUI and GPUI Kit apps (below), which ship it in their own executable: `nsh
   package` refuses `--target gpui` and names this OS's target, the one backend each desktop packages apps with.
+- A Rust module registers files from its crate's `assets/` directory with `registry.assets(assets!())`
+  or limits them to Windows with `registry.assets_for(&[Os::Windows], assets!())`. The files must exist
+  when the crate compiles. On Windows, the CLI copies them under `nsh\assets\` before creating the ZIP
+  and copying it for the updater (`crates/nsh-cli/src/windows.rs`). A helper that expects files beside
+  the launcher needs a separate staging step. If you copy files into the output directory after
+  packaging, rebuild the archive and any updater payload to include them.
 - iOS device packages check that the runner contains an `arm64` slice and default
   `UIRequiredDeviceCapabilities` to `["arm64"]` (overridable with `ios.infoPlist`). Before signing,
   the CLI writes Xcode's `DT*` metadata and `BuildMachineOSBuild` from the active toolchain
