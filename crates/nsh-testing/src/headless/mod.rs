@@ -3574,7 +3574,7 @@ impl Headless {
                 .map_or(Points::ZERO, |s| if s.horizontal { s.x } else { s.y })
         };
         let start = at(&self.screen);
-        let target = (start + distance).clamp(Points::ZERO, self.screen.scroll_end(id));
+        let mut target = (start + distance).clamp(Points::ZERO, self.screen.scroll_end(id));
         if (target - start).abs() < px(0.5) {
             return Err(format!(
                 "`{selector}` cannot scroll by {}: it is at {} of {}",
@@ -3588,11 +3588,13 @@ impl Headless {
             EventPayload::Scroll(s.map_or(Point::default(), |s| point(s.x, s.y)))
         };
         self.send(id, EventKind::ScrollDragStart, offset(&self.screen));
-        // The core may shift the offset meanwhile (`ScrollBy`): each frame
-        // moves on from where the view is.
+        // The core or the app may shift the offset meanwhile (`ScrollBy`,
+        // `scrollTo`): as under a finger, the drag's end moves with it.
         let mut frames = ((target - start).abs() / SCROLL_STEP).ceil() as usize * 2 + 10;
+        let mut set = start;
         loop {
             let now = at(&self.screen);
+            target = (target + now - set).clamp(Points::ZERO, self.screen.scroll_end(id));
             if (target - now).abs() < px(0.5) || frames == 0 {
                 break;
             }
@@ -3602,6 +3604,7 @@ impl Headless {
             } else {
                 (now - SCROLL_STEP).max(target)
             };
+            set = next;
             let Some(scroll) = self.screen.scroll_mut(id) else {
                 break;
             };
