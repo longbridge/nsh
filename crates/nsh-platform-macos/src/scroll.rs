@@ -972,8 +972,16 @@ fn reported(state: &ViewState) -> (f32, f32) {
     )
 }
 
-/// Milliseconds on the display link's clock.
-pub(crate) fn now() -> f64 {
+/// Milliseconds on `surface`'s animation clock ([`Surface::clock`]), the
+/// frames' and the input's.
+pub(crate) fn now(surface: &Surface) -> f64 {
+    surface.now() * 1000.0
+}
+
+/// Milliseconds on `CACurrentMediaTime`'s clock: for what real-time timers
+/// ([`later`]) wait for, which a test's hold of the app's clock does not
+/// stop (an offset's commit to the bounds, the pointer's repick).
+pub(crate) fn real_now() -> f64 {
     objc2_quartz_core::CACurrentMediaTime() * 1000.0
 }
 
@@ -1335,7 +1343,7 @@ fn arm_commit(surface: &Rc<Surface>, view: &NshView) {
         let Some(s) = state.scroll.as_mut() else {
             return;
         };
-        s.live.commit_at = now() + COMMIT_MS as f64;
+        s.live.commit_at = real_now() + COMMIT_MS as f64;
         if std::mem::replace(&mut s.live.commit_armed, true) {
             return;
         }
@@ -1477,7 +1485,7 @@ fn commit(key: u64, id: nsh_core::NodeId) {
         let Some(s) = state.scroll.as_mut() else {
             return;
         };
-        let t = now();
+        let t = real_now();
         let due = commit_due(t, s.live.commit_at, idle, link_busy, &mut s.live.rested_at);
         if due {
             s.live.commit_armed = false;
@@ -1527,7 +1535,7 @@ fn shown_at_with(surface: &Rc<Surface>, view: &NshView, to: Offset, wake: bool) 
             }
         }
         if s.indicator && thumb(s, w, h).is_some() {
-            s.live.shown = now();
+            s.live.shown = now(surface);
             s.live.alpha = 1.0;
             s.live.dark = surface.environment.get().color_scheme == nsh_engine::ColorScheme::Dark;
         } else {
@@ -1623,7 +1631,7 @@ fn wake_idle_move(surface: &Rc<Surface>, view: &NshView) {
             outside_rest,
             mapped(view),
             s.indicator && s.live.alpha > 0.0,
-            now() - s.live.shown,
+            now(surface) - s.live.shown,
         )
     };
     match action {
@@ -1690,7 +1698,7 @@ fn animate_to(
         Phase::Animate {
             from,
             to,
-            start: now(),
+            start: now(surface),
             duration,
             momentum,
             end,
@@ -1749,7 +1757,7 @@ fn release(surface: &Rc<Surface>, view: &NshView, speed: Offset, snap_velocity: 
         set_phase(
             view,
             Phase::Coast {
-                start: now(),
+                start: now(surface),
                 x,
                 y,
                 momentum,
@@ -1797,12 +1805,12 @@ fn ensure_ticking(surface: &Rc<Surface>, view: &NshView) {
         }
         if left == Tick::Hold {
             // Measure remaining hold from the current monotonic clock, not the
-            // display link timestamp, because `shown` comes from `now()`.
+            // display link timestamp, because `shown` comes from `now(surface)`.
             let wait = view
                 .state_mut()
                 .scroll
                 .as_mut()
-                .map(|s| indicator_hold_left(self::now() - s.live.shown));
+                .map(|s| indicator_hold_left(self::now(surface) - s.live.shown));
             match wait {
                 Some(Some(ms)) => {
                     if let Some(s) = view.state_mut().scroll.as_mut() {
@@ -1866,7 +1874,9 @@ fn wake_after_hold(surface: &Rc<Surface>, view: &NshView, ms: u64) {
                     || matches!(s.live.phase, Phase::Thumb { .. })
                 {
                     HoldWake::Done
-                } else if let Some(rem) = indicator_hold_left(now() - s.live.shown) {
+                } else if let Some(rem) = Surface::with_key(key)
+                    .and_then(|surface| indicator_hold_left(now(&surface) - s.live.shown))
+                {
                     HoldWake::Rearm(rem)
                 } else {
                     HoldWake::Fade
@@ -3460,7 +3470,7 @@ fn zoom_eased(
             from_c,
             to_c,
             at,
-            start: now(),
+            start: now(surface),
             duration: ANIMATION,
         },
     );
@@ -3651,7 +3661,7 @@ pub(crate) fn hovered(surface: &Rc<Surface>, view: &NshView) {
         if !s.indicator || !s.behavior.enabled || thumb(s, w, h).is_none() {
             return;
         }
-        s.live.shown = now();
+        s.live.shown = now(surface);
         if s.live.alpha == 1.0 {
             return;
         }
@@ -3678,7 +3688,7 @@ pub(crate) fn thumb_begin(surface: &Rc<Surface>, view: &NshView) {
             return;
         };
         s.live.phase = Phase::Thumb { start };
-        s.live.shown = now();
+        s.live.shown = now(surface);
         s.live.alpha = 1.0;
         s.live.dark = surface.environment.get().color_scheme == nsh_engine::ColorScheme::Dark;
     }
@@ -3724,7 +3734,7 @@ pub(crate) fn thumb_end(surface: &Rc<Surface>, view: &NshView) {
     }
     set_phase(view, Phase::Idle);
     if let Some(s) = view.state_mut().scroll.as_mut() {
-        s.live.shown = now();
+        s.live.shown = now(surface);
     }
     ensure_ticking(surface, view);
     emit(surface, view, EventKind::ScrollDragEnd);
@@ -3785,7 +3795,7 @@ pub(crate) fn wheel_begin(surface: &Rc<Surface>, view: &NshView) {
     set_phase(
         view,
         Phase::Wheel {
-            last: now(),
+            last: now(surface),
             total: 0.0,
             gesture: true,
             raw,
@@ -3824,7 +3834,7 @@ pub(crate) fn wheel(
             (false, 0.0, current(view), None)
         }
     };
-    let at = now();
+    let at = now(surface);
     let (pos, total, raw, smooth) = {
         let state = view.state();
         let Some(s) = &state.scroll else { return };
@@ -3935,7 +3945,7 @@ pub(crate) fn wheel_end(surface: &Rc<Surface>, view: &NshView, speed: Offset, ti
         set_phase(
             view,
             Phase::AwaitMomentum {
-                since: now(),
+                since: now(surface),
                 lift: time,
                 speed,
             },
@@ -3981,7 +3991,7 @@ pub(crate) fn momentum_begin(surface: &Rc<Surface>, view: &NshView) -> bool {
                 view,
                 Phase::Coast {
                     // A momentum later than that starts it where it shows.
-                    start: (lift + delay).max(now()),
+                    start: (lift + delay).max(now(surface)),
                     x: glide(from.x, speed.x),
                     y: glide(from.y, speed.y),
                     momentum: true,
@@ -4016,7 +4026,7 @@ pub(crate) fn momentum_end(surface: &Rc<Surface>, view: &NshView) {
         let Some(s) = &state.scroll else { return };
         (limits(&state), s.behavior.bounces)
     };
-    let t = (now() - start).max(0.0);
+    let t = (now(surface) - start).max(0.0);
     let stop = |m: Motion, min: f32, max: f32| match coast(m, t, min, max, bounces) {
         (_, Some(spring @ Motion::Spring { .. })) => spring,
         (at, _) => Motion::Still(at),
