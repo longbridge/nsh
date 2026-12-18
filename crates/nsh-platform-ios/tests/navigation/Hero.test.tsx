@@ -176,6 +176,9 @@ function along(mid: Box, from: Box, to: Box, t: number, slack = 15) {
   return Math.abs(mid.left - at(from.left, to.left)) <= slack && Math.abs(mid.top - at(from.top, to.top)) <= slack;
 }
 
+/** The center of `b`'s bounding box. */
+const center = (b: Box) => ({ x: (b.left + b.right) / 2, y: (b.top + b.bottom) / 2 });
+
 /** How much of `b`'s bounding box it fills. */
 const filled = (b: Box) => b.count / (width(b) * height(b));
 
@@ -306,6 +309,7 @@ test("a hero in another whose source is not in the other's source moves on its o
   await app.wait(400);
   const badge = (await look(app)).cyan;
   const { source, hero } = await openHero(app, "nested");
+  const onPage = (await look(app)).cyan;
   await app.dragAndHold("id:edge", { x: 250, y: 0 });
   let mid: Picture;
   try {
@@ -315,12 +319,21 @@ test("a hero in another whose source is not in the other's source moves on its o
   }
   // Not in the photo's picture, but above the photo, into its own source:
   // one badge, all of it showing, as large as it is at the photo's
-  // progress (100 points on the page, 20 on the list).
-  const side = (width(badge) / 20) * (100 - 80 * progress(mid.magenta, hero, source));
-  console.log(`mid photo ${box(mid.magenta)}, badge ${box(mid.cyan)}, ${Math.round(side)} wide at its progress`);
+  // progress (100 points on the page, 20 on the list) and as far along
+  // its own line (in the photo, it would stay at the photo's center).
+  const t = progress(mid.magenta, hero, source);
+  const side = (width(badge) / 20) * (100 - 80 * t);
+  const at = (a: number, b: number) => a + (b - a) * t;
+  const x = center(mid.cyan).x, y = center(mid.cyan).y;
+  const want = { x: at(center(onPage).x, center(badge).x), y: at(center(onPage).y, center(badge).y) };
+  console.log(`mid photo ${box(mid.magenta)}, badge ${box(mid.cyan)}, ${Math.round(side)} wide at ${Math.round(want.x)},${Math.round(want.y)} at its progress, over the photo ${mid.cyanInMagenta}`);
   expect(Math.abs(width(mid.cyan) - side)).toBeLessThan(side * 0.15);
   expect(filled(mid.cyan)).toBeGreaterThan(0.85);
   expect(mid.cyan.count).toBeGreaterThan(side * side * 0.8);
+  expect(Math.abs(x - want.x)).toBeLessThan(side * 0.1);
+  expect(Math.abs(y - want.y)).toBeLessThan(side * 0.1);
+  // Where it crosses the photo's edge, it shows over it.
+  expect(mid.cyanInMagenta).toBeGreaterThan(0);
   await app.waitFor("text:depth:1");
   const landed = await look(app, "hero-nested-landed");
   console.log(`landed badge ${box(landed.cyan)}, source ${box(badge)}`);
@@ -352,9 +365,15 @@ test("a hero in another whose source does not show moves in it", async () => {
     await app.drop();
   }
   // Left out of the photo's picture to move on its own, but its source
-  // is out of the list's sight: back in the photo, where it was.
-  console.log(`mid photo ${box(mid.magenta)}, view in it ${mid.cyanInMagenta}`);
+  // is out of the list's sight: back in the photo, where it was, at the
+  // photo's scale (100 of its 440 points, in its center).
+  console.log(`mid photo ${box(mid.magenta)}, view in it ${box(mid.cyan)} (${mid.cyanInMagenta} in the photo)`);
   expect(mid.cyanInMagenta).toBeGreaterThan(1000);
+  const side = (width(mid.magenta) * 100) / 440;
+  expect(Math.abs(width(mid.cyan) - side)).toBeLessThan(side * 0.1);
+  expect(Math.abs(height(mid.cyan) - side)).toBeLessThan(side * 0.1);
+  expect(Math.abs(center(mid.cyan).x - center(mid.magenta).x)).toBeLessThan(side * 0.05);
+  expect(Math.abs(center(mid.cyan).y - center(mid.magenta).y)).toBeLessThan(side * 0.05);
 }, 120_000);
 
 test("a source scrolled out of sight takes no hero: it leaves with its page", async () => {

@@ -559,9 +559,10 @@ fn take_off(
             hide(&f.source, &f.hidden);
             f.frame = Some(frame);
         }
-        // A hero that does not move (its source does not show) but was
-        // left out of the picture of one it is in would show in neither:
-        // it goes back where it was in that picture and scales with it.
+        // A hero that does not move (its source does not show, or leaves
+        // with the page) but was left out of the picture of one it is in
+        // would show in neither: it goes back where it was in that picture
+        // and scales with it.
         let flights = flights.borrow();
         for f in flights.iter().filter(|f| f.frame.is_none()) {
             if let Some(outer) = outer(f, &flights) {
@@ -625,7 +626,6 @@ fn put_back(f: &Flight, outer: &Flight) {
             | UIViewAutoresizing::FlexibleHeight
             | UIViewAutoresizing::FlexibleBottomMargin,
     );
-    outer.picture.setAutoresizesSubviews(true);
     outer.picture.addSubview(&f.picture);
 }
 
