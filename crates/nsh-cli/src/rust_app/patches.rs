@@ -210,7 +210,10 @@ fn absolute_paths(value: &str, dir: &Path) -> String {
             (true, Some((path, tail))) => {
                 let full = dir.join(path);
                 out.push_str(&rest[..i]);
-                out.push_str(&format!("path = {:?}", full.to_string_lossy()));
+                // Forward slashes: Cargo accepts them everywhere, and a
+                // Windows `dir` joined with `a/b` would otherwise mix both.
+                let full = full.to_string_lossy().replace('\\', "/");
+                out.push_str(&format!("path = {full:?}"));
                 rest = tail;
             }
             _ => {

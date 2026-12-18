@@ -5556,12 +5556,15 @@ fn workspace_carries_the_apps_patch_tables() {
     );
     let hal = format!(
         "wgpu-hal = {{ path = {:?} }}",
-        app.dir.join("forks/wgpu-hal").to_string_lossy()
+        app.dir
+            .join("forks/wgpu-hal")
+            .to_string_lossy()
+            .replace('\\', "/")
     );
     assert!(manifest.contains(&hal), "{manifest}");
     let core = format!(
         "nsh-core = {{ path = {:?} }}",
-        checkout.join("crates/nsh-core").to_string_lossy()
+        checkout.join("crates").join("nsh-core").to_string_lossy()
     );
     assert!(manifest.contains(&core), "{manifest}");
     assert!(!manifest.contains("\"mine\""), "{manifest}");
