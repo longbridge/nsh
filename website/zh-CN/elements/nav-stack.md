@@ -268,7 +268,7 @@ nav_page()
     .child(image(photo).shared_element(Some(format!("photo-{id}").into())))
 ```
 
-在 Android 10 及以上，用户自己弹出页面时（返回手势、返回键或工具栏的返回箭头），这些视图同样缩回。预测性返回手势（Android 14 及以上）进行中，它们跟随手指移向下层的视图，页面同时随手指淡出；用户取消手势时它们回到页面上；用户松手或按下返回后，它们随页面自身的转场落地，使用该转场的时长和曲线，而不是 `sharedTransition`。它们落地时页面才收到 `onDismiss`，紧随 `onTransitionEnd` 之后，所以页面在它们移动期间保持挂载。由代码弹出（`pop()` 或移除路由）时，它们按 `sharedTransition` 缩回。
+在 Android 10 及以上，用户自己弹出页面时（返回手势、返回键或工具栏的返回箭头），这些视图同样缩回。预测性返回手势（Android 14 及以上）进行中，它们跟随手指移向下层的视图，页面同时随手指淡出；用户取消手势时它们回到页面上；用户松手或按下返回后，它们随页面自身的转场落地，使用该转场的时长和曲线，而不是 `sharedTransition`。它们落地时页面才收到 `onDismiss`，紧随 `onTransitionEnd` 之后，所以页面在它们移动期间保持挂载。由代码弹出（`pop()` 或移除路由）时，它们按 `sharedTransition` 缩回；设了 `transitionShader` 的页面无论怎样弹出，它们也都按 `sharedTransition` 缩回。
 
 下层页面在不止一组里显示同一个键时（例如“最近”一行和“收藏”一行），给每组设一个 `sharedScope`，再给页面设上它所来自那一组的作用域：视图就从该作用域里同键的视图展开，并缩回到它。视图自身的 `sharedScope` 优先于页面的。参见[共享元素](../docs/animation.md#共享元素)。
 
