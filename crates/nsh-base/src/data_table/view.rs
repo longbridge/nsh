@@ -2409,7 +2409,7 @@ fn overlays(dt: Dt) -> impl IntoElement {
                         let dt = wheel_dt.clone();
                         move |e: &nsh_core::WheelEvent| {
                             let g = untracked(|| dt.geo());
-                            let delta = e.delta.points(px(g.row_height));
+                            let delta = super::controller::wheel_points(e, px(g.row_height));
                             let max = (g.x.extent() - g.x.viewport).max(0.0) as f32;
                             let x = (dt.scroll_x.get_untracked().0 + delta.x.0).clamp(0.0, max);
                             dt.hscroll.scroll_to(
