@@ -807,20 +807,27 @@ pub struct NotesFile {
     pub sha256: String,
 }
 
-/// The notes of `locale` (a BCP 47 tag) among `notes`: its own tag, else
-/// its language's (`zh` for `zh-TW`), compared without case; `None`: show
-/// the manifest's `notes`.
+/// The notes of `locale` (a BCP 47 tag, `_` read as `-`) among `notes`:
+/// its own tag, else each shorter one in turn (`zh-Hant` then `zh` for
+/// `zh-Hant-TW`), as the app's translations fall back; compared without
+/// case. `None`: show the manifest's `notes`.
 pub fn notes_for<'a>(
     notes: &'a BTreeMap<String, NotesFile>,
     locale: &str,
 ) -> Option<&'a NotesFile> {
-    let find = |tag: &str| {
-        notes
+    let locale = locale.replace('_', "-");
+    let mut tag = Some(locale.as_str());
+    while let Some(have) = tag {
+        let found = notes
             .iter()
-            .find(|(have, _)| have.eq_ignore_ascii_case(tag))
-            .map(|(_, file)| file)
-    };
-    find(locale).or_else(|| find(locale.split(['-', '_']).next()?))
+            .find(|(name, _)| name.replace('_', "-").eq_ignore_ascii_case(have))
+            .map(|(_, file)| file);
+        if found.is_some() {
+            return found;
+        }
+        tag = have.rfind('-').map(|end| &have[..end]);
+    }
+    None
 }
 
 /// The notes in `bytes`, downloaded for `file`: its text when the hash
@@ -1131,6 +1138,44 @@ mod tests {
             "platforms": { "linux-x86_64": { "url": url, "sha256": "ab", "size": 2 } },
         }))
         .unwrap()
+    }
+
+    /// A locale falls back one subtag at a time, as the app's own
+    /// translations do (`zh-Hant-TW`, `zh-Hant`, `zh`), with `_` read as
+    /// `-`.
+    #[test]
+    fn notes_fall_back_one_subtag_at_a_time() {
+        let notes: BTreeMap<String, NotesFile> = ["zh-TW", "zh-Hant", "zh", "ja"]
+            .into_iter()
+            .map(|tag| {
+                let file = NotesFile {
+                    url: format!("notes.{tag}.md"),
+                    sha256: "ab".into(),
+                };
+                (tag.to_owned(), file)
+            })
+            .collect();
+        let pick = |locale| notes_for(&notes, locale).map(|file| file.url.as_str());
+        assert_eq!(pick("zh-TW"), Some("notes.zh-TW.md"));
+        assert_eq!(pick("zh_TW"), Some("notes.zh-TW.md"));
+        assert_eq!(pick("zh-Hant-TW"), Some("notes.zh-Hant.md"));
+        assert_eq!(pick("zh_Hant_HK"), Some("notes.zh-Hant.md"));
+        assert_eq!(pick("zh-Hans-CN"), Some("notes.zh.md"));
+        assert_eq!(pick("ja-JP"), Some("notes.ja.md"));
+        assert_eq!(pick("en-US"), None);
+        assert_eq!(pick(""), None);
+        // A hand-written manifest's `zh_HK` still matches.
+        let hk = BTreeMap::from([(
+            "zh_HK".to_owned(),
+            NotesFile {
+                url: "notes.zh_HK.md".into(),
+                sha256: "ab".into(),
+            },
+        )]);
+        assert_eq!(
+            notes_for(&hk, "zh-HK").map(|file| file.url.as_str()),
+            Some("notes.zh_HK.md")
+        );
     }
 
     #[test]

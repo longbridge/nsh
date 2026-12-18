@@ -602,7 +602,7 @@ test("a canvas redrawn for long reuses its value slots once their generations ar
   // A slot rests at most once between two accountings, so the generations
   // each moved, modulo 4,096, count the slot's uses.
   let used = 0, t = 0;
-  for (let round = 0; round < 40; round++) {
+  for (let round = 0; round < 50; round++) {
     const before = generations();
     for (let frame = 0; frame < 60; frame++) tick.set(++t);
     used += generations().reduce((sum,generation,i)=>sum+((generation-(before[i]??0))&4095),0);
@@ -672,6 +672,49 @@ test("navigation keeps duplicate route entries and keymaps validate atomically",
   dispose();f.close();
 });
 
+
+test("a pop reads the outgoing page's animation before the route disappears", { skip: !path }, async () => {
+  const f = await fixture();
+  const changes = [];
+  const dom = createDom((op, args) => {
+    if (op === 303 && args[1] === "animation") changes.push([args[0], args[2]]);
+    return f.invoke(op, args);
+  }, f.values, f.api, () => true, () => {});
+  const env = createEnvironment(f.api, f.invoke, dom);
+  const { createNavStack, NavStack, NavPage } = createNavigation(f.api, dom, env);
+  for (const method of ["pop", "popToRoot"]) {
+    const pages = [];
+    let nav, animation, dispose, observed;
+    f.api.root(stop => {
+      dispose = stop;
+      nav = createNavStack(["home", "list", "detail"]);
+      animation = f.api.signal("slide");
+      f.api.effect(() => { observed = animation(); });
+      // Both mounts of the same stack state need the new animation.
+      const mount = () => NavStack({ state: nav, children: route => {
+        if (route !== "detail") return NavPage({});
+        const props = { get animation() { return nav.routes().includes(route) ? animation() : "none"; } };
+        const page = NavPage(pages.length ? dom.rt.merge({}, props) : props);
+        pages.push(page);
+        return page;
+      } });
+      mount();
+      mount();
+    });
+    assert.equal(pages.length, 2);
+    assert.deepEqual(changes.splice(0), pages.map(page => [page, "slide"]));
+    f.api.batch(() => {
+      animation.set("fade");
+      nav[method]();
+      assert.equal(observed, "slide");
+      assert.deepEqual(changes.splice(0), pages.map(page => [page, "fade"]));
+    });
+    assert.equal(observed, "fade");
+    assert.deepEqual(changes, []);
+    dispose();
+  }
+  f.close();
+});
 
 test("a route's page made by nested hot components is the stack's own screen", { skip: !path }, async () => {
   const f = await fixture();
@@ -1389,7 +1432,10 @@ test("standard utilities retain Buffer, hash, compression, and virtual path beha
   assert.throws(() => zlib.gunzipSync(zlib.gzipSync(bytes), { maxOutputLength: 1 }), { name: "RangeError", message: /output exceeds/ });
   assert.equal(paths.resolve("docs", "..", "images"), "/images");
   assert.equal(url.pathToFileURL("docs/a b#c%20.txt").href, "file:///docs/a%20b%23c%2520.txt");
-  assert.equal(url.fileURLToPath("file:///a%20b"), "/a%20b");
+  assert.equal(url.fileURLToPath("file:///a%20b"), "/a b");
+  assert.equal(url.fileURLToPath("file:///%E4%BD%A0%E5%A5%BD.txt"), "/你好.txt");
+  assert.throws(() => url.fileURLToPath("file:///a%2Fb"), TypeError);
+  assert.throws(() => url.fileURLToPath("https://example.com/a"), TypeError);
   assert.equal(url.domainToUnicode("xn--bcher-kva.de"), "bücher.de");
   close();
 });
@@ -2168,4 +2214,90 @@ test("keyed rows skip unchanged index writes and structure-preserving churn whil
     assert.equal(seenLabels.get("a"), "A3");
     dispose();
   } finally { close(); }
+});
+
+test("direct signal reads and writes avoid per-field handle unpacking across the value bridge", { skip: !path }, async () => {
+  const f = await fixture();
+  try {
+    const flag = f.api.signal(false);
+    const count = f.api.signal(1);
+
+    f.resetValueCalls();
+    assert.equal(flag(), false);
+    assert.equal(f.valueCalls, 0);
+
+    f.resetValueCalls();
+    assert.equal(flag.set(true), true);
+    assert.equal(f.valueCalls, 0);
+    assert.equal(flag(), true);
+
+    f.resetValueCalls();
+    assert.equal(count(), 1);
+    assert.ok(f.valueCalls <= 1, `expected <= 1 value bridge call for read, got ${f.valueCalls}`);
+
+    f.resetValueCalls();
+    assert.equal(count.set(2), 2);
+    assert.ok(f.valueCalls <= 2, `expected <= 2 value bridge calls for write, got ${f.valueCalls}`);
+    assert.equal(count(), 2);
+  } finally { f.close(); }
+});
+
+test("linked signals follow their source until set, as in nsh-js", { skip: !path }, async () => {
+  const { api, close } = await fixture();
+  const seen = [];
+  let dispose, options, selected;
+  api.root(stop => {
+    dispose = stop;
+    options = api.signal(["a", "b"]);
+    selected = api.linkedSignal(() => options()[0]);
+    api.effect(() => seen.push(selected()));
+  });
+  assert.deepEqual(seen, ["a"]);
+  selected.set("b"); assert.equal(selected(), "b");
+  selected.update(v => v + "!"); assert.equal(selected(), "b!");
+  // The source changes: the derived value again, even when equal to before.
+  options.set(["a", "c"]); assert.equal(selected(), "a");
+  selected.set("c"); options.set(["c"]); assert.equal(selected(), "c");
+  assert.deepEqual(seen, ["a", "b", "b!", "a", "c"]);
+  dispose(); close();
+});
+
+test("loading boundaries show their fallback until first loads end and async computeds track their reads", { skip: !path }, async () => {
+  const { api, invoke, close } = await fixture();
+  const { createResource } = await import("./resource.js");
+  const resource = createResource(invoke, api, () => true, () => {});
+  const read = v => typeof v === "function" ? read(v()) : v;
+  const loads = [], aborted = [];
+  let output, dispose, id, user;
+  api.root(stop => {
+    dispose = stop;
+    id = api.signal(1);
+    output = api.Loading({
+      fallback: () => "loading",
+      get children() {
+        user = resource.tracked(async info => {
+          const n = id();
+          info.signal.addEventListener("abort", () => aborted.push(n));
+          return await new Promise(resolve => loads.push(resolve));
+        });
+        // A resource with an initial value does not hold the boundary.
+        resource(() => new Promise(() => {}), { initialValue: 0 });
+        return () => `${user.state()} ${user() ?? "-"}`;
+      },
+    });
+  });
+  assert.equal(read(output), "loading");
+  assert.equal(loads.length, 1);
+  // A new read value supersedes the running load.
+  id.set(2);
+  assert.deepEqual(aborted, [1]);
+  assert.equal(loads.length, 2);
+  loads[0]("one"); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(read(output), "loading");
+  loads[1]("two"); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(read(output), "ready two");
+  // Loading again keeps the content, not the fallback.
+  user.refetch();
+  assert.equal(read(output), "refreshing two");
+  dispose(); close();
 });

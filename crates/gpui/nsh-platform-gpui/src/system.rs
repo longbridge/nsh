@@ -83,8 +83,8 @@ use gpui::{
     WindowAppearance, px,
 };
 use nsh_core::{
-    Color, Command, AlertDialogRequest, DialogButtonStyle, EventKind, EventPayload, NodeId, PayloadValue,
-    Points, ROOT_ID,
+    AlertDialogRequest, Color, Command, DialogButtonStyle, EventKind, EventPayload, NodeId,
+    PayloadValue, Points, ROOT_ID,
     platform::{Appearance, clipboard},
 };
 use nsh_engine::{
@@ -1594,7 +1594,8 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
         | Command::CancelPress
         // The app's address: this platform keeps none.
         | Command::SetAppUrl(_)
-        | Command::PushAppUrl(_) => {}
+        | Command::PushAppUrl(_)
+        | Command::MediaSession(_) => {}
         // The app's design tokens, for the platform's own controls: the
         // dialogs drawn here keep the Windows backend's colors and the
         // system's accent (`Palette`), the menus and title row their own
@@ -1663,18 +1664,17 @@ fn pick_images(surface: &Rc<Surface>, id: u32, request: nsh_core::picker::PickRe
     });
 }
 
-/// `Picker.pickFiles` and `Picker.pickFolder`: GPUI's open dialog. It
-/// filters nothing, so the files whose extension the request does not take
-/// are left out; they are read on a thread of their own, a folder's with
-/// its subfolders'.
+/// `Picker.pickFiles`: GPUI's open dialog. It filters nothing, so the files
+/// whose extension the request does not take are left out; they are read on
+/// a thread of their own.
 fn pick_files(surface: &Rc<Surface>, id: u32, request: nsh_core::picker::FilePickRequest) {
     let mut control = None;
     surface.control(|c| control = Some(c.clone()));
     let Some(control) = control else { return };
     crate::rt::on_app(move |cx| {
         let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: !request.folder,
-            directories: request.folder,
+            files: true,
+            directories: false,
             multiple: request.multiple(),
             prompt: None,
         });
@@ -1686,7 +1686,7 @@ fn pick_files(surface: &Rc<Surface>, id: u32, request: nsh_core::picker::FilePic
                 .flatten()
                 .unwrap_or_default()
                 .into_iter()
-                .filter(|p| request.folder || nsh_core::file_dialog::passes(&request.filters, p))
+                .filter(|p| nsh_core::file_dialog::passes(&request.filters, p))
                 .collect();
             std::thread::spawn(move || {
                 let files = nsh_core::picker::read_picked_files(&paths, &request);
@@ -1720,10 +1720,8 @@ fn file_request(surface: &Rc<Surface>, id: u32, request: &nsh_core::file_dialog:
         };
         match request {
             FileRequest::OpenDialog(dialog) => {
-                // Files and folders pick files where GPUI cannot do both.
                 let (files, directories) = match dialog.kind {
                     OpenDialogKind::Folders => (false, true),
-                    OpenDialogKind::FilesAndFolders => (true, cx.can_select_mixed_files_and_dirs()),
                     _ => (true, false),
                 };
                 let paths = cx.prompt_for_paths(gpui::PathPromptOptions {

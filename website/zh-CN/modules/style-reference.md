@@ -122,7 +122,7 @@ card().style_when(selected, |s| s.border_color(rgb(0x2563eb)).border(px(2.0)))
 | `flexWrap` | `"wrap" \| "nowrap" \| "wrap-reverse"` | `.flex_wrap()` | 子元素是否换行。默认 `"nowrap"`。 |
 | `flex` | `number` | `.flex_1()`、`.flex_auto()`、`.flex_none()` | 单个数字，不是 CSS 简写：正数会把 `flexGrow` 设为该值，同时 `flexShrink: 1`、`flexBasis: 0`；`0` 让元素不伸缩；负数让元素可以收缩到最小尺寸。 |
 | `flexGrow` | `number` | `.flex_grow(f)` | 占用剩余空间的比例。默认 `0`。 |
-| `flexShrink` | `number` | `.flex_shrink(f)`、`.flex_shrink_0()` | 空间不足时的收缩比例。默认 `0`，而不是 CSS 的 `1`。 |
+| `flexShrink` | `number` | `.flex_shrink(f)`、`.flex_shrink_0()`、`.flex_shrink_1()` | 空间不足时的收缩比例。默认 `0`，而不是 CSS 的 `1`。 |
 | `flexBasis` | `DimensionValue` | `.basis(…)` | 分配剩余空间之前的主轴尺寸。 |
 | `justifyContent` | `"flex-start" \| "flex-end" \| "start" \| "end" \| "center" \| "space-between" \| "space-around" \| "space-evenly" \| "stretch" \| "normal"` | `.justify_start()`、`.justify_center()`、`.justify_end()`、`.justify_between()`、`.justify_around()`、`.justify_evenly()` | 子元素沿主轴的分布。默认 `"normal"`：在 flex 容器中即 `"flex-start"`；在网格中，尺寸为 `auto` 的轨道会拉伸。 |
 | `alignItems` | `"flex-start" \| "flex-end" \| "start" \| "end" \| "self-start" \| "self-end" \| "center" \| "stretch" \| "baseline" \| "normal"` | `.items_start()`、`.items_center()`、`.items_end()`、`.items_stretch()`、`.items_baseline()` | 子元素在交叉轴上的对齐。默认 `"stretch"`。 |
@@ -176,8 +176,8 @@ view()
 | `height` | `DimensionValue` | `.h(…)`、`.h_full()` | 高度。 |
 | `minWidth` | `LengthValue` | `.min_w(…)` | 最小宽度。 |
 | `minHeight` | `LengthValue` | `.min_h(…)` | 最小高度。 |
-| `maxWidth` | `LengthValue` | `.max_w(…)` | 最大宽度。 |
-| `maxHeight` | `LengthValue` | `.max_h(…)` | 最大高度。 |
+| `maxWidth` | `LengthValue` | `.max_w(…)`、`.max_w_full()` | 最大宽度。 |
+| `maxHeight` | `LengthValue` | `.max_h(…)`、`.max_h_full()` | 最大高度。 |
 | `aspectRatio` | `number \| "auto" \| "16 / 9"` | `.aspect_ratio(r)`、`.aspect_square()` | 宽高比（宽 ÷ 高），可以是数字（`1.5`）或 CSS 的比例（`"16 / 9"`），缺少的一边由另一边算出。`"auto"` 表示不设置。 |
 
 ### 外边距
@@ -363,7 +363,7 @@ const angle = createAnimatedValue(0);
 | `filter` | `string` | `.blur(r)`、`.brightness(…)`、`.contrast(…)`、`.grayscale(…)`、`.hue_rotate(…)`、`.invert(…)`、`.saturate(…)`、`.sepia(…)` | 作用于视图及其内容的 CSS 滤镜：`brightness()`、`contrast()`、`grayscale()`、`hue-rotate()`、`invert()`、`saturate()`、`sepia()`、`opacity()`、`blur()`、`drop-shadow()`。启用 `transitionProperty: "filter"`（`.transition_filter()`、`.transition()` 或 `"all"`）时，原生过渡引擎会在绘制阶段支持前景模糊的后端（Linux 和 Windows）上为单独的 `blur()` 半径播放动画（含往返 `"none"`），其余滤镜列表立即生效；Web 端透传 CSS `transition-property: filter` 交由浏览器插值。 |
 | `backdropFilter` | `string` | `.backdrop_blur(r)`、`.backdrop_brightness(…)` 等 | 作用于视图背后内容的 CSS 滤镜，例如毛玻璃效果 `"blur(10px)"`。 |
 | `maskImage` | `string` | `.mask_linear(angle, stops)`、`.mask_radial(stops)`、`.mask_none()` | 一个 CSS 渐变，它的 alpha 决定视图绘制多少：不透明处完全绘制，透明处完全不绘制：`linear-gradient(...)`、`radial-gradient(...)`、`conic-gradient(...)`。遮罩视图绘制的一切，包括它的背景滤镜。 此时模糊不带系统材质的色调。过渡可以为它播放动画（`transitionProperty: "mask-image"`、`.transition_mask()`），在种类和色标数量都相同的渐变之间逐个色标变化；其他变化，以及变成 `"none"` 或从 `"none"` 变过来，都立即生效，与 CSS 一致。GPUI 上不绘制。 |
-| `glassEffect` | `"none" \| "regular" \| "clear" \| "regular interactive" \| "clear interactive"` | `.glass_effect(GlassEffect::Regular)` | 在 iOS 26、macOS 26 及更高版本中，于视图内容背后绘制 Liquid Glass。`"regular"` 使用标准材质，`"clear"` 从背景获取的颜色更少，默认值为 `"none"`。加上 `interactive`（Rust 为 `GlassEffect::Regular.interactive()`）时，玻璃在 iOS 26、macOS 27 及更高版本上响应按压，并按玻璃形状裁剪内容。配合 `backdropFilter`，可在更早的 iOS 版本及其他平台上显示模糊效果。 |
+| `glassEffect` | `"none" \| "regular" \| "clear" \| "regular interactive" \| "clear interactive"` | `.glass_effect(GlassEffect::Regular)` | 在 iOS 26、macOS 26 及更高版本中，于视图内容背后绘制 Liquid Glass，在 Android 13 及更高版本绘制外观一致的玻璃材质。`"regular"` 使用标准材质，`"clear"` 从背景获取的颜色更少，默认值为 `"none"`。加上 `interactive`（Rust 为 `GlassEffect::Regular.interactive()`）时，玻璃在 iOS 26、macOS 27、Android 13 及更高版本上响应按压，并按玻璃形状裁剪内容；其他系统上与普通材质相同。配合 `backdropFilter`，可在更早的系统及其他平台上显示模糊效果。 |
 | `mixBlendMode` | `"normal" \| "multiply" \| "screen" \| "overlay" \| "darken" \| "lighten" \| "color-dodge" \| "color-burn" \| "hard-light" \| "soft-light" \| "difference" \| "exclusion" \| "hue" \| "saturation" \| "color" \| "luminosity" \| "plus-darker" \| "plus-lighter"` | `.mix_blend_mode(mode)` | 视图与背后内容的混合方式。 |
 
 > [!WARNING]
@@ -477,7 +477,7 @@ CSS 中 SVG 图形的绘制属性：任何元素都可以设置，并像在浏�
 |---|---|---|---|
 | `textDecorationLine` | `"none" \| "underline" \| "line-through" \| "underline line-through"` | `.underline()`、`.line_through()`、`.no_underline()` | 与文字一起绘制的线。 |
 | `textDecorationColor` | `ColorValue` | `.text_decoration_color(c)` | 线的颜色（默认为文字颜色）。 |
-| `textDecorationStyle` | `"solid" \| "double" \| "dotted" \| "dashed" \| "wavy"` | `.text_decoration_solid()`、`_double()`、`_dotted()`、`_dashed()`、`_wavy()` | 线型。 |
+| `textDecorationStyle` | `"solid" \| "double" \| "dotted" \| "dashed" \| "wavy"` | `.text_decoration_solid()`、`_double()`、`_dotted()`、`_dashed()`、`_wavy()` | 线型。虚线两端都是完整的一段，段间距按线长均匀分配，与浏览器一致。 |
 | `textDecorationThickness` | `number \| "auto" \| "from-font"` | `.text_decoration_thickness(t)` | 线的粗细。 |
 | `textUnderlineOffset` | `number \| "auto"` | `.underline_offset(o)` | 下划线与基线的距离。 |
 

@@ -36,10 +36,19 @@ mount(App);
 "#;
 
 fn start(name: &str, environment: Environment) -> (Engine, Receiver<MountBatch>) {
+    start_source(name, APP, environment, false)
+}
+
+fn start_source(
+    name: &str,
+    source: &str,
+    environment: Environment,
+    with_base: bool,
+) -> (Engine, Receiver<MountBatch>) {
     let dir = std::env::temp_dir().join(format!("nsh-ui-scale-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("App.tsx"), APP).unwrap();
+    std::fs::write(dir.join("App.tsx"), source).unwrap();
     let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
         entry: dir.join("App.tsx"),
         minify: false,
@@ -48,7 +57,11 @@ fn start(name: &str, environment: Environment) -> (Engine, Receiver<MountBatch>)
         ..Default::default()
     })
     .unwrap();
-    let bytecode = nsh_js::compile_bytecode(&bundle.code, false).unwrap();
+    let bytecode = if with_base {
+        nsh_js::compile_bytecode_with(&bundle.code, false, &[nsh_base::registry().into()]).unwrap()
+    } else {
+        nsh_js::compile_bytecode(&bundle.code, false).unwrap()
+    };
     let (tx, rx) = crossbeam_channel::unbounded();
     let config = EngineConfig {
         // SAFETY: compiled just now by this runtime.
@@ -64,7 +77,11 @@ fn start(name: &str, environment: Environment) -> (Engine, Receiver<MountBatch>)
         environment,
         header_heights: (Points(44.0), Points(96.0)),
         limits: nsh_engine::Limits::default(),
-        ui_sets: Vec::new(),
+        ui_sets: if with_base {
+            vec![nsh_base::registry()]
+        } else {
+            Vec::new()
+        },
         runtime: None,
         support_dir: None,
         cache: nsh_engine::CacheOptions::off(),
@@ -186,4 +203,121 @@ fn a_new_scale_lays_the_app_out_again() {
     engine.control().set_environment(environment(f32::NAN));
     until(&rx, &mut seen, |s| s.log.starts_with("log 400x800 @2 "));
     assert_eq!(seen.frame.unwrap().size.width, px(100.0));
+}
+
+const SCREEN_INSETS_APP: &str = r#"import { mount, safeAreaInsets, Text, View } from "nsh";
+import { NavPage, NavStack, createNavStack } from "nsh/base";
+
+const nav = createNavStack([{ name: "home" }]);
+
+function Body() {
+  const insets = safeAreaInsets();
+  return (
+    <View style={{ paddingTop: "env(safe-area-inset-top)" }}>
+      <View testID="envchild" style={{ width: 20, height: 10 }} />
+      <Text>{`insets ${insets().top},${insets().right},${insets().bottom},${insets().left}`}</Text>
+    </View>
+  );
+}
+
+mount(() => (
+  <View style={{ flex: 1 }}>
+    <NavStack state={nav} style={{ flex: 1 }}>
+      {(route) => (
+        <NavPage title={route.name}>
+          <Body />
+        </NavPage>
+      )}
+    </NavStack>
+  </View>
+));
+"#;
+
+#[derive(Default)]
+struct InsetsSeen {
+    screen_id: Option<NodeId>,
+    child_id: Option<NodeId>,
+    child_y: Option<Points>,
+    log: String,
+}
+
+fn until_insets(
+    rx: &Receiver<MountBatch>,
+    seen: &mut InsetsSeen,
+    done: impl Fn(&InsetsSeen) -> bool,
+) {
+    use nsh_core::ViewKind;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while let Ok(batch) = rx.recv_deadline(deadline) {
+        for item in &batch.items {
+            match item {
+                MountItem::Create {
+                    id,
+                    kind: ViewKind::Screen,
+                } => seen.screen_id = Some(*id),
+                MountItem::ViewProps { id, props }
+                    if props.test_id.as_deref() == Some("envchild") =>
+                {
+                    seen.child_id = Some(*id);
+                }
+                MountItem::Frame { id, frame } if Some(*id) == seen.child_id => {
+                    seen.child_y = Some(frame.origin.y);
+                }
+                MountItem::Text { text, .. } if text.text.starts_with("insets ") => {
+                    seen.log = text.text.clone();
+                }
+                _ => {}
+            }
+        }
+        if done(seen) {
+            return;
+        }
+    }
+    panic!(
+        "timed out: screen={:?} child_y={:?} log={:?}",
+        seen.screen_id, seen.child_y, seen.log
+    );
+}
+
+#[test]
+fn screen_insets_follow_ui_scale() {
+    use nsh_core::{EdgeInsets, navigation::insets_payload};
+
+    let (engine, rx) = start_source("insets", SCREEN_INSETS_APP, environment(2.0), true);
+    let mut seen = InsetsSeen::default();
+    until_insets(&rx, &mut seen, |s| {
+        s.screen_id.is_some() && s.child_y.is_some() && s.log.starts_with("insets ")
+    });
+    let sid = seen.screen_id.unwrap();
+
+    // Platform reports safe-area insets in platform points (44, 8, 34, 4).
+    // At ui_scale = 2.0, the app reads half (22, 4, 17, 2) and env(safe-area-inset-top)
+    // draws at 44 platform points (not double-scaled 88).
+    engine.control().dispatch_event(
+        sid,
+        EventKind::Insets,
+        insets_payload(EdgeInsets {
+            top: px(44.0),
+            right: px(8.0),
+            bottom: px(34.0),
+            left: px(4.0),
+        }),
+    );
+    until_insets(&rx, &mut seen, |s| {
+        s.log == "insets 22,4,17,2" && s.child_y == Some(px(44.0))
+    });
+
+    // Changing ui_scale dynamically re-scales the screen's reported insets
+    // for both JS `safeAreaInsets()` and core `env(safe-area-inset-*)`.
+    engine.control().set_environment(environment(0.5));
+    until_insets(&rx, &mut seen, |s| {
+        s.log == "insets 88,16,68,8" && s.child_y == Some(px(44.0))
+    });
+
+    // Returning to 1.0 restores the exact platform-point insets with no drift.
+    engine.control().set_environment(environment(1.0));
+    until_insets(&rx, &mut seen, |s| {
+        s.log == "insets 44,8,34,4" && s.child_y == Some(px(44.0))
+    });
 }

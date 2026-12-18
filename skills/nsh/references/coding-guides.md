@@ -1,7 +1,7 @@
 ---
 title: Coding Guides
 description: "Architecture and coding conventions for maintainable Native Shell apps and component libraries, in TSX and Rust."
-order: 29.5
+order: 100
 group: ui
 ---
 
@@ -1071,6 +1071,7 @@ word (`readonly`, `multiline`).
 | A phase | `<act>Start`, `<act>End` | `onPanStart`, `onLoadStart` |
 | The mouse over a view | `Enter` / `Move` / `Leave`, the DOM's | `onMouseEnter`, `onMouseMove`, `onMouseLeave` |
 | A mouse button's release | `Up`, the DOM's | `onMouseUp` |
+| A non-primary mouse click | `AuxClick`, the DOM's | `onAuxClick` |
 | Starting to listen | `on(event, listener)`, returns `() => void` | `host.on(name, l)`, `BackHandler.on("press", l)` |
 | A value of the environment | An accessor, `set<Value>` beside it | `colorScheme()`, `setColorScheme` |
 | A read-only boolean | `is<Adjective>`, `has<Noun>` | `isAvailable` |

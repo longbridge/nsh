@@ -681,6 +681,29 @@ pub enum TestStep {
         #[serde(deserialize_with = "float::f32")]
         y: f32,
     },
+    /// Presses the view with a non-primary mouse `button` (`app.press`'s
+    /// `button`), at `x`, `y` points from its top left corner when given,
+    /// else at its middle.
+    PressButton {
+        /// The view.
+        selector: String,
+        /// The mouse button (middle, back or forward).
+        button: TestMouseButton,
+        /// Points right of its left edge (middle when omitted).
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "float::option_f32"
+        )]
+        x: Option<f32>,
+        /// Points below its top edge (middle when omitted).
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "float::option_f32"
+        )]
+        y: Option<f32>,
+    },
     /// Holds a press on the view for its long press delay (`app.longPress`).
     LongPress {
         /// The view.
@@ -1316,6 +1339,10 @@ mod float {
         Float::deserialize(d).map(|f| f.0 as f32)
     }
 
+    pub(super) fn option_f32<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f32>, D::Error> {
+        Option::<Float>::deserialize(d).map(|f| f.map(|f| f.0 as f32))
+    }
+
     pub(super) fn option_f64<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
         Option::<Float>::deserialize(d).map(|f| f.map(|f| f.0))
     }
@@ -1324,6 +1351,29 @@ mod float {
         d: D,
     ) -> Result<Option<[f32; 4]>, D::Error> {
         Option::<[Float; 4]>::deserialize(d).map(|f| f.map(|f| f.map(|f| f.0 as f32)))
+    }
+}
+
+/// A non-primary mouse button pressed in a [`TestStep::PressButton`].
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TestMouseButton {
+    /// The middle button (usually the wheel click).
+    Middle,
+    /// The mouse's back side button (X1).
+    Back,
+    /// The mouse's forward side button (X2).
+    Forward,
+}
+
+impl TestMouseButton {
+    /// The button's name in `nsh/test` and `--trace` output.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Middle => "middle",
+            Self::Back => "back",
+            Self::Forward => "forward",
+        }
     }
 }
 
@@ -1673,6 +1723,12 @@ mod tests {
                 selector: "id:list".into(),
                 distance: -120.5,
             }),
+            step(TestStep::PressButton {
+                selector: "id:tab".into(),
+                button: TestMouseButton::Forward,
+                x: Some(4.5),
+                y: Some(6.25),
+            }),
             step(TestStep::Drag {
                 hold_ms: Some(600.5),
                 selector: "id:knob".into(),
@@ -1722,6 +1778,25 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&msg).unwrap(),
             r#"{"type":"step","id":1,"step":{"step":"set_viewport","width":390.5,"height":844.0}}"#
+        );
+        // Optional coordinates on `PressButton` are omitted when absent.
+        let middle = ServerMessage::Step {
+            id: 2,
+            step: TestStep::PressButton {
+                selector: "id:tab".into(),
+                button: TestMouseButton::Middle,
+                x: None,
+                y: None,
+            },
+        };
+        let encoded = serde_json::to_string(&middle).unwrap();
+        assert_eq!(
+            encoded,
+            r#"{"type":"step","id":2,"step":{"step":"press_button","selector":"id:tab","button":"middle"}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<ServerMessage>(&encoded).unwrap(),
+            middle
         );
     }
 

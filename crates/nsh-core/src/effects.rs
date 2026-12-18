@@ -1120,9 +1120,10 @@ pub enum WindowsBackdropMaterial {
 /// yet to define backdrop refraction (w3c/svgwg#1142) -- so this follows
 /// React Native's `expo-glass-effect` instead.
 ///
-/// Drawn on iOS 26 and later. Earlier iOS, and every other platform, draw
-/// the view's `backdropFilter` as before, so give a glass view a blur to
-/// fall back to.
+/// Drawn on iOS 26 and macOS 26 and later, and on Android 13 and later as
+/// a glass material of NSH's own (a runtime shader over the blurred
+/// backdrop). Earlier systems, and every other platform, draw the view's
+/// `backdropFilter` as before, so give a glass view a blur to fall back to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GlassEffect {
     /// No glass: `backdropFilter` alone decides what is drawn behind.
@@ -1156,10 +1157,10 @@ impl GlassEffect {
 
     /// This glass, reacting to presses (`"regular interactive"`): the native
     /// material swells and highlights under the finger or pointer on iOS 26
-    /// and macOS 27 and later, as SwiftUI's `Glass.interactive()`.
-    /// Interactive glass clips its content to the glass shape regardless of
-    /// `overflow`. No effect on earlier systems and other platforms, nor on
-    /// [`GlassEffect::None`].
+    /// and macOS 27 and later, as SwiftUI's `Glass.interactive()`, and NSH's
+    /// material does on Android 13 and later. Interactive glass clips its
+    /// content to the glass shape regardless of `overflow`. No effect on
+    /// earlier systems and other platforms, nor on [`GlassEffect::None`].
     pub fn interactive(self) -> Glass {
         Glass {
             effect: self,

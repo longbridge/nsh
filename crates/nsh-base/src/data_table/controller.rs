@@ -162,6 +162,9 @@ pub(crate) struct Dt {
     pub(super) web_desktop: bool,
     drag_x: Signal<Option<Anchor>>,
     drag_y: Signal<Option<Anchor>>,
+    /// The content offset an animated explicit scroll is headed to, until
+    /// it comes to rest there.
+    scroll_goal_y: Rc<Cell<Option<f64>>>,
     rows_window: RowWindow,
     cols_window: RowWindow,
     /// The width a resize drag started from.
@@ -311,6 +314,7 @@ impl Dt {
                 && nsh_core::element::os() == nsh_core::platform::Os::Web,
             drag_x: signal(None),
             drag_y: signal(None),
+            scroll_goal_y: Rc::default(),
             // Rows are short, columns wide: a window of columns reaches
             // less far.
             rows_window: RowWindow::following(4),
@@ -326,6 +330,7 @@ impl Dt {
         dt.sync_room();
         dt.sync_auto_fit();
         dt.sync_selection();
+        dt.sync_rows_axis();
         dt.report();
         dt.bind_keys();
         dt
@@ -422,8 +427,23 @@ impl Dt {
                         }
                         other => other,
                     };
+                    // Keep a column context-menu mark on its column while it stays visible.
+                    st.active = match st.active {
+                        Some((row, Some(c))) => kept(c)
+                            .filter(|&c| st.columns.display_of(c).is_some())
+                            .map(|c| (row, Some(c))),
+                        other => other,
+                    };
                     st.defs = defs;
                 }
+                // Cancel active column drags, resizes and pending double-press
+                // fits because their display/definition indexes belong to the
+                // previous column set.
+                if dt.column_drag.get_untracked().is_some() {
+                    dt.column_drag.set(None);
+                }
+                dt.resizing.borrow_mut().take();
+                dt.handle_tap.borrow_mut().take();
                 dt.bump_layout();
                 dt.bump_data();
                 dt.auto_fit();
@@ -517,6 +537,54 @@ impl Dt {
             let allowed = dt.selectable_kinds();
             untracked(|| dt.clamp_selection(allowed));
         });
+    }
+
+    fn sync_rows_axis(&self) {
+        if self.anchored {
+            return;
+        }
+        let previous = Cell::new(None);
+        let dt = self.clone();
+        effect(move || {
+            let rows = dt.row_count();
+            if let Some(old) = previous.replace(Some(rows))
+                && old != rows
+            {
+                untracked(|| dt.reproject_rows(old));
+            }
+        });
+    }
+
+    // A native desktop bar is proportional. Changing the row count changes
+    // what its offset means, even if the scroll view itself hasn't moved.
+    fn reproject_rows(&self, old_rows: usize) {
+        let g = self.geo();
+        let old = Axis::new(old_rows as f64 * f64::from(g.row_height), g.y.viewport);
+        if !old.scaled() && !g.y.scaled() {
+            return;
+        }
+        let goal = self.scroll_goal_y.get();
+        let pending = self.wheel_y.get_untracked();
+        let current = pending.unwrap_or_else(|| self.scroll_y.get_untracked());
+        let content = goal.unwrap_or_else(|| {
+            old.projected_content(f64::from(current.0), self.anchor_y.get_untracked())
+        });
+        let projection = g.y.project(content);
+        self.anchor_y.set(projection);
+        let y = Points(projection.scroll as f32);
+        if goal.is_some() {
+            self.scroll_goal_y.set(Some(projection.content));
+        } else {
+            if pending.is_some() {
+                self.wheel_y.set(Some(y));
+            }
+            self.scroll_y.set(y);
+            if current == y {
+                return;
+            }
+        }
+        self.vscroll
+            .scroll_to(point(Points::ZERO, y), goal.is_some());
     }
 
     /// What presses and keys select (tracked).
@@ -1281,7 +1349,7 @@ impl Dt {
         } else if self.anchored {
             axis.content_offset_from(scroll, anchor.get())
         } else {
-            axis.content_offset(scroll)
+            axis.projected_content(scroll, anchor.get())
         }
     }
 
@@ -1292,6 +1360,7 @@ impl Dt {
             self.wheel_x.set(None);
         } else {
             self.wheel_y.set(None);
+            self.scroll_goal_y.set(None);
         }
         if !self.web_desktop {
             return;
@@ -1334,6 +1403,9 @@ impl Dt {
     pub(super) fn pan_by_wheel(&self, event: &nsh_core::WheelEvent) {
         let g = untracked(|| self.geo());
         let delta = event.delta.points(px(g.row_height));
+        if delta.y != Points::ZERO {
+            self.scroll_goal_y.set(None);
+        }
         let advance =
             |axis: &Axis, by: Points, pending: Signal<Option<Points>>, current: Signal<Points>| {
                 if by == Points::ZERO {
@@ -1361,7 +1433,14 @@ impl Dt {
     /// Scrolls the rows to content offset `content` at the top.
     pub(super) fn scroll_rows_to(&self, g: &Geo, content: f64, animated: bool) {
         self.wheel_y.set(None);
+        self.scroll_goal_y.set(
+            (animated && !self.anchored)
+                .then_some(content.clamp(0.0, (g.y.total - g.y.viewport).max(0.0))),
+        );
         let y = self.offset_to(&g.y, g.cy, content, animated, self.anchor_y, self.scroll_y);
+        if !self.anchored {
+            self.anchor_y.set(Anchor::default());
+        }
         self.vscroll
             .scroll_to(Point { x: Points::ZERO, y }, animated);
     }
@@ -1417,6 +1496,12 @@ impl Dt {
     /// reserved near either end. The scroll views move to that anchor,
     /// unseen, when they are not already there ([`settle`]).
     pub(crate) fn rest(&self) {
+        if let Some(goal) = self.scroll_goal_y.get() {
+            let g = untracked(|| self.geo());
+            if (g.cy - goal).abs() < 0.5 {
+                self.scroll_goal_y.set(None);
+            }
+        }
         if !self.anchored {
             return;
         }
@@ -1991,7 +2076,13 @@ impl Dt {
     }
 
     pub(crate) fn resize_start(&self, def: usize) {
-        let width = self.st.borrow().columns.width(def);
+        let width = {
+            let st = self.st.borrow();
+            if st.columns.display_of(def).is_none() {
+                return;
+            }
+            st.columns.width(def)
+        };
         *self.resizing.borrow_mut() = Some((def, width));
     }
 
@@ -1999,6 +2090,10 @@ impl Dt {
         let Some((def, from)) = *self.resizing.borrow() else {
             return;
         };
+        if self.st.borrow().columns.display_of(def).is_none() {
+            self.resizing.borrow_mut().take();
+            return;
+        }
         self.set_width(def, from + offset.0, true);
         // As gpui-component's: the edge being dragged stays in view, the
         // table scrolling as it passes the viewport's end.
@@ -2033,7 +2128,7 @@ impl Dt {
         let Some((def, _)) = self.resizing.borrow_mut().take() else {
             return;
         };
-        if offset.0.abs() > MOVE_SLOP {
+        if offset.0.abs() > MOVE_SLOP || self.st.borrow().columns.display_of(def).is_none() {
             *self.handle_tap.borrow_mut() = None;
             return;
         }
@@ -2145,6 +2240,9 @@ impl Dt {
 
     /// A title was grabbed to move its column.
     pub(crate) fn move_start(&self, display: usize) {
+        if display >= self.st.borrow().columns.len() {
+            return;
+        }
         self.column_drag.set(Some(MoveDrag {
             from: display,
             to: display,
@@ -2160,6 +2258,11 @@ impl Dt {
         let g = untracked(|| self.geo());
         let to = {
             let st = self.st.borrow();
+            if drag.from >= st.columns.len() {
+                drop(st);
+                self.column_drag.set(None);
+                return;
+            }
             let table_x = (x - g.lead) as f64;
             let at = st
                 .columns
@@ -2181,17 +2284,23 @@ impl Dt {
     }
 
     pub(crate) fn move_end(&self, drop: bool) {
-        let drag = self.column_drag.get_untracked();
-        self.column_drag.set(None);
-        let Some(drag) = drag else {
+        let Some(drag) = self.column_drag.get_untracked() else {
             return;
         };
+        self.column_drag.set(None);
         if !drop || !drag.moving || drag.from == drag.to {
             return;
         }
         let event = {
             let mut st = self.st.borrow_mut();
-            let key = st.defs[st.columns.def(drag.from)].key.clone();
+            if drag.from >= st.columns.len() || drag.to >= st.columns.len() {
+                return;
+            }
+            let def = st.columns.def(drag.from);
+            let Some(column) = st.defs.get(def) else {
+                return;
+            };
+            let key = column.key.clone();
             if !st.columns.move_to(drag.from, drag.to) {
                 return;
             }

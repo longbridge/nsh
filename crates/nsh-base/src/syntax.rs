@@ -26,7 +26,7 @@ pub(crate) const ITALIC: &str = "-italic";
 /// The suffix of a key's `font_weight` token.
 pub(crate) const WEIGHT: &str = "-font-weight";
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     /// The tokens' styles for the tokens last read, by [`Token`].
     static PALETTE: RefCell<Option<(Arc<Tokens>, [StyleRefinement; 12])>> = const { RefCell::new(None) };
 }
@@ -268,7 +268,7 @@ mod syntect_syntaxes {
     /// web): once per process, on a blocking thread where the caller can.
     static SYNTAXES: OnceLock<SyntaxSet> = OnceLock::new();
 
-    thread_local! {
+    nsh_core::pooled_thread_local! {
         /// The token of each scope met (building a scope's name is slow).
         static TOKENS: RefCell<HashMap<Scope, Option<Token>>> = RefCell::default();
     }

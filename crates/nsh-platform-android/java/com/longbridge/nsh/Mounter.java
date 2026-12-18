@@ -71,6 +71,7 @@ final class Mounter {
     private static final int SHADER_INPUT = 37;
     private static final int NAV_SHADER = 38;
     private static final int GPU_VIEW = 39;
+    private static final int FRAME_CONTENT = 40;
     /** The surface lays out right to left: native widgets mirror. */
     boolean rtl;
     /** The app's appearance (`nsh_core::platform::Appearance`): 0 the system's, 1 light, 2 dark. */
@@ -294,21 +295,53 @@ final class Mounter {
     private boolean tapEndsSelection;
     private float tapX, tapY;
 
+    /**
+     * Interactive glass held by a touch that neither it nor a view inside it took ({@link #holdGlass}): no further
+     * event of the touch reaches those views, so the root's touch tracker ends the hold.
+     */
+    private final java.util.ArrayList<Glass> heldGlass = new java.util.ArrayList<>();
+
+    /**
+     * Holds interactive {@code glass} for a touch that went down at ({@code x}, {@code y}) of its view and that it
+     * leaves to other views, until the touch ends, moves past the slop (a drag is for the views around the glass)
+     * or scrolls.
+     */
+    void holdGlass(Glass glass, float x, float y) {
+        heldGlass.add(glass);
+        glass.hold(x, y);
+    }
+
+    /** Whether a touch holds glass that left it to other views: the root then hears the rest of it. */
+    boolean holdsGlass() {
+        return !heldGlass.isEmpty();
+    }
+
+    private void letGlassGo() {
+        if (heldGlass.isEmpty()) return;
+        for (Glass glass : heldGlass) glass.letGo();
+        heldGlass.clear();
+    }
+
     /** A finger went down at the screen point: a tap away from the selection will end it ({@link #touchUp}). */
     void touchDown(float rawX, float rawY) {
+        letGlassGo();
         tapEndsSelection = (selectedText != null && !selectedText.selectionContains(rawX, rawY))
                 || (selectedArea != null && !selectedArea.selectionContains(rawX, rawY));
         tapX = rawX;
         tapY = rawY;
     }
 
-    /** The finger moved: past the slop it is no tap, and the selection stays. */
+    /** The finger moved: past the slop it is no tap, the selection stays and {@link #holdGlass} ends. */
     void touchMoved(float rawX, float rawY, float slop) {
-        if (tapEndsSelection && Math.hypot(rawX - tapX, rawY - tapY) > slop) tapEndsSelection = false;
+        if (!tapEndsSelection && heldGlass.isEmpty()) return;
+        if (Math.hypot(rawX - tapX, rawY - tapY) <= slop) return;
+        tapEndsSelection = false;
+        letGlassGo();
     }
 
     /** The gesture ended ({@code tap}: lifted, not cancelled): a tap ends the selection. */
     void touchUp(boolean tap) {
+        letGlassGo();
         if (!tapEndsSelection) return;
         tapEndsSelection = false;
         if (!tap) return;
@@ -346,6 +379,13 @@ final class Mounter {
     long accessibilityClickedAt;
     /** Layout animation of the batch being applied: create, update, delete. */
     private Transition[] layoutAnimation;
+    /**
+     * How the children of a view follow its next frame (`MountItem::FrameContent`): the view (-1: none), whether
+     * they scale, and the size (dp) they are laid out at.
+     */
+    private int frameContentId = -1;
+    private boolean frameContentScale;
+    private float frameContentWidth, frameContentHeight;
     /** Views created by the batch being applied. */
     private final java.util.HashSet<Integer> created = new java.util.HashSet<>();
     /**
@@ -668,12 +708,14 @@ final class Mounter {
                     boolean ownIndicator = b.getInt() != 0;
                     float indicatorHeight = b.getFloat();
                     float barTop = b.getFloat(), barRight = b.getFloat(), barBottom = b.getFloat(), barLeft = b.getFloat();
+                    float fadeStart = b.getFloat(), fadeEnd = b.getFloat();
                     if (v instanceof ScrollBox) {
                         ((ScrollBox) v).setBehavior(paging, interval, offsets, alignment, deceleration, enabled, bounces,
                                 top, right, bottom, left, taps, oneStep);
                         ((ScrollBox) v).setZoom(zooms, minZoom, maxZoom, bouncesZoom, pinch, center);
                         ((ScrollBox) v).setRefresh(ownIndicator, indicatorHeight);
                         ((ScrollBox) v).setBarInset(barTop, barRight, barBottom, barLeft);
+                        ((ScrollBox) v).setFadingEdge(fadeStart, fadeEnd);
                     }
                     break;
                 }
@@ -806,6 +848,12 @@ final class Mounter {
                     if (v instanceof Box) ((Box) v).setShader(on, role, overflow, inputs);
                     break;
                 }
+                case FRAME_CONTENT:
+                    frameContentId = b.getInt();
+                    frameContentScale = b.getInt() != 0;
+                    frameContentWidth = b.getFloat();
+                    frameContentHeight = b.getFloat();
+                    break;
                 case GPU_VIEW: {
                     // The renderer and its props stay in libnsh, whose render
                     // thread presents its frames to the box's texture (`gpu.rs`).
@@ -875,6 +923,7 @@ final class Mounter {
         if (layoutAnimation != null) {
             appear(layoutAnimation[0]);
             layoutAnimation = null;
+            frameContentId = -1;
         }
         created.clear();
         staleValues.clear();
@@ -1021,6 +1070,7 @@ final class Mounter {
             audio.release();
             audio = null;
         }
+        clearMediaSession();
         for (int i = 0; i < views.size(); i++) {
             View v = views.valueAt(i);
             releaseImages(v);
@@ -1079,6 +1129,21 @@ final class Mounter {
     private Audio audio() {
         if (audio == null) audio = new Audio(this);
         return audio;
+    }
+
+    /** The app's OS media session and notification, made at its first media-session command. UI thread. */
+    private MediaSessions mediaSessions;
+
+    private MediaSessions mediaSessions() {
+        if (mediaSessions == null) mediaSessions = new MediaSessions(this);
+        return mediaSessions;
+    }
+
+    void clearMediaSession() {
+        if (mediaSessions != null) {
+            mediaSessions.release();
+            mediaSessions = null;
+        }
     }
 
     /**
@@ -1371,6 +1436,9 @@ final class Mounter {
     }
 
     private void frame(int id, float x, float y, float w, float h) {
+        // What `FrameContent` said holds for this frame alone.
+        boolean follows = frameContentId == id;
+        frameContentId = -1;
         View v = views.get(id);
         if (v == null || id == 1) return;
         if (v instanceof StackBox.ScreenBox) {
@@ -1427,10 +1495,16 @@ final class Mounter {
                 @Override
                 public void onAnimationEnd(Animator animation) {
                     if (f.mover == animation) f.mover = null;
+                    if (v instanceof Box) ((Box) v).followEnded(animation);
                 }
             });
+            // A shared element's children follow its move until it ends; any other frame ends that.
+            if (v instanceof Box) {
+                ((Box) v).follow(follows ? a : null, frameContentScale, px(frameContentWidth), px(frameContentHeight));
+            }
             start(a, t);
         } else {
+            if (v instanceof Box) ((Box) v).follow(null, false, 0, 0);
             f.mover = null;
             f.left = to[0];
             f.top = to[1];
@@ -1525,7 +1599,7 @@ final class Mounter {
             decor.outlineColor = fx.outlineColor;
             decor.outlineStyle = fx.outlineStyle;
             decor.outlineOffset = fx.outlineOffset;
-            decor.setBackdrop(v, fx.backdrop.blur);
+            decor.setBackdrop(v, fx, density);
             decor.applyPivot(v);
         }
         Effects previous = effects.get(id);
@@ -1540,8 +1614,8 @@ final class Mounter {
             decor.clip(v, false);
         }
         if (v instanceof Box) {
-            ((Box) v).clip = overflow;
-            ((Box) v).updateClip();
+            // Interactive glass clips its content to its shape whatever `overflow` says, as on iOS and macOS.
+            ((Box) v).setStyleClip(overflow || decor != null && decor.pressesGlass());
         } else if (v instanceof ScrollBox) {
             decor.clip(v, true);
         } else if (v instanceof TextBox || v instanceof InputBox) {
@@ -3682,6 +3756,10 @@ final class Mounter {
                 audio().command(b, objects);
                 break;
             }
+            case 71: {
+                mediaSessions().command(b, objects);
+                break;
+            }
             case 26: {
                 int request = b.getInt();
                 String url = (String) objects[b.getInt()];
@@ -4653,6 +4731,7 @@ final class Mounter {
 
     /** A native scroll view took the touches over. */
     void cancelTouches() {
+        letGlassGo();
         for (TouchTracker t : touchTrackers) t.cancelAll();
     }
 

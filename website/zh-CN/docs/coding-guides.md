@@ -1,7 +1,7 @@
 ---
 title: 编码指南
 description: "构建可维护的 Native Shell 应用与组件库的架构、代码风格与命名规范，均附 TSX 与 Rust 示例。"
-order: 29.5
+order: 100
 group: ui
 ---
 
@@ -926,6 +926,7 @@ list(move || posts.with(Vec::len), move |at| {
 | 阶段 | `<act>Start`、`<act>End` | `onPanStart`、`onLoadStart` |
 | 鼠标位于视图上方 | `Enter` / `Move` / `Leave`，与 DOM 相同 | `onMouseEnter`、`onMouseMove`、`onMouseLeave` |
 | 鼠标按键松开 | `Up`，与 DOM 相同 | `onMouseUp` |
+| 非主鼠标按键点击 | `AuxClick`，与 DOM 相同 | `onAuxClick` |
 | 开始监听 | `on(event, listener)`，返回 `() => void` | `host.on(name, l)`、`BackHandler.on("press", l)` |
 | 环境中的值 | 访问器，旁边是 `set<Value>` | `colorScheme()`、`setColorScheme` |
 | 只读的布尔值 | `is<Adjective>`、`has<Noun>` | `isAvailable` |

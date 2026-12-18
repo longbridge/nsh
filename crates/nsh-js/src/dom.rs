@@ -23,6 +23,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeMap,
     ffi::{CStr, c_int, c_void},
     ptr,
     rc::Rc,
@@ -92,6 +93,8 @@ pub(crate) struct Dom {
     /// How many dialog nodes are alive: a removal looks for their
     /// `onDismiss` handlers only when some are.
     dialogs: Cell<usize>,
+    /// Pages with a reactive transition, in the stacks of this surface.
+    page_animations: RefCell<BTreeMap<NodeId, PageAnimation>>,
     /// Whether the user's language is written right to left.
     env_rtl: Cell<bool>,
     /// The tags (bits by `Tag as u32`; 63: the root) text was put in
@@ -405,6 +408,7 @@ impl Dom {
             unshown_text: Cell::new(0),
             dismissed: RefCell::new(Vec::new()),
             dialogs: Cell::new(0),
+            page_animations: RefCell::new(BTreeMap::new()),
             lazy_rows: Cell::new(false),
             pending_rows: RefCell::new(FxHashMap::default()),
             declared_windows: Cell::new(0),
@@ -919,6 +923,7 @@ unsafe extern "C" fn screen_gone(
     let mut id = 0f64;
     // SAFETY: new_node supplied the screen id as the sole data value.
     unsafe { qjs::JS_ToFloat64(cx, &mut id, *data) };
+    dom(cx).page_animations.borrow_mut().remove(&(id as NodeId));
     crate::desktop::clear_screen(cx, id as NodeId);
     UNDEFINED
 }
@@ -1084,14 +1089,61 @@ pub(crate) fn node_tag(cx: *mut JsContext, v: JsValue) -> Option<Tag> {
     }
 }
 
+struct PageAnimation {
+    /// Identity only. The page's native pop callback keeps the entry alive.
+    entry: usize,
+    /// Weak handle to the memo owned by this page.
+    memo: (u32, u32),
+}
+
+pub(crate) fn bind_page_animation(cx: *mut JsContext, node: JsValue, read: JsValue) {
+    use nsh_core::reactive::{Equals, memo};
+    let id = node_id(cx, node).expect("a screen");
+    let slot = memo(reactive::Js(cx), read, UNDEFINED, Equals::Default, false);
+    // SAFETY: a short borrow of the graph.
+    let generation = unsafe { reactive::graph(cx) }.generation(slot);
+    dom(cx).page_animations.borrow_mut().insert(
+        id,
+        PageAnimation {
+            entry: 0,
+            memo: (slot, generation),
+        },
+    );
+}
+
+/// Bring only this entry's animation up to date. A stack state can be
+/// shown more than once. A getter can run JS, so hold no borrow over it.
+pub(crate) fn update_pop_animation(cx: *mut JsContext, entry: JsValue) {
+    let (first, others) = {
+        let bindings = dom(cx).page_animations.borrow();
+        let mut memos = bindings
+            .values()
+            .filter(|a| a.entry == ptr_of(entry))
+            .map(|a| a.memo);
+        (memos.next(), memos.collect::<Vec<_>>())
+    };
+    for memo in first.into_iter().chain(others) {
+        let slot = reactive::live_owner(cx, memo);
+        if slot != reactive::NONE_OWNER {
+            let value =
+                reactive::untracked_with(cx, || nsh_core::reactive::read(reactive::Js(cx), slot));
+            // SAFETY: the memo returned a dup.
+            unsafe { qjs::JS_FreeValue(cx, value) };
+        }
+    }
+}
+
 /// Sets screen `v`'s callback for a native pop to `f` (borrowed).
-pub(crate) fn set_popped(cx: *mut JsContext, v: JsValue, f: JsValue) {
+pub(crate) fn set_popped(cx: *mut JsContext, v: JsValue, f: JsValue, entry: JsValue) {
     let p = node_ptr(cx, v);
     if p.is_null() {
         return;
     }
     // SAFETY: live node data; the node owns a dup; the old one is freed.
     unsafe {
+        if let Some(a) = dom(cx).page_animations.borrow_mut().get_mut(&(*p).id) {
+            a.entry = ptr_of(entry);
+        }
         let old = std::mem::replace(&mut (*p).popped, qjs::JS_DupValue(cx, f));
         qjs::JS_FreeValue(cx, old);
     }
@@ -2804,18 +2856,26 @@ unsafe extern "C" fn bind_prop_run(
     }
 }
 
-/// `spread(node, props)`: every prop of `props` (an object, possibly with
-/// getters), followed.
+/// `spread(node, props, skip?)`: every prop of `props` (an object, possibly
+/// with getters), followed; but those `skip` (an object) has as keys, which
+/// attributes written after the spread set (the compiler passes them).
 unsafe extern "C" fn spread(
     cx: *mut JsContext,
     _this: JsValue,
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
-    let mut data = [arg(argc, argv, 0), arg(argc, argv, 1)];
-    // SAFETY: the function keeps dups of `data`.
-    let func =
-        unsafe { qjs::JS_NewCFunctionData(cx, Some(spread_run), 1, 0, 2, data.as_mut_ptr()) };
+    let skip = arg(argc, argv, 2);
+    let mut data = [arg(argc, argv, 0), arg(argc, argv, 1), skip];
+    // SAFETY: the function keeps dups of `data`; [`spread_run`] reads the
+    // third value only with magic 1.
+    let func = unsafe {
+        if qjs::JS_IsObject(skip) {
+            qjs::JS_NewCFunctionData(cx, Some(spread_run), 1, 1, 3, data.as_mut_ptr())
+        } else {
+            qjs::JS_NewCFunctionData(cx, Some(spread_run), 1, 0, 2, data.as_mut_ptr())
+        }
+    };
     let r = reactive::render_effect(cx, func);
     unsafe { qjs::JS_FreeValue(cx, r) };
     reactive::finish_value(cx, UNDEFINED)
@@ -6341,6 +6401,134 @@ unsafe extern "C" fn boundary_reset(
     reactive::finish_value(cx, UNDEFINED)
 }
 
+// --- Loading boundaries ---------------------------------------------------------------
+
+/// `Loading({ fallback, children })`: its children, or its fallback while a
+/// resource made under them loads its first value.
+///
+/// A signal counts the first loads the boundary waits for: the children
+/// render at once in a memo whose context names it
+/// (`reactive::loading_key`), so a resource made under them adds itself
+/// (`resource::hold_boundary`) and goes when its first load ends or it is
+/// disposed. A second memo shows the fallback while the count is above 0,
+/// then the children; once shown they stay (it stops reading the count).
+pub(crate) unsafe extern "C" fn loading(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let count = reactive::new_signal(cx, qjs::JS_NewFloat64(0.0));
+    let props = arg(argc, argv, 0);
+    let mut data = [count, props];
+    // SAFETY: the functions keep dups of their data; ours are freed.
+    unsafe {
+        let func = qjs::JS_NewCFunctionData(cx, Some(loading_view), 0, 0, 2, data.as_mut_ptr());
+        if qjs::JS_IsException(func) {
+            qjs::JS_FreeValue(cx, count);
+            return func;
+        }
+        let view = reactive::memo(cx, func, false);
+        let shown = qjs::JS_NewObject(cx);
+        let mut rdata = [count, props, view, shown];
+        let func = qjs::JS_NewCFunctionData(cx, Some(loading_run), 0, 0, 4, rdata.as_mut_ptr());
+        for v in [count, view, shown] {
+            qjs::JS_FreeValue(cx, v);
+        }
+        if qjs::JS_IsException(func) {
+            return func;
+        }
+        let out = reactive::memo(cx, func, false);
+        reactive::finish_value(cx, out)
+    }
+}
+
+/// The memo of a `Loading`'s children: names the boundary's count in its
+/// context, then renders them (untracked).
+unsafe extern "C" fn loading_view(
+    cx: *mut JsContext,
+    _this: JsValue,
+    _argc: c_int,
+    _argv: *mut JsValue,
+    _magic: c_int,
+    data: *mut JsValue,
+) -> JsValue {
+    // SAFETY: two data values (`loading`); values got are owned.
+    let (count, props) = unsafe { (*data, *data.add(1)) };
+    reactive::provide(cx, reactive::loading_key(cx), count);
+    reactive::untracked_with(cx, || unsafe {
+        let children = qjs::JS_GetPropertyStr(cx, props, c"children".as_ptr());
+        if qjs::JS_IsException(children) {
+            return children;
+        }
+        if qjs::JS_IsFunction(cx, children) && node_ptr(cx, children).is_null() {
+            return item_memo(cx, children);
+        }
+        match memoize_run(cx, children) {
+            Some(memos) => {
+                qjs::JS_FreeValue(cx, children);
+                memos
+            }
+            None => children,
+        }
+    })
+}
+
+/// A run of a `Loading`'s memo: the fallback while first loads run, else
+/// the children's memo (for good, once shown).
+unsafe extern "C" fn loading_run(
+    cx: *mut JsContext,
+    _this: JsValue,
+    _argc: c_int,
+    _argv: *mut JsValue,
+    _magic: c_int,
+    data: *mut JsValue,
+) -> JsValue {
+    // SAFETY: four data values (`loading`); values got are owned.
+    let (count, props, view, shown) = unsafe { (*data, *data.add(1), *data.add(2), *data.add(3)) };
+    unsafe {
+        let done = qjs::JS_GetPropertyStr(cx, shown, c"done".as_ptr());
+        let done_already = qjs::JS_ToBool(cx, done) > 0;
+        qjs::JS_FreeValue(cx, done);
+        if !done_already {
+            let n = qjs::JS_Call(cx, count, UNDEFINED, 0, ptr::null_mut());
+            if qjs::JS_IsException(n) {
+                return n;
+            }
+            let mut waiting = 0.0;
+            qjs::JS_ToFloat64(cx, &mut waiting, n);
+            qjs::JS_FreeValue(cx, n);
+            if waiting > 0.0 {
+                // Made once: a count going from 2 to 1 keeps the fallback.
+                let made = qjs::JS_GetPropertyStr(cx, shown, c"made".as_ptr());
+                let made_already = qjs::JS_ToBool(cx, made) > 0;
+                qjs::JS_FreeValue(cx, made);
+                if made_already {
+                    return qjs::JS_GetPropertyStr(cx, shown, c"fallback".as_ptr());
+                }
+                let made = reactive::untracked_with(cx, || {
+                    let fallback = qjs::JS_GetPropertyStr(cx, props, c"fallback".as_ptr());
+                    if !qjs::JS_IsFunction(cx, fallback) || !node_ptr(cx, fallback).is_null() {
+                        return fallback;
+                    }
+                    let r = qjs::JS_Call(cx, fallback, UNDEFINED, 0, ptr::null_mut());
+                    qjs::JS_FreeValue(cx, fallback);
+                    r
+                });
+                if qjs::JS_IsException(made) {
+                    return made;
+                }
+                qjs::JS_SetPropertyStr(cx, shown, c"fallback".as_ptr(), qjs::JS_DupValue(cx, made));
+                qjs::JS_SetPropertyStr(cx, shown, c"made".as_ptr(), qjs::JS_TRUE);
+                return made;
+            }
+            qjs::JS_SetPropertyStr(cx, shown, c"done".as_ptr(), qjs::JS_TRUE);
+        }
+        // The children's own memo: it updates what it shows.
+        qjs::JS_DupValue(cx, view)
+    }
+}
+
 /// The globals of the renderer: `If` and `Each`, the control flow tags no
 /// app imports.
 pub(crate) fn install_globals(cx: *mut JsContext) {
@@ -6610,6 +6798,88 @@ mod tests {
                 StatusBarSetting::from(StatusBarStyle::Light).hidden(true)
             )]
         );
+    }
+
+    /// `<Loading>` shows its fallback while a resource under it (nested
+    /// boundaries: the nearest one) loads its first value, its children
+    /// once every first load ended, and keeps them on a refetch; a pending
+    /// resource that goes lets its boundary go.
+    #[test]
+    fn loading_shows_its_fallback_until_first_loads_end() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { mount, resource, signal, Loading } from "nsh";
+            import { element, insert, text, component, cond } from "nsh:rt";
+            const loads = {};
+            const later = (name) => resource(() => new Promise((resolve) => { loads[name] = resolve; }));
+            globalThis.loads = loads;
+            globalThis.innerShown = signal(true);
+            const Card = (name) => {
+                const r = later(name);
+                globalThis[name] = r;
+                const t = element("text");
+                insert(t, () => `${name}:${r() ?? ""}`);
+                return t;
+            };
+            mount(() => {
+                const v = element("view");
+                insert(v, component(Loading, {
+                    fallback: () => text("outer loading"),
+                    get children() {
+                        const box = element("view");
+                        insert(box, Card("a"));
+                        insert(box, component(Loading, {
+                            fallback: text("inner loading"),
+                            get children() {
+                                return cond(() => innerShown(), () => Card("b"));
+                            },
+                        }));
+                        return box;
+                    },
+                }));
+                return v;
+            });
+            "#,
+        )
+        .unwrap();
+        let shown = |host: &Host| ops(host, false);
+        // Both boundaries show their fallback; the children (view 4, with
+        // `a`'s text 6 and `b`'s text 12) are built, not inserted.
+        assert_eq!(
+            shown(&host),
+            [
+                "create 2 View",
+                "create 4 View",
+                "create 6 Text",
+                "text 8 \"a:\"",
+                "insert 8 into 6",
+                "insert 6 into 4",
+                "text 10 \"inner loading\"",
+                "create 12 Text",
+                "text 14 \"b:\"",
+                "insert 14 into 12",
+                "insert 10 into 4",
+                "text 16 \"outer loading\"",
+                "insert 16 into 2",
+                "insert 2 into 1",
+            ]
+        );
+        // `a` loads: the outer boundary shows its children; `b` waits on
+        // the inner one only.
+        host.eval_source(r#"loads.a("1");"#).unwrap();
+        assert_eq!(
+            shown(&host),
+            ["set text 8 \"a:1\"", "remove 16 from 2", "insert 4 into 2"]
+        );
+        // `b` goes while pending: the inner boundary stops waiting.
+        host.eval_source("innerShown.set(false);").unwrap();
+        assert_eq!(shown(&host), ["remove 10 from 4"]);
+        // A refetch shows no fallback again.
+        host.eval_source("a.refetch();").unwrap();
+        assert!(shown(&host).is_empty());
+        host.eval_source(r#"loads.a("2");"#).unwrap();
+        assert_eq!(shown(&host), ["set text 8 \"a:2\""]);
     }
 
     /// The ops since the last call, one line each (`Release` and the root's
@@ -8053,6 +8323,42 @@ mod tests {
             })
             .collect();
         assert_eq!(ids, [r#"Some("a")"#, r#"Some("b")"#, "None"]);
+    }
+
+    /// A prop set after a spread wins over the spread's value of it, also
+    /// once the spread ran again for another of its props: in JSX the later
+    /// attribute wins whatever order the effects run in.
+    #[test]
+    fn a_prop_after_a_spread_wins_after_the_spread_ran_alone() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { signal } from "nsh";
+            import { bindProp, element, spread } from "nsh:rt";
+            const label = signal("");
+            const bold = signal(false);
+            const props = {
+              get testID() { return bold() ? "b" : "a"; },
+              get accessibilityLabel() { return label(); },
+            };
+            const v = element("view");
+            spread(v, props, { testID: 1 });
+            bindProp(v, "testID", () => `own ${props.testID}`);
+            label.set("x");
+            bold.set(true);
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let last = ops.into_iter().rev().find_map(|o| match o {
+            Op::SetProp {
+                prop: nsh_core::Prop::TestId(id),
+                ..
+            } => Some(id),
+            _ => None,
+        });
+        assert_eq!(last, Some(Some("own b".into())));
     }
 
     /// A bound prop reads its name once in a run that sets the value (an

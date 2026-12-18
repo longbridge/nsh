@@ -233,12 +233,16 @@ mod tests {
             "export interface WindowsBackdrop {\n  material: WindowsBackdropMaterial;\n}"
         ));
         assert!(elements.contains("export type WindowsBackdropMaterial = \"blur\";"));
+        assert!(elements.contains(
+            "export type AuxClickEvent = Pick<MouseEvent, \"position\" | \"pagePosition\" | \"modifiers\"> &\n  ({ button: Exclude<MouseButton, \"left\"> } | { button: \"other\"; nativeButton: number });"
+        ));
         for (interface, prop) in [
             ("HostProps", "  onPress?: (e: PressEvent) => void;"),
             ("HostProps", "  onLongPress?: (e: PressEvent) => void;"),
             ("HostProps", "  onPressDown?: (e: PressEvent) => void;"),
             ("HostProps", "  onPressUp?: (e: PressEvent) => void;"),
             ("HostProps", "  onMouseUp?: (e: MouseEvent) => void;"),
+            ("HostProps", "  onAuxClick?: (e: AuxClickEvent) => void;"),
             ("HostProps", "  onLayout?: (e: { bounds: Bounds }) => void;"),
             ("AndroidHostProps", "  elevation?: number;"),
             ("IOSHostProps", "  backdropMaterial?: BackdropMaterial;"),
@@ -288,6 +292,9 @@ mod tests {
             ("DialogHostProps", "  closeOnEscape?: boolean;"),
             ("NavPageHostProps", "  headerBackTitle?: string;"),
             ("NavPageHostProps", "  popOnBack?: boolean;"),
+            ("HostProps", "  sharedScope?: string;"),
+            // A page's scope is its heroes' and its zoom's.
+            ("NavPageHostProps", "  sharedScope?: string;"),
             (
                 "DesktopWebViewHostProps",
                 "  allowsBackForwardNavigationGestures?: boolean;",

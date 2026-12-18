@@ -1,7 +1,7 @@
 ---
 title: Android
 description: 在 Android 上用 Android 视图运行 TSX 和 Rust 编写的 NSH 应用（模拟器或真机），打包成 .apk，并通过 nsh.aar 和 NshView 嵌入现有 Android 应用。
-order: 12
+order: 40
 group: platforms
 ---
 
@@ -511,6 +511,7 @@ executor.execute(() -> {
 | `boolean addRoot(String publicKey)` | 信任一个根公钥（base64，即 `.pub` 文件的内容）。密钥无效时返回 `false`。 |
 | `boolean updateRevocations(String json)` | 应用 `nsh revoke` 生成的吊销列表；该列表须由受信任的根签名，且比信任库现有的更新。 |
 | `NshPackage openPackage(File file) throws NshPackage.RefusedException` | 验证包、解压资源并接受该包（此后该应用更旧的构建都会被拒绝）。大包耗时较长：请在 UI 线程之外调用。 |
+| `static String getHostProfile()` | 这个构建能为包提供什么，以 JSON 表示：运行时版本、链接的 Rust nshm 和运行时部件，即 `openPackage` 检查时依据的[宿主描述](./signed-packages.md#包需要的原生代码)。把它发给提供包的服务，服务就只给出这个构建能运行的包。可在任意线程调用。 |
 | `NshPackage` | `appId`、`appName`、`version`、`build`；如果不运行它，调用 `close()`。 |
 
 密钥、证书和吊销机制的工作方式见[签名包](./signed-packages.md)。

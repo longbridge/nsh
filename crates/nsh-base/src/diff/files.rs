@@ -383,6 +383,11 @@ impl Files {
         })
     }
 
+    /// The path of file `index`.
+    pub(crate) fn path(&self, index: usize) -> Option<&str> {
+        self.sections.get(index).map(|f| f.file.path.as_str())
+    }
+
     /// How many files there are.
     pub(crate) fn count(&self) -> usize {
         self.sections.len()

@@ -108,6 +108,11 @@ impl Sink {
 }
 
 impl MountSink for Sink {
+    /// Tab follows the tree, not the paint order `zIndex` changes (#6276).
+    fn needs_tree_order_on_restack(&self) -> bool {
+        true
+    }
+
     fn submit(&self, batch: MountBatch) {
         self.send(Message::Batch(batch, None));
     }
@@ -405,6 +410,10 @@ pub(crate) struct Surface {
     /// The app's appearance (`nsh.json`, `setColorScheme`): the color
     /// scheme is the system's resolved with it ([`crate::system`]).
     pub(crate) appearance: Cell<nsh_core::platform::Appearance>,
+    /// The embedding app's light or dark mode
+    /// ([`crate::AppView::set_appearance`]), which stands in for the
+    /// system's (`None`: the system's).
+    pub(crate) host_dark: Cell<Option<bool>>,
     /// The embedding app's locale and text size, standing in for the
     /// system's ([`crate::AppView::set_locale`], `set_font_scale`).
     pub(crate) host_environment: Cell<nsh_core::platform::HostEnvironment>,
@@ -471,6 +480,8 @@ pub(crate) struct Surface {
     pub(crate) asset_base: RefCell<Option<crate::image::AssetBase>>,
     /// The engine's sounds and players ([`crate::audio`]).
     pub(crate) audio: crate::audio::Speaker,
+    /// System Media Transport Controls ([`crate::media_session`]).
+    pub(crate) media_session: crate::media_session::Session,
     /// The disk cache of downloaded images ([`crate::image::set_disk_cache`]).
     pub(crate) image_cache: RefCell<Option<nsh_core::image::DiskCache>>,
     /// The roots the app's `<Image>` files are read under
@@ -566,6 +577,7 @@ impl Surface {
             environment: Cell::new(environment),
             app_font_scale: Cell::default(),
             appearance: Cell::default(),
+            host_dark: Cell::new(None),
             host_environment: Cell::default(),
             host_tokens: RefCell::new(None),
             js_frame: Cell::new(false),
@@ -592,6 +604,7 @@ impl Surface {
             backdrop_places: RefCell::default(),
             asset_base: RefCell::new(None),
             audio: Default::default(),
+            media_session: Default::default(),
             image_cache: RefCell::new(None),
             media_files: RefCell::default(),
             native: Default::default(),
@@ -1008,6 +1021,7 @@ impl Surface {
         self.native.clear();
         crate::gpu_view::clear(self);
         crate::system::clear(self);
+        self.media_session.clear();
         *self.anim.borrow_mut() = UiAnimation::default();
         self.nav.borrow_mut().reset();
         crate::canvas::cancel_offscreen(self.key);
@@ -1194,7 +1208,12 @@ impl Surface {
             s.frame.size.width.0 = width;
             s.frame.size.height.0 = height;
         }
-        crate::shader::resized(&self.root);
+        if scale_changed {
+            crate::shader::scale_changed(&self.root);
+            crate::gpu_view::scale_changed(self);
+        } else {
+            crate::shader::resized(&self.root);
+        }
         self.control(|c| c.resize(Size::new(Points(width), Points(height))));
         self.window_environment();
         crate::navigation::surface_resized(self, width, height);
@@ -1203,7 +1222,26 @@ impl Surface {
             f(width, height);
         }
         self.await_layout(ROOT_ID, Size::new(Points(width), Points(height)));
+        if scale_changed {
+            self.scale_changed_in(&self.root, scale);
+        }
         self.invalidate();
+    }
+
+    /// Notifies views in `root`'s tree that their window's display scale
+    /// changed (`WM_DPICHANGED`, moving between monitors, or restoring after a
+    /// DPI change) so images and canvas SVG bitmaps re-rasterize for `scale`.
+    pub(crate) fn scale_changed_in(self: &Rc<Self>, root: &NshView, scale: f32) {
+        let mut stack = vec![root.clone()];
+        while let Some(view) = stack.pop() {
+            let kind = view.state().kind;
+            match kind {
+                nsh_core::ViewKind::Image => crate::image::scale_changed(self, &view),
+                nsh_core::ViewKind::Canvas => crate::canvas::scale_changed(self, &view, scale),
+                _ => {}
+            }
+            stack.extend(view.child_views());
+        }
     }
 
     /// Waits for the engine's layout of root `id` at `size` and applies what
@@ -1726,11 +1764,13 @@ impl Surface {
             self.anim.borrow_mut().tick(now);
         }
         crate::access::prepare(batch);
-        // The toasts' and the badge's COM calls to the shell may pump the
-        // thread's messages (a tick, a deadline's timer, which write the
-        // animated values): they run once the batch is applied, the mounter
-        // free.
+        // The toasts', the badge's and SMTC's COM / WinRT calls to the shell
+        // may pump the thread's messages (a tick, a deadline's timer, which
+        // write the animated values): they run once the batch is applied, the
+        // mounter free.
         let mut notifications = Vec::new();
+        let mut media_sessions = Vec::new();
+        self.mounter.borrow_mut().begin_batch();
         for item in &batch.items {
             self.anim.borrow_mut().apply(item);
             if let MountItem::Command {
@@ -1739,6 +1779,14 @@ impl Surface {
             } = item
             {
                 notifications.push(command);
+                continue;
+            }
+            if let MountItem::Command {
+                command: Command::MediaSession(command),
+                ..
+            } = item
+            {
+                media_sessions.push(command);
                 continue;
             }
             if !matches!(
@@ -1757,6 +1805,7 @@ impl Surface {
                         ..
                     }
                 ) {
+                    self.mounter.borrow_mut().flush_unparents();
                     self.anim.borrow_mut().write(&self.mounter.borrow());
                 }
                 self.mounter.borrow_mut().apply(self, item);
@@ -1779,6 +1828,9 @@ impl Surface {
         crate::box_none::batch_applied(self);
         for command in notifications {
             crate::notifications::command(self, command);
+        }
+        for command in media_sessions {
+            crate::media_session::command(self, command);
         }
     }
 

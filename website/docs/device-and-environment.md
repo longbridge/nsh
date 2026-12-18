@@ -1,8 +1,8 @@
 ---
 title: Device and environment
 description: Reading the window size, color scheme, font scale, safe areas, the platform, pixel density and layout direction, and reacting when they change.
-order: 47
-group: ui
+order: 100
+group: interaction
 demo: guide-device
 ---
 
@@ -630,7 +630,8 @@ come from the browser and follow it live.
 
 In a terminal ([the terminal backend](./tui.md)), `platform.idiom` is `"terminal"`, `platform.desktop` is `true` and
 `platform.os` is the machine's own system. `colorScheme()` follows the terminal's background, `reduceMotion()` is
-`true`, and the safe area and the keyboard height are 0.
+`true`, and the keyboard height is 0. The root's bottom safe area is one row while it hosts a
+`ToastStack` and the terminal has at least two rows. All other insets are 0.
 
 ## The app's data directory
 

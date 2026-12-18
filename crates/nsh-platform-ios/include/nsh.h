@@ -116,6 +116,12 @@ char *_Nullable nsh_app_set_cache(NshApp *app, const NshCacheOptions *options);
 /// no locale, or NULL.
 char *_Nullable nsh_app_set_locale(NshApp *app, const char *_Nullable tag);
 
+/// The embedding app's appearance, standing in for the system's: 1 light,
+/// 2 dark, anything else follows the system's again (`UIUserInterfaceStyle`'s
+/// values). An appearance the app sets itself still wins. Applies at once and
+/// to every app loaded later.
+void nsh_app_set_appearance(NshApp *app, uint32_t appearance);
+
 /// The embedding app's text size relative to the default (1.0), standing in
 /// for Dynamic Type's; 0 follows the system's again.
 void nsh_app_set_font_scale(NshApp *app, float scale);
@@ -181,6 +187,11 @@ char *_Nullable nsh_trust_add_root(const NshTrust *trust, const char *public_key
 char *_Nullable nsh_trust_update_revocations(const NshTrust *trust, const char *json);
 
 void nsh_trust_destroy(NshTrust *_Nullable trust);
+
+/// What this build offers signed packages, the profile
+/// `nsh_trust_open_package` checks them against, as JSON (runtime version,
+/// linked nshm, runtime parts). Free it with `nsh_string_free`.
+char *nsh_host_profile(void);
 
 /// A verified package, ready to run.
 typedef struct NshPackage NshPackage;

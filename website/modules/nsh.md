@@ -6,10 +6,10 @@ order: 2
 
 # nsh
 
-`nsh` is the core module: the reactive API (signals, computed values, effects, context), `mount`, `token`, `setTheme`, the host elements `View`, `Text`, `Scroll` and `Overlay`, [selectable views](#selectable-views), [the safe area and the keyboard](#safe-area-and-keyboard), [animation](#animation), [the device and its environment](#device), [`PanResponder`](#panresponder), the [clipboard](#clipboard), the [photo picker](#picker), [sound](#sound), [storage](#storage), the [host channel](#host), [keyboard shortcuts](#keymap), [native components and modules](#nativecomponent-and-nativemodule), [GPU views](#gpuview), [accessibility](#accessibility), and the TypeScript types of elements, styles and events. The reactive graph itself runs natively in Rust; reading a signal is a call into the runtime that costs a few nanoseconds, and only your own closures run in the JavaScript interpreter.
+`nsh` is the core module: the reactive API (signals, computed values, effects, context), `mount`, `token`, `setTheme`, the host elements `View`, `Text`, `Scroll` and `Overlay`, [selectable views](#selectable-views), [the safe area and the keyboard](#safe-area-and-keyboard), [animation](#animation), [the device and its environment](#device), [`PanResponder`](#panresponder), the [clipboard](#clipboard), the [photo picker](#picker), [sound](#sound), the [media session](#mediasession), [storage](#storage), the [host channel](#host), [keyboard shortcuts](#keymap), [native components and modules](#nativecomponent-and-nativemodule), [GPU views](#gpuview), [accessibility](#accessibility), and the TypeScript types of elements, styles and events. The reactive graph itself runs natively in Rust; reading a signal is a call into the runtime that costs a few nanoseconds, and only your own closures run in the JavaScript interpreter.
 
 ```ts
-import { batch, cleanup, computed, context, effect, ErrorBoundary, mount, Overlay, Scroll, signal, split, Text, token, untracked, View } from "nsh";
+import { batch, cleanup, computed, context, effect, ErrorBoundary, linkedSignal, Loading, mount, Overlay, Scroll, signal, split, Text, token, untracked, View } from "nsh";
 import { Input } from "nsh/base";
 ```
 
@@ -79,6 +79,24 @@ full(); // "Ada Lovelace"
 ```
 
 Use `computed` when a derivation is expensive or read in several places. For a cheap expression, a plain function (`const full = () => first() + " " + last()`) is just as reactive.
+
+```ts
+function computed<T>(fn: (info: ResourceInfo) => Promise<T>, options?: ResourceOptions<T>): Resource<T>;
+```
+
+An `async` function makes a [resource](../docs/reactivity.md#resource) instead: what it reads before its first `await` is its source, a new run aborts the previous one (`info.signal`), and the result has `loading`, `error`, `state`, `refetch` and `mutate`. Only `async` functions are detected; a plain function returning a promise stays a memo. When you give the value's type, give the info's too: `computed<User>(async (info: ResourceInfo) => …)`. Rust: `async_computed(f) -> Resource<T, E>` ([Async computed](../docs/reactivity.md#async-computed)).
+
+## linkedSignal
+
+```ts
+function linkedSignal<T>(fn: () => T, options?: SignalOptions<T>): Signal<T>;
+```
+
+A signal whose value is `fn()`, computed again when what `fn` reads changes, that can also be set. A value set holds until `fn`'s sources change, then `fn`'s value replaces it. Use it in place of an effect writing a signal, such as a selection that resets when its options change. Rust: `linked_signal(f) -> LinkedSignal<T>` ([linkedSignal](../docs/reactivity.md#linkedsignal)).
+
+```ts
+const selected = linkedSignal(() => options()[0]);
+```
 
 ## effect
 
@@ -264,6 +282,23 @@ function Feed() {
     </ErrorBoundary>
   );
 }
+```
+
+## Loading
+
+```ts
+function Loading(props: {
+  fallback?: JSX.Element | (() => JSX.Element);
+  children?: JSX.Element;
+}): JSX.Element;
+```
+
+Renders `fallback` while a resource made under its children has its first load running, then the children. The children are built at once, hidden, so their loads start; once shown they stay shown when a resource loads again. A resource with an initial value does not count, a boundary with no loads shows at once, and a resource counts for the nearest `<Loading>` above it. Rust: `loading(view, fallback)` ([Loading boundaries](../docs/reactivity.md#loading-boundaries)).
+
+```tsx
+<Loading fallback={<Text>Loading…</Text>}>
+  <Posts />
+</Loading>
 ```
 
 ## token
@@ -2055,7 +2090,6 @@ use nsh_core::prelude::*; // pick_images
 const Picker: {
   pickImages(options?: PickImagesOptions): Promise<PickedImage[]>;
   pickFiles(options?: PickFilesOptions): Promise<PickedFile[]>;
-  pickFolder(options?: PickFolderOptions): Promise<PickedFile[]>;
 };
 
 interface PickFilesOptions {
@@ -2065,15 +2099,9 @@ interface PickFilesOptions {
   maxSize?: number; // the largest file read, in bytes (512 MiB, also the most)
 }
 
-interface PickFolderOptions {
-  limit?: number; // at most this many of the folder's files (up to 100)
-  maxSize?: number; // the largest file read, in bytes (512 MiB, also the most)
-}
-
 interface PickedFile {
   file: File | null; // name, type, size in bytes and the bytes, as they are; null when not read
   name: string;
-  relativePath: string; // its path in the folder picked ("skills/review/SKILL.md"); "" for pickFiles
   type: string;
   size: number; // in bytes, read or not
   status: "read" | "tooLarge"; // "tooLarge": larger than maxSize, its bytes not read
@@ -2106,8 +2134,8 @@ interface PickedImage {
 | `filters` | `FilePickRequest::new(multiple, limit).filter(FileFilter::new("Documents", ["pdf"]))` |
 | `maxSize` | `.max_size(10 << 20)` |
 | `picked.status`, `.size` | `file.status` (`PickedStatus::TooLarge`), `file.len` |
-| `await Picker.pickFolder(options)` | `pick_files(FilePickRequest::folder(limit)).await` (`limit`: 0 for up to 100) |
-| `picked.relativePath` | `file.relative_path` |
+
+For desktop native open/save file and folder dialogs that return local paths (to use with `fs/promises`), see [`FileDialog`](./nsh-desktop.md#filedialog) in `nsh/desktop`.
 
 ### Picker.pickImages
 
@@ -2253,52 +2281,14 @@ read into memory, up to `maxSize` (512 MiB when not given, and never more): a la
 name, type and size only (`file` null, `status` `"tooLarge"`), so the app can tell the user. A filter is what the
 picker offers, not a promise: check what you get.
 
-### Picker.pickFolder
-
-```ts
-pickFolder(options?: PickFolderOptions): Promise<PickedFile[]>;
-```
-
-Shows the system's picker for a folder and resolves with the files in the folder the user picked and in its subfolders,
-or `[]` when the user cancels. Each comes as `pickFiles` gives it, with `relativePath`: its path from the folder's own
-name, its folders separated by `/` (`"skills/review/SKILL.md"` for a folder named `skills`), as a browser's
-`File.webkitRelativePath`. On the desktops a folder's files come in name order, then its subfolders' in name order; a
-browser gives them in its own order. At most `limit` files come (100 when not given, and never more): a folder holding more
-rejects with a `RangeError` instead of giving part of its files, so the app never mistakes a partial folder for the whole
-one (hidden files such as `.git/` count too). A file larger than `maxSize` comes unread, as with `pickFiles`. It rejects as `pickFiles` does (a `RangeError` for `limit: 0` or a
-negative `maxSize`, `ERR_ACCESS_DENIED` without the `picker` capability), and with
-`ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` on iOS and Android. Rust: `pick_files(FilePickRequest::folder(limit))`, which
-answers no files on iOS and Android and at most `limit` files; to tell a larger folder, ask for one more than you keep.
-
-```tsx
-const picked = await Picker.pickFolder({ maxSize: 1024 * 1024 });
-for (const { file, relativePath } of picked) {
-  if (file && relativePath.endsWith("/SKILL.md")) {
-    await importSkill(relativePath, await file.text());
-  }
-}
-```
-
-| Platform | Picker |
-|---|---|
-| macOS | `NSOpenPanel` for folders, shown as for `pickFiles` |
-| Windows | `IFileOpenDialog` picking folders |
-| Linux | `GtkFileDialog` selecting a folder (the portal's where there is one) |
-| Web | `<input type=file webkitdirectory>`, as the browser offers it |
-| GPUI | GPUI's open dialog for directories |
-| iOS, Android | None: `pickFolder` rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` |
-
-None needs a permission. On the desktops, symbolic links to folders are not followed and links to files come as files.
-
 ### Embedding apps
 
 An app that embeds NSH and has a picker of its own (one with the app's own albums, say) answers the picks itself: in
 Rust, a `PickerBackend` (`nsh_core::picker`) given to the engine (`EngineConfig::picker`, or `AppView::set_picker` in
 GPUI and GPUI Kit apps) receives every pick's `PickRequest` and returns the files, and the system's picker is not
 shown. The files it returns are completed as the platform's are: cut to the request's limit, their sizes, types and
-extensions read from their bytes. `pick_files` answers `pickFiles` and `pickFolder` the same way (a request for a folder
-has `folder` set, and the files it returns carry their `relative_path`); a backend that does not implement it cancels
-those picks, and the system's picker is still not shown.
+extensions read from their bytes. `pick_files` answers `pickFiles` the same way; a backend that does not implement it cancels those picks, and the
+system's picker is still not shown.
 
 ### Tests
 
@@ -2407,6 +2397,74 @@ Hidden windows stay hidden, and the app still receives `press` when there is no 
 `"default"` (not asked yet), `"granted"`, `"denied"` (only the system's settings change it; [`AppSettings.open`](./nsh-mobile.md#appsettings) of `nsh/mobile` takes the user there) or `"unavailable"`. On Apple
 platforms `requestPermission()` resolves with the permission the system's settings hold once it has asked: `"denied"` for
 an app the user turned notifications off for.
+
+## MediaSession
+
+`MediaSession` publishes what the app plays and connects transport actions from the lock screen, Control Center, the
+notification shade and hardware or Bluetooth headset media keys, with the shape of the W3C's `navigator.mediaSession`:
+
+```tsx
+import { AudioPlayer, MediaSession } from "nsh";
+
+const player = new AudioPlayer("https://cdn.example.com/episode-12.mp3");
+
+MediaSession.metadata = {
+  title: "Episode 12: Layout Engines",
+  artist: "Native Shell",
+  album: "Field Notes",
+};
+MediaSession.playbackState = "playing";
+
+MediaSession.setActionHandler("play", () => {
+  void player.play();
+  MediaSession.playbackState = "playing";
+});
+MediaSession.setActionHandler("pause", () => {
+  player.pause();
+  MediaSession.playbackState = "paused";
+});
+MediaSession.setActionHandler("stop", () => {
+  player.pause();
+  void player.seek(0);
+  MediaSession.playbackState = "none";
+  MediaSession.metadata = null;
+});
+```
+
+Rust code calls `media_metadata`, `set_media_metadata`, `media_playback_state`, `set_media_playback_state`,
+`set_media_action_handler` and `clear_media_action_handler` of `nsh_core::prelude` (types `MediaMetadata`,
+`MediaSessionPlaybackState` and `MediaSessionAction`).
+
+An app that declares `"capabilities"` in `nsh.json` grants `"mediaSession": true`
+([Sandbox and capabilities](../docs/sandbox-and-capabilities.md#mediasession)). Embedded views (`AppView`, `NshAppView`,
+`NshView`, embedded `createPlayer`) leave their host app's media session alone; standalone apps and top-level web pages
+publish to the system. On the web, `MediaSession`'s binding and encoder are split out of the main Wasm module when the
+app does not import it.
+
+| Platform | Integration |
+| --- | --- |
+| macOS, iOS | `MPNowPlayingInfoCenter` and `MPRemoteCommandCenter` (`MediaPlayer.framework`, loaded on first use); on iOS, promotes an ambient `AVAudioSession` to `.playback` while active |
+| Android | `android.media.session.MediaSession` and a silent `Notification.MediaStyle` notification (no foreground service) |
+| Windows | `SystemMediaTransportControls` (`ISystemMediaTransportControlsInterop`) attached to the app's top-level window |
+| Linux | MPRIS v2.2 (`org.mpris.MediaPlayer2` and `org.mpris.MediaPlayer2.Player`) on the session D-Bus |
+| Web | `navigator.mediaSession` |
+| Terminal, GPUI | Clean no-op (`metadata` and `playbackState` still read back in-process) |
+
+### MediaSession.metadata
+
+`MediaSession.metadata` holds `{ title: string; artist?: string; album?: string }` or `null`. Assigning `null` clears
+the published track metadata.
+
+### MediaSession.playbackState
+
+`MediaSession.playbackState` is `"playing"`, `"paused"` or `"none"` (`"none"` at start). Set it alongside your audio or
+video player so system transport controls show the matching play or pause button and route toggle keys accurately.
+
+### MediaSession.setActionHandler
+
+`MediaSession.setActionHandler(action, handler)` registers or clears (`null`) the callback for `"play"`, `"pause"` or
+`"stop"`. Registering another handler for the same action replaces the previous one. Clearing every handler alongside
+`metadata = null` and `playbackState = "none"` releases the platform media session.
 
 ## UrlScheme
 
@@ -3895,7 +3953,7 @@ fn Saved() -> impl IntoElement {
 | `ViewProps`, `TextProps`, `ImageProps`, `ScrollProps`, `CommonProps`, `TouchProps` | Props of host elements |
 | `ViewStyle`, `TextStyle`, `InputStyle`, `ImageStyle`, `LayoutStyle`, `StyleProp<T>` | Style objects; see the [style reference](./style-reference.md) |
 | `ColorValue`, `DimensionValue`, `LengthValue`, `TransformStep` | Values inside styles |
-| `GestureResponderEvent`, `MouseEvent`, `MouseButton`, `ContextMenuEvent`, `PressEvent`, `ScrollEvent`, `PanEvent`, `TouchPoint` | Event payloads |
+| `GestureResponderEvent`, `MouseEvent`, `MouseButton`, `AuxClickEvent`, `ContextMenuEvent`, `PressEvent`, `ScrollEvent`, `PanEvent`, `TouchPoint` | Event payloads |
 | `Point`, `Size`, `Bounds`, `Edges`, `Modifiers` | The shapes payloads and props are made of, with GPUI's fields (`nsh_core::geometry`) |
 | `PixelSize` | An image's or a video's own size in pixels (`onLoad`, `Image.getSize`, the clipboard's and the picker's images), where `Size` is points |
 | `ImageAsset` | What importing an image file gives (`{ url, size: Size, scales? }`; `scales` lists its [pixel-density variants](../docs/images-and-assets.md#pixel-densities)) |

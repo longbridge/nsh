@@ -1,8 +1,8 @@
 ---
 title: Scrolling
 description: Scroll views in TSX and Rust - paging and snapping, zooming, pull to refresh, scroll events, scroll-linked effects with scrollValue, the keyboard in scroll views, and scrolling from code.
-order: 39
-group: ui
+order: 20
+group: interaction
 demo: guide-scrolling
 ---
 
@@ -113,6 +113,7 @@ Fingers drag scroll views. On the desktop (macOS, Windows, Linux) and in the bro
 | `scrollbar` | `.scrollbar(..)` | `boolean` | `true` | The scroll indicator shows. |
 | `contentInset` | `.content_inset(EdgeInsets { .. })` | `Partial<Edges>` | | Room around the content, scrollable into. |
 | `scrollbarInset` | `.scrollbar_inset(EdgeInsets { .. })` | `Partial<Edges>` | | Keeps the scroll indicator this far from the view's edges. |
+| `fadingEdgeLength` | `.fading_edge_length(FadingEdge { .. })` | `number \| { start?: number; end?: number }` | | Fades the content out over this many points at an edge with more content beyond it (`start`: top or left, `end`: bottom or right); the scroll indicator stays whole. |
 | `contentOffset` | `.content_offset(point(..))` | `{ x?, y? }` | | Where it starts. |
 | `decelerationRate` | `.deceleration(rate)` | `"normal" \| "fast" \| number` | the platform's | How fast a fling slows down: `"normal"`, `"fast"`, or the velocity kept per millisecond (`0.998` is normal, `0.99` fast; `0` is the platform's default). |
 

@@ -111,6 +111,14 @@ echo 'await app.press("Add")' | nsh test App.tsx --trace        # and a press
 echo 'await app.press("Add")' | nsh test App.tsx --trace --target ios   # the same on a simulator
 ```
 
+`--target <platform> --headless` runs the platform's own host with nothing on the screen: no window, dialog, Simulator or emulator window, and nothing left running. Use it to check an app and take pictures (`app.screenshot(path)`) while the user works; every target takes it. Linux needs Xvfb; iOS and Android run in a simulator and an emulator of NSH's own. To take many steps, keep one app open and attach (not on Android):
+
+```sh
+nsh test --target ios --headless                     # the app's tests, on the newest iPhone
+nsh run --target macos --headless                    # in one terminal (or the background)
+echo 'await app.press("Add"); await app.screenshot("a.png")' | nsh test --attach
+```
+
 `perf commit: 10 ops, 151µs (list js 2µs), 8 mount items, 27 nodes` is one commit. Use `--trace` to see which native views a change creates or updates: a press that recreates a list means a binding is wrong. In Rust, set `EngineConfig::trace = true` and call `app.observe(..)`. `--limits` (TSX) runs the app under an embedding host's limits: `--limits memory=128MB,call=500ms`.
 
 ## Driving the window the developer has open
@@ -174,7 +182,7 @@ Notes:
 - Desktop means macOS, Windows, Linux, and browsers in the desktop idiom. Mobile means iOS, Android, Mac Catalyst and browsers in the phone or tablet idiom.
 - Gate layout and input on `platform.desktop`. Gate windows and `Menu` calls on `isAvailable` from `nsh/desktop`, which is false in browsers.
 - Mac Catalyst reports `"ios"` and takes `ios={{…}}` props.
-- Web has no registered native components. On the desktops, iOS and Android, `#[native_components]` is one function per platform, each registering the same names, with `nsh-platform-*` per-target dependencies.
+- Web has no registered native components. On the desktops, iOS and Android, `#[native_components]` is one function per platform, each registering the same names, with `nsh-platform-*` per-target dependencies. The terminal's (`#[native_components(tui)]`, a ratatui widget) compiles on all three desktops beside theirs, so it takes its own name (`fn tui_components`).
 
 ```tsx
 import { platform, Text } from "nsh";

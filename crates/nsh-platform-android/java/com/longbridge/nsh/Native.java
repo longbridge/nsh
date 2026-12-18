@@ -117,6 +117,8 @@ final class Native {
     static final int DRAG_LEAVE = 104;
     static final int DROP = 105;
     static final int SHARE_TEXT = 106;
+    static final int AUX_CLICK = 107;
+    static final int MEDIA_SESSION = 108;
 
     /**
      * Draws the SVG {@code bytes} for a view {@code maxPx} pixels on its longer side, with its shorter side that long
@@ -173,6 +175,9 @@ final class Native {
 
     /** Whether scroll views make their content's native views only near their viewport (default: true). */
     static native void setContentCulling(long handle, boolean enabled);
+
+    /** Whether loaded apps may claim a system media session and its playback notification (default: false). */
+    static native void setMediaSession(long handle, boolean enabled);
 
     /** The directory the storage of the apps loaded next is kept in (null: each app's own in the data directory). */
     static native void setStorage(long handle, String dir);
@@ -262,6 +267,9 @@ final class Native {
     static native boolean trustUpdateRevocations(long trust, String json);
 
     static native void trustDestroy(long trust);
+
+    /** The host profile packages are checked against, as JSON (any thread). */
+    static native String hostProfile();
 
     /**
      * Verifies and unpacks a signed package (any thread): a package handle and

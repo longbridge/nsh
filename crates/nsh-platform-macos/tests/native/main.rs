@@ -39,6 +39,8 @@ mod download_redirect;
 #[cfg(target_os = "macos")]
 mod embedded_scroll;
 #[cfg(target_os = "macos")]
+mod fading_scroll;
+#[cfg(target_os = "macos")]
 mod file_panels;
 #[cfg(target_os = "macos")]
 mod fitting_input;
@@ -80,6 +82,8 @@ mod input_line_height;
 mod input_press;
 #[cfg(target_os = "macos")]
 mod input_restyle;
+#[cfg(target_os = "macos")]
+mod input_smoothing;
 #[cfg(target_os = "macos")]
 mod input_tab_stops;
 #[cfg(target_os = "macos")]
@@ -123,6 +127,8 @@ mod popover_input;
 #[cfg(target_os = "macos")]
 mod popup_key_appearance;
 #[cfg(target_os = "macos")]
+mod popup_menu_dispatch;
+#[cfg(target_os = "macos")]
 mod presenting;
 #[cfg(target_os = "macos")]
 mod press_momentum;
@@ -153,6 +159,8 @@ mod scroll_thumb_press;
 #[cfg(target_os = "macos")]
 mod scrollbar_pinning;
 #[cfg(target_os = "macos")]
+mod scrollbar_selection;
+#[cfg(target_os = "macos")]
 mod selection_autoscroll;
 #[cfg(target_os = "macos")]
 mod selection_keys;
@@ -170,6 +178,8 @@ mod text_clip;
 mod text_view_selection;
 #[cfg(target_os = "macos")]
 mod title_bar;
+#[cfg(target_os = "macos")]
+mod tooltip_hover;
 #[cfg(target_os = "macos")]
 mod transition_hover;
 #[cfg(target_os = "macos")]
@@ -224,6 +234,8 @@ fn main() {
                 window_escape::run();
             } else if std::env::var_os("NSH_TAP_FEEDBACK_CHECK_ONLY").is_some() {
                 tap_feedback::run();
+            } else if std::env::var_os("NSH_SCROLLBAR_SELECTION_CHECK_ONLY").is_some() {
+                scrollbar_selection::run();
             } else if std::env::var_os("NSH_TEXT_VIEW_SELECTION_CHECK_ONLY").is_some() {
                 text_view_selection::run();
             } else if std::env::var_os("NSH_APP_APPEARANCE_CASE").is_some() {
@@ -276,6 +288,9 @@ fn main() {
             } else if std::env::var_os("NSH_MENU_LIFETIME_CHECK_ONLY").is_some() {
                 window_press::run();
                 menu_lifetime::run();
+            } else if std::env::var_os("NSH_POPUP_MENU_DISPATCH_CHECK_ONLY").is_some() {
+                window_press::run();
+                popup_menu_dispatch::run();
             } else if std::env::var_os("NSH_FILE_PANELS_CHECK_ONLY").is_some() {
                 window_press::run();
                 file_panels::run();
@@ -329,6 +344,8 @@ fn main() {
                 scrollbar_pinning::run();
             } else if std::env::var_os("NSH_INPUT_RESTYLE_CHECK_ONLY").is_some() {
                 input_restyle::run();
+            } else if std::env::var_os("NSH_INPUT_SMOOTHING_CHECK_ONLY").is_some() {
+                input_smoothing::run();
             } else if std::env::var_os("NSH_REMOVED_FOCUS_CHECK_ONLY").is_some() {
                 removed_focus::run();
             } else if std::env::var_os("NSH_BLUR_FOCUS_CHECK_ONLY").is_some() {
@@ -411,6 +428,8 @@ fn main() {
                 selection_autoscroll::run();
             } else if std::env::var_os("NSH_SCROLL_HOVER_CHECK_ONLY").is_some() {
                 scroll_hover::run();
+            } else if std::env::var_os("NSH_FADING_SCROLL_CHECK_ONLY").is_some() {
+                fading_scroll::run();
             } else if std::env::var_os("NSH_TRANSITION_HOVER_CHECK_ONLY").is_some() {
                 transition_hover::run();
             } else if std::env::var_os("NSH_SCROLL_INDICATOR_CHECK_ONLY").is_some() {
@@ -455,6 +474,8 @@ fn main() {
                 presenting::run();
             } else if std::env::var_os("NSH_UNBOUND_ANIMATION_CHECK_ONLY").is_some() {
                 unbound_animation::run();
+            } else if std::env::var_os("NSH_TOOLTIP_HOVER_CHECK_ONLY").is_some() {
+                tooltip_hover::run();
             } else {
                 quit_requests::run();
                 app_appearance::run();
@@ -482,6 +503,7 @@ fn main() {
                 text_clip::run();
                 menu_labels::run();
                 menu_lifetime::run();
+                popup_menu_dispatch::run();
                 menu_copy::run();
                 file_panels::run();
                 web_file_input::run();
@@ -512,10 +534,12 @@ fn main() {
                 input_align::run();
                 input_line_height::run();
                 input_restyle::run();
+                input_smoothing::run();
                 input_press::run();
                 scroll_thumb_press::run();
                 scroll_thumb_cursor::run();
                 scrollbar_pinning::run();
+                scrollbar_selection::run();
                 removed_focus::run();
                 blur_focus::run();
                 focus_selection::run();
@@ -535,9 +559,11 @@ fn main() {
                 sticky_lookup::run();
                 refresh_dismiss::run();
                 clamped_scroll::run();
+                fading_scroll::run();
                 #[cfg(feature = "dev")]
                 scroll_indicator_hold::run();
                 scroll_hover::run();
+                tooltip_hover::run();
                 transition_hover::run();
                 scroll_indicator_layout::run();
                 download_redirect::run();

@@ -1,8 +1,8 @@
 ---
 title: Touch and gestures
 description: Presses and press feedback, hit areas, pointer events, raw touches, the responder system, PanResponder, and native pan, pinch and rotation gestures.
-order: 38
-group: ui
+order: 10
+group: interaction
 demo: guide-gestures
 ---
 
@@ -462,7 +462,7 @@ While responding:
 | `.keep_touches(true)` | `onResponderTerminationRequest` returning `false` | Another view wants the touches: keep them (by default they are handed over). |
 | `.on_responder_terminate(..)` | `onResponderTerminate` | Another view, or a native gesture, took the touches. |
 
-A Rust component's responder stays pressed from its grant until its touches end, wherever the finger or pointer goes, as CSS's `:active` holds until the button is released: its `.active(..)` styles and the `group-active:` classes inside it keep their look for the whole drag (a resize handle dragged off its band).
+A TSX or Rust responder stays pressed from grant until release or termination, even when the pointer leaves the view. Its `active:` or `.active(..)` styles and its descendants' `group-active:` styles stay in effect throughout the drag, whether or not it blocks native scrolling.
 
 The Rust handlers get a `ResponderEvent`: the finger's `location` in the view it went down on, its `page` position, the `timestamp`, the `modifiers` held when it went down and the `gesture` since the grant.
 

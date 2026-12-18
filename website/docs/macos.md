@@ -1,7 +1,7 @@
 ---
 title: macOS
 description: Run TSX and Rust NSH apps on macOS in AppKit windows, package them as .app bundles, embed them in a Mac app with AppView, and what differs on macOS.
-order: 13
+order: 50
 group: platforms
 ---
 
@@ -317,6 +317,14 @@ above them: then they reach over them too.
 `AppView::set_locale(Some(locale))` and `AppView::set_font_scale(Some(scale))` give the app your app's language and
 text size in place of the system's (`None` follows the system's again): `locale()`, `Intl`, `fontScale()` and text
 follow at once ([Device and environment](./device-and-environment.md#in-an-embedding-app)).
+
+`AppView::set_appearance(Appearance::Dark)` (or `Light`) gives the app your app's light or dark mode in place of the
+system's, at once and for every app loaded later; `Appearance::System` follows the system's again. An appearance the
+app sets itself (`nsh.json` `"appearance"`, `setColorScheme`) still wins, as it does over the system's.
+
+With the `dev` feature, `view.connect_dev_server(url)` loads the app from a `nsh dev` server (`ws://host:port/ws`)
+and reloads it as you edit, with errors shown over the view (Cmd+R loads the latest build again). Call
+`nsh_platform_macos::dev::init_logging()` first for the app's logs to reach the `nsh dev` terminal.
 
 `AppView::set_ui_scale(scale)` is your app's interface zoom over the app (1 is the default, 0.5 to 3): text, spacing,
 sizes, borders and images grow together, and the app lays out in a window that many times smaller

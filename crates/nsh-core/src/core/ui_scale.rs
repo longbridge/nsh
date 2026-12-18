@@ -358,6 +358,8 @@ fn scroll_behavior(b: &mut ScrollBehavior, s: f32) {
     b.wheel_line_height *= s;
     b.content_inset = edges(b.content_inset, s);
     b.scrollbar_inset = edges(b.scrollbar_inset, s);
+    b.fading_edge.start *= s;
+    b.fading_edge.end *= s;
     b.refresh_indicator = b.refresh_indicator.map(|r| r * s);
 }
 
@@ -409,6 +411,24 @@ fn screen_config(config: &mut ScreenConfig, s: f32) {
     config.header_height *= s;
 }
 
+fn view_props(props: &mut crate::props::ViewProps, s: f32, ratio: f32) {
+    props.hit_slop = edges(props.hit_slop, s);
+    if let Some(anchor) = &mut props.overlay_anchor {
+        // Root coordinates, rounded on device pixels like `MountItem::Frame` so
+        // the gap between the overlay and its anchor stays in whole pixels.
+        anchor.bounds = frame(anchor.bounds, s, ratio);
+    }
+    if let Some(ripple) = &mut props.ripple {
+        ripple.radius = ripple.radius.map(|r| r * s);
+    }
+    if let Some(pan) = &mut props.pan_activation {
+        pan.active_offset_x = pan.active_offset_x.map(|v| v * s);
+        pan.active_offset_y = pan.active_offset_y.map(|v| v * s);
+        pan.fail_offset_x = pan.fail_offset_x.map(|v| v * s);
+        pan.fail_offset_y = pan.fail_offset_y.map(|v| v * s);
+    }
+}
+
 fn command(command: &mut Command, s: f32) {
     match command {
         Command::ScrollTo { x, y, .. } => {
@@ -418,8 +438,14 @@ fn command(command: &mut Command, s: f32) {
         Command::ScrollToIndex { view_offset, .. } => *view_offset *= s,
         Command::ZoomTo { center, .. } => *center = center.map(|c| c * s),
         Command::OpenEditMenu { bounds, .. } => *bounds *= s,
-        // Window commands are in the screen's points; the rest carry no
-        // lengths of the surface.
+        Command::Desktop(desktop) => {
+            // Window commands stay in the screen's points; a popup menu's
+            // anchor is in the surface's root coordinates.
+            if let crate::desktop::DesktopCommand::PopupMenu { at, .. } = desktop.as_mut() {
+                *at = at.map(|p| p * s);
+            }
+        }
+        // The rest carry no lengths of the surface.
         _ => {}
     }
 }
@@ -431,6 +457,7 @@ fn scale_item(item: &mut MountItem, s: f32, ratio: f32) {
     match item {
         M::Frame { frame: f, .. } => *f = frame(*f, s, ratio),
         M::Overflow { extent, .. } => *extent = extent.map(|e| e * s),
+        M::FrameContent { size, .. } => *size *= s,
         M::ViewStyle { style, .. } => view_style(style, s, ratio),
         M::Text { text, content, .. } => {
             // The layout was typeset at the scale (`UiScaled`).
@@ -448,7 +475,7 @@ fn scale_item(item: &mut MountItem, s: f32, ratio: f32) {
         }
         M::ScrollBehavior { behavior, .. } => scroll_behavior(behavior, s),
         M::Canvas { drawing, .. } => *drawing = Arc::new(scale_drawing(drawing, s)),
-        M::ViewProps { props, .. } => props.hit_slop = edges(props.hit_slop, s),
+        M::ViewProps { props, .. } => view_props(props, s, ratio),
         M::Input { config, .. } => input_config(config, s),
         M::InputContent { content, .. } => *content *= s,
         M::ScreenConfig { config, .. } => screen_config(config, s),
@@ -547,6 +574,10 @@ impl crate::ops::EventPayload {
                 }
             }
             P::Mouse(e) => {
+                point(&mut e.position);
+                point(&mut e.page_position);
+            }
+            P::AuxClick(e) => {
                 point(&mut e.position);
                 point(&mut e.page_position);
             }

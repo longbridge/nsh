@@ -253,6 +253,36 @@ pub(crate) fn shows(batch: &MountBatch, wanted: &str) -> bool {
     text_ids(batch, wanted).is_some()
 }
 
+#[test]
+fn editor_prop_changes_do_not_write_signals_in_effects() {
+    crate::logs::capture();
+    let (_engine, rx) = start(
+        r#"import { mount, signal, Text, View } from "nsh";
+import { Editor } from "nsh/base";
+console.log("editor props app starts");
+const value = signal("one");
+mount(() => (
+  <View>
+    <Editor value={value()} highlighting={false} folding={false}
+      search={{ query: "two" }}
+      onSearchChange={({ result }) => console.log("editor matches", result.count)} />
+    <Text>{() => value() === "two" ? "Replaced" : "Ready"}</Text>
+  </View>
+));
+setTimeout(() => value.set("two"), 0);
+"#,
+    );
+    let batches = until(&rx, |b| shows(b, "Replaced"));
+    assert!(batches.iter().any(|b| shows(b, "Replaced")));
+    assert!(!crate::logs::lines_containing("editor matches 1").is_empty());
+    // Only this engine's lines: the capture is shared by the whole binary.
+    let warned = crate::logs::lines_containing_on_thread_of(
+        "editor props app starts",
+        "a signal was written in",
+    );
+    assert!(warned.is_empty(), "{warned:?}");
+}
+
 /// `key` as pressed in the window the table's bindings belong to (a
 /// binding made in the app root is app-wide).
 fn find_in_any(
@@ -414,6 +444,101 @@ fn a_component_hears_after_the_apps_answer_to_its_event() {
             .iter()
             .any(|b| shows(b, "answered 1") || shows(b, "pick 1")),
         "nothing ran before the app answered"
+    );
+}
+
+const BATCHED_PICK: &str = r#"import { effect, mount, signal, untracked, Text, View } from "nsh";
+import { Pick } from "test/ui";
+
+function App() {
+  const a = signal(0);
+  const b = signal(0);
+  const runs = signal(0);
+  effect(() => {
+    a();
+    b();
+    untracked(() => runs.update((n) => n + 1));
+  });
+  const write = () => {
+    a.update((n) => n + 1);
+    b.update((n) => n + 1);
+  };
+  return (
+    <View>
+      <Pick value={1} onChange={write} />
+      <Text>{`runs ${runs()}`}</Text>
+    </View>
+  );
+}
+
+mount(App);
+"#;
+
+/// A Rust component's event handler runs in one handler batch, as a
+/// view's listener does: the effect that reads both signals it writes
+/// runs once after it, not once per write (#6525).
+#[test]
+fn a_components_event_handler_runs_in_one_batch() {
+    let (engine, rx) = start(BATCHED_PICK);
+    let first = until(&rx, |b| shows(b, "runs 1"));
+    let pick = first
+        .iter()
+        .flat_map(|b| &b.items)
+        .find_map(|i| match i {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("the pick");
+    engine
+        .control()
+        .dispatch_event(pick, EventKind::Press, EventPayload::None);
+    let after = until(&rx, |b| shows(b, "runs 2") || shows(b, "runs 3"));
+    assert!(
+        after.iter().any(|b| shows(b, "runs 2")),
+        "the effect ran after the handler"
+    );
+    // Anything the press still sends.
+    let rest = until(&rx, |b| shows(b, "runs 3"));
+    assert!(
+        !after.iter().chain(&rest).any(|b| shows(b, "runs 3")),
+        "the effect ran once for both writes"
+    );
+}
+
+const THROWING_PICK: &str = r#"import { mount } from "nsh";
+import { Pick } from "test/ui";
+
+mount(() => <Pick value={1} onChange={() => { throw new Error("pick-threw-6525"); }} />);
+"#;
+
+/// What a Rust component's event handler throws is reported as the app's
+/// uncaught exception, with its message.
+#[test]
+fn a_components_event_handler_error_is_reported() {
+    crate::logs::capture();
+    let (engine, rx) = start(THROWING_PICK);
+    let first = until(&rx, |b| shows(b, "pick 1"));
+    let pick = first
+        .iter()
+        .flat_map(|b| &b.items)
+        .find_map(|i| match i {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("the pick");
+    engine
+        .control()
+        .dispatch_event(pick, EventKind::Press, EventPayload::None);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while crate::logs::lines_containing("pick-threw-6525").is_empty()
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let logged = crate::logs::lines_containing("pick-threw-6525");
+    assert!(
+        logged.iter().any(|l| l.contains("uncaught exception")),
+        "{logged:?}"
     );
 }
 
@@ -2062,98 +2187,192 @@ fn picked_files_past_the_apps_limit_reach_js_unread() {
     assert_eq!(asked.expect("a pick").max_size, Some(4));
 }
 
-const FOLDER_PICKER: &str = r#"import { mount, signal, Text } from "nsh";
-import { Picker } from "nsh";
+const FILE_DIALOG_APP: &str = r#"import { mount, signal, Text } from "nsh";
+import { FileDialog } from "nsh/desktop";
+import { readdir, readFile, writeFile } from "fs/promises";
 
 const shown = signal("");
 setTimeout(async () => {
-  const refused = await Picker.pickFolder({ limit: 0 }).catch((e) => e.name);
-  const over = await Picker.pickFolder({ limit: 2 }).then(() => "answered", (e) => e.name);
-  const files = await Picker.pickFolder({ limit: 3 }).catch((e) => e.code);
-  shown.set(
-    `${refused} ${over} ` +
-      (typeof files === "string"
-        ? files
-        : files.map((f) => `${f.relativePath}:${f.name}:${f.file === null ? "none" : f.file.size}`).join(" ")),
-  );
+  const out: string[] = [];
+  const before = await readdir(globalThis.FOLDER).then(() => "read", (e) => e.code);
+  out.push(`before:${before}`);
+  const cancelled = await FileDialog.openFolder();
+  out.push(`cancelled:${cancelled}`);
+  const empty = await FileDialog.openFolder();
+  out.push(`empty:${empty ? (await readdir(empty)).length : "null"}`);
+  const folder = await FileDialog.openFolder();
+  const names = folder ? await readdir(folder) : [];
+  const deep = folder ? await readFile(`${folder}/sub/deep.txt`, "utf8") : "";
+  out.push(`big:${names.length}:${deep}`);
+  const outside = await readFile(`${folder}/../secret.txt`, "utf8").then(() => "read", (e) => e.code);
+  out.push(`outside:${outside}`);
+  const pickedFiles = await FileDialog.openFiles();
+  const fileContents = await Promise.all(pickedFiles.map((p) => readFile(p, "utf8")));
+  out.push(`files:${fileContents.join(",")}`);
+  const savedCancelled = await FileDialog.saveFile({ fileName: "Export.md" });
+  out.push(`saveCancel:${savedCancelled}`);
+  const savePath = await FileDialog.saveFile({ fileName: "Export.md" });
+  if (savePath) {
+    await writeFile(savePath, "saved-content");
+    const roundTrip = await readFile(savePath, "utf8");
+    out.push(`saved:${roundTrip}`);
+    const siblingWrite = await writeFile(`${savePath}.other`, "no").then(() => "wrote", (e) => e.code);
+    out.push(`sibling:${siblingWrite}`);
+  }
+  const refused = await FileDialog.openFile({ filters: [{ name: "None", extensions: [] }] }).catch((e) => e.name);
+  const relative = await FileDialog.openFolder({ directory: "docs" }).catch((e) => e.name);
+  out.push(`${refused} ${relative}`);
+  shown.set(out.join(" "));
 }, 0);
 
 mount(() => <Text>{shown()}</Text>);
 "#;
 
-const FOLDER_PICKED: &str = "RangeError RangeError skills/README.md:README.md:5 skills/review/SKILL.md:SKILL.md:5 skills/review/refs.md:refs.md:5";
-
-/// `Picker.pickFolder` on a desktop: one folder asked for, its files
-/// reaching JS with their paths in it; one more than `limit` is asked for,
-/// and a folder holding more than `limit` rejects instead of answering a
-/// part of it.
+/// `FileDialog` on a desktop: `openFolder` returns `null` when cancelled,
+/// grants read access below a picked folder (empty or large) while keeping
+/// siblings out of reach; `openFiles` grants exact file reads; `saveFile`
+/// grants exact write + read access to the chosen destination path while
+/// keeping sibling writes out of reach.
 #[test]
-fn picked_folders_reach_js_with_their_relative_paths() {
-    let (engine, rx) = start_in(
-        FOLDER_PICKER,
+fn file_dialog_grants_picked_and_saved_paths() {
+    let dir = std::env::temp_dir().join(format!("nsh-file-dialog-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let empty = dir.join("empty");
+    let big = dir.join("big");
+    let save_dir = dir.join("export");
+    std::fs::create_dir_all(&empty).unwrap();
+    std::fs::create_dir_all(big.join("sub")).unwrap();
+    std::fs::create_dir_all(&save_dir).unwrap();
+    for i in 0..500 {
+        std::fs::write(big.join(format!("f{i}.txt")), "x").unwrap();
+    }
+    std::fs::write(big.join("sub/deep.txt"), "deep").unwrap();
+    std::fs::write(dir.join("secret.txt"), "no").unwrap();
+    let note_a = dir.join("a.txt");
+    let note_b = dir.join("b.txt");
+    std::fs::write(&note_a, "alpha").unwrap();
+    std::fs::write(&note_b, "beta").unwrap();
+    let save_target = save_dir.join("Export.md");
+    let app = FILE_DIALOG_APP.replace(
+        "globalThis.FOLDER",
+        &format!("{:?}", big.display().to_string()),
+    );
+    let (engine, rx) = start_with(
+        &app,
         Environment {
-            os: nsh_engine::Os::MacOs,
+            os: nsh_engine::Os::Linux,
+            file_requests: true,
             ..Environment::default()
         },
+        Some(r#"{ "picker": true }"#),
+        None,
     );
     let control = engine.control();
-    let mut asked = Vec::new();
+    let mut answers = vec![
+        vec![],
+        vec![empty.clone()],
+        vec![big.clone()],
+        vec![note_a.clone(), note_b.clone()],
+        vec![],
+        vec![save_target.clone()],
+    ]
+    .into_iter();
+    let mut open_requests = Vec::new();
+    let mut save_requests = 0usize;
+    let wanted = "before:ERR_ACCESS_DENIED cancelled:null empty:0 big:501:deep outside:ERR_ACCESS_DENIED files:alpha,beta saveCancel:null saved:saved-content sibling:ERR_ACCESS_DENIED RangeError TypeError";
     let batches = until(&rx, |batch| {
         for item in &batch.items {
             if let MountItem::Command {
                 id: ROOT_ID,
-                command: Command::PickFiles { id, request },
+                command: Command::FileRequest { id, request },
             } = item
             {
-                asked.push((request.folder, request.multiple(), request.limit));
-                let file = |path: &str| {
-                    let mut file = nsh_core::picker::PickedFile::default();
-                    file.name = path.rsplit('/').next().unwrap().into();
-                    file.relative_path = path.into();
-                    file.data = nsh_core::ImageData::new(b"skill".to_vec());
-                    file
-                };
-                let files = vec![
-                    file("skills/README.md"),
-                    file("skills/review/SKILL.md"),
-                    file("skills/review/refs.md"),
-                ];
+                match request.as_ref() {
+                    nsh_core::file_dialog::FileRequest::OpenDialog(dialog) => {
+                        open_requests.push((dialog.kind, dialog.multiple));
+                    }
+                    nsh_core::file_dialog::FileRequest::SaveDialog(_) => {
+                        save_requests += 1;
+                    }
+                    _ => {}
+                }
                 control.dispatch_event(
                     ROOT_ID,
-                    EventKind::Pick,
-                    EventPayload::Picked { id: *id, files },
+                    EventKind::FileRequest,
+                    EventPayload::file_answer(*id, answers.next().unwrap_or_default()),
                 );
             }
         }
-        shows(batch, FOLDER_PICKED)
+        shows(batch, wanted)
     });
-    assert!(
-        batches.iter().any(|b| shows(b, FOLDER_PICKED)),
-        "{batches:?}"
+    assert!(batches.iter().any(|b| shows(b, wanted)), "{batches:?}");
+    assert_eq!(
+        open_requests,
+        [
+            (nsh_core::file_dialog::OpenDialogKind::Folders, false),
+            (nsh_core::file_dialog::OpenDialogKind::Folders, false),
+            (nsh_core::file_dialog::OpenDialogKind::Folders, false),
+            (nsh_core::file_dialog::OpenDialogKind::Files, true),
+        ]
     );
-    assert_eq!(asked, [(true, false, 3), (true, false, 4)]);
+    assert_eq!(save_requests, 2);
+    assert_eq!(
+        std::fs::read_to_string(&save_target).unwrap(),
+        "saved-content"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// iOS and Android pick no folder: `pickFolder` rejects at once, and no
-/// picker is shown.
+/// `FileDialog` is desktop-only: iOS, Android and the web reject every
+/// method at once without asking the platform.
 #[test]
-fn picked_folders_are_unavailable_on_mobile() {
-    let (_engine, rx) = start(FOLDER_PICKER);
-    let unavailable = "RangeError Error ERR_FEATURE_UNAVAILABLE_ON_PLATFORM";
-    let batches = until(&rx, |batch| {
-        assert!(
-            !batch.items.iter().any(|item| matches!(
-                item,
-                MountItem::Command {
-                    command: Command::PickFiles { .. },
-                    ..
-                }
-            )),
-            "no picker shown"
+fn file_dialog_is_desktop_only() {
+    const APP: &str = r#"import { mount, signal, Text } from "nsh";
+import { FileDialog } from "nsh/desktop";
+const shown = signal("");
+setTimeout(async () => {
+  const results = await Promise.all([
+    FileDialog.openFile().then(() => "ok", (e) => e.code),
+    FileDialog.openFiles().then(() => "ok", (e) => e.code),
+    FileDialog.openFolder().then(() => "ok", (e) => e.code),
+    FileDialog.openFolders().then(() => "ok", (e) => e.code),
+    FileDialog.saveFile().then(() => "ok", (e) => e.code),
+  ]);
+  shown.set(results.join(" "));
+}, 0);
+mount(() => <Text>{shown()}</Text>);
+"#;
+    let wanted = "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM ERR_FEATURE_UNAVAILABLE_ON_PLATFORM ERR_FEATURE_UNAVAILABLE_ON_PLATFORM ERR_FEATURE_UNAVAILABLE_ON_PLATFORM ERR_FEATURE_UNAVAILABLE_ON_PLATFORM";
+    for os in [
+        nsh_engine::Os::Ios,
+        nsh_engine::Os::Android,
+        nsh_engine::Os::Web,
+    ] {
+        let (_engine, rx) = start_in(
+            APP,
+            Environment {
+                os,
+                file_requests: os != nsh_engine::Os::Web,
+                ..Environment::default()
+            },
         );
-        shows(batch, unavailable)
-    });
-    assert!(batches.iter().any(|b| shows(b, unavailable)), "{batches:?}");
+        let batches = until(&rx, |batch| {
+            for item in &batch.items {
+                if let MountItem::Command {
+                    id: ROOT_ID,
+                    command: Command::FileRequest { .. },
+                } = item
+                {
+                    panic!("{os:?}: FileDialog must not send FileRequest off desktops");
+                }
+            }
+            shows(batch, wanted)
+        });
+        assert!(
+            batches.iter().any(|b| shows(b, wanted)),
+            "{os:?} {batches:?}"
+        );
+    }
 }
 
 const PASTE_LIMIT: &str = r#"import { mount, signal, Text, View } from "nsh";
@@ -2806,7 +3025,7 @@ fn token_reads_the_apps_theme_in_the_appearance_shown() {
         } else {
             "#00ff00ff"
         };
-        let wanted = format!("up {up} radius 8 font Inter primary true");
+        let wanted = format!("up {up} radius 8 font Inter, sans-serif primary true");
         let batches = until(&rx, |b| shows(b, &wanted));
         assert!(batches.iter().any(|b| shows(b, &wanted)), "{batches:?}");
     };

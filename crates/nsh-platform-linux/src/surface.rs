@@ -289,6 +289,10 @@ pub(crate) struct Surface {
     /// The app's appearance (`nsh.json`, `setColorScheme`): the color
     /// scheme is the system's resolved with it ([`crate::system`]).
     pub(crate) appearance: Cell<nsh_core::platform::Appearance>,
+    /// The embedding app's light or dark mode
+    /// ([`crate::AppView::set_appearance`]), which stands in for the
+    /// system's (`None`: the system's).
+    pub(crate) host_dark: Cell<Option<bool>>,
     /// The embedding app's locale and text size, standing in for the
     /// system's ([`crate::AppView::set_locale`], `set_font_scale`).
     pub(crate) host_environment: Cell<nsh_core::platform::HostEnvironment>,
@@ -455,6 +459,7 @@ impl Surface {
             draining: Cell::new(false),
             environment: Cell::new(environment),
             appearance: Cell::default(),
+            host_dark: Cell::new(None),
             host_environment: Cell::default(),
             host_tokens: RefCell::new(None),
             js_frame: Cell::new(false),
@@ -716,6 +721,7 @@ impl Surface {
         // the view is alive. The mounter unparenting it under the overlay
         // and dropping it left the overlay a freed child (#4690).
         crate::system::clear(self);
+        crate::media_session::clear(self);
         crate::window::clear(self);
         self.mounter.borrow_mut().clear();
         self.native.clear();
@@ -841,7 +847,11 @@ impl Surface {
     pub(crate) fn set_environment(&self, mut environment: Environment) {
         // The embedding app's settings over the system's.
         self.host_environment.get().apply(&mut environment);
-        if self.environment.replace(environment) != environment {
+        let previous = self.environment.replace(environment);
+        if previous != environment {
+            if previous.color_scheme != environment.color_scheme {
+                self.nav.borrow().refresh_background(self);
+            }
             self.control(|c| c.set_environment(environment));
             crate::system::environment_applied(self);
         }
@@ -1542,6 +1552,7 @@ impl Drop for Surface {
     fn drop(&mut self) {
         crate::global_shortcut::clear(self);
         crate::tray::clear(self);
+        crate::media_session::clear(self);
         let key = self.key;
         let _ = SURFACES.try_with(|s| s.borrow_mut().remove(&key));
     }

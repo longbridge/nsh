@@ -1,7 +1,7 @@
 ---
 title: OTA 更新
 description: "把打包应用的 TSX 作为签名包下发，iOS 和 Android 也适用，无需构建新应用：密钥、从 CI 发布、应用内流程、试运行与回滚。"
-order: 20.7
+order: 30
 group: delivery
 ---
 

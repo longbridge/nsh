@@ -1,7 +1,7 @@
 ---
 title: Testing
 description: Test apps headless, in Rust with cargo test and nsh_testing or in TypeScript with nsh test - open the app, press, type, scroll and wait like a user, stub the network and storage - and read the native view operations and timings --trace prints; testID for UI tests.
-order: 61
+order: 30
 group: tools
 ---
 
@@ -85,7 +85,7 @@ module per demo; `examples/rust-exports` tests its TSX entry from Rust.
 
 `nsh test` runs these tests too: given the directory of an app with Rust crates (`nsh.json` `"rust"`), it runs
 `cargo test` for each crate in it before the test files, and shows and counts the Rust tests with the TypeScript ones
-(`✓ src/lib.rs › tests::adds`), in its summary and its `--junit` report. So `nsh test` is the one command for a Rust app,
+(`✓ Src/lib.rs › tests::adds`), in its summary and its `--junit` report. So `nsh test` is the one command for a Rust app,
 a TSX app with a crate and a TSX app alike, and `nsh check` likewise runs `cargo check --all-targets` on the crates
 before it type checks the TypeScript.
 
@@ -117,7 +117,8 @@ the app, and `nsh check` type checks test files with the rest (`.nsh/types` decl
 Each test file runs on an engine of its own, and its tests run one after the other, in order. `open` starts the app on
 another engine, a fresh one each time, so tests never share state; the apps a test opened are closed when it ends. A
 test fails when it throws, when the promise it returns rejects, and after its timeout: 30 seconds, or the milliseconds
-`test`'s third argument gives (`test("syncs", body, 60_000)`). An app with Rust crates of its own
+`test`'s third argument gives (`test("syncs", body, 60_000)`); the time `open` waits for a platform's host to start
+([On a real platform](#on-a-real-platform)) does not count. An app with Rust crates of its own
 (`nsh.json` `"rust"`) runs its tests in a headless runner NSH builds with them, the same way; in a Rust app
 (`nsh.json` `"root"`, [Building with Rust](./rust.md)), `open(".")` starts its root component. Pass `--release` to run
 `cargo test --release` on its crates, build its headless runner and development hosts optimized (`--release`), and
@@ -428,7 +429,7 @@ Steps name views with **selectors**, written as Playwright's:
 |---|---|
 | `id:<testID>` | The view with that `testID`. |
 | `label:<label>` | The view with that `accessibilityLabel`. |
-| `text:<text>` | A text that reads it (spaces around it aside), a span of a text that takes presses (a nested `<Text onPress>`, a `TextView`'s link), or an input holding it or, while empty, with that placeholder. |
+| `text:<text>` | A text that reads it (spaces around it aside), a span of a text that takes presses (a nested `<Text onPress>`, a `TextView`'s link), or an input holding it or, while empty, with that placeholder. An input with transparent text (a component's invisible keyboard input, such as a `RichEditor`'s) does not match by what it holds. |
 | `role:<role>`, `role:<role>[<name>]` | A view with that `role` (`role:button`), and that name: its label, else the texts in it (`role:button[Save]`). |
 | `view:<id>` | The view with that id in `--trace` output. |
 | anything else | A `testID`, else a label, else a text, as written. |
@@ -450,7 +451,7 @@ one: a selector matching several fails the step, and the error says how to narro
 
 | Step | Description |
 |---|---|
-| `await app.press(selector, options?)` | Presses the view, or the nearest view around it that hears presses (the button around a text): `onPressDown`, `onPressUp`, `onPress`, inside a finger going down and lifting, which the views around it that listen to touches hear (an overlay's `onPressOutside`). `options.position` presses at that point in the view, in points from its top left corner, instead of its middle: a part another view does not cover, as a sheet's backdrop around its panel is. What draws over that point still fails the step (`ERR_NSH_TEST_COVERED`), as a press at the middle does. A span of a text is pressed on its characters (`await app.press("Privacy policy")`), headless and on iOS, Android and the desktops. A second press of the same view within 500 ms is its second click (`clicks: 2`, a double press), as the platforms count them. On iOS, a header button of `ios.headerLeftItems` or `ios.headerRightItems` (which UIKit draws) is pressed by `id:<key>` or its label: it presses, or opens its menu. Rejects when it is disabled. `options.button` presses with the mouse's `"middle"`, `"back"` or `"forward"` button instead of the primary one (`"primary"`, the default): the view and the views around it listening hear `onMouseUp` with that `button`, and nothing hears a press; the back button goes back as well, as in browsers (on the web, the page's history when it has one). The desktops and the web (headless: a desktop `platform`), headless only for now: with `--target` it rejects (`ERR_NSH_TEST_UNSUPPORTED`); a phone has no mouse. |
+| `await app.press(selector, options?)` | Presses the view, or the nearest view around it that hears presses (the button around a text): `onPressDown`, `onPressUp`, `onPress`, inside a finger going down and lifting, which the views around it that listen to touches hear (an overlay's `onPressOutside`). `options.position` presses at that point in the view, in points from its top left corner, instead of its middle: a part another view does not cover, as a sheet's backdrop around its panel is. What draws over that point still fails the step (`ERR_NSH_TEST_COVERED`), as a press at the middle does. A span of a text is pressed on its characters (`await app.press("Privacy policy")`), headless and on iOS, Android and the desktops. A second press of the same view within 500 ms is its second click (`clicks: 2`, a double press), as the platforms count them. On iOS, a header button of `ios.headerLeftItems` or `ios.headerRightItems` (which UIKit draws) is pressed by `id:<key>` or its label: it presses, or opens its menu. Rejects when it is disabled. `options.button` presses with the mouse's `"middle"`, `"back"` or `"forward"` button instead of the primary one (`"primary"`, the default): the view and the views around it listening hear `onMouseUp` with that `button`, followed by `onAuxClick` unless back navigation consumed `"back"`, and nothing hears a press; the back button goes back as well, as in browsers (on the web, the page's history when it has one). The desktops and the web (headless: a desktop `platform`), headless and `--target windows` for now: other `--target` hosts reject (`ERR_NSH_TEST_UNSUPPORTED`); a phone has no mouse. |
 | `await app.longPress(selector)` | Holds a finger on it (or the nearest view around it that hears presses or touches) for its `delayLongPress` (500 ms): `onPressDown`, `onLongPress`, `onPressUp`; no `onPress` follows. The touches' handlers hear the finger (a `ContextMenu` or `Tooltip` opens), lifting that long after it went down in their `timestamp`. |
 | `await app.clear(selector)` | Empties the input, as selecting all and deleting does. |
 | `await app.type(selector, text)` | Types into the input (or the first input inside the view; `text:` also matches an input's text or placeholder) key by key, as the user's typing does: an input that does not have the focus is pressed to take it (on a device, where the press lands puts the caret; headless, the caret is at the end of what it holds), one that has it is not, so the text goes in at its caret and replaces its selection (after `keyboard.press("mod+a")`, say; headless, only a view that keeps its own selection, such as `Editor`, has one). Each character is an `onKeyPress` and an `onChange`, within `maxLength`. A `\n` in a single-line input is the return key. |
@@ -458,12 +459,12 @@ one: a selector matching several fails the step, and the error says how to narro
 | `await app.scroll(selector, distance)` | Drags the scroll view or list (the view, the one around it, or the first inside it) by `distance` points along its axis, 10 points per frame, within its content, as the user may (`scrollable`). Negative scrolls back. |
 | `await app.hover(selector)` | Moves the mouse over the middle of the view: the views under it that it left hear `onMouseLeave`, those it came over `onMouseEnter` and take their `hover:` styles, and those listening hear `onMouseMove` with where it is and no button down. The desktops and the web at any width, a browser in the phone idiom included (headless: a desktop or `"web"` `platform`); an iOS or Android phone has no mouse: there it rejects. |
 | `await app.wheel(selector, { x?, y? })` | Turns a mouse wheel over the middle of the view by `x`/`y` points, with DOM's signs (positive `y`: the content moves up, as `deltaY`). The nearest view there listening hears `onWheel`, carrying the modifier keys `keyboard.down` holds (`await app.keyboard.down("ctrl")` for a Ctrl-wheel zoom); otherwise the scroll view the platform picks moves along the wheel's axis. Headless only for now (a desktop or `"web"` `platform`); with `--target` it rejects with `ERR_NSH_TEST_UNSUPPORTED`. |
-| `await app.rightClick(selector)` | The mouse's secondary button over the middle of the view: it, or the nearest view around it listening, hears `onContextMenu`. While a menu or popover is open, a click outside it only closes it (unless it has `closeOnPressOutside={false}`: then the click goes on as well), as on the platforms: on macOS, Windows and Linux wherever it lands; on the web only where a view listens. The desktops and the web (headless: a desktop `platform`); a phone has no mouse: there it rejects. |
+| `await app.rightClick(selector)` | The mouse's secondary button over the middle of the view: it, or the nearest view around it listening, hears `onContextMenu`, followed by `onMouseUp` (`"right"`) and, when nothing consumed the click with `onContextMenu`, `onAuxClick`. While a menu or popover is open, a click outside it only closes it (unless it has `closeOnPressOutside={false}`: then the click goes on as well), as on the platforms: on macOS, Windows and Linux wherever it lands; on the web only where a view listens. The desktops and the web (headless: a desktop `platform`); a phone has no mouse: there it rejects. |
 | `await app.paste(selector, { text?, html?, files?, uris? })` | Pastes into the input as the user does with that on the clipboard: it takes the focus and hears `onPaste` (`html` the same content with its formatting, `files` are paths whose bytes it gets as `File`s, `uris` `file:` URLs), then its text goes in as `pasteBehavior` says. Headless, on macOS, on iOS and on the web; the machine's clipboard stays as it was. On a host other than headless, the files of one paste reach it together in one message, about 48 MB of files at most. |
 | `app.menu()` | The actions of the context menu the app shows (`Menu.popup`), or of the system's edit menu an editor shows over its selection on a phone (`RichEditor`'s, labelled as the platform labels them: `Cut`, `Copy`, `Paste`, `Select All`): `label` (a submenu's after its own, `"Share > Mail"`), `disabled`, and `checked` for a checkable item; `null` when none is open. |
 | `await app.chooseMenuItem(label)` | Chooses the open context menu's action, as a click on it does: the app hears `onMenu` (its `onSelect` runs), then the menu closes. From an edit menu, the editor carries out the action; Paste pastes the test's clipboard. On iOS and Android it chooses from the menu the system shows (a `MenuButton`'s, a `ContextMenu`'s; on iOS a header button's too), as a tap does. Rejects when the item is disabled or missing. |
 | `await app.closeMenu()` | Closes the open context menu with nothing chosen, as Escape does (on iOS, a tap outside the system's menu; on Android, the back button). |
-| `await app.keyboard.press(keys)` | Presses a key with its modifiers, as `keymap` names it (`"mod+k"`, `"shift+/"`, `"escape"`; `mod` is the platform's command key), on a hardware keyboard, on every platform (phones and tablets have one too): the app's shortcut of it hears it (`keymap.bind`, `onKeyCommand`), else on a desktop the application menu's item with that shortcut is chosen (`Menu.setApplicationMenu`, its `when` kept while an input has the focus), else on macOS and the web Tab and Shift+Tab move the keyboard focus between the inputs and the views that take presses (`onFocus`, `onBlur`, `focus:` styles), inside the newest dialog while one is open (it gives the focus back to what had it when it closes), and Return or Space presses the view it is on when that view is in the newest dialog (or no dialog is open; else the key goes to the shortcuts); a page pushed onto a `NavStack`, or a back that pops one, takes the focus off the page that no longer shows (its view hears `onBlur`), and on the web (`platform: "web"`) Shift+F10 asks it for its context menu (`onContextMenu` with `pointerType: null`), else the focused input takes a character, Backspace or the return key (and on the desktops and the web Escape, which it reports with `onKeyPress` and which leaves it, `onBlur`, as their fields do; on macOS, Linux and the web an input in the newest dialog keeps the focus and the dialog takes that Escape, as native dialogs close on the first one, while on Windows the dialog closes on the next Escape), else Escape goes back. |
+| `await app.keyboard.press(keys)` | Presses a key with its modifiers, as `keymap` names it (`"mod+k"`, `"shift+/"`, `"escape"`; `mod` is the platform's command key), on a hardware keyboard, on every platform (phones and tablets have one too): the app's shortcut of it hears it (`keymap.bind`, `onKeyCommand`), else on a desktop the application menu's item with that shortcut is chosen (`Menu.setApplicationMenu`, its `when` kept while an input has the focus), else on macOS and the web Tab and Shift+Tab move the keyboard focus between the inputs and the views that take presses (`onFocus`, `onBlur`, `focus:` styles), inside the newest dialog while one is open (it gives the focus back to what had it when it closes), and Return or Space presses the view it is on when that view is in the newest dialog (or no dialog is open; else the key goes to the shortcuts); a page pushed onto a `NavStack`, or a back that pops one, takes the focus off the page that no longer shows (its view hears `onBlur`), and on the web (`platform: "web"`) Shift+F10 asks it for its context menu (`onContextMenu` with `pointerType: null`), else the focused input takes a character, Backspace or the return key (and on the desktops and the web Escape, which it reports with `onKeyPress` and which leaves it, `onBlur`, as their fields do; on the desktops and the web an input in the newest dialog keeps the focus and the dialog takes that Escape, as native dialogs close on the first one), else Escape goes back. |
 | `await app.keyboard.down(keys)` / `up(keys)` | Holds modifier keys (`"mod"`, `"shift"`, `"alt"`, `"ctrl"`, `"meta"`, joined by `+`) down until `up`: the presses, drags and hovers meanwhile carry them, as a Mod-click or a Shift-drag does. Headless, on Linux and on Windows for now. |
 | `await app.dragAndHold(selector, by, options?)` / `app.drop()` | Drags as `drag` does and keeps the finger down until `drop()`, which lifts it where it is, at rest as a finger held still (a back swipe held short of halfway goes back): the steps between look at the screen mid-drag (a drag preview, a drop line), and the time they let pass (a `wait`) passes for the finger, so its touch's `timestamp` on lifting counts it. Headless, on Linux and on iOS. |
 | `await app.touch(pointers)` | Several fingers at once, as W3C WebDriver Actions drive touch pointers. Each `TouchPointer` is `{ id, actions }`; a tick runs the n-th action of every finger, then a display frame (or the tick's longest `pause`) passes. An action is `{ type: "down", target, position? }` (on the view `target` names, at `position` from its top left corner, its middle by default), `{ type: "move", position }` (to `position` in the view the finger went down on), `{ type: "up" }`, `{ type: "cancel" }` or `{ type: "pause", duration? }`. The views listening to touches hear them (`onTouch*`, `onResponder*`, `PanResponder`) with `pointerType` `"touch"` and each finger's `id` as its `identifier`; fingers stay down across steps until they lift or are cancelled, and the time between steps (a `wait`) passes for them in their touches' `timestamp`. Native presses, pans and scroll views do not take these touches. Headless only for now. |
@@ -489,7 +490,7 @@ one: a selector matching several fails the step, and the error says how to narro
 | `await app.forward()` | Goes forward in the browser's history, as its forward button does. With `--target web` only; elsewhere it rejects with `ERR_NSH_TEST_UNSUPPORTED`. |
 | `app.onDialog(handler)` | Answers the dialogs the app shows from now on (`Alert.alert`, action sheets): `handler` gets the dialog (`title`, `message`, `buttons`, `cancelable`, `sheet`) and returns the text of the button to press, or `null` to close it without one. |
 | `app.dialogs()` | The dialogs the app showed, in order. |
-| `app.onPick(handler)` | Answers the picks the app asks for from now on (`Picker.pickImages`, `Picker.pickFiles`, `Picker.pickFolder`): `handler` gets what the pick asks (`kind`: `"images"`, `"files"` or `"folder"`, `multiple`, `limit`, `maxDimension`, `quality`, `format`, `filters`, `maxSize`) and returns the files the user picks (`{ name, type?, data: Uint8Array, relativePath? }`, given to the app as they are; `relativePath` is a folder's file's path in it, `"skills/review/SKILL.md"`; one larger than `maxSize` reaches the app unread, `status` `"tooLarge"`), or `null` to cancel. `pickFolder` rejects on iOS and Android, the headless default: open with `platform: "macos"` or `"web"` to answer it. Without a handler, picks are cancelled. Headless runs. |
+| `app.onPick(handler)` | Answers the picks the app asks for from now on (`Picker.pickImages`, `Picker.pickFiles`): `handler` gets what the pick asks (`kind`: `"images"` or `"files"`, `multiple`, `limit`, `maxDimension`, `quality`, `format`, `filters`, `maxSize`) and returns the files the user picks (`{ name, type?, data: Uint8Array }`, given to the app as they are; one larger than `maxSize` reaches the app unread, `status` `"tooLarge"`), or `null` to cancel. Without a handler, picks are cancelled. Headless runs. |
 | `app.picks()` | The picks the app asked for, in order. |
 | `await app.fake(name, method, args?)` | Calls the fake a native module gives headless runs in place of a device, by its name, with `args` (an array), and resolves with its JSON answer once the app is quiet. The module documents its fake's methods: `nsh-extra`'s speech recognizer is `"nsh-extra/speech"` ([`Speech`](./nshm.md#speech): `app.fake("nsh-extra/speech", "hear", ["hello"])` speaks for the user), its share sheet `"nsh-extra/share"` ([`Share`](./nshm.md#share): `app.fake("nsh-extra/share", "answer", [{ action: "shared" }])` answers for the user). Headless runs. |
 | `app.audio()` | What the app asked of the speaker (`Sound`, `AudioPlayer`), in order: `command` (`"load"`, `"play"`, `"stop"`, `"unload"`, `"open"`, `"preload"`, `"resume"`, `"pause"`, `"seek"`, `"set"`, `"close"`), `src`, and `volume`, `rate`, `position` where they apply. Headless runs. |
@@ -536,8 +537,13 @@ frame. These waits share 2 s of real time
 from the start of settling, on top of the usual time. After that, frames go on without waiting for answers.
 What another thread answers (an `nsh/host` call, the app's own
 file I/O, a Rust task's work on a thread) arrives after the step resolves: `waitFor` what it shows.
-An animation that loops
-forever, such as a loading spinner, keeps running in the background while steps and `waitFor` go on, as an infinite
+
+A long finite animation, such as a song's progress bar, can use up the 2 s wait on each step. The animation keeps
+running after the step returns. To check the app during playback in a headless test, open it with a [manual clock](#controlling-time)
+and call `app.clock!.pause()` before starting playback. This holds the whole app's clock. Use `await app.clock!.runFor(ms)`
+to advance it by a chosen interval.
+
+An animation that loops forever, such as a loading spinner, keeps running in the background while steps and `waitFor` go on, as an infinite
 CSS animation does in a browser's tests. A step rejects, failing the test, when nothing matches its selector (the error lists the texts on
 screen), when the app threw an exception meanwhile, and when the app asked for what only a real platform answers.
 
@@ -626,7 +632,7 @@ that only a real platform can do:
 - **The app runs under its capabilities**: what its `nsh.json` declares in `capabilities` is enforced as on a device,
   so what it does not declare is refused.
 - **URLs are recorded**: what the app opens is reported opened unless the test fails it (`app.failOpenUrls`), and `app.openedUrls()` lists it.
-- **Picks are answered**: with the test's files (`onPick`), else cancelled, so `Picker.pickImages`, `Picker.pickFiles` and `Picker.pickFolder` resolve `[]`.
+- **Picks are answered**: with the test's files (`onPick`), else cancelled, so `Picker.pickImages` and `Picker.pickFiles` resolve `[]`.
 - **Native modules run on their fakes**: a module that reaches a device gives headless runs a fake in its place, which
   the test drives (`app.fake`). With `nsh-extra`'s `speech`, `Speech.available()` resolves `true`, a session starts
   at once and hears what the fake's `hear` says. With its `share`, a run has a share sheet once the fake's `answer`
@@ -720,7 +726,7 @@ own input at the views their selectors name, as Playwright does in a browser:
 
 ```sh
 nsh test --target macos                       # the app's tests in macOS windows
-nsh test --target linux                       # in GTK windows (xvfb-run -a … on a machine without a display)
+nsh test --target linux                       # in GTK windows (--headless on a machine without a display)
 nsh test --target windows                     # in Win32 windows
 nsh test --target ios                         # in an iOS simulator
 nsh test --target android                     # on an Android device or emulator (--device <serial>, else the first)
@@ -728,6 +734,7 @@ nsh test --target gpui                        # in GPUI windows (macOS, Windows,
 nsh test --target web                         # in a headless Chrome, Edge or Chromium
 nsh test --target tui                         # in an in-memory terminal
 nsh test tests/form.test.tsx --target macos   # one file
+nsh test --target macos --headless            # nothing on the screen: every platform takes it
 ```
 
 The window opens at the viewport's size (390 × 844 unless `open` says), within the screen (on macOS, `setViewport`
@@ -788,6 +795,46 @@ the device, as on the desktops (`nsh run --target android` passes them to a TSX 
 the other paths Android sets for each app hold the device's values. Packaged apps (`nsh package --target android`)
 run with the device's environment.
 
+### Without a window
+
+Add `--headless` and the run shows nothing on your screen, as a headless Chrome does: no window, dialog, menu or file
+panel, no Dock icon or tray icon, and no Simulator or emulator window. The apps still run on the platform's own
+development host, which draws them, takes the steps' input and gives `app.screenshot()` as it does in a window, so one
+command checks the app and its pictures on each platform while you work, or on a machine nobody sits at:
+
+```sh
+nsh test --target macos --headless
+nsh test --target ios --headless                            # the newest iPhone
+nsh test --target ios --headless --device "iPad mini (A17 Pro)"   # another model
+nsh test --target android --headless
+nsh test --target linux --headless                          # needs no display
+```
+
+| Target | How it runs | It needs |
+|---|---|---|
+| `macos`, `windows`, `gpui` | The windows are drawn at full rate, off the screen. | A logged-in session |
+| `linux`, `gpui` on Linux | On a virtual display `nsh` starts for the run. | Xvfb (the `xvfb` package) |
+| `ios` | In a simulator of NSH's own, apart from yours. | Xcode with an iOS runtime |
+| `android` | In an emulator of NSH's own without a window, or on the connected device `--device` or `ANDROID_SERIAL` names. | The Android emulator and a system image |
+| `web`, `tui` | They show nothing either way. | |
+
+What a run starts (the virtual display, the simulator, the emulator) ends with it, also on Ctrl-C. The simulator and
+the emulator are kept in NSH's cache directory for the next run: the first one takes longer, as the system sets itself
+up, and later ones start in seconds. Runs at the same time get one each. `--device` names one of your
+simulators, whose model and system the run's simulator has, and for Android one of your virtual devices by its name,
+which the run leaves as it was.
+
+To go through an app step by step without starting it each time, keep it open headless and attach to it
+([Driving a running session](#driving-a-running-session)):
+
+```sh
+nsh run --target ios --headless               # in one terminal
+echo 'await app.press("text:+1"); await app.screenshot("now.png")' | nsh test --attach
+```
+
+Without `--target`, `nsh test` runs the app's logic and layout with no platform at all, which is the fastest way to
+test a flow; add a target and `--headless` for what only the platform does: its input, its text and its pictures.
+
 ### Steps from standard input
 
 Given the app's entry instead of tests, `nsh test` opens the app on the real network, lets it run for 1.2 s, then takes
@@ -829,7 +876,7 @@ running app with the platform's own input. `app` is that app, at once: nothing w
   network as usual, so `app.requests()` is empty.
 - The steps see the views the app has made. A long list makes its rows as they come near the screen, so a row far
   down is found after a `scroll`.
-- `--target`, `--trace`, `--fps`, `--display` and `--foreground` set up an app a test opens, and don't go with
+- `--target`, `--trace`, `--fps`, `--display`, `--foreground` and `--headless` set up an app a test opens, and don't go with
   `--attach`.
 
 The macOS, Linux, Windows, GPUI and iOS development hosts take attached steps. The other hosts (Android, the
@@ -886,7 +933,7 @@ Here is the counter example with one press (`echo 'await app.press("+1")' | nsh 
 --trace`), shortened:
 
 ```text
-✓ bundled App.tsx (3255 B in 6.2 ms)
+✓ Bundled App.tsx (3255 B in 6.2 ms)
 perf commit: 56 ops, 271µs (list js 5µs), 50 mount items, 15 nodes
 perf first frame: eval 187µs, total 820µs
 ── open(App.tsx): 49 items
@@ -938,7 +985,7 @@ event mask; unchanged frames are not sent. A frame of scrolling that reveals no 
 
 | Line | Meaning |
 |---|---|
-| `✓ bundled App.tsx (3255 B in 14.3 ms)` | Bundling time and bundle size (development settings). |
+| `✓ Bundled App.tsx (3255 B in 14.3 ms)` | Bundling time and bundle size (development settings). |
 | `commit: 56 ops, 395µs (list js 6µs), 49 mount items, 21 nodes` | One commit: the operations JS queued, the time the core spent (rendering components, laying out, diffing), JS time spent binding list rows, the mount items produced, and the nodes alive. |
 | `turn: 2640µs (timers and tasks 1964µs)` | A turn that committed: its whole time, and what its JS timers and Rust component tasks took before the commit (a Rust component renders in the commit). |
 | `first frame: eval 271µs, total 1235µs` | Time to evaluate the bundle, and from start to the first batch. |

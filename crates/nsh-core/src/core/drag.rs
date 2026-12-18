@@ -663,8 +663,11 @@ impl<M: TextEngine> Core<M> {
         let drag = self.drag.active.as_deref()?;
         let (at, root) = (drag.pointer, drag.root);
         let inside = |p: Points, start: Points, len: Points| p >= start && p <= start + len;
-        // The scroll views under the pointer, innermost first.
-        let mut under: Vec<(Key, NodeId, Point<Points>)> = drag
+        // The scroll views under the pointer, deepest first.
+        // Sorting by tree depth gives a total order where every descendant
+        // strictly precedes its ancestors (unlike comparing `is_ancestor`,
+        // which is only a partial order when unrelated containers overlap).
+        let mut under: Vec<(Key, NodeId, Point<Points>, u32)> = drag
             .scrollers
             .iter()
             .filter_map(|&id| {
@@ -678,19 +681,11 @@ impl<M: TextEngine> Core<M> {
                 (inside(at.x, m.page.x, size.width)
                     && inside(at.y, m.page.y, size.height)
                     && self.root_view_of(key) == root)
-                    .then_some((key, id, m.page))
+                    .then(|| (key, id, m.page, self.tree_depth(key)))
             })
             .collect();
-        under.sort_by(|a, b| {
-            if self.is_ancestor(a.0, b.0) {
-                std::cmp::Ordering::Greater
-            } else if self.is_ancestor(b.0, a.0) {
-                std::cmp::Ordering::Less
-            } else {
-                std::cmp::Ordering::Equal
-            }
-        });
-        for (key, id, page) in under {
+        under.sort_unstable_by_key(|&(_, id, _, depth)| (std::cmp::Reverse(depth), id));
+        for (key, id, page, _) in under {
             let n = &self.nodes[key as usize];
             let Some(scroll) = n.scroll.as_deref() else {
                 continue;
@@ -739,6 +734,17 @@ impl<M: TextEngine> Core<M> {
             ));
         }
         None
+    }
+
+    /// Number of ancestors of `key` along its `parent` chain (0 at a root).
+    fn tree_depth(&self, key: Key) -> u32 {
+        let mut depth = 0;
+        let mut k = self.nodes[key as usize].parent;
+        while k != NO_KEY {
+            depth += 1;
+            k = self.nodes[k as usize].parent;
+        }
+        depth
     }
 
     /// Sets or clears the `data-*` attribute `name` of view `key`.

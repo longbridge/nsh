@@ -54,12 +54,16 @@ fn char_starts(text: &str, want: &TextMatch) -> Vec<u32> {
 const FIRST_CANVAS_NODE: NodeId = NodeId::MAX;
 
 /// Whether view `v` shows a text `want` matches: its own, or an input's
-/// (what it holds, or while empty its placeholder).
+/// (what it holds, or while empty its placeholder). An input whose text
+/// color is transparent shows none of what it holds: a component's
+/// invisible keyboard input (a `RichEditor`'s, an `OtpInput`'s) holds the
+/// keyboard's recent text while the component draws its content itself.
 fn shows_text(v: &View, want: &TextMatch) -> bool {
     v.text.as_deref().is_some_and(|t| want.matches(t))
         || v.span.as_ref().is_some_and(|s| want.matches(&s.text))
         || v.input.as_ref().is_some_and(|i| {
-            want.matches(&i.text) || (i.text.is_empty() && want.matches(&i.config.placeholder))
+            (!i.config.style.color.is_transparent() && want.matches(&i.text))
+                || (i.text.is_empty() && want.matches(&i.config.placeholder))
         })
 }
 
@@ -214,7 +218,7 @@ pub struct Screen {
     /// The screen colors asked for (`pick_screen_color`), to answer.
     screen_colors: Vec<u32>,
     /// The requests on local paths that reached the platform
-    /// (`pick_paths`, `open_path`, ...), in order.
+    /// (`FileDialog`, `open_path`, ...), in order.
     file_requests: Vec<nsh_core::file_dialog::FileRequest>,
     /// Those to answer.
     file_answers: Vec<(u32, nsh_core::file_dialog::FileRequest)>,
@@ -673,9 +677,56 @@ pub(crate) struct Input {
     /// Whether it was configured: only its first configuration asks for
     /// the focus.
     configured: bool,
-    /// Its whole text is selected (`selectTextOnFocus` focused it): the
-    /// next edit replaces it. Otherwise the caret is at the end.
-    pub(crate) selected_all: bool,
+    /// What is selected in its text, as a byte range (empty: a caret),
+    /// from Select All, `selectTextOnFocus` or the app's `setSelection`:
+    /// the next edit replaces it. `None`: the caret is at the end.
+    pub(crate) selection: Option<std::ops::Range<usize>>,
+}
+
+impl Input {
+    /// Selects its whole text.
+    pub(crate) fn select_all(&mut self) {
+        self.selection = Some(0..self.text.len());
+    }
+
+    /// Selects UTF-16 offsets `start..end` of its text, as the platforms'
+    /// fields take `setSelection` (reversed ends are put in order, past the
+    /// end clamps to it).
+    pub(crate) fn select_utf16(&mut self, start: u32, end: u32) {
+        let (start, end) = (start.min(end), start.max(end));
+        let byte = |at: u32| {
+            let mut units = 0u32;
+            for (i, c) in self.text.char_indices() {
+                if units >= at {
+                    return i;
+                }
+                units += c.len_utf16() as u32;
+            }
+            self.text.len()
+        };
+        self.selection = Some(byte(start)..byte(end));
+    }
+
+    /// The range the next edit replaces: the selection, or the caret at
+    /// the end.
+    pub(crate) fn edit_range(&self) -> std::ops::Range<usize> {
+        self.selection
+            .clone()
+            .filter(|r| r.end <= self.text.len())
+            .unwrap_or(self.text.len()..self.text.len())
+    }
+
+    /// Replaces `range` of its text with `with`, leaving the caret after it.
+    pub(crate) fn replace(&mut self, range: std::ops::Range<usize>, with: &str) {
+        self.text.replace_range(range.clone(), with);
+        let caret = range.start + with.len();
+        self.selection = (caret < self.text.len()).then_some(caret..caret);
+    }
+
+    /// The caret (or the selection's end) in UTF-16 units.
+    pub(crate) fn caret_utf16(&self) -> usize {
+        self.text[..self.edit_range().end].encode_utf16().count()
+    }
 }
 
 /// Where a scroll view is, as its platform view keeps it.
@@ -957,7 +1008,7 @@ impl Screen {
                 {
                     // A new value puts the caret at its end.
                     if input.text != *text {
-                        input.selected_all = false;
+                        input.selection = None;
                     }
                     input.text = text.clone();
                     input.valued_while_composing |= input.composition.is_some();
@@ -2348,7 +2399,7 @@ impl Screen {
     }
 
     /// The requests on local paths that reached the platform, in order
-    /// (`pick_paths`, `pick_save_path`, `open_path`, `reveal_path`,
+    /// (`FileDialog`, `open_path`, `reveal_path`,
     /// `move_to_trash`; only once the environment has
     /// [`nsh_core::platform::Environment::file_requests`]).
     pub fn file_requests(&self) -> &[nsh_core::file_dialog::FileRequest] {
@@ -3764,6 +3815,29 @@ impl Screen {
         targets
     }
 
+    /// Whether a desktop or web host shows its own native context menu on `id`
+    /// (an input field or a selectable view) instead of emitting `onAuxClick`.
+    pub(crate) fn native_context_menu_consumes(&self, id: NodeId) -> bool {
+        self.up_to(id, |v| v.input.is_some() || v.selectable_view)
+            .is_some()
+    }
+
+    /// The views that hear a non-primary mouse click on `id`: it and every
+    /// enabled view around it listening to `onAuxClick`, inside out.
+    pub(crate) fn aux_click_targets(&self, mut id: NodeId) -> Vec<NodeId> {
+        let mut targets = Vec::new();
+        while let Some(view) = self.nodes.get(&id) {
+            if view.events.contains(EventKind::AuxClick) {
+                targets.push(id);
+            }
+            let Some(parent) = view.parent else {
+                break;
+            };
+            id = parent;
+        }
+        targets
+    }
+
     /// The app's keyboard shortcuts (`nsh/keymap`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn keymap(&self) -> Option<&nsh_core::keymap::Keymap> {
@@ -5017,6 +5091,36 @@ mod tests {
         // One line: where it is.
         screen.input_mut(2).unwrap().text = "a".into();
         assert_eq!(screen.input_caret(2).unwrap().origin.y.0, 6.0);
+    }
+
+    #[test]
+    fn text_matches_what_an_input_holds_only_while_it_draws_it() {
+        let mut screen = Screen::default();
+        // A field, and a component's invisible keyboard input (a
+        // `RichEditor`'s) that holds the same recent typing.
+        let mut sink = nsh_core::InputConfig::default();
+        sink.style.color = nsh_core::Color(0);
+        screen.apply(&batch(vec![
+            create(2, ViewKind::Input),
+            frame(2, 0.0, 0.0, 60.0, 20.0),
+            MountItem::Input {
+                id: 2,
+                config: Box::default(),
+            },
+            insert(1, 2),
+            create(3, ViewKind::Input),
+            frame(3, 0.0, 30.0, 1.0, 16.0),
+            MountItem::Input {
+                id: 3,
+                config: Box::new(sink),
+            },
+            insert(1, 3),
+        ]));
+        for id in [2, 3] {
+            screen.input_mut(id).unwrap().text = "Last line".into();
+        }
+        assert_eq!(screen.count("text:Last line"), Ok(1));
+        assert_eq!(screen.id("text:Last line"), Ok(2));
     }
 
     #[test]

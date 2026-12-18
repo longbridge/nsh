@@ -882,11 +882,15 @@ impl Writer<'_> {
                 .and_then(Value::as_u64)
                 .unwrap_or(1)
                 .clamp(1, 6);
-            format!(
-                "{} {}",
-                "#".repeat(level as usize),
-                self.inline(node.content())
-            )
+            // A final run of hashes after a space or tab closes an ATX
+            // heading. Escaping the first hash keeps the whole run as text.
+            let mut title = self.inline(node.content());
+            let end = title.trim_end_matches([' ', '\t']);
+            let before = end.trim_end_matches('#');
+            if before.len() < end.len() && before.ends_with([' ', '\t']) {
+                title.insert(before.len(), '\\');
+            }
+            format!("{} {title}", "#".repeat(level as usize))
         } else if name == n.blockquote {
             prefix_lines(&self.blocks(node), "> ", ">")
         } else if name == n.code_block {
@@ -1169,11 +1173,15 @@ fn longest_run(text: &str, c: char) -> usize {
     best
 }
 
-/// A code span whose fence is longer than the backtick runs inside, padded
-/// when the text starts or ends with a backtick.
+/// A code span whose fence is longer than the backtick runs inside.
 fn code_span(text: &str) -> String {
     let fence = "`".repeat(longest_run(text, '`') + 1);
-    let pad = if text.starts_with('`') || text.ends_with('`') {
+    // Keep backticks apart from the fence. CommonMark also strips one space
+    // from each end when both are present, unless the span is all spaces.
+    let pad = if text.starts_with('`')
+        || text.ends_with('`')
+        || (text.starts_with(' ') && text.ends_with(' ') && text.bytes().any(|b| b != b' '))
+    {
         " "
     } else {
         ""
@@ -1323,6 +1331,32 @@ mod tests {
             Some(&Value::from("rust"))
         );
         assert_eq!(doc.child(4).ty().name(), "horizontalRule");
+    }
+
+    #[test]
+    fn headings_keep_literal_trailing_hashes() {
+        for (md, expected) in [
+            ("# Version \\#\n", "# Version \\#\n"),
+            ("Version ##\n==========\n", "# Version \\##\n"),
+            ("## **Version** &#35;\n", "## **Version** \\#\n"),
+            ("# Version\t\\###\n", "# Version\t\\###\n"),
+            ("# C#\n", "# C#\n"),
+            ("# \\##\n", "# \\##\n"),
+            ("# Version # tag\n", "# Version # tag\n"),
+            ("# Version ###\n", "# Version\n"),
+            ("Paragraph #\n", "Paragraph #\n"),
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out, expected);
+        }
+    }
+
+    #[test]
+    fn heading_hashes_before_trailing_whitespace_are_escaped() {
+        let schema = starter::schema();
+        let f = MarkdownFormat::default();
+        let doc = f.parse(&schema, "# Version &#35;&#32;&#9;\n").unwrap();
+        assert_eq!(f.serialize(&doc).unwrap(), "# Version \\# \t\n");
     }
 
     #[test]
@@ -1607,6 +1641,23 @@ mod tests {
         assert_eq!(out, md);
         let para = doc.child(0);
         assert!(para.child(0).marks().iter().any(|m| m.ty.name() == "bold"));
+    }
+
+    #[test]
+    fn code_spans_preserve_surrounding_spaces() {
+        for md in [
+            "`  a  `\n",
+            "`   a  `\n",
+            "`  \t  `\n",
+            "`\ta\t`\n",
+            "` a`\n",
+            "`a `\n",
+            "`   `\n",
+            "`` `a` ``\n",
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out, md);
+        }
     }
 
     #[test]

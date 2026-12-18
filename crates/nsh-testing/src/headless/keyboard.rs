@@ -21,7 +21,7 @@
 //! its context menu (the web, Linux, Windows), the focused input takes the keys that
 //! edit it (on the desktops, the web and in a terminal Escape too: it is
 //! reported and leaves the field, as their fields do, so a dialog around it
-//! closes on the next Escape; on macOS, Linux and the web a field in the
+//! closes on the next Escape; on the desktops and the web a field in the
 //! newest dialog hands it to the dialog), and Escape goes back.
 
 use nsh_core::{
@@ -789,7 +789,7 @@ impl Headless {
     /// and in a terminal it is reported (`onKeyPress`) and leaves the field
     /// (`onBlur`), as their fields do: it never goes back from what is being
     /// typed, so a dialog around the field closes on the next Escape. On
-    /// macOS, Linux and the web a field in the newest dialog hands it to
+    /// the desktops and the web a field in the newest dialog hands it to
     /// the dialog instead, as native dialogs close on the first Escape: it
     /// goes back there and the field keeps the focus. A composition keeps
     /// it for the input method, and the phones' fields do nothing with it.
@@ -804,8 +804,10 @@ impl Headless {
             return false;
         }
         self.key_press(id, "Escape");
-        if matches!(self.environment.os, Os::MacOs | Os::Linux | Os::Web)
-            && self.environment.idiom != nsh_core::platform::Idiom::Terminal
+        if matches!(
+            self.environment.os,
+            Os::MacOs | Os::Windows | Os::Linux | Os::Web
+        ) && self.environment.idiom != nsh_core::platform::Idiom::Terminal
             && self
                 .screen
                 .newest_modal()
@@ -881,15 +883,16 @@ impl Headless {
         let Some(input) = self.screen.input_mut(id) else {
             return;
         };
-        // A whole selected text is deleted.
-        if std::mem::take(&mut input.selected_all) {
-            if input.text.is_empty() {
+        // A selection is deleted, else the character before the caret.
+        let mut range = input.edit_range();
+        if range.is_empty() {
+            // Nothing before the caret: the caret stays where it is.
+            let Some(c) = input.text[..range.end].chars().next_back() else {
                 return;
-            }
-            input.text.clear();
-        } else if input.text.pop().is_none() {
-            return;
+            };
+            range.start -= c.len_utf8();
         }
+        input.replace(range, "");
         input.count += 1;
         let payload = EventPayload::Text {
             text: input.text.clone(),

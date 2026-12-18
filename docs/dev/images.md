@@ -14,7 +14,12 @@
   size and the blur radius. `blurRadius` is a stack blur on the decoding thread (`blur.rs`, `Blur.java`: the same algorithm, in
   pixels). `placeholder` loads after the image request and shows until the image arrives; the image then fades in over
   `fadeDuration` (iOS: `CATransition`; Android: alpha over the placeholder; default 0 on iOS and 300ms on Android, as in React
-  Native). Animated images: iOS decodes up to 600 frames into an animated `UIImage` (frames repeated by their delays' common
+  Native). Android's `ImageBox` normally releases the placeholder bitmap and its shader on the last draw of
+  a fade. A covered page or a background window can miss that draw. If the view becomes hidden during a fade,
+  or its source arrives while hidden, a one-shot callback releases the placeholder at the same deadline. The
+  view starts hidden until Android reports it visible, since a child added under a covered page may get
+  no initial callback. The source keeps its lease so a back gesture can draw it immediately, even offline.
+  Animated images: iOS decodes up to 600 frames into an animated `UIImage` (frames repeated by their delays' common
   divisor) played by a discrete `CAKeyframeAnimation` on `contents` (a tinted animated image shows its first frame).
   On macOS the keyframe animation uses ImageIO's total play count for GIF and WebP. For finite playback the model layer
   holds the last frame so removing the animation leaves it visible. Android
@@ -247,15 +252,9 @@
   `<input type=file>` without a canvas. The bytes and the name stay as they are (`finish_files`: no `fill_in`, whose
   renames serve images); a file larger than the request reads (at most `MAX_PICKED_FILE_BYTES`, 512 MiB, since its
   bytes must all fit in memory) answers with its name and size only (`PickedStatus::TooLarge`).
-- **Picked folders** (`Picker.pickFolder`, `FilePickRequest::folder`): the same `Command::PickFiles`, `folder` set. The
-  desktops show `OpenDialog::folders()` (`FilePickRequest::dialog`) and `read_picked_files` walks the folder
-  (`folder_files`: depth first, each folder's entries in name order, links to folders not followed, at most the limit
-  plus one to tell a cut) and sets each file's `relative_path` from the folder's own name, `/`-separated as the web's
-  `webkitRelativePath`; GPUI asks `prompt_for_paths` for directories. Web: the input with `webkitdirectory`, each
-  file's `webkitRelativePath` sent after it (`nsh_picked_relative_path`). iOS and Android pick no folder here: the
-  core answers a folder pick with no files there (no command sent), and `pickFolder` rejects with
-  `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` in the call, before the core. Both platforms' open dialogs can pick folders as
-  app-owned copies (`pick_paths`); reading those copies for `pickFolder` is not wired.
+- **Folders** are not picked here: `Picker` and `FilePickRequest` never read a folder's contents. Apps ask for a
+  folder's path with `FileDialog.openFolder` (`nsh/desktop`; Rust `FileDialog::open_folder`) and list it with
+  `fs/promises` under the run-scoped grant (`file_dialog.rs`, `runtime/fs.rs`). The web has no folder pick.
 - **Pixel-density variants**: an `ImageSource` carries `scales` (`ImageScales`, a `Copy` bitmask over `IMAGE_SCALES`,
   `[1, 1.5, 2, 3, 4]`) when a bundled asset ships `@Nx` siblings (of a JS `scales` list, the first `SCALES_READ`
   entries). The core picks the variant when it emits `MountItem::Image` (`ImageSource::uri_for`, for the source and the

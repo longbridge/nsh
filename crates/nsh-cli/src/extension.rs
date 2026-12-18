@@ -226,7 +226,7 @@ pub(crate) fn contents(
     check_config(config)?;
     let built = compile(entry, &app.id, true, strip).map_err(|e| e.into_error(entry))?;
     let linked = match host_dir {
-        Some(dir) => crate::nshm::locked_rust(dir)?,
+        Some(dir) => crate::requires::linked(dir)?,
         None => {
             let foreign = crate::requires::foreign_modules(&built.native_use);
             if !foreign.is_empty() {
@@ -245,6 +245,7 @@ pub(crate) fn contents(
     };
     let needs = crate::requires::needs(Some(&built.native_use), &linked);
     needs.warn();
+    crate::nshm_api::check_requires(Some(&built.native_use), &linked, &needs.requires)?;
     let mut assets = Vec::with_capacity(built.assets.len());
     for (path, source) in &built.assets {
         let bytes = fs::read(source).with_context(|| format!("read {path}"))?;

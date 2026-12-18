@@ -238,6 +238,10 @@ pub struct ScrollBehavior {
     /// the right (bottom) one. Platforms add the room they keep for the
     /// keyboard to the bottom.
     pub scrollbar_inset: EdgeInsets,
+    /// How far the content fades out at each end of the axis
+    /// (`fadingEdgeLength`); the indicator is not faded. Each end fades by
+    /// [`crate::scroll::fading_edge_strength`] of the content beyond it.
+    pub fading_edge: crate::FadingEdge,
     /// Whether taps dismiss the keyboard.
     pub keyboard_taps: KeyboardTaps,
     /// A fling moves one snap point at most (`disableIntervalMomentum`).
@@ -281,6 +285,7 @@ impl Default for ScrollBehavior {
             wheel_line_height: Points::ZERO,
             content_inset: EdgeInsets::default(),
             scrollbar_inset: EdgeInsets::default(),
+            fading_edge: crate::FadingEdge::default(),
             keyboard_taps: KeyboardTaps::Never,
             one_step: false,
             min_zoom: 1.0,
@@ -888,6 +893,25 @@ pub enum MountItem {
         id: NodeId,
         /// New frame.
         frame: Bounds<Points>,
+    },
+    /// How the content of a view follows its next [`MountItem::Frame`] in
+    /// this batch, which moves it as a shared element
+    /// ([`crate::SharedResize`]): while that frame animates, the view's
+    /// children are clipped to its moving bounds (with its corners), and
+    /// with [`crate::SharedResize::Scale`] drawn scaled from `size`, the
+    /// size they are laid out at, to those bounds
+    /// ([`crate::SharedResize::scale_to`]). Its own background, border and
+    /// drawing follow the bounds as they do without it. When the
+    /// animation ends (or a frame that does not animate replaces it), the
+    /// children show as its style says again. A frame that does not
+    /// animate drops it.
+    FrameContent {
+        /// View.
+        id: NodeId,
+        /// How the content follows.
+        resize: crate::SharedResize,
+        /// The size the children are laid out at.
+        size: Size<Points>,
     },
     /// The area the view's descendants cover outside its bounds, in its
     /// own coordinates (it contains the bounds), while overflow is visible;

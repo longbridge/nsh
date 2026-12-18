@@ -56,6 +56,8 @@ pub(crate) struct DevSession {
     /// Whether the last build failed; when true, fall back to directory-level
     /// source matching so creating a missing imported file recovers.
     build_failed: Cell<bool>,
+    /// The running build's step ([`Self::rebuild_with`]).
+    building: std::cell::RefCell<Option<ui::Step>>,
     /// A Rust app (`nsh.json` `"root"`): nothing to bundle, the hosts run
     /// its root; the session serves its assets, its web page and its logs.
     rust_root: bool,
@@ -178,6 +180,7 @@ impl DevSession {
             watch_files: Default::default(),
             builds: Cell::new(0),
             build_failed: Cell::new(false),
+            building: Default::default(),
             rust_root,
             _attach: attach,
             extensions,
@@ -191,6 +194,12 @@ impl DevSession {
             session.server.publish_root();
         }
         Ok(session)
+    }
+
+    /// Shows the step `label` until a host connects (its `• … connected`
+    /// line) or the session ends.
+    pub(crate) fn until_connected(&self, label: String) {
+        *self.devices.starting() = Some(ui::Step::start(label));
     }
 
     /// The port the dev server listens on.
@@ -263,6 +272,7 @@ impl DevSession {
     /// Rebuilds on source changes until `stop` returns true.
     pub(crate) fn watch(&self, stop: impl FnMut() -> anyhow::Result<bool>) -> anyhow::Result<()> {
         let result = self.watch_until(stop);
+        self.devices.starting().take();
         // The session is over: its hosts going away (stopped by the
         // command, or with the server) is no news.
         self.devices.closing.store(true, Ordering::Relaxed);
@@ -415,6 +425,17 @@ impl DevSession {
         if self.rust_root {
             return;
         }
+        // Its spinner ends with the build's line ([`Self::published`],
+        // [`Self::failed`]), or here.
+        self.building.replace(Some(ui::Step::start(format!(
+            "building {}",
+            ui::path(&self.entry)
+        ))));
+        self.build(changed_paths);
+        self.building.take();
+    }
+
+    fn build(&self, changed_paths: Option<&[PathBuf]>) {
         self.server.building();
         let Some((extensions, extension_files)) = self.build_extensions() else {
             return;
@@ -615,8 +636,9 @@ impl DevSession {
         }
     }
 
-    /// `✓ built App.tsx (...)`, then `✓ rebuilt App.tsx (18ms), 2 devices`.
+    /// `✓ Built App.tsx (...)`, then `✓ Rebuilt App.tsx (18ms), 2 devices`.
     fn published(&self, summary: String) {
+        self.building.take();
         self.build_failed.set(false);
         let entry = ui::path(&self.entry);
         let builds = self.builds.get();
@@ -633,6 +655,7 @@ impl DevSession {
     }
 
     fn failed(&self, err: build::BuildError) {
+        self.building.take();
         self.build_failed.set(true);
         let plain = err.plain.clone();
         ui::report(&err.into_error(&self.entry));
@@ -668,6 +691,8 @@ struct Devices {
     /// A host asked to start the session again with the app's Rust code
     /// built anew ([`ClientEvent::Reload`]).
     reload: AtomicBool,
+    /// The step that waits for the first host ([`DevSession::until_connected`]).
+    starting: Mutex<Option<ui::Step>>,
 }
 
 impl Devices {
@@ -675,9 +700,14 @@ impl Devices {
         self.connected.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn starting(&self) -> std::sync::MutexGuard<'_, Option<ui::Step>> {
+        self.starting.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn on_event(&self, event: ClientEvent) {
         match event {
             ClientEvent::Connected { device, build } => {
+                self.starting().take();
                 let build = build.map_or(String::new(), |b| format!(", build {b}"));
                 ui::event(format!("{device} connected{build}"));
                 self.connected().push(device);

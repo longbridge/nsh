@@ -43,7 +43,8 @@ letters typed in quick succession match a prefix, a Space between them included.
 menu keeps them, and an item out of view scrolls into it.
 In a popup and in a terminal, Right, Return or Space on a `Submenu`'s item opens it with the keyboard focus on
 its first enabled item; Left on one of its items, or Escape, closes it and puts the focus back on its item. A submenu
-the pointer opened closes when the arrow keys move the focus to another item of its menu.
+the pointer opened closes when the arrow keys move the focus to another item of its menu. Its `trigger` can be a `MenuItem` styled like the other items: that item opens the
+submenu, as a press, Right, Return or Space, and is not chosen (no `onSelect`, the menu stays open).
 
 ```tsx tabs
 import { Image, Text, View } from "nsh";

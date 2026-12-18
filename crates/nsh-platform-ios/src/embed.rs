@@ -393,6 +393,26 @@ pub unsafe extern "C" fn nsh_app_set_locale(app: *mut NshApp, tag: *const c_char
     status(locale.map(|locale| app.view.set_locale(locale)))
 }
 
+/// The embedding app's appearance, which stands in for the system's: 1
+/// light, 2 dark, anything else follows the system's again (UIKit's
+/// `UIUserInterfaceStyle` values). An appearance the app sets itself still
+/// wins. Applies at once and to every app loaded later.
+///
+/// # Safety
+///
+/// `app` must come from [`nsh_app_create`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsh_app_set_appearance(app: *mut NshApp, appearance: u32) {
+    use nsh_core::platform::Appearance;
+    // SAFETY: guaranteed by the caller.
+    let app = unsafe { &*app };
+    app.view.set_appearance(match appearance {
+        1 => Appearance::Light,
+        2 => Appearance::Dark,
+        _ => Appearance::System,
+    });
+}
+
 /// The embedding app's text size relative to the default (1.0), which
 /// stands in for Dynamic Type's; 0 (or less) follows the system's again.
 /// Applies at once and to every app loaded later.
@@ -715,6 +735,19 @@ pub unsafe extern "C" fn nsh_trust_destroy(trust: *mut NshTrust) {
         // SAFETY: guaranteed by the caller.
         drop(unsafe { Box::from_raw(trust) });
     }
+}
+
+/// What this build offers signed packages (Swift `NshTrust.hostProfile`):
+/// its host profile ([`crate::host_profile()`], the one
+/// [`nsh_trust_open_package`] checks packages against) as JSON, the form
+/// `nsh_engine::package::HostProfile` serializes to, for the service an app
+/// gets packages from. Free it with [`nsh_string_free`]. Any thread.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_host_profile() -> *mut c_char {
+    let json =
+        serde_json::to_string(&crate::host_profile()).expect("a host profile serializes to JSON");
+    // JSON escapes control characters, so it has no NUL.
+    CString::new(json).expect("JSON has no NUL").into_raw()
 }
 
 /// A verified package, ready to run (opaque to C).
@@ -1796,5 +1829,25 @@ mod tests {
         ] {
             assert!(served.contains(name), "{name} is not served");
         }
+    }
+
+    /// What Swift gets is the profile packages are checked against, in the
+    /// form the package tooling reads, with the parts the SDK serves.
+    #[test]
+    fn the_host_profile_crosses_as_json() {
+        let json = super::nsh_host_profile();
+        // SAFETY: a string from `nsh_host_profile`, freed below.
+        let text = unsafe { CStr::from_ptr(json) }.to_str().unwrap().to_owned();
+        // SAFETY: as above, not used afterwards.
+        unsafe { super::nsh_string_free(json) };
+        let profile: nsh_engine::package::HostProfile = serde_json::from_str(&text).unwrap();
+        assert_eq!(profile, crate::host_profile());
+        assert_eq!(profile.runtime, nsh_engine::package::RUNTIME_VERSION);
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        for key in ["runtime", "nshm", "parts"] {
+            assert!(value.get(key).is_some(), "{key}: {text}");
+        }
+        #[cfg(feature = "plot")]
+        assert!(profile.parts.contains("plot"), "{text}");
     }
 }

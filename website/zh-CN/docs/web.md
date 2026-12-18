@@ -1,7 +1,7 @@
 ---
 title: Web
 description: 用 TSX 或 Rust 和 Native Shell 组件构建 HTML 和 CSS 界面，在浏览器里开发 Web 应用，并发布到任意静态托管服务或 CDN。
-order: 16
+order: 80
 group: platforms
 demo: counter
 ---
@@ -253,7 +253,7 @@ default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-
 `nsh package` 会打印它需要的策略：
 
 ```text
-✓ packaged .nsh/out/Sports, 5.1 MB
+✓ Packaged .nsh/out/Sports, 5.1 MB
   under a Content-Security-Policy it needs script-src 'self' 'wasm-unsafe-eval'; img-src 'self' blob: data:
 ```
 

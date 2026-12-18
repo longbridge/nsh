@@ -132,6 +132,8 @@ fn Columns() -> impl IntoElement {
     let widths = [signal(0.0_f32), signal(0.0), signal(0.0)];
     let reported = signal(String::from("none"));
     let sidebar = signal(String::from("none"));
+    let group_reports = signal(0usize);
+    let sidebar_reports = signal(0usize);
     let third = signal(false);
     let locked = signal(false);
     let [a, b, c] = widths;
@@ -141,12 +143,18 @@ fn Columns() -> impl IntoElement {
                 h_resizable()
                     .handle_class("w-px")
                     .disabled(move || locked.get())
-                    .on_resize(move |sizes: &Vec<Points>| reported.set(shown(sizes)))
+                    .on_resize(move |sizes: &Vec<Points>| {
+                        reported.set(shown(sizes));
+                        group_reports.update(|n| *n += 1);
+                    })
                     .child(
                         resizable_panel()
                             .size(px(150.0))
                             .size_range(px(100.0)..px(200.0))
-                            .on_resize(move |size: &Points| sidebar.set(shown(&[*size])))
+                            .on_resize(move |size: &Points| {
+                                sidebar.set(shown(&[*size]));
+                                sidebar_reports.update(|n| *n += 1);
+                            })
                             .child(content(a, Axis::Horizontal)),
                     )
                     .child(resizable_panel().child(content(b, Axis::Horizontal)))
@@ -163,6 +171,9 @@ fn Columns() -> impl IntoElement {
         }))
         .child(text(move || format!("Reported {}", reported.get())))
         .child(text(move || format!("Sidebar {}", sidebar.get())))
+        .child(text(move || {
+            format!("Count {}/{}", group_reports.get(), sidebar_reports.get())
+        }))
         .child(
             view()
                 .test_id("third")
@@ -235,19 +246,37 @@ fn a_double_click_restores_the_declared_width_after_a_drag() {
     let mut app = start::<Columns>();
     let handle = "role:adjustable";
     app.wait_for("Widths 150 249 0").unwrap();
+    // Double-clicking before any drag changes nothing and reports nothing.
+    app.press(handle).unwrap();
+    app.press(handle).unwrap();
+    assert!(app.shows("Count 0/0"));
+
     app.drag(handle, point(px(30.0), px(0.0)), DragOptions::default())
         .unwrap();
     app.wait_for("Widths 180 219 0").unwrap();
+    app.wait_for("Reported 180, 219").unwrap();
+    app.wait_for("Sidebar 180").unwrap();
+    app.wait_for("Count 1/1").unwrap();
 
     app.press("id:lock").unwrap();
     app.press(handle).unwrap();
     app.press(handle).unwrap();
     assert!(app.shows("Widths 180 219 0"));
+    assert!(app.shows("Count 1/1"));
     app.press("id:lock").unwrap();
     app.press(handle).unwrap();
     assert!(app.shows("Widths 180 219 0"));
+    assert!(app.shows("Count 1/1"));
     app.press(handle).unwrap();
     app.wait_for("Widths 150 249 0").unwrap();
+    app.wait_for("Reported 150, 249").unwrap();
+    app.wait_for("Sidebar 150").unwrap();
+    app.wait_for("Count 2/2").unwrap();
+
+    // A second double-click once already restored emits no duplicate report.
+    app.press(handle).unwrap();
+    app.press(handle).unwrap();
+    assert!(app.shows("Count 2/2"));
 }
 
 #[test]
@@ -261,15 +290,22 @@ fn a_double_click_resets_only_the_panels_beside_that_handle() {
     )
     .unwrap();
     app.wait_for("Widths 170 229 0").unwrap();
+    app.wait_for("Count 1/1").unwrap();
     app.press("id:third").unwrap();
     app.wait_for("Widths 170 128 100").unwrap();
     let second = "role:adjustable >> nth=1";
     app.drag(second, point(px(-20.0), px(0.0)), DragOptions::default())
         .unwrap();
     app.wait_for("Widths 170 108 120").unwrap();
+    app.wait_for("Reported 170, 108, 120").unwrap();
+    app.wait_for("Count 2/1").unwrap();
     app.press(second).unwrap();
     app.press(second).unwrap();
     app.wait_for("Widths 170 128 100").unwrap();
+    app.wait_for("Reported 170, 128, 100").unwrap();
+    // Only the group and the two panels beside the second handle report;
+    // the untouched sidebar keeps its 1 report.
+    app.wait_for("Count 3/1").unwrap();
 }
 
 #[test]
@@ -403,10 +439,12 @@ fn a_vertical_group_shares_its_height_and_resizes_up_and_down() {
     app.wait_for("Heights 199 100").unwrap();
     app.wait_for("Reported 199, 100").unwrap();
 
-    // Both panels have an override after the drag. They share the height again.
+    // Both panels have an override after the drag. They share the height again
+    // and report their restored sizes.
     app.press("role:adjustable").unwrap();
     app.press("role:adjustable").unwrap();
     app.wait_for("Heights 150 149").unwrap();
+    app.wait_for("Reported 150, 149").unwrap();
 }
 
 #[test]
@@ -480,6 +518,12 @@ fn a_new_size_from_the_app_resizes_the_panel_without_a_report() {
     // Fixed: the window growing goes to the other panel.
     app.set_viewport(Size::new(px(600.0), px(844.0))).unwrap();
     app.wait_for("Widths 200 399").unwrap();
+    // Controlled size already became the panel's declared size, so
+    // double-clicking changes nothing and emits no extra resize.
+    app.press("role:adjustable").unwrap();
+    app.press("role:adjustable").unwrap();
+    assert!(app.shows("Widths 200 399"));
+    assert!(app.shows("Resizes 1"));
 }
 
 /// A sidebar whose trailing edge is a `ResizeHandle`: its width follows

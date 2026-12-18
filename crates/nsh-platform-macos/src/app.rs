@@ -195,6 +195,14 @@ pub struct AppOptions {
     /// macos` sets it (the development host's `--background`) unless told
     /// `--foreground`: the test agent's input goes to the window directly.
     pub background: bool,
+    /// Runs [`run_app`]'s app with nothing of it on the screen: its windows,
+    /// and those AppKit opens for it (alerts, menus, file panels), are
+    /// composited and drawn as shown ones, below the desktop picture, and
+    /// its tray item is not in the menu bar. It implies
+    /// [`background`](Self::background). False by default; `nsh test
+    /// --target macos --headless` sets it (the development host's
+    /// `--headless`).
+    pub headless: bool,
     /// How [`run_app`]'s app takes part in the system's UI: a Dock icon and
     /// the menu bar ([`Regular`](ActivationPolicy::Regular), the default)
     /// or neither ([`Accessory`](ActivationPolicy::Accessory), a menu bar
@@ -291,6 +299,7 @@ impl Default for AppOptions {
             display: None,
             keep_size: false,
             background: false,
+            headless: false,
             activation_policy: ActivationPolicy::Regular,
             keep_alive_on_close: false,
             components: Default::default(),
@@ -602,6 +611,33 @@ impl AppView {
     /// reads it.
     pub fn perf_monitor(&self) -> Option<Arc<nsh_engine::perf::PerfMonitor>> {
         self.fps.borrow().as_ref().map(|h| h.monitor().clone())
+    }
+
+    /// The embedding app's appearance, which stands in for the system's:
+    /// [`Appearance::Light`] or [`Appearance::Dark`] (the host's own light
+    /// or dark mode), or [`Appearance::System`] to follow the system's
+    /// again, at once and for every app loaded later. An appearance the app
+    /// sets itself (`nsh.json` `"appearance"`, `setColorScheme`) still wins,
+    /// as it does over the system's.
+    pub fn set_appearance(&self, appearance: Appearance) {
+        self.surface.host_dark.set(match appearance {
+            Appearance::Light => Some(false),
+            Appearance::Dark => Some(true),
+            Appearance::System => None,
+        });
+        crate::system::host_appearance_changed(&self.surface);
+    }
+
+    /// Development: loads the app from a `nsh dev` server (`ws://host:port/ws`)
+    /// and loads it again on every rebuild (in place when it can: hot
+    /// updates), with the dev server's assets, and build and runtime errors
+    /// shown over the app (Cmd+R loads the latest build again). Its
+    /// logs reach the developer's terminal once the embedding app installed
+    /// [`crate::dev::init_logging`]. Connecting again replaces the session;
+    /// dropping the view ends it.
+    #[cfg(feature = "dev")]
+    pub fn connect_dev_server(self: &Rc<Self>, url: impl Into<String>) {
+        crate::dev::start(self, url.into());
     }
 
     /// The embedding app's locale, which stands in for the user's: what
@@ -1428,6 +1464,10 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
     options.notifications = true;
     options.handoff |= nsh_platform_apple::handoff::declared();
     let mtm = MainThreadMarker::new().expect("run_app must be called on the main thread");
+    if options.headless {
+        options.background = true;
+        nsh_platform_apple::headless::enable(mtm);
+    }
     crate::window::note_launch();
     let app = NSApplication::sharedApplication(mtm);
     let policy = activation_policy(&options);
@@ -1445,6 +1485,9 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
     // nsh.json `window`: known before the window is made, so its first
     // frame has it.
     let dev_host = source.is_dev_server();
+    if dev_host && nsh_platform_apple::headless::is_enabled() {
+        nsh_platform_apple::headless::quit_with_parent();
+    }
     #[cfg(feature = "dev")]
     let dev_server = match &source {
         AppSource::DevServer(url) => Some(url.clone()),
@@ -1520,6 +1563,11 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
     window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
     let view = AppView::new(mtm, options.clone());
     view.surface().standalone.set(true);
+    {
+        let mut env = view.surface().environment.get();
+        env.media_session = true;
+        view.surface().environment.set(env);
+    }
     // The application takes the app's appearance from its launch on.
     crate::system::apply_appearance(view.surface());
     if !shown {

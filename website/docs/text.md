@@ -1,7 +1,7 @@
 ---
 title: Text
 description: Showing text with the text element in TSX and Rust - nested spans and links, inline views, fonts and decorations, truncation, system text size, selection and onTextLayout.
-order: 35
+order: 60
 group: ui
 ---
 

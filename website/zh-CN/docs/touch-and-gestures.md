@@ -1,8 +1,8 @@
 ---
 title: 触摸与手势
 description: 按压与按压反馈、点击区域、pointerEvents、原始触摸事件、手势响应者系统、PanResponder，以及原生的拖动、捏合与旋转手势。
-order: 38
-group: ui
+order: 10
+group: interaction
 demo: guide-gestures
 ---
 
@@ -462,7 +462,7 @@ view()
 | `.keep_touches(true)` | `onResponderTerminationRequest` 返回 `false` | 另一个视图想要接管时保留触摸（默认会交出）。 |
 | `.on_responder_terminate(..)` | `onResponderTerminate` | 另一个视图或某个原生手势接管了触摸。 |
 
-Rust 组件的响应者从成为响应者起一直保持按下状态，直到它的触摸结束，无论手指或指针移到哪里，就像 CSS 的 `:active` 会保持到按钮松开：它的 `.active(..)` 样式和其中的 `group-active:` 类在整个拖动过程中保持不变（例如拖出条带的调整大小手柄）。
+TSX 和 Rust 的响应者从获得触摸到释放或被终止期间都会保持按下状态。即使指针移出视图，视图的 `active:` 或 `.active(..)` 样式和子视图的 `group-active:` 样式也会在整个拖动过程中生效，与是否阻止原生滚动无关。
 
 Rust 处理函数收到一个 `ResponderEvent`：手指在它按下的视图中的位置 `location`、page 坐标 `page`、`timestamp`、按下时按住的修饰键 `modifiers`，以及自成为响应者以来的手势 `gesture`。
 

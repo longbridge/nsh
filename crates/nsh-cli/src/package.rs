@@ -1,7 +1,7 @@
 //! `nsh package`: builds an installable app from the prebuilt runtime, the
 //! app bundle and its assets. Needs no Rust; iOS packaging uses Xcode's
 //! command line tools (`codesign`, and `actool` for icons), macOS packaging
-//! `codesign` and `sips`, Linux packaging `tar`; Windows packaging needs
+//! `codesign` and `sips` or `actool`, Linux packaging `tar`; Windows packaging needs
 //! nothing (`windows.rs`), nor does the web's (`web.rs`). Each desktop OS
 //! packages with its native backend's runner; GPUI is the backend for
 //! embedding in GPUI apps and has no package of its own.
@@ -63,6 +63,10 @@ pub(crate) enum PackageTarget {
 }
 
 impl PackageTarget {
+    fn supports_icon_composer(self) -> bool {
+        matches!(self, Self::Ios | Self::IosSimulator | Self::Macos)
+    }
+
     /// The platform [`crate::module_meta`] reads the app's dependency
     /// graph for, and the Rust targets it reads it for: iOS, macOS and
     /// Android, where crates declare package entries. A macOS package is
@@ -221,7 +225,7 @@ pub(crate) struct AppConfig {
     pub(crate) version: Option<String>,
     /// Build number.
     pub(crate) build: Option<u32>,
-    /// App icon: a square PNG, ideally 1024×1024, relative to `nsh.json`;
+    /// App icon: a square PNG, SVG or Apple `.icon`, relative to `nsh.json`;
     /// one for every target or one per platform ([`AppIcon`]).
     pub(crate) icon: Option<AppIcon>,
     /// The lowest runtime that runs a signed package (`nsh publish`).
@@ -512,7 +516,7 @@ pub(crate) fn linux_desktop_entry(
 }
 
 /// `nsh.json` `"android"`.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AndroidConfig {
     /// The API level the app targets (`targetSdkVersion`; default
@@ -1170,10 +1174,11 @@ pub(crate) struct PackageOptions<'a> {
     pub(crate) development: bool,
 }
 
-/// `nsh.json` `"icon"`: one PNG for every target, or one per platform
+/// `nsh.json` `"icon"`: one PNG or SVG for every target, or one per platform
 /// (`{ "macos": "icon-mac.png", "windows": "icon-win.png" }`) since their
 /// conventions differ (macOS draws its artwork inset on a transparent
 /// canvas, Windows edge to edge). A platform left out gets no icon.
+/// Apple packages also take an Icon Composer `.icon` directory.
 /// Android's may also be an adaptive icon ([`PlatformIcon::Adaptive`]).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(untagged)]
@@ -1189,7 +1194,7 @@ pub(crate) enum AppIcon {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(from = "serde_json::Value")]
 pub(crate) enum PlatformIcon {
-    /// A PNG.
+    /// A PNG, SVG or Apple `.icon`.
     Image(PathBuf),
     /// Android: the layers of an adaptive icon (`{ "foreground": ..,
     /// "background": .., "monochrome": .. }`).
@@ -1215,7 +1220,7 @@ impl From<serde_json::Value> for PlatformIcon {
                 }
             }
             _ => PlatformIcon::Invalid(
-                "expected the path of a PNG, or (Android) an adaptive icon's layers".into(),
+                "expected the path of a PNG or SVG, or (Android) an adaptive icon's layers".into(),
             ),
         }
     }
@@ -1249,7 +1254,7 @@ impl AppIcon {
 
 impl AppConfig {
     /// The app's icon for `target` (`nsh.json` `"icon"`, or `--icon`): a
-    /// PNG. Android's may be adaptive instead ([`AppConfig::android_icon`]).
+    /// PNG, SVG or Apple `.icon`. See [`AppConfig::android_icon`] for adaptive icons.
     pub(crate) fn icon(&self, target: PackageTarget) -> Option<&Path> {
         match self.icon.as_ref()?.of(target)? {
             android::Icon::Image(icon) => Some(icon),
@@ -1257,7 +1262,69 @@ impl AppConfig {
         }
     }
 
-    /// The app's Android launcher icon: a PNG or an adaptive icon.
+    /// A PNG as it is, an SVG rasterized into `dir` (`.nsh`), or an Icon
+    /// Composer document: an `.icns` for AppKit, the document itself for iOS.
+    /// Every reader of `nsh.json` `"icon"` goes through this (or
+    /// [`AppConfig::svg_icon_png`]), so an SVG works wherever a PNG does.
+    pub(crate) fn icon_file(
+        &self,
+        target: PackageTarget,
+        dir: &Path,
+    ) -> anyhow::Result<Option<PathBuf>> {
+        if target == PackageTarget::Macos
+            && let Some(icon) = self.icon(target).filter(|path| is_composer_icon(path))
+        {
+            // The unbundled host needs the image, not the compiled catalog.
+            fs::create_dir_all(dir)?;
+            let out = dir.join(format!("icon-macos-{}", std::process::id()));
+            fs::create_dir(&out)?;
+            let image = dir.join("icon-macos.icns");
+            let result = (|| {
+                let resources = out.join("Resources");
+                fs::create_dir(&resources)?;
+                compile_host_icon(icon, &resources, "macosx", MACOS_MINIMUM)?;
+                fs::rename(resources.join("AppIcon.icns"), &image)
+                    .context("install the host's icon")
+            })();
+            fs::remove_dir_all(&out)?;
+            result?;
+            return Ok(Some(image));
+        }
+        Ok(match self.svg_icon_png(target, dir)? {
+            Some(png) => Some(png),
+            None => self.icon(target).map(Path::to_path_buf),
+        })
+    }
+
+    /// When `target`'s icon is an SVG: it drawn as a 1024-pixel PNG in
+    /// `dir`, under a name of its own for the platform (overwritten on each
+    /// call, so a stale file from an earlier run never gets in the way).
+    pub(crate) fn svg_icon_png(
+        &self,
+        target: PackageTarget,
+        dir: &Path,
+    ) -> anyhow::Result<Option<PathBuf>> {
+        let Some(source) = self.icon(target).filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("svg"))
+        }) else {
+            return Ok(None);
+        };
+        let image = render_package_svg(
+            &fs::read(source).with_context(|| format!("read {}", source.display()))?,
+        )
+        .with_context(|| format!("rasterize app icon {}", source.display()))?;
+        fs::create_dir_all(dir)?;
+        let path = dir.join(format!("icon-{}.png", format!("{target:?}").to_lowercase()));
+        let mut file =
+            fs::File::create(&path).with_context(|| format!("create {}", path.display()))?;
+        image
+            .write_to(&mut file, image::ImageFormat::Png)
+            .with_context(|| format!("write {}", path.display()))?;
+        Ok(Some(path))
+    }
+
+    /// The app's Android launcher icon: a PNG, SVG or adaptive icon.
     pub(crate) fn android_icon(&self) -> Option<android::Icon<'_>> {
         self.icon.as_ref()?.of(PackageTarget::Android)
     }
@@ -1267,10 +1334,14 @@ impl AppConfig {
     /// its icon. The host is an executable without an app bundle around it,
     /// so the Dock and the app switcher show the app's icon only when the
     /// host is given it.
-    pub(crate) fn macos_host_args(&self) -> Vec<OsString> {
+    /// SVG and Icon Composer inputs become images in `work` (`.nsh`);
+    /// a broken one warns and leaves the host's own icon.
+    pub(crate) fn macos_host_args(&self, work: &Path) -> Vec<OsString> {
         let mut args: Vec<OsString> = self.macos.host_args().into_iter().map(Into::into).collect();
-        if let Some(icon) = self.icon(PackageTarget::Macos) {
-            args.extend(["--icon".into(), icon.into()]);
+        match self.icon_file(PackageTarget::Macos, work) {
+            Ok(Some(icon)) => args.extend(["--icon".into(), icon.into()]),
+            Ok(None) => {}
+            Err(err) => ui::warn(format!("the app's icon: {err:#}")),
         }
         args
     }
@@ -1456,7 +1527,7 @@ pub(crate) fn read_config(entry: &Path) -> anyhow::Result<AppConfig> {
                         }
                         PlatformIcon::Adaptive(_) => {
                             ignored.push(format!(
-                                "icon.{platform}: an adaptive icon is Android's only; give the path of a PNG"
+                                "icon.{platform}: an adaptive icon is Android's only; give the path of a PNG or SVG"
                             ));
                             return None;
                         }
@@ -1942,6 +2013,65 @@ fn trimmed_runner(entry: &Path, target: PackageTarget) -> bool {
     }
 }
 
+struct PackageIconPng(PathBuf);
+
+impl Drop for PackageIconPng {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+// Draw on the square canvas the packagers expect, without stretching the
+// artwork. The renderer returns premultiplied RGBA, but PNG stores straight
+// alpha; don't darken translucent edges when the platform reads it back.
+fn render_package_svg(bytes: &[u8]) -> anyhow::Result<image::RgbaImage> {
+    const SIDE: u32 = 1024;
+    let mut raster = nsh_core::svg::rasterize(bytes, SIDE)?;
+    for pixel in raster.pixels.as_chunks_mut::<4>().0 {
+        let alpha = u16::from(pixel[3]);
+        if alpha != 0 && alpha != 255 {
+            for channel in &mut pixel[..3] {
+                *channel = ((u16::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
+            }
+        }
+    }
+    let pixels = image::RgbaImage::from_raw(raster.width, raster.height, raster.pixels)
+        .context("read rasterized app icon pixels")?;
+    if raster.width == SIDE && raster.height == SIDE {
+        return Ok(pixels);
+    }
+    let mut canvas = image::RgbaImage::new(SIDE, SIDE);
+    image::imageops::replace(
+        &mut canvas,
+        &pixels,
+        i64::from((SIDE - raster.width) / 2),
+        i64::from((SIDE - raster.height) / 2),
+    );
+    Ok(canvas)
+}
+
+/// Checks the selected target's icon and rasterizes SVGs. Existing PNGs
+/// and Android adaptive layers still go to their original packagers.
+fn prepare_package_icon(
+    config: &mut AppConfig,
+    target: PackageTarget,
+    dir: &Path,
+) -> anyhow::Result<Option<PackageIconPng>> {
+    if !target.supports_icon_composer()
+        && let Some(icon) = config.icon(target).filter(|path| is_composer_icon(path))
+    {
+        bail!(
+            "{}: .icon is only for iOS and macOS; set a per-platform icon in nsh.json or pass --icon with a PNG or SVG",
+            icon.display()
+        );
+    }
+    let Some(png) = config.svg_icon_png(target, dir)? else {
+        return Ok(None);
+    };
+    config.icon = Some(AppIcon::All(png.clone()));
+    Ok(Some(PackageIconPng(png)))
+}
+
 pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     if options.asset_url.is_some() && options.target != PackageTarget::Web {
         bail!("--asset-url is where a web site's files are served from: package with --target web");
@@ -2067,6 +2197,11 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     if options.format == crate::android::Format::Pkg {
         check_mac_app_store_app(&options)?;
     }
+    let _icon_png = prepare_package_icon(
+        &mut options.config,
+        options.target,
+        &config_dir(&entry).join(".nsh"),
+    )?;
     let config = &options.config;
     let (name, id) = release_name_and_id(&entry, config)?;
     let links = config.app_links();
@@ -2952,7 +3087,7 @@ fn android_sounds(config: &AppConfig, built: &crate::build::Built) -> Vec<(Strin
 /// `Contents/MacOS/<executable>`, the bundle and assets in
 /// `Contents/Resources/nsh/` (where the runner looks), `nsh/app.json` (the
 /// window's title and the app's appearance, which the window opens in),
-/// the icon as `AppIcon.icns`, and any `macos.extensions` in
+/// the icon as `.icns` and optionally `Assets.car`, and any `macos.extensions` in
 /// `Contents/PlugIns/`. Signed only with `--sign` (`seal_macos_app`), as
 /// an iOS package is; the update archive is made of a signed app only.
 fn package_macos(
@@ -3016,14 +3151,19 @@ fn package_macos(
         nsh.join("app.json"),
         app_json(info, &config.app_links(), config.window.as_ref()),
     )?;
-    let icon = match config.icon(PackageTarget::Macos) {
-        Some(icon) => {
+    let icon = config.icon(PackageTarget::Macos);
+    let mut plist = macos_info_plist(name, id, executable, config, icon.is_some())?;
+    if let Some(icon) = icon {
+        if is_composer_icon(icon) {
+            let minimum = plist["LSMinimumSystemVersion"]
+                .as_string()
+                .unwrap_or(MACOS_MINIMUM);
+            let keys = compile_assets(Some(icon), None, &resources, "macosx", minimum)?;
+            plist.extend(keys);
+        } else {
             macos_icns(icon, &resources.join("AppIcon.icns"))?;
-            true
         }
-        None => false,
-    };
-    let mut plist = macos_info_plist(name, id, executable, config, icon)?;
+    }
     let links = config.app_links();
     url_types(&mut plist, id, links.schemes());
     activity_types(&mut plist, id, config.handoff);
@@ -3326,7 +3466,7 @@ fn check_mac_app_store_app(options: &PackageOptions<'_>) -> anyhow::Result<()> {
     let macos = &options.config.macos;
     if options.config.icon(PackageTarget::Macos).is_none() {
         bail!(
-            "the Mac App Store needs the app's icon: set nsh.json icon or pass --icon <square PNG, 1024×1024>"
+            "the Mac App Store needs the app's icon: set nsh.json icon or pass --icon <1024×1024 PNG, SVG or Icon Composer .icon>"
         );
     }
     if !macos.extensions.is_empty() {
@@ -4083,11 +4223,56 @@ fn launch_screen_sets(screen: &crate::apple::LaunchScreen) -> Vec<CatalogSet> {
     sets
 }
 
-/// Compiles the app's asset catalog (`Assets.car`) with `actool`: its
-/// `icon` and its `launch_screen`'s color and image, for `minimum`, the
-/// oldest iOS the app declares (as Xcode compiles it for the deployment
-/// target), returning the Info.plist keys it produces.
-pub(crate) fn compile_assets(
+pub(crate) fn is_composer_icon(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("icon"))
+}
+
+/// actool requires a lowercase extension and does not follow a symlink.
+fn stage_composer_icon(path: &Path, work: &Path, name: &Path) -> anyhow::Result<PathBuf> {
+    fs::create_dir_all(work)?;
+    let source = dunce::canonicalize(path).with_context(|| format!("read {}", path.display()))?;
+    let scratch = dunce::canonicalize(work)?;
+    if scratch.starts_with(&source) || source.starts_with(&scratch) {
+        bail!(
+            "{} overlaps the asset catalog work directory",
+            path.display()
+        );
+    }
+    let staged = work.join(name);
+    if staged.exists() {
+        fs::remove_dir_all(&staged)?;
+    }
+    let status = Command::new("ditto")
+        .arg(source)
+        .arg(&staged)
+        .status()
+        .context("run ditto")?;
+    if !status.success() {
+        bail!("copying {} for actool failed", path.display());
+    }
+    Ok(staged)
+}
+
+/// Give every host the same output names, so switching apps or removing an
+/// icon leaves no document-specific fallback PNGs in the signed iOS bundle.
+pub(crate) fn compile_host_icon(
+    icon: &Path,
+    app: &Path,
+    sdk: &str,
+    minimum: &str,
+) -> anyhow::Result<plist::Dictionary> {
+    if !is_composer_icon(icon) {
+        return compile_assets(Some(icon), None, app, sdk, minimum);
+    }
+    let work = app.with_extension("xcassets-work");
+    let staged = stage_composer_icon(icon, &work, Path::new("AppIcon.icon"))?;
+    compile_assets(Some(&staged), None, app, sdk, minimum)
+}
+
+/// Compiles the app's icon and iOS launch screen together into `Assets.car`
+/// for its deployment target, returning the Info.plist keys `actool` produces.
+fn compile_assets(
     icon: Option<&Path>,
     launch_screen: Option<&crate::apple::LaunchScreen>,
     app: &Path,
@@ -4101,7 +4286,10 @@ pub(crate) fn compile_assets(
         catalog.join("Contents.json"),
         r#"{"info":{"author":"nsh","version":1}}"#,
     )?;
-    if let Some(icon) = icon {
+    let composer = icon.filter(|path| is_composer_icon(path));
+    if let Some(icon) = icon
+        && composer.is_none()
+    {
         let set = catalog.join("AppIcon.appiconset");
         fs::create_dir_all(&set)?;
         fs::copy(icon, set.join("icon.png")).with_context(|| format!("copy {}", icon.display()))?;
@@ -4137,20 +4325,31 @@ pub(crate) fn compile_assets(
         "--minimum-deployment-target",
         minimum,
     ]);
-    if icon.is_some() {
+    if let Some(path) = composer {
+        // A .icon is a separate input, named after the document, not an appiconset.
+        command
+            .arg("--app-icon")
+            .arg(path.file_stem().context("missing icon name")?);
+        if path.extension().is_some_and(|ext| ext != "icon") {
+            let name =
+                Path::new(path.file_name().context("missing icon name")?).with_extension("icon");
+            let staged = stage_composer_icon(path, &work, &name)?;
+            command.arg(staged);
+        } else {
+            command.arg(path);
+        }
+    } else if icon.is_some() {
         command.args(["--app-icon", "AppIcon"]);
+    }
+    if sdk == "macosx" {
+        command.args(["--target-device", "mac"]);
+    } else {
+        command.args(["--target-device", "iphone", "--target-device", "ipad"]);
     }
     let output = command
         .arg("--output-partial-info-plist")
         .arg(&partial)
-        .args([
-            "--target-device",
-            "iphone",
-            "--target-device",
-            "ipad",
-            "--output-format",
-            "human-readable-text",
-        ])
+        .args(["--output-format", "human-readable-text"])
         .arg(&catalog)
         .output()
         .context("run xcrun actool (is Xcode installed?)")?;
@@ -4165,6 +4364,20 @@ pub(crate) fn compile_assets(
         .into_dictionary()
         .unwrap_or_default();
     fs::remove_dir_all(&work)?;
+    // A successful catalog build alone does not guarantee an icon.
+    let icon_key = if sdk == "macosx" {
+        "CFBundleIconName"
+    } else {
+        "CFBundleIcons"
+    };
+    if let Some(path) = composer
+        && !keys.contains_key(icon_key)
+    {
+        bail!(
+            "actool did not compile {} (Icon Composer requires Xcode 26 or later)",
+            path.display()
+        );
+    }
     Ok(keys)
 }
 
@@ -4694,10 +4907,8 @@ mod tests {
         );
         let mut iconless = store_config();
         iconless.icon = None;
-        assert!(
-            app_error(options(iconless, dist, &profile, installer))
-                .contains("needs the app's icon")
-        );
+        let message = app_error(options(iconless, dist, &profile, installer));
+        assert!(message.contains("needs the app's icon") && message.contains(".icon"));
         check_mac_app_store_app(&options(store_config(), dist, &profile, installer)).unwrap();
         let mut linux = options(store_config(), None, &[], installer);
         linux.target = PackageTarget::Linux;
@@ -6238,6 +6449,51 @@ mod tests {
     }
 
     #[test]
+    fn package_svg_icon_is_centered_and_written_as_straight_alpha_png() {
+        let dir = std::env::temp_dir().join(format!("nsh-svg-package-icon-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("App.tsx");
+        let source = dir.join("logo.SVG");
+        fs::write(&entry, "").unwrap();
+        fs::write(
+            &source,
+            br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 20">
+                <rect width="40" height="20" fill="red" opacity="0.5"/>
+            </svg>"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("nsh.json"),
+            r#"{ "icon": { "web": "logo.SVG", "windows": "missing.svg", "linux": "icon.png" } }"#,
+        )
+        .unwrap();
+        let mut config = read_config(&entry).unwrap();
+        let scratch = dir.join(".nsh");
+        // Other targets' icons are neither decoded nor rewritten.
+        assert!(
+            prepare_package_icon(&mut config, PackageTarget::Linux, &scratch)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            config.icon(PackageTarget::Linux),
+            Some(dir.join("icon.png").as_path())
+        );
+        let generated = prepare_package_icon(&mut config, PackageTarget::Web, &scratch)
+            .unwrap()
+            .unwrap();
+        let png = config.icon(PackageTarget::Web).unwrap().to_owned();
+        let image = image::open(&png).unwrap().to_rgba8();
+        assert_eq!(image.dimensions(), (1024, 1024));
+        assert_eq!(image.get_pixel(512, 128).0, [0, 0, 0, 0]);
+        assert_eq!(image.get_pixel(512, 512).0, [255, 0, 0, 128]);
+        drop(generated);
+        assert!(!png.exists());
+        assert!(source.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn nsh_json_icon_is_one_for_every_target_or_one_per_platform() {
         let dir = std::env::temp_dir().join(format!("nsh-icon-config-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -6280,6 +6536,41 @@ mod tests {
             ))
         );
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn composer_icons_are_selected_per_platform() {
+        let (config, _) = parse_config(
+            r#"{"icon":{"ios":"Notes.icon","macos":"Notes.icon","windows":"notes.png"}}"#,
+        )
+        .unwrap();
+        for target in [
+            PackageTarget::Ios,
+            PackageTarget::IosSimulator,
+            PackageTarget::Macos,
+        ] {
+            assert_eq!(config.icon(target), Some(Path::new("Notes.icon")));
+        }
+        assert_eq!(
+            config.icon(PackageTarget::Windows),
+            Some(Path::new("notes.png"))
+        );
+    }
+
+    #[test]
+    fn a_shared_composer_icon_needs_an_override_on_other_platforms() {
+        let (mut config, _) = parse_config(r#"{"icon":"Notes.ICON"}"#).unwrap();
+        for target in [
+            PackageTarget::Android,
+            PackageTarget::Linux,
+            PackageTarget::Windows,
+            PackageTarget::Web,
+        ] {
+            let error = prepare_package_icon(&mut config, target, Path::new("."))
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains("set a per-platform icon"));
+        }
     }
 
     #[test]
@@ -6365,7 +6656,9 @@ mod tests {
         let entry = dir.join("app.tsx");
         let args = |json: &str| {
             fs::write(dir.join("nsh.json"), json).unwrap();
-            read_config(&entry).unwrap().macos_host_args()
+            read_config(&entry)
+                .unwrap()
+                .macos_host_args(&dir.join(".nsh"))
         };
         let icon = |name: &str| OsString::from(dir.join(name));
         assert!(args("{}").is_empty());
@@ -6773,6 +7066,66 @@ mod tests {
         // The link was cleared, not the file it points to.
         assert_eq!(kept(&outside), ["com.apple.quarantine"]);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires Xcode 26 or later"]
+    fn packages_icon_composer_documents() {
+        let dir = std::env::temp_dir().join(format!("nsh-composer-{}", std::process::id()));
+        let icon = dir.join("Notes.ICON");
+        fs::create_dir_all(&icon).unwrap();
+        fs::write(
+            icon.join("icon.json"),
+            r#"{"fill":{"solid":"srgb:0.2,0.5,0.9,1"},"groups":[],"supported-platforms":{"squares":["iOS","macOS"]}}"#,
+        )
+        .unwrap();
+        let mac = dir.join("Resources");
+        fs::create_dir_all(&mac).unwrap();
+        let keys = compile_assets(Some(&icon), None, &mac, "macosx", MACOS_MINIMUM).unwrap();
+        assert!(icon.join("icon.json").is_file());
+        assert_eq!(keys["CFBundleIconName"].as_string(), Some("Notes"));
+        assert_eq!(keys["CFBundleIconFile"].as_string(), Some("Notes"));
+        assert!(mac.join("Notes.icns").is_file());
+        assert!(mac.join("Assets.car").is_file());
+
+        let mut config = AppConfig {
+            icon: Some(AppIcon::All(icon.clone())),
+            ..Default::default()
+        };
+        let work = dir.join(".nsh");
+        let image = work.join("icon-macos.icns");
+        let args = config.macos_host_args(&work);
+        assert_eq!(args, [OsString::from("--icon"), image.clone().into()]);
+        assert_eq!(&fs::read(&image).unwrap()[..4], b"icns");
+        fs::write(&image, "stale").unwrap();
+        assert_eq!(config.macos_host_args(&work), args);
+        assert_eq!(&fs::read(&image).unwrap()[..4], b"icns");
+        config.icon = Some(AppIcon::All(dir.join("Missing.icon")));
+        assert!(config.macos_host_args(&work).is_empty());
+
+        let lowercase = dir.join("Notes.icon");
+        fs::rename(&icon, &lowercase).unwrap();
+        let ios = dir.join("Notes.app");
+        fs::create_dir_all(&ios).unwrap();
+        let (config, _) =
+            parse_config(r##"{"ios":{"launchScreen":{"background":"#ffffff"}}}"##).unwrap();
+        let launch = config.ios.launch_screen.as_ref().unwrap();
+        let keys = compile_assets(
+            Some(&lowercase),
+            Some(launch),
+            &ios,
+            "iphonesimulator",
+            IOS_MINIMUM,
+        )
+        .unwrap();
+        for key in ["CFBundleIcons", "CFBundleIcons~ipad"] {
+            let icons = keys[key].as_dictionary().unwrap();
+            let primary = icons["CFBundlePrimaryIcon"].as_dictionary().unwrap();
+            assert_eq!(primary["CFBundleIconName"].as_string(), Some("Notes"));
+        }
+        assert!(ios.join("Assets.car").is_file());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// App icons are drawn at 1024 pixels, which `sips` alone cannot

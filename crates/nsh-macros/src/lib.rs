@@ -94,7 +94,7 @@ fn is_heading(line: &str) -> bool {
 /// The TS doc of `lines`: one line, rustdoc links as code spans.
 fn finish_docs(lines: Vec<String>) -> String {
     // Rustdoc links (`[`Button`]`) read as code spans in TypeScript.
-    lines.join(" ").trim().replace("[`", "`").replace("`]", "`")
+    escape_jsdoc(&lines.join(" ").trim().replace("[`", "`").replace("`]", "`"))
 }
 
 /// A variant's doc for TypeScript: its first paragraph (the others are for
@@ -117,7 +117,7 @@ fn ts_doc(attrs: &[Attribute]) -> String {
             lines.push(line);
         }
     }
-    let doc = lines.join(" ").replace("[`", "`").replace("`]", "`");
+    let doc = escape_jsdoc(&lines.join(" ").replace("[`", "`").replace("`]", "`"));
     if !doc.starts_with('`') {
         return doc;
     }
@@ -2258,6 +2258,8 @@ fn ts_prop_key(key: &str) -> String {
     }
 }
 
+/// `doc` for the inside of a `/** .. */` comment: a `*/` in it (a glob such
+/// as `src/**/*.rs`) would end the comment early.
 fn escape_jsdoc(doc: &str) -> String {
     doc.replace("*/", r"*\/")
 }
@@ -2349,7 +2351,7 @@ fn js_object_enum(input: &DeriveInput, data: &syn::DataEnum) -> syn::Result<Toke
             .collect::<Vec<_>>()
             .join(" | ");
         let tag_pat = quote!(#(#all_tags)|*);
-        let v_doc = escape_jsdoc(&docs(&variant.attrs));
+        let v_doc = docs(&variant.attrs);
         let v_doc_prefix = if v_doc.is_empty() {
             String::new()
         } else {
@@ -2528,7 +2530,7 @@ fn js_object_enum(input: &DeriveInput, data: &syn::DataEnum) -> syn::Result<Toke
             .join(" | ")
     );
     let type_name = name.to_string();
-    let doc = escape_jsdoc(&docs(&input.attrs));
+    let doc = docs(&input.attrs);
     let head = if doc.is_empty() {
         format!("export type {type_name} =")
     } else {
@@ -2923,8 +2925,29 @@ fn module_impl(mut item: ItemImpl, options: ModuleOptions) -> syn::Result<TokenS
             continue;
         }
         let ident = &f.sig.ident;
-        let js = camel(&ident.to_string());
         let getter = f.attrs.iter().any(|a| a.path().is_ident("getter"));
+        let setter = f.attrs.iter().any(|a| a.path().is_ident("setter"));
+        if getter && setter {
+            return Err(syn::Error::new(
+                f.sig.span(),
+                "a module function cannot be both `#[getter]` and `#[setter]`",
+            ));
+        }
+        let raw_name = ident.to_string();
+        let prop_name = if setter {
+            match raw_name.strip_prefix("set_") {
+                Some(rest) if !rest.is_empty() => rest,
+                _ => {
+                    return Err(syn::Error::new(
+                        f.sig.span(),
+                        "a module's setter is `set_<name>(value: T)` (the property `<name>`), is not `async` and returns nothing",
+                    ));
+                }
+            }
+        } else {
+            &raw_name
+        };
+        let js = camel(prop_name);
         let what = if flat {
             js.clone()
         } else {
@@ -3011,15 +3034,30 @@ fn module_impl(mut item: ItemImpl, options: ModuleOptions) -> syn::Result<TokenS
                 "a module's getter takes no JS parameters, is not `async` and returns its value",
             ));
         }
+        if setter {
+            let returns_nothing = match &f.sig.output {
+                ReturnType::Default => true,
+                ReturnType::Type(_, ty) => is_unit(ty) || result_ok(ty).is_some_and(is_unit),
+            };
+            if is_async || takes_cx || params.len() != 1 || !returns_nothing {
+                return Err(syn::Error::new(
+                    f.sig.span(),
+                    "a module's setter is `set_<name>(value: T)` (the property `<name>`), is not `async` and returns nothing",
+                ));
+            }
+        }
         let (sync_ret, _, starts) = sync_returns(&f.sig.output);
         let starts = starts && !is_async && !takes_cx;
-        // An `Option` parameter is optional when the ones after it are too.
+        // An `Option` parameter is optional when the ones after it are too
+        // (except a setter's value, which is always passed).
         let mut optional = vec![false; params.len()];
-        for i in (0..params.len()).rev() {
-            if !matches!(last_segment(params[i]), Some((id, _)) if id == "Option") {
-                break;
+        if !setter {
+            for i in (0..params.len()).rev() {
+                if !matches!(last_segment(params[i]), Some((id, _)) if id == "Option") {
+                    break;
+                }
+                optional[i] = true;
             }
-            optional[i] = true;
         }
         let param_specs = params_ts
             .iter()
@@ -3157,6 +3195,7 @@ fn module_impl(mut item: ItemImpl, options: ModuleOptions) -> syn::Result<TokenS
                 },
                 call: #call,
                 getter: #getter,
+                setter: #setter,
                 overloads: if #ui::DECLARATIONS {
                     &[#(#overloads),*]
                 } else {
@@ -3165,12 +3204,15 @@ fn module_impl(mut item: ItemImpl, options: ModuleOptions) -> syn::Result<TokenS
             }
         });
     }
-    // `#[getter]`, `#[args]` and the overloads' attributes are the macro's.
+    // `#[getter]`, `#[setter]`, `#[args]` and the overloads' attributes are the macro's.
     for member in &mut item.items {
         if let ImplItem::Fn(f) = member {
             strip_args(&mut f.sig);
-            f.attrs
-                .retain(|a| !a.path().is_ident("getter") && !a.path().is_ident("overload"));
+            f.attrs.retain(|a| {
+                !a.path().is_ident("getter")
+                    && !a.path().is_ident("setter")
+                    && !a.path().is_ident("overload")
+            });
         }
     }
     Ok(quote! {
@@ -3403,6 +3445,19 @@ mod tests {
         );
     }
 
+    /// Every doc text lands in a `/** .. */` of the declarations: a `*/` in
+    /// it (`src/**/*.rs`) must not end that comment early.
+    #[test]
+    fn a_comment_end_in_a_doc_stays_inside_the_declaration_comment() {
+        let doc = ts(&[" Matches `src/**/*.rs`."]);
+        assert!(!doc.contains("*/"), "{doc}");
+        assert_eq!(doc, r"Matches `src/**\/*.rs`.");
+        let attrs: Vec<syn::Attribute> =
+            vec![syn::parse_quote!(#[doc = " `glob`: matches `src/**/*.rs`."])];
+        let doc = super::ts_doc(&attrs);
+        assert!(!doc.contains("*/"), "{doc}");
+    }
+
     fn js_object_err(code: &str) -> String {
         let input: super::DeriveInput = syn::parse_str(code).expect("valid Rust syntax");
         super::js_object(input)
@@ -3543,10 +3598,13 @@ mod tests {
 /// }
 /// ```
 ///
-/// The platform is `windows`, `macos`, `linux`, `ios` or `android`; the
-/// function and what it makes compile only there (`#[cfg(target_os = "…")]`),
-/// so the crate depends on the platform's crate under the same `cfg` (with
-/// `default-features = false`). A crate has at most one per platform, at
+/// The platform is `windows`, `macos`, `linux`, `ios`, `android` or `tui`
+/// (the terminal, `nsh_platform_tui::Components`); the function and what it
+/// makes compile only there (`#[cfg(target_os = "…")]`; for `tui`, on Linux,
+/// macOS and Windows, where its host runs), so the crate
+/// depends on the platform's crate under the same `cfg` (with
+/// `default-features = false`). `tui`'s compiles beside the desktop's own,
+/// so it takes another name (`fn tui_components`). A crate has at most one per platform, at
 /// its root: a second fails as the entry defined twice, one in a module as
 /// not at the root. A crate without one registers nothing.
 #[proc_macro_attribute]

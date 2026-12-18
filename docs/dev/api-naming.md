@@ -8,6 +8,41 @@ API", "Use precise domain words" and "Callback and event wording" in `gpui-kit/w
 (cited below as *guides*). The table at the end lists the renames decided so far; until they land, the code still has
 the old names.
 
+## The shape comes first
+
+A good name does not save a shape with too many concepts. Before naming anything new, and in every review of a pull
+request that adds public API (TSX or Rust), check these in order (decided by the user, 2026-12-17). The same list
+applies in GPUI Kit.
+
+1. **Can it not be added?** When existing API does it at small cost, show the code instead. When a default can change
+   and nobody reasonably wants the old behavior, change the behavior instead of adding a switch. When something must
+   be added, extend what exists: a field on an existing event, then a new event, a new prop, a new type, a new
+   component, in that order.
+2. **Fewest concepts.** One need introduces at most one new name. A new type, a new prop and several values for one
+   need is over-design: go back to the need. A one-bit behavior never gets a mode enum (`xxxMode`, `xxxBehavior`,
+   `xxxStrategy`); an enum is for three or more values that will grow. "A string union, not a boolean" (*Shapes
+   that can grow*) only keeps a mode from becoming a negated boolean; it never makes a mode the right shape.
+3. **The sibling's vocabulary.** Use the words the component already has: a tree that reports `onAction` has no
+   "activation", and NSH says *press*, not click or tap. Look up how sibling components in NSH (TSX and Rust) and
+   GPUI Kit answer the same question and answer it the same way; consistency beats a local optimum.
+4. **One sentence.** The first sentence of its documentation says completely what it does. Needing "except" or "but
+   when" means the shape is wrong. Calling it takes a line or two whose effect a reader can guess without the docs.
+5. **References.** Name two or three mature projects' equivalents (AppKit / SwiftUI, React component libraries, GPUI
+   Kit, VS Code, ...) and why this shape follows or differs from them; with none, say why. `RichEditor` follows
+   ProseMirror and `Editor` Monaco (`rich-editor.md`, `editor.md`).
+
+The pull request's `## Public API` section answers these for each new item: its new names, the words it reuses, its
+one-sentence description, the sibling components it matches and its references. An issue may accept a use case; the
+shape is still judged here, and "it matches the shape proposed in the issue", passing tests or a green CI do not pass
+it. A shape problem is a blocking finding.
+
+Example: single-press opening in `Tree` was first proposed as `activationMode: TreeActivationMode`
+(`"doublePress" | "singlePress"`): a type, a prop and two values for one bit, a new word, and exceptions for folders,
+keys and double presses. It became `onItemPress({ id, clicks })`, one event that says the same as `DataTable`'s
+`onRowPress({ row, clicks })`: every press on an enabled row, with its click count; the app opens on a single press
+(`clicks < 2`) and keeps `onAction` for the double press. References: AppKit's `NSOutlineView` `action` /
+`doubleAction`, Ant Design's `Tree` `onClick`.
+
 ## Features as well as names
 
 GPUI Kit's components are long proven in its apps, so a component of `nsh-base` takes its features from there too,
@@ -153,12 +188,16 @@ go elsewhere under these rules rather than into them.
   `img`, `video` and `iframe`), any other address is a `url` (`ImageAsset.url`, `WebViewNavigation.url`); never
   `source` or `{ uri }` wrappers. `onFileDrop({ uris })` keeps its name (decided by the user, 2026-10-21). Inline content has its own prop (`html`,
   with `baseUrl`, as `srcdoc`).
-- **Picked folders**: picking a folder is a function of its own, `Picker.pickFolder` (as the web's
-  `showDirectoryPicker` beside `showOpenFilePicker`, and `OpenDialog::folders()` beside `files()`), not an option of
-  `pickFiles`: a mode is never a boolean (`folder: true`), and `multiple` and `filters` mean nothing for one folder.
-  Rust keeps one call, `pick_files(FilePickRequest::folder(limit))`. A file's path in the folder is `relativePath`
-  (`PickedFile`, Rust `relative_path`): the DOM's `File.webkitRelativePath` without the vendor prefix, with the same
-  value (from the folder's own name, `/`-separated; `""` when no folder was picked).
+- **File dialogs**: native local-path dialogs live on `nsh/desktop` as `FileDialog` (Rust `nsh_core::prelude::file_dialog()` /
+  `FileDialog`), modeled on `rfd::AsyncFileDialog` and GTK 4's `GtkFileDialog`: `openFile`, `openFiles`, `openFolder`,
+  `openFolders`, and `saveFile` (Rust `open_file`, `open_files`, `open_folder`, `open_folders`, `save_file`). Splitting
+  single vs multiple and file vs folder vs save keeps every method's options exact (no `filters` on folder dialogs, no
+  `multiple` on save dialogs) and every return type unambiguous (`string | null` for single, `string[]` for multiple;
+  Rust `Option<PathBuf>` / `Vec<PathBuf>`). Each dialog grants `fs/promises` the matching run-scoped access (read for
+  opened files and opened folder subtrees; write and read for the exact saved file path). `Picker` (`nsh`) stays purely
+  cross-platform for `File`-based picks (`pickImages`, `pickFiles`) across all six targets and never reads a folder's
+  contents; Rust's `FilePickRequest` has no folder mode either. `OpenDialog` / `SaveDialog` are only the requests
+  `FileDialog` sends the platform (no builders), so Rust has one dialog vocabulary.
 - **Environment**: a value that can change while the app runs is an accessor (`colorScheme()`, `pixelRatio()`,
   `locale()`), with `set<Value>(value | "system")` when the app may override it (`setColorScheme`, `setFontScale`); a value fixed for the life of the engine is a constant (`platform.os`). Never React Native's
   static objects (`Platform.OS`, `PixelRatio.get()`, `I18nManager.isRTL`).
@@ -272,7 +311,8 @@ release (item 3 of the API review); where code differs from one, the rule wins a
   `DockArea.addPanel(panel, placement?, size?)`, `DataTable.scrollToRow` / `scrollToColumn(…, animated?)`,
   `Editor.revealPosition(position, center)`, a range's start and end such as `DataTable.dump(start?, end?)`;
   decided per method by the user, 2026-10-28, so they are not "fixed" on reading this rule).
-- A mode is a string union, which gains values; never a boolean that later needs a third state.
+- A mode is a string union, which gains values; never a boolean that later needs a third state. This decides how a
+  mode is spelled once one is needed, not whether to add one (*The shape comes first*).
 - A value has one type: `version: string`, never `string | number`.
 - What a function returns is an object, never a tuple (beside `split`'s, Solid's) or a bare value that may need a second field
   (`AlertDialog.show` resolves `{ action }`, an animation `{ finished }`). A yes / no question returns a boolean
@@ -327,6 +367,7 @@ them yet (`compatibility.md`). The frozen RN-shaped modules keep their names. A 
 | `pinchGestureEnabled` | `zoomable` (default `true`) | States | The user's pinch; `zoomTo` still zooms |
 | `showsIndicator` | `scrollbar` (default `true`) | States | The part's name, as `caret` |
 | `scrollIndicatorInsets` | `scrollbarInset` (`Partial<Edges>`) | Geometry | The part's name, as `scrollbar`; `Inset` as `contentInset` |
+| `fadingEdgeLength` | `fadingEdgeLength` (`number \| { start?, end? }`) | Same name | React Native's and Android's name, kept; `start` / `end` are the axis's top / left and bottom / right, as React Native's object form |
 | `onScrollBeginDrag`, `onScrollEndDrag` | `onScrollDragStart`, `onScrollDragEnd` | Begin and end | `onDrag*` stays free for drag and drop |
 | `onMomentumScrollBegin`, `onMomentumScrollEnd` | `onMomentumStart`, `onMomentumEnd` | Begin and end | |
 | List `onEndReached`, `onEndReachedThreshold` | `onLoadMore`, `loadMoreThreshold` | Intent over geometry | `ListDelegate::load_more`, `load_more_threshold`; also in `ListItemsProps` |
@@ -440,6 +481,8 @@ them yet (`compatibility.md`). The frozen RN-shaped modules keep their names. A 
 | **`nsh`: `Notifications`** | | | |
 | `UNUserNotificationCenterDelegate`'s `willPresentNotification:` / `didReceiveNotificationResponse:` for notifications NSH did not show | Rust `nsh_platform_apple::notifications::set_foreign_handler(impl ForeignNotificationHandler)`: `presentation(&ForeignNotification) -> Presentation`, `pressed(&ForeignNotification)`; `ForeignNotification { id, thread_id, user_info }`, `Presentation { banner, list, sound, badge }` | Listening | 2026-11-20: "foreign" for the notifications other code showed, apart from the app's `press`; `pressed` as `Notifications`' `press` event; `id` as `Notification::id`; `thread_id` and `user_info` keep the platform's `threadIdentifier` / `userInfo` (as `nsh_platform_ios`'s `ApplicationEvent` does); `Presentation`'s fields are `UNNotificationPresentationOptions`' cases. One handler, not observers, because the system takes one presentation |
 | An activity's intent with extras, from a notification NSH did not show (`onCreate` / `onNewIntent`) | Rust `nsh::notifications::set_foreign_handler(impl ForeignNotificationHandler)` (`nsh-platform-android`): `pressed(&ForeignNotification)`; `ForeignNotification { extras, action, data }` | Listening | 2026-11-21: the Apple handler's names, so code serving both reads the same; no `presentation` (the SDK that shows the notification decides how it shows). Android does not say which notification opened an activity, so there is no `id` or `thread_id`, and the fields keep `Intent`'s `getExtras` / `getAction` / `getDataString` names, as `user_info` keeps `userInfo` |
+| **`nsh`: `MediaSession`** | | | |
+| W3C's `navigator.mediaSession` (`metadata`, `playbackState`, `setActionHandler("play" \| "pause" \| "stop", handler \| null)`) | TSX `MediaSession` (`nsh`), Rust `media_metadata()`, `set_media_metadata(Option<MediaMetadata>)`, `media_playback_state()`, `set_media_playback_state(MediaSessionPlaybackState)`, `set_media_action_handler(MediaSessionAction, impl Fn())`, `clear_media_action_handler(MediaSessionAction)` (`nsh_core::prelude`) | Where names come from; Shapes that can grow | 2026-12-16 (#6316): TSX matches the DOM's `navigator.mediaSession` verbatim (`#[getter]` + `#[setter]` on `#[module]`), starting with `title`/`artist`/`album` and `play`/`pause`/`stop`, except that unknown `playbackState` or action strings throw `TypeError` instead of being silently ignored as WebIDL enum attributes are; Rust's prelude exposes free functions qualified with `media_`, as `app_url` / `set_app_url` and `set_badge` do |
 | TSX's `host.call(name, args, { timeout })`, `host.post(name, data)`, `host.on(event, listener)` | Rust `host_call(name, args)`, `host_call_with(name, args, HostCallOptions)`, `host_post(name, data)`, `on_host_event(event, listener)`; `HostError` with `code()` | Where names come from | 2026-11-22: a runtime module's members are free functions of the prelude named for what they are (`host_` as `app_url` qualifies `url`); `_with` takes the options as `on_key_with` does; listening is `on_<event>` scoped to the owner, as `on_key` and `on_back_press`. `HostError`'s variants are TS's codes (`Failed` is `ERR_NSH_HOST_ERROR`, `Denied` as `LaunchAtLoginError::Denied`), and `HostCallOptions::timeout` is a `Duration` whose zero waits without limit, as TS's `0` |
 | **`nsh`: `Storage`** | | | |
 | `Storage.getAllKeys()` | `Storage.keys()` | Where names come from | `getItem` / `setItem` / `removeItem` / `clear` are the DOM's `Storage`'s |
@@ -563,6 +606,7 @@ and `Input`'s React Native names follow the rules as well.
 | `onPress` | unchanged | `gpui-base`'s *press* (`DialogChangeReason::TriggerPress`, `close_on_backdrop_press`) over `Button::on_click` | Every view has them: one word for one concept across `nsh` and `nsh/base` (*guides*); touch, pen, mouse and keyboard activation are presses, *click* is a mouse's (*guides* "Use `on_click` only for a genuine click-level contract") |
 | `onPressIn`, `onPressOut` (every view, Button) | `onPressDown`, `onPressUp` | UIKit `.touchDown` / `.touchUp*`; GPUI `on_mouse_down` / `on_mouse_up` | Decided by the user: *down* / *up* are both frameworks' words, *press* any input's; `onPressUp` is the press's end (released, moved away or cancelled). Rust `on_press_down` / `on_press_up` |
 | (new; the DOM's `mouseup`) | `onMouseUp(e: MouseEvent)`; Rust `.on_mouse_up(..)` | the DOM's `mouseup` | The release of a named mouse button (`e.button`: `"left"`, `"right"`, ...), where `onPressUp` is the end of a press gesture from any input and names no button. A canvas whose secondary click opens its menu on release waits for it, so it needs the named button. The event is `MouseEvent`, whose `button` names the released one (`pressedButton` is null at a release); no separate type. |
+| (new; the DOM's `auxclick`) | `onAuxClick(e: AuxClickEvent)`; Rust `.on_aux_click(..)` (`AuxClickEvent`, `AuxClickButton`) | the DOM's `auxclick` | A completed non-primary mouse click within `PRESS_SLOP` (10 pt) when neither press nor release was consumed by an existing action (`onContextMenu`, a native field or link menu, a link's middle click, or back/forward navigation). Dispatched after `onMouseUp`, bubbling inside out from the nearest live view shared by the press and release hit paths to enabled listening ancestors. `MouseButton` stays closed at the five named buttons; `AuxClickEvent` omits `nativeButton` for `"right" \| "middle" \| "back" \| "forward"` and carries `{ button: "other"; nativeButton: number }` (`AuxClickButton::Other(u32)`) for platform extra buttons. |
 | (new; the DOM's `keydown` / `keyup`) | `onKeyDown(e: KeyEvent)`, `onKeyUp(e: KeyEvent)`; Rust `.on_key_down(..)` / `.on_key_up(..)`; `captureKeys` / `.capture_keys(..)` | the DOM's `KeyboardEvent`, GPUI's key events | Desktop and Web notifications return nothing and bubble once through enabled logical ancestors within the native window. `KeyEvent` contains the source's logical `key`, a DOM `code` string (empty when unavailable), modifiers, `repeat`, `defaultPrevented`, `timestamp` (milliseconds on the platform's touch-event clock, as `TouchEvent.timestamp`; the DOM spells it `timeStamp`, NSH's touch events and React Native `timestamp`) and `cancelled` (whether the platform cancelled a key release, such as Android's `FLAG_CANCELED` / `onBackCancelled`, matching `PanEvent.cancelled`). `defaultPrevented` records the mounted capture policy's decision, not a callback veto: UI-thread defaults cannot wait for engine-thread callbacks. Capture shares the existing `nsh/keymap` vocabulary. Input-method text remains the input's own event path. |
 | `selected` styles | `selectedStyle`, `selected:` classes | `ButtonStyles::selected` | |
 | (new) | `hitSlop: number \| Partial<Edges>`; Rust `.hit_slop(..)` | the host prop `hitSlop` (every view's), passed to the button's view | Neither `gpui-base`'s nor `gpui-component`'s `Button` has one: GPUI hit-tests a pointer against the bounds, which a mouse needs. A finger needs more around a small target (an icon button), so it is the host prop's name, type and meaning, with no new concept |
@@ -790,6 +834,7 @@ and `Input`'s React Native names follow the rules as well.
 | (no right-to-left layout in GPUI: Right always expands) | in a right-to-left layout Left and Right trade places: Left expands a collapsed folder, then moves to its first enabled child; Right collapses an expanded folder, else moves to the parent; Up / Down, Home / End keep theirs | WAI-ARIA APG tree view (in right-to-left languages Left and Right trade meanings); `keys.rs` (`directed`) | An addition, as `Tabs`': the rows run from the right there, so the keys follow what the user sees. The direction is the surface's, read as it changes |
 | A press on a row (left button down) selects it and toggles a folder; disabled rows take none | the same, on a press (`onPress`: a tap, a click, a screen reader's activation) | `tree.rs:441-445`, `:470-484` | |
 | (none: `Confirm` only toggles a folder, and the app's row listens to clicks itself) | (new) `onAction({ id })`: Return on a selected leaf (Return still toggles a folder), or a double press (a double click, a double tap: `PressEvent.clicks` 2) on any enabled item, after the press's own events; disabled items and a disabled tree never report it | `tree.rs:378-439`, `:441-445`; WAI-ARIA APG tree view (Enter "performs the default action" of an end node); `DataTable`'s `onRowPress` `clicks` | The selection follows the arrows, so an app opening files in `onSelectedChange` opens one per key press; `gpui-base`'s rows are the app's elements, which hear their own clicks, NSH's rows are the tree's, so the tree reports the default action. Folders keep `gpui-base`'s Return (toggle); a triple press acts once |
+| (none: the app's row hears its own clicks) | (new) `onItemPress({ id, clicks })` (`TreeItemPress`): each press of an enabled row, after the selection and expansion it makes and before a double press's `onAction`; `clicks` is `PressEvent`'s (0 for a screen reader's activation); the keys never report it | `DataTable`'s `onRowPress` `clicks`; AppKit `NSOutlineView` `action` / `doubleAction`; Ant Design `Tree` `onClick` | A sidebar that opens a file on a single press (`#6459`) needs every press, the selected row's too, which `onSelectedChange` does not report. As `DataTable`, the tree reports the press and its clicks and the app decides, instead of a mode prop for when `onAction` fires |
 | `TreeState::focus`, `reveal_item(id, strategy)`, `scroll_to_item(ix, strategy)` | the ref's `focus()` and `revealItem(id)` (`TreeApi`): the items above it expanded (reported), its row scrolled to the nearer edge once it shows | `tree.rs:267-289` | No `ScrollStrategy`: the row comes to the nearer edge only when it is not wholly in view, as `Select` reveals its highlight; no index-based scroll, as ids are the tree's identity |
 | `set_items` (resets the selection) | a new `items` keeps `selected` and `expanded` (the app's ids) | `tree.rs:221-226` | The state is the app's ids, which outlive the items; one that no item has any more selects or expands nothing |
 | `Role::Tree` on the element, `Role::TreeItem` with `aria_label`, `aria_selected`, `aria_expanded` (folders) on each row | the same, with `accessibilityLevel` (depth + 1) and `disabled`; `accessibilityLabel` names the tree; the selected row takes the screen reader's focus as keys move it | `tree.rs:460-469`, `:545-549`; WAI-ARIA `aria-level` | The level is ARIA's tree item property, which NSH carries (`accessibilityLevel`) |
@@ -1007,7 +1052,7 @@ and `Input`'s React Native names follow the rules as well.
 | An empty range as a line boundary (`GutterDecoration` keeps empty ranges) | `placement: "lines" \| "before"` (default `lines`: an empty range covers its line) | `input/editor/decorations.rs` | Not followed: on one decoration an empty range already means its line (`lineClass`, breakpoints); the boundary is asked for, never inferred from the range |
 | `GutterDecoration::with_color`, `with_folded_color` | the mark's `class` / `style`; on a folded row the same look | `input/editor/decorations.rs` | No look of NSH's own; a folded look can come later as optional `foldedClass` / `foldedStyle` |
 | `OverviewRulerDecoration`, `OverviewRulerLane { Left, Center, Right, Full }` | `EditorDecoration.overviewRuler: EditorOverviewRulerMark { lane?, class?, style? }`, `EditorOverviewRulerLane` (`"left"`, `"center"`, `"right"`, `"full"`, default `center`) | `input/editor/decorations.rs`; Monaco `OverviewRulerLane` | As the gutter's. The lanes are shares of the ruler's width |
-| `HighlightStyle` (color, background, weight, style, underline, strikethrough; no font) | `EditorDecoration.fontFamily` (string), `fontSize` (points) | Monaco `IModelDecorationOptions.fontFamily` / `fontSize` | Monaco's names, as GPUI Kit has none; fields rather than classes, as the editor's own `fontFamily` / `fontSize` are props: the editor measures the text in them. A row grows with its largest size in proportion to `lineHeight` instead of taking Monaco's separate `lineHeight` option |
+| `HighlightStyle` (color, background, weight, style, underline, strikethrough; no font) | `EditorDecoration.fontFamily` (string), `fontSize` (points), `fontWeight` (`"normal" \| "bold" \| number \| \`${number}\`` / `FontWeight`) | Monaco `IModelDecorationOptions.fontFamily` / `fontSize` | Monaco's names, as GPUI Kit has none; fields rather than classes, as the editor's own `fontFamily` / `fontSize` are props: the editor measures the text in them (`fontWeight` is added alongside them because bold weights widen proportional glyphs and would otherwise drift carets, selections and clicks). A row grows with its largest size in proportion to `lineHeight` instead of taking Monaco's separate `lineHeight` option |
 | `EditorState::gutter_decorations_width` | `gutterDecorationsWidth` (points, default 3) | `input/editor/mod.rs` | The strip's width lays out the line numbers, so it is a prop |
 | The overview ruler's width (the theme's scroll bar width) | the `overviewRuler` part's width (14 points by default) | `input/base/element.rs` | NSH has no scroll bar theme: the part's classes set it, and the lanes follow |
 | `StatusColors::created` / `modified` / `deleted` (`gpui-component`) | (none) | `component/src/highlighter/registry.rs` | A styled library's colors; the app's `bg-*` |
@@ -1060,6 +1105,29 @@ the user cancels, so it cannot end the transition. React Navigation's `transitio
 `gestureCancel` are a second reference. The events are on the page, with `closing` as their payload names it;
 `onDismiss` keeps meaning the route is gone.
 
+`sharedScope` (`View::shared_scope`, `NavPage::shared_scope`) names the scope of the shared element keys: it keeps
+NSH's `shared*` prefix (`sharedElement`, `sharedBounds`, `sharedTransition`) and takes "scope" from Compose's
+`SharedTransitionScope`. SwiftUI's `namespace` and Framer Motion's `LayoutGroup` have no precedent in NSH, and "group"
+already means radio groups and accessibility groups here. It is a name, not a place in the tree, so a pushed page
+refers to a group on the page below by setting the same scope, as SwiftUI's zoom transition pairs `sourceID` with
+its namespace; the nearest scope wins rather than joining the scopes around it (Framer's `inherit`), so the page
+does not have to repeat the path to the group.
+
+## Shared element resize
+
+`sharedResize` (`View::shared_resize`, `SharedResize`) follows the `shared` prefix of `sharedElement`,
+`sharedBounds` and `sharedTransition`, so the options of a shared move sit together; "resize" is the word of
+Compose's `SharedTransitionScope.ResizeMode`, the closest counterpart. `"layout"` (the default) lays the content out
+at both ends and moves each view in it from one layout to the other. NSH's own vocabulary names it: it is a layout
+animation of the content (`LayoutAnimation`, `animateLayout`), and Framer Motion calls the same effect `layout`.
+Compose's `RemeasureToBounds` is the nearest mode but lays the content out again on every frame, which NSH does not
+do (layout is not per frame), so its name would promise text reflowing mid-move; SwiftUI's
+`matchedGeometryEffect` has no option and always does what `"layout"` does (it resizes the view's frame and lets its
+layout follow), which is why it is the default. `"scale"` is Compose's `ScaleToBounds(ContentScale.FillWidth,
+Center)`, Compose's default scale, and the web's View Transitions, which scale snapshots. `"clip"` has no Compose
+value: the content keeps the layout of its end and the moving frame clips it. Compose's other `ContentScale` and
+`Alignment` choices are left out until an app needs them; the enum is non-exhaustive so they can come as new values.
+
 ## Test drag timing
 
 `nsh/test` uses `DragOptions.hold` for the total rest before movement, matching the existing native agent's
@@ -1111,7 +1179,8 @@ GPUI control API.
 
 `PressOptions.button` is Playwright's `click(selector, { button })` with the DOM's names for the buttons NSH's
 `onMouseUp` already reports: `"primary"` (Playwright's `"left"`; the press a finger makes too), `"middle"`, `"back"`
-and `"forward"`. The secondary button stays `rightClick`'s, which opens a context menu. A non-primary button is a
-mouse button's release (`onMouseUp` with that `button`) and no `onPress`, as the hosts report it; there is no
-separate `mouseDown`/`mouseUp` step because NSH has no `onMouseDown`. Headless only for now (`Driver::press_button`
-rejects on a `--target` host).
+and `"forward"`. The secondary button stays `rightClick`'s, which opens a context menu (and emits `onMouseUp` plus,
+when unconsumed by `onContextMenu`, `onAuxClick`). A non-primary button is a mouse button's release (`onMouseUp` with
+that `button`, followed by `onAuxClick` unless back navigation consumed `"back"`) and no `onPress`, as the hosts report
+it; there is no separate `mouseDown`/`mouseUp` step because NSH has no `onMouseDown`. Headless and `--target windows`
+for now (`TestStep::PressButton` carries it to a real host; `Native::press_button` rejects on other `--target` hosts).

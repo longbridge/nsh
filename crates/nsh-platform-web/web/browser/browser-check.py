@@ -237,9 +237,9 @@ mount(()=>{
   prop(view,'testID','context-menu-area');
   prop(view,'focusable',true);
   prop(view,'style',{width:200,height:200,transform:parent.menuTransform});
-  for(const name of ['onMouseMove','onMouseUp','onContextMenu']){
-    prop(view,name,({position,pagePosition,pointerType})=>{
-      parent.menuEvents[name]={position,pagePosition,pointerType};
+  for(const name of ['onMouseMove','onMouseUp','onContextMenu','onAuxClick']){
+    prop(view,name,e=>{
+      parent.menuEvents[name]={position:e.position,pagePosition:e.pagePosition,pointerType:e.pointerType,button:e.button,hasNative:'nativeButton' in e};
     });
   }
   append(wrapper,view);append(root,wrapper);return root;
@@ -631,10 +631,16 @@ async def check_context_menu_coordinates(page):
         await page.mouse.click(x, y, button="right")
         await page.wait_for_function("names => names.every(name => menuEvents[name])", arg=names)
         events = await page.evaluate("menuEvents")
+        assert "onAuxClick" not in events, (name, events)
         for event in events.values():
             assert event["pagePosition"] == page_position, (name, event)
         assert events["onContextMenu"]["pointerType"] == "mouse", events
-        seen[name] = {key: (event["position"]["x"], event["position"]["y"]) for key, event in events.items()}
+        await page.mouse.click(x, y, button="middle")
+        await page.wait_for_function("menuEvents.onAuxClick")
+        aux = await page.evaluate("menuEvents.onAuxClick")
+        assert aux["pagePosition"] == page_position and aux["button"] == "middle" and not aux["hasNative"], (name, aux)
+        assert (aux["position"]["x"], aux["position"]["y"]) == local, (name, aux, local)
+        seen[name] = {key: (events[key]["position"]["x"], events[key]["position"]["y"]) for key in names}
         expected[name] = dict.fromkeys(names, local)
 
     await target.focus()
@@ -648,6 +654,8 @@ async def check_context_menu_coordinates(page):
             "position": {"x": (anchor_x - box["x"]) / zoom, "y": box["height"] / zoom},
             "pagePosition": {"x": (anchor_x - root["x"]) / zoom, "y": (box["y"] + box["height"] - root["y"]) / zoom},
             "pointerType": None,
+            "button": None,
+            "hasNative": False,
         }, (direction, event)
     assert seen == expected, seen
 

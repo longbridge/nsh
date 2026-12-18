@@ -98,7 +98,6 @@ pub use nsh_js::BYTECODE_VERSION;
 #[cfg(feature = "js-core")]
 #[doc(hidden)]
 pub use nsh_js::with_inline_root;
-
 #[cfg(feature = "js-core")]
 #[doc(hidden)]
 pub use nsh_js::{CoverageSink, CoverageSnapshot};
@@ -1067,6 +1066,12 @@ pub trait MountSink: Send + 'static {
     /// Include logical tree order when the mounted structure changes. Native
     /// `Insert` items alone describe stacking order, which can differ by `zIndex`.
     fn needs_tree_order(&self) -> bool {
+        false
+    }
+
+    /// [`Self::needs_tree_order`] only once a `zIndex` restacks a view: for
+    /// a platform whose native order is the tree's otherwise.
+    fn needs_tree_order_on_restack(&self) -> bool {
         false
     }
 
@@ -3059,6 +3064,19 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
         self.driver.state.core.key_interest(id)
     }
 
+    /// Whether JS committed ops no pump has taken yet: what a host callback
+    /// queued while the platform applied the last batch, after the pump
+    /// that produced it returned. A host that applies batches outside the
+    /// pump (the web's deferred `flush`) checks this after applying, so the
+    /// queued ops go on in the next turn now instead of waiting for the
+    /// next scheduled wake.
+    pub fn has_pending_ops(&self) -> bool {
+        self.driver
+            .script
+            .as_ref()
+            .is_some_and(Script::has_pending_ops)
+    }
+
     /// Handles the input sent since the last call, runs what is due
     /// (timers, tasks) and commits. Returns when to call again at the
     /// latest (sooner if input arrives); `None`: only for input.
@@ -3265,7 +3283,11 @@ impl<M: TextEngine + 'static> Driver<M> {
             core.set_quit_mode(mode);
         }
         core.set_content_culling(config.content_culling);
-        core.set_tree_order_tracking(sink.needs_tree_order());
+        if sink.needs_tree_order() {
+            core.set_tree_order_tracking(true);
+        } else {
+            core.set_tree_order_on_restack(sink.needs_tree_order_on_restack());
+        }
         core.set_projected_state_mounting(sink.needs_projected_states());
         // The runtime's JS-facing modules (`nsh/mobile`'s `TabBar`, `fs`,
         // `process`, `net`, ...) and the UI sets the host serves. Pure Rust
@@ -3334,6 +3356,8 @@ impl<M: TextEngine + 'static> Driver<M> {
         // Every VM reads the core's address where it is (`UrlScheme.url()`).
         #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
         let app_url = core.app_url_cell();
+        #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
+        let media_session = core.media_session_cell();
         core.set_audio(config.audio.clone());
         core.set_window_backend(config.windows.clone());
         core.set_login_item(config.login_item.clone());
@@ -3564,6 +3588,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                         ),
                         extensions,
                         app_url: app_url.clone(),
+                        media_session: media_session.clone(),
                         data_dir: data_dir(&config),
                         // Nowhere on the web, where no file runs.
                         #[cfg(not(target_arch = "wasm32"))]
@@ -3790,6 +3815,24 @@ impl<M: TextEngine + 'static> Driver<M> {
                     self.state.deliver_events(script);
                 }
                 true
+            }
+            Message::Event(id, EventKind::AuxClick, payload, lifetime) => {
+                // Preceding `onMouseUp` (or inner `onAuxClick`) handlers in the
+                // same turn may have removed or disabled the pressed target or
+                // an outer listener. Commit their ops and Rust bindings before
+                // deciding whether this `AuxClick` still dispatches.
+                let script = self.script.as_ref();
+                self.state.deliver_queued_events(script);
+                self.state.dispatch_mouse_moves(script);
+                let batch = self.state.commit(script);
+                if !self.quitting {
+                    self.state.submit_mount(&*self.sink, batch);
+                }
+                handle(
+                    self.script.as_ref(),
+                    &mut self.state,
+                    Message::Event(id, EventKind::AuxClick, payload, lifetime),
+                )
             }
             Message::Advance(by, advance, done) => {
                 // Withdrawn, the move came too late for its sender: moving
@@ -5326,6 +5369,13 @@ impl<M: TextEngine> State<M> {
                 apply += apply_start.elapsed();
             }
             if let Some(batch) = self.core.commit() {
+                if !self.screen.insets.is_empty() {
+                    for item in &batch.items {
+                        if let nsh_core::MountItem::Delete { id } = item {
+                            self.screen.insets.retain(|r| r.0 != *id);
+                        }
+                    }
+                }
                 commits += 1;
                 match &mut merged {
                     Some(m) => extend_frame(&mut m.items, batch.items),
@@ -5501,6 +5551,7 @@ fn ui_environment(env: &Environment, window: Size<Points>) -> nsh_core::element:
         file_requests: env.file_requests,
         notifications: env.notifications,
         audio: env.audio,
+        media_session: env.media_session,
         tab_bar: env.tab_bar,
         cell: env.cell,
         web_input: env.web_input,
@@ -5618,7 +5669,7 @@ fn apply_environment<M: TextEngine>(
     }
     // The app's points: the platform's divided by the UI scale.
     let env = env.at_ui_scale();
-    set_ui_scale(state, env.ui_scale);
+    let scaled = set_ui_scale(state, env.ui_scale);
     state.core.set_font_scale(env.font_scale);
     state.core.set_class_environment(class_environment(&env));
     state.core.set_safe_area(insets(&env));
@@ -5626,6 +5677,9 @@ fn apply_environment<M: TextEngine>(
     state.core.set_environment(ui_environment(&env, window));
     if let Some(script) = script {
         script.set_environment(&env);
+    }
+    if scaled {
+        reapply_insets(script, state, env.ui_scale);
     }
 }
 
@@ -5638,6 +5692,8 @@ struct ScreenLengths {
     viewport: Size<Points>,
     /// The sizes of the other roots ([`EngineControl::set_root_size`]).
     roots: Vec<(NodeId, Size<Points>, EdgeInsets)>,
+    /// The insets screens and modals last reported (`EventKind::Insets`).
+    insets: Vec<(NodeId, EdgeInsets)>,
     /// The area overlays are placed in ([`EngineControl::set_overlay_area`]).
     overlay_area: Option<Option<nsh_core::Bounds<Points>>>,
     /// The other roots' overlay areas and rooms.
@@ -5651,12 +5707,49 @@ type RootOverlay = (
     Option<Size<Points>>,
 );
 
+/// Extracts the edge lengths of an `EventKind::Insets` map payload.
+fn parse_insets(payload: &EventPayload) -> Option<EdgeInsets> {
+    let EventPayload::Map(fields) = payload else {
+        return None;
+    };
+    let edge = |name| {
+        fields
+            .iter()
+            .find(|(k, _)| *k == name)
+            .and_then(|(_, v)| match v {
+                nsh_core::PayloadValue::Number(n) => Some(Points(*n as f32)),
+                _ => None,
+            })
+            .unwrap_or(Points::ZERO)
+    };
+    Some(EdgeInsets {
+        top: edge("top"),
+        right: edge("right"),
+        bottom: edge("bottom"),
+        left: edge("left"),
+    })
+}
+
+/// Re-delivers each screen's and modal's last reported `EventKind::Insets`
+/// converted to the new UI scale `scale`.
+fn reapply_insets<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, scale: f32) {
+    for &(id, raw) in &state.screen.insets {
+        let payload = nsh_core::navigation::insets_payload(raw.map(|e| *e / scale));
+        let _ = state.core.component_event(id, EventKind::Insets, &payload);
+        if let Some(script) = script
+            && state.core.listens(id, EventKind::Insets)
+        {
+            script.dispatch_event(id, EventKind::Insets, &payload);
+        }
+    }
+}
+
 /// Draws the surface at UI scale `scale` ([`Core::set_ui_scale`]): the
 /// core lays out again in a viewport of the app's points, and gets what
-/// the platform reported in them.
-fn set_ui_scale<M: TextEngine>(state: &mut State<M>, scale: f32) {
+/// the platform reported in them. Returns `true` when the scale changed.
+fn set_ui_scale<M: TextEngine>(state: &mut State<M>, scale: f32) -> bool {
     if scale == state.core.ui_scale() {
-        return;
+        return false;
     }
     state.core.set_ui_scale(scale);
     let screen = &state.screen;
@@ -5677,6 +5770,7 @@ fn set_ui_scale<M: TextEngine>(state: &mut State<M>, scale: f32) {
             .core
             .set_root_overlay_room(id, room.map(|r| r / scale));
     }
+    true
 }
 
 /// Converts what the platform reported in its own points in `message` to
@@ -5691,6 +5785,14 @@ fn to_app_points(message: &mut Message, s: f32, screen: &mut ScreenLengths) {
             Some(root) => *root = (*id, *size, *insets),
             None => screen.roots.push((*id, *size, *insets)),
         },
+        Message::Event(id, EventKind::Insets, payload, _) => {
+            if let Some(insets) = parse_insets(payload) {
+                match screen.insets.iter_mut().find(|r| r.0 == *id) {
+                    Some(entry) => entry.1 = insets,
+                    None => screen.insets.push((*id, insets)),
+                }
+            }
+        }
         Message::OverlayArea(area) => screen.overlay_area = Some(*area),
         Message::RootOverlayArea(id, area) => {
             match screen.root_overlays.iter_mut().find(|r| r.0 == *id) {
@@ -5710,6 +5812,11 @@ fn to_app_points(message: &mut Message, s: f32, screen: &mut ScreenLengths) {
         return;
     }
     match message {
+        Message::Event(_, EventKind::Insets, payload, _) => {
+            if let Some(insets) = parse_insets(payload) {
+                *payload = nsh_core::navigation::insets_payload(insets.map(|e| *e / s));
+            }
+        }
         Message::Event(_, _, payload, _) => payload.unscale(s),
         Message::Scroll(_, offset, _) => point(offset),
         Message::KeyScrolled(_, nsh_core::scroll::KeyMove::Points(by)) => *by /= s,
@@ -7900,6 +8007,153 @@ mount(App);
                 "row {i} should be bound on Frame 1"
             );
         }
+    }
+
+    /// Rows of many views (a text and 38 more in 20 pt, about two views a
+    /// point) cap a JS `<List>`'s overscan near 250 pt: the 600 pt
+    /// viewport's rows bind first, and the cells laid out within the first
+    /// turn's budget set the cap the rest of the overscan binds within. So
+    /// about 55 cells are made, not the 90 the 600 pt of overscan of rows of
+    /// a few views needs (rows 0 to 89).
+    #[test]
+    fn initial_mount_js_list_of_costly_rows_caps_its_overscan() {
+        let texts = settle_js_app(
+            "costly-list",
+            r#"
+import { List, mount, Text, View } from "nsh";
+const rows = Array.from({ length: 1000 }, (_, i) => i);
+const marks = Array.from({ length: 38 }, (_, i) => i);
+function App() {
+  return (
+    <View style={{ flex: 1 }}>
+      <List each={rows} estimatedItemSize={20} style={{ flex: 1 }}>
+        {(row) => (
+          <View style={{ height: 20, flexDirection: "row" }}>
+            <Text>{`row ${row()}`}</Text>
+            {marks.map(() => <View style={{ width: 2 }} />)}
+          </View>
+        )}
+      </List>
+    </View>
+  );
+}
+mount(App);
+"#,
+        );
+        let rows = rows_shown(&texts);
+        for i in 0..50 {
+            assert!(rows.contains(&i), "row {i} is bound");
+        }
+        assert!(
+            (50..=65).contains(&rows.len()),
+            "{} cells, rows {:?}..{:?}",
+            rows.len(),
+            rows.iter().min(),
+            rows.iter().max()
+        );
+    }
+
+    /// The same costly rows in a Rust `list(..)`, bound in the core: its
+    /// first window binds the viewport, and the overscan a round of the
+    /// same commit later, within the cap the viewport's rows set. A dense
+    /// list opened at full size makes no cells past the cap, and its
+    /// overscan's views are paced over the display frames that follow, as
+    /// any list's are.
+    #[test]
+    fn initial_mount_rust_list_of_costly_rows_caps_its_overscan() {
+        use nsh_core::prelude::*;
+
+        struct CostlyRows;
+
+        impl Component for CostlyRows {
+            type Props = ();
+            type Event = NoEvent;
+
+            fn view(_: (), _: Scope<NoEvent>) -> impl IntoElement {
+                list(
+                    || 1000usize,
+                    move |at| {
+                        view()
+                            .h(px(20.0))
+                            .flex_row()
+                            .child(text(move || format!("row {}", at.index())))
+                            .children((0..38).map(|_| view().w(px(2.0))))
+                    },
+                )
+                .estimated_item_size(px(20.0))
+                .flex_1()
+            }
+        }
+
+        let mut config =
+            EngineConfig::new(App::Rust(nsh_core::element::Root::new::<CostlyRows>(|| ())));
+        config.viewport = Size::new(Points(400.0), Points(600.0));
+        config.content_culling = true;
+
+        let seen = Arc::new(Seen::default());
+        let mut engine = LocalEngine::start(config, ApproxTextEngine, FrameSink(seen.clone()))
+            .expect("the app starts");
+        let mut texts = FxHashMap::default();
+        let mut pressable = None;
+        receive(&seen, &mut texts, &mut pressable);
+        // Their views take more than a turn's budget: they come over the
+        // display frames the engine asks for.
+        let mut frames = 0;
+        while frame(&mut engine, &seen) {
+            frames += 1;
+            assert!(frames < 200, "still settling after {frames} frames");
+        }
+        receive(&seen, &mut texts, &mut pressable);
+        // The overscan's views are paced: not all in the first frame.
+        assert!(frames > 0, "the overscan's views came in the first frame");
+        let rows = rows_shown(&texts);
+        for i in 0..50 {
+            assert!(rows.contains(&i), "row {i} is bound");
+        }
+        assert!((50..=65).contains(&rows.len()), "{} cells", rows.len());
+    }
+
+    /// Starts the JS app `source` in a 400 by 600 pt viewport and runs the
+    /// display frames it asks for until it settles: the texts it shows.
+    fn settle_js_app(name: &str, source: &str) -> FxHashMap<NodeId, String> {
+        let dir = std::env::temp_dir().join(format!("nsh-engine-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("App.tsx");
+        std::fs::write(&entry, source).unwrap();
+        let bundled = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+            entry,
+            minify: false,
+            split: false,
+            ui_sets: vec![nsh_base::registry().into()],
+            ..Default::default()
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        let bytecode = nsh_js::compile_bytecode(&bundled.unwrap().code, false).unwrap();
+        // SAFETY: compiled just now by this runtime.
+        let mut config = EngineConfig::new(App::Js(unsafe { Bundle::bytecode(bytecode) }));
+        config.viewport = Size::new(Points(400.0), Points(600.0));
+        config.content_culling = true;
+
+        let seen = Arc::new(Seen::default());
+        let mut engine = LocalEngine::start(config, ApproxTextEngine, FrameSink(seen.clone()))
+            .expect("the app starts");
+        let mut texts = FxHashMap::default();
+        let mut pressable = None;
+        let mut frames = 0;
+        while frame(&mut engine, &seen) {
+            frames += 1;
+            assert!(frames < 200, "still settling after {frames} frames");
+        }
+        receive(&seen, &mut texts, &mut pressable);
+        texts
+    }
+
+    /// The rows the cells show (texts `row N`), each cell's last.
+    fn rows_shown(texts: &FxHashMap<NodeId, String>) -> Vec<u32> {
+        texts
+            .values()
+            .filter_map(|t| t.strip_prefix("row ")?.parse().ok())
+            .collect()
     }
 
     #[test]

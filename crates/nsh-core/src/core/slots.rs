@@ -98,6 +98,7 @@ pub(super) fn split(attrs: &Attrs) -> (Attrs, Attrs) {
                 description: r.description.clone(),
                 value: r.value.clone(),
                 element_ref: r.element_ref.clone(),
+                component_ref: r.component_ref.clone(),
                 bound: r.bound.clone(),
                 projected_states: r.projected_states,
                 projected_data: r.projected_data.clone(),
@@ -156,6 +157,7 @@ pub(super) fn merged(js: &Attrs, own: &Attrs) -> Attrs {
             description: or.description.clone().or_else(|| jr.description.clone()),
             value: or.value.clone().or_else(|| jr.value.clone()),
             element_ref: or.element_ref.clone(),
+            component_ref: or.component_ref.clone(),
             bound: or.bound.clone(),
             projected_states: or.projected_states | jr.projected_states,
             projected_data: data,
@@ -317,12 +319,15 @@ impl<M: TextEngine> Core<M> {
         let (mut old_rest, old_side) = split(old);
         let before = merged(&old_side, &target.own);
         let after = merged(&side, &target.own);
-        // Its own ref goes with the rest: the combination carries the
+        // Its own refs go with the rest: the combination carries the
         // component's.
         side.set_element_ref(None);
+        side.set_component_ref(None);
         target.js = side;
         rest.set_element_ref(new.element_ref().cloned());
+        rest.set_component_ref(new.component_ref().cloned());
         old_rest.set_element_ref(old.element_ref().cloned());
+        old_rest.set_component_ref(old.component_ref().cloned());
         self.apply_attrs_over(id, &rest, &old_rest, app);
         self.apply_attrs(id, &after, &before);
         true

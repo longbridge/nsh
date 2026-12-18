@@ -817,7 +817,9 @@ pub(crate) fn set_foreground(hwnd: HWND) {
         return;
     }
     if let Some(surface) = surface_of(hwnd) {
+        let _root = app_window_root(hwnd).and_then(|id| crate::app_window::enter(&surface, id));
         crate::text_input::window_focus(&surface, true);
+        crate::keyboard::window_activated(&surface, false);
     }
     for h in old.into_iter().chain([hwnd]) {
         let Some(surface) = surface_of(h) else {
@@ -840,17 +842,19 @@ pub(crate) fn set_foreground(hwnd: HWND) {
 }
 
 /// Window `hwnd` hides or goes: in a background app, when it was the
-/// window that would have the keyboard, the main window `main` becomes it
-/// while it shows, as the system gives the keyboard to the next window.
-fn lost_key(hwnd: HWND, main: HWND) {
+/// window that would have the keyboard, another visible focusable window
+/// of `surface` becomes it (falling back to the main window while it
+/// shows), as the system gives the keyboard to the next window.
+fn lost_key(surface: &Rc<Surface>, hwnd: HWND) {
     if !in_background() || BACKGROUND_KEY.get() != Some(hwnd) {
         return;
     }
     BACKGROUND_KEY.set(None);
-    // SAFETY: plain queries; a handle that is no window answers false.
-    if main != hwnd && unsafe { IsWindow(Some(main)).as_bool() && IsWindowVisible(main).as_bool() }
-    {
-        set_foreground(main);
+    if let Some(next) = crate::app_window::activation_target_except(surface, surface.hwnd(), hwnd) {
+        set_foreground(next);
+    } else {
+        let window = app_window_root(hwnd).unwrap_or(ROOT_ID);
+        crate::text_input::window_focus_for(surface, window, false);
     }
 }
 
@@ -1103,8 +1107,9 @@ unsafe extern "system" fn dispatch_proc(
 /// Keeps the window out of DWM's composition (cloaked) while its first
 /// background is prepared. A window shown without this is composited and
 /// animated with its default light client surface before the app paints.
+/// A headless app's windows stay so ([`crate::headless`]).
 pub(crate) fn set_cloaked(hwnd: HWND, cloaked: bool) {
-    let value: i32 = cloaked.into();
+    let value: i32 = (cloaked || crate::headless::is_enabled()).into();
     // SAFETY: a BOOL-sized attribute value.
     let _ = unsafe {
         DwmSetWindowAttribute(
@@ -1383,7 +1388,7 @@ unsafe extern "system" fn window_proc(
         && (msg == WM_DESTROY || (msg == WM_SHOWWINDOW && wparam.0 == 0))
         && let Some(surface) = &surface
     {
-        lost_key(hwnd, surface.hwnd());
+        lost_key(surface, hwnd);
     }
     if let Some(surface) = surface {
         let result = handle(&surface, &data, hwnd, msg, wparam, lparam);
@@ -1801,6 +1806,26 @@ fn handle(
             surface.retry_timer_fired();
             return Some(LRESULT(0));
         }
+        WM_PARENTNOTIFY
+            if !surface.testing()
+                && matches!(
+                    wparam.0 as u32 & 0xffff,
+                    WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+                ) =>
+        {
+            // Windows notifies each ancestor in its own client pixels.
+            // Leave the original click to the child.
+            let at = POINT {
+                x: lo(lparam.0),
+                y: hi(lparam.0),
+            };
+            if let Some(id) = crate::native::component_at(surface, hwnd, at)
+                && !agent_holds(wparam.0 as u32 & 0xffff)
+            {
+                let (x, y) = point(lparam);
+                crate::input::press_on_native(surface, id, x, y);
+            }
+        }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_LBUTTONDBLCLK
         | WM_RBUTTONDBLCLK | WM_MBUTTONDBLCLK | WM_XBUTTONDBLCLK => {
             if from_touch() {
@@ -1816,8 +1841,14 @@ fn handle(
             let (x, y) = point(lparam);
             // The window takes the keyboard when clicked (an embedded
             // child window does not get it by itself), unless a web view
-            // is clicked: it takes the keyboard itself.
-            if !crate::input::raw_at(surface, x, y) {
+            // is clicked (it takes the keyboard itself) or the window is
+            // not focusable: `SetFocus` would activate it, which its
+            // `WM_MOUSEACTIVATE` answer refused, and take the keyboard
+            // from the window that has it, as a submenu would from its
+            // menu.
+            if !crate::input::raw_at(surface, x, y)
+                && shell(hwnd).is_none_or(|s| s.attrs().focusable)
+            {
                 // SAFETY: plain call.
                 let _ = unsafe { SetFocus(Some(hwnd)) };
             }
@@ -1938,7 +1969,13 @@ fn handle(
         | WM_IME_REQUEST => {
             return crate::text_input::ime(surface, hwnd, msg, wparam, lparam);
         }
-        WM_SETFOCUS => crate::text_input::window_focus(surface, true),
+        WM_SETFOCUS => {
+            crate::text_input::window_focus(surface, true);
+            let prev = HWND(wparam.0 as *mut _);
+            // SAFETY: plain query on windows of this thread.
+            let from_child = !prev.is_invalid() && unsafe { IsChild(hwnd, prev).as_bool() };
+            crate::keyboard::window_activated(surface, from_child);
+        }
         WM_KILLFOCUS => crate::text_input::window_focus(surface, false),
         WM_GETOBJECT => return crate::access::get_object(surface, ROOT_ID, hwnd, wparam, lparam),
         // `WM_TIMECHANGE`: the time zone changed (`localeSettings()`).
@@ -2115,6 +2152,7 @@ fn window_api(
             if !active {
                 // The press on a drag region it held will see no release.
                 crate::chrome::press_lost(surface, hwnd);
+                crate::input::window_deactivated(surface, data.window.unwrap_or(ROOT_ID));
             }
             match data.window {
                 Some(id) => {
@@ -2262,6 +2300,32 @@ fn touch_or_pen(
     );
     if matches!(kind, PointerKind::Up | PointerKind::Cancel) {
         crate::input::set_pen_sample(id + 2, None);
+    }
+    // Handled pointer messages never reach `DefWindowProc`, so a pen gets
+    // no `WM_SETCURSOR`: the resize arrow it showed over the frame would
+    // stay (#6362). Set the cursor of the view under the pen, as
+    // `WM_SETCURSOR` does for the mouse, only over the client area (a
+    // custom title bar's caption keeps the system's cursor).
+    if info.pointerType.0 == 3 && kind != PointerKind::Cancel {
+        let screen = info.ptPixelLocation;
+        // SAFETY: the window's own hit test, with plain values.
+        let hit = unsafe {
+            SendMessageW(
+                hwnd,
+                WM_NCHITTEST,
+                None,
+                Some(LPARAM(
+                    ((screen.y as u16 as isize) << 16) | screen.x as u16 as isize,
+                )),
+            )
+        };
+        if hit.0 as u32 == HTCLIENT {
+            set_cursor(crate::input::cursor(
+                surface,
+                p.x as f32 / scale,
+                p.y as f32 / scale,
+            ));
+        }
     }
     Some(LRESULT(0))
 }

@@ -362,6 +362,8 @@ pub enum Key {
     PageDown,
     /// A function key, F1 to F24.
     F(u8),
+    /// Print Screen (Windows `VK_SNAPSHOT`, X11 `Print`)..
+    PrintScreen,
 }
 
 impl Key {
@@ -392,6 +394,7 @@ impl Key {
             Key::PageUp => "PgUp".into(),
             Key::PageDown => "PgDn".into(),
             Key::F(n) => format!("F{n}"),
+            Key::PrintScreen => "PrtSc".into(),
         }
     }
 }
@@ -474,17 +477,21 @@ impl Shortcut {
         if os != Os::MacOs {
             return self.label();
         }
-        self.keystroke().label(os, true)
+        // Print Screen is no key of `nsh/keymap`.
+        match self.keystroke() {
+            Some(keystroke) => keystroke.label(os, true),
+            None => self.label(),
+        }
     }
 
     /// Whether a focused text field uses this shortcut itself, as it uses
     /// the same keystroke of `nsh/keymap` ([`Keystroke::edits_text`]).
     pub fn edits_text(&self) -> bool {
-        self.keystroke().edits_text()
+        self.keystroke().is_some_and(|k| k.edits_text())
     }
 
     /// The same keystroke as `nsh/keymap` reads it.
-    fn keystroke(&self) -> Keystroke {
+    fn keystroke(&self) -> Option<Keystroke> {
         let key = match self.key {
             Key::Char(c) => keymap::Key::Char(c),
             Key::Space => keymap::Key::Char(' '),
@@ -503,6 +510,7 @@ impl Shortcut {
             Key::PageUp => keymap::Key::PageUp,
             Key::PageDown => keymap::Key::PageDown,
             Key::F(n) => keymap::Key::F(n),
+            Key::PrintScreen => return None,
         };
         let modifiers = Modifiers {
             ctrl: self.ctrl,
@@ -511,7 +519,7 @@ impl Shortcut {
             cmd: self.meta,
             alt_graph: false,
         };
-        Keystroke { modifiers, key }
+        Some(Keystroke { modifiers, key })
     }
 }
 
@@ -580,6 +588,9 @@ const NAMED: &[(&str, Key)] = &[
     ("end", Key::End),
     ("pageup", Key::PageUp),
     ("pagedown", Key::PageDown),
+    ("printscreen", Key::PrintScreen),
+    ("print", Key::PrintScreen),
+    ("prtsc", Key::PrintScreen),
     // The plus key is the one typing `=`, as on the US layout.
     ("plus", Key::Char('=')),
     ("minus", Key::Char('-')),
@@ -1076,7 +1087,12 @@ impl MenuItem {
                     if !out.is_empty() && !matches!(out.last(), Some(MenuItem::Separator)) {
                         out.push(MenuItem::Separator);
                     }
-                    let expanded = Self::with_inline_expanded(items);
+                    // A separator leading the section would double the one
+                    // pushed above, or lead the menu.
+                    let expanded: Vec<MenuItem> = Self::with_inline_expanded(items)
+                        .into_iter()
+                        .skip_while(|item| matches!(item, MenuItem::Separator))
+                        .collect();
                     if *enabled {
                         out.extend(expanded);
                     } else {
@@ -2028,6 +2044,15 @@ mod tests {
             Shortcut::parse("ctrl+=", false)
         );
         assert_eq!(Key::parse("PageUp"), Some(Key::PageUp));
+        // Print Screen is a key of a shortcut.
+        for name in ["print", "PrintScreen", "prtsc"] {
+            assert_eq!(Key::parse(name), Some(Key::PrintScreen), "{name}");
+        }
+        let print = Shortcut::parse("ctrl+shift+print", false).unwrap();
+        assert_eq!(print.label(), "Ctrl+Shift+PrtSc");
+        // `nsh/keymap` has no such key: the label stays the plain one.
+        assert_eq!(print.label_for(Os::MacOs), print.label());
+        assert!(!print.edits_text());
         // The plus key is the `=` key.
         assert_eq!(
             Shortcut::parse("ctrl+plus", false),
@@ -2266,6 +2291,49 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["A", "—", "B", "—", "C"]
         );
+    }
+
+    #[test]
+    fn an_inline_section_with_leading_separators_does_not_double_them() {
+        let action = |label: &str| {
+            MenuItem::Action(MenuAction {
+                id: 1,
+                label: label.into(),
+                shortcut: None,
+                enabled: true,
+                checked: None,
+                role: None,
+                when: When::Always,
+                icon: None,
+                symbol: None,
+                destructive: false,
+                subtitle: None,
+            })
+        };
+        let section = |items: Vec<MenuItem>| MenuItem::Submenu {
+            label: "Group".into(),
+            enabled: true,
+            items,
+            icon: None,
+            symbol: None,
+            inline: true,
+        };
+        let outline = |items: &[MenuItem]| {
+            MenuItem::with_inline_expanded(items)
+                .iter()
+                .map(|i| match i {
+                    MenuItem::Separator => "—",
+                    MenuItem::Action(a) => a.label.as_str(),
+                    _ => "?",
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let body = || vec![MenuItem::Separator, action("B")];
+        // After an item: one separator, not two.
+        assert_eq!(outline(&[action("A"), section(body())]), "A,—,B");
+        // First in the menu: no separator leads it.
+        assert_eq!(outline(&[section(body()), action("C")]), "B,—,C");
     }
 
     #[test]

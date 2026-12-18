@@ -1,8 +1,8 @@
 ---
 title: Native Components
 description: Use views of the host app (maps, players, any UIView or Android View) inside an NSH app, with props, events, commands and sizing.
-order: 18
-group: platforms
+order: 30
+group: rust
 ---
 
 # Native Components
@@ -20,7 +20,7 @@ there is no layering problem, it clips, scrolls and receives touches like a `<Vi
 > Native components are registered by the app that embeds NSH ([iOS](./ios.md), [Android](./android.md),
 > [macOS](./macos.md#embedding-in-a-mac-app), [Linux](./linux.md#embedding-in-a-gtk-app),
 > [Windows](./windows.md#embedding-in-a-win32-app), and web pages:
-> [Registering on the web](#registering-on-the-web-javascript)), or on Windows, macOS, Linux, iOS and Android by the app's own Rust crate,
+> [Registering on the web](#registering-on-the-web-javascript)), or on Windows, macOS, Linux, iOS, Android and in the terminal by the app's own Rust crate,
 > whose components the development host and the packaged app (`nsh package`) register
 > ([Registering from the app's crate](#registering-from-the-apps-crate)). A name nothing registered renders an empty
 > view (the name is logged once as unknown).
@@ -823,6 +823,23 @@ nsh-platform-android = { version = "0.6", default-features = false }
 
 The host registers the crate's components when it makes each view, before the code holding the view registers its
 own: a name registered on the view after that (`AppView::register_component`) replaces the crate's.
+
+In the [terminal](./tui.md) (`nsh run --target tui`, `nsh test --target tui`, `nsh package --target tui`) the platform
+is `tui` and the components are those of `nsh_platform_tui`: a `NativeComponent` draws a ratatui widget into the Cells
+of its area. The terminal runs on Linux, macOS and Windows, so this function compiles on all three, beside the
+desktop's own: give it a name of its own, and depend on `nsh-platform-tui` there:
+
+```rust
+#[native_components(tui)]
+fn tui_components(components: &nsh_platform_tui::Components) {
+    components.register("embed.badge", Box::new(|| Box::new(TerminalBadge::default())));
+}
+```
+
+```toml
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
+nsh-platform-tui = { version = "0.6", default-features = false }
+```
 
 ## Rules and limits
 

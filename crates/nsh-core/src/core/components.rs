@@ -54,7 +54,7 @@ struct ByName {
     caller: crate::element::Owner,
 }
 
-thread_local! {
+crate::pooled_thread_local! {
     /// What asks the platform for the part that registers a component
     /// made by name ([`set_part_requester`]).
     static PART_REQUESTER: std::cell::Cell<Option<fn(&str)>> = const { std::cell::Cell::new(None) };
@@ -965,8 +965,7 @@ impl Expanded {
                 .attrs
                 .rare
                 .as_ref()
-                .and_then(|r| r.element_ref.as_ref())
-                .is_none()
+                .is_none_or(|r| r.element_ref.is_none() && r.component_ref.is_none())
     }
 }
 
@@ -1210,6 +1209,32 @@ struct Notifications {
     presses: std::collections::VecDeque<String>,
     /// The listener waiting for a press.
     next_press: Option<AnswerSlot<String>>,
+}
+
+/// One registered [`crate::media_session::MediaSessionAction`] handler and its generation id.
+type MediaActionSlot = (u64, Rc<dyn Fn()>);
+
+/// The app's system media session ([`crate::media_session`]).
+#[derive(Default)]
+struct MediaSessionState {
+    /// Shared snapshot read synchronously by JS and Rust.
+    cell: crate::media_session::MediaSessionCell,
+    /// Registered handlers for `Play`, `Pause` and `Stop`.
+    handlers: [Option<MediaActionSlot>; 3],
+    /// What was last sent to the platform backend.
+    sent_metadata: Option<crate::media_session::MediaMetadata>,
+    sent_state: crate::media_session::MediaSessionPlaybackState,
+    sent_actions: crate::media_session::MediaSessionActions,
+}
+
+impl MediaSessionState {
+    fn actions(&self) -> crate::media_session::MediaSessionActions {
+        crate::media_session::MediaSessionActions::new(
+            self.handlers[0].is_some(),
+            self.handlers[1].is_some(),
+            self.handlers[2].is_some(),
+        )
+    }
 }
 
 /// The links that open the app ([`crate::url_scheme`]).
@@ -1557,6 +1582,8 @@ pub(super) struct Components {
     audio: FxHashMap<u32, crate::audio::AudioSink>,
     /// What notifications wait for ([`crate::notifications`]).
     notifications: Notifications,
+    /// System media controls ([`crate::media_session`]).
+    media_session: MediaSessionState,
     /// The links that open the app ([`crate::url_scheme`]).
     url_schemes: UrlScheme,
     second_instances: SecondInstances,
@@ -1799,6 +1826,7 @@ impl Default for Components {
             next_pick: 1,
             audio: FxHashMap::default(),
             notifications: Notifications::default(),
+            media_session: MediaSessionState::default(),
             url_schemes: UrlScheme::default(),
             second_instances: SecondInstances::default(),
             open_files: OpenFiles::default(),
@@ -1867,6 +1895,9 @@ impl Components {
         components
             .runtime
             .set_app_url(components.url_schemes.address.clone());
+        components
+            .runtime
+            .set_media_session(components.media_session.cell.clone());
         components.runtime.set_environment(components.environment);
         components.runtime.set_tokens(components.tokens.clone());
         components
@@ -2431,9 +2462,15 @@ impl<M: TextEngine> Core<M> {
         let ratio = self.components.environment.pixel_ratio;
         let window = self.components.environment.window;
         let cues_changed = self.components.environment.keyboard_cues != environment.keyboard_cues;
+        let media_session_was = self.components.environment.media_session;
         self.components.environment = environment;
         if cues_changed {
             self.keyboard_cues_changed();
+        }
+        if !media_session_was && environment.media_session {
+            self.sync_media_session();
+        } else if media_session_was && !environment.media_session {
+            self.clear_sent_media_session();
         }
         // Width and orientation variants follow the window `windowSize()`
         // reports (`Core::class_window`).
@@ -4563,6 +4600,7 @@ impl<M: TextEngine> Core<M> {
     /// its root takes them.
     pub(super) fn set_given(&mut self, host: NodeId, mut attrs: Attrs) {
         attrs.set_element_ref(None);
+        attrs.set_component_ref(None);
         let given = (attrs != Attrs::default()).then(|| Box::new(attrs));
         let Some(inst) = self.components.instances.get_mut(&host) else {
             return;
@@ -4702,13 +4740,18 @@ impl<M: TextEngine> Core<M> {
             let empty = crate::element::builder::RareAttrs::default();
             let nr = new.rare.as_deref().unwrap_or(&empty);
             let or = old.rare.as_deref().unwrap_or(&empty);
-            if or.element_ref != nr.element_ref
-                && let Some(r) = &or.element_ref
-            {
-                r.detach(node);
-            }
-            if let Some(r) = &nr.element_ref {
-                r.attach(node);
+            for (old, new) in [
+                (&or.element_ref, &nr.element_ref),
+                (&or.component_ref, &nr.component_ref),
+            ] {
+                if old != new
+                    && let Some(r) = old
+                {
+                    r.detach(node);
+                }
+                if let Some(r) = new {
+                    r.attach(node);
+                }
             }
             if nr.render != or.render {
                 self.update_render(node, or.render.as_ref(), nr.render.as_ref());
@@ -6648,15 +6691,22 @@ impl<M: TextEngine> Core<M> {
             }
             // Made again, it hears this run's listeners only.
             self.set_event_handlers(inst, id, c.on_event, kept);
-            // Its `ComponentRef`.
+            // Its refs: an `ElementRef` and its `ComponentRef`, both naming
+            // its node.
             let element_ref = el.attrs.take_element_ref();
-            if old_attrs.element_ref() != element_ref.as_ref()
-                && let Some(r) = old_attrs.element_ref()
-            {
-                r.detach(id);
-            }
-            if let Some(r) = &element_ref {
-                r.attach(id);
+            let component_ref = el.attrs.take_component_ref();
+            for (old, new) in [
+                (old_attrs.element_ref(), element_ref.as_ref()),
+                (old_attrs.component_ref(), component_ref.as_ref()),
+            ] {
+                if old != new
+                    && let Some(r) = old
+                {
+                    r.detach(id);
+                }
+                if let Some(r) = new {
+                    r.attach(id);
+                }
             }
             // The tooltip it gives the root: an element of this view, which
             // the root's node shows as it shows JS's.
@@ -6726,6 +6776,7 @@ impl<M: TextEngine> Core<M> {
             children.extend(tooltip);
             let mut kept_attrs = Attrs::default();
             kept_attrs.set_element_ref(element_ref);
+            kept_attrs.set_component_ref(component_ref);
             return Expanded {
                 id,
                 tag: el.tag,
@@ -7460,8 +7511,13 @@ impl<M: TextEngine> Core<M> {
                 }
             }
         }
-        if let Some(r) = e.attrs.rare.as_ref().and_then(|r| r.element_ref.as_ref()) {
-            r.detach(e.id);
+        if let Some(rare) = e.attrs.rare.as_ref() {
+            for r in [&rare.element_ref, &rare.component_ref]
+                .into_iter()
+                .flatten()
+            {
+                r.detach(e.id);
+            }
         }
         for c in e.children {
             self.release_expanded(c);
@@ -7547,13 +7603,13 @@ impl<M: TextEngine> Core<M> {
                 self.release_expanded(root);
             } else {
                 let node = self.native_id(host);
-                if let Some(r) = root
-                    .attrs
-                    .rare
-                    .as_ref()
-                    .and_then(|r| r.element_ref.as_ref())
-                {
-                    r.detach(node);
+                if let Some(rare) = root.attrs.rare.as_ref() {
+                    for r in [&rare.element_ref, &rare.component_ref]
+                        .into_iter()
+                        .flatten()
+                    {
+                        r.detach(node);
+                    }
                 }
                 if root.part == Part::VirtualList {
                     self.release_virtual_list(node);
@@ -7597,7 +7653,12 @@ impl<M: TextEngine> Core<M> {
             .then(|| self.geometries.remove(&id))
             .flatten()
             .map(crate::text::GeometryScope::enter);
-        let handled = self.dispatch_event(id, kind, payload);
+        // One batch per event: effects run once after the handler, with
+        // every write it made (reads inside still see each write; a
+        // component API the handler uses runs them first, `reactive::flush`).
+        let handled = crate::reactive::handler_batch(crate::element::reactive::Rust, || {
+            self.dispatch_event(id, kind, payload)
+        });
         self.flush_component_emits();
         handled
     }
@@ -7876,6 +7937,11 @@ impl<M: TextEngine> Core<M> {
         self.span_state(id, kind);
         // A cancelled press's release reaches no one, JS included.
         if self.drop_cancelled_press(id, kind, payload) {
+            return true;
+        }
+        // An aux click whose press target was removed during `onMouseUp` (or
+        // whose listener was unmounted/disabled meanwhile) reaches no one.
+        if self.drop_cancelled_aux_click(id, kind, payload) {
             return true;
         }
         // Touches come on the root with the listening nodes around each
@@ -8266,6 +8332,114 @@ impl<M: TextEngine> Core<M> {
     #[doc(hidden)]
     pub fn app_url_cell(&self) -> crate::url_scheme::AppUrlCell {
         self.components.url_schemes.address.clone()
+    }
+
+    /// The engine's media session snapshot, shared with every VM's `System`.
+    #[doc(hidden)]
+    pub fn media_session_cell(&self) -> crate::media_session::MediaSessionCell {
+        self.components.media_session.cell.clone()
+    }
+
+    /// Applies a `MediaSession` update: kept in [`MediaSessionState`], and
+    /// forwarded to the platform where [`Environment::media_session`] holds.
+    fn media_session_action(&mut self, request: crate::element::MediaSessionRequest) {
+        use crate::element::MediaSessionRequest;
+        if !self.access.allows_media_session() {
+            return;
+        }
+        let state = &mut self.components.media_session;
+        match request {
+            MediaSessionRequest::SetMetadata(metadata) => {
+                state.cell.set_metadata(metadata);
+            }
+            MediaSessionRequest::SetPlaybackState(playback) => {
+                state.cell.set_playback_state(playback);
+            }
+            MediaSessionRequest::SetAction {
+                action,
+                id,
+                handler,
+            } => {
+                state.handlers[action.index()] = handler.map(|h| (id, h));
+            }
+            MediaSessionRequest::ClearActionIf { action, id } => {
+                if state.handlers[action.index()]
+                    .as_ref()
+                    .is_some_and(|(cur, _)| *cur == id)
+                {
+                    state.handlers[action.index()] = None;
+                }
+            }
+        }
+        self.sync_media_session();
+    }
+
+    /// Sends any unsent media session state to the platform when
+    /// [`Environment::media_session`] holds and the capability is granted.
+    fn sync_media_session(&mut self) {
+        use crate::media_session::MediaSessionCommand;
+        if !self.access.allows_media_session() || !self.components.environment.media_session {
+            return;
+        }
+        let mut commands = Vec::new();
+        {
+            let state = &mut self.components.media_session;
+            let metadata = state.cell.metadata();
+            if metadata != state.sent_metadata {
+                state.sent_metadata = metadata.clone();
+                commands.push(MediaSessionCommand::SetMetadata(metadata));
+            }
+            let playback = state.cell.playback_state();
+            if playback != state.sent_state {
+                state.sent_state = playback;
+                commands.push(MediaSessionCommand::SetPlaybackState(playback));
+            }
+            let actions = state.actions();
+            if actions != state.sent_actions {
+                state.sent_actions = actions;
+                commands.push(MediaSessionCommand::SetActions(actions));
+            }
+        }
+        for command in commands {
+            let _ = self.apply_op(Op::Command {
+                id: crate::ROOT_ID,
+                command: Command::MediaSession(command),
+            });
+        }
+    }
+
+    /// Releases anything sent to the platform's media session when
+    /// [`Environment::media_session`] turns off, keeping the app's held state
+    /// so turning it back on later flushes it again.
+    fn clear_sent_media_session(&mut self) {
+        use crate::media_session::{
+            MediaSessionActions, MediaSessionCommand, MediaSessionPlaybackState,
+        };
+        let mut commands = Vec::new();
+        {
+            let state = &mut self.components.media_session;
+            if state.sent_actions != MediaSessionActions::default() {
+                state.sent_actions = MediaSessionActions::default();
+                commands.push(MediaSessionCommand::SetActions(
+                    MediaSessionActions::default(),
+                ));
+            }
+            if state.sent_state != MediaSessionPlaybackState::None {
+                state.sent_state = MediaSessionPlaybackState::None;
+                commands.push(MediaSessionCommand::SetPlaybackState(
+                    MediaSessionPlaybackState::None,
+                ));
+            }
+            if state.sent_metadata.take().is_some() {
+                commands.push(MediaSessionCommand::SetMetadata(None));
+            }
+        }
+        for command in commands {
+            let _ = self.apply_op(Op::Command {
+                id: crate::ROOT_ID,
+                command: Command::MediaSession(command),
+            });
+        }
     }
 
     /// Hands `url`, a link the system gave the app, to the listener, or
@@ -8695,17 +8869,6 @@ impl<M: TextEngine> Core<M> {
                     );
                     return;
                 }
-                // iOS's and Android's pickers give no folder's files (TS:
-                // `pickFolder` rejects there first); Rust's picks answer a
-                // pick that cannot be made as a cancel.
-                let os = self.components.environment.os;
-                if request.folder
-                    && matches!(os, crate::platform::Os::Ios | crate::platform::Os::Android)
-                {
-                    log::warn!("a folder cannot be picked on {}", os.name());
-                    answer.borrow_mut().deliver(Vec::new());
-                    return;
-                }
                 let id = self.components.next_pick;
                 self.components.next_pick += 1;
                 self.components
@@ -8829,6 +8992,7 @@ impl<M: TextEngine> Core<M> {
             }
             Action::Audio(action) => self.audio_action(action),
             Action::Notification(action) => self.notification_action(action),
+            Action::MediaSession(request) => self.media_session_action(request),
             Action::LoginItem(enabled, answer) => self.login_item_action(enabled, answer),
             Action::SnapToWindowMargin(margin) => self.set_snap_to_window_margin(margin),
             Action::ChooseMenuItem(item) => {
@@ -9828,6 +9992,29 @@ impl<M: TextEngine> Core<M> {
                 self.notification_event(payload);
                 true
             }
+            EventKind::MediaSession if id == crate::ROOT_ID => {
+                let Some(action) = crate::media_session::MediaSessionAction::from_payload(payload)
+                else {
+                    return false;
+                };
+                if !self.access.allows_media_session() {
+                    return true;
+                }
+                let handler = self.components.media_session.handlers[action.index()]
+                    .as_ref()
+                    .map(|(_, h)| h.clone());
+                if let Some(handler) = handler {
+                    let result = caught(|| handler());
+                    self.apply_actions();
+                    if let Err(message) = result {
+                        log::error!(
+                            target: "js",
+                            "a media session action handler failed: {message}"
+                        );
+                    }
+                }
+                true
+            }
             EventKind::ShareText if id == crate::ROOT_ID => {
                 let Some(share) = crate::share_text::SharedText::from_payload(payload) else {
                     return false;
@@ -10427,7 +10614,13 @@ impl<M: TextEngine> Core<M> {
                     .and_then(|inst| inst.event_handlers.of(host).get(from).cloned())
                 {
                     from += 1;
-                    if let Err(message) = caught(|| listener.call(event.as_any())) {
+                    // One batch per handler, as a view's listener (#6525):
+                    // the emit is delivered after the event's own batch.
+                    let called =
+                        crate::reactive::handler_batch(crate::element::reactive::Rust, || {
+                            caught(|| listener.call(event.as_any()))
+                        });
+                    if let Err(message) = called {
                         self.component_failed(owner, message);
                     }
                     self.apply_actions();

@@ -376,6 +376,7 @@ fn windows(cx: &mut TestAppContext) {
     a_secondary_click_on_a_drag_area_reaches_its_on_context_menu(cx);
     props_and_commands_reach_a_native_component_whose_view_is_not_drawn(cx);
     a_command_without_a_search_field_takes_the_keyboard_on_focus(cx);
+    aux_clicks_follow_mouse_up_bubble_from_common_ancestor_and_cancel(cx);
 }
 
 /// These cases exercise window state or attributes through `currentWindow()`.
@@ -1278,6 +1279,8 @@ mod press_point {
                 view()
                     .w(px(80.0))
                     .h(px(40.0))
+                    // Leaves the field reporting focused.
+                    .focusable(false)
                     .on(EventKind::Press, move |p: &EventPayload| {
                         let EventPayload::Press(e) = p else {
                             report.set("no position".into());
@@ -2555,6 +2558,242 @@ fn a_secondary_click_on_a_drag_area_reaches_its_on_context_menu(cx: &mut TestApp
         click_count: 1,
     });
     wait_for(&view, cx, "menu 20 15");
+}
+
+const AUX_CLICK_STRIP: &str = r#"
+import { mount, signal, View } from "nsh";
+import { Input } from "nsh/base";
+
+function App() {
+  const log = signal("ready");
+  const showC = signal(true);
+  const showD = signal(true);
+  const push = (entry: string) => log.set(`${log()} ${entry}`);
+  return (
+    <View style={{ flex: 1 }}>
+      <View
+        onMouseUp={(e) => push(`strip:up:${e.button}`)}
+        onAuxClick={(e) => push(`strip:aux:${e.button}:${"nativeButton" in e}`)}
+        style={{ flexDirection: "row", width: 220, height: 40 }}
+      >
+        <View
+          focusable={false}
+          onPress={() => push("a:press")}
+          onMouseUp={(e) => push(`a:up:${e.button}`)}
+          onAuxClick={(e) => push(`a:aux:${e.button}`)}
+          style={{ width: 50, height: 40 }}
+        />
+        <View
+          focusable={false}
+          onMouseUp={(e) => push(`b:up:${e.button}`)}
+          onAuxClick={(e) => push(`b:aux:${e.button}`)}
+          style={{ width: 50, height: 40 }}
+        />
+        {showC() ? (
+          <View
+            focusable={false}
+            onMouseUp={(e) => {
+              push(`c:up:${e.button}`);
+              showC.set(false);
+            }}
+            onAuxClick={(e) => push(`c:aux:${e.button}`)}
+            style={{ width: 50, height: 40 }}
+          />
+        ) : null}
+        {showD() ? (
+          <View
+            focusable={false}
+            onMouseUp={(e) => push(`d:up:${e.button}`)}
+            onAuxClick={(e) => {
+              push(`d:aux:${e.button}`);
+              showD.set(false);
+            }}
+            style={{ width: 50, height: 40 }}
+          />
+        ) : null}
+      </View>
+      <View
+        onContextMenu={() => push("ctx:menu")}
+        onAuxClick={(e) => push(`ctx:aux:${e.button}`)}
+        style={{ width: 60, height: 30 }}
+      />
+      <Input autoFocus value={log()} style={{ height: 30 }} />
+    </View>
+  );
+}
+mount(App);
+"#;
+
+fn aux_clicks_follow_mouse_up_bubble_from_common_ancestor_and_cancel(cx: &mut TestAppContext) {
+    let code = nsh_bundler::compile_module("App.tsx", AUX_CLICK_STRIP, &[]).unwrap();
+    let (view, cx) = owned_view(cx, inline_options(), code, |_| {});
+    wait_for(&view, cx, "ready");
+    let (ox, oy) = view.read_with(cx, |view, _| view.surface().origin.get());
+    let modifiers = gpui::Modifiers::default();
+
+    // 1. Middle click on Tab A: onMouseUp inner->outer, then onAuxClick inner->outer, no onPress.
+    let at_a = gpui::point(gpui::px(ox + 20.0), gpui::px(oy + 20.0));
+    cx.simulate_event(gpui::MouseDownEvent {
+        position: at_a,
+        button: gpui::MouseButton::Middle,
+        modifiers,
+        click_count: 1,
+        first_mouse: false,
+    });
+    cx.simulate_event(gpui::MouseUpEvent {
+        position: at_a,
+        button: gpui::MouseButton::Middle,
+        modifiers,
+        click_count: 1,
+    });
+    wait_for(
+        &view,
+        cx,
+        "ready a:up:middle strip:up:middle a:aux:middle strip:aux:middle:false",
+    );
+
+    // 2. Press middle on Tab A (46, 20), release on sibling Tab B (54, 20) within 10pt slop:
+    // only shared ancestor strip receives onAuxClick.
+    cx.simulate_event(gpui::MouseDownEvent {
+        position: gpui::point(gpui::px(ox + 46.0), gpui::px(oy + 20.0)),
+        button: gpui::MouseButton::Middle,
+        modifiers,
+        click_count: 1,
+        first_mouse: false,
+    });
+    cx.simulate_event(gpui::MouseUpEvent {
+        position: gpui::point(gpui::px(ox + 54.0), gpui::px(oy + 20.0)),
+        button: gpui::MouseButton::Middle,
+        modifiers,
+        click_count: 1,
+    });
+    wait_for(
+        &view,
+        cx,
+        "ready a:up:middle strip:up:middle a:aux:middle strip:aux:middle:false b:up:middle strip:up:middle strip:aux:middle:false",
+    );
+
+    // 3. Dragging past 10pt slop and returning cancels onAuxClick; lost pressed_button on move
+    // and consumed right-click (onContextMenu) also suppress onAuxClick.
+    cx.simulate_event(gpui::MouseDownEvent {
+        position: at_a,
+        button: gpui::MouseButton::Middle,
+        modifiers,
+        click_count: 1,
+        first_mouse: false,
+    });
+    cx.simulate_event(gpui::MouseMoveEvent {
+        position: gpui::point(gpui::px(ox + 35.0), gpui::px(oy + 20.0)),
+        pressed_button: Some(gpui::MouseButton::Middle),
+        modifiers,
+    });
+    cx.simulate_event(gpui::MouseMoveEvent {
+        position: at_a,
+        pressed_button: Some(gpui::MouseButton::Middle),
+        modifiers,
+    });
+    cx.simulate_event(gpui::MouseUpEvent {
+        position: at_a,
+        button: gpui::MouseButton::Middle,
+        modifiers,
+        click_count: 1,
+    });
+    // Consumed right click on the context-menu box (y = 50):
+    let at_ctx = gpui::point(gpui::px(ox + 20.0), gpui::px(oy + 50.0));
+    cx.simulate_event(gpui::MouseDownEvent {
+        position: at_ctx,
+        button: gpui::MouseButton::Right,
+        modifiers,
+        click_count: 1,
+        first_mouse: false,
+    });
+    cx.simulate_event(gpui::MouseUpEvent {
+        position: at_ctx,
+        button: gpui::MouseButton::Right,
+        modifiers,
+        click_count: 1,
+    });
+    // Unconsumed right click on Tab A:
+    cx.simulate_event(gpui::MouseDownEvent {
+        position: at_a,
+        button: gpui::MouseButton::Right,
+        modifiers,
+        click_count: 1,
+        first_mouse: false,
+    });
+    cx.simulate_event(gpui::MouseUpEvent {
+        position: at_a,
+        button: gpui::MouseButton::Right,
+        modifiers,
+        click_count: 1,
+    });
+    wait_for(
+        &view,
+        cx,
+        "ready a:up:middle strip:up:middle a:aux:middle strip:aux:middle:false b:up:middle strip:up:middle strip:aux:middle:false a:up:middle strip:up:middle ctx:menu a:up:right strip:up:right a:aux:right strip:aux:right:false",
+    );
+
+    // 4. Removing the press target inside `onMouseUp` (Tab C at x = 120) cancels `onAuxClick` on
+    // both Tab C and its live parent `strip`, whereas removing Tab D inside its own `onAuxClick`
+    // still bubbles `onAuxClick` to `strip`.
+    let at_c = gpui::point(gpui::px(ox + 120.0), gpui::px(oy + 20.0));
+    cx.simulate_event(gpui::MouseDownEvent {
+        position: at_c,
+        button: gpui::MouseButton::Middle,
+        modifiers,
+        click_count: 1,
+        first_mouse: false,
+    });
+    cx.simulate_event(gpui::MouseUpEvent {
+        position: at_c,
+        button: gpui::MouseButton::Middle,
+        modifiers,
+        click_count: 1,
+    });
+    wait_for(
+        &view,
+        cx,
+        "ready a:up:middle strip:up:middle a:aux:middle strip:aux:middle:false b:up:middle strip:up:middle strip:aux:middle:false a:up:middle strip:up:middle ctx:menu a:up:right strip:up:right a:aux:right strip:aux:right:false c:up:middle strip:up:middle",
+    );
+    // Tab D has now shifted into x = 120:
+    cx.simulate_event(gpui::MouseDownEvent {
+        position: at_c,
+        button: gpui::MouseButton::Middle,
+        modifiers,
+        click_count: 1,
+        first_mouse: false,
+    });
+    cx.simulate_event(gpui::MouseUpEvent {
+        position: at_c,
+        button: gpui::MouseButton::Middle,
+        modifiers,
+        click_count: 1,
+    });
+    // Also verify a move with `pressed_button: None` while `Navigate(Forward)` is held (as on X11)
+    // preserves both `onMouseUp` and `onAuxClick("forward")`:
+    cx.simulate_event(gpui::MouseDownEvent {
+        position: at_a,
+        button: gpui::MouseButton::Navigate(gpui::NavigationDirection::Forward),
+        modifiers,
+        click_count: 1,
+        first_mouse: false,
+    });
+    cx.simulate_event(gpui::MouseMoveEvent {
+        position: gpui::point(gpui::px(ox + 22.0), gpui::px(oy + 20.0)),
+        pressed_button: None,
+        modifiers,
+    });
+    cx.simulate_event(gpui::MouseUpEvent {
+        position: gpui::point(gpui::px(ox + 22.0), gpui::px(oy + 20.0)),
+        button: gpui::MouseButton::Navigate(gpui::NavigationDirection::Forward),
+        modifiers,
+        click_count: 1,
+    });
+    wait_for(
+        &view,
+        cx,
+        "ready a:up:middle strip:up:middle a:aux:middle strip:aux:middle:false b:up:middle strip:up:middle strip:aux:middle:false a:up:middle strip:up:middle ctx:menu a:up:right strip:up:right a:aux:right strip:aux:right:false c:up:middle strip:up:middle d:up:middle strip:up:middle d:aux:middle strip:aux:middle:false a:up:forward strip:up:forward a:aux:forward strip:aux:forward:false",
+    );
 }
 
 /// A command without a search field that the app focuses once mounted;

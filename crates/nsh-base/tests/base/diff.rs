@@ -63,6 +63,9 @@ struct HarnessProps {
     custom_header: bool,
     /// Draw each change's actions as `Act <index>`.
     hunk_actions: bool,
+    /// Wrap the view in a selectable view that reports a selection's
+    /// copy as `Copied <text>`.
+    report_copy: bool,
 }
 
 fn texts(old: &str, new: &str) -> HarnessProps {
@@ -77,6 +80,7 @@ fn texts(old: &str, new: &str) -> HarnessProps {
         ignore_whitespace: false,
         custom_header: false,
         hunk_actions: false,
+        report_copy: false,
     }
 }
 
@@ -216,7 +220,15 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
             "…".into()
         }
     };
-    let container = view().test_id("diff").w(px(800.0));
+    let copied = signal(String::from("-"));
+    let mut container = view().test_id("diff").w(px(800.0));
+    if props.report_copy {
+        // The nearest-to-root selectable view owns the selection, so the
+        // report hears what a copy across the view's sides would give.
+        container = container.selectable(true).on_text_selection_change(
+            move |e: &nsh_core::element::TextSelectionEvent| copied.set(e.text.to_string()),
+        );
+    }
     let container = match props.frame {
         Frame::Fill => container.h(move || Length::from(height.get())),
         Frame::Content | Frame::Capped => container,
@@ -233,6 +245,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .child(text(move || format!("Hunks {}", hunks.get())))
         .child(text(move || format!("Selection {}", selection.get())))
         .child(text(move || format!("Selected {:?}", selected.get())))
+        .child(text(move || format!("Copied {:?}", copied.get())))
         .child(text(move || format!("Hunk {}", hunk.get())))
         .child(text(move || format!("Pressed {}", pressed.get())))
         .child(text(move || format!("Files {}", files.get())))
@@ -2028,4 +2041,35 @@ fn a_content_sized_view_with_a_content_inset_has_no_stray_scroll_range() {
     // A negative inset counts as none.
     app.press("id:pad-neg").unwrap();
     see(&mut app, "Scrolled 0 0 800 60 60");
+}
+
+/// A wrapped line's parts are texts that continue one another: a copy
+/// gives the line whole, the whitespace the line broke at included.
+#[test]
+fn a_copy_across_a_soft_wrap_keeps_the_whitespace_it_broke_at() {
+    let line = "alter table events alter column created_at set data type timestamp with time zone \
+                DEFAULT now() not null, add column updated_at timestamp with time zone DEFAULT \
+                now() not null, add column deleted_at timestamp with time zone DEFAULT null";
+    let patch = format!("--- a/s.sql\n+++ b/s.sql\n@@ -1,0 +1 @@\n+{line}\n");
+    let mut app = start(HarnessProps {
+        patch: Some(patch),
+        soft_wrap: true,
+        report_copy: true,
+        ..texts("", "")
+    });
+    see(
+        &mut app,
+        "data type timestamp with time zone DEFAULT now() ",
+    );
+    // From the middle of the first part down past the last.
+    app.drag(
+        "text:alter table events alter column created_at set ",
+        point(px(700.0), px(100.0)),
+        Default::default(),
+    )
+    .unwrap();
+    // The copy starts inside the first part and runs to the line's end:
+    // the line's own characters, the spaces at the breaks among them.
+    let from = line.find("er column created_at").unwrap();
+    see(&mut app, &format!("Copied {:?}", &line[from..]));
 }

@@ -23,8 +23,8 @@
   `layout_eq`. macOS turns off the context's font smoothing while drawing an `antialiased` run's glyphs. The web
   encoder writes the run's `-webkit-font-smoothing` CSS, which affects rendering in browsers on macOS. Web inputs
   also inherit the setting.
-  Native macOS inputs use AppKit's font rendering. `adjustsFontSizeToFit` shrinks the fonts (down to
-  `minimumFontScale`, at least 0.1) until the text fits its box and lines (`Paragraph::fit`, a binary search in the core).
+  macOS inputs follow it too, for their text and placeholders ([macOS](macos.md)). `adjustsFontSizeToFit` shrinks
+  the fonts (down to `minimumFontScale`, at least 0.1) until the text fits its box and lines (`Paragraph::fit`, a binary search in the core).
   On iOS and macOS, a positive fixed-height box keeps its first line even when that line is taller than the box
   (Dynamic Type on iOS; on both, a box a fraction of a point shorter than the line's measured height).
   CoreText positions it from the same top edge as an unconstrained line; the view's drawing bounds clip the
@@ -324,6 +324,14 @@
   reads `text_without_attachments`, the inline views being read on their own); selectable views copy through
   `SelectionTexts::copied`. Android marks the runs with a span of their own in the laid out text, which its drawing,
   copies and TalkBack read; the web gives the runs `visibility: hidden`.
+- **Dashed decorations**: a `dashed` underline or line-through starts and ends with a whole dash, as browsers draw it:
+  `nsh_core::DecorationDashes` lays out dashes of three thicknesses with the gaps nearest two thicknesses that fit
+  (Chromium's choice; a line too short for two dashes is solid). Backends that draw a span's decorations a run at a
+  time (macOS, iOS, Windows, Linux) join the runs of one span side by side on a line (its text in several fonts) with
+  `nsh_core::decoration_strokes` and lay the dashes out over the whole line, each run drawing its part
+  (`DecorationDashes::within`, or CoreGraphics's dash phase), so a font change neither restarts nor cuts them; GPUI
+  strokes a span's run of boxes at once, Android each line of a span (`TextLayouts.Decoration.dashGap`, the Java
+  copy of the rule). GPUI, Windows and Linux put dash edges on whole device pixels.
 - **Inline attachments**: any other element inside a `<Text>` (also inside its spans) is an attachment: laid out as its own
   layout root in the text's content width (`update_attachments`, `attachment_space`), as CSS lays out an `inline-block`
   in its containing block: its percentages are of that width, it shrinks to fit it (its own max-content width when

@@ -288,8 +288,13 @@ pub(crate) fn install<V: gpui::EntityInputHandler>(
             return;
         }
         let hovered = h.is_hovered_at(e.position, window);
-        if s.input_pressed.get() & 1 != 0 && e.pressed_button.is_none() {
-            cancel_press(&s, &e.modifiers);
+        if e.pressed_button.is_none() {
+            if s.input_pressed.get() & 1 != 0 {
+                cancel_press(&s, &e.modifiers);
+            }
+            if s.input_pressed.get() & ((1 << 1) | (1 << 2)) != 0 {
+                crate::input::cancel_aux_standard_buttons(&s);
+            }
         }
         let pressed = s.input_pressed.get() != 0;
         let (x, y) = root_point(&s, e.position);

@@ -1,8 +1,8 @@
 ---
 title: 设备与环境
 description: 读取窗口尺寸、配色方案、字体缩放、安全区域、平台、像素密度和布局方向，并在它们变化时作出响应。
-order: 47
-group: ui
+order: 100
+group: interaction
 demo: guide-device
 ---
 
@@ -613,7 +613,8 @@ let haptics_supported = os() == Os::Ios || (os() == Os::Android && os_version().
 安全区域和键盘高度都来自浏览器，并实时跟随。
 
 在终端中（[终端后端](./tui.md)），`platform.idiom` 为 `"terminal"`，`platform.desktop` 为 `true`，`platform.os` 是本机自己的系统。
-`colorScheme()` 跟随终端的背景色，`reduceMotion()` 为 `true`，安全区域和键盘高度为 0。
+`colorScheme()` 跟随终端的背景色，`reduceMotion()` 为 `true`，键盘高度为 0。终端至少有两行时，挂载 `ToastStack`
+会在根视图底部留出一行安全区，其他 inset 均为 0。
 
 ## 应用数据目录
 

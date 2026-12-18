@@ -203,6 +203,157 @@ fn turned_text(cx: &mut HeadlessAppContext, output: Option<&Path>) {
     }
 }
 
+/// Words with a red dashed underline 2 points thick: (top, font size,
+/// word). Their lines are 32 to 87 points long, CJK and Latin, one of them
+/// in two fonts.
+const DASHED: &[(f32, f32, &str)] = &[
+    (10.0, 16.0, "纳指"),
+    (40.0, 16.0, "欧洲央行"),
+    (70.0, 18.0, "欧洲央行"),
+    (100.0, 18.0, "标普 500"),
+    (130.0, 16.0, "Nasdaq 100"),
+];
+
+fn dashed_app() -> String {
+    let words: Vec<String> = DASHED
+        .iter()
+        .map(|(top, size, word)| format!("[{top}, {size}, {word:?}]"))
+        .collect();
+    r##"
+import { mount, Text, View } from "nsh";
+
+const WORDS: [number, number, string][] = [__WORDS__];
+
+function App() {
+  return (
+    <View style={{ flex: 1, backgroundColor: "#ffffff" }}>
+      {WORDS.map(([top, size, word]) => (
+        <Text style={{ position: "absolute", left: 20, top, color: "#000000", fontSize: size, lineHeight: 28, textDecorationLine: "underline", textDecorationStyle: "dashed", textDecorationColor: "#ff0000", textDecorationThickness: 2, textUnderlineOffset: 4 }}>{word}</Text>
+      ))}
+    </View>
+  );
+}
+mount(App);
+"##
+    .replace("__WORDS__", &words.join(", "))
+}
+
+/// The red runs along the band of window points `top..top + 28`, as
+/// (start, length) in points: per column of pixels the strongest red over
+/// white (`r - g`, an alpha), summed over each run of columns.
+fn red_runs(shot: &image::RgbaImage, scale: f32, top: f32) -> Vec<(f32, f32)> {
+    let (y0, y1) = (
+        (top * scale) as u32,
+        (((top + 28.0) * scale) as u32).min(shot.height()),
+    );
+    let mut runs = Vec::new();
+    let mut run: Option<(u32, f32)> = None;
+    for x in 0..shot.width() {
+        let red = (y0..y1)
+            .map(|y| {
+                let p = shot.get_pixel(x, y).0;
+                (f32::from(p[0]) - f32::from(p[1])).max(0.0) / 255.0
+            })
+            .fold(0.0, f32::max);
+        if red > 0.04 {
+            run = Some(run.map_or((x, red), |(start, sum)| (start, sum + red)));
+        } else if let Some((start, sum)) = run.take() {
+            runs.push((start as f32 / scale, sum / scale));
+        }
+    }
+    runs.extend(run.map(|(start, sum)| (start as f32 / scale, sum / scale)));
+    runs
+}
+
+/// A dashed line starts and ends with a whole dash, its gaps evened out
+/// over its length: its last dash was cut short where the length ran out
+/// (1.5 points of a 6-point dash under 欧洲央行 at 18 points).
+fn dashed_ends(cx: &mut HeadlessAppContext, output: Option<&Path>) {
+    let window = open(cx, &dashed_app());
+    let start = Instant::now();
+    loop {
+        draw(cx, window);
+        let shot = cx.capture_screenshot(window.into()).unwrap();
+        let scale = shot.width() as f32 / 240.0;
+        let pixel = 1.0 / scale;
+        let wrong: Vec<String> = DASHED
+            .iter()
+            .filter_map(|&(top, size, word)| {
+                let dashes = red_runs(&shot, scale, top);
+                let gaps: Vec<f32> = dashes
+                    .windows(2)
+                    .map(|d| d[1].0 - d[0].0 - d[0].1)
+                    .collect();
+                let even = gaps.iter().fold(f32::MIN, |a, &b| a.max(b))
+                    - gaps.iter().fold(f32::MAX, |a, &b| a.min(b))
+                    <= pixel + 0.01;
+                let whole = dashes.iter().all(|d| (d.1 - 6.0).abs() <= pixel / 2.0);
+                (dashes.len() < 2 || !whole || !even).then(|| {
+                    format!("{word:?} at {size} points: dashes (start, length) {dashes:?}")
+                })
+            })
+            .collect();
+        // The system's fonts are found by a worker.
+        if wrong.is_empty() || start.elapsed() > Duration::from_secs(15) {
+            if let Some(output) = output {
+                let path = output.join("dashed-ends.png");
+                shot.save(&path).unwrap();
+                println!("render: dashed lines screenshot: {}", path.display());
+            }
+            assert!(wrong.is_empty(), "{}", wrong.join("; "));
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Blue text after a red zero-width character, a line each.
+const ZERO_WIDTH_APP: &str = r##"
+import { mount, Text, View } from "nsh";
+
+function App() {
+  return (
+    <View style={{ flex: 1, padding: 10, gap: 10, backgroundColor: "#ffffff" }}>
+      {["\u200b", "\u2060"].map((mark) => (
+        <Text style={{ color: "#ff0000", fontSize: 32, fontWeight: "bold" }}>
+          {mark}
+          <Text style={{ color: "#0000ff" }}>HHH</Text>
+        </Text>
+      ))}
+    </View>
+  );
+}
+mount(App);
+"##;
+
+/// A character that draws nothing leaves the text after it its own color.
+fn zero_width_spans(cx: &mut HeadlessAppContext, output: Option<&Path>) {
+    let window = open(cx, ZERO_WIDTH_APP);
+    let start = Instant::now();
+    loop {
+        draw(cx, window);
+        let shot = cx.capture_screenshot(window.into()).unwrap();
+        let scale = shot.width() as f32 / 240.0;
+        let of = |color| {
+            shot.pixels()
+                .filter(|p| near([p.0[0], p.0[1], p.0[2]], color))
+                .count()
+        };
+        let (red, blue) = (of(RED), of(BLUE));
+        let drawn = blue + red > (400.0 * scale * scale) as usize;
+        if drawn && red == 0 {
+            return;
+        }
+        if start.elapsed() > Duration::from_secs(15) {
+            if let Some(output) = output {
+                shot.save(output.join("zero-width-spans.png")).unwrap();
+            }
+            panic!("{blue} blue pixels and {red} red ones, not only blue");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// The pixel at window point `(x, y)` of a screenshot `scale` pixels a
 /// point.
 fn pixel(shot: &image::RgbaImage, scale: f32, (x, y): (f32, f32)) -> [u8; 3] {
@@ -363,6 +514,10 @@ fn main() {
     }
     turned_text(&mut cx, output.as_deref());
     println!("render: text turns with its view: ok");
+    dashed_ends(&mut cx, output.as_deref());
+    println!("render: dashed lines start and end with whole dashes: ok");
+    zero_width_spans(&mut cx, output.as_deref());
+    println!("render: text after a zero-width character keeps its color: ok");
     shows(
         &mut cx,
         &zoom_app(false, false),

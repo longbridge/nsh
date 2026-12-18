@@ -32,8 +32,7 @@ use objc2_core_text::{
     kCTFontFeatureSettingsAttribute, kCTFontOpenTypeFeatureTag, kCTFontOpenTypeFeatureValue,
     kCTFontTraitsAttribute, kCTFontWeightTrait, kCTForegroundColorAttributeName,
     kCTKernAttributeName, kCTLanguageAttributeName, kCTParagraphStyleAttributeName,
-    kCTRunDelegateAttributeName, kCTRunDelegateCurrentVersion, kCTUnderlineColorAttributeName,
-    kCTUnderlineStyleAttributeName,
+    kCTRunDelegateAttributeName, kCTRunDelegateCurrentVersion,
 };
 use objc2_ui_kit::{
     UIFont, UIFontWeight, UIFontWeightBlack, UIFontWeightBold, UIFontWeightHeavy,
@@ -739,8 +738,12 @@ pub(crate) struct CoreTextLayout {
     pub(crate) height: CGFloat,
     /// Fixed paragraph `lineHeight` (`0.0`: none).
     line_height: CGFloat,
-    /// Some run carries a strikethrough.
+    /// Some run carries a strikethrough or an underline.
     pub(crate) strikethrough: bool,
+    /// How far below the box's top its underlines reach (0: none): a
+    /// last line's can go under a box sized to its text, and its view
+    /// draws them there ([`crate::text_view::TextView`]'s overflow layer).
+    pub(crate) underline_bottom: CGFloat,
     /// Top left of each attachment's placeholder (y down), if shown.
     attachments: Vec<Option<(f32, f32)>>,
 }
@@ -1020,21 +1023,10 @@ impl CoreTextEngine {
                 let array = CFArray::from_retained_objects(&numbers);
                 set(range, decoration_key(), array.as_ref());
             }
-            if style.decoration.underline && custom {
+            // Every underline is drawn by `draw_decorations`, which breaks
+            // it around the glyphs that cross it, as CoreText's own does.
+            if style.decoration.underline {
                 set(range, underline_key(), decoration.as_ref());
-            } else if style.decoration.underline {
-                // kCTUnderlineStyleSingle.
-                let single = CFNumber::new_i32(1);
-                set(
-                    range,
-                    unsafe { kCTUnderlineStyleAttributeName },
-                    single.as_ref(),
-                );
-                set(
-                    range,
-                    unsafe { kCTUnderlineColorAttributeName },
-                    decoration.as_ref(),
-                );
             }
             if style.decoration.line_through {
                 set(range, strikethrough_key(), decoration.as_ref());
@@ -1883,8 +1875,23 @@ impl TextEngine for CoreTextEngine {
         } else {
             attachment_points(&lines, &prepared.attachments, height)
         };
+        let strikethrough = has_strikethrough(prepared);
+        // How far down from the box's top its underlines reach.
+        let underline_bottom = if strikethrough {
+            lines.iter().fold(0.0, |most: CGFloat, line| {
+                let reach = nsh_platform_apple::core_text::line_underline_reach(&line.line);
+                if reach > 0.0 {
+                    most.max(height - line.origin.y + reach)
+                } else {
+                    most
+                }
+            })
+        } else {
+            0.0
+        };
         TextLayout(std::sync::Arc::new(CoreTextLayout {
-            strikethrough: has_strikethrough(prepared),
+            strikethrough,
+            underline_bottom,
             lines,
             height,
             line_height: prepared.line_height,

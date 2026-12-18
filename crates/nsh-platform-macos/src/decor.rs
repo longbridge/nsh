@@ -181,6 +181,12 @@ impl Decor {
         self.visual.as_ref()?.interactive_glass_content()
     }
 
+    /// A shader draws instead of the children: their container's mask
+    /// hides them ([`hide_children`]), and nothing else may take its place.
+    pub(crate) fn hides_children(&self) -> bool {
+        self.hidden
+    }
+
     #[cfg(test)]
     pub(crate) fn picture_layer(&self) -> &CALayer {
         self.image.as_ref().unwrap().picture.as_deref().unwrap()
@@ -612,7 +618,10 @@ impl Decor {
                 self.mask = None;
                 None
             };
-            let mask: Option<&CALayer> = mask.as_deref().map(|m| &**m);
+            // A scroll view's fading edges mask its container in place of
+            // a clip shape, which it never has (it takes one radius).
+            let fade = container.and_then(|_| crate::scroll::fade_mask(s));
+            let mask: Option<&CALayer> = mask.as_deref().map(|m| &**m).or(fade.as_deref());
             set_clip_mask(cl, mask, self.hidden && container.is_some());
         }
 
@@ -899,12 +908,16 @@ pub(crate) fn apply(view: &NshView) {
     let kind = Kind::of(&view.state());
     // A view that clips its children and draws outside its box (a shadow,
     // an outline) clips them in a container instead; so does one with a
-    // clip path, whose mask takes the view's own layer.
+    // clip path, whose mask takes the view's own layer, and one whose
+    // children a shared element's move scales, by their container's
+    // sublayer transform ([`NshView::moved`]).
     let needs_container = {
         let s = view.state();
         kind == Kind::View
             && s.clips()
-            && (crate::visual::draws_outside(s.style()) || s.style().clip_path().is_some())
+            && (crate::visual::draws_outside(s.style())
+                || s.style().clip_path().is_some()
+                || s.content_scale().is_some())
     };
     if needs_container && view.container_view().is_none() {
         view.ensure_container();

@@ -598,6 +598,8 @@ fn shortcut_key(vk: u16) -> Option<Key> {
         0x23 => Key::End,
         0x21 => Key::PageUp,
         0x22 => Key::PageDown,
+        // VK_SNAPSHOT.
+        0x2C => Key::PrintScreen,
         0xBB => Key::Char('='),
         0xBD => Key::Char('-'),
         0xBC => Key::Char(','),
@@ -1636,6 +1638,7 @@ fn gpui_keystroke(s: &Shortcut) -> String {
         Key::PageUp => out.push_str("pageup"),
         Key::PageDown => out.push_str("pagedown"),
         Key::F(n) => out.push_str(&format!("f{n}")),
+        Key::PrintScreen => out.push_str("printscreen"),
     }
     out
 }

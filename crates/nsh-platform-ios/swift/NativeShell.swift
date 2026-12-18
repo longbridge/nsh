@@ -259,6 +259,16 @@ public final class NshAppView: UIView {
         }
     }
 
+    /// The host app's appearance, standing in for the system's: `.light` or
+    /// `.dark` (the host's own mode), `.unspecified` to follow the system's
+    /// again, at once and for every app loaded later. An appearance the app
+    /// sets itself (`nsh.json` `"appearance"`, `setColorScheme`) still wins.
+    public var appearance: UIUserInterfaceStyle = .unspecified {
+        didSet {
+            nsh_app_set_appearance(app, UInt32(appearance.rawValue))
+        }
+    }
+
     /// The host app's text size relative to the default (1), standing in for
     /// Dynamic Type's: texts and inputs are laid out again at it and
     /// `fontScale()` reads it, at once and for every app loaded later; lengths
@@ -404,6 +414,17 @@ public final class NshTrust: @unchecked Sendable {
 
     deinit {
         nsh_trust_destroy(handle)
+    }
+
+    /// What this build of NativeShell offers signed packages, as JSON: its
+    /// runtime version, the Rust nshm it links and its runtime parts, the
+    /// profile `openPackage` checks a package's needs against. Send it to
+    /// the service the app gets packages from, so it offers only packages
+    /// this build runs (the service checks it as `nsh` tooling does).
+    public static var hostProfile: String {
+        let json = nsh_host_profile()
+        defer { nsh_string_free(json) }
+        return String(cString: json)
     }
 
     /// Trusts a root public key (base64, `<name>.pub` from `nsh keygen`):
