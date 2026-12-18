@@ -214,6 +214,10 @@ fn app_ui_sets() -> Option<Vec<nsh_core::element::Registry>> {
 /// and `cargo xtask ios-embed --runtime <crate>` builds it into
 /// `NativeShell` (`docs/dev/embedding.md`). Other builds of the crate
 /// ignore the sets.
+///
+/// Call it once per final library: it defines an unmangled symbol, so a
+/// second call, in this crate or in another crate linked into the same
+/// library, fails to link with a duplicate symbol.
 #[macro_export]
 macro_rules! ui_sets {
     ($sets:expr) => {
