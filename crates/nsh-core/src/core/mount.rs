@@ -134,7 +134,12 @@ impl<M: TextEngine> Core<M> {
         let parent_list = node.list.as_ref().is_some_and(|l| l.parent);
         let id = node.id;
         let kind = node.kind;
-        let mut flags = self.mount_state(key);
+        let keep_emitted = culled_frame.is_some()
+            && node.emitted.is_some()
+            && !matches!(kind, Kind::Input | Kind::Scroll)
+            && node.rare().follow.is_none()
+            && self.layout.grid().is_none();
+        let mut flags = self.mount_state_inner(key, keep_emitted);
         let node = &mut self.nodes[key as usize];
         if kind == Kind::Text && has_attachments {
             // Its attachments' views go inside the new view.
@@ -177,13 +182,15 @@ impl<M: TextEngine> Core<M> {
             self.mount.push(item);
         }
         if let Some(frame) = culled_frame {
-            self.nodes[key as usize].frame = frame;
-            if self.nodes[key as usize]
-                .view_style
-                .transform
-                .has_fractions()
-            {
-                self.sync_reclaim_self(key);
+            if !keep_emitted {
+                self.nodes[key as usize].frame = frame;
+                if self.nodes[key as usize]
+                    .view_style
+                    .transform
+                    .has_fractions()
+                {
+                    self.sync_reclaim_self(key);
+                }
             }
             self.mount.push(MountItem::Frame { id, frame });
             // And its content size, before any scroll it is made for: the
@@ -284,17 +291,26 @@ impl<M: TextEngine> Core<M> {
     /// Resets what `key`'s native view was last sent and returns what a new
     /// view needs: a new view has the default style and no listeners.
     pub(super) fn mount_state(&mut self, key: Key) -> u32 {
+        self.mount_state_inner(key, false)
+    }
+
+    /// [`Self::mount_state`], optionally preserving `frame`, `emitted`, and
+    /// clean layout staleness when `ensure_created` immediately emits the
+    /// already-computed `culled_frame`.
+    fn mount_state_inner(&mut self, key: Key, keep_emitted: bool) -> u32 {
         let node = &mut self.nodes[key as usize];
         let kind = node.kind;
-        let has_fractions = node.view_style.transform.has_fractions();
-        node.frame = Bounds::UNSET;
-        node.emitted = None;
-        if has_fractions {
-            self.sync_reclaim_self(key);
-        }
-        let node = &self.nodes[key as usize];
-        if let Some(layout) = node.layout {
-            self.layout.mark_stale(layout);
+        if !keep_emitted {
+            let has_fractions = node.view_style.transform.has_fractions();
+            node.frame = Bounds::UNSET;
+            node.emitted = None;
+            if has_fractions {
+                self.sync_reclaim_self(key);
+            }
+            let node = &self.nodes[key as usize];
+            if let Some(layout) = node.layout {
+                self.layout.mark_stale(layout);
+            }
         }
         let displays_none = !self.nodes[key as usize].is_overlay()
             && self.nodes[key as usize]
@@ -902,5 +918,303 @@ impl<M: TextEngine> Core<M> {
                 ("height", PayloadValue::Number(size.height.0 as f64)),
             ]),
         ));
+    }
+}
+
+#[cfg(test)]
+mod perf {
+    use std::{
+        hint::black_box,
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    use super::*;
+    use crate::{
+        AttributedText, StyleValue, TextLayout,
+        geometry::{Points, Size, point, px},
+        ops::{NodeId, Op, Tag},
+        style::{Style, StylePatch},
+    };
+
+    const ROOT_ID: NodeId = 1;
+
+    struct BenchText;
+
+    impl TextEngine for BenchText {
+        type Prepared = ();
+
+        fn prepare(&self, _: &AttributedText) {}
+
+        fn measure(&self, _: &(), _: Option<Points>) -> Size<Points> {
+            Size::new(px(48.0), px(16.0))
+        }
+
+        fn layout(&self, _: &(), _: Size<Points>) -> TextLayout {
+            TextLayout(Arc::new(()))
+        }
+    }
+
+    fn style_op(id: NodeId, pairs: &[(&str, StyleValue<'_>)]) -> Op {
+        let mut style = Box::<Style>::default();
+        let mut patch = StylePatch::default();
+        for &(k, v) in pairs {
+            patch.set(&mut style, k, v).unwrap();
+        }
+        Op::SetStyle { id, style, patch }
+    }
+
+    fn build_scroll_with_header(rows: u32) -> (Core<BenchText>, NodeId, NodeId, NodeId) {
+        let mut c = Core::new(BenchText, Size::new(px(400.0), px(800.0)));
+        let header_id: NodeId = 2;
+        let scroll_id: NodeId = 3;
+        let wrapper_id: NodeId = 4;
+        let mut ops = vec![
+            Op::Create {
+                id: header_id,
+                tag: Tag::View,
+            },
+            style_op(
+                header_id,
+                &[
+                    ("width", StyleValue::Number(400.0)),
+                    ("height", StyleValue::Number(40.0)),
+                ],
+            ),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: header_id,
+                before: None,
+            },
+            Op::Create {
+                id: scroll_id,
+                tag: Tag::Scroll,
+            },
+            style_op(
+                scroll_id,
+                &[
+                    ("width", StyleValue::Number(400.0)),
+                    ("height", StyleValue::Number(760.0)),
+                ],
+            ),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: scroll_id,
+                before: None,
+            },
+            Op::Create {
+                id: wrapper_id,
+                tag: Tag::View,
+            },
+            style_op(
+                wrapper_id,
+                &[
+                    ("width", StyleValue::Number(400.0)),
+                    ("height", StyleValue::Number(rows as f32 * 40.0)),
+                ],
+            ),
+            Op::Insert {
+                parent: scroll_id,
+                child: wrapper_id,
+                before: None,
+            },
+        ];
+        for i in 0..rows {
+            let row = 10 + i;
+            ops.push(Op::Create {
+                id: row,
+                tag: Tag::View,
+            });
+            ops.push(style_op(
+                row,
+                &[
+                    ("width", StyleValue::Number(400.0)),
+                    ("height", StyleValue::Number(40.0)),
+                ],
+            ));
+            ops.push(Op::Insert {
+                parent: wrapper_id,
+                child: row,
+                before: None,
+            });
+        }
+        for op in ops {
+            c.apply(op).unwrap();
+        }
+        let _ = c.commit();
+        (c, header_id, scroll_id, wrapper_id)
+    }
+
+    fn bench_case(name: &str, iters: u32, mut f: impl FnMut(u32) -> Duration) {
+        for i in 0..16 {
+            let _ = f(i);
+        }
+        let mut samples = [Duration::ZERO; 7];
+        for sample in &mut samples {
+            let mut total = Duration::ZERO;
+            for i in 0..iters {
+                total += f(i);
+            }
+            *sample = total / iters;
+        }
+        samples.sort_unstable();
+        eprintln!(
+            "{name}: min / median {} / {} ns",
+            samples[0].as_nanos(),
+            samples[3].as_nanos(),
+        );
+    }
+
+    /// Verifies that mounting a culled plain row keeps its ancestors' layout
+    /// clean (avoiding an O(N) `emit_frames` rescan on the next unrelated
+    /// relayout) while still emitting `MountItem::Frame` and preserving
+    /// `MountItem::InputContent` for culled `Input` views.
+    #[test]
+    fn culled_mount_keeps_layout_clean_and_emits_frame_and_input_content() {
+        let (mut c, header, scroll, wrapper) = build_scroll_with_header(128);
+        let wrapper_key = c.key(wrapper).unwrap();
+        let wrapper_layout = c.nodes[wrapper_key as usize].layout.unwrap();
+        let scroll_key = c.key(scroll).unwrap();
+        let scroll_layout = c.nodes[scroll_key as usize].layout.unwrap();
+
+        // Scroll slightly (small step so row 120 stays culled) to mount fresh
+        // culled rows; their frames are emitted directly without marking
+        // `wrapper` / `scroll` stale.
+        c.set_scroll_offset(scroll, point(Points::ZERO, Points(200.0)), 0);
+        let batch = c.commit().unwrap();
+        assert!(
+            batch
+                .items
+                .iter()
+                .any(|i| matches!(i, MountItem::Frame { .. }))
+        );
+        assert!(!c.layout.stale(wrapper_layout));
+        assert!(!c.layout.stale(scroll_layout));
+
+        // An unrelated header relayout should leave `wrapper` clean without
+        // walking its culled children.
+        c.apply(style_op(
+            header,
+            &[
+                ("width", StyleValue::Number(360.0)),
+                ("height", StyleValue::Number(40.0)),
+            ],
+        ))
+        .unwrap();
+        let _ = c.commit();
+        assert!(!c.layout.stale(wrapper_layout));
+        assert!(!c.layout.stale(scroll_layout));
+
+        // A culled `Input` mounted on scroll must still emit `InputContent`.
+        let input_id: NodeId = 500;
+        let row_id: NodeId = 10 + 120;
+        c.apply(Op::Create {
+            id: input_id,
+            tag: Tag::Input,
+        })
+        .unwrap();
+        c.apply(style_op(
+            input_id,
+            &[
+                ("width", StyleValue::Number(200.0)),
+                ("height", StyleValue::Number(32.0)),
+            ],
+        ))
+        .unwrap();
+        c.apply(Op::Insert {
+            parent: row_id,
+            child: input_id,
+            before: None,
+        })
+        .unwrap();
+        let _ = c.commit();
+        let input_k = c.key(input_id).unwrap() as usize;
+        assert!(!c.nodes[input_k].created, "Input should start culled");
+        c.set_scroll_offset(scroll, point(Points::ZERO, Points(120.0 * 40.0)), 0);
+        let batch = c.commit().unwrap();
+        assert!(
+            batch
+                .items
+                .iter()
+                .any(|i| matches!(i, MountItem::InputContent { id, .. } if *id == input_id)),
+            "culled Input must emit InputContent when mounted"
+        );
+    }
+
+    /// `cargo test --release -p nsh-core --lib bench_culled_mount_relayout -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_culled_mount_relayout() {
+        let rows = 20_000u32;
+
+        // 1. Scroll +40px (mounts a fresh culled row), then time an unrelated header relayout.
+        {
+            let (mut c, header, scroll, _wrapper) = build_scroll_with_header(rows);
+            let mut y = 4000.0f32;
+            c.set_scroll_offset(scroll, point(Points::ZERO, Points(y)), 0);
+            let _ = c.commit();
+            bench_case("unrelated_relayout_after_culled_mount_20k", 100, |i| {
+                y = if y > 600_000.0 { 4000.0 } else { y + 40.0 };
+                c.set_scroll_offset(scroll, point(Points::ZERO, Points(y)), 0);
+                let _ = c.commit();
+                let w = if i % 2 == 0 { 380.0 } else { 400.0 };
+                let start = Instant::now();
+                c.apply(style_op(
+                    header,
+                    &[
+                        ("width", StyleValue::Number(w)),
+                        ("height", StyleValue::Number(40.0)),
+                    ],
+                ))
+                .unwrap();
+                black_box(c.commit());
+                start.elapsed()
+            });
+        }
+
+        // 2. Combined frame: scroll +40px + unrelated header width toggle in one commit.
+        {
+            let (mut c, header, scroll, _wrapper) = build_scroll_with_header(rows);
+            let mut y = 4000.0f32;
+            c.set_scroll_offset(scroll, point(Points::ZERO, Points(y)), 0);
+            let _ = c.commit();
+            bench_case("scroll_mount_and_unrelated_relayout_20k", 100, |i| {
+                y = if y > 600_000.0 { 4000.0 } else { y + 40.0 };
+                let w = if i % 2 == 0 { 380.0 } else { 400.0 };
+                let start = Instant::now();
+                c.set_scroll_offset(scroll, point(Points::ZERO, Points(y)), 0);
+                c.apply(style_op(
+                    header,
+                    &[
+                        ("width", StyleValue::Number(w)),
+                        ("height", StyleValue::Number(40.0)),
+                    ],
+                ))
+                .unwrap();
+                black_box(c.commit());
+                start.elapsed()
+            });
+        }
+
+        // 3. Control: unrelated header relayout without mounting new culled rows.
+        {
+            let (mut c, header, scroll, _wrapper) = build_scroll_with_header(rows);
+            c.set_scroll_offset(scroll, point(Points::ZERO, Points(4000.0)), 0);
+            let _ = c.commit();
+            bench_case("unrelated_relayout_control_20k", 100, |i| {
+                let w = if i % 2 == 0 { 380.0 } else { 400.0 };
+                let start = Instant::now();
+                c.apply(style_op(
+                    header,
+                    &[
+                        ("width", StyleValue::Number(w)),
+                        ("height", StyleValue::Number(40.0)),
+                    ],
+                ))
+                .unwrap();
+                black_box(c.commit());
+                start.elapsed()
+            });
+        }
     }
 }
