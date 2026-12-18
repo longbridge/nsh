@@ -950,7 +950,7 @@ While it moves, the view draws above the views around it, then goes back to its 
 
 Pairs form only between views that show: a source that a list recycled or a scroll view scrolled out does not pair, and the new view appears in place. Views pair within a `Dialog` or an overlay, but not across one: the core does not know where the platform puts it, so a view in a `Dialog` does not pair with one outside it. With reduced motion the new view is placed at once. Views without a key cost nothing.
 
-When the two ends differ in content, a card opening into its detail, key them with `sharedBounds` instead. The bounds move the same way, with `sharedTransition`, while the content crossfades: the new view fades in and its corners go from the old view's radius to its own, and the old view fades out as its frame moves onto the new bounds (its content follows as `sharedResize` says, below). The old view shows from the first frame where it was, above the views around it, even when it goes with a parent that is removed, so one of the two ends always shows.
+When the two ends differ in content, a card opening into its detail, key them with `sharedBounds` instead. The bounds move the same way, with `sharedTransition`, while the content crossfades: the old view fades out as its frame moves onto the new bounds (its content follows as `sharedResize` says, below), and the new view's corners go from the old view's radius to its own. When both views fill their bounds with an opaque background, drawn without a transform, filter or other effect, and neither is in a scroll view or list the other is not in, the new view shows at once beneath the old one, so the crossfade stays solid and what is behind the pair never shows through; otherwise the new view fades in as the old one fades out. The old view shows from the first frame where it was, above the views around it, even when it goes with a parent that is removed, so one of the two ends always shows.
 
 ```tsx tabs
 <View sharedBounds={`card-${id}`} sharedTransition={spring} style={{ borderRadius: 18 }} onPress={() => open.set(id)} />;
@@ -997,7 +997,7 @@ view()
     .shared_resize(SharedResize::Scale)
 ```
 
-For `sharedBounds`, each end follows its own `sharedResize`: with `"layout"`, the old content moves to its layout at the new size as it fades out, and the new content moves from its layout at the old size as it fades in. A `sharedElement` inside a `sharedBounds` view (a photo in a card opening into its detail) moves on its own, from where its pair showed in the card as the card starts: the photo flies as one piece while the text around it crossfades.
+For `sharedBounds`, each end follows its own `sharedResize`: with `"layout"`, the old content moves to its layout at the new size as it fades out, and the new content moves from its layout at the old size as it comes in. A `sharedElement` inside a `sharedBounds` view (a photo in a card opening into its detail) moves on its own, from where its pair showed in the card as the card starts: the photo flies as one piece while the text around it crossfades.
 
 ```tsx tabs
 <View sharedBounds={`card-${id}`} style={{ borderRadius: 18, overflow: "hidden" }}>
