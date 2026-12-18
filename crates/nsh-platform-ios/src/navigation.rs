@@ -2519,13 +2519,31 @@ struct HeroLanding {
 
 impl crate::hero::Landing for HeroLanding {
     fn page_gone(&self, cancelled: bool) -> bool {
-        match self.mounter.get(self.mtm).try_borrow() {
+        let gone = match self.mounter.get(self.mtm).try_borrow() {
             Ok(m) => m
                 .as_ref()
                 .is_none_or(|m| m.heroes_landed(self.page, cancelled)),
             // Inside a batch: the page is still there for UIKit.
             Err(_) => false,
+        };
+        if cancelled {
+            return gone;
         }
+        // A pop that went through leaves no mark for a later one, also
+        // when it sent no `Dismiss` to take it (the first page of a split's
+        // column). Cleared after this turn: the `Dismiss` that UIKit's
+        // `didShow` sends in the same turn takes it first, whichever of the
+        // two UIKit calls first.
+        let (mounter, page) = (self.mounter.clone(), self.page);
+        DispatchQueue::main().exec_async(move || {
+            let mtm = MainThreadMarker::new().expect("main queue");
+            if let Ok(m) = mounter.get(mtm).try_borrow()
+                && let Some(m) = m.as_ref()
+            {
+                m.heroes_landed(page, true);
+            }
+        });
+        gone
     }
 
     fn refly_seconds(&self) -> f64 {

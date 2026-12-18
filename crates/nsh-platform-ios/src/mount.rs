@@ -5518,20 +5518,24 @@ impl Mounter {
         {
             stack.popped.extend(&gone);
         }
+        let top = gone.last().copied();
         for screen in gone {
-            self.dismiss_popped(screen);
+            self.dismiss_popped(screen, Some(screen) == top);
         }
     }
 
-    /// Tells the app that the user popped `screen`; first the core, when
-    /// the pop moved the page's heroes ([`Mounter::hero_flights`]), on the
-    /// same queue: taking the page out moves none of them again.
-    fn dismiss_popped(&self, screen: NodeId) {
+    /// Tells the app that the user popped `screen` (`shown`: the page the
+    /// user saw leave; others went with it at once). First, on the same
+    /// queue, the core, so that taking the page out moves none of its
+    /// heroes back: when the pop moved them ([`Mounter::hero_flights`]),
+    /// and for a page under the one shown when it has any, which never
+    /// showed in the pop.
+    fn dismiss_popped(&self, screen: NodeId, shown: bool) {
         if let Some(Slot {
             native: Native::Screen(s),
             ..
         }) = self.slot(screen)
-            && s.heroes_flying.replace(false)
+            && (s.heroes_flying.replace(false) || (!shown && !s.config.hero_links.is_empty()))
         {
             self.control.heroes_returned(screen);
         }
@@ -6106,6 +6110,7 @@ impl Mounter {
             return;
         }
         *split.compact.applied.borrow_mut() = shown.clone();
+        let top = gone.last().copied();
         let first_of = |stack: NodeId| match self.slot(stack) {
             Some(Slot {
                 native: Native::Stack(stack),
@@ -6144,7 +6149,7 @@ impl Mounter {
             {
                 stack.popped.push(screen);
             }
-            self.dismiss_popped(screen);
+            self.dismiss_popped(screen, Some(screen) == top);
         }
         if went_back {
             if let Some(split) = self.splits.get_mut(&id) {

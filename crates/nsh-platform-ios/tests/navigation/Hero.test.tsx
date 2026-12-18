@@ -111,6 +111,8 @@ async function look(app: App, name?: string): Promise<Picture> {
     }
     prev = line;
     const blendAt: number[] = [];
+    let orange = -1;
+    let oranges = 0;
     // A 16-bit sample's high byte comes first.
     for (let x = 0, i = 0; x < w; x++, i += pixel) {
       const r = line[i], g = line[i + depth], b = line[i + 2 * depth];
@@ -120,8 +122,13 @@ async function look(app: App, name?: string): Promise<Picture> {
       else if (isCyan(r, g, b)) {
         add(cyan, x, row);
         cyanAt.push([x, row]);
-      } else if (page < 0 && isOrange(r, g, b)) page = x;
+      } else if (page < 0 && isOrange(r, g, b)) {
+        if (orange < 0) orange = x;
+        oranges++;
+      }
     }
+    // The band, a row of it: not the edge where two colors meet.
+    if (oranges >= 60) page = orange;
     if (blendAt.length >= 60) for (const x of blendAt) add(blend, x, row);
   }
   const cyanInMagenta = cyanAt.filter(([x, y]) =>
@@ -152,6 +159,16 @@ async function openHero(app: App, route: string) {
   return { source, hero };
 }
 
+/** Whether `mid` is where a move from `from` to `to` is at `t`, by its
+ * top left corner, within `slack` pixels. */
+function along(mid: Box, from: Box, to: Box, t: number, slack = 15) {
+  const at = (a: number, b: number) => a + (b - a) * t;
+  return Math.abs(mid.left - at(from.left, to.left)) <= slack && Math.abs(mid.top - at(from.top, to.top)) <= slack;
+}
+
+/** How much of `b`'s bounding box it fills. */
+const filled = (b: Box) => b.count / (width(b) * height(b));
+
 const box = (b: Box) => `${b.left},${b.top} ${width(b)}x${height(b)} (${b.count})`;
 
 test("an edge swipe moves the hero with the page, frame by frame, and it lands once", async () => {
@@ -168,12 +185,13 @@ test("an edge swipe moves the hero with the page, frame by frame, and it lands o
   }
   // One picture of the photo, between its two ends, as far along as the
   // page is: the source stays hidden although its style changed meanwhile.
-  const along = progress(mid.magenta, hero, source);
+  const done = progress(mid.magenta, hero, source);
   const page = mid.page / mid.width;
-  console.log(`mid ${box(mid.magenta)}: hero at ${along.toFixed(3)}, page at ${page.toFixed(3)}`);
-  expect(along).toBeGreaterThan(0.2);
-  expect(along).toBeLessThan(0.95);
-  expect(Math.abs(along - page)).toBeLessThan(0.06);
+  console.log(`mid ${box(mid.magenta)}: hero at ${done.toFixed(3)}, page at ${page.toFixed(3)}`);
+  expect(done).toBeGreaterThan(0.2);
+  expect(done).toBeLessThan(0.95);
+  expect(Math.abs(done - page)).toBeLessThan(0.06);
+  expect(along(mid.magenta, hero, source, page)).toBe(true);
   expect(mid.magenta.count).toBeGreaterThan(0.85 * width(mid.magenta) * height(mid.magenta));
   // Its corners on the way from the hero's (square) to the source's (16
   // points): four corners of about 8.7 points (26 pixels) leave about
@@ -332,3 +350,46 @@ for (const [how, x, end] of [["carried through", 250, "depth:1"], ["let go", 100
     expect(app.shows("text:dismissed:0")).toBe(true);
   }, 120_000);
 }
+
+test("a hero of another shape than its source fills its moving frame", async () => {
+  const app = await open("./Hero.tsx");
+  const { source, hero } = await openHero(app, "wide");
+  await app.dragAndHold("id:edge", { x: 320, y: 0 });
+  let mid: Picture;
+  try {
+    mid = await look(app, "hero-wide-mid");
+  } finally {
+    await app.drop();
+  }
+  const page = mid.page / mid.width;
+  // The moving frame's height where its width is: its content, wider than
+  // the frame on the way, scales to the frame's width, and the hero's
+  // background fills the rest of it (no see-through bands above and
+  // below; the corners leave a little out).
+  const t = progress(mid.magenta, hero, source);
+  const tall = height(hero) + (height(source) - height(hero)) * t;
+  console.log(`mid ${box(mid.magenta)}: frame ${tall.toFixed(0)} tall, filled ${filled(mid.magenta).toFixed(3)}, at ${t.toFixed(3)}, page at ${page.toFixed(3)}`);
+  expect(Math.abs(height(mid.magenta) - tall)).toBeLessThan(10);
+  expect(filled(mid.magenta)).toBeGreaterThan(0.96);
+  expect(Math.abs(t - page)).toBeLessThan(0.06);
+  await app.waitFor("text:depth:1");
+  expect(same((await look(app)).magenta, source)).toBe(true);
+}, 120_000);
+
+test("a hero moves into its source when only one of the two pages shows a header", async () => {
+  const app = await open("./Hero.tsx");
+  const { source, hero } = await openHero(app, "bare");
+  await app.dragAndHold("id:edge", { x: 250, y: 0 });
+  let mid: Picture;
+  try {
+    mid = await look(app, "hero-bare-mid");
+  } finally {
+    await app.drop();
+  }
+  const page = mid.page / mid.width;
+  console.log(`mid ${box(mid.magenta)}: hero ${box(hero)}, source ${box(source)}, page at ${page.toFixed(3)}`);
+  // On the way to where the source is once the list's header is back.
+  expect(along(mid.magenta, hero, source, page)).toBe(true);
+  await app.waitFor("text:depth:1");
+  expect(same((await look(app)).magenta, source)).toBe(true);
+}, 120_000);

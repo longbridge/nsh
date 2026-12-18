@@ -6,8 +6,8 @@
 import { mount, Scroll, type ScrollRef, signal, Text, View } from "nsh";
 import { createNavStack, NavPage, NavStack } from "nsh/base";
 
-type Route = "list" | "photo" | "bounds" | "pair" | "nested" | "drop" | "away";
-const routes: Route[] = ["photo", "bounds", "pair", "nested", "drop", "away"];
+type Route = "list" | "photo" | "bounds" | "pair" | "nested" | "drop" | "away" | "wide" | "bare";
+const routes: Route[] = ["photo", "bounds", "pair", "nested", "drop", "away", "wide", "bare"];
 const magenta = "#ff00ff";
 const cyan = "#00ffff";
 const yellow = "#ffff00";
@@ -58,7 +58,7 @@ function App() {
               </Scroll>
             </NavPage>
           ) : (
-            <NavPage title={route} animation="shared"
+            <NavPage title={route} animation="shared" headerVisible={route !== "bare"}
               onDismiss={() => dismissed.update((n) => n + 1)}
               onTransitionStart={(e) => {
                 hear(`start:${e.closing}`);
@@ -109,6 +109,10 @@ function Hero(props: { route: Route }) {
             style={{ position: "absolute", left: 145, top: 100, width: 100, height: 100, backgroundColor: cyan }} />
         </View>
       );
+    case "wide":
+      // Wider than its square source: its content does not fill the
+      // moving frame on the way.
+      return <View sharedElement="photo" style={{ ...photo, height: 300 }} />;
     case "nested":
       // The badge in the photo moves with it.
       return (

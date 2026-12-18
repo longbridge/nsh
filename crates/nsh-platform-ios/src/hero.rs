@@ -9,7 +9,12 @@
 //! finishes on UIKit's curve when the finger lets go, and goes back when
 //! the swipe is cancelled. The hero and its source are hidden meanwhile.
 
-use std::{cell::RefCell, ptr::NonNull, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    ptr::NonNull,
+    rc::Rc,
+};
 
 use block2::RcBlock;
 use nsh_core::{HeroLink, SharedResize};
@@ -19,8 +24,9 @@ use objc2::{
     runtime::{AnyObject, ProtocolObject},
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
-use objc2_foundation::{NSNumber, NSObjectProtocol, ns_string};
-use objc2_quartz_core::{CABasicAnimation, CALayer, CAMediaTiming, kCAFillModeBoth};
+use objc2_core_graphics::CGColor;
+use objc2_foundation::{NSNumber, NSObjectProtocol, NSString, ns_string};
+use objc2_quartz_core::{CAAnimation, CABasicAnimation, CALayer, CAMediaTiming, kCAFillModeBoth};
 use objc2_ui_kit::{
     UIScrollView, UITransitionContextToViewControllerKey, UITransitionContextToViewKey, UIView,
     UIViewAnimationOptions, UIViewControllerTransitionCoordinator,
@@ -48,30 +54,73 @@ struct Flight {
     hero: Retained<UIView>,
     source: Retained<UIView>,
     link: HeroLink,
-    /// The hero's frame and corners where the flight starts, in the
-    /// window.
+    /// The key of this pop's animations that hide the hero and its source.
+    hidden: Retained<NSString>,
+    /// The hero's frame, size and corners as they show where the flight
+    /// starts (mid-motion included), the frame in the window.
     from: CGRect,
+    size: CGSize,
     radius: CGFloat,
-    /// A picture of the hero.
+    /// A picture of the hero, and its background color filling the moving
+    /// frame under it.
     picture: Retained<UIView>,
-    /// Set up by the transition's animation: the moving frame, the
-    /// source's picture (`sharedBounds`) and where the flight ends, in the
+    fill: Option<Retained<UIView>>,
+    /// Set up by the transition's animation: the moving frame, the hero's
+    /// fill and picture together in it, for `sharedBounds` the source's
+    /// (each side fades as a whole), and where the flight ends, in the
     /// container.
     frame: Option<Retained<UIView>>,
+    hero_side: Option<Retained<UIView>>,
+    source_side: Option<Retained<UIView>>,
     source_picture: Option<Retained<UIView>>,
+    source_fill: Option<Retained<UIView>>,
     to: CGRect,
     to_radius: CGFloat,
+    /// The animations the hero and its source ran as they hid.
+    before: Running,
 }
 
-/// The key of the animation that hides a hero or its source in flight.
-/// A running animation of `hidden` shows the layer hidden whatever its
-/// model says, so the styles and layout the mounter writes meanwhile do
-/// not bring it back.
-fn hidden_key() -> &'static objc2_foundation::NSString {
-    ns_string!("nsh.heroHidden")
+/// What starts the keys of the animations that hide heroes and their
+/// sources in flight. A running animation of `hidden` shows the layer
+/// hidden whatever its model says, so the styles and layout the mounter
+/// writes meanwhile do not bring it back.
+const HIDDEN: &str = "nsh.heroHidden";
+
+thread_local! {
+    static POPS: Cell<u64> = const { Cell::new(0) };
 }
 
-fn hide(view: &UIView) {
+/// A key of its own for each pop: a view two pops hide at once (one ends
+/// while the next starts) shows once both let it.
+fn hidden_key() -> Retained<NSString> {
+    let n = POPS.with(|p| {
+        p.set(p.get() + 1);
+        p.get()
+    });
+    NSString::from_str(&format!("{HIDDEN}.{n}"))
+}
+
+fn hiding(key: &NSString) -> bool {
+    key.to_string().starts_with(HIDDEN)
+}
+
+/// Whether a pop's flight hides `view`, or a view around it.
+fn hidden_in_flight(view: &UIView) -> bool {
+    let mut v = Some(view.retain());
+    while let Some(view) = v {
+        if view
+            .layer()
+            .animationKeys()
+            .is_some_and(|keys| keys.iter().any(|k| hiding(&k)))
+        {
+            return true;
+        }
+        v = view.superview();
+    }
+    false
+}
+
+fn hide(view: &UIView, key: &NSString) {
     let animation = CABasicAnimation::animationWithKeyPath(Some(ns_string!("hidden")));
     let yes = NSNumber::new_bool(true);
     let yes: &AnyObject = &yes;
@@ -80,33 +129,68 @@ fn hide(view: &UIView) {
         animation.setFromValue(Some(yes));
         animation.setToValue(Some(yes));
     }
-    // Forever: test steps that wait for motion to end leave it aside.
+    // Until `show` takes it away. (An animation that never ends is one
+    // test steps do not wait for.)
     animation.setDuration(f64::INFINITY);
     animation.setRemovedOnCompletion(false);
     // SAFETY: an immutable Core Animation constant.
     animation.setFillMode(unsafe { kCAFillModeBoth });
-    view.layer()
-        .addAnimation_forKey(&animation, Some(hidden_key()));
+    view.layer().addAnimation_forKey(&animation, Some(key));
 }
 
-fn show(view: &UIView) {
-    view.layer().removeAnimationForKey(hidden_key());
+fn show(view: &UIView, key: &NSString) {
+    view.layer().removeAnimationForKey(key);
 }
 
-/// Ends every animation of `view` and the views in it at its model value:
-/// a move the core sent while the hero flew (the app took the page out
-/// mid-swipe) is over once the flight lands.
-fn settle(layer: &CALayer) {
-    // SAFETY: a plain getter.
-    let hidden = unsafe { layer.animationForKey(hidden_key()) };
-    layer.removeAllAnimations();
-    if let Some(hidden) = hidden {
-        layer.addAnimation_forKey(&hidden, Some(hidden_key()));
+/// The animations of some layers, by layer: those a hero and its source
+/// ran when they hid.
+type Running = HashMap<*const CALayer, Vec<(Retained<NSString>, Retained<CAAnimation>)>>;
+
+/// Adds the animations of `layer` and the layers in it to `running`.
+fn record(layer: &CALayer, running: &mut Running) {
+    let animations: Vec<_> = layer
+        .animationKeys()
+        .map(|keys| {
+            keys.iter()
+                // SAFETY: a key the layer just listed.
+                .filter_map(|k| unsafe { layer.animationForKey(&k) }.map(|a| (k, a)))
+                .collect()
+        })
+        .unwrap_or_default();
+    if !animations.is_empty() {
+        running.insert(layer, animations);
     }
     // SAFETY: the layer's own sublayers, read on the main thread.
     if let Some(sublayers) = unsafe { layer.sublayers() } {
         for sub in sublayers.iter() {
-            settle(&sub);
+            record(&sub, running);
+        }
+    }
+}
+
+/// Ends the animations `layer` and the layers in it started since `before`
+/// at their model values: a move the core sent while the hero flew (the
+/// app took the page out mid-swipe) is over once the flight lands. Those
+/// that ran before (a spinner's) and those that hide views in flight go on.
+fn settle(layer: &CALayer, before: &Running) {
+    let ran = before.get(&std::ptr::from_ref(layer));
+    for key in layer.animationKeys().iter().flat_map(|keys| keys.to_vec()) {
+        // SAFETY: a key the layer just listed.
+        let animation = unsafe { layer.animationForKey(&key) };
+        let kept = hiding(&key)
+            || ran.is_some_and(|ran| {
+                ran.iter().any(|(k, a)| {
+                    **k == *key && animation.as_ref().is_some_and(|b| std::ptr::eq(&**a, &**b))
+                })
+            });
+        if !kept {
+            layer.removeAnimationForKey(&key);
+        }
+    }
+    // SAFETY: the layer's own sublayers, read on the main thread.
+    if let Some(sublayers) = unsafe { layer.sublayers() } {
+        for sub in sublayers.iter() {
+            settle(&sub, before);
         }
     }
 }
@@ -138,6 +222,21 @@ fn showing(view: &UIView, within: Option<&UIView>) -> Option<CGRect> {
     Some(view.convertRect_toView(view.bounds(), Some(&window)))
 }
 
+/// `view`'s bounds in `window` as they show, mid-motion included.
+fn presented(view: &UIView, window: &UIView) -> CGRect {
+    let layer = view.layer();
+    // SAFETY: the presentation copies are only read.
+    match unsafe {
+        (
+            layer.presentationLayer(),
+            window.layer().presentationLayer(),
+        )
+    } {
+        (Some(shown), Some(window)) => shown.convertRect_toLayer(shown.bounds(), Some(&window)),
+        _ => view.convertRect_toView(view.bounds(), Some(window)),
+    }
+}
+
 fn intersection(a: CGRect, b: CGRect) -> Option<CGRect> {
     let x0 = a.origin.x.max(b.origin.x);
     let y0 = a.origin.y.max(b.origin.y);
@@ -155,11 +254,26 @@ fn radius(view: &UIView) -> CGFloat {
     shown.as_deref().unwrap_or(&layer).cornerRadius()
 }
 
-/// A picture of `view` drawn from its layers: the page below has just come
-/// back into the window and has not been on screen yet, so a snapshot of
-/// what the screen shows of it would be empty. It is drawn without the
-/// view's corners: the moving frame rounds it, and scaled up, its own
-/// corners would grow past the frame's.
+/// `view`'s background color as it shows, filling whatever frame it is
+/// given: as in the core's moves, a view's own paint follows its bounds
+/// and only what it holds is scaled or clipped, so content that no longer
+/// fills the moving frame shows the background around it, not a gap.
+fn fill(view: &UIView, mtm: MainThreadMarker) -> Option<Retained<UIView>> {
+    let layer = view.layer();
+    // SAFETY: the presentation copy is only read.
+    let shown = unsafe { layer.presentationLayer() };
+    let color = shown.as_deref().unwrap_or(&layer).backgroundColor()?;
+    if CGColor::alpha(Some(&color)) <= 0.0 {
+        return None;
+    }
+    let fill = UIView::new(mtm);
+    fill.setUserInteractionEnabled(false);
+    fill.layer().setBackgroundColor(Some(&color));
+    Some(fill)
+}
+
+/// A picture of `view` drawn from its layers (the page below has not been
+/// on screen yet), without its corners: the moving frame rounds it.
 fn drawn(view: &UIView) -> Option<Retained<UIView>> {
     let bounds = view.bounds();
     // SAFETY: UIGraphicsImageRenderer draws on this (main) thread, in the
@@ -206,9 +320,10 @@ fn content_frame(resize: SharedResize, content: CGSize, bounds: CGSize) -> CGRec
 }
 
 /// Moves `heroes` along the pop `coordinator` runs of the page whose view
-/// is `page` (those that show, at both ends), and tells `landing` how the
-/// pop ended, also when none shows. Returns false when UIKit refuses (the
-/// transition is already ending): none moves.
+/// is `page` (those that show, at both ends, and that no other pop moves),
+/// and tells `landing` how the pop ended, also when none shows. Returns
+/// false when UIKit refuses (the transition is already ending): none
+/// moves.
 pub(crate) fn fly(
     coordinator: &ProtocolObject<dyn UIViewControllerTransitionCoordinator>,
     page: &UIView,
@@ -217,25 +332,40 @@ pub(crate) fn fly(
     mtm: MainThreadMarker,
 ) -> bool {
     let page_rect = showing(page, None);
+    let hidden = hidden_key();
     // Measured and pictured before the transition moves anything.
     let flights: Vec<Flight> = heroes
         .into_iter()
         .filter_map(|h| {
             let page_rect = page_rect?;
-            let from = showing(&h.hero, Some(page))?;
+            showing(&h.hero, Some(page))?;
+            // A pop still landing (an interrupted one) hides it: there is
+            // nothing to picture.
+            if hidden_in_flight(&h.hero) {
+                return None;
+            }
+            let window = h.hero.window()?;
+            let from = presented(&h.hero, &window);
             intersection(from, page_rect)?;
             let picture = h.hero.snapshotViewAfterScreenUpdates(false)?;
             Some(Flight {
                 radius: radius(&h.hero),
+                fill: fill(&h.hero, mtm),
+                hidden: hidden.clone(),
                 hero: h.hero,
                 source: h.source,
                 link: h.link,
                 from,
+                size: from.size,
                 picture,
                 frame: None,
                 source_picture: None,
+                source_fill: None,
+                hero_side: None,
+                source_side: None,
                 to: CGRect::ZERO,
                 to_radius: 0.0,
+                before: Running::new(),
             })
         })
         .collect();
@@ -279,8 +409,9 @@ fn take_off(
     let container = context.containerView();
     // The page below, now in the container: it ends where the page that
     // leaves was.
-    // SAFETY: UIKit's immutable keys.
+    // SAFETY: UIKit's immutable key.
     let below = unsafe { context.viewForKey(UITransitionContextToViewKey) }.or_else(|| {
+        // SAFETY: UIKit's immutable key.
         unsafe { context.viewControllerForKey(UITransitionContextToViewControllerKey) }
             .and_then(|c| c.viewIfLoaded())
     });
@@ -323,29 +454,29 @@ fn take_off(
             layer.setCornerRadius(f.radius);
             layer.setCornerCurve(&rounded.cornerCurve());
             layer.setMaskedCorners(rounded.maskedCorners());
-            f.picture.setFrame(content_frame(
-                f.link.hero_resize,
-                f.hero.bounds().size,
-                from.size,
-            ));
-            frame.addSubview(&f.picture);
+            let side = |fill: &Option<Retained<UIView>>, picture: Option<&UIView>| {
+                let side = UIView::new(mtm);
+                side.setUserInteractionEnabled(false);
+                for v in fill.as_deref().into_iter().chain(picture) {
+                    side.addSubview(v);
+                }
+                frame.addSubview(&side);
+                side
+            };
+            f.hero_side = Some(side(&f.fill, Some(&f.picture)));
             if f.link.bounds {
                 // The source's content fades in as the hero's fades out.
-                if let Some(p) = drawn(&f.source) {
-                    p.setAlpha(0.0);
-                    p.setFrame(content_frame(
-                        f.link.source_resize,
-                        f.source.bounds().size,
-                        from.size,
-                    ));
-                    frame.addSubview(&p);
-                    f.source_picture = Some(p);
-                }
+                f.source_fill = fill(&f.source, mtm);
+                f.source_picture = drawn(&f.source);
+                f.source_side = Some(side(&f.source_fill, f.source_picture.as_deref()));
             }
+            lay_out(f, from.size, false);
             // In the order the core stacks them: the last one on top.
             container.addSubview(&frame);
-            hide(&f.hero);
-            hide(&f.source);
+            record(&f.hero.layer(), &mut f.before);
+            record(&f.source.layer(), &mut f.before);
+            hide(&f.hero, &f.hidden);
+            hide(&f.source, &f.hidden);
             f.frame = Some(frame);
         }
     });
@@ -356,20 +487,33 @@ fn take_off(
         frame.setFrame(f.to);
         // UIKit animates a view's own layer's radius with the view.
         frame.layer().setCornerRadius(f.to_radius);
-        f.picture.setFrame(content_frame(
-            f.link.hero_resize,
-            f.hero.bounds().size,
-            f.to.size,
+        lay_out(f, f.to.size, true);
+    }
+}
+
+/// Places what flight `f`'s frame holds in it at `size`: the fills over
+/// all of it, the pictures as their resize says; for `sharedBounds`,
+/// showing the hero's or (`at_source`) the source's.
+fn lay_out(f: &Flight, size: CGSize, at_source: bool) {
+    let all = CGRect::new(CGPoint::ZERO, size);
+    for v in [&f.hero_side, &f.source_side, &f.fill, &f.source_fill]
+        .into_iter()
+        .flatten()
+    {
+        v.setFrame(all);
+    }
+    f.picture
+        .setFrame(content_frame(f.link.hero_resize, f.size, size));
+    if let Some(p) = &f.source_picture {
+        p.setFrame(content_frame(
+            f.link.source_resize,
+            f.source.bounds().size,
+            size,
         ));
-        if let Some(p) = &f.source_picture {
-            f.picture.setAlpha(0.0);
-            p.setAlpha(1.0);
-            p.setFrame(content_frame(
-                f.link.source_resize,
-                f.source.bounds().size,
-                f.to.size,
-            ));
-        }
+    }
+    if let (Some(hero), Some(source)) = (&f.hero_side, &f.source_side) {
+        hero.setAlpha(if at_source { 0.0 } else { 1.0 });
+        source.setAlpha(if at_source { 1.0 } else { 0.0 });
     }
 }
 
@@ -383,8 +527,8 @@ fn land(flights: Vec<Flight>, cancelled: bool, landing: &dyn Landing, mtm: MainT
     let flown: Vec<Flight> = flights.into_iter().filter(|f| f.frame.is_some()).collect();
     if gone {
         for f in &flown {
-            settle(&f.source.layer());
-            settle(&f.hero.layer());
+            settle(&f.source.layer(), &f.before);
+            settle(&f.hero.layer(), &f.before);
         }
     }
     if gone && cancelled && !flown.is_empty() {
@@ -395,8 +539,8 @@ fn land(flights: Vec<Flight>, cancelled: bool, landing: &dyn Landing, mtm: MainT
         if let Some(frame) = &f.frame {
             frame.removeFromSuperview();
         }
-        show(&f.hero);
-        show(&f.source);
+        show(&f.hero, &f.hidden);
+        show(&f.source, &f.hidden);
     }
 }
 
@@ -409,8 +553,8 @@ fn refly(flights: Vec<Flight>, seconds: f64, mtm: MainThreadMarker) {
         .find_map(|f| f.frame.as_ref().and_then(|frame| frame.window()))
     else {
         for f in &flights {
-            show(&f.hero);
-            show(&f.source);
+            show(&f.hero, &f.hidden);
+            show(&f.source, &f.hidden);
         }
         return;
     };
@@ -432,20 +576,7 @@ fn refly(flights: Vec<Flight>, seconds: f64, mtm: MainThreadMarker) {
             window.addSubview(frame);
             frame.setFrame(f.from);
             frame.layer().setCornerRadius(f.radius);
-            f.picture.setAlpha(1.0);
-            f.picture.setFrame(content_frame(
-                f.link.hero_resize,
-                f.hero.bounds().size,
-                f.from.size,
-            ));
-            if let Some(p) = &f.source_picture {
-                p.setAlpha(0.0);
-                p.setFrame(content_frame(
-                    f.link.source_resize,
-                    f.source.bounds().size,
-                    f.from.size,
-                ));
-            }
+            lay_out(f, f.from.size, false);
         }
     });
     UIView::performWithoutAnimation(&lift, mtm);
@@ -456,30 +587,17 @@ fn refly(flights: Vec<Flight>, seconds: f64, mtm: MainThreadMarker) {
             let Some(frame) = &f.frame else { continue };
             frame.setFrame(*to);
             frame.layer().setCornerRadius(f.to_radius);
-            f.picture.setFrame(content_frame(
-                f.link.hero_resize,
-                f.hero.bounds().size,
-                to.size,
-            ));
-            if let Some(p) = &f.source_picture {
-                f.picture.setAlpha(0.0);
-                p.setAlpha(1.0);
-                p.setFrame(content_frame(
-                    f.link.source_resize,
-                    f.source.bounds().size,
-                    to.size,
-                ));
-            }
+            lay_out(f, to.size, true);
         }
     });
     let completion = RcBlock::new(move |_finished: objc2::runtime::Bool| {
         for f in flights.iter() {
-            settle(&f.source.layer());
+            settle(&f.source.layer(), &f.before);
             if let Some(frame) = &f.frame {
                 frame.removeFromSuperview();
             }
-            show(&f.hero);
-            show(&f.source);
+            show(&f.hero, &f.hidden);
+            show(&f.source, &f.hidden);
         }
     });
     UIView::animateWithDuration_delay_options_animations_completion(
