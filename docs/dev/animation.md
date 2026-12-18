@@ -225,6 +225,10 @@ in step with the frame animation it already runs (the shared stepper `transition
 its own `overflow` back when the move ends or another frame replaces it. The view's own paint (background, border,
 corners, shadow) follows the frame unscaled.
 
+How a `sharedBounds` pair crossfades is decided in the core as well (`core/shared.rs`): which end fades, and where the
+old view is drawn relative to the new one, so that two ends with opaque backgrounds never let the back show through
+halfway. The backends only run the removal fade and style transitions the batch asks for.
+
 A move lifts the element and the views it is in above their siblings (`zIndex`) until it settles. Moves that start
 in one commit are ranked so that two crossing ones never leave one under the other's lifted container: the one
 ending larger goes in front. A shared element moving inside another one that moves is carried by it and keeps its
