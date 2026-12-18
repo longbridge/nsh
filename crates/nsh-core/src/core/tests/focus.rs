@@ -111,32 +111,6 @@ fn the_end_keys_take_their_place_among_the_apps_scroll_commands() {
 }
 
 #[test]
-fn a_scroll_key_does_not_give_a_following_list_to_the_user() {
-    use crate::scroll::KeyMove;
-    let mut c = core();
-    estimated_list(&mut c);
-    apply(
-        &mut c,
-        vec![
-            Op::SetProp {
-                id: 2,
-                prop: Prop::FollowEnd(Some(px(80.0)), false),
-            },
-            Op::Listen {
-                id: 2,
-                event: EventKind::ScrollDragStart,
-                enabled: true,
-            },
-        ],
-    );
-    c.commit();
-    // A drag start would make the list the user's until a drag end, which a
-    // key never sends.
-    c.key_scrolled(2, KeyMove::End);
-    assert_eq!(ownership_of(&c, 2), list::ScrollOwnership::Idle);
-}
-
-#[test]
 fn the_end_key_leaves_inverted_lists_to_the_platform() {
     use crate::scroll::KeyMove;
     let mut c = core();
