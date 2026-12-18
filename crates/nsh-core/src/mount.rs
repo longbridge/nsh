@@ -513,22 +513,23 @@ pub struct ScreenConfig {
     pub zoom_source: Option<NodeId>,
     /// The heroes of a page with `animation="shared"` and the views they go
     /// back into when the page is popped, as the core pairs them for a pop
-    /// it makes (in the order they stack, the lowest first, as the views'
-    /// sizes were when the links were last sent: sizes changing alone do
-    /// not send them again). A platform that pops the page itself, following
-    /// the user's back gesture or a back button, can move each hero into
-    /// its source along its own transition, and then tells the engine so
-    /// before the page's [`crate::EventKind::Dismiss`]
-    /// (`EngineControl::heroes_returned`): the core does not move them
-    /// again when the app takes the page out. Empty on other pages, with
-    /// reduced motion, and while no hero has a source. Sent again when a
-    /// key, a scope, a hero's or source's `sharedResize` or `sharedBounds`
-    /// changes, when a view with a hero's key is taken out (or what holds it
-    /// is) or is itself inserted, when the pages under the page change, when
-    /// reduced motion changes, and when the page is put back after being
-    /// taken out with what holds it; not when views only change frames, nor
-    /// when a view holding a source (not the source itself, nor the page)
-    /// is put back.
+    /// it makes (in the order they stack, the lowest first, as the core
+    /// stacks them: a hero inside another listed one above it, the others
+    /// by the size their sources end at, as the views' sizes were when the
+    /// links were last sent: sizes changing alone do not send them again).
+    /// A platform that pops the page itself, following the user's back
+    /// gesture or a back button, can move each hero into its source along
+    /// its own transition, and then tells the engine so before the page's
+    /// [`crate::EventKind::Dismiss`] (`EngineControl::heroes_returned`):
+    /// the core does not move them again when the app takes the page out.
+    /// Empty on other pages, with reduced motion, and while no hero has a
+    /// source. Sent again when a key, a scope, a hero's or source's
+    /// `sharedResize` or `sharedBounds` changes, when a view with a hero's
+    /// key is taken out (or what holds it is) or is itself inserted, when
+    /// the pages under the page change, when reduced motion changes, and
+    /// when the page is put back after being taken out with what holds it;
+    /// not when views only change frames, nor when a view holding a source
+    /// (not the source itself, nor the page) is put back.
     pub hero_links: Vec<HeroLink>,
     /// Leading header item view.
     pub left: Option<NodeId>,
@@ -604,8 +605,9 @@ impl Default for ScreenConfig {
 /// A hero of a page with `animation="shared"` and the view of its key it
 /// goes back into when the page is popped ([`ScreenConfig::hero_links`]).
 /// A hero inside another listed hero whose source is inside that one's
-/// source is not listed: it moves with that one. The default links no views
-/// (both ids 0).
+/// source is not listed: it moves with that one. One whose source is
+/// elsewhere is listed after it, to stack above it. The default links no
+/// views (both ids 0).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct HeroLink {

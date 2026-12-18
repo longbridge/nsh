@@ -161,6 +161,32 @@ struct Leaving {
     height: Option<(Key, usize)>,
 }
 
+/// The order moves ending with `areas` stack in, the lowest first: the one
+/// ending larger higher (equal ones in their given order), and one showing
+/// inside another as they start (`inside(i, j)`) above that one, as it
+/// showed; the others keep their order.
+fn stacking(areas: &[f32], inside: impl Fn(usize, usize) -> bool) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..areas.len()).collect();
+    order.sort_by(|&a, &b| areas[a].total_cmp(&areas[b]));
+    // Each one goes just above the highest of those it shows inside.
+    // Showing inside is a nesting, so none goes around: the bound only
+    // keeps a bad `inside` from looping.
+    let mut i = 0;
+    let mut moves = 0;
+    while i < order.len() && moves <= order.len() * order.len() {
+        let v = order[i];
+        match (i + 1..order.len()).rev().find(|&j| inside(v, order[j])) {
+            Some(j) => {
+                order.remove(i);
+                order.insert(j, v);
+                moves += 1;
+            }
+            None => i += 1,
+        }
+    }
+    order
+}
+
 /// A shared element's move when it has no `sharedTransition`.
 pub(crate) const DEFAULT_SHARED_TRANSITION: LayoutTransition =
     LayoutTransition::new(crate::LayoutCurve::EaseInEaseOut, 300.0);
@@ -694,23 +720,28 @@ impl<M: TextEngine> Core<M> {
             moving.paired.sort_unstable();
             // Two moves crossing each other's containers lift views under
             // one parent: the one opening (ending larger) comes to the
-            // front, as the view going back goes behind it. Equal sizes
-            // keep the tree's order.
-            let mut by_size: Vec<(f32, Key)> = moving
-                .paired
-                .iter()
-                .map(|&k| (self.end_area(k), k))
-                .collect();
-            by_size.sort_by(|a, b| a.0.total_cmp(&b.0));
+            // front, as the view going back goes behind it, and one that
+            // showed inside another's pair stays in front of it. Equal
+            // sizes keep the tree's order.
+            let areas: Vec<f32> = pairs.iter().map(|&(k, ..)| self.end_area(k)).collect();
+            let inside = |i: usize, j: usize| {
+                let outer = pairs[j].2.id;
+                i != j && pairs[i].2.ancestors.iter().any(|&(_, a)| a == outer)
+            };
+            let order = stacking(&areas, inside);
             let mut z = LIFTED;
-            let mut last = f32::NAN;
-            let mut lifts = Vec::with_capacity(by_size.len());
-            for &(a, k) in by_size.iter().rev() {
-                if !last.is_nan() && a < last {
+            let mut rank: Vec<usize> = Vec::new();
+            let mut lifts = Vec::with_capacity(order.len());
+            for &i in order.iter().rev() {
+                if rank
+                    .first()
+                    .is_some_and(|&r| areas[r] != areas[i] || rank.iter().any(|&r| inside(r, i)))
+                {
                     z = (z - 1).max(LIFTED - LIFTED_RANKS + 1);
+                    rank.clear();
                 }
-                last = a;
-                lifts.push((k, z));
+                rank.push(i);
+                lifts.push((pairs[i].0, z));
             }
             lifts.sort_unstable_by_key(|&(k, _)| k);
             moving.lifts = lifts;
@@ -1571,13 +1602,16 @@ impl<M: TextEngine> Core<M> {
             });
         }
         // They stack as the core's own pop lifts them: the one ending
-        // larger above, equal ones in the order of their sources' keys.
-        let mut order: Vec<(f32, Key, HeroLink)> = links
-            .into_iter()
-            .map(|(_, sk, link)| (self.end_area(sk), sk, link))
-            .collect();
-        order.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        (order.into_iter().map(|(.., link)| link).collect(), names)
+        // larger above, equal ones in the order of their sources' keys, and
+        // one inside another above it (it shows in it, and moves on its own
+        // out of that one's picture).
+        links.sort_by_key(|&(_, sk, _)| sk);
+        let areas: Vec<f32> = links.iter().map(|&(_, sk, _)| self.end_area(sk)).collect();
+        let order = stacking(&areas, |i, j| {
+            i != j && self.is_within(links[i].0, links[j].0)
+        });
+        let links = order.into_iter().map(|i| links[i].2).collect();
+        (links, names)
     }
 
     /// The area of `key`'s frame: moves ending larger stack higher.

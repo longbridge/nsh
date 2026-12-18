@@ -959,24 +959,147 @@ fn a_source_taken_out_drops_the_link_and_put_back_restores_it() {
     assert_eq!(links_sent(&batch, 5), vec![vec![HeroLink::new(6, 4)]]);
 }
 
+/// [`hero_scene`] with an avatar (20, 30×5) in the page's header row, not
+/// in the thumbnail, and page 5 pushed over it with an avatar (22,
+/// 100×20) inside its photo: the batch that keys the photo's avatar.
+fn nested_avatar(c: &mut Core<FakeEngine>) -> MountBatch {
+    use StyleValue::Number;
+    hero_scene(c);
+    let mut ops = view(20, 3, &[("width", Number(30.0)), ("height", Number(5.0))]);
+    ops.push(set(20, Prop::SharedElement(Some("avatar".into()))));
+    commit(c, ops);
+    push_hero(c, ScreenAnimation::Shared);
+    let mut ops = view(22, 6, &[("width", Number(100.0)), ("height", Number(20.0))]);
+    ops.push(set(22, Prop::SharedElement(Some("avatar".into()))));
+    commit(c, ops)
+}
+
 #[test]
-fn a_nested_hero_going_back_outside_the_outer_source_is_linked() {
+fn a_nested_hero_going_back_outside_the_outer_source_is_linked_above_it() {
+    let mut c = core();
+    let batch = nested_avatar(&mut c);
+    // It flies on its own, above the photo it shows in, though its
+    // source is smaller: the photo's picture leaves it out.
+    assert_eq!(
+        links_sent(&batch, 5),
+        vec![vec![HeroLink::new(6, 4), HeroLink::new(22, 20)]]
+    );
+}
+
+#[test]
+fn the_app_popping_a_nested_hero_lifts_its_source_above_the_outer_one() {
+    let mut c = core();
+    nested_avatar(&mut c);
+    // The core's own pop: the avatar comes back from inside the photo, the
+    // thumbnail from the photo. The avatar starts over the thumbnail,
+    // which ends larger, and stays over it.
+    let batch = pop_hero(&mut c);
+    for id in [4, 20] {
+        assert!(
+            animated_frames(&batch)
+                .iter()
+                .any(|&(v, t)| v == id && t.is_some()),
+            "{id} moves: {:?}",
+            batch.items
+        );
+    }
+    let z = |v: NodeId| c.nodes[c.key(v).unwrap() as usize].z_index;
+    assert!(z(20) > z(4), "{} {}", z(20), z(4));
+}
+
+#[test]
+fn a_nested_hero_s_source_ending_as_large_still_lifts_above_the_outer_one() {
     use StyleValue::Number;
     let mut c = core();
     hero_scene(&mut c);
-    // Below: the avatar in the page's header row, not in the thumbnail.
-    let mut ops = view(20, 3, &[("width", Number(30.0)), ("height", Number(5.0))]);
-    ops.push(set(20, Prop::SharedElement(Some("avatar".into()))));
+    // Below: an avatar as large as the thumbnail (40×40), before it in the
+    // page, so the tree alone would put it under.
+    let mut ops = vec![
+        Op::Create {
+            id: 20,
+            tag: Tag::View,
+        },
+        style_op(20, &[("width", Number(40.0)), ("height", Number(40.0))]),
+        set(20, Prop::SharedElement(Some("avatar".into()))),
+        Op::Insert {
+            parent: 3,
+            child: 20,
+            before: Some(4),
+        },
+    ];
+    commit(&mut c, std::mem::take(&mut ops));
+    push_hero(&mut c, ScreenAnimation::Shared);
+    ops.extend(view(
+        22,
+        6,
+        &[("width", Number(100.0)), ("height", Number(20.0))],
+    ));
+    ops.push(set(22, Prop::SharedElement(Some("avatar".into()))));
+    commit(&mut c, ops);
+    let batch = pop_hero(&mut c);
+    assert!(
+        animated_frames(&batch)
+            .iter()
+            .any(|&(v, t)| v == 20 && t.is_some()),
+        "{:?}",
+        batch.items
+    );
+    let z = |v: NodeId| c.nodes[c.key(v).unwrap() as usize].z_index;
+    assert!(z(20) > z(4), "{} {}", z(20), z(4));
+}
+
+#[test]
+fn heroes_nested_in_heroes_stack_above_them_and_others_keep_their_order() {
+    use StyleValue::Number;
+    let mut c = core();
+    hero_scene(&mut c);
+    // Below, side by side in the page: sources a (60×60), b (40×40), c
+    // (20×20) and d (30×30), none inside another.
+    let mut ops = Vec::new();
+    for (id, side, key) in [
+        (60, 60.0, "a"),
+        (61, 40.0, "b"),
+        (62, 20.0, "c"),
+        (63, 30.0, "d"),
+    ] {
+        ops.extend(view(
+            id,
+            3,
+            &[("width", Number(side)), ("height", Number(side))],
+        ));
+        ops.push(set(id, Prop::SharedElement(Some(key.into()))));
+    }
     commit(&mut c, ops);
     push_hero(&mut c, ScreenAnimation::Shared);
-    // Above: the avatar inside the photo.
-    let mut ops = view(22, 6, &[("width", Number(100.0)), ("height", Number(20.0))]);
-    ops.push(set(22, Prop::SharedElement(Some("avatar".into()))));
+    // Above: c inside b inside a, in the photo; d on its own.
+    let mut ops = Vec::new();
+    for (id, parent, side, key) in [
+        (70, 6, 150.0, "a"),
+        (71, 70, 100.0, "b"),
+        (72, 71, 50.0, "c"),
+        (73, 5, 30.0, "d"),
+    ] {
+        ops.extend(view(
+            id,
+            parent,
+            &[("width", Number(side)), ("height", Number(side))],
+        ));
+        ops.push(set(id, Prop::SharedElement(Some(key.into()))));
+    }
     let batch = commit(&mut c, ops);
-    // It flies on its own, under the photo (its source is smaller).
+    // By their sources' sizes: c, d, the thumbnail and b (40×40 both, the
+    // older key first), a. Each one inside another goes above it, the rest
+    // keep their order: d, the photo, then a, b and c in it (a is in the
+    // photo, its source not in the thumbnail).
     assert_eq!(
         links_sent(&batch, 5),
-        vec![vec![HeroLink::new(22, 20), HeroLink::new(6, 4)]]
+        vec![vec![
+            HeroLink::new(73, 63),
+            HeroLink::new(6, 4),
+            HeroLink::new(70, 60),
+            HeroLink::new(71, 61),
+            HeroLink::new(72, 62),
+        ]]
     );
 }
 
