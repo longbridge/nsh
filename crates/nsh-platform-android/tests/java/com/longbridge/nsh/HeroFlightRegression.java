@@ -110,6 +110,10 @@ public final class HeroFlightRegression extends Instrumentation {
             passed.add("app goes back after taking the dragged page out");
             appBringsTheDraggedPageBack();
             passed.add("app brings the dragged page back on top");
+            appTakesTheDraggedPageAgain();
+            passed.add("app brings the dragged page back, then takes it out again");
+            appGoesBackThenBringsTheDraggedPageBack();
+            passed.add("app goes back, then brings the dragged page back");
             pageWithoutHeroes();
             passed.add("a page without heroes is dismissed at once");
             twoPopsInARow();
@@ -142,6 +146,8 @@ public final class HeroFlightRegression extends Instrumentation {
             passed.add("a stack nested in a deleted page");
             videoInDeletedPage();
             passed.add("a video deleted in a page that leaves");
+            loadingVideoInDeletedPage();
+            passed.add("a video deleted while it loads in a page that leaves");
             // Last: the app stops.
             appStopsWhileDeletedViewsShow();
             passed.add("the app stops while a deleted page still shows leaving");
@@ -585,6 +591,82 @@ public final class HeroFlightRegression extends Instrumentation {
         returnedThenDismissed(PAGE);
     }
 
+    /**
+     * The app takes the dragged page out, brings it back, then takes it out again while the finger still holds it:
+     * letting go pops nothing more, the page being gone when the finger lets go (before, it popped the page under
+     * it too).
+     */
+    private void appTakesTheDraggedPageAgain() throws Exception {
+        routes(DETAIL, LIST, PAGE);
+        settled(PAGE);
+        sent();
+        android.window.OnBackAnimationCallback callback =
+                (android.window.OnBackAnimationCallback) BackCallbacks.create(host.owner, host.mounter);
+        onMain(() -> {
+            stacks().add(host.stack);
+            host.pressed = null;
+        });
+        try {
+            onMain(() -> {
+                callback.onBackStarted(new android.window.BackEvent(0, 500, 0, android.window.BackEvent.EDGE_LEFT));
+                callback.onBackProgressed(new android.window.BackEvent(0, 500, 0.4f, android.window.BackEvent.EDGE_LEFT));
+                require(host.stack.flight() != null, "the gesture moves the page");
+                setRoutes(DETAIL, LIST);
+                setRoutes(DETAIL, LIST, PAGE);
+            });
+            settled(PAGE);
+            routes(DETAIL, LIST);
+            settled(LIST);
+            onMain(callback::onBackInvoked);
+            onMain(() -> {
+                require(host.pressed == null, "letting go pops nothing more (" + host.pressed + ")");
+                require(host.stack.top() == host.screens[LIST] && host.stack.depth() == 2, "only the app's changes happened");
+            });
+        } finally {
+            onMain(() -> stacks().remove(host.stack));
+        }
+        nothingSent("the app's changes during the gesture");
+    }
+
+    /**
+     * The app takes the dragged page out and goes back ({@code Command::Back}), then brings the dragged page back
+     * while the finger still holds it: letting go pops it as the back button does (before, letting go popped
+     * nothing and the page stayed).
+     */
+    private void appGoesBackThenBringsTheDraggedPageBack() throws Exception {
+        routes(DETAIL, LIST, PAGE);
+        settled(PAGE);
+        sent();
+        android.window.OnBackAnimationCallback callback =
+                (android.window.OnBackAnimationCallback) BackCallbacks.create(host.owner, host.mounter);
+        onMain(() -> {
+            stacks().add(host.stack);
+            host.pressed = null;
+        });
+        try {
+            onMain(() -> {
+                callback.onBackStarted(new android.window.BackEvent(0, 500, 0, android.window.BackEvent.EDGE_LEFT));
+                callback.onBackProgressed(new android.window.BackEvent(0, 500, 0.4f, android.window.BackEvent.EDGE_LEFT));
+                require(host.stack.flight() != null, "the gesture moves the page");
+                setRoutes(DETAIL, LIST);
+                host.stack.back();
+                require(host.stack.top() == host.screens[DETAIL], "the app's back pops the page it uncovered");
+            });
+            settled(DETAIL);
+            require(sent().equals(List.of(dismissed(LIST))), "the page the app's back popped is dismissed");
+            routes(DETAIL, PAGE);
+            settled(PAGE);
+            onMain(callback::onBackInvoked);
+            onMain(() -> require(Boolean.TRUE.equals(host.pressed), "the press was handled (" + host.pressed + ")"));
+            settled(DETAIL);
+            await(() -> host.stack.flight() == null);
+            onMain(() -> require(host.stack.popped.contains(PAGE), "letting go popped the page"));
+        } finally {
+            onMain(() -> stacks().remove(host.stack));
+        }
+        returnedThenDismissed(PAGE);
+    }
+
     /** A page without heroes is dismissed as it pops, without a signal. */
     private void pageWithoutHeroes() throws Exception {
         routes(LIST, DETAIL);
@@ -784,16 +866,18 @@ public final class HeroFlightRegression extends Instrumentation {
         sent();
         android.window.OnBackAnimationCallback callback =
                 (android.window.OnBackAnimationCallback) BackCallbacks.create(host.owner, host.mounter);
+        long[] appHad = new long[1];
         onMain(() -> {
             stacks().add(host.stack);
             host.pressed = null;
+            appHad[0] = appEvents().get(1);
         });
         try {
             onMain(() -> {
                 callback.onBackStarted(new android.window.BackEvent(0, 500, 0, android.window.BackEvent.EDGE_LEFT));
                 callback.onBackProgressed(new android.window.BackEvent(0, 500, 0.4f, android.window.BackEvent.EDGE_LEFT));
                 require(host.stack.flight() != null, "the gesture moves the page");
-                if (listener) appEvents().put(1, 1L << Native.BACK_PRESS);
+                if (listener) appEvents().put(1, appHad[0] | (1L << Native.BACK_PRESS));
                 else host.screens[PAGE].preventBack = true;
             });
             await(() -> host.stack.flight() != null && host.stack.flight().flying() > 0);
@@ -811,7 +895,8 @@ public final class HeroFlightRegression extends Instrumentation {
         } finally {
             onMain(() -> {
                 host.screens[PAGE].preventBack = false;
-                appEvents().delete(1);
+                if (appHad[0] == 0) appEvents().delete(1);
+                else appEvents().put(1, appHad[0]);
                 stacks().remove(host.stack);
             });
         }
@@ -1160,6 +1245,51 @@ public final class HeroFlightRegression extends Instrumentation {
         nothingSent("a page the app took out during its flight");
     }
 
+    /**
+     * The app deletes a video it just gave its source, in a page that still shows leaving: the video, still
+     * loading, does not tell the app it loaded once it is ready (before, the deleted node heard its load).
+     */
+    private void loadingVideoInDeletedPage() throws Exception {
+        routes(LIST, PAGE);
+        settled(PAGE);
+        Box pageRoot = host.screens[PAGE].root;
+        File sound = tone(new File(host.getCacheDir(), "tone.wav"));
+        VideoBox video = new VideoBox(host, host.mounter, host.owner, VIDEO);
+        sent();
+        onMain(() -> stacks().add(host.stack));
+        try {
+            // In one turn of the main thread: the player prepares only after it.
+            onMain(() -> {
+                host.mounter.views.put(VIDEO, video);
+                HostActivity.frame(video, 0, 0, 40, 40);
+                pageRoot.addView(video);
+                video.configure(android.net.Uri.fromFile(sound).toString(), null, false, false, 1, 1, true, 1, false,
+                        250, 0);
+                host.stack.pop();
+                host.stack.screens.remove((Integer) PAGE);
+                host.stack.popped.remove((Integer) PAGE);
+                host.stack.reconcile();
+                host.mounter.delete(VIDEO);
+                require(video.getParent() == pageRoot, "the deleted video stays while its page leaves");
+            });
+            Thread.sleep(1500);
+            onMain(() -> require(!video.isPlaying(), "it does not play"));
+            nothingSent("a deleted video once it loads");
+            settled(LIST);
+            await(() -> host.stack.flight() == null);
+            onMain(() -> require(video.getParent() == null, "it is let go once its page left"));
+        } finally {
+            onMain(() -> {
+                stacks().remove(host.stack);
+                host.mounter.views.remove(VIDEO);
+                if (video.getParent() != null) pageRoot.removeView(video);
+                video.destroy();
+                host.mounter.views.put(PAGE, host.screens[PAGE]);
+            });
+        }
+        nothingSent("a page the app took out during its flight");
+    }
+
     /** Writes ten seconds of a quiet 440 Hz tone, as a WAV file, to {@code file}. */
     private static File tone(File file) throws java.io.IOException {
         int rate = 8000, samples = rate * 10;
@@ -1403,7 +1533,16 @@ public final class HeroFlightRegression extends Instrumentation {
             mounter = owner.mounter();
             mounter.sends = what -> {
                 String[] parts = what.split(" ");
-                if (parts[0].equals("heroesReturned") || Integer.parseInt(parts[2]) == Native.DISMISS) sent.add(what);
+                if (parts[0].equals("heroesReturned")) {
+                    sent.add(what);
+                    return;
+                }
+                int id = Integer.parseInt(parts[1]), kind = Integer.parseInt(parts[2]);
+                // A video's load, error and end: what it tells the app on its own time.
+                if (kind == Native.DISMISS || (id == VIDEO
+                        && (kind == Native.LOAD || kind == Native.ERROR || kind == Native.END))) {
+                    sent.add(what);
+                }
             };
             FrameLayout root = new FrameLayout(this);
             stack = new StackBox(this, mounter, STACK);

@@ -153,9 +153,9 @@ final class StackBox extends FrameLayout implements Node {
                 syncBottomBar(false);
                 return;
             }
-            // Any other change ends the gesture's preview where it is. When
-            // the dragged page went with it, letting go pops nothing more.
-            dragGone = leaving.contains(gestureUpper);
+            // Any other change ends the gesture's preview where it is. Letting
+            // go then pops nothing more if the dragged page is gone by then.
+            dragEnded = gestureUpper;
             abandonGesture();
         }
         if (transition != null) transition.cancel();
@@ -569,8 +569,12 @@ final class StackBox extends FrameLayout implements Node {
      * views meanwhile leaves them in place until it is gone ({@link #keeps}).
      */
     private ScreenBox outgoing;
-    /** The app took the dragged page out along with others: the gesture's end pops nothing ({@link #backInvoked}). */
-    private boolean dragGone;
+    /**
+     * The page of a back gesture a change of the app's stack ended before the finger let go. Letting go pops
+     * nothing more when the app took that page out by then, and goes on as the back button when it is still in the
+     * stack ({@link #backInvoked}), whatever the app changed between.
+     */
+    private ScreenBox dragEnded;
     /** The pages going back into place after the user gave up a back gesture. */
     private Animator backCancel;
     /** Where the pages were last placed ({@link #place}'s `t`): how far a pop that goes on from there already is. */
@@ -583,7 +587,7 @@ final class StackBox extends FrameLayout implements Node {
      * others slide part of the way; the heroes of a `shared` page start back into their sources.
      */
     void backStarted() {
-        dragGone = false;
+        dragEnded = null;
         if (backCancel != null) backCancel.end();
         if (!canSwipe() || transition != null || navTransition != null || navPending != null) return;
         backProgress = 0;
@@ -614,7 +618,7 @@ final class StackBox extends FrameLayout implements Node {
      * listener took the press, or the page keeps the user): the page goes back into place.
      */
     void backCancelled() {
-        dragGone = false;
+        dragEnded = null;
         if (backProgress < 0) return;
         backProgress = -1;
         ScreenBox lower = gestureLower, upper = gestureUpper;
@@ -651,9 +655,10 @@ final class StackBox extends FrameLayout implements Node {
      * button's.
      */
     boolean backInvoked() {
-        if (dragGone) {
-            dragGone = false;
-            return true;
+        if (dragEnded != null) {
+            ScreenBox dragged = dragEnded;
+            dragEnded = null;
+            return !shown.contains(dragged);
         }
         if (backProgress < 0 || orphaned == null) return false;
         backProgress = -1;
@@ -677,9 +682,8 @@ final class StackBox extends FrameLayout implements Node {
 
     /**
      * Another change of the stack (the app's, or a pop) comes while the gesture still moves a page the app took
-     * out ({@code dragged}): that page leaves at once, as a settled pop leaves it, and letting go pops nothing
-     * more. When the app brought it back, letting go pops it, as when the app's change leaves the dragged page on
-     * top.
+     * out ({@code dragged}): that page leaves at once, as a settled pop leaves it, and the gesture is over
+     * ({@link #dragEnded}).
      */
     private void dropOrphaned(ScreenBox dragged) {
         if (orphaned == null) return;
@@ -691,7 +695,7 @@ final class StackBox extends FrameLayout implements Node {
         }
         orphaned = null;
         outgoing = null;
-        dragGone = !shown.contains(dragged);
+        dragEnded = dragged;
         // The views the app deleted in it meanwhile go with it.
         mounter.dropKept();
     }

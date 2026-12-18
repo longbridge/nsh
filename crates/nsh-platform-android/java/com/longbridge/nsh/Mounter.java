@@ -4948,6 +4948,7 @@ final class Mounter {
     }
 
     void eventMap(int id, int kind, String[] keys, Object[] values) {
+        if (sends != null) sends.accept("event " + id + " " + kind);
         long handle = handle();
         if (handle == 0) return;
         Native.eventMap(handle, id, kind, keys, values);
@@ -4977,8 +4978,8 @@ final class Mounter {
     }
 
     /**
-     * Tests: hears what goes to the engine through {@link #event} and {@link #heroesReturned}, in order, whether
-     * an engine runs or not. Null otherwise.
+     * Tests: hears what goes to the engine through {@link #event}, {@link #eventMap} and {@link #heroesReturned},
+     * in order, whether an engine runs or not. Null otherwise.
      */
     java.util.function.Consumer<String> sends;
 
