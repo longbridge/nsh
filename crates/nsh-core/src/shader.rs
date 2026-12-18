@@ -1235,21 +1235,12 @@ impl ShaderLayer {
         values: &[(Arc<str>, UniformValue)],
         warnings: &mut Vec<String>,
     ) -> ShaderLayer {
-        // Pack straight into the immutable snapshot the renderer receives.
-        let size = (shader.uniform_size() / 4) as usize;
-        let mut uniforms: Arc<[u32]> = std::iter::repeat_n(0, size).collect();
-        let words = Arc::make_mut(&mut uniforms);
+        let mut words = vec![0u32; (shader.uniform_size() / 4) as usize];
         let mut slots = Vec::new();
         let mut nodes = Vec::new();
-        let fields = shader.uniforms();
-        for (index, (name, value)) in values.iter().enumerate() {
-            // A record in declaration order takes one comparison per field.
-            let Some(field) = fields
-                .get(index)
-                .filter(|f| f.name == *name)
-                .or_else(|| fields.iter().find(|f| f.name == *name))
-            else {
-                warnings.push(if fields.is_empty() {
+        for (name, value) in values {
+            let Some(field) = shader.uniforms().iter().find(|f| f.name == *name) else {
+                warnings.push(if shader.uniforms().is_empty() {
                     format!("uniform `{name}`: the shader declares no `struct Uniforms`")
                 } else {
                     format!("uniform `{name}`: `struct Uniforms` has no such member")
@@ -1257,7 +1248,7 @@ impl ShaderLayer {
                 continue;
             };
             let mut packer = Packer {
-                words,
+                words: &mut words,
                 slots: &mut slots,
                 nodes: &mut nodes,
             };
@@ -1271,7 +1262,7 @@ impl ShaderLayer {
         ShaderLayer {
             shader,
             source_revision: 0,
-            uniforms,
+            uniforms: words.into(),
             slots,
             nodes,
             paused: false,

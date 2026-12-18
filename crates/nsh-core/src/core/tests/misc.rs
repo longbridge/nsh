@@ -2506,13 +2506,29 @@ fn shader_uniform_updates_rebind_only_when_slots_change() {
     apply(&mut c, vec![uniforms(Number(2.0), Animated(7))]);
     assert!(c.commit().is_none());
 
-    // The same animation moved to a different word, then became static.
-    for (x, expected) in [(Animated(7), 1), (Number(0.0), 0)] {
-        apply(&mut c, vec![uniforms(x, Number(3.0))]);
-        let batch = c.commit().unwrap();
-        assert!(batch.items.iter().any(|item| matches!(item,
-            MountItem::AnimationBindings {id: 2, bindings} if bindings.len() == expected)));
-    }
+    // A settled animation must be replayed when its word moves, or
+    // when the renderer starts a different program with the same slots.
+    let binding = Some(vec![(AnimationProp::CanvasArg(0), 7)]);
+    apply(&mut c, vec![uniforms(Animated(7), Number(3.0))]);
+    let batch = c.commit().unwrap();
+    assert_eq!(animation_bindings_of(&batch), binding);
+    assert!(batch.items.iter().any(|item| matches!(item,
+        MountItem::Shader { id: 2, layer: Some(l) } if l.slots[0].word == 0)));
+
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 2,
+            prop: Prop::ShaderSource(Some(
+                "struct Uniforms { x: f32, y: f32 }\n\
+                 fn shade(uv: vec2f) -> vec4f { return vec4f(uniforms.x, uniforms.y, uv); }"
+                    .into(),
+            )),
+        }],
+    );
+    assert_eq!(animation_bindings_of(&c.commit().unwrap()), binding);
+    apply(&mut c, vec![uniforms(Number(0.0), Number(3.0))]);
+    assert_eq!(animation_bindings_of(&c.commit().unwrap()), Some(vec![]));
 }
 
 #[test]

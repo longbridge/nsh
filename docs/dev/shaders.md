@@ -118,11 +118,6 @@ An animated value (`UniformValue::Animated`) is bound to the view through the an
 uniform moves with no JS and no engine work per frame, and a re-render of the app's component keeps its current
 value (`ShaderLayer::write_slot`, `nsh_engine::shader::ShaderView::set_layer`).
 
-Changing ordinary values still sends one immutable snapshot per view in the batch. The core packs directly into the
-snapshot's buffer. The native renderer compares it with the preceding snapshot while the program and bindings stay
-the same, overwriting only changed words in its live buffer. Animated slots have the same placeholders in both
-snapshots, so their live values survive.
-
 In JS, `uniforms` is decoded natively (`host_values.rs`, `impl HostValue for ShaderUniforms`): numbers, CSS color
 strings, animated nodes and lists of them, two levels deep. `dom.rs` keeps the animation nodes a view's `uniforms`
 holds alive with the view. In Rust, `ShaderView::uniform(name, value)` takes any `IntoUniform`: anything

@@ -961,39 +961,32 @@ impl ShaderView {
     /// written into them while the program and bindings stay.
     pub fn set_layer(&mut self, layer: Option<Arc<ShaderLayer>>) {
         let same_program = match (&self.layer, &layer) {
-            (Some(old), Some(next))
-                if old.shader == next.shader
-                    && old.slots == next.slots
-                    && old.nodes == next.nodes
-                    && old.uniforms.len() == next.uniforms.len() =>
-            {
-                // Animated words are placeholders in both snapshots. Only
-                // changed constants replace the live words in the renderer.
-                for ((word, before), after) in self
-                    .words
-                    .iter_mut()
-                    .zip(old.uniforms.iter())
-                    .zip(next.uniforms.iter())
-                {
-                    if before != after {
-                        *word = *after;
+            (Some(a), Some(b)) => a.shader == b.shader && a.slots == b.slots && a.nodes == b.nodes,
+            _ => false,
+        };
+        match &layer {
+            Some(l) if same_program => {
+                // Constant words from the new layer, animated ones kept.
+                let mut words = l.uniforms.to_vec();
+                for slot in &l.slots {
+                    let n = slot_len(slot.kind);
+                    let at = slot.word as usize;
+                    if let (Some(dst), Some(src)) =
+                        (words.get_mut(at..at + n), self.words.get(at..at + n))
+                    {
+                        dst.copy_from_slice(src);
                     }
                 }
-                true
+                self.words = words;
             }
-            (_, Some(l)) => {
-                self.words.clear();
-                self.words.extend_from_slice(&l.uniforms);
-                false
-            }
-            (_, None) => {
+            Some(l) => self.words = l.uniforms.to_vec(),
+            None => {
                 self.words.clear();
                 self.uniform_bytes = None;
                 self.frames.clear_frame();
                 self.compiling = false;
-                false
             }
-        };
+        }
         let paused = layer.as_ref().is_none_or(|l| l.paused);
         let now = Instant::now();
         match (paused, self.clock.since) {
@@ -1859,7 +1852,7 @@ mod tests {
     }
 
     #[test]
-    fn shader_uniform_updates_keep_live_words_and_reset_changed_bindings() {
+    fn shader_uniform_updates_keep_only_unchanged_bindings() {
         use UniformValue::{Animated, List, Number};
         let source = "struct Uniforms { level: f32, center: vec2f }\n\
             fn shade(uv: vec2f) -> vec4f { return vec4f(uniforms.center, uniforms.level, 1.0); }";
@@ -1872,9 +1865,7 @@ mod tests {
         let mut view = ShaderView::default();
         view.set_layer(fill(0.25, Animated(7), Number(0.5)));
         view.set_slot(0, AnimationValue::Number(0.75));
-        let buffer = view.words.as_ptr();
         view.set_layer(fill(1.0, Animated(7), Number(-0.0)));
-        assert_eq!(view.words.as_ptr(), buffer);
         assert_eq!(
             view.words,
             [1.0f32.to_bits(), 0, 0.75f32.to_bits(), (-0.0f32).to_bits()]
