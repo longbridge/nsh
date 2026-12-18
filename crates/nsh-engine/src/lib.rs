@@ -1849,6 +1849,13 @@ fn system_paths(
     paths
 }
 
+/// Content size override for the first `WindowKind::Normal` app window,
+/// carried on [`EngineConfig::context`] by
+/// [`EngineConfig::__set_first_window_size`] so adding it does not change
+/// [`EngineConfig`]'s struct fields.
+#[derive(Clone, Copy)]
+struct FirstWindowSize(Size<Points>);
+
 impl EngineConfig {
     /// `app` on a phone-sized surface (390 × 844 points, iOS's header
     /// heights) with nothing else: no network, assets, data directory or
@@ -1886,6 +1893,16 @@ impl EngineConfig {
             windows: None,
             login_item: None,
         }
+    }
+
+    /// Overrides the content size of the first `WindowKind::Normal` app
+    /// window opened by this engine (unless it restores kept bounds), so
+    /// `nsh test --target` honors `open(entry, { width, height })` over
+    /// `<Window defaultSize>` and `nsh.json`'s `window.defaultSize`.
+    /// Test-harness plumbing, not app API.
+    #[doc(hidden)]
+    pub fn __set_first_window_size(&mut self, size: Size<Points>) {
+        self.context = self.context.clone().with(FirstWindowSize(size));
     }
 
     /// Where a runner opens the main window of an app with nsh.json
@@ -3387,6 +3404,9 @@ impl<M: TextEngine + 'static> Driver<M> {
         // attributes.
         if let Some(window) = config.app.main_window() {
             core.set_main_window(window);
+        }
+        if let Some(first) = config.context.get::<FirstWindowSize>() {
+            core.__set_first_window_size(first.0);
         }
         // WebAssembly has no threads for a runtime: tasks' timers are
         // `nsh_core::time`'s there, fired by the driver. Defer creating the

@@ -73,6 +73,11 @@ pub(crate) trait Hosted {
         x >= 0.0 && y >= 0.0 && x < size.0 && y < size.1
     }
 
+    /// Offer non-primary mouse presses before the view handles them.
+    fn accepts_aux_buttons(&self) -> bool {
+        false
+    }
+
     /// A pointer event while the item has the pointer (it was pressed on
     /// it, or it is under the pointer). True when handled.
     fn pointer(&self, event: &ItemPointer) -> bool {

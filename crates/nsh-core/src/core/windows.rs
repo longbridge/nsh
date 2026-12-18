@@ -158,6 +158,21 @@ impl<M: TextEngine> Core<M> {
                         .and_then(|json| serde_json::from_str::<WindowPlacement>(&json).ok())
                         .map(|p| self.components.runtime.fit_window_placement(p));
                 }
+                // `nsh test --target`: when `open()` gave both `width` and
+                // `height`, the first `Normal` app window opens at that size
+                // instead of `<Window defaultSize>` or `nsh.json`'s
+                // `window.defaultSize`, matching headless runs (#4425). A
+                // non-`Normal` window opened before it (splash, palette)
+                // keeps its own size without consuming the override; a window
+                // restoring kept bounds keeps them and consumes the override
+                // so later windows keep theirs.
+                if options.kind == crate::desktop::WindowKind::Normal
+                    && !options.builtin
+                    && let Some(viewport) = self.first_window_size.take()
+                    && open.placement.is_none()
+                {
+                    options.default_size = Some(viewport);
+                }
                 let size = open
                     .placement
                     .map(|p| p.bounds.size)

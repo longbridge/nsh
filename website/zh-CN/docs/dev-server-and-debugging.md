@@ -50,7 +50,8 @@ nsh dev App.tsx --server-only       # server only
 - **`windows`**（Windows）在一个 1200×800 的窗口中运行 Win32 开发宿主，行为相同；即使关闭控制台，宿主也不会比 `nsh run`
   活得更久。需要 Windows 10 1809 及以上（[Windows](./windows.md)）。
 - **`ios`** 将开发宿主安装到模拟器中，启动它并指向开发服务器，然后持续监听。模拟器与 Mac 共享网络，因此宿主通过
-  `127.0.0.1` 即可访问服务器。停止 `nsh run`（Ctrl-C）会关闭宿主，否则它会接入下一次会话。需要 Xcode。
+  `127.0.0.1` 即可访问服务器；已配对的 iPhone 或 iPad（`--device`，用 `--sign` 和 `--profile` 签名）通过 Mac 的局域网地址访问，
+  Mac 没有局域网地址时，经 USB 线走设备的 CoreDevice 隧道访问。停止 `nsh run`（Ctrl-C）会关闭宿主，否则它会接入下一次会话。需要 Xcode。
 - **`android`** 安装开发宿主 APK（运行时或清单有变化时会重新构建），执行 `adb reverse tcp:<port> tcp:<port>`，使设备
   自己的 `127.0.0.1` 能访问到服务器，然后启动它。支持模拟器或 USB 连接的设备。需要 Android SDK（`ANDROID_HOME`）。
   `nsh run` 结束时（包括 Ctrl-C）会停止宿主并移除这条端口转发，因此该宿主不会接入下一次会话。

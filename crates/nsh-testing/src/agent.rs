@@ -208,6 +208,10 @@ struct Setup {
     /// Whether the app's sockets and WebSockets reach the network
     /// (`network: "live"`); otherwise the engine refuses them.
     live_network: bool,
+    /// The content size in points the test gave `open()` when both `width`
+    /// and `height` were set: the app's first `Normal` window opens at this
+    /// size instead of its `defaultSize`.
+    viewport: Option<Size<Points>>,
 }
 
 #[derive(Default)]
@@ -334,6 +338,10 @@ impl Model {
             host: None,
             opened_urls: Arc::default(),
             live_network: environment.live_network == Some(true),
+            viewport: environment
+                .viewport
+                .filter(|[w, h]| w.is_finite() && h.is_finite() && *w > 0.0 && *h > 0.0)
+                .map(|[w, h]| Size::new(Points(w), Points(h))),
         });
     }
 
@@ -378,6 +386,9 @@ impl Model {
             Some(setup.clipboard.clone() as Arc<dyn nsh_core::clipboard::ClipboardBackend>);
         if let Some(clock) = &setup.clock {
             config.clock = clock.clone();
+        }
+        if let Some(viewport) = setup.viewport {
+            config.__set_first_window_size(viewport);
         }
         // The test plays the embedding app: its launch parameters, and the
         // URLs the app opens recorded rather than opened.
@@ -5816,6 +5827,106 @@ mod tests {
             ]
         );
         drop(engine);
+    }
+
+    #[test]
+    fn test_setup_viewport_overrides_first_normal_window_default_size() {
+        use nsh_core::{
+            Command, MountItem,
+            desktop::{DesktopCommand, WindowKind},
+            element::{Root, desktop::window},
+            platform::{Idiom, Os},
+        };
+        use nsh_dev::protocol::TestEnvironment;
+
+        #[component]
+        fn DesktopWindows() -> impl IntoElement {
+            view()
+                .child(
+                    window()
+                        .id("splash")
+                        .kind(WindowKind::Popup)
+                        .default_size(Size::new(Points(400.0), Points(300.0)))
+                        .content(view),
+                )
+                .child(
+                    window()
+                        .id("main")
+                        .default_size(Size::new(Points(1280.0), Points(820.0)))
+                        .content(view),
+                )
+                .child(
+                    window()
+                        .id("aside")
+                        .default_size(Size::new(Points(420.0), Points(280.0)))
+                        .content(view),
+                )
+        }
+
+        let opened_sizes = |viewport: Option<[f32; 2]>| {
+            let model = Model::default();
+            let mut environment = TestEnvironment::default();
+            environment.viewport = viewport;
+            model.set_up(Vec::new(), false, environment, Arc::new(|_| {}));
+
+            let mut config = EngineConfig::new(Root::of::<DesktopWindows>());
+            config.environment.os = Os::Windows;
+            config.environment.idiom = Idiom::Desktop;
+            model.set_up_engine(&mut config);
+
+            let (engine, batches) = crate::start(config).unwrap();
+            let batch = batches.recv_timeout(Duration::from_secs(5)).unwrap();
+            let sizes: Vec<(String, Option<Size<Points>>)> = batch
+                .items
+                .into_iter()
+                .filter_map(|item| match item {
+                    MountItem::Command {
+                        command: Command::Desktop(desktop),
+                        ..
+                    } => match *desktop {
+                        DesktopCommand::OpenWindow(open) => {
+                            Some((open.options.id, open.options.default_size))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect();
+            drop(engine);
+            sizes
+        };
+
+        assert_eq!(
+            opened_sizes(Some([900.0, 600.0])),
+            vec![
+                (
+                    "splash".into(),
+                    Some(Size::new(Points(400.0), Points(300.0)))
+                ),
+                ("main".into(), Some(Size::new(Points(900.0), Points(600.0)))),
+                (
+                    "aside".into(),
+                    Some(Size::new(Points(420.0), Points(280.0)))
+                ),
+            ]
+        );
+        assert_eq!(
+            opened_sizes(None),
+            vec![
+                (
+                    "splash".into(),
+                    Some(Size::new(Points(400.0), Points(300.0)))
+                ),
+                (
+                    "main".into(),
+                    Some(Size::new(Points(1280.0), Points(820.0)))
+                ),
+                (
+                    "aside".into(),
+                    Some(Size::new(Points(420.0), Points(280.0)))
+                ),
+            ]
+        );
     }
 }
 
