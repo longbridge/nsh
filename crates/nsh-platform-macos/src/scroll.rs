@@ -74,7 +74,7 @@ use objc2_app_kit::{NSResponder, NSScroller, NSScrollerStyle, NSView, NSWindowOr
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{NSArray, NSNumber, NSObject, NSObjectProtocol, NSPoint};
-use objc2_quartz_core::{CAGradientLayer, CALayer};
+use objc2_quartz_core::{CAGradientLayer, CALayer, CATransform3D};
 
 use crate::{
     input::later,
@@ -2640,9 +2640,9 @@ pub(crate) fn front_sticky(view: &NshView) {
 /// content alone: the indicator and the refresh spinner are in the overlay
 /// above it, and the built-in bar (a child pinned to the viewport) is
 /// lifted above it while the view fades ([`lift_bars`]), so none of them
-/// fades. The mask is not a sublayer: the `sublayerTransform` that shows a
-/// moving offset leaves it over the viewport, and only the bounds commit
-/// moves it ([`update_fade`]).
+/// fades. The mask is not a sublayer, but Core Animation moves it with
+/// the `sublayerTransform` that shows a moving offset all the same: it is
+/// moved back by that offset on every move ([`update_fade`], [`mask_frame`]).
 #[derive(Default, Clone)]
 pub(crate) struct Fade {
     /// The mask, made once an edge first fades.
@@ -2748,10 +2748,25 @@ pub(crate) fn fade_mask(state: &ViewState) -> Option<Retained<CALayer>> {
     f.mask.clone().map(Retained::into_super)
 }
 
+/// The frame of a fading-edge mask over a container whose bounds are
+/// `bounds` and whose sublayers move by `transform` (the uncommitted part
+/// of the offset, [`NshView::set_layer_scroll`]): Core Animation applies
+/// the sublayer transform to the mask as well, so the mask is put back by
+/// its translation to cover the viewport.
+fn mask_frame(bounds: CGRect, transform: &CATransform3D) -> CGRect {
+    CGRect::new(
+        CGPoint::new(
+            bounds.origin.x - transform.m41,
+            bounds.origin.y - transform.m42,
+        ),
+        bounds.size,
+    )
+}
+
 /// Fades the content of `view` at the edges of its viewport, to its
 /// offset, size, content and `fadingEdgeLength`: the mask's stops change
-/// only when the fades do, and its frame only when the container's bounds
-/// do (the commit of a moving offset, a resize, a zoom); nothing is laid
+/// only when the fades do, and its frame when the container's bounds or
+/// the sublayer transform showing a moving offset do; nothing is laid
 /// out. A view that fades nowhere returns at once, and one whose fades
 /// show nothing (its content fits) has no mask on its container.
 pub(crate) fn update_fade(view: &NshView) {
@@ -2824,12 +2839,13 @@ pub(crate) fn update_fade(view: &NshView) {
             set_fade_stops(&mask, &stops);
         }
         // Over the viewport in the container's own space: its bounds, whose
-        // origin is the committed offset (a moving one is the sublayers'
-        // transform, which leaves the mask be) and whose size is the
-        // viewport's in content points (a zoom scales them).
-        let bounds = container.bounds();
-        if mask.frame() != bounds {
-            mask.setFrame(bounds);
+        // origin is the committed offset and whose size is the viewport's
+        // in content points (a zoom scales them). Core Animation applies
+        // the sublayers' transform (a moving offset) to the mask too, so
+        // the mask sits that far back to stay over the viewport.
+        let frame = mask_frame(container.bounds(), &layer.sublayerTransform());
+        if mask.frame() != frame {
+            mask.setFrame(frame);
         }
         // While a shader draws instead of the children, its mask hides them
         // (`decor::hide_children`); the decoration puts this one back.

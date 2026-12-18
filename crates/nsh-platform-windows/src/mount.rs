@@ -672,7 +672,7 @@ impl Mounter {
             Command::CloseEditMenu => crate::chrome::close_edit_menu(surface),
             Command::ImageInfo { .. } => crate::image::command(surface, id, command),
             Command::SetJsResponder { .. } | Command::ClearJsResponder => {
-                crate::input::command(surface, id, command);
+                crate::input::command(surface, view, command);
             }
             Command::Reload
             | Command::GoBack

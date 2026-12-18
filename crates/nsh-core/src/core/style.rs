@@ -351,11 +351,10 @@ impl<M: TextEngine> Core<M> {
             && node.kind == Kind::Text
             && (span_background(&node.view_style, node.id) != span_background(new_view, node.id)
                 || node.view_style.hidden != new_view.hidden);
+        let overflow_clip_changed =
+            !view_same && node.view_style.overflow_hidden != new_view.overflow_hidden;
         // Clipping decides whether a nowrap line takes its ellipsis.
-        let clip_changed = !view_same
-            && !node.inline
-            && node.kind == Kind::Text
-            && node.view_style.overflow_hidden != new_view.overflow_hidden;
+        let clip_changed = overflow_clip_changed && !node.inline && node.kind == Kind::Text;
         let text_same = text.same(&node.text_style);
         let text_changed = !text_same || span_drawing_changed;
         // What its children inherit as `currentColor`.
@@ -389,6 +388,9 @@ impl<M: TextEngine> Core<M> {
         }
         // Its fill, border and corners (`terminal_layout::Role`).
         self.sync_grid_role(key);
+        if overflow_clip_changed {
+            self.hit_epoch += 1;
+        }
         if clip_changed {
             self.mark(key, dirty::TEXT_BUILD);
         }
