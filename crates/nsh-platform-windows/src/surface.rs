@@ -4362,6 +4362,40 @@ mod tests {
     }
 
     #[test]
+    fn select_highlight_updates_the_trigger_without_repainting_it() {
+        let surface = Surface::new(Default::default());
+        surface.without_shader_renderer();
+        let apply = |item| surface.mounter.borrow_mut().apply(&surface, &item);
+        apply(MountItem::Create {
+            id: 2,
+            kind: nsh_core::ViewKind::View,
+        });
+        apply(MountItem::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        });
+        let trigger = surface.view(2).expect("mounted trigger");
+        let before = trigger.changes();
+        let mut props = trigger.state().props.clone();
+        for row in [Some(4), Some(6), None] {
+            props.accessibility.active_descendant = row;
+            apply(MountItem::ViewProps {
+                id: 2,
+                props: props.clone(),
+            });
+            assert_eq!(trigger.state().props.accessibility.active_descendant, row);
+            assert_eq!(trigger.changes(), before);
+        }
+
+        // A visual change in the same batch must still invalidate the view.
+        props.accessibility.active_descendant = Some(4);
+        props.beyond_root = true;
+        apply(MountItem::ViewProps { id: 2, props });
+        assert_ne!(trigger.changes(), before);
+    }
+
+    #[test]
     fn damage_tracks_single_dirty_view_and_resets_to_full() {
         let surface = Surface::new(Environment::default());
         let damage = Damage::new_full(ROOT_ID);

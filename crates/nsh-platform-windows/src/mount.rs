@@ -478,9 +478,18 @@ impl Mounter {
             }
             MountItem::ViewProps { id, props } => {
                 let Some(view) = &self.get(*id) else { return };
-                view.state_mut().props = props.clone();
+                let mut old = std::mem::replace(&mut view.state_mut().props, props.clone());
                 crate::input::props_changed(surface, view);
                 crate::access::props_changed(view);
+
+                // Moving a Select highlight changes the trigger's active descendant.
+                // The popup paints the row. Only other changes can affect the trigger.
+                if old.accessibility.active_descendant != props.accessibility.active_descendant {
+                    old.accessibility.active_descendant = props.accessibility.active_descendant;
+                    if old == *props {
+                        return;
+                    }
+                }
             }
             MountItem::LayoutAnimation(a) => self.layout_animation = Some(*a),
             MountItem::Input { id, config } => {
