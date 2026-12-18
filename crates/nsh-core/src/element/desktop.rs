@@ -907,7 +907,9 @@ impl PartialEq for Opened {
     }
 }
 
-thread_local!(static BUILTIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+crate::pooled_thread_local! {
+    static BUILTIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// Runs `f`, in which [`open_window`] opens NSH's own windows rather than
 /// the app's: the update prompt `nsh-base` shows for `promptForUpdate`.
@@ -961,7 +963,9 @@ pub fn open_window(mut window: Window) -> Option<WindowRef> {
     }
     let opened = super::global::<OpenedWindows>();
     if window.options.id.is_empty() {
-        thread_local!(static NEXT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+        crate::pooled_thread_local! {
+            static NEXT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        }
         let n = NEXT.with(|n| {
             n.set(n.get() + 1);
             n.get()

@@ -340,6 +340,29 @@ style::StyleDecl::Transform.1                                    # a transform o
 style::StyleDecl::SetTransform.1                                 # transform operands (any of their kinds' units)
 style::Style::set_transform(steps)                               # transform operands (any of their kinds' units)
 style::StyleValue::Number.0                                      # a generic number (a JS value, a recorded slot)
+style::SkipInk.top                                               # a backend underline helper (doc-hidden): a y in the backend's drawing coordinates, down from the baseline
+style::SkipInk.bottom                                            # a backend underline helper (doc-hidden): a y in the backend's drawing coordinates, down from the baseline
+style::SkipInk.pad                                               # a backend underline helper (doc-hidden): a width in the backend's drawing coordinates
+style::SkipInk::PAD_EM                                           # a backend underline helper (doc-hidden): ems of the glyphs' font size
+style::SkipInk::band(top)                                        # a backend underline helper (doc-hidden): a y in the backend's drawing coordinates, down from the baseline
+style::SkipInk::band(thickness)                                  # a backend underline helper (doc-hidden): a line thickness in the backend's drawing coordinates
+style::SkipInk::band(size)                                       # a backend underline helper (doc-hidden): the font size in the backend's drawing coordinates
+style::SkipInk::segment(x0)                                      # a backend underline helper (doc-hidden): glyph outline coordinates as the backend reads them
+style::SkipInk::segment(y0)                                      # a backend underline helper (doc-hidden): glyph outline coordinates as the backend reads them
+style::SkipInk::segment(x1)                                      # a backend underline helper (doc-hidden): glyph outline coordinates as the backend reads them
+style::SkipInk::segment(y1)                                      # a backend underline helper (doc-hidden): glyph outline coordinates as the backend reads them
+style::SkipInk::segment ->                                       # a backend underline helper (doc-hidden): x in the backend's drawing coordinates
+style::SkipInk::draws_over(advance)                              # a backend underline helper (doc-hidden): a glyph advance in the backend's drawing coordinates
+style::SkipInk::draws_over(size)                                 # a backend underline helper (doc-hidden): the font size in the backend's drawing coordinates
+style::SkipInk::push(gaps)                                       # a backend underline helper (doc-hidden): x spans in the backend's drawing coordinates
+style::SkipInk::push(span)                                       # a backend underline helper (doc-hidden): an x span in the backend's drawing coordinates
+style::SkipInk::pieces(left)                                     # a backend underline helper (doc-hidden): an x in the backend's drawing coordinates
+style::SkipInk::pieces(right)                                    # a backend underline helper (doc-hidden): an x in the backend's drawing coordinates
+style::SkipInk::pieces(gaps)                                     # a backend underline helper (doc-hidden): x spans in the backend's drawing coordinates
+style::SkipInk::pieces ->                                        # a backend underline helper (doc-hidden): x spans in the backend's drawing coordinates
+style::TextDecoration::auto_underline(size)                      # a backend underline helper (doc-hidden): the font size in the backend's drawing coordinates
+style::TextDecoration::auto_underline(thickness)                 # a backend underline helper (doc-hidden): a line thickness in the backend's drawing coordinates
+style::TextDecoration::auto_underline ->                         # a backend underline helper (doc-hidden): a y down from the baseline and a thickness, in the backend's drawing coordinates
 style::TextStyle.letter_spacing_em                               # a multiple of the font size (em)
 style::TextStyle.text_indent_em                                  # a multiple of the font size (em)
 style::TextStyle.font_size_em                                    # a multiple of the inherited font size (em)
@@ -443,6 +466,7 @@ element::audio::Sound::play(rate)                                     # a playba
 element::audio::Sound::play(volume)                                   # audio volume, 0..1
 element::builder::Image::fade_duration(ms)                            # time
 element::builder::Interactive::long_press_delay(ms)                   # time
+element::builder::ListElement::load_more_at_start_threshold(viewports) # in viewport lengths (a ratio)
 element::builder::Text::max_font_size_multiplier(multiplier)          # a font scale factor
 element::builder::Text::shrink_to_fit(min_scale)                      # a font scale factor
 element::element_ref::ElementRef::seek(seconds)                       # time

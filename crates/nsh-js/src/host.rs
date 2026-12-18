@@ -146,6 +146,8 @@ pub struct Host {
     scheduler: Rc<Scheduler>,
     /// Set by the heap's allocator when it refuses an allocation.
     exhausted: Arc<AtomicBool>,
+    /// Bytes the JS heap holds, kept by its allocator.
+    heap_bytes: Arc<std::sync::atomic::AtomicUsize>,
     shared: Rc<Shared>,
     on_error: Option<ErrorHandler>,
     on_rejection: Option<ErrorHandler>,
@@ -197,7 +199,7 @@ impl Host {
         let limits = options.limits;
         // The allocator enforces the heap limit (`set_memory_limit` does
         // nothing with one) and tells when it was reached.
-        let (allocator, exhausted) = sandbox::HeapAllocator::new(limits.memory_bytes);
+        let (allocator, exhausted, heap_bytes) = sandbox::HeapAllocator::new(limits.memory_bytes);
         let scheduler = Scheduler::new();
         let rt = AsyncRuntime::new_with_alloc(allocator)?;
         scheduler.ready(rt.set_loader(crate::modules::Resolver, crate::modules::Loader));
@@ -245,6 +247,7 @@ impl Host {
             rt: RefCell::new(Some(rt)),
             scheduler,
             exhausted,
+            heap_bytes,
             shared,
             on_error: None,
             on_rejection: None,
@@ -1454,6 +1457,12 @@ impl Host {
             let m = self.scheduler.ready(rt.memory_usage());
             (m.malloc_size.max(0) as u64, m.obj_count.max(0) as u64)
         })
+    }
+
+    /// Bytes the JS heap holds now, without walking it (cheap enough for
+    /// every frame).
+    pub fn heap_bytes(&self) -> u64 {
+        self.heap_bytes.load(Ordering::Relaxed) as u64
     }
 
     /// The collections QuickJS ran by itself since the last call, and the

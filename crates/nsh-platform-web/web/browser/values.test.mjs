@@ -306,3 +306,68 @@ test("JSON FFI ops 53 and 54 round-trip values, enforce limits, and evaluate get
 
   assert.equal(values.retained, 0);
 });
+
+test("boundary calls leave weakened slots weak while retain and op 29 promote surgically", () => {
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  const values = new Values();
+  const { value } = values.imports(() => memory);
+
+  const domParent = {}, domChild = {};
+  const sigPeer = () => {}, sigPayload = {};
+  const classPeerA = {}, cbA = () => 1;
+  const classPeerB = {}, cbB = () => 2;
+
+  values.nodes.set(2, new WeakRef(domParent));
+  values.accessors.set(values.accessorKey(10, 0), new WeakRef(sigPeer));
+  values.classPeers.set(1, new WeakRef(classPeerA));
+  values.classPeers.set(2, new WeakRef(classPeerB));
+  values.instances.set(classPeerA, 1);
+  values.instances.set(classPeerB, 2);
+
+  const domId = values.put(domChild);
+  const sigId = values.put(sigPayload);
+  const cbAId = values.put(cbA);
+  const cbBId = values.put(cbB);
+
+  values.collect(() => {
+    values.edges.push([2, 2, 0, domId]);
+    values.edges.push([1, 10, 0, sigId]);
+    values.edges.push([0, 1, 0, cbAId]);
+    values.edges.push([0, 2, 0, cbBId]);
+  });
+
+  // All four traced slots are weakened after accounting.
+  for (const id of [domId, sigId, cbAId, cbBId]) {
+    assert.equal(values.slot(id).value, undefined);
+    assert.ok(values.slot(id).weak);
+  }
+
+  // Unrelated boundary entries do not re-strengthen any weakened slots.
+  values.boundary(() => {}, () => {}, false);
+  values.boundary(() => {}, () => {}, true);
+  for (const id of [domId, sigId, cbAId, cbBId]) {
+    assert.equal(values.slot(id).value, undefined);
+    assert.ok(values.slot(id).weak);
+  }
+
+  // Retaining one value promotes only that slot.
+  values.retain(sigId);
+  assert.equal(values.slot(sigId).value, sigPayload);
+  assert.equal(values.slot(sigId).weak, undefined);
+  assert.equal(values.slot(domId).value, undefined);
+  assert.equal(values.slot(cbAId).value, undefined);
+  assert.equal(values.slot(cbBId).value, undefined);
+
+  // Looking up class instance A (op 29) promotes only A's traced callbacks.
+  const peerAHandle = values.put(classPeerA);
+  assert.equal(value(29, peerAHandle, 0, 0, 0), 1);
+  values.release(peerAHandle);
+  assert.equal(values.slot(cbAId).value, cbA);
+  assert.equal(values.slot(cbAId).weak, undefined);
+  assert.equal(values.slot(cbBId).value, undefined);
+  assert.equal(values.slot(domId).value, undefined);
+
+  values.release(sigId);
+  for (const id of [domId, sigId, cbAId, cbBId]) values.release(id);
+  values.dispose();
+});

@@ -179,6 +179,10 @@ pub(super) struct SharedElements {
     /// its heroes out of the page below, not one already on top whose hero
     /// view comes later (an image shown once it loads).
     pub(super) pushed: Vec<Key>,
+    /// How many keyed views were noted leaving: a view is noted once
+    /// however it is taken out (tests).
+    #[cfg(test)]
+    pub(super) noted_leaving: usize,
 }
 
 /// The shared elements moving in this commit, for those inside them.
@@ -328,10 +332,33 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Whether view `key` shows with a shared element key.
+    pub(super) fn has_shared_key(&self, key: Key) -> bool {
+        self.shared.views.get(&key).is_some_and(|s| s.key.is_some())
+    }
+
     /// View `key` is taken out of its parent: where the shared elements
     /// in its subtree show is noted for views coming with their keys in
     /// this commit.
     pub(super) fn shared_leaving(&mut self, key: Key) {
+        // A view leaving one already taken out (being released with what
+        // is in it, or a view JS took out before taking this one out of
+        // it) does not show: what it holds was noted then, where it
+        // showed; noted again, it would be where it is in that view. This
+        // holds because every top-level view that shows but the root has
+        // a parent (modals, overlays and screens are in the root): a
+        // parent with none that is not the root is one taken out. A
+        // top-level view out of the root (a window or overlay root of its
+        // own) would have to change this.
+        let parent = self.nodes[key as usize].parent;
+        if parent != self.root
+            && self
+                .nodes
+                .get(parent as usize)
+                .is_some_and(|p| p.parent == NO_KEY)
+        {
+            return;
+        }
         let taken = self.nodes[key as usize].id;
         let mut pending = vec![key];
         while let Some(k) = pending.pop() {
@@ -383,6 +410,10 @@ impl<M: TextEngine> Core<M> {
                     (bounds && resize == SharedResize::Layout && !self.class_env.reduce_motion)
                         .then(|| self.shared_content(k, &[]))
                         .flatten();
+                #[cfg(test)]
+                {
+                    self.shared.noted_leaving += 1;
+                }
                 self.shared.leaving.push(Leaving {
                     name,
                     frame,

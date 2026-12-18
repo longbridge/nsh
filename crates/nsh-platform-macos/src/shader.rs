@@ -2115,7 +2115,9 @@ pub(crate) fn show_pixels(layer: &CALayer, frame: &Frame) {
 }
 
 /// An IOSurface as an object (a `contents` value).
-fn surface_object(surface: &objc2_io_surface::IOSurfaceRef) -> Retained<objc2::runtime::AnyObject> {
+pub(crate) fn surface_object(
+    surface: &objc2_io_surface::IOSurfaceRef,
+) -> Retained<objc2::runtime::AnyObject> {
     let ptr = surface as *const objc2_io_surface::IOSurfaceRef as *mut objc2::runtime::AnyObject;
     // SAFETY: an IOSurfaceRef is an Objective-C object (`IOSurface`, toll-free
     // bridged); retained for the result.

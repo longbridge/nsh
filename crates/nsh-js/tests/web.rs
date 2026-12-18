@@ -987,6 +987,104 @@ fn blob_text_strips_leading_utf8_bom() {
 }
 
 #[test]
+fn file_last_modified_converts_as_long_long() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const log = [];
+
+        // Blob must not read options.lastModified (neither trigger getter nor throw).
+        let blobTouched = false;
+        const blobOrder = [];
+        const b = new Blob(["ok"], {
+            get endings() { blobOrder.push("endings"); return "transparent"; },
+            get lastModified() { blobTouched = true; throw new Error("Blob must ignore lastModified"); },
+            get type() { blobOrder.push("type"); return "Text/Plain"; },
+        });
+        log.push(blobTouched, b.type, blobOrder);
+
+        // File reads BlobPropertyBag members then FilePropertyBag.lastModified.
+        const fileOrder = [];
+        const ordered = new File([], "o.txt", {
+            get endings() { fileOrder.push("endings"); return "transparent"; },
+            get lastModified() { fileOrder.push("lastModified"); return 7; },
+            get type() { fileOrder.push("type"); return "text/plain"; },
+        });
+        log.push(ordered.lastModified, fileOrder);
+
+        // Omitted or undefined lastModified defaults to current timestamp.
+        const now = Date.now();
+        for (const opts of [undefined, null, {}, { lastModified: undefined }]) {
+            const lm = new File([], "a", opts).lastModified;
+            log.push(Number.isInteger(lm) && Math.abs(lm - now) < 60_000);
+        }
+
+        // Non-finite, zero, -0, null, and fractional values that truncate to 0 become +0.
+        const isPosZero = (v) => Object.is(new File([], "a", { lastModified: v }).lastModified, 0);
+        for (const v of [NaN, Infinity, -Infinity, -0, 0, null, false, "", "abc", 0.9, -0.9]) {
+            log.push(isPosZero(v));
+        }
+
+        // Truncation toward zero and ToNumber conversions.
+        const lmOf = (v) => new File([], "a", { lastModified: v }).lastModified;
+        log.push(
+            lmOf(1234.9),
+            lmOf(-1234.9),
+            lmOf(true),
+            lmOf(" -42.9 "),
+            lmOf({ valueOf() { return 567.8; } }),
+            lmOf(new Date(1700000000123)),
+        );
+
+        // Non-convertible values still throw TypeError via ToNumber.
+        const throwsTypeError = (v) => {
+            try {
+                new File([], "a", { lastModified: v });
+                return false;
+            } catch (e) {
+                return e instanceof TypeError;
+            }
+        };
+        log.push(throwsTypeError(Symbol("x")), throwsTypeError(1n));
+
+        // Large finite values wrap modulo 2^64 into signed 64-bit range.
+        const wrapCases = [
+            [2 ** 63 - 1024, 2 ** 63 - 1024],
+            [2 ** 63, -(2 ** 63)],
+            [-(2 ** 63), -(2 ** 63)],
+            [2 ** 63 + 2048, -(2 ** 63 - 2048)],
+            [-(2 ** 63 + 2048), 2 ** 63 - 2048],
+            [2 ** 64 - 2048, -2048],
+            [-(2 ** 64 - 2048), 2048],
+            [2 ** 64, 0],
+            [-(2 ** 64), 0],
+            [2 ** 64 + 4096, 4096],
+            [-(2 ** 64 + 4096), -4096],
+            [1e20, Number(BigInt.asIntN(64, BigInt(1e20)))],
+            [-1e20, Number(BigInt.asIntN(64, BigInt(-1e20)))],
+            [1e300, 0],
+        ];
+        log.push(wrapCases.every(([input, expected]) => Object.is(lmOf(input), expected)));
+
+        globalThis.out = log;
+        "#,
+    );
+    assert_eq!(
+        out,
+        concat!(
+            r#"[false,"text/plain",["endings","type"],"#,
+            r#"7,["endings","type","lastModified"],"#,
+            r#"true,true,true,true,"#,
+            r#"true,true,true,true,true,true,true,true,true,true,true,"#,
+            r#"1234,-1234,1,-42,567,1700000000123,"#,
+            r#"true,true,"#,
+            r#"true]"#,
+        )
+    );
+}
+
+#[test]
 fn revoke_object_url_strips_fragment() {
     let host = Host::new().unwrap();
     let out = run_async(
@@ -1701,4 +1799,88 @@ fn url_search_params_pairs_must_be_objects() {
         "#,
     );
     assert_eq!(out, r#"[true,true,true,true,"a=b&c=d"]"#);
+}
+
+#[test]
+fn headers_pairs_must_be_objects() {
+    let host = Host::new().unwrap();
+    let out = run_async(
+        &host,
+        r#"
+        const log = [];
+        const throwsTypeError = (f) => {
+            try {
+                f();
+                return "no throw";
+            } catch (e) {
+                return e instanceof TypeError;
+            }
+        };
+
+        // Non-object header pairs and invalid pair lengths.
+        for (const init of [
+            ["ab"],
+            [1],
+            [null],
+            [undefined],
+            [["a", "1"], "cd"],
+            [["a", "1", "extra"]],
+        ]) {
+            log.push(throwsTypeError(() => new Headers(init)));
+        }
+
+        // Non-object top-level HeadersInit.
+        for (const init of ["ab", 123, null]) {
+            log.push(throwsTypeError(() => new Headers(init)));
+        }
+
+        // Request, Response, Response.json, and fetch share HeadersInit parsing.
+        log.push(throwsTypeError(() => new Request("https://a.test", { headers: ["ab"] })));
+        log.push(throwsTypeError(() => new Response(null, { headers: ["ab"] })));
+        log.push(throwsTypeError(() => Response.json({}, { headers: ["ab"] })));
+        try {
+            await fetch("data:,ok", { headers: ["ab"] });
+            log.push("no reject");
+        } catch (e) {
+            log.push(e instanceof TypeError);
+        }
+
+        // Valid HeadersInit forms still work.
+        const fromIter = new Headers([["a", "1"], new Set(["b", "2"])]);
+        log.push([...fromIter]);
+
+        const custom = {
+            [Symbol.iterator]: function* () {
+                yield {
+                    [Symbol.iterator]: function* () {
+                        yield "X-Custom";
+                        yield "ok";
+                    },
+                };
+            },
+        };
+        log.push([...new Headers(custom)]);
+
+        log.push([...new Headers(fromIter)]);
+        log.push([...new Headers({ a: "1" })]);
+
+        return log;
+        "#,
+    );
+    assert!(
+        take(&host).is_empty(),
+        "rejected fetch must not reach the network"
+    );
+    assert_eq!(
+        out,
+        concat!(
+            r#"[true,true,true,true,true,true,"#,
+            r#"true,true,true,"#,
+            r#"true,true,true,true,"#,
+            r#"[["a","1"],["b","2"]],"#,
+            r#"[["x-custom","ok"]],"#,
+            r#"[["a","1"],["b","2"]],"#,
+            r#"[["a","1"]]]"#,
+        )
+    );
 }

@@ -1430,7 +1430,7 @@ struct CellFlags {
 /// A number no other cell view of this thread's tables had: its render's
 /// key, unique among its table's renders.
 fn next_cell_key() -> u64 {
-    thread_local! {
+    nsh_core::pooled_thread_local! {
         static NEXT: Cell<u64> = const { Cell::new(0) };
     }
     NEXT.with(|n| {
@@ -2409,7 +2409,7 @@ fn overlays(dt: Dt) -> impl IntoElement {
                         let dt = wheel_dt.clone();
                         move |e: &nsh_core::WheelEvent| {
                             let g = untracked(|| dt.geo());
-                            let delta = e.delta.points(px(g.row_height));
+                            let delta = super::controller::wheel_points(e, px(g.row_height));
                             let max = (g.x.extent() - g.x.viewport).max(0.0) as f32;
                             let x = (dt.scroll_x.get_untracked().0 + delta.x.0).clamp(0.0, max);
                             dt.hscroll.scroll_to(

@@ -475,7 +475,7 @@ pub(super) fn opt_rc_eq<T: PartialEq>(a: Option<&Rc<T>>, b: Option<&Rc<T>>) -> b
 /// text is a text leaf that never gets content of its own, and an empty
 /// text per leaf would stay allocated for each.
 pub(super) fn empty_text() -> Arc<AttributedText> {
-    thread_local! {
+    crate::pooled_thread_local! {
         static EMPTY: Arc<AttributedText> = Arc::default();
     }
     EMPTY.with(Arc::clone)

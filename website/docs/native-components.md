@@ -656,6 +656,12 @@ focus change. It leaves the native selection alone and skips the component's
 `focus` callback for this notification. Keep implementing `focus` for Tab and
 programmatic requests from NSH.
 
+A component that returns a child window from `window()` can implement
+`window_placed(&mut self, at: Option<WindowPlacement>)`. NSH calls it when the placement
+changes. The full `bounds` and the clipped rectangle `visible` are in the parent window's
+client pixels. Divide by `scale` for points. The host rounds the corners by `radius` pixels.
+Pause the renderer on `None` and resume on `Some`. NSH moves and clips the window itself.
+
 On Windows NSH draws every view itself with Direct2D, so a component either draws into its container with Direct2D
 (`draw`) or brings a window of its own (`window`: a map control, a third-party view), registered on the
 [`AppView`](./windows.md#embedding-in-a-win32-app) of `nsh-platform-windows`:

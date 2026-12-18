@@ -692,7 +692,7 @@ measured against it frame by frame (`requestAnimationFrame` samplers of computed
   frame nothing however many views hold them.
 - **Without frames** (a hidden tab, and often an iframe out of view: browsers run no `requestAnimationFrame` there),
   what an animation ends still happens on time, as on macOS (`Surface::keep_deadline`). After each call into the
-  engine that asked for a frame, `Player.keepDeadline` asks `nsh_deadline` when the graph next has an animation that
+  engine that asked for a frame, `Player.keepDeadline` asks `nsh_deadline` (through `Player.call`, so a query reached from inside another engine call waits for it) when the graph next has an animation that
   ends by itself to end (`Animator::deadline`'s, in ms on `nsh_frame`'s clock) and keeps one timer at that time plus
   `LATE_MS` (50 ms); if no animation frame ran since it came due, the timer runs `nsh_frame` at the current time,
   which ends what ended (its `finished` reaches the app) and gives the next deadline. While frames come it does

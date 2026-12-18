@@ -161,6 +161,18 @@ const IDLE_GC_LONGEST: Duration = Duration::from_secs(5);
 /// [frame budget]: nsh_core::time::FRAME
 const IDLE_GC_LONGEST_ANIMATING: Duration = Duration::from_secs(30);
 
+/// How much the JS heap must grow after an idle collection before one runs
+/// between display frames: a collection there walks the whole heap (about
+/// 12 ms for 300k objects), and a heap that has not grown holds no garbage
+/// worth that frame, since acyclic garbage is already freed by reference
+/// counting. The larger of this and an eighth of the heap.
+const IDLE_GC_ANIMATING_GROWTH: u64 = 1 << 20;
+
+/// The longest an animation that never stops may put off an idle
+/// collection whose heap has not grown: cycles holding detached native
+/// views weigh little in the JS heap.
+const IDLE_GC_ANIMATING_CEILING: Duration = Duration::from_secs(300);
+
 /// How long after a display frame frames still count as continuous: a few
 /// frames at 60 Hz, so a frame skipped under load does not end it.
 const ANIMATING_GAP: Duration = Duration::from_millis(100);
@@ -3169,6 +3181,11 @@ struct Driver<M: TextEngine + 'static> {
     /// once; its views stay as they were and no JS runs any more.
     stopped: bool,
     last_gc: Instant,
+    /// Bytes the JS heap held right after the last idle collection.
+    heap_after_gc: u64,
+    /// When the last idle collection ran (`last_gc` also moves when one is
+    /// put off).
+    collected_at: Instant,
     /// When the performance monitor last read what the app holds
     /// ([`PERF_MEMORY_INTERVAL`]).
     last_memory: Instant,
@@ -3555,6 +3572,8 @@ impl<M: TextEngine + 'static> Driver<M> {
             assets: config.assets.clone(),
             stopped: false,
             last_gc: Instant::now(),
+            heap_after_gc: 0,
+            collected_at: Instant::now(),
             last_memory: Instant::now(),
             last_active: Instant::now(),
             last_display_frame: None,
@@ -4213,14 +4232,17 @@ impl<M: TextEngine + 'static> Driver<M> {
     /// or [`IDLE_GC_LONGEST_ANIMATING`] while display frames come one after
     /// another.
     fn gc_longest(&self) -> Duration {
-        let animating = self
-            .last_display_frame
-            .is_some_and(|at| at.elapsed() < ANIMATING_GAP);
-        if animating {
+        if self.animating() {
             IDLE_GC_LONGEST_ANIMATING
         } else {
             IDLE_GC_LONGEST
         }
+    }
+
+    /// Whether display frames come one after another.
+    fn animating(&self) -> bool {
+        self.last_display_frame
+            .is_some_and(|at| at.elapsed() < ANIMATING_GAP)
     }
 
     /// Whether the longest wait since the last idle collection is over, so
@@ -4240,8 +4262,21 @@ impl<M: TextEngine + 'static> Driver<M> {
         if !self.state.nodes_changed_since_gc || Instant::now() < self.next_gc() {
             return;
         }
+        // Between display frames, only when there is garbage to free: the
+        // pause costs frames whatever it frees. Otherwise the next quiet
+        // moment (the frames stopping) collects.
+        if self.animating() && self.collected_at.elapsed() < IDLE_GC_ANIMATING_CEILING {
+            let floor = self.heap_after_gc;
+            let growth = IDLE_GC_ANIMATING_GROWTH.max(floor / 8);
+            if script.heap_bytes() <= floor + growth {
+                self.last_gc = Instant::now();
+                return;
+            }
+        }
         let start = (self.state.trace || self.state.perf.is_some()).then(Instant::now);
         script.collect_garbage();
+        self.heap_after_gc = script.heap_bytes();
+        self.collected_at = Instant::now();
         if let Some(start) = start {
             let pause = start.elapsed();
             if self.state.trace {

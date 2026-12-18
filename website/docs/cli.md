@@ -274,7 +274,7 @@ Builds an installable app in release mode. A Rust app (`nsh.json` `"root"`) is p
 | `--id <ID>` | Bundle identifier, e.g. `com.example.app`. |
 | `--app-version <VERSION>` | Version, e.g. `1.2.0`. |
 | `--build <BUILD>` | Build number. |
-| `--icon <ICON>` | App icon: a square PNG, ideally 1024×1024. |
+| `--icon <ICON>` | App icon: an SVG, square PNG (ideally 1024×1024) or an Icon Composer `.icon` on iOS and macOS. |
 | `--sign <IDENTITY>` | iOS devices and macOS: code signing identity, e.g. `"Apple Development: …"` or `"Developer ID Application: …"`. On macOS, enables Hardened Runtime and secure timestamping; `-` signs ad hoc. Without it iOS and macOS packages are unsigned ([Unsigned packages](./packaging.md#unsigned-packages)). |
 | `--profile <FILE>` | iOS devices: provisioning profile (`.mobileprovision`). Entitlements come from it. Repeat it to give each app extension (`nsh.json` `ios.extensions`) its own. macOS: the app's profile (`.provisionprofile`), embedded, granting the entitlements only a profile can and the app's identity; with `--format pkg` a Mac App Store profile ([Packaging](./packaging.md#the-mac-app-store)). |
 | `--installer-sign <IDENTITY>` | macOS `--format pkg`: the identity that signs the installer package, e.g. `"3rd Party Mac Developer Installer: …"`. |

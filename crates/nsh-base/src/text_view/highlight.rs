@@ -266,7 +266,7 @@ mod syntect_highlighter {
         }
     }
 
-    thread_local! {
+    nsh_core::pooled_thread_local! {
         static SYNC_WINDOW: RefCell<SyncWindow> = const { RefCell::new(SyncWindow::new()) };
     }
 

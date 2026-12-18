@@ -590,7 +590,9 @@ struct DragState {
     /// Every panel's user size then, given back to a panel the drag
     /// brings back to its size at the press.
     held: Vec<Option<Points>>,
-    /// The sizes as `gpui-base`'s rules move them.
+    /// Drag-start snapshot of panel sizes and bounds; each move evaluates from
+    /// this immutable snapshot so cumulative pointer offsets never compound
+    /// and reversing direction unwinds cleanly.
     state: ResizableState,
     /// The one panel without a size, when there was one: it stays without
     /// one, taking the rest, which is the size the drag gives it.
@@ -936,12 +938,22 @@ impl Model {
     /// Forget the two neighboring panels' overrides. Flex lays them out
     /// from their declared sizes, including the case where both share space.
     /// Returns whether a deferred post-layout resize report was armed.
+    ///
+    /// The double-click's own press went down on the handle, which began a
+    /// drag there, and its release may come after the reset has been laid
+    /// out (the platform reports the press before the finger lifts). The
+    /// press is a click, not a drag: the reset ends that drag, so nothing
+    /// of it outlives the reset (its sizes are from before), and the
+    /// release finds no drag to end.
     fn reset_at(&mut self, ix: usize) -> bool {
         let Some([before, after]) = self.visible().get(ix..=ix + 1) else {
             return false;
         };
         if before.dragged.is_none() && after.dragged.is_none() {
             return false;
+        }
+        if self.drag.as_ref().is_some_and(|drag| drag.ix == ix) {
+            self.drag = None;
         }
         let armed = if self.pending_reset.is_none()
             && let Some(before_sizes) = self.current_sizes()
@@ -968,6 +980,8 @@ impl Model {
     /// Completes a double-click reset once the reset's layout pass has updated
     /// the panels' frames: every visible panel's size, and each panel whose
     /// size changed with its new one; nothing when no panel changed size.
+    /// A drag begun since has dropped it ([`Self::start_drag`]); one of
+    /// another handle, begun before, decides the sizes until it ends.
     fn finish_reset(&mut self) -> Option<Report> {
         let pending = self.pending_reset.take()?;
         if self.drag.is_some() {
@@ -1038,17 +1052,21 @@ impl Model {
     }
 
     /// The drag moved by `by`: the panels it resizes want their new
-    /// sizes.
+    /// sizes, evaluated from the drag-start snapshot.
     fn drag(&mut self, by: Points) {
-        let Some(drag) = &mut self.drag else {
+        if !by.is_finite() {
+            return;
+        }
+        let Some(drag) = &self.drag else {
             return;
         };
-        drag.state.resize_panel_at_handle(drag.ix, drag.from + by);
-        let sizes = drag.state.sizes();
+        let expected = self.expected.get_or_insert_default();
+        drag.state
+            .sizes_at_handle(drag.ix, drag.from + by, expected);
         let mut all_sized = true;
         for (((entry, &now), &was), &held) in self.entries[..self.summary.visible]
             .iter_mut()
-            .zip(sizes)
+            .zip(expected.iter())
             .zip(&drag.before)
             .zip(&drag.held)
         {
@@ -1059,7 +1077,6 @@ impl Model {
             }
             all_sized &= entry.wanted().is_some();
         }
-        sizes.clone_into(self.expected.get_or_insert_default());
         self.summary.all_sized = all_sized;
     }
 
@@ -1644,6 +1661,47 @@ mod tests {
     }
 
     #[test]
+    fn a_reset_laid_out_before_its_press_is_released_still_reports() {
+        let mut m = model();
+        m.step(0, px(60.0)).expect("step resized");
+        set_frames(&mut m, &[(0, 0.0, 260.0), (1, 260.0, 340.0)]);
+        // The double-click's press went down on the handle (a drag begins
+        // there), is reported, and the reset is laid out before the finger
+        // lifts.
+        m.start_drag(0, None);
+        assert!(m.reset_at(0));
+        set_frames(&mut m, &[(0, 0.0, 200.0), (1, 200.0, 400.0)]);
+        let (sizes, changed) = m.finish_reset().expect("reset changed both panels");
+        assert_eq!(sizes, [px(200.0), px(400.0)]);
+        assert_eq!(changed.len(), 2);
+        // The release ends no drag and reports nothing again.
+        assert!(m.end_drag().is_none());
+        assert_eq!(m.entry(0).unwrap().dragged, None);
+
+        // A drag of another handle, begun before the reset, still decides
+        // the sizes: the reset does not end it and reports nothing.
+        let mut m = Model::default();
+        m.set_container(rect(0.0, 0.0, 600.0, 100.0));
+        for id in 0..3 {
+            add(&mut m, id, Some(200.0), 100.0, None);
+        }
+        set_frames(
+            &mut m,
+            &[(0, 0.0, 200.0), (1, 200.0, 200.0), (2, 400.0, 200.0)],
+        );
+        m.step(0, px(40.0)).expect("step resized");
+        set_frames(
+            &mut m,
+            &[(0, 0.0, 240.0), (1, 240.0, 160.0), (2, 400.0, 200.0)],
+        );
+        m.start_drag(1, None);
+        m.drag(px(20.0));
+        assert!(m.reset_at(0));
+        assert!(m.drag.is_some());
+        assert!(m.finish_reset().is_none());
+    }
+
+    #[test]
     fn pending_reset_is_cleared_by_superseded_interactions() {
         // Container main-axis resize cancels a pending reset.
         let mut m = model();
@@ -1670,5 +1728,130 @@ mod tests {
         m.set_props(0, panel(Some(220.0), 200.0, Some(400.0), true));
         set_frames(&mut m, &[(0, 0.0, 220.0), (1, 220.0, 380.0)]);
         assert!(m.finish_reset().is_none());
+    }
+
+    #[test]
+    fn multi_move_drag_past_neighbor_min_does_not_compound_and_reverses_cleanly() {
+        let mut m = Model::default();
+        m.set_container(rect(0.0, 0.0, 1182.0, 100.0));
+        add(&mut m, 0, Some(394.0), 48.0, Some(774.0));
+        add(&mut m, 1, Some(394.0), 360.0, Some(1086.0));
+        add(&mut m, 2, Some(394.0), 48.0, Some(774.0));
+        set_frames(
+            &mut m,
+            &[(0, 0.0, 394.0), (1, 394.0, 394.0), (2, 788.0, 394.0)],
+        );
+
+        // Dragging handle 1 left across multiple moves pushes past panel 1's
+        // minimum into panel 0 without compounding, and moving back restores
+        // panel 0 instead of shrinking it further.
+        m.start_drag(1, None);
+        for (by, expected) in [
+            (-20.0, [394.0, 374.0, 414.0]),
+            (-40.0, [388.0, 360.0, 434.0]),
+            (-60.0, [368.0, 360.0, 454.0]),
+            (-80.0, [348.0, 360.0, 474.0]),
+            (-60.0, [368.0, 360.0, 454.0]),
+            (-160.0, [268.0, 360.0, 554.0]),
+        ] {
+            m.drag(px(by));
+            assert_eq!(
+                m.current_sizes().unwrap(),
+                expected.map(px),
+                "handle 1 drag by {by}"
+            );
+        }
+        // Non-finite offset is ignored without disturbing the active drag.
+        m.drag(px(f32::NAN));
+        assert_eq!(m.current_sizes().unwrap(), [268.0, 360.0, 554.0].map(px));
+        m.drag(px(0.0));
+        assert_eq!(m.current_sizes().unwrap(), [394.0, 394.0, 394.0].map(px));
+        assert!(m.end_drag().is_none());
+
+        // Dragging handle 0 right past panel 1's minimum into panel 2 and
+        // returning to origin unwinds panel 2 first and restores all three.
+        m.start_drag(0, None);
+        for (by, expected) in [
+            (400.0, [774.0, 360.0, 48.0]),
+            (200.0, [594.0, 360.0, 228.0]),
+            (20.0, [414.0, 374.0, 394.0]),
+            (0.0, [394.0, 394.0, 394.0]),
+        ] {
+            m.drag(px(by));
+            assert_eq!(
+                m.current_sizes().unwrap(),
+                expected.map(px),
+                "handle 0 drag by {by}"
+            );
+        }
+        assert!(m.end_drag().is_none());
+
+        // Unsized panels with unbounded max restore `held = None` when a
+        // multi-panel drag returns to the press position.
+        let mut flex_model = Model::default();
+        flex_model.set_container(rect(0.0, 0.0, 600.0, 100.0));
+        add(&mut flex_model, 0, Some(150.0), 100.0, None);
+        add(&mut flex_model, 1, None, 100.0, None);
+        add(&mut flex_model, 2, None, 100.0, None);
+        set_frames(
+            &mut flex_model,
+            &[(0, 0.0, 150.0), (1, 150.0, 225.0), (2, 375.0, 225.0)],
+        );
+        flex_model.start_drag(0, None);
+        flex_model.drag(px(200.0));
+        assert_eq!(
+            flex_model.current_sizes().unwrap(),
+            [350.0, 100.0, 150.0].map(px)
+        );
+        assert_eq!(flex_model.flex(0).grow, 350.0);
+        flex_model.drag(px(0.0));
+        assert_eq!(
+            flex_model.current_sizes().unwrap(),
+            [150.0, 225.0, 225.0].map(px)
+        );
+        assert_eq!(flex_model.flex(0).grow, 0.0);
+        assert!(flex_model.end_drag().is_none());
+
+        // A fixed panel stays skipped across repeated moves past a neighbor's min.
+        let mut fixed = Model::default();
+        fixed.set_container(rect(0.0, 0.0, 800.0, 100.0));
+        add(&mut fixed, 0, Some(200.0), 100.0, None);
+        fixed.register(
+            1,
+            PanelProps {
+                size: Some(px(200.0)),
+                min: px(100.0),
+                max: None,
+                fixed: true,
+                visible: true,
+            },
+            Rc::new(|_| {}),
+        );
+        add(&mut fixed, 2, Some(200.0), 100.0, None);
+        add(&mut fixed, 3, Some(200.0), 100.0, None);
+        set_frames(
+            &mut fixed,
+            &[
+                (0, 0.0, 200.0),
+                (1, 200.0, 200.0),
+                (2, 400.0, 200.0),
+                (3, 600.0, 200.0),
+            ],
+        );
+        fixed.start_drag(2, None);
+        for (by, expected) in [
+            (-150.0, [150.0, 200.0, 100.0, 350.0]),
+            (-170.0, [130.0, 200.0, 100.0, 370.0]),
+            (-150.0, [150.0, 200.0, 100.0, 350.0]),
+        ] {
+            fixed.drag(px(by));
+            assert_eq!(
+                fixed.current_sizes().unwrap(),
+                expected.map(px),
+                "fixed handle 2 drag by {by}"
+            );
+        }
+        let (sizes, _) = fixed.end_drag().expect("fixed drag resized");
+        assert_eq!(sizes, [150.0, 200.0, 100.0, 350.0].map(px));
     }
 }

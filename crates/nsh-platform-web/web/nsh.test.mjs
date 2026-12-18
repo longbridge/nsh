@@ -11850,3 +11850,31 @@ test("a view styled again in its batch with a transition starts it from the styl
     CLASSES.rules.delete("nsh-t-end");
   }
 });
+
+test("the deadline query waits for the engine call it was reached from (#6653)", () => {
+  const player = Object.create(Player.prototype);
+  const log = [];
+  let busy = false;
+  player.wasm = {
+    nsh_deadline: () => {
+      // The engine holds its state for the whole call: a query inside one
+      // is the `RefCell already mutably borrowed` panic.
+      assert.equal(busy, false, "nsh_deadline ran inside another engine call");
+      log.push("deadline");
+      return -1;
+    },
+  };
+  player.schedule = () => {};
+  // A batch being applied runs the queued `keepDeadline` before returning.
+  player.call((w) => {
+    busy = true;
+    log.push("apply");
+    player.keepDeadline();
+    log.push("applied");
+    busy = false;
+  });
+  assert.deepEqual(log, ["apply", "applied", "deadline"]);
+  // Outside any call it still runs at once.
+  player.keepDeadline();
+  assert.deepEqual(log, ["apply", "applied", "deadline", "deadline"]);
+});
