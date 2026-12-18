@@ -117,6 +117,7 @@ function App() {
   });
 
   const html = signal(editor.getHTML());
+  editor.on("update", () => html.set(editor.getHTML()));
   // The web counts the text of the HTML (a stock tag's span is empty there).
   const length = () => PostLength.ofHtml(html(), LOCALE);
   const max = PostLength.max(LOCALE);
@@ -159,7 +160,6 @@ function App() {
   const trend = signal<string | null>(null);
 
   editor.on("revision", () => {
-    html.set(editor.getHTML());
     const open = KIND_LIST.find((k) => editor.suggestion(k)?.active) ?? null;
     if (open) {
       const state = editor.suggestion(open)!;
