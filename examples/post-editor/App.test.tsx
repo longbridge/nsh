@@ -113,6 +113,25 @@ test("a press on a stock tag opens its menu: the trend is 0, 1 or 2, changed and
   expect(html(app)).toContain('name="腾讯" trend="0"></span>');
 });
 
+test("moving the caret and selecting text do not export the post again", async () => {
+  const app = await open("./fixtures/html-exports.tsx");
+  const exportCount = () => Number(app.storage().htmlExports ?? 0);
+  await app.press(PARAGRAPH);
+  const before = exportCount();
+  await app.keyboard.press("mod+End");
+  await app.keyboard.press("shift+left");
+  await app.keyboard.press("shift+left");
+  expect(exportCount()).toBe(before);
+
+  await app.type(EDITOR, "月");
+  expect(exportCount()).toBe(before + 1);
+  expect(html(app)).toBe(SAMPLE.replace("季度", "月"));
+  expect(app.shows("text:12 / 1000")).toBe(true);
+  await app.keyboard.press("mod+z");
+  expect(html(app)).toBe(SAMPLE);
+  expect(app.shows("text:13 / 1000")).toBe(true);
+});
+
 test("Backspace deletes a tag whole", async () => {
   const app = await start();
   await pick(app, " $te");
