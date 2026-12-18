@@ -229,9 +229,10 @@ in one commit are ranked so that two crossing ones never leave one under the oth
 ending larger goes in front. A shared element moving inside another one that moves is carried by it and keeps its
 place among its siblings.
 
-Rust components end a pair as JS does: a released view leaves the tree before what is in it is released
-(`release_expanded`), so the old end is noted with all it holds. A region's run keeps the views of the same kind the
-last one made (both branches of a `when`, a `dynamic`), so a pair's two ends are in regions of their own.
+Rust components end a pair as JS does: while a view on the page carries a shared element key, a released view
+leaves the tree before what is in it is released (`release_expanded`), so the old end is noted with all it holds;
+with no key, views are released as before. A region's run keeps the views of the same kind the last one made (both
+branches of a `when`, a `dynamic`), so a pair's two ends are in regions of their own.
 
 ## Pointer-driven motion follows the pointer
 

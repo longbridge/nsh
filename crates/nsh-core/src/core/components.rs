@@ -7417,6 +7417,13 @@ impl<M: TextEngine> Core<M> {
     }
 
     fn release_id(&mut self, id: NodeId) {
+        self.release_id_in(id, None);
+    }
+
+    /// [`Self::release_id`] for a node taken out of fill holder `left`
+    /// before what was in it was released ([`Self::take_out_released`]):
+    /// its parent no longer tells.
+    fn release_id_in(&mut self, id: NodeId, left: Option<NodeId>) {
         if let Some(host) = self.components.owners.remove(&id) {
             // Cells can replace/empty their static root outside a region's
             // matching pass. Their released bindings need the same cleanup
@@ -7430,8 +7437,8 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         // A fill's node in a holder: the slot's props follow what is left.
-        let holder = if self.components.fill_holders.is_empty() {
-            None
+        let holder = if left.is_some() || self.components.fill_holders.is_empty() {
+            left
         } else {
             self.key(id)
                 .ok()
@@ -7454,9 +7461,11 @@ impl<M: TextEngine> Core<M> {
         // releasing it: a shared element it takes away is noted with all it
         // holds (`shared.rs`), and the views in it leave a view that no
         // longer shows. Otherwise each leaves its parent as it is released.
-        if !self.shared.views.is_empty() {
-            self.take_out_released(&e);
-        }
+        let left = if self.shared.views.is_empty() {
+            None
+        } else {
+            self.take_out_released(&e)
+        };
         match e.part {
             Part::Slot => {
                 // A newer placeholder placed this node since this one did:
@@ -7533,32 +7542,32 @@ impl<M: TextEngine> Core<M> {
         if let Some((_, raw)) = e.text {
             self.release_id(raw);
         }
-        self.release_id(e.id);
+        self.release_id_in(e.id, left);
     }
 
     /// Takes the node of `e`, about to be released with what is in it, out
-    /// of its parent ([`Self::release_expanded`]). Not an alias (its node
-    /// is the host's, which stays), nor a fill's node in a holder, which
-    /// leaves it as it is released for the slot's props to follow what is
-    /// left ([`Self::release_id`]).
-    fn take_out_released(&mut self, e: &Expanded) {
+    /// of its parent ([`Self::release_expanded`]); not an alias (its node
+    /// is the host's, which stays). Returns the fill holder it left: the
+    /// slot's props follow what is left once it is released
+    /// ([`Self::release_id_in`]), not before, which would send them to a
+    /// node about to be deleted.
+    fn take_out_released(&mut self, e: &Expanded) -> Option<NodeId> {
         if !matches!(e.part, Part::Node | Part::Component(_) | Part::VirtualList)
             || self.is_alias(e.id)
         {
-            return;
+            return None;
         }
-        let Ok(key) = self.key(e.id) else { return };
+        let key = self.key(e.id).ok()?;
         let parent = self.nodes[key as usize].parent;
-        if parent == NO_KEY
-            || (!self.components.fill_holders.is_empty()
-                && self
-                    .components
-                    .fill_holders
-                    .contains(&self.nodes[parent as usize].id))
-        {
-            return;
+        if parent == NO_KEY {
+            return None;
         }
+        let parent_id = self.nodes[parent as usize].id;
+        let holder = (!self.components.fill_holders.is_empty()
+            && self.components.fill_holders.contains(&parent_id))
+        .then_some(parent_id);
         self.unlink(key, false);
+        holder
     }
 
     /// Frees what a component made (not its host nor its JS children,

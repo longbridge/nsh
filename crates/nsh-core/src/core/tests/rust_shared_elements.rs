@@ -4,8 +4,8 @@
 
 use super::*;
 use crate::{
-    LayoutTransition,
-    element::{AnyElement, Root, Signal},
+    AccessibilityRole, LayoutTransition,
+    element::{AnyElement, Component, Props, Root, Scope, Signal},
     geometry::rect,
     prelude::*,
 };
@@ -135,6 +135,71 @@ fn OpeningCardWithPhoto() -> impl IntoElement {
 #[component]
 fn ClosingCard() -> impl IntoElement {
     two_cells(signal(false), small_card, || view().into_element())
+}
+
+/// Places its `corner` slot styled and made a button: the fill goes in a
+/// holder, and the button's role to the fill's one element.
+#[derive(Default)]
+struct Padded;
+
+#[derive(Clone, PartialEq, Props)]
+struct PaddedProps {
+    corner: crate::element::Prop<Option<Slot>>,
+}
+
+impl Component for Padded {
+    type Props = PaddedProps;
+    type Event = NoEvent;
+
+    fn view(props: PaddedProps, _: Scope<NoEvent>) -> impl IntoElement {
+        view().child(
+            props
+                .corner
+                .place(|c| c.p(px(0.0)).role(AccessibilityRole::Button)),
+        )
+    }
+}
+
+/// [`OpeningCard`], the small card filling a [`Padded`]'s corner with a
+/// `when` of the app's, alone or before a 10×10 view (`beside`).
+fn card_in_slot(beside: bool) -> AnyElement {
+    let open = signal(false);
+    let card = move || when(move || !open.get(), small_card).into_element();
+    let fill = if beside {
+        when(true, move || {
+            vec![card(), view().w(px(10.0)).h(px(10.0)).into_element()]
+        })
+        .into_element()
+    } else {
+        card()
+    };
+    view()
+        .flex_row()
+        .h(px(100.0))
+        .on_press(move |_: &()| open.update(|o| *o = !*o))
+        .child(
+            view()
+                .w(px(50.0))
+                .pt(px(10.0))
+                .child(Padded::element(PaddedProps::default()).fill("corner", fill)),
+        )
+        .child(
+            view()
+                .w(px(50.0))
+                .pt(px(30.0))
+                .child(when(open, large_card)),
+        )
+        .into_element()
+}
+
+#[component]
+fn OpeningCardInSlot() -> impl IntoElement {
+    card_in_slot(false)
+}
+
+#[component]
+fn OpeningCardBesideAViewInSlot() -> impl IntoElement {
+    card_in_slot(true)
 }
 
 fn children(c: &Core<FakeEngine>, parent: NodeId) -> Vec<NodeId> {
@@ -294,6 +359,81 @@ fn a_shared_element_in_a_shared_bounds_view_of_a_region_moves_on_its_own() {
             .any(|m| matches!(m, MountItem::Remove { id } if *id == card))
     );
     assert!(!deleted(&batch, card) && !deleted(&batch, photo));
+}
+
+/// A view in a card being released leaves a view no longer in the tree:
+/// it was noted with the card, where it showed, and is not noted again
+/// where it is in the card.
+#[test]
+fn a_shared_element_in_an_old_shared_bounds_view_of_a_region_is_noted_once() {
+    let (mut c, host, _) = mount::<OpeningCardWithPhoto>();
+    let noted = c.shared.noted_leaving;
+    c.component_event(host, EventKind::Press, &EventPayload::None);
+    c.commit().unwrap();
+    // The card and its photo.
+    assert_eq!(c.shared.noted_leaving - noted, 2);
+}
+
+/// The core's accessibility role of node `id`.
+fn role(c: &Core<FakeEngine>, id: NodeId) -> AccessibilityRole {
+    let key = c.key(id).unwrap();
+    c.nodes[key as usize]
+        .props
+        .as_deref()
+        .map_or(AccessibilityRole::None, |p| p.accessibility.role)
+}
+
+/// Whether `batch` sends view `id` its props.
+fn props_sent(batch: &MountBatch, id: NodeId) -> bool {
+    batch
+        .items
+        .iter()
+        .any(|m| matches!(m, MountItem::ViewProps { id: v, .. } if *v == id))
+}
+
+/// The fill's one element is the card, in the node the component's view
+/// wraps it in: the card fades with its content all the same, and the
+/// holder goes with the fill, its slot's props with it (none sent to the
+/// card on its way out).
+#[test]
+fn an_old_shared_bounds_view_filling_a_styled_slot_fades_with_its_content() {
+    let (mut c, host, cells) = mount::<OpeningCardInSlot>();
+    let padded = children(&c, cells[0])[0];
+    let holder = children(&c, padded)[0];
+    let card = children(&c, holder)[0];
+    let inner = children(&c, card)[0];
+    assert!(c.components.fill_holders.contains(&holder));
+    assert_eq!(role(&c, card), AccessibilityRole::Button);
+    c.component_event(host, EventKind::Press, &EventPayload::None);
+    let batch = c.commit().unwrap();
+    assert_fades_with_its_content(&batch, card, inner);
+    assert!(deleted(&batch, holder));
+    assert!(!c.components.fill_holders.contains(&holder));
+    assert!(!c.components.slot_targets.contains_key(&holder));
+    assert!(!props_sent(&batch, card));
+}
+
+/// The card leaves a holder that keeps a view: the slot's props go from
+/// the holder to that view, its one element now, once the card is
+/// released (none sent to the card, which fades with its content).
+#[test]
+fn a_styled_slot_gives_its_props_to_what_an_old_shared_bounds_view_leaves() {
+    let (mut c, host, cells) = mount::<OpeningCardBesideAViewInSlot>();
+    let padded = children(&c, cells[0])[0];
+    let holder = children(&c, padded)[0];
+    let [card, beside] = children(&c, holder)[..] else {
+        panic!("the card and the view beside it");
+    };
+    let inner = children(&c, card)[0];
+    // Two elements: the props stay on the holder.
+    assert_eq!(role(&c, holder), AccessibilityRole::Button);
+    assert_eq!(role(&c, beside), AccessibilityRole::None);
+    c.component_event(host, EventKind::Press, &EventPayload::None);
+    let batch = c.commit().unwrap();
+    assert_fades_with_its_content(&batch, card, inner);
+    assert_eq!(role(&c, beside), AccessibilityRole::Button);
+    assert_eq!(role(&c, holder), AccessibilityRole::None);
+    assert!(props_sent(&batch, beside) && !props_sent(&batch, card));
 }
 
 #[test]
