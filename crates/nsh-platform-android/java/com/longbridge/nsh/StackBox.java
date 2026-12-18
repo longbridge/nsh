@@ -670,16 +670,18 @@ final class StackBox extends FrameLayout implements Node {
         ScreenBox upper = gestureUpper;
         backProgress = -1;
         gestureUpper = gestureLower = null;
-        dropOrphaned();
+        dropOrphaned(upper);
         if (upper != null) flightEnded(upper);
         mounter.dropKept();
     }
 
     /**
      * Another change of the stack (the app's, or a pop) comes while the gesture still moves a page the app took
-     * out: that page leaves at once, as a settled pop leaves it, and letting go pops nothing more.
+     * out ({@code dragged}): that page leaves at once, as a settled pop leaves it, and letting go pops nothing
+     * more. When the app brought it back, letting go pops it, as when the app's change leaves the dragged page on
+     * top.
      */
-    private void dropOrphaned() {
+    private void dropOrphaned(ScreenBox dragged) {
         if (orphaned == null) return;
         for (ScreenBox s : orphaned) {
             // One the app brought back is shown again: the change places it.
@@ -689,7 +691,7 @@ final class StackBox extends FrameLayout implements Node {
         }
         orphaned = null;
         outgoing = null;
-        dragGone = true;
+        dragGone = !shown.contains(dragged);
         // The views the app deleted in it meanwhile go with it.
         mounter.dropKept();
     }
@@ -767,9 +769,10 @@ final class StackBox extends FrameLayout implements Node {
         boolean gesture = backProgress >= 0 && upper == gestureUpper;
         // From where the gesture left the pages: a fade's alpha, a slide's offset.
         float progress = gesture ? placed : 0;
+        ScreenBox dragged = gestureUpper;
         backProgress = -1;
         gestureUpper = gestureLower = null;
-        dropOrphaned();
+        dropOrphaned(dragged);
         shown.remove(shown.size() - 1);
         popped.add(upper.id);
         List<ScreenBox> leaving = new ArrayList<>();

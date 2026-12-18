@@ -374,6 +374,27 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
         if (manager != null) manager.abandonAudioFocusRequest(focusRequest);
     }
 
+    /**
+     * Deleted while its page still shows leaving ({@link Mounter#dropKept}): it stays drawn until it is taken down,
+     * stopped on the frame it shows and silent, as the app is done with it.
+     */
+    void silence() {
+        removeCallbacks(progress);
+        paused = true;
+        muted = true;
+        repeat = false;
+        if (controller != null) {
+            controller.hide();
+            controller = null;
+        }
+        MediaPlayer p = player;
+        if (p != null && prepared) {
+            p.setVolume(0, 0);
+            if (p.isPlaying()) p.pause();
+        }
+        updateFocus();
+    }
+
     void destroy() {
         if (controller != null) controller.hide();
         release();

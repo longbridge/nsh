@@ -1470,8 +1470,12 @@ final class Mounter {
         stickyHosts.remove(id);
         forgetStickyOffset(id);
         if (v instanceof ScrollBox) ((ScrollBox) v).forgetSticky();
-        if (v != null && v.getParent() != null && inKeptPage(v)) keptDeleted.add(v);
-        else takeDown(v);
+        if (v != null && v.getParent() != null && inKeptPage(v)) {
+            keptDeleted.add(v);
+            if (v instanceof VideoBox) ((VideoBox) v).silence();
+        } else {
+            takeDown(v);
+        }
         if (v instanceof ScrollBox) {
             ((ScrollBox) v).unmounted = true;
             ((ScrollBox) v).headerScrollListener = null;

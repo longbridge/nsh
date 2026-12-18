@@ -49,7 +49,7 @@ public final class HeroFlightRegression extends Instrumentation {
     private static final int HERO_A = 20, HERO_B = 21, HERO_C = 22, HERO_D = 23, HERO_E = 24, HERO_F = 25,
             HERO_G = 26, HERO_H = 27, CHILD_D = 28;
     /** On the plain page: a view. A stack the app nests in a page ({@link #nestedStackInDeletedPage}). */
-    private static final int DETAIL_BOX = 29, INNER_STACK = 30;
+    private static final int DETAIL_BOX = 29, INNER_STACK = 30, VIDEO = 31;
     private static final int BLUE = 0xff1e88e5, YELLOW = 0xfffdd835, MAGENTA = 0xffd81b60, GREEN = 0xff43a047,
             PURPLE = 0xff8e24aa, ORANGE = 0xfffb8c00;
     /** The links the page has by default: A and B fly, C's source does not show. */
@@ -108,6 +108,8 @@ public final class HeroFlightRegression extends Instrumentation {
             passed.add("app changes the stack again after taking the dragged page out");
             appGoesBackAfterTakingTheDraggedPage();
             passed.add("app goes back after taking the dragged page out");
+            appBringsTheDraggedPageBack();
+            passed.add("app brings the dragged page back on top");
             pageWithoutHeroes();
             passed.add("a page without heroes is dismissed at once");
             twoPopsInARow();
@@ -138,6 +140,8 @@ public final class HeroFlightRegression extends Instrumentation {
             passed.add("the app goes back after deleting the dragged page");
             nestedStackInDeletedPage();
             passed.add("a stack nested in a deleted page");
+            videoInDeletedPage();
+            passed.add("a video deleted in a page that leaves");
             // Last: the app stops.
             appStopsWhileDeletedViewsShow();
             passed.add("the app stops while a deleted page still shows leaving");
@@ -537,6 +541,48 @@ public final class HeroFlightRegression extends Instrumentation {
         settled(DETAIL);
         onMain(() -> require(host.stack.depth() == 1, "only the app's back popped"));
         require(sent().equals(List.of(dismissed(LIST))), "only the page the app's back popped is dismissed");
+    }
+
+    /**
+     * The app takes the dragged page out, then brings it back on top while the finger still holds it: the preview
+     * ends, and letting go pops the page as the back button does, as when the app's change leaves the dragged page
+     * on top (before, letting go popped nothing and the page stayed).
+     */
+    private void appBringsTheDraggedPageBack() throws Exception {
+        routes(LIST, PAGE);
+        settled(PAGE);
+        sent();
+        android.window.OnBackAnimationCallback callback =
+                (android.window.OnBackAnimationCallback) BackCallbacks.create(host.owner, host.mounter);
+        onMain(() -> {
+            stacks().add(host.stack);
+            host.pressed = null;
+        });
+        try {
+            onMain(() -> {
+                callback.onBackStarted(new android.window.BackEvent(0, 500, 0, android.window.BackEvent.EDGE_LEFT));
+                callback.onBackProgressed(new android.window.BackEvent(0, 500, 0.4f, android.window.BackEvent.EDGE_LEFT));
+                require(host.stack.flight() != null, "the gesture moves the page");
+            });
+            await(() -> host.stack.flight() != null && host.stack.flight().flying() > 0);
+            onMain(() -> {
+                setRoutes(LIST);
+                require(host.stack.flight() != null, "the flight goes on after the app pops the page");
+                setRoutes(LIST, PAGE);
+                require(host.stack.flight() == null, "the gesture's flight ends");
+                require(host.stack.top() == host.screens[PAGE], "the page is back on top");
+            });
+            settled(PAGE);
+            nothingSent("the app bringing the dragged page back");
+            onMain(callback::onBackInvoked);
+            onMain(() -> require(Boolean.TRUE.equals(host.pressed), "the press was handled (" + host.pressed + ")"));
+            settled(LIST);
+            await(() -> host.stack.flight() == null);
+            onMain(() -> require(host.stack.popped.contains(PAGE), "letting go popped the page"));
+        } finally {
+            onMain(() -> stacks().remove(host.stack));
+        }
+        returnedThenDismissed(PAGE);
     }
 
     /** A page without heroes is dismissed as it pops, without a signal. */
@@ -1062,6 +1108,71 @@ public final class HeroFlightRegression extends Instrumentation {
                 at.restore(host, HERO_A);
             });
         }
+    }
+
+    /**
+     * The app deletes a playing video in a page that still shows leaving: it stays drawn, stopped and silent (before,
+     * it played on, heard, until the page was gone), and is let go once the page left.
+     */
+    private void videoInDeletedPage() throws Exception {
+        routes(LIST, PAGE);
+        settled(PAGE);
+        Box pageRoot = host.screens[PAGE].root;
+        File sound = tone(new File(host.getCacheDir(), "tone.wav"));
+        VideoBox video = new VideoBox(host, host.mounter, host.owner, VIDEO);
+        onMain(() -> {
+            host.mounter.views.put(VIDEO, video);
+            HostActivity.frame(video, 0, 0, 40, 40);
+            pageRoot.addView(video);
+            video.configure(android.net.Uri.fromFile(sound).toString(), null, false, false, 1, 1, true, 1, false,
+                    250, 0);
+        });
+        try {
+            await(video::isPlaying);
+            sent();
+            onMain(host.stack::pop);
+            await(() -> host.stack.flight() != null && host.stack.flight().flying() > 0);
+            onMain(() -> stacks().add(host.stack));
+            onMain(() -> {
+                host.stack.screens.remove((Integer) PAGE);
+                host.stack.popped.remove((Integer) PAGE);
+                host.stack.reconcile();
+                host.mounter.delete(VIDEO);
+                require(video.getParent() == pageRoot, "the deleted video stays while its page leaves");
+                require(!video.isPlaying(), "it stops");
+                require(video.getAudioSessionId() != 0, "it keeps its player (and frame) until it is taken down");
+            });
+            Thread.sleep(300);
+            onMain(() -> require(!video.isPlaying(), "it stays stopped"));
+            settled(LIST);
+            await(() -> host.stack.flight() == null);
+            onMain(() -> require(video.getParent() == null && video.getAudioSessionId() == 0,
+                    "it is let go once its page left"));
+        } finally {
+            onMain(() -> {
+                stacks().remove(host.stack);
+                host.mounter.views.remove(VIDEO);
+                if (video.getParent() != null) pageRoot.removeView(video);
+                video.destroy();
+                host.mounter.views.put(PAGE, host.screens[PAGE]);
+            });
+        }
+        nothingSent("a page the app took out during its flight");
+    }
+
+    /** Writes ten seconds of a quiet 440 Hz tone, as a WAV file, to {@code file}. */
+    private static File tone(File file) throws java.io.IOException {
+        int rate = 8000, samples = rate * 10;
+        java.nio.ByteBuffer b = java.nio.ByteBuffer.allocate(44 + samples * 2).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        b.put("RIFF".getBytes()).putInt(36 + samples * 2).put("WAVE".getBytes());
+        b.put("fmt ".getBytes()).putInt(16).putShort((short) 1).putShort((short) 1).putInt(rate).putInt(rate * 2)
+                .putShort((short) 2).putShort((short) 16);
+        b.put("data".getBytes()).putInt(samples * 2);
+        for (int i = 0; i < samples; i++) b.putShort((short) (2000 * Math.sin(2 * Math.PI * 440 * i / rate)));
+        try (FileOutputStream out = new FileOutputStream(file)) {
+            out.write(b.array());
+        }
+        return file;
     }
 
     /** Where a view lies in its parent, to put it back after the app deleted it. */
