@@ -115,7 +115,7 @@ fn native(registry: &mut Registry) {
 - **撤销** 以一整段输入为单位：一个单词、一次删除、一个命令。移动或点击开始新的一步。
 - **折叠。** 后面跟着缩进更深的行的那一行，可以用行号栏中的标记把这些行折叠起来：`⌄` 折叠，`›` 和行后的 `⋯` 展开。光标移入折叠处时，折叠会打开（[折叠](#folding)）。
 - **点击。** 使用指针时，单击放置光标，双击选中一个单词，三击选中一行，Shift 点击扩展选区，拖动按点击所选的单位选择。Alt+Shift 拖动（Option+Shift；Linux 上也可用 Control+Alt）选择一个矩形块：每行一个选区，列的范围相同，在较短的行末尾之后也保持这些列。在触摸屏上，轻点放置光标，双击或长按选中手指下的单词，选区两端的手柄随手指拖动移动各自的一端（手柄周围的文本仍可用手指滚动）。
-- **剪贴板。** 没有选区时复制和剪切取光标所在的整行，粘贴时这些行会作为整行插入到光标所在行的上方。
+- **剪贴板。** 没有选区时复制和剪切取光标所在的整行，粘贴时这些行会作为整行插入到光标所在行的上方。`onPaste` 在插入文本之前报告每次粘贴的内容（`{ text, html, files, tooLarge, uris }`，与 [`Input`](./input.md) 相同）。设置 `pasteBehavior="report"` 可阻止默认插入，由应用处理粘贴内容并通过 `insert(...)` 自行插入；`pasteMaxSize` 限制读取每个粘贴文件的字节上限。在原生平台上，送达 `onPaste` 的本地 `file:` URL 会按精确路径获得只读的 `fs/promises` 访问权限。
 
 `readOnly` 保持文本不变，同时仍可选择、搜索和复制。
 
@@ -809,6 +809,8 @@ let editor!: EditorRef;
 | `completion` | `.completion(..)` | `boolean` | `false` | 编辑器请求建议并把它们显示为列表（[补全](#补全)）。 |
 | `completionTriggerCharacters` | `.completion_trigger_characters(..)` | `string[]` | `[]` | 输入时还会请求补全的字符。 |
 | `inlineCompletionDelay` | `.inline_completion_delay(..)` | `number` | `300` | 停止输入多少毫秒后请求行内补全。 |
+| `pasteBehavior` | `.paste_behavior(PasteBehavior::Report)` | `"insert" \| "report"` | `"insert"` | 粘贴做什么：`"insert"` 在触发 `onPaste` 后插入粘贴的文本，`"report"` 不插入任何内容，由应用处理 `onPaste` 报告的内容。图片和文件从不插入。 |
+| `pasteMaxSize` | `.paste_max_size(20 << 20)` | `number` | 读取所有文件 | 读取的粘贴文件的最大字节数。更大的文件只带名称、类型和大小，在 `onPaste` 的 `tooLarge` 中到达（[表单与键盘](../docs/forms-and-keyboard.md#粘贴图片和文件)）。 |
 | `class`、`style` | 样式方法 | `string`、`StyleProp<ViewStyle>` | | 编辑器的盒子。 |
 
 <a id="events"></a>
@@ -834,6 +836,7 @@ let editor!: EditorRef;
 | `onDefinitionRequest` | `.on_definition_request(\|event: &EditorDefinitionRequest\| ..)` | 编辑器请求一个定义：`{ id, position, offset, range, trigger }`（[跳转到定义](#跳转到定义与代码操作)）。 |
 | `onCodeActionRequest` | `.on_code_action_request(\|event: &EditorCodeActionRequest\| ..)` | 用户请求代码操作：`{ range, position, bounds? }`。 |
 | `onScroll` | `.on_scroll(\|e: &EditorEvent\| ..)` | 文本滚动了，或者内容或视口的尺寸变了：`{ offset, contentSize, size }`，与 `Scroll` 的相同（Rust 中为 `EditorEvent::Scroll(offset, content_size, size)`）。编辑器完成布局时触发一次，之后其中任何一项变化时再触发（[尺寸与滚动](#size-and-scrolling)）。 |
+| `onPaste` | `.on_paste(\|e: &PasteEvent\| ..)` | 用户粘贴了内容：`{ text, html, files, tooLarge, uris }`，与 [`Input`](./input.md) 的 `onPaste` 相同（图片作为 `File` 在 `files` 中，超过 `pasteMaxSize` 的文件在 `tooLarge` 中，本地文件为 `file:` URL）。在插入文本的 `onChange` 之前触发。 |
 
 <a id="accessibility"></a>
 

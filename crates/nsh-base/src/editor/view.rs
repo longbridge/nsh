@@ -1724,6 +1724,7 @@ fn sink(ed: Ed) -> impl IntoElement {
         })
     };
     let props = ed.props;
+    let scope = ed.cx;
     let (change, composition, key, paste, focus, blur) = (
         ed.clone(),
         ed.clone(),
@@ -1772,6 +1773,7 @@ fn sink(ed: Ed) -> impl IntoElement {
         .auto_correct(false)
         .auto_capitalize(AutoCapitalize::None)
         .paste_behavior(PasteBehavior::Report)
+        .paste_max_size(props.paste_max_size)
         .value(move || value.get())
         // The native field is only a keyboard sink; its semantic value is
         // the document, including off-screen rows and external updates.
@@ -1795,7 +1797,7 @@ fn sink(ed: Ed) -> impl IntoElement {
             }
         })
         .on_key_press(move |k: &str| key.sink_key(k))
-        .on_paste(move |p: &PasteEvent| paste.paste(&p.text))
+        .__on_paste_forward(scope, move |p, emit| paste.paste_event(p, emit))
         .on_focus(move || focus.focus_changed(true))
         .on_blur(move || blur.focus_changed(false))
 }

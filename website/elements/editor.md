@@ -158,7 +158,10 @@ The editor works as code editors do:
   the word under the finger, and handles at the ends of that selection move each end as a finger drags them (the
   text around them still scrolls).
 - **Clipboard.** Copy and cut with no selection take the whole lines of the carets, and those paste back as whole
-  lines above the caret's line.
+  lines above the caret's line. `onPaste` reports every user paste (`{ text, html, files, tooLarge, uris }`, matching
+  [`Input`](./input.md)) before any text is inserted. Set `pasteBehavior="report"` to inspect or rewrite pasted content
+  and insert it yourself with `insert(...)`, and `pasteMaxSize` to cap how many bytes of each pasted file are read. On
+  native platforms, local `file:` URLs delivered to `onPaste` gain read-only `fs/promises` access at those exact paths.
 
 `readOnly` keeps the text as it is while it is still selected, searched and copied.
 
@@ -963,6 +966,8 @@ with the user's text size (`fontScale()`), and the rows grow with it.
 | `completion` | `.completion(..)` | `boolean` | `false` | The editor asks for suggestions and shows them as a list ([Completion](#completion)). |
 | `completionTriggerCharacters` | `.completion_trigger_characters(..)` | `string[]` | `[]` | What else asks for completions as it is typed. |
 | `inlineCompletionDelay` | `.inline_completion_delay(..)` | `number` | `300` | Milliseconds typing pauses before an inline completion is asked for. |
+| `pasteBehavior` | `.paste_behavior(PasteBehavior::Report)` | `"insert" \| "report"` | `"insert"` | What a paste does: `"insert"` inserts the pasted text after reporting `onPaste`; `"report"` inserts nothing, so the app handles what `onPaste` reports. Images and files are never inserted. |
+| `pasteMaxSize` | `.paste_max_size(20 << 20)` | `number` | every file read | The largest pasted file read, in bytes. Larger files reach `onPaste` in `tooLarge` with only their name, type and size ([forms and keyboard](../docs/forms-and-keyboard.md#pasting-images-and-files)). |
 | `class`, `style` | style methods | `string`, `StyleProp<ViewStyle>` | | The editor's box. |
 
 ## Events
@@ -986,6 +991,7 @@ with the user's text size (`fontScale()`), and the rows grow with it.
 | `onDefinitionRequest` | `.on_definition_request(\|event: &EditorDefinitionRequest\| ..)` | The editor asks for a definition: `{ id, position, offset, range, trigger }` ([Go to definition](#go-to-definition-and-code-actions)). |
 | `onCodeActionRequest` | `.on_code_action_request(\|event: &EditorCodeActionRequest\| ..)` | The user asked for code actions: `{ range, position, bounds? }`. |
 | `onScroll` | `.on_scroll(\|e: &EditorEvent\| ..)` | The text scrolled, or it or the viewport changed size: `{ offset, contentSize, size }`, as a `Scroll`'s (`EditorEvent::Scroll(offset, content_size, size)` in Rust). It fires once the editor is laid out and again when one of them changes ([Size and scrolling](#size-and-scrolling)). |
+| `onPaste` | `.on_paste(\|e: &PasteEvent\| ..)` | The user pasted: `{ text, html, files, tooLarge, uris }`, the same payload as [`Input`](./input.md)'s `onPaste` (`files` as `File`s, files larger than `pasteMaxSize` in `tooLarge`, local files' `file:` URLs). Fires before the `onChange` of any text inserted. |
 
 ## Accessibility
 

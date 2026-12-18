@@ -1197,6 +1197,19 @@ impl Ed {
         self.after(outcome);
     }
 
+    /// A paste from the sink: reports `onPaste` (with native file grants for
+    /// `uris`) before inserting `p.text` when `pasteBehavior` is `Insert`.
+    /// Read-only editors ignore pastes.
+    pub(crate) fn paste_event(&self, p: &PasteEvent, emit: &dyn Fn(EditorEvent)) {
+        if self.props.read_only.get_untracked() {
+            return;
+        }
+        emit(EditorEvent::Paste(p.clone()));
+        if self.props.paste_behavior.get_untracked() == PasteBehavior::Insert {
+            self.paste(&p.text);
+        }
+    }
+
     /// Pastes `text` (what the sink reports a paste of).
     pub(crate) fn paste(&self, text: &str) {
         let line_wise = self.line_copy.borrow().as_deref() == Some(text);
