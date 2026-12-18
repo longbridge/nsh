@@ -2471,10 +2471,17 @@ impl EngineControl {
     }
 
     /// The platform popped page `id` itself (the user's back gesture or a
-    /// back button) and moved its heroes back into their sources along its
-    /// own transition (`ScreenConfig::hero_links`): when the app takes the
-    /// page out, the core moves none of them again. Sent before the page's
-    /// `Dismiss` event, on the same queue, so it arrives first.
+    /// back button) with its own hero transition, moving the heroes back
+    /// into their sources (`ScreenConfig::hero_links`): when the app takes
+    /// the page out, the core moves none of them again. Called whenever the
+    /// platform ran that transition for the pop, however many heroes it
+    /// moved (one it did not move leaves with the page, and its source
+    /// stays), and for each hero page the pop takes away when it takes
+    /// several; not when it ran none (no support, no links), so the core
+    /// moves the sources back itself. Called only once the platform's pop
+    /// has completed, before the page's `Dismiss` event and on the same
+    /// queue, so it arrives first; never when a back gesture starts or is
+    /// cancelled.
     #[doc(hidden)]
     pub fn heroes_returned(&self, id: NodeId) {
         let _ = self.tx.send(Message::HeroesReturned(id));
