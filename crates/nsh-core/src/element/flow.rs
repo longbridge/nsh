@@ -59,9 +59,10 @@ pub(crate) struct PlaceholderReplacement {
 pub(crate) type ReplacePlaceholders = Rc<dyn Fn(Vec<PlaceholderReplacement>)>;
 
 /// What gets a region's elements for each run of it, with the branch they
-/// are of for a [`when`] (`Some(true)`: `then`'s): a run of the other
-/// branch than the one shown is a flip, which the core reconciles as one
-/// (`Core::reconcile_region`). `None` for the other regions.
+/// are of for a [`when`] (`Some(true)`: `then`'s) and a [`catch_error`]
+/// (`Some(true)`: the view's, `Some(false)`: the fallback's): a run of the
+/// other branch than the one shown is a flip, which the core reconciles as
+/// one (`Core::reconcile_region`). `None` for the other regions.
 pub(crate) type Show = Rc<dyn Fn(Vec<RegionElement>, Option<bool>)>;
 
 /// An element of a region's new run.
@@ -160,11 +161,10 @@ impl Region {
                 let failed = signal_with(None::<super::ComponentError>, SignalEquals::Never);
                 super::reactive::render_effect(move || {
                     let error = failed.get();
+                    let shows_view = error.is_none();
                     // The view is under the boundary, the fallback is not
                     // (what fails in it goes to the boundary above).
-                    let boundary = error
-                        .is_none()
-                        .then(|| super::reactive::register_boundary(failed));
+                    let boundary = shows_view.then(|| super::reactive::register_boundary(failed));
                     let owner = run_owner();
                     let elements = untracked(|| {
                         owner.scope(|| {
@@ -180,6 +180,9 @@ impl Region {
                     .into_iter()
                     .map(|element| RegionElement::made(owner, element))
                     .collect();
+                    // Going from the view to the fallback or back is a
+                    // flip, as a `when`'s; a run on the side shown (a reset
+                    // while the view shows) is not.
                     show(elements, None);
                 });
             }
@@ -242,6 +245,14 @@ pub fn dynamic<E: IntoElements>(f: impl Fn() -> E + 'static) -> AnyElement {
 /// `<ErrorBoundary>`): the failed part goes, and the fallback shows the
 /// error; its [`Reset`] makes the view again. What fails in the fallback
 /// goes to the boundary above.
+///
+/// Going from the view to the fallback, or back on a reset, is matched as
+/// a [`when`]'s flip: a view with a shared element key
+/// ([`super::View::shared_element`], [`super::View::shared_bounds`]), on
+/// either side, is made anew, so the two move as one shared element, and
+/// a view without one takes over the node of the same kind in its place
+/// on the other side, keeping its state. A reset while the view shows
+/// makes it again on the same side: every view keeps its node.
 pub fn catch_error<E: IntoElements, F: IntoElements>(
     view: impl Fn() -> E + 'static,
     fallback: impl Fn(super::ComponentError, Reset) -> F + 'static,
