@@ -80,7 +80,7 @@ program that never ends is stopped by the operating system's GPU watchdog (the b
 `Tag::Shader` is a `Kind::Shader` node whose native view is a plain view (`ViewKind::View`), so it takes every view
 prop and has children. Its own props (`ops.rs`): `ShaderSource` (`source`), `Shader` (a compiled program, Rust's),
 `Uniforms` (`uniforms`, `ShaderUniforms`: names and `UniformValue`s), `ShaderPaused` (`paused`, shared with
-videos' `paused`), and for fills, `ShaderRenderScale` (`renderScale`) and `ShaderMaxFrameRate` (`maxFrameRate`).
+videos' `paused`), and for fills, `ShaderRenderScale` (`renderScale`) and `ShaderFrameRate` (`frameRate`).
 `Core::set_shader_prop` keeps them in the node's `ShaderNode`.
 
 - **Compile cache.** `Core::shaders` maps `source_hash` to the compiled program or its error, so an app setting the
@@ -196,7 +196,7 @@ pass between them.
   (`show_on_surfaces(false)`), and a running transition shows what it started from until its first frame read back.
 - **Frame pacing.** `wants_frame` is true while something it reads changed, while it is animated and not paused, or
   while a frame is on its way back. Backends call `render` on their frame clock only while it is true, at most once
-  per display frame. A fill's `maxFrameRate` limits GPU submissions driven solely by `nsh.time`, using the same
+  per display frame. A fill's `frameRate` limits GPU submissions driven solely by `nsh.time`, using the same
   positive, finite Hz values as animations (`style::frame_rate`). The display clock keeps ticking to collect frames
   and react to changes. A successful submission advances the deadline by one interval, keeping fractional display
   ticks when the rates do not divide evenly. A changed input or a missed interval starts a fresh interval. The
@@ -287,7 +287,7 @@ translates the validated module with naga's GLSL back end to GLSL ES 3.00 once p
 and fragment shaders and the names of the built-ins' and uniforms' uniform blocks (bound to 0 and 1). Bounds checks
 are `Restrict`, so out-of-range indices read in range as they do under wgpu. `nsh-platform-web/src/shader.rs`
 encodes the layer for `nsh.js`'s `op_sh` as JSON: the program's key (its hash), both shaders, the block names, the
-words, the slots as `[word, kind]`, `animated`, `paused` and the optional `maxFrameRate` of a fill.
+words, the slots as `[word, kind]`, `animated`, `paused` and the optional `frameRate` of a fill.
 
 `nsh.js` draws every shader view with one shared WebGL 2 context (`shaderGl`, on an `OffscreenCanvas` where there is
 one), since a page gets few contexts: programs are cached by key (`shaderProgram`), each view renders into the top-left

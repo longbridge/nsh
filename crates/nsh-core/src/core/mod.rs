@@ -660,8 +660,8 @@ struct ShaderNode {
     overflow: Points,
     /// `renderScale` (`<Shader>`; `None`: 1).
     render_scale: Option<f32>,
-    /// `maxFrameRate` for a fill's time-driven redraws, in Hz.
-    max_frame_rate: f32,
+    /// `frameRate` for a fill's time-driven redraws, in Hz.
+    frame_rate: f32,
     /// `value` (transitions), and the one the transition last showed
     /// (`None` before the first: it starts no transition).
     value: Option<crate::shader::TransitionKey>,

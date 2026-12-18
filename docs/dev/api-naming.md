@@ -1130,9 +1130,10 @@ value: the content keeps the layout of its end and the moving frame clips it. Co
 
 ## Shader frame rate
 
-`Shader.maxFrameRate` (Rust `ShaderView::max_frame_rate`) uses Hz like an animation's `frameRate`. The
-`max` prefix distinguishes a limit on this fill's time-driven draws from an animation's request to the
-display clock. Other views and redraws due to input changes keep their own timing.
+`Shader.frameRate` (Rust `ShaderView::frame_rate`) caps how often a time-driven shader redraws, in frames per second.
+It uses the same name and unit as animation timing options and the same upper limit as `animationFrameRate`.
+Like MetalKit's `preferredFramesPerSecond` and Android's `Surface.setFrameRate`, it takes one rate in Hz.
+The shader skips submissions locally so other views keep their own timing.
 
 ## Test drag timing
 

@@ -185,13 +185,13 @@ A shader that does not read `nsh.time` draws when its size or its uniforms chang
 
 ## Frame rate
 
-On a high-refresh display, a slow-moving background can use less GPU time with `maxFrameRate={30}`.
-This limits redraws driven by `nsh.time` to 30 frames per second. The clock still measures elapsed time,
-so the animation keeps its speed. A size change, a new input picture or a uniform change still requests
-a frame immediately. This includes animated uniforms.
+`frameRate` caps how often a time-driven shader redraws, in frames per second.
+For a slow-moving background, set `frameRate={30}` to limit redraws driven by `nsh.time` to 30 per second.
+The clock still measures elapsed time, so the animation keeps its speed. A change to the size, an input picture
+or a uniform requests a frame immediately. This includes animated uniforms.
 
 ```tsx
-<Shader source={GLOW} maxFrameRate={30} uniforms={{ tint: "#38bdf8" }} style={{ height: 200 }} />
+<Shader source={GLOW} frameRate={30} uniforms={{ tint: "#38bdf8" }} style={{ height: 200 }} />
 ```
 
 Only `Shader` takes this prop. Omit it or set it to zero to follow the display's refresh rate.
@@ -327,7 +327,7 @@ A shader takes the props of a [view](./view.md) plus:
 | `source` | `.source(program)` | `string` | The WGSL source defining `fn shade(uv: vec2f) -> vec4f`. Rust compiles it with `Shader::compile(source)`. |
 | `uniforms` | `.uniform(name, value)` | `Record<string, ShaderUniform>` | The values of the members of `struct Uniforms`, by name: numbers, colors, animated values and lists of them. |
 | `paused` | `.paused(bool)` | `boolean` | Stops the clock of `nsh.time`. Default `false`. |
-| `maxFrameRate` | `.max_frame_rate(hz)` | `number` | Limits redraws driven only by `nsh.time` (`Shader` only). A positive finite value sets a limit in Hz. Other values restore the default display rate. |
+| `frameRate` | `.frame_rate(hz)` | `number` | Limits redraws driven only by `nsh.time` (`Shader` only). A positive finite value sets a limit in Hz. Other values restore the default display rate. |
 | `renderScale` | `.render_scale(n)` | `number` | The fraction of the screen's pixels per point its frames are rendered at, above 0 and at most 1, stretched over the box (`Shader` only). Default 1. |
 
 `ShaderEffect` and `ScreenEffect` take `source` (optional), `uniforms` and `paused` plus:
@@ -443,7 +443,7 @@ share it: it is cheap to clone. The program may be bound, `.source(move || …)`
 |---|---|
 | `.uniform(name, value)` | Sets a member of `struct Uniforms`: a number, a `Color` or `Hsla`, `[f32; 2]` / `[f32; 3]` / `[f32; 4]`, or a `Vec<UniformValue>`. A bound value (`move \|\| …`) sets it again when it changes; an animated value (`&wave`: a number, or colors for a `vec3f` / `vec4f`) moves it on every frame, natively. |
 | `.paused(bool)` | Stops the clock of `nsh.time`; bindable. |
-| `.max_frame_rate(hz)` | Caps time-driven draws of a fill. Accepts an `f32` or a binding. |
+| `.frame_rate(hz)` | Caps time-driven draws of a fill. Accepts an `f32` or a binding. |
 
 Children are added with `.child(..)`, styles with the usual typed methods. `shader_effect()`, `shader_transition()`,
 `screen_effect()` and `screen_transition()` make the other elements, with the methods in the tables above.

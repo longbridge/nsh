@@ -6407,7 +6407,7 @@ class Player {
       }
       const runs = (s.layer.animated && s.since != null) || Boolean(s.running);
       if (!el._shaderVisible || !(s.dirty || runs || s.stale)) continue;
-      const hz = s.layer.maxFrameRate;
+      const hz = s.layer.frameRate;
       const changed = s.dirty || s.stale;
       if (hz && !changed && !s.running && t + 1e-6 < s.nextFrame) {
         again = true;

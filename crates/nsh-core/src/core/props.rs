@@ -1122,7 +1122,7 @@ impl<M: TextEngine> Core<M> {
             Prop::ShaderProgress(progress) => state.progress = progress,
             Prop::MaxSampleOffset(overflow) => state.overflow = overflow.max(Points::ZERO),
             Prop::ShaderRenderScale(scale) => state.render_scale = Some(scale),
-            Prop::ShaderMaxFrameRate(hz) => state.max_frame_rate = hz,
+            Prop::ShaderFrameRate(hz) => state.frame_rate = hz,
             Prop::TransitionValue(value) => state.value = value,
             Prop::TransitionDuration(duration) => state.duration = duration,
             Prop::TransitionFallback(fallback) => state.fallback = fallback,
@@ -1167,7 +1167,7 @@ impl<M: TextEngine> Core<M> {
             // Effects and transitions picture their children at full
             // resolution and follow their display clock.
             if state.role == R::Fill {
-                layer = layer.with_max_frame_rate(state.max_frame_rate);
+                layer = layer.with_frame_rate(state.frame_rate);
                 if let Some(scale) = state.render_scale {
                     layer = layer.with_render_scale(scale);
                 }
@@ -1344,7 +1344,7 @@ impl<M: TextEngine> Core<M> {
         | Prop::ShaderProgress(_)
         | Prop::MaxSampleOffset(_)
         | Prop::ShaderRenderScale(_)
-        | Prop::ShaderMaxFrameRate(_)
+        | Prop::ShaderFrameRate(_)
         | Prop::TransitionValue(_)
         | Prop::TransitionDuration(_)
         | Prop::TransitionFallback(_) = prop

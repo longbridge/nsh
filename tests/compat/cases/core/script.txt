@@ -100,7 +100,7 @@ frame id:label 10 10 180 17
 covers [nsh] gpuView
 # core-shader
 tap id:case-core-shader
-# maxFrameRate affects drawing only. The shader and its children keep
+# frameRate affects drawing only. The shader and its children keep
 # their layout, and errors from the mounted source still reach the app.
 expect Over the shader
 frame id:shader 0 64 200 100

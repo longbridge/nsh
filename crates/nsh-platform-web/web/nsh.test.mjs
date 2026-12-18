@@ -5394,14 +5394,14 @@ test("shader views of different sizes draw into one canvas without resizing it o
   }
 });
 
-test("maxFrameRate limits only time-driven shader frames", () => {
+test("frameRate limits only time-driven shader frames", () => {
   const { gl } = sizedGl();
   const { player } = shaderPlayer({ gl, program: drawingProgram });
   delete player.shaderDirty;
   const copies = [];
   const fill = sizedView(100, 50, 0, copies);
   const s = fill._shader;
-  s.layer.maxFrameRate = 60;
+  s.layer.frameRate = 60;
   s.layer.slots = [[0, 0]];
   s.words = new Uint32Array(4);
   player.shaderViews = new Set([fill]);

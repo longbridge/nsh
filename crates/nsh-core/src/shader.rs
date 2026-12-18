@@ -23,7 +23,7 @@
 //! The platforms draw it at most once per display frame and only while the
 //! view is in sight, and only while something it reads changes: a shader
 //! reading `nsh.time` is [`Shader::animated`] and draws every frame unless
-//! paused or limited by [`ShaderLayer::max_frame_rate`]. A size or uniform
+//! paused or limited by [`ShaderLayer::frame_rate`]. A size or uniform
 //! change always requests a frame.
 //!
 //! The native backends render the module with wgpu (`nsh_engine::shader`), the web
@@ -1211,9 +1211,9 @@ pub struct ShaderLayer {
     /// platform stretches a smaller frame over the box; `nsh.scale`
     /// reports the pixels per point it renders at.
     pub render_scale: f32,
-    /// Limit in Hz on redraws driven only by `nsh.time` (`maxFrameRate`).
+    /// Limit in Hz on redraws driven only by `nsh.time` (`frameRate`).
     /// `None` follows the display. Only a fill takes a limit.
-    pub max_frame_rate: Option<f32>,
+    pub frame_rate: Option<f32>,
 }
 
 impl PartialEq for ShaderLayer {
@@ -1227,7 +1227,7 @@ impl PartialEq for ShaderLayer {
             && self.overflow == other.overflow
             && self.progress == other.progress
             && self.render_scale == other.render_scale
-            && self.max_frame_rate == other.max_frame_rate
+            && self.frame_rate == other.frame_rate
     }
 }
 
@@ -1275,7 +1275,7 @@ impl ShaderLayer {
             overflow: Points::ZERO,
             progress: Percentage(0.0),
             render_scale: 1.0,
-            max_frame_rate: None,
+            frame_rate: None,
         }
     }
 
@@ -1304,8 +1304,8 @@ impl ShaderLayer {
 
     /// Caps time-driven redraws at a positive finite rate in Hz. Any
     /// other value restores the display rate.
-    pub fn with_max_frame_rate(mut self, hz: f32) -> Self {
-        self.max_frame_rate = crate::style::frame_rate(Some(hz));
+    pub fn with_frame_rate(mut self, hz: f32) -> Self {
+        self.frame_rate = crate::style::frame_rate(Some(hz));
         self
     }
 

@@ -435,7 +435,7 @@ mount(() => (
 }
 
 #[test]
-fn max_frame_rate_is_reactive_and_only_applies_to_fills() {
+fn frame_rate_is_reactive_and_only_applies_to_fills() {
     let (_engine, rx) = start(
         r##"import { mount, signal, Shader, ShaderEffect } from "nsh";
 const hz = signal(30);
@@ -443,8 +443,8 @@ const source = "fn shade(uv: vec2f) -> vec4f { return vec4f(uv, fract(nsh.time),
 setTimeout(() => hz.set(0), 50);
 mount(() => (
   <>
-    <Shader source={source} maxFrameRate={hz()} style={{ width: 100, height: 50 }} />
-    <ShaderEffect source={source} {...({ maxFrameRate: 30 } as {})} />
+    <Shader source={source} frameRate={hz()} style={{ width: 100, height: 50 }} />
+    <ShaderEffect source={source} {...({ frameRate: 30 } as {})} />
   </>
 ));
 "##,
@@ -456,13 +456,13 @@ mount(() => (
         .filter(|layer| layer.role == ShaderRole::Fill)
         .collect();
     assert_eq!(fills.len(), 2);
-    assert_eq!(fills[0].max_frame_rate, Some(30.0));
-    assert_eq!(fills[1].max_frame_rate, None);
+    assert_eq!(fills[0].frame_rate, Some(30.0));
+    assert_eq!(fills[1].frame_rate, None);
     assert_eq!(fills[0].source_revision, fills[1].source_revision);
     assert!(
         layers
             .iter()
             .flatten()
-            .any(|layer| layer.role == ShaderRole::Effect && layer.max_frame_rate.is_none())
+            .any(|layer| layer.role == ShaderRole::Effect && layer.frame_rate.is_none())
     );
 }

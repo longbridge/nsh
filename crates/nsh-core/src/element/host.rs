@@ -689,11 +689,11 @@ impl ShaderView {
         self.bind_prop(scale, Prop::ShaderRenderScale)
     }
 
-    /// Limits a shader fill's time-driven redraws to `hz` frames per
-    /// second. A nonpositive or nonfinite rate restores the display rate.
+    /// Caps how often a time-driven shader redraws, in frames per second.
+    /// A nonpositive or nonfinite rate restores the display rate.
     /// Changes to the size, uniforms and pictures still draw immediately.
-    pub fn max_frame_rate(self, hz: impl IntoReactive<f32>) -> Self {
-        self.bind_prop(hz, Prop::ShaderMaxFrameRate)
+    pub fn frame_rate(self, hz: impl IntoReactive<f32>) -> Self {
+        self.bind_prop(hz, Prop::ShaderFrameRate)
     }
 
     /// A transition's value: when it changes, the transition runs (not for

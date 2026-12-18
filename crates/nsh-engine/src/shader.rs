@@ -38,7 +38,7 @@
 //! Limits: a frame is at most [`MAX_SIDE`] pixels a side (the scale drops
 //! for larger views); a shader is rendered only when something it reads
 //! changed (its size, its uniforms, `nsh.time` for animated ones), never
-//! more than once per call. A fill's `maxFrameRate` limits only redraws
+//! more than once per call. A fill's `frameRate` limits only redraws
 //! driven by time alone. A shader that loops forever is stopped by the
 //! operating system's GPU watchdog, as a web page's is.
 
@@ -1470,7 +1470,7 @@ impl ShaderView {
         }
         // A pending readback can be ready before the next time-driven
         // frame. Keep collecting it even on ticks that submit nothing.
-        if !self.dirty && !running && layer.max_frame_rate.is_some() && !self.clock.due(now) {
+        if !self.dirty && !running && layer.frame_rate.is_some() && !self.clock.due(now) {
             return self.pending() && self.collect_frame(renderer);
         }
         let collected = self.collect_frame(renderer);
@@ -1574,7 +1574,7 @@ impl ShaderView {
         {
             guard.note_frame_succeeded();
         }
-        if let Some(hz) = layer.max_frame_rate {
+        if let Some(hz) = layer.frame_rate {
             self.clock.submitted(now, hz, self.dirty);
         }
         self.dirty = false;
@@ -2114,7 +2114,7 @@ mod tests {
         let source = "struct Uniforms { x: f32 }
             fn shade(uv: vec2f) -> vec4f { return vec4f(uniforms.x, fract(nsh.time), 0.0, 1.0); }";
         let fill = layer(source, &[("x", UniformValue::Animated(3))]);
-        let fill = (*fill).clone().with_max_frame_rate(10.0);
+        let fill = (*fill).clone().with_frame_rate(10.0);
         view.set_layer(Some(Arc::new(fill)));
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
