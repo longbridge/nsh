@@ -800,6 +800,55 @@ impl JsValue for crate::keymap::Modifiers {
     }
 }
 
+/// What the user pasted into an input or editor: TS's `PasteEvent`
+/// (`{ text, html, files, tooLarge, uris }`), as `<Input>`'s `onPaste`
+/// delivers it (`files` as `File`s).
+impl JsValue for crate::PasteEvent {
+    fn ts_type(_types: &mut TsTypes) -> String {
+        "PasteEvent".into()
+    }
+
+    fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
+        Err(value.expected("no value: a paste event is only reported"))
+    }
+
+    fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
+        let owned = JsOwned::new(host, host.new_object()?);
+        let object = owned.get().raw();
+        host.set_field(object, "text", self.text.to_js(host)?.into_raw())?;
+        host.set_field(object, "html", self.html.to_js(host)?.into_raw())?;
+        let mut files = Vec::with_capacity(self.files.len());
+        for file in &self.files {
+            let data = crate::ImageData::new(file.data.clone());
+            files.push(JsOwned::new(
+                host,
+                host.new_file(&data, &file.mime, &file.name, None)?,
+            ));
+        }
+        let files = JsOwned::new(
+            host,
+            host.new_array(files.into_iter().map(JsOwned::into_raw).collect())?,
+        );
+        host.set_field(object, "files", files.into_raw())?;
+        let mut too_large = Vec::with_capacity(self.too_large.len());
+        for file in &self.too_large {
+            let unread = JsOwned::new(host, host.new_object()?);
+            let raw = unread.get().raw();
+            host.set_field(raw, "name", file.name.to_js(host)?.into_raw())?;
+            host.set_field(raw, "type", file.mime.to_js(host)?.into_raw())?;
+            host.set_field(raw, "size", file.len.to_js(host)?.into_raw())?;
+            too_large.push(unread);
+        }
+        let too_large = JsOwned::new(
+            host,
+            host.new_array(too_large.into_iter().map(JsOwned::into_raw).collect())?,
+        );
+        host.set_field(object, "tooLarge", too_large.into_raw())?;
+        host.set_field(object, "uris", self.uris.to_js(host)?.into_raw())?;
+        Ok(owned)
+    }
+}
+
 impl JsValue for SharedString {
     fn ts_type(_types: &mut TsTypes) -> String {
         "string".into()
@@ -1864,6 +1913,36 @@ mod tests {
         assert_eq!(
             from_json::<EdgeCaseUnion>(&empty_json).unwrap(),
             EdgeCaseUnion::Empty {}
+        );
+    }
+
+    #[test]
+    fn paste_event_js_value_shape() {
+        use crate::{
+            PasteEvent, PastedFile,
+            element::{JsValue, TsTypes, from_json, to_json},
+        };
+
+        let mut types = TsTypes::default();
+        assert_eq!(PasteEvent::ts_type(&mut types), "PasteEvent");
+        assert!(types.declarations().next().is_none());
+        assert!(from_json::<PasteEvent>(&serde_json::json!({})).is_err());
+
+        let mut paste = PasteEvent::new("hello");
+        paste.html = "<b>hello</b>".into();
+        paste
+            .too_large
+            .push(PastedFile::too_large("clip.mp4", "video/mp4", 42));
+        paste.uris.push("file:///tmp/a.png".into());
+        assert_eq!(
+            to_json(&paste).unwrap(),
+            serde_json::json!({
+                "text": "hello",
+                "html": "<b>hello</b>",
+                "files": [],
+                "tooLarge": [{ "name": "clip.mp4", "type": "video/mp4", "size": 42 }],
+                "uris": ["file:///tmp/a.png"],
+            })
         );
     }
 }
