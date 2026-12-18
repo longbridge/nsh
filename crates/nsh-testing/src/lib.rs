@@ -86,7 +86,7 @@ pub use self::{
     drag::DragOptions,
     failure::{SCREEN_TEXT_LIMIT, screen_texts},
     root::{RootProps, WindowedRoot, WindowedRootWith, windowed_root, windowed_root_with},
-    screen::{LayoutNode, LayoutScroll, LayoutText, Pick, Screen},
+    screen::{LayoutNode, LayoutScroll, LayoutText, NativeCommand, Pick, Screen},
     storage::MemoryStorage,
     touch::{TouchAction, TouchPointer},
 };

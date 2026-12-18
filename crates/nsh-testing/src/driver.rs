@@ -250,6 +250,23 @@ pub(crate) trait Driver: Send {
         let _ = (name, data);
         Err(headless_only(&format!("`nativeEvent({selector:?})`")))
     }
+    /// The commands the native component `selector` names was sent since
+    /// it mounted or was cleared (`app.nativeCommands`). A real platform
+    /// runs the component itself.
+    fn native_commands(
+        &mut self,
+        selector: &str,
+    ) -> Result<Option<Vec<crate::screen::NativeCommand>>, String> {
+        let _ = selector;
+        Err(headless_only("`nativeCommands()`"))
+    }
+    /// Clears the commands recorded for the native component `selector`
+    /// names (`app.clearNativeCommands`). A real platform runs the
+    /// component itself.
+    fn clear_native_commands(&mut self, selector: &str) -> Result<(), String> {
+        let _ = selector;
+        Err(headless_only("`clearNativeCommands()`"))
+    }
     fn layout(&mut self, selector: &str) -> Result<Option<nsh_dev::protocol::ViewLayout>, String>;
     /// The views on screen with their frames, in tree order
     /// (`app.layoutTree`).
@@ -551,6 +568,15 @@ impl Driver for Headless {
         data: nsh_core::JsonValue,
     ) -> Result<(), String> {
         Headless::native_event(self, selector, name, data)
+    }
+    fn native_commands(
+        &mut self,
+        selector: &str,
+    ) -> Result<Option<Vec<crate::screen::NativeCommand>>, String> {
+        Headless::native_commands(self, selector)
+    }
+    fn clear_native_commands(&mut self, selector: &str) -> Result<(), String> {
+        Headless::clear_native_commands(self, selector)
     }
     fn layout(&mut self, selector: &str) -> Result<Option<nsh_dev::protocol::ViewLayout>, String> {
         self.catch_up();
@@ -1351,5 +1377,26 @@ mod tests {
             false,
         );
         assert!(bad.layout_nodes().is_err());
+    }
+
+    #[test]
+    fn remote_driver_refuses_headless_only_native_command_queries() {
+        let mut remote = Remote::new(
+            Box::new(StubHost(Arc::new(Mutex::new(Value::Null)))),
+            Arc::default(),
+            false,
+        );
+        let read_err = remote.native_commands("id:wifi").unwrap_err();
+        assert_eq!(
+            crate::failure::code_of(&read_err),
+            Some(crate::failure::UNSUPPORTED),
+            "{read_err}"
+        );
+        let clear_err = remote.clear_native_commands("id:wifi").unwrap_err();
+        assert_eq!(
+            crate::failure::code_of(&clear_err),
+            Some(crate::failure::UNSUPPORTED),
+            "{clear_err}"
+        );
     }
 }

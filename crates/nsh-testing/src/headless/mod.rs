@@ -1200,6 +1200,32 @@ impl Headless {
         self.done()
     }
 
+    /// The commands the registered native component the view `selector`
+    /// names was sent (`ref.command`) since it mounted or was cleared, in
+    /// order ([`Screen::native_commands`]).
+    pub fn native_commands(
+        &mut self,
+        selector: &str,
+    ) -> Result<Option<Vec<crate::screen::NativeCommand>>, String> {
+        self.catch_up();
+        self.screen.native_commands(selector)
+    }
+
+    /// Clears the commands recorded for the registered native component
+    /// the view `selector` names ([`Screen::clear_native_commands`]),
+    /// failing when no view matches.
+    pub fn clear_native_commands(&mut self, selector: &str) -> Result<(), String> {
+        self.catch_up();
+        if !self.screen.clear_native_commands(selector)? {
+            return Err(format!(
+                "{}; {}",
+                failure::not_found("view", selector),
+                self.on_screen()
+            ));
+        }
+        Ok(())
+    }
+
     /// The step `openWithUrl(<url>)`: the system hands the app `url`, a
     /// link that opens it, as a platform reports it (`UrlScheme.on("open")`
     /// gets it when the app claims its scheme); then waits until the app
