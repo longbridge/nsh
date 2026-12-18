@@ -154,7 +154,7 @@ final class StackBox extends FrameLayout implements Node {
                 return;
             }
             // Any other change ends the gesture's preview where it is. Letting
-            // go then pops nothing more if the dragged page is gone by then.
+            // go then pops the dragged page only if it is on top by then.
             dragEnded = gestureUpper;
             abandonGesture();
         }
@@ -570,9 +570,10 @@ final class StackBox extends FrameLayout implements Node {
      */
     private ScreenBox outgoing;
     /**
-     * The page of a back gesture a change of the app's stack ended before the finger let go. Letting go pops
-     * nothing more when the app took that page out by then, and goes on as the back button when it is still in the
-     * stack ({@link #backInvoked}), whatever the app changed between.
+     * The page of a back gesture a change of the app's stack, or its back, ended before the finger let go (a
+     * release that pops it itself sets it too, for a moment). Letting go pops that page as the back button does
+     * when it is on top then, and nothing otherwise ({@link #backInvoked}), whatever the app changed between: one
+     * gesture pops at most the page it dragged.
      */
     private ScreenBox dragEnded;
     /** The pages going back into place after the user gave up a back gesture. */
@@ -651,14 +652,14 @@ final class StackBox extends FrameLayout implements Node {
 
     /**
      * Predictive back: the finger let go to go back. When the app already took the gesture's page out, this ends
-     * that pop, or nothing when the app's change went further (true); otherwise the press goes on as the back
-     * button's.
+     * that pop (true). When the app's change or back ended the gesture, it pops nothing (true) unless the dragged
+     * page is on top ({@link #dragEnded}). Otherwise the press goes on as the back button's.
      */
     boolean backInvoked() {
         if (dragEnded != null) {
             ScreenBox dragged = dragEnded;
             dragEnded = null;
-            return !shown.contains(dragged);
+            return top() != dragged;
         }
         if (backProgress < 0 || orphaned == null) return false;
         backProgress = -1;
@@ -778,7 +779,8 @@ final class StackBox extends FrameLayout implements Node {
         gestureUpper = gestureLower = null;
         dropOrphaned(dragged);
         // The gesture's page goes: the app's back (`Command::Back`) ended the gesture, and letting go then pops
-        // nothing more. A release that comes here itself cancels the gesture right after (`backCancelled`).
+        // nothing more. A release that comes here clears it right after: the back callback then calls
+        // `backCancelled`.
         if (gesture) dragEnded = upper;
         shown.remove(shown.size() - 1);
         popped.add(upper.id);
