@@ -5518,24 +5518,25 @@ impl Mounter {
         {
             stack.popped.extend(&gone);
         }
-        let several = gone.len() > 1;
+        let top = gone.last().copied();
         for screen in gone {
-            self.dismiss_popped(screen, several);
+            self.dismiss_popped(screen, Some(screen) == top);
         }
     }
 
-    /// Tells the app that the user popped `screen` (`several`: with other
-    /// pages at once). First, on the same queue, the core, so that taking
-    /// the page out moves none of its heroes back: when the pop moved them
-    /// ([`Mounter::hero_flights`]), and for every page with any that a pop
-    /// of several pages takes, moved or not (the pages under the one shown
-    /// never showed in it).
-    fn dismiss_popped(&self, screen: NodeId, several: bool) {
+    /// Tells the app that the user popped `screen` (`shown`: the page the
+    /// user saw leave; others went with it at once). First, on the same
+    /// queue, the core, so that taking the page out moves none of its
+    /// heroes back: for the page shown, when the pop ran their flight
+    /// ([`Mounter::hero_flights`]), however many of them moved (without
+    /// one, the core moves them back from it); for a page under it, when
+    /// it has any, as it never showed in the pop.
+    fn dismiss_popped(&self, screen: NodeId, shown: bool) {
         if let Some(Slot {
             native: Native::Screen(s),
             ..
         }) = self.slot(screen)
-            && (s.heroes_flying.replace(false) || (several && !s.config.hero_links.is_empty()))
+            && (s.heroes_flying.replace(false) || (!shown && !s.config.hero_links.is_empty()))
         {
             self.control.heroes_returned(screen);
         }
@@ -6110,7 +6111,7 @@ impl Mounter {
             return;
         }
         *split.compact.applied.borrow_mut() = shown.clone();
-        let several = gone.len() > 1;
+        let top = gone.last().copied();
         let first_of = |stack: NodeId| match self.slot(stack) {
             Some(Slot {
                 native: Native::Stack(stack),
@@ -6149,7 +6150,7 @@ impl Mounter {
             {
                 stack.popped.push(screen);
             }
-            self.dismiss_popped(screen, several);
+            self.dismiss_popped(screen, Some(screen) == top);
         }
         if went_back {
             if let Some(split) = self.splits.get_mut(&id) {
