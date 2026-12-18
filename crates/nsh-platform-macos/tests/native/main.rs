@@ -123,6 +123,8 @@ mod nested_run_loop;
 #[cfg(target_os = "macos")]
 mod overlay_above_dock;
 #[cfg(target_os = "macos")]
+mod overlay_menu_bar;
+#[cfg(target_os = "macos")]
 mod pan_input;
 #[cfg(target_os = "macos")]
 mod popover_input;
@@ -384,6 +386,8 @@ fn main() {
                 popup_key_appearance::run();
             } else if std::env::var_os("NSH_OVERLAY_ABOVE_DOCK_CHECK_ONLY").is_some() {
                 overlay_above_dock::run();
+            } else if std::env::var_os("NSH_OVERLAY_MENU_BAR_CHECK_ONLY").is_some() {
+                overlay_menu_bar::run();
             } else if std::env::var_os("NSH_ZOOM_CHECK_ONLY").is_some()
                 || std::env::var_os("NSH_ZOOM_PINCH_CHECK_ONLY").is_some()
             {
@@ -561,6 +565,7 @@ fn main() {
                 popover_input::run();
                 popup_key_appearance::run();
                 overlay_above_dock::run();
+                overlay_menu_bar::run();
                 zoom::run();
                 deleted_scroll::run();
                 #[cfg(feature = "dev")]
