@@ -5304,6 +5304,7 @@ tap text:RunSession
 expect Schema: doc,paragraph,text 0 doc
 expect Parse: 2 heading
 expect References: [Guide](/guide)
+expect Destinations: docs\#intro My Docs\#1.png
 expect Code span: [ a ]
 expect Heading hashes: Issue ###
 expect Serialize: a|b
