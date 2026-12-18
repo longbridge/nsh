@@ -1014,7 +1014,7 @@ fn a_nested_hero_s_source_ending_as_large_still_lifts_above_the_outer_one() {
     hero_scene(&mut c);
     // Below: an avatar as large as the thumbnail (40×40), before it in the
     // page, so the tree alone would put it under.
-    let mut ops = vec![
+    let below = vec![
         Op::Create {
             id: 20,
             tag: Tag::View,
@@ -1027,15 +1027,11 @@ fn a_nested_hero_s_source_ending_as_large_still_lifts_above_the_outer_one() {
             before: Some(4),
         },
     ];
-    commit(&mut c, std::mem::take(&mut ops));
+    commit(&mut c, below);
     push_hero(&mut c, ScreenAnimation::Shared);
-    ops.extend(view(
-        22,
-        6,
-        &[("width", Number(100.0)), ("height", Number(20.0))],
-    ));
-    ops.push(set(22, Prop::SharedElement(Some("avatar".into()))));
-    commit(&mut c, ops);
+    let mut above = view(22, 6, &[("width", Number(100.0)), ("height", Number(20.0))]);
+    above.push(set(22, Prop::SharedElement(Some("avatar".into()))));
+    commit(&mut c, above);
     let batch = pop_hero(&mut c);
     assert!(
         animated_frames(&batch)
@@ -1046,6 +1042,143 @@ fn a_nested_hero_s_source_ending_as_large_still_lifts_above_the_outer_one() {
     );
     let z = |v: NodeId| c.nodes[c.key(v).unwrap() as usize].z_index;
     assert!(z(20) > z(4), "{} {}", z(20), z(4));
+}
+
+/// Every forest of up to five moves (each one's parent before it), with
+/// sizes of two values: each one stacks above all it shows inside, and
+/// those inside one view (or inside none) stack by size, equal ones in
+/// their given order.
+#[test]
+fn stacking_puts_each_one_above_what_holds_it_and_peers_by_size() {
+    use super::super::shared::stacking;
+    fn forests(
+        n: usize,
+        at: usize,
+        parents: &mut Vec<Option<usize>>,
+        out: &mut Vec<Vec<Option<usize>>>,
+    ) {
+        if at == n {
+            out.push(parents.clone());
+            return;
+        }
+        for p in std::iter::once(None).chain((0..at).map(Some)) {
+            parents.push(p);
+            forests(n, at + 1, parents, out);
+            parents.pop();
+        }
+    }
+    let mut cases = 0;
+    for n in 1..=5 {
+        let mut all = Vec::new();
+        forests(n, 0, &mut Vec::new(), &mut all);
+        for parents in all {
+            let holds = |i: usize, j: usize| {
+                let mut a = parents[i];
+                while let Some(p) = a {
+                    if p == j {
+                        return true;
+                    }
+                    a = parents[p];
+                }
+                false
+            };
+            for sizes in 0..1u32 << n {
+                let areas: Vec<f32> = (0..n).map(|i| 1.0 + ((sizes >> i) & 1) as f32).collect();
+                let order = stacking(&areas, holds);
+                let mut at = vec![usize::MAX; n];
+                for (place, &i) in order.iter().enumerate() {
+                    at[i] = place;
+                }
+                assert!(at.iter().all(|&p| p < n), "{parents:?} {areas:?} {order:?}");
+                for i in 0..n {
+                    for j in 0..n {
+                        if holds(i, j) {
+                            assert!(at[i] > at[j], "{parents:?} {areas:?} {order:?}");
+                        }
+                        let peers = i < j && parents[i] == parents[j];
+                        if peers {
+                            assert_eq!(
+                                at[i] < at[j],
+                                areas[i] <= areas[j],
+                                "{parents:?} {areas:?} {order:?}"
+                            );
+                        }
+                    }
+                }
+                cases += 1;
+            }
+        }
+    }
+    assert_eq!(cases, 2 + 2 * 4 + 6 * 8 + 24 * 16 + 120 * 32);
+}
+
+/// [`hero_scene`] with sources x (80) and y (81) on the first page, sides
+/// `x` and `y`, and page 5 pushed with heroes x (82) and y (83), both
+/// 30×30 inside its photo: the batch that keys them.
+fn two_inside_the_photo(c: &mut Core<FakeEngine>, x: f32, y: f32) -> MountBatch {
+    use StyleValue::Number;
+    hero_scene(c);
+    let mut ops = Vec::new();
+    for (id, side, key) in [(80, x, "x"), (81, y, "y")] {
+        ops.extend(view(
+            id,
+            3,
+            &[("width", Number(side)), ("height", Number(side))],
+        ));
+        ops.push(set(id, Prop::SharedElement(Some(key.into()))));
+    }
+    commit(c, ops);
+    push_hero(c, ScreenAnimation::Shared);
+    let mut ops = Vec::new();
+    for (id, key) in [(82, "x"), (83, "y")] {
+        ops.extend(view(
+            id,
+            6,
+            &[("width", Number(30.0)), ("height", Number(30.0))],
+        ));
+        ops.push(set(id, Prop::SharedElement(Some(key.into()))));
+    }
+    commit(c, ops)
+}
+
+#[test]
+fn heroes_inside_one_hero_stack_above_it_by_their_sources_sizes() {
+    // x's source the smaller, then the two the same size (x's key older),
+    // then y's the smaller: the smaller lower, equal ones in key order.
+    for (x, y, last) in [(10.0, 20.0, 83), (15.0, 15.0, 83), (20.0, 10.0, 82)] {
+        let mut c = core();
+        let batch = two_inside_the_photo(&mut c, x, y);
+        let first = if last == 83 { 82 } else { 83 };
+        let source = |hero: NodeId| hero - 2;
+        assert_eq!(
+            links_sent(&batch, 5),
+            vec![vec![
+                HeroLink::new(6, 4),
+                HeroLink::new(first, source(first)),
+                HeroLink::new(last, source(last)),
+            ]],
+            "{x} {y}"
+        );
+    }
+}
+
+#[test]
+fn the_app_popping_heroes_inside_one_lifts_their_sources_by_size() {
+    for (x, y) in [(10.0, 20.0), (15.0, 15.0), (20.0, 10.0)] {
+        let mut c = core();
+        two_inside_the_photo(&mut c, x, y);
+        let batch = pop_hero(&mut c);
+        let z = |v: NodeId| c.nodes[c.key(v).unwrap() as usize].z_index;
+        // Both over the thumbnail they started in; the one ending larger
+        // over the other, equal ones in one value (the tree's order, as
+        // their links' key order).
+        assert!(z(80) > z(4) && z(81) > z(4), "{x} {y} {:?}", batch.items);
+        match x.total_cmp(&y) {
+            std::cmp::Ordering::Less => assert!(z(81) > z(80), "{x} {y}"),
+            std::cmp::Ordering::Equal => assert_eq!(z(81), z(80), "{x} {y}"),
+            std::cmp::Ordering::Greater => assert!(z(80) > z(81), "{x} {y}"),
+        }
+    }
 }
 
 #[test]

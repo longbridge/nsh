@@ -1156,3 +1156,60 @@ fn closing_an_opening_detail_fades_it_over_its_card() {
     assert!(c.shared.lifted.is_empty(), "{:?}", c.shared.lifted);
     assert_eq!(c.next_task_timer(), None);
 }
+
+/// A cover with an avatar in it flies into the box holding both ends, the
+/// avatar on its own beside it: the old cover goes over its pair, but
+/// under the new avatar, which started inside it and stays in front.
+#[test]
+fn an_old_view_goes_under_the_new_view_of_one_that_started_inside_it() {
+    use StyleValue::{Number, Str};
+    let mut c = core();
+    let mut setup = keyed_card(10, 3, "cover", 60.0, 40.0, &[]);
+    setup.extend(keyed_card(11, 10, "avatar", 20.0, 20.0, &[]));
+    pane_scene(&mut c, Tag::View, Tag::View, setup);
+    let mut tree = rustc_hash::FxHashMap::default();
+    tree.insert(2, vec![3, 4]);
+    let mut ops = vec![
+        Op::Remove {
+            parent: 3,
+            child: 10,
+        },
+        Op::Release { id: 11 },
+        Op::Release { id: 10 },
+    ];
+    ops.extend(keyed_card(
+        20,
+        2,
+        "cover",
+        140.0,
+        100.0,
+        &[
+            ("position", Str("absolute")),
+            ("left", Number(150.0)),
+            ("top", Number(0.0)),
+        ],
+    ));
+    ops.extend(keyed_card(
+        21,
+        2,
+        "avatar",
+        10.0,
+        10.0,
+        &[
+            ("position", Str("absolute")),
+            ("left", Number(200.0)),
+            ("top", Number(150.0)),
+        ],
+    ));
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    play(&mut tree, &batch);
+    assert_eq!(fade_holder(&batch, 10), Some(2), "{:?}", batch.items);
+    let at = |v: NodeId| tree[&2].iter().position(|&k| k == v);
+    assert!(
+        at(10).is_some() && at(10) < at(21),
+        "{:?} {:?}",
+        tree[&2],
+        batch.items
+    );
+}
