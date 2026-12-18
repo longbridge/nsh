@@ -79,6 +79,27 @@ fn a_file_that_throws_as_it_loads_fails() {
     assert!(error.contains("the file is broken"), "{error}");
 }
 
+/// An app the file's top level opens that does not build ends the run
+/// with its error, rather than leaving it waiting for tests that never
+/// run (#6674).
+#[test]
+fn a_file_whose_top_level_open_fails_ends_with_the_error() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/broken-open");
+    let (done, ended) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(run_file(
+            &test_run(None),
+            &dir.join("App.test.tsx"),
+            &mut |_| {},
+        ));
+    });
+    let result = ended
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the run ended");
+    let error = result.unwrap_err();
+    assert!(error.contains("does-not-exist"), "{error}");
+}
+
 #[test]
 fn headless_preserves_environment_and_data_and_stops_on_process_exit() {
     use std::time::{Duration, Instant};
@@ -898,6 +919,85 @@ fn a_desktop_window_opens_at_the_size_the_test_gives() {
 }
 
 #[test]
+fn a_remote_host_gets_viewport_only_when_open_gives_both_sides() {
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    use nsh_core::geometry::{Points, Size};
+    use nsh_dev::protocol::TestStep;
+    use nsh_testing::{Host, HostOptions, HostTarget, Platform};
+
+    struct StubHost;
+
+    impl Host for StubHost {
+        fn step(&self, step: TestStep, _timeout: Duration) -> Result<serde_json::Value, String> {
+            Ok(match step {
+                TestStep::Texts => serde_json::json!([]),
+                _ => serde_json::Value::Null,
+            })
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("nsh-remote-viewport-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("nsh.json"), "{}").unwrap();
+    std::fs::write(dir.join("App.tsx"), "export {};\n").unwrap();
+    let file = dir.join("App.test.ts");
+    std::fs::write(
+        &file,
+        r#"import { open, test } from "nsh/test";
+
+test("passes viewport only when width and height are both given", async () => {
+  await open("./App.tsx", { platform: "windows", width: 900, height: 600 });
+  await open("./App.tsx", { platform: "windows" });
+  await open("./App.tsx", { platform: "windows", width: 900 });
+});
+"#,
+    )
+    .unwrap();
+
+    type SeenOpenSizes = Vec<(Option<Size<Points>>, Option<[f32; 2]>)>;
+    let seen: Arc<Mutex<SeenOpenSizes>> = Arc::default();
+    let recorded = seen.clone();
+    let mut target = HostTarget::default();
+    target.name = "windows".into();
+    target.platform = Platform::Windows;
+    target.sized = true;
+
+    let run = TestRun {
+        work_dir: dir.join(".nsh/test"),
+        host: Some(Arc::new(move |_entry: &Path, options: &HostOptions| {
+            recorded
+                .lock()
+                .unwrap()
+                .push((options.size, options.environment.viewport));
+            Ok(Box::new(StubHost) as Box<dyn Host>)
+        })),
+        target: Some(target),
+        ..test_run(None)
+    };
+    let results = run_file(&run, &file, &mut |_| {}).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(results.len(), 1, "{results:#?}");
+    assert_eq!(results[0].failure, None, "{results:#?}");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            (
+                Some(Size::new(Points(900.0), Points(600.0))),
+                Some([900.0, 600.0])
+            ),
+            (Some(Size::new(Points(390.0), Points(844.0))), None),
+            (Some(Size::new(Points(900.0), Points(844.0))), None),
+        ]
+    );
+}
+
+#[test]
 fn a_desktop_app_root_renders_in_the_implicit_first_window() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/app-root");
     let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
@@ -945,6 +1045,15 @@ fn a_paste_goes_in_clipped_to_max_length() {
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
     assert_eq!(results.len(), 7);
+}
+
+#[test]
+fn a_paste_reads_files_from_paths_and_file_urls() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/paste");
+    let results = run_file(&test_run(None), &dir.join("Files.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 3);
 }
 
 #[test]
@@ -1487,6 +1596,20 @@ fn return_during_a_composition_commits_it_and_does_not_submit() {
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
     assert_eq!(results.len(), 2);
+}
+
+#[test]
+fn desktop_back_dismisses_overlays_before_stacks_and_dialogs() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/desktop-back");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 21);
 }
 
 #[test]

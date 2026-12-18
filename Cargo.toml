@@ -192,8 +192,10 @@ two-face = { version = "0.4.5", default-features = false, features = ["syntect-f
 jni = "0.21"
 ndk-context = "0.1.1"
 # Browser APIs from Rust on the web (`nsh-extra`'s modules), features per crate. `nsh`
-# runs the wasm-bindgen CLI of the exact version a runtime links: the pin keeps it.
-wasm-bindgen = "=0.2.129"
+# runs the wasm-bindgen CLI of the exact version a runtime links: Cargo.lock keeps it
+# for this workspace. Not `=`: nsh-extra and nsh-gpu are published, and an exact
+# version there conflicts with the newer wasm-bindgen an app's lock may already hold.
+wasm-bindgen = "0.2.129"
 js-sys = "0.3.106"
 web-sys = "0.3.106"
 windows-sys = "0.61"

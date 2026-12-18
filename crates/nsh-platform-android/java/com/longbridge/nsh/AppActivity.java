@@ -65,7 +65,7 @@ public final class AppActivity extends Activity {
         handleIntent(intent, state == null);
         if (rustApp()) view.runRustApp("nsh");
         // A newer signed package of the app's code it downloaded runs instead.
-        else view.loadAssetBundle("nsh", true);
+        else view.loadAssetBundle("nsh");
     }
 
     /** A Rust app (`nsh package --rust` sets the manifest's `com.longbridge.nsh.RUST`). */

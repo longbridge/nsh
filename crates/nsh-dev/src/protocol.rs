@@ -293,6 +293,17 @@ pub struct TestEnvironment {
     /// and iOS and Android their devices whatever this says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idiom: Option<TestIdiom>,
+    /// The content size in points (`[width, height]`) that the test gave
+    /// `open()` when both `width` and `height` were set: on a desktop host,
+    /// the app's first `WindowKind::Normal` window opens at this size
+    /// instead of its `defaultSize` (unless it restores kept bounds),
+    /// matching headless runs. `None` when either side was omitted.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "float::option_f32x2"
+    )]
+    pub viewport: Option<[f32; 2]>,
 }
 
 /// The idiom a test starts its app in ([`TestEnvironment::idiom`]).
@@ -779,6 +790,18 @@ pub enum TestStep {
     Hover {
         /// The view.
         selector: String,
+    },
+    /// Turns a mouse wheel over the view by `x`, `y` points, with DOM's
+    /// signs (`app.wheel`).
+    Wheel {
+        /// The view.
+        selector: String,
+        /// Horizontal delta in points (`deltaX`).
+        #[serde(deserialize_with = "float::f32")]
+        x: f32,
+        /// Vertical delta in points (`deltaY`).
+        #[serde(deserialize_with = "float::f32")]
+        y: f32,
     },
     /// The mouse's secondary button over the view (`app.rightClick`).
     RightClick {
@@ -1373,6 +1396,12 @@ mod float {
         Option::<Float>::deserialize(d).map(|f| f.map(|f| f.0))
     }
 
+    pub(super) fn option_f32x2<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<[f32; 2]>, D::Error> {
+        Option::<[Float; 2]>::deserialize(d).map(|f| f.map(|f| f.map(|f| f.0 as f32)))
+    }
+
     pub(super) fn option_f32x4<'de, D: Deserializer<'de>>(
         d: D,
     ) -> Result<Option<[f32; 4]>, D::Error> {
@@ -1792,12 +1821,18 @@ mod tests {
                 environment: TestEnvironment {
                     safe_area: Some([47.5, 0.0, 34.25, 0.1]),
                     clock: Some(1_761_475_200_000.5),
+                    viewport: Some([1440.5, 900.25]),
                     ..TestEnvironment::default()
                 },
             },
             step(TestStep::Scroll {
                 selector: "id:list".into(),
                 distance: -120.5,
+            }),
+            step(TestStep::Wheel {
+                selector: "id:canvas".into(),
+                x: -12.5,
+                y: 48.25,
             }),
             step(TestStep::PressButton {
                 selector: "id:tab".into(),
@@ -1874,6 +1909,24 @@ mod tests {
             serde_json::from_str::<ServerMessage>(&encoded).unwrap(),
             middle
         );
+        // Wheel deltas encode as plain numbers.
+        let wheel = ServerMessage::Step {
+            id: 3,
+            step: TestStep::Wheel {
+                selector: "id:canvas".into(),
+                x: -12.5,
+                y: 48.25,
+            },
+        };
+        let encoded = serde_json::to_string(&wheel).unwrap();
+        assert_eq!(
+            encoded,
+            r#"{"type":"step","id":3,"step":{"step":"wheel","selector":"id:canvas","x":-12.5,"y":48.25}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<ServerMessage>(&encoded).unwrap(),
+            wheel
+        );
     }
 
     /// A serde_json with `arbitrary_precision` (a host's, when feature
@@ -1905,6 +1958,39 @@ mod tests {
         let odd =
             r#"{"type":"step","id":1,"step":{"step":"set_viewport","width":{"w":1},"height":2}}"#;
         assert!(serde_json::from_str::<ServerMessage>(odd).is_err());
+    }
+
+    #[test]
+    fn test_environment_viewport_is_optional_and_additive() {
+        let default_msg = ServerMessage::TestSetup {
+            storage: vec![],
+            trace: false,
+            environment: TestEnvironment::default(),
+        };
+        let encoded = serde_json::to_string(&default_msg).unwrap();
+        assert!(!encoded.contains("viewport"), "{encoded}");
+
+        // An older server omitting `viewport` decodes with `viewport: None`.
+        let legacy = r#"{"type":"test_setup","storage":[],"environment":{}}"#;
+        assert_eq!(
+            serde_json::from_str::<ServerMessage>(legacy).unwrap(),
+            default_msg
+        );
+
+        let sized = ServerMessage::TestSetup {
+            storage: vec![],
+            trace: false,
+            environment: TestEnvironment {
+                viewport: Some([900.0, 600.0]),
+                ..TestEnvironment::default()
+            },
+        };
+        let encoded = serde_json::to_string(&sized).unwrap();
+        assert!(encoded.contains(r#""viewport":[900.0,600.0]"#), "{encoded}");
+        assert_eq!(
+            serde_json::from_str::<ServerMessage>(&encoded).unwrap(),
+            sized
+        );
     }
 }
 

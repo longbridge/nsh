@@ -659,6 +659,7 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
             view: view.downgrade(),
             component: RefCell::new(None),
             window: Cell::new(None),
+            focus_watch: Cell::new(None),
             parent: Cell::new(None),
             placement: Placement::default(),
             composes: Cell::new(false),
@@ -754,6 +755,8 @@ pub(crate) fn component(surface: &Rc<Surface>, view: &NshView, name: &Arc<str>) 
         // to another window, [`ComponentItem::placed_in`]).
         let parent = crate::app_window::hwnd_showing(surface, view);
         item.window.set(Some(hwnd));
+        item.focus_watch
+            .set(crate::keyboard::FocusWatch::new(surface, view, hwnd));
         if adopt(parent, hwnd) {
             item.parent.set(Some(parent));
         }
@@ -967,6 +970,7 @@ struct ComponentItem {
     component: RefCell<Option<Box<dyn NativeComponent>>>,
     /// The component's own window.
     window: Cell<Option<HWND>>,
+    focus_watch: Cell<Option<crate::keyboard::FocusWatch>>,
     /// The window it is a child of: the one its view shows in.
     parent: Cell<Option<HWND>>,
     placement: Placement,
@@ -1095,6 +1099,7 @@ impl ComponentItem {
         self.composed.borrow_mut().take();
         self.last_visual_origin.borrow_mut().take();
         self.fallback_owners.borrow_mut().clear();
+        drop(self.focus_watch.take());
         if let Some(hwnd) = self.window.take() {
             // SAFETY: plain calls on a window the component made; it
             // destroys it when it drops.
@@ -2043,6 +2048,7 @@ mod tests {
             view: NshView::new(1, nsh_core::ViewKind::Native).downgrade(),
             component: RefCell::new(component),
             window: Cell::new(None),
+            focus_watch: Cell::new(None),
             parent: Cell::new(None),
             placement: Placement::default(),
             composes: Cell::new(false),
@@ -2327,6 +2333,7 @@ mod tests {
                 draws: draws.clone(),
             }))),
             window: Cell::new(None),
+            focus_watch: Cell::new(None),
             parent: Cell::new(None),
             placement: Placement::default(),
             composes: Cell::new(true),
