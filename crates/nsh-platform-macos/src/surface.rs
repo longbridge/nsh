@@ -51,8 +51,8 @@ use crossbeam_channel::{Receiver, Sender};
 use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, GlobalQueueIdentifier};
 use nsh_core::{EventKind, EventPayload, MountBatch, MountItem, NodeId, Points, ROOT_ID, Size};
 use nsh_engine::{
-    Chunk, Engine, EngineConfig, EngineControl, Environment, MainThreadTask, MountSink,
-    perf::PerfMonitor,
+    Chunk, Engine, EngineConfig, EngineControl, EngineThreadLost, Environment, MainThreadTask,
+    MountSink, perf::PerfMonitor,
 };
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, sel,
@@ -668,6 +668,14 @@ impl Surface {
         };
         // Remote images download with NSURLSession.
         crate::image::install_transport();
+        // A standalone app's engine panic has to end the process on the main
+        // thread. Quit and Dock reopen both used to run on `nsh-engine`, so a
+        // dead thread left a Dock icon that could not open a window.
+        if self.standalone.get() {
+            config.context = config.context.clone().with(EngineThreadLost::new(|| {
+                crate::app::engine_thread_lost();
+            }));
+        }
         match Engine::start_with(config, CoreTextEngine::default, sink, setup) {
             Ok(engine) => {
                 // The app's downloaded images go through its disk cache.
@@ -729,6 +737,15 @@ impl Surface {
         if let Some(control) = &*self.control.borrow() {
             f(control);
         }
+    }
+
+    /// The engine thread is still reading input. False when it panicked or
+    /// has already returned: do not deliver quit or reopen onto it.
+    pub(crate) fn engine_running(&self) -> bool {
+        self.engine
+            .borrow()
+            .as_ref()
+            .is_some_and(|engine| engine.running())
     }
 
     /// A handle to the engine's events that stays usable after this surface

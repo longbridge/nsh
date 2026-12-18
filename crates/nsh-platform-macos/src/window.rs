@@ -2579,6 +2579,18 @@ fn main_close_press(surface: &Surface, reason: CloseReason) -> bool {
     if held.pending_close.get().is_some() {
         return false;
     }
+    // The engine thread is gone, so it cannot emit Quit or answer a confirm.
+    // Close on the main thread anyway: a last window must end the process
+    // here, including when close would only have hidden a live engine.
+    if !surface.engine_running() {
+        let key = surface.key();
+        held.pending_close.set(Some((held.serial.get(), true)));
+        DispatchQueue::main().exec_async(move || {
+            let _ = crate::app::close_main_window(key);
+            crate::app::engine_thread_lost();
+        });
+        return false;
+    }
     if crate::app::ask_main_window_quit(surface.key(), held.close_on_press.get()) {
         return false;
     }
