@@ -1430,7 +1430,7 @@ struct CellFlags {
 /// A number no other cell view of this thread's tables had: its render's
 /// key, unique among its table's renders.
 fn next_cell_key() -> u64 {
-    thread_local! {
+    nsh_core::pooled_thread_local! {
         static NEXT: Cell<u64> = const { Cell::new(0) };
     }
     NEXT.with(|n| {

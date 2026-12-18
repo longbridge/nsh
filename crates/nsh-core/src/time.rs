@@ -58,7 +58,7 @@ pub fn current() -> Clock {
 /// the display's frames moves by each frame ([`Clock::with_frames`]).
 pub const FRAME: Duration = Duration::from_nanos(16_666_667);
 
-thread_local! {
+crate::pooled_thread_local! {
     /// The clock of the engine on this thread.
     static CURRENT: RefCell<Option<Clock>> = const { RefCell::new(None) };
 }

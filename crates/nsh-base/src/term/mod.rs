@@ -969,7 +969,7 @@ fn segments(line: &TerminalLine, cell: f32, mut advance: impl FnMut(&str) -> f32
     out.into_iter().map(|(_, _, segment)| segment).collect()
 }
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     /// Graphemes' advances by font, as the platform's text engine measures
     /// them.
     static ADVANCES: RefCell<HashMap<(String, String), f32>> = RefCell::new(HashMap::new());

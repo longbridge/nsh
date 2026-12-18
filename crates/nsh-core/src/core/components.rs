@@ -54,7 +54,7 @@ struct ByName {
     caller: crate::element::Owner,
 }
 
-thread_local! {
+crate::pooled_thread_local! {
     /// What asks the platform for the part that registers a component
     /// made by name ([`set_part_requester`]).
     static PART_REQUESTER: std::cell::Cell<Option<fn(&str)>> = const { std::cell::Cell::new(None) };

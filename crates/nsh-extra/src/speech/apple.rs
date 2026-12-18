@@ -41,7 +41,7 @@ const USAGE_KEYS: [&str; 2] = [
 /// `SFSpeechRecognizerAuthorizationStatusAuthorized`.
 const AUTHORIZED: isize = 3;
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     /// The session running, on the main thread.
     static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
     /// The id the next session takes, on the main thread.

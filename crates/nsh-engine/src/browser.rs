@@ -163,7 +163,7 @@ pub trait Host {
     fn stop(&self, reason: String);
 }
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     static NEXT: RefCell<Option<Rc<dyn Host>>> = RefCell::new(None);
 }
 
