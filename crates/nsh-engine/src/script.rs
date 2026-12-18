@@ -448,8 +448,8 @@ mod imp {
             self.host.animations_finished(finished);
         }
 
-        pub(crate) fn take_ops(&self, out: &mut Vec<Op>) {
-            self.host.take_ops(out);
+        pub(crate) fn take_ops(&self, out: &mut Vec<Op>, runs: &mut Vec<std::ops::Range<usize>>) {
+            self.host.take_ops_and_runs(out, runs);
             if self.exit_requested.replace(false) {
                 out.push(Op::Command {
                     id: nsh_core::ROOT_ID,
@@ -655,7 +655,7 @@ mod stub {
             match *self {}
         }
 
-        pub(crate) fn take_ops(&self, _: &mut Vec<Op>) {
+        pub(crate) fn take_ops(&self, _: &mut Vec<Op>, _: &mut Vec<std::ops::Range<usize>>) {
             match *self {}
         }
 

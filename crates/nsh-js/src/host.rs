@@ -44,6 +44,9 @@ type ExitHandler = Rc<dyn Fn(i32)>;
 #[derive(Default)]
 pub(crate) struct Shared {
     pub(crate) ops: RefCell<Vec<Op>>,
+    /// Where in `ops` each run of one component's props begins and ends:
+    /// the ops one element update wrote together, as only the writer knows.
+    pub(crate) prop_runs: RefCell<nsh_core::PropRuns>,
     /// Native nodes collected since the last [`Host::take_ops`] (their
     /// finalizers queue here: the op queue may be borrowed meanwhile).
     pub(crate) releases: RefCell<Vec<NodeId>>,
@@ -835,6 +838,20 @@ impl Host {
 
     /// Moves the ops committed by JS since the last call into `out`.
     pub fn take_ops(&self, out: &mut Vec<Op>) {
+        self.shared.prop_runs.borrow_mut().forget();
+        self.move_ops(out);
+    }
+
+    /// As [`Host::take_ops`], and appends to `runs` where in `out` each run
+    /// of one component's props that the ops hold begins and ends: what one
+    /// element update wrote ([`nsh_core::Core::apply_run`] applies it in one
+    /// batch).
+    pub fn take_ops_and_runs(&self, out: &mut Vec<Op>, runs: &mut Vec<std::ops::Range<usize>>) {
+        self.shared.prop_runs.borrow_mut().take(out.len(), runs);
+        self.move_ops(out);
+    }
+
+    fn move_ops(&self, out: &mut Vec<Op>) {
         let mut ops = self.shared.ops.borrow_mut();
         if out.is_empty() {
             std::mem::swap(out, &mut ops);
@@ -2901,6 +2918,89 @@ const report = (v) => text(String(v));
         assert_eq!(Rc::strong_count(&captured), 1);
         assert!(host.shared.system_exit_handler.borrow().is_none());
         host.stop("idempotent stop".into());
+    }
+
+    /// Two props of one component, which a getter reads.
+    #[derive(Default)]
+    struct Duo;
+
+    #[derive(Clone, PartialEq, nsh_core::prelude::Props)]
+    struct DuoProps {
+        #[prop(default)]
+        a: nsh_core::element::Prop<u32>,
+        #[prop(default)]
+        b: nsh_core::element::Prop<u32>,
+    }
+
+    impl nsh_core::prelude::Component for Duo {
+        type Props = DuoProps;
+        type Event = nsh_core::prelude::NoEvent;
+
+        fn view(
+            props: DuoProps,
+            _: nsh_core::prelude::Scope<nsh_core::prelude::NoEvent>,
+        ) -> impl nsh_core::prelude::IntoElement {
+            nsh_core::prelude::text(move || format!("{} {}", props.a.get(), props.b.get()))
+        }
+    }
+
+    /// A host callback that takes the ops while a component's props are being
+    /// written (a getter of the first prop calls `process.exit`, whose
+    /// handler takes them) leaves no run that ends before it starts: the
+    /// run is the ops queued after the take.
+    #[test]
+    fn a_take_in_the_middle_of_a_props_run_leaves_the_ops_after_it_as_the_run() {
+        let mut registry = nsh_core::element::Registry::ui_set("test/duo");
+        registry.register::<Duo>();
+        let host = Rc::new(
+            Host::with_options(HostOptions {
+                ui_sets: vec![registry],
+                ..HostOptions::default()
+            })
+            .unwrap(),
+        );
+        let mut declared = nsh_core::access::Capabilities::default();
+        declared.process.exit = true;
+        host.set_system_access(
+            nsh_core::access::Access {
+                declared,
+                granted: None,
+            },
+            None,
+        );
+        let taken = Rc::new(RefCell::new((Vec::new(), Vec::new())));
+        let (watching, into) = (Rc::downgrade(&host), taken.clone());
+        host.set_exit_handler(Rc::new(move |_| {
+            let (ops, runs) = &mut *into.borrow_mut();
+            watching.upgrade().unwrap().take_ops_and_runs(ops, runs);
+        }));
+        host.eval_source(
+            r#"
+            import { mount } from "nsh";
+            import { exit } from "process";
+            import { Duo } from "test/duo";
+            mount(() => Duo({ get a() { exit(0); return 1; }, get b() { return 2; } }));
+        "#,
+        )
+        .unwrap();
+        assert!(
+            !taken.borrow().0.is_empty(),
+            "the handler took the ops queued so far"
+        );
+        let (mut ops, mut runs) = (Vec::new(), Vec::new());
+        host.take_ops_and_runs(&mut ops, &mut runs);
+        assert_eq!(
+            runs.iter().map(|r| (r.start, r.end)).collect::<Vec<_>>(),
+            [(0, 2)],
+            "the two props queued after the take: {ops:?}"
+        );
+        assert!(ops[..2].iter().all(|op| matches!(
+            op,
+            Op::SetProp {
+                prop: nsh_core::Prop::RustProp(..),
+                ..
+            }
+        )));
     }
 
     #[test]

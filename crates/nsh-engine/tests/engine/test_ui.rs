@@ -22,6 +22,7 @@ pub(crate) fn registry() -> Registry {
         .register::<Field>()
         .register::<Group>()
         .register::<ListView>()
+        .register::<Pair>()
         .register::<Pick>()
         .register::<Stepper>()
         .register::<TextField>()
@@ -452,6 +453,56 @@ pub(crate) fn TextField(props: TextFieldProps, cx: Scope<TextFieldEvent>) -> imp
                     .child(text("×"))
             },
         ))
+}
+
+// --- Pair: an effect reading two props -------------------------------------
+
+/// Two numbers of the app's.
+#[derive(Debug, Clone, PartialEq, Props)]
+pub(crate) struct PairProps {
+    /// The first number.
+    #[prop(default)]
+    pub(crate) a: Prop<u32>,
+    /// The second number.
+    #[prop(default)]
+    pub(crate) b: Prop<u32>,
+}
+
+/// The events of a [`Pair`].
+#[derive(Debug, Clone, PartialEq, Event)]
+pub(crate) enum PairEvent {
+    /// The effect ran with both numbers (their values).
+    #[args(a, b)]
+    Seen(u32, u32),
+}
+
+/// What JS calls on a pair.
+pub(crate) struct PairApi {
+    seen: Signal<String>,
+}
+
+#[methods]
+impl PairApi {
+    /// What the effect has seen so far: `(a,b)` of each of its runs.
+    pub(crate) fn seen(&self) -> String {
+        self.seen.get_untracked()
+    }
+}
+
+/// Shows what an effect reading `a` and `b` saw (`pair (a,b)(a,b)…`), one
+/// `(a,b)` per run.
+#[component(methods = PairApi)]
+pub(crate) fn Pair(props: PairProps, cx: Scope<PairEvent>) -> impl IntoElement {
+    let seen = signal(String::new());
+    effect(move || {
+        let (a, b) = (props.a.get(), props.b.get());
+        untracked(|| {
+            seen.update(|s| s.push_str(&format!("({a},{b})")));
+            cx.emit(PairEvent::Seen(a, b));
+        });
+    });
+    cx.methods(PairApi { seen });
+    text(move || format!("pair {}", seen.get()))
 }
 
 // --- Pick: a value of its own until the app answers ------------------------

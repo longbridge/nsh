@@ -60,6 +60,12 @@ impl Host for Runtime {
     }
     fn take_ops(&self, out: &mut Vec<Op>) {
         self.dom.flush_releases();
+        self.bindings.prop_runs.borrow_mut().forget();
+        out.append(&mut self.bindings.ops.borrow_mut());
+    }
+    fn take_ops_and_runs(&self, out: &mut Vec<Op>, runs: &mut Vec<std::ops::Range<usize>>) {
+        self.dom.flush_releases();
+        self.bindings.prop_runs.borrow_mut().take(out.len(), runs);
         out.append(&mut self.bindings.ops.borrow_mut());
     }
     fn dispatch_event(&self, id: NodeId, event: EventKind, payload: &EventPayload) {

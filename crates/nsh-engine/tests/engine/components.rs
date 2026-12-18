@@ -474,6 +474,146 @@ function App() {
 mount(App);
 "#;
 
+const PAIR_UPDATE: &str = r#"import { mount, signal, Text, View } from "nsh";
+import { Pair, type PairRef } from "test/ui";
+
+const n = signal(0);
+const shown = signal("waiting");
+let pair!: PairRef;
+setTimeout(async () => {
+  n.set(1);
+  // A call of the pair's methods comes after the props of the update: it
+  // sees what their effect wrote.
+  shown.set(`method ${await pair.seen()}`);
+}, 0);
+
+mount(() => (
+  <View>
+    <Pair ref={pair} a={n()} b={n()} />
+    <Text>{shown()}</Text>
+  </View>
+));
+"#;
+
+/// The props one element update changes from JS are set together, so an
+/// effect reading two of them runs once for the update and never sees one
+/// new and one old; a call of the component's methods after them still
+/// sees what the effect wrote.
+#[test]
+fn a_components_props_from_one_update_apply_in_one_batch() {
+    let (_engine, rx) = start(PAIR_UPDATE);
+    let batches = until(&rx, |b| shows(b, "method"));
+    let texts: Vec<String> = batches
+        .iter()
+        .flat_map(|b| &b.items)
+        .filter_map(|i| match i {
+            MountItem::Text { text, .. } => Some(text.text.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts.contains(&"pair (0,0)(1,1)".to_owned()),
+        "the effect ran once for the update: {texts:?}"
+    );
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t.contains("(1,0)") || t.contains("(0,1)")),
+        "the effect saw a mix of old and new: {texts:?}"
+    );
+    assert!(
+        texts.contains(&"method (0,0)(1,1)".to_owned()),
+        "the method came after the effect: {texts:?}"
+    );
+}
+
+const PAIR_TWO_WRITES: &str = r#"import { mount, signal, Text, View } from "nsh";
+import { Pair, type PairRef } from "test/ui";
+
+const n = signal(0);
+const shown = signal("waiting");
+let pair!: PairRef;
+setTimeout(async () => {
+  await Promise.resolve();
+  n.set(1);
+  n.set(2);
+  shown.set(`method ${await pair.seen()}`);
+}, 0);
+
+mount(() => (
+  <View>
+    <Pair ref={pair} a={n()} b={0} />
+    <Text>{shown()}</Text>
+  </View>
+));
+"#;
+
+/// Two writes of one prop, one after the other, each reach the component:
+/// the props set together are different ones.
+#[test]
+fn two_writes_of_one_prop_each_reach_the_component() {
+    let (_engine, rx) = start(PAIR_TWO_WRITES);
+    let batches = until(&rx, |b| shows(b, "method"));
+    let texts: Vec<String> = batches
+        .iter()
+        .flat_map(|b| &b.items)
+        .filter_map(|i| match i {
+            MountItem::Text { text, .. } => Some(text.text.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts.contains(&"method (0,0)(1,0)(2,0)".to_owned()),
+        "the effect saw 1 and then 2: {texts:?}"
+    );
+}
+
+const PAIR_TWO_UPDATES: &str = r#"import { batch, mount, signal, Text, View } from "nsh";
+import { Pair, type PairRef } from "test/ui";
+
+const n = signal(0);
+const m = signal(0);
+const shown = signal("waiting");
+let pair!: PairRef;
+setTimeout(async () => {
+  await Promise.resolve();
+  m.set(1);
+  batch(() => {
+    n.set(2);
+    m.set(2);
+  });
+  shown.set(`method ${await pair.seen()}`);
+}, 0);
+
+mount(() => (
+  <View>
+    <Pair ref={pair} a={n()} b={m()} />
+    <Text>{shown()}</Text>
+  </View>
+));
+"#;
+
+/// The props of two element updates are two batches, though the second
+/// update starts with a prop the first did not set: the component never
+/// sees the new `a` with the `b` of the update before.
+#[test]
+fn the_props_of_two_updates_are_never_one_batch() {
+    let (_engine, rx) = start(PAIR_TWO_UPDATES);
+    let batches = until(&rx, |b| shows(b, "method"));
+    let texts: Vec<String> = batches
+        .iter()
+        .flat_map(|b| &b.items)
+        .filter_map(|i| match i {
+            MountItem::Text { text, .. } => Some(text.text.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts.contains(&"method (0,0)(0,1)(2,2)".to_owned()),
+        "the effect saw the second update whole: {texts:?}"
+    );
+}
+
 /// A Rust component's event handler runs in one handler batch, as a
 /// view's listener does: the effect that reads both signals it writes
 /// runs once after it, not once per write (#6525).

@@ -466,6 +466,20 @@ impl Dom {
         });
     }
 
+    /// An element update starts: the ops it queues until [`Dom::end_prop_run`]
+    /// are the props it wrote, which [`nsh_core::Core::apply_run`] applies as
+    /// one.
+    pub(crate) fn begin_prop_run(&self) {
+        let queued = self.shared.ops.borrow().len();
+        self.shared.prop_runs.borrow_mut().begin(queued);
+    }
+
+    /// The innermost element update ends.
+    pub(crate) fn end_prop_run(&self) {
+        let queued = self.shared.ops.borrow().len();
+        self.shared.prop_runs.borrow_mut().end(queued);
+    }
+
     /// Queues `op`; `Err` (with a thrown error) over the VM's limit.
     fn push(&self, cx: *mut JsContext, op: Op) -> Result<(), JsValue> {
         let mut ops = self.shared.ops.borrow_mut();
@@ -1069,6 +1083,16 @@ pub(crate) fn root_value(cx: *mut JsContext) -> JsValue {
 /// Queues `op` (for the components' glue).
 pub(crate) fn push_op(cx: *mut JsContext, op: Op) -> Result<(), JsValue> {
     dom(cx).push(cx, op)
+}
+
+/// An element update starts ([`end_prop_run`] ends it).
+pub(crate) fn begin_prop_run(cx: *mut JsContext) {
+    dom(cx).begin_prop_run();
+}
+
+/// The innermost element update ends: its ops are one run of props.
+pub(crate) fn end_prop_run(cx: *mut JsContext) {
+    dom(cx).end_prop_run();
 }
 
 /// A new host element (owned).
