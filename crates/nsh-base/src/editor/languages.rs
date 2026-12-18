@@ -56,6 +56,7 @@ impl EditorLanguage {
                 extensions: &[],
                 file_names: &[],
                 line_comment: None,
+                alternate_comments: &[],
                 block_comment: None,
                 brackets: &[('(', ')'), ('[', ']'), ('{', '}')],
                 auto_close: &[('(', ')'), ('[', ']'), ('{', '}'), ('"', '"'), ('\'', '\'')],
@@ -98,6 +99,26 @@ impl EditorLanguage {
     /// comment adds, and what indentation reads past.
     pub const fn line_comment(mut self, marker: &'static str) -> Self {
         self.config.line_comment = Some(marker);
+        self.config.alternate_comments = &[];
+        self
+    }
+
+    /// Line comment markers, e.g. `&["#", "//"]`. Toggling adds the first
+    /// nonempty marker and removes the longest match on each line.
+    /// Indentation recognizes all markers. Empty markers are ignored
+    /// and an empty list disables line comments.
+    pub const fn line_comments(mut self, markers: &'static [&'static str]) -> Self {
+        let mut rest = markers;
+        while let Some((&marker, tail)) = rest.split_first() {
+            if !marker.is_empty() {
+                self.config.line_comment = Some(marker);
+                self.config.alternate_comments = tail;
+                return self;
+            }
+            rest = tail;
+        }
+        self.config.line_comment = None;
+        self.config.alternate_comments = &[];
         self
     }
 

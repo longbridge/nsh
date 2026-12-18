@@ -24,11 +24,11 @@ use nsh_core::{
 use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
 
-/// A language of notes: `%%` comments, files `*.nts`.
+/// A language of notes: `%%` and `//` comments, files `*.nts`.
 static NOTES: EditorLanguage = EditorLanguage::new("Notes")
     .aliases(&["notes"])
     .extensions(&["nts"])
-    .line_comment("%%")
+    .line_comments(&["%%", "//"])
     .tab_size(2);
 
 /// The notes' highlighter: every `note` is a comment (italic), every
@@ -205,6 +205,19 @@ fn see_comment(app: &mut Headless, word: &str) {
         },
     )
     .unwrap();
+}
+
+#[test]
+fn toggle_comment_removes_each_lines_marker_and_inserts_the_first() {
+    let mut app = start(props("notes", "%% one\n\n  //two"));
+    app.type_text("id:editor", "").unwrap();
+    app.press_key("mod+a").unwrap();
+    app.press_key("mod+/").unwrap();
+    app.wait_for(&format!("text:Value {:?}", "one\n\n  two"))
+        .unwrap();
+    app.press_key("mod+/").unwrap();
+    app.wait_for(&format!("text:Value {:?}", "%% one\n\n%%   two"))
+        .unwrap();
 }
 
 #[test]

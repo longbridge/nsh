@@ -1225,14 +1225,11 @@ impl Editing<'_> {
             .iter()
             .filter(|(_, text)| !text.trim_start_matches(is_blank).is_empty())
             .collect();
-        let commented = !filled.is_empty()
-            && filled
-                .iter()
-                .all(|(_, text)| text.trim_start_matches(is_blank).starts_with(token));
-        if commented {
+        let marker = |text: &str| self.language.line_marker(text.trim_start_matches(is_blank));
+        if !filled.is_empty() && filled.iter().all(|(_, text)| marker(text).is_some()) {
             for (start, text) in filled {
                 let at = leading_whitespace(text).len();
-                let mut len = token.len();
+                let mut len = marker(text).expect("all lines are commented").len();
                 if text[at + len..].starts_with(' ') {
                     len += 1;
                 }
@@ -1865,6 +1862,22 @@ mod tests {
     }
 
     #[test]
+    fn toggle_comment_with_mixed_markers() {
+        static CONFIG: LanguageConfig = LanguageConfig {
+            line_comment: Some("#"),
+            alternate_comments: &["//"],
+            ..language::PLAIN_TEXT
+        };
+        let mut t = Test::with(&CONFIG, "«  # a\n\n    //b»");
+        t.run(Command::ToggleComment);
+        assert_eq!(t.buffer.text(), "  a\n\n    b");
+        t.run(Command::ToggleComment);
+        assert_eq!(t.buffer.text(), "  # a\n\n  #   b");
+        assert!(CONFIG.indents_after("{ // note"));
+        assert!(CONFIG.indents_after("{ # note"));
+    }
+
+    #[test]
     fn move_lines() {
         let mut t = Test::plain("aˇ\nb\nc");
         t.run(Command::MoveLinesDown);
@@ -2371,6 +2384,7 @@ mod tests {
             extensions: &[],
             file_names: &[],
             line_comment: None,
+            alternate_comments: &[],
             block_comment: None,
             brackets: &[('（', '）')],
             auto_close: &[],
