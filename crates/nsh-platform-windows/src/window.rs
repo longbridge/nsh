@@ -1146,18 +1146,26 @@ pub(crate) fn set_dark_title_bar(hwnd: HWND, dark: bool) -> bool {
         .is_ok();
         let changed = set && (!known || (current != 0) != dark);
         if changed && known && IsWindowVisible(hwnd).as_bool() {
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                0,
-                0,
-                0,
-                0,
-                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-            );
+            frame_changed(hwnd);
         }
         changed
     }
+}
+
+/// Has DWM redraw the frame of `hwnd` (`SWP_FRAMECHANGED`).
+pub(crate) fn frame_changed(hwnd: HWND) {
+    // SAFETY: a plain call on a live window.
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    };
 }
 
 /// Runs the message loop until the last top-level window closes.
