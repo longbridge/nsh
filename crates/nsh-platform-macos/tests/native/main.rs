@@ -37,6 +37,8 @@ mod disabled_region_tab;
 #[cfg(target_os = "macos")]
 mod download_redirect;
 #[cfg(target_os = "macos")]
+mod editor_selection_copy;
+#[cfg(target_os = "macos")]
 mod embedded_scroll;
 #[cfg(target_os = "macos")]
 mod fading_scroll;
@@ -121,6 +123,8 @@ mod nested_run_loop;
 #[cfg(target_os = "macos")]
 mod overlay_above_dock;
 #[cfg(target_os = "macos")]
+mod overlay_menu_bar;
+#[cfg(target_os = "macos")]
 mod pan_input;
 #[cfg(target_os = "macos")]
 mod popover_input;
@@ -198,6 +202,8 @@ mod web_file_input;
 mod web_load_wait;
 #[cfg(target_os = "macos")]
 mod window_alert;
+#[cfg(target_os = "macos")]
+mod window_backdrop;
 #[cfg(target_os = "macos")]
 mod window_blur;
 #[cfg(target_os = "macos")]
@@ -380,6 +386,8 @@ fn main() {
                 popup_key_appearance::run();
             } else if std::env::var_os("NSH_OVERLAY_ABOVE_DOCK_CHECK_ONLY").is_some() {
                 overlay_above_dock::run();
+            } else if std::env::var_os("NSH_OVERLAY_MENU_BAR_CHECK_ONLY").is_some() {
+                overlay_menu_bar::run();
             } else if std::env::var_os("NSH_ZOOM_CHECK_ONLY").is_some()
                 || std::env::var_os("NSH_ZOOM_PINCH_CHECK_ONLY").is_some()
             {
@@ -388,6 +396,8 @@ fn main() {
                 ime::run();
             } else if std::env::var_os("NSH_MENU_COPY_CHECK_ONLY").is_some() {
                 menu_copy::run();
+            } else if std::env::var_os("NSH_EDITOR_SELECTION_COPY_CHECK_ONLY").is_some() {
+                editor_selection_copy::run();
             } else if std::env::var_os("NSH_IME_KEYMAP_CHECK_ONLY").is_some() {
                 keymap_ime::run();
             } else if std::env::var_os("NSH_KEYBOARD_CHECK_ONLY").is_some() {
@@ -476,6 +486,8 @@ fn main() {
                 unbound_animation::run();
             } else if std::env::var_os("NSH_TOOLTIP_HOVER_CHECK_ONLY").is_some() {
                 tooltip_hover::run();
+            } else if std::env::var_os("NSH_WINDOW_BACKDROP_CHECK_ONLY").is_some() {
+                window_backdrop::run();
             } else {
                 quit_requests::run();
                 app_appearance::run();
@@ -505,12 +517,14 @@ fn main() {
                 menu_lifetime::run();
                 popup_menu_dispatch::run();
                 menu_copy::run();
+                editor_selection_copy::run();
                 file_panels::run();
                 web_file_input::run();
                 tray_owner::run();
                 tray_access::run();
                 tray_menu_update::run();
                 window_blur::run();
+                window_backdrop::run();
                 window_frames::run();
                 window_layout::run();
                 window_mode_layout::run();
@@ -551,6 +565,7 @@ fn main() {
                 popover_input::run();
                 popup_key_appearance::run();
                 overlay_above_dock::run();
+                overlay_menu_bar::run();
                 zoom::run();
                 deleted_scroll::run();
                 #[cfg(feature = "dev")]

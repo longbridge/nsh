@@ -10,7 +10,8 @@
 //! - `trying.nshpkg`: `next.nshpkg` once a launch starts it, until it
 //!   proves healthy (it then becomes `current.nshpkg`) or fails (it is
 //!   deleted). Still there at a launch, the run before never proved
-//!   healthy (the process crashed): it is deleted and the app goes back.
+//!   healthy (the process crashed, or its engine or main thread hung
+//!   until it was ended): it is deleted and the app goes back.
 //!   A download during the trial writes `next.nshpkg` without touching it;
 //! - `current.nshpkg`: the package that last proved healthy;
 //! - `trust/`: the trust store's state (accepted builds, revocations);
@@ -287,8 +288,8 @@ fn choose(dir: &Path, shipped: &Shipped, host: &HostProfile) -> Option<Chosen> {
     let packages = dir.join(PACKAGES);
     if trying.exists() {
         log::warn!(
-            "updates: the package started last never ran {}s without a fatal error; it is \
-             deleted and the app goes back",
+            "updates: the package started last never ran {}s without a fatal error, its \
+             main thread answering; it is deleted and the app goes back",
             crate::TRIAL_PERIOD.as_secs()
         );
         remove(&trying);
@@ -870,8 +871,8 @@ fn choose_extension(
     let (next, trying, current) = (dir.join(NEXT), dir.join(TRYING), dir.join(CURRENT));
     if trying.exists() {
         log::warn!(
-            "extensions: {id}'s build started last never ran {}s without a fatal error; it \
-             is deleted and the extension goes back",
+            "extensions: {id}'s build started last never ran {}s without a fatal error, its \
+             main thread answering; it is deleted and the extension goes back",
             crate::TRIAL_PERIOD.as_secs()
         );
         remove(&trying);

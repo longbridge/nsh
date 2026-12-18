@@ -2553,6 +2553,12 @@ pub struct Core<M: TextEngine> {
     /// The launch defaults were given to the first window that opened this
     /// run: a later window after every window closed is not the first.
     launch_defaults_applied: bool,
+    /// Content size override for the first `WindowKind::Normal` app window
+    /// opened this run ([`Core::__set_first_window_size`]): set by
+    /// `nsh test --target` when `open(entry, { width, height })` gave both
+    /// sides, overriding `<Window defaultSize>` and `nsh.json`'s
+    /// `window.defaultSize` unless the window restores kept bounds.
+    first_window_size: Option<Size<Points>>,
     /// The main window's placement is kept (nsh.json `window.restoreBounds`,
     /// [`Core::set_main_window`]).
     keep_main_placement: bool,
