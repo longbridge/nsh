@@ -441,6 +441,18 @@ impl Inner {
         self.state.borrow().surface.as_ref()?.with_mounter(f)
     }
 
+    /// Whether `nsh test` drives the apps this view runs.
+    #[cfg(feature = "dev")]
+    pub(crate) fn tested(&self) -> bool {
+        self.state.borrow().test_model.is_some()
+    }
+
+    /// The channel with the apps this view runs ([`AppView::host`]).
+    #[cfg(feature = "dev")]
+    pub(crate) fn host(&self) -> nsh_engine::HostChannel {
+        self.state.borrow().options.host.clone()
+    }
+
     #[cfg(feature = "dev")]
     pub(crate) fn dev(&self) -> std::cell::Ref<'_, Option<crate::dev::DevSession>> {
         std::cell::Ref::map(self.state.borrow(), |s| &s.dev)

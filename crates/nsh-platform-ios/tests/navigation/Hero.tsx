@@ -3,17 +3,21 @@
 // what the test finds in its pictures: the photo is magenta, the badge cyan,
 // the card (`sharedBounds`) yellow on the list and magenta on its page, and
 // an orange band on the hero page shows where that page is.
-import { mount, Scroll, type ScrollRef, signal, Text, View } from "nsh";
+import { host, mount, Scroll, type ScrollRef, signal, Text, View } from "nsh";
 import { createNavStack, NavPage, NavStack } from "nsh/base";
 
-type Route = "list" | "photo" | "bounds" | "pair" | "nested" | "drop" | "away" | "wide" | "bare";
-const routes: Route[] = ["photo", "bounds", "pair", "nested", "drop", "away", "wide", "bare"];
+type Route = "list" | "photo" | "bounds" | "pair" | "nested" | "drop" | "away" | "wide" | "bare" | "deep" | "more";
+const routes: Route[] = ["photo", "bounds", "pair", "nested", "drop", "away", "wide", "bare", "deep"];
 const magenta = "#ff00ff";
 const cyan = "#00ffff";
 const yellow = "#ffff00";
 // A source moving back from its hero (the core's pop) takes longer than a
 // test step waits for the app to settle: a second move would still show.
 const slow = { type: "easeInEaseOut", duration: 3000 } as const;
+// Longer than the steps between UIKit's pop and the picture after it wait
+// for the app to settle (press, then look): for the page UIKit pops with
+// another, which never shows.
+const slower = { type: "easeInEaseOut", duration: 8000 } as const;
 
 function App() {
   const nav = createNavStack<Route>(["list"]);
@@ -22,6 +26,7 @@ function App() {
   // Set while the user's pop runs: a style change on the source, which
   // must stay hidden.
   const restyled = signal(false);
+  const deep = signal(false);
   let list: ScrollRef | undefined;
   const hear = (event: string) => log.update((l) => [...l, event]);
   return (
@@ -35,7 +40,7 @@ function App() {
             <NavPage title="Heroes">
               <Scroll ref={(s) => (list = s)} style={{ flex: 1, backgroundColor: "#ffffff" }}>
                 <View style={{ height: 120, flexDirection: "row", alignItems: "center", paddingLeft: 24 }}>
-                  <View sharedElement="photo" sharedTransition={slow}
+                  <View sharedElement="photo" sharedTransition={deep() ? slower : slow}
                     style={{ width: 80, height: 80, borderRadius: 16, backgroundColor: magenta, opacity: restyled() ? 0.96 : 1 }} />
                   <View sharedBounds="card" sharedTransition={slow}
                     style={{ position: "absolute", left: 180, top: 20, width: 80, height: 80, borderRadius: 16, backgroundColor: yellow }} />
@@ -48,6 +53,7 @@ function App() {
                       onPress={() => {
                         log.set([]);
                         restyled.set(false);
+                        deep.set(r() === "deep");
                         nav.push(r());
                       }}>
                       <Text>{`Open ${r()}`}</Text>
@@ -80,6 +86,20 @@ function App() {
                   onPress={() => nav.pop()}>
                   <Text>Pop</Text>
                 </View>
+                {/* UIKit's pop to the first page, as the back button's
+                    menu makes it: the platform's test agent does it for
+                    its own tests (`host.call`). */}
+                {route === "deep" ? (
+                  <View role="button" style={{ height: 52, justifyContent: "center" }}
+                    onPress={() => nav.push("more")}>
+                    <Text>Open more</Text>
+                  </View>
+                ) : route === "more" ? (
+                  <View role="button" style={{ height: 52, justifyContent: "center" }}
+                    onPress={() => void host.call("nsh.ios.popToRoot")}>
+                    <Text>Pop to list</Text>
+                  </View>
+                ) : null}
               </View>
               <View testID="edge" style={{ position: "absolute", left: 0, top: 500, width: 4, height: 100 }} />
             </NavPage>
@@ -120,6 +140,9 @@ function Hero(props: { route: Route }) {
           <View sharedElement="badge" style={{ width: 100, height: 100, backgroundColor: cyan }} />
         </View>
       );
+    case "more":
+      // No hero: only the page under it has one.
+      return <View style={{ height: 440 }} />;
     default:
       return <View sharedElement="photo" style={photo} />;
   }

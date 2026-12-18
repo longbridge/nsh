@@ -393,3 +393,22 @@ test("a hero moves into its source when only one of the two pages shows a header
   await app.waitFor("text:depth:1");
   expect(same((await look(app)).magenta, source)).toBe(true);
 }, 120_000);
+
+test("a pop of several pages at once moves none of their heroes back afterwards", async () => {
+  const app = await open("./Hero.tsx");
+  const { source } = await openHero(app, "deep");
+  await app.press("text:Open more");
+  await app.waitFor("text:depth:3");
+  await app.wait(600);
+  // UIKit pops both pages over the list at once (the test agent's, as the
+  // back button's menu does): the hero page in between does not show on
+  // the way, and moves nothing.
+  await app.press("text:Pop to list");
+  await app.waitFor("text:depth:1");
+  // No move of the core's brings that page's photo back into the list's
+  // (8 s on this page: longer than the steps since the pop waited).
+  const landed = await look(app, "hero-several-landed");
+  console.log(`landed ${box(landed.magenta)}, source ${box(source)}`);
+  expect(same(landed.magenta, source)).toBe(true);
+  await app.waitFor("text:dismissed:2");
+}, 120_000);

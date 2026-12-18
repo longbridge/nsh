@@ -3827,6 +3827,28 @@ pub(crate) fn navigation_transitioning(window: &objc2_ui_kit::UIWindow) -> bool 
     window.rootViewController().is_some_and(|root| walk(&root))
 }
 
+/// The deepest stack with more than one page that shows in `window`.
+#[cfg(feature = "dev")]
+pub(crate) fn shown_stack(
+    window: &objc2_ui_kit::UIWindow,
+) -> Option<Retained<UINavigationController>> {
+    fn walk(c: &UIViewController) -> Option<Retained<UINavigationController>> {
+        let deeper = c
+            .presentedViewController()
+            .and_then(|p| walk(&p))
+            .or_else(|| c.childViewControllers().iter().find_map(|c| walk(&c)));
+        deeper.or_else(|| {
+            c.downcast_ref::<UINavigationController>()
+                .filter(|n| {
+                    n.viewControllers().len() > 1
+                        && n.viewIfLoaded().is_some_and(|v| v.window().is_some())
+                })
+                .map(|n| n.retain())
+        })
+    }
+    walk(&*window.rootViewController()?)
+}
+
 /// The sheet presented over `window`'s app (a modal), whose swipe down
 /// goes back; `None` without one (alerts are dialogs, not sheets).
 #[cfg(feature = "dev")]

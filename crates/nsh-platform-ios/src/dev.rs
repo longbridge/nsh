@@ -340,6 +340,17 @@ fn handle(view: &Rc<Inner>, ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
                 Ok(bundle) => bundle,
                 Err(err) => return show_error(ui, container, "Invalid capabilities", &err, true),
             };
+            // The test agent's calls, for the apps that declare them: the
+            // platform's own UIKit tests.
+            if view.tested()
+                && bundle.policy.declared.as_ref().is_some_and(|c| {
+                    c.host
+                        .iter()
+                        .any(|name| name.starts_with(crate::agent::TEST_CALLS))
+                })
+            {
+                crate::agent::handle_test_calls(view);
+            }
             let limits = match Limits::development(limits.as_deref()) {
                 Ok(limits) => limits,
                 Err(err) => return show_error(ui, container, "Invalid limits", &err, true),
