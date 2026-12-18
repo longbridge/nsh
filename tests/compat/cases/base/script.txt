@@ -2414,6 +2414,14 @@ expect Red
 tap label:Red
 expect One: red
 absent Green
+# Typing matches an item's `keywords` as well as its `title`.
+type id:one-input jade
+expect Green
+absent Red
+absent Blue
+tap label:Green
+expect One: green
+prop label:One accessibilityValue text=Green
 covers [nsh/base] Combobox
 covers [props] Combobox.items
 covers [props] Combobox.multiple
@@ -3356,6 +3364,19 @@ expect Carrot
 tap below:parent:scroll:label:Apple
 expect Find: false backdropPress
 absent Apple
+# Search matches `keywords` as well as `title`, ignoring case, and drops
+# sections with no match.
+tap id:find
+expect Apple
+type id:find-search ROOT
+expect Carrot
+expect Vegetables
+absent Apple
+absent Fruits
+absent Rice
+event label:Carrot onCancel
+expect Find: false cancel
+absent Carrot
 covers [props] Select.searchable
 covers [props] Select.searchPlaceholder
 covers [props] Select.searchAccessibilityLabel
@@ -5028,6 +5049,26 @@ covers [props] Editor.autoIndent
 covers [props] Editor.tabSize
 covers [props] Editor.hardTabs
 covers [props] Editor.cursorSurroundingLines
+
+# base-editor-paste
+tap id:case-base-editor-paste
+# The default `pasteBehavior` reports `onPaste` and inserts the pasted text.
+expect InsertPaste: none
+expect InsertValue: init
+event label:PasteInsert onPaste text=hello
+expect InsertPaste: hello html 0 files 0 tooLarge 0 uris 0
+expect InsertValue: helloinit
+# With `pasteBehavior="report"` the editor reports `onPaste` and inserts nothing
+# unless the app inserts it.
+event label:PasteReport onPaste text=blocked
+expect ReportPaste: blocked html 0 files 0 tooLarge 0 uris 0
+expect ReportValue: init
+absent ReportValue: blockedinit
+event label:PasteReport onPaste text=insert:ok
+expect ReportPaste: insert:ok html 0 files 0 tooLarge 0 uris 0
+expect ReportValue: okinit
+covers [events] onPaste
+covers [props] pasteBehavior
 
 # base-diff
 tap id:case-base-diff

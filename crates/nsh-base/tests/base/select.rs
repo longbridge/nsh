@@ -1212,6 +1212,39 @@ fn search_filters_the_items_and_their_sections() {
 }
 
 #[test]
+fn search_matches_item_keywords_and_drops_empty_sections() {
+    let items = vec![
+        SelectItem::new("apple", "Apple")
+            .group("Fruits")
+            .keywords(["orchard", "Honeycrisp"]),
+        SelectItem::new("carrot", "Carrot")
+            .group("Vegetables")
+            .keywords(["root", "orange"]),
+        SelectItem::new("rice", "Rice").keywords(["grain"]),
+    ];
+    let mut app = desktop(HarnessProps {
+        searchable: true,
+        ..props(items)
+    });
+    app.open_list();
+    app.type_text("Search", "ROOT").unwrap();
+    app.see_row(">Carrot");
+    app.see("Vegetables");
+    assert!(!app.shows("Apple"));
+    assert!(!app.shows("Fruits"));
+    assert!(!app.shows("Rice"));
+    app.key("enter");
+    app.gone("role:listbox");
+    app.see("Value: carrot");
+
+    app.open_list();
+    app.type_text("Search", "grain").unwrap();
+    app.see_row(">Rice");
+    assert!(!app.shows("Carrot"));
+    assert!(!app.shows("Vegetables"));
+}
+
+#[test]
 fn typing_in_the_search_field_is_reported_and_a_new_opening_is_not() {
     let mut app = desktop(HarnessProps {
         searchable: true,
@@ -1378,6 +1411,38 @@ fn typeahead_jumps_to_the_next_title_starting_with_what_was_typed() {
     app.wait(Duration::from_millis(1100)).unwrap();
     app.key("r");
     app.see_row(">Rice");
+}
+
+#[test]
+fn typeahead_matches_title_only_and_ignores_keywords() {
+    let items = vec![
+        SelectItem::new("apple", "Apple").keywords(["orchard"]),
+        SelectItem::new("carrot", "Carrot").keywords(["root"]),
+        SelectItem::new("plum", "Plum"),
+    ];
+    let mut app = focused(props(items));
+    // Closed trigger: a keyword's initial chooses nothing; a title's does.
+    app.key("o");
+    app.wait(Duration::from_millis(50)).unwrap();
+    app.see("Value: none");
+    app.wait(Duration::from_millis(1100)).unwrap();
+    app.key("r");
+    app.wait(Duration::from_millis(50)).unwrap();
+    app.see("Value: none");
+    app.wait(Duration::from_millis(1100)).unwrap();
+    app.key("c");
+    app.see("Value: carrot");
+
+    // Open list without search: a keyword's initial leaves the highlight.
+    app.key("down");
+    app.see_row(">Carrot ✓");
+    app.wait(Duration::from_millis(1100)).unwrap();
+    app.key("o");
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert_eq!(app.highlighted().as_deref(), Some("Carrot"));
+    app.wait(Duration::from_millis(1100)).unwrap();
+    app.key("p");
+    app.see_row(">Plum");
 }
 
 #[test]
