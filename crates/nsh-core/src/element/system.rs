@@ -685,6 +685,9 @@ pub mod codes {
     /// The embedding app answered a `host.call` with an error (its handler
     /// failed, or it handles no such name); the message is the host's.
     pub const HOST_ERROR: &str = "ERR_NSH_HOST_ERROR";
+    /// The updater has no downloaded archive for the selected app update
+    /// or no downloaded package to restart into.
+    pub const UPDATE_NOT_DOWNLOADED: &str = "ERR_NSH_UPDATE_NOT_DOWNLOADED";
     /// A web view's script failed: it threw, its Promise rejected, its
     /// result is not JSON, or the page runs no scripts (`evaluate`).
     pub const WEBVIEW_SCRIPT: &str = "ERR_NSH_WEBVIEW_SCRIPT";

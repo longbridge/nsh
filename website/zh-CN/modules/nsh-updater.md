@@ -138,7 +138,15 @@ controller.abort();
 function installAndRestart(): Promise<void>;
 ```
 
-把下载好的压缩包解压到应用旁边，校验新应用（是一个可运行的应用，macOS 上还有代码签名；id 和名称可以改变），替换进去，然后像 `Application.restart()` 一样重启应用：当前进程像用户退出时那样退出，进程结束后新版本启动。Promise 只在失败时才会结束，失败时已安装的应用保持原样：没有下载过更新或应用无法替换时 reject。
+NSH 在应用旁解压更新包，检查包内是否只有一个可运行的应用。macOS 还会校验代码签名。新版本可以更改应用 ID 和名称。
+NSH 替换应用后，按 `Application.restart()` 的方式重启。当前进程退出后，新版本才会启动。Promise 仅在失败时结束，原应用保持不变。
+
+如果没有可用的更新包，可以根据 `installAndRestart` 和 [`installOnQuit`](#installonquit) 返回的 `error.code` 决定下一步操作。
+
+| 错误码 | 处理方式 |
+| --- | --- |
+| `ERR_NSH_UPDATE_NOT_DOWNLOADED` | 先调用 `downloadUpdate()`，再安装。即使版本号没变，再次检查更新时也可能选中另一个压缩包。 |
+| `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` | 确认 `checkForUpdate()` 找到了更新，且 `canInstall` 为 `true`。 |
 
 Linux 和 macOS 上整个目录或 `.app` 一起替换，保留用户给它起的名字；Windows 上逐个文件替换，有一个失败就全部恢复。
 
@@ -148,7 +156,8 @@ Linux 和 macOS 上整个目录或 `.app` 一起替换，保留用户给它起�
 function installOnQuit(): Promise<void>;
 ```
 
-在应用退出时用下载好的更新替换应用，不重新启动：用户下次打开的就是新版本。用于和「安装并重启」并列的「退出时安装」按钮。压缩包现在就解压到应用旁边，并像 `installAndRestart` 那样校验，更新就绪后 Promise resolve；退出时只是把它移到位。没有下载过更新时 reject，`canInstall` 为 false 时以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` reject，更新被拒绝时也 reject，应用保持原样。
+用于「退出时安装」按钮。NSH 立即解压并校验更新包，准备就绪后 Promise 就会完成。用户退出时，NSH 替换应用，下次打开时运行新版本。
+如果校验失败，原应用保持不变。缺少更新包时，[错误码与 `installAndRestart` 相同](#installandrestart)。
 
 再次调用会替换等待中的更新（下载了更新的版本后再调一次），调用 `installAndRestart` 则改为立即安装。只有应用正常退出时才会安装，包括为重启而退出（`Application.restart()`，随后启动的就是新版本）；崩溃或被强制结束时不会安装，下一次 `checkForUpdate` 会再次提供这个更新。如果退出时移到位失败（比如用户期间移动了应用），应用保持原样并照常退出，失败写入日志。
 
@@ -195,7 +204,9 @@ function downloadPackage(onProgress?: ((progress: UpdateProgress) => void) | nul
 function restartToPackage(): Promise<void>;
 ```
 
-在 macOS、Windows 和 Linux 上，像 `Application.restart()` 一样重启应用并进入下载好的包；只有失败时 promise 才会结束。没有下载任何包时拒绝；在 iOS 和 Android 上以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` 拒绝，包在应用下次启动时运行。
+在 macOS、Windows 和 Linux 上，应用会像调用 `Application.restart()` 一样重启，随后运行下载好的包。Promise 仅在失败时结束。
+启用更新功能后，若还没有下载好的包，调用会以 `ERR_NSH_UPDATE_NOT_DOWNLOADED` 拒绝。请先调用 `downloadPackage()`。
+在 iOS 和 Android 上，下载好的包会在下次启动时运行，此时调用会以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` 拒绝。
 
 ### runningPackage
 
