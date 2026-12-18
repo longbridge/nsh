@@ -872,6 +872,10 @@ pub struct Activity {
     pub batches: u64,
     /// How long ago the last one was (`None`: none yet).
     pub since_last: Option<Duration>,
+    /// The batches applied before the running app's engine was set up:
+    /// those of an app it replaced. A scene asked through the host
+    /// ([`RemoteScene`]: the web) does not know them and gives 0.
+    pub batches_before_app: u64,
 }
 
 /// Waits until `engine` ran what was sent to it before this call (an
@@ -893,11 +897,6 @@ fn engine_flushed(engine: &nsh_engine::EngineControl, timeout: Duration) -> bool
 pub trait Scene: Send + Sync {
     /// How busy the app is.
     fn activity(&self) -> Result<Activity, String>;
-    /// The batches applied before the running app's engine was set up:
-    /// those of an app it replaced. 0 where the scene does not know.
-    fn batches_before_app(&self) -> u64 {
-        0
-    }
     /// Waits until a batch after the `seen`th came or the app threw,
     /// `timeout` at most.
     fn wait_for_batch(&self, seen: u64, timeout: Duration) {
@@ -1119,6 +1118,7 @@ impl Scene for Model {
         Ok(Activity {
             batches: state.batches,
             since_last: state.last.map(|t| t.elapsed()),
+            batches_before_app: state.started_at,
         })
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -1137,9 +1137,6 @@ impl Scene for Model {
                 timeout.as_millis()
             );
         }
-    }
-    fn batches_before_app(&self) -> u64 {
-        self.lock().started_at
     }
     fn wait_for_batch(&self, seen: u64, timeout: Duration) {
         let state = self.lock();
@@ -1594,6 +1591,7 @@ impl Scene for RemoteScene {
                 Duration::try_from_secs_f64(ms.max(0.0) / 1000.0)
                     .unwrap_or(crate::duration::LONGEST_WAIT)
             }),
+            batches_before_app: 0,
         })
     }
     fn take_errors(&self) -> Result<Vec<String>, String> {
@@ -2822,7 +2820,7 @@ impl Agent {
     fn ready(&self, timeout: Duration) -> Result<(), String> {
         // The app the last build loaded: not the one it replaced, whose
         // batches came before.
-        let before = self.scene.batches_before_app();
+        let before = self.scene.activity()?.batches_before_app;
         self.scene.wait_for_batch(before, timeout);
         let rendered = self.scene.activity()?.batches > before;
         self.check()?;
@@ -5706,6 +5704,7 @@ mod tests {
         let quiet = Activity {
             batches: 5,
             since_last: Some(QUIET),
+            batches_before_app: 0,
         };
         assert!(is_still(Some(5), quiet, false));
 
@@ -5718,6 +5717,7 @@ mod tests {
             Activity {
                 batches: 6,
                 since_last: Some(QUIET),
+                batches_before_app: 0,
             },
             false,
         ));
@@ -5728,6 +5728,7 @@ mod tests {
             Activity {
                 batches: 5,
                 since_last: Some(QUIET.saturating_sub(Duration::from_millis(1))),
+                batches_before_app: 0,
             },
             false,
         ));
@@ -5736,6 +5737,7 @@ mod tests {
             Activity {
                 batches: 5,
                 since_last: None,
+                batches_before_app: 0,
             },
             false,
         ));
