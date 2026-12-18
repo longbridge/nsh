@@ -1437,8 +1437,9 @@ pub(crate) struct StackDelegateIvars {
     /// The end of a change without UIKit's animation, waiting for its
     /// motion (`end_after`): the page, `closing`, and which wait it is.
     pending_end: RefCell<Option<(Retained<UIViewController>, bool, u64)>>,
-    /// Counts the waits, so a wait whose end already went out finds
-    /// another one pending (or none) and leaves it.
+    /// Counts the waits (`pending_end`'s and `coordinated_end`'s), so a
+    /// wait whose end already went out finds another one pending (or none)
+    /// and leaves it.
     ends: Cell<u64>,
     /// The end of a change with UIKit's animation, until its coordinator's
     /// completion or `didShow`, whichever comes first, sends it: the page,
@@ -1468,9 +1469,10 @@ define_class!(
             // the transition starts, with a live `transitionCoordinator` — the
             // place a `UITabBarController` moves its bar from.
             update_bottom_bar(nav, BottomBarUpdate::AlongsideTransition);
-            // A swipe back that the user cancels ends without `didShow`, so the
-            // bar has to be put back where the stack now says it belongs once
-            // the interaction ends (a completed one lands on the same value).
+            // A swipe back that the user cancels may end without `didShow`, so
+            // the bar has to be put back where the stack now says it belongs
+            // once the interaction ends (a completed one lands on the same
+            // value).
             if let Some(coordinator) = nav.transitionCoordinator() {
                 let nav = unsafe {
                     Retained::retain(
@@ -2404,11 +2406,13 @@ impl StackDelegate {
             move |context: NonNull<
                 ProtocolObject<dyn UIViewControllerTransitionCoordinatorContext>,
             >| {
+                // A stack already gone has no page left to tell.
+                let Some(delegate) = delegate.load() else {
+                    return;
+                };
                 // Still this change's end, unless `didShow` (or the next
-                // change) sent it. A stack already gone has no page left.
-                let unsent = delegate
-                    .load()
-                    .is_some_and(|d| d.take_coordinated_end(wait));
+                // change) sent it.
+                let unsent = delegate.take_coordinated_end(wait);
                 // SAFETY: UIKit passes a live context to the completion.
                 if unsafe { context.as_ref() }.isCancelled() {
                     screen_transition_event(&ending, EventKind::GestureCancel, closing);
@@ -2424,16 +2428,19 @@ impl StackDelegate {
     }
 
     /// `didShow`: the page of a change with UIKit's animation hears its end
-    /// now if the change completed — the page that left is no longer
-    /// shown, or the one that came is `controller`. A swipe the user lets
-    /// go shows the page that stays again without leaving it: its
-    /// coordinator's completion tells the cancel.
+    /// now if the change completed — the page that left is neither
+    /// `controller` nor still in the stack, or the one that came is
+    /// `controller`. A swipe the user lets go shows the page that stays
+    /// again: its coordinator's completion tells the cancel.
     fn end_shown(&self, nav: &UINavigationController, controller: &UIViewController) {
         let completed = match self.ivars().coordinated_end.borrow().as_ref() {
-            Some((page, true, _)) => !nav
-                .viewControllers()
-                .iter()
-                .any(|c| std::ptr::eq::<UIViewController>(&*c, &**page)),
+            Some((page, true, _)) => {
+                !std::ptr::eq::<UIViewController>(&**page, controller)
+                    && !nav
+                        .viewControllers()
+                        .iter()
+                        .any(|c| std::ptr::eq::<UIViewController>(&*c, &**page))
+            }
             Some((page, false, _)) => std::ptr::eq::<UIViewController>(&**page, controller),
             None => false,
         };
