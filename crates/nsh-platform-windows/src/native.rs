@@ -102,6 +102,22 @@ use crate::{
     view::{Hosted, NshView},
 };
 
+/// The placement NSH applies to a component's child window. Both rectangles
+/// are in physical pixels relative to the parent window's client area.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct WindowPlacement {
+    /// The full bounds, including any part outside the visible area.
+    pub bounds: RECT,
+    /// Bounds after rectangular clipping, before rounding the corners.
+    pub visible: RECT,
+    /// The largest corner radius the host cut the window to (its own
+    /// corners or a rounded clipping ancestor's), in physical pixels.
+    pub radius: i32,
+    /// Physical pixels per point in the parent window.
+    pub scale: f32,
+}
+
 /// A native component made by a registered factory.
 ///
 /// ```no_run
@@ -157,6 +173,14 @@ pub trait NativeComponent {
     /// draws, web views included.
     fn window(&self) -> Option<HWND> {
         None
+    }
+
+    /// Called after the host changes the placement of [`Self::window`].
+    /// `None` means the child is no longer drawn or is fully clipped.
+    /// The component can pause a renderer here. NSH still owns the HWND's
+    /// size and region. A final callback on destruction is not guaranteed.
+    fn window_placed(&mut self, at: Option<WindowPlacement>) {
+        let _ = at;
     }
 
     /// True for a component that brings a composition visual of its own
@@ -1036,6 +1060,22 @@ impl ComponentItem {
         true
     }
 
+    fn notify_placement(&self) {
+        if let Ok(mut slot) = self.component.try_borrow_mut()
+            && let Some(mut component) = slot.take()
+        {
+            drop(slot);
+            component.window_placed(self.placement.current());
+            *self.component.borrow_mut() = Some(component);
+        }
+    }
+
+    fn hide_placement(&self) {
+        if self.placement.last.take().is_some() {
+            self.notify_placement();
+        }
+    }
+
     fn mark_fallback_owner(&self, owner: HWND) {
         let mut owners = self.fallback_owners.borrow_mut();
         if !owners.contains(&owner) {
@@ -1206,7 +1246,9 @@ impl Hosted for ComponentItem {
             if self.parent.get().is_some_and(|p| p != owner) {
                 return;
             }
-            self.placement.apply(&surface, owner, None, hwnd, None);
+            if self.placement.apply(&surface, owner, None, hwnd, None) {
+                self.notify_placement();
+            }
             return;
         }
         // Accept fresh positive placements ONLY from the view's current window
@@ -1228,14 +1270,18 @@ impl Hosted for ComponentItem {
                 // `adopt` hid the child before failing `SetParent`; clear
                 // cached placement so returning to the previous owner at the
                 // same rectangle still runs `SetWindowPos(..., SWP_SHOWWINDOW)`.
-                self.placement.last.replace(None);
+                self.hide_placement();
                 return;
             }
             self.parent.set(Some(parent));
-            self.placement.last.replace(None);
+            self.hide_placement();
         }
-        self.placement
-            .apply(&surface, owner, Some(&view), hwnd, rect);
+        if self
+            .placement
+            .apply(&surface, owner, Some(&view), hwnd, rect)
+        {
+            self.notify_placement();
+        }
     }
 
     fn placed(&self, rect: Option<RECT>) {
@@ -1342,7 +1388,7 @@ pub(crate) fn window_closing(surface: &Surface, hwnd: HWND) {
             false
         };
         item.parent.set(reparented.then_some(main));
-        item.placement.last.replace(None);
+        item.hide_placement();
     }
 }
 
@@ -1371,15 +1417,33 @@ fn adopt(parent: HWND, child: HWND) -> bool {
 /// follows its view after every frame, and only moves when that changed.
 #[derive(Default)]
 struct Placement {
-    /// The window rectangle and the shape it was cut to; `None` while hidden.
-    last: RefCell<Option<(RECT, Shape)>>,
+    /// The window rectangle, the shape it was cut to and the owner's scale
+    /// (pixels per point); `None` while hidden.
+    last: RefCell<Option<(RECT, Shape, f32)>>,
 }
 
 impl Placement {
+    /// The placement last applied, as reported to the component.
+    fn current(&self) -> Option<WindowPlacement> {
+        let last = self.last.borrow();
+        let (bounds, shape, scale) = last.as_ref()?;
+        let radius = shape
+            .outlines
+            .iter()
+            .flat_map(|(_, radii)| radii.iter().copied())
+            .max()
+            .unwrap_or(0);
+        Some(WindowPlacement {
+            bounds: *bounds,
+            visible: shape.visible,
+            radius,
+            scale: *scale,
+        })
+    }
+
     /// Puts `hwnd` at `rect` (window pixels of `owner`, `None`: the view was
     /// not drawn), clipped to `owner`'s client area and its view's clipping
-    /// ancestors and rounded with its corners. Returns the size it has
-    /// (pixels) when shown.
+    /// ancestors and rounded with its corners. Returns whether the placement changed.
     fn apply(
         &self,
         surface: &Surface,
@@ -1387,23 +1451,23 @@ impl Placement {
         view: Option<&NshView>,
         hwnd: HWND,
         rect: Option<RECT>,
-    ) -> Option<(i32, i32)> {
+    ) -> bool {
         let shown = rect.and_then(|rect| {
             let view = view?;
-            let shape = clip(surface, owner, view, rect)?;
-            Some((rect, shape))
+            let (shape, scale) = clip(surface, owner, view, rect)?;
+            Some((rect, shape, scale))
         });
         let size = |r: &RECT| (r.right - r.left, r.bottom - r.top);
         if shown == *self.last.borrow() {
-            return shown.as_ref().map(|(r, _)| size(r));
+            return false;
         }
         *self.last.borrow_mut() = shown.clone();
-        let Some((rect, shape)) = shown else {
+        let Some((rect, shape, _)) = shown else {
             // SAFETY: a plain call on a live window.
             unsafe {
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
-            return None;
+            return true;
         };
         let (w, h) = size(&rect);
         // SAFETY: plain GDI and window calls on a live window; the region
@@ -1427,15 +1491,15 @@ impl Placement {
                 }
             }
         }
-        Some((w, h))
+        true
     }
 }
 
 /// The shape of `rect` (the view's window rectangle in `owner` pixels) that
 /// `owner`'s client bounds, its clipping ancestors' rounded outlines and its
-/// own rounded corners (when it clips its content) leave visible; `None` when
-/// nothing is visible.
-fn clip(surface: &Surface, owner: HWND, view: &NshView, rect: RECT) -> Option<Shape> {
+/// own rounded corners (when it clips its content) leave visible, with
+/// `owner`'s scale (pixels per point); `None` when nothing is visible.
+fn clip(surface: &Surface, owner: HWND, view: &NshView, rect: RECT) -> Option<(Shape, f32)> {
     let (scale, (sw, sh)) = if !owner.is_invalid() {
         let mut client = RECT::default();
         // SAFETY: plain client-rect query on the issuing owner window.
@@ -1490,7 +1554,7 @@ fn clip(surface: &Surface, owner: HWND, view: &NshView, rect: RECT) -> Option<Sh
         outlines.push((rect, corners(radii, scale)));
     }
     outlines.retain(|(_, c)| c.iter().any(|&r| r > 0));
-    Some(Shape { visible, outlines })
+    Some((Shape { visible, outlines }, scale))
 }
 
 /// Corner radii `[top left, top right, bottom right, bottom left]` in pixels.
@@ -1896,6 +1960,47 @@ mod tests {
         let wheel = Wheel::new(0.0, 0.0, &event, 48.0);
         assert_eq!((wheel.notches_x, wheel.notches_y), (0.25, 0.0));
         assert!(wheel.precise && !wheel.ctrl);
+    }
+
+    #[test]
+    fn window_placement_reports_the_applied_clip_and_hides_once() {
+        #[derive(Default)]
+        struct Observer(Rc<RefCell<Vec<Option<WindowPlacement>>>>);
+        impl NativeComponent for Observer {
+            fn set_prop(&mut self, _: &str, _: Option<&JsonValue>) {}
+            fn window_placed(&mut self, at: Option<WindowPlacement>) {
+                self.0.borrow_mut().push(at);
+            }
+        }
+        let observer = Observer::default();
+        let seen = observer.0.clone();
+        let item = item(Some(Box::new(observer)));
+        let at = WindowPlacement {
+            bounds: RECT {
+                right: 800,
+                bottom: 600,
+                ..Default::default()
+            },
+            visible: RECT {
+                right: 800,
+                bottom: 300,
+                ..Default::default()
+            },
+            scale: 1.5,
+            ..Default::default()
+        };
+        item.placement.last.replace(Some((
+            at.bounds,
+            Shape {
+                visible: at.visible,
+                outlines: Vec::new(),
+            },
+            at.scale,
+        )));
+        item.notify_placement();
+        item.hide_placement();
+        item.hide_placement();
+        assert_eq!(*seen.borrow(), [Some(at), None]);
     }
 
     /// A drawn component that takes the pointer in a rectangle, records the
