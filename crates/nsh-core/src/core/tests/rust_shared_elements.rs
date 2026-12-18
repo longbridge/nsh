@@ -450,6 +450,191 @@ fn an_old_shared_bounds_view_in_a_region_with_no_pair_goes_at_once() {
     assert_eq!(c.layout.node_count(), nodes - 2 + 1);
 }
 
+/// A card of `size` keyed `card` with `sharedBounds`, padded 2, holding a
+/// view that fills it, then a 10×10 view with no key.
+fn card_then_view(size: f32) -> Vec<AnyElement> {
+    vec![
+        view()
+            .w(px(size))
+            .h(px(size))
+            .p(px(2.0))
+            .shared_bounds(Some("card".into()))
+            .child(view().flex_1())
+            .into_element(),
+        view().w(px(10.0)).h(px(10.0)).into_element(),
+    ]
+}
+
+/// [`card_then_view`] small while `open` is false and large while it is
+/// true, the two in one `when(..).otherwise(..)`, 10 down the row: the
+/// two branches are made of the same elements. A press flips it.
+#[component]
+fn FlippingCard() -> impl IntoElement {
+    let open = signal(false);
+    view()
+        .h(px(100.0))
+        .pt(px(10.0))
+        .on_press(move |_: &()| open.update(|o| *o = !*o))
+        .child(when(open, || card_then_view(40.0)).otherwise(|| card_then_view(20.0)))
+}
+
+/// The card in a `dynamic` whose runs make it larger: each press runs it
+/// again.
+#[component]
+fn GrowingCard() -> impl IntoElement {
+    let size = signal(20.0);
+    view()
+        .h(px(100.0))
+        .pt(px(10.0))
+        .on_press(move |_: &()| size.update(|s| *s += 10.0))
+        .child(dynamic(move || card_then_view(size.get())))
+}
+
+/// A view padded down by `pad` holding a `size` square keyed `photo` with
+/// `sharedElement`.
+fn photo_in_view(pad: f32, size: f32) -> AnyElement {
+    view()
+        .pt(px(pad))
+        .child(
+            view()
+                .w(px(size))
+                .h(px(size))
+                .shared_element(Some("photo".into())),
+        )
+        .into_element()
+}
+
+/// [`photo_in_view`] in the two branches of one `when`: the view around
+/// the photo, with no key, is the same element in both.
+#[component]
+fn FlippingPhotoInAView() -> impl IntoElement {
+    let open = signal(false);
+    view()
+        .h(px(100.0))
+        .on_press(move |_: &()| open.update(|o| *o = !*o))
+        .child(when(open, || photo_in_view(30.0, 40.0)).otherwise(|| photo_in_view(10.0, 20.0)))
+}
+
+/// Two views with no key in the two branches of one `when`, beside a view
+/// keyed `elsewhere` (so some view shows with a key as it flips).
+#[component]
+fn FlippingPlainViews() -> impl IntoElement {
+    let open = signal(false);
+    let plain = |size: f32| view().w(px(size)).h(px(size)).child(view().flex_1());
+    view()
+        .flex_row()
+        .h(px(100.0))
+        .on_press(move |_: &()| open.update(|o| *o = !*o))
+        .child(
+            view()
+                .w(px(5.0))
+                .h(px(5.0))
+                .shared_element(Some("elsewhere".into())),
+        )
+        .child(when(open, move || plain(40.0)).otherwise(move || plain(20.0)))
+}
+
+/// Whether `batch` makes a view.
+fn creates(batch: &MountBatch) -> bool {
+    batch
+        .items
+        .iter()
+        .any(|m| matches!(m, MountItem::Create { .. }))
+}
+
+/// The two branches of a `when` made of the same elements: the card is
+/// made anew, as TSX's branches are, and the two move as one; the view
+/// after it, with no key, keeps its node.
+#[test]
+fn a_shared_bounds_view_in_both_branches_of_a_when_moves_as_one() {
+    let (mut c, host, shown) = mount::<FlippingCard>();
+    let [card, beside] = shown[..] else {
+        panic!("the card and the view after it");
+    };
+    let inner = children(&c, card)[0];
+    c.component_event(host, EventKind::Press, &EventPayload::None);
+    let batch = c.commit().unwrap();
+    let [new, kept] = children(&c, host)[..] else {
+        panic!("the new card and the view after it");
+    };
+    assert_ne!(new, card);
+    assert_eq!(kept, beside);
+    assert_fades_with_its_content(&batch, card, inner);
+    // It starts where the old one showed, (0, 10).
+    assert_eq!(
+        frames_of(&batch, new),
+        vec![
+            (rect(0.0, 10.0, 20.0, 20.0), None),
+            (rect(0.0, 10.0, 40.0, 40.0), MOVE)
+        ]
+    );
+}
+
+/// The `sharedElement` is made anew in the view that keeps its node.
+#[test]
+fn a_shared_element_in_a_view_both_branches_of_a_when_keep_moves_as_one() {
+    let (mut c, host, shown) = mount::<FlippingPhotoInAView>();
+    let around = shown[0];
+    let photo = children(&c, around)[0];
+    c.component_event(host, EventKind::Press, &EventPayload::None);
+    let batch = c.commit().unwrap();
+    assert_eq!(children(&c, host), vec![around]);
+    let new = children(&c, around)[0];
+    assert_ne!(new, photo);
+    assert!(deleted(&batch, photo));
+    assert_eq!(
+        frames_of(&batch, new),
+        vec![
+            (rect(0.0, 10.0, 20.0, 20.0), None),
+            (rect(0.0, 30.0, 40.0, 40.0), MOVE)
+        ]
+    );
+}
+
+/// Views with no key keep their nodes, and their state with them, across
+/// a flip, while a view elsewhere shows with a key.
+#[test]
+fn views_with_no_key_in_both_branches_of_a_when_keep_their_nodes() {
+    let (mut c, host, shown) = mount::<FlippingPlainViews>();
+    let inner = children(&c, shown[1])[0];
+    c.component_event(host, EventKind::Press, &EventPayload::None);
+    let batch = c.commit().unwrap();
+    assert_eq!(children(&c, host), shown);
+    assert_eq!(children(&c, shown[1]), vec![inner]);
+    assert!(!creates(&batch));
+    assert_eq!(
+        frames_of(&batch, shown[1]),
+        vec![(rect(5.0, 0.0, 40.0, 40.0), None)]
+    );
+}
+
+/// A `when` flipped there and back before a commit (both runs are
+/// queued) shows the branch it showed: nothing moves.
+#[test]
+fn a_when_flipped_there_and_back_keeps_its_shared_bounds_view() {
+    let (mut c, host, shown) = mount::<FlippingCard>();
+    c.component_event(host, EventKind::Press, &EventPayload::None);
+    c.component_event(host, EventKind::Press, &EventPayload::None);
+    // Nothing to mount at all.
+    assert!(c.commit().is_none());
+    assert_eq!(children(&c, host), shown);
+}
+
+/// A run of a `dynamic` is not a flip: the card keeps its node and grows
+/// in place.
+#[test]
+fn a_dynamic_run_again_keeps_its_shared_bounds_view() {
+    let (mut c, host, shown) = mount::<GrowingCard>();
+    c.component_event(host, EventKind::Press, &EventPayload::None);
+    let batch = c.commit().unwrap();
+    assert_eq!(children(&c, host), shown);
+    assert!(!creates(&batch));
+    assert_eq!(
+        frames_of(&batch, shown[0]),
+        vec![(rect(0.0, 10.0, 30.0, 30.0), None)]
+    );
+}
+
 thread_local! {
     /// [`ReleasedRows`]: 0, no view carries a key; 1, a view beside the
     /// rows does; 2, each row does.
@@ -510,6 +695,72 @@ fn bench_region_release() {
             // Shown again for the next round.
             c.component_event(host, EventKind::Press, &EventPayload::None);
             c.commit();
+        }
+        times.sort();
+        let us = |d: Duration| d.as_secs_f64() * 1e6;
+        println!(
+            "{label:<10} | {:>8.1} ({:>8.1}) | {items:>5}",
+            us(times[times.len() / 2]),
+            us(times[0])
+        );
+    }
+    KEYED.with(|k| k.set(0));
+}
+
+/// 100 rows (a view holding a text) in each branch of one `when`, the
+/// branches of the same elements but for their height, flipped by a
+/// press; keys as [`KEYED`] says.
+#[component]
+fn FlippedRows() -> impl IntoElement {
+    let open = signal(false);
+    let keyed = KEYED.with(std::cell::Cell::get);
+    let rows = move |h: f32| {
+        (0..100)
+            .map(|i| {
+                view()
+                    .h(px(h))
+                    .p(px(2.0))
+                    .shared_element((keyed == 2).then(|| format!("row-{i}").into()))
+                    .child(view().flex_1().child(text("row")))
+            })
+            .collect::<Vec<_>>()
+    };
+    view()
+        .on_press(move |_: &()| open.update(|o| *o = !*o))
+        .child(
+            view()
+                .h(px(10.0))
+                .shared_element((keyed == 1).then(|| "beside".into())),
+        )
+        .child(when(open, move || rows(30.0)).otherwise(move || rows(20.0)))
+}
+
+/// `cargo test --release -p nsh-core --lib bench_when_flip -- --ignored --nocapture`:
+/// a `when` of 100 rows flipped to its other branch of the same elements
+/// (the event and the commit), with no key, a key beside them and a key on
+/// each row.
+#[test]
+#[ignore = "a benchmark; run it in release with --ignored --nocapture"]
+fn bench_when_flip() {
+    use std::time::{Duration, Instant};
+    println!("µs flipping a when of 100 rows: median (best) of 1000 | mount items");
+    for (keyed, label) in [(0, "no key"), (1, "key beside"), (2, "keyed rows")] {
+        KEYED.with(|k| k.set(keyed));
+        let mut c = core();
+        c.mount_root(&Root::of::<FlippedRows>());
+        let batch = c.commit().unwrap();
+        let host = super::views::root_host(&batch);
+        let mut times = Vec::new();
+        let mut items = 0;
+        for round in 0..1100 {
+            let start = Instant::now();
+            c.component_event(host, EventKind::Press, &EventPayload::None);
+            let batch = c.commit();
+            // The first 100 warm up.
+            if round >= 100 {
+                times.push(start.elapsed());
+            }
+            items = batch.map_or(0, |b| b.items.len());
         }
         times.sort();
         let us = |d: Duration| d.as_secs_f64() * 1e6;

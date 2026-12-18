@@ -1532,6 +1532,11 @@ pub(super) struct Components {
     /// While a view's slot content is matched: the nested component's host
     /// and the slot (its regions are the slot's).
     pub(super) filling: Option<(NodeId, &'static str)>,
+    /// While the elements of the branch a `when` flipped to are matched
+    /// with the other's, down through the nodes they take over: a view
+    /// showing with a shared element key is not taken over
+    /// ([`Core::match_child`]).
+    pub(super) flipping: bool,
     /// The parents nodes moved out of and into since the order watches
     /// last looked (`core/watch.rs`), as an app's keyed reorder moves its
     /// rows: only a watch whose elements share one of them (or an ancestor
@@ -1793,6 +1798,7 @@ impl Default for Components {
             styles: FxHashMap::default(),
             merges: FxHashMap::default(),
             filling: None,
+            flipping: false,
             moved: Vec::new(),
             lists: FxHashMap::default(),
             environment: Environment::default(),
@@ -5724,6 +5730,18 @@ impl<M: TextEngine> Core<M> {
                         }
                     }
                 };
+                // Across a `when`'s flip, a view showing with a shared
+                // element key leaves, and the element is made anew in its
+                // place (the next ones still match from after it): the two
+                // are the ends of a shared element's move, as TSX's
+                // branches made anew are. What has no key keeps its node
+                // and state.
+                let at = at.filter(|&j| {
+                    !self.components.flipping
+                        || !old[j]
+                            .as_ref()
+                            .is_some_and(|o| self.key(o.id).is_ok_and(|k| self.has_shared_key(k)))
+                });
                 let prev = at.and_then(|j| old[j].take());
                 let made = prev.is_none();
                 let e = if wrapper {
