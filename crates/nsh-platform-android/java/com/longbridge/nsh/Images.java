@@ -337,6 +337,7 @@ final class Images {
             } finally {
                 if (handle != 0) Native.release(handle);
             }
+            uploadSoon(image);
             Image result = image;
             String message = error;
             main.post(() -> finish(request, result, message));
@@ -472,10 +473,19 @@ final class Images {
             } catch (Exception | OutOfMemoryError e) {
                 error = String.valueOf(e);
             }
+            uploadSoon(image);
             Image result = image;
             String message = error;
             main.post(() -> finish(request, result, message));
         });
+    }
+
+    /**
+     * Starts uploading a decoded bitmap on the render thread, which does it while the UI thread gets to the
+     * frame that shows it, instead of in that frame.
+     */
+    private static void uploadSoon(Image image) {
+        if (image != null && image.content instanceof Bitmap) ((Bitmap) image.content).prepareToDraw();
     }
 
     /** Answers {@code info} with the pixel size in a bitmap's header. */
