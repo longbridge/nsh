@@ -5197,6 +5197,8 @@ pub(crate) fn resized(view: &NshView) {
 /// and the pad is hosted above them ([`lifted`]). Walks only the branches
 /// that hold inputs.
 pub(crate) fn sync(surface: &Rc<Surface>) {
+    #[cfg(test)]
+    surface.input_syncs.set(surface.input_syncs.get() + 1);
     let forgotten = FORGOTTEN.with(|q| std::mem::take(&mut *q.borrow_mut()));
     if !forgotten.is_empty() {
         let mut again = Vec::new();

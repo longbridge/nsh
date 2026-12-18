@@ -413,6 +413,11 @@ pub(crate) struct Surface {
     /// Frame callbacks this tick that move no input relative to its
     /// window's geometry ([`Surface::leaves_inputs`]).
     calls_leaving_inputs: Cell<usize>,
+    /// Test hooks: how many times animations were written and inputs synced.
+    #[cfg(test)]
+    pub(crate) animation_writes: Cell<usize>,
+    #[cfg(test)]
+    pub(crate) input_syncs: Cell<usize>,
     /// Views resized since the last pass ([`Surface::draw_when_shown`]).
     resized: RefCell<Vec<NshView>>,
     /// The background set under the root ([`crate::system`]).
@@ -551,6 +556,10 @@ impl Surface {
             inputs_lifted: Cell::new(true),
             values_written: Cell::new(false),
             calls_leaving_inputs: Cell::new(0),
+            #[cfg(test)]
+            animation_writes: Cell::new(0),
+            #[cfg(test)]
+            input_syncs: Cell::new(0),
             resized: RefCell::default(),
             background: Cell::new(None),
             standalone: Cell::new(false),
@@ -1146,6 +1155,8 @@ impl Surface {
     /// Writes the animated values to the views and reports finished
     /// animations.
     pub(crate) fn write_animations(&self) {
+        #[cfg(test)]
+        self.animation_writes.set(self.animation_writes.get() + 1);
         self.values_written.set(true);
         let (finished, mut moved, repick) = {
             let mut anim = self.anim.borrow_mut();
@@ -1752,17 +1763,21 @@ impl Surface {
     fn tick(self: &Rc<Self>, now: f64, drawn: bool) {
         self.drawn.set(drawn);
         let applied = self.apply_queued(FRAME_BATCHES);
-        let ticked = if self.anim.borrow().animating() {
+        let changed = if self.anim.borrow().animating() {
+            let mut anim = self.anim.borrow_mut();
             if drawn {
-                self.anim.borrow_mut().tick_frame(now);
+                anim.tick_frame(now)
             } else {
-                self.anim.borrow_mut().tick(now);
+                anim.tick(now)
             }
-            true
         } else {
             false
         };
-        if applied || ticked {
+        let finished = !self.anim.borrow().finished.is_empty();
+        // An animating graph can hold every value on a frame (a delay, a
+        // stepped easing, a sequence between steps): only a changed value
+        // needs writing, while a finished animation still reports its end.
+        if applied || changed || finished {
             self.write_animations();
         }
         let callbacks = std::mem::take(&mut *self.frame_callbacks.borrow_mut());
@@ -1800,12 +1815,13 @@ impl Surface {
         // A pad hosted above its input's transforms takes the place those
         // transforms show, so it follows them this frame. Only what can
         // move, show or hide an input, or put a transform above it, asks
-        // for a walk: a batch, an animation or frame callback (transitions,
-        // navigation), values a gesture wrote, a move, or a pad lifted
-        // already. A still frame skips it, and so does a frame that only
-        // scrolled ([`Self::leaves_inputs`]) (T-H0195).
+        // for a walk: a batch, an animation whose values changed, a frame
+        // callback (transitions, navigation), values a gesture wrote, a
+        // move, or a pad lifted already. A still frame skips it, and so
+        // does an animating frame whose values held, as does a frame that
+        // only scrolled ([`Self::leaves_inputs`]) (T-H0195).
         let written = self.values_written.replace(false);
-        if applied || ticked || called || moved || written || self.inputs_lifted.get() {
+        if applied || changed || called || moved || written || self.inputs_lifted.get() {
             crate::text_input::sync(self);
         }
     }
@@ -2013,7 +2029,7 @@ mod tests {
     use nsh_core::{
         Bounds, LayoutAnimation, LayoutCurve, LayoutTransition, MountBatch, MountItem, Point,
         ViewKind, ViewStyle,
-        animation::{AnimationOp, AnimationProp, Composite, Driver, Easing},
+        animation::{AnimationOp, AnimationProp, Composite, Driver, Easing, StepPosition},
         geometry::Points,
     };
     use nsh_engine::{Environment, perf::PerfMonitor};
@@ -2076,6 +2092,48 @@ mod tests {
             delay_ms: 0.0,
             frame_rate: None,
         }
+    }
+
+    fn mount_animation(
+        surface: &Rc<Surface>,
+        prop: AnimationProp,
+        value: f32,
+        driver: Driver,
+        animation: u32,
+    ) {
+        surface.apply(&MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: 10,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: nsh_core::ROOT_ID,
+                    child: 10,
+                    before: None,
+                },
+                MountItem::Animation(AnimationOp::CreateValue { node: 1, value }),
+                MountItem::AnimationBindings {
+                    id: 10,
+                    bindings: vec![(prop, 1)],
+                },
+                MountItem::Animation(AnimationOp::Start {
+                    node: 1,
+                    animation,
+                    driver,
+                }),
+            ],
+        });
+    }
+
+    fn mounted_view(surface: &Rc<Surface>) -> crate::view::NshView {
+        surface
+            .mounter
+            .borrow()
+            .views
+            .get(&10)
+            .cloned()
+            .expect("mounted view")
     }
 
     #[test]
@@ -2282,6 +2340,104 @@ mod tests {
             surface.frame(start + f64::from(frame) / 60.0, 1.0 / 60.0, true);
         }
         assert!(!view.has_parent(), "the finished delete did not unparent");
+    }
+
+    #[test]
+    fn a_held_animation_frame_skips_writes_and_input_sync() {
+        let _guard = detached_views_lock();
+        let surface = detached_surface();
+        let stepped = Driver::Timing {
+            to: 1.0,
+            duration_ms: 1_000.0,
+            easing: Easing::Steps(2, StepPosition::JumpEnd),
+            delay_ms: 0.0,
+            frame_rate: None,
+        };
+        mount_animation(&surface, AnimationProp::Opacity, 0.0, stepped, 1);
+        let view = mounted_view(&surface);
+        let mut changed_at = None;
+        for frame in 0..=60 {
+            surface.frame(f64::from(frame) / 60.0, 1.0 / 60.0, true);
+            if view.state().anim().opacity == Some(0.5) {
+                changed_at = Some(frame);
+                break;
+            }
+        }
+        let changed_at = changed_at.expect("animation reached its second step");
+        assert!(surface.anim.borrow().animating());
+        let writes = surface.animation_writes.get();
+        let syncs = surface.input_syncs.get();
+        assert!(writes > 0, "changed frame did not write animations");
+        assert!(syncs > 0, "changed frame did not sync inputs");
+
+        // The next display frame stays in the same step: the graph still
+        // animates, but no value changed.
+        surface.frame(f64::from(changed_at + 1) / 60.0, 1.0 / 60.0, true);
+        assert!(surface.anim.borrow().animating());
+        assert_eq!(surface.animation_writes.get(), writes);
+        assert_eq!(surface.input_syncs.get(), syncs);
+        assert_eq!(view.state().anim().opacity, Some(0.5));
+    }
+
+    #[test]
+    fn a_finished_animation_with_an_unchanged_value_still_reports_it() {
+        let _guard = detached_views_lock();
+        let surface = detached_surface();
+        mount_animation(
+            &surface,
+            AnimationProp::Opacity,
+            1.0,
+            Driver::Timing {
+                to: 1.0,
+                duration_ms: 90.0,
+                easing: Easing::Linear,
+                delay_ms: 0.0,
+                frame_rate: None,
+            },
+            1,
+        );
+        let view = mounted_view(&surface);
+        for frame in 0..=5 {
+            surface.frame(f64::from(frame) / 60.0, 1.0 / 60.0, true);
+        }
+        assert!(surface.anim.borrow().animating());
+        assert!(surface.anim.borrow().finished.is_empty());
+        let writes = surface.animation_writes.get();
+        // The value was 1.0 from the start and stays 1.0: this frame only
+        // ends the animation, whose end must still be written and reported.
+        surface.frame(0.1, 1.0 / 60.0, true);
+        assert!(!surface.anim.borrow().animating());
+        assert!(
+            surface.anim.borrow().finished.is_empty(),
+            "finished animation was not reported"
+        );
+        assert_eq!(surface.animation_writes.get(), writes + 1);
+        assert_eq!(view.state().anim().opacity, Some(1.0));
+    }
+
+    #[test]
+    fn an_animation_that_changes_a_transform_still_writes_and_syncs() {
+        let _guard = detached_views_lock();
+        let surface = detached_surface();
+        mount_animation(
+            &surface,
+            AnimationProp::Transform(0),
+            0.0,
+            timing(1_000.0),
+            1,
+        );
+        let view = mounted_view(&surface);
+        let writes = surface.animation_writes.get();
+        let syncs = surface.input_syncs.get();
+        surface.frame(0.0, 1.0 / 60.0, true);
+        surface.frame(1.0 / 60.0, 1.0 / 60.0, true);
+        let moved = view.state().anim().transform[0];
+        assert!(
+            moved.is_some_and(|v| v > 0.0),
+            "animation did not move its transform: {moved:?}"
+        );
+        assert!(surface.animation_writes.get() > writes);
+        assert!(surface.input_syncs.get() > syncs);
     }
 
     #[test]
