@@ -2435,13 +2435,35 @@ impl Headless {
     }
 
     /// The step `back`: goes back as the user does (a header's back button,
-    /// the back key): in the newest modal, else the whole screen, the
-    /// innermost stack that can go back tells its top page (`onBackPress`,
-    /// when it listens) and pops it (`onDismiss`) unless the page keeps the
-    /// user (`popOnBack={false}`); without one, the newest dialog gets a
-    /// close attempt (`onCancel`, reason `"cancel"`) and closes when
-    /// `closeOnEscape`. Fails when there is nothing to go back from.
+    /// the back key, or Escape on desktops). On desktop environments, Escape
+    /// keymap bindings (including open `<Overlay onCancel>` components such
+    /// as `Popover`, `Menu`, and `Select`) and a focused `closeOnEscape` app
+    /// window dismiss first, matching native desktop hosts; otherwise, in the
+    /// newest modal, else the whole screen, the innermost stack that can go
+    /// back tells its top page (`onBackPress`, when it listens) and pops it
+    /// (`onDismiss`) unless the page keeps the user (`popOnBack={false}`);
+    /// without one, the newest dialog gets a close attempt (`onCancel`,
+    /// reason `"cancel"`) and closes when `closeOnEscape`. Fails when there
+    /// is nothing to go back from.
     pub fn back(&mut self) -> Result<(), String> {
+        self.step("back");
+        if self.environment.desktop() && self.desktop_escape_back() {
+            return self.done();
+        }
+        if !self.go_back(true) {
+            return Err(format!(
+                "{}; {}",
+                failure::NOTHING_TO_GO_BACK_FROM,
+                self.on_screen()
+            ));
+        }
+        self.done()
+    }
+
+    /// Runs [`Self::go_back`] as a settled `"back"` step without re-running
+    /// desktop Escape keymap/window checks (for callers like
+    /// `keyboard.press("escape")` that have already run them).
+    pub(super) fn back_step(&mut self) -> Result<(), String> {
         self.step("back");
         if !self.go_back(true) {
             return Err(format!(

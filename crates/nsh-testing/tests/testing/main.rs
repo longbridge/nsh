@@ -1488,3 +1488,17 @@ fn return_during_a_composition_commits_it_and_does_not_submit() {
     assert!(failed.is_empty(), "{failed:#?}");
     assert_eq!(results.len(), 2);
 }
+
+#[test]
+fn desktop_back_dismisses_overlays_before_stacks_and_dialogs() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/desktop-back");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 24);
+}
