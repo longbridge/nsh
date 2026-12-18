@@ -38,8 +38,8 @@ use nsh_core::{
     geometry::{Bounds, Point, Points, Size, point, px},
 };
 use nsh_dev::protocol::{
-    AccessibilityNode, LayoutNode, PickTarget, SceneQuery, SpanStyle, StepOutcome, TestStep,
-    ViewLayout, ViewStyle,
+    AccessibilityNode, LayoutNode, PickTarget, SceneQuery, SpanStyle, StepOutcome,
+    TestClipboardItem, TestStep, ViewLayout, ViewStyle,
 };
 
 mod forward;
@@ -793,6 +793,14 @@ impl Model {
         setup.as_ref().and_then(|s| s.clipboard.text())
     }
 
+    /// The item on the test's clipboard, every format it keeps (after
+    /// [`Model::set_up`]).
+    pub fn clipboard_item(&self) -> Option<nsh_core::element::ClipboardItem> {
+        use nsh_core::clipboard::ClipboardBackend as _;
+        let setup = self.setup.lock().unwrap_or_else(|e| e.into_inner());
+        setup.as_ref().and_then(|s| s.clipboard.item())
+    }
+
     /// The picks the app asked for, in order (`app.picks`, after [`Model::set_up`]).
     pub fn picks(&self) -> Vec<nsh_core::picker::Pick> {
         let picker = self
@@ -969,6 +977,13 @@ pub trait Scene: Send + Sync {
     fn menu_closed(&self) -> Result<(), String>;
     /// The text on the test's clipboard.
     fn clipboard(&self) -> Result<Option<String>, String>;
+    /// The item on the test's clipboard, every format it keeps; a scene that
+    /// keeps text only holds an item of its text.
+    fn clipboard_item(&self) -> Result<Option<TestClipboardItem>, String> {
+        Ok(self
+            .clipboard()?
+            .map(|text| TestClipboardItem::new(text, None)))
+    }
     /// The app's storage's entries.
     fn storage(&self) -> Result<std::collections::BTreeMap<String, String>, String>;
     /// The window's content is `size` ([`Native::viewport`]): what lies
@@ -1252,6 +1267,9 @@ impl Scene for Model {
     fn clipboard(&self) -> Result<Option<String>, String> {
         Ok(self.clipboard_text())
     }
+    fn clipboard_item(&self) -> Result<Option<TestClipboardItem>, String> {
+        Ok(Model::clipboard_item(self).map(|item| TestClipboardItem::new(item.text, item.html)))
+    }
     fn storage(&self) -> Result<std::collections::BTreeMap<String, String>, String> {
         Ok(self.storage_entries())
     }
@@ -1467,6 +1485,9 @@ pub fn answer(model: &Model, step: &TestStep) -> Option<Result<serde_json::Value
             SceneQuery::Menu => model.menu().and_then(|m| json(to_value(m.map(menu_value)))),
             SceneQuery::MenuClosed => model.menu_closed().map(|()| Value::Null),
             SceneQuery::Clipboard => Ok(Value::from(model.clipboard_text())),
+            SceneQuery::ClipboardItem => {
+                Scene::clipboard_item(model).and_then(|item| json(to_value(item)))
+            }
             SceneQuery::Storage => json(to_value(model.storage_entries())),
             SceneQuery::SetViewport { width, height } => model
                 .set_viewport(Size::new(Points(*width), Points(*height)))
@@ -1670,6 +1691,9 @@ impl Scene for RemoteScene {
     }
     fn clipboard(&self) -> Result<Option<String>, String> {
         self.query(SceneQuery::Clipboard)
+    }
+    fn clipboard_item(&self) -> Result<Option<TestClipboardItem>, String> {
+        self.query(SceneQuery::ClipboardItem)
     }
     fn storage(&self) -> Result<std::collections::BTreeMap<String, String>, String> {
         self.query(SceneQuery::Storage)
@@ -2479,6 +2503,9 @@ impl Agent {
             TestStep::ChooseMenuItem { label } => done(self.choose_menu_item(&label)),
             TestStep::CloseMenu => done(self.close_menu()),
             TestStep::Clipboard => self.scene.clipboard().map(Value::from),
+            TestStep::ClipboardItem => {
+                serde_json::to_value(self.scene.clipboard_item()?).map_err(|e| e.to_string())
+            }
             TestStep::HostSend { name, data } => done(
                 self.scene
                     .send_host_event(&name, data)
@@ -2733,6 +2760,9 @@ impl Agent {
             SceneQuery::Menu => scene.menu().and_then(|m| json(to_value(m.map(menu_value)))),
             SceneQuery::MenuClosed => scene.menu_closed().map(|()| Value::Null),
             SceneQuery::Clipboard => scene.clipboard().map(Value::from),
+            SceneQuery::ClipboardItem => {
+                scene.clipboard_item().and_then(|item| json(to_value(item)))
+            }
             SceneQuery::Storage => scene.storage().and_then(|e| json(to_value(e))),
             SceneQuery::SetViewport { width, height } => scene
                 .set_viewport(Size::new(Points(width), Points(height)))
@@ -5457,6 +5487,9 @@ mod tests {
         fn clipboard(&self) -> Result<Option<String>, String> {
             self.inner.clipboard()
         }
+        fn clipboard_item(&self) -> Result<Option<TestClipboardItem>, String> {
+            Scene::clipboard_item(&*self.inner)
+        }
         fn storage(&self) -> Result<std::collections::BTreeMap<String, String>, String> {
             self.inner.storage()
         }
@@ -6356,6 +6389,167 @@ mod tests {
                 ),
             ]
         );
+        drop(engine);
+    }
+
+    /// A button that copies text with its HTML, and one that copies text only.
+    #[component]
+    fn ClipboardCopier() -> impl IntoElement {
+        view()
+            .child(
+                view()
+                    .on_press(|| {
+                        let mut item = ClipboardItem::default();
+                        item.text = "a b".into();
+                        item.html = Some("<p>a <b>b</b></p>".into());
+                        drop(set_clipboard_item(item));
+                    })
+                    .child(text("Rich")),
+            )
+            .child(
+                view()
+                    .on_press(|| drop(set_clipboard_text("plain")))
+                    .child(text("Plain")),
+            )
+    }
+
+    #[test]
+    fn clipboard_item_reports_none_plain_text_and_html_in_local_and_remote_scenes() {
+        let model = Arc::new(Model::default());
+        let remote_model = model.clone();
+        let remote = Arc::new(RemoteScene::new(move |step| {
+            answer(&remote_model, &step).unwrap()
+        }));
+
+        // Before `Model::set_up`, the clipboard is empty.
+        assert_eq!(model.clipboard_item(), None);
+        assert_eq!(Scene::clipboard_item(&*model), Ok(None));
+        assert_eq!(remote.clipboard_item(), Ok(None));
+
+        // After `Model::set_up` with no initial clipboard, it stays empty.
+        model.set_up(
+            Vec::new(),
+            false,
+            nsh_dev::protocol::TestEnvironment::default(),
+            Arc::new(|_| {}),
+        );
+
+        let mut config = EngineConfig::new(crate::windowed_root::<ClipboardCopier>());
+        model.set_up_engine(&mut config);
+        let (engine, batches) = crate::start(config).unwrap();
+        model.engine_started(engine.control());
+        let feeding = model.clone();
+        std::thread::spawn(move || {
+            while let Ok(batch) = batches.recv() {
+                feeding.apply(&batch);
+            }
+        });
+
+        let ok = StepOutcome::Done {
+            value: serde_json::Value::Null,
+        };
+        let local_agent = Agent::new(
+            model.clone(),
+            Box::new(Fake(engine.control(), Arc::default(), Some(model.clone()))),
+        );
+        let remote_agent = Agent::new(
+            remote.clone(),
+            Box::new(Fake(engine.control(), Arc::default(), Some(model.clone()))),
+        );
+        assert_eq!(local_agent.take(TestStep::Ready { timeout_ms: 5000 }), ok);
+
+        assert_eq!(model.clipboard_item(), None);
+        for agent in [&local_agent, &remote_agent] {
+            assert_eq!(agent.take(TestStep::ClipboardItem), ok);
+            assert_eq!(
+                agent.take(TestStep::Scene {
+                    query: SceneQuery::ClipboardItem,
+                }),
+                ok
+            );
+        }
+
+        // Writing text + HTML keeps both formats on the test's MemoryClipboard.
+        assert_eq!(
+            local_agent.take(TestStep::Press {
+                selector: "Rich".into(),
+            }),
+            ok
+        );
+        let mut expected_rich = ClipboardItem::default();
+        expected_rich.text = "a b".into();
+        expected_rich.html = Some("<p>a <b>b</b></p>".into());
+        assert_eq!(model.clipboard_item(), Some(expected_rich));
+        for agent in [&local_agent, &remote_agent] {
+            assert_eq!(
+                agent.take(TestStep::Clipboard),
+                StepOutcome::Done {
+                    value: serde_json::json!("a b"),
+                }
+            );
+            assert_eq!(
+                agent.take(TestStep::ClipboardItem),
+                StepOutcome::Done {
+                    value: serde_json::json!({
+                        "text": "a b",
+                        "html": "<p>a <b>b</b></p>",
+                    }),
+                }
+            );
+            assert_eq!(
+                agent.take(TestStep::Scene {
+                    query: SceneQuery::ClipboardItem,
+                }),
+                StepOutcome::Done {
+                    value: serde_json::json!({
+                        "text": "a b",
+                        "html": "<p>a <b>b</b></p>",
+                    }),
+                }
+            );
+        }
+
+        // Writing plain text replaces the previous rich item and clears HTML.
+        assert_eq!(
+            local_agent.take(TestStep::Press {
+                selector: "Plain".into(),
+            }),
+            ok
+        );
+        let mut expected_plain = ClipboardItem::default();
+        expected_plain.text = "plain".into();
+        assert_eq!(model.clipboard_item(), Some(expected_plain));
+        for agent in [&local_agent, &remote_agent] {
+            assert_eq!(
+                agent.take(TestStep::Clipboard),
+                StepOutcome::Done {
+                    value: serde_json::json!("plain"),
+                }
+            );
+            assert_eq!(
+                agent.take(TestStep::ClipboardItem),
+                StepOutcome::Done {
+                    value: serde_json::json!({ "text": "plain" }),
+                }
+            );
+        }
+
+        // Seeded via `TestEnvironment::clipboard`, the item holds that text alone.
+        let mut seeded_env = nsh_dev::protocol::TestEnvironment::default();
+        seeded_env.clipboard = Some("seed".into());
+        model.set_up(Vec::new(), false, seeded_env, Arc::new(|_| {}));
+        let mut expected_seed = ClipboardItem::default();
+        expected_seed.text = "seed".into();
+        assert_eq!(model.clipboard_item(), Some(expected_seed));
+        for agent in [&local_agent, &remote_agent] {
+            assert_eq!(
+                agent.take(TestStep::ClipboardItem),
+                StepOutcome::Done {
+                    value: serde_json::json!({ "text": "seed" }),
+                }
+            );
+        }
+
         drop(engine);
     }
 

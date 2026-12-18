@@ -518,6 +518,27 @@ impl TestFile {
     }
 }
 
+/// The item on the test's clipboard, as [`TestStep::ClipboardItem`] answers it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct TestClipboardItem {
+    /// The content as plain text.
+    pub text: String,
+    /// The content as HTML, when written with it (`Clipboard.write`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html: Option<String>,
+}
+
+impl TestClipboardItem {
+    /// An item holding `text` and optional `html`.
+    pub fn new(text: impl Into<String>, html: Option<String>) -> TestClipboardItem {
+        TestClipboardItem {
+            text: text.into(),
+            html,
+        }
+    }
+}
+
 /// Which formats picked images come in ([`TestPick::Images`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -973,6 +994,9 @@ pub enum TestStep {
     /// The text on the test's clipboard (`app.clipboard`): `null` when it
     /// holds none.
     Clipboard,
+    /// The item on the test's clipboard (`app.clipboardItem`): a
+    /// [`TestClipboardItem`], or `null` when it holds none.
+    ClipboardItem,
     /// The embedding app sends event `name` with `data` to the app
     /// (`app.host.send`; `nsh/host`'s `host.on`), then the app settles.
     HostSend {
@@ -1265,6 +1289,8 @@ pub enum SceneQuery {
     Menu,
     /// The text on the test's clipboard, or `null`.
     Clipboard,
+    /// The item on the test's clipboard ([`TestClipboardItem`]), or `null`.
+    ClipboardItem,
     /// The embedding app sends event `name` with `data` to the app
     /// ([`TestStep::HostSend`]).
     HostSend {
@@ -1912,6 +1938,56 @@ mod tests {
             )
             .unwrap(),
             file
+        );
+    }
+
+    #[test]
+    fn clipboard_item_step_query_and_payload_round_trip() {
+        let step = TestStep::ClipboardItem;
+        let wire = serde_json::to_string(&step).unwrap();
+        assert_eq!(wire, r#"{"step":"clipboard_item"}"#);
+        assert_eq!(serde_json::from_str::<TestStep>(&wire).unwrap(), step);
+
+        let scene_step = TestStep::Scene {
+            query: SceneQuery::ClipboardItem,
+        };
+        let scene_wire = serde_json::to_string(&scene_step).unwrap();
+        assert_eq!(
+            scene_wire,
+            r#"{"step":"scene","query":{"query":"clipboard_item"}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<TestStep>(&scene_wire).unwrap(),
+            scene_step
+        );
+
+        let plain = TestClipboardItem::new("plain", None);
+        let plain_wire = serde_json::to_string(&plain).unwrap();
+        assert_eq!(plain_wire, r#"{"text":"plain"}"#);
+        assert_eq!(
+            serde_json::from_str::<TestClipboardItem>(&plain_wire).unwrap(),
+            plain
+        );
+        assert_eq!(
+            serde_json::from_str::<TestClipboardItem>(r#"{"text":"plain","html":null}"#).unwrap(),
+            plain
+        );
+
+        let rich = TestClipboardItem::new("a b", Some("<p>a <b>b</b></p>".into()));
+        let rich_wire = serde_json::to_string(&rich).unwrap();
+        assert_eq!(rich_wire, r#"{"text":"a b","html":"<p>a <b>b</b></p>"}"#);
+        assert_eq!(
+            serde_json::from_str::<TestClipboardItem>(&rich_wire).unwrap(),
+            rich
+        );
+
+        assert_eq!(
+            serde_json::to_string(&None::<TestClipboardItem>).unwrap(),
+            "null"
+        );
+        assert_eq!(
+            serde_json::from_str::<Option<TestClipboardItem>>("null").unwrap(),
+            None
         );
     }
 
