@@ -647,8 +647,13 @@ impl CoreTextEngine {
                 strut_font.leading(),
             )
         };
+        // CoreText places a fixed-height line's baseline a whole number of
+        // points below its top but reports a run delegate's descent as
+        // given: round the strut as `prepare_options` does, so that a line
+        // the attachment fits measures exactly `line_height`.
         let half = (line_height - (strut_ascent + strut_descent + strut_leading)) / 2.0;
-        let (strut_up, strut_down) = (strut_ascent + half, strut_descent + half);
+        let strut_up = (strut_ascent + half).round();
+        let strut_down = line_height - strut_leading - strut_up;
         if align == nsh_core::VerticalAlign::Middle {
             let grow = (up - strut_up).max(down - strut_down).max(0.0);
             (top, strut_up + grow, strut_down + grow)
@@ -6012,6 +6017,47 @@ mod tests {
             assert!(top + chip <= lines[2].y.0 + 0.5, "{chip}");
         }
     }
+    /// An attachment that fits a fixed `lineHeight` keeps its line that
+    /// tall. CoreText puts the line's baseline at the strut rounded to a
+    /// whole point but reports a run delegate's descent as given, so an
+    /// unrounded strut measured the line a point taller than its text.
+    #[test]
+    fn an_attachment_that_fits_keeps_a_fixed_line_height() {
+        let engine = CoreTextEngine::default();
+        for (font_size, line_height) in [(15.0, 24.0), (13.0, 18.0), (14.0, 20.0), (17.0, 26.0)] {
+            let style = ResolvedTextStyle {
+                font_size: Points(font_size),
+                line_height: Points(line_height),
+                ..ResolvedTextStyle::default()
+            };
+            let measure = |chip: Option<(f32, Option<f32>)>| {
+                let mut t = AttributedText::default();
+                t.push("Ask ", style);
+                let mut alignments = nsh_core::AttachmentAlignments::default();
+                if let Some((height, baseline)) = chip {
+                    alignments.set_baseline(t.len_utf16(), baseline.map(Points));
+                    alignments.push(
+                        &mut t,
+                        Size::new(Points(40.0), Points(height)),
+                        VerticalAlign::Baseline,
+                        style,
+                    );
+                }
+                t.push(" more", style);
+                let prepared = engine.prepare_aligned(&t, &alignments);
+                engine.measure(&prepared, None).height.0
+            };
+            assert_eq!(measure(None), line_height);
+            for chip in [(10.0, None), (14.0, Some(11.0))] {
+                assert_eq!(
+                    measure(Some(chip)),
+                    line_height,
+                    "{font_size}/{line_height}: {chip:?}"
+                );
+            }
+        }
+    }
+
     /// Non-`middle` attachments taller than a fixed `lineHeight` grow only
     /// the side of the baseline they reach past, mixed attachments or larger
     /// spans on the same line keep room for both, and fitting attachments do
