@@ -561,6 +561,17 @@ impl NshPlugin {
             .replace('\\', "/")
     }
 
+    /// `path` relative to the app's directory (`asset_root`, `/`-separated)
+    /// when inside it, else the full `/`-separated path: what `metaUrl(...)`
+    /// resolves against `${pluginDir}` (or `asset:/` when there is none).
+    fn meta_path(&self, path: &Path) -> String {
+        path.strip_prefix(&self.asset_root)
+            .or_else(|_| path.strip_prefix(&self.bundler_asset_root))
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/")
+    }
+
     /// Ships the asset `path` with the app and names it (its `asset:/` URL
     /// without the scheme): its path in the app's directory, `/`-separated
     /// on every system. A file outside it fails the build: the files an app
@@ -1025,7 +1036,7 @@ impl Plugin for NshPlugin {
             args.code,
             prologue.as_deref(),
             instrumentation,
-            Some(&self.rel(path)),
+            Some(&self.meta_path(path)),
             &self.modules,
             // A JSX module's classes, checked on its one parse.
             jsx_module.then_some(&self.tailwind.theme),

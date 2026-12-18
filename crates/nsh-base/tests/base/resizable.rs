@@ -1414,3 +1414,136 @@ fn disabling_desktop_divider_drops_focus_and_rejects_stray_focus() {
         "stray Focus on disabled desktop divider must blur"
     );
 }
+
+#[component]
+fn ThreeColumnSplit() -> impl IntoElement {
+    let widths = [signal(0.0_f32), signal(0.0), signal(0.0)];
+    let reported = signal(String::from("none"));
+    let reports = signal(0usize);
+    let [a, b, c] = widths;
+    view()
+        .child(
+            view().w(px(1184.0)).h(px(100.0)).child(
+                h_resizable()
+                    .handle_class("w-px")
+                    .on_resize(move |sizes: &Vec<Points>| {
+                        reported.set(shown(sizes));
+                        reports.update(|n| *n += 1);
+                    })
+                    .child(
+                        resizable_panel()
+                            .size(px(394.0))
+                            .size_range(px(48.0)..px(774.0))
+                            .child(content(a, Axis::Horizontal)),
+                    )
+                    .child(
+                        resizable_panel()
+                            .size(px(394.0))
+                            .size_range(px(360.0)..px(1086.0))
+                            .child(content(b, Axis::Horizontal)),
+                    )
+                    .child(
+                        resizable_panel()
+                            .size(px(394.0))
+                            .size_range(px(48.0)..px(774.0))
+                            .child(content(c, Axis::Horizontal)),
+                    ),
+            ),
+        )
+        .child(text(move || {
+            format!("Widths {} {} {}", a.get(), b.get(), c.get())
+        }))
+        .child(text(move || {
+            format!("Reported {} ({})", reported.get(), reports.get())
+        }))
+}
+
+#[test]
+fn multi_move_three_panel_drag_does_not_compound_and_reverses_to_origin() {
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(px(1200.0), px(400.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<ThreeColumnSplit>())
+    })
+    .expect("the engine starts");
+    app.wait_for("Widths 394 394 394").unwrap();
+    assert!(app.shows("Reported none (0)"));
+
+    // 1. Drag handle 1 (between B and C) left in multiple ticks past B's
+    //    360pt minimum so it pushes into A, then reverse direction slightly.
+    let second = "role:adjustable >> nth=1";
+    let origin = point(px(4.0), px(50.0));
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            TouchAction::Down {
+                target: second.into(),
+                position: Some(origin),
+            },
+            TouchAction::Move {
+                position: point(origin.x - px(20.0), origin.y),
+            },
+            TouchAction::Move {
+                position: point(origin.x - px(40.0), origin.y),
+            },
+            TouchAction::Move {
+                position: point(origin.x - px(60.0), origin.y),
+            },
+            TouchAction::Move {
+                position: point(origin.x - px(80.0), origin.y),
+            },
+            TouchAction::Move {
+                position: point(origin.x - px(60.0), origin.y),
+            },
+        ],
+    )])
+    .unwrap();
+    app.wait_for("Widths 368 360 454").unwrap();
+    assert!(app.shows("Reported none (0)"));
+
+    // Return handle 1 to its press position and release: all three restore
+    // and no resize is reported.
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![TouchAction::Move { position: origin }, TouchAction::Up],
+    )])
+    .unwrap();
+    app.wait_for("Widths 394 394 394").unwrap();
+    app.idle(Duration::from_millis(50)).unwrap();
+    assert!(app.shows("Reported none (0)"));
+
+    // 2. Drag handle 0 (between A and B) right past B's 360pt minimum to
+    //    squeeze C to 48pt, then pull all the way back to the press point.
+    let first = "role:adjustable >> nth=0";
+    app.touch(&[TouchPointer::new(
+        2,
+        vec![
+            TouchAction::Down {
+                target: first.into(),
+                position: Some(origin),
+            },
+            TouchAction::Move {
+                position: point(origin.x + px(400.0), origin.y),
+            },
+        ],
+    )])
+    .unwrap();
+    app.wait_for("Widths 774 360 48").unwrap();
+
+    app.touch(&[TouchPointer::new(
+        2,
+        vec![TouchAction::Move {
+            position: point(origin.x + px(200.0), origin.y),
+        }],
+    )])
+    .unwrap();
+    app.wait_for("Widths 594 360 228").unwrap();
+
+    app.touch(&[TouchPointer::new(
+        2,
+        vec![TouchAction::Move { position: origin }, TouchAction::Up],
+    )])
+    .unwrap();
+    app.wait_for("Widths 394 394 394").unwrap();
+    app.idle(Duration::from_millis(50)).unwrap();
+    assert!(app.shows("Reported none (0)"));
+}

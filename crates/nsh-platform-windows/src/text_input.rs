@@ -1156,7 +1156,10 @@ impl InputState {
         let text: Vec<u16> = self.text().encode_utf16().collect();
         let runs = {
             let config = self.config.borrow();
-            let locale = config.locale.map(|l| l.as_str().to_owned()).unwrap_or_default();
+            let locale = config
+                .locale
+                .map(|l| l.as_str().to_owned())
+                .unwrap_or_default();
             crate::text::fallback_faces(
                 &text,
                 resolved,

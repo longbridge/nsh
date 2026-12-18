@@ -1502,3 +1502,79 @@ fn keymap_bindings_yield_while_an_input_method_composes() {
     assert!(failed.is_empty(), "{failed:#?}");
     assert_eq!(results.len(), 8);
 }
+
+#[test]
+fn import_meta_url_resolves_to_file_urls_in_test_files_and_helpers() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/import-meta-url");
+    let results = run_file(
+        &test_run(None),
+        &dir.join("tests/MetaUrl.test.ts"),
+        &mut |_| {},
+    )
+    .unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 3);
+}
+
+#[test]
+fn import_meta_url_works_for_helpers_outside_the_app_directory() {
+    let root =
+        std::env::temp_dir().join(format!("nsh-testing-meta-url-ext-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let helper_dir = root.join("packages/shared");
+    let app = root.join("apps/demo");
+    let tests_dir = app.join("tests");
+    std::fs::create_dir_all(&helper_dir).unwrap();
+    std::fs::create_dir_all(&tests_dir).unwrap();
+    std::fs::write(app.join("nsh.json"), "{}").unwrap();
+    std::fs::write(
+        helper_dir.join("helper.ts"),
+        r#"import { fileURLToPath } from "url";
+
+export const externalUrl = import.meta.url;
+export const externalSibling = new URL("./sibling.txt", import.meta.url).href;
+export const externalPath = fileURLToPath(import.meta.url);
+"#,
+    )
+    .unwrap();
+    let test_file = tests_dir.join("External.test.ts");
+    std::fs::write(
+        &test_file,
+        r#"import { expect, test } from "nsh/test";
+import { fileURLToPath } from "url";
+import { externalPath, externalSibling, externalUrl } from "../../../packages/shared/helper.ts";
+
+test("an imported helper outside the app gets a valid file URL", () => {
+  const testUrl = new URL(import.meta.url);
+  expect(testUrl.protocol).toBe("file:");
+  expect(testUrl.pathname.endsWith("/apps/demo/tests/External.test.ts")).toBe(true);
+  expect(
+    fileURLToPath(testUrl).replace(/\\/g, "/").endsWith("/apps/demo/tests/External.test.ts")
+  ).toBe(true);
+
+  const helperUrl = new URL(externalUrl);
+  expect(helperUrl.protocol).toBe("file:");
+  expect(helperUrl.pathname.endsWith("/packages/shared/helper.ts")).toBe(true);
+
+  const siblingUrl = new URL(externalSibling);
+  expect(siblingUrl.protocol).toBe("file:");
+  expect(siblingUrl.pathname.endsWith("/packages/shared/sibling.txt")).toBe(true);
+  expect(externalPath.replace(/\\/g, "/").endsWith("/packages/shared/helper.ts")).toBe(true);
+  expect(
+    fileURLToPath(siblingUrl).replace(/\\/g, "/").endsWith("/packages/shared/sibling.txt")
+  ).toBe(true);
+});
+"#,
+    )
+    .unwrap();
+    let run = TestRun {
+        work_dir: app.join(".nsh/test"),
+        ..test_run(None)
+    };
+    let results = run_file(&run, &test_file, &mut |_| {}).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 1);
+}

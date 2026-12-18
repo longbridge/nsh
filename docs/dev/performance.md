@@ -1768,6 +1768,12 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   passes (`OpsTask` executes) 1264–1277 → 688–705, RenderThread `DrawFrames` 2.60–2.67 → 2.00–2.17 ms a frame and its
   `renderFrameImpl` 1.06–1.08 → 0.71–0.72 ms. Where two glyphs overlap (`ry` here) a few pixels draw up to 59/255
   darker, as in a TextView without spans.
+- Android, decoded images uploaded before their frame (vivo V2505A, Android 17, packaged release, arm64; a scroll
+  view of 80 distinct 1080 × 720 JPEGs at full width, swiped through for 8 s under `atrace` (`gfx view hwui`), three
+  rounds each, alternated; `Images.uploadSoon`): RenderThread `Texture upload` of those bitmaps inside `DrawFrames`
+  29 of 29 (10.1–11.9 ms in all) → 4–11 (1.9–5.4 ms); the rest run before the frame that shows them, while the UI
+  thread gets to it. Frame times stay within the run-to-run spread on this GPU (~0.35 ms an upload); an upload costs
+  more on slower GPUs and for larger bitmaps.
 - Android, going back (Pixel 10 Pro, 120 Hz, dev host, Text → the gallery's index with the back button, `gfxinfo
   framestats` over the 300 ms slide, three runs each): 23 → 33 frames, mean frame time ~35 → ~13 ms, RenderThread
   issue ~12 → ~5.5 ms a frame once the slides move by whole pixels; after a back gesture's release ~13–19 → ~4–5 ms.
