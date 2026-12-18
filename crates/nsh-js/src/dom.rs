@@ -1099,7 +1099,13 @@ struct PageAnimation {
 pub(crate) fn bind_page_animation(cx: *mut JsContext, node: JsValue, read: JsValue) {
     use nsh_core::reactive::{Equals, memo};
     let id = node_id(cx, node).expect("a screen");
-    let slot = memo(reactive::Js(cx), read, UNDEFINED, Equals::Default, false);
+    let slot = memo(
+        reactive::Js::new(cx),
+        read,
+        UNDEFINED,
+        Equals::Default,
+        false,
+    );
     // SAFETY: a short borrow of the graph.
     let generation = unsafe { reactive::graph(cx) }.generation(slot);
     dom(cx).page_animations.borrow_mut().insert(
@@ -1125,8 +1131,9 @@ pub(crate) fn update_pop_animation(cx: *mut JsContext, entry: JsValue) {
     for memo in first.into_iter().chain(others) {
         let slot = reactive::live_owner(cx, memo);
         if slot != reactive::NONE_OWNER {
-            let value =
-                reactive::untracked_with(cx, || nsh_core::reactive::read(reactive::Js(cx), slot));
+            let value = reactive::untracked_with(cx, || {
+                nsh_core::reactive::read(reactive::Js::new(cx), slot)
+            });
             // SAFETY: the memo returned a dup.
             unsafe { qjs::JS_FreeValue(cx, value) };
         }
