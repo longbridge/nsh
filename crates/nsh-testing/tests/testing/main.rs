@@ -1160,7 +1160,7 @@ fn native_components_are_read_emit_events_and_report_commands() {
         .unwrap()
         .join("queries/NativeComponent.test.tsx");
     let results = run_file(&test_run(None), &file, &mut |_| {}).unwrap();
-    assert_eq!(results.len(), 5);
+    assert_eq!(results.len(), 4);
     for result in &results {
         assert!(result.failure.is_none(), "{result:?}");
     }

@@ -446,8 +446,9 @@ struct View {
     /// The registered native component the view hosts (`native()`).
     native: Option<NativeComponent>,
     /// The commands the view's native component received since it mounted
-    /// or was cleared ([`Screen::native_commands`]).
-    native_commands: NativeCommands,
+    /// (`app.nativeCommands`).
+    #[cfg(any(test, feature = "js"))]
+    native_commands: Vec<NativeCommand>,
 }
 
 /// A registered native component a view hosts, as the app last set it
@@ -460,48 +461,13 @@ pub struct NativeComponent {
     pub props: BTreeMap<Arc<str>, nsh_core::JsonValue>,
 }
 
-/// A command a registered native component was sent (`ref.command`), as a
-/// test reads it ([`Screen::native_commands`]).
+/// A command a registered native component was sent (`ref.command`), for
+/// `app.nativeCommands`.
+#[cfg(any(test, feature = "js"))]
 #[derive(Debug, Clone, PartialEq)]
-#[non_exhaustive]
-pub struct NativeCommand {
-    /// The command's name.
-    pub name: Arc<str>,
-    /// Its arguments (any JSON value).
-    pub args: nsh_core::JsonValue,
-}
-
-/// How many commands a native component keeps before
-/// [`Screen::native_commands`] reports overflow.
-const NATIVE_COMMAND_LIMIT: usize = 256;
-
-/// The commands a registered native component was sent since it mounted or
-/// was cleared ([`Screen::native_commands`]): up to [`NATIVE_COMMAND_LIMIT`]
-/// entries, and how many later ones overflowed past that limit.
-#[derive(Debug, Default)]
-struct NativeCommands {
-    calls: Vec<NativeCommand>,
-    dropped: usize,
-}
-
-impl NativeCommands {
-    /// Records one native command, counting overflow once
-    /// [`NATIVE_COMMAND_LIMIT`] entries are already held.
-    fn record(&mut self, name: &Arc<str>, args: &nsh_core::JsonValue) {
-        if self.calls.len() < NATIVE_COMMAND_LIMIT {
-            self.calls.push(NativeCommand {
-                name: name.clone(),
-                args: args.clone(),
-            });
-        } else {
-            self.dropped = self.dropped.saturating_add(1);
-        }
-    }
-
-    fn clear(&mut self) {
-        self.calls = Vec::new();
-        self.dropped = 0;
-    }
+pub(crate) struct NativeCommand {
+    pub(crate) name: Arc<str>,
+    pub(crate) args: nsh_core::JsonValue,
 }
 
 /// A view's style as the app set it ([`Screen::view_style`]).
@@ -1096,12 +1062,16 @@ impl Screen {
             MountItem::Command { id, command } => {
                 self.command(*id, command);
                 self.commands.push((*id, command.clone()));
+                #[cfg(any(test, feature = "js"))]
                 if let Command::Native { name, args } = command
                     && self.in_window(*id)
                     && let Some(view) = self.nodes.get_mut(id)
                     && view.native.is_some()
                 {
-                    view.native_commands.record(name, args);
+                    view.native_commands.push(NativeCommand {
+                        name: name.clone(),
+                        args: args.clone(),
+                    });
                 }
             }
             _ => {}
@@ -1461,42 +1431,18 @@ impl Screen {
     }
 
     /// The commands the registered native component the view `selector`
-    /// names was sent (`ref.command`) since it mounted or was cleared
-    /// ([`Screen::clear_native_commands`]), in order: their `name` and
-    /// `args`. `None` when no view matches; an error when several do, the
-    /// view hosts none, or more than [`NATIVE_COMMAND_LIMIT`] arrived
-    /// without being cleared.
-    pub fn native_commands(&self, selector: &str) -> Result<Option<Vec<NativeCommand>>, String> {
+    /// names was sent (`ref.command`) since it mounted, in order. `None`
+    /// when no view matches; an error when several do or the view hosts
+    /// none.
+    #[cfg(any(test, feature = "js"))]
+    pub(crate) fn native_commands(
+        &self,
+        selector: &str,
+    ) -> Result<Option<Vec<NativeCommand>>, String> {
         let Some(id) = self.native_view(selector)? else {
             return Ok(None);
         };
-        let Some(view) = self.nodes.get(&id) else {
-            return Ok(None);
-        };
-        let log = &view.native_commands;
-        if log.dropped > 0 {
-            return Err(crate::failure::native_commands_overflow(
-                selector,
-                log.calls.len().saturating_add(log.dropped),
-                NATIVE_COMMAND_LIMIT,
-                log.dropped,
-            ));
-        }
-        Ok(Some(log.calls.clone()))
-    }
-
-    /// Clears the commands recorded for the registered native component
-    /// `selector` names ([`Screen::native_commands`]), including any
-    /// overflow state. Returns `Ok(false)` when no view matches; an error
-    /// when several do or the view hosts none.
-    pub fn clear_native_commands(&mut self, selector: &str) -> Result<bool, String> {
-        let Some(id) = self.native_view(selector)? else {
-            return Ok(false);
-        };
-        if let Some(view) = self.nodes.get_mut(&id) {
-            view.native_commands.clear();
-        }
-        Ok(true)
+        Ok(self.nodes.get(&id).map(|v| v.native_commands.clone()))
     }
 
     /// The view `selector` names, which hosts a native component.
@@ -1663,6 +1609,7 @@ impl Screen {
             self.key_focus = None;
             self.clear_state(key, nsh_core::tailwind::state::FOCUSED);
         }
+        #[cfg(any(test, feature = "js"))]
         if self.children.contains_key(&id) {
             let mut stack = vec![id];
             while let Some(node) = stack.pop() {
@@ -5267,7 +5214,7 @@ mod tests {
     }
 
     #[test]
-    fn native_commands_are_read_idempotently_cleared_and_dropped_on_removal() {
+    fn native_commands_are_read_idempotently_and_dropped_on_removal() {
         let mut screen = Screen::default();
         screen.apply(&batch(vec![
             create(2, ViewKind::Native),
@@ -5301,14 +5248,6 @@ mod tests {
         ];
         assert_eq!(screen.native_commands("view:2").unwrap().unwrap(), expected);
         assert_eq!(screen.native_commands("view:2").unwrap().unwrap(), expected);
-        assert_eq!(screen.clear_native_commands("view:2"), Ok(true));
-        assert!(
-            screen
-                .native_commands("view:2")
-                .unwrap()
-                .unwrap()
-                .is_empty()
-        );
         assert_eq!(
             screen.native_commands("view:3").unwrap().unwrap(),
             [NativeCommand {
@@ -5317,13 +5256,8 @@ mod tests {
             }]
         );
         assert!(screen.native_commands("view:40").unwrap().is_none());
-        assert_eq!(screen.clear_native_commands("view:40"), Ok(false));
         assert_eq!(
             screen.native_commands("view:4").unwrap_err(),
-            "`view:4` is not a native component: name the view of a `native()` element"
-        );
-        assert_eq!(
-            screen.clear_native_commands("view:4").unwrap_err(),
             "`view:4` is not a native component: name the view of a `native()` element"
         );
 
@@ -5364,50 +5298,6 @@ mod tests {
             insert(1, 2),
             component(2, "acme.toggle"),
         ]));
-        assert!(
-            screen
-                .native_commands("view:2")
-                .unwrap()
-                .unwrap()
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn native_commands_buffer_holds_limit_and_reports_overflow_until_cleared() {
-        let mut screen = Screen::default();
-        let mut items = vec![
-            create(2, ViewKind::Native),
-            frame(2, 0.0, 0.0, 10.0, 10.0),
-            insert(1, 2),
-            component(2, "acme.toggle"),
-        ];
-        items.extend(
-            (0..NATIVE_COMMAND_LIMIT)
-                .map(|i| native(2, "pulse", nsh_core::JsonValue::from(i as u64))),
-        );
-        screen.apply(&batch(items));
-        let got = screen.native_commands("view:2").unwrap().unwrap();
-        assert_eq!(got.len(), NATIVE_COMMAND_LIMIT);
-        assert_eq!(got[0].args, nsh_core::JsonValue::from(0u64));
-        assert_eq!(
-            got[NATIVE_COMMAND_LIMIT - 1].args,
-            nsh_core::JsonValue::from((NATIVE_COMMAND_LIMIT - 1) as u64)
-        );
-
-        screen.apply(&batch(vec![native(
-            2,
-            "pulse",
-            nsh_core::JsonValue::from(256u64),
-        )]));
-        let error = screen.native_commands("view:2").unwrap_err();
-        assert!(
-            error.contains("257 commands, more than the 256 `nativeCommands` keeps (1 dropped)"),
-            "{error}"
-        );
-        assert_eq!(screen.native_commands("view:2").unwrap_err(), error);
-
-        assert_eq!(screen.clear_native_commands("view:2"), Ok(true));
         assert!(
             screen
                 .native_commands("view:2")

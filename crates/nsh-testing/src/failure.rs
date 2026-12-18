@@ -31,10 +31,6 @@ pub(crate) const TIMED_OUT: &str = nsh_core::element::codes::TIMED_OUT;
 /// (`forward` off the web).
 #[cfg(feature = "js")]
 pub(crate) const UNSUPPORTED: &str = "ERR_NSH_TEST_UNSUPPORTED";
-/// A bounded headless test buffer overflowed before the test read or
-/// cleared it (`app.nativeCommands`).
-#[cfg(feature = "js")]
-pub(crate) const OVERFLOW: &str = "ERR_NSH_TEST_OVERFLOW";
 
 /// No `what` (`"view"`, `"pressable view"`, `"input"`, ...) matches
 /// `selector`.
@@ -61,19 +57,6 @@ pub(crate) fn covered(selector: impl std::fmt::Display, cover: &str) -> String {
 pub(crate) fn menu_disabled(label: &str, submenu: bool) -> String {
     let what = if submenu { "submenu" } else { "menu item" };
     format!("the {what} {label:?} is disabled")
-}
-
-/// The native component `selector` names received more commands than
-/// `limit`, so `dropped` of them were not kept (`ERR_NSH_TEST_OVERFLOW`).
-pub(crate) fn native_commands_overflow(
-    selector: impl std::fmt::Display,
-    total: usize,
-    limit: usize,
-    dropped: usize,
-) -> String {
-    format!(
-        "`{selector}` was sent {total} commands, more than the {limit} `nativeCommands` keeps ({dropped} dropped): call `clearNativeCommands` between steps"
-    )
 }
 
 /// The open menu has no item `label`.
@@ -299,11 +282,6 @@ pub(crate) fn code_of(message: &str) -> Option<&'static str> {
         || quoted && message.contains("` is unsupported here: ")
     {
         Some(UNSUPPORTED)
-    } else if quoted
-        && message.contains("` was sent ")
-        && message.contains(" `nativeCommands` keeps (")
-    {
-        Some(OVERFLOW)
     } else {
         None
     }
@@ -357,10 +335,6 @@ mod tests {
             (
                 crate::driver::headless_only("setLifecycle"),
                 Some(UNSUPPORTED),
-            ),
-            (
-                native_commands_overflow("id:wifi", 257, 256, 1),
-                Some(OVERFLOW),
             ),
             ("open(\"./App.tsx\"): the engine did not start".into(), None),
             ("`Pay` matches 2 pressable views".into(), None),

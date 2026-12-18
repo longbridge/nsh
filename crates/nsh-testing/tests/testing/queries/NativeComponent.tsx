@@ -51,13 +51,6 @@ mount(() => <Window id="main">{() => (
     <View onPress={() => toggle?.command("pulse")}><Text>Pulse</Text></View>
     <View onPress={() => toggle?.command("seek", { seconds: 3 })}><Text>Seek</Text></View>
     <View onPress={() => bt?.command("scan")}><Text>Scan</Text></View>
-    <View
-      onPress={() => {
-        for (let i = 0; i < 256; i++) toggle?.command("pulse", { i });
-      }}
-    >
-      <Text>Fill256</Text>
-    </View>
     <View onPress={() => mounted.set(!mounted())}><Text>ToggleMount</Text></View>
     <View onPress={() => duplicated.set(!duplicated())}><Text>ToggleDup</Text></View>
     <View onPress={() => titled.set(false)}><Text>Untitle</Text></View>

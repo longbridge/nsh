@@ -3105,12 +3105,10 @@ impl App {
     }
 
     /// The commands the registered native component the view `selector`
-    /// names was sent (`ref.command`) since it mounted or was cleared with
-    /// `clearNativeCommands`, in order: each its `name` and `args`.
-    /// Reading does not clear the log. `null` when no view matches, and
-    /// empty when it was sent none. Throws when the view hosts no native
-    /// component, the selector is ambiguous, or more commands than the
-    /// per-view buffer keeps (256) arrived (`ERR_NSH_TEST_OVERFLOW`).
+    /// names was sent (`ref.command`) since it mounted, in order: each
+    /// its `name` and `args`. Reading does not clear the log. `null` when
+    /// no view matches, and empty when it was sent none. Throws when the
+    /// view hosts no native component or the selector is ambiguous.
     /// Headless runs only (`ERR_NSH_TEST_UNSUPPORTED` with `--target`).
     pub fn native_commands(&self, selector: String) -> Result<Option<Vec<NativeCommand>>, JsError> {
         self.with(|app| {
@@ -3118,17 +3116,6 @@ impl App {
                 commands.map(|commands| commands.into_iter().map(NativeCommand::from).collect())
             })
         })
-    }
-
-    /// Clears the commands recorded for the registered native component
-    /// the view `selector` names (`nativeCommands`), including any
-    /// overflow state, so subsequent `nativeCommands` calls report only
-    /// commands sent afterwards. Throws `ERR_NSH_TEST_NOT_FOUND` when no
-    /// view matches, or when the view hosts no native component or the
-    /// selector is ambiguous. Headless runs only
-    /// (`ERR_NSH_TEST_UNSUPPORTED` with `--target`).
-    pub fn clear_native_commands(&self, selector: String) -> Result<(), JsError> {
-        self.with(|app| app.clear_native_commands(&selector))
     }
 
     /// Where layout placed the view `selector` names, in the root's
