@@ -262,22 +262,12 @@ pub trait NativeComponent {
         false
     }
 
-    /// Take every button where [`Self::hit`] succeeds, including moves outside
-    /// the view until release or cancellation. The component owns the press
-    /// (including focus, context menus and auxiliary buttons) and cannot hand
-    /// it back by returning false from [`Self::pointer`]. Keep this choice
-    /// constant during a gesture. Child windows receive their own OS input.
-    fn raw_pointer(&self) -> bool {
-        false
-    }
-
     /// A pointer event while the component has the pointer: a press went
     /// down where it hits (the moves and the release follow until the
     /// release, also outside its bounds), or the mouse is over where it
-    /// hits (moves, then [`PointerKind::Leave`]). Unless [`Self::raw_pointer`]
-    /// is set, only the left button goes to the component. The
-    /// others stay with its view. True when it took the event; a press it
-    /// declines goes to the views below.
+    /// hits (moves, then [`PointerKind::Leave`]). Return true on a mouse
+    /// down to capture that press, including non-primary buttons. A
+    /// declined press follows the normal view handling.
     fn pointer(&mut self, event: &Pointer) -> bool {
         let _ = event;
         false
@@ -1175,11 +1165,8 @@ impl Hosted for ComponentItem {
         component.as_ref().is_some_and(|c| c.hit(x, y, size))
     }
 
-    fn raw(&self) -> bool {
-        self.component.try_borrow().is_ok_and(|slot| {
-            slot.as_ref()
-                .is_some_and(|component| component.raw_pointer())
-        })
+    fn accepts_aux_buttons(&self) -> bool {
+        true
     }
 
     fn pointer(&self, event: &crate::view::ItemPointer) -> bool {
@@ -2123,15 +2110,12 @@ mod tests {
         struct Viewport(Rc<RefCell<Vec<Pointer>>>);
         impl NativeComponent for Viewport {
             fn set_prop(&mut self, _: &str, _: Option<&JsonValue>) {}
-            fn raw_pointer(&self) -> bool {
-                true
-            }
             fn hit(&self, x: f32, y: f32, size: (f32, f32)) -> bool {
                 (0.0..size.0).contains(&x) && (0.0..size.1).contains(&y)
             }
             fn pointer(&mut self, event: &Pointer) -> bool {
                 self.0.borrow_mut().push(*event);
-                true
+                event.button != Some(nsh_core::MouseButton::Right)
             }
         }
         let surface = Surface::new(Default::default());
@@ -2142,16 +2126,16 @@ mod tests {
         let heard = Rc::new(RefCell::new(Vec::new()));
         let viewport: Rc<dyn Hosted> = Rc::new(item(Some(Box::new(Viewport(heard.clone())))));
         view.set_native(&viewport, rect(0.0, 0.0, 100.0, 100.0));
-        assert!(crate::input::raw_at(&surface, 12.0, 12.0));
+        assert!(!crate::input::raw_at(&surface, 12.0, 12.0));
         assert!(!crate::input::raw_at(&surface, 150.0, 12.0));
-        let send = |kind, x, buttons| {
+        let send = |kind, x, button, buttons| {
             pointer(
                 &surface,
                 PointerEvent {
                     kind,
                     x,
                     y: 12.0,
-                    button: 2,
+                    button,
                     buttons,
                     pointer: 1,
                     touch: false,
@@ -2164,18 +2148,24 @@ mod tests {
         };
         for (end, expected) in [(K::Up, PointerKind::Up), (K::Cancel, PointerKind::Cancel)] {
             heard.borrow_mut().clear();
-            send(K::Down, 12.0, 4);
-            send(K::Move, 150.0, 4);
-            send(end, 150.0, 0);
+            send(K::Down, 12.0, 2, 4);
+            send(K::Move, 150.0, 2, 4);
+            send(end, 150.0, 2, 0);
             let got = heard.borrow();
             assert_eq!(got[0].button, Some(nsh_core::MouseButton::Middle));
             assert_eq!((got[1].kind, got[1].x), (PointerKind::Move, 150.0));
             assert_eq!(got[2].kind, expected);
             drop(got);
             let count = heard.borrow().len();
-            send(K::Move, 160.0, 0);
+            send(K::Move, 160.0, 2, 0);
             assert_eq!(heard.borrow().len(), count);
         }
+        // Declining a right press leaves subsequent moves uncaptured.
+        heard.borrow_mut().clear();
+        send(K::Down, 12.0, 1, 2);
+        send(K::Move, 160.0, 1, 2);
+        assert_eq!(heard.borrow().len(), 1);
+        send(K::Up, 160.0, 1, 0);
         let mut middle = event(K::Down, 12.0);
         middle.button = 2;
         for kind in [K::Down, K::Up] {
@@ -2201,7 +2191,6 @@ mod tests {
             fn set_prop(&mut self, _: &str, _: Option<&JsonValue>) {}
         }
         let it = item(Some(Box::new(Plain)));
-        assert!(!it.raw());
         assert!(!it.hit(12.0, 12.0, (100.0, 100.0)));
         assert_eq!(it.cursor(12.0, 12.0), None);
         assert!(!it.pointer(&event(crate::input::PointerKind::Down, 12.0)));

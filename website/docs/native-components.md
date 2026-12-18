@@ -649,12 +649,10 @@ as on iOS. Register before `AppView::load`. A registry belongs to one `AppView` 
 
 ## Registering on Windows (Rust)
 
-For a drawn or composed viewport that pans with the middle mouse button, return
-`true` from `NativeComponent::raw_pointer` and from `hit` over the viewport. Check
-`Pointer::button` on `Down` and `Up`, and clear the drag on `Cancel`. Moves continue
-outside the viewport while dragging. The component takes all buttons in that area.
-Its parent loses click, auxiliary click and context menu handling for those presses,
-and the component handles its own focus. Leave the default for ordinary controls.
+For middle-button panning, implement `hit` over the viewport and check
+`Pointer::button` in `pointer`. Return `true` on middle-button down to keep
+receiving moves outside the viewport until release or cancellation. Return
+`false` on other non-primary presses to keep the view's usual handling.
 
 A component that returns a child window from `window()` can implement
 `window_placed(&mut self, at: Option<WindowPlacement>)`. NSH calls it when the placement
