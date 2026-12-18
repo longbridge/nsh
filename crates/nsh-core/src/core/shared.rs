@@ -136,10 +136,10 @@ struct Leaving {
     style: Box<ViewStyle>,
     /// It hides all that is behind its bounds ([`Core::covers_its_bounds`]).
     opaque: bool,
-    /// How many of `ancestors` it can be drawn in, its parent first: up to
-    /// the first that clips its children or places them on its own
-    /// ([`Core::keeps_apart`]), that one included.
-    within: usize,
+    /// Which of `ancestors` clip their children or place them on its own
+    /// ([`Core::keeps_apart`], `sharedBounds`): it is drawn within the
+    /// first of them still in the window ([`Core::holder_over`]).
+    apart: Vec<usize>,
     /// How its content follows its bounds as it fades (`sharedBounds`).
     resize: SharedResize,
     /// Its content, with a copy of its layout, when it follows its bounds
@@ -431,16 +431,15 @@ impl<M: TextEngine> Core<M> {
             if let Some(frame) = self.window_frame(k) {
                 let id = self.nodes[k as usize].id;
                 let mut ancestors = Vec::new();
-                let mut within = None;
+                let mut apart = Vec::new();
                 let mut a = self.nodes[k as usize].parent;
                 while a != NO_KEY {
-                    ancestors.push((a, self.nodes[a as usize].id));
-                    if bounds && within.is_none() && self.keeps_apart(a) {
-                        within = Some(ancestors.len());
+                    if bounds && self.keeps_apart(a) {
+                        apart.push(ancestors.len());
                     }
+                    ancestors.push((a, self.nodes[a as usize].id));
                     a = self.nodes[a as usize].parent;
                 }
-                let within = within.unwrap_or(ancestors.len());
                 let mut subtree = Vec::new();
                 let mut inside = vec![k];
                 while let Some(v) = inside.pop() {
@@ -482,7 +481,7 @@ impl<M: TextEngine> Core<M> {
                     taken,
                     style,
                     opaque,
-                    within,
+                    apart,
                     resize,
                     content,
                     root,
@@ -935,7 +934,7 @@ impl<M: TextEngine> Core<M> {
                 style: self.mounted_view_style(sk),
                 // It stays: nothing of it fades.
                 opaque: false,
-                within: 0,
+                apart: Vec::new(),
                 resize: SharedResize::Clip,
                 content: None,
                 root: self.shared_root(sk),
@@ -1139,9 +1138,10 @@ impl<M: TextEngine> Core<M> {
     /// the other moves of the commit (`before`). `None` when the old view
     /// cannot be drawn there as it showed: a view between it, or its
     /// pair, and that one clips its children or places them on its own
-    /// (a scroll view, a list, `overflow: hidden`, a page), or that one is
+    /// (a scroll view, a list, `overflow: hidden`, a page), that one is
     /// a list, a stack or a top-level view (the window's root, a page, a
-    /// modal: overlays show in those, above their content).
+    /// modal: overlays show in those, above their content), or another
+    /// move lifts the pair's side of it above `z`.
     fn holder_over(&self, key: Key, old: &Leaving, z: i32) -> Option<Holder> {
         let n = &self.nodes[key as usize];
         if !n.created || n.layout.is_none() || n.inline || n.is_overlay() || n.kind.is_root() {
@@ -1157,14 +1157,26 @@ impl<M: TextEngine> Core<M> {
             }
             k = self.nodes[k as usize].parent;
         }
-        let (at, &(holder, holder_id)) =
-            old.ancestors.iter().enumerate().find(|&(_, &(k, a))| {
-                self.key(a).is_ok_and(|key| key == k) && around.contains(&k)
-            })?;
+        let live = |&(k, a): &(Key, NodeId)| self.key(a).is_ok_and(|key| key == k);
+        let (at, &(holder, holder_id)) = old
+            .ancestors
+            .iter()
+            .enumerate()
+            .find(|&(_, ka)| live(ka) && around.contains(&ka.0))?;
         // The nearest view holding both, or none: never one further out.
-        if at >= old.within {
+        // One keeping the old view apart that went with it no longer clips
+        // it; the first still in the window does.
+        let within = old
+            .apart
+            .iter()
+            .find(|&&i| live(&old.ancestors[i]) && self.in_tree(old.ancestors[i].0))
+            .map_or(old.ancestors.len(), |&i| i + 1);
+        if at >= within {
             return None;
         }
+        // A page holds none: its native view holds bars of its own (a
+        // toolbar, a page header) above its content, which the old view
+        // would cover.
         let h = &self.nodes[holder as usize];
         if holder == self.root
             || !self.in_tree(holder)
@@ -1174,6 +1186,16 @@ impl<M: TextEngine> Core<M> {
             || h.root.is_some()
             || matches!(h.kind, Kind::List | Kind::Stack)
         {
+            return None;
+        }
+        // The view in it that holds the new one: lifted above `z` by
+        // another move, the old view would go under its own pair.
+        let new_side = match around.iter().position(|&k| k == holder) {
+            Some(i) if i > 0 => around[i - 1],
+            _ => key,
+        };
+        let side = &self.nodes[new_side as usize];
+        if is_lifted(side.z_index) && side.z_index > z {
             return None;
         }
         // Below the views another move of the commit lifts higher.
@@ -1207,6 +1229,11 @@ impl<M: TextEngine> Core<M> {
                 n.kind,
                 Kind::Scroll | Kind::List | Kind::Cell | Kind::Stack | Kind::Screen | Kind::Modal
             )
+            // An effect or a transition draws its children through it.
+            || n.rare()
+                .shader
+                .as_ref()
+                .is_some_and(|s| s.role != crate::shader::ShaderRole::Fill)
             || n.view_style.overflow_hidden
             || n.view_style
                 .effects
