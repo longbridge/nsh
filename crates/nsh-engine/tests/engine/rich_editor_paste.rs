@@ -165,7 +165,7 @@ const receive = async (e) => {{
     e.text + "|" + e.html + "|" + fileInfo + "|" + overInfo);
 }};
 mount(() => <View>
-  <Editor pasteBehavior="report" pasteMaxSize={{2}} onPaste={{enabled() ? receive : undefined}} />
+  <Editor pasteBehavior="report" onPaste={{enabled() ? receive : undefined}} />
   <View onFileDragEnter={{() => {{ enabled.set(true); result.set("listening"); }} }} />
   <Text>{{result()}}</Text>
 </View>);"#,
@@ -205,10 +205,10 @@ mount(() => <View>
     paste
         .files
         .push(PastedFile::new("ok.txt", "text/plain", b"ab".to_vec()));
-    paste.files.push(PastedFile::new(
+    paste.too_large.push(PastedFile::too_large(
         "big.bin",
         "application/octet-stream",
-        b"abc".to_vec(),
+        3,
     ));
     paste.uris.push(selected_url);
     control.dispatch_event(

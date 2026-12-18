@@ -1,8 +1,8 @@
 // A case of the API's test suite (docs/dev/compatibility.md): pasting
-// into `Editor` of `nsh/base` (`onPaste`, `pasteBehavior`, `pasteMaxSize`).
+// into `Editor` of `nsh/base` (`onPaste`, `pasteBehavior`).
 // The first editor inserts pasted text by default after reporting `onPaste`;
 // the second uses `pasteBehavior="report"` so nothing is inserted while
-// `onPaste` still reports the paste and `pasteMaxSize` limits file reads.
+// `onPaste` still reports the paste.
 import { type PasteEvent, Text, View, signal } from "nsh";
 import { Editor, type EditorRef } from "nsh/base";
 
@@ -31,7 +31,6 @@ export default function BaseEditorPaste() {
           accessibilityLabel="PasteReport"
           defaultValue="init"
           pasteBehavior="report"
-          pasteMaxSize={4}
           onPaste={e => {
             if (e.text.startsWith("insert:")) reportEditor.insert(e.text.slice("insert:".length));
             reportLog.set(format(e));

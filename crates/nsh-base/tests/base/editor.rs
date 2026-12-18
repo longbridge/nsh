@@ -2980,7 +2980,6 @@ fn programmatic_text_replacement_reports_cleared_folds() {
 struct PasteHarnessProps {
     text: String,
     paste_behavior: PasteBehavior,
-    paste_max_size: Option<u64>,
     read_only: bool,
 }
 
@@ -2990,7 +2989,7 @@ fn PasteHarness(props: PasteHarnessProps) -> impl IntoElement {
     let events = signal(String::new());
     let pasted = signal(String::from("-"));
     let ed = component_ref::<Editor>();
-    let mut el = editor()
+    let el = editor()
         .default_value(props.text.clone())
         .read_only(props.read_only)
         .paste_behavior(props.paste_behavior)
@@ -3027,9 +3026,6 @@ fn PasteHarness(props: PasteHarnessProps) -> impl IntoElement {
         })
         .component_ref(&ed)
         .size_full();
-    if let Some(max) = props.paste_max_size {
-        el = el.paste_max_size(max);
-    }
     view()
         .child(view().test_id("editor").w(px(600.0)).h(px(400.0)).child(el))
         .child(text(move || format!("Value {:?}", value.get())))
@@ -3048,7 +3044,7 @@ fn PasteHarness(props: PasteHarnessProps) -> impl IntoElement {
         )
 }
 
-fn start_paste(props: PasteHarnessProps) -> Headless {
+fn start_paste(props: PasteHarnessProps) -> (Headless, NodeId) {
     let mut config = EngineConfig {
         viewport: Size::new(px(800.0), px(900.0)),
         ..EngineConfig::new(nsh_testing::windowed_root_with::<PasteHarness>(move || {
@@ -3058,16 +3054,30 @@ fn start_paste(props: PasteHarnessProps) -> Headless {
     config.environment.os = Os::Linux;
     config.environment.idiom = Idiom::Desktop;
     let mut app = Headless::start(config).expect("the engine starts");
+    let sink = Arc::new(Mutex::new(None::<NodeId>));
+    let sink_out = sink.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let MountItem::Events { id, events } = item
+                && events.contains(EventKind::Paste)
+            {
+                *sink_out.lock().unwrap() = Some(*id);
+            }
+        }
+    });
     see(&mut app, "Pasted -");
-    app
+    let sink = sink
+        .lock()
+        .unwrap()
+        .expect("the editor mounts its paste sink");
+    (app, sink)
 }
 
 #[test]
 fn paste_reports_before_change_and_inserts_text_by_default() {
-    let mut app = start_paste(PasteHarnessProps {
+    let (mut app, _) = start_paste(PasteHarnessProps {
         text: "hello ".into(),
         paste_behavior: PasteBehavior::Insert,
-        paste_max_size: None,
         read_only: false,
     });
     let mut paste = PasteEvent::new("world");
@@ -3087,10 +3097,9 @@ fn paste_reports_before_change_and_inserts_text_by_default() {
 
 #[test]
 fn paste_behavior_report_delivers_event_without_inserting_text() {
-    let mut app = start_paste(PasteHarnessProps {
+    let (mut app, _) = start_paste(PasteHarnessProps {
         text: "original".into(),
         paste_behavior: PasteBehavior::Report,
-        paste_max_size: None,
         read_only: false,
     });
     let mut paste = PasteEvent::new("blocked");
@@ -3111,44 +3120,19 @@ fn paste_behavior_report_delivers_event_without_inserting_text() {
 }
 
 #[test]
-fn paste_max_size_moves_oversized_files_to_too_large() {
-    let mut app = start_paste(PasteHarnessProps {
-        text: String::new(),
-        paste_behavior: PasteBehavior::Report,
-        paste_max_size: Some(2),
-        read_only: false,
-    });
-    let mut paste = PasteEvent::new("");
-    paste
-        .files
-        .push(PastedFile::new("small.txt", "text/plain", vec![1, 2]));
-    paste
-        .files
-        .push(PastedFile::new("big.pdf", "application/pdf", vec![1, 2, 3]));
-    app.paste("id:editor", &paste).unwrap();
-    see(
-        &mut app,
-        r#"Pasted text="" html="" files=["small.txt:text/plain:2"] over=["big.pdf:application/pdf:3"] uris=[]"#,
-    );
-}
-
-#[test]
 fn read_only_editor_ignores_pastes() {
-    let mut app = start_paste(PasteHarnessProps {
+    let (mut app, sink) = start_paste(PasteHarnessProps {
         text: "fixed".into(),
         paste_behavior: PasteBehavior::Insert,
-        paste_max_size: None,
         read_only: true,
     });
     let paste = PasteEvent::new("nope");
     assert!(app.paste("id:editor", &paste).is_err());
-    for id in 1..4096 {
-        app.engine().control().dispatch_event(
-            id,
-            EventKind::Paste,
-            EventPayload::Paste(Box::new(paste.clone())),
-        );
-    }
+    app.engine().control().dispatch_event(
+        sink,
+        EventKind::Paste,
+        EventPayload::Paste(Box::new(paste)),
+    );
     app.wait(Duration::from_millis(50)).unwrap();
     see(&mut app, r#"Value "fixed""#);
     see(&mut app, "Pasted -");

@@ -1773,7 +1773,6 @@ fn sink(ed: Ed) -> impl IntoElement {
         .auto_correct(false)
         .auto_capitalize(AutoCapitalize::None)
         .paste_behavior(PasteBehavior::Report)
-        .paste_max_size(props.paste_max_size)
         .value(move || value.get())
         // The native field is only a keyboard sink; its semantic value is
         // the document, including off-screen rows and external updates.
