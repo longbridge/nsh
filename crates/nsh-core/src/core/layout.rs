@@ -790,34 +790,7 @@ impl<M: TextEngine> Core<M> {
             let resized = list_state.cells_cross != cross;
             list_state.resized |= resized;
             list_state.cells_cross = cross;
-            // Measure natural cross width once per open and once per item-set
-            // change, over the first settled mounted batch — never while
-            // scrolling, so the popup neither jumps mid-scroll nor stays stuck
-            // at an older wide width after filtering or replacing items.
-            let can_settle_cross =
-                if list_state.parent && list_state.fit_cross() && !list_state.cross_settled {
-                    if list_state.count == 0 {
-                        true
-                    } else if list_state.dirty || list_state.items_changed {
-                        false
-                    } else {
-                        let mut ready_items = 0usize;
-                        let mut waiting_bind = false;
-                        for s in &list_state.slots {
-                            if s.ready().is_some() {
-                                ready_items += 1;
-                            } else if s.index.is_some() && s.requested == s.index {
-                                waiting_bind = true;
-                                break;
-                            }
-                        }
-                        ready_items > 0 && !waiting_bind
-                    }
-                } else {
-                    false
-                };
             let cells = std::mem::take(&mut self.nodes[key as usize].children);
-            let mut max_cross = 0.0_f32;
             for &cell in &cells {
                 let node = &self.nodes[cell as usize];
                 // Its built-in bar: laid out by `layout_scrollbars`.
@@ -829,8 +802,7 @@ impl<M: TextEngine> Core<M> {
                     Some(_) => extra_cross,
                 };
                 self.layout.set_host(cell_layout, list_layout);
-                let cell_dirty = self.layout.dirty(cell_layout);
-                if resized || cell_dirty {
+                if resized || !self.layout.is_laid_out(cell_layout) {
                     self.layout_root(cell_layout, available(c));
                     self.nodes[cell as usize].relaid = true;
                     // What its row costs sets the list's overscan.
@@ -840,35 +812,8 @@ impl<M: TextEngine> Core<M> {
                         list.cell_laid_out(slot, views);
                     }
                 }
-                if can_settle_cross {
-                    let active = match self.nodes[cell as usize].slot {
-                        Some(CellSlot::Item(slot)) => self.nodes[key as usize]
-                            .list
-                            .as_ref()
-                            .expect("list")
-                            .slots
-                            .get(slot as usize)
-                            .is_some_and(|s| s.ready().is_some()),
-                        _ => true,
-                    };
-                    if active {
-                        let measure = leaf_measure(&self.text_engine, &mut self.measure_cache);
-                        let natural =
-                            self.layout
-                                .max_content_extent(cell_layout, !horizontal, measure);
-                        if natural.is_finite() {
-                            max_cross = max_cross.max(natural.ceil());
-                        }
-                    }
-                }
             }
             self.nodes[key as usize].children = cells;
-            if can_settle_cross {
-                let list = self.nodes[key as usize].list.as_mut().expect("list");
-                list.content_cross = max_cross;
-                list.cross_settled = true;
-                self.sync_spacer(key, false);
-            }
         }
     }
 

@@ -30,7 +30,7 @@
 //! empty list of dependents.
 
 use super::{
-    Core, Key, Kind, NO_KEY, ScrollState, dirty,
+    CellSlot, Core, Key, Kind, NO_KEY, ScrollState, dirty, leaf_measure,
     list::{Outer, PendingScroll, StickyRange, ignored, push_pending, replay},
     scroll_axis_range,
 };
@@ -322,6 +322,108 @@ impl<M: TextEngine> Core<M> {
             .set_style(spacer, spacer_style(list.horizontal, new, new_cross));
         self.needs_layout = true;
         self.extent_changed = true;
+    }
+
+    /// Settles the natural cross-axis width of every parent-viewport
+    /// `fit_cross` list whose mounted cells are ready before layout runs,
+    /// updating its spacer in place so the popup and its cells lay out once
+    /// at the settled width without an extra commit round.
+    pub(super) fn settle_fit_cross(&mut self) {
+        for i in 0..self.parent_lists.len() {
+            let key = self.parent_lists[i];
+            self.settle_list_fit_cross(key, true);
+        }
+    }
+
+    /// Measures natural cross width once per open and once per item-set
+    /// change for parent-viewport list `key` over its first settled mounted
+    /// batch (never while scrolling). When `in_place` is true (called before
+    /// layout in the current round), updates the spacer's cross dimension
+    /// directly without flagging `extent_changed` so layout settles in the
+    /// same round. When `in_place` is false (called from `update_lists` right
+    /// before `sync_spacer`), leaves the spacer update to `sync_spacer`.
+    pub(super) fn settle_list_fit_cross(&mut self, key: Key, in_place: bool) {
+        let Some(list_layout) = self.nodes[key as usize].layout else {
+            return;
+        };
+        let (horizontal, count) = {
+            let Some(list) = self.nodes[key as usize].list.as_ref() else {
+                return;
+            };
+            if !list.parent || !list.fit_cross() || list.cross_settled {
+                return;
+            }
+            if list.items_changed {
+                return;
+            }
+            if list.count > 0 {
+                let mut ready_items = 0usize;
+                for s in &list.slots {
+                    if s.ready().is_some() {
+                        ready_items += 1;
+                    } else if s.index.is_some() && s.requested == s.index {
+                        return;
+                    }
+                }
+                if ready_items == 0 {
+                    return;
+                }
+            }
+            (list.horizontal, list.count)
+        };
+        if self.displays_none(key) {
+            return;
+        }
+        let mut max_cross = 0.0_f32;
+        if count > 0 || !self.nodes[key as usize].children.is_empty() {
+            let cells = std::mem::take(&mut self.nodes[key as usize].children);
+            let mut active_layouts = Vec::new();
+            for &cell in &cells {
+                let node = &self.nodes[cell as usize];
+                let (Some(cell_layout), false) = (node.layout, node.decoration) else {
+                    continue;
+                };
+                let active = match node.slot {
+                    Some(CellSlot::Item(slot)) => self.nodes[key as usize]
+                        .list
+                        .as_ref()
+                        .expect("list")
+                        .slots
+                        .get(slot as usize)
+                        .is_some_and(|s| s.ready().is_some()),
+                    _ => true,
+                };
+                if active {
+                    self.layout.set_host(cell_layout, list_layout);
+                    active_layouts.push(cell_layout);
+                }
+            }
+            self.nodes[key as usize].children = cells;
+            if self.text_engine.prepares_in_batches() && !active_layouts.is_empty() {
+                self.prepare_new_texts(&active_layouts);
+            }
+            for cell_layout in active_layouts {
+                let measure = leaf_measure(&self.text_engine, &mut self.measure_cache);
+                let natural = self
+                    .layout
+                    .max_content_extent(cell_layout, !horizontal, measure);
+                if natural.is_finite() {
+                    max_cross = max_cross.max(natural.ceil());
+                }
+            }
+        }
+        let list = self.nodes[key as usize].list.as_mut().expect("list");
+        list.content_cross = max_cross;
+        list.cross_settled = true;
+        if in_place && let Some((spacer, len, cross)) = list.spacer {
+            let new_cross = spacer_cross(list);
+            if new_cross != cross {
+                list.spacer = Some((spacer, len, new_cross));
+                self.layout
+                    .set_style(spacer, spacer_style(horizontal, len, new_cross));
+                self.needs_layout = true;
+            }
+        }
     }
 
     /// Finds the view each parent-viewport list is virtualized against

@@ -289,6 +289,11 @@ impl<M: TextEngine> Core<M> {
         }
         self.flush_dirty();
         self.lap(Phase::Flush);
+        // Settle `fit_cross` parent-viewport dropdown spacers before layout so
+        // the popup and its newly bound cells lay out once at the final width.
+        if !self.parent_lists.is_empty() {
+            self.settle_fit_cross();
+        }
         let relayout = self.needs_layout;
         if relayout {
             self.needs_layout = false;

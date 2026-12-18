@@ -1127,6 +1127,13 @@ impl<C> LayoutTree<C> {
         self.nodes[key(node)].cache.is_empty()
     }
 
+    /// Whether `node`'s last full layout (`PerformLayout`) still stands, even
+    /// if a `ComputeSize` probe (such as [`Self::max_content_extent`]) has
+    /// populated measuring entries in its cache.
+    pub(crate) fn is_laid_out(&self, node: NodeId) -> bool {
+        self.nodes[key(node)].cache.is_laid_out()
+    }
+
     /// Calls `f` with each node under `root` (itself too) that has a
     /// context and whose cached layouts are gone: the leaves a layout of
     /// `root` is going to measure. A clean node's subtree is skipped, as

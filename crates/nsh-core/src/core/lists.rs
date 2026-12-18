@@ -363,7 +363,12 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         let list = node.list.as_ref().expect("list");
-        if !(relayout || moved || list.dirty || self.commands.iter().any(|c| c.0 == node.id)) {
+        if !(relayout
+            || moved
+            || list.dirty
+            || list.items_changed
+            || self.commands.iter().any(|c| c.0 == node.id))
+        {
             return;
         }
         let (id, events) = (node.id, node.events);
@@ -931,15 +936,8 @@ impl<M: TextEngine> Core<M> {
             if outer_to.is_some() {
                 self.ask_outer(o.view, outer_to, 0.0);
             }
+            self.settle_list_fit_cross(key, false);
             self.sync_spacer(key, false);
-            if self.nodes[key as usize]
-                .list
-                .as_ref()
-                .is_some_and(|l| l.fit_cross() && !l.cross_settled && l.count > 0)
-            {
-                self.needs_layout = true;
-                self.extent_changed = true;
-            }
             return;
         }
         // Platforms clamp the offset to the content: grow the content
