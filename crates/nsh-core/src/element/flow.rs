@@ -183,7 +183,7 @@ impl Region {
                     // Going from the view to the fallback or back is a
                     // flip, as a `when`'s; a run on the side shown (a reset
                     // while the view shows) is not.
-                    show(elements, None);
+                    show(elements, Some(shows_view));
                 });
             }
         }
