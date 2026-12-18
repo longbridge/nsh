@@ -524,9 +524,11 @@ pub struct ScreenConfig {
     /// reduced motion, and while no hero has a source. Sent again when a
     /// key, a scope, a hero's or source's `sharedResize` or `sharedBounds`
     /// changes, when a view with a hero's key is taken out (or what holds it
-    /// is) or is itself inserted, when the pages under the page change, and
-    /// when reduced motion changes; not when views only change frames, nor
-    /// when a view holding a source is put back.
+    /// is) or is itself inserted, when the pages under the page change, when
+    /// reduced motion changes, and when the page is put back after being
+    /// taken out with what holds it; not when views only change frames, nor
+    /// when a view holding a source (not the source itself, nor the page)
+    /// is put back.
     pub hero_links: Vec<HeroLink>,
     /// Leading header item view.
     pub left: Option<NodeId>,

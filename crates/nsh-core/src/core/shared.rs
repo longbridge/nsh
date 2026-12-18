@@ -968,6 +968,9 @@ impl<M: TextEngine> Core<M> {
                 {
                     break Some(k);
                 }
+                // A target may be a view in another stack: two stacks taken
+                // out together can point at each other, so the walk ends
+                // after as many steps as there are views leaving.
                 hops += 1;
                 let next = (hops <= leaving.len())
                     .then(|| leaving.iter().find(|n| n.id == source))

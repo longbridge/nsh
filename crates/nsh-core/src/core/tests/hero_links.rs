@@ -777,6 +777,58 @@ fn heroes_popped_from_two_stacks_do_not_compare_their_places() {
 }
 
 #[test]
+fn hero_pages_of_two_stacks_taken_out_together_move_nothing() {
+    use StyleValue::Number;
+    let mut c = core();
+    // A row holding two stacks, each with one hero page whose photo has
+    // no view of its key under it but the other stack's photo: each goes
+    // back into the other.
+    let mut ops = view(
+        40,
+        1,
+        &[
+            ("flex", Number(1.0)),
+            ("flexDirection", StyleValue::Str("row")),
+        ],
+    );
+    for stack in [41, 42] {
+        ops.extend([
+            Op::Create {
+                id: stack,
+                tag: Tag::Stack,
+            },
+            style_op(stack, &[("flex", Number(1.0))]),
+            Op::Insert {
+                parent: 40,
+                child: stack,
+                before: None,
+            },
+        ]);
+    }
+    commit(&mut c, ops);
+    push_hero_page(&mut c, 41, 43, 44, 100.0);
+    push_hero_page(&mut c, 42, 45, 46, 60.0);
+    // Both stacks go at once: neither photo stays to go back into.
+    let batch = commit(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 1,
+                child: 40,
+            },
+            Op::Release { id: 46 },
+            Op::Release { id: 45 },
+            Op::Release { id: 44 },
+            Op::Release { id: 43 },
+            Op::Release { id: 42 },
+            Op::Release { id: 41 },
+            Op::Release { id: 40 },
+        ],
+    );
+    assert!(frames_of(&batch, 44).is_empty() && frames_of(&batch, 46).is_empty());
+}
+
+#[test]
 fn two_hero_pages_the_app_pops_move_their_source_back_once() {
     for top_first in [true, false] {
         let mut c = core();
