@@ -1214,8 +1214,7 @@ impl Dt {
             let esc = dt.clone();
             on_key_with("escape", KeyOptions::default(), move |_| {
                 if esc.st.borrow().selection == Selection::None {
-                    esc.set_focus(false);
-                    esc.hit.blur();
+                    esc.give_up_focus();
                 } else {
                     esc.set_selection(Selection::None, true);
                 }
@@ -1263,6 +1262,22 @@ impl Dt {
         if self.focused.get_untracked() != focused {
             self.focused.set(focused);
         }
+    }
+
+    /// Gives the table the keyboard and its hit layer the platform focus,
+    /// as a drag over the cells does: a press elsewhere then blurs it, so
+    /// its keys (the copy shortcut, the arrows) stop acting (#6664). Asked
+    /// for even when `focused` is set: `DataTableApi::focus` may have set
+    /// it with the platform focus elsewhere.
+    pub(crate) fn take_focus(&self) {
+        self.set_focus(true);
+        self.hit.focus();
+    }
+
+    /// Takes the keyboard and the platform focus from the table.
+    pub(crate) fn give_up_focus(&self) {
+        self.set_focus(false);
+        self.hit.blur();
     }
 
     /// Scrolls the selection into view.
@@ -1813,7 +1828,7 @@ impl Dt {
     /// cells do not select. Shift or the secondary modifier selects only
     /// when `selectOnModifierPress`; the press is reported either way.
     fn press_hit(&self, hit: Hit, clicks: u32, modifiers: Modifiers) {
-        self.set_focus(true);
+        self.take_focus();
         let cleared_active = self.st.borrow_mut().active.take().is_some();
         let Some(row) = hit.row else {
             if cleared_active {
@@ -1919,7 +1934,7 @@ impl Dt {
     /// Marks what `hit` names as the menu's and tells the app
     /// (`onContextMenu`).
     fn open_context_menu(&self, hit: Hit, page: Point<Points>) {
-        self.set_focus(true);
+        self.take_focus();
         let column = hit.column.filter(|_| !hit.header);
         // Where rows select and cells do not, the row is the menu's, as
         // gpui-component marks it.
@@ -2005,7 +2020,7 @@ impl Dt {
             header: true,
         };
         let clicks = self.clicks_on(title, clicks);
-        self.set_focus(true);
+        self.take_focus();
         if self.props.column_selectable.get_untracked()
             && self.selectable(def)
             && self.selects_on(modifiers)
