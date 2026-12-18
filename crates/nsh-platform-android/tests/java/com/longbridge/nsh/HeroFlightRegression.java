@@ -75,6 +75,8 @@ public final class HeroFlightRegression extends Instrumentation {
             passed.add("release");
             backButton();
             passed.add("back button");
+            appPopsDuringBackButtonFlight();
+            passed.add("app pops the page while the back button's flight runs");
             appPopsDuringGesture(false);
             passed.add("app pops during the gesture, finger gives up");
             appPopsDuringGesture(true);
@@ -276,6 +278,51 @@ public final class HeroFlightRegression extends Instrumentation {
                 require(host.views[id].getTransitionAlpha() == 1, "source " + id + " shows once its hero landed");
             }
         });
+    }
+
+    /**
+     * The app takes the page out itself while the back button's flight runs, before the core hears the heroes are
+     * back: the core moves the sources from the heroes meanwhile. The hero lands, and the move it already showed
+     * ends then instead of playing again.
+     */
+    private void appPopsDuringBackButtonFlight() throws Exception {
+        routes(LIST, PAGE);
+        settled(PAGE);
+        onMain(() -> host.stack.pop());
+        await(() -> host.stack.flight() != null && host.stack.flight().flying() > 0);
+        // The core's move of the source from the hero's frame, as the app's pop sends it.
+        android.animation.ValueAnimator move = android.animation.ValueAnimator.ofFloat(0, 1);
+        onMain(() -> {
+            move.setDuration(10000);
+            move.start();
+            layoutAnimators().put(SOURCE_A, move);
+            // What the mounter does when the app takes the page out.
+            host.stack.screens.remove((Integer) PAGE);
+            host.stack.popped.remove((Integer) PAGE);
+            host.stack.reconcile();
+            require(host.stack.flight() != null, "the flight goes on after the app pops the page");
+        });
+        settled(LIST);
+        await(() -> host.stack.flight() == null);
+        onMain(() -> {
+            boolean running = move.isRunning();
+            move.cancel();
+            layoutAnimators().remove(SOURCE_A);
+            require(!running, "the core's move of the source ends when the hero lands");
+            require(host.views[SOURCE_A].getTransitionAlpha() == 1, "the source shows once the hero landed");
+        });
+    }
+
+    /** The mounter's running layout animations (the core's moves), by node id. */
+    @SuppressWarnings("unchecked")
+    private android.util.SparseArray<android.animation.Animator> layoutAnimators() {
+        try {
+            java.lang.reflect.Field field = Mounter.class.getDeclaredField("layoutAnimators");
+            field.setAccessible(true);
+            return (android.util.SparseArray<android.animation.Animator>) field.get(host.mounter);
+        } catch (ReflectiveOperationException error) {
+            throw new AssertionError(error);
+        }
     }
 
     /**

@@ -671,15 +671,16 @@ final class StackBox extends FrameLayout implements Node {
     /**
      * The flight of `page`'s heroes is over (landed, back on the page, or cut short): the real views show again. A
      * pop the stack made itself then tells the core the heroes are back, and the page that it was dismissed, in
-     * that order. A page the app took out during the flight moved its sources from the heroes meanwhile: those moves
-     * end at once.
+     * that order. A page the app took out during the flight (popping it itself meanwhile, or during the gesture)
+     * moved its sources from the heroes already: those moves end at once, and the page, gone, hears nothing.
      */
     private void flightEnded(ScreenBox page) {
         HeroFlight f = flight;
         if (f == null || f.page != page) return;
         flight = null;
-        f.end(!f.returning && !popped.contains(page.id) && !screens.contains(page.id));
-        if (f.returning) {
+        boolean gone = !popped.contains(page.id) && !screens.contains(page.id);
+        f.end(gone);
+        if (f.returning && !gone) {
             mounter.heroesReturned(page.id);
             mounter.event(page.id, Native.DISMISS);
         }
