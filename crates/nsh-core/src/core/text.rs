@@ -514,6 +514,7 @@ impl<M: TextEngine> Core<M> {
             cx.layout_hash = text_layout_hash(&cx.alignments, &cx.text, &cx.options);
             cx.cache = None;
             cx.baseline = None;
+            cx.estimated_at = 0;
             cx.same_lines = None;
             cx.no_ahead = false;
             // A text that measures as before leaves every layout standing:

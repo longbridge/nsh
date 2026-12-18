@@ -49,6 +49,7 @@ impl<M: TextEngine> Core<M> {
                 node.layout = Some(layout);
                 self.mark(key, dirty::TEXT_BUILD);
             }
+            self.invalidate_parent_column(key);
         }
         self.sync_reclaim_self(key);
         // Other elements inside text are not supported; they are ignored. A
@@ -80,6 +81,7 @@ impl<M: TextEngine> Core<M> {
         self.pace.made += 1;
         if !self.cull_walking {
             self.cull_epoch += 1;
+            self.invalidate_parent_column(key);
         }
         if was_opaque_overlay {
             if parent != NO_KEY {

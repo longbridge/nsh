@@ -480,6 +480,8 @@ tap id:case-props-view-touch
 # for each view's touch handling.
 style id:none pointerEvents none
 style id:box-none pointerEvents box-none
+style id:class-box-none pointerEvents box-none
+style id:class-box-none-child pointerEvents auto
 style id:plain pointerEvents auto
 prop id:slop hitSlop top=10 right=10 bottom=10 left=10
 prop id:slop-sides hitSlop top=4 left=2

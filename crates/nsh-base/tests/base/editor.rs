@@ -2975,3 +2975,166 @@ fn programmatic_text_replacement_reports_cleared_folds() {
         see(&mut app, "Folds -");
     }
 }
+
+#[derive(Clone, PartialEq, Props)]
+struct PasteHarnessProps {
+    text: String,
+    paste_behavior: PasteBehavior,
+    read_only: bool,
+}
+
+#[component]
+fn PasteHarness(props: PasteHarnessProps) -> impl IntoElement {
+    let value = signal(props.text.clone());
+    let events = signal(String::new());
+    let pasted = signal(String::from("-"));
+    let ed = component_ref::<Editor>();
+    let el = editor()
+        .default_value(props.text.clone())
+        .read_only(props.read_only)
+        .paste_behavior(props.paste_behavior)
+        .on_paste(move |e: &PasteEvent| {
+            events.update(|log| {
+                if !log.is_empty() {
+                    log.push(',');
+                }
+                log.push_str("paste");
+            });
+            let files: Vec<_> = e
+                .files
+                .iter()
+                .map(|f| format!("{}:{}:{}", f.name, f.mime, f.data.len()))
+                .collect();
+            let over: Vec<_> = e
+                .too_large
+                .iter()
+                .map(|f| format!("{}:{}:{}", f.name, f.mime, f.len))
+                .collect();
+            pasted.set(format!(
+                "text={:?} html={:?} files={files:?} over={over:?} uris={:?}",
+                e.text, e.html, e.uris
+            ));
+        })
+        .on_change(move |text: &SharedString| {
+            events.update(|log| {
+                if !log.is_empty() {
+                    log.push(',');
+                }
+                log.push_str("change");
+            });
+            value.set(text.to_string());
+        })
+        .component_ref(&ed)
+        .size_full();
+    view()
+        .child(view().test_id("editor").w(px(600.0)).h(px(400.0)).child(el))
+        .child(text(move || format!("Value {:?}", value.get())))
+        .child(text(move || format!("Events [{}]", events.get())))
+        .child(text(move || format!("Pasted {}", pasted.get())))
+        .child(
+            view()
+                .test_id("insert-custom")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || {
+                    if let Some(api) = ed.api::<EditorApi>() {
+                        api.insert("CUSTOM".into());
+                    }
+                }),
+        )
+}
+
+fn start_paste(props: PasteHarnessProps) -> (Headless, NodeId) {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<PasteHarness>(move || {
+            props.clone()
+        }))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    let sink = Arc::new(Mutex::new(None::<NodeId>));
+    let sink_out = sink.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let MountItem::Events { id, events } = item
+                && events.contains(EventKind::Paste)
+            {
+                *sink_out.lock().unwrap() = Some(*id);
+            }
+        }
+    });
+    see(&mut app, "Pasted -");
+    let sink = sink
+        .lock()
+        .unwrap()
+        .expect("the editor mounts its paste sink");
+    (app, sink)
+}
+
+#[test]
+fn paste_reports_before_change_and_inserts_text_by_default() {
+    let (mut app, _) = start_paste(PasteHarnessProps {
+        text: "hello ".into(),
+        paste_behavior: PasteBehavior::Insert,
+        read_only: false,
+    });
+    let mut paste = PasteEvent::new("world");
+    paste.html = "<b>world</b>".into();
+    paste
+        .files
+        .push(PastedFile::new("shot.png", "image/png", vec![1, 2, 3]));
+    paste.uris.push("file:///tmp/shot.png".into());
+    app.paste("id:editor", &paste).unwrap();
+    see(&mut app, "Events [paste,change]");
+    see(&mut app, r#"Value "worldhello ""#);
+    see(
+        &mut app,
+        r#"Pasted text="world" html="<b>world</b>" files=["shot.png:image/png:3"] over=[] uris=["file:///tmp/shot.png"]"#,
+    );
+}
+
+#[test]
+fn paste_behavior_report_delivers_event_without_inserting_text() {
+    let (mut app, _) = start_paste(PasteHarnessProps {
+        text: "original".into(),
+        paste_behavior: PasteBehavior::Report,
+        read_only: false,
+    });
+    let mut paste = PasteEvent::new("blocked");
+    paste
+        .files
+        .push(PastedFile::new("img.png", "image/png", vec![9, 8]));
+    app.paste("id:editor", &paste).unwrap();
+    see(
+        &mut app,
+        r#"Pasted text="blocked" html="" files=["img.png:image/png:2"] over=[] uris=[]"#,
+    );
+    see(&mut app, "Events [paste]");
+    see(&mut app, r#"Value "original""#);
+
+    app.press("id:insert-custom").unwrap();
+    see(&mut app, "Events [paste,change]");
+    see(&mut app, r#"Value "CUSTOMoriginal""#);
+}
+
+#[test]
+fn read_only_editor_ignores_pastes() {
+    let (mut app, sink) = start_paste(PasteHarnessProps {
+        text: "fixed".into(),
+        paste_behavior: PasteBehavior::Insert,
+        read_only: true,
+    });
+    let paste = PasteEvent::new("nope");
+    assert!(app.paste("id:editor", &paste).is_err());
+    app.engine().control().dispatch_event(
+        sink,
+        EventKind::Paste,
+        EventPayload::Paste(Box::new(paste)),
+    );
+    app.wait(Duration::from_millis(50)).unwrap();
+    see(&mut app, r#"Value "fixed""#);
+    see(&mut app, "Pasted -");
+    see(&mut app, "Events []");
+}

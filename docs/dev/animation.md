@@ -209,8 +209,8 @@ below, noted as leaving without leaving, and on the pop that source with the lea
 and one `sharedScope`: the nearest one around the view, or for a zoom, the page's. The backends only fade the page.
 The pages hear `onTransitionStart` / `onTransitionEnd` / `onGestureCancel` (payload `navigation::transition_payload`)
 from the backend that runs the motion: `Nav::start` / `end` on the desktops, `moveScreens` on the web, `StackBox` on
-Android, the navigation delegate's `willShow` and its coordinator on iOS; a change at once sends start and end
-together.
+Android, the navigation delegate's `willShow`, `didShow` and its coordinator on iOS; a change at once sends start and
+end together.
 
 ## Shared moves and their content
 
@@ -224,6 +224,10 @@ the core sends `MountItem::FrameContent` before the frame it applies to, and eac
 in step with the frame animation it already runs (the shared stepper `transition::Live` on the desktops), giving the view
 its own `overflow` back when the move ends or another frame replaces it. The view's own paint (background, border,
 corners, shadow) follows the frame unscaled.
+
+How a `sharedBounds` pair crossfades is decided in the core as well (`core/shared.rs`): which end fades, and where the
+old view is drawn relative to the new one, so that two ends with opaque backgrounds never let the back show through
+halfway. The backends only run the removal fade and style transitions the batch asks for.
 
 A move lifts the element and the views it is in above their siblings (`zIndex`) until it settles. Moves that start
 in one commit are ranked so that two crossing ones never leave one under the other's lifted container: the one

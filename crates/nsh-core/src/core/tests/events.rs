@@ -588,6 +588,60 @@ fn pointer_events_classes_inherit_as_in_css() {
     assert_eq!(pointer(&batch, 2), Some(P::BoxOnly));
 }
 
+#[test]
+fn pointer_events_box_none_class_applies_to_the_view_alone() {
+    use crate::props::PointerEvents as P;
+    let mut c = core();
+    // 2 box-none { 3 }, 6 none { 7 box-none { 8 } }
+    view_with_classes(&mut c, 2, "pointer-events-box-none");
+    view_with_classes(&mut c, 6, "pointer-events-none");
+    let mut ops = Vec::new();
+    for (id, parent, classes) in [
+        (3, 2, "p-1"),
+        (7, 6, "pointer-events-box-none"),
+        (8, 7, "p-1"),
+    ] {
+        ops.extend([
+            Op::Create { id, tag: Tag::View },
+            class_op(id, classes),
+            Op::Insert {
+                parent,
+                child: id,
+                before: None,
+            },
+        ]);
+    }
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    let pointer = |batch: &MountBatch, id| {
+        batch.items.iter().rev().find_map(|i| match i {
+            MountItem::ViewProps { id: i, props } if *i == id => Some(props.pointer_events),
+            _ => None,
+        })
+    };
+    // `box-none` is not inherited by children.
+    assert_eq!(pointer(&batch, 2), Some(P::BoxNone));
+    assert_eq!(pointer(&batch, 3), None);
+    // Inside `pointer-events-none`, `pointer-events-box-none` opens the
+    // ancestor to `box-none` so touches can reach 8 through 6 and 7.
+    assert_eq!(pointer(&batch, 6), Some(P::BoxNone));
+    assert_eq!(pointer(&batch, 7), Some(P::BoxNone));
+    assert_eq!(pointer(&batch, 8), None);
+    // Clearing 7's class returns 6 to `none`.
+    c.apply(class_op(7, "p-1")).unwrap();
+    let batch = c.commit().unwrap();
+    assert_eq!(pointer(&batch, 6), Some(P::None));
+    assert_eq!(pointer(&batch, 7), Some(P::Auto));
+    // An explicit `Prop::PointerEvents` still wins over the class.
+    c.apply(Op::SetProp {
+        id: 2,
+        prop: Prop::PointerEvents(P::None),
+    })
+    .unwrap();
+    let batch = c.commit().unwrap();
+    assert_eq!(pointer(&batch, 2), Some(P::None));
+}
+
 /// A view made in a later round than its `pointer-events` was worked out
 /// (one styled before it joins the tree) still mounts it: a layer that
 /// lets touches through would otherwise take them all.

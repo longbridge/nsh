@@ -675,6 +675,15 @@ impl Surface {
         };
         // Remote images download with NSURLSession.
         crate::image::install_transport();
+        // A standalone app's engine panic has to end the process on the main
+        // thread. Quit and Dock reopen both used to run on `nsh-engine`, so a
+        // dead thread left a Dock icon that could not open a window. An
+        // embedded view does not install the hook, so the host process stays.
+        if self.standalone.get() {
+            config.__on_engine_panic(|| {
+                crate::app::engine_thread_lost();
+            });
+        }
         match Engine::start_with(config, CoreTextEngine::default, sink, setup) {
             Ok(engine) => {
                 // The app's downloaded images go through its disk cache.
@@ -736,6 +745,15 @@ impl Surface {
         if let Some(control) = &*self.control.borrow() {
             f(control);
         }
+    }
+
+    /// The engine thread is still reading input. False when it panicked or
+    /// has already returned: do not deliver quit or reopen onto it.
+    pub(crate) fn engine_running(&self) -> bool {
+        self.engine
+            .borrow()
+            .as_ref()
+            .is_some_and(|engine| engine.__reading_input())
     }
 
     /// A handle to the engine's events that stays usable after this surface

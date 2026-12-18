@@ -293,28 +293,13 @@ fn resolve_open_entry(test_dir: &Path, entry: &str) -> Option<PathBuf> {
     None
 }
 
-/// Image assets in NSH automatically load `@2x` / `@3x` sibling files when
-/// present; include them in the dependency set so editing a density variant
-/// re-runs tests that import the base image.
+/// Bitmap image assets in NSH automatically load pixel-density sibling files
+/// (`@1.5x`..`@4x`, matching [`crate::plugin::variants`]) when present;
+/// include them in the dependency set so editing a density variant re-runs
+/// tests that import the base image.
 fn add_density_variants(path: &Path, files: &mut BTreeSet<PathBuf>) {
-    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-        return;
-    };
-    if !matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "png" | "jpg" | "jpeg" | "webp" | "gif"
-    ) {
-        return;
-    }
-    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-        return;
-    };
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    for scale in ["@2x", "@3x"] {
-        let candidate = parent.join(format!("{stem}{scale}.{ext}"));
-        if let Ok(canonical) = dunce::canonicalize(&candidate) {
+    for (_, variant) in crate::plugin::variants(path) {
+        if let Ok(canonical) = dunce::canonicalize(&variant) {
             files.insert(canonical);
         }
     }
@@ -629,6 +614,115 @@ mod tests {
         assert!(deps.files.contains(&util));
         assert!(deps.files.contains(&img));
         assert!(deps.files.contains(&img2x));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn traces_all_image_scales_and_heic_variants_case_insensitively() {
+        let dir = temp_dir("density-scales-and-heic");
+        write(&dir, "nsh.json", "{}");
+        let png = write(&dir, "assets/logo.png", "1x");
+        let png15 = write(&dir, "assets/logo@1.5x.png", "1.5x");
+        let png2 = write(&dir, "assets/logo@2x.png", "2x");
+        let png3 = write(&dir, "assets/logo@3x.png", "3x");
+        let png4 = write(&dir, "assets/logo@4x.png", "4x");
+        let upper_png = write(&dir, "assets/badge.PNG", "1x");
+        let upper_png15 = write(&dir, "assets/badge@1.5x.PNG", "1.5x");
+        let upper_png4 = write(&dir, "assets/badge@4x.PNG", "4x");
+        let heic = write(&dir, "assets/photo.heic", "1x");
+        let heic15 = write(&dir, "assets/photo@1.5x.heic", "1.5x");
+        let heic2 = write(&dir, "assets/photo@2x.heic", "2x");
+        let heic4 = write(&dir, "assets/photo@4x.heic", "4x");
+        let upper_heic = write(&dir, "assets/banner.HEIC", "1x");
+        let upper_heic2 = write(&dir, "assets/banner@2x.HEIC", "2x");
+        let svg = write(&dir, "assets/mark.svg", "<svg/>");
+        let svg2 = write(&dir, "assets/mark@2x.svg", "<svg/>");
+        let test_file = write(
+            &dir,
+            "App.test.tsx",
+            concat!(
+                "import logo from './assets/logo.png';\n",
+                "import badge from './assets/badge.PNG';\n",
+                "import photo from './assets/photo.heic';\n",
+                "import banner from './assets/banner.HEIC';\n",
+                "import mark from './assets/mark.svg';\n",
+                "console.log(logo, badge, photo, banner, mark);\n",
+            ),
+        );
+
+        let graph = trace_test_files(&dir, std::slice::from_ref(&test_file), &[]).unwrap();
+        let deps = &graph[&test_file];
+        assert!(deps.opaque.is_none(), "{:?}", deps.opaque);
+        for expected in [
+            &png,
+            &png15,
+            &png2,
+            &png3,
+            &png4,
+            &upper_png,
+            &upper_png15,
+            &upper_png4,
+            &heic,
+            &heic15,
+            &heic2,
+            &heic4,
+            &upper_heic,
+            &upper_heic2,
+            &svg,
+        ] {
+            assert!(
+                deps.files.contains(expected),
+                "missing expected dependency {}",
+                expected.display()
+            );
+        }
+        assert!(
+            !deps.files.contains(&svg2),
+            "SVG imports must not track density variants"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skips_density_variants_for_already_suffixed_imports() {
+        let dir = temp_dir("density-already-suffixed");
+        write(&dir, "nsh.json", "{}");
+        let logo2x = write(&dir, "assets/logo@2x.png", "2x");
+        let logo2x_2x = write(&dir, "assets/logo@2x@2x.png", "double");
+        let logo15x = write(&dir, "assets/logo@1.5x.png", "1.5x");
+        let logo15x_2x = write(&dir, "assets/logo@1.5x@2x.png", "double");
+        let invalid = write(&dir, "assets/flag@infx.png", "1x");
+        let invalid_15x = write(&dir, "assets/flag@infx@1.5x.png", "1.5x");
+        let invalid_2x = write(&dir, "assets/flag@infx@2x.png", "2x");
+        let test_file = write(
+            &dir,
+            "App.test.tsx",
+            concat!(
+                "import a from './assets/logo@2x.png';\n",
+                "import b from './assets/logo@1.5x.png';\n",
+                "import c from './assets/flag@infx.png';\n",
+                "console.log(a, b, c);\n",
+            ),
+        );
+
+        let graph = trace_test_files(&dir, std::slice::from_ref(&test_file), &[]).unwrap();
+        let deps = &graph[&test_file];
+        assert!(deps.opaque.is_none(), "{:?}", deps.opaque);
+        assert!(deps.files.contains(&logo2x));
+        assert!(deps.files.contains(&logo15x));
+        assert!(deps.files.contains(&invalid));
+        assert!(deps.files.contains(&invalid_15x));
+        assert!(deps.files.contains(&invalid_2x));
+        assert!(
+            !deps.files.contains(&logo2x_2x),
+            "already-suffixed @2x import must not generate nested variants"
+        );
+        assert!(
+            !deps.files.contains(&logo15x_2x),
+            "already-suffixed @1.5x import must not generate nested variants"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

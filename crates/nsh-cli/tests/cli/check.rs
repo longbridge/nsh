@@ -379,3 +379,53 @@ fn check_warns_of_inconsistent_locales() {
     );
     assert!(!stderr.contains("`zh-TW` is missing"), "{stderr}");
 }
+
+#[test]
+fn check_allows_explicit_ts_and_tsx_import_extensions() {
+    struct Directory(std::path::PathBuf);
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = Directory(std::env::temp_dir().join(format!(
+        "nsh-cli-ts-ext-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    )));
+    let root = &dir.0;
+    fs::create_dir_all(root).unwrap();
+    fs::write(root.join("nsh.json"), "{\n  \"name\": \"TsExtTest\"\n}\n").unwrap();
+    fs::write(
+        root.join("tsconfig.json"),
+        "{\n  \"extends\": \"./.nsh/tsconfig.json\",\n  \"include\": [\"**/*.ts\", \"**/*.tsx\"]\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("helper.ts"),
+        "export function greet(name: string): string {\n  return `Hello, ${name}`;\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("Badge.tsx"),
+        "import { Text } from \"nsh\";\nexport function Badge(props: { label: string }) {\n  return <Text>{props.label}</Text>;\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("App.tsx"),
+        "import { mount } from \"nsh\";\nimport { greet } from \"./helper.ts\";\nimport { Badge } from \"./Badge.tsx\";\nmount(() => <Badge label={greet(\"NSH\")} />);\n",
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_nsh"))
+        .args(["check"])
+        .arg(root)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stderr}\n{stdout}");
+}
