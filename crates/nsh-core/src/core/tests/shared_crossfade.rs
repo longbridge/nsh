@@ -408,3 +408,364 @@ fn an_opaque_old_view_goes_where_it_is_drawn_over_its_pair() {
             .any(|m| matches!(m, MountItem::ViewStyle { id: 6, style } if style.opacity < 1.0))
     );
 }
+
+/// A box (2) holding a column (3, `left`) with the opaque card (5) and a
+/// pane (4, `right`); `setup` runs before the first commit.
+fn pane_scene(c: &mut Core<FakeEngine>, left: Tag, right: Tag, setup: Vec<Op>) -> MountBatch {
+    use StyleValue::{Number, Str};
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::View,
+        },
+        style_op(
+            2,
+            &[
+                ("flexDirection", Str("row")),
+                ("width", Number(300.0)),
+                ("height", Number(200.0)),
+            ],
+        ),
+        Op::Insert {
+            parent: 1,
+            child: 2,
+            before: None,
+        },
+    ];
+    for (id, tag) in [(3, left), (4, right)] {
+        ops.extend([
+            Op::Create { id, tag },
+            style_op(id, &[("width", Number(150.0)), ("height", Number(200.0))]),
+            Op::Insert {
+                parent: 2,
+                child: id,
+                before: None,
+            },
+        ]);
+    }
+    ops.extend(setup);
+    apply(c, ops);
+    c.commit().unwrap()
+}
+
+/// The opaque card `id` keyed `card`, `width`×`height`, in `parent`.
+fn opaque_card(id: NodeId, parent: NodeId, width: f32, height: f32) -> Vec<Op> {
+    use StyleValue::Number;
+    vec![
+        Op::Create { id, tag: Tag::View },
+        style_op(
+            id,
+            &[
+                ("width", Number(width)),
+                ("height", Number(height)),
+                ("backgroundColor", OPAQUE),
+            ],
+        ),
+        Op::SetProp {
+            id,
+            prop: Prop::SharedBounds(Some("card".into())),
+        },
+        Op::Insert {
+            parent,
+            child: id,
+            before: None,
+        },
+    ]
+}
+
+/// The card 5 leaves `from` and its detail (6) comes in `to`.
+fn card_to_detail(c: &mut Core<FakeEngine>, from: NodeId, to: NodeId) -> MountBatch {
+    let mut ops = vec![
+        Op::Remove {
+            parent: from,
+            child: 5,
+        },
+        Op::Release { id: 5 },
+    ];
+    ops.extend(opaque_card(6, to, 140.0, 120.0));
+    apply(c, ops);
+    c.commit().unwrap()
+}
+
+/// Whether the new view `id` fades in from transparent.
+fn fades_in(batch: &MountBatch, id: NodeId) -> bool {
+    batch.items.iter().any(
+        |m| matches!(m, MountItem::ViewStyle { id: v, style } if *v == id && style.opacity == 0.0),
+    )
+}
+
+/// The view the old view `id` is put in for its fade.
+fn fade_holder(batch: &MountBatch, id: NodeId) -> Option<NodeId> {
+    let at = batch
+        .items
+        .iter()
+        .position(|m| matches!(m, MountItem::Remove { id: r } if *r == id))?;
+    batch.items[..at].iter().rev().find_map(|m| match *m {
+        MountItem::Insert { parent, child, .. } if child == id => Some(parent),
+        _ => None,
+    })
+}
+
+/// A card partly scrolled out of its scroll view is not drawn out of it:
+/// it fades in the scroll view, still clipped, as the detail fades in.
+#[test]
+fn an_opaque_old_view_in_a_scroll_view_stays_clipped_by_it() {
+    use StyleValue::Number;
+    let mut c = core();
+    let mut setup = opaque_card(5, 3, 60.0, 40.0);
+    setup.extend([
+        Op::Create {
+            id: 7,
+            tag: Tag::View,
+        },
+        style_op(7, &[("height", Number(400.0))]),
+        Op::Insert {
+            parent: 3,
+            child: 7,
+            before: None,
+        },
+    ]);
+    pane_scene(&mut c, Tag::Scroll, Tag::View, setup);
+    c.set_scroll_offset(3, point(px(0.0), px(20.0)), u32::MAX);
+    c.commit();
+    let batch = card_to_detail(&mut c, 3, 4);
+    assert_eq!(fade_holder(&batch, 5), Some(3), "{:?}", batch.items);
+    assert!(fades_in(&batch, 6), "{:?}", batch.items);
+}
+
+/// The same when the new view is the one in a scroll view.
+#[test]
+fn an_opaque_new_view_in_a_scroll_view_fades_in() {
+    let mut c = core();
+    pane_scene(
+        &mut c,
+        Tag::View,
+        Tag::Scroll,
+        opaque_card(5, 3, 60.0, 40.0),
+    );
+    let batch = card_to_detail(&mut c, 3, 4);
+    assert_eq!(fade_holder(&batch, 5), Some(3), "{:?}", batch.items);
+    assert!(fades_in(&batch, 6), "{:?}", batch.items);
+}
+
+/// A card in a list's cell is not drawn out of the list.
+#[test]
+fn an_opaque_old_view_in_a_list_stays_in_its_cell() {
+    let mut c = core();
+    pane_scene(
+        &mut c,
+        Tag::List,
+        Tag::View,
+        vec![
+            Op::SetProp {
+                id: 3,
+                prop: Prop::EstimatedItemSize(px(50.0)),
+            },
+            Op::SetProp {
+                id: 3,
+                prop: Prop::Count(2),
+            },
+        ],
+    );
+    let (mut next_id, mut cells) = (100, Vec::new());
+    render_binds(&mut c, &mut next_id, &mut cells, 50.0);
+    c.commit();
+    apply(&mut c, opaque_card(5, cells[0], 60.0, 40.0));
+    c.commit();
+    let batch = card_to_detail(&mut c, cells[0], 4);
+    assert_eq!(fade_holder(&batch, 5), Some(cells[0]), "{:?}", batch.items);
+    assert!(fades_in(&batch, 6), "{:?}", batch.items);
+}
+
+/// The window's root holds overlays above its content: an old view is not
+/// drawn over them.
+#[test]
+fn an_opaque_old_view_is_not_drawn_over_the_root() {
+    let mut c = core();
+    apply(&mut c, opaque_card(5, 1, 60.0, 40.0));
+    c.commit();
+    let mut ops = vec![
+        Op::Remove {
+            parent: 1,
+            child: 5,
+        },
+        Op::Release { id: 5 },
+    ];
+    ops.extend(opaque_card(6, 1, 140.0, 120.0));
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    assert!(fades_in(&batch, 6), "{:?}", batch.items);
+}
+
+/// A translucent old view would let its pair show through from the first
+/// frame: both fade.
+#[test]
+fn a_translucent_old_view_over_an_opaque_one_both_fade() {
+    let half = StyleValue::Str("rgba(51, 102, 255, 0.5)");
+    let mut c = core();
+    album_box(&mut c, half);
+    let batch = open_detail(&mut c, 3, OPAQUE);
+    assert!(fades_in(&batch, 20), "{:?}", batch.items);
+}
+
+/// Two pairs crossfading in one commit: a card opening while the detail
+/// shown closes into its own card. The one opening ends larger and goes
+/// above the other, its old view too.
+#[test]
+fn old_views_of_one_commit_stack_as_their_moves_lift() {
+    use StyleValue::{Number, Str};
+    let card = |id: NodeId, key: &str| {
+        vec![
+            Op::Create { id, tag: Tag::View },
+            style_op(
+                id,
+                &[
+                    ("height", Number(72.0)),
+                    ("flexGrow", Number(1.0)),
+                    ("flexBasis", Number(0.0)),
+                    ("backgroundColor", OPAQUE),
+                ],
+            ),
+            Op::SetProp {
+                id,
+                prop: Prop::SharedBounds(Some(key.into())),
+            },
+        ]
+    };
+    let detail = |id: NodeId, key: &str| {
+        vec![
+            Op::Create { id, tag: Tag::View },
+            style_op(id, &[("flex", Number(1.0)), ("backgroundColor", OPAQUE)]),
+            Op::SetProp {
+                id,
+                prop: Prop::SharedBounds(Some(key.into())),
+            },
+            Op::Insert {
+                parent: 2,
+                child: id,
+                before: None,
+            },
+        ]
+    };
+    let mut c = core();
+    let mut tree = rustc_hash::FxHashMap::default();
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::View,
+        },
+        style_op(
+            2,
+            &[
+                ("width", Number(324.0)),
+                ("height", Number(232.0)),
+                ("gap", Number(8.0)),
+            ],
+        ),
+        Op::Insert {
+            parent: 1,
+            child: 2,
+            before: None,
+        },
+        Op::Create {
+            id: 4,
+            tag: Tag::View,
+        },
+        style_op(4, &[("flexDirection", Str("row")), ("gap", Number(8.0))]),
+        Op::Insert {
+            parent: 2,
+            child: 4,
+            before: None,
+        },
+    ];
+    ops.extend(card(10, "a"));
+    ops.push(Op::Insert {
+        parent: 4,
+        child: 10,
+        before: None,
+    });
+    ops.extend(detail(20, "b"));
+    apply(&mut c, ops);
+    play(&mut tree, &c.commit().unwrap());
+
+    let mut ops = vec![
+        Op::Remove {
+            parent: 4,
+            child: 10,
+        },
+        Op::Release { id: 10 },
+        Op::Remove {
+            parent: 2,
+            child: 20,
+        },
+        Op::Release { id: 20 },
+    ];
+    ops.extend(card(32, "b"));
+    ops.push(Op::Insert {
+        parent: 4,
+        child: 32,
+        before: None,
+    });
+    ops.extend(detail(30, "a"));
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    play(&mut tree, &batch);
+    assert!(
+        !fades_in(&batch, 30) && !fades_in(&batch, 32),
+        "{:?}",
+        batch.items
+    );
+    // The row (with card b), the old detail b over it, the opening detail
+    // a above both, and its old card a on top.
+    assert_eq!(tree[&2], vec![4, 20, 30, 10], "{:?}", batch.items);
+}
+
+/// Closing the detail while it still opens: it is opaque as mounted, so it
+/// fades over the card coming back, and every old view goes once its move
+/// settles.
+#[test]
+fn closing_an_opening_detail_fades_it_over_its_card() {
+    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let mut c = core();
+    let mut tree = rustc_hash::FxHashMap::default();
+    let mut deleted = Vec::new();
+    let mut play_all = |tree: &mut _, batch: &MountBatch| {
+        play(tree, batch);
+        deleted.extend(batch.items.iter().filter_map(|m| match m {
+            MountItem::Delete { id } => Some(*id),
+            _ => None,
+        }));
+    };
+    play_all(&mut tree, &album_box(&mut c, OPAQUE));
+    play_all(&mut tree, &open_detail(&mut c, 3, OPAQUE));
+    c.run_component_tasks();
+
+    let mut ops = vec![
+        Op::Remove {
+            parent: 2,
+            child: 20,
+        },
+        Op::Release { id: 20 },
+        Op::Release { id: 21 },
+    ];
+    ops.extend(album_row(30, [(32, 1), (34, 2)], OPAQUE));
+    ops.extend(album_row(36, [(38, 3), (40, 4)], OPAQUE));
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    play_all(&mut tree, &batch);
+    assert!(!fades_in(&batch, 38), "{:?}", batch.items);
+    assert_eq!(fade_holder(&batch, 20), Some(2), "{:?}", batch.items);
+    assert_eq!(tree[&2].last(), Some(&20), "{:?}", batch.items);
+
+    clock.advance_to(crate::time::now() + std::time::Duration::from_secs(2));
+    c.run_component_tasks();
+    if let Some(batch) = c.commit() {
+        play_all(&mut tree, &batch);
+    }
+    for id in [14, 15, 20, 21] {
+        assert!(deleted.contains(&id), "{id} deleted: {deleted:?}");
+    }
+    assert!(c.shared.lifted.is_empty(), "{:?}", c.shared.lifted);
+    assert_eq!(c.next_task_timer(), None);
+}
