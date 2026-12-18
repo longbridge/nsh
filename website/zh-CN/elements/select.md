@@ -346,7 +346,7 @@ const split = (title: string, q: string) => {
 | 类型 | 成员 | 说明 |
 |---|---|---|
 | `SelectItem` | `value: string`、`title: string`、`keywords?: string[]`、`disabled?: boolean`、`group?: string` | `items` 中的一个条目。 |
-| `SelectEntry` | `value`、`title`、`keywords`、`disabled`、`group?`（条目的）、`index: number` | `renderItem` 收到的内容：条目本身和它在 `items` 中的序号，从不包含状态（状态是行的 `focus:`、`selected:` 和 `disabled:`）。 |
+| `SelectEntry` | `value`、`title`、`disabled`、`group?`（条目的）、`index: number` | `renderItem` 收到的内容：条目本身和它在 `items` 中的序号，从不包含状态（状态是行的 `focus:`、`selected:` 和 `disabled:`）。 |
 | `SelectGroup` | `title: string` | `renderGroup` 收到的内容：分组的 `group`。 |
 
 在 Rust 中它们是 `nsh_base::SelectItem`、`SelectEntry` 和 `SelectGroup`；`value` 是 `SelectValue`（一个值为 `Controlled(Some(..))`，`null` 为 `Controlled(None)`），`.value(..)` 可以从 `Option<SharedString>` 或字符串创建它。

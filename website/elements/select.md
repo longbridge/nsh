@@ -377,7 +377,7 @@ They come in this order: `onChange` for a choice, or `onCancel` for a close with
 | Type | Members | Description |
 |---|---|---|
 | `SelectItem` | `value: string`, `title: string`, `keywords?: string[]`, `disabled?: boolean`, `group?: string` | An item of `items`. |
-| `SelectEntry` | `value`, `title`, `keywords`, `disabled`, `group?` (the item's), `index: number` | What `renderItem` gets: the item and its index among the `items`, never its state (the row's `focus:`, `selected:` and `disabled:`). |
+| `SelectEntry` | `value`, `title`, `disabled`, `group?` (the item's), `index: number` | What `renderItem` gets: the item and its index among the `items`, never its state (the row's `focus:`, `selected:` and `disabled:`). |
 | `SelectGroup` | `title: string` | What `renderGroup` gets: the section's `group`. |
 
 In Rust they are `nsh_base::SelectItem`, `SelectEntry` and `SelectGroup`; `value` is a `SelectValue`

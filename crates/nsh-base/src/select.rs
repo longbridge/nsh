@@ -139,8 +139,6 @@ pub struct SelectEntry {
     pub value: SharedString,
     /// The item's `title`.
     pub title: SharedString,
-    /// The item's `keywords`.
-    pub keywords: Vec<SharedString>,
     /// The item's `disabled`.
     pub disabled: bool,
     /// Its index among the `items`.
@@ -156,7 +154,6 @@ impl SelectEntry {
         Self {
             value: item.value.clone(),
             title: item.title.clone(),
-            keywords: item.keywords.clone(),
             disabled: item.disabled,
             index: index as u32,
             group: item.group.clone(),

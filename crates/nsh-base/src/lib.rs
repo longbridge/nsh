@@ -617,7 +617,7 @@ pub fn specs() -> Vec<Arc<ComponentSpec>> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn select_item_and_entry_declare_keywords() {
+    fn select_item_declares_keywords() {
         let declarations = nsh_core::element::declarations(&super::registry(), &[]);
         let item = declarations
             .split_once("export interface SelectItem")
@@ -634,7 +634,7 @@ mod tests {
             .split_once("\n}")
             .unwrap()
             .0;
-        assert!(entry.contains("keywords: (string)[];"), "{entry}");
+        assert!(!entry.contains("keywords"), "{entry}");
     }
 
     /// A `ToggleGroup` may leave its axis out, keeping both pairs of arrow

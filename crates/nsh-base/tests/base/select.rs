@@ -2426,30 +2426,3 @@ fn toggling_disabled_updates_select_root_and_restores_selection() {
     app.gone("role:listbox");
     app.see("Value: carrot");
 }
-
-#[component]
-fn KeywordRenderSelect() -> impl IntoElement {
-    select()
-        .items(vec![
-            SelectItem::new("carrot", "Carrot").keywords(["root", "orange"]),
-            SelectItem::new("rice", "Rice"),
-        ])
-        .default_open(true)
-        .accessibility_label("Food")
-        .trigger(view().w(px(160.0)).h(px(30.0)).child(text("Pick")))
-        .render_item(|e: &SelectEntry| text(format!("{}|{}", e.title, e.keywords.join(","))))
-        .w(px(200.0))
-}
-
-#[test]
-fn render_item_receives_item_keywords() {
-    let mut config = EngineConfig {
-        viewport: Size::new(px(390.0), px(844.0)),
-        ..EngineConfig::new(nsh_testing::windowed_root::<KeywordRenderSelect>())
-    };
-    config.environment.os = Os::MacOs;
-    let mut app = Headless::start(config).expect("the engine starts");
-    app.first_render().unwrap();
-    app.wait_for("text:Carrot|root,orange").unwrap();
-    app.wait_for("text:Rice|").unwrap();
-}
