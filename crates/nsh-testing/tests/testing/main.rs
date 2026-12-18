@@ -376,6 +376,76 @@ fn describe_hooks_skip_only_todo_and_timeouts_behave_as_jest_s() {
 }
 
 #[test]
+fn test_fails_and_to_be_close_to_behave_as_expected() {
+    use nsh_testing::TestStatus::{Failed, Passed};
+
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/suites");
+    let results = run_file(
+        &test_run(None),
+        &dir.join("FailsAndCloseTo.test.ts"),
+        &mut |_| {},
+    )
+    .unwrap();
+    let ended: Vec<_> = results
+        .iter()
+        .map(|r| (r.name.as_str(), r.status))
+        .collect();
+    assert_eq!(
+        ended,
+        [
+            ("fails sync throw passes", Passed),
+            ("fails async reject passes", Passed),
+            ("fails assertion passes", Passed),
+            ("fails unexpected pass fails", Failed),
+            ("fails unexpected async pass fails", Failed),
+            ("fails timeout still fails", Failed),
+            ("toBeCloseTo works", Passed),
+            ("cannot declare test.fails inside a test", Passed),
+        ],
+        "{results:#?}"
+    );
+
+    let message = |name: &str| {
+        let result = results.iter().find(|r| r.name == name).unwrap();
+        result.failure.as_ref().unwrap().message.clone()
+    };
+    assert_eq!(
+        message("fails unexpected pass fails"),
+        "expected test to fail, but it passed"
+    );
+    assert_eq!(
+        message("fails unexpected async pass fails"),
+        "expected test to fail, but it passed"
+    );
+    assert_eq!(
+        message("fails timeout still fails"),
+        "the test did not end in 100 ms"
+    );
+
+    let retried = run_file(
+        &TestRun {
+            retry: 1,
+            ..test_run(None)
+        },
+        &dir.join("RetryFails.test.ts"),
+        &mut |_| {},
+    )
+    .unwrap();
+    let retried_summary: Vec<_> = retried
+        .iter()
+        .map(|r| (r.name.as_str(), r.status, r.attempts))
+        .collect();
+    assert_eq!(
+        retried_summary,
+        [
+            ("retry fails passes on second attempt", Passed, 2),
+            ("retry fails passes immediately", Passed, 1),
+        ],
+        "{retried:#?}"
+    );
+}
+
+#[test]
 fn the_time_a_platform_host_takes_to_start_is_not_the_test_s() {
     use std::time::Duration;
 
