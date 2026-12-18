@@ -1096,14 +1096,15 @@ and `Input`'s React Native names follow the rules as well.
 
 ## Page transitions
 
-`"shared"` is one more value of a page's `animation`, rather than a prop of its own: how a page comes and goes has
-one name. It takes no key, as the views say which they are with `sharedElement`. `onTransitionStart` is UIKit's
+`"shared"` is one more value of a page's `animation`, rather than a prop of its own: how a page comes and goes has one
+name. It takes no key, as the views say which they are with `sharedElement`. `onTransitionStart` is UIKit's
 `navigationController(_:willShow:animated:)`, the first hook a push or a pop reaches. `onTransitionEnd` and
 `onGestureCancel` are the completion of the transition coordinator's `animateAlongsideTransition(_:completion:)`,
-which tells them apart by its context's `isCancelled`, as the iOS backend does. `didShow` does not fire for a swipe
-the user cancels, so it cannot end the transition. React Navigation's `transitionStart`, `transitionEnd` and
-`gestureCancel` are a second reference. The events are on the page, with `closing` as their payload names it;
-`onDismiss` keeps meaning the route is gone.
+which tells them apart by its context's `isCancelled`, as the iOS backend does. A pop the user completes also reaches
+`didShow` before that completion, and the page is reported dismissed from there: the backend sends the end by then, so
+a page hears `onTransitionEnd` before `onDismiss`, as on the desktops. React Navigation's `transitionStart`,
+`transitionEnd` and `gestureCancel` are a second reference. The events are on the page, with `closing` as their
+payload names it; `onDismiss` keeps meaning the route is gone.
 
 `sharedScope` (`View::shared_scope`, `NavPage::shared_scope`) names the scope of the shared element keys: it keeps
 NSH's `shared*` prefix (`sharedElement`, `sharedBounds`, `sharedTransition`) and takes "scope" from Compose's
