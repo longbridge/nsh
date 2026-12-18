@@ -1185,7 +1185,13 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
             surface.control(|c| crate::media_session::command(c, surface, command));
         }
         Command::Back => crate::navigation::default_back(surface),
-        Command::Tokens(tokens) => set_menu_tokens(tokens),
+        Command::Tokens(tokens) => {
+            set_menu_tokens(tokens);
+            surface
+                .nav
+                .borrow_mut()
+                .set_background(surface, tokens.color("background").unwrap_or_default());
+        }
         Command::ExitApp => {
             // Closing destroys the window, whose handler stops the surface:
             // not while the surface is applying this batch.
@@ -1959,8 +1965,8 @@ fn prefer_file_url(path: &std::path::Path) -> bool {
     }
 }
 
-/// The clipboard's `text/html`: UTF-8, or UTF-16 with a byte order mark as
-/// Firefox writes it.
+/// The clipboard's `text/html`: UTF-8 (with or without a byte order mark), or
+/// UTF-16 with a byte order mark as Firefox writes it.
 async fn read_html(board: &gdk::Clipboard) -> Option<String> {
     let (stream, _) = board
         .read_future(&["text/html"], glib::Priority::DEFAULT)
@@ -1983,6 +1989,7 @@ fn decode_html(bytes: &[u8]) -> String {
     match bytes {
         [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
         [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
         _ => String::from_utf8_lossy(bytes).into_owned(),
     }
 }
@@ -2222,6 +2229,32 @@ mod tests {
             assert_eq!(images, 0);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Clipboard HTML is the markup, whichever encoding the app that copied
+    /// it wrote: a byte order mark names the encoding and is not content.
+    #[test]
+    fn clipboard_html_is_decoded_without_its_byte_order_mark() {
+        let utf16le =
+            |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+        let utf16be =
+            |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_be_bytes).collect() };
+        let html = "<p>é中😀</p>";
+
+        assert_eq!(decode_html(html.as_bytes()), html);
+        assert_eq!(decode_html(b""), "");
+        assert_eq!(
+            decode_html(&[&[0xEF, 0xBB, 0xBF], html.as_bytes()].concat()),
+            html
+        );
+        assert_eq!(
+            decode_html(&[&[0xFF, 0xFE], &utf16le(html)[..]].concat()),
+            html
+        );
+        assert_eq!(
+            decode_html(&[&[0xFE, 0xFF], &utf16be(html)[..]].concat()),
+            html
+        );
     }
 
     #[test]

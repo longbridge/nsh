@@ -16,6 +16,7 @@ mod dev;
 mod dev_port;
 mod entry;
 mod extension;
+mod headless;
 mod icon_resize;
 mod init;
 mod ios_device;
@@ -188,17 +189,37 @@ enum Command {
     /// open it and take the steps standard input gives
     /// (`await app.press("Add")`).
     Test {
-        /// A test file, a directory whose test files to run (default: the
-        /// current one), or an app's entry.
-        #[arg(default_value = ".")]
-        path: PathBuf,
-        /// The entry of the app `path` is part of (set from it).
+        /// Test files, directories whose test files to run (default: the
+        /// current one), or a single app entry.
+        #[arg(value_name = "PATH", default_value = ".")]
+        paths: Vec<PathBuf>,
+        /// The entry of the app `paths` are part of (set from them).
         #[arg(skip)]
         entry: PathBuf,
-        /// Run only the tests whose name contains this (`cargo test`'s
-        /// too).
+        /// Run only the tests whose name contains this substring
+        /// (repeatable; multiple filters match any; `cargo test`'s too).
+        #[arg(long, value_name = "PATTERN")]
+        filter: Vec<String>,
+        /// Rerun only the test files and test cases that failed in the
+        /// previous run (saved in `.nsh/test/last-failed.json`).
         #[arg(long)]
-        filter: Option<String>,
+        only_failed: bool,
+        /// Stop running remaining tests and files once N failures occur
+        /// (default: 1 when passed without a value). Put PATHs before `--bail`
+        /// when omitting N (or pass `--bail=N` or `--`).
+        #[arg(
+            long,
+            value_name = "N",
+            num_args = 0..=1,
+            default_missing_value = "1",
+            value_parser = clap::value_parser!(std::num::NonZeroUsize),
+        )]
+        bail: Option<std::num::NonZeroUsize>,
+        /// Retry failed tests up to N additional times (default: 0), cleanly
+        /// re-running `beforeEach`/`afterEach` and opening fresh apps on each
+        /// attempt.
+        #[arg(long, value_name = "N", default_value_t = 0)]
+        retry: u32,
         /// Run only test files affected by Git changes since BASE (staged,
         /// unstaged, committed since BASE, and untracked files). Defaults to
         /// HEAD; if the working tree is clean, falls back to the merge-base
@@ -228,6 +249,11 @@ enum Command {
         /// `-v`).
         #[arg(long)]
         fps: bool,
+        /// Output format for test results: `default` (terminal on stderr) or
+        /// `json` (single versioned JSON document on stdout; conflicts with
+        /// `--trace`).
+        #[arg(long, value_enum, default_value_t)]
+        reporter: test::Reporter,
         /// Also write the results to this file as a JUnit XML report, the
         /// format CI services read.
         #[arg(long, value_name = "FILE")]
@@ -292,6 +318,17 @@ enum Command {
         /// except on a display nobody types on, such as Xvfb).
         #[arg(long)]
         foreground: bool,
+        /// With `--target`: nothing of the apps shows on this machine's
+        /// screen, and nothing the run started is left running after it.
+        /// The hosts and their rendering are the platform's own, pictures
+        /// included. On macOS, Windows and GPUI the windows stay off the
+        /// screen; on Linux they open on a virtual display (Xvfb); on iOS
+        /// and Android the apps run in a simulator or emulator of NSH's own
+        /// without a window, like the one `--device` names, else the newest.
+        /// Runs without `--target`, and on `web` and `tui`, never show
+        /// anything.
+        #[arg(long, conflicts_with_all = ["foreground", "attach"])]
+        headless: bool,
         /// Drive the app of a development session that runs already (`nsh
         /// run`, `nsh dev`) in the window it shows, as it is, instead of
         /// opening one: the session on this port, else the one running on
@@ -456,6 +493,13 @@ enum Command {
         /// (TSX entries).
         #[arg(long)]
         background: bool,
+        /// Nothing of the app shows on this machine's screen: it runs as
+        /// `nsh test --target <platform> --headless` runs its apps, for an
+        /// agent or a script that drives it (`nsh test --attach`). With
+        /// `--target macos`, `linux`, `windows`, `gpui`, `ios` or `android`
+        /// and a TSX entry.
+        #[arg(long)]
+        headless: bool,
         /// Code signing identity for the macOS host (`--target macos`), as
         /// `nsh package --sign` takes it, e.g. "Apple Development: …": the
         /// host's signature then stays the same across rebuilds, so what
@@ -859,7 +903,7 @@ struct PackageArgs {
     /// Build number.
     #[arg(long)]
     build: Option<u32>,
-    /// App icon: an SVG or a square PNG, ideally 1024×1024.
+    /// App icon: an SVG, a square PNG (ideally 1024×1024), or an Icon Composer .icon on iOS and macOS.
     #[arg(long)]
     icon: Option<PathBuf>,
     /// Code signing identity for iOS devices or macOS packages, e.g.
@@ -1076,6 +1120,8 @@ fn main() -> ExitCode {
         check::collect();
     }
     let result = run(cli.command);
+    // What a thread still holds (a test that timed out) is not dropped.
+    headless::stop_all();
     if json_check {
         ui::exit_if_stopped();
         return check::finish(&result);
@@ -1289,9 +1335,9 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
         return sign::resign(entry, key, cert, out.clone()).map(|()| ExitCode::SUCCESS);
     }
     let mut types = true;
-    // The app a test's path is part of.
+    // The app a test's paths are part of.
     if let Command::Test {
-        path,
+        paths,
         entry,
         coverage,
         release,
@@ -1310,8 +1356,13 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
                 anyhow::bail!("--coverage cannot be used with {flag}");
             }
         }
-        *path = dunce::canonicalize(&*path).with_context(|| format!("{}", path.display()))?;
-        *entry = test::app_entry(path)?;
+        if paths.is_empty() {
+            paths.push(PathBuf::from("."));
+        }
+        for path in paths.iter_mut() {
+            *path = dunce::canonicalize(&*path).with_context(|| format!("{}", path.display()))?;
+        }
+        *entry = test::app_entry_for_paths(paths)?;
     }
     if let Some(entry) = command.entry_mut() {
         *entry = entry::resolve(entry)?;
@@ -1573,14 +1624,18 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             check::check(&entry, tsc.as_deref(), &args)
         }
         Command::Test {
-            path,
+            paths,
             entry,
             filter,
+            only_failed,
+            bail,
+            retry,
             changed,
             release,
             coverage,
             trace,
             fps,
+            reporter,
             junit,
             jobs,
             target,
@@ -1591,18 +1646,23 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             profile,
             display,
             foreground,
+            headless,
             attach,
         } => {
             ios_device::set_signing(sign, profile);
             return test::test(
-                &path,
+                &paths,
                 &entry,
                 filter,
+                only_failed,
+                bail,
+                retry,
                 changed,
                 release,
                 coverage,
                 trace,
                 fps,
+                reporter,
                 junit.as_deref(),
                 jobs,
                 target,
@@ -1611,6 +1671,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                 device.as_deref(),
                 display.map(|n| n as usize),
                 foreground,
+                headless,
                 attach,
             );
         }
@@ -1721,6 +1782,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             size,
             display,
             background,
+            headless,
             points_per_cell,
             sign,
             profile,
@@ -1757,6 +1819,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                     size: size.as_deref(),
                     display: display.map(|n| n as usize),
                     background,
+                    headless,
                 },
             )
         }
@@ -2375,11 +2438,168 @@ mod command_tests {
         assert!(matches!(
             with_path_and_base.command,
             Command::Test {
-                ref path,
+                ref paths,
                 changed: Some(Some(ref base)),
                 ..
-            } if path == std::path::Path::new("examples/gallery") && base == "HEAD~1"
+            } if paths == &[std::path::PathBuf::from("examples/gallery")] && base == "HEAD~1"
         ));
+    }
+
+    #[test]
+    fn test_accepts_multi_path_filter_bail_retry_and_only_failed() {
+        use std::path::PathBuf;
+
+        let default = Cli::try_parse_from(["nsh", "test"]).unwrap();
+        assert!(matches!(
+            default.command,
+            Command::Test {
+                ref paths,
+                ref filter,
+                only_failed: false,
+                bail: None,
+                retry: 0,
+                ..
+            } if paths == &[PathBuf::from(".")] && filter.is_empty()
+        ));
+
+        let multi =
+            Cli::try_parse_from(["nsh", "test", "a.test.tsx", "b.test.ts", "tests"]).unwrap();
+        assert!(matches!(
+            multi.command,
+            Command::Test { ref paths, .. }
+                if paths == &[
+                    PathBuf::from("a.test.tsx"),
+                    PathBuf::from("b.test.ts"),
+                    PathBuf::from("tests"),
+                ]
+        ));
+
+        let filters = Cli::try_parse_from([
+            "nsh",
+            "test",
+            "--filter",
+            "cart",
+            "--filter",
+            "/^checkout/i",
+            "a.test.ts",
+            "b.test.ts",
+        ])
+        .unwrap();
+        assert!(matches!(
+            filters.command,
+            Command::Test {
+                ref paths,
+                ref filter,
+                ..
+            } if filter == &["cart", "/^checkout/i"]
+                && paths == &[PathBuf::from("a.test.ts"), PathBuf::from("b.test.ts")]
+        ));
+
+        let bare_bail = Cli::try_parse_from(["nsh", "test", "--bail"]).unwrap();
+        assert!(matches!(
+            bare_bail.command,
+            Command::Test { bail: Some(n), .. } if n.get() == 1
+        ));
+
+        let bail_n_with_paths =
+            Cli::try_parse_from(["nsh", "test", "--bail", "3", "a.test.ts", "b.test.ts"]).unwrap();
+        assert!(matches!(
+            bail_n_with_paths.command,
+            Command::Test {
+                ref paths,
+                bail: Some(n),
+                ..
+            } if n.get() == 3
+                && paths == &[PathBuf::from("a.test.ts"), PathBuf::from("b.test.ts")]
+        ));
+
+        let bail_eq = Cli::try_parse_from(["nsh", "test", "--bail=2", "a.test.ts"]).unwrap();
+        assert!(matches!(
+            bail_eq.command,
+            Command::Test {
+                ref paths,
+                bail: Some(n),
+                ..
+            } if n.get() == 2 && paths == &[PathBuf::from("a.test.ts")]
+        ));
+
+        let paths_then_bail =
+            Cli::try_parse_from(["nsh", "test", "a.test.ts", "b.test.ts", "--bail"]).unwrap();
+        assert!(matches!(
+            paths_then_bail.command,
+            Command::Test {
+                ref paths,
+                bail: Some(n),
+                ..
+            } if n.get() == 1
+                && paths == &[PathBuf::from("a.test.ts"), PathBuf::from("b.test.ts")]
+        ));
+
+        let bail_double_dash =
+            Cli::try_parse_from(["nsh", "test", "--bail", "--", "a.test.ts"]).unwrap();
+        assert!(matches!(
+            bail_double_dash.command,
+            Command::Test {
+                ref paths,
+                bail: Some(n),
+                ..
+            } if n.get() == 1 && paths == &[PathBuf::from("a.test.ts")]
+        ));
+
+        assert!(Cli::try_parse_from(["nsh", "test", "--bail", "0"]).is_err());
+
+        let combined = Cli::try_parse_from([
+            "nsh",
+            "test",
+            "tests/a.test.ts",
+            "tests/b.test.ts",
+            "--filter",
+            "adds",
+            "--filter",
+            "removes",
+            "--only-failed",
+            "--retry",
+            "2",
+            "--bail=2",
+            "--changed=origin/main",
+        ])
+        .unwrap();
+        assert!(matches!(
+            combined.command,
+            Command::Test {
+                ref paths,
+                ref filter,
+                only_failed: true,
+                bail: Some(n),
+                retry: 2,
+                changed: Some(Some(ref base)),
+                ..
+            } if paths == &[PathBuf::from("tests/a.test.ts"), PathBuf::from("tests/b.test.ts")]
+                && filter == &["adds", "removes"]
+                && n.get() == 2
+                && base == "origin/main"
+        ));
+    }
+
+    #[test]
+    fn test_accepts_reporter_flag() {
+        let default = Cli::try_parse_from(["nsh", "test"]).unwrap();
+        assert!(matches!(
+            default.command,
+            Command::Test {
+                reporter: crate::test::Reporter::Default,
+                ..
+            }
+        ));
+        let json = Cli::try_parse_from(["nsh", "test", "--reporter", "json"]).unwrap();
+        assert!(matches!(
+            json.command,
+            Command::Test {
+                reporter: crate::test::Reporter::Json,
+                ..
+            }
+        ));
+        assert!(Cli::try_parse_from(["nsh", "test", "--reporter", "unknown"]).is_err());
     }
 
     #[test]

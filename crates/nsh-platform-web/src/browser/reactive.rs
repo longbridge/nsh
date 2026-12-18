@@ -197,6 +197,9 @@ impl Runtime {
     }
     /// Only payloads whose lifetime belongs to a JS handle can be
     /// attributed to that handle. Active scheduler-owned memos stay rooted.
+    /// Invariant: Rust must clone (`retain`) a traced `Value` before moving it
+    /// into untraced storage outside its accessor so `Values::retain` promotes
+    /// its slot.
     pub(super) fn trace_edges(&self, edges: &mut Vec<(u32, u32, u32, u32)>) {
         let graph = unsafe { self.host().graph() };
         self.handles.borrow_mut().retain(|id, generation| {

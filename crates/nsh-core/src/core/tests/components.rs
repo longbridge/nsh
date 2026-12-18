@@ -6082,6 +6082,96 @@ fn virtual_lists_follow_their_end() {
     assert_eq!(scrolled(&c.commit().unwrap()), 0.0);
 }
 
+#[component]
+fn ToggleFollowEndChat() -> impl IntoElement {
+    let tall = signal(false);
+    let follow = signal(true);
+    view()
+        .flex_1()
+        .child(
+            view()
+                .h(px(20.0))
+                .on_press(move |_: &()| tall.update(|t| *t = !*t)),
+        )
+        .child(
+            view()
+                .h(px(20.0))
+                .on_press(move |_: &()| follow.update(|f| *f = !*f)),
+        )
+        .child(
+            list(20, move |at| {
+                view().h(move || {
+                    px(if tall.get() && at.is_last() {
+                        120.0
+                    } else {
+                        40.0
+                    })
+                })
+            })
+            .estimated_item_size(px(40.0))
+            .follow_end(move || follow.get().then_some(px(10.0)))
+            .flex_1(),
+        )
+}
+
+#[test]
+fn virtual_lists_toggle_follow_end_reactively() {
+    let mut c = core();
+    c.mount_root(&crate::element::Root::new::<ToggleFollowEndChat>(|| ()));
+    let batch = c.commit().unwrap();
+    let list = batch
+        .items
+        .iter()
+        .find_map(|i| match i {
+            MountItem::Create {
+                id,
+                kind: ViewKind::Scroll,
+            } => Some(*id),
+            _ => None,
+        })
+        .expect("a list");
+    let buttons: Vec<NodeId> = batch
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .collect();
+    let [grow_button, toggle_follow_button] = buttons[..] else {
+        panic!("expected two buttons, got {buttons:?}");
+    };
+    let scrolled = |batch: &MountBatch| -> f32 {
+        batch
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                MountItem::ScrollBy { id, dy, .. } if *id == list => Some(dy.0),
+                _ => None,
+            })
+            .sum()
+    };
+
+    // Start at the end (20 rows of 40 in 440 points).
+    c.set_scroll_offset(list, point(px(0.0), px(800.0 - 440.0)), 0);
+    assert!(c.commit().is_none(), "every row is bound already");
+
+    // Disable follow_end reactively without remounting: growing the last row
+    // leaves the scroll offset alone.
+    assert!(c.component_event(toggle_follow_button, EventKind::Press, &EventPayload::None));
+    assert!(c.commit().is_some());
+    assert!(c.component_event(grow_button, EventKind::Press, &EventPayload::None));
+    assert_eq!(scrolled(&c.commit().unwrap()), 0.0);
+
+    // Shrink back, re-enable follow_end, and grow again: it follows the end.
+    assert!(c.component_event(grow_button, EventKind::Press, &EventPayload::None));
+    assert_eq!(scrolled(&c.commit().unwrap()), 0.0);
+    assert!(c.component_event(toggle_follow_button, EventKind::Press, &EventPayload::None));
+    assert!(c.commit().is_some());
+    assert!(c.component_event(grow_button, EventKind::Press, &EventPayload::None));
+    assert_eq!(scrolled(&c.commit().unwrap()), 80.0);
+}
+
 thread_local! {
     /// How many times `Opened` was made on this thread.
     static SETUPS: Cell<u32> = const { Cell::new(0) };

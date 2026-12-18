@@ -32,6 +32,10 @@ Details and examples: "Commits and pull requests" in `CONTRIBUTING.md`.
   for documentation"). A review by someone with access checks it: a core change without its record is not approved.
 - A PR review presents, in order: the PR's purpose (the problem and the scope of the changes), whether the requirement
   and approach are reasonable, then concrete findings, the validation performed and its limits.
+- A PR that adds public API is reviewed against `api-naming.md` "The shape comes first" item by item before its
+  implementation: whether it is needed, its new names, the sibling's vocabulary, its one-sentence description and its
+  references. A maintainer confirms the shape before the PR is approved, also for external contributors; matching the
+  shape proposed in the issue, passing tests and a green CI are not reasons to approve it.
 - **Scope comes first.** NSH stays a lightweight GUI framework, not an all-in-one platform. Fixes, performance,
   refinements of existing behavior and options of an existing component that are common in its domain are welcome;
   a new feature an app can build in Rust (its own crate, native components, platform APIs) or with existing APIs,

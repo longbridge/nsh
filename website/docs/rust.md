@@ -643,9 +643,9 @@ values of the light appearance, `dark` those of the dark one, and `theme` those 
   `var(--radius)` (with a fallback: `var(--radius-sm, 4px)`), or `calc()` with `+`, `-`, `*`, `/` and the comparison
   functions `min()`, `max()` and `clamp()` (such as `calc(var(--radius) - 4px)` or `max(var(--radius) - 8px, 0px)`,
   which stops at zero). A `font-*` name is a font, but for `font-weight-*`, a number as in Tailwind 4
-  (`"font-weight-medium": "500"`). Fonts are font family lists:
-  the first family that is not a generic one is used, and a generic first family (`system-ui`, `sans-serif`) is the
-  system font.
+  (`"font-weight-medium": "500"`). Fonts are CSS font family fallback lists:
+  the full list is preserved as in `fontFamily`, and a list that names only generic sans/serif families
+  (`system-ui`, `sans-serif`, `serif`) uses the system font.
 - **Your own tokens.** Any other name is a token of the app, as a variable in Tailwind's `@theme` is: `"up"` above is
   `theme().color("up")` in Rust, `bg-up` / `text-up/70` in classes and `token("up")` in TSX
   ([Theme tokens](./tailwind.md#theme-tokens)). A number such as `"radius-card": "14px"` is `theme().number("radius-card")`

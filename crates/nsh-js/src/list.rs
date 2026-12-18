@@ -121,6 +121,8 @@ pub(crate) const ITEMS_PROPS: &[&str] = &[
     "onRefresh",
     "onLoadMore",
     "loadMoreThreshold",
+    "onLoadMoreAtStart",
+    "loadMoreAtStartThreshold",
     "header",
     "footer",
     "empty",
@@ -2450,7 +2452,7 @@ export interface ListProps<T> extends Omit<ViewProps, "children" | "ref">, Scrol
 /** What an app passes to a Rust component that lays out a list of rows
  * (an `Items` prop): the data and the rows; the component decides the
  * layout. */
-export type ListItemsProps<T> = Pick<ListProps<T>, "each" | "children" | "keyExtractor" | "estimatedItemSize" | "stickyHeaderIndices" | "initialScrollIndex" | "initialScrollAtEnd" | "onViewableItemsChange" | "viewabilityConfig" | "refreshing" | "onRefresh" | "onLoadMore" | "loadMoreThreshold" | "header" | "footer" | "empty">;
+export type ListItemsProps<T> = Pick<ListProps<T>, "each" | "children" | "keyExtractor" | "estimatedItemSize" | "stickyHeaderIndices" | "initialScrollIndex" | "initialScrollAtEnd" | "onViewableItemsChange" | "viewabilityConfig" | "refreshing" | "onRefresh" | "onLoadMore" | "loadMoreThreshold" | "onLoadMoreAtStart" | "loadMoreAtStartThreshold" | "header" | "footer" | "empty">;
 "#;
 
 #[cfg(test)]

@@ -591,13 +591,7 @@ impl<M: TextEngine> Core<M> {
             _ => None,
         };
         if let Some(screen) = screen {
-            let id = self.nodes[screen as usize].id;
-            if let Some(config) = self.screen_config(screen) {
-                self.mount.push(MountItem::ScreenConfig {
-                    id,
-                    config: Box::new(config),
-                });
-            }
+            self.emit_screen_config(screen);
         }
     }
 

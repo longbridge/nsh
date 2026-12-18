@@ -409,8 +409,10 @@ impl Updater {
     /// Replaces the installed app with the downloaded update and restarts
     /// it as `Application.restart()` does: this run quits, and the new
     /// version starts once it has exited, so the promise settles only on
-    /// failure. Rejects when nothing was downloaded, or when the app cannot
-    /// be replaced, which leaves it as it was.
+    /// failure. Rejects with `ERR_NSH_UPDATE_NOT_DOWNLOADED` if the selected
+    /// update still needs downloading, or `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`
+    /// if there is no installable update. A failed replacement leaves the
+    /// app as it was.
     pub(crate) fn install_and_restart(sys: System) -> Later<()> {
         Later::new(native::install(sys))
     }
@@ -419,9 +421,11 @@ impl Updater {
     /// quits, without starting it again: the user's next start opens the
     /// new version. The update is unpacked and checked now, as
     /// `installAndRestart` checks it, and the promise resolves once it
-    /// waits; quitting then only moves it into place. Rejects when nothing
-    /// was downloaded or the update is refused, which leaves the app as it
-    /// was. Calling it again replaces what waits, and `installAndRestart`
+    /// waits; quitting then only moves it into place. Rejects with
+    /// `ERR_NSH_UPDATE_NOT_DOWNLOADED` if the selected update still needs
+    /// downloading, or `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` if there is no
+    /// installable update. A refused update leaves the app as it was.
+    /// Calling it again replaces what waits, and `installAndRestart`
     /// installs at once instead. Only a quit of the app installs it: if the
     /// app ends otherwise (a crash, being killed), it is gone, and the next
     /// `checkForUpdate` offers the update again. When moving it into place
@@ -501,10 +505,10 @@ impl Updater {
 
     /// Restarts the app into the downloaded package as
     /// `Application.restart()` does: this run quits and the app starts
-    /// again, so the promise settles only on failure. Rejects when nothing
-    /// was downloaded, and with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` where
-    /// an app cannot restart itself (iOS, Android): the package runs from
-    /// the app's next start there.
+    /// again, so the promise settles only on failure. With the updater
+    /// enabled, rejects with `ERR_NSH_UPDATE_NOT_DOWNLOADED` if there is no
+    /// downloaded package. On iOS and Android, a downloaded package runs at
+    /// the next start and this call rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`.
     pub(crate) fn restart_to_package(sys: System) -> Later<()> {
         Later::new(native::restart_to_package(sys))
     }
@@ -1901,6 +1905,11 @@ mod native {
         result
     }
 
+    fn not_downloaded(download: &str) -> JsError {
+        JsError::Error(format!("nothing is downloaded: call {download} first"))
+            .with_code(codes::UPDATE_NOT_DOWNLOADED)
+    }
+
     pub(super) async fn restart_to_package(sys: System) -> Result<(), JsError> {
         let found = sys.locals.get::<Found>();
         let _operation = begin(&found)?;
@@ -1909,9 +1918,7 @@ mod native {
             .as_ref()
             .is_some_and(|dir| dir.join(UPDATES).join(NEXT).exists());
         if !downloaded {
-            return Err(JsError::Error(
-                "nothing is downloaded: call downloadPackage first".into(),
-            ));
+            return Err(not_downloaded("downloadPackage"));
         }
         restart_into_package().await
     }
@@ -2123,14 +2130,26 @@ mod native {
         target_os = "macos",
         windows
     ))]
+    fn downloaded_app(sys: &System) -> Result<(Rc<Pending>, PathBuf), JsError> {
+        let pending = pending(sys)?;
+        let archive = pending
+            .archive
+            .borrow()
+            .clone()
+            .ok_or_else(|| not_downloaded("downloadUpdate"))?;
+        Ok((pending, archive))
+    }
+
+    #[cfg(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    ))]
     pub(super) async fn install(sys: System) -> Result<(), JsError> {
         let found = sys.locals.get::<Found>();
         let _operation = begin(&found)?;
         wound_down(&found).await;
-        let pending = pending(&sys)?;
-        let archive = pending.archive.borrow().clone().ok_or_else(|| {
-            JsError::Error("nothing is downloaded: call downloadUpdate first".into())
-        })?;
+        let (pending, archive) = downloaded_app(&sys)?;
         let installation = pending.installation.clone();
         // The restart starts the app at the path the user knows: once the
         // directory or `.app` is swapped, this process' executable is the
@@ -2172,10 +2191,7 @@ mod native {
         let found = sys.locals.get::<Found>();
         let _operation = begin(&found)?;
         wound_down(&found).await;
-        let pending = pending(&sys)?;
-        let archive = pending.archive.borrow().clone().ok_or_else(|| {
-            JsError::Error("nothing is downloaded: call downloadUpdate first".into())
-        })?;
+        let (pending, archive) = downloaded_app(&sys)?;
         let installation = pending.installation.clone();
         // Keep any previously staged exit hook intact until the new stage
         // succeeds; set_at_exit below replaces and drops the superseded Staged.
@@ -2398,6 +2414,42 @@ mod native {
                 .block_on(install_on_quit(sys))
                 .unwrap_err();
             assert_eq!(error.code(), Some(codes::UNAVAILABLE));
+        }
+
+        #[cfg(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        ))]
+        #[test]
+        fn both_install_modes_identify_an_update_that_needs_downloading() {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let sys = System::default();
+            let dir = TempDir::new("not-downloaded");
+            let root = dir.path().join("app");
+            let installation =
+                nsh_updater::install::Installation::directory(&root, &root.join("App")).unwrap();
+            // A new check can keep the same version but select another
+            // archive. The new selection starts without a download.
+            *sys.locals.get::<Found>().0.borrow_mut() = Some(Rc::new(Pending {
+                host: Arc::new(Channels(Default::default())),
+                available: Available::default(),
+                dir: dir.path().join("updates"),
+                archive: RefCell::new(None),
+                installation,
+            }));
+            for error in [
+                rt.block_on(install(sys.clone())).unwrap_err(),
+                rt.block_on(install_on_quit(sys)).unwrap_err(),
+            ] {
+                assert_eq!(error.code(), Some("ERR_NSH_UPDATE_NOT_DOWNLOADED"));
+                assert_eq!(
+                    error.message(),
+                    "nothing is downloaded: call downloadUpdate first"
+                );
+            }
         }
 
         #[cfg(any(

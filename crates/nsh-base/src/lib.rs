@@ -283,7 +283,9 @@ pub use crate::{
         toolbar_group, toolbar_separator,
     },
     tooltip::{Tooltip, TooltipElement, TooltipEvent, TooltipProps, tooltip},
-    tree::{Tree, TreeApi, TreeElement, TreeEntry, TreeEvent, TreeItem, TreeProps, tree},
+    tree::{
+        Tree, TreeApi, TreeElement, TreeEntry, TreeEvent, TreeItem, TreeItemPress, TreeProps, tree,
+    },
 };
 #[cfg(feature = "editor")]
 pub use crate::{
@@ -926,7 +928,7 @@ mod web_gates {
 
     use crate::parts::{self, Part};
 
-    thread_local! {
+    nsh_core::pooled_thread_local! {
         static GATED: RefCell<Vec<Part>> = const { RefCell::new(Vec::new()) };
     }
 

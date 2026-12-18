@@ -253,6 +253,36 @@ pub(crate) fn shows(batch: &MountBatch, wanted: &str) -> bool {
     text_ids(batch, wanted).is_some()
 }
 
+#[test]
+fn editor_prop_changes_do_not_write_signals_in_effects() {
+    crate::logs::capture();
+    let (_engine, rx) = start(
+        r#"import { mount, signal, Text, View } from "nsh";
+import { Editor } from "nsh/base";
+console.log("editor props app starts");
+const value = signal("one");
+mount(() => (
+  <View>
+    <Editor value={value()} highlighting={false} folding={false}
+      search={{ query: "two" }}
+      onSearchChange={({ result }) => console.log("editor matches", result.count)} />
+    <Text>{() => value() === "two" ? "Replaced" : "Ready"}</Text>
+  </View>
+));
+setTimeout(() => value.set("two"), 0);
+"#,
+    );
+    let batches = until(&rx, |b| shows(b, "Replaced"));
+    assert!(batches.iter().any(|b| shows(b, "Replaced")));
+    assert!(!crate::logs::lines_containing("editor matches 1").is_empty());
+    // Only this engine's lines: the capture is shared by the whole binary.
+    let warned = crate::logs::lines_containing_on_thread_of(
+        "editor props app starts",
+        "a signal was written in",
+    );
+    assert!(warned.is_empty(), "{warned:?}");
+}
+
 /// `key` as pressed in the window the table's bindings belong to (a
 /// binding made in the app root is app-wide).
 fn find_in_any(
@@ -2995,7 +3025,7 @@ fn token_reads_the_apps_theme_in_the_appearance_shown() {
         } else {
             "#00ff00ff"
         };
-        let wanted = format!("up {up} radius 8 font Inter primary true");
+        let wanted = format!("up {up} radius 8 font Inter, sans-serif primary true");
         let batches = until(&rx, |b| shows(b, &wanted));
         assert!(batches.iter().any(|b| shows(b, &wanted)), "{batches:?}");
     };

@@ -785,6 +785,7 @@ struct Running {
     /// The in-memory images (`data:` URIs, blobs) the page has blob URLs
     /// of, by URI, while a view's source holds their bytes.
     inline_images: nsh_core::image::InlineImages,
+    shader_layers: encode::ShaderLayers,
 }
 
 struct Sink;
@@ -1334,6 +1335,7 @@ fn run(app: App, width: f32, height: f32, environment: Environment, limits: Limi
             js_frame: false,
             environment,
             inline_images: Default::default(),
+            shader_layers: Default::default(),
         });
     });
     pump()
@@ -1532,12 +1534,15 @@ pub unsafe extern "C" fn nsh_test_answer(ptr: *const u8, len: usize) -> usize {
                 Some(Err(message)) => serde_json::json!({ "failed": message }),
                 None => serde_json::json!({ "page": true }),
             };
-            // The engine runs on this thread: the clock gets there before the
-            // step is answered, and the page then waits for what comes next.
-            if let nsh_dev::protocol::TestStep::Scene {
-                query: nsh_dev::protocol::SceneQuery::Clock { .. },
-            } = step
-            {
+            // The engine runs on this thread: the clock or pick answer runs
+            // before the step is answered, and the page then waits for what
+            // comes next.
+            if matches!(
+                step,
+                nsh_dev::protocol::TestStep::Scene {
+                    query: nsh_dev::protocol::SceneQuery::Clock { .. },
+                } | nsh_dev::protocol::TestStep::AnswerPick { .. }
+            ) {
                 pump();
                 ffi::request_pump();
             }
@@ -1655,6 +1660,9 @@ fn flush() {
         let mut out = Out::new();
         for batch in &batches {
             for item in &batch.items {
+                if app.shader_layers.update(&mut out, item) {
+                    continue;
+                }
                 app.animation.apply(item);
                 if let MountItem::Keymap(keymap) = item {
                     // A table of typed characters alone (a list's typeahead)

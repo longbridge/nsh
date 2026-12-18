@@ -619,7 +619,7 @@ pub fn source_hash(source: &str) -> u64 {
 pub type Compile = fn(&str) -> Result<Shader, ShaderError>;
 
 #[cfg(target_arch = "wasm32")]
-thread_local! {
+crate::pooled_thread_local! {
     /// The compiler a web runtime linked: one built for an app that uses no
     /// shader leaves it out, naga with it ([`set_compile`]).
     static COMPILE: std::cell::Cell<Option<Compile>> = const { std::cell::Cell::new(None) };

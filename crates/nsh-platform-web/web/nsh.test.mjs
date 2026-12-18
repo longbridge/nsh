@@ -4545,6 +4545,35 @@ test("animated uniform values sent before the shader mounts are written once it 
   assert.equal(el._slots, undefined);
 });
 
+test("one shader update patches constant words and keeps live slots and pictures", () => {
+  const { player, el } = shaderPlayer();
+  // A program the backend could not translate mounted as a null layer.
+  player.op_sh(["sh", 2, 0, 1]);
+  assert.equal(el._shader, undefined);
+  const layer = { ...shaderLayer(1), words: [0, 0, 9, 0], slots: [[1, 0]], progressSlot: -1 };
+  withCanvases(() => player.op_sh(["sh", 2, layer]));
+  player.shaderSlot(el, 0, "0.75");
+  const s = el._shader;
+  const live = s.words;
+  s.stale = 3;
+  let dirty = 0;
+  player.shaderDirty = () => dirty++;
+  player.op_sh(["sh", 2, 0, 0xffffffff, 3, 42]);
+  assert.equal(el._shader, s);
+  assert.equal(s.words, live);
+  assert.equal(s.stale, 3);
+  assert.equal(s.words[0], 0xffffffff);
+  assert.equal(s.f32[1], 0.75);
+  assert.deepEqual([...s.words.slice(2)], [9, 42]);
+  assert.equal(dirty, 1);
+  s.failed = true;
+  player.op_sh(["sh", 2, 0, 1]);
+  assert.ok(!el._shader.failed);
+  assert.equal(el._shader.words[0], 1);
+  assert.equal(new Float32Array(el._shader.words.buffer)[1], 0.75);
+  assert.equal(el._shader.words[3], 42);
+});
+
 test("an effect without WebGL 2 shows its children as they are", () => {
   const { player, el } = shaderPlayer({ gl: null });
   withCanvases(() => player.op_sh(["sh", 2, shaderLayer(1)]));
@@ -11775,4 +11804,77 @@ test("mediaSession drives navigator.mediaSession, ignores unsupported actions, a
     if (savedMediaMetadata === undefined) delete globalThis.MediaMetadata;
     else globalThis.MediaMetadata = savedMediaMetadata;
   }
+});
+
+test("a view styled again in its batch with a transition starts it from the style before", () => {
+  const { player } = fakePlayer();
+  const names = new Set();
+  const el = {
+    _animation: {},
+    isConnected: true,
+    style: {},
+    classList: {
+      add: (n) => names.add(n),
+      remove: (n) => names.delete(n),
+      contains: (n) => names.has(n),
+      toggle: (n, on) => (on ? names.add(n) : names.delete(n)),
+    },
+  };
+  player.views = new Map([[1, el]]);
+  CLASSES.rules.set("nsh-t-start", { style: { opacity: "0" } });
+  CLASSES.rules.set("nsh-t-end", { style: { opacity: "1", transitionProperty: "opacity" } });
+  const flushed = [];
+  const saved = globalThis.getComputedStyle;
+  globalThis.getComputedStyle = (v) => {
+    flushed.push([...names].join(" "));
+    return { opacity: v === el && names.has("nsh-t-start") ? "0" : "1" };
+  };
+  try {
+    // The start (no transition) and the end (with one) in one batch: the
+    // browser takes in the start before the end replaces it.
+    player.batchCount = 1;
+    player.op_s([, 1, "nsh-t-start", null, null, null]);
+    player.op_s([, 1, "nsh-t-end", null, null, null]);
+    assert.deepEqual(flushed, ["nsh-t-start"]);
+    assert.equal(names.has("nsh-t-end"), true);
+    // One style a batch: nothing to take in, the browser transitions from
+    // the style it has.
+    player.batchCount = 2;
+    player.op_s([, 1, "nsh-t-start", null, null, null]);
+    player.batchCount = 3;
+    player.op_s([, 1, "nsh-t-end", null, null, null]);
+    assert.deepEqual(flushed, ["nsh-t-start"]);
+  } finally {
+    globalThis.getComputedStyle = saved;
+    CLASSES.rules.delete("nsh-t-start");
+    CLASSES.rules.delete("nsh-t-end");
+  }
+});
+
+test("the deadline query waits for the engine call it was reached from (#6653)", () => {
+  const player = Object.create(Player.prototype);
+  const log = [];
+  let busy = false;
+  player.wasm = {
+    nsh_deadline: () => {
+      // The engine holds its state for the whole call: a query inside one
+      // is the `RefCell already mutably borrowed` panic.
+      assert.equal(busy, false, "nsh_deadline ran inside another engine call");
+      log.push("deadline");
+      return -1;
+    },
+  };
+  player.schedule = () => {};
+  // A batch being applied runs the queued `keepDeadline` before returning.
+  player.call((w) => {
+    busy = true;
+    log.push("apply");
+    player.keepDeadline();
+    log.push("applied");
+    busy = false;
+  });
+  assert.deepEqual(log, ["apply", "applied", "deadline"]);
+  // Outside any call it still runs at once.
+  player.keepDeadline();
+  assert.deepEqual(log, ["apply", "applied", "deadline", "deadline"]);
 });

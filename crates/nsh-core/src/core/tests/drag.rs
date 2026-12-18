@@ -425,6 +425,217 @@ fn a_held_drag_steps_the_scroll_view_near_whose_edge_it_is() {
     assert!(step(&mut c, 4.0).unwrap() < 700.0);
 }
 
+#[test]
+fn auto_scroll_picks_inner_scroll_view_even_when_an_unrelated_scroll_overlaps() {
+    use StyleValue::{Number, Str};
+    let mut c = core();
+    // Created in slab order: outer (2), unrelated overlapping overlay (6),
+    // then inner (10) nested inside outer. A partial-order comparator that
+    // returns Equal for unrelated pairs leaves `[2, 6, 10]` unsorted on small
+    // slices, scrolling outer instead of inner.
+    add(
+        &mut c,
+        2,
+        Tag::Scroll,
+        ROOT_ID,
+        &[("height", Number(300.0))],
+    );
+    add(&mut c, 4, Tag::View, 2, &[("height", Number(1000.0))]);
+    add(
+        &mut c,
+        6,
+        Tag::Scroll,
+        ROOT_ID,
+        &[
+            ("position", Str("absolute")),
+            ("top", Number(0.0)),
+            ("left", Number(0.0)),
+            ("width", Number(300.0)),
+            ("height", Number(300.0)),
+        ],
+    );
+    add(&mut c, 8, Tag::View, 6, &[("height", Number(300.0))]);
+    add(&mut c, 10, Tag::Scroll, 4, &[("height", Number(300.0))]);
+    add(&mut c, 12, Tag::View, 10, &[("height", Number(1000.0))]);
+    add(&mut c, 14, Tag::View, 12, &[("height", Number(30.0))]);
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 14,
+            prop: Prop::DragValue(Some(DragValue::default())),
+        }],
+    );
+    c.commit();
+
+    let path = &[14, 12, 10, 4, 2, ROOT_ID];
+    c.component_event(
+        ROOT_ID,
+        EventKind::Touch,
+        &touch(TouchPhase::Start, PointerType::Mouse, 10.0, 15.0, path),
+    );
+    c.component_event(
+        ROOT_ID,
+        EventKind::Touch,
+        &touch(TouchPhase::Move, PointerType::Mouse, 10.0, 296.0, path),
+    );
+    let session = c.drag.session().expect("a drag");
+    let tick_scroll = |c: &mut Core<FakeEngine>| -> Vec<(NodeId, f32)> {
+        c.drag_tick(session);
+        c.commit()
+            .expect("scroll command")
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                MountItem::Command {
+                    id,
+                    command: Command::ScrollTo { y, animated, .. },
+                } => {
+                    assert!(!animated);
+                    Some((*id, y.0))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let scrolled = tick_scroll(&mut c);
+    assert_eq!(scrolled.len(), 1, "{scrolled:?}");
+    assert_eq!(
+        scrolled[0].0, 10,
+        "expected inner scroll view, got {scrolled:?}"
+    );
+    assert!(scrolled[0].1 > 0.0, "{scrolled:?}");
+
+    // Once inner reaches its end, auto-scroll falls back to its outer ancestor.
+    c.set_scroll_offset(10, point(px(0.0), px(700.0)), u32::MAX);
+    let scrolled = tick_scroll(&mut c);
+    assert_eq!(scrolled.len(), 1, "{scrolled:?}");
+    assert_eq!(
+        scrolled[0].0, 2,
+        "expected outer scroll view fallback, got {scrolled:?}"
+    );
+    assert!(scrolled[0].1 > 0.0, "{scrolled:?}");
+}
+
+#[test]
+fn auto_scroll_sorts_many_overlapping_scroll_views_without_panicking() {
+    use StyleValue::{Number, Str};
+    let mut c = core();
+    let mut next_id: NodeId = 2;
+    let mut alloc = || {
+        let id = next_id;
+        next_id += 2;
+        id
+    };
+    let abs_box = [
+        ("position", Str("absolute")),
+        ("top", Number(0.0)),
+        ("left", Number(0.0)),
+        ("width", Number(300.0)),
+        ("height", Number(300.0)),
+    ];
+
+    // Build 30 overlapping scroll views mixing a nested chain and unrelated
+    // siblings so the slice exceeds small-sort thresholds and violates strict
+    // weak ordering under an `is_ancestor` comparator (causing driftsort to
+    // panic before the depth-based fix).
+    let mut parent = ROOT_ID;
+    let mut deepest = ROOT_ID;
+    let mut deepest_content = ROOT_ID;
+    for i in 0..30 {
+        // Interleave unrelated siblings into a deep nested chain so runs
+        // contain both strictly ordered ancestors/descendants and incomparable
+        // siblings.
+        if i % 3 == 1 {
+            let sibling = alloc();
+            let sibling_content = alloc();
+            add(&mut c, sibling, Tag::Scroll, ROOT_ID, &abs_box);
+            add(
+                &mut c,
+                sibling_content,
+                Tag::View,
+                sibling,
+                &[("height", Number(300.0))],
+            );
+            continue;
+        }
+        let scroller = alloc();
+        let content = alloc();
+        if parent == ROOT_ID {
+            add(&mut c, scroller, Tag::Scroll, ROOT_ID, &abs_box);
+        } else {
+            add(
+                &mut c,
+                scroller,
+                Tag::Scroll,
+                parent,
+                &[("height", Number(300.0))],
+            );
+        }
+        add(
+            &mut c,
+            content,
+            Tag::View,
+            scroller,
+            &[("height", Number(1000.0))],
+        );
+        parent = content;
+        deepest = scroller;
+        deepest_content = content;
+    }
+
+    let source = alloc();
+    add(
+        &mut c,
+        source,
+        Tag::View,
+        deepest_content,
+        &[("height", Number(30.0))],
+    );
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: source,
+            prop: Prop::DragValue(Some(DragValue::default())),
+        }],
+    );
+    c.commit();
+
+    let path = &[source, deepest_content, deepest, ROOT_ID];
+    c.component_event(
+        ROOT_ID,
+        EventKind::Touch,
+        &touch(TouchPhase::Start, PointerType::Mouse, 10.0, 15.0, path),
+    );
+    c.component_event(
+        ROOT_ID,
+        EventKind::Touch,
+        &touch(TouchPhase::Move, PointerType::Mouse, 10.0, 296.0, path),
+    );
+    let session = c.drag.session().expect("a drag");
+    c.drag_tick(session);
+    let batch = c.commit().expect("scroll command");
+    let scrolled: Vec<(NodeId, f32)> = batch
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            MountItem::Command {
+                id,
+                command: Command::ScrollTo { y, animated, .. },
+            } => {
+                assert!(!animated);
+                Some((*id, y.0))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(scrolled.len(), 1, "{scrolled:?}");
+    assert_eq!(
+        scrolled[0].0, deepest,
+        "expected deepest scroll view ({deepest}), got {scrolled:?}"
+    );
+    assert!(scrolled[0].1 > 0.0, "{scrolled:?}");
+}
+
 /// What a drag costs per frame on a dense page, against the 8.3 ms frame of
 /// a 120 Hz display: a scroll view of `rows` destinations, each a row of
 /// four views with a horizontal scroll view of its own, one drag held near
@@ -584,4 +795,75 @@ fn per_frame_cost_of_a_drag_on_a_dense_page() {
         .unwrap()
         .offset;
     assert!(offset.1 > 0.0, "it scrolled: {offset:?}");
+}
+
+/// A list row dragged with no preview and scrolled out of the window
+/// keeps its cell (as the focus does): `dragging` stays on the row being
+/// dragged, not on the row another cell would show (#6704).
+#[test]
+fn a_list_row_dragged_out_of_the_window_keeps_its_cell() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::List,
+            },
+            style_op(2, &[("height", StyleValue::Number(400.0))]),
+            Op::SetProp {
+                id: 2,
+                prop: Prop::EstimatedItemSize(px(40.0)),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Count(1000),
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    let (mut next_id, mut cells) = (100, Vec::new());
+    render_binds(&mut c, &mut next_id, &mut cells, 40.0);
+    c.commit();
+    let source = cell_showing(&c, 2, 3);
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: source,
+            prop: Prop::DragValue(Some(DragValue::new(3u32))),
+        }],
+    );
+    c.commit();
+    let at = |phase, y| touch(phase, PointerType::Mouse, 10.0, y, &[source, 2, ROOT_ID]);
+    c.component_event(ROOT_ID, EventKind::Touch, &at(TouchPhase::Start, 130.0));
+    c.component_event(ROOT_ID, EventKind::Touch, &at(TouchPhase::Move, 30.0));
+    c.commit();
+    assert_eq!(data(&c, source), ["dragging"]);
+
+    // Scrolled far down: every other cell is bound to another row.
+    c.set_scroll_offset(2, point(px(0.0), px(20_000.0)), u32::MAX);
+    c.commit();
+    render_binds(&mut c, &mut next_id, &mut cells, 40.0);
+    c.commit();
+    assert_eq!(cell_showing(&c, 2, 3), source, "the source's cell is kept");
+    for &cell in &cells {
+        if cell != source {
+            assert!(
+                data(&c, cell).is_empty(),
+                "cell {cell}: {:?}",
+                data(&c, cell)
+            );
+        }
+    }
+    assert_eq!(data(&c, source), ["dragging"]);
+
+    // Once the drag ends, its cell is free to show another row.
+    c.component_event(ROOT_ID, EventKind::Touch, &at(TouchPhase::End, 30.0));
+    c.commit();
+    assert!(data(&c, source).is_empty());
 }

@@ -45,6 +45,7 @@ mod geom;
 mod gfx;
 mod global_shortcut;
 mod gpu_view;
+mod headless;
 mod image;
 mod input;
 mod keyboard;
@@ -103,7 +104,7 @@ pub use crate::{
     image::AssetBase,
     native::{
         ComponentContext, ComponentFactory, Components, NativeComponent, Pointer, PointerKind,
-        Wheel,
+        Wheel, WindowPlacement,
     },
     presenting::{ElementBounds, element_bounds, presenting_window},
     text::DWriteTextEngine,

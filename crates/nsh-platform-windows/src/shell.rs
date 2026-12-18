@@ -223,7 +223,8 @@ pub(crate) fn styles(kind: WindowKind, attrs: &Attrs, owned: bool) -> (u32, u32)
     };
     if attrs.resizable {
         style |= WS_THICKFRAME.0;
-    } else if attrs.frameless()
+    }
+    if attrs.frameless()
         && attrs.shadow
         && !attrs.transparent
         && matches!(
@@ -235,8 +236,14 @@ pub(crate) fn styles(kind: WindowKind, attrs: &Attrs, owned: bool) -> (u32, u32)
         // corners or border. `WS_CAPTION` (not `WS_THICKFRAME`, which
         // would let Snap resize it) keeps them; `WM_NCCALCSIZE` still
         // makes the whole window client area, and the hit test and
-        // `SC_SIZE` keep it from being resized.
+        // `SC_SIZE` keep it from being resized. Windows also animates
+        // only a captioned window as it is maximized, restored and
+        // minimized: a normal one is an overlapped window then, as one
+        // with a hidden title bar.
         style |= WS_CAPTION.0;
+        if kind == WindowKind::Normal {
+            style &= !WS_POPUP.0;
+        }
     }
     if attrs.minimizable {
         style |= WS_MINIMIZEBOX.0;
@@ -1156,6 +1163,10 @@ fn request_attention(hwnd: HWND, critical: bool) {
         uCount: if critical { 0 } else { 3 },
         dwTimeout: 0,
     };
+    // A headless app has no taskbar button to flash.
+    if crate::headless::is_enabled() {
+        return;
+    }
     // SAFETY: a valid structure for a live window.
     let _ = unsafe { FlashWindowEx(&info) };
 }
@@ -1290,6 +1301,20 @@ mod tests {
             WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0;
         assert_eq!(overlay.1 & wanted, wanted);
         assert_ne!(overlay.0 & WS_POPUP.0, 0);
+    }
+
+    #[test]
+    fn a_frameless_normal_window_keeps_its_caption_for_the_animations() {
+        let mut attrs = Attrs::of_kind(WindowKind::Normal);
+        attrs.frame = WindowFrameStyle::None;
+        let (style, _) = styles(WindowKind::Normal, &attrs, false);
+        assert_eq!(style & WS_CAPTION.0, WS_CAPTION.0);
+        assert_eq!(style & WS_POPUP.0, 0);
+
+        attrs.transparent = true;
+        let (style, _) = styles(WindowKind::Normal, &attrs, false);
+        assert_ne!(style & WS_POPUP.0, 0, "see-through: no caption");
+        assert_eq!(style & WS_CAPTION.0, 0);
     }
 
     #[test]

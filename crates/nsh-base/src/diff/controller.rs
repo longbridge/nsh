@@ -41,7 +41,9 @@ const TAB: usize = 4;
 /// numbered.
 pub(crate) struct Side {
     pub(crate) text: String,
-    rope: Rope,
+    /// The text as a rope, made the first time a line of it is highlighted
+    /// (a patch's sides are highlighted by their segments, so they never make one).
+    rope: std::cell::OnceCell<Rope>,
     /// The start of every line.
     starts: Vec<usize>,
     pub(crate) highlighter: Option<Highlighter>,
@@ -61,7 +63,7 @@ pub(crate) struct Side {
 impl Side {
     fn new(text: String, numbers: Vec<(usize, usize)>) -> Side {
         let mut side = Side {
-            rope: Rope::new(),
+            rope: std::cell::OnceCell::new(),
             text: String::new(),
             starts: Vec::new(),
             highlighter: None,
@@ -79,9 +81,14 @@ impl Side {
             return;
         }
         if let Some(highlighter) = &mut self.highlighter {
-            super::highlight::edit(highlighter, &mut self.rope, &self.text, text);
+            if self.rope.get().is_none() {
+                let _ = self.rope.set(Rope::from_str(&self.text));
+            }
+            if let Some(rope) = self.rope.get_mut() {
+                super::highlight::edit(highlighter, rope, &self.text, text);
+            }
         } else {
-            self.rope = Rope::from_str(text);
+            self.rope = std::cell::OnceCell::new();
         }
         self.text.clear();
         self.text.push_str(text);
@@ -421,6 +428,9 @@ impl State {
             (&mut self.new, new, numbers.1, segments.1),
         ] {
             side.highlighter = None;
+            // The segments highlight the side now. A rope kept from the texts
+            // would stay unused: `replace_text` keeps it when the text is the same.
+            side.rope = std::cell::OnceCell::new();
             files::retain_highlighters(&mut side.segments, &mut segments);
             side.replace_text(&text);
             side.numbers = numbers;
@@ -513,7 +523,8 @@ impl State {
         self.rows = if self.files.any() {
             let headers =
                 self.files.count() > 1 || props.render_file_header.get_untracked().is_some();
-            self.files.rows(options.layout, headers)
+            self.files
+                .rows(&self.old.text, &self.new.text, options.layout, headers)
         } else {
             layout::rows(
                 &self.model,
@@ -954,6 +965,7 @@ fn drawn_font(family: SharedString, size: Points, line_height: Points) -> Font {
     Font {
         family,
         size: size * scale,
+        weight: FontWeight::NORMAL,
         line_height: crate::terminal::row_height(line_height * scale),
     }
 }
@@ -1529,12 +1541,16 @@ impl Dv {
             dv.bump();
         });
         let dv = self.clone();
+        // The first run always lays the rows out, so the layout effect below
+        // can skip its own first run.
+        let first = std::cell::Cell::new(true);
         effect(move || {
             let old = dv.props.old_value.get();
             let new = dv.props.new_value.get();
             let patch_text = dv.props.patch.get();
             let language = dv.props.language.get();
             let ignore_whitespace = dv.props.ignore_whitespace.get();
+            let first_run = first.replace(false);
             let (model_changed, syntax_changed) = {
                 let mut st = dv.st.borrow_mut();
                 let (model_changed, syntax_changed) = match (old, new, patch_text) {
@@ -1561,13 +1577,15 @@ impl Dv {
                         (model_changed, syntax_changed)
                     }
                 };
-                if model_changed {
+                if model_changed || first_run {
                     st.relayout(&dv.props);
                 }
                 (model_changed, syntax_changed)
             };
-            if model_changed {
+            if model_changed || first_run {
                 dv.bump();
+            }
+            if model_changed {
                 untracked(|| dv.texts_changed());
             } else if syntax_changed {
                 dv.hl_rev.update(|r| *r += 1);
@@ -1580,12 +1598,18 @@ impl Dv {
             }
         });
         let dv = self.clone();
+        // The patch effect above laid the rows out with these props on its
+        // first run.
+        let first = std::cell::Cell::new(true);
         effect(move || {
             dv.props.layout.get();
             dv.props.context_lines.get();
             dv.props.expand_all.get();
             dv.props.soft_wrap.get();
             dv.props.render_file_header.get();
+            if first.replace(false) {
+                return;
+            }
             dv.st.borrow_mut().relayout(&dv.props);
             dv.bump();
         });
@@ -2056,10 +2080,11 @@ impl Dv {
                         let start = first.saturating_sub(GUESS_CONTEXT);
                         let start_offset = side.starts.get(start).copied().unwrap_or(0);
                         if let Some(h) = &mut side.highlighter {
+                            let rope = side.rope.get_or_init(|| Rope::from_str(&side.text));
                             let guess = (first > h.frontier().saturating_add(GUESS_DISTANCE))
-                                .then(|| h.guess(&side.rope, start, start_offset, last))
+                                .then(|| h.guess(rope, start, start_offset, last))
                                 .flatten();
-                            let job = h.job(&side.rope, last + LOOKAHEAD, SLICE);
+                            let job = h.job(rope, last + LOOKAHEAD, SLICE);
                             if guess.is_some() || job.is_some() {
                                 work.push((index, None, guess, job));
                             }
@@ -2120,6 +2145,7 @@ mod tests {
             Font {
                 family: "monospace".into(),
                 size: px(12.0),
+                weight: FontWeight::NORMAL,
                 line_height: px(18.0),
             },
             px(8.0),
@@ -2132,7 +2158,11 @@ mod tests {
         let highlighter = side.highlighter.as_mut().unwrap();
         assert!(
             highlighter
-                .highlight(&side.rope, lines, std::time::Duration::MAX)
+                .highlight(
+                    side.rope.get_or_init(|| Rope::from_str(&side.text)),
+                    lines,
+                    std::time::Duration::MAX,
+                )
                 .1
         );
     }
@@ -2183,7 +2213,13 @@ mod tests {
         assert!(!kept.is_empty());
         assert!(state.set_texts(before, after, false));
         assert_eq!(state.new.tokens(1), kept);
-        assert_eq!(state.new.rope, after);
+        assert_eq!(
+            state
+                .new
+                .rope
+                .get_or_init(|| Rope::from_str(&state.new.text)),
+            after
+        );
         assert!(!state.set_texts(before, after, false));
         parse(&mut state.new);
         let fresh = rust_diff(before, after);
@@ -2205,7 +2241,14 @@ mod tests {
         let kept = state.new.tokens(1);
         let worker = state.new.highlighter.as_mut().unwrap();
         let job = worker
-            .job(&state.new.rope, 10, std::time::Duration::MAX)
+            .job(
+                state
+                    .new
+                    .rope
+                    .get_or_init(|| Rope::from_str(&state.new.text)),
+                10,
+                std::time::Duration::MAX,
+            )
             .unwrap();
         assert!(state.set_texts(before, after, false));
         assert_eq!(state.new.tokens(0), kept);
@@ -2232,6 +2275,24 @@ mod tests {
         assert!(state.set_syntax(Syntax::Plain));
         state.make_highlighters();
         assert!(state.new.tokens(0).is_empty());
+    }
+
+    #[cfg(feature = "highlight")]
+    #[test]
+    fn a_patch_drops_the_rope_of_a_side_it_highlights_by_segments() {
+        // The patch's sides have the texts' lines, so `replace_text` finds
+        // the same text and keeps the rope it made for the texts.
+        let mut state = rust_diff("old\n", "new\n");
+        assert!(state.old.rope.get().is_some());
+        assert!(state.new.rope.get().is_some());
+        let joined = files::join(
+            "--- a/main.rs\n+++ b/main.rs\n@@ -1 +1 @@\n-old\n+new\n",
+            Some("rs"),
+            false,
+        );
+        state.set_patch(joined, false);
+        assert!(state.old.rope.get().is_none());
+        assert!(state.new.rope.get().is_none());
     }
 
     #[test]
@@ -2373,6 +2434,7 @@ mod tests {
             font: Font {
                 family: "monospace".into(),
                 size: px(12.0),
+                weight: FontWeight::NORMAL,
                 line_height: px(18.0),
             },
             column: px(8.0),
@@ -2500,6 +2562,7 @@ mod tests {
         let font = Font {
             family: "monospace".into(),
             size: px(14.0),
+            weight: FontWeight::NORMAL,
             line_height: px(20.0),
         };
         for &(split, action_rows) in &[(true, false), (false, false), (true, true), (false, true)] {
@@ -2587,6 +2650,7 @@ mod tests {
         let font = Font {
             family: "monospace".into(),
             size: px(14.0),
+            weight: FontWeight::NORMAL,
             line_height: px(20.0),
         };
 
@@ -2658,6 +2722,7 @@ mod tests {
         let font = Font {
             family: "monospace".into(),
             size: px(14.0),
+            weight: FontWeight::NORMAL,
             line_height: px(20.0),
         };
         let mut st = State::new(font, px(8.0));
@@ -2688,6 +2753,7 @@ mod tests {
         let font = Font {
             family: "monospace".into(),
             size: px(14.0),
+            weight: FontWeight::NORMAL,
             line_height: px(20.0),
         };
         let mut st = State::new(font, px(8.0));
