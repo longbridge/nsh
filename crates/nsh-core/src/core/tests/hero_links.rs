@@ -1181,6 +1181,92 @@ fn the_app_popping_heroes_inside_one_lifts_their_sources_by_size() {
     }
 }
 
+/// The photo (6, from the thumbnail 4) holds a panel (84, its source 85
+/// elsewhere on page 3, `panel` on a side) that holds an avatar (86, its
+/// source 87 inside the thumbnail, `avatar` on a side).
+fn a_panel_moving_out_of_the_photo(
+    c: &mut Core<FakeEngine>,
+    panel: f32,
+    avatar: f32,
+) -> MountBatch {
+    use StyleValue::Number;
+    hero_scene(c);
+    let mut ops = view(
+        85,
+        3,
+        &[("width", Number(panel)), ("height", Number(panel))],
+    );
+    ops.push(set(85, Prop::SharedElement(Some("panel".into()))));
+    ops.extend(view(
+        87,
+        4,
+        &[("width", Number(avatar)), ("height", Number(avatar))],
+    ));
+    ops.push(set(87, Prop::SharedElement(Some("avatar".into()))));
+    commit(c, ops);
+    push_hero(c, ScreenAnimation::Shared);
+    let mut ops = view(84, 6, &[("width", Number(50.0)), ("height", Number(50.0))]);
+    ops.push(set(84, Prop::SharedElement(Some("panel".into()))));
+    ops.extend(view(
+        86,
+        84,
+        &[("width", Number(20.0)), ("height", Number(20.0))],
+    ));
+    ops.push(set(86, Prop::SharedElement(Some("avatar".into()))));
+    commit(c, ops)
+}
+
+/// An avatar going back inside the photo that holds it is carried by it,
+/// though it showed in a panel that leaves the photo: the links leave it
+/// out, and the core lifts the panel's source above the thumbnail and not
+/// the avatar's, as the links stack them.
+#[test]
+fn an_avatar_carried_back_in_the_photo_stays_out_of_the_panel_leaving_it() {
+    use super::super::shared::is_lifted as lifted;
+    // The panel's source the smallest, between or the largest of the
+    // three.
+    for (panel, avatar) in [(8.0, 10.0), (12.0, 10.0), (30.0, 10.0)] {
+        let mut c = core();
+        let batch = a_panel_moving_out_of_the_photo(&mut c, panel, avatar);
+        assert_eq!(
+            links_sent(&batch, 5),
+            vec![vec![HeroLink::new(6, 4), HeroLink::new(84, 85)]],
+            "{panel}"
+        );
+        let batch = pop_hero(&mut c);
+        let z = |v: NodeId| c.nodes[c.key(v).unwrap() as usize].z_index;
+        assert!(z(85) > z(4) && lifted(z(4)), "{panel} {:?}", batch.items);
+        assert!(!lifted(z(87)), "{panel} {:?}", batch.items);
+    }
+}
+
+/// The nesting the core stacks its moves by: one carried by another (in
+/// that one at both ends) stays out of it, so that the photo, the panel
+/// leaving it and the avatar it carries stack as the links do, whatever
+/// their sizes, and every one starting inside another is above it.
+#[test]
+fn a_view_carried_by_one_stays_out_of_the_nesting_of_the_others() {
+    use super::super::shared::{stacking, starting_inside};
+    // The photo, the panel that showed in it, the avatar that showed in
+    // the panel and ends in the photo.
+    let (photo, panel, avatar) = (0, 1, 2);
+    let showed_in = |i, j| matches!((i, j), (1, 0) | (2, 1) | (2, 0));
+    let ends_in = |i, j| (i, j) == (avatar, photo);
+    for sizes in 0..27 {
+        let areas: Vec<f32> = (0..3).map(|i| (sizes / 3usize.pow(i) % 3) as f32).collect();
+        let inside = starting_inside(3, showed_in, ends_in);
+        let order = stacking(&areas, &inside);
+        let at = |v: usize| order.iter().position(|&o| o == v).unwrap();
+        for i in 0..3 {
+            for j in 0..3 {
+                assert!(!inside(i, j) || at(i) > at(j), "{areas:?} {order:?}");
+            }
+        }
+        assert!(!inside(avatar, panel) && !inside(avatar, photo));
+        assert!(at(panel) > at(photo), "{areas:?} {order:?}");
+    }
+}
+
 #[test]
 fn heroes_nested_in_heroes_stack_above_them_and_others_keep_their_order() {
     use StyleValue::Number;

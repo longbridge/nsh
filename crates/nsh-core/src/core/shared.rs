@@ -92,8 +92,9 @@ use crate::{
 /// The `zIndex` a moving shared element and the views it is in take: above
 /// any an app gives, below the built-in scroll bars (`stack_rank`). Moves
 /// that start together take the values below it ([`is_lifted`]), by the
-/// size they end at and with one starting inside another above that one,
-/// so that one view's lifted siblings do not cover the other.
+/// size they end at and with one starting inside another and moving on its
+/// own above that one, so that one view's lifted siblings do not cover the
+/// other.
 pub(super) const LIFTED: i32 = i32::MAX - 1;
 
 /// How many values below [`LIFTED`] the moves of one commit take.
@@ -134,7 +135,7 @@ struct Leaving {
     /// `sharedBounds`, the first still in the window after the commit
     /// holds it while it fades.
     ancestors: Vec<(Key, NodeId)>,
-    /// Its key as it left.
+    /// Its key as it left, to find it among another's `ancestors`.
     key: Key,
     id: NodeId,
     /// It and the views in it: their deletion waits for its fade.
@@ -177,9 +178,10 @@ struct Leaving {
 
 /// The order moves ending with `areas` stack in, the lowest first: the one
 /// ending larger higher (equal ones in their given order), and one showing
-/// inside another as they start (`inside(i, j)`, a nesting) above that one,
-/// as it showed. Those inside one view keep their order among themselves,
-/// as do the others.
+/// inside another as they start (`inside(i, j)`, a nesting: one inside a
+/// view inside another is inside that one too) above that one, as it
+/// showed. Those inside one view keep their order among themselves, as do
+/// the others.
 pub(super) fn stacking(areas: &[f32], inside: impl Fn(usize, usize) -> bool) -> Vec<usize> {
     let mut order: Vec<usize> = (0..areas.len()).collect();
     order.sort_by(|&a, &b| areas[a].total_cmp(&areas[b]));
@@ -194,6 +196,22 @@ pub(super) fn stacking(areas: &[f32], inside: impl Fn(usize, usize) -> bool) -> 
         }
     }
     order
+}
+
+/// Which of `n` moves start inside which (`inside(i, j)`, for
+/// [`stacking`]): one that showed in another's view (`showed_in(i, j)`)
+/// and moves on its own. One that also ends in the view of one it showed
+/// in (`ends_in(i, j)`) is carried by that one and stays out of it all:
+/// that depends on it alone, so the result stays a nesting.
+pub(super) fn starting_inside(
+    n: usize,
+    showed_in: impl Fn(usize, usize) -> bool,
+    ends_in: impl Fn(usize, usize) -> bool,
+) -> impl Fn(usize, usize) -> bool {
+    let carried: Vec<bool> = (0..n)
+        .map(|i| (0..n).any(|k| k != i && showed_in(i, k) && ends_in(i, k)))
+        .collect();
+    move |i, j| i != j && !carried[i] && showed_in(i, j)
 }
 
 /// A shared element's move when it has no `sharedTransition`.
@@ -265,7 +283,7 @@ struct Moving {
     content: FxHashMap<Key, Bounds<Points>>,
     /// The `zIndex` each lifts its views to, by key (sorted), when there
     /// are several: the larger a view ends, the higher, and one starting
-    /// inside another's pair higher than that one.
+    /// inside another's pair and moving on its own higher than that one.
     lifts: Vec<(Key, i32)>,
     /// The `sharedBounds` pairs, crossfading once all have moved.
     fades: Vec<Fade>,
@@ -772,19 +790,23 @@ impl<M: TextEngine> Core<M> {
             // Two moves crossing each other's containers lift views under
             // one parent: the one opening (ending larger) comes to the
             // front, as the view going back goes behind it, and one that
-            // showed inside another's pair and moves on its own (not inside
-            // that one's view) stays in front of it. Equal sizes keep the
-            // tree's order, in one value, unless one of them must go above
-            // the other, or one that must go above one of them comes
-            // between them: then each takes its own.
+            // showed inside another's pair and moves on its own stays in
+            // front of it. One that both showed and ends inside another's
+            // pair is carried by it and keeps the size rule, as the hero
+            // links leave it out. Equal sizes keep the tree's order, in one
+            // value, unless one of them must go above the other, or one
+            // that must go above one of them comes between them: then each
+            // takes its own.
             let areas: Vec<f32> = pairs.iter().map(|&(k, ..)| self.end_area(k)).collect();
-            let inside = |i: usize, j: usize| {
-                let outer = (pairs[j].2.key, pairs[j].2.id);
-                i != j
-                    && pairs[i].2.ancestors.contains(&outer)
-                    && !self.is_within(pairs[i].0, pairs[j].0)
-            };
-            let order = stacking(&areas, inside);
+            let inside = starting_inside(
+                pairs.len(),
+                |i, j| {
+                    let outer = (pairs[j].2.key, pairs[j].2.id);
+                    pairs[i].2.ancestors.contains(&outer)
+                },
+                |i, j| self.is_within(pairs[i].0, pairs[j].0),
+            );
+            let order = stacking(&areas, &inside);
             let mut z = LIFTED;
             let mut rank: Vec<usize> = Vec::new();
             let mut lifts = Vec::with_capacity(order.len());
