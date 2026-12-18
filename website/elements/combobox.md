@@ -246,6 +246,7 @@ appears and goes at once; the sheet of touch screens slides in and out on its ow
 | `onQueryChange` | `.on_query_change(\|query\| ..)` | The user typed in the input: `{ query }`. Set `query` to follow it. |
 | `onOpenChange` | `.on_open_change(\|e\| ..)` | The list opened or closed, with why (`{ open, reason }`). Set `open` to follow it. |
 | `onOpen`, `onClose` | `.on_open(..)`, `.on_close(..)` | The list is shown, or gone. |
+| `onPosition` | `.on_position(\|e\| ..)` | As a popup: the popup was placed: `placement` (the side it went on), `bounds` (its frame), `available` (the room on that side). |
 | `onCancel` | `.on_cancel(..)` | The user closed the list without a choice that closes it (Escape or back, a press outside or on the backdrop). |
 
 They come in this order: `onChange` for a choice, or `onCancel` for a close without one, then `onOpenChange`, then

@@ -1193,6 +1193,8 @@ pub(crate) struct Hooks {
     /// The desktops: it closed and starts to go; where the keyboard focus
     /// goes from the popup it is given ([`Presence::back`]).
     pub(crate) back: Rc<dyn Fn(ElementRef)>,
+    /// As a popup: the popup was placed (`Overlay::on_position`).
+    pub(crate) position: Rc<dyn Fn(&OverlayPosition)>,
 }
 
 /// The list while it is open, in its component's dropdown
@@ -1220,6 +1222,7 @@ pub(crate) fn present(
             })
         },
         back: hooks.back.clone(),
+        position: Some(hooks.position.clone()),
     };
     popup::dropdown(
         anchor,

@@ -442,6 +442,11 @@ pub enum SelectEvent {
     /// The user tried to close the list without choosing (Escape or back,
     /// a press outside or on the backdrop).
     Cancel,
+    /// As a popup: the popup was placed: the side it went on (the other
+    /// side of `placement` when only that one had room), its frame in the
+    /// root view and the room on that side.
+    #[args(placement, bounds, available)]
+    Position(Placement, Bounds<Points>, Size<Points>),
 }
 
 /// The value, the app's when it sets one, else the select's own.
@@ -746,6 +751,9 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
             {
                 anchor.focus_back(popup);
             }
+        }),
+        position: Rc::new(move |p: &OverlayPosition| {
+            cx.emit(SelectEvent::Position(p.placement, p.bounds, p.available));
         }),
     };
     let parts = Parts {
