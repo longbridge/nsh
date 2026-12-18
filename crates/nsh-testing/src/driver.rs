@@ -261,9 +261,7 @@ pub(crate) trait Driver: Send {
     fn layout(&mut self, selector: &str) -> Result<Option<nsh_dev::protocol::ViewLayout>, String>;
     /// The views on screen with their frames, in tree order
     /// (`app.layoutTree`).
-    fn layout_nodes(&mut self) -> Result<Vec<crate::screen::LayoutNode>, String> {
-        Err(headless_only("`layoutTree()`"))
-    }
+    fn layout_nodes(&mut self) -> Result<Vec<crate::screen::LayoutNode>, String>;
     fn accessibility(
         &mut self,
         selector: Option<&str>,
@@ -1120,6 +1118,13 @@ impl Driver for Remote {
             selector: selector.into(),
         })
     }
+    fn layout_nodes(&mut self) -> Result<Vec<crate::screen::LayoutNode>, String> {
+        let nodes: Vec<nsh_dev::protocol::LayoutNode> = self.query(TestStep::LayoutTree)?;
+        nodes
+            .into_iter()
+            .map(crate::screen::from_protocol_layout_node)
+            .collect()
+    }
     fn accessibility(
         &mut self,
         selector: Option<&str>,
@@ -1208,5 +1213,99 @@ impl Drop for Remote {
     fn drop(&mut self) {
         // The host exits; dropping the host handle reaps it.
         let _ = self.host.step(TestStep::Quit, Duration::from_secs(5));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use nsh_core::{ViewKind, geometry::Bounds};
+
+    use super::*;
+
+    struct StubHost(Value);
+
+    impl Host for StubHost {
+        fn step(&self, step: TestStep, _: Duration) -> Result<Value, String> {
+            match step {
+                TestStep::LayoutTree => Ok(self.0.clone()),
+                TestStep::Quit => Ok(Value::Null),
+                other => Err(format!("unexpected step: {other:?}")),
+            }
+        }
+    }
+
+    #[test]
+    fn remote_layout_nodes_converts_protocol_nodes() {
+        let mut remote = Remote::new(
+            Box::new(StubHost(serde_json::json!([
+                {
+                    "id": 2,
+                    "kind": "scroll",
+                    "test_id": "list",
+                    "parent": 1,
+                    "x": 0.0,
+                    "y": 10.5,
+                    "width": 320.0,
+                    "height": 400.0,
+                    "scroll": true
+                },
+                {
+                    "id": 4,
+                    "kind": "text",
+                    "parent": 2,
+                    "x": 16.0,
+                    "y": 24.5,
+                    "width": 100.0,
+                    "height": 20.0,
+                    "hidden": true,
+                    "clips": true
+                }
+            ]))),
+            Arc::new(Mutex::new(String::new())),
+            false,
+        );
+        let nodes = remote.layout_nodes().unwrap();
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].id, 2);
+        assert_eq!(nodes[0].kind, ViewKind::Scroll);
+        assert_eq!(nodes[0].test_id.as_deref(), Some("list"));
+        assert_eq!(nodes[0].parent, 1);
+        assert_eq!(
+            nodes[0].bounds,
+            Bounds::new(
+                Point::new(Points(0.0), Points(10.5)),
+                Size::new(Points(320.0), Points(400.0)),
+            )
+        );
+        assert!(!nodes[0].hidden);
+        assert!(!nodes[0].clips);
+        assert!(nodes[0].scroll.is_some());
+
+        assert_eq!(nodes[1].id, 4);
+        assert_eq!(nodes[1].kind, ViewKind::Text);
+        assert!(nodes[1].test_id.is_none());
+        assert_eq!(nodes[1].parent, 2);
+        assert!(nodes[1].hidden);
+        assert!(nodes[1].clips);
+        assert!(nodes[1].scroll.is_none());
+
+        let mut bad = Remote::new(
+            Box::new(StubHost(serde_json::json!([
+                {
+                    "id": 2,
+                    "kind": "unknownKind",
+                    "parent": 1,
+                    "x": 0.0,
+                    "y": 0.0,
+                    "width": 10.0,
+                    "height": 10.0
+                }
+            ]))),
+            Arc::new(Mutex::new(String::new())),
+            false,
+        );
+        assert!(bad.layout_nodes().is_err());
     }
 }

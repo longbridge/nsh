@@ -624,6 +624,43 @@ pub struct ViewLayout {
     pub clipped: bool,
 }
 
+/// A view on screen as layout placed it, as [`TestStep::LayoutTree`]
+/// answers it, in tree order (each view after its parent).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[non_exhaustive]
+pub struct LayoutNode {
+    /// The view's id.
+    pub id: u32,
+    /// Its kind (`view`, `text`, `image`, `scroll`, `input`, ...).
+    pub kind: String,
+    /// Its `testID`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_id: Option<String>,
+    /// The view it is in (`1` for one at the top).
+    pub parent: u32,
+    /// Its left edge in the root's points.
+    #[serde(deserialize_with = "float::f32")]
+    pub x: f32,
+    /// Its top edge in the root's points.
+    #[serde(deserialize_with = "float::f32")]
+    pub y: f32,
+    /// Its width in points.
+    #[serde(deserialize_with = "float::f32")]
+    pub width: f32,
+    /// Its height in points.
+    #[serde(deserialize_with = "float::f32")]
+    pub height: f32,
+    /// It or a view around it is hidden (`visibility: hidden`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
+    /// It clips what it holds (`overflow: hidden`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clips: bool,
+    /// It is a scroll view (clips its content to its bounds).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scroll: bool,
+}
+
 /// A node of the accessibility tree, as [`TestStep::Accessibility`]
 /// answers it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -960,6 +997,9 @@ pub enum TestStep {
         /// The selector.
         selector: String,
     },
+    /// Every view on screen as layout placed it (`app.layoutTree`): a list
+    /// of [`LayoutNode`]s in tree order.
+    LayoutTree,
     /// The accessibility tree (`app.accessibility`): an
     /// [`AccessibilityNode`] for the view `selector` names, or the root
     /// without one; null when none matches.
@@ -1882,6 +1922,79 @@ mod tests {
         let odd =
             r#"{"type":"step","id":1,"step":{"step":"set_viewport","width":{"w":1},"height":2}}"#;
         assert!(serde_json::from_str::<ServerMessage>(odd).is_err());
+    }
+
+    #[test]
+    fn layout_tree_and_layout_nodes_round_trip() {
+        let step = ServerMessage::Step {
+            id: 9,
+            step: TestStep::LayoutTree,
+        };
+        let wire = serde_json::to_string(&step).unwrap();
+        assert_eq!(
+            wire,
+            r#"{"type":"step","id":9,"step":{"step":"layout_tree"}}"#
+        );
+        assert_eq!(serde_json::from_str::<ServerMessage>(&wire).unwrap(), step);
+
+        let plain = LayoutNode {
+            id: 2,
+            kind: "view".into(),
+            test_id: None,
+            parent: 1,
+            x: 0.0,
+            y: 0.0,
+            width: 390.0,
+            height: 844.0,
+            hidden: false,
+            clips: false,
+            scroll: false,
+        };
+        let plain_wire = serde_json::to_string(&plain).unwrap();
+        assert_eq!(
+            plain_wire,
+            r#"{"id":2,"kind":"view","parent":1,"x":0.0,"y":0.0,"width":390.0,"height":844.0}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<LayoutNode>(&plain_wire).unwrap(),
+            plain
+        );
+
+        let rich = LayoutNode {
+            id: 4,
+            kind: "scroll".into(),
+            test_id: Some("list".into()),
+            parent: 2,
+            x: 12.5,
+            y: -4.25,
+            width: 320.75,
+            height: 400.5,
+            hidden: true,
+            clips: true,
+            scroll: true,
+        };
+        let rich_wire = serde_json::to_string(&rich).unwrap();
+        assert_eq!(
+            serde_json::from_str::<LayoutNode>(&rich_wire).unwrap(),
+            rich
+        );
+
+        // Fractional floats decode when buffered by serde_json's
+        // `arbitrary_precision` feature too.
+        let buffered = r#"{
+            "id": 4,
+            "kind": "scroll",
+            "test_id": "list",
+            "parent": 2,
+            "x": {"$serde_json::private::Number": "12.5"},
+            "y": {"$serde_json::private::Number": "-4.25"},
+            "width": {"$serde_json::private::Number": "320.75"},
+            "height": {"$serde_json::private::Number": "400.5"},
+            "hidden": true,
+            "clips": true,
+            "scroll": true
+        }"#;
+        assert_eq!(serde_json::from_str::<LayoutNode>(buffered).unwrap(), rich);
     }
 
     #[test]

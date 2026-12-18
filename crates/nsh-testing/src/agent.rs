@@ -34,8 +34,8 @@ use nsh_core::{
     geometry::{Bounds, Point, Points, Size, point, px},
 };
 use nsh_dev::protocol::{
-    AccessibilityNode, PickTarget, SceneQuery, SpanStyle, StepOutcome, TestStep, ViewLayout,
-    ViewStyle,
+    AccessibilityNode, LayoutNode, PickTarget, SceneQuery, SpanStyle, StepOutcome, TestStep,
+    ViewLayout, ViewStyle,
 };
 
 mod forward;
@@ -778,6 +778,8 @@ pub trait Scene: Send + Sync {
     /// Where layout placed the view `selector` names, `None` when none
     /// matches.
     fn layout(&self, selector: &str) -> Result<Option<ViewLayout>, String>;
+    /// The views on screen in tree order as layout placed them.
+    fn layout_nodes(&self) -> Result<Vec<LayoutNode>, String>;
     /// The accessibility tree from the view `selector` names (the root
     /// without one), `None` when none matches.
     fn accessibility(&self, selector: Option<&str>) -> Result<Option<AccessibilityNode>, String>;
@@ -1030,6 +1032,15 @@ impl Scene for Model {
             .layout(selector)?
             .map(crate::screen::protocol_layout))
     }
+    fn layout_nodes(&self) -> Result<Vec<LayoutNode>, String> {
+        Ok(self
+            .lock()
+            .screen
+            .layout_nodes()
+            .into_iter()
+            .map(crate::screen::protocol_layout_node)
+            .collect())
+    }
     fn accessibility(&self, selector: Option<&str>) -> Result<Option<AccessibilityNode>, String> {
         Ok(self
             .lock()
@@ -1223,6 +1234,7 @@ pub fn answer(model: &Model, step: &TestStep) -> Option<Result<serde_json::Value
             model.view_style(selector).and_then(|s| json(to_value(s)))
         }
         TestStep::Layout { selector } => model.layout(selector).and_then(|l| json(to_value(l))),
+        TestStep::LayoutTree => model.layout_nodes().and_then(|n| json(to_value(n))),
         TestStep::Accessibility { selector } => model
             .accessibility(selector.as_deref())
             .and_then(|a| json(to_value(a))),
@@ -1401,6 +1413,9 @@ impl Scene for RemoteScene {
         self.get(TestStep::Layout {
             selector: selector.into(),
         })
+    }
+    fn layout_nodes(&self) -> Result<Vec<LayoutNode>, String> {
+        self.get(TestStep::LayoutTree)
     }
     fn accessibility(&self, selector: Option<&str>) -> Result<Option<AccessibilityNode>, String> {
         self.get(TestStep::Accessibility {
@@ -2326,6 +2341,9 @@ impl Agent {
             TestStep::Layout { selector } => {
                 serde_json::to_value(self.layout(&selector)?).map_err(|e| e.to_string())
             }
+            TestStep::LayoutTree => {
+                serde_json::to_value(self.layout_nodes()?).map_err(|e| e.to_string())
+            }
             TestStep::Accessibility { selector } => {
                 serde_json::to_value(self.scene.accessibility(selector.as_deref())?)
                     .map_err(|e| e.to_string())
@@ -2585,6 +2603,41 @@ impl Agent {
                 .is_some_and(|b| b.intersect(&bounds) != bounds)
         });
         Ok(Some(layout))
+    }
+
+    /// Every view on screen as layout placed it ([`Scene::layout_nodes`]),
+    /// with views inside scroll views placed where the platform shows them
+    /// (as [`Agent::layout`] places one view: native scrolling moves them
+    /// without the scene knowing).
+    fn layout_nodes(&self) -> Result<Vec<LayoutNode>, String> {
+        let mut nodes = self.scene.layout_nodes()?;
+        // Present for every scroll view and its descendants (up to a modal,
+        // which shows over the window): the (dx, dy) shift applied to that
+        // view relative to its scene bounds, inherited by descendants that
+        // have no native view of their own.
+        let mut shifts: std::collections::HashMap<NodeId, (f32, f32)> =
+            std::collections::HashMap::new();
+        for node in &mut nodes {
+            let parent_shift = (node.kind != "modal")
+                .then(|| shifts.get(&node.parent).copied())
+                .flatten();
+            if let Some((dx, dy)) = parent_shift {
+                let shift = if let Some(bounds) = self.native.layout_bounds(node.id) {
+                    let shift = (bounds.origin.x.0 - node.x, bounds.origin.y.0 - node.y);
+                    node.x = bounds.origin.x.0;
+                    node.y = bounds.origin.y.0;
+                    shift
+                } else {
+                    node.x += dx;
+                    node.y += dy;
+                    (dx, dy)
+                };
+                shifts.insert(node.id, shift);
+            } else if node.scroll {
+                shifts.insert(node.id, (0.0, 0.0));
+            }
+        }
+        Ok(nodes)
     }
 
     /// [`Agent::find`] for a press at `position` in the view `selector`
@@ -4154,6 +4207,194 @@ mod tests {
     }
 
     #[test]
+    fn layout_tree_places_natively_scrolled_views_and_leaves_modals_unshifted() {
+        use nsh_core::{MountItem, ViewKind, ViewProps};
+        let build = |target: f32| {
+            let model = page_model();
+            let clip_style = nsh_core::ViewStyle {
+                overflow_hidden: true,
+                ..nsh_core::ViewStyle::default()
+            };
+            let props = |name: &str| {
+                Box::new(ViewProps {
+                    test_id: Some(name.into()),
+                    ..ViewProps::default()
+                })
+            };
+            model.apply(&MountBatch {
+                items: vec![
+                    MountItem::ViewProps {
+                        id: 2,
+                        props: props("list"),
+                    },
+                    MountItem::ViewProps {
+                        id: 4,
+                        props: props("row"),
+                    },
+                    MountItem::Frame {
+                        id: 4,
+                        frame: Bounds::new(point(px(0.0), px(target)), size(px(320.0), px(40.0))),
+                    },
+                    // Drawn text inside the scrolled row with no native view of
+                    // its own (`Page::layout_bounds(5)` is `None`).
+                    MountItem::Create {
+                        id: 5,
+                        kind: ViewKind::Text,
+                    },
+                    MountItem::Insert {
+                        parent: 4,
+                        child: 5,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 5,
+                        frame: Bounds::new(point(px(20.0), px(8.0)), size(px(100.0), px(20.0))),
+                    },
+                    MountItem::ViewProps {
+                        id: 5,
+                        props: props("cell"),
+                    },
+                    // A modal mounted inside the scroll view shows over the
+                    // window and is not shifted by its scroll offset.
+                    MountItem::Create {
+                        id: 6,
+                        kind: ViewKind::Modal,
+                    },
+                    MountItem::Insert {
+                        parent: 2,
+                        child: 6,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 6,
+                        frame: Bounds::new(point(px(10.0), px(50.0)), size(px(300.0), px(200.0))),
+                    },
+                    MountItem::ViewProps {
+                        id: 6,
+                        props: props("sheet"),
+                    },
+                    MountItem::Create {
+                        id: 7,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: 6,
+                        child: 7,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 7,
+                        frame: Bounds::new(point(px(16.0), px(24.0)), size(px(268.0), px(80.0))),
+                    },
+                    MountItem::ViewProps {
+                        id: 7,
+                        props: props("sheet-body"),
+                    },
+                    // A sibling outside the scroll view with `overflow: hidden`.
+                    MountItem::Create {
+                        id: 8,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: 1,
+                        child: 8,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 8,
+                        frame: Bounds::new(point(px(0.0), px(0.0)), size(px(320.0), px(48.0))),
+                    },
+                    MountItem::ViewProps {
+                        id: 8,
+                        props: props("header"),
+                    },
+                    MountItem::ViewStyle {
+                        id: 8,
+                        style: Box::new(clip_style),
+                    },
+                ],
+            });
+            model
+        };
+
+        for target in [600.0, 100.0] {
+            let model = build(target);
+            let remote_model = model.clone();
+            let remote = Arc::new(RemoteScene::new(move |step| {
+                answer(&remote_model, &step).unwrap()
+            }));
+            for scene in [model as Arc<dyn Scene>, remote as Arc<dyn Scene>] {
+                let page = Page {
+                    offset: Mutex::new(200.0),
+                    target,
+                    translation_y: 500.0,
+                    ..Page::default()
+                };
+                let agent = Agent::new(scene, Box::new(page));
+                let StepOutcome::Done { value } = agent.take(TestStep::LayoutTree) else {
+                    panic!("expected LayoutTree to succeed");
+                };
+                let nodes: Vec<LayoutNode> = serde_json::from_value(value).unwrap();
+                let by_id = |name: &str| {
+                    nodes
+                        .iter()
+                        .find(|n| n.test_id.as_deref() == Some(name))
+                        .unwrap_or_else(|| panic!("missing node {name:?}: {nodes:?}"))
+                };
+
+                let list = by_id("list");
+                assert_eq!(list.kind, "scroll");
+                assert!(list.scroll);
+                assert_eq!(
+                    (list.x, list.y, list.width, list.height),
+                    (0.0, 0.0, 320.0, Page::LENGTH)
+                );
+
+                // `row` uses `layout_bounds` (scroll offset applied, `translation_y` excluded).
+                let row = by_id("row");
+                assert_eq!(
+                    (row.x, row.y, row.width, row.height),
+                    (0.0, target - 200.0, 320.0, 40.0)
+                );
+
+                // `cell` has no native view of its own, so it inherits `row`'s -200 shift.
+                let cell = by_id("cell");
+                assert_eq!(cell.kind, "text");
+                assert_eq!(
+                    (cell.x, cell.y, cell.width, cell.height),
+                    (20.0, target - 200.0 + 8.0, 100.0, 20.0)
+                );
+
+                // `sheet` and its child are unshifted by the scroll view around the modal.
+                let sheet = by_id("sheet");
+                assert_eq!(sheet.kind, "modal");
+                assert_eq!(
+                    (sheet.x, sheet.y, sheet.width, sheet.height),
+                    (10.0, 50.0, 300.0, 200.0)
+                );
+                let sheet_body = by_id("sheet-body");
+                assert_eq!(
+                    (
+                        sheet_body.x,
+                        sheet_body.y,
+                        sheet_body.width,
+                        sheet_body.height
+                    ),
+                    (26.0, 74.0, 268.0, 80.0)
+                );
+
+                let header = by_id("header");
+                assert!(header.clips);
+                assert!(!header.scroll);
+                assert_eq!(
+                    (header.x, header.y, header.width, header.height),
+                    (0.0, 0.0, 320.0, 48.0)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_view_left_under_a_header_fails_the_step_instead_of_pressing_the_header() {
         let ok = StepOutcome::Done {
             value: serde_json::Value::Null,
@@ -4924,6 +5165,9 @@ mod tests {
         }
         fn layout(&self, selector: &str) -> Result<Option<ViewLayout>, String> {
             self.inner.layout(selector)
+        }
+        fn layout_nodes(&self) -> Result<Vec<LayoutNode>, String> {
+            self.inner.layout_nodes()
         }
         fn accessibility(
             &self,
