@@ -199,9 +199,11 @@ impl<M: TextEngine> Core<M> {
         let Ok(key) = self.key(id) else { return };
         // The user moves the view: what listens to its drag start hears a
         // key too, as it hears the wheel (a key the platform scrolls reaches
-        // the view under the pointer, whoever has the focus).
+        // the view under the pointer, whoever has the focus). Not a list:
+        // one that follows its end takes a drag start as the user holding
+        // the scroll, and a key never lets go of it.
         let node = &self.nodes[key as usize];
-        if node.mounted_events().contains(EventKind::ScrollDragStart) {
+        if node.kind == Kind::Scroll && node.events.contains(EventKind::ScrollDragStart) {
             let offset = node.scroll.as_ref().map_or((0.0, 0.0), |s| s.offset);
             self.component_event(
                 id,
