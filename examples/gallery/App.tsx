@@ -20,7 +20,7 @@ import successSound from "./sounds/success.wav";
 import tapSound from "./sounds/tap.wav";
 import toggleSound from "./sounds/toggle.wav";
 import warningSound from "./sounds/warning.wav";
-import { type DemoEntry, nav, shownDemo } from "./nav";
+import { type DemoEntry, nav, selected, shownDemo } from "./nav";
 import { field, fieldLook, fieldSize, fieldText } from "../nsh-gallery-ui/demo";
 import { Kbd } from "../nsh-gallery-ui/command";
 import { alpha, Appear, Banner, colors, desktop, focusedSection, focusRing, header, hovered, IconTile, isDark, lazy, Logo, menuItemLabel, menuItemLook, radius, PageHeader, Press, scrollbarTheme, SIDEBAR, sidebarOpen, paneDocked, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal, SoundToggle, ThemeToggle, ToolButton, DirectionToggle, demoDirection, rtl, appearance, setAppearance, type Appearance, segmentedLook, menuPopup } from "./ui";
@@ -267,7 +267,6 @@ function Home() {
 function Phone() {
   // Back from the desktop layout: the demo it showed stays open.
   if (untracked(wasDesktop)) nav.setRoutes([untracked(nav.routes)[0], { name: "demo", demo: untracked(selected) }]);
-  effect(() => shownDemo.set(nav.routes().find((r) => r.name === "demo")?.demo ?? null));
   return (
     <NavStack state={nav} style={{ flex: 1, direction: demoDirection() }}>
       {(route) => {
@@ -306,7 +305,7 @@ function Phone() {
 }
 
 /** The demo the desktop layout shows. */
-const selected = signal<DemoEntry>(groups[0].demos[0]);
+selected.set(groups[0].demos[0]);
 /** Whether the desktop layout has been shown (for the switch back). */
 const wasDesktop = signal(false);
 
@@ -827,7 +826,6 @@ function Desktop() {
   if (open) selected.set(open.demo);
   if (routes.length > 1) nav.setRoutes([routes[0]]);
   wasDesktop.set(true);
-  effect(() => shownDemo.set(selected()));
   keymap.bind("mod+b", toggleSidebar);
   const panes = (
     <View style={{ flex: 1, flexDirection: "row", backgroundColor: colors.background, direction: demoDirection() }}>
@@ -937,7 +935,7 @@ function rememberDemo() {
       .finally(() => restored.set(true));
   });
   effect(() => {
-    const open = desktop() ? selected() : nav.routes().find((r) => r.name === "demo")?.demo;
+    const open = shownDemo(desktop());
     if (!restored()) return;
     if (open) Storage.setItem(LAST_DEMO, open.name);
     else Storage.removeItem(LAST_DEMO);
