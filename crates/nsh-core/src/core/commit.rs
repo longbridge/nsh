@@ -264,10 +264,11 @@ impl<M: TextEngine> Core<M> {
             self.sync_key_parents();
             self.sync_key_contents();
         }
-        // The rows holding the focus or an open overlay stay rendered,
-        // before the lists update their windows.
+        // The rows holding the focus, an open overlay or a drag's source
+        // stay rendered, before the lists update their windows.
         if self.focus.is_some()
             || !self.overlay_state.shown_overlays.is_empty()
+            || self.drag.source().is_some()
             || !self.kept_lists.is_empty()
         {
             self.sync_kept();

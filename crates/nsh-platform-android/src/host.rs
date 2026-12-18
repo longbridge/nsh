@@ -2504,6 +2504,11 @@ extern "system" fn Java_com_longbridge_nsh_Native_afterBatch(
     handle: jlong,
     seq: jlong,
 ) -> jfloatArray {
+    // The view can be destroyed during its own batch (a command closes the
+    // page synchronously); there is nothing left to bind.
+    if handle == 0 {
+        return floats(&env, &[]);
+    }
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
     let mut items = Vec::new();

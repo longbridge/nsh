@@ -345,7 +345,11 @@ public final class NshAppView: UIView {
 
     /// Runs a bundle written by `nsh build`; assets come from `assets` next
     /// to it. Bytecode (`bundle.nshc`) loads only from inside the app bundle;
-    /// elsewhere load `bundle.js`, or use signed packages.
+    /// elsewhere load `bundle.js`, or use signed packages. When the bundle
+    /// ships an updater configuration (`assets/nsh-updater.json`), a newer
+    /// signed package of the app's code it downloaded (`nsh/updater`'s
+    /// `downloadPackage`) runs instead, as in a packaged app: on trial, and
+    /// one that fails is reported to `onError` and not run again.
     public func loadBundle(at url: URL) throws {
         try check(nsh_app_load_bundle(app, url.path))
     }

@@ -48,8 +48,8 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSBackingStoreType, NSColor, NSEvent, NSEventMask,
-    NSPanel, NSResponder, NSTextView, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
-    NSWindowCollectionBehavior, NSWindowLevel, NSWindowOrderingMode, NSWindowStyleMask,
+    NSPanel, NSResponder, NSScreen, NSTextView, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSWindow, NSWindowCollectionBehavior, NSWindowLevel, NSWindowOrderingMode, NSWindowStyleMask,
 };
 use objc2_core_graphics::{kCGDockWindowLevel, kCGMainMenuWindowLevel};
 use objc2_foundation::{NSEdgeInsets, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize};
@@ -377,12 +377,15 @@ fn close(popup: &Rc<Popup>) {
 /// it, the overlay's view into it.
 fn place(popup: &Popup) {
     let frame = popup.view.state().frame;
-    let (mx, my) = margin(&popup.view);
+    let [left, top, right, bottom] = margin(&popup.view);
     let area = NSRect::new(
-        NSPoint::new(frame.origin.x.0 as f64 - mx, frame.origin.y.0 as f64 - my),
+        NSPoint::new(
+            frame.origin.x.0 as f64 - left,
+            frame.origin.y.0 as f64 - top,
+        ),
         NSSize::new(
-            frame.size.width.0 as f64 + mx * 2.0,
-            frame.size.height.0 as f64 + my * 2.0,
+            frame.size.width.0 as f64 + left + right,
+            frame.size.height.0 as f64 + top + bottom,
         ),
     );
     let in_window = popup.root.ns().convertRect_toView(area, None);
@@ -413,21 +416,24 @@ fn is_panel(panel: &NSPanel, window: &NSWindow) -> bool {
     std::ptr::eq(panel, window)
 }
 
-/// The room around overlay `view`'s frame its panel has on each axis: what
-/// it and its views draw past that frame (their shadows and outlines: a
-/// menu's card, inside the overlay, draws the shadow), and room for motion.
-fn margin(view: &NshView) -> (f64, f64) {
+/// The room around overlay `view`'s frame its panel has on each side,
+/// `[left, top, right, bottom]`: what it and its views draw past that side
+/// (their shadows and outlines: a menu's card, inside the overlay, draws the
+/// shadow), and room for motion.
+fn margin(view: &NshView) -> [f64; 4] {
     let (w, h) = {
         let s = view.state();
         (s.frame.size.width.0, s.frame.size.height.0)
     };
-    let [left, top, right, bottom] = drawn(view);
-    let x = (-left).max(right - w).max(0.0);
-    let y = (-top).max(bottom - h).max(0.0);
-    (
-        (x as f64 + MOTION_ROOM).ceil(),
-        (y as f64 + MOTION_ROOM).ceil(),
-    )
+    sides(drawn(view), w, h)
+}
+
+/// The room past each side of a `w` × `h` frame for what draws over
+/// `drawn` (`[left, top, right, bottom]` in the frame's coordinates), and
+/// for motion.
+fn sides(drawn: [f32; 4], w: f32, h: f32) -> [f64; 4] {
+    let [left, top, right, bottom] = drawn;
+    [-left, -top, right - w, bottom - h].map(|past| (past.max(0.0) as f64 + MOTION_ROOM).ceil())
 }
 
 /// What `view` and its shown views draw, `[left, top, right, bottom]` in
@@ -845,6 +851,16 @@ define_class!(
     unsafe impl NSObjectProtocol for PopupPanel {}
 
     impl PopupPanel {
+        /// The panel stays where [`place`] puts it. The overlay inside is
+        /// already kept in its window's overlay area ([`overlay_area`]);
+        /// only the clear room around it for shadows and motion may cross
+        /// the menu bar, and AppKit's constraint would move the whole panel,
+        /// the overlay with it, down off its anchor (#6657).
+        #[unsafe(method(constrainFrameRect:toScreen:))]
+        fn constrain_frame_rect(&self, frame: NSRect, _screen: Option<&NSScreen>) -> NSRect {
+            frame
+        }
+
         #[unsafe(method(canBecomeKeyWindow))]
         fn can_become_key_window(&self) -> bool {
             true
@@ -1143,6 +1159,25 @@ mod tests {
     };
 
     use super::*;
+
+    /// A card's `0 12px 32px` shadow (blur reaching 1.5 × 32 = 48) leaves
+    /// its overlay by 36 above and 60 below: the panel's room above stays
+    /// 36 + motion, not the 60 below, so it crosses the menu bar less often
+    /// (#6657).
+    #[test]
+    fn a_downward_shadow_widens_the_room_below_only() {
+        let (w, h) = (200.0, 100.0);
+        let drawn = [-48.0, 12.0 - 48.0, w + 48.0, h + 12.0 + 48.0];
+        assert_eq!(sides(drawn, w, h), [60.0, 48.0, 60.0, 72.0]);
+    }
+
+    #[test]
+    fn an_overlay_drawing_nothing_past_its_frame_keeps_the_motion_room() {
+        assert_eq!(
+            sides([0.0, 0.0, 200.0, 100.0], 200.0, 100.0),
+            [MOTION_ROOM; 4]
+        );
+    }
 
     fn rect(x: f64, y: f64, width: f64, height: f64) -> NSRect {
         NSRect::new(NSPoint::new(x, y), NSSize::new(width, height))
