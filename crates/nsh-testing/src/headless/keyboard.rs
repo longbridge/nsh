@@ -461,10 +461,11 @@ impl Headless {
         (input, control, window, focus)
     }
 
-    /// Handles Escape-driven dismissal for [`Self::back`] on desktop
-    /// environments, matching native desktop hosts (which synthesize Escape
-    /// so open overlays and `closeOnEscape` windows dismiss before stacks,
-    /// modals, or `BackHandler`).
+    /// Handles Escape-driven dismissal for [`Self::back`] on desktop OSes
+    /// (`macOS`, `Windows`, `Linux`), matching native desktop hosts and TUI
+    /// (which synthesize Escape so open overlays and `closeOnEscape` windows
+    /// dismiss before stacks, modals, or `BackHandler`). Excluded on `Web`,
+    /// where the real host runs `history.back()` rather than Escape.
     ///
     /// Returns `true` when something consumed the back action; otherwise
     /// returns `false` so [`Self::back`] falls through to [`Self::go_back`]
