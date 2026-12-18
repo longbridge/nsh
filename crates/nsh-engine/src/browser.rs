@@ -385,6 +385,9 @@ impl Script {
     pub(crate) fn heap_usage(&self) -> (u64, u64) {
         (0, 0)
     }
+    pub(crate) fn heap_bytes(&self) -> u64 {
+        0
+    }
     pub(crate) fn fatal(&self) -> Option<String> {
         self.0.fatal()
     }
