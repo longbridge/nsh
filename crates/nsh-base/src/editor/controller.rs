@@ -1451,6 +1451,8 @@ impl Ed {
             let mut st = self.st.borrow_mut();
             let before = st.selections.clone();
             let changes = st.buffer.set_text(text, &before, &before);
+            st.unechoed.clear();
+            st.reported_pending = false;
             st.changed(&changes);
             changes
         };

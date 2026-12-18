@@ -775,6 +775,154 @@ fn late_echoes_of_a_long_burst_of_typing_keep_it_in_order() {
     see(&mut app, &value(&format!("x{long}!")));
 }
 
+/// An app that binds `value` to its own draft signal (never echoing `onChange`
+/// back) can still write an earlier typed text such as a revert/history state.
+#[component]
+fn NonEchoingDraftParent() -> impl IntoElement {
+    let draft = signal(String::new());
+    let last = signal(String::new());
+    let ed = component_ref::<Editor>();
+    view()
+        .child(
+            view().test_id("editor").w(px(600.0)).h(px(400.0)).child(
+                editor()
+                    .value(move || SharedString::from(draft.get()))
+                    .on_change(move |text: &SharedString| last.set(text.to_string()))
+                    .component_ref(&ed)
+                    .size_full(),
+            ),
+        )
+        .child(text(move || format!("Value {:?}", last.get())))
+        .child(
+            view()
+                .test_id("revert-ab")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || draft.set("ab".into())),
+        )
+        .child(
+            view()
+                .test_id("read-api")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || {
+                    if let Some(api) = ed.api::<EditorApi>() {
+                        last.set(api.value());
+                    }
+                }),
+        )
+}
+
+#[test]
+fn non_echoing_app_can_write_back_an_earlier_typed_text() {
+    let mut app = start_component::<NonEchoingDraftParent>("Value \"\"");
+    app.type_text("id:editor", "abc").unwrap();
+    see(&mut app, &value("abc"));
+    app.press("id:revert-ab").unwrap();
+    app.press("id:read-api").unwrap();
+    see(&mut app, &value("ab"));
+}
+
+/// Imperative `set_value` clears pending unechoed history on a controlled
+/// editor so a subsequent `value` update back to an earlier text is applied
+/// rather than swallowed as a stale echo.
+#[component]
+fn ResetAfterBurstParent() -> impl IntoElement {
+    let value = signal(String::new());
+    let last = signal(String::new());
+    let ed = component_ref::<Editor>();
+    view()
+        .child(
+            view().test_id("editor").w(px(600.0)).h(px(400.0)).child(
+                editor()
+                    .value(move || SharedString::from(value.get()))
+                    .on_change(move |text: &SharedString| last.set(text.to_string()))
+                    .component_ref(&ed)
+                    .size_full(),
+            ),
+        )
+        .child(text(move || format!("Value {:?}", last.get())))
+        .child(
+            view()
+                .test_id("echo-last")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || value.set(last.get_untracked())),
+        )
+        .child(
+            view()
+                .test_id("reset")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || {
+                    if let Some(api) = ed.api::<EditorApi>() {
+                        api.set_value("reset".into());
+                    }
+                }),
+        )
+        .child(
+            view()
+                .test_id("sync-same")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || {
+                    if let Some(api) = ed.api::<EditorApi>() {
+                        let current = api.value();
+                        api.set_value(current);
+                    }
+                }),
+        )
+        .child(
+            view()
+                .test_id("restore-xa")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || value.set("xa".into())),
+        )
+        .child(
+            view()
+                .test_id("read-api")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || {
+                    if let Some(api) = ed.api::<EditorApi>() {
+                        last.set(api.value());
+                    }
+                }),
+        )
+}
+
+#[test]
+fn set_value_clears_pending_unechoed_reports() {
+    let mut app = start_component::<ResetAfterBurstParent>("Value \"\"");
+    // The first echo makes the editor controlled (`State::echoes = true`).
+    app.type_text("id:editor", "x").unwrap();
+    see(&mut app, &value("x"));
+    app.press("id:echo-last").unwrap();
+    app.type_text("id:editor", "a").unwrap();
+    see(&mut app, &value("xa"));
+    app.press("id:reset").unwrap();
+    see(&mut app, &value("reset"));
+    app.press("id:restore-xa").unwrap();
+    app.press("id:read-api").unwrap();
+    see(&mut app, &value("xa"));
+}
+
+#[test]
+fn set_value_with_same_text_clears_pending_unechoed_reports() {
+    let mut app = start_component::<ResetAfterBurstParent>("Value \"\"");
+    // The first echo makes the editor controlled (`State::echoes = true`).
+    app.type_text("id:editor", "x").unwrap();
+    see(&mut app, &value("x"));
+    app.press("id:echo-last").unwrap();
+    app.type_text("id:editor", "ab").unwrap();
+    see(&mut app, &value("xab"));
+    app.press("id:sync-same").unwrap();
+    app.press("id:restore-xa").unwrap();
+    app.press("id:read-api").unwrap();
+    see(&mut app, &value("xa"));
+}
+
 #[test]
 fn a_search_finds_its_matches_and_replace_all_replaces_them() {
     let mut app = start(props("foo bar foo\nfoo"));
