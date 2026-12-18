@@ -199,6 +199,8 @@ mod web_load_wait;
 #[cfg(target_os = "macos")]
 mod window_alert;
 #[cfg(target_os = "macos")]
+mod window_backdrop;
+#[cfg(target_os = "macos")]
 mod window_blur;
 #[cfg(target_os = "macos")]
 mod window_bounds_animation;
@@ -476,6 +478,8 @@ fn main() {
                 unbound_animation::run();
             } else if std::env::var_os("NSH_TOOLTIP_HOVER_CHECK_ONLY").is_some() {
                 tooltip_hover::run();
+            } else if std::env::var_os("NSH_WINDOW_BACKDROP_CHECK_ONLY").is_some() {
+                window_backdrop::run();
             } else {
                 quit_requests::run();
                 app_appearance::run();
@@ -511,6 +515,7 @@ fn main() {
                 tray_access::run();
                 tray_menu_update::run();
                 window_blur::run();
+                window_backdrop::run();
                 window_frames::run();
                 window_layout::run();
                 window_mode_layout::run();
