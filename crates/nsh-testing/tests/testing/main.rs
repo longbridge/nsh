@@ -657,6 +657,20 @@ fn a_list_of_a_fixed_width_in_a_page_of_a_hidden_tab_shows_its_rows_where_they_w
 }
 
 #[test]
+fn header_right_in_a_hidden_tab_shows_and_hides_with_the_tab() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/hidden-tab-header-right");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 2);
+}
+
+#[test]
 fn a_page_in_a_context_provider_or_a_fragment_is_the_stacks_page() {
     let run = TestRun {
         ui_sets: vec![nsh_base::registry()],

@@ -29,6 +29,8 @@ pub mod nshm;
 mod plugin;
 mod props;
 #[cfg(feature = "bundle")]
+mod shaders;
+#[cfg(feature = "bundle")]
 mod split;
 #[cfg(feature = "bundle")]
 mod types;
@@ -43,6 +45,15 @@ pub use link::rewrite_imports;
 pub use minify::minify_module;
 #[cfg(feature = "bundle")]
 pub use natives::{Imported, NativeUse};
+#[cfg(feature = "bundle")]
+#[doc(hidden)]
+pub mod internal {
+    //! Source diagnostics shared with nsh-cli only.
+    pub use crate::{
+        classes::{JsxDiagnostics, check_jsx},
+        shaders::InvalidShaderAt,
+    };
+}
 #[cfg(feature = "bundle")]
 pub use types::{
     TSCONFIG, TSCONFIG_BASE, tokens_declaration, translation_warnings, translations_declaration,

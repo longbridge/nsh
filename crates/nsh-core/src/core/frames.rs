@@ -335,6 +335,7 @@ impl<M: TextEngine> Core<M> {
                 self.sync_reclaim_self(key);
             }
             self.cull_epoch += 1;
+            self.invalidate_parent_column(key);
             self.note_resized(key, resized);
             // What views follow may have moved.
             self.follow_changed |= !self.followers.is_empty();

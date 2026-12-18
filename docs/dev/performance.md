@@ -4,6 +4,34 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Local culling `Column` cache invalidation (`nsh-core`
+`core/{cull,frames,tree,mount,nodes,overlay,sticky,follow,style,props,mod,config}.rs`, 2026-12-18, Apple M3, release,
+against `d47f1f3c5`):
+
+- `Core::column_walk` previously cleared `self.columns` across all culled scroll views whenever `self.columns_epoch !=
+  self.cull_epoch`, and `self.cull_epoch` was bumped unconditionally on every `Op` (`apply_op`) and every `relayout`
+  (`commit_round`). Any unrelated update elsewhere in the tree (such as a header text tick or sibling relayout) forced
+  the next `sync_culled` pass to reallocate `starts`/`ends` vectors and linearly rescan all `N` children of every long
+  culled column.
+- `self.columns` is now invalidated locally per parent via `invalidate_column` / `invalidate_parent_column` only when
+  that parent's child list or a direct child's culling-relevant state (`frame`, `created` outside culling, `layout`,
+  `fixed_view`, `sticky`, `follow`, transform presence) changes, or when a scroll view flips `horizontal`.
+  `debug_verify_column` cross-checks cached columns against fresh `find_column` scans in debug tests.
+
+`cargo test --release -p nsh-core --lib bench_cull_local_invalidation -- --ignored --nocapture` (20,000-row culled
+`<Scroll>` with a sibling header; three alternating rounds of saved baseline and optimized binaries, min–max of round
+medians):
+
+| Workload (20,000 rows) | Before | After | Speedup (median) |
+|---|---:|---:|---:|
+| `unrelated_text_and_scroll_20k` (header `SetText` + scroll step) | 131.07–203.59 µs | 2.27–2.42 µs | 62.1× |
+| `unrelated_relayout_and_scroll_20k` (header width relayout + scroll step) | 441.29–635.76 µs | 105.98–156.58 µs | 3.95× |
+| `scroll_only_control_20k` (control: scroll without ops) | 2.27–2.55 µs | 2.30–3.31 µs | 1.01× |
+| `column_row_resize_control_20k` (control: direct row resize + scroll) | 4.93–5.76 ms | 5.18–6.23 ms | 0.97× |
+
+`column_cache_survives_unrelated_updates_and_invalidates_locally` pins cache retention across unrelated ops/relayouts
+and local invalidation on direct-child transform and frame changes.
+
 Keep layout clean when mounting a culled view with its frame (`nsh-core` `core/mount.rs`, 2026-12-18, Apple M3,
 release, against `b10e27b00`):
 

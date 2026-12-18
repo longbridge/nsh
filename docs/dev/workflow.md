@@ -50,7 +50,10 @@ After publishing a patch release from `release/x.y`, check the workspace
 versions on `main`. If either is older than the release, raise it to at least
 the released version through a PR to `main` in the same release run. Update the
 workspace versions and local NSH dependency requirements in `Cargo.toml` and
-`crates/gpui/Cargo.toml`, keeping any newer version on `main`. Refresh the
+`crates/gpui/Cargo.toml`, keeping any newer version on `main`. The NSH crates
+require each other at the exact version (`=x.y.z`), so an app on one release
+never mixes in crates from a newer patch; bump these requirements with the
+workspace version. Refresh the
 lockfiles at the root, in `crates/gpui`, and in `examples/embed-gpui` with
 `cargo update --workspace` in each directory.
 

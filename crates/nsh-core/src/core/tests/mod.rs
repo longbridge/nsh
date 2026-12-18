@@ -5547,6 +5547,7 @@ mod lists;
 mod misc;
 mod overlays;
 mod scroll;
+mod shared_crossfade;
 mod shared_layout;
 mod shared_scope;
 mod styles;

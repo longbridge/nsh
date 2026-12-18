@@ -500,13 +500,16 @@ impl<M: TextEngine> Core<M> {
                 },
             ),
         };
+        let hidden = parent != NO_KEY && self.displays_none(parent);
         let header_border = self.drawn_header_border(key);
         let origin_changed = kind == Kind::HeaderItem
             && !native_header
             && root.slot == HeaderSlot::Header
             && !self.drawn_header_hidden(key)
             && node.frame.origin != Point::new(header_border.left, header_border.top);
-        let changed = root.laid_out != Some((size, header)) || origin_changed;
+        let changed = root.laid_out != Some((size, header))
+            || root.laid_out_hidden != hidden
+            || origin_changed;
         if !changed && !self.layout.dirty(layout) {
             return;
         }
@@ -572,11 +575,9 @@ impl<M: TextEngine> Core<M> {
             self.layout.set_style(layout, style);
         }
         let header_changed = root.laid_out.is_none_or(|(_, h)| h != header);
-        self.nodes[key as usize]
-            .root
-            .as_mut()
-            .expect("root state")
-            .laid_out = Some((size, header));
+        let root_state = self.nodes[key as usize].root.as_mut().expect("root state");
+        root_state.laid_out = Some((size, header));
+        root_state.laid_out_hidden = hidden;
         self.layout_root(layout, available);
         if kind == Kind::Modal {
             self.fit_window(key, layout);

@@ -9,7 +9,7 @@ use std::{cell::Cell, sync::Arc};
 
 use windows::{
     Win32::{
-        Foundation::E_OUTOFMEMORY,
+        Foundation::{E_INVALIDARG, E_OUTOFMEMORY},
         System::{
             Com::SAFEARRAY,
             Ole::{SafeArrayCreateVector, SafeArrayPutElement},
@@ -17,7 +17,7 @@ use windows::{
         },
         UI::Accessibility::*,
     },
-    core::{AsImpl, BOOL, BSTR, Error, Interface, Ref, Result, implement},
+    core::{BOOL, BSTR, Error, Interface, Ref, Result, implement},
 };
 
 use super::{Target, Var, none, not_supported, simple, target};
@@ -194,15 +194,6 @@ impl ITextProvider_Impl for Text_Impl {
     }
 }
 
-/// Our own range behind `r` (UIA hands back the ranges it got from us).
-fn ours(r: Ref<ITextRangeProvider>) -> Result<(u32, u32)> {
-    let r = r.ok()?;
-    // SAFETY: UIA passes server-side providers back unwrapped: every range
-    // it has from this provider is a `Range`.
-    let r: &Range = unsafe { r.as_impl() };
-    Ok((r.start.get(), r.end.get()))
-}
-
 fn endpoint(e: TextPatternRangeEndpoint, (s, end): (u32, u32)) -> u32 {
     if e == TextPatternRangeEndpoint_Start {
         s
@@ -212,6 +203,12 @@ fn endpoint(e: TextPatternRangeEndpoint, (s, end): (u32, u32)) -> u32 {
 }
 
 impl Range_Impl {
+    /// Offsets are local to one input. Node ids can repeat on another surface.
+    fn same_input(&self, other: Ref<ITextRangeProvider>) -> Result<Option<(u32, u32)>> {
+        let r = other.ok()?.cast_object_ref::<Range>()?;
+        Ok((r.key == self.key && r.id == self.id).then(|| (r.start.get(), r.end.get())))
+    }
+
     fn text(&self) -> Result<(Target, Arc<[u16]>)> {
         let t = target(self.key, self.id)?;
         let (w, _) = content(&t);
@@ -234,7 +231,7 @@ impl ITextRangeProvider_Impl for Range_Impl {
     }
 
     fn Compare(&self, other: Ref<ITextRangeProvider>) -> Result<BOOL> {
-        Ok((ours(other)? == (self.start.get(), self.end.get())).into())
+        Ok((self.same_input(other)? == Some((self.start.get(), self.end.get()))).into())
     }
 
     fn CompareEndpoints(
@@ -244,7 +241,7 @@ impl ITextRangeProvider_Impl for Range_Impl {
         oe: TextPatternRangeEndpoint,
     ) -> Result<i32> {
         let a = endpoint(e, (self.start.get(), self.end.get())) as i64;
-        let b = endpoint(oe, ours(other)?) as i64;
+        let b = endpoint(oe, self.same_input(other)?.ok_or(E_INVALIDARG)?) as i64;
         Ok((a - b).clamp(i32::MIN as i64, i32::MAX as i64) as i32)
     }
 
@@ -404,7 +401,7 @@ impl ITextRangeProvider_Impl for Range_Impl {
         other: Ref<ITextRangeProvider>,
         oe: TextPatternRangeEndpoint,
     ) -> Result<()> {
-        let to = endpoint(oe, ours(other)?);
+        let to = endpoint(oe, self.same_input(other)?.ok_or(E_INVALIDARG)?);
         self.place(e, to);
         Ok(())
     }
@@ -456,6 +453,40 @@ mod tests {
 
     fn w(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn range_endpoints_belong_to_one_input() {
+        let start = TextPatternRangeEndpoint_Start;
+        let end = TextPatternRangeEndpoint_End;
+        let selection = range(1, 2, 1, 4);
+        // SAFETY: all the ranges are live COM objects on this thread.
+        unsafe {
+            let original = selection.Clone().unwrap();
+            for other in [range(1, 3, 1, 4), range(2, 2, 1, 4)] {
+                assert!(!selection.Compare(&other).unwrap().as_bool());
+                assert_eq!(
+                    selection
+                        .CompareEndpoints(start, &other, end)
+                        .unwrap_err()
+                        .code(),
+                    E_INVALIDARG
+                );
+                assert_eq!(
+                    selection
+                        .MoveEndpointByRange(start, &other, end)
+                        .unwrap_err()
+                        .code(),
+                    E_INVALIDARG
+                );
+                assert!(selection.Compare(&original).unwrap().as_bool());
+            }
+            assert!(selection.CompareEndpoints(start, &original, end).unwrap() < 0);
+            selection
+                .MoveEndpointByRange(start, &original, end)
+                .unwrap();
+            assert!(selection.Compare(&range(1, 2, 4, 4)).unwrap().as_bool());
+        }
     }
 
     #[test]
