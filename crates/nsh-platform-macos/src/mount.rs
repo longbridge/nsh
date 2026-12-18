@@ -1188,7 +1188,7 @@ fn release_later(surface: &Rc<Surface>, released: &Rc<RefCell<Vec<NshView>>>) {
         return;
     }
     let released = released.clone();
-    let after = objc2_quartz_core::CACurrentMediaTime();
+    let after = surface.now();
     surface.add_frame_callback(move |_, now| {
         // Not in the frame that applied the batch.
         if now <= after {

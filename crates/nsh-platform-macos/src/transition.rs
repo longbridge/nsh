@@ -400,7 +400,7 @@ pub(crate) fn shown(view: &NshView) {
     let Some(surface) = view.surface() else {
         return;
     };
-    let now = objc2_quartz_core::CACurrentMediaTime() * 1000.0;
+    let now = surface.now() * 1000.0;
     let step = {
         let mut state = view.state_mut();
         let state = &mut *state;

@@ -495,6 +495,7 @@ impl<M: TextEngine> Core<M> {
             retags.made.remove(&id);
             retags.retagged.insert(id, self.mount.len());
         }
+        self.invalidate_parent_column(key);
         // The kind's own state and layout.
         let fresh = Node::new(id, kind, &self.base_inherited);
         let node = &mut self.nodes[key as usize];

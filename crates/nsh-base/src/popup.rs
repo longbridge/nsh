@@ -13,7 +13,8 @@
 //! pointer, with cascading submenus, and a press outside closes a popup and
 //! goes on to what is under it; on phones and tablets a menu is a sheet at
 //! the bottom of the screen whose submenus replace its items (a tablet in a
-//! regular width shows the desktops' popup: `menu.rs`'s `as_sheet`), and a
+//! regular width and a foldable iPhone's inner screen show the desktops'
+//! popup: `menu.rs`'s `as_sheet`), and a
 //! press outside a popup only closes it (a transparent backdrop takes it).
 //! A menu and a dropdown take the app's `presentation`
 //! ([`crate::MenuPresentation`]) over that: a host's convention may want
@@ -903,6 +904,8 @@ pub(crate) struct Presence {
     /// component puts it (its trigger, unless what closed it took the
     /// focus elsewhere: [`ElementRef::focus_back`]).
     pub(crate) back: Rc<dyn Fn(ElementRef)>,
+    /// As a popup: the popup was placed (`Overlay::on_position`).
+    pub(crate) position: Option<Rc<dyn Fn(&OverlayPosition)>>,
 }
 
 /// Whether a dropdown is a sheet at the bottom of the screen for
@@ -1111,6 +1114,7 @@ fn presented(
         }
         let room = signal(None::<Points>);
         let dismiss = presence.dismiss.clone();
+        let placed = presence.position.clone();
         // A terminal's trigger is only as wide as its value: a list there
         // is at least that wide, so its rows keep what is beside their
         // titles (the chosen item's mark).
@@ -1162,7 +1166,12 @@ fn presented(
             // virtualize against (unbounded, a list of thousands would
             // make every row).
             .max_h(move || Length::from(room.get().unwrap_or_else(|| window().height)))
-            .on_position(move |p: &OverlayPosition| room.set(Some(p.available.height)))
+            .on_position(move |p: &OverlayPosition| {
+                room.set(Some(p.available.height));
+                if let Some(placed) = &placed {
+                    placed(p);
+                }
+            })
             .on_press_outside(move |_: &Point<Points>| dismiss(OpenChangeReason::PressOutside))
             .on_cancel(cancel)
             .children(content);

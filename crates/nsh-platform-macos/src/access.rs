@@ -374,6 +374,49 @@ fn child_origin(container: &NSView, view: &NSView) -> Option<Point<Points>> {
     child.try_state().map(|s| s.frame.origin)
 }
 
+/// The one of `children`, the accessibility children of `view`, whose
+/// frame holds `point` and that is drawn over the others there. The
+/// children are in reading order ([`in_reading_order`]), also those
+/// AppKit lists in place of a view that is no element.
+pub(crate) fn drawn_at(
+    view: &NshView,
+    children: &NSArray,
+    point: objc2_foundation::NSPoint,
+) -> Option<Retained<AnyObject>> {
+    children
+        .iter()
+        .filter(|c| {
+            // SAFETY: an accessibility child implements NSAccessibility.
+            let frame: NSRect = unsafe { msg_send![&**c, accessibilityFrame] };
+            objc2_foundation::NSPointInRect(point, frame)
+        })
+        .map(|c| (drawn(view, &c), c))
+        .reduce(|top, c| if c.0 > top.0 { c } else { top })
+        .map(|(_, c)| c)
+}
+
+/// Where Core Animation draws `element`, an accessibility child of `view`:
+/// for each layer on the way down from the view's to the one showing the
+/// element, its place among its siblings (`zPosition`, then order). A
+/// later place is drawn over an earlier one. `None`, below the others,
+/// for an element that is no view of NSH's (a scroll bar, a hosted AppKit
+/// view).
+fn drawn(view: &NshView, element: &AnyObject) -> Option<Vec<(f64, usize)>> {
+    let mut layer = NshView::from_ns(element.downcast_ref::<NSView>()?)?.shown_layer()?;
+    let top = view.shown_layer()?;
+    let mut places = Vec::new();
+    while !std::ptr::eq(&*layer, &*top) {
+        let parent = layer.superlayer()?;
+        // SAFETY: a main-thread read of the layer tree.
+        let siblings = unsafe { parent.sublayers() }?;
+        let at = siblings.iter().position(|l| std::ptr::eq(&*l, &*layer))?;
+        places.push((layer.zPosition(), at));
+        layer = parent;
+    }
+    places.reverse();
+    Some(places)
+}
+
 /// True when the view of `s` is content an element folds into its name.
 fn is_content(s: &ViewState) -> bool {
     s.access()

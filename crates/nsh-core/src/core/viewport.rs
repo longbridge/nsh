@@ -278,9 +278,10 @@ impl<M: TextEngine> Core<M> {
 
     /// Keeps the rows of lists rendered wherever they scroll while they
     /// hold what must outlive scrolling away: [`Core::set_kept`]'s nodes,
-    /// the keyboard focus and open overlays (a row's menu or popover). A
-    /// recycled cell would show another row, drop the focus and close the
-    /// overlay. Each list's kept rows are all that hold one; in a list in
+    /// the keyboard focus, open overlays (a row's menu or popover) and the
+    /// source of a drag. A recycled cell would show another row, drop the
+    /// focus, close the overlay and move the source's `dragging` state to
+    /// another row (whether or not the drag shows a preview). Each list's kept rows are all that hold one; in a list in
     /// another list's row, both rows are kept. The rows on either side of
     /// the focus's are kept with it, so that the platform's Tab and
     /// Shift+Tab, which only reach views that exist, move on to the next
@@ -300,6 +301,7 @@ impl<M: TextEngine> Core<M> {
             .filter(|&(key, id)| self.nodes.get(key as usize).is_some_and(|n| n.id == id))
             .map(|(key, _)| key);
         holders.extend(focus);
+        holders.extend(self.drag.source().and_then(|id| self.key(id).ok()));
         // A shown overlay is in `shown_overlays`: not every hint of a document.
         let at = holders.len();
         holders.extend(

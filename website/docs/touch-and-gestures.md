@@ -238,7 +238,7 @@ view().flex_1().child(map()).child(
 )
 ```
 
-`"none"` is inherited as CSS's `pointer-events`: a view inside it that sets `"auto"` takes touches again. `"box-none"` and `"box-only"` apply to the view that sets them. The Tailwind classes `pointer-events-none` and `pointer-events-auto` set `"none"` and `"auto"`, and as a style key `pointerEvents` also takes state styles (`activeStyle`, ...) and variants.
+`"none"` is inherited as CSS's `pointer-events`: a view inside it that sets `"auto"` takes touches again. `"box-none"` and `"box-only"` apply to the view that sets them. The Tailwind classes `pointer-events-none`, `pointer-events-auto` and `pointer-events-box-none` set `"none"`, `"auto"` and `"box-none"`, and as a style key `pointerEvents` also takes state styles (`activeStyle`, ...) and variants.
 
 ## Native gestures: pan, pinch and rotation
 

@@ -1152,7 +1152,7 @@ pub(crate) fn content_moved(surface: &Surface, scrolled: Option<&NshView>) {
             hover_link(surface, None, x, y);
         }
     }
-    let t = crate::scroll::now();
+    let t = crate::scroll::real_now();
     let armed = input.repick.replace(true);
     let at = repick_deadline(armed, input.repick_at.get(), t, scrolled.is_some());
     input.repick_at.set(at);
@@ -1185,7 +1185,7 @@ fn repick(key: u64) {
     let Some(surface) = Surface::with_key(key) else {
         return;
     };
-    let wait = surface.input.repick_at.get() - crate::scroll::now();
+    let wait = surface.input.repick_at.get() - crate::scroll::real_now();
     if wait > 1.0 {
         later(wait.max(2.0) as u64, move || repick(key));
         return;
@@ -1280,7 +1280,7 @@ pub(crate) fn event(surface: &Rc<Surface>, event: &NSEvent) {
         x,
         y,
     };
-    let time = event_time(event);
+    let time = event_time(surface, event);
     let input = &surface.input;
     // Every button's press and release puts the mouse there, the secondary
     // ones' too: a menu the app opens on a right click without a place
@@ -3342,10 +3342,11 @@ fn cancel_press(surface: &Rc<Surface>, p: &mut Pointer) {
     }
 }
 
-/// When `event` happened, in milliseconds since startup: the time of the
-/// touches and keys an event reports, so the two can be compared.
-pub(crate) fn event_time(event: &NSEvent) -> f64 {
-    event.timestamp() * 1000.0
+/// When `event` happened, in milliseconds on `surface`'s animation clock
+/// ([`Surface::clock`]): the time of the touches and keys an event
+/// reports, so the two can be compared, and with the frames.
+pub(crate) fn event_time(surface: &Surface, event: &NSEvent) -> f64 {
+    surface.clock(event.timestamp()) * 1000.0
 }
 
 /// The modifier keys of AppKit's `flags`.
@@ -4453,7 +4454,7 @@ fn embedded(root: &objc2_app_kit::NSView) -> bool {
 /// gesture, its glide, or wheel steps latched to a view.
 pub(crate) fn scrolling(surface: &Surface, event: &NSEvent) -> bool {
     let input = &surface.input;
-    let time = event_time(event);
+    let time = event_time(surface, event);
     let horizontal = event.scrollingDeltaX().abs() > event.scrollingDeltaY().abs();
     input.wheel.borrow().is_some()
         || (input.momentum.borrow().is_some() && time - input.momentum_last.get() < TOUCHPAD_IDLE)
@@ -4485,7 +4486,7 @@ pub(crate) fn begin_gesture(surface: &Rc<Surface>, ns_event: &NSEvent) {
         root.ns()
             .convertPoint_fromView(ns_event.locationInWindow(), None)
     });
-    let time = event_time(ns_event);
+    let time = event_time(surface, ns_event);
     gesture_event(
         surface,
         NSEventPhase::Began,

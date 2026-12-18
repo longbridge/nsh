@@ -797,6 +797,46 @@ fn a_range_made_up_and_left_copies_from_its_top_left_cell() {
     app.wait_for("Chosen cell Some(1),Some(2)").unwrap();
 }
 
+/// A row-selectable table over a field the app's own keys reach once the
+/// table lets go of them.
+#[component]
+fn PressOutside() -> impl IntoElement {
+    view()
+        .child(
+            data_table()
+                .h(px(120.0))
+                .row_selectable(true)
+                .columns(vec![column("symbol"), column("last")])
+                .data(
+                    DataTableRows::new(2)
+                        .texts("symbol", ["AAPL", "MSFT"])
+                        .texts("last", ["231.5", "412.0"]),
+                ),
+        )
+        .child(
+            view()
+                .focusable(true)
+                .on_press(|| {})
+                .child(text("Outside")),
+        )
+}
+
+#[test]
+fn a_press_outside_takes_the_copy_shortcut_from_the_table() {
+    let mut app = start::<PressOutside>();
+    // A press on a row takes the platform focus, so the copy shortcut is
+    // the table's.
+    app.press("text:AAPL").unwrap();
+    app.press_key("mod+c").unwrap();
+    assert_eq!(app.screen().clipboard(), Some("AAPL\t231.5"));
+    // A press elsewhere blurs the table: the shortcut is no longer its
+    // (#6664).
+    app.set_clipboard(None);
+    app.press("text:Outside").unwrap();
+    app.press_key("mod+c").unwrap();
+    assert_eq!(app.screen().clipboard(), None);
+}
+
 /// [`Quotes`] whose cells are chosen, the chosen cell and where the focus
 /// is written under it, then a view Tab stops at.
 #[component]

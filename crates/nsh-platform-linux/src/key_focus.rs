@@ -590,7 +590,7 @@ pub(crate) fn press(
 fn types_text(keyval: gdk::Key, modifiers: gdk::ModifierType) -> bool {
     use gdk::ModifierType as M;
     if modifiers.intersects(M::CONTROL_MASK | M::ALT_MASK | M::SUPER_MASK | M::META_MASK)
-        || keyval == gdk::Key::space
+        || matches!(keyval, gdk::Key::space | gdk::Key::KP_Space)
     {
         return false;
     }
@@ -696,7 +696,7 @@ fn defaults(
     }
     let pressing = match keyval {
         gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::ISO_Enter => Key::Enter,
-        gdk::Key::space => Key::Char(' '),
+        gdk::Key::space | gdk::Key::KP_Space => Key::Char(' '),
         _ => return false,
     };
     presses(surface, view, pressing, held, repeat)
@@ -1163,6 +1163,19 @@ mod tests {
                 ["first", if move_focus { "second" } else { "first" }]
             );
             window.destroy();
+        });
+    }
+
+    #[test]
+    fn keypad_space_activates_a_control_instead_of_typing() {
+        run(|| {
+            let surface = surface();
+            views(&surface);
+            let button = view(&surface, 2);
+            let key = gdk::Key::KP_Space;
+            let none = gdk::ModifierType::empty();
+            assert!(!types_text(key, none));
+            assert!(defaults(&surface, &button, key, none, false));
         });
     }
 

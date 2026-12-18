@@ -22,6 +22,9 @@ mod leaf_frames;
 #[path = "accessibility/other_thread.rs"]
 mod other_thread;
 #[cfg(target_os = "macos")]
+#[path = "accessibility/overlap.rs"]
+mod overlap;
+#[cfg(target_os = "macos")]
 #[path = "accessibility/rich_editor.rs"]
 mod rich_editor;
 #[cfg(target_os = "macos")]
@@ -38,6 +41,7 @@ fn main() {
     input_confirm::run();
     actions::run();
     leaf_frames::run();
+    overlap::run();
     sink_text::run();
     rich_editor::run();
     editor::run();

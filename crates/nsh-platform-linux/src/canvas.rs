@@ -65,7 +65,7 @@ use nsh_core::{
     },
     geometry::{Corners, Points, Radians, size},
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     surface::Surface,
@@ -111,6 +111,8 @@ pub(crate) struct CanvasState {
     /// The images the drawing names, by URI: `None` while loading (or
     /// when they failed to load).
     images: FxHashMap<Arc<str>, Option<CanvasBitmap>>,
+    /// Those of `images` that failed to load.
+    failed: FxHashSet<Arc<str>>,
     /// Pango layouts of `fillText` / `strokeText`.
     text: RefCell<TextCache>,
     /// The drawing rasterized, and what of it must be drawn again.
@@ -142,6 +144,7 @@ impl Default for CanvasState {
             drawing: None,
             args: Vec::new(),
             images: FxHashMap::default(),
+            failed: FxHashSet::default(),
             text: RefCell::default(),
             raster: RefCell::new(None),
             split: 0,
@@ -359,6 +362,8 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, drawing: Arc<Drawing>) 
         // Images no longer drawn are let go.
         c.images
             .retain(|uri, _| drawing.images().any(|i| &i.uri == uri));
+        let images = &c.images;
+        c.failed.retain(|uri| images.contains_key(uri));
         for image in drawing.images() {
             if !c.images.contains_key(&image.uri) {
                 c.images.insert(image.uri.clone(), None);
@@ -387,7 +392,12 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, drawing: Arc<Drawing>) 
             let image = match result.and_then(CanvasBitmap::new) {
                 Ok(image) => image,
                 Err(e) => {
-                    log::warn!("canvas: {e}");
+                    log::warn!("canvas: image `{key}` failed: {e}");
+                    if let Some(c) = view.state_mut().canvas.as_mut()
+                        && c.images.contains_key(&key)
+                    {
+                        c.failed.insert(key);
+                    }
                     return;
                 }
             };
@@ -406,6 +416,16 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, drawing: Arc<Drawing>) 
     if !hidden {
         view.changed();
     }
+}
+
+/// The bitmaps `canvas`'s drawing names that are still loading, by URI.
+#[cfg(any(feature = "dev", test))]
+pub(crate) fn loading(canvas: &CanvasState) -> impl Iterator<Item = String> + '_ {
+    canvas
+        .images
+        .iter()
+        .filter(|(uri, image)| image.is_none() && !canvas.failed.contains(*uri))
+        .map(|(uri, _)| uri.to_string())
 }
 
 /// Animated value slots changed (`(slot, value)`, every bound slot on each
@@ -2454,6 +2474,16 @@ fn box_pass(data: &mut [u8], step: usize, n: usize, r: usize, scratch: &mut [u8]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loading_leaves_out_loaded_and_failed_bitmaps() {
+        let mut canvas = CanvasState::default();
+        for uri in ["asset:/loading.png", "asset:/failed.png"] {
+            canvas.images.insert(uri.into(), None);
+        }
+        canvas.failed.insert("asset:/failed.png".into());
+        assert_eq!(loading(&canvas).collect::<Vec<_>>(), ["asset:/loading.png"]);
+    }
 
     fn gradient(stops: &[(f32, u32)]) -> CanvasGradient {
         stops.iter().fold(

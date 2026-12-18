@@ -45,6 +45,8 @@ pub mod menu;
 mod module;
 #[cfg(feature = "js")]
 mod page_host;
+#[cfg(any(feature = "agent", feature = "js"))]
+mod pick_protocol;
 pub mod root;
 #[cfg(feature = "js")]
 mod run;

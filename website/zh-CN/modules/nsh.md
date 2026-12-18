@@ -2214,7 +2214,7 @@ for (const { file, name } of picked) {
 
 ### 测试
 
-`nsh test` 在无界面运行时回答选取：`app.onPick(handler)` 返回用户选中的文件（`{ name, type, data }`），没有 handler 时
+`nsh test` 在无界面运行和每个 `--target` 上都会直接回答选取，不会弹出系统选取框：`app.onPick(handler)` 返回用户选中的文件（`{ name, type, data }`），没有 handler 时
 选取会被取消。见[测试](../docs/testing-and-trace.md)。
 
 > [!NOTE]

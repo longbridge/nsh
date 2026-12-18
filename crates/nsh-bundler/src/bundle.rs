@@ -2929,6 +2929,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn bundles_explicit_ts_and_tsx_relative_extensions() {
+        let dir = single(
+            "explicit-ts-ext",
+            "import { mount } from \"nsh\";\n\
+             import { greet } from \"./helper.ts\";\n\
+             import { Badge } from \"./Badge.tsx\";\n\
+             mount(() => <Badge label={greet(\"NSH\")} />);\n",
+        );
+        std::fs::write(
+            dir.join("helper.ts"),
+            "export function greet(name: string): string { return `Hello, ${name}`; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("Badge.tsx"),
+            "import { Text } from \"nsh\";\n\
+             export function Badge(props: { label: string }) { return <Text>{props.label}</Text>; }\n",
+        )
+        .unwrap();
+
+        let bundled = bundle_app(&dir, false);
+        assert!(bundled.code.contains("Hello,"), "{}", bundled.code);
+        let hot = bundle_hot(&dir.join("App.tsx"), &[]).unwrap();
+        assert!(
+            hot.modules.iter().any(|m| m.code.contains("Hello,")),
+            "hot bundle should include helper.ts"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     use super::*;
 
     fn config_dir(name: &str) -> PathBuf {

@@ -208,6 +208,13 @@ impl AppView {
         }
     }
 
+    /// Where the apps this view loads keep their data
+    /// ([`SurfaceOptions::support_dir`]).
+    #[cfg(feature = "embed")]
+    pub(crate) fn support_dir(&self) -> Option<std::path::PathBuf> {
+        self.inner.state.borrow().options.support_dir.clone()
+    }
+
     /// The directory the storage (`nsh/storage`) of the apps this view loads
     /// is kept in (`storage.json` in it), overriding each app's own in
     /// [`SurfaceOptions::support_dir`] (`None`: theirs). A change applies from

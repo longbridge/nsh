@@ -691,6 +691,39 @@ fn resolves_uris() {
 }
 
 #[test]
+fn an_asset_s_query_and_fragment_name_the_same_file() {
+    let http = AssetBase::Http("http://10.0.0.2:8080/assets/".into());
+    let key = |uri, base| resolve(uri, base).map(|l: Location| l.key());
+    // Over HTTP the server is asked for the URI as it is.
+    assert_eq!(
+        key("asset:/img/a.png?v=1", Some(&http)).as_deref(),
+        Some("http://10.0.0.2:8080/assets/img/a.png?v=1")
+    );
+    // In the app's files: the file of the path.
+    let files = std::env::temp_dir().join(format!("nsh-asset-query-{}", std::process::id()));
+    std::fs::create_dir_all(files.join("img")).unwrap();
+    std::fs::write(files.join("img/a.png"), b"png").unwrap();
+    let file = files.join("img").join("a.png");
+    for base in [
+        AssetBase::Directory(files.clone()),
+        AssetBase::Directories(vec![files.join("missing"), files.clone()]),
+    ] {
+        for uri in [
+            "asset:/img/a.png?v=1",
+            "asset:/img/a.png#top",
+            "asset:/img/a.png?v=1#top",
+        ] {
+            assert!(
+                matches!(resolve(uri, Some(&base)), Some(Location::File(ref path)) if *path == file),
+                "{uri} in {base:?}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&files);
+    assert_eq!(density("asset:/logo@2x.png?v=1"), 2.0);
+}
+
+#[test]
 fn density_ignores_remote_query_and_fragment() {
     assert_eq!(density("https://example.com/logo@2x.png?v=1.2"), 2.0);
     assert_eq!(

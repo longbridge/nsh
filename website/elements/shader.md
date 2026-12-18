@@ -339,6 +339,11 @@ A shader takes the props of a [view](./view.md) plus:
 
 ## Errors
 
+Run [`nsh check`](../docs/cli.md#nsh-check) to catch WGSL compilation errors before launching the app. It checks the
+`source` of `Shader`, `ShaderEffect`, `ShaderTransition`, `ScreenEffect` and `ScreenTransition` imported from `nsh`.
+It reads literal strings, `const` strings in the same file, and strings built from them by concatenation or template
+interpolation.
+
 NSH checks every shader when its source is set, before it reaches the GPU. A shader that does not compile logs a
 warning with the line and column in its source and what is wrong, for example:
 
