@@ -297,6 +297,8 @@ shader 接受 [view](./view.md) 的属性，另外还有：
 
 ## 错误
 
+运行 [`nsh check`](../docs/cli.md#nsh-check) 可以在启动应用前发现 WGSL 编译错误。它会检查从 `nsh` 导入的 `Shader`、`ShaderEffect`、`ShaderTransition`、`ScreenEffect` 和 `ScreenTransition` 的 `source`，包括字符串字面量、同一文件内的 `const` 字符串，以及由这些字符串拼接或插值得到的模板。
+
 NSH 在设置源码时检查每个 shader，然后才交给 GPU。无法编译的 shader 会输出一条警告，给出源码中的行号、列号和问题，例如：
 
 ```text

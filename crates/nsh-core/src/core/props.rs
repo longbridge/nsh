@@ -1198,19 +1198,20 @@ impl<M: TextEngine> Core<M> {
         } else {
             self.pictured.remove(&id);
         }
-        match (&layer, &state.layer) {
+        let slots_changed = match (&layer, &state.layer) {
             (None, None) => return,
-            (Some(next), Some(old))
-                if next.source_revision == old.source_revision && next == old =>
-            {
-                return;
+            (Some(next), Some(old)) => {
+                if next.source_revision == old.source_revision && next == old {
+                    return;
+                }
+                // Replay settled values when a node moves to a different
+                // word, slot kind or program.
+                next.nodes != old.nodes
+                    || next.slots != old.slots
+                    || (!next.slots.is_empty() && next.shader != old.shader)
             }
-            _ => {}
-        }
-        let nodes_of = |l: &Option<Arc<crate::shader::ShaderLayer>>| {
-            l.as_ref().map_or(&[][..], |l| &l.nodes[..]).to_vec()
+            (Some(l), None) | (None, Some(l)) => !l.nodes.is_empty(),
         };
-        let slots_changed = nodes_of(&layer) != nodes_of(&state.layer);
         state.layer = layer;
         self.mark(
             key,
@@ -1443,6 +1444,7 @@ impl<M: TextEngine> Core<M> {
                     && scroll.horizontal != horizontal
                 {
                     scroll.horizontal = horizontal;
+                    self.columns.clear();
                     flags |= dirty::SCROLL;
                     let rtl = node.rtl;
                     if let Some(list) = node.list.as_mut() {

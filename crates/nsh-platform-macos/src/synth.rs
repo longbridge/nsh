@@ -292,6 +292,10 @@ pub(crate) fn modifier(name: &str) -> Option<NSEventModifierFlags> {
 /// The AppKit function character and the same virtual key code the
 /// shortcut matcher reads from a physical keyboard.
 fn function_key(name: &str) -> Option<(char, u16)> {
+    // The test agent names Insert after the Help key on Apple keyboards.
+    if name == "Help" {
+        return Some(('\u{f746}', 114));
+    }
     let n = name.strip_prefix('F')?.parse::<u8>().ok()?;
     let code = crate::keymap::function_key_code(n)?;
     Some((char::from_u32(0xf703 + u32::from(n))?, code))
@@ -921,6 +925,11 @@ pub(crate) fn order_by_z(layer: &objc2_quartz_core::CALayer) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn insert_sends_the_help_function_key() {
+        assert_eq!(function_key("Help"), Some(('\u{f746}', 114)));
+    }
 
     #[test]
     fn function_keys_use_the_keyboard_codes_through_f20() {

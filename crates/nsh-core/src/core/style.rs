@@ -375,6 +375,8 @@ impl<M: TextEngine> Core<M> {
         let color_transition_changed = !view_same
             && text.get().color.is_some()
             && color_transition(&node.view_style) != color_transition(new_view);
+        let transform_plain_changed = !view_same
+            && node.view_style.transform.ops().is_empty() != new_view.transform.ops().is_empty();
         view.install(&mut node.view_style);
         text.install(&mut node.text_style);
         if paint_changed {
@@ -383,6 +385,9 @@ impl<M: TextEngine> Core<M> {
         node.set_rare(animated, |r| &mut r.animated);
         node.z_index = z_index;
         node.set_rare(vertical_align, |r| &mut r.vertical_align);
+        if transform_plain_changed {
+            self.invalidate_parent_column(key);
+        }
         if !view_same || animation_changed {
             self.sync_reclaim_self(key);
         }

@@ -965,6 +965,206 @@ fn a_view_found_by_its_key_in_an_index_across_a_flip_is_no_shared_element() {
     assert_a_lookup_by_key_passes_over_a_shared_element::<PhotoKeyedABeforeAViewKeyedAAndMore>();
 }
 
+/// A `catch_error` 10 down the row showing `shown` until a binding in it
+/// fails, then `fallback`. A press fails the view, or, once the fallback
+/// has shown, makes the view again (the fallback's reset), also while the
+/// view shows; with `again`, the view made again fails as it is bound.
+fn failing(
+    shown: fn() -> Vec<AnyElement>,
+    fallback: fn() -> Vec<AnyElement>,
+    again: bool,
+) -> AnyElement {
+    let fail = signal(false);
+    let retry = stored(None::<crate::element::Reset>);
+    view()
+        .h(px(100.0))
+        .pt(px(10.0))
+        .on_press(move |_: &()| match retry.get() {
+            Some(reset) => {
+                fail.set(again);
+                reset.reset();
+            }
+            None => fail.set(true),
+        })
+        .child(catch_error(
+            move || {
+                let mut elements = shown();
+                elements.push(dynamic(move || assert!(!fail.get(), "the view failed")));
+                elements
+            },
+            move |_, reset| {
+                retry.replace(Some(reset));
+                fallback()
+            },
+        ))
+        .into_element()
+}
+
+/// [`card_then_view`] small in the view and large in the fallback.
+#[component]
+fn FailingCard() -> impl IntoElement {
+    failing(|| card_then_view(20.0), || card_then_view(40.0), false)
+}
+
+/// The photo then the body in the view, the body then a larger photo in
+/// the fallback.
+#[component]
+fn FailingPhotoBeforeTheBody() -> impl IntoElement {
+    failing(
+        || vec![photo(20.0), body()],
+        || vec![body(), photo(40.0)],
+        false,
+    )
+}
+
+/// As the view fails, its card and the fallback's are made of the same
+/// elements: the card is made anew, as a `when`'s flip makes it, and the
+/// two move as one; the view after it, with no key, keeps its node.
+#[test]
+fn a_shared_bounds_view_moves_as_one_as_a_catch_error_shows_its_fallback() {
+    let (mut c, host, shown) = mount::<FailingCard>();
+    let [card, beside] = shown[..] else {
+        panic!("the card and the view after it");
+    };
+    let inner = children(&c, card)[0];
+    c.component_event(host, EventKind::Press, &EventPayload::None);
+    let batch = c.commit().unwrap();
+    let [new, kept] = children(&c, host)[..] else {
+        panic!("the fallback's card and the view after it");
+    };
+    assert_ne!(new, card);
+    assert_eq!(kept, beside);
+    assert_fades_with_its_content(&batch, card, inner);
+    assert_eq!(
+        frames_of(&batch, new),
+        vec![
+            (rect(0.0, 10.0, 20.0, 20.0), None),
+            (rect(0.0, 10.0, 40.0, 40.0), MOVE)
+        ]
+    );
+}
+
+/// The reset back: the fallback's card leaves, the view's is made anew
+/// and moves from where the fallback's showed.
+#[test]
+fn a_shared_bounds_view_moves_as_one_as_a_catch_error_resets_its_view() {
+    let (mut c, host, shown) = mount::<FailingCard>();
+    c.component_event(host, EventKind::Press, &EventPayload::None);
+    c.commit().unwrap();
+    let [card, beside] = children(&c, host)[..] else {
+        panic!("the fallback's card and the view after it");
+    };
+    assert_eq!(beside, shown[1]);
+    c.component_event(host, EventKind::Press, &EventPayload::None);
+    let batch = c.commit().unwrap();
+    let [new, kept] = children(&c, host)[..] else {
+        panic!("the view's card and the view after it");
+    };
+    assert_ne!(new, card);
+    assert_eq!(kept, beside);
+    assert!(!deleted(&batch, card));
+    assert_eq!(
+        frames_of(&batch, new),
+        vec![
+            (rect(0.0, 10.0, 40.0, 40.0), None),
+            (rect(0.0, 10.0, 20.0, 20.0), MOVE)
+        ]
+    );
+}
+
+/// The keyed photo takes no place of the body's either way: the body
+/// keeps its node (and what is in it) though the two swap places, and the
+/// photo is made anew, moving from where the other one showed.
+#[test]
+fn a_view_with_no_key_keeps_its_node_as_a_catch_error_fails_and_resets() {
+    let (mut c, host, shown) = mount::<FailingPhotoBeforeTheBody>();
+    let [old_photo, body] = shown[..] else {
+        panic!("the photo and the body");
+    };
+    let inner = children(&c, body)[0];
+    c.component_event(host, EventKind::Press, &EventPayload::None);
+    let batch = c.commit().unwrap();
+    let [kept, photo] = children(&c, host)[..] else {
+        panic!("the body and the fallback's photo");
+    };
+    assert_eq!(kept, body);
+    assert_eq!(children(&c, body), vec![inner]);
+    assert_ne!(photo, old_photo);
+    assert!(deleted(&batch, old_photo));
+    assert_eq!(
+        frames_of(&batch, photo),
+        vec![
+            (rect(0.0, 10.0, 20.0, 20.0), None),
+            (rect(0.0, 20.0, 40.0, 40.0), MOVE)
+        ]
+    );
+    c.component_event(host, EventKind::Press, &EventPayload::None);
+    let batch = c.commit().unwrap();
+    let [new_photo, kept] = children(&c, host)[..] else {
+        panic!("the view's photo and the body");
+    };
+    assert_eq!(kept, body);
+    assert_eq!(children(&c, body), vec![inner]);
+    assert_ne!(new_photo, photo);
+    assert!(deleted(&batch, photo));
+    assert_eq!(
+        frames_of(&batch, new_photo),
+        vec![
+            (rect(0.0, 20.0, 40.0, 40.0), None),
+            (rect(0.0, 10.0, 20.0, 20.0), MOVE)
+        ]
+    );
+}
+
+/// A reset while the view shows makes it again on the side it shows: no
+/// switch, so the card keeps its node and nothing is made.
+#[test]
+fn a_catch_error_reset_while_its_view_shows_keeps_its_shared_bounds_view() {
+    let (mut c, host, _) = mount::<FailingCard>();
+    for _ in 0..2 {
+        c.component_event(host, EventKind::Press, &EventPayload::None);
+        c.commit().unwrap();
+    }
+    let shown = children(&c, host);
+    c.component_event(host, EventKind::Press, &EventPayload::None);
+    let batch = c.commit();
+    assert_eq!(children(&c, host), shown);
+    assert!(!batch.as_ref().is_some_and(creates));
+}
+
+/// [`FailingCard`] whose view fails again as it is made again.
+#[component]
+fn FailingCardAgain() -> impl IntoElement {
+    failing(|| card_then_view(20.0), || card_then_view(40.0), true)
+}
+
+/// A reset whose view fails again as it is made: the view and then the
+/// fallback are applied in one commit, each a flip. The fallback shows
+/// where it showed with nothing moving, and the view without a key keeps
+/// its node through both.
+#[test]
+fn a_catch_error_failing_again_as_it_resets_shows_its_fallback_in_place() {
+    let (mut c, host, shown) = mount::<FailingCardAgain>();
+    c.component_event(host, EventKind::Press, &EventPayload::None);
+    c.commit().unwrap();
+    let old = children(&c, host)[0];
+    c.component_event(host, EventKind::Press, &EventPayload::None);
+    let batch = c.commit().expect("the view and the fallback made again");
+    let [card, beside] = children(&c, host)[..] else {
+        panic!("the fallback's card and the view after it");
+    };
+    assert_eq!(beside, shown[1]);
+    // Each round is a flip: the fallback's card is made anew where the old
+    // one was, and the old one goes; nothing moves.
+    assert_ne!(card, old);
+    assert!(deleted(&batch, old));
+    assert!(
+        frames_of(&batch, card)
+            .iter()
+            .all(|&(frame, motion)| frame == rect(0.0, 10.0, 40.0, 40.0) && motion.is_none())
+    );
+}
+
 thread_local! {
     /// [`ReleasedRows`]: 0, no view carries a key; 1, a view beside the
     /// rows does; 2, each row does.

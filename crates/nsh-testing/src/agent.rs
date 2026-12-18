@@ -2698,6 +2698,8 @@ impl Agent {
                 ))
             }
             TestStep::Scene { query } => self.scene_query(query),
+            // A step a newer nsh-dev added: this host does not know it yet.
+            step => Err(format!("this host does not support the step {step:?}; update nsh")),
         }
     }
 

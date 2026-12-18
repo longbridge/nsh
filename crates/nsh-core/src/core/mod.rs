@@ -2106,9 +2106,9 @@ pub struct Core<M: TextEngine> {
     /// its columns itself.
     cull_walking: bool,
     /// The long columns culling found in the scroll views' content, by
-    /// parent, as of [`Core::cull_epoch`] `columns_epoch` (`cull.rs`).
+    /// parent, invalidated locally when that parent or a direct child changes
+    /// (`cull.rs`).
     columns: rustc_hash::FxHashMap<Key, cull::Column>,
-    columns_epoch: u64,
     /// Raised when a property affecting [`Core::find_hit_child`] ordering or
     /// hit clipping (`zIndex`, `sticky`, `overflow_hidden`, `fixed_view`)
     /// changes without a [`Core::cull_epoch`] bump.

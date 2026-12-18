@@ -1436,7 +1436,7 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
         }
         check::warn_locales(entry);
         check::warn_fs_roots(entry);
-        check::warn_classes(entry);
+        check::warn_jsx(entry);
     }
     if let Some(entry) = command.entry_mut()
         && rust_app::is_root(entry)

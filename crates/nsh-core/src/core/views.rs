@@ -52,7 +52,8 @@ pub(super) enum Patch {
         id: NodeId,
         style: StyleRefinement,
     },
-    /// A region's new elements; for a `when`, the branch they are of.
+    /// A region's new elements; for a `when` or a `catch_error`, the
+    /// branch they are of.
     Region {
         region: u32,
         elements: Vec<RegionElement>,
@@ -136,7 +137,8 @@ pub(super) struct RegionState {
     /// The slot whose fill it is part of, in content of the nested
     /// component `parent`.
     fill: Option<&'static str>,
-    /// The branch of a `when` its elements are of, as applied.
+    /// The branch of a `when` or a `catch_error` its elements are of, as
+    /// applied.
     branch: Option<bool>,
 }
 
@@ -778,9 +780,9 @@ impl<M: TextEngine> Core<M> {
     /// element's children are (kept rows stay as they are; each element is
     /// applied under its owner), then put in place among the parent's other
     /// children, before the region's anchor. `branch`: the branch of a
-    /// `when` they are of; another than the one shown is a flip, across
-    /// which a view showing with a shared element key is not taken over
-    /// ([`Self::match_child`]).
+    /// `when` or a `catch_error` they are of; another than the one shown is
+    /// a flip, across which a view showing with a shared element key is not
+    /// taken over ([`Self::match_child`]).
     fn reconcile_region(
         &mut self,
         region: u32,
@@ -827,14 +829,15 @@ impl<M: TextEngine> Core<M> {
                     RegionElement::Kept(key) => NewChild::Kept(key),
                 })
                 .collect();
-            // A `when` flipping, while a shared element's move can have
-            // an end: some view shows with a key, or one was taken out in
-            // this commit. The old end may already be gone when the flip
-            // is matched (a card in another region released first, as a
-            // list's card opens as a detail); its new end, made anew, still
-            // pairs with it, so it must take over no other view either.
-            // Otherwise no old view carries a key and a new keyed one has
-            // nothing to move from: they all match as before.
+            // A `when` (or a `catch_error`) flipping, while a shared
+            // element's move can have an end: some view shows with a key,
+            // or one was taken out in this commit. The old end may already
+            // be gone when the flip is matched (a card in another region
+            // released first, as a list's card opens as a detail); its new
+            // end, made anew, still pairs with it, so it must take over no
+            // other view either. Otherwise no old view carries a key and a
+            // new keyed one has nothing to move from: they all match as
+            // before.
             let flip = branch.is_some()
                 && state.branch.is_some()
                 && branch != state.branch

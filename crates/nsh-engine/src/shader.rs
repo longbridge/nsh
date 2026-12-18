@@ -958,10 +958,10 @@ pub struct ShaderView {
 
 impl ShaderView {
     /// Shows `layer` (`None`: nothing). The animated slots keep the values
-    /// written into them while the program stays.
+    /// written into them while the program and bindings stay.
     pub fn set_layer(&mut self, layer: Option<Arc<ShaderLayer>>) {
         let same_program = match (&self.layer, &layer) {
-            (Some(a), Some(b)) => a.shader == b.shader && a.slots == b.slots,
+            (Some(a), Some(b)) => a.shader == b.shader && a.slots == b.slots && a.nodes == b.nodes,
             _ => false,
         };
         match &layer {
@@ -1849,6 +1849,41 @@ mod tests {
         drop(third);
         let fourth = frame_uniform_bytes(&mut last, &[7, 8, 9]);
         assert_eq!(*fourth, *words_bytes(&[7, 8, 9]));
+    }
+
+    #[test]
+    fn shader_uniform_updates_keep_only_unchanged_bindings() {
+        use UniformValue::{Animated, List, Number};
+        let source = "struct Uniforms { level: f32, center: vec2f }\n\
+            fn shade(uv: vec2f) -> vec4f { return vec4f(uniforms.center, uniforms.level, 1.0); }";
+        let fill = |level: f32, x, y| {
+            Some(layer(
+                source,
+                &[("level", Number(level)), ("center", List(vec![x, y]))],
+            ))
+        };
+        let mut view = ShaderView::default();
+        view.set_layer(fill(0.25, Animated(7), Number(0.5)));
+        view.set_slot(0, AnimationValue::Number(0.75));
+        view.set_layer(fill(1.0, Animated(7), Number(-0.0)));
+        assert_eq!(
+            view.words,
+            [1.0f32.to_bits(), 0, 0.75f32.to_bits(), (-0.0f32).to_bits()]
+        );
+        // A different binding must not inherit its predecessor's value.
+        view.set_layer(fill(1.0, Animated(8), Number(0.0)));
+        assert_eq!(view.words[2], 0);
+        view.set_slot(0, AnimationValue::Number(0.125));
+        view.set_layer(fill(1.0, Number(0.25), Animated(8)));
+        assert_eq!(view.words[2..], [0.25f32.to_bits(), 0]);
+        view.set_slot(0, AnimationValue::Number(0.5));
+        view.set_layer(fill(1.0, Number(0.25), Number(0.75)));
+        assert_eq!(view.words[3], 0.75f32.to_bits());
+        view.set_layer(Some(layer(
+            "fn shade(uv: vec2f) -> vec4f { return vec4f(1.0); }",
+            &[],
+        )));
+        assert!(view.words.is_empty());
     }
 
     #[test]

@@ -5029,6 +5029,26 @@ covers [props] Editor.tabSize
 covers [props] Editor.hardTabs
 covers [props] Editor.cursorSurroundingLines
 
+# base-editor-paste
+tap id:case-base-editor-paste
+# The default `pasteBehavior` reports `onPaste` and inserts the pasted text.
+expect InsertPaste: none
+expect InsertValue: init
+event label:PasteInsert onPaste text=hello
+expect InsertPaste: hello html 0 files 0 tooLarge 0 uris 0
+expect InsertValue: helloinit
+# With `pasteBehavior="report"` the editor reports `onPaste` and inserts nothing
+# unless the app inserts it.
+event label:PasteReport onPaste text=blocked
+expect ReportPaste: blocked html 0 files 0 tooLarge 0 uris 0
+expect ReportValue: init
+absent ReportValue: blockedinit
+event label:PasteReport onPaste text=insert:ok
+expect ReportPaste: insert:ok html 0 files 0 tooLarge 0 uris 0
+expect ReportValue: okinit
+covers [events] onPaste
+covers [props] pasteBehavior
+
 # base-diff
 tap id:case-base-diff
 # Two changes, one line each, with a line of context around them: the

@@ -15,7 +15,7 @@
   every design token of the app's theme, `nsh.json` `"theme"` over the default, by name with its type, which types
   `token()`; a theme that does not parse gives the default's names, and the build reports it). Each file declares its own names; the `import type` lines between them are worked out
   from the names each uses. Next to them nsh writes `.nsh/tsconfig.json` (`nsh_bundler::TSCONFIG_BASE`): the
-  compiler options mapping `nsh` and `nsh/*` there (`jsxImportSource: "nsh"`, no DOM library, `ESNext.Disposable`)
+  compiler options mapping `nsh` and `nsh/*` there (`jsxImportSource: "nsh"`, `allowImportingTsExtensions`, no DOM library, `ESNext.Disposable`)
   and the globals, assets and tokens files; the `tsconfig.json` `nsh init` writes (`nsh_bundler::TSCONFIG`) only extends it
   and includes the app's sources, so editors type-check apps without `node_modules` and a change of nsh's settings
   (a new `lib`, a path) reaches existing apps with the next build, without an edit of theirs. An app's
@@ -83,8 +83,11 @@ stops the check, a manifest `read_config` refuses or a crate Cargo cannot build,
 stdout (`nsh-error`, with `ui::with_details`: Cargo's output). While collecting, `ui::warn` keeps its lines
 (`ui::capture_warnings`) instead of printing them: the warnings no check names itself (the manifest's) become
 `nsh-warning`. The source checks report through `check::warning`, which builds a diagnostic with its own code and
-position in a report and prints the same line otherwise; unknown classes come from `nsh_bundler::unknown_classes`
-(file, line, column, class), which `unknown_class_warnings` formats for builds. `tsc` runs in the app's directory
+position in a report and prints the same line otherwise. `nsh_bundler::internal::check_jsx` parses each TSX/JSX file once for
+classes and shader sources. The CLI passes `Shader::compile` so WGSL validation uses the runtime compiler. Only
+modules importing shader hosts need semantic analysis. `shaders.rs` resolves literals, same-file string constants,
+concatenations and templates without executing app code. Builds keep the class-only check through
+`unknown_classes` and `unknown_class_warnings`. `tsc` runs in the app's directory
 (`-p . --noEmit --pretty false`, its output captured, not shown) so its files are relative to the same root as the other
 diagnostics; `check::tsc_diagnostics` reads its `file(line,col): error TS1234: message` lines and their indented
 continuation lines. A `tsc` that fails with no line of its own becomes one `tsc` diagnostic with its output. The codes
