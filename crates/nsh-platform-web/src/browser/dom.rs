@@ -529,6 +529,9 @@ impl Dom {
     }
     /// Emits `Op::Release` for detached, disposed subtrees queued during the
     /// outermost browser call and notifies JS to drop their weak table entries.
+    /// Once flushed, a detached node whose creating owner/computation disposed
+    /// cannot be re-inserted in a later batch (same-batch re-insertion and
+    /// externally owned nodes remain valid).
     pub(super) fn flush_releases(&self) {
         let candidates = std::mem::take(&mut *self.pending_releases.borrow_mut());
         if candidates.is_empty() {
@@ -572,6 +575,10 @@ impl Dom {
             .get(slot)
             .is_some_and(|n| n.parent == Some(parent) && n.next_sibling == before)
     }
+    /// Reports child JS handles solely held by non-root parent nodes.
+    /// Invariant: Rust must clone (`retain`) a traced `Value` before moving it
+    /// into untraced storage outside its owner node so `Values::retain`
+    /// promotes its slot.
     pub(super) fn trace_edges(&self, edges: &mut Vec<(u32, u32, u32, u32)>) {
         for (_, node) in self.nodes.borrow().iter() {
             if let (Some(parent), Some(value)) = (node.parent, &node.mounted)

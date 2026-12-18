@@ -2399,6 +2399,18 @@ test("unmounted If, Each, scroll content, component renders, and root mounts emi
     assert.ok(!releasedIds(f.takeOps()).includes(movedId));
     assert.equal(invoke(313, [values.nodeIds.get(target), movedId]), true);
 
+    // 3b. Re-inserting a cached node from a disposed computation in a *later*
+    //     batch is rejected because it was released when the earlier batch unwound.
+    let cachedFromDisposed;
+    api.root(stopCached => {
+      cachedFromDisposed = dom.rt.element("view");
+      dom.rt.append(container, cachedFromDisposed);
+      invoke(306, [container, cachedFromDisposed]);
+      stopCached();
+    });
+    assert.ok(releasedIds(f.takeOps()).includes(values.nodeIds.get(cachedFromDisposed)));
+    assert.throws(() => invoke(302, [target, cachedFromDisposed, null]), /released child node/);
+
     // 4. Unmounting a root mount releases its mounted tree synchronously.
     let appNode;
     const unmount = dom.mount(() => {

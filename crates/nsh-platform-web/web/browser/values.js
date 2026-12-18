@@ -78,9 +78,9 @@ export class Values {
       if (!symbol) { symbol = { id: this.nextIdentity++, refs: 0 }; this.symbols.set(value, symbol); }
       symbol.refs++;
     }
-    const fresh = (typeof value === "object" && value !== null) || typeof value === "function";
-    if (fresh) this.pendingStrong++;
-    this.slots[index] = { value, refs: 1, generation, symbol, node: this.nodeIds.get(value) ?? 0, fresh };
+    const object = (typeof value === "object" && value !== null) || typeof value === "function";
+    if (object) this.pendingStrong++;
+    this.slots[index] = { value, refs: 1, generation, symbol, node: this.nodeIds.get(value) ?? 0, fresh: true, object };
     return ((generation << INDEX_BITS) | index) >>> 0;
   }
   slot(id) {
@@ -102,6 +102,10 @@ export class Values {
   // Weakened slots stay weak across unrelated Wasm calls; `retain` promotes
   // a cloned value on demand and `promoteInstance` (op 29) promotes only a
   // class instance's callbacks when Rust borrows that instance.
+  // Invariant: Rust must clone (`retain`) a traced value before storing it
+  // outside its owner peer (DOM node or reactive accessor); class-instance
+  // callbacks are the sole exception where an internal `Rc` clone can escape
+  // without `retain`, covered by `promoteInstance` on op 29.
   boundary(body, trace, mayMutateClasses = true) {
     if (this.closed) return body();
     const outer = this.depth++ === 0;
@@ -257,13 +261,13 @@ export class Values {
     if (this.closed || id < 4) return;
     const slot = this.slot(id);
     if (--slot.refs !== 0) {
-      if (!slot.fresh) this.dirty = true;
+      if (!slot.fresh && slot.object) this.dirty = true;
       return;
     }
     if (slot.fresh) {
       slot.fresh = false;
-      this.pendingStrong--;
-    } else {
+      if (slot.object) this.pendingStrong--;
+    } else if (slot.object) {
       this.dirty = true;
     }
     if (slot.symbol && --slot.symbol.refs === 0) this.symbols.delete(slot.value);

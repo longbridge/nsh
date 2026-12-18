@@ -56,6 +56,10 @@ export function createDom(invoke, values, reactive, live, wake) {
     if (id !== 1) {
       finalizers.register(value, id, value);
       if (owner && typeof reactive.cleanup === "function") {
+        // Nodes created under a reactive owner (including a re-running
+        // renderEffect/memo) are marked disposed on cleanup and released once
+        // detached and the outermost call unwinds; caching and re-inserting
+        // such a node across batches is therefore rejected as a released node.
         const key = values.accessorKey ? values.accessorKey(owner[0], owner[1]) : `${owner[0]}:${owner[1]}`;
         let list = ownedNodes.get(key);
         if (!list) {
