@@ -746,6 +746,38 @@ fn an_old_shared_bounds_view_with_no_pair_frees_its_copy() {
     assert_eq!(c.layout.node_count(), nodes - 2);
 }
 
+/// JS takes a card out, then a shared element out of it: that one was
+/// noted with the card, where it showed, and is not noted again where it
+/// is in the card.
+#[test]
+fn a_shared_element_taken_out_of_a_view_taken_out_is_noted_once() {
+    let mut c = core();
+    bounds_card(&mut c);
+    apply(
+        &mut c,
+        vec![prop_op(9, Prop::SharedElement(Some("photo".into())))],
+    );
+    c.commit();
+    let noted = c.shared.noted_leaving;
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 4,
+                child: 8,
+            },
+            Op::Remove {
+                parent: 8,
+                child: 9,
+            },
+        ],
+    );
+    // The card and the photo in it.
+    assert_eq!(c.shared.noted_leaving - noted, 2);
+    apply(&mut c, vec![Op::Release { id: 8 }, Op::Release { id: 9 }]);
+    c.commit().unwrap();
+}
+
 #[test]
 fn an_old_shared_bounds_view_released_after_its_content_moves_it_all_the_same() {
     let mut c = core();
