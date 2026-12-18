@@ -1591,6 +1591,26 @@ define_class!(
             })
         }
 
+        // NSView's own answer goes through `hitTest:`, where the root takes
+        // its whole content, and leaves (#2066) are in no view hierarchy:
+        // go down the children clients read instead.
+        #[unsafe(method_id(accessibilityHitTest:))]
+        fn accessibility_hit_test(&self, point: NSPoint) -> Option<Retained<AnyObject>> {
+            let child = self.accessibilityChildren().and_then(|children| {
+                children.iter().find(|c| {
+                    // SAFETY: an accessibility child implements NSAccessibility.
+                    let frame: NSRect = unsafe { msg_send![&**c, accessibilityFrame] };
+                    objc2_foundation::NSPointInRect(point, frame)
+                })
+            });
+            match child {
+                // SAFETY: as above.
+                Some(child) => unsafe { msg_send![&*child, accessibilityHitTest: point] },
+                // SAFETY: NSView's own hit test, which ends at an ancestor.
+                None => unsafe { msg_send![super(self), accessibilityHitTest: point] },
+            }
+        }
+
         // What VoiceOver reaches of the children ([`crate::access::reached`]),
         // in the order they are on screen ([`crate::access::in_reading_order`]).
         #[unsafe(method_id(accessibilityChildren))]
