@@ -1067,7 +1067,8 @@ final class Mounter {
      * The app stopped (the view was destroyed, or another app replaced it):
      * its native components hear {@link NshComponent#destroy} now, since no
      * {@code DELETE} follows for them. Those already deleted are not told
-     * again.
+     * again, except the ones still shown in a page that leaves, which hear
+     * it now ({@link #dropKept}).
      */
     void destroyComponents() {
         Notifications.forget(this);
@@ -1080,6 +1081,7 @@ final class Mounter {
             audio = null;
         }
         clearMediaSession();
+        dropAllKept();
         for (int i = 0; i < views.size(); i++) {
             View v = views.valueAt(i);
             releaseImages(v);
@@ -1164,13 +1166,6 @@ final class Mounter {
     void dropShaders() {
         for (int i = 0; i < views.size(); i++) {
             View v = views.valueAt(i);
-            if (v instanceof Box) {
-                ((Box) v).dropShader();
-                ((Box) v).dropGpuView();
-            }
-        }
-        // Deleted, still shown in a page that leaves: out of `views` already.
-        for (View v : keptDeleted) {
             if (v instanceof Box) {
                 ((Box) v).dropShader();
                 ((Box) v).dropGpuView();
@@ -1397,8 +1392,9 @@ final class Mounter {
 
     /** Whether {@code v} is in a page a stack still shows leaving ({@link StackBox#keeps}). */
     private boolean inKeptPage(View v) {
+        // Every delete of a view still in the tree asks: without a page leaving, it costs a look at each stack.
         boolean any = false;
-        for (StackBox s : stacks) any |= s.keepsAny();
+        for (int i = stacks.size() - 1; i >= 0 && !any; i--) any = stacks.get(i).keepsAny();
         if (!any) return false;
         for (View p = v; p.getParent() instanceof View; p = (View) p.getParent()) {
             if (p instanceof StackBox.ScreenBox && p.getParent() instanceof StackBox
@@ -1411,12 +1407,26 @@ final class Mounter {
 
     /** Takes down the views deleted while their page still showed leaving, once it no longer does. */
     void dropKept() {
+        if (keptDeleted.isEmpty()) return;
+        // Taking one down can take a stack out of the window, which calls this again: the views going leave the
+        // list before any is taken down.
+        java.util.ArrayList<View> going = null;
         for (int i = keptDeleted.size() - 1; i >= 0; i--) {
             View v = keptDeleted.get(i);
             if (v.getParent() != null && inKeptPage(v)) continue;
             keptDeleted.remove(i);
-            takeDown(v);
+            if (going == null) going = new java.util.ArrayList<>();
+            going.add(v);
         }
+        if (going != null) for (int i = 0; i < going.size(); i++) takeDown(going.get(i));
+    }
+
+    /** The app stopped: the views it deleted while their page still showed leaving go now, with the others'. */
+    private void dropAllKept() {
+        if (keptDeleted.isEmpty()) return;
+        java.util.ArrayList<View> going = new java.util.ArrayList<>(keptDeleted);
+        keptDeleted.clear();
+        for (int i = going.size() - 1; i >= 0; i--) takeDown(going.get(i));
     }
 
     void delete(int id) {

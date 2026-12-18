@@ -35,7 +35,7 @@ import java.util.function.BooleanSupplier;
  * <p>Each way a pop ends is checked for what the core hears: the signal, then the page's dismissal, once each, after
  * a flight the stack made itself; nothing after a cancel or the app's own pop; the dismissal alone where nothing
  * flies. So are the ways a gesture or flight is cut short: the app changing the stack again, a release that pops
- * nothing, the stack leaving the window, the app deleting the page while it still shows leaving.
+ * nothing, the stack leaving the window, the app deleting the page (or a stack in it) while it still shows leaving.
  */
 public final class HeroFlightRegression extends Instrumentation {
     private static final int STACK = 2, LIST = 3, PAGE = 4, DETAIL = 5;
@@ -48,6 +48,8 @@ public final class HeroFlightRegression extends Instrumentation {
     /** On the page: the heroes. D shows its content scrolled ({@link #CHILD_D}); H lies in G. */
     private static final int HERO_A = 20, HERO_B = 21, HERO_C = 22, HERO_D = 23, HERO_E = 24, HERO_F = 25,
             HERO_G = 26, HERO_H = 27, CHILD_D = 28;
+    /** On the plain page: a view. A stack the app nests in a page ({@link #nestedStackInDeletedPage}). */
+    private static final int DETAIL_BOX = 29, INNER_STACK = 30;
     private static final int BLUE = 0xff1e88e5, YELLOW = 0xfffdd835, MAGENTA = 0xffd81b60, GREEN = 0xff43a047,
             PURPLE = 0xff8e24aa, ORANGE = 0xfffb8c00;
     /** The links the page has by default: A and B fly, C's source does not show. */
@@ -118,14 +120,27 @@ public final class HeroFlightRegression extends Instrumentation {
             passed.add("nested heroes");
             hiddenSources();
             passed.add("sources clipped or scrolled away");
-            releaseThatPopsNothing();
-            passed.add("a release that pops nothing");
+            releaseThatPopsNothing(false);
+            passed.add("a release the page keeps (popOnBack false)");
+            releaseThatPopsNothing(true);
+            passed.add("a release the app's listener takes");
             detachedDuringGesture();
             passed.add("the stack leaves the window during the gesture");
+            detachedDuringBackButtonFlight();
+            passed.add("the stack leaves the window during the back button's flight");
             deletedWhileShown(false);
             passed.add("the app deletes the page while the back button's flight runs");
             deletedWhileShown(true);
             passed.add("the app deletes the page it took out during the gesture");
+            deletedPageWithoutHeroes();
+            passed.add("the app deletes a page without heroes it took out during the gesture");
+            appGoesBackAfterDeletingTheDraggedPage();
+            passed.add("the app goes back after deleting the dragged page");
+            nestedStackInDeletedPage();
+            passed.add("a stack nested in a deleted page");
+            // Last: the app stops.
+            appStopsWhileDeletedViewsShow();
+            passed.add("the app stops while a deleted page still shows leaving");
             result.putString("stream", "HeroFlightRegression: PASS (" + String.join(", ", passed) + ")\n"
                     + releaseFrames);
         } catch (Throwable error) {
@@ -711,25 +726,34 @@ public final class HeroFlightRegression extends Instrumentation {
     }
 
     /**
-     * The finger lets go, but the press pops nothing (here the page came to keep the user, `popOnBack` false, during
-     * the gesture; as when a modal shown meanwhile or the app's listener takes it): the page and its heroes go back
-     * as for a cancel (before, the page stayed half faded and the heroes half way, the real views hidden).
+     * The finger lets go, but the press pops nothing: the page came to keep the user ({@code popOnBack} false)
+     * during the gesture, or the app started listening to the button ({@code listener}), which then hears the
+     * press. The press goes on to the mounter as with an engine running, which handles it without popping: the page
+     * and its heroes go back as for a cancel (before, the page stayed half faded and the heroes half way, the real
+     * views hidden).
      */
-    private void releaseThatPopsNothing() throws Exception {
+    private void releaseThatPopsNothing(boolean listener) throws Exception {
         routes(LIST, PAGE);
         settled(PAGE);
         sent();
         android.window.OnBackAnimationCallback callback =
                 (android.window.OnBackAnimationCallback) BackCallbacks.create(host.owner, host.mounter);
-        onMain(() -> stacks().add(host.stack));
+        onMain(() -> {
+            stacks().add(host.stack);
+            host.pressed = null;
+        });
         try {
             onMain(() -> {
                 callback.onBackStarted(new android.window.BackEvent(0, 500, 0, android.window.BackEvent.EDGE_LEFT));
                 callback.onBackProgressed(new android.window.BackEvent(0, 500, 0.4f, android.window.BackEvent.EDGE_LEFT));
-                host.screens[PAGE].preventBack = true;
+                require(host.stack.flight() != null, "the gesture moves the page");
+                if (listener) appEvents().put(1, 1L << Native.BACK_PRESS);
+                else host.screens[PAGE].preventBack = true;
             });
             await(() -> host.stack.flight() != null && host.stack.flight().flying() > 0);
             onMain(callback::onBackInvoked);
+            onMain(() -> require(Boolean.TRUE.equals(host.pressed), "the press was handled ("
+                    + host.pressed + ")"));
             await(() -> host.stack.flight() == null);
             settled(PAGE);
             onMain(() -> {
@@ -741,6 +765,7 @@ public final class HeroFlightRegression extends Instrumentation {
         } finally {
             onMain(() -> {
                 host.screens[PAGE].preventBack = false;
+                appEvents().delete(1);
                 stacks().remove(host.stack);
             });
         }
@@ -775,6 +800,36 @@ public final class HeroFlightRegression extends Instrumentation {
         });
         settled(PAGE);
         nothingSent("a gesture given up out of the window");
+    }
+
+    /**
+     * The stack leaves the window while the back button's heroes fly: the pop ends at once, the page gone, the
+     * views shown again, the core told the heroes are back and the page dismissed.
+     */
+    private void detachedDuringBackButtonFlight() throws Exception {
+        routes(LIST, PAGE);
+        settled(PAGE);
+        sent();
+        onMain(host.stack::pop);
+        await(() -> host.stack.flight() != null && host.stack.flight().flying() > 0);
+        onMain(() -> {
+            android.view.ViewGroup root = (android.view.ViewGroup) host.stack.getParent();
+            root.removeView(host.stack);
+            try {
+                require(host.stack.flight() == null, "the flight ends");
+                require(host.stack.indexOfChild(host.screens[PAGE]) < 0, "the pop ends at once");
+                require(host.sent.equals(List.of(returned(PAGE), dismissed(PAGE))),
+                        "the signal, then the dismissal (" + host.sent + ")");
+                host.sent.clear();
+                for (int id : new int[] {HERO_A, HERO_B, SOURCE_A, SOURCE_B}) {
+                    require(host.views[id].getTransitionAlpha() == 1, "view " + id + " shows again");
+                }
+            } finally {
+                root.addView(host.stack, new FrameLayout.LayoutParams(-1, -1));
+            }
+        });
+        settled(LIST);
+        nothingSent("the end of a pop out of the window");
     }
 
     /**
@@ -834,6 +889,199 @@ public final class HeroFlightRegression extends Instrumentation {
         nothingSent("a page the app took out and deleted");
     }
 
+    /**
+     * The app takes out a page without heroes while the finger drags it, then deletes a view in it: the view stays
+     * in place while the page follows the finger and leaves (before, it vanished at once), and goes once the page
+     * left, the stack then keeping nothing.
+     */
+    private void deletedPageWithoutHeroes() throws Exception {
+        routes(LIST, DETAIL);
+        settled(DETAIL);
+        sent();
+        View box = host.views[DETAIL_BOX];
+        Placed at = new Placed(box);
+        onMain(() -> {
+            stacks().add(host.stack);
+            host.stack.backStarted();
+            host.stack.backProgressed(0.3f);
+            require(host.screens[DETAIL].getTranslationX() > 0, "the page follows the finger");
+            require(host.stack.flight() == null, "nothing flies");
+        });
+        try {
+            onMain(() -> {
+                setRoutes(LIST);
+                host.mounter.delete(DETAIL_BOX);
+                require(box.getParent() == at.parent && box.isAttachedToWindow(), "the deleted view stays while its page leaves");
+                host.stack.backProgressed(0.6f);
+                require(box.getParent() == at.parent, "it stays while the page follows the finger");
+                require(host.stack.backInvoked(), "letting go ends the app's pop");
+                require(box.getParent() == at.parent, "it stays while the page goes on leaving");
+            });
+            settled(LIST);
+            await(() -> host.stack.getChildCount() == 1);
+            onMain(() -> {
+                require(box.getParent() == null, "the deleted view is taken down once its page left");
+                require(!host.stack.keepsAny(), "the stack keeps no page once it left");
+            });
+        } finally {
+            onMain(() -> {
+                stacks().remove(host.stack);
+                at.restore(host, DETAIL_BOX);
+            });
+        }
+        nothingSent("a page without heroes the app took out and deleted");
+    }
+
+    /**
+     * The app takes the dragged page out and deletes a view in it, then goes back itself ({@code Command::Back})
+     * with a pop that runs no animation: the dragged page leaves at once and the view with it (before, the view
+     * waited for another change of a stack, its page gone).
+     */
+    private void appGoesBackAfterDeletingTheDraggedPage() throws Exception {
+        routes(PAGE, LIST, DETAIL);
+        settled(DETAIL);
+        sent();
+        View box = host.views[DETAIL_BOX];
+        Placed at = new Placed(box);
+        onMain(() -> {
+            stacks().add(host.stack);
+            host.screens[LIST].animation = 2;
+            host.stack.backStarted();
+            host.stack.backProgressed(0.4f);
+        });
+        try {
+            onMain(() -> {
+                setRoutes(PAGE, LIST);
+                host.mounter.delete(DETAIL_BOX);
+                require(box.getParent() == at.parent, "the deleted view stays while its page leaves");
+                host.stack.back();
+                require(host.stack.indexOfChild(host.screens[DETAIL]) < 0, "the dragged page leaves");
+                require(box.getParent() == null, "the deleted view goes with it");
+                require(host.stack.top() == host.screens[PAGE], "the app's back pops the page it uncovered");
+                require(host.stack.backInvoked(), "letting go pops nothing more");
+            });
+            settled(PAGE);
+        } finally {
+            onMain(() -> {
+                host.screens[LIST].animation = 0;
+                stacks().remove(host.stack);
+                at.restore(host, DETAIL_BOX);
+            });
+        }
+        require(sent().equals(List.of(dismissed(LIST))), "only the page the app's back popped is dismissed");
+    }
+
+    /**
+     * The app takes the page out during the back button's flight and deletes it, a stack nested in it and views
+     * around that stack; a push then cuts the flight short. Taking the inner stack down takes it out of the window,
+     * which takes down what was deleted again: each view goes once, and nothing fails (before, the first pass went
+     * on over a list the second emptied).
+     */
+    private void nestedStackInDeletedPage() throws Exception {
+        routes(LIST, PAGE);
+        settled(PAGE);
+        Box pageRoot = host.screens[PAGE].root;
+        StackBox inner = new StackBox(host, host.mounter, INNER_STACK);
+        onMain(() -> {
+            host.mounter.views.put(INNER_STACK, inner);
+            HostActivity.frame(inner, 0, 0, 10, 10);
+            pageRoot.addView(inner);
+        });
+        View page = host.screens[PAGE], a = host.views[HERO_A], b = host.views[HERO_B];
+        Placed atA = new Placed(a), atB = new Placed(b);
+        sent();
+        onMain(host.stack::pop);
+        await(() -> host.stack.flight() != null && host.stack.flight().flying() > 0);
+        onMain(() -> {
+            stacks().add(host.stack);
+            stacks().add(inner);
+        });
+        try {
+            onMain(() -> {
+                require(inner.isAttachedToWindow(), "the inner stack shows");
+                host.stack.screens.remove((Integer) PAGE);
+                host.stack.popped.remove((Integer) PAGE);
+                host.stack.reconcile();
+                // A subtree released at once: parents first.
+                host.mounter.delete(PAGE);
+                host.mounter.delete(HERO_A);
+                host.mounter.delete(INNER_STACK);
+                host.mounter.delete(HERO_B);
+                require(inner.getParent() == pageRoot && a.getParent() == atA.parent && b.getParent() == atB.parent,
+                        "the page's views stay while it leaves");
+                // The app pushes a page: the pop is cut short, its page still in the stack.
+                setRoutes(LIST, DETAIL);
+                require(host.stack.flight() == null, "the flight ends");
+                require(host.stack.indexOfChild(page) < 0, "the deleted page is taken down");
+                require(inner.getParent() == null && a.getParent() == null && b.getParent() == null,
+                        "the views deleted in it are taken down");
+            });
+            settled(DETAIL);
+        } finally {
+            onMain(() -> {
+                stacks().remove(host.stack);
+                stacks().remove(inner);
+                host.mounter.views.remove(INNER_STACK);
+                if (inner.getParent() != null) pageRoot.removeView(inner);
+                host.mounter.views.put(PAGE, host.screens[PAGE]);
+                atA.restore(host, HERO_A);
+                atB.restore(host, HERO_B);
+            });
+        }
+        nothingSent("a page the app took out during its flight and deleted");
+    }
+
+    /**
+     * The app stops (the view destroyed, or another app replacing it) while views it deleted still show in a page
+     * that leaves: they are taken down with the app's other views, not once the page is gone.
+     */
+    private void appStopsWhileDeletedViewsShow() throws Exception {
+        routes(LIST, PAGE);
+        settled(PAGE);
+        sent();
+        View hero = host.views[HERO_A];
+        Placed at = new Placed(hero);
+        onMain(host.stack::pop);
+        await(() -> host.stack.flight() != null && host.stack.flight().flying() > 0);
+        onMain(() -> stacks().add(host.stack));
+        try {
+            onMain(() -> {
+                host.stack.screens.remove((Integer) PAGE);
+                host.stack.popped.remove((Integer) PAGE);
+                host.stack.reconcile();
+                host.mounter.delete(HERO_A);
+                require(hero.getParent() == at.parent, "the deleted hero stays while its page leaves");
+                host.mounter.destroyComponents();
+                require(hero.getParent() == null, "the deleted hero goes with the app");
+            });
+            settled(LIST);
+            await(() -> host.stack.flight() == null);
+        } finally {
+            onMain(() -> {
+                stacks().remove(host.stack);
+                at.restore(host, HERO_A);
+            });
+        }
+    }
+
+    /** Where a view lies in its parent, to put it back after the app deleted it. */
+    private static final class Placed {
+        final android.view.ViewGroup parent;
+        final int index;
+
+        Placed(View view) {
+            parent = (android.view.ViewGroup) view.getParent();
+            index = parent.indexOfChild(view);
+        }
+
+        /** Back as the next scenario expects it. */
+        void restore(HostActivity host, int id) {
+            View view = host.views[id];
+            host.mounter.views.put(id, view);
+            if (view.getParent() == null) parent.addView(view, index);
+        }
+    }
+
     // --- Helpers ----------------------------------------------------------------
 
     /** What went to the engine since the last call: hero signals and dismissals, in order. */
@@ -869,6 +1117,17 @@ public final class HeroFlightRegression extends Instrumentation {
     /** Gives the page these hero links (hero, source, bounds, the hero's and the source's resize). */
     private void links(int[] links) {
         onMain(() -> host.screens[PAGE].heroLinks = links);
+    }
+
+    /** Which events the app listens to, by node id (1: the app, as for its `BackHandler`). */
+    private android.util.SparseLongArray appEvents() {
+        try {
+            java.lang.reflect.Field field = Mounter.class.getDeclaredField("events");
+            field.setAccessible(true);
+            return (android.util.SparseLongArray) field.get(host.mounter);
+        } catch (ReflectiveOperationException error) {
+            throw new AssertionError(error);
+        }
     }
 
     /** The mounter's stacks: the back button and gesture go to them. */
@@ -968,8 +1227,21 @@ public final class HeroFlightRegression extends Instrumentation {
                     && host.stack.getChildAt(n - 1) == host.screens[top]
                     && host.screens[top].getVisibility() == View.VISIBLE
                     && host.screens[top].getTranslationX() == 0
-                    && host.screens[top].getAlpha() == 1;
+                    && host.screens[top].getAlpha() == 1
+                    // Its last frames can place the page before it ends: a gesture starts only once it did.
+                    && stackTransition() == null;
         });
+    }
+
+    /** The stack's push or pop still running, if any. */
+    private android.animation.Animator stackTransition() {
+        try {
+            java.lang.reflect.Field field = StackBox.class.getDeclaredField("transition");
+            field.setAccessible(true);
+            return (android.animation.Animator) field.get(host.stack);
+        } catch (ReflectiveOperationException error) {
+            throw new AssertionError(error);
+        }
     }
 
     private void await(BooleanSupplier condition) throws Exception {
@@ -1001,13 +1273,22 @@ public final class HeroFlightRegression extends Instrumentation {
         /** The list scrolled past its first row ({@link #SOURCE_F}). */
         ScrollBox scroll;
         final StackBox.ScreenBox[] screens = new StackBox.ScreenBox[DETAIL + 1];
-        final View[] views = new View[CHILD_D + 1];
+        final View[] views = new View[DETAIL_BOX + 1];
         /** What the mounter sent the engine: hero signals and dismissals ({@link Mounter#sends}). */
         final List<String> sent = new ArrayList<>();
+        /** Whether the last press the view went back with was handled, or null. */
+        Boolean pressed;
 
         @Override public void onCreate(Bundle state) {
             super.onCreate(state);
-            owner = new NshView(this);
+            // No engine runs: the press goes on to the mounter as it does with one.
+            owner = new NshView(this) {
+                @Override public boolean handleBack() {
+                    releaseBack();
+                    pressed = mounter().handleBack();
+                    return pressed;
+                }
+            };
             mounter = owner.mounter();
             mounter.sends = what -> {
                 String[] parts = what.split(" ");
@@ -1059,6 +1340,7 @@ public final class HeroFlightRegression extends Instrumentation {
             box(g, HERO_H, w * 2 / 10, w * 2 / 10, w * 15 / 100, w * 15 / 100, PURPLE, 0);
             box(list, SOURCE_G, w * 55 / 100, h * 15 / 100, w * 4 / 10, w * 4 / 10, GREEN, 0);
             box(list, SOURCE_H, w * 5 / 100, h * 5 / 100, w * 15 / 100, w * 15 / 100, PURPLE, 0);
+            box(screens[DETAIL].root, DETAIL_BOX, w / 10, h / 10, w / 2, w / 4, ORANGE, 0);
             screens[PAGE].animation = 1;
             // hero, source, bounds, the hero's and the source's resize (0 layout, 1 clip, 2 scale).
             screens[PAGE].heroLinks = LINKS;
@@ -1075,7 +1357,7 @@ public final class HeroFlightRegression extends Instrumentation {
             return b;
         }
 
-        private static void frame(View v, int x, int y, int w, int h) {
+        static void frame(View v, int x, int y, int w, int h) {
             Box.Frame f = Box.frame(v);
             f.left = x;
             f.top = y;

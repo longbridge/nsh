@@ -690,6 +690,8 @@ final class StackBox extends FrameLayout implements Node {
         orphaned = null;
         outgoing = null;
         dragGone = true;
+        // The views the app deleted in it meanwhile go with it.
+        mounter.dropKept();
     }
 
     /**
