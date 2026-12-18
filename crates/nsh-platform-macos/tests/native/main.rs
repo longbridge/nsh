@@ -39,6 +39,8 @@ mod download_redirect;
 #[cfg(target_os = "macos")]
 mod embedded_scroll;
 #[cfg(target_os = "macos")]
+mod fading_scroll;
+#[cfg(target_os = "macos")]
 mod file_panels;
 #[cfg(target_os = "macos")]
 mod fitting_input;
@@ -426,6 +428,8 @@ fn main() {
                 selection_autoscroll::run();
             } else if std::env::var_os("NSH_SCROLL_HOVER_CHECK_ONLY").is_some() {
                 scroll_hover::run();
+            } else if std::env::var_os("NSH_FADING_SCROLL_CHECK_ONLY").is_some() {
+                fading_scroll::run();
             } else if std::env::var_os("NSH_TRANSITION_HOVER_CHECK_ONLY").is_some() {
                 transition_hover::run();
             } else if std::env::var_os("NSH_SCROLL_INDICATOR_CHECK_ONLY").is_some() {
@@ -555,6 +559,7 @@ fn main() {
                 sticky_lookup::run();
                 refresh_dismiss::run();
                 clamped_scroll::run();
+                fading_scroll::run();
                 #[cfg(feature = "dev")]
                 scroll_indicator_hold::run();
                 scroll_hover::run();
