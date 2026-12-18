@@ -5518,24 +5518,24 @@ impl Mounter {
         {
             stack.popped.extend(&gone);
         }
-        let top = gone.last().copied();
+        let several = gone.len() > 1;
         for screen in gone {
-            self.dismiss_popped(screen, Some(screen) == top);
+            self.dismiss_popped(screen, several);
         }
     }
 
-    /// Tells the app that the user popped `screen` (`shown`: the page the
-    /// user saw leave; others went with it at once). First, on the same
-    /// queue, the core, so that taking the page out moves none of its
-    /// heroes back: when the pop moved them ([`Mounter::hero_flights`]),
-    /// and for a page under the one shown when it has any, which never
-    /// showed in the pop.
-    fn dismiss_popped(&self, screen: NodeId, shown: bool) {
+    /// Tells the app that the user popped `screen` (`several`: with other
+    /// pages at once). First, on the same queue, the core, so that taking
+    /// the page out moves none of its heroes back: when the pop moved them
+    /// ([`Mounter::hero_flights`]), and for every page with any that a pop
+    /// of several pages takes, moved or not (the pages under the one shown
+    /// never showed in it).
+    fn dismiss_popped(&self, screen: NodeId, several: bool) {
         if let Some(Slot {
             native: Native::Screen(s),
             ..
         }) = self.slot(screen)
-            && (s.heroes_flying.replace(false) || (!shown && !s.config.hero_links.is_empty()))
+            && (s.heroes_flying.replace(false) || (several && !s.config.hero_links.is_empty()))
         {
             self.control.heroes_returned(screen);
         }
@@ -6110,7 +6110,7 @@ impl Mounter {
             return;
         }
         *split.compact.applied.borrow_mut() = shown.clone();
-        let top = gone.last().copied();
+        let several = gone.len() > 1;
         let first_of = |stack: NodeId| match self.slot(stack) {
             Some(Slot {
                 native: Native::Stack(stack),
@@ -6149,7 +6149,7 @@ impl Mounter {
             {
                 stack.popped.push(screen);
             }
-            self.dismiss_popped(screen, Some(screen) == top);
+            self.dismiss_popped(screen, several);
         }
         if went_back {
             if let Some(split) = self.splits.get_mut(&id) {

@@ -62,9 +62,9 @@ struct Flight {
     size: CGSize,
     radius: CGFloat,
     /// A picture of the hero, and its background color filling the moving
-    /// frame under it.
+    /// frame around it.
     picture: Retained<UIView>,
-    fill: Option<Retained<UIView>>,
+    fill: Option<Fill>,
     /// Set up by the transition's animation: the moving frame, the hero's
     /// fill and picture together in it, for `sharedBounds` the source's
     /// (each side fades as a whole), and where the flight ends, in the
@@ -73,7 +73,7 @@ struct Flight {
     hero_side: Option<Retained<UIView>>,
     source_side: Option<Retained<UIView>>,
     source_picture: Option<Retained<UIView>>,
-    source_fill: Option<Retained<UIView>>,
+    source_fill: Option<Fill>,
     to: CGRect,
     to_radius: CGFloat,
     /// The animations the hero and its source ran as they hid.
@@ -254,22 +254,69 @@ fn radius(view: &UIView) -> CGFloat {
     shown.as_deref().unwrap_or(&layer).cornerRadius()
 }
 
-/// `view`'s background color as it shows, filling whatever frame it is
-/// given: as in the core's moves, a view's own paint follows its bounds
-/// and only what it holds is scaled or clipped, so content that no longer
-/// fills the moving frame shows the background around it, not a gap.
-fn fill(view: &UIView, mtm: MainThreadMarker) -> Option<Retained<UIView>> {
-    let layer = view.layer();
-    // SAFETY: the presentation copy is only read.
-    let shown = unsafe { layer.presentationLayer() };
-    let color = shown.as_deref().unwrap_or(&layer).backgroundColor()?;
-    if CGColor::alpha(Some(&color)) <= 0.0 {
-        return None;
+/// A view's background color in a moving frame: as in the core's moves, a
+/// view's own paint follows its bounds and only what it holds is scaled
+/// or clipped, so content that no longer fills the moving frame shows the
+/// background around it, not a gap.
+struct Fill {
+    /// One view over the whole frame for an opaque color. A translucent
+    /// one would show darker under the picture, which holds the color
+    /// already: four views then fill only around the picture (above,
+    /// below, left, right). Their frames follow from the frame's and the
+    /// picture's, so they move with the picture in the same animation.
+    views: Vec<Retained<UIView>>,
+}
+
+impl Fill {
+    /// `view`'s background color as it shows; none when it is clear.
+    fn of(view: &UIView, mtm: MainThreadMarker) -> Option<Fill> {
+        let layer = view.layer();
+        // SAFETY: the presentation copy is only read.
+        let shown = unsafe { layer.presentationLayer() };
+        let color = shown.as_deref().unwrap_or(&layer).backgroundColor()?;
+        let alpha = CGColor::alpha(Some(&color));
+        if alpha <= 0.0 {
+            return None;
+        }
+        let views = (0..if alpha >= 1.0 { 1 } else { 4 })
+            .map(|_| {
+                let v = UIView::new(mtm);
+                v.setUserInteractionEnabled(false);
+                v.layer().setBackgroundColor(Some(&color));
+                v
+            })
+            .collect();
+        Some(Fill { views })
     }
-    let fill = UIView::new(mtm);
-    fill.setUserInteractionEnabled(false);
-    fill.layer().setBackgroundColor(Some(&color));
-    Some(fill)
+
+    /// Fills `all` (the moving frame's bounds) but `picture`, the
+    /// picture's frame in it: all of it when opaque or without a picture.
+    fn lay_out(&self, all: CGRect, picture: Option<CGRect>) {
+        let [top, bottom, left, right] = &self.views[..] else {
+            for v in &self.views {
+                v.setFrame(all);
+            }
+            return;
+        };
+        let Some(p) = picture else {
+            top.setFrame(all);
+            for v in [bottom, left, right] {
+                v.setFrame(CGRect::ZERO);
+            }
+            return;
+        };
+        let (w, h) = (all.size.width, all.size.height);
+        let y0 = p.origin.y.clamp(0.0, h);
+        let y1 = (p.origin.y + p.size.height).clamp(y0, h);
+        let x0 = p.origin.x.clamp(0.0, w);
+        let x1 = (p.origin.x + p.size.width).clamp(x0, w);
+        let rect =
+            |x, y, width, height| CGRect::new(CGPoint::new(x, y), CGSize::new(width, height));
+        top.setFrame(rect(0.0, 0.0, w, y0));
+        bottom.setFrame(rect(0.0, y1, w, h - y1));
+        left.setFrame(rect(0.0, y0, x0, y1 - y0));
+        right.setFrame(rect(x1, y0, w - x1, y1 - y0));
+    }
 }
 
 /// A picture of `view` drawn from its layers (the page below has not been
@@ -350,7 +397,7 @@ pub(crate) fn fly(
             let picture = h.hero.snapshotViewAfterScreenUpdates(false)?;
             Some(Flight {
                 radius: radius(&h.hero),
-                fill: fill(&h.hero, mtm),
+                fill: Fill::of(&h.hero, mtm),
                 hidden: hidden.clone(),
                 hero: h.hero,
                 source: h.source,
@@ -454,10 +501,11 @@ fn take_off(
             layer.setCornerRadius(f.radius);
             layer.setCornerCurve(&rounded.cornerCurve());
             layer.setMaskedCorners(rounded.maskedCorners());
-            let side = |fill: &Option<Retained<UIView>>, picture: Option<&UIView>| {
+            let side = |fill: &Option<Fill>, picture: Option<&UIView>| {
                 let side = UIView::new(mtm);
                 side.setUserInteractionEnabled(false);
-                for v in fill.as_deref().into_iter().chain(picture) {
+                let fills = fill.iter().flat_map(|f| f.views.iter().map(|v| &**v));
+                for v in fills.chain(picture) {
                     side.addSubview(v);
                 }
                 frame.addSubview(&side);
@@ -466,7 +514,7 @@ fn take_off(
             f.hero_side = Some(side(&f.fill, Some(&f.picture)));
             if f.link.bounds {
                 // The source's content fades in as the hero's fades out.
-                f.source_fill = fill(&f.source, mtm);
+                f.source_fill = Fill::of(&f.source, mtm);
                 f.source_picture = drawn(&f.source);
                 f.source_side = Some(side(&f.source_fill, f.source_picture.as_deref()));
             }
@@ -491,25 +539,26 @@ fn take_off(
     }
 }
 
-/// Places what flight `f`'s frame holds in it at `size`: the fills over
-/// all of it, the pictures as their resize says; for `sharedBounds`,
-/// showing the hero's or (`at_source`) the source's.
+/// Places what flight `f`'s frame holds in it at `size`: the pictures as
+/// their resize says, the fills around them; for `sharedBounds`, showing
+/// the hero's or (`at_source`) the source's.
 fn lay_out(f: &Flight, size: CGSize, at_source: bool) {
     let all = CGRect::new(CGPoint::ZERO, size);
-    for v in [&f.hero_side, &f.source_side, &f.fill, &f.source_fill]
-        .into_iter()
-        .flatten()
-    {
+    for v in [&f.hero_side, &f.source_side].into_iter().flatten() {
         v.setFrame(all);
     }
-    f.picture
-        .setFrame(content_frame(f.link.hero_resize, f.size, size));
-    if let Some(p) = &f.source_picture {
-        p.setFrame(content_frame(
-            f.link.source_resize,
-            f.source.bounds().size,
-            size,
-        ));
+    let picture = content_frame(f.link.hero_resize, f.size, size);
+    f.picture.setFrame(picture);
+    if let Some(fill) = &f.fill {
+        fill.lay_out(all, Some(picture));
+    }
+    let source = f.source_picture.as_ref().map(|p| {
+        let frame = content_frame(f.link.source_resize, f.source.bounds().size, size);
+        p.setFrame(frame);
+        frame
+    });
+    if let Some(fill) = &f.source_fill {
+        fill.lay_out(all, source);
     }
     if let (Some(hero), Some(source)) = (&f.hero_side, &f.source_side) {
         hero.setAlpha(if at_source { 0.0 } else { 1.0 });

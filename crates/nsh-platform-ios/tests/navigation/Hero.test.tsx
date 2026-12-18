@@ -24,6 +24,9 @@ interface Picture {
   /** Magenta and yellow at once, a cross-fade between them: rows with
    * many such pixels (the edges of text have a few). */
   blend: Box;
+  /** Magenta half shown on white: rows with many such pixels (a magenta
+   * edge has a few). */
+  pink: Box;
   /** Cyan pixels inside the magenta box. */
   cyanInMagenta: number;
   /** Where the orange band of the hero page starts, -1 without one. */
@@ -32,12 +35,15 @@ interface Picture {
 
 // Display P3 pictures: magenta is about (234, 51, 247), cyan (117, 250,
 // 254), yellow (255, 251, 84), the band's orange (241, 154, 56); yellow
-// half shown over magenta half shown on white is about (250, 202, 167).
+// half shown over magenta half shown on white is about (250, 202, 167);
+// magenta half shown on white about (245, 153, 251), and twice over it
+// (three quarters) magenta again.
 const isMagenta = (r: number, g: number, b: number) => r > 180 && g < 120 && b > 180;
 const isCyan = (r: number, g: number, b: number) => r < 160 && g > 200 && b > 200;
 const isOrange = (r: number, g: number, b: number) => r > 200 && g > 100 && g < 200 && b < 110;
 const isYellow = (r: number, g: number, b: number) => r > 200 && g > 238 && b < 140;
 const isBlend = (r: number, g: number, b: number) => r > 200 && r - g > 25 && g > 160 && g <= 238 && b > 100 && b < 200;
+const isPink = (r: number, g: number, b: number) => r > 200 && g >= 120 && g < 190 && b > 200;
 
 const empty = (): Box => ({ count: 0, left: Infinity, top: Infinity, right: -1, bottom: -1 });
 const add = (box: Box, x: number, y: number) => {
@@ -88,6 +94,7 @@ async function look(app: App, name?: string): Promise<Picture> {
   const cyan = empty();
   const yellow = empty();
   const blend = empty();
+  const pink = empty();
   const cyanAt: [number, number][] = [];
   let page = -1;
   for (let row = 0; row < h; row++) {
@@ -111,6 +118,7 @@ async function look(app: App, name?: string): Promise<Picture> {
     }
     prev = line;
     const blendAt: number[] = [];
+    const pinkAt: number[] = [];
     let orange = -1;
     let oranges = 0;
     // A 16-bit sample's high byte comes first.
@@ -119,6 +127,7 @@ async function look(app: App, name?: string): Promise<Picture> {
       if (isMagenta(r, g, b)) add(magenta, x, row);
       else if (isYellow(r, g, b)) add(yellow, x, row);
       else if (isBlend(r, g, b)) blendAt.push(x);
+      else if (isPink(r, g, b)) pinkAt.push(x);
       else if (isCyan(r, g, b)) {
         add(cyan, x, row);
         cyanAt.push([x, row]);
@@ -130,10 +139,11 @@ async function look(app: App, name?: string): Promise<Picture> {
     // The band, a row of it: not the edge where two colors meet.
     if (oranges >= 60) page = orange;
     if (blendAt.length >= 60) for (const x of blendAt) add(blend, x, row);
+    if (pinkAt.length >= 60) for (const x of pinkAt) add(pink, x, row);
   }
   const cyanInMagenta = cyanAt.filter(([x, y]) =>
     x >= magenta.left && x <= magenta.right && y >= magenta.top && y <= magenta.bottom).length;
-  return { width: w, magenta, cyan, yellow, blend, cyanInMagenta, page };
+  return { width: w, magenta, cyan, yellow, blend, pink, cyanInMagenta, page };
 }
 
 /** How far `box` went from `from` to `to`, by its width. */
@@ -371,6 +381,37 @@ test("a hero of another shape than its source fills its moving frame", async () 
   expect(Math.abs(height(mid.magenta) - tall)).toBeLessThan(10);
   expect(filled(mid.magenta)).toBeGreaterThan(0.96);
   expect(Math.abs(t - page)).toBeLessThan(0.06);
+  await app.waitFor("text:depth:1");
+  expect(same((await look(app)).magenta, source)).toBe(true);
+}, 120_000);
+
+test("a hero of a half-clear background shows it as light where its content is as around it", async () => {
+  const app = await open("./Hero.tsx");
+  await app.waitFor("text:Open photo");
+  await app.wait(400);
+  const source = (await look(app)).magenta;
+  await app.press("text:Open tint");
+  await app.waitFor("text:depth:2");
+  await app.wait(600);
+  const hero = (await look(app)).pink;
+  await app.dragAndHold("id:edge", { x: 320, y: 0 });
+  let mid: Picture;
+  try {
+    mid = await look(app, "hero-tint-mid");
+  } finally {
+    await app.drop();
+  }
+  // One light frame, as tall as it is at this width (the content scaled
+  // into the middle of it): the background twice over, where the content
+  // is, would show as magenta there. The list's card and text show
+  // through it in places.
+  const t = progress(mid.pink, hero, source);
+  const tall = height(hero) + (height(source) - height(hero)) * t;
+  console.log(`mid ${box(mid.pink)}: frame ${tall.toFixed(0)} tall, filled ${filled(mid.pink).toFixed(3)}, magenta ${box(mid.magenta)}, at ${t.toFixed(3)}`);
+  expect(t).toBeGreaterThan(0.2);
+  expect(Math.abs(height(mid.pink) - tall)).toBeLessThan(10);
+  expect(filled(mid.pink)).toBeGreaterThan(0.75);
+  expect(mid.magenta.count).toBeLessThan(0.02 * width(mid.pink) * height(mid.pink));
   await app.waitFor("text:depth:1");
   expect(same((await look(app)).magenta, source)).toBe(true);
 }, 120_000);

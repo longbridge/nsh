@@ -70,6 +70,9 @@ pub(crate) fn register(key: u64, view: Weak<Inner>) {
 /// The prefix of the calls [`handle_test_calls`] handles.
 pub(crate) const TEST_CALLS: &str = "nsh.ios.";
 
+/// The name of the call [`handle_test_calls`] handles.
+const POP_TO_ROOT: &str = "nsh.ios.popToRoot";
+
 /// What a UIKit regression test of this crate (`tests/`) needs of UIKit
 /// that a user's input cannot do in a test, as calls the app under test
 /// makes (`host.call`), on the main thread: `nsh.ios.popToRoot` pops the
@@ -84,24 +87,28 @@ pub(crate) const TEST_CALLS: &str = "nsh.ios.";
 pub(crate) fn handle_test_calls(view: &Inner) {
     let mtm = MainThreadMarker::new().expect("main thread");
     let container = Arc::new(MainThreadBound::new(view.container.clone(), mtm));
-    view.host()
-        .handle(format!("{TEST_CALLS}popToRoot"), move |call| {
-            let container = container.clone();
-            DispatchQueue::main().exec_async(move || {
-                let mtm = MainThreadMarker::new().expect("main queue");
-                let nav = container
-                    .get(mtm)
-                    .window()
-                    .and_then(|w| crate::navigation::shown_stack(&w));
-                match nav {
-                    Some(nav) => {
-                        nav.popToRootViewControllerAnimated(true);
-                        call.resolve(nsh_core::JsonValue::Null);
-                    }
-                    None => call.reject("no stack with pages to pop shows"),
+    view.host().handle(POP_TO_ROOT, move |call| {
+        let container = container.clone();
+        DispatchQueue::main().exec_async(move || {
+            let mtm = MainThreadMarker::new().expect("main queue");
+            let nav = container
+                .get(mtm)
+                .window()
+                .and_then(|w| crate::navigation::shown_stack(&w));
+            match nav {
+                Some(nav) => {
+                    nav.popToRootViewControllerAnimated(true);
+                    call.resolve(nsh_core::JsonValue::Null);
                 }
-            });
+                None => call.reject("no stack with pages to pop shows"),
+            }
         });
+    });
+}
+
+/// Takes [`handle_test_calls`]'s handler out of `view`'s channel again.
+pub(crate) fn drop_test_calls(view: &Inner) {
+    view.host().remove_handler(POP_TO_ROOT);
 }
 
 /// The view the agent acts on, by key (its calls must be `Send`).
