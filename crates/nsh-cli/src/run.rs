@@ -545,7 +545,7 @@ fn run_ios_device(
     };
     let session = DevSession::start(entry, listen, release, limits, None)?;
     let url = if listen.host.is_unspecified() {
-        crate::ios_device::dev_server_url(session.port())?
+        crate::ios_device::dev_server_url(device, session.server())?
     } else {
         format!(
             "ws://{}:{}{}",

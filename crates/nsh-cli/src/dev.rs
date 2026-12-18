@@ -207,6 +207,11 @@ impl DevSession {
         self.server.local_addr().port()
     }
 
+    /// The session's dev server.
+    pub(crate) fn server(&self) -> &DevServer {
+        &self.server
+    }
+
     /// WebSocket URL for hosts on this machine.
     pub(crate) fn local_url(&self) -> String {
         format!("ws://{}{WS_PATH}", self.local_endpoint())
