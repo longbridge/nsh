@@ -525,27 +525,33 @@ fn a_mark_for_no_live_hero_page_is_ignored() {
 /// Pushes hero page 9 over page 5, holding the photo 10 (100×100), keyed
 /// `photo` too.
 fn push_second_hero(c: &mut Core<FakeEngine>) {
+    push_hero_page(c, 2, 9, 10, 100.0);
+}
+
+/// Pushes hero page `page` onto stack `stack`, holding the photo `photo`
+/// (`side` square), keyed `photo`.
+fn push_hero_page(c: &mut Core<FakeEngine>, stack: NodeId, page: NodeId, photo: NodeId, side: f32) {
     use StyleValue::Number;
     let mut ops = vec![
         Op::Create {
-            id: 9,
+            id: page,
             tag: Tag::Screen,
         },
         set(
-            9,
+            page,
             Prop::Screen(ScreenProp::Animation(ScreenAnimation::Shared)),
         ),
     ];
     ops.extend(view(
-        10,
-        9,
-        &[("width", Number(100.0)), ("height", Number(100.0))],
+        photo,
+        page,
+        &[("width", Number(side)), ("height", Number(side))],
     ));
     ops.extend([
-        set(10, Prop::SharedElement(Some("photo".into()))),
+        set(photo, Prop::SharedElement(Some("photo".into()))),
         Op::Insert {
-            parent: 2,
-            child: 9,
+            parent: stack,
+            child: page,
             before: None,
         },
     ]);
@@ -609,6 +615,217 @@ fn a_source_goes_back_into_the_unmarked_hero_it_left_not_a_marked_one() {
             "{top_first}"
         );
     }
+}
+
+#[test]
+fn only_the_page_under_the_top_marked_moves_the_source_back_from_the_top() {
+    for top_first in [true, false] {
+        let mut c = core();
+        hero_scene(&mut c);
+        push_hero(&mut c, ScreenAnimation::Shared);
+        push_second_hero(&mut c);
+        // The platform ran no hero transition for the top page, and marks
+        // the page under it, which never showed: the thumbnail comes back
+        // from the top page's photo, whichever the app takes out first.
+        c.heroes_returned(5);
+        let batch = pop_both(&mut c, top_first);
+        assert_eq!(
+            frames_of(&batch, 4),
+            vec![rect(0.0, 44.0, 100.0, 100.0), rect(10.0, 64.0, 40.0, 40.0)],
+            "{top_first}"
+        );
+    }
+}
+
+#[test]
+fn a_source_found_through_marked_pages_skips_their_heroes() {
+    let mut c = core();
+    hero_scene(&mut c);
+    push_hero(&mut c, ScreenAnimation::Shared);
+    push_hero_page(&mut c, 2, 7, 8, 150.0);
+    push_second_hero(&mut c);
+    // The platform marks the two pages under the top one; the app takes
+    // out one of them, then the top one, then the other. The top photo
+    // goes back through the marked page 5 into the thumbnail, which comes
+    // back from it, not from a marked page's photo taken out before it.
+    c.heroes_returned(5);
+    c.heroes_returned(7);
+    let batch = commit(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 2,
+                child: 7,
+            },
+            Op::Remove {
+                parent: 2,
+                child: 9,
+            },
+            Op::Remove {
+                parent: 2,
+                child: 5,
+            },
+            Op::Release { id: 10 },
+            Op::Release { id: 9 },
+            Op::Release { id: 8 },
+            Op::Release { id: 7 },
+            Op::Release { id: 6 },
+            Op::Release { id: 5 },
+        ],
+    );
+    assert_eq!(
+        frames_of(&batch, 4),
+        vec![rect(0.0, 44.0, 100.0, 100.0), rect(10.0, 64.0, 40.0, 40.0)]
+    );
+}
+
+#[test]
+fn pages_popped_together_after_an_earlier_pop_compare_where_they_are_now() {
+    let mut c = core();
+    hero_scene(&mut c);
+    push_hero(&mut c, ScreenAnimation::Shared);
+    push_second_hero(&mut c);
+    // One page popped, then two pushed and popped together, as a list of
+    // pages drops them (the lower one first).
+    commit(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 2,
+                child: 9,
+            },
+            Op::Release { id: 10 },
+            Op::Release { id: 9 },
+        ],
+    );
+    push_hero_page(&mut c, 2, 11, 12, 200.0);
+    push_hero_page(&mut c, 2, 13, 14, 100.0);
+    let batch = commit(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 2,
+                child: 11,
+            },
+            Op::Remove {
+                parent: 2,
+                child: 13,
+            },
+            Op::Release { id: 14 },
+            Op::Release { id: 13 },
+            Op::Release { id: 12 },
+            Op::Release { id: 11 },
+        ],
+    );
+    // The photo of page 5 comes back from the top page's (100×100).
+    assert_eq!(
+        frames_of(&batch, 6).first(),
+        Some(&rect(0.0, 44.0, 100.0, 100.0))
+    );
+}
+
+#[test]
+fn heroes_popped_from_two_stacks_do_not_compare_their_places() {
+    use StyleValue::Number;
+    let mut c = core();
+    hero_scene(&mut c);
+    push_hero(&mut c, ScreenAnimation::Shared);
+    // A second stack beside the first, with a hero page of the same key.
+    commit(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 30,
+                tag: Tag::Stack,
+            },
+            style_op(30, &[("flex", Number(1.0))]),
+            Op::Insert {
+                parent: 1,
+                child: 30,
+                before: None,
+            },
+        ],
+    );
+    push_hero_page(&mut c, 30, 31, 32, 100.0);
+    // Both pages go in one commit, the second stack's first: both heroes
+    // go back into the thumbnail. Page 5 is higher in its stack than page
+    // 31 in its own, but places in two stacks do not compare: the hero
+    // taken out first pairs.
+    let batch = commit(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 30,
+                child: 31,
+            },
+            Op::Remove {
+                parent: 2,
+                child: 5,
+            },
+            Op::Release { id: 32 },
+            Op::Release { id: 31 },
+            Op::Release { id: 6 },
+            Op::Release { id: 5 },
+        ],
+    );
+    let frames = frames_of(&batch, 4);
+    assert_eq!(
+        frames.first().map(|f| (f.size.width.0, f.size.height.0)),
+        Some((100.0, 100.0)),
+        "{frames:?}"
+    );
+}
+
+#[test]
+fn hero_pages_of_two_stacks_taken_out_together_move_nothing() {
+    use StyleValue::Number;
+    let mut c = core();
+    // A row holding two stacks, each with one hero page whose photo has
+    // no view of its key under it but the other stack's photo: each goes
+    // back into the other.
+    let mut ops = view(
+        40,
+        1,
+        &[
+            ("flex", Number(1.0)),
+            ("flexDirection", StyleValue::Str("row")),
+        ],
+    );
+    for stack in [41, 42] {
+        ops.extend([
+            Op::Create {
+                id: stack,
+                tag: Tag::Stack,
+            },
+            style_op(stack, &[("flex", Number(1.0))]),
+            Op::Insert {
+                parent: 40,
+                child: stack,
+                before: None,
+            },
+        ]);
+    }
+    commit(&mut c, ops);
+    push_hero_page(&mut c, 41, 43, 44, 100.0);
+    push_hero_page(&mut c, 42, 45, 46, 60.0);
+    // Both stacks go at once: neither photo stays to go back into.
+    let batch = commit(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 1,
+                child: 40,
+            },
+            Op::Release { id: 46 },
+            Op::Release { id: 45 },
+            Op::Release { id: 44 },
+            Op::Release { id: 43 },
+            Op::Release { id: 42 },
+            Op::Release { id: 41 },
+            Op::Release { id: 40 },
+        ],
+    );
+    assert!(frames_of(&batch, 44).is_empty() && frames_of(&batch, 46).is_empty());
 }
 
 #[test]
@@ -742,24 +959,147 @@ fn a_source_taken_out_drops_the_link_and_put_back_restores_it() {
     assert_eq!(links_sent(&batch, 5), vec![vec![HeroLink::new(6, 4)]]);
 }
 
+/// [`hero_scene`] with an avatar (20, 30×5) in the page's header row, not
+/// in the thumbnail, and page 5 pushed over it with an avatar (22,
+/// 100×20) inside its photo: the batch that keys the photo's avatar.
+fn nested_avatar(c: &mut Core<FakeEngine>) -> MountBatch {
+    use StyleValue::Number;
+    hero_scene(c);
+    let mut ops = view(20, 3, &[("width", Number(30.0)), ("height", Number(5.0))]);
+    ops.push(set(20, Prop::SharedElement(Some("avatar".into()))));
+    commit(c, ops);
+    push_hero(c, ScreenAnimation::Shared);
+    let mut ops = view(22, 6, &[("width", Number(100.0)), ("height", Number(20.0))]);
+    ops.push(set(22, Prop::SharedElement(Some("avatar".into()))));
+    commit(c, ops)
+}
+
 #[test]
-fn a_nested_hero_going_back_outside_the_outer_source_is_linked() {
+fn a_nested_hero_going_back_outside_the_outer_source_is_linked_above_it() {
+    let mut c = core();
+    let batch = nested_avatar(&mut c);
+    // It flies on its own, above the photo it shows in, though its
+    // source is smaller: the photo's picture leaves it out.
+    assert_eq!(
+        links_sent(&batch, 5),
+        vec![vec![HeroLink::new(6, 4), HeroLink::new(22, 20)]]
+    );
+}
+
+#[test]
+fn the_app_popping_a_nested_hero_lifts_its_source_above_the_outer_one() {
+    let mut c = core();
+    nested_avatar(&mut c);
+    // The core's own pop: the avatar comes back from inside the photo, the
+    // thumbnail from the photo. The avatar starts over the thumbnail,
+    // which ends larger, and stays over it.
+    let batch = pop_hero(&mut c);
+    for id in [4, 20] {
+        assert!(
+            animated_frames(&batch)
+                .iter()
+                .any(|&(v, t)| v == id && t.is_some()),
+            "{id} moves: {:?}",
+            batch.items
+        );
+    }
+    let z = |v: NodeId| c.nodes[c.key(v).unwrap() as usize].z_index;
+    assert!(z(20) > z(4), "{} {}", z(20), z(4));
+}
+
+#[test]
+fn a_nested_hero_s_source_ending_as_large_still_lifts_above_the_outer_one() {
     use StyleValue::Number;
     let mut c = core();
     hero_scene(&mut c);
-    // Below: the avatar in the page's header row, not in the thumbnail.
-    let mut ops = view(20, 3, &[("width", Number(30.0)), ("height", Number(5.0))]);
-    ops.push(set(20, Prop::SharedElement(Some("avatar".into()))));
+    // Below: an avatar as large as the thumbnail (40×40), before it in the
+    // page, so the tree alone would put it under.
+    let mut ops = vec![
+        Op::Create {
+            id: 20,
+            tag: Tag::View,
+        },
+        style_op(20, &[("width", Number(40.0)), ("height", Number(40.0))]),
+        set(20, Prop::SharedElement(Some("avatar".into()))),
+        Op::Insert {
+            parent: 3,
+            child: 20,
+            before: Some(4),
+        },
+    ];
+    commit(&mut c, std::mem::take(&mut ops));
+    push_hero(&mut c, ScreenAnimation::Shared);
+    ops.extend(view(
+        22,
+        6,
+        &[("width", Number(100.0)), ("height", Number(20.0))],
+    ));
+    ops.push(set(22, Prop::SharedElement(Some("avatar".into()))));
+    commit(&mut c, ops);
+    let batch = pop_hero(&mut c);
+    assert!(
+        animated_frames(&batch)
+            .iter()
+            .any(|&(v, t)| v == 20 && t.is_some()),
+        "{:?}",
+        batch.items
+    );
+    let z = |v: NodeId| c.nodes[c.key(v).unwrap() as usize].z_index;
+    assert!(z(20) > z(4), "{} {}", z(20), z(4));
+}
+
+#[test]
+fn heroes_nested_in_heroes_stack_above_them_and_others_keep_their_order() {
+    use StyleValue::Number;
+    let mut c = core();
+    hero_scene(&mut c);
+    // Below, side by side in the page: sources a (60×60), b (40×40), c
+    // (20×20) and d (30×30), none inside another.
+    let mut ops = Vec::new();
+    for (id, side, key) in [
+        (60, 60.0, "a"),
+        (61, 40.0, "b"),
+        (62, 20.0, "c"),
+        (63, 30.0, "d"),
+    ] {
+        ops.extend(view(
+            id,
+            3,
+            &[("width", Number(side)), ("height", Number(side))],
+        ));
+        ops.push(set(id, Prop::SharedElement(Some(key.into()))));
+    }
     commit(&mut c, ops);
     push_hero(&mut c, ScreenAnimation::Shared);
-    // Above: the avatar inside the photo.
-    let mut ops = view(22, 6, &[("width", Number(100.0)), ("height", Number(20.0))]);
-    ops.push(set(22, Prop::SharedElement(Some("avatar".into()))));
+    // Above: c inside b inside a, in the photo; d on its own.
+    let mut ops = Vec::new();
+    for (id, parent, side, key) in [
+        (70, 6, 150.0, "a"),
+        (71, 70, 100.0, "b"),
+        (72, 71, 50.0, "c"),
+        (73, 5, 30.0, "d"),
+    ] {
+        ops.extend(view(
+            id,
+            parent,
+            &[("width", Number(side)), ("height", Number(side))],
+        ));
+        ops.push(set(id, Prop::SharedElement(Some(key.into()))));
+    }
     let batch = commit(&mut c, ops);
-    // It flies on its own, under the photo (its source is smaller).
+    // By their sources' sizes: c, d, the thumbnail and b (40×40 both, the
+    // older key first), a. Each one inside another goes above it, the rest
+    // keep their order: d, the photo, then a, b and c in it (a is in the
+    // photo, its source not in the thumbnail).
     assert_eq!(
         links_sent(&batch, 5),
-        vec![vec![HeroLink::new(22, 20), HeroLink::new(6, 4)]]
+        vec![vec![
+            HeroLink::new(73, 63),
+            HeroLink::new(6, 4),
+            HeroLink::new(70, 60),
+            HeroLink::new(71, 61),
+            HeroLink::new(72, 62),
+        ]]
     );
 }
 
