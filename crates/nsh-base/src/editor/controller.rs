@@ -18,9 +18,9 @@ use super::{
     highlight::{GUESS_CONTEXT, GUESS_DISTANCE, Highlighter, LOOKAHEAD, SLICE, off_thread},
     keymap,
     layout::{self, AutoScroll},
-    search,
+    search::{self, Compiled},
     select::{ExpandStack, SelectionHistory},
-    state::{Composing, Font, State},
+    state::{Composing, Font, MATCH_LIMIT, State},
     types::{Selection, Selections},
 };
 use crate::sink_text::{sink_edit, utf16_to_byte};
@@ -1559,8 +1559,22 @@ impl Ed {
                 return 0;
             };
             let st = &mut *st;
-            let ranges =
-                search::replace_all(&st.buffer, &st.matches, &search, &mut st.compiled, with);
+            // `matches` stops at MATCH_LIMIT for display; replacing must
+            // reach every match, so search again without the limit.
+            let all;
+            let matches = if st.matches.len() >= MATCH_LIMIT {
+                let mut compiled = Compiled::default();
+                let found =
+                    search::find_all(&st.buffer, &search, &mut compiled, usize::MAX).unwrap_or(&[]);
+                all = match &st.search_scope {
+                    Some(scope) => search::within(found, scope.iter().map(|m| &m.range)),
+                    None => found.to_vec(),
+                };
+                &all[..]
+            } else {
+                &st.matches[..]
+            };
+            let ranges = search::replace_all(&st.buffer, matches, &search, &mut st.compiled, with);
             if ranges.is_empty() {
                 return 0;
             }

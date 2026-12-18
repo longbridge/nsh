@@ -851,7 +851,6 @@ fn ReplaceHarness(props: ReplaceProps) -> impl IntoElement {
                     .size_full(),
             ),
         )
-        .child(text(move || format!("Value {:?}", value.get())))
         .child(text(move || format!("Changes {}", changes.get())))
         .child(text(move || format!("Sel {}", selections.get())))
         .child(text(move || format!("Matches {}", matches.get())))
@@ -902,6 +901,8 @@ fn ReplaceHarness(props: ReplaceProps) -> impl IntoElement {
                     }),
                 )),
         )
+        // Last: a long value wraps below the viewport without hiding the rest.
+        .child(text(move || format!("Value {:?}", value.get())))
 }
 
 fn start_replace(props: ReplaceProps) -> Headless {
@@ -1035,6 +1036,21 @@ fn replace_all_counts_only_actual_edits() {
     see(&mut app, "Replaced 0");
     assert!(app.shows("Changes 1"));
     assert!(app.shows(&value("foo bar foo")));
+}
+
+#[test]
+fn replace_all_reaches_past_the_match_limit() {
+    // The match list stops at 10,000 for display; replace all must not.
+    let mut app = start_replace(ReplaceProps {
+        text: "x\n".repeat(12_000),
+        query: "x".into(),
+        replacement: "y".into(),
+        read_only: false,
+    });
+    app.press("id:search").unwrap();
+    app.press("id:replace-all").unwrap();
+    see(&mut app, "Replaced 12000");
+    assert!(app.shows(&value(&"y\n".repeat(12_000))));
 }
 
 #[test]
