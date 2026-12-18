@@ -2292,7 +2292,7 @@ system's picker is still not shown.
 
 ### Tests
 
-`nsh test` answers picks in headless runs: `app.onPick(handler)` returns the files the user picks (`{ name, type, data }`),
+`nsh test` answers picks headless and on every `--target` without opening a system picker: `app.onPick(handler)` returns the files the user picks (`{ name, type, data }`),
 and without a handler a pick is cancelled. See [Testing](../docs/testing-and-trace.md).
 
 > [!NOTE]
