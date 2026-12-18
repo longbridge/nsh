@@ -1147,17 +1147,22 @@ fn a_catch_error_failing_again_as_it_resets_shows_its_fallback_in_place() {
     let (mut c, host, shown) = mount::<FailingCardAgain>();
     c.component_event(host, EventKind::Press, &EventPayload::None);
     c.commit().unwrap();
+    let old = children(&c, host)[0];
     c.component_event(host, EventKind::Press, &EventPayload::None);
-    let batch = c.commit();
+    let batch = c.commit().expect("the view and the fallback made again");
     let [card, beside] = children(&c, host)[..] else {
         panic!("the fallback's card and the view after it");
     };
     assert_eq!(beside, shown[1]);
-    assert!(batch.is_none_or(|batch| {
+    // Each round is a flip: the fallback's card is made anew where the old
+    // one was, and the old one goes; nothing moves.
+    assert_ne!(card, old);
+    assert!(deleted(&batch, old));
+    assert!(
         frames_of(&batch, card)
             .iter()
             .all(|&(frame, motion)| frame == rect(0.0, 10.0, 40.0, 40.0) && motion.is_none())
-    }));
+    );
 }
 
 thread_local! {

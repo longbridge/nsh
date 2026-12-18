@@ -252,7 +252,9 @@ pub fn dynamic<E: IntoElements>(f: impl Fn() -> E + 'static) -> AnyElement {
 /// either side, is made anew, so the two move as one shared element, and
 /// a view without one takes over the node of the same kind in its place
 /// on the other side, keeping its state. A reset while the view shows
-/// makes it again on the same side: every view keeps its node.
+/// makes it again on the same side, which is no flip: its views are
+/// matched in place by kind, as a [`dynamic`]'s runs are, so a view with
+/// a shared element key is not made anew for it.
 pub fn catch_error<E: IntoElements, F: IntoElements>(
     view: impl Fn() -> E + 'static,
     fallback: impl Fn(super::ComponentError, Reset) -> F + 'static,

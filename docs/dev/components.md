@@ -933,7 +933,7 @@ what changed.
   last run applied, which keeps their state; across a `when`'s flip (and a `catch_error` going between its view and
   its fallback), views with a shared element key, in either branch, are the exception: they take part in no matching
   (the old one leaves, the new one is made anew), so the two are the ends of a shared element's move, as JS makes each
-  branch anew. A `dynamic`'s runs, and a `when` or `catch_error` run on the branch it shows, keep them all.
+  branch anew. A `dynamic`'s runs, and a `when` or `catch_error` run on the branch it shows, match them all in place by kind, keyed or not.
 - **Failures**: Rust code of the view (its body, a binding, a listener, an effect, a task) runs shielded. A panic
   disposes the owner it happened under and goes to the nearest `catch_error` above it (`boundary_of`), else it is
   logged (`js` target). A panic never unwinds through the graph.
