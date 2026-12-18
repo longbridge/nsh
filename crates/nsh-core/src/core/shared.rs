@@ -163,10 +163,40 @@ struct Leaving {
     /// It leaves with a hero page the platform popped itself and moved its
     /// heroes back from ([`Core::heroes_returned`]).
     returned: bool,
-    /// Where the page it leaves with was in its stack before this commit
-    /// took pages out of it: of the heroes popped together, the source
-    /// goes back from the one on top, the one that showed.
-    height: Option<usize>,
+    /// Of such a hero, the view it would have gone back into: a hero popped
+    /// above it in this commit, going back into it, goes on to that view.
+    through: Option<NodeId>,
+    /// The stack the page it leaves with was in, and where, before this
+    /// commit took pages out of it: of the heroes popped together with a
+    /// key, the source goes back from the one on the highest page (the page
+    /// that showed, when it has one).
+    height: Option<(Key, usize)>,
+}
+
+/// The order moves ending with `areas` stack in, the lowest first: the one
+/// ending larger higher (equal ones in their given order), and one showing
+/// inside another as they start (`inside(i, j)`) above that one, as it
+/// showed; the others keep their order.
+fn stacking(areas: &[f32], inside: impl Fn(usize, usize) -> bool) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..areas.len()).collect();
+    order.sort_by(|&a, &b| areas[a].total_cmp(&areas[b]));
+    // Each one goes just above the highest of those it shows inside.
+    // Showing inside is a nesting, so none goes around: the bound only
+    // keeps a bad `inside` from looping.
+    let mut i = 0;
+    let mut moves = 0;
+    while i < order.len() && moves <= order.len() * order.len() {
+        let v = order[i];
+        match (i + 1..order.len()).rev().find(|&j| inside(v, order[j])) {
+            Some(j) => {
+                order.remove(i);
+                order.insert(j, v);
+                moves += 1;
+            }
+            None => i += 1,
+        }
+    }
+    order
 }
 
 /// A shared element's move when it has no `sharedTransition`.
@@ -532,9 +562,13 @@ impl<M: TextEngine> Core<M> {
                     !self.shared.returned.is_empty()
                         && self.shared.returned.contains(&self.nodes[page as usize].id)
                 });
-                let reverse = page
-                    .filter(|_| !returned)
-                    .and_then(|page| self.hero_return(k, &name, scope.as_deref(), page));
+                let back_to =
+                    page.and_then(|page| self.hero_return(k, &name, scope.as_deref(), page));
+                let (reverse, through) = if returned {
+                    (None, back_to)
+                } else {
+                    (back_to, None)
+                };
                 let height = page.and_then(|page| self.page_height(page));
                 let root = self.shared_root(k);
                 // Its layout goes with it before its pair is known: copied
@@ -563,6 +597,7 @@ impl<M: TextEngine> Core<M> {
                     scope,
                     reverse,
                     returned,
+                    through,
                     height,
                 });
             }
@@ -575,16 +610,16 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// The platform popped page `id` itself with its own hero transition
-    /// ([`crate::ScreenConfig::hero_links`]): taking the page out moves
-    /// none of its heroes back, whether the platform moved them or not
-    /// (one it did not move leaves with the page, and its source stays).
-    /// Marked whenever the platform ran that transition for the pop, for
-    /// each hero page the pop takes away; only once the pop has completed,
-    /// before the page's `Dismiss`; never when a back gesture starts or is
-    /// cancelled. Ignored for a view that is not a hero page in the window
-    /// (one the app took out already is popped: no later removal would
-    /// spend it).
+    /// Page `id` was popped by the platform itself
+    /// ([`crate::ScreenConfig::hero_links`]): taking it out moves none of its
+    /// heroes back, whether the platform moved them or not (one it did not
+    /// move leaves with the page, and its source stays). Marked for the page
+    /// a pop shows leaving when the platform ran its hero transition for it,
+    /// and, always, for each page with links under that one when the pop
+    /// takes several; only once the pop has completed, before the page's
+    /// `Dismiss`; never when a back gesture starts or is cancelled. Ignored
+    /// for a view that is not a hero page in the window (one the app took
+    /// out already is popped: no later removal would spend it).
     #[doc(hidden)]
     pub fn heroes_returned(&mut self, id: NodeId) {
         let Ok(key) = self.key(id) else { return };
@@ -648,10 +683,13 @@ impl<M: TextEngine> Core<M> {
         if !self.shared.heroes.is_empty() {
             self.hero_pages_changed(&pushed);
         }
-        if !self.shared.heroes.is_empty() || self.shared.leaving.iter().any(|l| l.reverse.is_some())
+        let returning = if !self.shared.heroes.is_empty()
+            || self.shared.leaving.iter().any(|l| l.reverse.is_some())
         {
-            self.pair_heroes(&pushed);
-        }
+            self.pair_heroes(&pushed)
+        } else {
+            Vec::new()
+        };
         if self.shared.entering.is_empty() || self.shared.leaving.is_empty() {
             self.shared.entering.clear();
             for l in std::mem::take(&mut self.shared.leaving) {
@@ -662,7 +700,6 @@ impl<M: TextEngine> Core<M> {
         let entering = std::mem::take(&mut self.shared.entering);
         let mut leaving = std::mem::take(&mut self.shared.leaving);
         let reduce = self.class_env.reduce_motion;
-        let reversing = leaving.iter().any(|l| l.reverse.is_some());
         // The pairs first: a view moving inside another one that moves
         // starts where its pair showed in that one as it starts, and that
         // one's content leaves it to move on its own.
@@ -683,9 +720,10 @@ impl<M: TextEngine> Core<M> {
             // A source a popped hero goes back into never pairs with a hero
             // of a page the platform popped itself (popped with it): the
             // platform moved that one already. Of pages popped together, it
-            // goes back from the hero of the top one, the one that showed,
-            // whichever the app took out first.
-            let back = reversing && leaving.iter().any(|l| l.reverse == Some(id));
+            // goes back from the hero of the highest one with its key (the
+            // page that showed, when it has one), whichever the app took out
+            // first; pages of two stacks do not compare.
+            let back = returning.contains(&id);
             let fits = |l: &Leaving| {
                 &l.name == name
                     && l.root == root
@@ -693,12 +731,21 @@ impl<M: TextEngine> Core<M> {
                     && !(back && l.returned)
             };
             let at = if back {
-                leaving
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, l)| fits(l))
-                    .max_by_key(|&(i, l)| (l.height, std::cmp::Reverse(i)))
-                    .map(|(i, _)| i)
+                let mut at: Option<usize> = None;
+                for (i, l) in leaving.iter().enumerate() {
+                    if !fits(l) {
+                        continue;
+                    }
+                    let higher = at.is_none_or(|b| match (leaving[b].height, l.height) {
+                        (None, Some(_)) => true,
+                        (Some((bs, bh)), Some((s, h))) => s == bs && h > bh,
+                        _ => false,
+                    });
+                    if higher {
+                        at = Some(i);
+                    }
+                }
+                at
             } else {
                 leaving.iter().position(fits)
             };
@@ -725,23 +772,28 @@ impl<M: TextEngine> Core<M> {
             moving.paired.sort_unstable();
             // Two moves crossing each other's containers lift views under
             // one parent: the one opening (ending larger) comes to the
-            // front, as the view going back goes behind it. Equal sizes
-            // keep the tree's order.
-            let mut by_size: Vec<(f32, Key)> = moving
-                .paired
-                .iter()
-                .map(|&k| (self.end_area(k), k))
-                .collect();
-            by_size.sort_by(|a, b| a.0.total_cmp(&b.0));
+            // front, as the view going back goes behind it, and one that
+            // showed inside another's pair stays in front of it. Equal
+            // sizes keep the tree's order.
+            let areas: Vec<f32> = pairs.iter().map(|&(k, ..)| self.end_area(k)).collect();
+            let inside = |i: usize, j: usize| {
+                let outer = pairs[j].2.id;
+                i != j && pairs[i].2.ancestors.iter().any(|&(_, a)| a == outer)
+            };
+            let order = stacking(&areas, inside);
             let mut z = LIFTED;
-            let mut last = f32::NAN;
-            let mut lifts = Vec::with_capacity(by_size.len());
-            for &(a, k) in by_size.iter().rev() {
-                if !last.is_nan() && a < last {
+            let mut rank: Vec<usize> = Vec::new();
+            let mut lifts = Vec::with_capacity(order.len());
+            for &i in order.iter().rev() {
+                if rank
+                    .first()
+                    .is_some_and(|&r| areas[r] != areas[i] || rank.iter().any(|&r| inside(r, i)))
+                {
                     z = (z - 1).max(LIFTED - LIFTED_RANKS + 1);
+                    rank.clear();
                 }
-                last = a;
-                lifts.push((k, z));
+                rank.push(i);
+                lifts.push((pairs[i].0, z));
             }
             lifts.sort_unstable_by_key(|&(k, _)| k);
             moving.lifts = lifts;
@@ -1010,14 +1062,42 @@ impl<M: TextEngine> Core<M> {
     /// popped page's hero pairs with that view again, which then comes
     /// back from the hero's frame to its own. Before the pairing of the
     /// commit's own views, which then moves them.
-    fn pair_heroes(&mut self, pushed: &[Key]) {
-        // Popped: the source comes back from where the hero showed.
+    fn pair_heroes(&mut self, pushed: &[Key]) -> Vec<NodeId> {
+        // Popped: the source comes back from where the hero showed. One
+        // popped in this commit too (the hero of a page under it) passes it
+        // on to the view that one goes back into.
+        let leaving = &self.shared.leaving;
         let mut sources = Vec::new();
-        for l in &self.shared.leaving {
-            let Some(source) = l.reverse else { continue };
-            let Ok(k) = self.key(source) else { continue };
-            if self.in_tree(k)
-                && !self.shared.entering.iter().any(|&(_, id)| id == source)
+        let mut returning = Vec::new();
+        for l in leaving {
+            let Some(mut source) = l.reverse else {
+                continue;
+            };
+            let mut hops = 0;
+            let k = loop {
+                if let Ok(k) = self.key(source)
+                    && self.in_tree(k)
+                {
+                    break Some(k);
+                }
+                // A target may be a view in another stack: two stacks taken
+                // out together can point at each other, so the walk ends
+                // after as many steps as there are views leaving.
+                hops += 1;
+                let next = (hops <= leaving.len())
+                    .then(|| leaving.iter().find(|n| n.id == source))
+                    .flatten()
+                    .and_then(|n| n.reverse.or(n.through));
+                match next {
+                    Some(next) => source = next,
+                    None => break None,
+                }
+            };
+            let Some(k) = k else { continue };
+            if !returning.contains(&source) {
+                returning.push(source);
+            }
+            if !self.shared.entering.iter().any(|&(_, id)| id == source)
                 && !sources.iter().any(|&(_, id)| id == source)
             {
                 sources.push((k, source));
@@ -1085,10 +1165,12 @@ impl<M: TextEngine> Core<M> {
                 scope,
                 reverse: None,
                 returned: false,
+                through: None,
                 height: None,
             });
         }
         self.shared.leaving.extend(virtual_leaving);
+        returning
     }
 
     /// The hero page `view` is on: the nearest page around it (itself
@@ -1776,13 +1858,16 @@ impl<M: TextEngine> Core<M> {
             });
         }
         // They stack as the core's own pop lifts them: the one ending
-        // larger above, equal ones in the order of their sources' keys.
-        let mut order: Vec<(f32, Key, HeroLink)> = links
-            .into_iter()
-            .map(|(_, sk, link)| (self.end_area(sk), sk, link))
-            .collect();
-        order.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        (order.into_iter().map(|(.., link)| link).collect(), names)
+        // larger above, equal ones in the order of their sources' keys, and
+        // one inside another above it (it shows in it, and moves on its own
+        // out of that one's picture).
+        links.sort_by_key(|&(_, sk, _)| sk);
+        let areas: Vec<f32> = links.iter().map(|&(_, sk, _)| self.end_area(sk)).collect();
+        let order = stacking(&areas, |i, j| {
+            i != j && self.is_within(links[i].0, links[j].0)
+        });
+        let links = order.into_iter().map(|i| links[i].2).collect();
+        (links, names)
     }
 
     /// The area of `key`'s frame: moves ending larger stack higher.
@@ -1867,9 +1952,9 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// Where hero page `page` is in its stack: as the stack was before this
-    /// commit took pages out of it, when it did.
-    fn page_height(&self, page: Key) -> Option<usize> {
+    /// The stack hero page `page` is in, and where: as the stack was before
+    /// this commit took pages out of it, when it did.
+    fn page_height(&self, page: Key) -> Option<(Key, usize)> {
         let stack = self.nodes[page as usize].parent;
         if stack == NO_KEY {
             return None;
@@ -1880,7 +1965,7 @@ impl<M: TextEngine> Core<M> {
             .iter()
             .find(|(s, _)| *s == stack)
             .map_or(&self.nodes[stack as usize].children, |(_, pages)| pages);
-        pages.iter().position(|&p| p == page)
+        Some((stack, pages.iter().position(|&p| p == page)?))
     }
 
     /// Views were inserted: the hero pages that were out of the window
