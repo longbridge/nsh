@@ -192,6 +192,24 @@ pub(crate) fn backend_order() -> Vec<wgpu::Backends> {
     }
 }
 
+/// Adapter power preference for an entry of [`backend_order`].
+///
+/// On Windows Direct3D 12 alone, `PowerPreference::None` preserves DXGI's
+/// `EnumAdapters1(0)` order so the D3D12 device opens the same default adapter
+/// as the window's Direct3D 11 device and shares textures without read-back.
+/// Fallback entries and other platforms keep `fallback` so hardware adapters
+/// sort ahead of software ones (WARP).
+pub(crate) fn power_preference(
+    backends: wgpu::Backends,
+    fallback: wgpu::PowerPreference,
+) -> wgpu::PowerPreference {
+    if cfg!(windows) && backends == wgpu::Backends::DX12 {
+        wgpu::PowerPreference::None
+    } else {
+        fallback
+    }
+}
+
 /// Whether the renderer tries `adapter`, found by an entry of
 /// [`backend_order`]. On Windows a software one (WARP, Direct3D 12's only
 /// adapter on Haswell's integrated GPUs and in many virtual machines) only
@@ -280,7 +298,7 @@ impl Renderer {
             });
             let adapter =
                 match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: wgpu::PowerPreference::LowPower,
+                    power_preference: power_preference(backends, wgpu::PowerPreference::LowPower),
                     ..Default::default()
                 })) {
                     Ok(adapter) => adapter,
@@ -2877,6 +2895,25 @@ mod tests {
                 backend_order().last(),
                 Some(&(wgpu::Backends::PRIMARY | wgpu::Backends::GL)),
                 "the last entry offers every backend"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_dx12_entry_uses_default_adapter_preference() {
+        for fallback in [
+            wgpu::PowerPreference::LowPower,
+            wgpu::PowerPreference::HighPerformance,
+        ] {
+            let dx12 = power_preference(wgpu::Backends::DX12, fallback);
+            if cfg!(windows) {
+                assert_eq!(dx12, wgpu::PowerPreference::None);
+            } else {
+                assert_eq!(dx12, fallback);
+            }
+            assert_eq!(
+                power_preference(wgpu::Backends::PRIMARY | wgpu::Backends::GL, fallback),
+                fallback
             );
         }
     }

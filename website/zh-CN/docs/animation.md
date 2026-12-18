@@ -946,11 +946,11 @@ view()
     .shared_transition(Some(LayoutTransition::spring(Spring::from_stiffness(380.0))))
 ```
 
-移动过程中，这个视图画在周围视图的上面，移动结束后回到原来的层级位置。它所在的滚动视图或设了 `overflow: hidden` 的父视图仍会裁剪它。
+移动过程中，这个视图画在周围视图的上面，移动结束后回到原来的层级位置。同一次更新里开始的两段移动互相交叉时（例如一张照片缩回所在的行，同时另一张展开），结束时更大的那个画在前面。它所在的滚动视图或设了 `overflow: hidden` 的父视图仍会裁剪它。
 
 只有正在显示的视图才会配对：被列表回收或滚出视口的源视图不配对，新视图直接出现在原位。同一个 `Dialog` 或浮层内的视图可以配对，但不能跨越它们配对：核心不知道平台把它放在哪里，所以 `Dialog` 中的视图不会与外部的视图配对。开启减少动态效果时，新视图直接放到终点。没有 key 的视图没有任何额外开销。
 
-两端内容不同时（例如卡片展开成详情），改用 `sharedBounds` 标记。边界按同样的方式移动，曲线同样由 `sharedTransition` 指定，内容则交叉淡化：新视图淡入，圆角从旧视图的半径过渡到自己的半径；旧视图一边淡出，一边把边框移到新视图的位置和尺寸（内部内容保持原有布局）。旧视图从第一帧起就显示在原来的位置，位于周围视图之上；即使它随父视图一起被移除也是如此，因此两端中总有一端可见。
+两端内容不同时（例如卡片展开成详情），改用 `sharedBounds` 标记。边界按同样的方式移动，曲线同样由 `sharedTransition` 指定，内容则交叉淡化：新视图淡入，圆角从旧视图的半径过渡到自己的半径；旧视图一边淡出，一边把边框移到新视图的位置和尺寸（内部内容按下文的 `sharedResize` 跟随）。旧视图从第一帧起就显示在原来的位置，位于周围视图之上；即使它随父视图一起被移除也是如此，因此两端中总有一端可见。
 
 ```tsx tabs
 <View sharedBounds={`card-${id}`} sharedTransition={spring} style={{ borderRadius: 18 }} onPress={() => open.set(id)} />;
@@ -959,13 +959,28 @@ view()
 ```
 
 ```rust tabs
-view().shared_bounds(Some(format!("card-{id}").into()))
+// 在网格中
+when(move || open.get() != Some(id), move || {
+    view()
+        .shared_bounds(Some(format!("card-{id}").into()))
+        .rounded(px(18.0))
+        .on_press(move |_: &()| open.set(Some(id)))
+})
+// 详情视图，替换卡片渲染
+when(move || open.get() == Some(id), move || {
+    view().shared_bounds(Some(format!("card-{id}").into())).flex_1().rounded(px(6.0))
+})
 ```
 
-移动中的视图，内容按它自己的尺寸只布局一次，不会随边框移动而重新排版。`sharedResize` 决定内容怎样适应移动中的边框，可用于 `sharedElement`、`sharedBounds` 视图，以及 `animation="shared"` 的 `NavPage` 里的视图：
+在 Rust 中，两端可以像上面这样各写一个 `when`，也可以写在同一个 `when(..).otherwise(..)` 的两个分支里：条件切换时，带 `sharedBounds` 或 `sharedElement` key 的视图（无论在哪个分支）不会被就地改成别的视图，也不会占用别的视图的位置，而是新建，两端作为共享元素移动，与 TSX 的分支一致。没有共享元素 key 的视图只有在另一个分支的相同位置（按没有共享元素 key 的视图的顺序）有同类视图时才就地修改，从而保留它的状态（滚动位置、正在输入的文本）；否则同样新建。带共享元素 key 的视图在任意层级都会新建，包括嵌在两个分支都保留的、没有共享元素 key 的视图里，因此它自身的状态（滚动位置、正在输入的文本）不会保留。以上规则在有视图带着共享元素 key 显示、或有带共享元素 key 的视图在 `when` 切换时离开的情况下成立；两者都没有时，新的带共享元素 key 的视图没有可以移动的起点，按没有共享元素 key 的视图匹配。`dynamic` 的多次运行会就地修改所有同类视图，无论是否带共享元素 key，因此它的视图不会在两次运行之间作为共享元素移动。
 
-- `"clip"`（默认）：内容保持布局，裁剪在移动中的边框内，不论视图的 `overflow` 是什么。移动结束后恢复视图自己的 `overflow`。
-- `"scale"`：内容随边框缩放，宽度铺满、垂直居中，缩略图会作为一张完整的画面放大成大图。视图自己的背景、边框和圆角不缩放，跟着边框一起移动。
+普通的 `sharedElement` 也会过渡圆角：从它来自的那个视图的圆角，过渡到自己的圆角。
+
+`sharedResize` 决定移动中视图的内容怎样跟随边框，可用于 `sharedElement`、`sharedBounds` 视图，以及 `animation="shared"` 的 `NavPage` 里的视图：
+
+- `"layout"`（默认）：内容在两端各布局一次，其中每个视图都随边框、按同一条曲线，从它在一端的位置移动到在另一端的位置。铺满视图的照片在每一步都按自己的 `objectFit` 铺满，角落里的标签始终待在角落。文字保持它在目标一端的尺寸，移动中不会重新换行，从另一端布局给它的位置滑过去，按 `textAlign` 对齐的那条边定位。其中的 `ScrollView` 作为一个整体移动，它滚动的内容保持原有布局。某一端放不下的内容（比最小尺寸还小）按视图的 `overflow` 显示。
+- `"clip"`：内容保持目标一端的布局，裁剪在移动中的边框内，不论视图的 `overflow` 是什么。移动结束后恢复视图自己的 `overflow`。
+- `"scale"`：内容保持那个布局，随边框缩放，宽度铺满、垂直居中，缩略图会作为一张完整的画面放大成大图。视图自己的背景、边框和圆角不缩放，跟着边框一起移动。
 
 ```tsx tabs
 <View sharedElement={`photo-${id}`} sharedResize="scale" style={{ borderRadius: 12 }}>
@@ -982,7 +997,30 @@ view()
     .shared_resize(SharedResize::Scale)
 ```
 
-放大中的文字是按较小的布局绘制的，所以 `"scale"` 更适合图片和短标签；两端文字排版不同时用 `"clip"`。对 `sharedBounds`，两端各自按自己的 `sharedResize`。
+对 `sharedBounds`，两端各自按自己的 `sharedResize`：用 `"layout"` 时，旧内容一边淡出一边移动到它按新尺寸的布局，新内容一边淡入一边从它按旧尺寸的布局移动过来。`sharedBounds` 视图里的 `sharedElement`（卡片里的照片，卡片展开成详情）单独移动，从它的配对视图在卡片起点时所在的位置出发：照片整体飞过去，周围的文字交叉淡化。
+
+```tsx tabs
+<View sharedBounds={`card-${id}`} style={{ borderRadius: 18, overflow: "hidden" }}>
+  <Image sharedElement={`photo-${id}`} source={photo} style={{ flex: 1, objectFit: "cover" }} />
+  <Text>{title}</Text>
+</View>
+```
+
+```rust tabs
+use nsh_core::ResizeMode;
+
+view()
+    .shared_bounds(Some(format!("card-{id}").into()))
+    .rounded(px(18.0))
+    .overflow_hidden()
+    .child(
+        view()
+            .shared_element(Some(format!("photo-{id}").into()))
+            .flex_1()
+            .child(image(photo).size_full().object_fit(ResizeMode::Cover)),
+    )
+    .child(text(title))
+```
 
 键在自己的作用域内唯一。同一个条目同时显示在两处时（例如同一张照片既在“最近”一行，又在“收藏”一行），给每组设一个 `sharedScope`（`.shared_scope(..)`）：只有键和作用域都相同的视图才会配对。视图的作用域是它自身或外层视图上最近的那个 `sharedScope`；最近的优先，作用域之间不会拼接。没有作用域的视图按上面的规则配对。设置或修改作用域不会让任何视图移动。
 
@@ -1040,7 +1078,7 @@ opacity.timing_with(1.0, Timing::new(600.0, Easing::Linear).frame_rate(30.0));
 glow.keyframes([Keyframe::new(0.4), Keyframe::new(1.0), Keyframe::new(0.4)], KeyframeTiming::new(1600.0).infinite().frame_rate(24.0));
 ```
 
-屏幕以其上所有内容所需的最高帧率运行：没有 `frameRate` 的动画、过渡、滚动、手势或 `requestAnimationFrame` 循环运行时，屏幕回到最高帧率；组合动画以其步骤中最高的帧率运行。动画的时间与帧率无关：它在全帧率下结束的时刻结束。macOS 和 iOS 会按这些声明降低屏幕帧率，Android 会跳过中间动画帧使视图仅按请求的帧率重绘；其他平台以屏幕的帧率运行所有动画。
+屏幕以其上所有内容所需的最高帧率运行：没有 `frameRate` 的动画、过渡、滚动、手势或 `requestAnimationFrame` 循环运行时，屏幕回到最高帧率；组合动画以其步骤中最高的帧率运行。动画的时间与帧率无关：它在全帧率下结束的时刻结束。macOS 和 iOS 会按这些声明降低屏幕帧率。Android 和 Windows 会跳过中间动画帧，使视图仅按请求的帧率重绘。其他平台以屏幕的帧率运行所有动画。
 
 ## 减少动态效果
 

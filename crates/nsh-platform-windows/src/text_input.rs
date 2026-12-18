@@ -804,6 +804,14 @@ impl InputState {
         };
         let layout = self.make_layout(&text, align, multiline)?;
         crate::text::apply_placeholder_typography(&layout, &style, text.len() as u32);
+        let family = style.font_family.map(|f| f.name());
+        crate::text::apply_variation_selectors_for_family(
+            &layout,
+            &text,
+            family.as_deref(),
+            style.font_weight,
+            style.italic,
+        );
         if !multiline {
             let width = self.size.get().0.max(1.0);
             // SAFETY: COM calls on the new layout.
@@ -1148,7 +1156,10 @@ impl InputState {
         let text: Vec<u16> = self.text().encode_utf16().collect();
         let runs = {
             let config = self.config.borrow();
-            let locale = config.locale.map(|l| l.as_str().to_owned()).unwrap_or_default();
+            let locale = config
+                .locale
+                .map(|l| l.as_str().to_owned())
+                .unwrap_or_default();
             crate::text::fallback_faces(
                 &text,
                 resolved,
@@ -2241,6 +2252,18 @@ pub(crate) fn composing_focused_in(surface: &Surface, window: NodeId) -> bool {
     focused_in(surface, window)
         .and_then(|view| input_of(&view))
         .is_some_and(|input| input.is_composing())
+}
+
+/// Flushes pending RichEdit notifications (`NOTES_LATER`) on the focused field
+/// in `window` so deferred text, selection, or composition updates are emitted
+/// before a subsequent `KeyCommand`.
+pub(crate) fn flush_focused_in(surface: &Surface, window: NodeId) {
+    if let Some(view) = focused_in(surface, window)
+        && let Some(input) = input_of(&view)
+        && input.with_editor(Editor::has_notes).unwrap_or(false)
+    {
+        process(surface, &view, &input);
+    }
 }
 
 /// Whether the focused field currently has an active IME composition.
@@ -3785,6 +3808,16 @@ fn copy_is_elsewhere(surface: &Surface, input: &InputState) -> bool {
     let (start, end) = input.selection();
     start == end
         && (crate::text::has_selection(surface) || crate::selectable_view::has_selection(surface))
+}
+
+/// Whether Copy and Select All take the text selected around the field
+/// with the keyboard focus in `window` rather than the bindings of their
+/// keys: the field has none of its own selected, as an Editor's keyboard
+/// sink never has (nsh#6663).
+pub(crate) fn copies_around(surface: &Surface, window: NodeId) -> bool {
+    focused_in(surface, window)
+        .and_then(|view| input_of(&view))
+        .is_some_and(|input| copy_is_elsewhere(surface, &input))
 }
 
 /// A key for the focused field; true when handled.
@@ -5670,13 +5703,28 @@ mod tests {
         char_input(&surface, "a诊断");
         let latin = format_at(0);
         let typed = format_at(1);
+        assert_ne!(typed, latin, "typed Chinese leaves the Latin run's font");
+        // A paste of the same character, as `paste_content` makes it: the
+        // insertion, then the edit processed (which gives characters the
+        // field's font lacks their fallback face). The same character: each
+        // one falls back on its own, as Text draws it, so another Han
+        // character may get another face (on an en-US system, 诊 falls back
+        // to Microsoft JhengHei UI and 信 to Yu Gothic UI).
         input.send(EM_SETSEL, 3, 3);
-        replace_selection(&input, "信");
+        replace_selection(&input, "诊");
+        process(&surface, &view, &input);
         let pasted = format_at(3);
         eprintln!("#5631 latin={latin:?} typed={typed:?} pasted={pasted:?}");
-        assert_eq!(input.text(), "a诊断信");
-        assert_eq!(typed, pasted, "typed Chinese has the pasted text's font");
-        assert_ne!(typed, latin, "typed Chinese leaves the Latin run's font");
+        assert_eq!(input.text(), "a诊断诊");
+        assert_eq!(
+            typed.1, pasted.1,
+            "typed Chinese has the pasted text's face"
+        );
+        assert_eq!(
+            format_at(1),
+            pasted,
+            "typed and pasted Chinese end in one format"
+        );
     }
 
     /// A selection JS sets with a value the field drops as stale (the user
@@ -6973,6 +7021,100 @@ mod tests {
                 EventKind::KeyCommand,
                 EventPayload::Value(PayloadValue::Number(2.0)),
             )]
+        );
+        stopped(&surface);
+    }
+
+    /// RichEdit notifications raised outside a window message (such as a TSF
+    /// commit) wait on `NOTES_LATER`. Dispatching a keymap shortcut before
+    /// that timer fires must flush the pending text and composition events
+    /// ahead of `KeyCommand`.
+    #[test]
+    fn keymap_flushes_pending_richedit_notes_before_key_command() {
+        use nsh_core::{
+            EventKind, EventPayload, PayloadValue, ROOT_ID,
+            keymap::{KeyBinding, Keymap, Keystroke, When},
+            platform::Os,
+        };
+
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        let view = NshView::new(41, nsh_core::ViewKind::Input);
+        view.state_mut()
+            .events
+            .set(EventKind::CompositionChange, true);
+        view.insert_before(&surface.root, None);
+        create(&surface, &view);
+        config(&surface, &view, &InputConfig::default());
+        focus(&view);
+        let input = input_of(&view).unwrap();
+
+        let ctrl_b = Keystroke::parse("ctrl+b", Os::Windows).unwrap();
+        crate::keymap::set(
+            &surface,
+            Arc::new(Keymap::new(vec![KeyBinding::new(
+                7,
+                ctrl_b,
+                When::Always,
+                false,
+            )])),
+        );
+
+        // Start a composition and settle it.
+        input.with_editor(Editor::start_composition);
+        replace_selection(&input, "da");
+        process(&surface, &view, &input);
+        surface.take_events();
+
+        // Simulate a TSF commit arriving outside a window message: RichEdit
+        // updates text and marks `composition_end` in `Host.notes`, waiting
+        // for `NOTES_LATER` without `process()` having run yet.
+        input.send(EM_SETSEL, 0, 2);
+        replace_selection(&input, "大");
+        input.with_editor(Editor::end_composition);
+        assert!(input.with_editor(Editor::has_notes).unwrap_or(false));
+
+        let ctrl_b_event = crate::input::KeyEvent {
+            vk: b'B' as u16,
+            down: true,
+            repeat: false,
+            modifiers: crate::input::Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+            scan: 0,
+            extended: false,
+            sys: false,
+            translated: false,
+            time: None,
+        };
+        assert!(crate::keymap::key(&surface, &ctrl_b_event));
+        assert!(!input.with_editor(Editor::has_notes).unwrap_or(false));
+
+        let events = surface.take_events();
+        let change_idx = events
+            .iter()
+            .position(|(id, kind, payload)| {
+                *id == 41
+                    && *kind == EventKind::ChangeText
+                    && matches!(payload, EventPayload::Text { text, .. } if text == "大")
+            })
+            .expect("pending ChangeText must be flushed before KeyCommand");
+        let comp_end_idx = events
+            .iter()
+            .position(|(id, kind, _)| *id == 41 && *kind == EventKind::CompositionChange)
+            .expect("pending CompositionChange end must be flushed before KeyCommand");
+        let cmd_idx = events
+            .iter()
+            .position(|(id, kind, payload)| {
+                *id == ROOT_ID
+                    && *kind == EventKind::KeyCommand
+                    && *payload == EventPayload::Value(PayloadValue::Number(7.0))
+            })
+            .expect("KeyCommand must fire after flushing pending notes");
+        assert!(
+            change_idx < cmd_idx && comp_end_idx < cmd_idx,
+            "expected ChangeText ({change_idx}) and Composition ({comp_end_idx}) before KeyCommand ({cmd_idx}): {events:?}"
         );
         stopped(&surface);
     }

@@ -449,12 +449,10 @@ const KEYFRAMES = `
    the first one shows at once. */
 @starting-style { .nsh-bar.nsh-faded > div { opacity: 0; } }
 .nsh-dark .nsh-bar > div { background: rgba(255,255,255,.55); }
-/* Underlines unbroken, as the native backends draw them (skipping
-   descenders left a link's "gp" without one), and clear of the text: a
-   browser's auto position touches the baseline. A run's own
-   textUnderlineOffset (its style class) replaces the offset. */
-.nsh-run { position: absolute; white-space: pre; text-decoration-skip-ink: none;
-  text-underline-offset: 0.2em; }
+/* Underlines take the browser's own position and skip the descenders
+   they cross (text-decoration-skip-ink: auto), as the native backends draw
+   them. A run's own textUnderlineOffset (its style class) sets the offset. */
+.nsh-run { position: absolute; white-space: pre; }
 .nsh-run.nsh-rtl { direction: rtl; unicode-bidi: bidi-override; }
 .nsh-run-bg { position: absolute; pointer-events: none; }
 .nsh-border { position: absolute; inset: 0; pointer-events: none; }
@@ -1797,6 +1795,9 @@ class Player {
     this.measureUses = 0;
     this.metricsCache = new Map();
     this.layoutAnimation = null;
+    // The batches applied (`apply`): a view styled twice in one starts
+    // its transition from the first style (`op_s`).
+    this.batchCount = 0;
     // Views created and removed while a layout animation is configured.
     this.appearing = [];
     this.disappearing = [];
@@ -3184,8 +3185,15 @@ class Player {
    */
   keepDeadline() {
     if (this.trapped || !this.wasm?.nsh_deadline) return;
+    // Through `call` like every other entry: run inside another call into
+    // the engine (a microtask or timer reached from a batch being applied),
+    // the engine still holds its state, so the query waits until it returns.
+    this.call((wasm) => this.keepDeadlineAt(wasm));
+  }
+
+  keepDeadlineAt(wasm) {
     const now = performance.now();
-    const at = this.wasm.nsh_deadline(now);
+    const at = wasm.nsh_deadline(now);
     if (at < 0) return;
     // One timer at a time: the one waiting for an earlier deadline
     // schedules the next when it fires.
@@ -3487,6 +3495,7 @@ class Player {
   // Mounting ------------------------------------------------------------
 
   apply(batch) {
+    this.batchCount += 1;
     this.measureBatchBaselines(batch);
     // The inputs whose value from JS the batch dropped as stale: a
     // selection JS set with it in the batch is stale too (its offsets are
@@ -4228,7 +4237,17 @@ class Player {
   op_s([, id, css, border, tint, transform, ...corners]) {
     const el = this.view(id);
     if (!el) return;
-    swapClass(el, "_class", this.styleClass(css));
+    const name = this.styleClass(css);
+    // Styled twice in one batch, the second time with a transition (a
+    // shared element's corners, a `sharedBounds` view fading in): the
+    // first style is where the transition starts, so the browser takes it
+    // in before the second replaces it, as it would one batch apart.
+    if (el._styledIn === this.batchCount && name !== el._class && el.isConnected) {
+      const t = CLASSES.rules.get(name)?.style.transitionProperty;
+      if (t && t !== "none") void getComputedStyle(el).opacity;
+    }
+    el._styledIn = this.batchCount;
+    swapClass(el, "_class", name);
     if (el._screen) this.screenFill(el);
     const nextTransform = transform || "";
     if (nextTransform !== (el._transform || "")) {
@@ -5544,9 +5563,21 @@ class Player {
   // uniforms, animated slots, pictures) or, reading the time or running a
   // transition, on every animation frame while it is in sight.
 
-  op_sh([, id, layer]) {
+  op_sh(item) {
+    const [, id, layer] = item;
     const el = this.view(id);
     if (!el) return;
+    // Changed constant words only. The live buffer also holds the latest
+    // animated values, and the view keeps its clock and pictures.
+    if (typeof layer === "number") {
+      const s = el._shader;
+      if (!s) return;
+      for (let i = 2; i < item.length; i += 2) s.words[item[i]] = item[i + 1];
+      // A new layer also retries a refused frame and restores its effect.
+      if (s.failed) return this.op_sh(["sh", id, { ...s.layer, words: s.words }]);
+      this.shaderDirty(el);
+      return;
+    }
     if (!layer) {
       this.dropShader(el);
       return;

@@ -432,10 +432,12 @@ fn install(mtm: MainThreadMarker) {
     let screens = RcBlock::new(|_: NonNull<NSNotification>| screens_changed());
     // Another app came in front (or this one hid): the keys held are no
     // longer held, and their releases may never come. No release is made
-    // up for them.
+    // up for them. Retained pointer ownership and hover also end so later
+    // commits do not repick stale coordinates while another app is in front.
     let resigned = RcBlock::new(|_: NonNull<NSNotification>| {
         for surface in surfaces() {
             crate::keyboard::deactivated(&surface);
+            crate::input::app_deactivated(&surface);
         }
     });
     // SAFETY: as above.
@@ -808,7 +810,7 @@ fn follow_background(surface: &Surface) {
         surface.background.set(None);
         return;
     };
-    if surface.main_window.transparent() {
+    if surface.main_window.shows_through() {
         return;
     }
     crate::surface::quiet(|| layer.setBackgroundColor(Some(&crate::text::cg_color(color))));

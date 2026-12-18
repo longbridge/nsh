@@ -8,6 +8,41 @@ API", "Use precise domain words" and "Callback and event wording" in `gpui-kit/w
 (cited below as *guides*). The table at the end lists the renames decided so far; until they land, the code still has
 the old names.
 
+## The shape comes first
+
+A good name does not save a shape with too many concepts. Before naming anything new, and in every review of a pull
+request that adds public API (TSX or Rust), check these in order (decided by the user, 2026-12-17). The same list
+applies in GPUI Kit.
+
+1. **Can it not be added?** When existing API does it at small cost, show the code instead. When a default can change
+   and nobody reasonably wants the old behavior, change the behavior instead of adding a switch. When something must
+   be added, extend what exists: a field on an existing event, then a new event, a new prop, a new type, a new
+   component, in that order.
+2. **Fewest concepts.** One need introduces at most one new name. A new type, a new prop and several values for one
+   need is over-design: go back to the need. A one-bit behavior never gets a mode enum (`xxxMode`, `xxxBehavior`,
+   `xxxStrategy`); an enum is for three or more values that will grow. "A string union, not a boolean" (*Shapes
+   that can grow*) only keeps a mode from becoming a negated boolean; it never makes a mode the right shape.
+3. **The sibling's vocabulary.** Use the words the component already has: a tree that reports `onAction` has no
+   "activation", and NSH says *press*, not click or tap. Look up how sibling components in NSH (TSX and Rust) and
+   GPUI Kit answer the same question and answer it the same way; consistency beats a local optimum.
+4. **One sentence.** The first sentence of its documentation says completely what it does. Needing "except" or "but
+   when" means the shape is wrong. Calling it takes a line or two whose effect a reader can guess without the docs.
+5. **References.** Name two or three mature projects' equivalents (AppKit / SwiftUI, React component libraries, GPUI
+   Kit, VS Code, ...) and why this shape follows or differs from them; with none, say why. `RichEditor` follows
+   ProseMirror and `Editor` Monaco (`rich-editor.md`, `editor.md`).
+
+The pull request's `## Public API` section answers these for each new item: its new names, the words it reuses, its
+one-sentence description, the sibling components it matches and its references. An issue may accept a use case; the
+shape is still judged here, and "it matches the shape proposed in the issue", passing tests or a green CI do not pass
+it. A shape problem is a blocking finding.
+
+Example: single-press opening in `Tree` was first proposed as `activationMode: TreeActivationMode`
+(`"doublePress" | "singlePress"`): a type, a prop and two values for one bit, a new word, and exceptions for folders,
+keys and double presses. It became `onItemPress({ id, clicks })`, one event that says the same as `DataTable`'s
+`onRowPress({ row, clicks })`: every press on an enabled row, with its click count; the app opens on a single press
+(`clicks < 2`) and keeps `onAction` for the double press. References: AppKit's `NSOutlineView` `action` /
+`doubleAction`, Ant Design's `Tree` `onClick`.
+
 ## Features as well as names
 
 GPUI Kit's components are long proven in its apps, so a component of `nsh-base` takes its features from there too,
@@ -276,7 +311,8 @@ release (item 3 of the API review); where code differs from one, the rule wins a
   `DockArea.addPanel(panel, placement?, size?)`, `DataTable.scrollToRow` / `scrollToColumn(…, animated?)`,
   `Editor.revealPosition(position, center)`, a range's start and end such as `DataTable.dump(start?, end?)`;
   decided per method by the user, 2026-10-28, so they are not "fixed" on reading this rule).
-- A mode is a string union, which gains values; never a boolean that later needs a third state.
+- A mode is a string union, which gains values; never a boolean that later needs a third state. This decides how a
+  mode is spelled once one is needed, not whether to add one (*The shape comes first*).
 - A value has one type: `version: string`, never `string | number`.
 - What a function returns is an object, never a tuple (beside `split`'s, Solid's) or a bare value that may need a second field
   (`AlertDialog.show` resolves `{ action }`, an animation `{ finished }`). A yes / no question returns a boolean
@@ -798,6 +834,7 @@ and `Input`'s React Native names follow the rules as well.
 | (no right-to-left layout in GPUI: Right always expands) | in a right-to-left layout Left and Right trade places: Left expands a collapsed folder, then moves to its first enabled child; Right collapses an expanded folder, else moves to the parent; Up / Down, Home / End keep theirs | WAI-ARIA APG tree view (in right-to-left languages Left and Right trade meanings); `keys.rs` (`directed`) | An addition, as `Tabs`': the rows run from the right there, so the keys follow what the user sees. The direction is the surface's, read as it changes |
 | A press on a row (left button down) selects it and toggles a folder; disabled rows take none | the same, on a press (`onPress`: a tap, a click, a screen reader's activation) | `tree.rs:441-445`, `:470-484` | |
 | (none: `Confirm` only toggles a folder, and the app's row listens to clicks itself) | (new) `onAction({ id })`: Return on a selected leaf (Return still toggles a folder), or a double press (a double click, a double tap: `PressEvent.clicks` 2) on any enabled item, after the press's own events; disabled items and a disabled tree never report it | `tree.rs:378-439`, `:441-445`; WAI-ARIA APG tree view (Enter "performs the default action" of an end node); `DataTable`'s `onRowPress` `clicks` | The selection follows the arrows, so an app opening files in `onSelectedChange` opens one per key press; `gpui-base`'s rows are the app's elements, which hear their own clicks, NSH's rows are the tree's, so the tree reports the default action. Folders keep `gpui-base`'s Return (toggle); a triple press acts once |
+| (none: the app's row hears its own clicks) | (new) `onItemPress({ id, clicks })` (`TreeItemPress`): each press of an enabled row, after the selection and expansion it makes and before a double press's `onAction`; `clicks` is `PressEvent`'s (0 for a screen reader's activation); the keys never report it | `DataTable`'s `onRowPress` `clicks`; AppKit `NSOutlineView` `action` / `doubleAction`; Ant Design `Tree` `onClick` | A sidebar that opens a file on a single press (`#6459`) needs every press, the selected row's too, which `onSelectedChange` does not report. As `DataTable`, the tree reports the press and its clicks and the app decides, instead of a mode prop for when `onAction` fires |
 | `TreeState::focus`, `reveal_item(id, strategy)`, `scroll_to_item(ix, strategy)` | the ref's `focus()` and `revealItem(id)` (`TreeApi`): the items above it expanded (reported), its row scrolled to the nearer edge once it shows | `tree.rs:267-289` | No `ScrollStrategy`: the row comes to the nearer edge only when it is not wholly in view, as `Select` reveals its highlight; no index-based scroll, as ids are the tree's identity |
 | `set_items` (resets the selection) | a new `items` keeps `selected` and `expanded` (the app's ids) | `tree.rs:221-226` | The state is the app's ids, which outlive the items; one that no item has any more selects or expands nothing |
 | `Role::Tree` on the element, `Role::TreeItem` with `aria_label`, `aria_selected`, `aria_expanded` (folders) on each row | the same, with `accessibilityLevel` (depth + 1) and `disabled`; `accessibilityLabel` names the tree; the selected row takes the screen reader's focus as keys move it | `tree.rs:460-469`, `:545-549`; WAI-ARIA `aria-level` | The level is ARIA's tree item property, which NSH carries (`accessibilityLevel`) |
@@ -819,7 +856,7 @@ and `Input`'s React Native names follow the rules as well.
 | `Plot::id` (opts in to hover) + `Plot::interactive` (default true) | `interactive` (default true) | `plot/mod.rs:140`, `:149` | Every element has its identity; `interactive={false}` is a sparkline's: no hover tracking or parts |
 | `tooltip_state(cursor)` → `TooltipState { index, cross_line, dots }` | `onHoverChange({ index })`; the parts `crossLineClass` / `crossLineStyle`, `dotClass` / `dotStyle` (one per mark) | `plot/mod.rs:179`, `hover.rs:19` | The styled layer's tooltip overlay in gpui-base draws them; NSH has no styled layer, so they are parts the app styles, positioned natively |
 | `TooltipState::dots`, one per series, each painted in its series' color (`gpui-component`'s `Dot::fill(color(i))`, as `Line::dot_fill` / `dot_stroke` paint a line's own dots) | a mark's `hoverDot` part: `hoverDotClass` / `hoverDotStyle` on `Line` and `Area`, each replacing the plot's `dotClass` / `dotStyle` (the default of the marks that set none) for that mark's dot; `hidden` shows none | `hover.rs:25`; `shape/line.rs:103-114`; `gpui-component` `chart/area_chart.rs:575-581`, `plot/tooltip.rs:191` `Dot` | Each series' dot differs (its color), so the mark styles it, where its stroke is set. Not `Line`'s `dotClass`: those are the dots on every point (`dot`), sized for a line at rest, and an `Area` has none; the hover's dot is a part of its own (`hoverDot`), the plot's `dot` part its default. The class and the style replace the plot's separately (a mark's color over the plot's size and ring); a class list is not merged, as Tailwind gives two `bg-*` of one list no order |
-| `Plot::tooltip` | `tooltipContent` (a slot) | `plot/mod.rs:215` | Every view has a `tooltip` prop (the platform's tooltip text), so the slot takes the next name |
+| `Plot::tooltip` | `tooltipContent` (a slot) | `plot/mod.rs:215` | Every view has a `tooltip` prop (its hint, an element), so the slot takes the next name |
 | `Plot::tooltip(state, cursor, bounds)` placing the box (`gpui-component`'s `Tooltip::new(cursor, within)`: beside the cursor, flipped toward the middle near each edge; `Tooltip::gap`) | `tooltipPlacement: "top" \| "pointer"` (`TooltipPlacement`, default `"top"`: at the top, centered on the cross line) and `tooltipOffset` (points, default 0); `"top"` kept between the plot's left and right edges (its offset from the top the app's, a tag under the plot too), `"pointer"` inside the plot | `plot/mod.rs:205-224`; `gpui-component` `plot/tooltip.rs:290-294`, `:585-605`; `positioner.rs:145` `Positioner::offset` | `placement` and `offset` are the positioner's words (`Popover`, `Tooltip`); the values are where the tooltip goes, not a side (`Placement`'s `"top"` is the plot's top edge here, `"pointer"` the cursor's place). Placed natively: the layout puts it on its side of a point, the animator moves the point with the cross line's glide and clamps it from the plot's and the tooltip's sizes, so no JS runs as the pointer moves |
 | `PlotMotion { pointer, enter, exit, appear }` (`with_pointer`, ...), installed in the theme (`PlotTheme::with_motion`) | `motion: { pointer?: Spring, enter?: Timing, exit?: Timing, appear?: Timing, update?: Timing }` on `Plot`, the timings of `nsh/animated` | `plot/mod.rs:45-105`, `theme.rs:95-117` | The same four, none by default (gpui-base's zero durations); reduced motion completes them at once. A prop rather than a theme value: `nsh-base`'s theme holds design tokens and no motion, `ToastStack` takes its motion as a prop the same way, and a chart and a sparkline on one page can differ (a theme default can come later, the prop overriding it). Not `createMotion`: that plays presets and keyframes on one view's opacity and transform; a plot moves its clip and its hover's parts, so it takes timings |
 | (none: `gpui-base` redraws a new shape at once) | `motion.update?: Timing`: a pie's and an arc's radii and angles move to the app's new ones | d3's update transitions, between `enter` and `exit` | Switching a donut and a pie, resizing a ring, or a gauge's new value should not jump; replaying `appear` for it draws the chart again from nothing. The plot's size changing moves nothing, only the app's radii and angles |
@@ -1015,7 +1052,7 @@ and `Input`'s React Native names follow the rules as well.
 | An empty range as a line boundary (`GutterDecoration` keeps empty ranges) | `placement: "lines" \| "before"` (default `lines`: an empty range covers its line) | `input/editor/decorations.rs` | Not followed: on one decoration an empty range already means its line (`lineClass`, breakpoints); the boundary is asked for, never inferred from the range |
 | `GutterDecoration::with_color`, `with_folded_color` | the mark's `class` / `style`; on a folded row the same look | `input/editor/decorations.rs` | No look of NSH's own; a folded look can come later as optional `foldedClass` / `foldedStyle` |
 | `OverviewRulerDecoration`, `OverviewRulerLane { Left, Center, Right, Full }` | `EditorDecoration.overviewRuler: EditorOverviewRulerMark { lane?, class?, style? }`, `EditorOverviewRulerLane` (`"left"`, `"center"`, `"right"`, `"full"`, default `center`) | `input/editor/decorations.rs`; Monaco `OverviewRulerLane` | As the gutter's. The lanes are shares of the ruler's width |
-| `HighlightStyle` (color, background, weight, style, underline, strikethrough; no font) | `EditorDecoration.fontFamily` (string), `fontSize` (points) | Monaco `IModelDecorationOptions.fontFamily` / `fontSize` | Monaco's names, as GPUI Kit has none; fields rather than classes, as the editor's own `fontFamily` / `fontSize` are props: the editor measures the text in them. A row grows with its largest size in proportion to `lineHeight` instead of taking Monaco's separate `lineHeight` option |
+| `HighlightStyle` (color, background, weight, style, underline, strikethrough; no font) | `EditorDecoration.fontFamily` (string), `fontSize` (points), `fontWeight` (`"normal" \| "bold" \| number \| \`${number}\`` / `FontWeight`) | Monaco `IModelDecorationOptions.fontFamily` / `fontSize` | Monaco's names, as GPUI Kit has none; fields rather than classes, as the editor's own `fontFamily` / `fontSize` are props: the editor measures the text in them (`fontWeight` is added alongside them because bold weights widen proportional glyphs and would otherwise drift carets, selections and clicks). A row grows with its largest size in proportion to `lineHeight` instead of taking Monaco's separate `lineHeight` option |
 | `EditorState::gutter_decorations_width` | `gutterDecorationsWidth` (points, default 3) | `input/editor/mod.rs` | The strip's width lays out the line numbers, so it is a prop |
 | The overview ruler's width (the theme's scroll bar width) | the `overviewRuler` part's width (14 points by default) | `input/base/element.rs` | NSH has no scroll bar theme: the part's classes set it, and the lanes follow |
 | `StatusColors::created` / `modified` / `deleted` (`gpui-component`) | (none) | `component/src/highlighter/registry.rs` | A styled library's colors; the app's `bg-*` |
@@ -1080,13 +1117,16 @@ does not have to repeat the path to the group.
 
 `sharedResize` (`View::shared_resize`, `SharedResize`) follows the `shared` prefix of `sharedElement`,
 `sharedBounds` and `sharedTransition`, so the options of a shared move sit together; "resize" is the word of
-Compose's `SharedTransitionScope.ResizeMode`, the closest counterpart. `"scale"` is its
-`ScaleToBounds(ContentScale.FillWidth, Center)`, Compose's default scale. `"clip"` (the default) has no Compose
-value: Compose's other mode, `RemeasureToBounds`, lays the content out again on every frame of the move, which
-NSH does not do (layout is not per frame); its content keeps its own layout and the moving frame clips it. Compose's
-other `ContentScale` and `Alignment` choices, and a remeasuring mode, are left out until an app needs them; the enum
-is non-exhaustive so they can come as new values. SwiftUI's `matchedGeometryEffect` has no such option (it always resizes the view's
-frame and lets its layout follow), and the web's View Transitions scale snapshots, which is `"scale"`.
+Compose's `SharedTransitionScope.ResizeMode`, the closest counterpart. `"layout"` (the default) lays the content out
+at both ends and moves each view in it from one layout to the other. NSH's own vocabulary names it: it is a layout
+animation of the content (`LayoutAnimation`, `animateLayout`), and Framer Motion calls the same effect `layout`.
+Compose's `RemeasureToBounds` is the nearest mode but lays the content out again on every frame, which NSH does not
+do (layout is not per frame), so its name would promise text reflowing mid-move; SwiftUI's
+`matchedGeometryEffect` has no option and always does what `"layout"` does (it resizes the view's frame and lets its
+layout follow), which is why it is the default. `"scale"` is Compose's `ScaleToBounds(ContentScale.FillWidth,
+Center)`, Compose's default scale, and the web's View Transitions, which scale snapshots. `"clip"` has no Compose
+value: the content keeps the layout of its end and the moving frame clips it. Compose's other `ContentScale` and
+`Alignment` choices are left out until an app needs them; the enum is non-exhaustive so they can come as new values.
 
 ## Test drag timing
 

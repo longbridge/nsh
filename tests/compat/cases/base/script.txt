@@ -532,6 +532,11 @@ event text:"Detail page" onTransitionStart closing=true
 expect Heard: start true
 event text:"Detail page" onGestureCancel closing=true
 expect Heard: cancel true
+# Change the animation and pop together. The engine test checks the
+# leaving page's config, which the headless script can no longer query.
+tap text:Fade back
+expect List page
+absent Detail page
 covers [events] onTransitionStart
 covers [events] onTransitionEnd
 covers [events] onGestureCancel
@@ -5300,6 +5305,7 @@ expect Schema: doc,paragraph,text 0 doc
 expect Parse: 2 heading
 expect References: [Guide](/guide)
 expect Code span: [ a ]
+expect Heading hashes: Issue ###
 expect Serialize: a|b
 expect Check: 1
 expect Plugin: watch true
@@ -5982,6 +5988,24 @@ absent No files
 expect Pinned files
 covers [props] Tree.header
 covers [props] Tree.empty
+
+# base-tree-item-press
+# `onItemPress` reports each tap of an enabled row with its clicks, a tap on
+# the selected row too, and a folder's after it expands.
+tap id:case-base-tree-item-press
+expect Selected: none
+expect Presses: none
+tap label:lib.rs
+expect Selected: src/lib.rs
+expect Presses: src/lib.rs:1
+wait 600
+tap label:lib.rs
+expect Presses: src/lib.rs:1,src/lib.rs:1
+wait 600
+tap label:lazy
+expect Expanded: src,lazy
+expect Presses: src/lib.rs:1,src/lib.rs:1,lazy:1
+covers [events] Tree.onItemPress
 
 # base-host-accessibility
 # A component's host takes a view's accessibility props, as a view does.

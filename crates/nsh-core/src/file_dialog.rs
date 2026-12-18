@@ -73,11 +73,19 @@ impl FileFilter {
     }
 
     /// Whether `path`'s extension is one of the filter's, for platforms
-    /// whose dialogs cannot filter (GPUI's).
+    /// whose dialogs cannot filter (GPUI's). An extension may hold dots
+    /// (`"tar.gz"`), so it is matched against the end of the file name,
+    /// after at least one character of the name.
     pub fn matches(&self, path: &Path) -> bool {
-        path.extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| self.extensions.iter().any(|x| x.eq_ignore_ascii_case(e)))
+        let Some(name) = path.file_name().map(|n| n.as_encoded_bytes()) else {
+            return false;
+        };
+        self.extensions.iter().any(|x| {
+            let x = x.as_bytes();
+            name.len() > x.len() + 1
+                && name[name.len() - x.len() - 1] == b'.'
+                && name[name.len() - x.len()..].eq_ignore_ascii_case(x)
+        })
     }
 }
 
@@ -375,6 +383,20 @@ mod tests {
         assert!(passes(&dialog.filters, Path::new("/a/b.log")));
         assert!(!passes(&dialog.filters, Path::new("/a/b")));
         assert!(passes(&[], Path::new("/a/b")));
+    }
+
+    #[test]
+    fn extensions_with_dots_match_the_end_of_the_name() {
+        let filter = FileFilter::new("Archive", ["*.tar.gz", "zip"]);
+        assert_eq!(filter.extensions, ["tar.gz", "zip"]);
+        assert!(filter.matches(Path::new("/a/backup.tar.gz")));
+        assert!(filter.matches(Path::new("/a/BACKUP.TAR.GZ")));
+        assert!(filter.matches(Path::new("/a/x.zip")));
+        assert!(!filter.matches(Path::new("/a/backup.gz")));
+        assert!(!filter.matches(Path::new("/a/footar.gz")));
+        // A name that is only the extension has no stem.
+        assert!(!filter.matches(Path::new("/a/.zip")));
+        assert!(!filter.matches(Path::new("/a/zip")));
     }
 
     #[test]

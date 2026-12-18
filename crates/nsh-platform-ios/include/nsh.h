@@ -188,6 +188,11 @@ char *_Nullable nsh_trust_update_revocations(const NshTrust *trust, const char *
 
 void nsh_trust_destroy(NshTrust *_Nullable trust);
 
+/// What this build offers signed packages, the profile
+/// `nsh_trust_open_package` checks them against, as JSON (runtime version,
+/// linked nshm, runtime parts). Free it with `nsh_string_free`.
+char *nsh_host_profile(void);
+
 /// A verified package, ready to run.
 typedef struct NshPackage NshPackage;
 

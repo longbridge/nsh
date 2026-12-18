@@ -1853,6 +1853,7 @@ impl Mounter {
                     if let Native::Video(video) = &s.native {
                         video.layout();
                     }
+                    let image = matches!(s.native, Native::Image(_));
                     let view = view.retain();
                     if s.decor.sized() || followed.is_some() {
                         if moves {
@@ -1873,6 +1874,11 @@ impl Mounter {
                         };
                         s.decor
                             .scale_content(&view, scale(from), scale(view.bounds().size));
+                    }
+                    // Laid out larger than it was decoded for: decoded again
+                    // at the new size when the batch ends.
+                    if image {
+                        self.queue_sharper_image(id);
                     }
                 }
                 // A non-center `transformOrigin` depends on the view's bounds size.
@@ -4138,25 +4144,27 @@ impl Mounter {
         self.start_image_loads();
     }
 
-    /// Sharpen inline images from their existing encoded bytes. Don't refetch
-    /// a remote URI on pinch, or replace a larger image when zooming back out.
+    /// Queues a shown image for a sharper decode when it is now displayed
+    /// larger than it was decoded for: its view laid out larger (a Markdown
+    /// image whose box grows once its natural size is known, after a first
+    /// decode at the size of its border alone), or an inline image zoomed in
+    /// from its existing encoded bytes. A pinch never refetches a remote
+    /// URI, and nothing replaces a larger image when the view shrinks.
     fn queue_sharper_image(&mut self, id: NodeId) -> bool {
         let Some(s) = self.slot(id) else { return false };
         if !s.image_shown || !s.image_can_sharpen || s.image_key.is_some() || s.image_pixels == 0 {
             return false;
         }
-        let Some(zoom) = s
+        let Native::Image(view) = &s.native else {
+            return false;
+        };
+        let zoom = s
             .image
             .as_ref()
             .and_then(|source| source.data.as_ref())
-            .and_then(|_| crate::zoom::image_zoom(s.native.view()))
-        else {
-            return false;
-        };
-        if zoom <= 1.0 {
-            return false;
-        }
-        let bounds = s.native.view().bounds().size;
+            .and_then(|_| crate::zoom::image_zoom(view))
+            .unwrap_or(1.0);
+        let bounds = view.bounds().size;
         let wanted =
             crate::image::display_pixels(bounds.width.max(bounds.height), self.image_scale, zoom);
         if wanted <= s.image_pixels || self.pending_images.contains(&id) {

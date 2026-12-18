@@ -161,7 +161,7 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   classes: the core restyles the view while the platform reports it pressed, hovered or focused, while the focus is on
   it or a view inside it (the content of an overlay is inside the view the overlay is in; `docs/dev/styles.md`), and
   while its accessibility state is selected, checked, mixed,
-  expanded (a `Popover`'s or `Menu`'s trigger while its popup is open), pressed (a toggle button that is on) or busy; a Rust component's touch responder stays pressed from its grant until its
+  expanded (a `Popover`'s or `Menu`'s trigger while its popup is open), pressed (a toggle button that is on) or busy; a Rust or JS touch responder stays pressed from its grant until its
   touches end, wherever they go (CSS's `:active` until the button is released: a resize handle dragged off its band
   keeps its `group-active:` look; `Core::hold_pressed`); later
   states win, `disabled` over all (`docs/dev/styles.md`). Press feedback is the app's: the platforms add no fade or
@@ -771,7 +771,7 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   Linux: the `paste-clipboard` signal (stopped for `"report"`); web: the field's `paste` event (`preventDefault` for
   `"report"`; `clipboardData.files`' bytes handed to `nsh_paste` with a JSON header, each file in WebAssembly memory
   of its own that the engine takes over). `nsh test`'s `app.paste(selector, { text, html, files, uris })` pastes as
-  the user does (files are paths whose bytes are read): headless, and on macOS and iOS through a pasteboard of the test's own (`TestStep::Paste`), the machine's
+  the user does (files are filesystem paths or `file:` URLs whose bytes are read): headless, and on macOS and iOS through a pasteboard of the test's own (`TestStep::Paste`), the machine's
   clipboard untouched. `onPaste` is kind 64: `EventMask` has two words.
 - **Edit menu** (internal, for components that draw their own selection: `RichEditor` on touch screens):
   `ElementRef::open_edit_menu(bounds, actions)` on a focused input (`Command::OpenEditMenu`, `bounds` in the root

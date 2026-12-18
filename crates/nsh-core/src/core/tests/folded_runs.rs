@@ -1,4 +1,3 @@
-
 use super::*;
 
 fn last_text(c: &mut Core<FakeEngine>) -> Option<String> {

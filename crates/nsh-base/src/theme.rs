@@ -30,7 +30,7 @@
 use std::sync::{Arc, LazyLock};
 
 use nsh_core::{
-    Color, JsonValue,
+    Color, FamilyName, JsonValue,
     color::Hsla,
     element::{AdaptiveColor, FONT_MONO, FONT_SANS, SharedString, Tokens},
     geometry::{Points, px},
@@ -57,7 +57,7 @@ impl std::fmt::Display for ThemeError {
 
 impl std::error::Error for ThemeError {}
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     /// The theme of the tokens last read: `theme()` makes one only when
     /// the tokens change.
     static CURRENT: std::cell::RefCell<Option<Arc<Theme>>> = const { std::cell::RefCell::new(None) };
@@ -113,14 +113,14 @@ macro_rules! theme {
             ///
             /// Token `radius`.
             pub radius: Points,
-            /// The app's font family, which text is drawn with unless it
-            /// sets its own (`None`: the system's): Tailwind's `--font-sans`,
-            /// which a theme may set.
+            /// The app's font family or CSS fallback list, which text is drawn
+            /// with unless it sets its own (`None`: the system's): Tailwind's
+            /// `--font-sans`, which a theme may set.
             ///
             /// Token `font-sans`.
             pub font_sans: Option<SharedString>,
-            /// The monospaced font family (`None`: the system's): Tailwind's
-            /// `--font-mono`.
+            /// The monospaced font family or CSS fallback list (`None`: the
+            /// system's): Tailwind's `--font-mono`.
             ///
             /// Token `font-mono`.
             pub font_mono: Option<SharedString>,
@@ -982,21 +982,17 @@ fn is_font_family_name(name: &str) -> bool {
     name.starts_with("font-") && !name.starts_with("font-weight-")
 }
 
-/// The family of a CSS `font-family` list that the platform draws with:
-/// its first, unquoted (`None`: a generic family, the system's font).
+/// The CSS `font-family` stack that the platform draws with (`None` when the
+/// list is empty or names only generic sans/serif system families, leaving
+/// the font to the system).
 fn font_family(value: &str) -> Option<&str> {
-    let first = value.split(',').next()?.trim().trim_matches(['"', '\'']);
-    let generic = matches!(
-        first,
-        "" | "sans-serif"
-            | "serif"
-            | "system-ui"
-            | "ui-sans-serif"
-            | "ui-serif"
-            | "-apple-system"
-            | "BlinkMacSystemFont"
-    );
-    (!generic).then_some(first)
+    let mut has_specific = false;
+    nsh_core::for_each_font_family(value, |family| {
+        if !matches!(family, FamilyName::System | FamilyName::Serif) {
+            has_specific = true;
+        }
+    });
+    has_specific.then_some(value.trim())
 }
 
 /// The tokens theme file `json` sets, and only those: an embedding app's
@@ -1516,8 +1512,11 @@ mod tests {
         assert_eq!(hex(theme.sidebar_ring.light), 0x7c3aed);
         assert_eq!(theme.radius, px(8.0));
         assert_eq!(theme.number("radius-card"), Some(14.0));
-        assert_eq!(theme.font_sans.as_deref(), Some("Inter"));
-        assert_eq!(theme.font_mono.as_deref(), Some("JetBrains Mono"));
+        assert_eq!(theme.font_sans.as_deref(), Some("Inter, sans-serif"));
+        assert_eq!(
+            theme.font_mono.as_deref(),
+            Some("'JetBrains Mono', monospace")
+        );
         // Of no kind a token has.
         assert_eq!(theme.tokens().get("shadow-sm"), None);
         // Keys left out keep the default.
@@ -1995,7 +1994,118 @@ mod tests {
         assert_eq!(theme.number("font-weight-strong"), Some(600.0));
         assert_eq!(theme.number("label-font-weight"), Some(500.0));
         assert_eq!(theme.font("font-weight-medium"), None);
-        assert_eq!(theme.font("font-sans").as_deref(), Some("Inter"));
+        assert_eq!(
+            theme.font("font-sans").as_deref(),
+            Some("Inter, sans-serif")
+        );
+    }
+
+    #[test]
+    fn font_tokens_preserve_fallback_stacks_and_ignore_generic_only() {
+        let (theme, ignored) = Theme::from_json_lenient(
+            r##"{ "cssVars": { "theme": {
+                "font-sans": "Segoe UI, Microsoft YaHei UI, sans-serif",
+                "font-mono": "'JetBrains Mono', Menlo, monospace",
+                "font-cjk": "Inter, PingFang SC, sans-serif",
+                "font-quoted-comma": "'ACME, Inc', serif",
+                "font-escaped": "\"A\\\"B\", sans-serif",
+                "font-system-cjk": "system-ui, 'Noto Sans SC', sans-serif",
+                "font-quoted-generic": "'serif'",
+                "font-trimmed": "  Inter  ",
+                "font-mono-generic": "monospace",
+                "font-ui-mono": "ui-monospace, monospace",
+                "font-rounded": "ui-rounded",
+                "font-empty": "",
+                "font-commas": " , ",
+                "font-generic-sans": "sans-serif",
+                "font-generic-system": "system-ui",
+                "font-generic-ui-sans": "ui-sans-serif",
+                "font-generic-apple": "-apple-system",
+                "font-generic-blink": "BlinkMacSystemFont",
+                "font-generic-serif": "serif",
+                "font-generic-ui-serif": "ui-serif",
+                "font-generic-stack": "ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif",
+                "font-generic-serif-stack": "ui-serif, serif"
+            } } }"##,
+        )
+        .unwrap();
+        assert!(ignored.is_empty(), "{ignored:?}");
+
+        assert_eq!(
+            theme.font_sans.as_deref(),
+            Some("Segoe UI, Microsoft YaHei UI, sans-serif")
+        );
+        assert_eq!(
+            theme.font_mono.as_deref(),
+            Some("'JetBrains Mono', Menlo, monospace")
+        );
+        for (token, expected) in [
+            ("font-cjk", "Inter, PingFang SC, sans-serif"),
+            ("font-quoted-comma", "'ACME, Inc', serif"),
+            ("font-escaped", "\"A\\\"B\", sans-serif"),
+            ("font-system-cjk", "system-ui, 'Noto Sans SC', sans-serif"),
+            ("font-quoted-generic", "'serif'"),
+            ("font-trimmed", "Inter"),
+            ("font-mono-generic", "monospace"),
+            ("font-ui-mono", "ui-monospace, monospace"),
+            ("font-rounded", "ui-rounded"),
+        ] {
+            assert_eq!(theme.font(token).as_deref(), Some(expected), "{token}");
+        }
+
+        for token in [
+            "font-empty",
+            "font-commas",
+            "font-generic-sans",
+            "font-generic-system",
+            "font-generic-ui-sans",
+            "font-generic-apple",
+            "font-generic-blink",
+            "font-generic-serif",
+            "font-generic-ui-serif",
+            "font-generic-stack",
+            "font-generic-serif-stack",
+        ] {
+            assert_eq!(theme.font(token), None, "{token}");
+        }
+
+        // Quoted comma and escaped quotes parse intact when backends read the preserved stack.
+        let quoted = theme.font("font-quoted-comma").unwrap();
+        let parsed: Vec<_> = nsh_core::font_families(&quoted).collect();
+        assert_eq!(parsed, [FamilyName::Named("ACME, Inc"), FamilyName::Serif]);
+        let mut escaped = Vec::new();
+        nsh_core::for_each_font_family(theme.font("font-escaped").as_deref().unwrap(), |f| {
+            escaped.push(format!("{f:?}"));
+        });
+        assert_eq!(escaped, [r#"Named("A\"B")"#, "System"]);
+
+        // Generic-only `font-sans` leaves `Theme::font_sans` as `None` (system UI font).
+        let generic = Theme::from_json(
+            r#"{ "cssVars": { "theme": {
+                "font-sans": "system-ui, -apple-system, sans-serif",
+                "font-mono": "monospace"
+            } } }"#,
+        )
+        .unwrap();
+        assert_eq!(generic.font_sans, None);
+        assert_eq!(generic.font_mono.as_deref(), Some("monospace"));
+
+        // Host overrides preserve fallback stacks too.
+        let overrides = theme_overrides(
+            r#"{ "cssVars": { "theme": {
+                "font-sans": "Inter, 'Noto Sans SC', sans-serif",
+                "font-mono": "'Fira Code', monospace"
+            } } }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            overrides.font("font-sans").map(|f| &**f),
+            Some("Inter, 'Noto Sans SC', sans-serif")
+        );
+        assert_eq!(
+            overrides.font("font-mono").map(|f| &**f),
+            Some("'Fira Code', monospace")
+        );
     }
 
     #[test]

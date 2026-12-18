@@ -71,11 +71,13 @@
 //!   touches too. Each move gives the gesture's offset along the axis since
 //!   the press, and the group resizes the panel before the handle to its
 //!   size at the press plus that offset
-//!   (`ResizableState::resize_panel_at_handle`: growing takes from the
+//!   (`ResizableState::sizes_at_handle`: growing takes from the
 //!   panels after the handle, nearest first, as far as their minimums let
 //!   it, passing over fixed ones; shrinking below its minimum takes from
-//!   the panels before it; the total never exceeds the group), on a state
-//!   made from the panels' sizes as the drag starts; the panels it resizes
+//!   the panels before it; the total never exceeds the group), evaluated
+//!   from a snapshot of the panels' sizes as the drag starts so repeated
+//!   moves never compound and reversing direction restores prior sizes;
+//!   the panels it resizes
 //!   want their new sizes from then on (the one panel without a size, when
 //!   there is one, keeps none: it takes the rest, which is what the drag
 //!   gives it). Nothing reaches JS

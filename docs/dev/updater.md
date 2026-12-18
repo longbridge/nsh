@@ -26,6 +26,9 @@ in `crates/nsh-core/src/runtime/updater.rs`, the toolchain's side in `crates/nsh
    exited (`nsh_core::restart`). Or `installOnQuit` unpacks and checks it now (`Installation::stage`) and leaves the
    swap (`Staged::finish`) for when the app quits: the desktop runners call `nsh_core::restart::run_at_exit` once
    their run has ended, before a restart, and the user's next start opens the new version.
+   Both install paths use `downloaded_app`. No installable update still gives `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`.
+   A selected update without a downloaded archive gives `ERR_NSH_UPDATE_NOT_DOWNLOADED`. A new check can
+   select a different archive for the same version, clearing the previous download.
 
 HTTP is the platform's `Network`, as `fetch`'s, through `UpdaterHost`, which the engine gives `System`: no second HTTP
 or TLS stack, and it works on iOS and Android, where `ureq` is not linked. These requests are not subject to the app's
@@ -72,10 +75,14 @@ update" means the dev server's reload on save (`nsh run`) and is not used for it
    back), and so does a package whose requirements the engine's own UI sets do not meet, which runs no code (the
    launcher checked it against the profile of the same sets, so only an embedder running other sets gets there, and
    the engine's updater does not download it again); `TRIAL_PERIOD` (10 s) after the first frame, or the engine stopping before (the user quit), it is healthy:
-   its build is accepted in the trust store (`updates/trust`) and it becomes `current.nshpkg`. A process crash tells
-   nothing, so the file stays and the next launch goes back.
-7. `restartToPackage` restarts as `Application.restart()` on the desktop; iOS and Android reject with
-   `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` and the package runs at the next cold start.
+   its build is accepted in the trust store (`updates/trust`) and it becomes `current.nshpkg`. Past the period the
+   engine thread, on its own clock, hands the platform a main-thread task (`MountSink::run_on_main_thread`) whose
+   answer (`Message::TrialHealthy`) tells the trial on the engine thread, so both threads must still run work. A
+   process crash tells nothing, nor does an engine or a main thread that hangs (the task never runs), so the file
+   stays and the next launch goes back.
+7. With the updater enabled, `restartToPackage` rejects with `ERR_NSH_UPDATE_NOT_DOWNLOADED` if there is no
+   `next.nshpkg`. With a package ready, it restarts as `Application.restart()` on the desktop. iOS and Android
+   reject with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` and the package runs at the next cold start.
 
 A package runs as the installed app: the shipped app's id (a package of another id is refused), URL schemes,
 trusted paths and update configuration (`Bundle::updater_config`: `nsh/updater` reads the shipped

@@ -285,28 +285,30 @@ fn a_press_is_cancelled_after_other_nodes_were_freed() {
 fn release_states_after_holds_pressed_across_touch_end_hover_and_cancellation() {
     use std::time::Duration;
 
-    use crate::tailwind::{ClassEnvironment, state};
+    use crate::{
+        core::touch::Side,
+        tailwind::{ClassEnvironment, state},
+    };
     let mut c = core();
     view_with_classes(&mut c, 2, "bg-white hover:opacity-90 active:bg-zinc-200");
     c.commit().unwrap();
 
-    // 1. Same-turn tap on a component touch responder: `TouchPhase::Start` sets
-    //    `hold_pressed(Some(2))` and `TouchPhase::End` clears `hold_pressed(None)`
+    // 1. A same-turn tap grants and releases a component responder
     //    right before `release_states_after` schedules the 64 ms impulse.
     c.set_states(2, state::PRESSED);
-    c.hold_pressed(Some(2));
-    c.hold_pressed(None);
+    c.hold_pressed(Side::Rust, Some(2));
+    c.hold_pressed(Side::Rust, None);
     c.release_states_after(2, 0, Duration::from_millis(64));
 
     let due = c.next_state_timer().expect("impulse deadline scheduled");
     let style = view_style_of(&c.commit().unwrap(), 2).unwrap();
     assert_eq!(style.background_color, Color(0xe4e4_e7ff));
 
-    // Concurrent hover update (`Surface::revisit`) and a late `hold_pressed(None)`
+    // Concurrent hover update (`Surface::revisit`) and a late responder release
     // keep the `PRESSED` impulse alive while updating `HOVERED`.
     c.set_states(2, state::HOVERED);
-    c.hold_pressed(Some(2));
-    c.hold_pressed(None);
+    c.hold_pressed(Side::Rust, Some(2));
+    c.hold_pressed(Side::Rust, None);
     assert_eq!(c.next_state_timer(), Some(due));
     let style = view_style_of(&c.commit().unwrap(), 2).unwrap();
     assert_eq!(style.opacity, 0.9);

@@ -1367,7 +1367,7 @@ pub(super) fn toml_paths(text: &str) -> Vec<String> {
 pub(super) const EXTERNAL_HASH_CAP: u64 = 512 << 20;
 
 /// Feeds the files of a generated directory to `hash`, in order.
-pub(super) fn hash_dir(hash: &mut sha2::Sha256, dir: &Path) -> std::io::Result<()> {
+pub(crate) fn hash_dir(hash: &mut sha2::Sha256, dir: &Path) -> std::io::Result<()> {
     let mut budget = u64::MAX;
     hash_dir_limited(hash, dir, &mut budget)
 }

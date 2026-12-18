@@ -146,6 +146,8 @@ pub struct Host {
     scheduler: Rc<Scheduler>,
     /// Set by the heap's allocator when it refuses an allocation.
     exhausted: Arc<AtomicBool>,
+    /// Bytes the JS heap holds, kept by its allocator.
+    heap_bytes: Arc<std::sync::atomic::AtomicUsize>,
     shared: Rc<Shared>,
     on_error: Option<ErrorHandler>,
     on_rejection: Option<ErrorHandler>,
@@ -197,7 +199,7 @@ impl Host {
         let limits = options.limits;
         // The allocator enforces the heap limit (`set_memory_limit` does
         // nothing with one) and tells when it was reached.
-        let (allocator, exhausted) = sandbox::HeapAllocator::new(limits.memory_bytes);
+        let (allocator, exhausted, heap_bytes) = sandbox::HeapAllocator::new(limits.memory_bytes);
         let scheduler = Scheduler::new();
         let rt = AsyncRuntime::new_with_alloc(allocator)?;
         scheduler.ready(rt.set_loader(crate::modules::Resolver, crate::modules::Loader));
@@ -245,6 +247,7 @@ impl Host {
             rt: RefCell::new(Some(rt)),
             scheduler,
             exhausted,
+            heap_bytes,
             shared,
             on_error: None,
             on_rejection: None,
@@ -1454,6 +1457,12 @@ impl Host {
             let m = self.scheduler.ready(rt.memory_usage());
             (m.malloc_size.max(0) as u64, m.obj_count.max(0) as u64)
         })
+    }
+
+    /// Bytes the JS heap holds now, without walking it (cheap enough for
+    /// every frame).
+    pub fn heap_bytes(&self) -> u64 {
+        self.heap_bytes.load(Ordering::Relaxed) as u64
     }
 
     /// The collections QuickJS ran by itself since the last call, and the
@@ -4184,6 +4193,108 @@ const report = (v) => text(String(v));
                 "RangeError",
             ]
         );
+    }
+
+    /// A local `Date` built from fields across a daylight saving change
+    /// resolves at the offset in force at that local time (ECMA-262
+    /// `UTC(t)`): a repeated time takes the earlier instant, a skipped one
+    /// the offset before the change (#5483). The zone is the process's `TZ`,
+    /// so each zone runs in a child test process.
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    #[test]
+    fn local_dates_resolve_across_daylight_saving_changes() {
+        let cases: &[(&str, &[&str])] = &[
+            ("Australia/Sydney", &["2026-04-04T13:00:00.000Z 0:0"]),
+            (
+                "Australia/Lord_Howe",
+                &[
+                    "2026-04-04T13:00:00.000Z 0:0",
+                    "2026-10-03T13:30:00.000Z 0:0",
+                ],
+            ),
+            (
+                "America/Santiago",
+                &[
+                    "2026-04-05T02:30:00.000Z 23:30",
+                    "2026-04-05T04:00:00.000Z 0:0",
+                    "2026-09-06T04:00:00.000Z 1:0",
+                ],
+            ),
+            (
+                "Europe/London",
+                &[
+                    "2026-03-29T01:30:00.000Z 2:30",
+                    "2026-10-25T00:30:00.000Z 1:30",
+                ],
+            ),
+        ];
+        let mut ran = 0;
+        for (zone, expected) in cases {
+            // Without the zone's tzdata `TZ` falls back to UTC.
+            if !std::path::Path::new("/usr/share/zoneinfo")
+                .join(zone)
+                .exists()
+            {
+                eprintln!("{zone}: no tzdata on this machine, skipped");
+                continue;
+            }
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "host::tests::local_dates_across_daylight_saving_changes_child",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env("TZ", zone)
+                .env("NSH_DST_DATE_CHILD", zone)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{zone}: {stdout}\n{stderr}");
+            let line = stdout
+                .lines()
+                .find_map(|line| line.split_once("dst-dates: ").map(|(_, rest)| rest))
+                .unwrap_or_else(|| panic!("{zone}: no result\n{stdout}\n{stderr}"));
+            assert_eq!(line, expected.join(" | "), "{zone}");
+            ran += 1;
+        }
+        assert!(ran > 0, "no zone had tzdata in /usr/share/zoneinfo");
+    }
+
+    /// The child of `local_dates_resolve_across_daylight_saving_changes`,
+    /// run with `TZ` set to the zone under test.
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    #[test]
+    #[ignore = "run by local_dates_resolve_across_daylight_saving_changes"]
+    fn local_dates_across_daylight_saving_changes_child() {
+        let Ok(zone) = std::env::var("NSH_DST_DATE_CHILD") else {
+            return;
+        };
+        let fields = match zone.as_str() {
+            // Both back to standard time at 03:00 on April 5; Lord Howe
+            // (half an hour) also moves forward at 02:00 on October 4.
+            "Australia/Sydney" => "[2026, 3, 5]",
+            "Australia/Lord_Howe" => "[2026, 3, 5], [2026, 9, 4]",
+            // Changes at midnight: 23:00-24:00 on April 4 repeats, and
+            // 00:00-01:00 on September 6 is skipped.
+            "America/Santiago" => "[2026, 3, 4, 23, 30], [2026, 3, 5], [2026, 8, 6]",
+            // 01:30 is skipped on March 29 and repeated on October 25.
+            "Europe/London" => "[2026, 2, 29, 1, 30], [2026, 9, 25, 1, 30]",
+            other => panic!("unknown zone {other}"),
+        };
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            report([{fields}].map((f) => {{
+              const d = new Date(...f);
+              return `${{d.toISOString()}} ${{d.getHours()}}:${{d.getMinutes()}}`;
+            }}).join(" | "));
+            "#
+        ))
+        .unwrap();
+        let reported = reported(&host);
+        println!("dst-dates: {}", reported.join(""));
     }
 
     #[test]
