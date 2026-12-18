@@ -954,7 +954,9 @@ public final class HeroFlightRegression extends Instrumentation {
 
     /**
      * A hero inside another, each with its own source: the inner one flies on its own, and the outer one's
-     * recording, which holds the inner one's view, does not show it again.
+     * recording, which holds the inner one's view, does not show it again. The core lists the inner one after the
+     * outer one, and the stack draws the flights in link order: while they overlap, the inner one shows over the
+     * outer one.
      */
     private void nestedHeroes() throws Exception {
         routes(LIST, PAGE);
@@ -963,9 +965,19 @@ public final class HeroFlightRegression extends Instrumentation {
         try {
             onMain(() -> {
                 host.stack.backStarted();
-                host.stack.backProgressed(0.5f);
+                host.stack.backProgressed(0.05f);
             });
             await(() -> host.stack.flight() != null && host.stack.flight().flying() > 0);
+            Bitmap start = shot("nested-heroes-overlap");
+            onMain(() -> {
+                HeroFlight f = host.stack.flight();
+                RectF outer = f.bounds(0), inner = f.bounds(1);
+                require(outer.contains(inner), "the inner hero still flies inside the outer one (" + inner + " in "
+                        + outer + ")");
+                int shown = pixel(start, origin(), inner.centerX(), inner.centerY());
+                require(isPurple(shown), "the inner hero shows over the outer one (" + hex(shown) + ")");
+                host.stack.backProgressed(0.5f);
+            });
             onMain(() -> {
                 require(host.stack.flight().flying() == 2, "both fly (" + host.stack.flight().flying() + ")");
                 for (int id : new int[] {HERO_G, HERO_H, SOURCE_G, SOURCE_H}) {
