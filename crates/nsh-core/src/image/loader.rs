@@ -378,7 +378,10 @@ pub fn resolve(uri: &str, base: Option<&AssetBase>) -> Option<Location> {
                 let sep = if base.ends_with('/') { "" } else { "/" };
                 Some(Location::Url(format!("{base}{sep}{path}")))
             }
-            dirs => dirs.file(path).map(Location::File),
+            // A file has no query or fragment: those a URL may carry (`?v=…`
+            // telling versions apart) name the same file, as they do over
+            // HTTP.
+            dirs => dirs.file(file_path(path)).map(Location::File),
         };
     }
     if uri.starts_with("http://") || uri.starts_with("https://") {
@@ -392,6 +395,12 @@ pub fn resolve(uri: &str, base: Option<&AssetBase>) -> Option<Location> {
     }
     let path = std::path::Path::new(uri);
     path.is_absolute().then(|| Location::File(path.into()))
+}
+
+/// The path of an `asset:/` URI's file: the URI's path up to its query or
+/// fragment.
+fn file_path(path: &str) -> &str {
+    path.split(['?', '#']).next().unwrap_or(path)
 }
 
 pub use super::density;
