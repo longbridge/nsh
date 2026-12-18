@@ -126,12 +126,18 @@ impl Headless {
             .as_ref()
             .and_then(|w| w.focused())
             .unwrap_or(ROOT_ID);
-        let mut focus = KeyFocus::default();
-        focus.editing = self
+        let input = self
             .screen
             .focused()
-            .is_some_and(|view| self.screen.in_focus_scope(view));
-        self.send_typed(window, text, nsh_core::keymap::Modifiers::default(), focus);
+            .filter(|&view| self.screen.in_focus_scope(view));
+        let composing = input
+            .and_then(|id| self.screen.input(id))
+            .is_some_and(|i| i.composition.is_some());
+        if !composing {
+            let mut focus = KeyFocus::default();
+            focus.editing = input.is_some();
+            self.send_typed(window, text, nsh_core::keymap::Modifiers::default(), focus);
+        }
         self.done()
     }
 
@@ -204,6 +210,9 @@ impl Headless {
             .focused()
             .filter(|&view| self.screen.in_focus_scope(view));
         let editing = input.is_some();
+        let composing = input
+            .and_then(|id| self.screen.input(id))
+            .is_some_and(|i| i.composition.is_some());
         // The control with the keyboard focus, which Return and Space press
         // (a stop that takes no presses, a `focusable` chart, hears its keys
         // through the keymap only). Only one in the newest modal over its
@@ -229,6 +238,9 @@ impl Headless {
         // through leaves it to the view and the defaults below.
         // A focus the newest modal covers (a popup gave it back to its
         // trigger under a dialog) has no keys of its own, as on macOS.
+        // While an input method is composing in the focused input, every key
+        // belongs to the input method, as on macOS and Windows: bindings do
+        // not fire until the composition ends.
         let mut focus = KeyFocus::default();
         focus.editing = editing;
         focus.control = control.is_some();
@@ -237,9 +249,13 @@ impl Headless {
             .focused()
             .or(self.screen.key_focus())
             .is_some_and(|view| !self.screen.in_focus_scope(view));
-        let found = match self.screen.keymap() {
-            Some(keymap) => keymap.find_with(window, stroke, focus, repeat),
-            None => KeyMatch::None,
+        let found = if composing {
+            KeyMatch::None
+        } else {
+            match self.screen.keymap() {
+                Some(keymap) => keymap.find_with(window, stroke, focus, repeat),
+                None => KeyMatch::None,
+            }
         };
         if let Some(id) = found.fired() {
             self.engine.control().dispatch_event(
@@ -251,7 +267,8 @@ impl Headless {
         // A key no binding took types its character on the US layout
         // (Shift's too) for a binding of typed characters, as the platforms
         // give the layout's.
-        if found == KeyMatch::None
+        if !composing
+            && found == KeyMatch::None
             && let nsh_core::keymap::Key::Char(c) = stroke.key
         {
             let typed = if stroke.modifiers.shift {
