@@ -1997,6 +1997,18 @@ macro_rules! define_text_view {
                     }
                 }
 
+                /// The Edit menu's Select All: in an editor's keyboard sink
+                /// (an Editor's, a RichEditor's), which holds none of the
+                /// user's text, the text selected around it, as Cmd+A
+                /// (nsh#6663); else the input's own text.
+                #[unsafe(method(selectAll:))]
+                fn select_all(&self, sender: Option<&AnyObject>) {
+                    if !selects_all_around(self, $surface(self)) {
+                        // SAFETY: NSTextView's own method.
+                        let _: () = unsafe { msg_send![super(self), selectAll: sender] };
+                    }
+                }
+
                 #[unsafe(method(draggingEntered:))]
                 fn dragging_entered(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
                     $surface(self)
@@ -2589,12 +2601,31 @@ fn copy_falls_through(text_view: &NSTextView, surface: Option<&Surface>) -> bool
     text_view.selectedRange().length == 0 && surface.is_some_and(crate::text::can_copy)
 }
 
+/// Whether Copy and Select All take the text selected around the input
+/// with the keyboard focus under `root` (a window's root) rather than the
+/// bindings of their keys: its editor has none of its own selected
+/// ([`copy_falls_through`]), as an Editor's keyboard sink never has
+/// (nsh#6663).
+pub(crate) fn selects_around(surface: &Surface, root: &NshView) -> bool {
+    edited_in(root).is_some_and(|text_view| copy_falls_through(&text_view, Some(surface)))
+}
+
 /// A copy in `text_view` (an input's editor): copies the text selected
 /// around it, if [`copy_falls_through`]. False if the editor copies its
 /// own.
 fn copies_selection_around(text_view: &NSTextView, surface: Option<Rc<Surface>>) -> bool {
     let surface = surface.as_deref();
     copy_falls_through(text_view, surface) && surface.is_some_and(crate::text::copy)
+}
+
+/// A Select All in `text_view`, an editor's keyboard sink ([`is_idle_sink`]):
+/// selects all of the text selected around it, if [`copy_falls_through`].
+/// False if the sink selects its own.
+fn selects_all_around(text_view: &NSTextView, surface: Option<Rc<Surface>>) -> bool {
+    let surface = surface.as_deref();
+    is_idle_sink(text_view)
+        && copy_falls_through(text_view, surface)
+        && surface.is_some_and(crate::text::select_all)
 }
 
 /// A test's paste (`nsh test --target macos`): `content` on a pasteboard of
@@ -5166,6 +5197,8 @@ pub(crate) fn resized(view: &NshView) {
 /// and the pad is hosted above them ([`lifted`]). Walks only the branches
 /// that hold inputs.
 pub(crate) fn sync(surface: &Rc<Surface>) {
+    #[cfg(test)]
+    surface.input_syncs.set(surface.input_syncs.get() + 1);
     let forgotten = FORGOTTEN.with(|q| std::mem::take(&mut *q.borrow_mut()));
     if !forgotten.is_empty() {
         let mut again = Vec::new();

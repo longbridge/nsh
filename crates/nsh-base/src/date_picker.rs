@@ -814,6 +814,7 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
                 anchor.focus_back(popup);
             }
         }),
+        position: None,
     };
     let frame = DropdownFrame {
         presentation: props.presentation,

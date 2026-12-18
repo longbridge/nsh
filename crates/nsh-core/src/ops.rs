@@ -4013,6 +4013,10 @@ pub enum Prop {
     /// they are.
     #[prop(js = "renderScale", default = 1.0, min = 0, max = 1, on = FILL)]
     ShaderRenderScale(f32),
+    /// `frameRate` (`<Shader>`): caps how often a time-driven shader
+    /// redraws, in frames per second. By default it follows the display.
+    #[prop(js = "frameRate", on = FILL)]
+    ShaderFrameRate(f32),
     /// `value` (shader transitions): a string, number or boolean; when it
     /// changes, the transition runs (not for the first one).
     #[prop(js = "value", on = TRANSITION, shared)]

@@ -7520,6 +7520,159 @@ mod tests {
         .expect("isolated text selection teardown thread panicked");
     }
 
+    fn key_down(vk: u16, ctrl: bool, shift: bool) -> crate::input::KeyEvent {
+        crate::input::KeyEvent {
+            vk,
+            down: true,
+            repeat: false,
+            modifiers: crate::input::Modifiers {
+                ctrl,
+                shift,
+                ..Default::default()
+            },
+            scan: 0,
+            extended: false,
+            sys: false,
+            translated: false,
+            time: None,
+        }
+    }
+
+    fn editor_with_selectable_text() -> (std::rc::Rc<crate::surface::Surface>, NshView, u32) {
+        use nsh_core::ViewKind;
+
+        let surface = crate::surface::Surface::new(Default::default());
+        surface.record_events();
+        let engine = engine();
+        let text_a = NshView::new(70, ViewKind::Text);
+        text_a.state_mut().frame = crate::geom::rect(10.0, 100.0, 300.0, 40.0);
+        let mut content = text(&[("Hello selectable world", plain(15.0))]);
+        content.selectable = Some(true);
+        let content = Arc::new(content);
+        let (size, layout) = layout_of(&engine, &content, None);
+        set(
+            &text_a,
+            &content,
+            &layout,
+            Bounds::new(nsh_core::Point::default(), size),
+        );
+        text_a.insert_before(&surface.root, None);
+
+        let field = NshView::new(41, ViewKind::Input);
+        field.insert_before(&surface.root, None);
+        crate::text_input::create(&surface, &field);
+        crate::text_input::config(&surface, &field, &Default::default());
+        crate::text_input::focus(&field);
+        (surface, text_a, content.len_utf16())
+    }
+
+    #[test]
+    fn shifted_shortcuts_still_fire_with_text_selected_around_an_editor() {
+        std::thread::spawn(|| {
+            use nsh_core::{
+                EventKind,
+                keymap::{KeyBinding, Keymap, Keystroke, When},
+            };
+
+            let (surface, view, _) = editor_with_selectable_text();
+            select(surface.key(), &view, Some((0, 5)));
+            for (vk, key) in [(0x41, "ctrl+shift+a"), (0x43, "ctrl+shift+c")] {
+                let stroke = Keystroke::parse_with(key, false).unwrap();
+                let binding = KeyBinding::new(1, stroke, When::Always, false);
+                crate::keymap::set(&surface, Arc::new(Keymap::new(vec![binding])));
+                let event = key_down(vk, true, true);
+                assert!(crate::keymap::key(&surface, &event));
+                assert!(
+                    surface
+                        .take_events()
+                        .iter()
+                        .any(|(_, kind, _)| *kind == EventKind::KeyCommand),
+                    "{key}"
+                );
+                assert_eq!(view_selection(&view).unwrap().range.get(), Some((0, 5)));
+            }
+            crate::text_input::stopped(&surface);
+        })
+        .join()
+        .expect("shifted shortcut selection thread panicked");
+    }
+
+    /// A focused field with nothing selected of its own (an Editor's
+    /// keyboard sink) leaves Copy and Select All to the text selected
+    /// around it, even when its bindings of Ctrl+C and Ctrl+A would fire
+    /// (nsh#6663); a key its bindings edit by clears that selection first.
+    #[test]
+    fn copy_and_select_all_follow_the_selection_around_a_focused_editor() {
+        std::thread::spawn(|| {
+            use nsh_core::{
+                EventKind,
+                keymap::{KeyBinding, Keymap, Keystroke, When},
+                platform::Os,
+            };
+
+            let (surface, text_a, full_len) = editor_with_selectable_text();
+
+            // The editor's bindings: Ctrl+C, Ctrl+A and Shift+Left, all the
+            // focus'.
+            let binding = |id: u32, key: &str| {
+                KeyBinding::new(
+                    id,
+                    Keystroke::parse(key, Os::Windows).unwrap(),
+                    When::Always,
+                    true,
+                )
+                .focus_keys(true)
+            };
+            crate::keymap::set(
+                &surface,
+                Arc::new(Keymap::new(vec![
+                    binding(1, "ctrl+c"),
+                    binding(2, "ctrl+a"),
+                    binding(3, "shift+left"),
+                ])),
+            );
+            let commands = |surface: &crate::surface::Surface| {
+                surface
+                    .take_events()
+                    .into_iter()
+                    .filter(|(_, kind, _)| *kind == EventKind::KeyCommand)
+                    .count()
+            };
+            let range = || view_selection(&text_a).unwrap().range.get();
+
+            // Nothing selected around the field: its bindings take the keys.
+            assert!(crate::keymap::key(&surface, &key_down(0x43, true, false)));
+            assert_eq!(commands(&surface), 1);
+
+            // Text selected around it: Ctrl+C copies it, Ctrl+A selects all
+            // of it, Ctrl+Insert copies it; no binding fires.
+            select(surface.key(), &text_a, Some((0, 5)));
+            surface.take_events();
+            assert!(crate::keymap::key(&surface, &key_down(0x43, true, false)));
+            assert_eq!(crate::system::clipboard_text().as_deref(), Some("Hello"));
+            // Ctrl+Insert, which no binding takes, goes on to the selection.
+            assert!(!crate::keymap::key(&surface, &key_down(0x2D, true, false)));
+            assert!(crate::text_input::copies_around(
+                &surface,
+                surface.input_root().id()
+            ));
+            assert!(crate::keymap::key(&surface, &key_down(0x41, true, false)));
+            assert_eq!(range(), Some((0, full_len)));
+            assert_eq!(commands(&surface), 0);
+
+            // A key the editor edits by: the selection around it goes, and
+            // the binding fires.
+            assert!(crate::keymap::key(&surface, &key_down(0x25, false, true)));
+            assert_eq!(range(), None);
+            assert_eq!(commands(&surface), 1);
+            assert!(crate::keymap::key(&surface, &key_down(0x43, true, false)));
+            assert_eq!(commands(&surface), 1);
+            crate::text_input::stopped(&surface);
+        })
+        .join()
+        .expect("editor copy selection thread panicked");
+    }
+
     #[test]
     fn selection_keys_and_presses_stay_scoped_to_window_and_modal() {
         std::thread::spawn(|| {

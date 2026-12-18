@@ -1122,6 +1122,7 @@ impl<M: TextEngine> Core<M> {
             Prop::ShaderProgress(progress) => state.progress = progress,
             Prop::MaxSampleOffset(overflow) => state.overflow = overflow.max(Points::ZERO),
             Prop::ShaderRenderScale(scale) => state.render_scale = Some(scale),
+            Prop::ShaderFrameRate(hz) => state.frame_rate = hz,
             Prop::TransitionValue(value) => state.value = value,
             Prop::TransitionDuration(duration) => state.duration = duration,
             Prop::TransitionFallback(fallback) => state.fallback = fallback,
@@ -1164,11 +1165,13 @@ impl<M: TextEngine> Core<M> {
                 };
             }
             // Effects and transitions picture their children at full
-            // resolution: only a fill renders at a lower one.
-            let layer = match state.render_scale {
-                Some(scale) if state.role == R::Fill => layer.with_render_scale(scale),
-                _ => layer,
-            };
+            // resolution and follow their display clock.
+            if state.role == R::Fill {
+                layer = layer.with_frame_rate(state.frame_rate);
+                if let Some(scale) = state.render_scale {
+                    layer = layer.with_render_scale(scale);
+                }
+            }
             for warning in warnings {
                 log::warn!(target: "js", "the shader of node {id}: {warning}");
             }
@@ -1198,19 +1201,20 @@ impl<M: TextEngine> Core<M> {
         } else {
             self.pictured.remove(&id);
         }
-        match (&layer, &state.layer) {
+        let slots_changed = match (&layer, &state.layer) {
             (None, None) => return,
-            (Some(next), Some(old))
-                if next.source_revision == old.source_revision && next == old =>
-            {
-                return;
+            (Some(next), Some(old)) => {
+                if next.source_revision == old.source_revision && next == old {
+                    return;
+                }
+                // Replay settled values when a node moves to a different
+                // word, slot kind or program.
+                next.nodes != old.nodes
+                    || next.slots != old.slots
+                    || (!next.slots.is_empty() && next.shader != old.shader)
             }
-            _ => {}
-        }
-        let nodes_of = |l: &Option<Arc<crate::shader::ShaderLayer>>| {
-            l.as_ref().map_or(&[][..], |l| &l.nodes[..]).to_vec()
+            (Some(l), None) | (None, Some(l)) => !l.nodes.is_empty(),
         };
-        let slots_changed = nodes_of(&layer) != nodes_of(&state.layer);
         state.layer = layer;
         self.mark(
             key,
@@ -1341,6 +1345,7 @@ impl<M: TextEngine> Core<M> {
         | Prop::ShaderProgress(_)
         | Prop::MaxSampleOffset(_)
         | Prop::ShaderRenderScale(_)
+        | Prop::ShaderFrameRate(_)
         | Prop::TransitionValue(_)
         | Prop::TransitionDuration(_)
         | Prop::TransitionFallback(_) = prop
@@ -1443,6 +1448,7 @@ impl<M: TextEngine> Core<M> {
                     && scroll.horizontal != horizontal
                 {
                     scroll.horizontal = horizontal;
+                    self.columns.clear();
                     flags |= dirty::SCROLL;
                     let rtl = node.rtl;
                     if let Some(list) = node.list.as_mut() {

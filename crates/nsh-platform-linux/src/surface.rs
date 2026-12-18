@@ -351,6 +351,11 @@ pub(crate) struct Surface {
     /// test --target linux`), or a development session's (`nsh test --attach`).
     #[cfg(feature = "dev")]
     test_model: RefCell<Option<Arc<nsh_testing::agent::Model>>>,
+    /// How far the animation clock is from GLib's monotonic one: what the
+    /// test's holds of the app's clock left on it, in seconds
+    /// ([`Surface::clock`]).
+    #[cfg(feature = "dev")]
+    held_by: Cell<f64>,
     /// Whether a test drives the app (`nsh test --target linux`), not only an
     /// attached session's steps ([`Surface::testing`]).
     #[cfg(feature = "dev")]
@@ -480,6 +485,8 @@ impl Surface {
             on_hot_update_failed: RefCell::new(None),
             #[cfg(feature = "dev")]
             test_model: RefCell::default(),
+            #[cfg(feature = "dev")]
+            held_by: Cell::new(0.0),
             #[cfg(feature = "dev")]
             testing: Cell::new(false),
             shader_renderer: std::cell::OnceCell::new(),
@@ -1316,7 +1323,52 @@ impl Surface {
     /// GLib's monotonic time. Never before the last frame, whose time the
     /// clock may have set a little ahead.
     fn now(&self) -> f64 {
-        monotonic().max(self.last_frame.get())
+        self.clock(monotonic()).max(self.last_frame.get())
+    }
+
+    /// The animation clock at `real` on GLib's monotonic clock (seconds).
+    /// While a test holds the app's clock (`nsh test`'s `clock.pause()`,
+    /// [`Surface::held_clock`]), it is the engine's clock from where it was
+    /// held: the animations stand still until the test moves the clock, and
+    /// go on from where they stood once it lets go, the real time that
+    /// passed meanwhile not counting ([`Surface::held_by`]).
+    fn clock(&self, real: f64) -> f64 {
+        #[cfg(not(feature = "dev"))]
+        {
+            real
+        }
+        #[cfg(feature = "dev")]
+        {
+            let model = self.test_model.borrow();
+            if let Some(model) = model.as_ref() {
+                if let Some(held) = self.held_clock(model) {
+                    return held;
+                }
+                if let Some(released) = model.take_release() {
+                    // The holds ended where the engine's clock got to: what
+                    // it moved through them counts, the real time does not.
+                    self.held_by.set(self.held_by.get() + released.by());
+                }
+            }
+            real + self.held_by.get()
+        }
+    }
+
+    /// The animation clock while a test holds the app's manual clock
+    /// (`model`): where this one stood when the hold began, plus what the
+    /// engine's clock did since, which is only what the test moved it
+    /// (`clock.runFor`). Where this one stood includes what the holds before
+    /// it left, which no frame has taken yet. `None` when no test holds it.
+    /// When the hold began is read on GLib's monotonic clock, not on the time
+    /// a frame is given: the frame clock may time a frame ahead of it, and
+    /// the held time would move by that from one caller to the next.
+    #[cfg(feature = "dev")]
+    fn held_clock(&self, model: &nsh_testing::agent::Model) -> Option<f64> {
+        let held = model.hold()?;
+        let began = monotonic() - held.at.elapsed().as_secs_f64();
+        let then = began + self.held_by.get() + model.release_by();
+        let now = model.clock()?.now();
+        Some(then + now.saturating_duration_since(held.clock).as_secs_f64())
     }
 
     /// Whether mounted view `id` is effectively visible in the live tree.
@@ -1416,7 +1468,7 @@ impl Surface {
             }
             // GDK frame times are microseconds; the animation graph runs on
             // seconds. Never before a frame a deadline ran meanwhile.
-            let now = clock.frame_time() as f64 / 1_000_000.0;
+            let now = surface.clock(clock.frame_time() as f64 / 1_000_000.0);
             surface.frame(now.max(surface.last_frame.get()), true);
             // The frame may have moved the callback to another clock.
             if surface.tick_id.get() != id {

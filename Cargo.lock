@@ -4023,6 +4023,7 @@ dependencies = [
 name = "nsh-platform-macos"
 version = "0.10.0"
 dependencies = [
+ "base64 0.22.1",
  "block2",
  "crossbeam-channel",
  "dispatch2",

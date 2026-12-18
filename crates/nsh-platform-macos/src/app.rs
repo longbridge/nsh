@@ -1025,23 +1025,42 @@ define_class!(
         }
 
         #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
-        fn should_handle_reopen(&self, _app: &NSApplication, _visible: bool) -> bool {
+        fn should_handle_reopen(&self, app: &NSApplication, visible: bool) -> bool {
             let running = RUNNING.with(|running| {
                 running
                     .borrow()
                     .as_ref()
                     .map(|running| (running.window.clone(), running.view.surface().clone()))
             });
-            if let Some((_window, surface)) = running {
-                // The app opens or focuses the window it wants: there is no
-                // privileged main window to show.
-                surface.event(
-                    nsh_core::ROOT_ID,
-                    nsh_core::EventKind::Window,
-                    nsh_core::EventPayload::Window(Box::new(
-                        nsh_core::desktop::WindowEvent::Reopen,
-                    )),
-                );
+            match dock_reopen(
+                running
+                    .as_ref()
+                    .is_some_and(|(_, surface)| surface.engine_running()),
+                running.is_some(),
+                visible,
+            ) {
+                // The engine thread is gone. Restarting the process is what
+                // opens a window; posting `reopen` into that thread does not.
+                DockReopen::Restart => restart_app(),
+                // The window already closed and the runner stopped, but this
+                // process is still the one the Dock activates.
+                DockReopen::Relaunch => {
+                    RESTART.set(true);
+                    finish_running(app);
+                }
+                DockReopen::Deliver { show_host } => {
+                    let (window, surface) = running.expect("runner");
+                    if show_host && !window.isVisible() {
+                        window.makeKeyAndOrderFront(None);
+                    }
+                    surface.event(
+                        nsh_core::ROOT_ID,
+                        nsh_core::EventKind::Window,
+                        nsh_core::EventPayload::Window(Box::new(
+                            nsh_core::desktop::WindowEvent::Reopen,
+                        )),
+                    );
+                }
             }
             false
         }
@@ -1209,6 +1228,58 @@ pub(crate) fn restart_app() {
             finish_running(&NSApplication::sharedApplication(mtm));
         }
     });
+}
+
+/// What a Dock click does. A click must open a window; it must not be posted
+/// into an engine thread that is no longer reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DockReopen {
+    /// The runner is up and the engine thread is gone. Quit, then start again.
+    Restart,
+    /// The runner already stopped, but this process is still the one the Dock
+    /// activates. [`restart_app`] does nothing in that state.
+    Relaunch,
+    /// The engine is reading. Deliver `reopen`. Show the host window when
+    /// nothing else is on screen: an implicit root has no listener of its own.
+    Deliver { show_host: bool },
+}
+
+/// `engine_alive`: the engine thread is still reading input.
+/// `runner_alive`: the standalone runner is still installed.
+/// A missing runner is decided first, so a dead engine is not told to restart
+/// a runner that is already gone.
+pub(crate) fn dock_reopen(
+    engine_alive: bool,
+    runner_alive: bool,
+    any_window_visible: bool,
+) -> DockReopen {
+    if !runner_alive {
+        DockReopen::Relaunch
+    } else if !engine_alive {
+        DockReopen::Restart
+    } else {
+        DockReopen::Deliver {
+            show_host: !any_window_visible,
+        }
+    }
+}
+
+/// The `nsh-engine` thread panicked, or was already gone when the last window
+/// closed. Hop to the main thread and end the standalone process. A Dock click
+/// then launches a new one. This does not restart by itself: a panic on the
+/// first frame would loop. Safe to call from the engine thread; it does not
+/// join that thread.
+pub(crate) fn engine_thread_lost() {
+    dispatch2::DispatchQueue::main().exec_async(engine_thread_lost_on_main);
+}
+
+fn engine_thread_lost_on_main() {
+    if RUNNING.with(|running| running.borrow().is_none()) {
+        return;
+    }
+    if let Some(mtm) = MainThreadMarker::new() {
+        finish_running(&NSApplication::sharedApplication(mtm));
+    }
 }
 
 /// Reports a standalone quit request without waiting for the engine.
@@ -1736,6 +1807,27 @@ mod tests {
         assert_eq!(secondary(&[primary, built_in]), Some(1));
         assert_eq!(secondary(&[primary, primary, built_in]), Some(2));
         assert_eq!(secondary(&[primary, primary]), None);
+    }
+
+    /// A Dock click with no engine must not be delivered as `reopen`. A runner
+    /// that already stopped is relaunched; a live engine with nothing visible
+    /// shows the host window.
+    #[test]
+    fn dock_reopen_restarts_a_dead_engine_and_shows_a_hidden_host() {
+        use super::{DockReopen, dock_reopen};
+
+        assert_eq!(dock_reopen(false, false, false), DockReopen::Relaunch);
+        assert_eq!(dock_reopen(false, false, true), DockReopen::Relaunch);
+        assert_eq!(dock_reopen(false, true, false), DockReopen::Restart);
+        assert_eq!(dock_reopen(false, true, true), DockReopen::Restart);
+        assert_eq!(
+            dock_reopen(true, true, false),
+            DockReopen::Deliver { show_host: true }
+        );
+        assert_eq!(
+            dock_reopen(true, true, true),
+            DockReopen::Deliver { show_host: false }
+        );
     }
 
     #[test]

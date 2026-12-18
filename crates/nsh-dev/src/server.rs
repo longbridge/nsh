@@ -1052,7 +1052,10 @@ async fn serve_client(mut socket: WebSocket, shared: Arc<Shared>) -> Result<(), 
     }
     loop {
         tokio::select! {
-            Some(step) = steps.recv() => send(&mut socket, &step).await?,
+            // In this order: a step taken after a build was published goes
+            // out after the build, so it acts on the app that build runs
+            // (both may be waiting by the time the loop looks).
+            biased;
             event = events.recv() => match event {
                 Ok(event) => send_event(&mut socket, &shared, &mut host, &event).await?,
                 Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -1063,6 +1066,7 @@ async fn serve_client(mut socket: WebSocket, shared: Arc<Shared>) -> Result<(), 
                 }
                 Err(broadcast::error::RecvError::Closed) => return Ok(()),
             },
+            Some(step) = steps.recv() => send(&mut socket, &step).await?,
             msg = socket.recv() => match msg {
                 Some(Ok(Message::Text(text))) => match serde_json::from_str(&text) {
                     Ok(ClientMessage::Log { level, target, message }) => {
