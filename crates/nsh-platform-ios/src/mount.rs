@@ -5519,9 +5519,79 @@ impl Mounter {
             stack.popped.extend(&gone);
         }
         for screen in gone {
-            self.control
-                .dispatch_event(screen, EventKind::Dismiss, EventPayload::None);
+            self.dismiss_popped(screen);
         }
+    }
+
+    /// Tells the app that the user popped `screen`; first the core, when
+    /// the pop moved the page's heroes ([`Mounter::hero_flights`]), on the
+    /// same queue: taking the page out moves none of them again.
+    fn dismiss_popped(&self, screen: NodeId) {
+        if let Some(Slot {
+            native: Native::Screen(s),
+            ..
+        }) = self.slot(screen)
+            && s.heroes_flying.replace(false)
+        {
+            self.control.heroes_returned(screen);
+        }
+        self.control
+            .dispatch_event(screen, EventKind::Dismiss, EventPayload::None);
+    }
+
+    /// The heroes of page `id` and their sources, for a pop UIKit makes of
+    /// it ([`crate::hero`]); `None` when it has none
+    /// ([`nsh_core::ScreenConfig::hero_links`], those it had when the pop
+    /// started). The page's `Dismiss` then tells the core that they moved,
+    /// unless [`Mounter::heroes_landed`] hears of the pop being cancelled.
+    pub(crate) fn hero_flights(&self, id: NodeId) -> Option<Vec<crate::hero::Hero>> {
+        let Some(Slot {
+            native: Native::Screen(screen),
+            ..
+        }) = self.slot(id)
+        else {
+            return None;
+        };
+        if screen.config.hero_links.is_empty() {
+            return None;
+        }
+        screen.heroes_flying.set(true);
+        Some(
+            screen
+                .config
+                .hero_links
+                .iter()
+                .filter_map(|&link| {
+                    Some(crate::hero::Hero {
+                        link,
+                        hero: self.ui_view(link.hero)?,
+                        source: self.ui_view(link.source)?,
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    /// The pop that moved the heroes of page `id` ended (`cancelled`: the
+    /// page stays, and its next `Dismiss` is not of that pop). Answers
+    /// whether the app took the page out meanwhile.
+    pub(crate) fn heroes_landed(&self, id: NodeId, cancelled: bool) -> bool {
+        let Some(Slot {
+            native: Native::Screen(screen),
+            ..
+        }) = self.slot(id)
+        else {
+            return true;
+        };
+        if cancelled {
+            screen.heroes_flying.set(false);
+        }
+        !self.hosts.get(&id).is_some_and(|&stack| {
+            matches!(
+                self.slot(stack),
+                Some(Slot { native: Native::Stack(stack), .. }) if stack.screens.contains(&id)
+            )
+        })
     }
 
     /// The top screen of stack `id`, whether it listens to `onBackPress`
@@ -6074,8 +6144,7 @@ impl Mounter {
             {
                 stack.popped.push(screen);
             }
-            self.control
-                .dispatch_event(screen, EventKind::Dismiss, EventPayload::None);
+            self.dismiss_popped(screen);
         }
         if went_back {
             if let Some(split) = self.splits.get_mut(&id) {
