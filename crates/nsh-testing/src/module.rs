@@ -2752,8 +2752,8 @@ impl App {
     /// points (positive `y`: content moves up, as DOM's `deltaY`). The
     /// nearest view there listening hears `onWheel`, with the modifier keys
     /// `keyboard.down` holds (Ctrl-wheel zoom); otherwise the scroll view
-    /// the platform's rule picks moves. Headless only for now; elsewhere it
-    /// rejects (`ERR_NSH_TEST_UNSUPPORTED`).
+    /// the platform's rule picks moves. Desktops and the web, headless and on
+    /// Windows for now; elsewhere it rejects (`ERR_NSH_TEST_UNSUPPORTED`).
     pub async fn wheel(this: Instance<Self>, selector: String, by: WheelBy) -> Result<(), JsError> {
         let delta = nsh_core::geometry::point(by.x, by.y);
         step(&this, move |app| app.wheel(&selector, delta)).await

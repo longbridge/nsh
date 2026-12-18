@@ -779,6 +779,9 @@ fn step_name(step: &TestStep) -> Option<String> {
         TestStep::Drop => String::from("drop()"),
         TestStep::PressKey { keys } => format!("keyboard.press({keys})"),
         TestStep::Hover { selector } => format!("hover({selector})"),
+        TestStep::Wheel { selector, x, y } => {
+            format!("wheel({selector}, {}, {})", Points(*x), Points(*y))
+        }
         TestStep::RightClick { selector } => format!("rightClick({selector})"),
         TestStep::Paste { selector, .. } => format!("paste({selector})"),
         TestStep::Compose { selector, text } => format!("compose({selector}, {text:?})"),
@@ -946,6 +949,13 @@ impl Driver for Remote {
     fn hover(&mut self, selector: &str) -> Result<(), String> {
         self.action(TestStep::Hover {
             selector: selector.into(),
+        })
+    }
+    fn wheel(&mut self, selector: &str, delta: Point<Points>) -> Result<(), String> {
+        self.action(TestStep::Wheel {
+            selector: selector.into(),
+            x: delta.x.0,
+            y: delta.y.0,
         })
     }
     fn right_click(&mut self, selector: &str) -> Result<(), String> {
