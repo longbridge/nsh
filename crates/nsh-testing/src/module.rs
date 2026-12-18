@@ -3477,8 +3477,7 @@ impl App {
     }
 
     /// The item on the clipboard now, `{ text, html? }` (`Clipboard.write`;
-    /// text alone has no `html`), `null` when it holds none. Headless tests
-    /// only.
+    /// text alone has no `html`), `null` when it holds none.
     pub fn clipboard_item(&self) -> Result<Option<ClipboardItem>, JsError> {
         self.with(|app| app.clipboard_item())
     }

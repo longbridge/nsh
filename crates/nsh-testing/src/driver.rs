@@ -11,7 +11,7 @@ use nsh_core::{
     geometry::{Point, Points, Size},
     platform::{ColorScheme, Lifecycle, ReservedRegion, ReservedRegions},
 };
-use nsh_dev::protocol::{ClockChange, TestMouseButton, TestStep, ViewStyle};
+use nsh_dev::protocol::{ClockChange, TestClipboardItem, TestMouseButton, TestStep, ViewStyle};
 use serde_json::Value;
 
 use crate::{
@@ -273,10 +273,7 @@ pub(crate) trait Driver: Send {
     fn menu(&mut self) -> Result<Option<Vec<crate::menu::Entry>>, String>;
     fn clipboard(&mut self) -> Result<Option<String>, String>;
     /// The item on the clipboard, every format (`app.clipboardItem`).
-    /// Only the headless app keeps it.
-    fn clipboard_item(&mut self) -> Result<Option<ClipboardItem>, String> {
-        Err("the clipboard's item is only read in a headless test".into())
-    }
+    fn clipboard_item(&mut self) -> Result<Option<ClipboardItem>, String>;
     /// The embedding app sends event `name` with `data` to the app
     /// (`app.host.send`), which then settles.
     fn send_host_event(&mut self, name: &str, data: Value) -> Result<(), String>;
@@ -1153,6 +1150,15 @@ impl Driver for Remote {
     fn clipboard(&mut self) -> Result<Option<String>, String> {
         self.query(TestStep::Clipboard)
     }
+    fn clipboard_item(&mut self) -> Result<Option<ClipboardItem>, String> {
+        let item: Option<TestClipboardItem> = self.query(TestStep::ClipboardItem)?;
+        Ok(item.map(|wire| {
+            let mut item = ClipboardItem::default();
+            item.text = wire.text;
+            item.html = wire.html;
+            item
+        }))
+    }
     fn send_host_event(&mut self, name: &str, data: Value) -> Result<(), String> {
         self.action(TestStep::HostSend {
             name: name.into(),
@@ -1198,5 +1204,49 @@ impl Drop for Remote {
     fn drop(&mut self) {
         // The host exits; dropping the host handle reaps it.
         let _ = self.host.step(TestStep::Quit, Duration::from_secs(5));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    struct StubHost(Arc<Mutex<Value>>);
+
+    impl Host for StubHost {
+        fn step(&self, step: TestStep, _: Duration) -> Result<Value, String> {
+            match step {
+                TestStep::ClipboardItem => Ok(self.0.lock().unwrap().clone()),
+                TestStep::Quit => Ok(Value::Null),
+                other => Err(format!("unexpected step: {other:?}")),
+            }
+        }
+    }
+
+    #[test]
+    fn remote_clipboard_item_decodes_none_plain_text_and_html() {
+        let reply = Arc::new(Mutex::new(Value::Null));
+        let mut remote = Remote::new(Box::new(StubHost(reply.clone())), Arc::default(), false);
+
+        // Queries do not overwrite the active `--trace` action name.
+        assert_eq!(step_name(&TestStep::ClipboardItem), None);
+
+        assert_eq!(remote.clipboard_item(), Ok(None));
+
+        *reply.lock().unwrap() = serde_json::json!({ "text": "plain" });
+        let mut plain = ClipboardItem::default();
+        plain.text = "plain".into();
+        assert_eq!(remote.clipboard_item(), Ok(Some(plain)));
+
+        *reply.lock().unwrap() = serde_json::json!({
+            "text": "a b",
+            "html": "<p>a <b>b</b></p>",
+        });
+        let mut rich = ClipboardItem::default();
+        rich.text = "a b".into();
+        rich.html = Some("<p>a <b>b</b></p>".into());
+        assert_eq!(remote.clipboard_item(), Ok(Some(rich)));
     }
 }
