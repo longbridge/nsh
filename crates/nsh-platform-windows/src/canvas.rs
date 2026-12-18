@@ -12,7 +12,9 @@
 //! `source-over` in effect or set in it, a `clearRect`) is recorded whole
 //! with its head. Command lists are vector: redrawing the window is cheap and
 //! stays sharp at any scale, and effects (shadows, composite operations)
-//! are rendered at the resolution they are played back at.
+//! are rendered at the resolution they are played back at. Partial frames
+//! that keep crossing a dense static background can reuse its pixels at
+//! exactly the same resolution and pixel alignment ([`raster`]).
 //!
 //! Direct2D has no current path and no clip state, so the replay keeps
 //! canvas' model itself: the current path is kept in the view's
@@ -45,6 +47,7 @@
 //! device).
 
 mod offscreen;
+mod raster;
 
 use std::{cell::RefCell, f64::consts::TAU, rc::Rc, sync::Arc};
 
@@ -181,6 +184,8 @@ struct Cache {
     text_params_generation: u64,
     /// DirectWrite layouts of `fillText` / `strokeText`.
     text: TextCache,
+    /// A dense background's promotion history and bitmap, tied to this list.
+    raster: Option<Box<raster::Raster>>,
 }
 
 impl CanvasState {
@@ -189,6 +194,7 @@ impl CanvasState {
         let cache = self.cache.get_mut();
         cache.list = None;
         cache.head = None;
+        cache.raster = None;
     }
 
     /// An animated value changed: records the tail again on the next draw.
@@ -931,6 +937,7 @@ fn draw_canvas(cx: &mut DrawCx<'_>, state: &ViewState) {
         cache.list = None;
     }
     if cache.list.is_none() {
+        cache.raster = None;
         let recorded = record_with_params(
             cx.gfx,
             &drawing.ops,
@@ -944,6 +951,12 @@ fn draw_canvas(cx: &mut DrawCx<'_>, state: &ViewState) {
             .map_err(|e| log::warn!("canvas: not recorded: {e}"))
             .ok();
         cache.list = Some(list);
+    }
+    if cache.split == 0
+        && let Some(Some(list)) = &cache.list
+        && raster::draw(cx, drawing, list, (w, h), &mut cache.raster)
+    {
+        return;
     }
     for list in [&cache.head, &cache.list].into_iter().flatten().flatten() {
         // SAFETY: a COM call between BeginDraw and EndDraw; the list is
