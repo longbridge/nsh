@@ -56,6 +56,13 @@
 //! in the tree, so a pushed page refers to a list's scope by setting it too.
 //! A scope only separates keys: setting or changing one moves nothing.
 //!
+//! A pop the platform makes itself (a back gesture following the finger)
+//! cannot wait for JS: a hero page sends its pairs ahead
+//! ([`crate::ScreenConfig::hero_links`], by the rule of the core's own pop,
+//! looked for again only when a key, a scope or its stack changes), the
+//! platform moves them, and a page it says it popped so
+//! ([`Core::heroes_returned`]) moves nothing back when it is taken out.
+//!
 //! Nothing runs while no view carries a key: the keys are kept beside the
 //! nodes, removing a view looks at them only while there is one (or a
 //! move still lifts views), and the commit returns at once on empty lists.
@@ -68,7 +75,7 @@ use rustc_hash::FxHashMap;
 
 use super::{Core, Key, NO_KEY, shared_layout::Content};
 use crate::{
-    LayoutAnimation, LayoutCurve, LayoutProperty, LayoutTransition, MountItem, NodeId,
+    HeroLink, LayoutAnimation, LayoutCurve, LayoutProperty, LayoutTransition, MountItem, NodeId,
     SharedResize, Transition, TransitionProps,
     element::task::{Action, Task, act_after},
     geometry::{Bounds, Point, Points, point, px, size},
@@ -179,10 +186,14 @@ pub(super) struct SharedElements {
     /// its heroes out of the page below, not one already on top whose hero
     /// view comes later (an image shown once it loads).
     pub(super) pushed: Vec<Key>,
+    /// The hero pages whose links may have changed in this commit
+    /// ([`crate::ScreenConfig::hero_links`]): sent again after layout when
+    /// they did.
+    pub(super) hero_changed: Vec<Key>,
     /// The hero pages whose heroes the platform moved back into their
     /// sources itself, by node id ([`Core::heroes_returned`]): taking one
     /// out moves none of them again.
-    returned: Vec<NodeId>,
+    pub(super) returned: Vec<NodeId>,
     /// How many keyed views were noted leaving: a view is noted once
     /// however it is taken out (tests).
     #[cfg(test)]
@@ -236,10 +247,13 @@ impl<M: TextEngine> Core<M> {
                 && s.bounds == bounds
             {
                 let old = s.key.take();
-                if let Some(old) = old
-                    && !self.shared.zooming.is_empty()
-                {
-                    self.zoom_sources_changed(&old);
+                if let Some(old) = old {
+                    if !self.shared.zooming.is_empty() {
+                        self.zoom_sources_changed(&old);
+                    }
+                    if !self.shared.heroes.is_empty() {
+                        self.hero_keys_changed(key, &old);
+                    }
                 }
                 let Some(s) = self.shared.views.get_mut(&key) else {
                     return;
@@ -252,16 +266,27 @@ impl<M: TextEngine> Core<M> {
             return;
         };
         let s = self.shared.views.entry(key).or_default();
+        let rebounded = s.bounds != bounds && s.key.is_some();
         s.bounds = bounds;
+        if rebounded && !self.shared.heroes.is_empty() {
+            self.hero_keys_changed(key, &shared);
+        }
+        let s = self.shared.views.entry(key).or_default();
         if s.key.as_ref() != Some(&shared) {
             let old = s.key.replace(shared.clone());
             let id = self.nodes[key as usize].id;
             self.shared.entering.push((key, id));
             if !self.shared.zooming.is_empty() {
-                if let Some(old) = old {
-                    self.zoom_sources_changed(&old);
+                if let Some(old) = &old {
+                    self.zoom_sources_changed(old);
                 }
                 self.zoom_sources_changed(&shared);
+            }
+            if !self.shared.heroes.is_empty() {
+                if let Some(old) = &old {
+                    self.hero_keys_changed(key, old);
+                }
+                self.hero_keys_changed(key, &shared);
             }
         }
     }
@@ -284,6 +309,14 @@ impl<M: TextEngine> Core<M> {
     /// How the content of the shared element `key` follows its bounds
     /// while it moves.
     pub(super) fn set_shared_resize(&mut self, key: Key, resize: SharedResize) {
+        // The links carry it: the pages linking this view send them again.
+        if !self.shared.heroes.is_empty()
+            && let Some(s) = self.shared.views.get(&key)
+            && s.resize != resize
+            && let Some(name) = s.key.clone()
+        {
+            self.hero_keys_changed(key, &name);
+        }
         if resize != SharedResize::default() {
             self.shared.views.entry(key).or_default().resize = resize;
         } else if let Some(s) = self.shared.views.get_mut(&key) {
@@ -307,6 +340,7 @@ impl<M: TextEngine> Core<M> {
         };
         if changed {
             self.zoom_scopes_changed();
+            self.all_hero_links_changed();
         }
     }
 
@@ -371,6 +405,11 @@ impl<M: TextEngine> Core<M> {
         {
             return;
         }
+        // A page leaving its stack changes what the pages left in it go
+        // back into.
+        if self.nodes[key as usize].kind == super::Kind::Screen && !self.shared.heroes.is_empty() {
+            self.stack_changed(parent, key);
+        }
         let taken = self.nodes[key as usize].id;
         let mut pending = vec![key];
         while let Some(k) = pending.pop() {
@@ -409,11 +448,17 @@ impl<M: TextEngine> Core<M> {
                 }
                 let style = self.mounted_view_style(k);
                 let scope = self.shared_scope(k).cloned();
+                // A page the platform popped itself took its heroes back
+                // already.
                 let reverse = if self.shared.heroes.is_empty() {
                     None
                 } else {
                     self.hero_page(k, Some(key))
-                        .and_then(|page| self.shared_source(&name, scope.as_deref(), page))
+                        .filter(|&page| {
+                            self.shared.returned.is_empty()
+                                || !self.shared.returned.contains(&self.nodes[page as usize].id)
+                        })
+                        .and_then(|page| self.hero_return(k, &name, scope.as_deref(), page))
                 };
                 let root = self.shared_root(k);
                 // Its layout goes with it before its pair is known: copied
@@ -442,6 +487,12 @@ impl<M: TextEngine> Core<M> {
                 });
             }
         }
+        // The pages taken out with it are popped: their marks are spent.
+        if !self.shared.returned.is_empty() {
+            let mut returned = std::mem::take(&mut self.shared.returned);
+            returned.retain(|&id| self.key(id).is_ok_and(|page| !self.is_within(page, key)));
+            self.shared.returned = returned;
+        }
     }
 
     /// The platform popped page `id` itself and moved its heroes back into
@@ -451,9 +502,7 @@ impl<M: TextEngine> Core<M> {
     #[doc(hidden)]
     pub fn heroes_returned(&mut self, id: NodeId) {
         let Ok(key) = self.key(id) else { return };
-        if self.nodes[key as usize].kind == super::Kind::Screen
-            && !self.shared.returned.contains(&id)
-        {
+        if self.shared.heroes.contains(&key) && !self.shared.returned.contains(&id) {
             self.shared.returned.push(id);
         }
     }
@@ -465,15 +514,23 @@ impl<M: TextEngine> Core<M> {
         self.shared.zooming.retain(|&k| k != key);
         self.shared.zoom_changed.retain(|&k| k != key);
         self.shared.heroes.retain(|&k| k != key);
-        if let Some(name) = self.shared.views.remove(&key).and_then(|s| s.key)
-            && !self.shared.zooming.is_empty()
-        {
-            self.zoom_sources_changed(&name);
+        self.shared.hero_changed.retain(|&k| k != key);
+        if let Some(name) = self.shared.views.remove(&key).and_then(|s| s.key) {
+            if !self.shared.zooming.is_empty() {
+                self.zoom_sources_changed(&name);
+            }
+            if !self.shared.heroes.is_empty() {
+                self.hero_keys_changed(NO_KEY, &name);
+            }
         }
         if !self.shared.scopes.is_empty() && self.shared.scopes.remove(&key).is_some() {
             self.zoom_scopes_changed();
+            self.all_hero_links_changed();
         }
         let id = self.nodes[key as usize].id;
+        if !self.shared.returned.is_empty() {
+            self.shared.returned.retain(|&r| r != id);
+        }
         // Nothing to put back on it, and the moves still lifting it pass
         // over it when they settle.
         if !self.shared.lifted.is_empty() {
@@ -493,6 +550,9 @@ impl<M: TextEngine> Core<M> {
         // source still showing below it, a popped one's with the source it
         // goes back into.
         let pushed = std::mem::take(&mut self.shared.pushed);
+        if !self.shared.heroes.is_empty() {
+            self.hero_pages_changed(&pushed);
+        }
         if !self.shared.heroes.is_empty() || self.shared.leaving.iter().any(|l| l.reverse.is_some())
         {
             self.pair_heroes(&pushed);
@@ -552,12 +612,11 @@ impl<M: TextEngine> Core<M> {
             // one parent: the one opening (ending larger) comes to the
             // front, as the view going back goes behind it. Equal sizes
             // keep the tree's order.
-            let area = |c: &Self, k: Key| {
-                let f = c.nodes[k as usize].frame.size;
-                (f.width.0 * f.height.0).max(0.0)
-            };
-            let mut by_size: Vec<(f32, Key)> =
-                moving.paired.iter().map(|&k| (area(self, k), k)).collect();
+            let mut by_size: Vec<(f32, Key)> = moving
+                .paired
+                .iter()
+                .map(|&k| (self.end_area(k), k))
+                .collect();
             by_size.sort_by(|a, b| a.0.total_cmp(&b.0));
             let mut z = LIFTED;
             let mut last = f32::NAN;
@@ -1267,6 +1326,213 @@ impl<M: TextEngine> Core<M> {
             }
             let node = &self.nodes[k as usize];
             if !node.created {
+                continue;
+            }
+            let id = node.id;
+            if let Some(config) = self.screen_config(k) {
+                self.mount
+                    .retain(|m| !matches!(m, MountItem::ScreenConfig { id: s, .. } if *s == id));
+                self.mount.push(MountItem::ScreenConfig {
+                    id,
+                    config: Box::new(config),
+                });
+            }
+        }
+    }
+
+    /// The view hero `hero` (keyed `name` in `scope`) on hero page `page`
+    /// goes back into when the page is popped: the view of its key that
+    /// [`Core::shared_source`] finds outside the page, in the hero's layout
+    /// root; none with reduced motion. The one rule for the core's own pop
+    /// (`shared_leaving`) and for the links a platform pops with
+    /// ([`Core::hero_links`]).
+    fn hero_return(&self, hero: Key, name: &str, scope: Option<&str>, page: Key) -> Option<NodeId> {
+        if self.class_env.reduce_motion {
+            return None;
+        }
+        let source = self.shared_source(name, scope, page)?;
+        let k = self.key(source).ok()?;
+        (self.in_tree(k) && self.shared_root(k) == self.shared_root(hero)).then_some(source)
+    }
+
+    /// The page `view` is on (itself, when it is one), or [`NO_KEY`].
+    fn page_of(&self, view: Key) -> Key {
+        let mut k = view;
+        while k != NO_KEY && self.nodes[k as usize].kind != super::Kind::Screen {
+            k = self.nodes[k as usize].parent;
+        }
+        k
+    }
+
+    /// The links of hero page `page` ([`crate::ScreenConfig::hero_links`]),
+    /// and the keys of its heroes (linked or not), which the page looks
+    /// for again when a view of one changes.
+    fn hero_links(&self, page: Key) -> (Vec<HeroLink>, Vec<Arc<str>>) {
+        let mut names = Vec::new();
+        let mut heroes = Vec::new();
+        for (&k, s) in &self.shared.views {
+            let Some(name) = &s.key else { continue };
+            if self.page_of(k) != page {
+                continue;
+            }
+            names.push(name.clone());
+            heroes.push(k);
+        }
+        let mut links = Vec::new();
+        for &k in &heroes {
+            let hero = &self.shared.views[&k];
+            let Some(name) = hero.key.as_deref() else {
+                continue;
+            };
+            let scope = self.shared_scope(k).map(|s| &**s);
+            let Some(source) = self.hero_return(k, name, scope, page) else {
+                continue;
+            };
+            let Ok(sk) = self.key(source) else { continue };
+            let Some(from) = self.shared.views.get(&sk) else {
+                continue;
+            };
+            links.push((
+                k,
+                sk,
+                HeroLink {
+                    hero: self.nodes[k as usize].id,
+                    source,
+                    bounds: from.bounds,
+                    hero_resize: hero.resize,
+                    source_resize: from.resize,
+                },
+            ));
+        }
+        // A hero inside another linked one moves with it.
+        if links.len() > 1 {
+            let mut linked: Vec<Key> = links.iter().map(|&(k, ..)| k).collect();
+            linked.sort_unstable();
+            links.retain(|&(k, ..)| {
+                let mut a = self.nodes[k as usize].parent;
+                while a != NO_KEY && a != page {
+                    if linked.binary_search(&a).is_ok() {
+                        return false;
+                    }
+                    a = self.nodes[a as usize].parent;
+                }
+                true
+            });
+        }
+        // They stack as the core's own pop lifts them: the one ending
+        // larger above, equal ones in the order of their sources' keys.
+        let mut order: Vec<(f32, Key, HeroLink)> = links
+            .into_iter()
+            .map(|(_, sk, link)| (self.end_area(sk), sk, link))
+            .collect();
+        order.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        (order.into_iter().map(|(.., link)| link).collect(), names)
+    }
+
+    /// The area of `key`'s frame: moves ending larger stack higher.
+    fn end_area(&self, key: Key) -> f32 {
+        let f = self.nodes[key as usize].frame.size;
+        (f.width.0 * f.height.0).max(0.0)
+    }
+
+    /// A view keyed `name` was keyed, re-keyed, let go or changed how it
+    /// moves: the hero pages with a hero of that key look for their links
+    /// again (a hero new on a page is found when it is placed,
+    /// [`Core::hero_pages_changed`]).
+    pub(super) fn hero_keys_changed(&mut self, view: Key, name: &str) {
+        let on = if view == NO_KEY {
+            NO_KEY
+        } else {
+            self.page_of(view)
+        };
+        for &page in &self.shared.heroes {
+            if self.shared.hero_changed.contains(&page) {
+                continue;
+            }
+            let named = page == on
+                || self.nodes[page as usize]
+                    .root
+                    .as_ref()
+                    .is_some_and(|r| r.hero_names.iter().any(|n| &**n == name));
+            if named {
+                self.shared.hero_changed.push(page);
+            }
+        }
+    }
+
+    /// Every hero page looks for its links again (a scope changed, or
+    /// reduced motion).
+    pub(super) fn all_hero_links_changed(&mut self) {
+        for &page in &self.shared.heroes {
+            if !self.shared.hero_changed.contains(&page) {
+                self.shared.hero_changed.push(page);
+            }
+        }
+    }
+
+    /// The pages of `stack` changed (`except` leaving it): its hero pages
+    /// look for their links again, as the page below one may be another.
+    fn stack_changed(&mut self, stack: Key, except: Key) {
+        for &page in &self.shared.heroes {
+            if page != except
+                && self.nodes[page as usize].parent == stack
+                && !self.shared.hero_changed.contains(&page)
+            {
+                self.shared.hero_changed.push(page);
+            }
+        }
+    }
+
+    /// Once the commit's views are placed: the stacks pages were pushed
+    /// into in it, and the hero pages views were keyed on in it, look for
+    /// their links again.
+    fn hero_pages_changed(&mut self, pushed: &[Key]) {
+        for &page in pushed {
+            if let Some(node) = self.nodes.get(page as usize)
+                && node.kind == super::Kind::Screen
+                && node.parent != NO_KEY
+            {
+                let stack = node.parent;
+                self.stack_changed(stack, NO_KEY);
+            }
+        }
+        for i in 0..self.shared.entering.len() {
+            let (key, id) = self.shared.entering[i];
+            if self.key(id) != Ok(key) {
+                continue;
+            }
+            let page = self.page_of(key);
+            if page != NO_KEY
+                && self.shared.heroes.contains(&page)
+                && !self.shared.hero_changed.contains(&page)
+            {
+                self.shared.hero_changed.push(page);
+            }
+        }
+    }
+
+    /// The hero pages whose links may have changed in this commit send
+    /// their options again when they did: after layout, with the other
+    /// pages' views placed.
+    pub(super) fn send_hero_links(&mut self) {
+        for k in std::mem::take(&mut self.shared.hero_changed) {
+            // Only live pages are heroes: a key of a released one may be
+            // free. One taken out looks again when it is put back.
+            if !self.shared.heroes.contains(&k) || !self.in_tree(k) {
+                continue;
+            }
+            let (links, names) = self.hero_links(k);
+            let node = &mut self.nodes[k as usize];
+            let created = node.created;
+            let Some(root) = node.root.as_mut() else {
+                continue;
+            };
+            root.hero_names = names;
+            if root.screen.hero_links == links {
+                continue;
+            }
+            root.screen.hero_links = links;
+            if !created {
                 continue;
             }
             let id = node.id;
