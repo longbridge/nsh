@@ -1170,7 +1170,7 @@ impl Default for Rare {
     }
 }
 
-thread_local! {
+crate::pooled_thread_local! {
     /// What a node without its [`Rare`] parts reads of them.
     static NO_RARE: &'static Rare = Box::leak(Box::default());
 }
