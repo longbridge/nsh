@@ -1364,20 +1364,24 @@ impl<M: TextEngine> Core<M> {
             self.set_list_viewport(key, mode);
             return Ok(());
         }
-        if let Prop::ListFitCross(fit) = prop {
-            let changed = if let Some(list) = self.nodes[key as usize].list.as_mut()
-                && list.fit_cross != fit
+        if let Prop::ListFitCross(epoch) = prop {
+            let (changed, turn_off) = if let Some(list) = self.nodes[key as usize].list.as_mut()
+                && list.fit_cross_epoch != epoch
             {
-                list.fit_cross = fit;
-                if !fit {
+                list.fit_cross_epoch = epoch;
+                list.cross_settled = false;
+                if epoch == 0 {
                     list.content_cross = 0.0;
                 }
-                true
+                (true, epoch == 0)
             } else {
-                false
+                (false, false)
             };
             if changed {
-                self.sync_spacer(key, false);
+                self.needs_layout = true;
+                if turn_off {
+                    self.sync_spacer(key, false);
+                }
             }
             return Ok(());
         }
@@ -1606,6 +1610,9 @@ impl<M: TextEngine> Core<M> {
                 {
                     list.unrequest(&take_queued_binds(&mut self.list_binds, node.id));
                     list.set_count(count);
+                    if list.parent && list.fit_cross() {
+                        self.needs_layout = true;
+                    }
                 }
             }
             Prop::EstimatedItemSize(size) => {
@@ -1630,6 +1637,9 @@ impl<M: TextEngine> Core<M> {
                     list.loads_at_start = loads_at_start;
                     list.unrequest(&take_queued_binds(&mut self.list_binds, node.id));
                     list.splice(at, removed, inserted);
+                    if list.parent && list.fit_cross() {
+                        self.needs_layout = true;
+                    }
                 }
             }
             Prop::ListDiff(diff) => {
@@ -1638,6 +1648,9 @@ impl<M: TextEngine> Core<M> {
                     list.loads_at_start = loads_at_start;
                     list.unrequest(&take_queued_binds(&mut self.list_binds, node.id));
                     list.reorder(&diff);
+                    if list.parent && list.fit_cross() {
+                        self.needs_layout = true;
+                    }
                 }
             }
             Prop::Columns(columns) => {
@@ -1712,7 +1725,7 @@ impl<M: TextEngine> Core<M> {
                 if let Some(list) = node.list.as_mut()
                     && list.set_content(content)
                 {
-                    let sync = list.parent && list.fit_cross && list.content_cross > 0.0;
+                    let sync = list.parent && list.fit_cross() && list.content_cross > 0.0;
                     self.needs_layout = true;
                     if sync {
                         self.sync_spacer(key, false);

@@ -932,6 +932,14 @@ impl<M: TextEngine> Core<M> {
                 self.ask_outer(o.view, outer_to, 0.0);
             }
             self.sync_spacer(key, false);
+            if self.nodes[key as usize]
+                .list
+                .as_ref()
+                .is_some_and(|l| l.fit_cross() && !l.cross_settled && l.count > 0)
+            {
+                self.needs_layout = true;
+                self.extent_changed = true;
+            }
             return;
         }
         // Platforms clamp the offset to the content: grow the content

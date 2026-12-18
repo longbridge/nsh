@@ -281,11 +281,13 @@ impl List {
     }
 
     /// Internal: for a [`ListViewport::Parent`] list, let its layout spacer
-    /// carry the widest natural cross-axis size of its mounted cells so a
-    /// shrink-to-fit container (a dropdown popup) expands to fit its rows.
+    /// carry the widest natural cross-axis size measured once per open and
+    /// per item-set change (`epoch != 0`; bumping `epoch` resets and
+    /// re-measures), so a shrink-to-fit container (a dropdown popup) fits its
+    /// rows without jumping while scrolling.
     #[doc(hidden)]
-    pub fn fit_cross(mut self, fit: bool) -> Self {
-        self.list().config.fit_cross = Some(fit);
+    pub fn fit_cross(mut self, epoch: impl IntoReactive<u64>) -> Self {
+        super::host::bind_prop(&mut self.0, epoch, Prop::ListFitCross);
         self
     }
 

@@ -1255,6 +1255,17 @@ fn content(lb: Listbox, sheet: bool, parts: Parts, hooks: Hooks) -> Vec<AnyEleme
         },
     );
     let terminal = is_terminal();
+    // Bump the cross-fit epoch whenever `items` changes so replacing items
+    // (even with identical keys and count) re-measures the popup width.
+    let fit_epoch = (!sheet && !terminal).then(|| {
+        let epoch = stored(0u64);
+        computed(move || {
+            lb.items.with(|_| {});
+            let next = epoch.get().wrapping_add(1).max(1);
+            epoch.replace(next);
+            next
+        })
+    });
     let rows = {
         let hooks = hooks.clone();
         list(
@@ -1263,7 +1274,7 @@ fn content(lb: Listbox, sheet: bool, parts: Parts, hooks: Hooks) -> Vec<AnyEleme
         )
         .keys(move || lb.shown.with(|s| s.keys.clone()))
         .viewport(ListViewport::Parent)
-        .when(!sheet && !terminal, |l| l.fit_cross(true))
+        .when_some(fit_epoch, |l, epoch| l.fit_cross(move || epoch.get()))
         .viewability(Viewability {
             item_visible_threshold: Some(IN_VIEW),
             ..Viewability::default()

@@ -184,7 +184,7 @@ fn spacer_style(horizontal: bool, len: f32, cross: f32) -> taffy::Style {
 /// natural cross size measured among its mounted cells plus cross-axis content
 /// padding when `fit_cross` is set, else `0.0` (auto).
 fn spacer_cross(list: &super::list::ListState) -> f32 {
-    if !list.fit_cross || list.content_cross <= 0.0 {
+    if !list.fit_cross() || list.content_cross <= 0.0 {
         return 0.0;
     }
     let p = list.content.padding;

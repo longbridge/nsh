@@ -932,12 +932,16 @@ pub(super) struct ListState {
     /// and the length (and natural cross size, when [`Self::fit_cross`] is
     /// set) it was given.
     pub(super) spacer: Option<(taffy::NodeId, f32, f32)>,
-    /// Parent mode: the spacer also carries the widest natural cross size
-    /// measured among mounted cells (a dropdown popup fitting its rows).
-    pub(super) fit_cross: bool,
-    /// Widest natural cross size measured among mounted cells while
-    /// [`Self::fit_cross`] is set.
+    /// Parent mode: non-zero enables cross-axis fitting on the spacer for a
+    /// shrink-to-fit container (a dropdown popup); bumping the epoch resets
+    /// and re-measures when the underlying items change even with unchanged keys.
+    pub(super) fit_cross_epoch: u64,
+    /// Widest natural cross size measured for the current open / item set
+    /// while [`Self::fit_cross`] is enabled.
     pub(super) content_cross: f32,
+    /// True once the current open / item set's first mounted batch has been
+    /// measured, so scrolling to later rows never resizes the popup mid-scroll.
+    pub(super) cross_settled: bool,
     /// What parent mode turned off (`inverted`, `follow_end`), given back
     /// if the list goes back to its own scroll view before it is made.
     set_aside: Option<Box<SetAside>>,
@@ -1015,13 +1019,28 @@ impl ListState {
             outer_start: f32::NAN,
             limits: (0.0, 0.0),
             spacer: None,
-            fit_cross: false,
+            fit_cross_epoch: 0,
             content_cross: 0.0,
+            cross_settled: false,
             set_aside: None,
             ignored: 0,
             warned: 0,
             content_size: None,
             reported_content_size: None,
+        }
+    }
+
+    /// Whether cross-axis fitting on the parent-viewport spacer is active.
+    pub(super) fn fit_cross(&self) -> bool {
+        self.fit_cross_epoch != 0
+    }
+
+    /// Marks the cross-axis width unsettled so the next settled mounted batch
+    /// re-measures it after an item-set change, keeping the previous width in
+    /// place until re-measurement finishes.
+    pub(super) fn reset_fit_cross(&mut self) {
+        if self.fit_cross() {
+            self.cross_settled = false;
         }
     }
 
@@ -1132,6 +1151,7 @@ impl ListState {
             return;
         }
         self.items_changed = true;
+        self.reset_fit_cross();
         // The visible content keeps its place instead.
         self.pin = None;
         let anchor = self
@@ -1213,6 +1233,7 @@ impl ListState {
             return;
         }
         self.items_changed = true;
+        self.reset_fit_cross();
         self.prefetched = None;
         self.pin = None;
         self.reorder_sparse(diff);
@@ -2197,6 +2218,7 @@ impl ListState {
         let old = self.count;
         self.count = count;
         self.items_changed = true;
+        self.reset_fit_cross();
         // The rows past the end went: a cell that showed one shows whatever
         // comes there next only once bound again.
         for s in &mut self.slots {

@@ -2752,3 +2752,75 @@ fn large_select_with_wide_items_stays_virtualized_while_expanding() {
         "large select stays virtualized (only {rendered} rows rendered out of 5000)"
     );
 }
+
+#[test]
+fn scrolling_a_long_list_to_a_wider_row_keeps_popup_width_stable() {
+    let wide_title = "Item 150 — Extremely Long Option Title Only Visible After Scrolling";
+    let items: Vec<SelectItem> = (0..200)
+        .map(|i| {
+            let title = if i == 150 {
+                wide_title.to_owned()
+            } else {
+                format!("Item {i}")
+            };
+            SelectItem::new(format!("item-{i}"), title)
+        })
+        .collect();
+    let frames = Arc::new(Mutex::new(HashMap::<NodeId, Bounds<Points>>::new()));
+    let parents = Arc::new(Mutex::new(HashMap::<NodeId, NodeId>::new()));
+    let props = popup_width_props(items, 60.0);
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(300.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<PopupWidthSelect>(
+            move || props.clone(),
+        ))
+    };
+    config.environment.os = Os::Windows;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    let (into_frames, into_parents) = (frames.clone(), parents.clone());
+    app.observe(move |_, batch| {
+        let mut f = into_frames.lock().unwrap();
+        let mut p = into_parents.lock().unwrap();
+        for item in &batch.items {
+            match *item {
+                MountItem::Frame { id, frame } => {
+                    f.insert(id, frame);
+                }
+                MountItem::Insert { parent, child, .. } => {
+                    p.insert(child, parent);
+                }
+                _ => {}
+            }
+        }
+    });
+    app.first_render().unwrap();
+    app.wait_for("role:option[Item 0]").unwrap();
+    app.idle(Duration::from_millis(100)).unwrap();
+
+    let list = app.screen().id("role:listbox").unwrap();
+    let popup_id = parents.lock().unwrap()[&list];
+    let initial_width = frames.lock().unwrap()[&popup_id].size.width;
+    let wide_selector = format!("role:option[{wide_title}]");
+    assert!(
+        app.screen().id(&wide_selector).is_err(),
+        "item 150 is not mounted before scrolling"
+    );
+
+    // Scroll down until item 150 mounts into view.
+    let mut mounted_wide = false;
+    for _ in 0..30 {
+        app.scroll("role:listbox", px(200.0)).unwrap();
+        app.idle(Duration::from_millis(50)).unwrap();
+        if app.screen().id(&wide_selector).is_ok() {
+            mounted_wide = true;
+            break;
+        }
+    }
+    assert!(mounted_wide, "scrolling reached and mounted item 150");
+    let after_scroll_width = frames.lock().unwrap()[&popup_id].size.width;
+    assert_eq!(
+        after_scroll_width, initial_width,
+        "popup width must stay stable while scrolling to a wider row: before={initial_width:?} after={after_scroll_width:?}"
+    );
+}
