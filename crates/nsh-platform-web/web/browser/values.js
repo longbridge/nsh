@@ -51,8 +51,13 @@ export class Values {
     this.memos = new WeakSet();
     this.mirrors = new WeakMap();
     this.depth = 0;
-    // Some slot holds its value weakly since the last accounting.
-    this.weakened = false;
+    // Weakened slots owned by a Rust class instance (`kind === 0`), keyed by
+    // instance ID so `Bindings::instance` (op 29) promotes only that instance's
+    // callbacks before Rust can clone them.
+    this.escapable = new Map();
+    this.dirty = false;
+    this.pendingStrong = 0;
+    this.releaseNode = null;
     this.collectTimer = 0;
     this.lastCollect = 0;
     // How long the last accounting took, in ms.
@@ -73,7 +78,9 @@ export class Values {
       if (!symbol) { symbol = { id: this.nextIdentity++, refs: 0 }; this.symbols.set(value, symbol); }
       symbol.refs++;
     }
-    this.slots[index] = { value, refs: 1, generation, symbol, node: this.nodeIds.get(value) ?? 0 };
+    const fresh = (typeof value === "object" && value !== null) || typeof value === "function";
+    if (fresh) this.pendingStrong++;
+    this.slots[index] = { value, refs: 1, generation, symbol, node: this.nodeIds.get(value) ?? 0, fresh };
     return ((generation << INDEX_BITS) | index) >>> 0;
   }
   slot(id) {
@@ -92,14 +99,13 @@ export class Values {
     return value;
   }
   // All Wasm entries, including pumps and finalizers, use this boundary.
-  // Temporarily promote before Rust can clone a callback into a task;
-  // only demote after conservative reference accounting, outside every
-  // entry: once for all the calls a task makes, at most every COLLECT_MS.
-  // Until then promoted values stay strong, which only keeps them longer.
-  boundary(body, trace) {
+  // Weakened slots stay weak across unrelated Wasm calls; `retain` promotes
+  // a cloned value on demand and `promoteInstance` (op 29) promotes only a
+  // class instance's callbacks when Rust borrows that instance.
+  boundary(body, trace, mayMutateClasses = true) {
     if (this.closed) return body();
     const outer = this.depth++ === 0;
-    if (outer) this.promote();
+    if (mayMutateClasses && this.classPeers.size) this.dirty = true;
     try { return body(); }
     finally {
       try {
@@ -110,11 +116,17 @@ export class Values {
       } finally { this.depth--; }
     }
   }
-  promote() {
-    if (!this.weakened) return;
-    this.weakened = false;
-    for (const slot of this.slots) {
-      if (slot?.refs > 0 && slot.weak) slot.value = slot.weak.deref();
+  promoteInstance(id) {
+    const slots = this.escapable.get(id);
+    if (!slots) return;
+    this.escapable.delete(id);
+    for (const slot of slots) {
+      if (slot.refs > 0 && slot.weak) {
+        const value = slot.weak.deref();
+        if (value !== undefined) slot.value = value;
+        slot.weak = undefined;
+        this.dirty = true;
+      }
     }
   }
   // How long, at `now`, until the next accounting may run.
@@ -123,7 +135,7 @@ export class Values {
   }
   schedule(trace) {
     this.trace ??= trace;
-    if (this.collectTimer) return;
+    if (this.collectTimer || (!this.dirty && this.pendingStrong === 0 && !this.resting.length)) return;
     const wait = this.collectDelay(pageNow());
     this.collectTimer = collectLater(() => {
       this.collectTimer = 0;
@@ -143,35 +155,54 @@ export class Values {
   // collectable peers hold is held weakly, through those peers.
   collect(trace) {
     this.lastCollect = pageNow();
+    this.dirty = false;
+    this.pendingStrong = 0;
+    this.escapable.clear();
     this.depth++;
     try {
-      // Weak values are held through the mirrors this replaces.
-      this.promote();
       this.edges = [];
       trace();
-      const mirrors = new WeakMap(), counts = new Map();
+      const mirrors = new WeakMap(), counts = new Map(), classEdges = new Map();
       for (const [kind, owner, generation, id] of this.edges) {
         const peer = (kind === 0 ? this.classPeers.get(owner) : kind === 2 ? this.nodes.get(owner) : this.accessors.get(this.accessorKey(owner, generation)))?.deref();
         if (!peer) continue;
         const slot = this.slot(id);
-        if (slot.refs === Infinity || (slot.weak && slot.value === undefined)) continue;
-        const value = slot.value;
+        if (slot.refs === Infinity) continue;
+        const value = slot.weak ? slot.weak.deref() : slot.value;
+        if (value === undefined) continue;
         if ((typeof value !== "object" || value === null) && typeof value !== "function") continue;
         let held = mirrors.get(peer);
         if (!held) mirrors.set(peer, held = []);
         held.push(value);
         counts.set(id, (counts.get(id) ?? 0) + 1);
+        if (kind === 0) {
+          let peers = classEdges.get(id);
+          if (!peers) classEdges.set(id, peers = []);
+          peers.push(owner);
+        }
       }
       for (let i = 4; i < this.slots.length; i++) {
         const slot = this.slots[i];
         if (!slot || !slot.refs) continue;
+        slot.fresh = false;
         const id = ((slot.generation << INDEX_BITS) | i) >>> 0;
-        if (slot.value !== undefined && counts.get(id) === slot.refs) {
-          slot.weak = new WeakRef(slot.value);
-          slot.value = undefined;
-          this.weakened = true;
-        } else if (slot.value !== undefined) {
+        if (counts.get(id) === slot.refs) {
+          if (!slot.weak && slot.value !== undefined) {
+            slot.weak = new WeakRef(slot.value);
+            slot.value = undefined;
+          }
+          const peers = classEdges.get(id);
+          if (slot.weak && peers) {
+            for (const owner of peers) {
+              let list = this.escapable.get(owner);
+              if (!list) this.escapable.set(owner, list = []);
+              list.push(slot);
+            }
+          }
+        } else if (slot.weak) {
           // An unreported/shared Rust reference remains a strong root.
+          const value = slot.weak.deref();
+          if (value !== undefined) slot.value = value;
           slot.weak = undefined;
         }
       }
@@ -184,34 +215,57 @@ export class Values {
       this.lastCollectCost = pageNow() - this.lastCollect;
     }
   }
-  reconcile() { if (this.trace && !this.closed) this.schedule(this.trace); }
+  reconcile() {
+    this.dirty = true;
+    if (this.trace && !this.closed) this.schedule(this.trace);
+  }
   bind(wasm) {
     this.trace = () => wasm.nsh_browser_trace();
     this.attachReactive(wasm, this.trace);
     return Object.fromEntries(Object.entries(wasm).map(([name, value]) => [name,
       typeof value === "function" && name !== "nsh_browser_trace"
-        ? (...args) => this.boundary(() => value(...args), () => wasm.nsh_browser_trace()) : value,
+        ? (...args) => this.boundary(() => value(...args), () => wasm.nsh_browser_trace(), name !== "nsh_browser_read" && name !== "nsh_browser_write") : value,
     ]));
   }
   attachReactive(wasm, trace) {
     if (typeof wasm.nsh_browser_read === "function") {
-      this.readSignal = (id, gen) => this.boundary(() => this.result(wasm.nsh_browser_read(id, gen)), trace);
+      this.readSignal = (id, gen) => this.boundary(() => this.result(wasm.nsh_browser_read(id, gen)), trace, false);
     }
     if (typeof wasm.nsh_browser_write === "function") {
       this.writeSignal = (id, gen, value) => this.boundary(() => {
         const vid = this.put(value);
         this.ok(wasm.nsh_browser_write(id, gen, vid));
         return value;
-      }, trace);
+      }, trace, false);
     }
   }
-  retain(id) { id >>>= 0; this.slot(id).refs++; return id; }
+  retain(id) {
+    id >>>= 0;
+    const slot = this.slot(id);
+    slot.refs++;
+    if (slot.weak) {
+      const value = slot.weak.deref();
+      if (value !== undefined) slot.value = value;
+      slot.weak = undefined;
+      this.dirty = true;
+    }
+    return id;
+  }
   release(id) {
     // Wasm passes ids as i32: from generation 2048 on they arrive negative.
     id >>>= 0;
     if (this.closed || id < 4) return;
     const slot = this.slot(id);
-    if (--slot.refs !== 0) return;
+    if (--slot.refs !== 0) {
+      if (!slot.fresh) this.dirty = true;
+      return;
+    }
+    if (slot.fresh) {
+      slot.fresh = false;
+      this.pendingStrong--;
+    } else {
+      this.dirty = true;
+    }
     if (slot.symbol && --slot.symbol.refs === 0) this.symbols.delete(slot.value);
     slot.symbol = undefined;
     slot.value = undefined;
@@ -228,6 +282,7 @@ export class Values {
       // (`refs`), so their slots are never free.
       slot.generation = 0;
       this.resting.push(id & INDEX_MASK);
+      this.dirty = true;
     }
   }
   with(values, body) {
@@ -263,6 +318,10 @@ export class Values {
     this.nodes.clear();
     this.classPeers.clear();
     this.accessors.clear();
+    this.escapable.clear();
+    this.dirty = false;
+    this.pendingStrong = 0;
+    this.releaseNode = null;
     this.mirrors = new WeakMap();
     this.nodeIds = new WeakMap();
     this.instances = new WeakMap();
@@ -419,7 +478,11 @@ export class Values {
           case 26: return this.put(Reflect.apply(this.get(a), this.get(b), this.get(c)));
           case 27: { const error = this.error; this.error = null; this.hasError = false; return this.put(error); }
           case 28: return this.put(this.wrap(a, b));
-          case 29: return this.instances.get(this.get(a)) ?? 0;
+          case 29: {
+            const id = this.instances.get(this.get(a)) ?? 0;
+            if (id) this.promoteInstance(id);
+            return id;
+          }
           case 48: return this.put(this.makeFunction(a));
           case 31: if (!this.hasError) { this.error = new TypeError(text(b, c)); this.hasError = true; } return EXCEPTION;
           case 32: return Number(this.get(a) === this.get(b));
@@ -500,6 +563,7 @@ export class Values {
               if (outer) { [jsonHandle, jsonBytes] = outer; }
             }
           }
+          case 55: this.releaseNode?.(a); return 0;
           default: throw new Error(`unknown browser value operation ${op}`);
         }
       } catch (error) {
