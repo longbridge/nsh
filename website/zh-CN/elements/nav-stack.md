@@ -231,7 +231,7 @@ TSX 的子函数接收路由值本身，以及一个表示它在栈中位置的 
 | `headerClass` | `.header_style_with(\|s\| ..)` | `string` | 无 | 以类表示的同样的颜色：`bg-*`，标题用 `text-*`，按钮用 `tint-*`（Rust 中为 `.bg(..)`、`.text_color(..)`、`.tint_color(..)`，主题颜色随外观切换）。`headerStyle` 优先于它们。 |
 | `popOnBack` | `.pop_on_back(..)` | `boolean` | `true` | 返回按钮和侧滑返回会弹出页面。见[离开页面](#leaving-a-page)。 |
 | `popOnSwipe` | `.pop_on_swipe(..)` | `boolean` | `true` | 交互式返回手势会弹出页面：iOS 的侧滑返回、Android 跟随手指的预测性返回。返回按钮在任何情况下都会弹出页面。 |
-| `animation` | `.animation(..)` | `"default" \| "slide" \| "fade" \| "shared" \| "none"` | `"default"` | 页面进入和离开的方式。在同一个事件处理函数里，先更新 `animation` 再调用 `pop()` 或 `popToRoot()`，页面就会按新动画退出。`"shared"` 让页面中的共享元素从下层页面里带相同 `sharedElement` 键的视图展开，页面弹出时再缩回，页面其余部分淡入淡出。见[共享元素转场](#共享元素转场)。 |
+| `animation` | `.animation(..)` | `"default" \| "slide" \| "fade" \| "shared" \| "none"` | `"default"` | 页面进入和离开的方式。在同一个事件处理函数里，先更新 `animation` 再调用 `pop()` 或 `popToRoot()`，页面就会按新动画退出。`"shared"` 让页面中的共享元素从下层页面里带相同 `sharedElement` 键的视图展开，页面弹出时再缩回，页面其余部分淡入淡出；在 Android 上它们跟随返回手势。见[共享元素转场](#共享元素转场)。 |
 | `sharedScope` | `.shared_scope(..)` | `string` | 无 | 页面的共享元素和 `ios={{ zoomTransition }}` 的键在哪个作用域里查找下层页面的视图。参见[共享元素转场](#共享元素转场)。 |
 | `transitionShader` | `.transition_shader(TransitionShader::new(program))` | `{ source: string; uniforms?: Record<string, ShaderUniform>; duration?: number }` | 无 | 页面通过一个 WGSL 着色器进入和离开，取代它的 `animation`：`shade(uv)` 以 `sample_from` 读取下面的页面、以 `sample_to` 读取这个页面，`nsh.progress` 在 `duration` 毫秒内（默认 350）从 0 走到 1，页面离开时从 1 回到 0。系统要求减少动态效果时，页面使用自己的 `animation`。见 [Shader](./shader.md)。 |
 | `statusBar` | `.status_bar(..)` | `{ foreground?, hidden?, animated? }` | 无 | iOS 和 Android：页面位于顶部时的状态栏。见[状态栏](../modules/nsh-base.md#status-bar)。 |
@@ -267,6 +267,8 @@ nav_page()
     .animation(ScreenAnimation::Shared)
     .child(image(photo).shared_element(Some(format!("photo-{id}").into())))
 ```
+
+在 Android 10 及以上，用户自己弹出页面时（返回手势、返回键或工具栏的返回箭头），这些视图同样缩回。预测性返回手势（Android 14 及以上）进行中，它们跟随手指移向下层的视图，页面同时随手指淡出；用户取消手势时它们回到页面上；用户松手或按下返回后，它们随页面自身的转场落地，使用该转场的时长和曲线，而不是 `sharedTransition`。它们落地时页面才收到 `onDismiss`，紧随 `onTransitionEnd` 之后，所以页面在它们移动期间保持挂载。由代码弹出（`pop()` 或移除路由）时，它们按 `sharedTransition` 缩回。
 
 下层页面在不止一组里显示同一个键时（例如“最近”一行和“收藏”一行），给每组设一个 `sharedScope`，再给页面设上它所来自那一组的作用域：视图就从该作用域里同键的视图展开，并缩回到它。视图自身的 `sharedScope` 优先于页面的。参见[共享元素](../docs/animation.md#共享元素)。
 

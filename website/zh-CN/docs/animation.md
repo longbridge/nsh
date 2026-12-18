@@ -1033,7 +1033,7 @@ view()
 view().shared_scope(Some("favorites".into())).children(/* 收藏的缩略图 */)
 ```
 
-配对只在同一次更新里发生，所以推入 `NavStack` 的页面里的视图不会和下层页面里（仍然保留）的视图配对，除非页面设了 `animation="shared"`：这时它的视图从下层的视图展开，返回时再缩回去（见 [NavStack](../elements/nav-stack.md#共享元素转场)）。在 iOS 18 及以上，给推入的 `NavPage` 设 `ios={{ zoomTransition: key }}`（`.ios_zoom_transition(..)`），页面会用 UIKit 自带的转场从那个视图放大进入，滑动返回时缩回到它。两者都在页面的作用域里找这个视图：给推入的页面设上它所来自那一组的 `sharedScope`。
+配对只在同一次更新里发生，所以推入 `NavStack` 的页面里的视图不会和下层页面里（仍然保留）的视图配对，除非页面设了 `animation="shared"`：这时它的视图从下层的视图展开，返回时再缩回去（见 [NavStack](../elements/nav-stack.md#共享元素转场)）。在 Android 上，它们也随用户的返回手势缩回：跟随手指移动，用户松手后随页面自身的转场落地。在 iOS 18 及以上，给推入的 `NavPage` 设 `ios={{ zoomTransition: key }}`（`.ios_zoom_transition(..)`），页面会用 UIKit 自带的转场从那个视图放大进入，滑动返回时缩回到它。两者都在页面的作用域里找这个视图：给推入的页面设上它所来自那一组的 `sharedScope`。
 
 ```tsx
 <NavPage title="Photo" sharedScope={from} ios={{ zoomTransition: `photo-${id}` }}>
