@@ -7007,8 +7007,10 @@ mod updater_range_tests {
     #[test]
     fn checks_packages_against_the_launchers_host_profile() {
         let (net, _) = host_with(|_| Vec::new());
-        let mut bundle = Bundle::default();
-        bundle.updater_config = Some(Arc::from(&b"{}"[..]));
+        let bundle = Bundle {
+            updater_config: Some(Arc::from(&b"{}"[..])),
+            ..Default::default()
+        };
         let sets = [nsh_base::registry()];
         let updater =
             UpdaterOverNetwork::host(Some(net), None, &bundle, ExtensionStates::default(), &sets)
