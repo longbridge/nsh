@@ -574,6 +574,15 @@ fn drive(
 ) -> Result<Vec<TestResult>, String> {
     let mut ui_sets = run.ui_sets.clone();
     ui_sets.extend(crate::test_sets());
+    // The test file runs on this host: anchor relative `import.meta.url`
+    // paths at its app directory (`asset_root`), matching desktop runs.
+    let bundle = if bundle.system_paths.plugin_dir.is_none() {
+        let mut paths = bundle.system_paths.clone();
+        paths.plugin_dir = Some(asset_root.to_path_buf());
+        bundle.with_system_paths(paths)
+    } else {
+        bundle
+    };
     let config = EngineConfig {
         // The sets' fonts load as the engine starts; what the test file
         // imports is named from its app's directory.
@@ -1043,6 +1052,7 @@ impl Session {
             return self.open_on_host(entry, &path, launch, start);
         }
         let entry_dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let platform = launch.platform.unwrap_or_default();
         // A bundle's assets are named from its app's directory (an entry
         // below it, `tests/SubApp.tsx`, too); a Rust root's files are its
         // crates', by name.
@@ -1052,10 +1062,23 @@ impl Session {
                 source_map,
                 asset_root,
             } => {
-                let bundle = match source_map {
+                let mut bundle = match source_map {
                     Some(map) => bundle.with_source_map(map),
                     None => *bundle,
                 };
+                // Desktop platforms locate the app in its directory on disk
+                // (as `nsh run` and `nsh test --target` set `NSH_DEV_APP_DIR`);
+                // mobile and web apps keep `plugin_dir` unset so
+                // `import.meta.url` resolves against `asset:/`.
+                if matches!(
+                    platform,
+                    Platform::Macos | Platform::Windows | Platform::Linux
+                ) && bundle.system_paths.plugin_dir.is_none()
+                {
+                    let mut paths = bundle.system_paths.clone();
+                    paths.plugin_dir = Some(asset_root.clone());
+                    bundle = bundle.with_system_paths(paths);
+                }
                 (nsh_engine::App::Js(bundle), asset_root)
             }
             Built::Rust(root) => (nsh_engine::App::Rust(*root), entry_dir),
@@ -1092,7 +1115,6 @@ impl Session {
         let storage = MemoryStorage::new(launch.storage.0);
         let files = set_files(&self.run.ui_sets);
         let safe_area = launch.safe_area.unwrap_or_default();
-        let platform = launch.platform.unwrap_or_default();
         // Loaded before the app starts, as the page's host is: what it
         // sends meanwhile waits for the app.
         let page_host = match &self.run.page_host {
