@@ -1405,8 +1405,10 @@ Builds that link nothing of the app's own (`rust_app.rs`):
   so build scripts see `PROFILE=release`.
 - `BuiltOnce` skips Cargo for a build whose manifests name only generated or installed paths: it records a fingerprint
   (this nsh's binary, the manifests and lock, the package's generated files, the command line and Cargo's environment)
-  with the binary's size and time in `<workspace>/.built/`, and returns the binary while both hold. Even a no-op Cargo
-  takes a moment, and a Cargo that copies its binaries anew each time makes macOS check the signature again on launch.
+  with the binary's size and time in `<workspace>/.built/`, and returns the binary while both hold. The record also
+  keeps the variables the last build's units read (a build script's `rerun-if-env-changed`, a crate's `env!`), so a
+  change to one runs Cargo as it would rebuild those units. Even a no-op Cargo takes a moment, and a Cargo that copies
+  its binaries anew each time makes macOS check the signature again on launch.
 
 `nsh check` does not `cargo check` nshm (only `nsh.json`'s crates outside `~/.nsh/nshms`). Not yet: a registry of TSX nshm, prebuilt
 binaries, cleaning old versions, per-target support checks and an OTA check of the shell's linked modules.
