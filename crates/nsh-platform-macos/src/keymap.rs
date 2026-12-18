@@ -82,6 +82,10 @@ pub(crate) fn pressed(surface: &Rc<Surface>, event: &NSEvent) -> bool {
         surface.control(|c| c.set_input_modality(nsh_core::platform::InputModality::Keyboard));
     }
     let control = || crate::input::control_activation_target(surface, event).is_some();
+    let around = {
+        let root = root.clone();
+        move || crate::text_input::selects_around(surface, &root)
+    };
     let Some((window_root, focus)) = focus_in(surface, &window, root, control) else {
         return false;
     };
@@ -97,6 +101,28 @@ pub(crate) fn pressed(surface: &Rc<Surface>, event: &NSEvent) -> bool {
         Some(keystroke) => table.find_with(window_root, keystroke, focus, repeat),
         None => nsh_core::keymap::KeyMatch::None,
     };
+    // Copy and Select All act on the text selected around a focused input
+    // (an Editor's sink) rather than by the focus' bindings of their keys:
+    // the user selected it after the input's own text (nsh#6663). A key
+    // the input edits or selects by (typing, Shift+Left, the editor's own
+    // bindings) makes the input's text the newer: the selection around it
+    // goes.
+    if around()
+        && let Some(keystroke) = stroke
+    {
+        let fires = matches!(found, nsh_core::keymap::KeyMatch::Fire(_));
+        if fires && let Some(act) = text_command(keystroke) {
+            act(surface);
+            return true;
+        }
+        let edits = match found.fired() {
+            Some(id) => table.bindings().iter().any(|b| b.id == id && b.for_focus),
+            None => !keystroke.modifiers.holds_shortcut(),
+        };
+        if edits && text_command(keystroke).is_none() {
+            crate::text::clear(surface);
+        }
+    }
     if let Some(id) = found.fired() {
         surface.event(
             ROOT_ID,
@@ -176,10 +202,17 @@ pub(crate) fn command(
     let Some(root) = crate::window::root_in(surface, window) else {
         return false;
     };
+    let around =
+        text_command(stroke).is_some() && crate::text_input::selects_around(surface, &root);
     let Some((window_root, focus)) = focus_in(surface, window, root, || false) else {
         return false;
     };
     let found = table.find_with(window_root, stroke, focus, false);
+    // As a pressed key ([`pressed`]): the text selected around a focused
+    // input takes Copy and Select All from a binding that would take them.
+    if around && matches!(found, nsh_core::keymap::KeyMatch::Fire(_)) {
+        return false;
+    }
     if fire && let Some(id) = found.fired() {
         surface.event(
             ROOT_ID,
@@ -207,6 +240,20 @@ pub(crate) fn menu_keystroke(role: nsh_core::desktop::MenuRole) -> Option<Keystr
         },
         key: Key::Char(c),
     })
+}
+
+/// What Copy's or Select All's key (`stroke`) does to selected text: the
+/// selection copied, or all of the selectable text selected. None for
+/// another key.
+fn text_command(stroke: Keystroke) -> Option<fn(&crate::surface::Surface) -> bool> {
+    use nsh_core::desktop::MenuRole;
+    if menu_keystroke(MenuRole::Copy) == Some(stroke) {
+        Some(crate::text::copy)
+    } else if menu_keystroke(MenuRole::SelectAll) == Some(stroke) {
+        Some(crate::text::select_all)
+    } else {
+        None
+    }
 }
 
 /// Whether an input method is composing in the focused input client (it has
