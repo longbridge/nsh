@@ -88,7 +88,6 @@ impl<M: TextEngine> Core<M> {
             cull_settled_holders: Vec::new(),
             cull_walking: false,
             columns: rustc_hash::FxHashMap::default(),
-            columns_epoch: 0,
             hit_epoch: 0,
             hit_columns: std::cell::RefCell::new(measure::HitColumns::default()),
             pace: pace::Pace::default(),

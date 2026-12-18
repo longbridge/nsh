@@ -134,6 +134,9 @@ impl<M: TextEngine> Core<M> {
         // Applying the rows used to be one op each: culling still sees the
         // same kind of activity, though the vector moves are batched.
         self.cull_epoch += 1;
+        if let Ok(parent) = self.key(parent_id) {
+            self.invalidate_column(parent);
+        }
         self.insert_with_mode::<true>(parent_id, child_id, before)?;
         // Its corners follow its new parent's, as applying an Insert op does.
         if let Ok(key) = self.key(child_id)
@@ -311,6 +314,7 @@ impl<M: TextEngine> Core<M> {
 
         // Swap the slot in place in both logical and layout child vectors.
         self.cull_epoch += 1;
+        self.invalidate_column(parent);
         self.nodes[parent as usize].children[pos] = new_key;
         self.nodes[new_key as usize].parent = parent;
         // The placeholder's key is freed below: what the parent settled of
@@ -581,6 +585,7 @@ impl<M: TextEngine> Core<M> {
             if let Some(retags) = self.retags.as_deref_mut() {
                 retags.invalidate_parent(parent);
             }
+            self.invalidate_column(parent);
         }
         if !is_tail_append
             && self.nodes[parent as usize]
@@ -850,6 +855,7 @@ impl<M: TextEngine> Core<M> {
                     retags.invalidate_parent(parent);
                 }
             }
+            self.invalidate_column(parent);
         }
         self.key_content_changed(parent);
         self.tree_order_changed |= self.track_tree_order;
@@ -1168,6 +1174,8 @@ impl<M: TextEngine> Core<M> {
         if self.shared_passes.as_ref().is_some_and(|(k, ..)| *k == key) {
             self.shared_passes = None;
         }
+        self.invalidate_column(key);
+        self.invalidate_parent_column(key);
         let node = self.nodes.remove(key as usize);
         self.ch_readers -= usize::from(node.reads_ch);
         self.slots.remove(id as usize);

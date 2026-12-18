@@ -1443,6 +1443,7 @@ impl<M: TextEngine> Core<M> {
                     && scroll.horizontal != horizontal
                 {
                     scroll.horizontal = horizontal;
+                    self.columns.clear();
                     flags |= dirty::SCROLL;
                     let rtl = node.rtl;
                     if let Some(list) = node.list.as_mut() {

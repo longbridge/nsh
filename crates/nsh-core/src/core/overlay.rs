@@ -631,6 +631,7 @@ impl<M: TextEngine> Core<M> {
         self.set_inline(key, false);
         let node = &mut self.nodes[key as usize];
         node.fixed_view = true;
+        self.invalidate_parent_column(key);
         self.hit_epoch += 1;
         let node = &mut self.nodes[key as usize];
         node.root = Some(Box::default());
@@ -673,6 +674,7 @@ impl<M: TextEngine> Core<M> {
         self.queue_overlays_in(key, true);
         let node = &mut self.nodes[key as usize];
         node.fixed_view = false;
+        self.invalidate_parent_column(key);
         self.hit_epoch += 1;
         let node = &mut self.nodes[key as usize];
         node.root = None;
