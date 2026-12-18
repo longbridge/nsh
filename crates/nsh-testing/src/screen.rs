@@ -449,6 +449,10 @@ struct View {
     canvas_node: bool,
     /// The registered native component the view hosts (`native()`).
     native: Option<NativeComponent>,
+    /// The commands the view's native component received since it mounted
+    /// (`app.nativeCommands`).
+    #[cfg(any(test, feature = "js"))]
+    native_commands: Vec<NativeCommand>,
 }
 
 /// A registered native component a view hosts, as the app last set it
@@ -459,6 +463,15 @@ pub struct NativeComponent {
     pub name: Arc<str>,
     /// Its props, by name.
     pub props: BTreeMap<Arc<str>, nsh_core::JsonValue>,
+}
+
+/// A command a registered native component was sent (`ref.command`), for
+/// `app.nativeCommands`.
+#[cfg(any(test, feature = "js"))]
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct NativeCommand {
+    pub(crate) name: Arc<str>,
+    pub(crate) args: nsh_core::JsonValue,
 }
 
 /// A view's style as the app set it ([`Screen::view_style`]).
@@ -1063,6 +1076,17 @@ impl Screen {
             MountItem::Command { id, command } => {
                 self.command(*id, command);
                 self.commands.push((*id, command.clone()));
+                #[cfg(any(test, feature = "js"))]
+                if let Command::Native { name, args } = command
+                    && self.in_window(*id)
+                    && let Some(view) = self.nodes.get_mut(id)
+                    && view.native.is_some()
+                {
+                    view.native_commands.push(NativeCommand {
+                        name: name.clone(),
+                        args: args.clone(),
+                    });
+                }
             }
             _ => {}
         }
@@ -1460,6 +1484,21 @@ impl Screen {
         Ok(self.nodes.get(&id).and_then(|v| v.native.clone()))
     }
 
+    /// The commands the registered native component the view `selector`
+    /// names was sent (`ref.command`) since it mounted, in order. `None`
+    /// when no view matches; an error when several do or the view hosts
+    /// none.
+    #[cfg(any(test, feature = "js"))]
+    pub(crate) fn native_commands(
+        &self,
+        selector: &str,
+    ) -> Result<Option<Vec<NativeCommand>>, String> {
+        let Some(id) = self.native_view(selector)? else {
+            return Ok(None);
+        };
+        Ok(self.nodes.get(&id).map(|v| v.native_commands.clone()))
+    }
+
     /// The view `selector` names, which hosts a native component.
     pub(crate) fn native_view(&self, selector: &str) -> Result<Option<NodeId>, String> {
         let parsed = Selector::parse(selector)?;
@@ -1623,6 +1662,20 @@ impl Screen {
         if let Some(key) = self.key_focus.filter(|&v| self.within(v, id)) {
             self.key_focus = None;
             self.clear_state(key, nsh_core::tailwind::state::FOCUSED);
+        }
+        #[cfg(any(test, feature = "js"))]
+        if self.children.contains_key(&id) {
+            let mut stack = vec![id];
+            while let Some(node) = stack.pop() {
+                if let Some(view) = self.nodes.get_mut(&node) {
+                    view.native_commands.clear();
+                }
+                if let Some(children) = self.children.get(&node) {
+                    stack.extend(children.iter().copied());
+                }
+            }
+        } else if let Some(view) = self.nodes.get_mut(&id) {
+            view.native_commands.clear();
         }
     }
 
@@ -5235,6 +5288,117 @@ mod tests {
             layout: nsh_core::TextLayout(Arc::new(())),
             content: Bounds::default(),
         }
+    }
+
+    fn component(id: NodeId, name: &str) -> MountItem {
+        MountItem::Component {
+            id,
+            name: Arc::from(name),
+        }
+    }
+
+    fn native(id: NodeId, name: &str, args: nsh_core::JsonValue) -> MountItem {
+        MountItem::Command {
+            id,
+            command: Command::Native {
+                name: Arc::from(name),
+                args,
+            },
+        }
+    }
+
+    #[test]
+    fn native_commands_are_read_idempotently_and_dropped_on_removal() {
+        let mut screen = Screen::default();
+        screen.apply(&batch(vec![
+            create(2, ViewKind::Native),
+            frame(2, 0.0, 0.0, 10.0, 10.0),
+            insert(1, 2),
+            component(2, "acme.toggle"),
+            native(2, "pulse", nsh_core::JsonValue::Null),
+            native(2, "seek", nsh_core::JsonValue::from(3)),
+            // A second native component keeps its own command log.
+            create(3, ViewKind::Native),
+            frame(3, 20.0, 0.0, 10.0, 10.0),
+            insert(1, 3),
+            component(3, "acme.toggle"),
+            native(3, "reset", nsh_core::JsonValue::Null),
+            // A view that hosts no native component keeps none, though the
+            // core sends it commands too.
+            create(4, ViewKind::View),
+            frame(4, 40.0, 0.0, 10.0, 10.0),
+            insert(1, 4),
+            native(4, "pulse", nsh_core::JsonValue::Null),
+        ]));
+        let expected = [
+            NativeCommand {
+                name: Arc::from("pulse"),
+                args: nsh_core::JsonValue::Null,
+            },
+            NativeCommand {
+                name: Arc::from("seek"),
+                args: nsh_core::JsonValue::from(3),
+            },
+        ];
+        assert_eq!(screen.native_commands("view:2").unwrap().unwrap(), expected);
+        assert_eq!(screen.native_commands("view:2").unwrap().unwrap(), expected);
+        assert_eq!(
+            screen.native_commands("view:3").unwrap().unwrap(),
+            [NativeCommand {
+                name: Arc::from("reset"),
+                args: nsh_core::JsonValue::Null,
+            }]
+        );
+        assert!(screen.native_commands("view:40").unwrap().is_none());
+        assert_eq!(
+            screen.native_commands("view:4").unwrap_err(),
+            "`view:4` is not a native component: name the view of a `native()` element"
+        );
+
+        // Removing a parent subtree discards descendant commands, and
+        // commands sent to a detached view are not recorded.
+        screen.apply(&batch(vec![
+            create(10, ViewKind::View),
+            create(11, ViewKind::Native),
+            frame(10, 0.0, 20.0, 20.0, 20.0),
+            frame(11, 0.0, 0.0, 10.0, 10.0),
+            insert(1, 10),
+            insert(10, 11),
+            component(11, "acme.toggle"),
+            native(11, "pulse", nsh_core::JsonValue::Null),
+        ]));
+        assert_eq!(screen.native_commands("view:11").unwrap().unwrap().len(), 1);
+        screen.apply(&batch(vec![
+            MountItem::Remove { id: 10 },
+            native(11, "stale", nsh_core::JsonValue::Null),
+        ]));
+        assert!(screen.native_commands("view:11").unwrap().is_none());
+        // Even if re-inserted before Delete, no pre-removal or detached commands remain.
+        screen.apply(&batch(vec![insert(1, 10)]));
+        assert!(
+            screen
+                .native_commands("view:11")
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
+
+        // Deleting or recreating a view under a reused NodeId leaves no stale commands.
+        screen.apply(&batch(vec![native(2, "pulse", nsh_core::JsonValue::Null)]));
+        screen.apply(&batch(vec![MountItem::Delete { id: 2 }]));
+        screen.apply(&batch(vec![
+            create(2, ViewKind::Native),
+            frame(2, 0.0, 0.0, 10.0, 10.0),
+            insert(1, 2),
+            component(2, "acme.toggle"),
+        ]));
+        assert!(
+            screen
+                .native_commands("view:2")
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

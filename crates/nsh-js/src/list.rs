@@ -1910,7 +1910,7 @@ unsafe extern "C" fn separated_run(
             drop(component);
             // The cached separator lives with the cell, not this rerunning
             // computation: so does what its getter makes (an `<If>`'s memo).
-            separator = nsh_core::reactive::with_owner(reactive::Js(cx), owner as u32, || {
+            separator = nsh_core::reactive::with_owner(reactive::Js::new(cx), owner as u32, || {
                 let next = get_atom(cx, props, atoms.separator);
                 if qjs::JS_IsException(next) {
                     return next;

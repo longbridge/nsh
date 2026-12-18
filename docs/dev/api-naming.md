@@ -1079,7 +1079,7 @@ and `Input`'s React Native names follow the rules as well.
 | `onOpenChange({ open, reason })` of the popups | | `Popover::on_open_change`, `DialogChangeReason` | `OpenChangeReason`: `"triggerPress"`, `"pressOutside"`, `"backdropPress"`, `"cancel"`, `"select"`, `"hover"`, `"focus"`, `"longPress"`, `"contextMenu"`; every request of the user, controlled or not |
 | `popupStartingClass` / `popupStartingStyle`, `popupEndingClass` / `popupEndingStyle` (`Popover`, `HoverCard`, `Menu`, `ContextMenu`, `Select`, `Combobox`, `DatePicker`); `startingClass` / `startingStyle`, `endingClass` / `endingStyle` (`Tooltip`) | | none in gpui-kit (its popups vanish at once, `gpui-kit` `component/src/popover.rs`); Base UI's `data-starting-style` / `data-ending-style`; `Toast`'s `startingClass` / `endingClass` | A state's look of the part it styles: `<part>` + Toast's state names (`Tooltip` is its own bubble, so no part); classes and styles, as every part; the popup stays mounted through its ending look's transitions |
 | `popupMacos` / `popupWindows` (`Popover`, `HoverCard`, `Menu`, `ContextMenu`, `Select`, `Combobox`, `DatePicker`) | | none in gpui-kit (its popups take a `Styled` refinement only); WinUI's flyouts and AppKit's menus draw their system material themselves (#6124) | `<part>` + the view prop's platform name (`macos`, `windows`): a view's `MacOSProps` / `WindowsProps` for the part the base builds, which `popupStyle` cannot carry (backdrops are view props, not styles); no starting or ending versions, no `popupIos` |
-| `onPosition({ placement, bounds, available })` of `Popover`, `HoverCard`, `Menu`, `ContextMenu` | | the core `Overlay`'s `onPosition` | The overlay's report, forwarded with its payload's names |
+| `onPosition({ placement, bounds, available })` of `Popover`, `HoverCard`, `Menu`, `ContextMenu`, `Select`, `Combobox` | | the core `Overlay`'s `onPosition` | The overlay's report, forwarded with its payload's names |
 | `onOpen`, `onClose`, `onCancel` of the popups | | `DialogTrigger::on_open`, `Dialog::on_close`, `Dialog::on_cancel` | One set with `Dialog`'s (`Popover`, `Menu`, `ContextMenu`, `Sheet`; `Tooltip` and `HoverCard` without `onCancel`): `onOpen` / `onClose` once it is all there / gone, whoever changed `open`; `onCancel` for each attempt of the user to close it (Escape or back, a press outside or on the backdrop), whether or not its `closeOn<Trigger>` let it close |
 | `gpui-base`'s `TooltipDefaults::grace_period` (300 ms, for the whole app) | none: `Tooltip` has a fixed 300 ms grace period (the core's `HINT_GRACE_PERIOD`): the pointer coming to a trigger this soon after it left a trigger whose tooltip it showed, or while that one is still up, shows it at once, without `delay`; a tooltip whose `delay` never ends still waits | `base/src/tooltip.rs:58-107`, `:264-283`; `gpui-component` `tooltip.rs:333-339` (a press `hide`s, with none); Radix `TooltipProvider`'s `skipDelayDuration`, Base UI `Tooltip.Provider`'s `timeout` | `gpui-base`'s default, as a behaviour rather than a prop: no app has needed another period, so no public surface is added for it. Not followed: the tooltip does not stay through the period after the pointer left (`gpui-base`'s one overlay per window lingers to switch to the next trigger): each trigger has a tooltip of its own, which hides as the pointer leaves, as Radix's do, while the next shows at once. A press on a trigger ends the period, as `gpui-component`'s press does |
 | **Avatar** (new) | | | |
@@ -1129,6 +1129,13 @@ Center)`, Compose's default scale, and the web's View Transitions, which scale s
 value: the content keeps the layout of its end and the moving frame clips it. Compose's other `ContentScale` and
 `Alignment` choices are left out until an app needs them; the enum is non-exhaustive so they can come as new values.
 
+## Shader frame rate
+
+`Shader.frameRate` (Rust `ShaderView::frame_rate`) caps how often a time-driven shader redraws, in frames per second.
+It uses the same name and unit as animation timing options and the same upper limit as `animationFrameRate`.
+Like MetalKit's `preferredFramesPerSecond` and Android's `Surface.setFrameRate`, it takes one rate in Hz.
+The shader skips submissions locally so other views keep their own timing.
+
 ## Test drag timing
 
 `nsh/test` uses `DragOptions.hold` for the total rest before movement, matching the existing native agent's
@@ -1144,8 +1151,8 @@ languages. This is a test-driver extension without a corresponding GPUI control 
 already follow: Playwright's `pauseAt(time)` jumps to `time` and pauses there; NSH's `pause()` takes no time and
 pauses where the clock stands (a test that wants a jump first calls `fastForward` or `runFor`). As there, a frame the
 app asks for while paused waits for the next explicit move. Rust's `Headless::pause_clock` / `resume_clock`. On
-Windows and Linux the agent takes both, its surface timing its animations by the held clock; the other native agents
-reject both for now. A test-driver extension without a corresponding GPUI control API.
+Windows, Linux and macOS the agent takes both, its surface timing its animations by the held clock; the other native
+agents reject both for now. A test-driver extension without a corresponding GPUI control API.
 
 ## Test stub response parts
 

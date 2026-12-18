@@ -150,6 +150,8 @@ mod reload_prompt;
 mod removed_focus;
 #[cfg(target_os = "macos")]
 mod scaled_input;
+#[cfg(all(target_os = "macos", feature = "dev"))]
+mod screenshot_images;
 #[cfg(target_os = "macos")]
 mod scroll_hover;
 #[cfg(all(target_os = "macos", feature = "dev"))]
@@ -266,6 +268,14 @@ fn main() {
                 reload_prompt::run();
                 #[cfg(not(feature = "dev"))]
                 panic!("reload_prompt needs --features dev");
+            } else if std::env::var_os("NSH_SCREENSHOT_IMAGES_CASE").is_some() {
+                #[cfg(feature = "dev")]
+                screenshot_images::run_case();
+            } else if std::env::var_os("NSH_SCREENSHOT_IMAGES_CHECK_ONLY").is_some() {
+                #[cfg(feature = "dev")]
+                screenshot_images::run();
+                #[cfg(not(feature = "dev"))]
+                panic!("screenshot_images needs --features dev");
             } else if std::env::var_os("NSH_TITLE_BAR_CHECK_ONLY").is_some() {
                 title_bar::run();
             } else if std::env::var_os("NSH_BACKDROP_TEXT_CHECK_ONLY").is_some() {
@@ -498,6 +508,8 @@ fn main() {
                 title_bar::run();
                 #[cfg(feature = "dev")]
                 reload_prompt::run();
+                #[cfg(feature = "dev")]
+                screenshot_images::run();
                 window_dialog::run();
                 modal_fade::run();
                 modal_focus::run();
