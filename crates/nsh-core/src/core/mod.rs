@@ -241,6 +241,9 @@ struct RootState {
     /// A leading, trailing or title header item laid out with no width: nothing
     /// of it shows, so the screen's options leave it out of the bar.
     empty: bool,
+    /// Whether an ancestor was `display: none` when the root was last laid out
+    /// (zeroing its frames in [`Core::emit_frames`]).
+    laid_out_hidden: bool,
     /// `nativeID` (input accessories).
     native_id: Option<Box<str>>,
     /// `statusBar` (screens and modals).
