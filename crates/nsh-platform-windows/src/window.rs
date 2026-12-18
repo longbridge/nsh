@@ -3650,6 +3650,53 @@ mod tests {
         unsafe { DestroyWindow(hwnd).unwrap() };
     }
 
+    #[test]
+    fn bindings_use_the_character_of_the_window_that_received_the_key() {
+        use nsh_core::keymap::{KeyBinding, Keymap, Keystroke, When};
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let a = crate::app_window::tests::open_test_window(surface, 7, None);
+        let b = crate::app_window::tests::open_test_window(surface, 8, None);
+        let binding = KeyBinding::new(
+            1,
+            Keystroke::parse_with("a", false).unwrap(),
+            When::Always,
+            false,
+        )
+        .in_window(7);
+        for table in [
+            Keymap::new(vec![binding]),
+            Keymap::new(vec![]).with_typed(vec![binding]),
+        ] {
+            crate::keymap::set(surface, Arc::new(table));
+            // SAFETY: both windows belong to this thread.
+            let _ = unsafe { SetFocus(Some(a)) };
+            drain_messages(a);
+            drain_messages(b);
+            post_key(a, 0x41, 0x1E);
+            let down = next_message(a).unwrap();
+            assert_eq!(down.message, WM_KEYDOWN);
+            // SAFETY: the message and both windows belong to this test thread.
+            unsafe {
+                let _ = TranslateMessage(&down);
+                assert!(char_queued(a));
+                let _ = SetFocus(Some(b));
+                assert_eq!(GetFocus(), b);
+                // B's character cannot fire A's typed binding or be removed by it.
+                PostMessageW(Some(b), WM_CHAR, WPARAM(13), LPARAM(1)).unwrap();
+                DispatchMessageW(&down);
+            }
+            assert!(!char_queued(a), "A's binding consumes its character");
+            assert!(char_queued(b), "B keeps its character");
+            drain_char(b);
+        }
+        crate::app_window::close_all(surface);
+        // SAFETY: this test's own host.
+        unsafe { DestroyWindow(app.hwnd()).unwrap() };
+    }
+
     /// A private, untranslated captured key down consumed by an app
     /// binding never scavenges a character it did not make: one posted
     /// after translation would have run and before the dispatch stays.

@@ -19,13 +19,13 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use nsh_core::{
-    EventKind, EventPayload, PayloadValue, ROOT_ID,
+    EventKind, EventPayload, NodeId, PayloadValue, ROOT_ID,
     keymap::{Key, KeyFocus, KeyMatch, Keymap, Keystroke, Modifiers},
     platform::Os,
 };
-use windows::Win32::UI::{
-    Input::KeyboardAndMouse::GetFocus,
-    WindowsAndMessaging::{MSG, PM_NOREMOVE, PM_REMOVE, PeekMessageW, WM_CHAR, WM_SYSCHAR},
+use windows::Win32::{
+    Foundation::HWND,
+    UI::WindowsAndMessaging::{MSG, PM_NOREMOVE, PM_REMOVE, PeekMessageW, WM_CHAR, WM_SYSCHAR},
 };
 
 use crate::{input::KeyEvent, surface::Surface};
@@ -86,12 +86,15 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
         KeyMatch::None if table.takes_typed() => typed(surface, &table, event, window, editing),
         found => found,
     };
-    if found.consumed() && event.translated {
+    if found.consumed()
+        && event.translated
+        && let Some(hwnd) = keyboard_window(surface, window)
+    {
         // Only characters this key's translation made may go: a key that
         // was never translated (a captured private message, input
         // synthesized in the backend) queued none, and anything found
         // would be someone else's.
-        drop_char(surface);
+        drop_char(hwnd);
     }
     found.consumed()
 }
@@ -107,24 +110,19 @@ fn typed(
     surface: &Surface,
     table: &Keymap,
     event: &KeyEvent,
-    window: nsh_core::NodeId,
+    window: NodeId,
     editing: bool,
 ) -> KeyMatch {
     if !event.translated || event.sys || event.vk == VK_PROCESSKEY {
         return KeyMatch::None;
     }
+    let Some(hwnd) = keyboard_window(surface, window) else {
+        return KeyMatch::None;
+    };
     let mut msg = MSG::default();
     // SAFETY: a look at this thread's queue (no removal), with a local out
     // value.
-    let queued = unsafe {
-        PeekMessageW(
-            &mut msg,
-            Some(keyboard_window(surface)),
-            WM_CHAR,
-            WM_CHAR,
-            PM_NOREMOVE,
-        )
-    };
+    let queued = unsafe { PeekMessageW(&mut msg, Some(hwnd), WM_CHAR, WM_CHAR, PM_NOREMOVE) };
     let Some(text) = queued
         .as_bool()
         .then(|| typed_text(msg.wParam.0 as u16))
@@ -176,11 +174,8 @@ fn typed_modifiers(m: crate::input::Modifiers) -> Modifiers {
     }
 }
 
-/// Removes the characters `TranslateMessage` queued for the consumed key:
-/// in the window that has the keyboard (the main one or a window of the
-/// app's own; every window's keys go through the app's keymap).
-fn drop_char(surface: &Surface) {
-    let hwnd = keyboard_window(surface);
+/// Removes the characters `TranslateMessage` queued for the consumed key.
+fn drop_char(hwnd: HWND) {
     let mut msg = MSG::default();
     for kind in [WM_CHAR, WM_SYSCHAR] {
         // SAFETY: a plain call with a local out value, for a window of
@@ -191,16 +186,15 @@ fn drop_char(surface: &Surface) {
     }
 }
 
-/// The window whose queue `TranslateMessage` queued the character in: the
-/// window that has the keyboard, else the surface's.
-fn keyboard_window(surface: &Surface) -> windows::Win32::Foundation::HWND {
-    // SAFETY: a plain query of this thread's focus.
-    let focus = unsafe { GetFocus() };
-    if focus.is_invalid() {
+/// `TranslateMessage` posts to the key's window. Focus can already be
+/// elsewhere by dispatch. A null HWND would search the whole thread.
+fn keyboard_window(surface: &Surface, window: NodeId) -> Option<HWND> {
+    let hwnd = if window == ROOT_ID {
         surface.hwnd()
     } else {
-        focus
-    }
+        crate::app_window::hwnd_of(surface, window)?
+    };
+    (!hwnd.is_invalid()).then_some(hwnd)
 }
 
 /// The keystroke of a key down.
