@@ -4443,6 +4443,90 @@ pub(crate) fn protocol_layout(l: ViewLayout) -> nsh_dev::protocol::ViewLayout {
     out
 }
 
+/// A [`ViewKind`] as `app.layoutTree` and the test protocol name it.
+#[cfg(any(feature = "agent", feature = "js"))]
+pub(crate) fn view_kind_name(kind: ViewKind) -> &'static str {
+    match kind {
+        ViewKind::View => "view",
+        ViewKind::Text => "text",
+        ViewKind::Image => "image",
+        ViewKind::Scroll => "scroll",
+        ViewKind::Input => "input",
+        ViewKind::Stack => "stack",
+        ViewKind::Screen => "screen",
+        ViewKind::Modal => "modal",
+        ViewKind::HeaderItem => "headerItem",
+        ViewKind::InputAccessory => "inputAccessory",
+        ViewKind::Canvas => "canvas",
+        ViewKind::WebView => "webView",
+        ViewKind::Native => "native",
+        ViewKind::Video => "video",
+    }
+}
+
+/// Parses a [`ViewKind`] name from the test protocol.
+#[cfg(feature = "js")]
+fn view_kind_from_name(name: &str) -> Result<ViewKind, String> {
+    match name {
+        "view" => Ok(ViewKind::View),
+        "text" => Ok(ViewKind::Text),
+        "image" => Ok(ViewKind::Image),
+        "scroll" => Ok(ViewKind::Scroll),
+        "input" => Ok(ViewKind::Input),
+        "stack" => Ok(ViewKind::Stack),
+        "screen" => Ok(ViewKind::Screen),
+        "modal" => Ok(ViewKind::Modal),
+        "headerItem" => Ok(ViewKind::HeaderItem),
+        "inputAccessory" => Ok(ViewKind::InputAccessory),
+        "canvas" => Ok(ViewKind::Canvas),
+        "webView" => Ok(ViewKind::WebView),
+        "native" => Ok(ViewKind::Native),
+        "video" => Ok(ViewKind::Video),
+        other => Err(format!("unknown view kind {other:?}")),
+    }
+}
+
+/// A [`LayoutNode`] as the test protocol carries it.
+#[cfg(feature = "agent")]
+pub(crate) fn protocol_layout_node(n: LayoutNode) -> nsh_dev::protocol::LayoutNode {
+    let mut out = nsh_dev::protocol::LayoutNode::default();
+    out.id = n.id;
+    out.kind = view_kind_name(n.kind).to_owned();
+    out.test_id = n.test_id.as_deref().map(str::to_owned);
+    out.parent = n.parent;
+    out.x = n.bounds.origin.x.0;
+    out.y = n.bounds.origin.y.0;
+    out.width = n.bounds.size.width.0;
+    out.height = n.bounds.size.height.0;
+    out.hidden = n.hidden;
+    out.clips = n.clips;
+    out.scroll = n.scroll.is_some();
+    out
+}
+
+/// Restores a [`LayoutNode`] from the test protocol.
+#[cfg(feature = "js")]
+pub(crate) fn from_protocol_layout_node(
+    n: nsh_dev::protocol::LayoutNode,
+) -> Result<LayoutNode, String> {
+    let kind = view_kind_from_name(&n.kind)?;
+    Ok(LayoutNode {
+        id: n.id,
+        kind,
+        test_id: n.test_id.map(Arc::from),
+        parent: n.parent,
+        bounds: Bounds::new(
+            Point::new(Points(n.x), Points(n.y)),
+            Size::new(Points(n.width), Points(n.height)),
+        ),
+        hidden: n.hidden,
+        clips: n.clips,
+        corners: [Points::ZERO; 4],
+        scroll: n.scroll.then(LayoutScroll::default),
+        text: None,
+    })
+}
+
 /// An [`AccessibilityNode`] as the test protocol carries it.
 #[cfg(any(feature = "agent", feature = "js"))]
 pub(crate) fn protocol_accessibility(n: AccessibilityNode) -> nsh_dev::protocol::AccessibilityNode {
@@ -5292,6 +5376,56 @@ mod tests {
         // Popped: the screen under it is the one laid out.
         screen.apply(&batch(vec![MountItem::Remove { id: 8 }]));
         assert_eq!(ids(&screen), [2, 4, 6]);
+    }
+
+    #[cfg(all(feature = "agent", feature = "js"))]
+    #[test]
+    fn protocol_layout_node_round_trips_every_view_kind() {
+        let all_kinds = [
+            ViewKind::View,
+            ViewKind::Text,
+            ViewKind::Image,
+            ViewKind::Scroll,
+            ViewKind::Input,
+            ViewKind::Stack,
+            ViewKind::Screen,
+            ViewKind::Modal,
+            ViewKind::HeaderItem,
+            ViewKind::InputAccessory,
+            ViewKind::Canvas,
+            ViewKind::WebView,
+            ViewKind::Native,
+            ViewKind::Video,
+        ];
+        for (i, kind) in all_kinds.into_iter().enumerate() {
+            let node = LayoutNode {
+                id: i as NodeId + 2,
+                kind,
+                test_id: Some(Arc::from(format!("n-{i}"))),
+                parent: ROOT,
+                bounds: Bounds::new(
+                    Point::new(Points(1.5), Points(-2.25)),
+                    Size::new(Points(100.5), Points(40.25)),
+                ),
+                hidden: i % 2 == 0,
+                clips: i % 3 == 0,
+                scroll: (kind == ViewKind::Scroll).then(LayoutScroll::default),
+                ..LayoutNode::default()
+            };
+            let wire = protocol_layout_node(node.clone());
+            let back = from_protocol_layout_node(wire).unwrap();
+            assert_eq!(back.id, node.id);
+            assert_eq!(back.kind, node.kind);
+            assert_eq!(back.test_id, node.test_id);
+            assert_eq!(back.parent, node.parent);
+            assert_eq!(back.bounds, node.bounds);
+            assert_eq!(back.hidden, node.hidden);
+            assert_eq!(back.clips, node.clips);
+            assert_eq!(back.scroll.is_some(), node.scroll.is_some());
+        }
+        let mut unknown = nsh_dev::protocol::LayoutNode::default();
+        unknown.kind = "mystery".into();
+        assert!(from_protocol_layout_node(unknown).is_err());
     }
 
     fn input_config(id: NodeId, auto_focus: bool) -> MountItem {

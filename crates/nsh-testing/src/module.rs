@@ -1748,15 +1748,6 @@ pub struct LayoutTreeNode {
     pub children: Vec<LayoutTreeNode>,
 }
 
-fn view_type(kind: nsh_core::ViewKind) -> String {
-    let name = format!("{kind:?}");
-    let mut chars = name.chars();
-    chars
-        .next()
-        .map(|c| c.to_ascii_lowercase().to_string() + chars.as_str())
-        .unwrap_or_default()
-}
-
 /// Builds the tree of [`crate::Screen::layout_nodes`], which lists every
 /// view after the view it is in.
 fn layout_tree(nodes: &[crate::screen::LayoutNode]) -> Vec<LayoutTreeNode> {
@@ -1792,7 +1783,7 @@ fn layout_tree(nodes: &[crate::screen::LayoutNode]) -> Vec<LayoutTreeNode> {
             clip
         };
         LayoutTreeNode {
-            kind: view_type(node.kind),
+            kind: crate::screen::view_kind_name(node.kind).to_owned(),
             test_id: node.test_id.as_deref().map(str::to_owned),
             frame: LayoutFrame {
                 x: f64::from(x),
@@ -3080,7 +3071,6 @@ impl App {
     /// `type`, `testID` (absent without one), `frame` in the window's
     /// points, `hidden`, `clipped` and the nodes inside it (`children`).
     /// Styles are not here: read them with `viewStyle` and `spanStyle`.
-    /// Headless runs only.
     pub fn layout_tree(&self) -> Result<Vec<LayoutTreeNode>, JsError> {
         self.with(|app| app.layout_nodes().map(|nodes| layout_tree(&nodes)))
     }
