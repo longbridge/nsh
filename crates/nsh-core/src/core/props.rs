@@ -2244,6 +2244,13 @@ impl<M: TextEngine> Core<M> {
                             heroes.retain(|&k| k != key);
                             if v == ScreenAnimation::Shared {
                                 heroes.push(key);
+                                // Its links are looked for once the commit is laid out.
+                                if !self.shared.hero_changed.contains(&key) {
+                                    self.shared.hero_changed.push(key);
+                                }
+                            } else {
+                                c.hero_links.clear();
+                                root.hero_names.clear();
                             }
                             // The transition leaves the header's measured height intact,
                             // even when the page goes away before the next layout.

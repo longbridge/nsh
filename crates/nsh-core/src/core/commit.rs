@@ -120,6 +120,9 @@ impl<M: TextEngine> Core<M> {
         if self.measure_cache.resizing.is_none() {
             self.measure_cache.shared.clear();
         }
+        if !self.shared.hero_changed.is_empty() {
+            self.send_hero_links();
+        }
         if !self.shared.zoom_changed.is_empty() {
             self.send_zoom_sources();
         }

@@ -140,7 +140,16 @@ final class Mounter {
         /** `headerTitleAlign` "center". */
         boolean centerTitle;
         boolean hidesBottomBar;
+        /**
+         * The heroes of an `animation="shared"` page and the views they go back into when it is popped
+         * (`ScreenConfig::hero_links`), five ints each, in the order they stack (the lowest first): the hero's
+         * id, the source's id, 1 when the source is keyed with `sharedBounds`, and the hero's and the source's
+         * `sharedResize` (0 layout, 1 clip, 2 scale).
+         */
+        int[] heroLinks = NO_HERO_LINKS;
     }
+
+    static final int[] NO_HERO_LINKS = new int[0];
 
     /** Properties that animations can override, as last set by a style. */
     private static final class Dynamic {
@@ -2715,6 +2724,11 @@ final class Mounter {
         o.backTitle = string(objects, b.getInt());
         o.centerTitle = b.getInt() == 1;
         o.hidesBottomBar = b.getInt() != 0;
+        int links = b.getInt();
+        if (links > 0) {
+            o.heroLinks = new int[links * 5];
+            for (int i = 0; i < o.heroLinks.length; i++) o.heroLinks[i] = b.getInt();
+        }
         screenOptions.put(id, o);
         dirtyScreens.add(id);
         int stack = hosts.get(id, -1);
