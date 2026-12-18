@@ -438,12 +438,14 @@ fn relative(path: &Path, base: &Path, alt_base: &Path) -> String {
         .unwrap_or_else(|| path.to_string_lossy().replace('\\', "/"))
 }
 
-/// The pixel-density variants of image `path` (a file without a density
+/// The pixel-density variants of bitmap image `path` (a file with an
+/// [`IMAGE_EXTENSIONS`] extension other than SVG and without a density
 /// suffix): its siblings `<stem>@<scale>x.<ext>` for the scales of
 /// [`nsh_core::IMAGE_SCALES`] above 1 that exist. Stat calls only: no
 /// directory listing.
 pub(crate) fn variants(path: &Path) -> Vec<(f32, PathBuf)> {
-    if has_density(path) {
+    if !has_extension(path, IMAGE_EXTENSIONS) || has_extension(path, &["svg"]) || has_density(path)
+    {
         return Vec::new();
     }
     let (Some(stem), Some(ext)) = (
@@ -1786,6 +1788,7 @@ mod tests {
         for file in ["mark.svg", "mark@2x.svg", "mark@3x.svg"] {
             std::fs::write(dir.join("img").join(file), svg("")).unwrap();
         }
+        assert!(variants(&dir.join("img/mark.svg")).is_empty());
         let bundle = bundled(&dir);
         assert!(!bundle.code.contains("scales"), "{}", bundle.code);
         assert_eq!(assets(&bundle), ["img/mark.svg"]);
