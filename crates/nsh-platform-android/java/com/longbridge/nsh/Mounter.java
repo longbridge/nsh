@@ -4967,8 +4967,9 @@ final class Mounter {
     }
 
     /**
-     * The stack popped page {@code id} itself and moved its heroes back into their sources ({@link HeroFlight}): the
-     * core moves none of them again when the app takes the page out. Sent before the page's {@code DISMISS}.
+     * The stack popped page {@code id} itself and flew its heroes back ({@link HeroFlight}), however many showed at
+     * both ends: the core moves none of them again when the app takes the page out, and one that did not fly leaves
+     * with the page. Sent before the page's {@code DISMISS}.
      */
     void heroesReturned(int id) {
         if (sends != null) sends.accept("heroesReturned " + id);

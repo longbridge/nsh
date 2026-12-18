@@ -553,8 +553,9 @@ final class Native {
     static native void zoom(long handle, int id, float scale);
 
     /**
-     * The stack popped page {@code id} itself and moved its heroes back into their sources along its own transition:
-     * taking the page out moves none of them again. Before the page's {@code DISMISS}, on the same queue.
+     * The stack popped page {@code id} itself and flew its heroes back along its own transition, however many showed
+     * at both ends: taking the page out moves none of them again, and one that did not fly leaves with the page.
+     * Before the page's {@code DISMISS}, on the same queue.
      */
     static native void heroesReturned(long handle, int id);
 

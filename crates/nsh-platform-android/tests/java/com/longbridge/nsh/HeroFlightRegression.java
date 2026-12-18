@@ -136,6 +136,10 @@ public final class HeroFlightRegression extends Instrumentation {
             passed.add("nested heroes");
             hiddenSources();
             passed.add("sources clipped or scrolled away");
+            noHeroShows(false);
+            passed.add("the back button's pop with no hero that shows");
+            noHeroShows(true);
+            passed.add("a released gesture with no hero that shows");
             releaseThatPopsNothing(false);
             passed.add("a release the page keeps (popOnBack false)");
             releaseThatPopsNothing(true);
@@ -1023,6 +1027,58 @@ public final class HeroFlightRegression extends Instrumentation {
             settled(PAGE);
         } finally {
             links(LINKS);
+        }
+    }
+
+    /**
+     * A page with links none of which shows on both pages (sources clipped or scrolled away): the pop still runs
+     * the flight, with nothing in it, so the core hears the heroes are back before the dismissal, however many
+     * flew. The heroes leave with the page and the sources stay where they are, shown; without the signal the core
+     * would move the sources from the heroes' frames once the app takes the page out.
+     */
+    private void noHeroShows(boolean gesture) throws Exception {
+        routes(LIST, PAGE);
+        settled(PAGE);
+        links(new int[] {HERO_E, SOURCE_E, 0, 0, 0, HERO_F, SOURCE_F, 0, 0, 0});
+        sent();
+        try {
+            if (gesture) {
+                onMain(() -> {
+                    host.stack.backStarted();
+                    host.stack.backProgressed(0.5f);
+                });
+                await(() -> host.stack.flight() != null && resolved(host.stack.flight()));
+            }
+            onMain(() -> {
+                host.stack.pop();
+                HeroFlight f = host.stack.flight();
+                require(f != null, "the pop runs the flight");
+                require(host.sent.isEmpty(), "the page is dismissed once the flight ends (" + host.sent + ")");
+            });
+            await(() -> host.stack.flight() == null || resolved(host.stack.flight()));
+            onMain(() -> {
+                HeroFlight f = host.stack.flight();
+                require(f == null || f.flying() == 0, "no hero flies (" + (f == null ? 0 : f.flying()) + ")");
+                for (int id : new int[] {HERO_E, SOURCE_E, HERO_F, SOURCE_F}) {
+                    require(host.views[id].getTransitionAlpha() == 1, "view " + id + " stays shown");
+                }
+            });
+            settled(LIST);
+            await(() -> host.stack.flight() == null);
+            returnedThenDismissed(PAGE);
+        } finally {
+            links(LINKS);
+        }
+    }
+
+    /** Whether the flight recorded its heroes (the first frame that draws it). */
+    private static boolean resolved(HeroFlight flight) {
+        try {
+            java.lang.reflect.Field field = HeroFlight.class.getDeclaredField("resolved");
+            field.setAccessible(true);
+            return field.getBoolean(flight);
+        } catch (ReflectiveOperationException error) {
+            throw new AssertionError(error);
         }
     }
 
