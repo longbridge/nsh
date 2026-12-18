@@ -1216,10 +1216,14 @@ impl Node {
             .is_some_and(|r| !r.ranked_children.is_empty())
     }
 
-    fn ranked_children(&self) -> &[Key] {
+    pub(super) fn ranked_children(&self) -> &[Key] {
         self.rare
             .as_deref()
             .map_or(&[], |r| r.ranked_children.as_slice())
+    }
+
+    pub(super) fn ranked_ordered(&self) -> bool {
+        self.rare.as_deref().is_none_or(|r| r.ranked_ordered)
     }
 
     /// Its `scrollbar`, for a view that may show a built-in bar.
@@ -2060,6 +2064,13 @@ pub struct Core<M: TextEngine> {
     /// parent, as of [`Core::cull_epoch`] `columns_epoch` (`cull.rs`).
     columns: rustc_hash::FxHashMap<Key, cull::Column>,
     columns_epoch: u64,
+    /// Raised when a property affecting [`Core::find_hit_child`] ordering or
+    /// hit clipping (`zIndex`, `sticky`, `overflow_hidden`, `fixed_view`)
+    /// changes without a [`Core::cull_epoch`] bump.
+    hit_epoch: u64,
+    /// Cached hit-testing indices for large parents, as of
+    /// `(cull_epoch, hit_epoch)` (`measure.rs`).
+    hit_columns: std::cell::RefCell<measure::HitColumns>,
     /// How far the animation graph's values may go: how far an animated
     /// transform may move a view culling looks at
     /// (`animation/reach.rs`).

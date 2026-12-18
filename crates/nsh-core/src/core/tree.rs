@@ -1013,6 +1013,7 @@ impl<M: TextEngine> Core<M> {
             }
             rare.ranked_children = ranked;
         }
+        self.hit_epoch += 1;
         if let Some(parent_layout) = layout {
             self.layout.flush_detached(parent_layout);
         }
