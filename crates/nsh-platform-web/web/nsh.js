@@ -5561,7 +5561,8 @@ class Player {
   // dialog's `transitionShader` runs over the stack or the root
   // (`shaderNav`). A view renders when what it reads changed (size,
   // uniforms, animated slots, pictures) or, reading the time or running a
-  // transition, on every animation frame while it is in sight.
+  // transition, on animation frames while it is in sight. A fill can
+  // limit the frames driven only by time.
 
   op_sh(item) {
     const [, id, layer] = item;
@@ -6406,6 +6407,12 @@ class Player {
       }
       const runs = (s.layer.animated && s.since != null) || Boolean(s.running);
       if (!el._shaderVisible || !(s.dirty || runs || s.stale)) continue;
+      const hz = s.layer.frameRate;
+      const changed = s.dirty || s.stale;
+      if (hz && !changed && !s.running && t + 1e-6 < s.nextFrame) {
+        again = true;
+        continue;
+      }
       if (!shared) {
         shared = true;
         this.shareBackdrops();
@@ -6417,6 +6424,13 @@ class Player {
       if (!this.renderShader(el, now)) {
         this.shaderFailed(el);
         continue;
+      }
+      if (hz) {
+        // As in the native shader clock, keep fractional display ticks,
+        // and start afresh after a change or a missed interval.
+        const step = 1000 / hz;
+        if (changed || s.nextFrame == null || t >= s.nextFrame + step) s.nextFrame = t;
+        s.nextFrame += step;
       }
       again ||= runs;
     }

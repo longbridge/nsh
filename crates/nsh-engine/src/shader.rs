@@ -38,7 +38,8 @@
 //! Limits: a frame is at most [`MAX_SIDE`] pixels a side (the scale drops
 //! for larger views); a shader is rendered only when something it reads
 //! changed (its size, its uniforms, `nsh.time` for animated ones), never
-//! more than once per call. A shader that loops forever is stopped by the
+//! more than once per call. A fill's `frameRate` limits only redraws
+//! driven by time alone. A shader that loops forever is stopped by the
 //! operating system's GPU watchdog, as a web page's is.
 
 use std::{
@@ -895,14 +896,33 @@ struct Clock {
     since: Option<Instant>,
     /// The time it showed when it last stopped.
     kept: Duration,
+    /// Next time-driven frame in seconds on this clock, for a capped fill.
+    next: f64,
 }
 
 impl Clock {
-    fn time(&self, now: Instant) -> f32 {
+    fn elapsed(&self, now: Instant) -> Duration {
         let running = self
             .since
             .map_or(Duration::ZERO, |s| now.saturating_duration_since(s));
-        (self.kept + running).as_secs_f32()
+        self.kept + running
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        // Display timestamps round fractional periods to whole nanoseconds.
+        self.elapsed(now).as_secs_f64() + 1e-9 >= self.next
+    }
+
+    fn submitted(&mut self, now: Instant, hz: f32, changed: bool) {
+        // Advance from the deadline so 60 Hz on a 144 Hz display alternates
+        // two and three ticks. Rebase after a change or a missed interval:
+        // never submit a burst of frames to catch up.
+        let time = self.elapsed(now).as_secs_f64();
+        let step = f64::from(hz).recip();
+        if changed || time >= self.next + step {
+            self.next = time;
+        }
+        self.next += step;
     }
 }
 
@@ -1295,7 +1315,7 @@ impl ShaderView {
         self.due() || (self.layer.is_some() && !self.collapsed() && self.pending())
     }
 
-    /// Whether [`Self::render`] renders a new frame: something changed, or
+    /// Whether [`Self::render`] needs display ticks: something changed, or
     /// its time runs ([`Self::animates`]). One that is only
     /// [`Self::pending`] waits for the GPU ([`Renderer::when_done`]); one
     /// whose pipeline compiles stays due ([`Self::compiling`]).
@@ -1304,8 +1324,8 @@ impl ShaderView {
     }
 
     /// Whether its frames change with time alone: it reads `nsh.time` and
-    /// is not paused, or a transition runs. Such a view renders on every
-    /// display frame; one that does not, only when something changed.
+    /// is not paused, or a transition runs. Keep the display clock running
+    /// even between frames of a fill with a frame rate limit.
     pub fn animates(&self) -> bool {
         self.active() && !self.collapsed() && self.time_runs()
     }
@@ -1448,6 +1468,11 @@ impl ShaderView {
             self.compiling = false;
             return self.frames.clear_frame();
         }
+        // A pending readback can be ready before the next time-driven
+        // frame. Keep collecting it even on ticks that submit nothing.
+        if !self.dirty && !running && layer.frame_rate.is_some() && !self.clock.due(now) {
+            return self.pending() && self.collect_frame(renderer);
+        }
         let collected = self.collect_frame(renderer);
         if !self.active() {
             self.dirty = false;
@@ -1493,7 +1518,7 @@ impl ShaderView {
         let bindings = self.bindings.as_ref().expect("bindings");
         let overflow = layer.overflow;
         let scale = width as f32 / (box_size.width.0 + 2.0 * overflow.0).max(f32::MIN_POSITIVE);
-        let time = self.clock.time(now);
+        let time = self.clock.elapsed(now).as_secs_f32();
         // Written with the frame, wherever it is submitted.
         let writes = Writes {
             builtins: Some((
@@ -1548,6 +1573,9 @@ impl ShaderView {
             && let Some(guard) = &renderer.vulkan_guard
         {
             guard.note_frame_succeeded();
+        }
+        if let Some(hz) = layer.frame_rate {
+            self.clock.submitted(now, hz, self.dirty);
         }
         self.dirty = false;
         let revision = layer.source_revision;
@@ -2084,6 +2112,63 @@ mod tests {
         assert_eq!(pixel(&rebound, 0, 0), [0, 255, 0, 255]);
         assert!(rebound.serial > first.serial);
         assert!(!view.wants_frame());
+    }
+
+    #[test]
+    fn a_capped_shader_keeps_its_rate_across_fractional_display_ticks() {
+        let start = Instant::now();
+        for (display, hz) in [(144, 60), (120, 30), (60, 24), (60, 120)] {
+            let mut clock = Clock {
+                since: Some(start),
+                ..Default::default()
+            };
+            let mut frames = 0;
+            for tick in 0..display {
+                let now = start + Duration::from_secs_f64(f64::from(tick) / f64::from(display));
+                if clock.due(now) {
+                    clock.submitted(now, hz as f32, false);
+                    frames += 1;
+                }
+            }
+            assert_eq!(frames, hz.min(display));
+            let late = start + Duration::from_millis(2002);
+            assert!(clock.due(late));
+            clock.submitted(late, hz as f32, false);
+            assert!(!clock.due(late + Duration::from_millis(5)), "no catch-up");
+        }
+    }
+
+    #[test]
+    fn a_capped_shader_draws_size_and_uniform_changes_between_ticks() {
+        let Some(renderer) = Renderer::new(PixelFormat::Rgba) else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let mut view = ShaderView::default();
+        view.set_size(size(px(1.0), px(1.0)), 1.0);
+        let source = "struct Uniforms { x: f32 }
+            fn shade(uv: vec2f) -> vec4f { return vec4f(uniforms.x, fract(nsh.time), 0.0, 1.0); }";
+        let fill = layer(source, &[("x", UniformValue::Animated(3))]);
+        let fill = (*fill).clone().with_frame_rate(10.0);
+        view.set_layer(Some(Arc::new(fill)));
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        // Collecting the first frame must work even before the next is due.
+        let first = frame_at(&mut view, &renderer, start);
+        assert!(view.wants_frame());
+        assert!(!view.render(&renderer, at(5)));
+        assert!(!view.pending());
+        view.set_slot(0, AnimationValue::Number(1.0));
+        let moved = frame_at(&mut view, &renderer, at(10));
+        assert!(moved.serial > first.serial);
+        assert_eq!(pixel(&moved, 0, 0)[0], 255);
+        view.set_size(size(px(2.0), px(1.0)), 1.0);
+        let resized = frame_at(&mut view, &renderer, at(20));
+        assert_eq!(resized.width, 2);
+        assert!(!view.render(&renderer, at(119)));
+        assert!(!view.pending());
+        let next = frame_at(&mut view, &renderer, at(120));
+        assert!(next.serial > resized.serial);
     }
 
     #[test]
