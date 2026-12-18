@@ -172,6 +172,10 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
   docs/dev/animation.md), and pauses the ticker once nothing is left. Drawing-only work (an endless animation, a
   shader, a JS frame request) waits for the compositor. Caret blinking and animated GIF / WebP frames use thread
   timers instead, so they cost no frames.
+  When the animation graph and every remaining keyframe client request a rate, the UI thread gives the ticker
+  the next slot at the highest requested rate or an earlier finite deadline. The ticker still waits on DWM but
+  skips the intervening messages. A new animation, a scroll, a transition, a JS frame request or the FPS monitor
+  can take the next composition. See [Frame rate](animation.md).
 - **Devices**: one Direct3D 11 device (hardware, else WARP) and its Direct2D device and context per thread
   (`gfx.rs`); a lost device (driver update, GPU reset) is made again and `gfx::generation` tells caches of device
   resources (bitmaps, command lists) to make theirs again. Devices are made with
