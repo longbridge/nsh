@@ -290,6 +290,7 @@ impl<M: TextEngine> Core<M> {
             || !self.shared.zooming.is_empty()
             || !self.shared.lifted.is_empty()
             || !self.shared.heroes.is_empty()
+            || !self.shared.returned.is_empty()
             || !self.shared.scopes.is_empty()
         {
             self.shared_released(old_key);
@@ -1142,6 +1143,7 @@ impl<M: TextEngine> Core<M> {
             || !self.shared.zooming.is_empty()
             || !self.shared.lifted.is_empty()
             || !self.shared.heroes.is_empty()
+            || !self.shared.returned.is_empty()
             || !self.shared.scopes.is_empty()
         {
             self.shared_released(key);

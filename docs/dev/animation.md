@@ -207,6 +207,10 @@ A page comes and goes with its `animation`. `"shared"` is a fade around the page
 below, noted as leaving without leaving, and on the pop that source with the leaving hero, as same-commit pairs
 (`pair_heroes`). Every pairing, and the iOS zoom source (`screen_config`), matches the key within one layout root
 and one `sharedScope`: the nearest one around the view, or for a zoom, the page's. The backends only fade the page.
+A pop the platform makes itself (a back gesture or back button) cannot wait for JS, so the core sends each hero page's
+pairs ahead, as `ScreenConfig::hero_links` (by the same rule as its own pop, sent again only when keys, scopes or the
+stack change); the platform moves the heroes along its own transition and tells the engine before the page's
+`Dismiss` (`EngineControl::heroes_returned`), and the core then moves nothing back when the app takes the page out.
 The pages hear `onTransitionStart` / `onTransitionEnd` / `onGestureCancel` (payload `navigation::transition_payload`)
 from the backend that runs the motion: `Nav::start` / `end` on the desktops, `moveScreens` on the web, `StackBox` on
 Android, the navigation delegate's `willShow` and its coordinator on iOS; a change at once sends start and end
