@@ -624,7 +624,7 @@ test("calls reach the page's host", async () => {
 - 选择器、等待和查询看到的应用模型与 headless 相同，由 host 绘制的内容建立，所以找到的是同样的视图；
 - 对话框是平台自己的：`app.dialogs()` 读取它们，回答对话框（`onDialog`，或测试没有回答时按它的取消按钮）会按下对应的按钮；
 - `Picker.pickImages` 和 `Picker.pickFiles` 交给测试自己的选取器，不会弹出系统选取框：`app.onPick` 回答选取（没有 handler 时取消），`app.picks()` 按顺序记录，与无界面运行一致；
-- `app.screenshot(path)` 截取应用显示的窗口（测试指定的窗口，否则最前面的那个），`app.window(id).screenshot(path)` 截取应用的其他窗口。两者都会像普通步骤一样，先等应用静止、没有会自行结束的原生动画在运行（最多 2 秒），所以画面出现时开始的过渡会以结束状态被截下。
+- `app.screenshot(path)` 截取应用显示的窗口（测试指定的窗口，否则最前面的那个），`app.window(id).screenshot(path)` 截取应用的其他窗口。两者都会像普通步骤一样，先等应用静止、没有会自行结束的原生动画在运行（最多 2 秒），所以画面出现时开始的过渡会以结束状态被截下。在 macOS 上，两者随后还会等窗口里显示的图片（看不见的图片视图和画布除外）读取、解码、绘制并淡入完成，最多 5 秒：超时照常截图，并在日志里列出缺了哪些图片；加载失败的图片按应用当时的样子截下。
 
 ```sh
 nsh test --target macos                       # 在 macOS 窗口里运行应用的测试

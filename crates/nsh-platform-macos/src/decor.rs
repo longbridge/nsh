@@ -145,6 +145,10 @@ struct ImageDecor {
     /// `tintColor`: the image layer shows this color through a mask of the
     /// image.
     tint: Option<(Color, Retained<CALayer>)>,
+    /// When the image's fade-in ends (`CACurrentMediaTime`), for a test's
+    /// screenshot ([`Decor::fading`]).
+    #[cfg(any(feature = "dev", test))]
+    fade_end: f64,
 }
 
 /// The layers decoration added to a view, created on demand.
@@ -223,6 +227,10 @@ impl Decor {
         };
         let key = ns_string!("frames");
         layer.removeAnimationForKey(key);
+        #[cfg(any(feature = "dev", test))]
+        if let Some(img) = self.image.as_deref_mut() {
+            img.fade_end = objc2_quartz_core::CACurrentMediaTime() + fade.max(0.0);
+        }
         if fade > 0.0 {
             // A crossfade from what was shown (nothing or a placeholder).
             let transition = CATransition::animation();
@@ -269,6 +277,17 @@ impl Decor {
             }
             layer.addAnimation_forKey(&animation, Some(key));
         }
+    }
+
+    /// Whether its image still fades in ([`Decor::set_image`]). Core
+    /// Animation runs the fade on its own clock, and leaves a transition
+    /// that ended on the layer until something commits again: an idle
+    /// app's still lists it seconds later. So the time it ends is kept.
+    #[cfg(any(feature = "dev", test))]
+    pub(crate) fn fading(&self) -> bool {
+        self.image
+            .as_deref()
+            .is_some_and(|i| objc2_quartz_core::CACurrentMediaTime() < i.fade_end)
     }
 
     /// Puts the image into the picture layer, or into the tint mask.
