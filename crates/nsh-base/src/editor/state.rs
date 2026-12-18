@@ -1106,6 +1106,14 @@ impl State {
         )
     }
 
+    /// Where `line` is at the top of the viewport: the top of its first
+    /// row's text in the rows' box, past the blocks above it (a line a fold
+    /// hides: the fold's first row; past the last line: the last).
+    pub(crate) fn top_line_y(&self, line: usize) -> Points {
+        let line = line.min(self.buffer.line_count().saturating_sub(1));
+        self.display.row_top(self.display.line_row(line))
+    }
+
     /// How tall a page is in rows of a line's height: the viewport's
     /// height less a line kept for context. A page moves by that height,
     /// taller rows and blocks counted.
@@ -4029,6 +4037,20 @@ mod tests {
         // A press in the room is the block's: the state's rows say no
         // row's text is there.
         assert!(st.display.in_block_room(px(40.0)));
+    }
+
+    #[test]
+    fn a_lines_top_is_its_first_rows_text_past_the_blocks_above_it() {
+        let mut st = state("a\nb\nc\nd");
+        assert!(st.set_blocks(vec![EditorBlock::above("x", 2, px(30.0))]));
+        assert_eq!(st.top_line_y(1), px(20.0));
+        assert_eq!(st.top_line_y(2), px(70.0));
+        // A line a fold hides is at its fold's first row.
+        assert!(st.set_folds(vec![FoldRange { start: 0, end: 1 }]));
+        assert_eq!(st.top_line_y(1), st.top_line_y(0));
+        assert_eq!(st.top_line_y(0), px(0.0));
+        // Past the last line: the last.
+        assert_eq!(st.top_line_y(99), st.top_line_y(3));
     }
 
     #[test]

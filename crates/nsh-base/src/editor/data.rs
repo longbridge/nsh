@@ -515,6 +515,24 @@ impl EditorFoldRange {
     }
 }
 
+/// Where an editor is scrolled to: the line at its top (`scrollPosition`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, JsObject)]
+#[non_exhaustive]
+pub struct EditorScrollPosition {
+    /// The line at the top, from 0 (past the last line: the last). A line
+    /// a fold hides puts the fold's first line at the top. Clamped to what
+    /// the content can scroll to: a text that ends before the line could be
+    /// at the top shows its last rows.
+    pub line: u32,
+}
+
+impl EditorScrollPosition {
+    /// `line` at the top.
+    pub fn new(line: u32) -> EditorScrollPosition {
+        EditorScrollPosition { line }
+    }
+}
+
 /// A replacement of an editor's text (`edit`): `range`, as the text is
 /// before the edit, becomes `text`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, JsObject)]

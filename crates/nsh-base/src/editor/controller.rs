@@ -70,11 +70,25 @@ struct Drag {
     block: Option<Point<Points>>,
 }
 
-/// A reveal asked for before the first layout (`Ed::reveal_offset`).
+/// A scroll the editor still owes, made once it is laid out
+/// (`Ed::reveal_pending`): the last one asked for is the one owed.
 #[derive(Debug, Clone, Copy)]
-struct PendingReveal {
-    position: EditorPosition,
-    center: bool,
+enum Owed {
+    /// A reveal asked for before the first layout (`Ed::reveal_offset`).
+    Reveal {
+        position: EditorPosition,
+        center: bool,
+    },
+    /// The line `scrollPosition` gave, at the top of the viewport: placed
+    /// again at each layout until the reader or the app scrolls, or the text
+    /// is edited (`Ed::place_top`).
+    Top {
+        line: usize,
+        /// The text it was given with: an edit lets it go.
+        version: u64,
+        /// Where it last scrolled to: a scroll elsewhere lets it go.
+        y: Option<Points>,
+    },
 }
 
 /// What the native input that takes typed text holds.
@@ -152,8 +166,9 @@ pub(crate) struct Ed {
     highlighting: Rc<Cell<bool>>,
     /// A reveal the ref asked for before the first layout, made once the
     /// editor has a size (`scroll_into_view` can't scroll a viewport of no
-    /// height).
-    pending_reveal: Rc<Cell<Option<PendingReveal>>>,
+    /// height), or the line `scrollPosition` gave, kept at the top while the
+    /// layout settles.
+    owed: Rc<Cell<Option<Owed>>>,
     /// The rows' box has been laid out (`rows_top` holds its place).
     rows_laid_out: Rc<Cell<bool>>,
     pub(crate) vscroll: ElementRef,
@@ -254,7 +269,7 @@ impl Ed {
             drag: Rc::default(),
             line_copy: Rc::default(),
             highlighting: Rc::default(),
-            pending_reveal: Rc::default(),
+            owed: Rc::default(),
             rows_laid_out: Rc::default(),
             vscroll: element_ref(),
             hscroll: element_ref(),
@@ -273,6 +288,13 @@ impl Ed {
             definition: super::definition::Definition::new(),
             owner: Owner::current(),
         };
+        // The folds and the line at the top the app gave at mount: the editor
+        // is made with them, and the app hears of no fold it gave.
+        {
+            let mut st = ed.st.borrow_mut();
+            ed.take_view(&mut st);
+            st.reported_folds = st.folded().to_vec();
+        }
         ed.follow_props();
         ed.follow_composition();
         ed.follow_hooks();
@@ -350,16 +372,9 @@ impl Ed {
         });
         let ed = self.clone();
         effect(move || {
-            let folding = ed.props.folding.get();
-            let mut st = ed.st.borrow_mut();
-            if st.folding != folding {
-                st.folding = folding;
-                // Also forgets where folds could start while it was off.
-                st.clear_folds();
-                if !folding {
-                    st.relayout();
-                }
-                drop(st);
+            let _ = ed.props.folding.get();
+            let changed = ed.sync_folding(&mut ed.st.borrow_mut());
+            if changed {
                 ed.bump_text();
                 ed.report_folds();
             }
@@ -464,6 +479,8 @@ impl Ed {
             // The rows below a block changed places.
             if ed.st.borrow_mut().set_blocks(items) {
                 ed.bump_text();
+                // The line held at the top moved without the layout changing.
+                untracked(|| ed.reveal_pending());
             }
         });
     }
@@ -488,10 +505,61 @@ impl Ed {
         });
     }
 
+    /// Brings the state's `folding` to the prop's: switching it off
+    /// unfolds everything. Whether it changed. Run again, it does nothing.
+    fn sync_folding(&self, st: &mut State) -> bool {
+        let folding = self.props.folding.get_untracked();
+        if st.folding == folding {
+            return false;
+        }
+        st.folding = folding;
+        // Also forgets where folds could start while it was off.
+        st.clear_folds();
+        if !folding {
+            st.relayout();
+        }
+        true
+    }
+
+    /// The folds and the line at the top the app gave with its text (at
+    /// mount, and with each new `value`): the folds replace the editor's,
+    /// the line is owed to the layout (`place_top`). Whether it gave either;
+    /// an editor given neither pays for two reads.
+    fn take_view(&self, st: &mut State) -> bool {
+        let folds = self.props.folds.with_untracked(|folds| {
+            folds
+                .as_ref()
+                .map(|folds| folds.iter().map(fold_range).collect::<Vec<_>>())
+        });
+        let line = self
+            .props
+            .scroll_position
+            .with_untracked(|position| position.map(|p| p.line as usize));
+        // A line owed to the text before this one is not this text's.
+        if matches!(self.owed.get(), Some(Owed::Top { .. })) {
+            self.owed.set(None);
+        }
+        let given = folds.is_some() || line.is_some();
+        if let Some(folds) = folds {
+            // Folding switched on in the same update is on before they apply.
+            self.sync_folding(st);
+            st.set_folds(folds);
+        }
+        if let Some(line) = line {
+            self.owed.set(Some(Owed::Top {
+                line,
+                version: st.buffer.version(),
+                y: None,
+            }));
+        }
+        given
+    }
+
     /// The app's `value`: taken as an edit unless it is the text already
-    /// (the app passing back what `onChange` reported).
+    /// (the app passing back what `onChange` reported). A text that is not
+    /// that takes the folds and the line at the top the app gave with it.
     fn take_value(&self, value: &str) {
-        let changes = {
+        let (changes, viewed) = {
             let mut st = self.st.borrow_mut();
             let version = st.buffer.version();
             if st
@@ -519,10 +587,15 @@ impl Ed {
             st.changed(&changes);
             st.reported = Some((st.buffer.version(), value.to_owned().into()));
             st.reported_pending = false;
-            changes
+            let viewed = self.take_view(&mut st);
+            (changes, viewed)
         };
-        if !changes.is_empty() {
+        if !changes.is_empty() || viewed {
+            // Reports the folds the text ended with, once.
             untracked(|| self.after_text_replaced(false));
+        }
+        if viewed {
+            untracked(|| self.show_top());
         }
     }
 
@@ -1760,11 +1833,10 @@ impl Ed {
         if !self.laid_out() {
             // Kept as a position: the text can change before the layout.
             let position = self.st.borrow().position(offset);
-            self.pending_reveal
-                .set(Some(PendingReveal { position, center }));
+            self.owed.set(Some(Owed::Reveal { position, center }));
             return;
         }
-        self.pending_reveal.set(None);
+        self.owed.set(None);
         let (point, height) = self.st.borrow().caret_box(offset);
         self.scroll_into_view(point, height);
         if center {
@@ -1781,7 +1853,7 @@ impl Ed {
     /// viewport and the rows' box are laid out: after this layout's
     /// handlers, which place the rows (`rows_top`) and size the text area.
     pub(crate) fn reveal_pending(&self) {
-        if self.pending_reveal.get().is_none() || !self.laid_out() {
+        if self.owed.get().is_none() || !self.laid_out() {
             return;
         }
         let ed = self.clone();
@@ -1790,25 +1862,72 @@ impl Ed {
             if ed.viewport.try_get().is_none() {
                 return;
             }
-            if let Some(pending) = ed.pending_reveal.take() {
-                let (offset, unfolded) = {
-                    let mut st = ed.st.borrow_mut();
-                    let offset = st.offset_of(pending.position);
-                    // Folded again since it was asked for.
-                    (offset, st.reveal(offset))
-                };
-                if unfolded {
-                    ed.bump_text();
-                    ed.report_folds();
+            match ed.owed.get() {
+                Some(Owed::Reveal { position, center }) => {
+                    ed.owed.set(None);
+                    let (offset, unfolded) = {
+                        let mut st = ed.st.borrow_mut();
+                        let offset = st.offset_of(position);
+                        // Folded again since it was asked for.
+                        (offset, st.reveal(offset))
+                    };
+                    if unfolded {
+                        ed.bump_text();
+                        ed.report_folds();
+                    }
+                    ed.reveal_offset(offset, center);
                 }
-                ed.reveal_offset(offset, pending.center);
+                Some(Owed::Top { line, version, y }) => ed.place_top(line, version, y),
+                None => {}
             }
         });
     }
 
-    /// Forgets a reveal waiting for the first layout.
-    pub(crate) fn drop_pending_reveal(&self) {
-        self.pending_reveal.set(None);
+    /// A new text came with a line at the top: the rows start at the left
+    /// (without soft wrap the previous text may have been scrolled across),
+    /// and the line is placed as soon as the layout can.
+    fn show_top(&self) {
+        if !matches!(self.owed.get(), Some(Owed::Top { .. })) {
+            return;
+        }
+        if !self.props.soft_wrap.get_untracked() && self.scroll_x.get_untracked().0 != 0.0 {
+            self.scroll_x.set(px(0.0));
+            self.hscroll.scroll_to(Point::new(px(0.0), px(0.0)), false);
+        }
+        self.reveal_pending();
+    }
+
+    /// Scrolls the line `scrollPosition` gave to the top: again at each
+    /// layout (wrapping, fonts and blocks move it) until the reader or the
+    /// app scrolls somewhere else, or the text is edited. The line is
+    /// clamped to the content.
+    fn place_top(&self, line: usize, version: u64, y: Option<Points>) {
+        let scrolled = self.scroll_y.get_untracked();
+        let st = self.st.borrow();
+        if st.buffer.version() != version || y.is_some_and(|y| (scrolled - y).abs() >= px(1.0)) {
+            self.owed.set(None);
+            return;
+        }
+        let viewport = self.viewport.get_untracked().height;
+        let content = self.content_height.get_untracked();
+        let at = self.rows_top.get_untracked() + st.top_line_y(line);
+        let target = at.min((content - viewport).max(px(0.0))).max(px(0.0));
+        drop(st);
+        self.owed.set(Some(Owed::Top {
+            line,
+            version,
+            y: Some(target),
+        }));
+        if target != scrolled {
+            self.scroll_y.set(target);
+            self.vscroll.scroll_to(Point::new(px(0.0), target), false);
+            self.schedule_highlight();
+        }
+    }
+
+    /// Forgets the scroll owed: a request of the app (the last one wins).
+    pub(crate) fn drop_owed(&self) {
+        self.owed.set(None);
     }
 
     /// The rows' box is laid out.

@@ -653,7 +653,7 @@ impl Ed {
 
     pub(crate) fn set_scroll_offset(&self, offset: Point<Points>) {
         // The last scroll asked for wins over a reveal still waiting.
-        self.drop_pending_reveal();
+        self.drop_owed();
         let y = offset.y.max(px(0.0));
         self.scroll_y.set(y);
         self.vscroll.scroll_to(Point::new(px(0.0), y), false);

@@ -13,8 +13,8 @@ use std::{
 };
 
 use nsh_base::editor::{
-    Editor, EditorApi, EditorCommand, EditorEvent, EditorPosition, EditorSearch,
-    EditorSearchResult, EditorSelection, editor,
+    Editor, EditorApi, EditorCommand, EditorEvent, EditorFoldRange, EditorPosition,
+    EditorScrollPosition, EditorSearch, EditorSearchResult, EditorSelection, editor,
 };
 use nsh_core::{
     AccessibilityValue, MountItem, NodeId, PayloadValue, PointerEvents, Size,
@@ -2390,6 +2390,1315 @@ fn a_reveal_asked_before_the_first_layout_applies_once_laid_out() {
             "call {call}: line 150 shows"
         );
     }
+}
+
+/// Lines `{word} 0` to `{word} 299`, each followed by `filler`.
+fn numbered_lines(word: &str, filler: &str) -> String {
+    (0..300)
+        .map(|i| format!("{word} {i}{filler}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct FirstFrameProps {
+    /// The editor shows a first text from the start and the app sets
+    /// another one (with its folds and line at the top); else the editor
+    /// mounts with that other text.
+    new_value: bool,
+    /// Rows wrap (each line makes several).
+    wrap: bool,
+}
+
+/// An editor 400 × 400 (a view `editor`) that the app gives the text of
+/// `beta N` lines after 200 ms, folded at lines 100..=120 and 155..=160,
+/// with line 150 at the top: at mount, or in place of a first text of
+/// `alpha N` lines.
+#[component]
+fn FirstFrame(props: FirstFrameProps) -> impl IntoElement {
+    let wrap = props.wrap;
+    let value = signal(numbered_lines("alpha", ""));
+    let folds = signal(None::<Vec<EditorFoldRange>>);
+    let position = signal(None::<EditorScrollPosition>);
+    let shown = signal(props.new_value);
+    let filler = " w".repeat(25);
+    let next = numbered_lines("beta", if wrap { &filler } else { "" });
+    set_timeout(Duration::from_millis(200), move || {
+        batch(|| {
+            value.set(next);
+            folds.set(Some(vec![
+                EditorFoldRange::new(100, 120),
+                EditorFoldRange::new(155, 160),
+            ]));
+            position.set(Some(EditorScrollPosition::new(150)));
+            shown.set(true);
+        })
+    });
+    view()
+        .test_id("editor")
+        .w(px(400.0))
+        .h(px(400.0))
+        .child(dynamic(move || {
+            shown.get().then(|| {
+                editor()
+                    .value(move || SharedString::from(value.get()))
+                    .folds(move || folds.get())
+                    .scroll_position(move || position.get())
+                    .line_height(px(20.0))
+                    .soft_wrap(wrap)
+                    .read_only(true)
+                    .size_full()
+            })
+        }))
+}
+
+/// What is wrong with the editor as `screen` shows it, once a row of the
+/// new text is in view: the old text in view, a first row that is not line
+/// 150, a line a fold hides, a fold's own line missing. And whether a row
+/// of the new text was in view at all.
+fn first_frame_faults(screen: &Screen) -> (bool, Vec<String>) {
+    let editor = screen
+        .layout("id:editor")
+        .unwrap()
+        .expect("the editor")
+        .bounds;
+    let (top, bottom) = (editor.origin.y.0, editor.origin.y.0 + editor.size.height.0);
+    let rows: Vec<(String, f32)> = screen
+        .layout_nodes()
+        .iter()
+        .filter_map(|n| {
+            let text = n.text.as_ref()?.text.text.to_string();
+            let y = n.bounds.origin.y.0;
+            let ours = text.starts_with("alpha ") || text.starts_with("beta ");
+            (ours && y > top - 0.5 && y < bottom).then_some((text, y))
+        })
+        .collect();
+    let number = |text: &str| -> Option<u32> {
+        text.strip_prefix("beta ")?
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()
+    };
+    let betas: Vec<u32> = rows.iter().filter_map(|(t, _)| number(t)).collect();
+    if betas.is_empty() {
+        return (false, Vec::new());
+    }
+    let mut faults = Vec::new();
+    if rows.iter().any(|(t, _)| t.starts_with("alpha ")) {
+        faults.push("a row of the old text".to_string());
+    }
+    match rows.iter().min_by(|a, b| a.1.total_cmp(&b.1)) {
+        Some((text, y)) if (y - top).abs() <= 0.5 && number(text) == Some(150) => {}
+        Some((text, y)) => faults.push(format!("the first row is {text:.12} at {}", y - top)),
+        None => unreachable!("rows hold a beta"),
+    }
+    if let Some(hidden) = betas.iter().find(|n| (156..=160).contains(*n)) {
+        faults.push(format!("line {hidden}, which a fold hides"));
+    }
+    if !betas.contains(&155) {
+        faults.push("no row for the fold's own line".to_string());
+    }
+    (true, faults)
+}
+
+/// Every frame the platform would draw after the app gives the editor a
+/// text with its folds and its line at the top (at mount, and in place of
+/// another text; rows wrapped or not) shows both, none the text unfolded or
+/// at the old place.
+#[test]
+fn every_frame_of_a_text_given_with_folds_and_a_top_line_shows_both() {
+    for (new_value, wrap) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(400.0), px(400.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root_with::<FirstFrame>(move || {
+                FirstFrameProps { new_value, wrap }
+            }))
+        };
+        config.environment.os = Os::Linux;
+        config.environment.idiom = Idiom::Desktop;
+        let mut app = Headless::start(config).expect("the engine starts");
+        let (mut frames, mut shown) = (0, 0);
+        let mut faults = Vec::new();
+        while app.next_batch(Duration::from_millis(500)).is_some() {
+            frames += 1;
+            let (new_text, mut found) = first_frame_faults(app.screen());
+            shown += usize::from(new_text);
+            faults.extend(found.drain(..).map(|f| format!("batch {frames}: {f}")));
+            assert!(frames < 400, "the editor never settles");
+        }
+        assert!(
+            shown > 0,
+            "new value {new_value}, wrap {wrap}: the new text never showed"
+        );
+        assert!(
+            faults.is_empty(),
+            "new value {new_value}, wrap {wrap}: {shown} of {frames} frames show the new text: {faults:?}"
+        );
+        // The check does fail on a wrong place: line 150 off the top.
+        app.scroll("id:editor", px(20.0)).unwrap();
+        let (_, wrong) = first_frame_faults(app.screen());
+        assert!(!wrong.is_empty(), "the check sees a text scrolled by a row");
+    }
+}
+
+/// The text of the row at the top of the view `editor`.
+fn top_row(app: &Headless) -> String {
+    let screen = app.screen();
+    let top = screen
+        .layout("id:editor")
+        .unwrap()
+        .expect("the editor")
+        .bounds
+        .origin
+        .y
+        .0;
+    screen
+        .layout_nodes()
+        .iter()
+        .filter_map(|n| {
+            let text = n.text.as_ref()?.text.text.to_string();
+            let numeric = text.trim().parse::<u32>().is_ok();
+            (!numeric && n.bounds.origin.y.0 >= top - 0.5).then_some((text, n.bounds.origin.y.0))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(text, _)| text)
+        .unwrap_or_default()
+}
+
+fn fold_text(folds: &[EditorFoldRange]) -> String {
+    match folds.is_empty() {
+        true => "none".into(),
+        false => folds
+            .iter()
+            .map(|f| format!("{}-{}", f.start_line, f.end_line))
+            .collect::<Vec<_>>()
+            .join(" "),
+    }
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct FoldsAgainProps {
+    /// The app passes the folds `onFoldChange` reports back as `folds`.
+    echo: bool,
+}
+
+/// An editor 400 × 300 with folds the app gave (10 to 20), where lines 0 to
+/// 5 can fold too, and what the app hears of its folds.
+#[component]
+fn FoldsAgain(props: FoldsAgainProps) -> impl IntoElement {
+    let echo = props.echo;
+    let value = signal(numbered_lines("one", ""));
+    let folds = signal(Some(vec![EditorFoldRange::new(10, 20)]));
+    let reported = signal(String::from("-"));
+    let changes = signal(0u32);
+    let read = signal(String::from("-"));
+    let ed = component_ref::<Editor>();
+    let button = move |id: &str, f: Box<dyn Fn(&EditorApi)>| {
+        view()
+            .test_id(id)
+            .w(px(20.0))
+            .h(px(20.0))
+            .on_press(move || {
+                if let Some(api) = ed.api::<EditorApi>() {
+                    f(&api);
+                }
+            })
+    };
+    view()
+        .child(
+            view().test_id("editor").w(px(400.0)).h(px(300.0)).child(
+                editor()
+                    .component_ref(&ed)
+                    .value(move || SharedString::from(value.get()))
+                    .folds(move || folds.get())
+                    .fold_ranges(Some(vec![
+                        EditorFoldRange::new(0, 5),
+                        EditorFoldRange::new(10, 20),
+                    ]))
+                    .read_only(true)
+                    .on_fold_change(move |all: &Vec<EditorFoldRange>| {
+                        reported.set(fold_text(all));
+                        changes.update(|n| *n += 1);
+                        if echo {
+                            folds.set(Some(all.clone()));
+                        }
+                    })
+                    .size_full(),
+            ),
+        )
+        .child(text(move || format!("Reported {}", reported.get())))
+        .child(text(move || format!("Changes {}", changes.get())))
+        .child(text(move || format!("Read {}", read.get())))
+        .child(button("fold-0", Box::new(|a| a.fold(0))))
+        .child(button(
+            "read",
+            Box::new(move |a| read.set(fold_text(&a.folds()))),
+        ))
+        .child(
+            view()
+                .test_id("next")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || value.set(numbered_lines("two", ""))),
+        )
+}
+
+fn start_sized<C: Component>(props: C::Props, width: f32, height: f32) -> Headless
+where
+    C::Props: Clone + Send + Sync + 'static,
+{
+    let mut config = EngineConfig {
+        viewport: Size::new(px(width), px(height)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<C>(move || props.clone()))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    Headless::start(config).expect("the engine starts")
+}
+
+/// The reader's folds stay and are reported; a new text folds what the
+/// app's `folds` say again, though the list is the one it was; passing
+/// the report back as `folds` changes nothing.
+#[test]
+fn the_readers_folds_are_reported_and_a_new_value_folds_the_apps_again() {
+    let mut changes = Vec::new();
+    for echo in [false, true] {
+        let mut app = start_sized::<FoldsAgain>(FoldsAgainProps { echo }, 400.0, 600.0);
+        app.wait(Duration::from_millis(300)).unwrap();
+        app.press("id:read").unwrap();
+        see(&mut app, "Read 10-20");
+        // The reader folds lines 0 to 5 too: reported, kept.
+        app.press("id:fold-0").unwrap();
+        see(&mut app, "Reported 0-5 10-20");
+        app.wait(Duration::from_millis(100)).unwrap();
+        app.press("id:read").unwrap();
+        see(&mut app, "Read 0-5 10-20");
+        // A new text: the app's folds again. Echoed, they hold the reader's
+        // too.
+        app.press("id:next").unwrap();
+        app.wait(Duration::from_millis(100)).unwrap();
+        app.press("id:read").unwrap();
+        see(&mut app, if echo { "Read 0-5 10-20" } else { "Read 10-20" });
+        assert!(
+            app.screen()
+                .texts()
+                .iter()
+                .any(|t| t.trim().starts_with("two 0")),
+            "echo {echo}: the new text shows"
+        );
+        changes.push(
+            app.screen()
+                .texts()
+                .iter()
+                .find_map(|t| t.trim().strip_prefix("Changes ")?.parse::<u32>().ok()),
+        );
+    }
+    // None at mount (the app gave the folds), 1 for the reader's fold; the
+    // echo adds none, a new text that folds as before adds none, one that
+    // unfolds the reader's adds one.
+    assert_eq!(changes, [Some(2), Some(1)], "the reports of each");
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct StaysProps {
+    /// 0: wait; 1: the reader scrolls to the top; 2: the app edits the
+    /// text through the ref; 3: the app reveals a line already in view;
+    /// 4: the app scrolls by half a point; 5: the reader's scroll moves
+    /// the content 2 points.
+    then: u32,
+}
+
+/// An editor 400 × 300 of 40 wide lines that the app gives with line 150 at
+/// the top; its width changes on a press (the lines wrap to more rows).
+#[component]
+fn Stays(props: StaysProps) -> impl IntoElement {
+    let width = signal(400.0f32);
+    let offset = signal(String::from("-"));
+    let ed = component_ref::<Editor>();
+    let filler = " w".repeat(40);
+    let lines = numbered_lines("line", &filler);
+    let button = move |id: &str, f: Box<dyn Fn(&EditorApi)>| {
+        view()
+            .test_id(id)
+            .w(px(20.0))
+            .h(px(20.0))
+            .on_press(move || {
+                if let Some(api) = ed.api::<EditorApi>() {
+                    f(&api);
+                }
+            })
+    };
+    view()
+        .child(
+            view()
+                .test_id("editor")
+                .w(move || px(width.get()))
+                .h(px(300.0))
+                .child(
+                    editor()
+                        .component_ref(&ed)
+                        .default_value(lines)
+                        .scroll_position(Some(EditorScrollPosition::new(150)))
+                        .soft_wrap(true)
+                        .size_full(),
+                ),
+        )
+        .child(text_view(offset))
+        .child(button(
+            "read",
+            Box::new(move |a| offset.set(format!("{}", a.scroll_offset().y.0))),
+        ))
+        .child(button(
+            "to-top",
+            Box::new(|a| a.set_scroll_offset(point(px(0.0), px(0.0)))),
+        ))
+        .child(button(
+            "reveal",
+            Box::new(|a| a.reveal_position(nsh_base::EditorPosition::new(152, 0), false)),
+        ))
+        .child(button(
+            "nudge",
+            Box::new(|a| a.set_scroll_offset(point(px(0.0), a.scroll_offset().y + px(0.5)))),
+        ))
+        .child(button(
+            "edit",
+            Box::new(|a| {
+                // The caret is in view, so the edit below scrolls nothing.
+                a.set_selections(vec![nsh_base::editor::EditorSelection::caret(
+                    nsh_base::EditorPosition::new(152, 0),
+                )]);
+                a.edit(vec![nsh_base::editor::EditorEdit::new(
+                    nsh_base::editor::EditorRange::new(
+                        nsh_base::EditorPosition::new(250, 0),
+                        nsh_base::EditorPosition::new(250, 0),
+                    ),
+                    "x",
+                )])
+            }),
+        ))
+        .child(
+            view()
+                .test_id("narrow")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || width.set(300.0)),
+        )
+}
+
+fn text_view(offset: Signal<String>) -> impl IntoElement {
+    text(move || format!("Offset {}", offset.get()))
+}
+
+/// The offset the view `editor` is scrolled to, read through the ref.
+fn offset_now(app: &mut Headless) -> f32 {
+    app.press("id:read").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    app.screen()
+        .texts()
+        .iter()
+        .find_map(|t| t.trim().strip_prefix("Offset ")?.parse().ok())
+        .expect("the offset reads")
+}
+
+/// The line at the top stays there while the rows wrap to a new width,
+/// until the reader scrolls or the app edits the text.
+#[test]
+fn a_scroll_or_an_edit_lets_the_top_line_go() {
+    for then in 0..6u32 {
+        let mut app = start_sized::<Stays>(StaysProps { then }, 400.0, 500.0);
+        app.wait(Duration::from_millis(300)).unwrap();
+        assert_eq!(
+            top_row(&app).split(' ').nth(1),
+            Some("150"),
+            "then {then}: line 150 at the top"
+        );
+        let before = offset_now(&mut app);
+        match then {
+            1 => app.press("id:to-top").unwrap(),
+            2 => app.press("id:edit").unwrap(),
+            3 => app.press("id:reveal").unwrap(),
+            4 => app.press("id:nudge").unwrap(),
+            5 => app.scroll("id:editor", px(2.0)).unwrap(),
+            _ => {}
+        }
+        let held = offset_now(&mut app);
+        app.press("id:narrow").unwrap();
+        app.wait(Duration::from_millis(300)).unwrap();
+        let after = offset_now(&mut app);
+        match then {
+            // The rows are taller now, and line 150 is still at the top.
+            0 => {
+                assert_ne!(after, before, "the rows moved");
+                assert_eq!(top_row(&app).split(' ').nth(1), Some("150"));
+            }
+            // Scrolled, edited or asked to scroll, even to where it is or by
+            // a hair: nothing puts the line back.
+            _ => assert_eq!(
+                after, held,
+                "then {then}: the offset stays ({before} before)"
+            ),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct SameProps {
+    /// A reveal the app asks for after the editor is rendered.
+    reveal: bool,
+}
+
+/// An editor 400 × 300 of `line N` lines with line 50 at the top and
+/// lines 60 to 70 folded, whose text the app can replace (`beta N`) with
+/// the same `folds` and `scrollPosition`.
+#[component]
+fn Same(props: SameProps) -> impl IntoElement {
+    let value = signal(numbered_lines("line", ""));
+    let ed = component_ref::<Editor>();
+    if props.reveal {
+        nsh_core::element::after_render(move || {
+            if let Some(api) = ed.api::<EditorApi>() {
+                api.reveal_position(nsh_base::EditorPosition::new(250, 0), true);
+            }
+        });
+    }
+    view()
+        .child(
+            view().test_id("editor").w(px(400.0)).h(px(300.0)).child(
+                editor()
+                    .component_ref(&ed)
+                    .value(move || SharedString::from(value.get()))
+                    .folds(Some(vec![EditorFoldRange::new(60, 70)]))
+                    .scroll_position(Some(EditorScrollPosition::new(50)))
+                    .read_only(true)
+                    .size_full(),
+            ),
+        )
+        .child(
+            view()
+                .test_id("to-top")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || {
+                    if let Some(api) = ed.api::<EditorApi>() {
+                        api.set_scroll_offset(point(px(0.0), px(0.0)));
+                        api.unfold(60);
+                    }
+                }),
+        )
+        .child(
+            view()
+                .test_id("next")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || value.set(numbered_lines("beta", ""))),
+        )
+}
+
+/// A new text goes to the line at the top and the folds the app gave,
+/// though both are what they were and the reader moved away from them.
+#[test]
+fn a_new_text_with_the_same_props_goes_back_to_the_top_line_and_the_folds() {
+    let mut app = start_sized::<Same>(SameProps { reveal: false }, 400.0, 400.0);
+    app.wait(Duration::from_millis(300)).unwrap();
+    assert_eq!(top_row(&app), "line 50");
+    assert!(app.screen().texts().iter().all(|t| t.trim() != "line 61"));
+    app.press("id:to-top").unwrap();
+    app.wait(Duration::from_millis(100)).unwrap();
+    assert_eq!(top_row(&app), "line 0");
+    app.press("id:next").unwrap();
+    app.wait(Duration::from_millis(300)).unwrap();
+    assert_eq!(top_row(&app), "beta 50");
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|t| t.trim().starts_with("beta 60"))
+    );
+    assert!(app.screen().texts().iter().all(|t| t.trim() != "beta 61"));
+}
+
+/// A reveal the app asks for after the editor is rendered is the last
+/// request: it wins over the line at the top.
+#[test]
+fn a_reveal_asked_after_the_scroll_position_wins() {
+    let mut app = start_sized::<Same>(SameProps { reveal: true }, 400.0, 400.0);
+    app.wait(Duration::from_millis(300)).unwrap();
+    assert!(
+        app.screen().texts().iter().any(|t| t.trim() == "line 250"),
+        "line 250 shows"
+    );
+    assert!(
+        app.screen().texts().iter().all(|t| t.trim() != "line 50"),
+        "line 50 does not"
+    );
+}
+
+/// An editor 400 × 300 given folds (lines 10 to 20) with folding off, that
+/// the app can swap a new text and folding on into, each prop on its own.
+#[component]
+fn FoldingOff() -> impl IntoElement {
+    let value = signal(numbered_lines("alpha", ""));
+    let folding = signal(false);
+    let changes = signal(0u32);
+    let read = signal(String::from("-"));
+    let ed = component_ref::<Editor>();
+    view()
+        .child(
+            view().test_id("editor").w(px(400.0)).h(px(300.0)).child(
+                editor()
+                    .component_ref(&ed)
+                    .value(move || SharedString::from(value.get()))
+                    .folds(Some(vec![EditorFoldRange::new(10, 20)]))
+                    .folding(move || folding.get())
+                    .line_height(px(20.0))
+                    .read_only(true)
+                    .on_fold_change(move |_: &Vec<EditorFoldRange>| changes.update(|n| *n += 1))
+                    .size_full(),
+            ),
+        )
+        .child(text(move || format!("Changes {}", changes.get())))
+        .child(text(move || format!("Read {}", read.get())))
+        .child(
+            view()
+                .test_id("read")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || {
+                    if let Some(api) = ed.api::<EditorApi>() {
+                        read.set(fold_text(&api.folds()));
+                    }
+                }),
+        )
+        .child(
+            view()
+                .test_id("next")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || {
+                    value.set(numbered_lines("beta", ""));
+                    folding.set(true);
+                }),
+        )
+}
+
+/// With folding off, folds the app gave are neither applied nor reported;
+/// a new text that comes with folding on is folded as the app gave.
+#[test]
+fn folds_given_with_folding_off_wait_for_folding_and_a_new_text() {
+    let mut app = start_sized::<FoldingOff>((), 400.0, 600.0);
+    app.wait(Duration::from_millis(300)).unwrap();
+    app.press("id:read").unwrap();
+    see(&mut app, "Read none");
+    assert!(app.shows("Changes 0"), "no fold was reported");
+    app.press("id:next").unwrap();
+    app.wait(Duration::from_millis(300)).unwrap();
+    app.press("id:read").unwrap();
+    see(&mut app, "Read 10-20");
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|t| t.trim().starts_with("beta 10"))
+    );
+    assert!(app.screen().texts().iter().all(|t| t.trim() != "beta 11"));
+    assert!(app.shows("Changes 1"), "the folds were reported once");
+}
+
+/// An editor 400 × 300 of `alpha N` lines that the app gave with lines 10
+/// to 20 folded and line 50 at the top, and what the app hears of its folds.
+/// The app swaps in `beta N` lines with other folds and no line at the
+/// top, in one handler.
+#[component]
+fn FileSwitch() -> impl IntoElement {
+    let value = signal(numbered_lines("alpha", ""));
+    let folds = signal(Some(vec![EditorFoldRange::new(10, 20)]));
+    let position = signal(Some(EditorScrollPosition::new(50)));
+    let reported = signal(String::new());
+    let ed = component_ref::<Editor>();
+    view()
+        .child(
+            view().test_id("editor").w(px(400.0)).h(px(300.0)).child(
+                editor()
+                    .component_ref(&ed)
+                    .value(move || SharedString::from(value.get()))
+                    .folds(move || folds.get())
+                    .scroll_position(move || position.get())
+                    .line_height(px(20.0))
+                    .read_only(true)
+                    .on_fold_change(move |all: &Vec<EditorFoldRange>| {
+                        reported.update(|r| {
+                            if !r.is_empty() {
+                                r.push_str(" | ");
+                            }
+                            r.push_str(&fold_text(all));
+                        });
+                    })
+                    .size_full(),
+            ),
+        )
+        .child(text(move || format!("Reported {}", reported.get())))
+        .child(
+            view()
+                .test_id("reader")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || {
+                    if let Some(api) = ed.api::<EditorApi>() {
+                        api.set_scroll_offset(point(px(0.0), px(0.0)));
+                        api.unfold(10);
+                    }
+                }),
+        )
+        .child(
+            view()
+                .test_id("swap")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || {
+                    value.set(numbered_lines("beta", ""));
+                    position.set(None);
+                    folds.set(Some(vec![EditorFoldRange::new(30, 40)]));
+                }),
+        )
+}
+
+/// The props of one update reach the editor together: the line at the
+/// top and the folds of the text before the switch reach neither the new
+/// text nor the app's `onFoldChange`.
+#[test]
+fn a_file_switch_gives_the_new_text_its_own_folds_and_no_line_of_the_old_one() {
+    let mut app = start_sized::<FileSwitch>((), 400.0, 600.0);
+    app.wait(Duration::from_millis(300)).unwrap();
+    assert_eq!(top_row(&app), "alpha 50");
+    // The reader scrolls to the top and unfolds; the app gave the folds, so
+    // it heard of none at mount.
+    app.press("id:reader").unwrap();
+    see(&mut app, "Reported none");
+    assert_eq!(top_row(&app), "alpha 0");
+    // The new text has no line at the top: it stays at the top, with the
+    // new folds; the old folds were not put on it first.
+    app.press("id:swap").unwrap();
+    app.wait(Duration::from_millis(300)).unwrap();
+    assert_eq!(top_row(&app), "beta 0");
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|t| t.trim().starts_with("beta 30"))
+    );
+    assert!(app.screen().texts().iter().all(|t| t.trim() != "beta 31"));
+    see(&mut app, "Reported none | 30-40");
+}
+
+/// A new text given without a line at the top keeps the scroll the editor is
+/// at, as a new `value` does without the props (an app that opens a file with
+/// no position saved gives line 0): the old file's line 50 stays at the top.
+#[test]
+fn a_new_text_without_a_scroll_position_keeps_the_scroll_it_is_at() {
+    let mut app = start_sized::<FileSwitch>((), 400.0, 600.0);
+    app.wait(Duration::from_millis(300)).unwrap();
+    assert_eq!(top_row(&app), "alpha 50");
+    app.press("id:swap").unwrap();
+    app.wait(Duration::from_millis(300)).unwrap();
+    assert_eq!(top_row(&app), "beta 50", "the scroll stayed");
+}
+
+/// A line held at the top stays there when the app moves a block across it:
+/// the rows move by the block's room though the text is as tall as before.
+#[test]
+fn a_block_moved_across_the_top_line_keeps_it_at_the_top() {
+    use nsh_base::editor::EditorBlock;
+
+    #[component]
+    fn Held() -> impl IntoElement {
+        let block = signal(EditorBlock::above("lid", 20, px(40.0)));
+        view()
+            .child(
+                view().test_id("editor").w(px(400.0)).h(px(300.0)).child(
+                    editor()
+                        .default_value(numbered_lines("line", ""))
+                        .scroll_position(Some(EditorScrollPosition::new(50)))
+                        .line_height(px(20.0))
+                        .blocks(move || vec![block.get()])
+                        .size_full(),
+                ),
+            )
+            .child(
+                view()
+                    .test_id("move")
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .on_press(move || block.update(|b| b.line = 80)),
+            )
+    }
+
+    let mut app = start_sized::<Held>((), 400.0, 600.0);
+    app.wait(Duration::from_millis(300)).unwrap();
+    assert_eq!(top_row(&app), "line 50", "placed with the block above it");
+    app.press("id:move").unwrap();
+    app.wait(Duration::from_millis(300)).unwrap();
+    assert_eq!(
+        top_row(&app),
+        "line 50",
+        "still at the top, block moved below"
+    );
+}
+
+/// An editor 400 × 300 with folds the app gave, that the app hears typing
+/// from and passes back only on `echo`, and whose folds and line at the top
+/// it changes on their own meanwhile (which does nothing).
+#[component]
+fn TypedThenView() -> impl IntoElement {
+    let value = signal(numbered_lines("alpha", ""));
+    let folds = signal(Some(vec![EditorFoldRange::new(5, 8)]));
+    let position = signal(None::<EditorScrollPosition>);
+    let last = signal(String::new());
+    let read = signal(String::new());
+    let ed = component_ref::<Editor>();
+    let press =
+        move |id: &str, f: Box<dyn Fn()>| view().test_id(id).w(px(20.0)).h(px(20.0)).on_press(f);
+    view()
+        .child(
+            view().test_id("editor").w(px(400.0)).h(px(300.0)).child(
+                editor()
+                    .component_ref(&ed)
+                    .value(move || SharedString::from(value.get()))
+                    .folds(move || folds.get())
+                    .scroll_position(move || position.get())
+                    .line_height(px(20.0))
+                    .on_change(move |text: &SharedString| last.set(text.to_string()))
+                    .size_full(),
+            ),
+        )
+        .child(text(move || format!("Read {}", read.get())))
+        .child(press(
+            "read",
+            Box::new(move || {
+                if let Some(api) = ed.api::<EditorApi>() {
+                    let head: String = api.value().chars().take(8).collect();
+                    read.set(format!("{head:?} {}", fold_text(&api.folds())));
+                }
+            }),
+        ))
+        .child(press(
+            "set-folds",
+            Box::new(move || folds.set(Some(vec![EditorFoldRange::new(10, 12)]))),
+        ))
+        .child(press(
+            "set-position",
+            Box::new(move || position.set(Some(EditorScrollPosition::new(3)))),
+        ))
+        .child(press("echo", Box::new(move || value.set(last.get()))))
+}
+
+/// A text typed and not passed back yet survives the app changing only its
+/// folds or its line at the top, which do nothing: only a new text takes
+/// those. The echo of what was typed is no new text.
+#[test]
+fn a_change_of_only_the_folds_or_the_top_line_and_the_echo_of_typing_apply_nothing() {
+    let mut app = start_sized::<TypedThenView>((), 400.0, 600.0);
+    app.wait(Duration::from_millis(300)).unwrap();
+    app.type_text("id:editor", "x").unwrap();
+    app.press("id:read").unwrap();
+    see(&mut app, "Read \"xalpha 0\" 5-8");
+    // The folds and the line at the top changed on their own: the text
+    // typed, its folds and its place stay.
+    app.press("id:set-folds").unwrap();
+    app.wait(Duration::from_millis(100)).unwrap();
+    app.press("id:read").unwrap();
+    see(&mut app, "Read \"xalpha 0\" 5-8");
+    app.press("id:set-position").unwrap();
+    app.wait(Duration::from_millis(100)).unwrap();
+    app.press("id:read").unwrap();
+    see(&mut app, "Read \"xalpha 0\" 5-8");
+    assert_eq!(top_row(&app), "xalpha 0");
+    // The echo is the text it already is: neither the folds nor the line at
+    // the top apply with it.
+    app.press("id:echo").unwrap();
+    app.wait(Duration::from_millis(100)).unwrap();
+    app.press("id:read").unwrap();
+    see(&mut app, "Read \"xalpha 0\" 5-8");
+    assert_eq!(top_row(&app), "xalpha 0");
+}
+
+/// An editor 400 × 300 of `alpha N` lines with line 50 at the top, whose
+/// text the app replaces (`beta N`) in an update that also asks to reveal
+/// line 250: in the batch that sets the text, after the render, or in the
+/// handler itself.
+#[component]
+fn SwapAndReveal() -> impl IntoElement {
+    let value = signal(numbered_lines("alpha", ""));
+    let ed = component_ref::<Editor>();
+    let reveal = move || {
+        if let Some(api) = ed.api::<EditorApi>() {
+            api.reveal_position(EditorPosition::new(250, 0), true);
+        }
+    };
+    view()
+        .child(
+            view().test_id("editor").w(px(400.0)).h(px(300.0)).child(
+                editor()
+                    .component_ref(&ed)
+                    .value(move || SharedString::from(value.get()))
+                    .scroll_position(Some(EditorScrollPosition::new(50)))
+                    .line_height(px(20.0))
+                    .read_only(true)
+                    .size_full(),
+            ),
+        )
+        .child(
+            view()
+                .test_id("after-render")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || {
+                    batch(|| {
+                        value.set(numbered_lines("beta", ""));
+                        nsh_core::element::after_render(reveal);
+                    })
+                }),
+        )
+        .child(
+            view()
+                .test_id("in-handler")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || {
+                    value.set(numbered_lines("beta", ""));
+                    reveal();
+                }),
+        )
+}
+
+/// A reveal the app asks for in the update that gives the new text, after
+/// the text, is the last request: it wins over the line at the top.
+#[test]
+fn a_reveal_asked_with_a_new_text_wins_over_its_scroll_position() {
+    for press in ["id:after-render", "id:in-handler"] {
+        let mut app = start_sized::<SwapAndReveal>((), 400.0, 400.0);
+        app.wait(Duration::from_millis(300)).unwrap();
+        assert_eq!(top_row(&app), "alpha 50");
+        app.press(press).unwrap();
+        app.wait(Duration::from_millis(300)).unwrap();
+        let texts = app.screen().texts();
+        assert!(
+            texts.iter().any(|t| t.trim() == "beta 250"),
+            "{press}: line 250 shows"
+        );
+        assert!(
+            texts.iter().all(|t| t.trim() != "beta 50"),
+            "{press}: line 50 does not"
+        );
+    }
+}
+
+/// An editor 400 × 300 of 300 lines (lines 0 to 5 and 10 to 20 can fold)
+/// that is given no `folds`, and whose text the app can replace with one
+/// that differs only at its end.
+#[component]
+fn FoldKept() -> impl IntoElement {
+    let value = signal(numbered_lines("line", ""));
+    let read = signal(String::from("-"));
+    let ed = component_ref::<Editor>();
+    let button = move |id: &str, f: Box<dyn Fn(&EditorApi)>| {
+        view()
+            .test_id(id)
+            .w(px(20.0))
+            .h(px(20.0))
+            .on_press(move || {
+                if let Some(api) = ed.api::<EditorApi>() {
+                    f(&api);
+                }
+            })
+    };
+    view()
+        .child(
+            view().test_id("editor").w(px(400.0)).h(px(300.0)).child(
+                editor()
+                    .component_ref(&ed)
+                    .value(move || SharedString::from(value.get()))
+                    .fold_ranges(Some(vec![EditorFoldRange::new(10, 20)]))
+                    .read_only(true)
+                    .size_full(),
+            ),
+        )
+        .child(text(move || format!("Read {}", read.get())))
+        .child(button("fold", Box::new(|a| a.fold(10))))
+        .child(button(
+            "read",
+            Box::new(move |a| read.set(fold_text(&a.folds()))),
+        ))
+        .child(
+            view()
+                .test_id("next")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || value.set(format!("{}\nthe end", numbered_lines("line", "")))),
+        )
+}
+
+/// An editor that is given no `folds` keeps the folds the reader made
+/// through a new text that changes only its end, as it does without the
+/// props.
+#[test]
+fn a_new_text_without_folds_keeps_the_folds_before_its_change() {
+    let mut app = start_sized::<FoldKept>((), 400.0, 600.0);
+    app.wait(Duration::from_millis(300)).unwrap();
+    app.press("id:fold").unwrap();
+    app.press("id:read").unwrap();
+    see(&mut app, "Read 10-20");
+    app.press("id:next").unwrap();
+    app.wait(Duration::from_millis(300)).unwrap();
+    app.press("id:read").unwrap();
+    see(&mut app, "Read 10-20");
+}
+
+/// An editor 400 × 300 given the folds 10 to 20, where lines 10 to 20 can
+/// fold, and what the app hears of its folds; a press gives it another text
+/// with no fold (`folds` an empty list), and one folds line 10.
+#[component]
+fn FoldsReported() -> impl IntoElement {
+    let value = signal(numbered_lines("alpha", ""));
+    let folds = signal(Some(vec![EditorFoldRange::new(10, 20)]));
+    let reported = signal(String::new());
+    let ed = component_ref::<Editor>();
+    view()
+        .child(
+            view().test_id("editor").w(px(400.0)).h(px(300.0)).child(
+                editor()
+                    .component_ref(&ed)
+                    .value(move || SharedString::from(value.get()))
+                    .folds(move || folds.get())
+                    .fold_ranges(Some(vec![EditorFoldRange::new(10, 20)]))
+                    .read_only(true)
+                    .on_fold_change(move |all: &Vec<EditorFoldRange>| {
+                        reported.update(|r| {
+                            if !r.is_empty() {
+                                r.push_str(" | ");
+                            }
+                            r.push_str(&fold_text(all));
+                        });
+                    })
+                    .size_full(),
+            ),
+        )
+        .child(text(move || format!("Reported {}", reported.get())))
+        .child(
+            view()
+                .test_id("next")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || {
+                    value.set(numbered_lines("beta", ""));
+                    folds.set(Some(Vec::new()));
+                }),
+        )
+        .child(
+            view()
+                .test_id("fold")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || {
+                    if let Some(api) = ed.api::<EditorApi>() {
+                        api.fold(10);
+                    }
+                }),
+        )
+}
+
+/// The folds the editor reports are the ones it has: a new text that
+/// unfolds what the app's folds folded is reported once, and the reader
+/// folding the same lines on it is reported too.
+#[test]
+fn the_reader_folding_what_a_new_text_unfolded_is_reported() {
+    let mut app = start_sized::<FoldsReported>((), 400.0, 600.0);
+    app.wait(Duration::from_millis(300)).unwrap();
+    app.press("id:next").unwrap();
+    see(&mut app, "Reported none");
+    app.press("id:fold").unwrap();
+    see(&mut app, "Reported none | 10-20");
+}
+
+/// An editor 400 × 400 that shows `alpha N` lines with folds and line 50 at
+/// the top, from which the reader moves to the top (after 200 ms); then the
+/// app gives it `beta N` lines with other folds and no line at the top (after
+/// 400 ms), in one update.
+#[component]
+fn FileSwitchFrames() -> impl IntoElement {
+    let value = signal(numbered_lines("alpha", ""));
+    let folds = signal(Some(vec![EditorFoldRange::new(10, 20)]));
+    let position = signal(Some(EditorScrollPosition::new(50)));
+    let ed = component_ref::<Editor>();
+    set_timeout(Duration::from_millis(200), move || {
+        if let Some(api) = ed.api::<EditorApi>() {
+            api.set_scroll_offset(point(px(0.0), px(0.0)));
+        }
+    });
+    set_timeout(Duration::from_millis(400), move || {
+        batch(|| {
+            value.set(numbered_lines("beta", ""));
+            folds.set(Some(vec![EditorFoldRange::new(30, 40)]));
+            position.set(None);
+        })
+    });
+    view().test_id("editor").w(px(400.0)).h(px(400.0)).child(
+        editor()
+            .component_ref(&ed)
+            .value(move || SharedString::from(value.get()))
+            .folds(move || folds.get())
+            .scroll_position(move || position.get())
+            .line_height(px(20.0))
+            .read_only(true)
+            .size_full(),
+    )
+}
+
+/// No frame shows the new text of a switch at the line the old text was
+/// asked to put at the top: the old line never reaches the new text.
+#[test]
+fn no_frame_of_a_file_switch_shows_the_new_text_at_the_old_top_line() {
+    let mut app = start_sized::<FileSwitchFrames>((), 400.0, 400.0);
+    let (mut frames, mut betas) = (0, 0);
+    let mut faults = Vec::new();
+    while app.next_batch(Duration::from_millis(600)).is_some() {
+        frames += 1;
+        let screen = app.screen();
+        let editor = screen
+            .layout("id:editor")
+            .unwrap()
+            .expect("the editor")
+            .bounds;
+        let (top, bottom) = (editor.origin.y.0, editor.origin.y.0 + editor.size.height.0);
+        let mut rows: Vec<(String, f32)> = screen
+            .layout_nodes()
+            .iter()
+            .filter_map(|n| {
+                let text = n.text.as_ref()?.text.text.to_string();
+                let y = n.bounds.origin.y.0;
+                (text.starts_with("beta ") && y > top - 0.5 && y < bottom).then_some((text, y))
+            })
+            .collect();
+        rows.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let Some((first, _)) = rows.first() else {
+            continue;
+        };
+        betas += 1;
+        if first.trim() != "beta 0" {
+            faults.push(format!("batch {frames}: the first row is {first}"));
+        }
+        assert!(frames < 400, "the editor never settles");
+    }
+    assert!(betas > 0, "the new text never showed");
+    assert!(
+        faults.is_empty(),
+        "{betas} frames show the new text: {faults:?}"
+    );
+}
+
+/// Nanoseconds since `BENCH_BASE` of the last swap of text in `Swap`.
+static SWAPPED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BENCH_BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// A read-only editor 600 × 400 of one of two texts of 5000 lines
+/// (`alpha N`, `beta N`) that the app swaps every 150 ms.
+#[component]
+fn Swap() -> impl IntoElement {
+    let which = signal(false);
+    let alpha = SharedString::from(
+        (0..5000)
+            .map(|i| format!("alpha {i}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    let beta = SharedString::from(
+        (0..5000)
+            .map(|i| format!("beta {i}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    let base = *BENCH_BASE.get_or_init(std::time::Instant::now);
+    set_interval(Duration::from_millis(150), move || {
+        SWAPPED_AT.store(
+            base.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        which.update(|w| *w = !*w);
+    });
+    view().test_id("editor").w(px(600.0)).h(px(400.0)).child(
+        editor()
+            .value(move || {
+                if which.get() {
+                    beta.clone()
+                } else {
+                    alpha.clone()
+                }
+            })
+            .read_only(true)
+            .size_full(),
+    )
+}
+
+/// What a swap of the text costs an editor that takes no `folds` or
+/// `scrollPosition`: from the app's change of `value` to the batch that
+/// shows the new rows (one sample), 30 samples, the first 3 dropped. Run
+/// with `--ignored --nocapture`, once per build, interleaved with the
+/// build it is compared to.
+#[test]
+#[ignore = "timing, for the folds and scrollPosition props"]
+fn bench_value_switch_without_view_state() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(600.0), px(400.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<Swap>())
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    let base = *BENCH_BASE.get_or_init(std::time::Instant::now);
+    let mut micros = Vec::new();
+    let mut counted = 0;
+    while micros.len() < 33 {
+        let Some(_) = app.next_batch(Duration::from_secs(2)) else {
+            panic!("the editor stopped drawing after {} samples", micros.len());
+        };
+        let at = base.elapsed().as_nanos() as u64;
+        let swapped = SWAPPED_AT.load(std::sync::atomic::Ordering::SeqCst);
+        if swapped == 0 || swapped == counted {
+            continue;
+        }
+        let name = if micros.len() % 2 == 0 {
+            "beta 0"
+        } else {
+            "alpha 0"
+        };
+        if app.screen().texts().iter().any(|t| t.trim() == name) {
+            micros.push(at.saturating_sub(swapped) / 1000);
+            counted = swapped;
+        }
+    }
+    let mut kept: Vec<u64> = micros[3..].to_vec();
+    kept.sort_unstable();
+    eprintln!(
+        "BENCH switch samples {} median {} us min {} us max {} us",
+        kept.len(),
+        kept[kept.len() / 2],
+        kept[0],
+        kept[kept.len() - 1]
+    );
+}
+
+/// Nanoseconds since `BENCH_BASE` of the last mount of the editor in
+/// `Mounting`.
+static MOUNTED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// An editor of 2000 lines (`plain N`) that the app mounts and takes down
+/// every 150 ms. It is given neither `folds` nor `scrollPosition`.
+#[component]
+fn Mounting() -> impl IntoElement {
+    let shown = signal(false);
+    let text = SharedString::from(
+        (0..2000)
+            .map(|i| format!("plain {i}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    let base = *BENCH_BASE.get_or_init(std::time::Instant::now);
+    set_interval(Duration::from_millis(150), move || {
+        if !shown.get_untracked() {
+            MOUNTED_AT.store(
+                base.elapsed().as_nanos() as u64,
+                std::sync::atomic::Ordering::SeqCst,
+            );
+        }
+        shown.update(|s| *s = !*s);
+    });
+    view()
+        .test_id("editor")
+        .w(px(600.0))
+        .h(px(400.0))
+        .child(dynamic(move || {
+            shown.get().then(|| {
+                editor()
+                    .default_value(text.clone())
+                    .read_only(true)
+                    .size_full()
+            })
+        }))
+}
+
+/// What an editor that is given neither `folds` nor `scrollPosition` costs
+/// at mount: from the app's mount to the batch that shows the first row
+/// (one sample; 30 samples, the first 3 dropped). Run with
+/// `--ignored --nocapture`, once per build, interleaved with the build it
+/// is compared to.
+#[test]
+#[ignore = "timing, for the folds and scrollPosition props"]
+fn bench_mount_without_view_state() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(600.0), px(400.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<Mounting>())
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    let base = *BENCH_BASE.get_or_init(std::time::Instant::now);
+    let mut micros = Vec::new();
+    let mut counted = 0;
+    while micros.len() < 33 {
+        let Some(_) = app.next_batch(Duration::from_secs(2)) else {
+            panic!("the editor stopped drawing after {} samples", micros.len());
+        };
+        let at = base.elapsed().as_nanos() as u64;
+        let mounted = MOUNTED_AT.load(std::sync::atomic::Ordering::SeqCst);
+        if mounted == 0 || mounted == counted {
+            continue;
+        }
+        if app.screen().texts().iter().any(|t| t.trim() == "plain 0") {
+            micros.push(at.saturating_sub(mounted) / 1000);
+            counted = mounted;
+        }
+    }
+    let mut kept: Vec<u64> = micros[3..].to_vec();
+    kept.sort_unstable();
+    eprintln!(
+        "BENCH mount samples {} median {} us min {} us max {} us",
+        kept.len(),
+        kept[kept.len() / 2],
+        kept[0],
+        kept[kept.len() - 1]
+    );
+}
+
+/// What it costs while typing: the time of one typed character to the
+/// settled editor of 2000 lines (one sample; 60 characters, the first 10
+/// dropped). Run as the mount's.
+#[test]
+#[ignore = "timing, for the folds and scrollPosition props"]
+fn bench_typing_without_view_state() {
+    let text = (0..2000)
+        .map(|i| format!("plain {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut app = start(HarnessProps {
+        text,
+        ..Default::default()
+    });
+    focus(&mut app);
+    let mut micros = Vec::new();
+    for _ in 0..60 {
+        let at = std::time::Instant::now();
+        app.type_text("id:editor", "x").unwrap();
+        micros.push(at.elapsed().as_micros() as u64);
+    }
+    let mut kept: Vec<u64> = micros[10..].to_vec();
+    kept.sort_unstable();
+    eprintln!(
+        "BENCH typing samples {} median {} us min {} us max {} us",
+        kept.len(),
+        kept[kept.len() / 2],
+        kept[0],
+        kept[kept.len() - 1]
+    );
 }
 
 #[test]

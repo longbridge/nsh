@@ -423,3 +423,134 @@ fn profile_components() {
         }
     }
 }
+
+/// 200 Buttons given `props` of the props that change with one counter: the
+/// title; with the variant; with the variant and `disabled`. A press on the
+/// first target bumps the counter.
+fn prop_update_app(props: usize) -> String {
+    let variant = if props > 1 {
+        r#" variant={count() % 2 ? "primary" : "secondary"}"#
+    } else {
+        ""
+    };
+    let disabled = if props > 2 {
+        " disabled={count() % 3 === 0}"
+    } else {
+        ""
+    };
+    format!(
+        r#"import {{ mount, signal, Text, View }} from "nsh";
+import {{ Button }} from "test/ui";
+
+const count = signal(0);
+const rows = Array.from({{ length: 200 }}, (_, i) => i);
+
+mount(() => (
+  <View>
+    <View onPress={{() => count.update((c) => c + 1)}} style={{{{ padding: 12 }}}}>
+      <Text>Bump</Text>
+    </View>
+    <Each of={{rows}}>
+      {{(i) => <Button title={{`Row ${{i()}} · ${{count()}}`}}{variant}{disabled} />}}
+    </Each>
+  </View>
+));
+"#
+    )
+}
+
+/// One TSX update of `props` props of each of 200 Rust Buttons: from the
+/// press that bumps the counter to the batch that shows the last title (one
+/// update; 100 warm-up updates dropped, then 30 samples of the mean of 10
+/// updates), through the engine as an app runs. Run with `--ignored
+/// --nocapture`, once per build, interleaved with the build it is compared
+/// to; `NSH_BENCH_RAW=1` also prints every update's time.
+fn bench_prop_update(props: usize) {
+    use nsh_core::{EventKind, EventPayload, MountItem};
+    let (engine, rx) = crate::components::start_with(
+        &prop_update_app(props),
+        nsh_engine::Environment::default(),
+        None,
+        None,
+    );
+    let shows = |batch: &nsh_core::MountBatch, n: u32| {
+        crate::components::shows(batch, &format!("Row 199 · {n}"))
+    };
+    let mut first = Vec::new();
+    while let Ok(batch) = rx.recv_timeout(Duration::from_secs(5)) {
+        let done = shows(&batch, 0);
+        first.push(batch);
+        if done {
+            break;
+        }
+    }
+    let bump = first
+        .iter()
+        .flat_map(|b| &b.items)
+        .find_map(|i| match i {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("the bump target");
+    // Steady state: the first WARMUP updates are dropped (allocator, caches,
+    // the first run of each path), then SAMPLES samples of PER updates each,
+    // the mean of its updates being the sample. The wait for what the update
+    // still sends is short (`NSH_BENCH_DRAIN_US`, 200 us by default): a wait
+    // of 20 ms between updates that cost 1 ms lets the CPU slow down, and
+    // the times then switch between 0.8 ms and 3 ms with the machine.
+    const WARMUP: u32 = 100;
+    const SAMPLES: u32 = 30;
+    const PER: u32 = 10;
+    let drain = Duration::from_micros(
+        std::env::var("NSH_BENCH_DRAIN_US")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(200),
+    );
+    let mut micros = Vec::new();
+    for n in 1..=WARMUP + SAMPLES * PER {
+        let at = Instant::now();
+        engine
+            .control()
+            .dispatch_event(bump, EventKind::Press, EventPayload::None);
+        loop {
+            let batch = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the update shows");
+            if shows(&batch, n) {
+                break;
+            }
+        }
+        micros.push(at.elapsed().as_micros() as u64);
+        // Anything the update still sends.
+        while rx.recv_timeout(drain).is_ok() {}
+    }
+    if std::env::var_os("NSH_BENCH_RAW").is_some() {
+        let all: Vec<String> = micros.iter().map(u64::to_string).collect();
+        eprintln!("RAW props {props} {}", all.join(","));
+    }
+    let mut kept: Vec<u64> = micros[WARMUP as usize..]
+        .chunks(PER as usize)
+        .map(|c| c.iter().sum::<u64>() / c.len() as u64)
+        .collect();
+    kept.sort_unstable();
+    eprintln!(
+        "BENCH props {props} samples {} median {} us min {} us max {} us",
+        kept.len(),
+        kept[kept.len() / 2],
+        kept[0],
+        kept[kept.len() - 1]
+    );
+}
+
+#[test]
+#[ignore = "timing, for the batched props update"]
+fn bench_prop_update_one_prop() {
+    bench_prop_update(1);
+}
+
+#[test]
+#[ignore = "timing, for the batched props update"]
+fn bench_prop_update_three_props() {
+    bench_prop_update(3);
+}

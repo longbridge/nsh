@@ -424,6 +424,8 @@ fn note() -> impl IntoElement {
 
 折叠可以嵌套：折叠一个块时，块内的折叠保持折叠，所以展开这个块时它们仍是原来的样子。`foldRecursive` 折叠一个块和其中的每个块，`unfoldRecursive` 把它们全部展开，`foldLevel(n)` 折叠嵌套层级为 `n` 的每个块，`foldSelection`（或 `foldRange(range)`）折叠任意的行，不论折叠从哪里开始。`onFoldChange` 在每次改变后报告已折叠的范围，`folds()` / `setFolds(ranges)` 读取并恢复它们，以便与文件一起保存。
 
+要让文本按上次离开时的样子打开，把 `folds` 与文本一起传入：已折叠的范围，形状与 `onFoldChange` 报告的相同。它们在挂载时，以及每次新的 `value`（不是 `onChange` 回传的那一个）出现时生效，并且就在显示该文本的那一帧生效，所以文件打开时就是折叠的，不会先显示展开的样子。其间读者可以随意折叠，只改变 `folds` 不会有任何效果（要折叠已挂载的文本，用 `setFolds`）。`folds` 要在与它所属的文本相同的更新中给出：新的 `value` 会再次应用这个列表，范围的规范化与 `setFolds` 相同（超出最后一行的结尾会被截到最后一行）。没有给出 `folds` 的文本保留编辑器已有的折叠，与不使用该属性时相同：没有保存折叠的文件请给出 `[]`，如下面的示例。
+
 ```tsx
 const ranges = signal<EditorFoldRange[]>([]);
 const folded = new Map<string, EditorFoldRange[]>();
@@ -433,6 +435,7 @@ const folded = new Map<string, EditorFoldRange[]>();
   value={file().text}
   language={file().name}
   foldRanges={ranges()} // 来自语言服务器的 textDocument/foldingRange
+  folds={folded.get(file().name) ?? []} // 读者离开时的样子；没有则不折叠
   onFoldChange={({ folds }) => folded.set(file().name, folds)}
   class="flex-1"
 />
@@ -574,6 +577,12 @@ let editor!: EditorRef;
 ## 尺寸与滚动
 
 设置 `minRows` 和 / 或 `maxRows` 时，编辑器随文本增高：它和文本的行一样高，至少 `minRows` 行，到 `maxRows` 行起文本滚动，就像消息输入框或笔记本的单元格。否则由应用决定它的尺寸，`scrollBeyondLastLine` 让文本滚动到最后一行之后：最多一屏（`true`，默认）、完全不（`false`）或若干行。光标移动时，它上下各保留 `cursorSurroundingLines` 行在视野内。拖动选择越过编辑器的边缘时会继续滚动，指针越远滚得越快。
+
+`scrollPosition={{ line }}` 把某一行放在顶部（从 0 起），用于按上次离开的位置打开文本。它在挂载时，以及每次新的 `value`（不是 `onChange` 回传的那一个）出现时生效，并且就在显示该文本的那一帧生效，只改变 `scrollPosition` 不会有任何效果；在行换行、字体加载和块布局期间，这一行一直留在顶部，直到读者或应用滚动，或文本被编辑。被折叠隐藏的行会让它所在的折叠出现在顶部；`folds` 先生效，所以两者要与它们所属的文本一起给出。没有给出 `scrollPosition` 的文本留在编辑器当前滚动到的位置，与不使用该属性时相同：没有保存位置的文件请给出 `{ line: 0 }`，如下面的示例。这一行只在内容能滚动到的范围内位于顶部：文本在此之前就结束时（文本很短，或设置了 `scrollBeyondLastLine={false}` 而指向最后几行），编辑器显示的是最后几行。
+
+```tsx
+<Editor value={file().text} folds={file().folds ?? []} scrollPosition={{ line: file().line ?? 0 }} class="flex-1" />
+```
 
 编辑器放在圆角容器里，或上面浮着栏时，`scrollbarInset` 让滚动条与编辑器各边保持这段距离，和[滚动视图](./scroll.md)的一样；文本仍从下面滚过。竖向滚动条和概览标尺按它的上、下、右边让开，横向滚动条（未开 `softWrap` 时）按它的左、右、下边让开。
 
@@ -782,12 +791,14 @@ let editor!: EditorRef;
 | `hardTabs` | `.hard_tabs(..)` | `boolean` | 语言的设置 | 用制表符缩进。 |
 | `folding` | `.folding(..)` | `boolean` | `true` | 缩进的行可以用行号栏中的标记折叠。 |
 | `foldRanges` | `.fold_ranges(..)` | `EditorFoldRange[]` | 按缩进 | 折叠开始的地方，由应用给出（[折叠](#folding)）。 |
+| `folds` | `.folds(..)` | `EditorFoldRange[]` | | 已折叠的范围，与文本一起生效（[折叠](#folding)）。 |
 | `highlighting` | `.highlighting(..)` | `boolean` | `true` | 内置的语法高亮（[应用自己的高亮](#your-own-highlighting)）。 |
 | `autoClose` | `.auto_close(..)` | `boolean` | `true` | 括号和引号在输入时自动闭合。 |
 | `autoIndent` | `.auto_indent(..)` | `boolean` | `true` | 新行保持缩进，并在左括号之后增加缩进。 |
 | `activeLine` | `.active_line(..)` | `boolean` | `true` | 高亮有光标的行。 |
 | `indentGuides` | `.indent_guides(..)` | `boolean` | `true` | 缩进参考线。 |
 | `scrollBeyondLastLine` | `.scroll_beyond_last_line(..)` | `boolean \| number` | `true` | 文本可以滚动到最后一行之后：最多一屏（`true`）、完全不（`false`）或若干行。 |
+| `scrollPosition` | `.scroll_position(EditorScrollPosition::new(..))` | `{ line: number }` | | 位于顶部的行，与文本一起生效（[尺寸与滚动](#尺寸与滚动)）。 |
 | `scrollbarInset` | `.scrollbar_inset(EdgeInsets { .. })` | `Partial<Edges>` | | 滚动条与编辑器各边保持的距离（[尺寸与滚动](#尺寸与滚动)）。 |
 | `fontFamily` | `.font_family(..)` | `string` | 主题的 `font-mono` | 绘制和测量文本所用的字体。 |
 | `fontSize` | `.font_size(..)` | `number` | `13` | 字号，单位为点。 |

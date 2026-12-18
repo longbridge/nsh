@@ -132,7 +132,9 @@ pub(crate) fn render(ed: Ed) -> impl IntoElement {
                         .flex_row()
                         .items_stretch()
                         .on_layout(move |b: &Bounds<Points>| {
-                            content_ed.content_height.set(b.size.height)
+                            content_ed.content_height.set(b.size.height);
+                            // A line owed at the top is clamped to it.
+                            content_ed.reveal_pending();
                         })
                         .child(gutter(ed.clone(), pointer))
                         .child(text_area(ed.clone())),
