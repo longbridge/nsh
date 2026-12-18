@@ -27,6 +27,7 @@ mod dist;
 mod emoji;
 mod ios;
 mod run;
+mod runtime;
 mod term;
 mod web;
 
@@ -166,7 +167,7 @@ fn task(task: Task) -> anyhow::Result<()> {
             } else {
                 abi
             };
-            android::build(release, dev, &abis, dex_only).map(|_| ())
+            android::build(release, dev, &abis, dex_only, None).map(|_| ())
         }
         Task::ClippyAndroid => android::clippy(),
         Task::AndroidEmbed(options) => android::embed(options).map(|out| term::note(out.display())),

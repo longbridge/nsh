@@ -429,11 +429,37 @@
   image, and an unwind table, of its own.
   `cargo xtask ios-embed` options: `--dynamic`; `--x86-64-simulator` adds the x86_64 simulator architecture (merged
   with arm64 by `lipo`: apps whose simulator builds run under Rosetta; `rustup target add x86_64-apple-ios`);
-  `--no-catalyst` and `--no-dev` leave out the Catalyst slice and `NativeShellDev`. The C functions return errors as strings
+  `--no-catalyst` and `--no-dev` leave out the Catalyst slice and `NativeShellDev`; `--runtime` builds an embedding
+  app's own runtime crate in place of `nsh-platform-ios` (below). The C functions return errors as strings
   (`nsh_string_free`) that Swift throws as `NshError`; the error handler's context is released by a callback.
   `NativeShell`'s logs go to the unified log under the host app's bundle identifier (`nsh_platform_apple::unified_log`,
   installed by the first `nsh_app_create` or `nsh_trust_create` unless the process has a logger; `macos.md` "Packaged
   apps' logs"); `NativeShellDev`'s go to the dev server while connected, to stderr otherwise (`dev.rs`).
+- **An embedding app's own UI sets** (`crates/xtask/src/runtime.rs`): a Swift or Kotlin app cannot call a platform
+  crate's `set_ui_sets`, so packages it runs could import only `nsh/base`. To serve its own Rust UI sets (or a Rust
+  nshm), the app keeps a small runtime crate in its own workspace and builds the SDK from it:
+  `cargo xtask ios-embed --runtime <crate>` and `cargo xtask android-embed --runtime <crate>` build that crate as the
+  Rust part instead of `nsh-platform-ios` / `nsh-platform-android` and pack it with everything else unchanged (the
+  Swift module, the exported C ABI, the Java runtime, the manifest and R8 rules, the ELF checks), with this checkout's
+  release profiles and Cargo configuration, into `<the crate's target directory>/nsh/embed/{ios,android}`. The crate:
+  - depends on this checkout's platform crates and `nsh-base`, by path or by git at the checkout's commit, with the
+    platform crate's default features as the official runtime has them (the tasks add `embed` and `dev`). The tasks
+    refuse any other source among what the crate builds with (the rest of its workspace does not count), and with
+    git, uncommitted changes to the Swift module or Java runtime they pack. A dependency built on a released NSH crate
+    (a Rust nshm) gets this checkout's through `[patch.crates-io]` in the app's workspace, as this workspace does;
+  - calls `ui_sets!` once, the same on both platforms: `nsh_platform_ios::ui_sets!` on iOS (`ios-embed` enables the
+    feature that serves the sets itself, so the app's other iOS builds linking `nsh-platform-ios` are unaffected),
+    `nsh::ui_sets!` (`nsh-platform-android`) on Android, where its library, of any name and crate type, is built as a
+    `cdylib` and packed as `libnsh.so`;
+  - passes `nsh/base` and its own sets: `ui_sets!(vec![nsh_base::registry(), app_ui::registry()])`.
+
+  Its lock decides third-party versions, and the tasks build with `--locked`. To keep them the official runtime's,
+  copy this checkout's `Cargo.lock` into the app's workspace and let Cargo update it once without `--locked`
+  (`cargo update --workspace`: it adds the app's own crates and keeps the other versions). The sets are read each
+  time an engine starts (a Rust host's `set_ui_sets` still wins over them), and also make the host profile signed
+  packages are checked against. The tasks check the built library for the C ABI or `JNI_OnLoad` and the crate's sets
+  before packing it. Packages import the sets as an app with `"rust"` in `nsh.json` does, built with an `nsh` that
+  can describe them.
 
 ## GPUI and GPUI Kit apps
 
