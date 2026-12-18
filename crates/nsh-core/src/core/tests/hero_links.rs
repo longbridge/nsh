@@ -511,7 +511,7 @@ fn a_mark_for_no_live_hero_page_is_ignored() {
     c.heroes_returned(999);
     assert!(c.shared.returned.is_empty());
     push_hero(&mut c, ScreenAnimation::Shared);
-    // R6: the app takes the page out while the platform still follows the
+    // The app takes the page out while the platform still follows the
     // back gesture for it. The core does not know: it moves the source
     // back (the platform drops that), and the mark coming after the page
     // is gone is ignored.
@@ -552,18 +552,20 @@ fn push_second_hero(c: &mut Core<FakeEngine>) {
     commit(c, ops);
 }
 
-/// Pops pages 9 and 5 together, the top one first, keeping the source.
-fn pop_both(c: &mut Core<FakeEngine>) -> MountBatch {
+/// Pops pages 9 and 5 together, keeping the source: the top one first, or
+/// the lower one first as a list of pages drops both.
+fn pop_both(c: &mut Core<FakeEngine>, top_first: bool) -> MountBatch {
+    let (first, second) = if top_first { (9, 5) } else { (5, 9) };
     commit(
         c,
         vec![
             Op::Remove {
                 parent: 2,
-                child: 9,
+                child: first,
             },
             Op::Remove {
                 parent: 2,
-                child: 5,
+                child: second,
             },
             Op::Release { id: 10 },
             Op::Release { id: 9 },
@@ -575,47 +577,57 @@ fn pop_both(c: &mut Core<FakeEngine>) -> MountBatch {
 
 #[test]
 fn two_hero_pages_the_platform_popped_move_nothing_back() {
-    let mut c = core();
-    hero_scene(&mut c);
-    push_hero(&mut c, ScreenAnimation::Shared);
-    push_second_hero(&mut c);
-    // One user action took both pages away: the platform marks each.
-    c.heroes_returned(9);
-    c.heroes_returned(5);
-    let batch = pop_both(&mut c);
-    assert!(!flies_back(&batch), "{:?}", batch.items);
-    assert!(c.shared.returned.is_empty());
+    for top_first in [true, false] {
+        let mut c = core();
+        hero_scene(&mut c);
+        push_hero(&mut c, ScreenAnimation::Shared);
+        push_second_hero(&mut c);
+        // One user action took both pages away: the platform marks each.
+        c.heroes_returned(9);
+        c.heroes_returned(5);
+        let batch = pop_both(&mut c, top_first);
+        assert!(!flies_back(&batch), "{top_first}: {:?}", batch.items);
+        assert!(c.shared.returned.is_empty());
+    }
 }
 
 #[test]
 fn a_source_goes_back_into_the_unmarked_hero_it_left_not_a_marked_one() {
-    let mut c = core();
-    hero_scene(&mut c);
-    push_hero(&mut c, ScreenAnimation::Shared);
-    push_second_hero(&mut c);
-    // Only the top page is marked: the page under it moves its source back
-    // from its own photo, never from the top page's (taken out first).
-    c.heroes_returned(9);
-    let batch = pop_both(&mut c);
-    assert_eq!(
-        frames_of(&batch, 4),
-        vec![rect(0.0, 44.0, 200.0, 200.0), rect(10.0, 64.0, 40.0, 40.0)]
-    );
+    for top_first in [true, false] {
+        let mut c = core();
+        hero_scene(&mut c);
+        push_hero(&mut c, ScreenAnimation::Shared);
+        push_second_hero(&mut c);
+        // Only the top page is marked: the page under it moves its source
+        // back from its own photo, never from the top page's, whichever
+        // the app takes out first.
+        c.heroes_returned(9);
+        let batch = pop_both(&mut c, top_first);
+        assert_eq!(
+            frames_of(&batch, 4),
+            vec![rect(0.0, 44.0, 200.0, 200.0), rect(10.0, 64.0, 40.0, 40.0)],
+            "{top_first}"
+        );
+    }
 }
 
 #[test]
 fn two_hero_pages_the_app_pops_move_their_source_back_once() {
-    let mut c = core();
-    hero_scene(&mut c);
-    push_hero(&mut c, ScreenAnimation::Shared);
-    push_second_hero(&mut c);
-    // Both go back into the thumbnail: it comes back once, from the photo
-    // that showed (the top page's).
-    let batch = pop_both(&mut c);
-    assert_eq!(
-        frames_of(&batch, 4),
-        vec![rect(0.0, 44.0, 100.0, 100.0), rect(10.0, 64.0, 40.0, 40.0)]
-    );
+    for top_first in [true, false] {
+        let mut c = core();
+        hero_scene(&mut c);
+        push_hero(&mut c, ScreenAnimation::Shared);
+        push_second_hero(&mut c);
+        // Both go back into the thumbnail: it comes back once, from the
+        // photo that showed (the top page's), whichever page the app takes
+        // out first.
+        let batch = pop_both(&mut c, top_first);
+        assert_eq!(
+            frames_of(&batch, 4),
+            vec![rect(0.0, 44.0, 100.0, 100.0), rect(10.0, 64.0, 40.0, 40.0)],
+            "{top_first}"
+        );
+    }
 }
 
 #[test]
@@ -623,7 +635,7 @@ fn a_mark_for_a_page_the_app_took_out_is_ignored() {
     let mut c = core();
     hero_scene(&mut c);
     push_hero(&mut c, ScreenAnimation::Shared);
-    // R6: the app took the page out (kept, not released) before the
+    // The app took the page out (kept, not released) before the
     // platform's mark came.
     commit(
         &mut c,

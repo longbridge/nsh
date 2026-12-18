@@ -521,9 +521,10 @@ pub struct ScreenConfig {
     /// before the page's [`crate::EventKind::Dismiss`]
     /// (`EngineControl::heroes_returned`): the core does not move them
     /// again when the app takes the page out. Empty on other pages, with
-    /// reduced motion, and while no hero has a source. Sent again when a
-    /// key, a scope, a source's place or the pages under the page change;
-    /// not when views only move.
+    /// reduced motion, and while no hero has a source. Sent again when a key
+    /// or a scope changes, when a view with a hero's key is itself taken out
+    /// or inserted, and when the pages under the page change; not when
+    /// views only move, nor when a view holding a source is put back.
     pub hero_links: Vec<HeroLink>,
     /// Leading header item view.
     pub left: Option<NodeId>,
