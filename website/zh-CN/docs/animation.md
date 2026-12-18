@@ -959,8 +959,20 @@ view()
 ```
 
 ```rust tabs
-view().shared_bounds(Some(format!("card-{id}").into()))
+// 在网格中
+when(move || open.get() != Some(id), move || {
+    view()
+        .shared_bounds(Some(format!("card-{id}").into()))
+        .rounded(px(18.0))
+        .on_press(move |_: &()| open.set(Some(id)))
+})
+// 详情视图，替换卡片渲染
+when(move || open.get() == Some(id), move || {
+    view().shared_bounds(Some(format!("card-{id}").into())).flex_1().rounded(px(6.0))
+})
 ```
+
+在 Rust 中，像上面这样给两端各写一个 `when`：一个释放自己的视图时，另一个创建新视图。同一个 `when(..).otherwise(..)` 的两个分支，以及 `dynamic` 的多次运行，会保留同类视图并就地修改它，从而保留它的状态（滚动位置、正在输入的文本）；就地修改的视图始终是同一个视图，而不是两端，因此不会作为共享元素移动。
 
 普通的 `sharedElement` 也会过渡圆角：从它来自的那个视图的圆角，过渡到自己的圆角。
 
