@@ -435,6 +435,14 @@ impl<M: TextEngine> Core<M> {
         if self.nodes[child as usize].kind == Kind::Screen {
             self.shared.pushed.push(child);
         }
+        // A hero page put back with a view it is in looks for its links.
+        if !self.shared.hero_detached.is_empty() {
+            self.hero_pages_inserted();
+        }
+        // A source put back (or moved here) may be one again.
+        if !self.shared.heroes.is_empty() {
+            self.hero_source_inserted(child);
+        }
         let from = self.nodes[child as usize].parent;
         if from != NO_KEY {
             self.input_bar_moves(child);
