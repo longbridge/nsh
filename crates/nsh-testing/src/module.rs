@@ -3157,8 +3157,8 @@ impl App {
     /// `Picker.pickFiles`; the request's `kind` says which):
     /// `handler` gets what the pick asks and returns the files the user
     /// picks, given as they are (no scaling or conversion), or `null` to
-    /// cancel. Without a handler, every pick is cancelled. Headless runs
-    /// only: a real platform shows its picker.
+    /// cancel. Without a handler, every pick is cancelled. Works headless and
+    /// on every `--target`, without opening a system picker dialog.
     pub fn on_pick(&mut self, #[args(pick)] handler: Callback<PickRequest, Option<Vec<PickFile>>>) {
         *self.steps.pick.borrow_mut() = Some(handler);
     }

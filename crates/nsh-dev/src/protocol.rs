@@ -518,6 +518,135 @@ impl TestFile {
     }
 }
 
+/// Which formats picked images come in ([`TestPick::Images`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TestPickFormat {
+    /// Formats every browser and server takes (`nsh_core::picker::PickFormat::Compatible`).
+    #[default]
+    Compatible,
+    /// The format the image is stored in (`nsh_core::picker::PickFormat::Current`).
+    Current,
+}
+
+/// A group of file types a pick of files offers ([`TestPick::Files`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct TestPickFilter {
+    /// What the picker shows for it (`"Markdown"`).
+    pub name: String,
+    /// Its file extensions, without the dot, lower case (`"md"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<String>,
+}
+
+impl TestPickFilter {
+    /// A filter named `name` offering `extensions`.
+    pub fn new(
+        name: impl Into<String>,
+        extensions: impl IntoIterator<Item = impl Into<String>>,
+    ) -> TestPickFilter {
+        TestPickFilter {
+            name: name.into(),
+            extensions: extensions.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+/// A pick the app asked for (`Picker.pickImages`, `Picker.pickFiles`), as
+/// [`TestStep::Picks`] and [`TestStep::PendingPick`] answer it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TestPick {
+    /// Images (`nsh_core::picker::Pick::Images`).
+    Images {
+        /// At most this many images (1 for a single pick).
+        limit: u32,
+        /// Longer side in device pixels to scale down to, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_dimension: Option<i32>,
+        /// JPEG quality from 0 to 1, if given.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "float::option_f32"
+        )]
+        quality: Option<f32>,
+        /// Which formats the images come in.
+        #[serde(default)]
+        format: TestPickFormat,
+    },
+    /// Files of any type (`nsh_core::picker::Pick::Files`).
+    Files {
+        /// At most this many files (1 for a single pick).
+        limit: u32,
+        /// The file types offered; empty: any file.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        filters: Vec<TestPickFilter>,
+        /// The largest file read, in bytes; `None` uses the default cap.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_size: Option<u64>,
+    },
+}
+
+/// A file a test answers a pick with ([`TestStep::AnswerPick`]).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct TestPickedFile {
+    /// Its name.
+    pub name: String,
+    /// Its media type (`image/png`, `text/plain`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mime: String,
+    /// Its bytes, base64 on the wire.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "base64_bytes::serialize",
+        deserialize_with = "base64_bytes::deserialize_or_numbers"
+    )]
+    pub data: Vec<u8>,
+    /// Its width in device pixels, when known (0 otherwise).
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub width: i32,
+    /// Its height in device pixels, when known (0 otherwise).
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub height: i32,
+    /// When it was last changed, in milliseconds since the Unix epoch.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "float::option_f64"
+    )]
+    pub last_modified_ms: Option<f64>,
+    /// Its size in bytes, when not read into `data` (0 otherwise).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub len: u64,
+    /// Whether the file was too large to read (`nsh_core::picker::PickedStatus::TooLarge`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub too_large: bool,
+}
+
+impl TestPickedFile {
+    /// A file named `name` of type `mime` holding `data`.
+    pub fn new(name: impl Into<String>, mime: impl Into<String>, data: Vec<u8>) -> TestPickedFile {
+        TestPickedFile {
+            name: name.into(),
+            mime: mime.into(),
+            data,
+            ..TestPickedFile::default()
+        }
+    }
+}
+
+fn is_zero_i32(n: &i32) -> bool {
+    *n == 0
+}
+
+fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
+}
+
 /// A character's resolved style, as [`TestStep::SpanStyle`] answers it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[non_exhaustive]
@@ -1017,6 +1146,17 @@ pub enum TestStep {
     AnswerDialog {
         /// The button's text (`None`: close it without one).
         button: Option<String>,
+    },
+    /// The picks the app asked for, in order (`app.picks`): a list of
+    /// [`TestPick`]s.
+    Picks,
+    /// The oldest pick not answered yet: a [`TestPick`], or null.
+    PendingPick,
+    /// Answers the oldest pick not answered yet with `files` (empty to cancel).
+    AnswerPick {
+        /// The files the user picked.
+        #[serde(default)]
+        files: Vec<TestPickedFile>,
     },
     /// A picture of the app, base64-encoded: PNG on graphical targets, UTF-8
     /// Cell JSON on the terminal target. The test's side saves these bytes.
@@ -1775,6 +1915,73 @@ mod tests {
         );
     }
 
+    #[test]
+    fn picks_and_picked_files_round_trip() {
+        let images = TestPick::Images {
+            limit: 4,
+            max_dimension: Some(1024),
+            quality: Some(0.85),
+            format: TestPickFormat::Current,
+        };
+        let encoded = serde_json::to_string(&images).unwrap();
+        assert_eq!(serde_json::from_str::<TestPick>(&encoded).unwrap(), images);
+        // `arbitrary_precision` buffers floats inside internally tagged enums as maps.
+        let buffered = r#"{"kind":"images","limit":4,"max_dimension":1024,"quality":{"$serde_json::private::Number":"0.85"},"format":"current"}"#;
+        assert_eq!(serde_json::from_str::<TestPick>(buffered).unwrap(), images);
+
+        let files = TestPick::Files {
+            limit: 2,
+            filters: vec![TestPickFilter::new("Markdown", ["md", "markdown"])],
+            max_size: Some(4096),
+        };
+        let encoded = serde_json::to_string(&files).unwrap();
+        assert_eq!(serde_json::from_str::<TestPick>(&encoded).unwrap(), files);
+
+        let mut picked = TestPickedFile::new("cat.png", "image/png", vec![0, 1, 254, 255]);
+        picked.width = 12;
+        picked.height = 8;
+        picked.last_modified_ms = Some(1_761_475_200_000.25);
+        let text = serde_json::to_string(&picked).unwrap();
+        assert!(text.contains(r#""data":"AAH+/w==""#), "{text}");
+        assert_eq!(
+            serde_json::from_str::<TestPickedFile>(&text).unwrap(),
+            picked
+        );
+        // Byte array fallback works here too.
+        let legacy = r#"{"name":"cat.png","mime":"image/png","data":[0,1,254,255],"width":12,"height":8,"last_modified_ms":1761475200000.25}"#;
+        assert_eq!(
+            serde_json::from_str::<TestPickedFile>(legacy).unwrap(),
+            picked
+        );
+
+        let mut too_large = TestPickedFile::new("huge.bin", "application/octet-stream", Vec::new());
+        too_large.len = 9_999_999;
+        too_large.too_large = true;
+        let step = ServerMessage::Step {
+            id: 9,
+            step: TestStep::AnswerPick {
+                files: vec![picked, too_large],
+            },
+        };
+        let encoded = serde_json::to_string(&step).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ServerMessage>(&encoded).unwrap(),
+            step
+        );
+
+        for query in [TestStep::Picks, TestStep::PendingPick] {
+            let msg = ServerMessage::Step {
+                id: 10,
+                step: query,
+            };
+            let encoded = serde_json::to_string(&msg).unwrap();
+            assert_eq!(
+                serde_json::from_str::<ServerMessage>(&encoded).unwrap(),
+                msg
+            );
+        }
+    }
+
     /// The messages with float fields, each with fractions.
     fn messages_with_floats() -> Vec<ServerMessage> {
         let step = |step| ServerMessage::Step { id: 7, step };
@@ -1824,6 +2031,13 @@ mod tests {
                 change: ClockChange::SetSystemTime {
                     unix_ms: 1_761_475_200_000.75,
                 },
+            }),
+            step(TestStep::AnswerPick {
+                files: vec![{
+                    let mut file = TestPickedFile::new("a.png", "image/png", vec![1, 2, 3]);
+                    file.last_modified_ms = Some(1_761_475_200_000.25);
+                    file
+                }],
             }),
             step(TestStep::Scene {
                 query: SceneQuery::SetViewport {

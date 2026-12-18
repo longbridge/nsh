@@ -188,20 +188,12 @@ pub(crate) trait Driver: Send {
     /// The oldest dialog not answered yet.
     fn pending_dialog(&mut self) -> Option<AlertDialogRequest>;
     fn answer_dialog(&mut self, answer: DialogAnswer) -> Result<(), String>;
-    /// The oldest pick (`Picker.pickImages`, `Picker.pickFiles`) not answered yet; a real
-    /// platform shows its picker and has none to answer.
-    fn pending_pick(&mut self) -> Option<nsh_core::picker::Pick> {
-        None
-    }
+    /// The oldest pick (`Picker.pickImages`, `Picker.pickFiles`) not answered yet.
+    fn pending_pick(&mut self) -> Option<nsh_core::picker::Pick>;
     /// Answers the oldest pick with `files`.
-    fn answer_pick(&mut self, files: Vec<nsh_core::picker::PickedFile>) -> Result<(), String> {
-        drop(files);
-        Err(headless_only("answering a pick"))
-    }
+    fn answer_pick(&mut self, files: Vec<nsh_core::picker::PickedFile>) -> Result<(), String>;
     /// The picks the app asked for, in order.
-    fn picks(&mut self) -> Result<Vec<nsh_core::picker::Pick>, String> {
-        Err(headless_only("`picks()`"))
-    }
+    fn picks(&mut self) -> Result<Vec<nsh_core::picker::Pick>, String>;
     /// Calls `method` of the fake a native module gives headless runs
     /// (`nsh_core::fake`), named `name`, with `args`; its answer.
     fn call_fake(
@@ -814,6 +806,7 @@ fn step_name(step: &TestStep) -> Option<String> {
         TestStep::SetColorScheme { dark } => {
             format!("setColorScheme({})", if *dark { "dark" } else { "light" })
         }
+        TestStep::AnswerPick { .. } => "answerPick".to_owned(),
         _ => return None,
     })
 }
@@ -1084,6 +1077,25 @@ impl Driver for Remote {
             DialogAnswer::Dismiss => None,
         };
         self.action(TestStep::AnswerDialog { button })
+    }
+    fn pending_pick(&mut self) -> Option<nsh_core::picker::Pick> {
+        let pick: Option<nsh_dev::protocol::TestPick> =
+            self.query(TestStep::PendingPick).ok().flatten();
+        pick.map(crate::pick_protocol::from_wire_pick)
+    }
+    fn answer_pick(&mut self, files: Vec<nsh_core::picker::PickedFile>) -> Result<(), String> {
+        let files = files
+            .iter()
+            .map(crate::pick_protocol::to_wire_picked_file)
+            .collect();
+        self.action(TestStep::AnswerPick { files })
+    }
+    fn picks(&mut self) -> Result<Vec<nsh_core::picker::Pick>, String> {
+        let picks: Vec<nsh_dev::protocol::TestPick> = self.query(TestStep::Picks)?;
+        Ok(picks
+            .into_iter()
+            .map(crate::pick_protocol::from_wire_pick)
+            .collect())
     }
     fn texts(&mut self) -> Result<Vec<String>, String> {
         self.query(TestStep::Texts)
