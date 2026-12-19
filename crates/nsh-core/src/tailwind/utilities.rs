@@ -1440,9 +1440,9 @@ fn millis(v: &str) -> Option<f32> {
     match arbitrary(v) {
         Some(a) => {
             let a = a.trim();
-            if let Some(n) = a.strip_suffix("ms") {
+            if let Some(n) = crate::css::strip_unit(a, "ms") {
                 arbitrary_num(n)
-            } else if let Some(n) = a.strip_suffix('s') {
+            } else if let Some(n) = crate::css::strip_unit(a, "s") {
                 arbitrary_num(n).map(|s| s * 1000.0)
             } else {
                 arbitrary_num(a)
@@ -3545,6 +3545,13 @@ fn preset(keyframes: Keyframes) -> KeyframeAnimation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arbitrary_durations_read_their_unit_in_any_case() {
+        assert_eq!(millis("[300ms]"), Some(300.0));
+        assert_eq!(millis("[300MS]"), Some(300.0));
+        assert_eq!(millis("[0.3S]"), Some(300.0));
+    }
 
     /// The linear prefix scan the bucketed dispatch replaces.
     fn reference(theme: &Theme, utility: &str) -> Option<Vec<Decl>> {
