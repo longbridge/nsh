@@ -585,6 +585,9 @@ fn key_changed(panel: &NSWindow) {
     if let Some((key, root)) = found
         && let Some(surface) = Surface::with_key(key)
     {
+        if !panel.isKeyWindow() {
+            crate::input::cancel_press_on_blur(&surface, root);
+        }
         let target = if root == nsh_core::ROOT_ID {
             crate::window_state::Target::Main
         } else {

@@ -282,6 +282,7 @@ enum Mode {
 
 /// The mouse while its button is down.
 struct Pointer {
+    root: NodeId,
     /// Touch identifier for JS.
     id: u32,
     x: f32,
@@ -998,6 +999,7 @@ pub(crate) fn window_deactivated(surface: &Surface, root: NodeId) {
 /// focus stayed inside one of the window's own overlay panels.
 pub(crate) fn window_resigned_key(surface: &Surface, root: NodeId) {
     window_deactivated(surface, root);
+    cancel_press_on_blur(surface, root);
     let Some(view) = crate::window::root_view(surface, root) else {
         return;
     };
@@ -1009,6 +1011,36 @@ pub(crate) fn window_resigned_key(surface: &Surface, root: NodeId) {
         return;
     }
     clear_root_pointer(surface, &view);
+}
+
+/// AppKit resigns the owner before its overlay panel becomes key. By the
+/// next turn a different press may already have started.
+pub(crate) fn cancel_press_on_blur(surface: &Surface, root: NodeId) {
+    let pointer = surface.input.pointer.borrow();
+    let Some(press) = pointer.as_ref().filter(|p| p.root == root) else {
+        return;
+    };
+    let id = press.id;
+    let key = surface.key();
+    DispatchQueue::main().exec_async(move || {
+        let Some(surface) = Surface::with_key(key) else {
+            return;
+        };
+        if crate::window::window_of(&surface, root)
+            .is_some_and(|w| w.isKeyWindow() || crate::popup::panel_is_key(&w))
+        {
+            return;
+        }
+        let press = surface
+            .input
+            .pointer
+            .borrow_mut()
+            .take_if(|p| p.root == root && p.id == id);
+        if let Some(press) = press {
+            surface.input.hosted_left_down.set(false);
+            finish(&surface, press, true);
+        }
+    });
 }
 
 /// The application resigned active (`NSApplicationDidResignActiveNotification`):
@@ -2498,7 +2530,8 @@ fn down(
     if let Some(stale) = take(surface) {
         finish(surface, stale, true);
     }
-    let hit = pick(&event_root(surface), x, y);
+    let root = event_root(surface);
+    let hit = pick(&root, x, y);
     // A selectable view around the view selects across its texts; else a
     // selectable text selects alone.
     let selecting = hit.as_ref().filter(|h| h.native.is_none()).and_then(|h| {
@@ -2569,6 +2602,7 @@ fn down(
         let id = input.next_id.get();
         input.next_id.set(id.wrapping_add(1));
         let mut p = Pointer {
+            root: root.id(),
             id,
             x,
             y,
@@ -2668,6 +2702,7 @@ fn down(
     let id = input.next_id.get();
     input.next_id.set(id.wrapping_add(1));
     let mut p = Pointer {
+        root: root.id(),
         id,
         x,
         y,
