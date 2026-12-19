@@ -451,6 +451,11 @@ impl<M: TextEngine> Core<M> {
             }
             _ => (0.0, 0.0),
         };
+        let old_len = self.nodes[key as usize]
+            .scroll
+            .as_ref()
+            .and_then(|s| s.content)
+            .map_or(0.0, |c| if horizontal { c.width.0 } else { c.height.0 });
         let asked_instant = outer
             .is_none()
             .then(|| {
@@ -473,12 +478,25 @@ impl<M: TextEngine> Core<M> {
         // about where the user is.
         let spliced = list.take_splice_anchor();
         anchor += spliced;
-        let kept = anchor;
         // Reconcile any queued instant outer scroll against this round's
         // refreshed bounds before computing the window (e.g. a nested list
         // truncated in the same commit that asked the outer list to jump).
         if let Some(target) = asked_instant {
             list.jump(list.clamped(target));
+        }
+        // The platform can clamp a shrink before reporting it, or coalesce
+        // the smaller extent away. Start the next relative scroll at the same
+        // offset in either case, even while the last row waits for a bind.
+        if outer.is_none()
+            && list.follow_end.is_some()
+            && !list.inverted
+            && !list.pinned()
+            && list.content_len() < old_len
+            && !list.user_owns_scroll()
+        {
+            let clamped = list.offset.min(list.end_offset());
+            anchor += clamped - list.offset;
+            list.offset = clamped;
         }
         // A row growing under its own layout animation (a reveal) moves
         // the end while its frames slide: a scroll to the new end would
@@ -494,7 +512,7 @@ impl<M: TextEngine> Core<M> {
         list.revealing = revealing;
         // Inverted lists keep their distance from the end instead;
         // `maintainVisibleContentPosition` follows the end near it.
-        anchor += list.anchor_end(kept);
+        anchor += list.anchor_end(anchor);
         // The last scroll command's target moves as its cells are
         // measured: the list follows it.
         let mut retarget = None;
@@ -959,11 +977,6 @@ impl<M: TextEngine> Core<M> {
         }
         // Platforms clamp the offset to the content: grow the content
         // before scrolling, scroll before shrinking it.
-        let old_len = self.nodes[key as usize]
-            .scroll
-            .as_ref()
-            .and_then(|s| s.content)
-            .map_or(0.0, |c| if horizontal { c.width.0 } else { c.height.0 });
         let list = self.nodes[key as usize].list.as_mut().expect("list");
         if anchor != 0.0 {
             list.issue_scroll_by(anchor);
