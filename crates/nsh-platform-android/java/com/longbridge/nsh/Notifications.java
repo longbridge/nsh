@@ -2,13 +2,16 @@ package com.longbridge.nsh;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlarmManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.media.AudioAttributes;
 import android.net.Uri;
@@ -24,6 +27,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.WeakHashMap;
 
 /**
@@ -41,8 +45,15 @@ final class Notifications {
     private static final String TAG = "nsh";
     private static final String CHANNEL = "com.longbridge.nsh.notifications";
     private static final String EXTRA = "com.longbridge.nsh.NOTIFICATION";
+    static final String ACTION_SCHEDULED = "com.longbridge.nsh.SCHEDULED_NOTIFICATION";
+    static final String EXTRA_SCHEDULED_ID = "com.longbridge.nsh.SCHEDULED_ID";
+    static final String EXTRA_SCHEDULED_TOKEN = "com.longbridge.nsh.SCHEDULED_TOKEN";
     private static final String PREFERENCES = "com.longbridge.nsh.notifications";
     private static final String ASKED = "asked";
+    private static final String PREF_SCHEDULED = "scheduled";
+    private static final Object SCHEDULE_LOCK = new Object();
+    /** In-memory mirror of {@link #PREF_SCHEDULED} under {@link #SCHEDULE_LOCK} so UI-thread writes avoid blocking disk I/O. */
+    private static List<ScheduledNotifications.Entry> cachedScheduled;
     /** The id of every notification, the app's id being its tag. */
     private static final int NOTIFICATION_ID = 1;
     /** The group of silent notifications, which has no summary to alert. */
@@ -85,12 +96,21 @@ final class Notifications {
                 String body = (String) objects[b.getInt()];
                 boolean silent = b.getInt() != 0;
                 String sound = (String) objects[b.getInt()];
-                boolean shown = show(context, id, title, body, silent, sound);
+                long at = b.getLong();
+                boolean shown;
+                if (at >= 0 && at > System.currentTimeMillis()) {
+                    shown = schedule(context, id, title, body, silent, sound, at);
+                } else {
+                    cancelScheduled(context, id);
+                    shown = show(context, id, title, body, silent, sound);
+                }
                 mounter.eventMap(1, Native.NOTIFICATION, new String[] {"id", "shown"}, new Object[] {(double) request, shown});
                 return;
             }
             case 2: {
-                manager(context).cancel((String) objects[b.getInt()], NOTIFICATION_ID);
+                String id = (String) objects[b.getInt()];
+                cancelScheduled(context, id);
+                manager(context).cancel(id, NOTIFICATION_ID);
                 return;
             }
             case 3: {
@@ -106,13 +126,21 @@ final class Notifications {
             }
             case 5: {
                 // NSH's own, those an earlier run left included; an embedding app's notifications stay.
+                cancelAllScheduled(context);
                 NotificationManager manager = manager(context);
                 for (StatusBarNotification n : manager.getActiveNotifications()) {
-                    if (n.getId() == NOTIFICATION_ID && n.getTag() != null
-                            && CHANNEL.equals(n.getNotification().getChannelId())) {
+                    String channelId = n.getNotification().getChannelId();
+                    if (n.getId() == NOTIFICATION_ID && n.getTag() != null && channelId != null
+                            && (CHANNEL.equals(channelId) || channelId.startsWith(CHANNEL + ".sound."))) {
                         manager.cancel(n.getTag(), NOTIFICATION_ID);
                     }
                 }
+                return;
+            }
+            case 6: {
+                int request = b.getInt();
+                mounter.eventMap(1, Native.NOTIFICATION, new String[] {"id", "pending"},
+                        new Object[] {(double) request, pendingJson(context)});
                 return;
             }
             default:
@@ -290,8 +318,11 @@ final class Notifications {
         Intent launch = context.getPackageManager().getLaunchIntentForPackage(context.getPackageName());
         if (launch != null) {
             launch.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            // Unique action per id avoids PendingIntent collisions on hash-colliding ids (e.g. "Aa" vs "BB")
+            // without setting a custom data URI that URL-scheme handling would inspect.
+            launch.setAction(ScheduledNotifications.pressAction(id));
             launch.putExtra(EXTRA, id);
-            builder.setContentIntent(PendingIntent.getActivity(context, id.hashCode(), launch,
+            builder.setContentIntent(PendingIntent.getActivity(context, 0, launch,
                     PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE));
         }
         try {
@@ -300,6 +331,234 @@ final class Notifications {
         } catch (RuntimeException e) {
             Log.w(TAG, "cannot show a notification", e);
             return false;
+        }
+    }
+
+    /**
+     * Checks that {@link ScheduledNotificationReceiver} is declared and enabled in the host app's manifest.
+     * Standalone apps packaged with {@code nsh package} declare it automatically when {@code notifications} is
+     * granted; embedded/AAR hosts must opt in via their own {@code AndroidManifest.xml}.
+     */
+    private static boolean hasScheduledReceiver(Context context) {
+        try {
+            PackageManager pm = context.getPackageManager();
+            if (pm == null) return false;
+            ComponentName component = new ComponentName(context, ScheduledNotificationReceiver.class);
+            int state = pm.getComponentEnabledSetting(component);
+            if (state == PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+                    || state == PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER) {
+                return false;
+            }
+            ActivityInfo info = pm.getReceiverInfo(component, 0);
+            return info != null && (info.enabled || state == PackageManager.COMPONENT_ENABLED_STATE_ENABLED);
+        } catch (PackageManager.NameNotFoundException | RuntimeException e) {
+            return false;
+        }
+    }
+
+    /**
+     * Schedules a local notification via {@link AlarmManager}. Uses inexact {@code setAndAllowWhileIdle} by default
+     * on Android 12+ so apps do not require Google Play restricted exact-alarm permissions; upgrades to exact
+     * delivery only when {@code canScheduleExactAlarms()} already holds (or on Android 11 and earlier), with a
+     * {@link SecurityException} fallback.
+     */
+    private static boolean schedule(
+            Context context, String id, String title, String body, boolean silent, String sound, long at) {
+        if (!permission(context).equals("granted")) return false;
+        Context app = context.getApplicationContext();
+        if (app == null) app = context;
+        if (!hasScheduledReceiver(app)) {
+            Log.w(TAG, "ScheduledNotificationReceiver is not declared in AndroidManifest.xml; "
+                    + "declare it to enable scheduled notifications in embedded/AAR apps");
+            return false;
+        }
+        AlarmManager alarmManager = (AlarmManager) app.getSystemService(Context.ALARM_SERVICE);
+        if (alarmManager == null) return false;
+        String token = UUID.randomUUID().toString();
+        ScheduledNotifications.Entry entry =
+                new ScheduledNotifications.Entry(id, title, body, silent, sound, at, token);
+        List<ScheduledNotifications.Entry> previous;
+        ScheduledNotifications.Entry replaced;
+        synchronized (SCHEDULE_LOCK) {
+            previous = readScheduledLocked(app);
+            replaced = ScheduledNotifications.find(previous, id);
+            writeScheduledAsyncLocked(app, ScheduledNotifications.upsert(previous, entry));
+        }
+        try {
+            if (replaced != null) {
+                cancelAlarmPendingIntent(app, alarmManager, replaced.id, replaced.token);
+            }
+            armAlarm(app, alarmManager, id, token, at);
+            return true;
+        } catch (RuntimeException e) {
+            Log.w(TAG, "cannot schedule a notification", e);
+            synchronized (SCHEDULE_LOCK) {
+                writeScheduledAsyncLocked(app, previous);
+            }
+            return false;
+        }
+    }
+
+    private static void armAlarm(Context context, AlarmManager alarmManager, String id, String token, long at) {
+        PendingIntent pi = alarmPendingIntent(context, id, token, true);
+        if (pi == null) throw new IllegalStateException("cannot create alarm PendingIntent");
+        boolean exact = Build.VERSION.SDK_INT < 31 || alarmManager.canScheduleExactAlarms();
+        try {
+            if (exact) {
+                if (Build.VERSION.SDK_INT >= 23) {
+                    alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi);
+                } else {
+                    alarmManager.setExact(AlarmManager.RTC_WAKEUP, at, pi);
+                }
+            } else {
+                alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi);
+            }
+        } catch (SecurityException e) {
+            // Exact alarm permission revoked or undeclared: degrade safely to inexact wakeup.
+            if (Build.VERSION.SDK_INT >= 23) {
+                alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi);
+            } else {
+                alarmManager.set(AlarmManager.RTC_WAKEUP, at, pi);
+            }
+        }
+    }
+
+    private static PendingIntent alarmPendingIntent(Context context, String id, String token, boolean create) {
+        Intent intent = new Intent(context, ScheduledNotificationReceiver.class);
+        intent.setAction(ACTION_SCHEDULED);
+        // Unique data URI per (id, token) prevents collisions and lets pending() verify the exact active generation.
+        String safeToken = token == null ? "" : token;
+        String uri = safeToken.isEmpty()
+                ? "nsh-notification://scheduled/" + Uri.encode(id)
+                : "nsh-notification://scheduled/" + Uri.encode(id) + "?t=" + Uri.encode(safeToken);
+        intent.setData(Uri.parse(uri));
+        intent.putExtra(EXTRA_SCHEDULED_ID, id);
+        intent.putExtra(EXTRA_SCHEDULED_TOKEN, safeToken);
+        int flags = create ? PendingIntent.FLAG_UPDATE_CURRENT : PendingIntent.FLAG_NO_CREATE;
+        flags |= PendingIntent.FLAG_IMMUTABLE;
+        return PendingIntent.getBroadcast(context, 0, intent, flags);
+    }
+
+    private static void cancelAlarmPendingIntent(Context context, AlarmManager alarmManager, String id, String token) {
+        PendingIntent existing = alarmPendingIntent(context, id, token, false);
+        if (existing != null) {
+            if (alarmManager != null) alarmManager.cancel(existing);
+            existing.cancel();
+        }
+    }
+
+    private static void cancelScheduled(Context context, String id) {
+        Context app = context.getApplicationContext();
+        if (app == null) app = context;
+        ScheduledNotifications.Entry removed;
+        synchronized (SCHEDULE_LOCK) {
+            List<ScheduledNotifications.Entry> entries = readScheduledLocked(app);
+            removed = ScheduledNotifications.find(entries, id);
+            if (removed != null) {
+                writeScheduledAsyncLocked(app, ScheduledNotifications.remove(entries, id));
+            }
+        }
+        AlarmManager alarmManager = (AlarmManager) app.getSystemService(Context.ALARM_SERVICE);
+        if (removed != null) {
+            cancelAlarmPendingIntent(app, alarmManager, removed.id, removed.token);
+        }
+        if (removed == null || !removed.token.isEmpty()) {
+            // Also clear any legacy tokenless alarm for this id.
+            cancelAlarmPendingIntent(app, alarmManager, id, "");
+        }
+    }
+
+    private static void cancelAllScheduled(Context context) {
+        Context app = context.getApplicationContext();
+        if (app == null) app = context;
+        List<ScheduledNotifications.Entry> entries;
+        synchronized (SCHEDULE_LOCK) {
+            entries = readScheduledLocked(app);
+            if (!entries.isEmpty()) {
+                writeScheduledAsyncLocked(app, Collections.emptyList());
+            }
+        }
+        AlarmManager alarmManager = (AlarmManager) app.getSystemService(Context.ALARM_SERVICE);
+        for (ScheduledNotifications.Entry entry : entries) {
+            cancelAlarmPendingIntent(app, alarmManager, entry.id, entry.token);
+        }
+    }
+
+    private static String pendingJson(Context context) {
+        Context app = context.getApplicationContext();
+        if (app == null) app = context;
+        List<ScheduledNotifications.Entry> live = new ArrayList<>();
+        synchronized (SCHEDULE_LOCK) {
+            List<ScheduledNotifications.Entry> stored = readScheduledLocked(app);
+            for (ScheduledNotifications.Entry entry : stored) {
+                if (alarmPendingIntent(app, entry.id, entry.token, false) != null) {
+                    live.add(entry);
+                }
+            }
+            if (live.size() != stored.size()) {
+                writeScheduledAsyncLocked(app, live);
+            }
+        }
+        return ScheduledNotifications.formatPending(live);
+    }
+
+    /** Called by {@link ScheduledNotificationReceiver} when a scheduled alarm fires. */
+    static void fireScheduled(Context context, String id, String token) {
+        ScheduledNotifications.Entry entry;
+        synchronized (SCHEDULE_LOCK) {
+            List<ScheduledNotifications.Entry> stored = readScheduledLocked(context);
+            entry = ScheduledNotifications.find(stored, id);
+            if (!ScheduledNotifications.tokenMatches(entry, token)) return;
+            writeScheduledSyncLocked(context, ScheduledNotifications.remove(stored, id));
+        }
+        show(context, entry.id, entry.title, entry.body, entry.silent, entry.sound);
+    }
+
+    /** Called by {@link ScheduledNotificationReceiver} after package replacement or reboot. */
+    static void rescheduleAll(Context context) {
+        AlarmManager alarmManager = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
+        if (alarmManager == null) return;
+        ScheduledNotifications.Partition split;
+        synchronized (SCHEDULE_LOCK) {
+            List<ScheduledNotifications.Entry> stored = readScheduledLocked(context);
+            if (stored.isEmpty()) return;
+            split = ScheduledNotifications.partition(stored, System.currentTimeMillis());
+            if (!split.due.isEmpty()) {
+                writeScheduledSyncLocked(context, split.future);
+            }
+        }
+        // Deliver overdue alarms rather than dropping reminders delayed across an update or reboot.
+        for (ScheduledNotifications.Entry entry : split.due) {
+            show(context, entry.id, entry.title, entry.body, entry.silent, entry.sound);
+        }
+        for (ScheduledNotifications.Entry entry : split.future) {
+            try {
+                armAlarm(context, alarmManager, entry.id, entry.token, entry.at);
+            } catch (RuntimeException e) {
+                Log.w(TAG, "cannot re-arm scheduled notification " + entry.id, e);
+            }
+        }
+    }
+
+    private static List<ScheduledNotifications.Entry> readScheduledLocked(Context context) {
+        if (cachedScheduled == null) {
+            cachedScheduled = ScheduledNotifications.parseStore(preferences(context).getString(PREF_SCHEDULED, "[]"));
+        }
+        return new ArrayList<>(cachedScheduled);
+    }
+
+    private static void writeScheduledAsyncLocked(Context context, List<ScheduledNotifications.Entry> entries) {
+        cachedScheduled = new ArrayList<>(entries);
+        preferences(context).edit().putString(PREF_SCHEDULED, ScheduledNotifications.formatStore(entries)).apply();
+    }
+
+    private static void writeScheduledSyncLocked(Context context, List<ScheduledNotifications.Entry> entries) {
+        cachedScheduled = new ArrayList<>(entries);
+        boolean ok = preferences(context).edit()
+                .putString(PREF_SCHEDULED, ScheduledNotifications.formatStore(entries))
+                .commit();
+        if (!ok) {
+            Log.w(TAG, "cannot commit scheduled notifications state");
         }
     }
 

@@ -719,6 +719,9 @@ pub(crate) fn make_aar(built: &Path, abis: &[String], dev: bool, aar: &Path) -> 
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Text actions (Translate and the like) the selection menu offers,
         as TextView's: Android 11+ hides other apps' activities otherwise. -->
+    <!-- Scheduled local notifications (`Notifications.show` with `at`) are
+        opt-in for AAR consumers: declare `com.longbridge.nsh.ScheduledNotificationReceiver`
+        (`android:exported="false"`) in the host app's manifest if needed. -->
     <queries>
         <intent>
             <action android:name="android.intent.action.PROCESS_TEXT" />

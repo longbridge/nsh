@@ -1222,6 +1222,8 @@ struct Notifications {
     permissions: FxHashMap<u32, AnswerSlot<crate::notifications::NotificationPermission>>,
     /// Notifications waiting for the platform's answer.
     shows: FxHashMap<u32, AnswerSlot<bool>>,
+    /// Pending-list requests waiting for the platform's answer.
+    pending: FxHashMap<u32, AnswerSlot<Vec<crate::notifications::PendingNotification>>>,
     /// The platform was told to report presses.
     listening: bool,
     /// Presses no listener took yet.
@@ -8430,6 +8432,17 @@ impl<M: TextEngine> Core<M> {
                 state.listening = true;
                 NotificationCommand::Listen
             }
+            NotificationAction::Pending(answer) => {
+                if !available {
+                    answer.borrow_mut().deliver(Vec::new());
+                    return;
+                }
+                let state = &mut self.components.notifications;
+                let id = state.next;
+                state.next = id.wrapping_add(1);
+                state.pending.insert(id, answer);
+                NotificationCommand::Pending { id }
+            }
         };
         let _ = self.apply_op(Op::Command {
             id: crate::ROOT_ID,
@@ -8667,7 +8680,9 @@ impl<M: TextEngine> Core<M> {
 
     /// Answers what waits for the platform's [`EventKind::Notification`].
     fn notification_event(&mut self, payload: &EventPayload) {
-        use crate::notifications::{NotificationEvent as Field, NotificationPermission};
+        use crate::notifications::{
+            NotificationEvent as Field, NotificationPermission, PendingNotification,
+        };
         let EventPayload::Map(entries) = payload else {
             return;
         };
@@ -8688,6 +8703,13 @@ impl<M: TextEngine> Core<M> {
                 (Field::SHOWN, crate::PayloadValue::Bool(shown)) => {
                     if let Some(answer) = id.and_then(|id| state.shows.remove(&id)) {
                         answer.borrow_mut().deliver(*shown);
+                    }
+                }
+                (Field::PENDING, crate::PayloadValue::Str(json)) => {
+                    if let Some(answer) = id.and_then(|id| state.pending.remove(&id)) {
+                        answer
+                            .borrow_mut()
+                            .deliver(PendingNotification::decode_list(json));
                     }
                 }
                 (Field::PRESSED, crate::PayloadValue::Str(pressed)) => {

@@ -77,7 +77,7 @@ log.workspace = true
 nsh-core = { workspace = true, features = ["animation-gif"] }
 nsh-engine.workspace = true
 nsh-base.workspace = true
-windows.workspace = true
+windows = { workspace = true, features = ["Foundation_Collections"] }
 windows-core.workspace = true
 windows-numerics.workspace = true
 webview2-com = { workspace = true, optional = true }

@@ -106,6 +106,11 @@ impl Encoded {
     }
 
     #[inline]
+    fn long(&mut self, v: i64) {
+        self.bytes.extend_from_slice(&v.to_le_bytes());
+    }
+
+    #[inline]
     fn float(&mut self, v: f32) {
         self.bytes.extend_from_slice(&v.to_le_bytes());
     }
@@ -1040,6 +1045,13 @@ pub(crate) fn encode(
                                 e.bool(notification.silent);
                                 // The app's sound as a raw resource name, "" for none.
                                 e.string(sound);
+                                // Scheduled delivery time (Unix ms), or -1 for now.
+                                // Saturate at `i64::MAX` so huge `u64` values never wrap negative.
+                                e.long(
+                                    notification
+                                        .at
+                                        .map_or(-1, |ms| i64::try_from(ms).unwrap_or(i64::MAX)),
+                                );
                             }
                             N::Close(id) => {
                                 e.int(2);
@@ -1051,6 +1063,10 @@ pub(crate) fn encode(
                                 e.int(count as i32);
                             }
                             N::CloseAll => e.int(5),
+                            N::Pending { id } => {
+                                e.int(6);
+                                e.int(id as i32);
+                            }
                             _ => e.int(-1),
                         }
                     }

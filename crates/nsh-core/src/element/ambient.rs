@@ -1177,6 +1177,16 @@ pub fn next_notification_press() -> Answer<String> {
     answer
 }
 
+/// The scheduled notifications of the app's waiting to show, ordered by
+/// `at` then `id` (TS: `Notifications.pending`). To await in a task.
+pub fn pending_notifications() -> Answer<Vec<crate::notifications::PendingNotification>> {
+    let (answer, slot) = Answer::new();
+    act(Action::Notification(super::NotificationAction::Pending(
+        slot,
+    )));
+    answer
+}
+
 /// The track metadata currently set on the media session (TS:
 /// `MediaSession.metadata`), or `None` when cleared.
 pub fn media_metadata() -> Option<crate::media_session::MediaMetadata> {

@@ -10,6 +10,7 @@ import { Notifications, Text, View, signal } from "nsh";
 function App() {
   const permission = signal("unknown");
   const shown = signal("unknown");
+  const pending = signal("unknown");
   const refused = signal("none");
   const closed = signal("none");
   const stop = Notifications.on("press", () => {});
@@ -17,6 +18,7 @@ function App() {
     <View style={{ flex: 1, paddingTop: 64 }}>
       <Text>{`Permission: ${permission()}`}</Text>
       <Text>{`Shown: ${shown()}`}</Text>
+      <Text>{`Pending: ${pending()}`}</Text>
       <Text>{`Refused: ${refused()}`}</Text>
       <Text>{`Closed: ${closed()}`}</Text>
       <View
@@ -31,10 +33,13 @@ function App() {
           closed.set(`${await Notifications.closeAll()}`);
           const empty = await Notifications.show({ id: "", title: "T" }).catch((e: Error) => e.name);
           const count = await Notifications.setBadge(1.5).catch((e: Error) => e.name);
-          refused.set(`${empty} ${count}`);
+          const badAt = await Notifications.show({ id: "x", title: "T", at: -1 }).catch((e: Error) => e.name);
+          refused.set(`${empty} ${count} ${badAt}`);
           const loud = await Notifications.show({ id: "a", title: "T", body: "B" });
           const quiet = await Notifications.show({ id: "b", title: "T", silent: true });
-          shown.set(`${loud} ${quiet}`);
+          const later = await Notifications.show({ id: "c", title: "T", at: Date.now() + 60_000 });
+          shown.set(`${loud} ${quiet} ${later}`);
+          pending.set(`${(await Notifications.pending()).length}`);
         }}
       >
         <Text>Notify</Text>

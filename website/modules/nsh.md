@@ -2319,24 +2319,57 @@ async function notifyMe() {
 }
 ```
 
-Rust code calls `request_notification_permission`, `show_notification`, `close_notification`,
+Rust code calls `request_notification_permission`, `show_notification`, `pending_notifications`, `close_notification`,
 `close_all_notifications`, `set_badge` and `next_notification_press` of `nsh_core::prelude`.
 
 | Platform | Notifications | Badge |
 | --- | --- | --- |
-| macOS | The notification center, in a signed app bundle; `unavailable` in `nsh run`'s unbundled host and in an app embedded without `AppOptions::notifications` | The Dock, without a permission |
-| iOS | The notification center | The home screen, with the permission |
-| Android | The system's, with `POST_NOTIFICATIONS` on Android 13 (`nsh package` declares it for apps granted `notifications`) | No count to set: launchers mark an app that has notifications showing, and the count goes with those shown after it |
-| Windows | A toast, shown unless the user turned the app's notifications off in Settings, which is `denied`. Windows has no prompt, so `requestPermission` asks nothing. An app embedded without `AppOptions::notifications` is `unavailable` | The count on the taskbar button, up to `99+`; not shown when the taskbar uses small buttons |
-| Linux | The desktop's notification daemon (`org.freedesktop.Notifications`): `granted` while one runs, with no prompt, `unavailable` otherwise | The Unity launcher API, on docks that read it (Plasma, Ubuntu's, Dash to Dock); elsewhere nothing shows |
-| Web | `Notification`, where the browser shows them from a page (not on Android) | The Badging API, in an installed app |
+| macOS | The notification center, in a signed app bundle (`at` survives app exit); `unavailable` in `nsh run`'s unbundled host and in an app embedded without `AppOptions::notifications` | The Dock, without a permission |
+| iOS | The notification center (`at` survives app suspension and termination) | The home screen, with the permission |
+| Android | The system's, with `POST_NOTIFICATIONS` on Android 13 (`nsh package` declares it and the scheduled receiver for apps granted `notifications`); `at` uses `AlarmManager` (inexact `setAndAllowWhileIdle` by default on Android 12+, exact on Android 11 and earlier, surviving suspension and termination) | No count to set: launchers mark an app that has notifications showing, and the count goes with those shown after it |
+| Windows | A toast (`at` schedules through WinRT `ScheduledToastNotification` on the app's `ToastNotifier`), shown unless the user turned the app's notifications off in Settings, which is `denied`. Windows has no prompt, so `requestPermission` asks nothing. An app embedded without `AppOptions::notifications` is `unavailable` | The count on the taskbar button, up to `99+`; not shown when the taskbar uses small buttons |
+| Linux | The desktop's notification daemon (`org.freedesktop.Notifications`): `granted` while one runs, with no prompt, `unavailable` otherwise. Scheduled `at` notifications deliver while the app runs | The Unity launcher API, on docks that read it (Plasma, Ubuntu's, Dash to Dock); elsewhere nothing shows |
+| Web | `Notification`, where the browser shows them from a page (not on Android). Scheduled `at` notifications deliver while the page stays open | The Badging API, in an installed app |
 | Terminal, GPUI | `unavailable` | None |
 
 ### Notifications.show
 
 `show` resolves with whether the system took the notification, which it does not without the permission. A notification
 shows while the app is in front as it does behind it. Showing another with the same `id` replaces it, and
-`Notifications.close(id)` removes it.
+`Notifications.close(id)` removes it whether shown or still pending.
+
+`at` schedules the notification for a Unix timestamp in milliseconds (as `Date.now()` returns). Omitting `at` or passing
+a time in the past shows it immediately; negative or non-finite values reject with a `RangeError`. On iOS, macOS and
+Android, scheduled notifications are handed to the OS and fire even after the app is suspended or terminated (pressing
+one starts the app and delivers its `id` to `Notifications.on("press", ...)`). On Windows, `at` registers a WinRT
+`ScheduledToastNotification` with the app's `ToastNotifier` (offline delivery and cold-start activation depend on
+Windows' toast scheduling support for the app's registered `AppUserModelID`). On Android 12+ (API 31+), NSH defaults to
+inexact `setAndAllowWhileIdle` alarms so apps do not require Play-restricted `SCHEDULE_EXACT_ALARM` or
+`USE_EXACT_ALARM` permissions; apps that explicitly declare `SCHEDULE_EXACT_ALARM` and have user approval (as well as
+Android 11 and earlier, API < 31, where no extra permission is needed) use exact alarms with an inexact fallback, and
+apps that declare `RECEIVE_BOOT_COMPLETED` in `android.permissions` re-arm pending notifications after a device reboot.
+Embedded Android apps consuming the AAR must declare `com.longbridge.nsh.ScheduledNotificationReceiver`
+(`android:exported="false"`) in their own `AndroidManifest.xml` to enable `at`; without it, `show({ ..., at })`
+resolves `false`:
+
+```xml
+<receiver android:name="com.longbridge.nsh.ScheduledNotificationReceiver"
+    android:exported="false">
+    <intent-filter>
+        <action android:name="android.intent.action.BOOT_COMPLETED" />
+        <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+    </intent-filter>
+</receiver>
+```
+
+```tsx
+await Notifications.show({
+  id: "reminder:standup",
+  title: "Standup",
+  body: "Starts in 5 minutes",
+  at: Date.now() + 5 * 60_000,
+});
+```
 
 `silent: true` shows it without a sound or vibration, as the web's `Notification` does; by default it plays the
 system's sound. Apple platforms show it with no sound, Android in a group that does not alert (no sound, vibration or
@@ -2359,6 +2392,19 @@ platform that cannot find the sound play the default.
 import ding from "./sounds/message.caf";
 
 await Notifications.show({ id: "chat:42", title: "Ada", body: "Are you there?", sound: ding });
+```
+
+### Notifications.pending
+
+`pending()` resolves with the app's scheduled notifications that have not fired yet, ordered by `at` then `id`. Each
+entry has `{ id, title, body, at }`. On Apple platforms, Android and Windows these include notifications scheduled by an
+earlier run of the app; on Linux and the web only those scheduled by the running app are kept.
+
+```tsx
+const upcoming = await Notifications.pending();
+for (const item of upcoming) {
+  console.log(item.id, item.title, new Date(item.at));
+}
 ```
 
 ### Notifications.closeAll

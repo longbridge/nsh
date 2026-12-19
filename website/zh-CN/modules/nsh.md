@@ -2238,21 +2238,42 @@ async function notifyMe() {
 }
 ```
 
-Rust 代码使用 `nsh_core::prelude` 的 `request_notification_permission`、`show_notification`、`close_notification`、`close_all_notifications`、`set_badge` 和 `next_notification_press`。
+Rust 代码使用 `nsh_core::prelude` 的 `request_notification_permission`、`show_notification`、`pending_notifications`、`close_notification`、`close_all_notifications`、`set_badge` 和 `next_notification_press`。
 
 | 平台 | 通知 | 角标 |
 | --- | --- | --- |
-| macOS | 通知中心，需要已签名的应用包；`nsh run` 的非应用包宿主上，以及未设置 `AppOptions::notifications` 的嵌入应用中为 `unavailable` | Dock，无需权限 |
-| iOS | 通知中心 | 主屏幕，需要权限 |
-| Android | 系统通知，Android 13 需要 `POST_NOTIFICATIONS`（`nsh package` 会为获得 `notifications` 能力的应用声明） | 没有可设置的数字：启动器会标记有通知显示的应用，数字随之后显示的通知一起传递 |
-| Windows | Toast 通知，除非用户在设置里关闭了应用的通知（即 `denied`）。Windows 没有授权弹窗，`requestPermission` 不会询问用户。未设置 `AppOptions::notifications` 的嵌入应用为 `unavailable` | 任务栏按钮上的数字，最多显示 `99+`；任务栏使用小按钮时不显示 |
-| Linux | 桌面的通知守护进程（`org.freedesktop.Notifications`）：运行时为 `granted`，不弹提示，否则为 `unavailable` | Unity launcher API，支持它的 Dock 才显示（Plasma、Ubuntu Dock、Dash to Dock），其他环境不显示 |
-| Web | `Notification`，需要浏览器允许页面直接显示（Android 上不行） | Badging API，仅限已安装的应用 |
+| macOS | 通知中心，需要已签名的应用包（`at` 定时通知在应用退出后仍会送达）；`nsh run` 的非应用包宿主上，以及未设置 `AppOptions::notifications` 的嵌入应用中为 `unavailable` | Dock，无需权限 |
+| iOS | 通知中心（`at` 定时通知在应用挂起或终止后仍会送达） | 主屏幕，需要权限 |
+| Android | 系统通知，Android 13 需要 `POST_NOTIFICATIONS`（`nsh package` 会为获得 `notifications` 能力的应用声明该权限及定时接收器）；`at` 使用 `AlarmManager`（Android 12+ 默认非精确 `setAndAllowWhileIdle`，Android 11 及更早版本默认精确闹钟，应用挂起或进程终止后仍会送达） | 没有可设置的数字：启动器会标记有通知显示的应用，数字随之后显示的通知一起传递 |
+| Windows | Toast 通知（`at` 通过应用的 WinRT `ToastNotifier` 注册 `ScheduledToastNotification`），除非用户在设置里关闭了应用的通知（即 `denied`）。Windows 没有授权弹窗，`requestPermission` 不会询问用户。未设置 `AppOptions::notifications` 的嵌入应用为 `unavailable` | 任务栏按钮上的数字，最多显示 `99+`；任务栏使用小按钮时不显示 |
+| Linux | 桌面的通知守护进程（`org.freedesktop.Notifications`）：运行时为 `granted`，不弹提示，否则为 `unavailable`。带 `at` 的定时通知在应用运行期间送达 | Unity launcher API，支持它的 Dock 才显示（Plasma、Ubuntu Dock、Dash to Dock），其他环境不显示 |
+| Web | `Notification`，需要浏览器允许页面直接显示（Android 上不行）。带 `at` 的定时通知在页面打开期间送达 | Badging API，仅限已安装的应用 |
 | 终端、GPUI | `unavailable` | 无 |
 
 ### Notifications.show
 
-`show` 的结果表示系统是否接收了这条通知；没有权限时为 `false`。应用在前台时通知照常显示。用相同的 `id` 再次显示会替换旧通知，`Notifications.close(id)` 用于移除。
+`show` 的结果表示系统是否接收了这条通知；没有权限时为 `false`。应用在前台时通知照常显示。用相同的 `id` 再次显示会替换旧通知，`Notifications.close(id)` 用于移除已显示或等待触发的通知。
+
+`at` 指定通知触发的 Unix 毫秒时间戳（与 `Date.now()` 一致）。省略 `at` 或传入过去的时间会立即显示；负数或非有限值会以 `RangeError` 拒绝。在 iOS、macOS 和 Android 上，定时通知由系统接管，应用挂起或被终止后仍会送达（点击后会启动应用并将 `id` 传给 `Notifications.on("press", ...)`）。在 Windows 上，`at` 通过应用的 `ToastNotifier` 注册 WinRT `ScheduledToastNotification`（离线送达与冷启动唤醒取决于 Windows 对已注册 `AppUserModelID` 的定时 Toast 支持）。在 Android 12+（API 31+）上，NSH 默认使用非精确的 `setAndAllowWhileIdle` 闹钟，不要求 Google Play 受限的 `SCHEDULE_EXACT_ALARM` 或 `USE_EXACT_ALARM` 权限；若应用自行在 `android.permissions` 中声明并获得 `SCHEDULE_EXACT_ALARM` 授权（以及无需特殊权限的 Android 11 及更早版本，API < 31），则使用精确闹钟并在权限异常时安全回退；若声明 `RECEIVE_BOOT_COMPLETED`，则在设备重启后自动恢复未到期的通知。使用 AAR 嵌入 NSH 的 Android 应用需要在自身 `AndroidManifest.xml` 中显式声明 `com.longbridge.nsh.ScheduledNotificationReceiver`（`android:exported="false"`）以启用 `at`，否则 `show({ ..., at })` 返回 `false`：
+
+```xml
+<receiver android:name="com.longbridge.nsh.ScheduledNotificationReceiver"
+    android:exported="false">
+    <intent-filter>
+        <action android:name="android.intent.action.BOOT_COMPLETED" />
+        <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+    </intent-filter>
+</receiver>
+```
+
+```tsx
+await Notifications.show({
+  id: "reminder:standup",
+  title: "Standup",
+  body: "5 分钟后开始",
+  at: Date.now() + 5 * 60_000,
+});
+```
 
 `silent: true` 让通知显示时不发声、不振动，与 Web 的 `Notification` 一致；默认播放系统提示音。Apple 平台显示不带声音的通知，Android 把它放进不提醒的分组（无声音、振动和弹出横幅），Windows 显示静音的 toast，Linux 附带通知服务的 `suppress-sound` 提示，Web 把 `silent` 交给浏览器。
 
@@ -2266,6 +2287,17 @@ await Notifications.show({ id: "sync", title: "Synced", body: "12 new photos", s
 import ding from "./sounds/message.caf";
 
 await Notifications.show({ id: "chat:42", title: "Ada", body: "Are you there?", sound: ding });
+```
+
+### Notifications.pending
+
+`pending()` 返回应用尚未触发的定时通知列表，按 `at` 升序、`id` 字典序排列。每项包含 `{ id, title, body, at }`。在 Apple 平台、Android 和 Windows 上包含应用上一次运行安排的通知；在 Linux 和 Web 上仅保留当前运行实例安排的通知。
+
+```tsx
+const upcoming = await Notifications.pending();
+for (const item of upcoming) {
+  console.log(item.id, item.title, new Date(item.at));
+}
 ```
 
 ### Notifications.closeAll
