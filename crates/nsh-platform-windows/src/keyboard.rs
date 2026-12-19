@@ -816,7 +816,7 @@ pub(crate) fn holds_shortcut(event: &KeyEvent) -> bool {
 /// as Left Control plus Right Alt, so Control and Alt are held, Right Alt
 /// is down, and the key translates to a character with them held. A
 /// Ctrl+Alt shortcut (left Alt, or a key with no AltGr character) is not.
-fn alt_graph(event: &KeyEvent) -> bool {
+pub(crate) fn alt_graph(event: &KeyEvent) -> bool {
     let m = event.modifiers;
     if !(m.ctrl && m.alt) || dead_key(event.vk) {
         return false;

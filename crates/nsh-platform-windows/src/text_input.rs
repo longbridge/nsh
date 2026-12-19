@@ -2257,6 +2257,14 @@ pub(crate) fn composing_focused_in(surface: &Surface, window: NodeId) -> bool {
         .is_some_and(|input| input.is_composing())
 }
 
+/// Whether the focused field in `window` is a secure text field
+/// (`secureTextEntry`).
+pub(crate) fn secure_focused_in(surface: &Surface, window: NodeId) -> bool {
+    focused_in(surface, window)
+        .and_then(|view| input_of(&view))
+        .is_some_and(|input| input.config.borrow().secure)
+}
+
 /// Flushes pending RichEdit notifications (`NOTES_LATER`) on the focused field
 /// in `window` so deferred text, selection, or composition updates are emitted
 /// before a subsequent `KeyCommand`.
@@ -2285,6 +2293,11 @@ pub(crate) fn is_active_for_test(view: &NshView) -> bool {
 #[cfg(test)]
 pub(crate) fn blinks_caret_for_test(view: &NshView) -> bool {
     blink::carets().iter().any(|v| v == view)
+}
+
+#[cfg(test)]
+pub(crate) fn text_for_test(view: &NshView) -> String {
+    input_of(view).map(|input| input.text()).unwrap_or_default()
 }
 
 /// Updates RichEdit's client origin and IME placement when the surface's
@@ -3732,9 +3745,9 @@ pub(crate) fn context_menu(
                 Some(MenuRole::Paste),
                 "",
                 editable
-                    && (crate::system::clipboard_has_text()
-                        || (view.state().events.contains(EventKind::Paste)
-                            && crate::system::clipboard_has_image())),
+                    && crate::system::clipboard_has_paste_payload(
+                        view.state().events.contains(EventKind::Paste),
+                    ),
                 paste_action,
             ),
             item(

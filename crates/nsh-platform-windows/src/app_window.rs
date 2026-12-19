@@ -1510,6 +1510,8 @@ pub(crate) fn handle(
             Some(Some(LRESULT(0)))
         }
         WM_DPICHANGED => {
+            // SetWindowPos can synchronously report bounds through WM_WINDOWPOSCHANGED.
+            crate::window_state::displays_changed(surface);
             // In full screen it keeps covering its monitor.
             if !crate::window::is_full_screen(hwnd) && !crate::window_state::placing(hwnd) {
                 // SAFETY: `lparam` is the suggested window rectangle.
@@ -1531,6 +1533,7 @@ pub(crate) fn handle(
                 resized(surface, window);
             }
             crate::chrome::dpi_changed(surface, hwnd);
+            state_changed(surface, id);
             Some(Some(LRESULT(0)))
         }
         crate::window::WM_NSH_SHOW => {

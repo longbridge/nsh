@@ -35,6 +35,7 @@ The keyboard tests process real messages (`TranslateMessage` / `DispatchMessageW
 cargo test -p nsh-platform-windows keyboard
 cargo test -p nsh-platform-windows a_captured_key_is_never_translated
 cargo test -p nsh-platform-windows a_binding_consuming_an_untranslated_key_keeps_an_unrelated_character
+cargo test -p nsh-platform-windows a_secure_field_keeps_its_typed_keys_from_app_shortcuts
 ```
 
 CI runs the crate's whole test binary on windows-latest (`.github/workflows/windows.yml`), which includes both;
@@ -299,6 +300,12 @@ backend — queued none, and none are taken for it. An auto-repeat (`KeyEvent::r
 is consumed silently.
 Keys are matched by virtual key code (letters and digits on every layout, punctuation by the US `VK_OEM_*` keys); a
 focused text field counts as editing (`when`). With feature `dev`, Ctrl+R is never matched (the dev host reloads).
+A focused secure text field (`secureTextEntry`, NSH's windowless RichEdit; hosted child `HWND`s receive their
+`WM_KEYDOWN` directly and never enter `keymap::key`) keeps the keys that type a character (including Space, keypad
+characters, non-US keys, and AltGr keys that queue a character or dead key), Backspace and Delete before shortcut
+matching — `when: "always"`, pass-through and typed-character bindings included — so a password's characters never
+reach JS (`keymap::types_secret`, nsh#6800); `Ctrl`, `Alt`, `Win` and non-typing `Ctrl+Alt` shortcuts and keys that
+type nothing (Return, Escape, Tab, arrows, function keys) keep their bindings.
 
 **Hardware keys on custom views** (`keyboard.rs`): a view that is a focus stop (`focusable`, or one that takes
 presses, `ViewProps::focus_stop`) takes the keyboard focus with Tab / Shift+Tab — the same traversal as fields, in

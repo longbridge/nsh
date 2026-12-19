@@ -194,6 +194,49 @@ fn a_long_field_scrolls_the_caret_into_view_and_home_reveals_the_start() {
 }
 
 #[test]
+fn scrolling_past_a_wide_glyph_keeps_the_last_character_and_clicks_aligned() {
+    let (mut view, mut terminal, rx) = field("");
+    view.handle(Input::Paste("界🙂abcdefghijklmno".into()));
+    view.handle(key("p"));
+    draw_until(&mut view, &mut terminal, &rx, "changes:2");
+    let buffer = terminal.backend().buffer();
+    assert_eq!(buffer[(0, 0)].symbol(), "🙂");
+    assert_eq!(buffer[(17, 0)].symbol(), "p");
+    terminal.backend_mut().assert_cursor_position((18, 0));
+
+    press_cell(&mut view, 3, 0);
+    view.handle(key("X"));
+    draw_until_text(&mut view, &mut terminal, &rx, "界🙂aXbcdefghijklmnop");
+    terminal.backend_mut().assert_cursor_position((4, 0));
+    press_cell(&mut view, 0, 0);
+    view.handle(key("Left"));
+    draw_until(&mut view, &mut terminal, &rx, "sel:0-0");
+    assert_eq!(terminal.backend().buffer()[(0, 0)].symbol(), "界");
+}
+
+#[test]
+fn backspacing_to_a_full_line_reveals_the_hidden_start() {
+    let (mut view, mut terminal, rx) = field("");
+    let prefix = "0123456789abcdefghi";
+    view.handle(Input::Paste(prefix.into()));
+    for _ in 0..prefix.len() {
+        view.handle(key("x"));
+    }
+    draw_until(&mut view, &mut terminal, &rx, "sel:38-38");
+    assert_eq!(terminal.backend().buffer()[(0, 0)].symbol(), "x");
+
+    for _ in 0..prefix.len() {
+        view.handle(key("Backspace"));
+    }
+    draw_until(&mut view, &mut terminal, &rx, "sel:19-19");
+    let buffer = terminal.backend().buffer();
+    let visible: String = (0..19).map(|x| buffer[(x, 0)].symbol()).collect();
+    assert_eq!(visible, prefix);
+    assert!(terminal.backend().cursor_visible());
+    terminal.backend_mut().assert_cursor_position((19, 0));
+}
+
+#[test]
 fn dragging_selects_text_and_replacing_it_is_one_edit() {
     use nsh_platform_tui::{MouseButton::Left, MouseKind};
     let (mut view, mut terminal, rx) = field("defaultValue=\"abcdef\"");

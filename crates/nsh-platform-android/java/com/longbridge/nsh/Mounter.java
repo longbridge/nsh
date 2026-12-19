@@ -879,7 +879,8 @@ final class Mounter {
                 case SHADER_TRANSITION: {
                     View v = views.get(b.getInt());
                     float ms = b.getFloat();
-                    if (v instanceof Box) ((Box) v).startTransition(ms);
+                    boolean reverse = b.getInt() != 0;
+                    if (v instanceof Box) ((Box) v).startTransition(ms, reverse);
                     break;
                 }
                 case SHADER_INPUT: {
@@ -4801,6 +4802,10 @@ final class Mounter {
         if (view instanceof WidgetBox) return;
         if (view instanceof Node) {
             int id = ((Node) view).nodeId();
+            // A `disabled` view takes its whole subtree out of Tab (#4612), as
+            // the core's walk and the other backends do: the stops and inputs
+            // inside it are not disabled themselves.
+            if (id != 1 && views.get(id) == view && !keyEnabled(id)) return;
             // A split's content wrapper shares its outer box's id; only the
             // mapped view is the stop.
             if (id != 1 && views.get(id) == view && managed(view) && focusStop(id)) {

@@ -513,7 +513,7 @@ final class Native {
      * Shader view {@code id}'s transition starts, {@code ms} long; whether it
      * runs (not without a GPU: the children show as they are).
      */
-    static native boolean shaderTransition(long handle, int id, float ms);
+    static native boolean shaderTransition(long handle, int id, float ms, boolean reverse);
 
     /**
      * Page or dialog {@code page} comes or goes ({@code reverse}) through
