@@ -189,6 +189,56 @@ fn return_and_space_press_with_no_pointer_payload_as_on_every_backend() {
 }
 
 #[component]
+fn FocusedControlShortcuts() -> impl IntoElement {
+    let log = signal(String::from("keys:"));
+    on_key_with(
+        "shift+space",
+        KeyOptions {
+            for_focus: true,
+            ..Default::default()
+        },
+        move |_| log.update(|s| s.push('F')),
+    );
+    for stroke in ["enter", "space", "shift+enter", "shift+space"] {
+        on_key(stroke, move |_| log.update(|s| s.push('G')));
+    }
+    view()
+        .flex_1()
+        .child(
+            view()
+                .h(px(16.0))
+                .on_press(move || log.update(|s| s.push('P')))
+                .child(text("button")),
+        )
+        .child(text(move || log.get()))
+}
+
+#[test]
+fn enter_and_space_press_the_focused_control_before_shortcuts_elsewhere() {
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
+    view.load(App::Rust(Root::new::<FocusedControlShortcuts>(|| ())))
+        .unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "keys:");
+    assert_eq!(view.handle(key("Enter", Default::default())), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "keys:G");
+    assert_eq!(view.handle(key("Tab", Default::default())), Handled::Yes);
+    let shift = Modifiers {
+        shift: true,
+        ..Default::default()
+    };
+    for (input, expected) in [
+        (key("Enter", Default::default()), "keys:GP"),
+        (key(" ", Default::default()), "keys:GPP"),
+        (key("Enter", shift), "keys:GPPP"),
+        (key(" ", shift), "keys:GPPPF"),
+    ] {
+        assert_eq!(view.handle(input), Handled::Yes);
+        draw_until(&mut view, &mut terminal, &rx, expected);
+    }
+}
+
+#[component]
 fn ScrollKeys() -> impl IntoElement {
     let target = element_ref();
     let offset = signal(0);
