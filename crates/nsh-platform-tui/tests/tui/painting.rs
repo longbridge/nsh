@@ -1106,6 +1106,53 @@ fn text_covering_a_run_of_glyphs_leaves_it_whole_and_cuts_words() {
 }
 
 #[component]
+fn LinkedParagraph() -> impl IntoElement {
+    use nsh_base::{link, text_view};
+
+    view()
+        .child(text_view().markdown(
+            "[Docs](https://example.com) and [API](https://example.com/api) \
+             [Top](#section) [Home](https://example.com)",
+        ))
+        .child(link().href("https://example.org").child(text("Site")))
+        .child(overlay().top_0().left(px(24.0)).child(text("×")))
+}
+
+#[test]
+fn text_view_links_wrap_only_their_visible_glyphs_in_osc_8() {
+    let (mut view, rx) = surface();
+    let screen = TestBackend::new(40, 4);
+    let mut plain = Terminal::new(screen.clone()).unwrap();
+    view.load(App::Rust(Root::new::<LinkedParagraph>(|| ())))
+        .unwrap();
+    draw_until(&mut view, &mut plain, &rx, "Do…× and API Top Home");
+
+    let mut terminal = Terminal::new(view.measure_backend(screen)).unwrap();
+    view.draw_terminal(&mut terminal).unwrap();
+    let buffer = terminal.backend().inner().buffer();
+    let linked = |x: u16, y: u16, label: &str, url: &str| {
+        let (id, _) = buffer[(x, y)]
+            .symbol()
+            .strip_prefix("\x1b]8;id=nsh-")
+            .and_then(|s| s.split_once(';'))
+            .unwrap_or_else(|| panic!("expected an OSC 8 link for {label} at ({x}, {y})"));
+        for (i, c) in label.chars().enumerate() {
+            assert_eq!(
+                buffer[(x + i as u16, y)].symbol(),
+                format!("\x1b]8;id=nsh-{id};{url}\x1b\\{c}\x1b]8;;\x1b\\")
+            );
+        }
+        id
+    };
+    let docs = linked(0, 0, "Do", "https://example.com");
+    assert_eq!(row(buffer, 0, 2..9), "…× and ");
+    linked(9, 0, "API", "https://example.com/api");
+    assert_eq!(row(buffer, 0, 12..17), " Top ");
+    assert_ne!(docs, linked(17, 0, "Home", "https://example.com"));
+    linked(0, 1, "Site", "https://example.org");
+}
+
+#[component]
 fn ColoredUnderline() -> impl IntoElement {
     view()
         .flex_1()
