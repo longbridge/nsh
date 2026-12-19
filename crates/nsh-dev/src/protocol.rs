@@ -1113,6 +1113,15 @@ pub enum TestStep {
     },
     /// The texts on screen, in order: a list of strings.
     Texts,
+    /// The text content of each view `selector` matches (`app.textsOf`): a
+    /// list of strings, one per match in [`TestStep::Count`]'s order. Each
+    /// is the text of the view and of every view inside it in tree order,
+    /// joined with nothing between, as DOM's `textContent`: hidden ones
+    /// included, untrimmed, labels aside, inputs' values aside.
+    TextsOf {
+        /// The selector.
+        selector: String,
+    },
     /// How many views match: a number.
     Count {
         /// The selector.
@@ -2213,6 +2222,16 @@ mod tests {
         let odd =
             r#"{"type":"step","id":1,"step":{"step":"set_viewport","width":{"w":1},"height":2}}"#;
         assert!(serde_json::from_str::<ServerMessage>(odd).is_err());
+    }
+
+    #[test]
+    fn texts_of_travels_with_its_selector() {
+        let step = TestStep::TextsOf {
+            selector: "id:row".into(),
+        };
+        let wire = serde_json::to_string(&step).unwrap();
+        assert_eq!(wire, r#"{"step":"texts_of","selector":"id:row"}"#);
+        assert_eq!(serde_json::from_str::<TestStep>(&wire).unwrap(), step);
     }
 
     #[test]

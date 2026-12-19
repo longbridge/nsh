@@ -3074,6 +3074,15 @@ impl App {
         self.with(|app| app.value(&selector))
     }
 
+    /// The text content of each view on screen `selector` matches now, in
+    /// `count`'s order (`[]` when none does), as DOM's `textContent`: the
+    /// text of the view and of every view inside it in tree order, joined
+    /// with nothing between, hidden ones included. It trims nothing and
+    /// reads no `accessibilityLabel`; an input's text is `value`'s.
+    pub fn texts_of(&self, selector: String) -> Result<Vec<String>, JsError> {
+        self.with(|app| app.texts_of(&selector))
+    }
+
     /// The style of the characters `selector` names, from the first
     /// character. `id:<testID>` names a nested text. `text:<text>` names
     /// where the text reads it. The parts before the last name the views

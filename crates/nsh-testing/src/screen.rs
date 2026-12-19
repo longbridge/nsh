@@ -2686,6 +2686,120 @@ impl Screen {
         Ok(self.resolve(&Selector::parse(selector)?).len())
     }
 
+    /// The text content of each view on screen `selector` matches, in
+    /// [`Screen::count`]'s order, as DOM's `textContent`: the text of the
+    /// view and of every view inside it in tree order, joined with nothing
+    /// between, a text's inline views where they stand in it. Unlike
+    /// [`Screen::texts`] it reads what does not show too (`visibility:
+    /// hidden` views and runs, views clipped away), trims nothing and reads
+    /// no labels. An input's text is [`Screen::input_text`]'s, not part of
+    /// it.
+    pub fn texts_of(&self, selector: &str) -> Result<Vec<String>, String> {
+        Ok(self
+            .resolve(&Selector::parse(selector)?)
+            .into_iter()
+            .map(|id| {
+                let mut out = String::new();
+                self.text_content(id, &mut out);
+                out
+            })
+            .collect())
+    }
+
+    /// Appends the text content of `id` ([`Screen::texts_of`]) to `out`.
+    fn text_content(&self, id: NodeId, out: &mut String) {
+        let Some(view) = self.nodes.get(&id) else {
+            return;
+        };
+        if let Some(span) = &view.span {
+            // Its characters are its text view's.
+            match self
+                .nodes
+                .get(&span.view)
+                .and_then(|v| v.attributed.as_deref())
+            {
+                Some(text) => {
+                    self.text_run(span.view, text, span.start..span.end, out);
+                }
+                None => out.push_str(&span.text),
+            }
+            return;
+        }
+        // A text's spans are in its characters, and its first inline views
+        // where its placeholders are.
+        let inline = match view.attributed.as_deref() {
+            Some(text) => self.text_run(id, text, 0..u32::MAX, out),
+            None => {
+                out.push_str(view.text.as_deref().unwrap_or_default());
+                0
+            }
+        };
+        for child in self.views_in(id).skip(inline) {
+            // A page a back popped or a closed window is on its way out.
+            if !self.popped.contains(&child) && !self.closed.contains(&child) {
+                self.text_content(child, out);
+            }
+        }
+    }
+
+    /// The views inside `id`, in tree order, without its text's spans.
+    fn views_in(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        self.children
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|c| self.nodes.get(c).is_none_or(|v| v.span.is_none()))
+    }
+
+    /// Appends the characters of text view `id`'s `text` in UTF-16 range
+    /// `range`, hidden runs too, with the text content of its inline view
+    /// in place of each attachment's placeholder (its views in order, as
+    /// the core inserts them) and without the empty attachments and glue
+    /// that pad a span. Returns how many of its inline views it took.
+    fn text_run(
+        &self,
+        id: NodeId,
+        text: &nsh_core::AttributedText,
+        range: std::ops::Range<u32>,
+        out: &mut String,
+    ) -> usize {
+        let inline = |a: &nsh_core::TextAttachment| a.height > Points::ZERO;
+        let mut nth = text
+            .attachments
+            .iter()
+            .filter(|a| a.index < range.start && inline(a))
+            .count();
+        let mut at = 0;
+        for c in text.text.chars() {
+            let here = at;
+            at += c.len_utf16() as u32;
+            if here < range.start {
+                continue;
+            }
+            if here >= range.end {
+                break;
+            }
+            if c == nsh_core::ATTACHMENT_CHAR {
+                match text.attachments.binary_search_by_key(&here, |a| a.index) {
+                    Ok(i) if inline(&text.attachments[i]) => {
+                        if let Some(view) = self.views_in(id).nth(nth) {
+                            self.text_content(view, out);
+                        }
+                        nth += 1;
+                    }
+                    // A span's padding.
+                    Ok(_) => {}
+                    // The character itself, in the app's text.
+                    Err(_) => out.push(c),
+                }
+            } else if !text.is_padding_glue(here, c) {
+                out.push(c);
+            }
+        }
+        nth
+    }
+
     /// The commands sent so far, in order, with the view each went to
     /// (since the last [`Screen::clear_commands`]).
     pub fn commands(&self) -> &[(NodeId, Command)] {

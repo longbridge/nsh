@@ -1189,6 +1189,14 @@ fn layout_and_accessibility_read_what_is_on_screen() {
 }
 
 #[test]
+fn texts_of_reads_the_text_content_of_each_match() {
+    let file = todo().parent().unwrap().join("queries/TextsOf.test.tsx");
+    let results = run_file(&test_run(None), &file, &mut |_| {}).unwrap();
+    assert_eq!(results.len(), 1);
+    assert!(results[0].failure.is_none(), "{:?}", results[0]);
+}
+
+#[test]
 fn layout_tree_lists_the_views_on_screen() {
     let file = todo().parent().unwrap().join("queries/LayoutTree.test.tsx");
     let results = run_file(&test_run(None), &file, &mut |_| {}).unwrap();

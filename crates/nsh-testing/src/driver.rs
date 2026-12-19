@@ -225,6 +225,7 @@ pub(crate) trait Driver: Send {
         None
     }
     fn count(&mut self, selector: &str) -> Result<usize, String>;
+    fn texts_of(&mut self, selector: &str) -> Result<Vec<String>, String>;
     fn enabled(&mut self, selector: &str) -> Result<bool, String>;
     fn shows(&mut self, selector: &str) -> Result<bool, String>;
     fn value(&mut self, selector: &str) -> Result<Option<String>, String>;
@@ -523,6 +524,10 @@ impl Driver for Headless {
     fn count(&mut self, selector: &str) -> Result<usize, String> {
         self.catch_up();
         self.screen().count(selector)
+    }
+    fn texts_of(&mut self, selector: &str) -> Result<Vec<String>, String> {
+        self.catch_up();
+        self.screen().texts_of(selector)
     }
     fn enabled(&mut self, selector: &str) -> Result<bool, String> {
         self.catch_up();
@@ -1116,6 +1121,11 @@ impl Driver for Remote {
     }
     fn count(&mut self, selector: &str) -> Result<usize, String> {
         self.query(TestStep::Count {
+            selector: selector.into(),
+        })
+    }
+    fn texts_of(&mut self, selector: &str) -> Result<Vec<String>, String> {
+        self.query(TestStep::TextsOf {
             selector: selector.into(),
         })
     }

@@ -942,6 +942,9 @@ pub trait Scene: Send + Sync {
     fn texts(&self) -> Result<Vec<String>, String>;
     /// How many views `selector` matches.
     fn count(&self, selector: &str) -> Result<usize, String>;
+    /// The text content of each view `selector` matches
+    /// ([`Screen::texts_of`]).
+    fn texts_of(&self, selector: &str) -> Result<Vec<String>, String>;
     /// Whether a view matches `selector`.
     fn matches(&self, selector: &str) -> Result<bool, String>;
     /// Whether the view `selector` names takes input.
@@ -1193,6 +1196,9 @@ impl Scene for Model {
     fn count(&self, selector: &str) -> Result<usize, String> {
         self.lock().screen.count(selector)
     }
+    fn texts_of(&self, selector: &str) -> Result<Vec<String>, String> {
+        self.lock().screen.texts_of(selector)
+    }
     fn matches(&self, selector: &str) -> Result<bool, String> {
         self.lock().screen.matches(selector)
     }
@@ -1433,6 +1439,7 @@ pub fn answer(model: &Model, step: &TestStep) -> Option<Result<serde_json::Value
     Some(match step {
         TestStep::Texts => model.texts().map(Value::from),
         TestStep::Count { selector } => model.count(selector).map(Value::from),
+        TestStep::TextsOf { selector } => model.texts_of(selector).map(Value::from),
         TestStep::Shows { selector } => model.matches(selector).map(Value::from),
         TestStep::Enabled { selector } => model.enabled(selector).map(Value::from),
         TestStep::SpanStyle { selector } => {
@@ -1621,6 +1628,11 @@ impl Scene for RemoteScene {
     }
     fn count(&self, selector: &str) -> Result<usize, String> {
         self.get(TestStep::Count {
+            selector: selector.into(),
+        })
+    }
+    fn texts_of(&self, selector: &str) -> Result<Vec<String>, String> {
+        self.get(TestStep::TextsOf {
             selector: selector.into(),
         })
     }
@@ -2579,6 +2591,7 @@ impl Agent {
                 done(self.check())
             }
             TestStep::Texts => Ok(Value::from(self.scene.texts()?)),
+            TestStep::TextsOf { selector } => Ok(Value::from(self.scene.texts_of(&selector)?)),
             TestStep::Count { selector } => {
                 let count = self.scene.count(&selector)?;
                 let count = if count == 0 && self.system_control(&selector).is_some() {
@@ -5252,6 +5265,108 @@ mod tests {
     }
 
     #[test]
+    fn local_and_remote_scenes_read_the_texts_of_each_match() {
+        use nsh_core::{MountItem, ViewKind, ViewProps};
+        let model = Arc::new(Model::default());
+        let frame = |id, y| MountItem::Frame {
+            id,
+            frame: Bounds::new(point(px(0.0), px(y)), size(px(200.0), px(20.0))),
+        };
+        let row = |id| MountItem::ViewProps {
+            id,
+            props: Box::new(ViewProps {
+                test_id: Some("row".into()),
+                ..ViewProps::default()
+            }),
+        };
+        let text = |id, text: &str| MountItem::Text {
+            id,
+            text: Arc::new(nsh_core::AttributedText {
+                text: text.into(),
+                ..Default::default()
+            }),
+            layout: nsh_core::TextLayout(Arc::new(())),
+            content: Bounds::default(),
+        };
+        let hidden = nsh_core::ViewStyle {
+            hidden: true,
+            ..Default::default()
+        };
+        let insert = |parent, child| MountItem::Insert {
+            parent,
+            child,
+            before: None,
+        };
+        // Row 2 holds "One " and, hidden, " two"; row 6 holds nothing.
+        model.apply(&MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: 2,
+                    kind: ViewKind::View,
+                },
+                MountItem::Create {
+                    id: 3,
+                    kind: ViewKind::Text,
+                },
+                MountItem::Create {
+                    id: 4,
+                    kind: ViewKind::View,
+                },
+                MountItem::Create {
+                    id: 5,
+                    kind: ViewKind::Text,
+                },
+                MountItem::Create {
+                    id: 6,
+                    kind: ViewKind::View,
+                },
+                frame(2, 0.0),
+                frame(3, 0.0),
+                frame(4, 0.0),
+                frame(5, 0.0),
+                frame(6, 40.0),
+                row(2),
+                row(6),
+                text(3, "One "),
+                text(5, " two"),
+                MountItem::ViewStyle {
+                    id: 4,
+                    style: Box::new(hidden),
+                },
+                insert(1, 2),
+                insert(2, 3),
+                insert(2, 4),
+                insert(4, 5),
+                insert(1, 6),
+            ],
+        });
+        let remote_model = model.clone();
+        let remote = Arc::new(RemoteScene::new(move |step| {
+            answer(&remote_model, &step).unwrap()
+        }));
+        for scene in [model as Arc<dyn Scene>, remote] {
+            let agent = Agent::new(
+                scene,
+                Box::new(Field {
+                    did: Arc::default(),
+                    focused: Mutex::new(false),
+                }),
+            );
+            for (selector, texts) in [
+                ("id:row", serde_json::json!(["One  two", ""])),
+                ("id:none", serde_json::json!([])),
+            ] {
+                assert_eq!(
+                    agent.take(TestStep::TextsOf {
+                        selector: selector.into()
+                    }),
+                    StepOutcome::Done { value: texts }
+                );
+            }
+        }
+    }
+
+    #[test]
     fn local_and_remote_values_read_composite_input_text() {
         use nsh_core::{AccessibilityValue, MountItem, ViewKind, ViewProps};
         let model = Arc::new(Model::default());
@@ -5483,6 +5598,9 @@ mod tests {
         }
         fn count(&self, selector: &str) -> Result<usize, String> {
             self.inner.count(selector)
+        }
+        fn texts_of(&self, selector: &str) -> Result<Vec<String>, String> {
+            self.inner.texts_of(selector)
         }
         fn matches(&self, selector: &str) -> Result<bool, String> {
             self.inner.matches(selector)

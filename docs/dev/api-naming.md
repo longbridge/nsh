@@ -1175,6 +1175,15 @@ view's top left corner, as `PressOptions.position`, where WebDriver's element or
 in its tick (no `duration`): a test that wants a path gives one move per tick. Rust's `Headless::touch` takes
 `nsh_testing::TouchPointer` / `TouchAction`. A test-driver extension without a corresponding GPUI control API.
 
+## Test text content
+
+`app.textsOf(selector)` is Playwright's `locator.allTextContents()`, named in `nsh/test`'s vocabulary: `texts()`
+already reads the texts on screen, and `textsOf` reads them of what a selector matches, one string per match as
+`count` counts them, rather than a locator object NSH's tests do not have. Each string is DOM's `textContent`, as in
+Playwright: hidden text included, untrimmed, labels aside, an input's value aside (that is `value`'s). Rust's
+`Screen::texts_of` and `TestStep::TextsOf` carry the same name. A test-driver extension without a corresponding GPUI
+control API.
+
 ## Test press position
 
 `app.press` takes `PressOptions.position`, a point in points from the view's top left corner (its middle when
