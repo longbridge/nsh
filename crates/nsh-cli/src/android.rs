@@ -330,8 +330,12 @@ pub(crate) struct Apk<'a> {
     pub(crate) screen_orientation: Option<&'a str>,
     /// `com.longbridge.nsh.DevActivity` or `com.longbridge.nsh.AppActivity`.
     pub(crate) activity: &'a str,
-    /// Development builds: debuggable, uncompressed native libraries.
+    /// Development builds: uncompressed native libraries.
     pub(crate) dev: bool,
+    /// The manifest's `android:debuggable`: development builds, and test
+    /// APKs packaged with `--debuggable`, whose data `adb shell run-as`
+    /// reaches. Never an App Bundle for Google Play.
+    pub(crate) debuggable: bool,
     /// Plain HTTP is allowed to any host (`android:usesCleartextTraffic`):
     /// apps whose `nsh.json` sets `android.usesCleartextTraffic`. When false
     /// on the development host (`DevActivity`), plain HTTP is limited to
@@ -806,7 +810,7 @@ pub(crate) fn build(sdk: &Sdk, apk: &Apk<'_>, format: Format, out: &Path) -> any
         .args(["--target-sdk-version", &apk.target_sdk.to_string()])
         .args(["--version-code", &apk.version_code.to_string()])
         .args(["--version-name", apk.version_name]);
-    if apk.dev {
+    if apk.debuggable {
         link.arg("--debug-mode");
     }
     if format == Format::Aab {
@@ -2551,6 +2555,7 @@ mod tests {
             screen_orientation: None,
             activity: "com.longbridge.nsh.AppActivity",
             dev: false,
+            debuggable: false,
             cleartext: false,
             backup: true,
             extract_native_libs: None,

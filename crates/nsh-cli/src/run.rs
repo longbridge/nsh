@@ -864,6 +864,7 @@ fn package_for_run(
         asset_url: None,
         shared_runtime: false,
         development: true,
+        debuggable: false,
     })
 }
 
@@ -1415,6 +1416,7 @@ pub(crate) fn install_android_host(
                 screen_orientation,
                 activity: "com.longbridge.nsh.DevActivity",
                 dev: true,
+                debuggable: true,
                 cleartext,
                 backup: true,
                 extract_native_libs,

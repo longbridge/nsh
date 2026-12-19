@@ -279,6 +279,7 @@ nsh package [ENTRY] --target ios|ios-simulator|android|macos|linux|windows|web|t
 | `--key-alias <ALIAS>` | Android：keystore 中的密钥别名。 |
 | `--keystore-password <PASSWORD>` | Android：keystore 密码，也可从 `NSH_KEYSTORE_PASSWORD` 读取。 |
 | `--format <FORMAT>` | Android：`apk`（默认）或 `aab`，即用于 Google Play 的 Android App Bundle，使用 `jarsigner` 签名。Linux：`appimage`、`flatpak`、`deb` 或 `rpm`，在目录和压缩包之外另行生成（见 [Linux](./linux.md)）。macOS：`pkg`，在 `.app` 之外另行生成 Mac App Store 安装包，需要 `--sign`、`--profile` 和 `--installer-sign`（见[打包](./packaging.md#the-mac-app-store)）。不能与 `--run` 同时使用。 |
+| `--debuggable` | Android：用于测试的可调试 APK：`adb shell run-as <id>` 可以访问它的数据，它也接受 intent 中的 `nsh.env.*` extra。不用于商店发布，不能与 `--format aab` 同时使用（见[打包](./packaging.md#可调试的测试包)）。 |
 | `--abi <ABI>` | Android：APK 包含的 ABI（`arm64-v8a`、`armeabi-v7a`、`x86_64`），可重复或用逗号分隔。默认：`arm64-v8a` 和 `armeabi-v7a`，加上 `--run` 时还有设备的 ABI。 |
 | `--arch <ARCH>` | macOS：应用运行的处理器，`arm64`（Apple 芯片）、`x86_64`（Intel）或 `universal`（两者合在一个可执行文件里）。默认：本机的。为另一种处理器编 runner 需要它的 Rust target（`rustup target add x86_64-apple-darwin`）。 |
 | `--run` | 打包完成后安装并启动应用：在模拟器中（`ios-simulator`）或在已连接的 Android 设备上；`macos`、`linux` 和 `windows` 则直接启动它；`tui` 在当前终端中运行它；`web` 在本机提供站点服务，并打印其地址。 |

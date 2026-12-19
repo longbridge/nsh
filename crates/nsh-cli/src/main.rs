@@ -951,6 +951,13 @@ struct PackageArgs {
     /// `--installer-sign`.
     #[arg(long, value_enum, default_value_t)]
     format: crate::android::Format,
+    /// Android: make the APK debuggable, for test builds. It still runs its
+    /// packaged app and is signed as usual, and `adb shell run-as <id>`
+    /// can read and write its data. It also takes the `nsh.env.*`
+    /// environment extras an intent passes it. Not for store releases;
+    /// an App Bundle (`--format aab`) cannot be debuggable.
+    #[arg(long)]
+    debuggable: bool,
     /// macOS: the processors the app runs on, `arm64` (Apple silicon),
     /// `x86_64` (Intel) or `universal` (both, in one executable). Default:
     /// this Mac's.
@@ -1731,6 +1738,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                 keystore_password,
                 abi,
                 format,
+                debuggable,
                 arch,
                 run,
                 device,
@@ -1767,6 +1775,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                 asset_url: asset_url.as_deref(),
                 shared_runtime,
                 development: false,
+                debuggable,
             })
         }
         Command::Run {

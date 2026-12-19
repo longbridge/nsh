@@ -122,6 +122,7 @@ nsh package --target android --app-version 1.4.0 --build 42
 | `--keystore-password <password>` | Android：keystore 密码；也可从 `NSH_KEYSTORE_PASSWORD` 读取。 |
 | `--abi <abi>` | Android：APK 包含的 ABI，可重复或用逗号分隔（默认：`arm64-v8a` 和 `armeabi-v7a`）。 |
 | `--format <apk \| aab>` | Android：写出 APK（默认，直接安装）或用于 Google Play 的 Android App Bundle（见下文“Google Play：App Bundle”）。 |
+| `--debuggable` | Android：用于测试的可调试 APK，`adb shell run-as` 可以访问它的数据（见下文[可调试的测试包](#可调试的测试包)）。不能与 `--format aab` 同时使用。 |
 | `--arch <arm64 \| x86_64 \| universal>` | macOS：应用运行的处理器：Apple 芯片、Intel，或两者合在一个通用可执行文件里（见下文 [macOS](#macos)）。默认：本机的。 |
 | `--run` | 构建完成后安装并启动：在 iOS 模拟器中，或在 `adb` 能看到的 Android 设备或模拟器上；macOS、Linux 和 Windows 应用在本机启动；Web 站点在本机提供服务并在浏览器中打开。不适用于 `--target ios`。 |
 | `--asset-url <URL>` | Web：站点文件所在的 http(s) 地址（CDN），页面按它引用这些文件；`index.html` 和 `manifest.webmanifest` 仍在页面自己的地址下（和不带它时一样按相对路径引用），CDN 要返回 `Access-Control-Allow-Origin`。默认：放在页面旁边，用相对路径引用。`--run` 从本机直接提供站点，所以不带它。 |
@@ -249,6 +250,20 @@ NSH_KEYSTORE_PASSWORD=… nsh package --target android \
 ```
 
 建议使用环境变量而不是 `--keystore-password`，以免密码留在 shell 历史记录中。
+
+### 可调试的测试包
+
+`--debuggable` 给 APK 加上 `android:debuggable`，适合交给测试人员的包。其余和普通包一样：运行它自带的应用，构建时不需要设备或开发服务器，
+签名方式同上。Android 随后允许 `adb shell run-as` 读写应用的私有文件，例如在测试前预置数据：
+
+```sh
+nsh package --target android --debuggable
+adb install -r .nsh/out/Notes.apk
+adb shell run-as com.example.notes ls files
+```
+
+可调试的应用也会接受启动它的 intent 中的 `nsh.env.*` 环境变量 extra，与 `nsh run` 传入的方式相同。只用于测试包：Google Play
+不接受可调试的应用，所以 `--format aab` 不接受这个参数。
 
 ### 目标 API 级别
 

@@ -141,6 +141,7 @@ writes them in its platform's own form:
 | `--keystore-password <password>` | Android: the keystore password; also read from `NSH_KEYSTORE_PASSWORD`. |
 | `--abi <abi>` | Android: the ABIs of the APK, repeated or separated by commas (default: `arm64-v8a` and `armeabi-v7a`). |
 | `--format <apk \| aab>` | Android: an APK (default), installed directly, or an Android App Bundle for Google Play ([below](#google-play-app-bundles)). |
+| `--debuggable` | Android: a debuggable APK for testing, whose data `adb shell run-as` reaches ([below](#debuggable-test-builds)). Not with `--format aab`. |
 | `--arch <arm64 \| x86_64 \| universal>` | macOS: the processors the app runs on: Apple silicon, Intel, or both in one universal executable ([below](#macos)). Default: this Mac's. |
 | `--run` | Install and launch afterwards: in the iOS simulator, or on the Android device or emulator `adb` sees; macOS, Linux and Windows apps are launched on this machine; a web site is served on this machine and opened in the browser. Not for `--target ios`. |
 | `--asset-url <URL>` | Web: the http(s) URL the site's files are served from, a CDN, as the page names them; `index.html` and `manifest.webmanifest` stay at the page's address (named relatively, as without the flag), and the CDN answers with `Access-Control-Allow-Origin`. Default: next to the page, named relatively. `--run` serves the site from this machine as it is, so it goes without it. |
@@ -281,6 +282,21 @@ NSH_KEYSTORE_PASSWORD=… nsh package --target android \
 ```
 
 Prefer the environment variable over `--keystore-password` so the password does not end up in your shell history.
+
+### Debuggable test builds
+
+`--debuggable` marks the APK `android:debuggable`, for a build you hand to testers. It is otherwise the same package:
+it runs the app it carries, needs no device or development server to build, and is signed as above. Android then lets
+`adb shell run-as` read and write the app's private files, for example to seed data before a test:
+
+```sh
+nsh package --target android --debuggable
+adb install -r .nsh/out/Notes.apk
+adb shell run-as com.example.notes ls files
+```
+
+A debuggable app also takes the `nsh.env.*` environment extras an intent starts it with, as `nsh run` passes them.
+Keep it to test builds: Google Play refuses debuggable apps, so `--format aab` does not take the flag.
 
 ### Target API level
 
