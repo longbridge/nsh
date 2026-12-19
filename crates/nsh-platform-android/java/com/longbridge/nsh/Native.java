@@ -553,6 +553,13 @@ final class Native {
     static native void zoom(long handle, int id, float scale);
 
     /**
+     * The stack popped page {@code id} itself and flew its heroes back along its own transition, however many showed
+     * at both ends: taking the page out moves none of them again, and one that did not fly leaves with the page.
+     * Before the page's {@code DISMISS}, on the same queue.
+     */
+    static native void heroesReturned(long handle, int id);
+
+    /**
      * Touches for the JS responder system. phase: 0 start, 1 move, 2 end,
      * 3 cancel. Per finger: id, target node, path length (in {@code paths},
      * innermost first), pageX, pageY, locationX, locationY (dp), pressure,

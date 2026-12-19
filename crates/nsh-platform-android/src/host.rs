@@ -3011,6 +3011,23 @@ extern "system" fn Java_com_longbridge_nsh_Native_zoom(
     }
 }
 
+/// The stack popped page `id` itself and moved its heroes back into their
+/// sources (`HeroFlight`): sent before the page's `Dismiss`, on the same
+/// queue, so taking the page out moves none of them again.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_heroesReturned(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    id: jint,
+) {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    if let Some(control) = host.control() {
+        control.heroes_returned(id as NodeId);
+    }
+}
+
 /// Whether view `id` follows drags (it has `pan` values).
 #[unsafe(no_mangle)]
 extern "system" fn Java_com_longbridge_nsh_Native_hasPan(

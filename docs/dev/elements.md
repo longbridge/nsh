@@ -25,9 +25,10 @@ Every tag is a component in scope (`native-pipeline.md`): the primitives `View`,
 | `<Video>` | AVPlayerLayer / AVPlayerViewController (AVFoundation loaded on first use) | `src` (a URL), `paused`, `muted`, `volume`, `rate`, `repeat`, the `objectFit` style (`object-*`), `controls`, `onLoad` / `onProgress` / `onEnd` / `onBuffer` / `onError`; ref: `seek(seconds)` |
 
 On Android the same elements map to `Box` (ViewGroup), `TextBox`, `ImageBox`, `ScrollBox` (ScrollView), `InputBox` (EditText),
-`StackBox` (pages with a Toolbar, predictive back), `ModalHost` (a Dialog), `WebBox` (android.webkit.WebView) and `VideoBox`
-(MediaPlayer on a TextureView, MediaController); both are `WidgetBox`es. Every host element and `nsh/base` component is typed in
-`.nsh/types/nsh/types.d.ts` and the declarations of the runtime's modules and `nsh/base` (made from the Rust tables: `tooling.md`).
+`StackBox` (pages with a Toolbar, predictive back, a flight layer for a `shared` page's heroes), `ModalHost` (a Dialog),
+`WebBox` (android.webkit.WebView) and `VideoBox` (MediaPlayer on a TextureView, MediaController); both are `WidgetBox`es.
+Every host element and `nsh/base` component is typed in `.nsh/types/nsh/types.d.ts` and the declarations of the runtime's
+modules and `nsh/base` (made from the Rust tables: `tooling.md`).
 
 **Host props are one definition.** A host prop is a variant of `nsh_core::Prop` (or of the enum it nests: `ScrollProp`,
 `NativeProp`, `AccessibilityProp`, ...) with `#[prop(js = "name", ...)]`: `#[derive(HostProps)]` (`nsh_core::js::host`)
