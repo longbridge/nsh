@@ -47,6 +47,8 @@ mod selectable_view;
 mod shader;
 mod svg;
 mod text;
+#[cfg(feature = "updater")]
+mod updater;
 #[cfg(feature = "shader")]
 mod vulkan_guard;
 mod words;
@@ -202,7 +204,11 @@ pub extern "system" fn JNI_OnLoad(vm: JavaVM, _: *mut c_void) -> jint {
     logger::init();
     match java::init(vm) {
         // Chinese and Japanese words for long presses and double taps.
-        Ok(()) => nsh_core::words::install(words::word_at),
+        Ok(()) => {
+            nsh_core::words::install(words::word_at);
+            #[cfg(feature = "updater")]
+            nsh_core::runtime::set_android_updater(std::sync::Arc::new(updater::AndroidUpdater));
+        }
         Err(err) => log::error!("nsh: JNI setup failed: {err}"),
     }
     jni::sys::JNI_VERSION_1_6
