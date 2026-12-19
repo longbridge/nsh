@@ -679,6 +679,13 @@ impl WebItem {
         self.view.upgrade().or_else(|| surface.view(self.id))
     }
 
+    /// Whether this web view still owns an active page (neither closed,
+    /// closing, nor retired while an exit animation or retained download
+    /// finishes).
+    fn is_active(&self) -> bool {
+        !self.closed.get() && !self.closing.get() && !self.retired.get()
+    }
+
     /// Rebinds a moved web view away from a closing window so closing the old
     /// window before the destination window paints does not destroy the page.
     pub(crate) fn rebind_for_closing(&self, surface: &Surface, target_owner: HWND) -> bool {
@@ -705,7 +712,7 @@ impl WebItem {
             // SAFETY: WebView2 call on the live controller on its UI thread.
             let _ = unsafe { controller.SetIsVisible(false) };
         }
-        if self.closed.get() {
+        if self.closed.get() || self.closing.get() {
             return false;
         }
         if self.focused.get() {
@@ -726,7 +733,7 @@ impl WebItem {
             1
         };
         self.rebind_retry.set((owner, next));
-        if next < 3 && !self.closed.get() {
+        if next < 3 && !self.closed.get() && !self.closing.get() {
             view.changed();
         }
     }
@@ -770,7 +777,7 @@ impl WebItem {
                 self.record_rebind_failure(&view, owner);
                 return false;
             }
-            if self.closed.get() {
+            if self.closed.get() || self.closing.get() {
                 return false;
             }
         }
@@ -796,7 +803,7 @@ impl WebItem {
                 self.record_rebind_failure(&view, owner);
                 return false;
             }
-            if self.closed.get() {
+            if self.closed.get() || self.closing.get() {
                 return false;
             }
         }
@@ -855,12 +862,7 @@ impl WebItem {
     /// Asks for the environment, once the first props say how to make the
     /// controller (`incognito`) and its view is in a window.
     fn start(self: &Rc<Self>, surface: &Surface) {
-        if self.started.get()
-            || self.failed.get()
-            || self.closed.get()
-            || self.closing.get()
-            || !self.bind(surface)
-        {
+        if self.started.get() || self.failed.get() || !self.is_active() || !self.bind(surface) {
             return;
         }
         self.started.set(true);
@@ -902,7 +904,7 @@ impl WebItem {
     }
 
     fn environment_ready(self: &Rc<Self>, env: Option<ICoreWebView2Environment>) {
-        if self.closed.get() || self.closing.get() {
+        if !self.is_active() {
             return;
         }
         let Some(env) = env else {
@@ -928,7 +930,7 @@ impl WebItem {
         let weak = Rc::downgrade(self);
         let handler = CreateCoreWebView2CompositionControllerCompletedHandler::create(Box::new(
             move |result, controller| {
-                let Some(item) = weak.upgrade().filter(|i| !i.closed.get()) else {
+                let Some(item) = weak.upgrade().filter(|i| i.is_active()) else {
                     // The view went away meanwhile.
                     if let Some(c) =
                         controller.and_then(|c| c.cast::<ICoreWebView2Controller>().ok())
@@ -995,7 +997,7 @@ impl WebItem {
         mut current_parent: HWND,
     ) -> Result<(HWND, IDCompositionVisual2), Option<&'static str>> {
         for _ in 0..3 {
-            if self.closed.get() || self.closing.get() {
+            if !self.is_active() {
                 return Err(None);
             }
             let Some((_, desired_hwnd)) = self.host.get() else {
@@ -1021,7 +1023,7 @@ impl WebItem {
                 log::warn!("web view: cannot compose it: {err}");
                 return Err(Some("cannot compose a WebView2 controller"));
             }
-            if self.closed.get() || self.closing.get() {
+            if !self.is_active() {
                 return Err(None);
             }
             if self.host.get().map(|(_, h)| h) == Some(current_parent)
@@ -1104,9 +1106,9 @@ impl WebItem {
                 super::web_scheme::serve(&webview, env, &props.url_schemes);
         }
         self.listen_input(&composition, &controller);
-        // Re-verify `closed`, `host`, and `portal` before publishing: any of
+        // Re-verify active state, `host`, and `portal` before publishing: any of
         // the COM calls above could have pumped teardown or a window move.
-        if self.closed.get() || self.closing.get() {
+        if !self.is_active() {
             self.schemes.borrow_mut().take();
             // SAFETY: closes the controller just made; it is not used.
             let _ = unsafe { controller.Close() };
@@ -1144,7 +1146,7 @@ impl WebItem {
         self.apply_color_scheme();
         self.bounds.set(None);
         self.place();
-        if self.closed.get() || self.closing.get() {
+        if !self.is_active() {
             return;
         }
         let props = self.props.borrow().clone();
@@ -1153,7 +1155,7 @@ impl WebItem {
         }
         let queued = std::mem::take(&mut *self.queued.borrow_mut());
         for command in &queued {
-            if self.closed.get() || self.closing.get() {
+            if !self.is_active() {
                 break;
             }
             self.command(command);
@@ -1166,10 +1168,7 @@ impl WebItem {
         let weak = Rc::downgrade(self);
         let starting = NavigationStartingEventHandler::create(Box::new(move |sender, args| {
             let Some(args) = args else { return Ok(()) };
-            let Some(item) = weak
-                .upgrade()
-                .filter(|item| !item.closed.get() && !item.closing.get() && !item.retired.get())
-            else {
+            let Some(item) = weak.upgrade().filter(|item| item.is_active()) else {
                 // SAFETY: the retained controller has no active page owner.
                 return unsafe { args.SetCancel(true) };
             };
@@ -1202,7 +1201,9 @@ impl WebItem {
         }));
         let weak = Rc::downgrade(self);
         let completed = NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
-            let (Some(item), Some(sender), Some(args)) = (weak.upgrade(), sender, args) else {
+            let (Some(item), Some(sender), Some(args)) =
+                (weak.upgrade().filter(|item| item.is_active()), sender, args)
+            else {
                 return Ok(());
             };
             let mut success = BOOL(0);
@@ -1213,19 +1214,16 @@ impl WebItem {
                 let _ = args.WebErrorStatus(&mut status);
             }
             if success.as_bool() {
-                let state = navigation(&sender, false);
-                item.emitter.emit(EventKind::Load, || state.payload());
-                item.emitter
-                    .emit(EventKind::NavigationStateChange, || state.payload());
-            } else if let Some(message) = web_error(status.0) {
-                item.emitter
-                    .emit(EventKind::Error, || error(message.to_owned()));
+                item.on_navigation_completed(Ok(navigation(&sender, false)));
+            } else {
+                item.on_navigation_completed(Err(status.0));
             }
             Ok(())
         }));
         let weak = Rc::downgrade(self);
         let message = WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
-            let (Some(item), Some(args)) = (weak.upgrade(), args) else {
+            let (Some(item), Some(args)) = (weak.upgrade().filter(|item| item.is_active()), args)
+            else {
                 return Ok(());
             };
             let mut text = PWSTR::null();
@@ -1242,18 +1240,13 @@ impl WebItem {
                     }
                 }
             };
-            item.emitter.emit(EventKind::Message, || {
-                EventPayload::Map(vec![("data", PayloadValue::Str(data))])
-            });
+            item.on_web_message(data);
             Ok(())
         }));
         let weak = Rc::downgrade(self);
         let permission = PermissionRequestedEventHandler::create(Box::new(move |_, args| {
             let Some(args) = args else { return Ok(()) };
-            let Some(item) = weak
-                .upgrade()
-                .filter(|item| !item.closed.get() && !item.closing.get() && !item.retired.get())
-            else {
+            let Some(item) = weak.upgrade().filter(|item| item.is_active()) else {
                 // SAFETY: a retained controller may only finish existing downloads.
                 return unsafe { args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY) };
             };
@@ -1278,7 +1271,7 @@ impl WebItem {
         let weak = Rc::downgrade(self);
         let failed = ProcessFailedEventHandler::create(Box::new(move |_, _| {
             if let Some(item) = weak.upgrade() {
-                item.evaluations.process_terminated();
+                item.on_process_failed();
             }
             Ok(())
         }));
@@ -1292,10 +1285,7 @@ impl WebItem {
             // nor the downloads the app holds).
             // SAFETY: a WebView2 call on the live event.
             unsafe { args.SetHandled(true)? };
-            let Some(item) = weak
-                .upgrade()
-                .filter(|item| !item.closed.get() && !item.closing.get() && !item.retired.get())
-            else {
+            let Some(item) = weak.upgrade().filter(|item| item.is_active()) else {
                 return Ok(());
             };
             let mut uri = PWSTR::null();
@@ -1316,6 +1306,45 @@ impl WebItem {
             let _ = webview.add_WebMessageReceived(&message, &mut token);
             let _ = webview.add_ProcessFailed(&failed, &mut token);
         }
+    }
+
+    /// Emits navigation completion or error events for an active page.
+    fn on_navigation_completed(&self, result: Result<Navigation, i32>) {
+        if !self.is_active() {
+            return;
+        }
+        match result {
+            Ok(state) => {
+                self.emitter.emit(EventKind::Load, || state.payload());
+                self.emitter
+                    .emit(EventKind::NavigationStateChange, || state.payload());
+            }
+            Err(status) => {
+                if let Some(message) = web_error(status) {
+                    self.emitter
+                        .emit(EventKind::Error, || error(message.to_owned()));
+                }
+            }
+        }
+    }
+
+    /// Emits a `window.nsh.postMessage` event for an active page.
+    fn on_web_message(&self, data: String) {
+        if !self.is_active() {
+            return;
+        }
+        self.emitter.emit(EventKind::Message, || {
+            EventPayload::Map(vec![("data", PayloadValue::Str(data))])
+        });
+    }
+
+    /// Aborts in-flight evaluations when the web content process fails for an
+    /// active page.
+    fn on_process_failed(&self) {
+        if !self.is_active() {
+            return;
+        }
+        self.evaluations.process_terminated();
     }
 
     /// A navigation to `url`, which the app's `webview` capability does not
@@ -1422,7 +1451,7 @@ impl WebItem {
     /// was told to, reporting its offer; otherwise leaves WebView2's own
     /// download UI alone.
     fn download_started(self: &Rc<Self>, args: ICoreWebView2DownloadStartingEventArgs) {
-        if self.closed.get() || self.retired.get() || self.closing.get() {
+        if !self.is_active() {
             // The view is going: nothing may be written, and the core has
             // no session for it anymore.
             // SAFETY: WebView2 calls on the live event.
@@ -1799,54 +1828,40 @@ impl WebItem {
         let mut token = 0i64;
         let weak = Rc::downgrade(self);
         let cursor = CursorChangedEventHandler::create(Box::new(move |sender, _| {
-            let (Some(item), Some(sender)) = (weak.upgrade(), sender) else {
+            let (Some(item), Some(sender)) =
+                (weak.upgrade().filter(|item| item.is_active()), sender)
+            else {
                 return Ok(());
             };
             let mut handle = HCURSOR::default();
             // SAFETY: a WebView2 getter on the event's live sender.
             if unsafe { sender.Cursor(&mut handle) }.is_ok() {
-                item.cursor.set(handle.0 as isize);
-                if item.hovered.get() && !handle.is_invalid() {
-                    // The window asks for the cursor only when the mouse
-                    // moves: show the page's now.
-                    // SAFETY: a cursor handle WebView2 just gave.
-                    unsafe { SetCursor(Some(handle)) };
-                }
+                item.on_cursor_changed(handle);
             }
             Ok(())
         }));
         let weak = Rc::downgrade(self);
         let got = FocusChangedEventHandler::create(Box::new(move |_, _| {
             if let Some(item) = weak.upgrade() {
-                item.focused.set(true);
-                // The page has the keyboard: nsh's fields give it up, as a
-                // text field resigns when a web view becomes first
-                // responder.
-                if let Some(surface) = item.surface.upgrade() {
-                    crate::text_input::blur_all(&surface);
-                    // A custom view of the page's window gives it its keys
-                    // too.
-                    if let Some((window, _)) = item.host.get() {
-                        crate::keyboard::blur_window(&surface, window);
-                    }
-                }
+                item.on_got_focus();
             }
             Ok(())
         }));
         let weak = Rc::downgrade(self);
         let lost = FocusChangedEventHandler::create(Box::new(move |_, _| {
             if let Some(item) = weak.upgrade() {
-                item.focused.set(false);
+                item.on_lost_focus();
             }
             Ok(())
         }));
         let weak = Rc::downgrade(self);
         let tab_out = MoveFocusRequestedEventHandler::create(Box::new(move |_, args| {
-            if let (Some(item), Some(args)) = (weak.upgrade(), args) {
-                item.focus_window();
-                // SAFETY: a WebView2 call on the event's live object.
-                let _ = unsafe { args.SetHandled(true) };
+            let Some(args) = args else { return Ok(()) };
+            if let Some(item) = weak.upgrade() {
+                item.on_move_focus_requested();
             }
+            // SAFETY: a WebView2 call on the event's live object.
+            let _ = unsafe { args.SetHandled(true) };
             Ok(())
         }));
         // SAFETY: WebView2 calls on the live controllers; the handlers hold
@@ -1857,6 +1872,55 @@ impl WebItem {
             let _ = controller.add_LostFocus(&lost, &mut token);
             let _ = controller.add_MoveFocusRequested(&tab_out, &mut token);
         }
+    }
+
+    /// Updates the page's cursor for an active web view.
+    fn on_cursor_changed(&self, handle: HCURSOR) {
+        if !self.is_active() {
+            return;
+        }
+        self.cursor.set(handle.0 as isize);
+        if self.hovered.get() && !handle.is_invalid() {
+            // The window asks for the cursor only when the mouse
+            // moves: show the page's now.
+            // SAFETY: a cursor handle WebView2 just gave.
+            unsafe { SetCursor(Some(handle)) };
+        }
+    }
+
+    /// Handles WebView2 taking keyboard focus for an active page.
+    fn on_got_focus(&self) {
+        if !self.is_active() {
+            return;
+        }
+        self.focused.set(true);
+        // The page has the keyboard: nsh's fields give it up, as a
+        // text field resigns when a web view becomes first
+        // responder.
+        if let Some(surface) = self.surface.upgrade() {
+            crate::text_input::blur_all(&surface);
+            // A custom view of the page's window gives it its keys
+            // too.
+            if let Some((window, _)) = self.host.get() {
+                crate::keyboard::blur_window(&surface, window);
+            }
+        }
+    }
+
+    /// Handles WebView2 losing keyboard focus for an active page.
+    fn on_lost_focus(&self) {
+        if !self.is_active() {
+            return;
+        }
+        self.focused.set(false);
+    }
+
+    /// Returns keyboard focus to the host window when Tab leaves an active page.
+    fn on_move_focus_requested(&self) {
+        if !self.is_active() {
+            return;
+        }
+        self.focus_window();
     }
 
     /// Gives the keyboard back to the window it is in.
@@ -2121,7 +2185,11 @@ impl WebItem {
         let surface = self.surface.clone();
         let handler = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
             let Some(args) = args else { return Ok(()) };
-            let Some(web) = surface.upgrade().and_then(|s| super::web_item(&s, item.id)) else {
+            let Some(web) = surface
+                .upgrade()
+                .and_then(|s| super::web_item(&s, item.id))
+                .filter(|web| web.is_active())
+            else {
                 return Ok(());
             };
             let Some((base, html)) = web.html.borrow().clone() else {
@@ -2386,9 +2454,10 @@ impl WebItem {
     /// answers a download, and a watch still running keeps its own terminal
     /// report alive through the engine control after this page is gone.
     pub(crate) fn shutdown(&self) {
-        if self.closed.get() {
+        if self.closed.get() || self.closing.replace(true) {
             return;
         }
+        self.rebind_retry.set((HWND::default(), 0));
         let pending = std::mem::take(&mut *self.downloads.borrow_mut());
         for held in pending.values() {
             if let Err(error) = held.cancel() {
@@ -2480,6 +2549,9 @@ impl WebItem {
         if self.focused.get() {
             self.focus_window();
         }
+        self.focused.set(false);
+        self.hovered.set(false);
+        self.cursor.set(0);
         // Its requests under way are cancelled with the page.
         self.html.borrow_mut().take();
         self.inline_html.borrow_mut().take();
@@ -2805,7 +2877,7 @@ impl Hosted for WebItem {
     fn composed(&self) -> bool {
         // Before it is bound too: the first frame that reaches it binds it
         // ([`Hosted::compose_at`]).
-        !self.failed.get() && !self.closed.get()
+        !self.failed.get() && !self.closed.get() && !self.closing.get()
     }
 
     fn visual(&self) -> Option<IDCompositionVisual2> {
@@ -2996,6 +3068,9 @@ impl Hosted for WebItem {
 impl WebItem {
     /// Gives the page the keyboard focus (a click on it).
     fn take_focus(&self) {
+        if !self.is_active() {
+            return;
+        }
         let controller = self.controller.borrow().clone();
         if let Some(controller) = controller {
             // SAFETY: a WebView2 call on the live controller.
@@ -4253,6 +4328,248 @@ mod tests {
             "data:text/html;charset=utf-8,%3Cp%3E%E4%BD%A0%E5%A5%BD%3C%2Fp%3E",
             "<p>你好</p>"
         ));
+    }
+
+    #[test]
+    fn shutdown_marks_closing_clears_rebind_retry_and_blocks_reentrancy() {
+        use nsh_core::{MountItem, ViewKind};
+
+        let surface = Surface::new(Default::default());
+        surface.mounter.borrow_mut().apply(
+            &surface,
+            &MountItem::Create {
+                id: 10,
+                kind: ViewKind::WebView,
+            },
+        );
+        let item = crate::native::web_item(&surface, 10).expect("web item");
+        assert!(item.is_active());
+        assert!(item.composed());
+
+        // While teardown is already in progress (`closing == true`), a
+        // re-entrant `shutdown()` must return early instead of racing
+        // `finish_close()` mid-teardown.
+        let retry_hwnd = HWND(0x1000 as *mut _);
+        item.rebind_retry.set((retry_hwnd, 2));
+        item.closing.set(true);
+        assert!(!item.is_active());
+        assert!(!item.composed());
+        item.shutdown();
+        assert!(!item.closed.get());
+        assert_eq!(item.rebind_retry.get(), (retry_hwnd, 2));
+
+        // Normal `shutdown()` marks `closing`, clears `rebind_retry`, and
+        // completes `finish_close()`.
+        item.closing.set(false);
+        item.hovered.set(true);
+        item.cursor.set(42);
+        item.focused.set(true);
+        item.shutdown();
+        assert!(item.closing.get());
+        assert!(item.closed.get());
+        assert!(!item.is_active());
+        assert!(!item.composed());
+        assert_eq!(item.rebind_retry.get(), (HWND::default(), 0));
+        assert!(!item.hovered.get());
+        assert_eq!(item.cursor.get(), 0);
+        assert!(!item.focused.get());
+
+        // Subsequent teardown calls stay no-ops.
+        item.shutdown();
+        item.close();
+    }
+
+    #[test]
+    fn page_and_input_handlers_ignore_closed_closing_and_retired_controllers() {
+        use nsh_core::{MountItem, ViewKind};
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let setup = |label: &str| {
+            let app = crate::app::AppView::new(None, Default::default()).expect(label);
+            let surface = app.surface().clone();
+            surface.record_events();
+            surface.root.state_mut().frame = crate::geom::rect(0.0, 0.0, 200.0, 100.0);
+            for item in [
+                MountItem::Create {
+                    id: 2,
+                    kind: ViewKind::WebView,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                MountItem::Create {
+                    id: 3,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 3,
+                    before: None,
+                },
+            ] {
+                surface.mounter.borrow_mut().apply(&surface, &item);
+            }
+            let web_view = surface.view(2).expect("web view");
+            {
+                let mut state = web_view.state_mut();
+                for kind in [
+                    EventKind::Load,
+                    EventKind::NavigationStateChange,
+                    EventKind::Error,
+                    EventKind::Message,
+                ] {
+                    state.events.set(kind, true);
+                }
+            }
+            let custom = surface.view(3).expect("custom view");
+            {
+                let mut state = custom.state_mut();
+                state.frame = crate::geom::rect(0.0, 0.0, 40.0, 20.0);
+                state.events.set(EventKind::Press, true);
+            }
+            let web = crate::native::web_item(&surface, 2).expect("web item");
+            web.host.set(Some((ROOT_ID, app.hwnd())));
+            (app, surface, custom, web)
+        };
+
+        // Baseline: an active controller delivers page, input, cursor, and
+        // focus callbacks.
+        {
+            let (app, surface, custom, web) = setup("active");
+            assert!(web.is_active());
+            assert!(crate::keyboard::focus_control(&surface, &custom));
+            assert_eq!(
+                crate::keyboard::focused_in(&surface, ROOT_ID).map(|v| v.id()),
+                Some(3)
+            );
+            let _ = surface.take_events();
+
+            web.on_navigation_completed(Ok(Navigation {
+                url: "https://example.test/".into(),
+                title: "Example".into(),
+                loading: false,
+                can_go_back: false,
+                can_go_forward: false,
+            }));
+            web.on_navigation_completed(Err(13));
+            web.on_web_message("hello".into());
+            let kinds: Vec<_> = surface
+                .take_events()
+                .into_iter()
+                .map(|(_, kind, _)| kind)
+                .collect();
+            assert_eq!(
+                kinds,
+                [
+                    EventKind::Load,
+                    EventKind::NavigationStateChange,
+                    EventKind::Error,
+                    EventKind::Message,
+                ]
+            );
+
+            web.on_cursor_changed(HCURSOR(0x1234 as *mut _));
+            assert_eq!(web.cursor.get(), 0x1234);
+
+            web.on_got_focus();
+            assert!(web.focused.get());
+            assert!(crate::keyboard::focused_in(&surface, ROOT_ID).is_none());
+
+            web.on_lost_focus();
+            assert!(!web.focused.get());
+
+            web.focused.set(true);
+            web.on_move_focus_requested();
+            assert!(!web.focused.get());
+
+            web.on_process_failed();
+            assert!(web.evaluations.is_process_gone());
+
+            // SAFETY: destroys this test's own hidden host window.
+            let _ = unsafe { DestroyWindow(app.hwnd()) };
+        }
+
+        // Inactive states (closed, closing, retired): callbacks from a
+        // retained or tearing-down controller must emit nothing, never touch
+        // cursor or Win32 focus, and never blur active NSH controls.
+        for (label, deactivate) in [
+            ("closed", (|w: &WebItem| w.closed.set(true)) as fn(&WebItem)),
+            (
+                "closing",
+                (|w: &WebItem| w.closing.set(true)) as fn(&WebItem),
+            ),
+            (
+                "retired",
+                (|w: &WebItem| w.retired.set(true)) as fn(&WebItem),
+            ),
+        ] {
+            let (app, surface, custom, web) = setup(label);
+            assert!(crate::keyboard::focus_control(&surface, &custom));
+            let _ = surface.take_events();
+
+            // Pre-seed hover and cursor so any unguarded callback would mutate
+            // `cursor` or invoke `SetCursor`.
+            web.hovered.set(true);
+            web.cursor.set(0x1111);
+            deactivate(&web);
+            assert!(!web.is_active(), "{label}: expected inactive");
+
+            web.on_navigation_completed(Ok(Navigation {
+                url: "https://example.test/".into(),
+                title: "Example".into(),
+                loading: false,
+                can_go_back: false,
+                can_go_forward: false,
+            }));
+            web.on_navigation_completed(Err(13));
+            web.on_web_message("stale".into());
+            assert!(
+                surface.take_events().is_empty(),
+                "{label}: inactive controller must emit no page events"
+            );
+
+            web.on_cursor_changed(HCURSOR(0x2222 as *mut _));
+            assert_eq!(
+                web.cursor.get(),
+                0x1111,
+                "{label}: inactive controller must not update cursor"
+            );
+
+            web.on_got_focus();
+            assert!(
+                !web.focused.get(),
+                "{label}: inactive controller must not mark focused"
+            );
+            assert_eq!(
+                crate::keyboard::focused_in(&surface, ROOT_ID).map(|v| v.id()),
+                Some(3),
+                "{label}: inactive controller must not blur active NSH focus"
+            );
+
+            web.focused.set(true);
+            web.on_lost_focus();
+            assert!(
+                web.focused.get(),
+                "{label}: inactive controller must ignore LostFocus"
+            );
+
+            web.on_move_focus_requested();
+            assert!(
+                web.focused.get(),
+                "{label}: inactive controller must not call focus_window"
+            );
+
+            web.on_process_failed();
+            assert!(
+                !web.evaluations.is_process_gone(),
+                "{label}: inactive controller must ignore ProcessFailed"
+            );
+
+            // SAFETY: destroys this test's own hidden host window.
+            let _ = unsafe { DestroyWindow(app.hwnd()) };
+        }
     }
 }
 

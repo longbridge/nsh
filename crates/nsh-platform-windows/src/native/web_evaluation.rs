@@ -118,6 +118,11 @@ impl Evaluations {
         self.cancel_all(codes::WEBVIEW_ABORTED, "the web content process ended");
     }
 
+    #[cfg(test)]
+    pub(super) fn is_process_gone(&self) -> bool {
+        self.process_gone.get()
+    }
+
     /// The web view goes away: its evaluations are aborted.
     pub(super) fn dispose(&self) {
         self.cancel_all(codes::WEBVIEW_ABORTED, "the web view went away");
