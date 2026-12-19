@@ -80,6 +80,11 @@ function App() {
       const nodes = schema.parseMarkdown(md).content?.[0].content;
       return `${nodes?.[0].marks?.[0].attrs?.href === "a\tb"} ${nodes?.[1].attrs?.src === "c\td.png"}`;
     });
+    step("Destination controls", () => {
+      const md = schema.serialize(schema.parseMarkdown("[doc](<a\u000bb>)![map](c&#13;&#10;d.png)"));
+      const nodes = schema.parseMarkdown(md).content?.[0].content;
+      return `${nodes?.[0].marks?.[0].attrs?.href === "a\u000bb"} ${nodes?.[1].attrs?.src === "c\r\nd.png"}`;
+    });
     step("Literal entities", () => {
       const md = schema.serialize(schema.parseMarkdown('[doc](/&amp;copy;)![map](/&amp;#35;.png "&amp;amp;")'));
       const nodes = schema.parseMarkdown(md).content?.[0].content;

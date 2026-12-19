@@ -5,7 +5,8 @@
 //! A reference link or image uses the first matching definition in the
 //! document and is written with an inline destination and title.
 //! Both escape literal character references so they survive a second read.
-//! The writer encloses destinations with spaces or tabs in angle brackets.
+//! The writer encodes CR and LF as character references and encloses
+//! destinations with spaces or other ASCII controls in angle brackets.
 //!
 //! Tables (the schema's types with table roles, `tables::table_role`)
 //! read from GFM pipe tables, the first row as header cells, and from
@@ -1211,12 +1212,17 @@ fn starts_character_reference(rest: &str) -> bool {
 
 /// A link or image destination and its optional quoted title.
 fn destination(url: &str, title: &str) -> String {
-    fn push_escaped(out: &mut String, value: &str, delimiters: &[char]) {
+    fn push_escaped(out: &mut String, value: &str, special: &[char]) {
         for (i, c) in value.char_indices() {
             if c == '\\'
-                || delimiters.contains(&c)
+                || special.contains(&c)
                 || (c == '&' && starts_character_reference(&value[i + 1..]))
             {
+                // A destination cannot contain a line ending even inside angle brackets.
+                if matches!(c, '\r' | '\n') {
+                    out.push_str(if c == '\r' { "&#13;" } else { "&#10;" });
+                    continue;
+                }
                 out.push('\\');
             }
             out.push(c);
@@ -1224,11 +1230,16 @@ fn destination(url: &str, title: &str) -> String {
     }
 
     let mut out = String::with_capacity(url.len() + title.len() + 5);
-    let wrap = url.is_empty() || url.contains([' ', '\t', '(', ')', '<', '>']);
+    let wrap = url.is_empty()
+        || url.bytes().any(|b| match b {
+            b'\r' | b'\n' => false,
+            b' ' | b'(' | b')' | b'<' | b'>' => true,
+            _ => b.is_ascii_control(),
+        });
     if wrap {
         out.push('<');
     }
-    push_escaped(&mut out, url, &['<', '>']);
+    push_escaped(&mut out, url, &['<', '>', '\r', '\n']);
     if wrap {
         out.push('>');
     }
@@ -1730,6 +1741,30 @@ mod tests {
     fn reference_image_preserves_decoded_tab() {
         let (_, out) = round_trip("![map][id]\n\n[id]: maps&#9;1.png");
         assert_eq!(out, "![map](<maps\t1.png>)\n");
+    }
+
+    #[test]
+    fn destinations_preserve_ascii_controls() {
+        for c in ('\0'..='\x1f').chain(['\x7f']) {
+            if matches!(c, '\r' | '\n') {
+                continue;
+            }
+            let md = format!("[doc](<a{c}b>)![map](<c{c}d.png>)");
+            let (_, out) = round_trip(&md);
+            assert_eq!(out.trim_end(), md);
+        }
+    }
+
+    #[test]
+    fn destinations_preserve_line_endings() {
+        for md in [
+            "[doc](a&#13;b)",
+            "![map](a&#10;b.png \"Map\")",
+            r"[both](<a b&#13;&#10;c\&#10;>)",
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out.trim_end(), md);
+        }
     }
 
     #[test]
