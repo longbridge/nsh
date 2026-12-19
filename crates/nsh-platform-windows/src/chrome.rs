@@ -3059,7 +3059,7 @@ pub(crate) fn shortcut(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
             .map(|a| (a.id, a.role))
     };
     match found {
-        Some((id, role)) => {
+        Some((id, role)) if !crate::keyboard::alt_graph(event) => {
             let hwnd = crate::app_window::hwnd_showing(surface, &surface.input_root());
             if role == Some(MenuRole::ToggleFullScreen)
                 && !crate::app_window::full_screen_eligible(hwnd)
@@ -3069,7 +3069,7 @@ pub(crate) fn shortcut(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
             choose(surface, hwnd, id, role, None);
             true
         }
-        None => false,
+        _ => false,
     }
 }
 
