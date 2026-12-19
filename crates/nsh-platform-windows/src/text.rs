@@ -25,7 +25,7 @@
 //! (`TextEngine::draws_colors_from_text`).
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::VecDeque,
     ffi::c_void,
     rc::{Rc, Weak},
@@ -617,12 +617,10 @@ impl PresentationFonts {
 
     fn select_symbol(
         &mut self,
-        cluster: &[u16],
+        cp: u32,
+        keycap: bool,
         mut has_text: impl FnMut(u32) -> bool,
     ) -> Option<(HSTRING, bool)> {
-        let (_, base) = decode_next_scalar(cluster, 0)?;
-        let cp = u32::from(base);
-        let keycap = cluster.last() == Some(&COMBINING_KEYCAP);
         let mark = u32::from(COMBINING_KEYCAP);
         if has_text(cp) && (!keycap || has_text(mark)) {
             return None;
@@ -679,6 +677,7 @@ thread_local! {
     static PRESENTATION_FONTS: RefCell<Option<Option<PresentationFonts>>> = const { RefCell::new(None) };
 }
 
+#[derive(Debug)]
 struct PresentationFamily {
     name: HSTRING,
     custom: bool,
@@ -686,6 +685,7 @@ struct PresentationFamily {
     color: bool,
 }
 
+#[derive(Debug)]
 struct PresentationStack(Vec<PresentationFamily>);
 
 impl PresentationStack {
@@ -723,15 +723,22 @@ impl PresentationStack {
     }
 
     fn select(&self, fonts: &mut PresentationFonts, cluster: &[u16]) -> Option<(HSTRING, bool)> {
-        if cluster_has_vs15(cluster, 0) {
-            return fonts.select_symbol(cluster, |cp| {
+        let (end, base) = decode_next_scalar(cluster, 0)?;
+        let cp = u32::from(base);
+        if cluster.get(end) == Some(&VS_TEXT) {
+            let keycap = cluster.last() == Some(&COMBINING_KEYCAP);
+            return fonts.select_symbol(cp, keycap, |cp| {
                 self.0
                     .iter()
                     .find(|family| font_has_char(&family.font, cp))
                     .is_some_and(|family| !family.color)
             });
         }
-        Some(match self.0.iter().find(|family| family.color) {
+        let family = self
+            .0
+            .iter()
+            .find(|family| family.color && font_has_char(&family.font, cp));
+        Some(match family {
             Some(family) => (family.name.clone(), family.custom),
             None => (fonts.emoji_family.clone(), false),
         })
@@ -787,7 +794,7 @@ fn apply_variation_selectors(
 }
 
 /// Applies default emoji presentation and variation selectors to a single-style
-/// DirectWrite layout (canvas text, input placeholders, alert labels).
+/// DirectWrite layout (input placeholders, alert labels).
 pub(crate) fn apply_variation_selectors_for_family(
     layout: &IDWriteTextLayout,
     units: &[u16],
@@ -795,22 +802,32 @@ pub(crate) fn apply_variation_selectors_for_family(
     weight: u16,
     italic: bool,
 ) {
+    apply_single_style(layout, units, family, weight, italic, &OnceCell::new());
+}
+
+fn apply_single_style(
+    layout: &IDWriteTextLayout,
+    units: &[u16],
+    family: Option<&str>,
+    weight: u16,
+    italic: bool,
+    presentation: &OnceCell<PresentationStack>,
+) {
     let Some(first) = next_presentation(units, 0) else {
         return;
     };
     thread_local! {
         static UI: Arc<str> = ui_family();
     }
-    let ui = UI.with(Arc::clone);
     let custom = custom_collection();
-    let mut stack = None;
     apply_variation_selectors(
         layout,
         units,
         first,
         custom.as_ref(),
         |_, cluster, fonts| {
-            let stack = stack.get_or_insert_with(|| {
+            let stack = presentation.get_or_init(|| {
+                let ui = UI.with(Arc::clone);
                 PresentationStack::new(&fonts.system, custom.as_ref(), &ui, family, weight, italic)
             });
             stack.select(fonts, cluster)
@@ -873,7 +890,7 @@ fn win32_family_name(font: &IDWriteFont) -> Option<String> {
     }
 }
 
-/// A `fontFamily` list resolved for a text input (`<Input>`).
+/// A `fontFamily` list resolved for a text input or canvas.
 pub(crate) struct ResolvedFamily {
     /// The primary family name for DirectWrite `CreateTextFormat`.
     pub(crate) name: HSTRING,
@@ -888,6 +905,25 @@ pub(crate) struct ResolvedFamily {
     /// Any remaining installed/registered families in the stack as DirectWrite
     /// fallback (`None`: the system's alone).
     pub(crate) fallback: Option<IDWriteFontFallback>,
+    presentation: OnceCell<PresentationStack>,
+}
+
+impl ResolvedFamily {
+    pub(crate) fn apply_canvas_presentation(
+        &self,
+        layout: &IDWriteTextLayout,
+        units: &[u16],
+        font: &nsh_core::canvas::CanvasFont,
+    ) {
+        apply_single_style(
+            layout,
+            units,
+            font.family.as_deref(),
+            font.weight,
+            font.italic,
+            &self.presentation,
+        );
+    }
 }
 
 /// Builds a DirectWrite fallback chain over `families` followed by the
@@ -994,6 +1030,7 @@ pub(crate) fn resolve_family(family: Option<&str>, weight: u16, italic: bool) ->
         gdi_custom,
         collection: if is_custom { custom } else { None },
         fallback,
+        presentation: OnceCell::new(),
     }
 }
 
@@ -1217,6 +1254,8 @@ struct Face {
     /// characters the first lacks are taken from before the system's
     /// fallback (`None`: the system's alone).
     fallback: Option<IDWriteFontFallback>,
+    /// Resolve color and coverage only for faces used by presentation clusters.
+    presentation: OnceCell<PresentationStack>,
 }
 
 /// Metrics of a font a run is set in.
@@ -2281,7 +2320,14 @@ impl DWriteTextEngine {
 
     /// The installed family `style` is set in.
     fn face(&self, style: &ResolvedTextStyle) -> Rc<Face> {
-        let custom = self.custom();
+        self.face_in(style, self.custom().as_ref())
+    }
+
+    fn face_in(
+        &self,
+        style: &ResolvedTextStyle,
+        custom: Option<&IDWriteFontCollection>,
+    ) -> Rc<Face> {
         let key = (style.font_family, style.font_weight, style.italic);
         if let Some(face) = self.faces.borrow().get(&key) {
             return face.clone();
@@ -2292,7 +2338,7 @@ impl DWriteTextEngine {
         };
         let (weight, italic) = (style.font_weight, style.italic);
         let find = |name: &str| -> Option<Face> {
-            if let Some(c) = &custom
+            if let Some(c) = custom
                 && let Some(metrics) = find_font(c, name, weight, italic)
             {
                 return Some(Face {
@@ -2300,6 +2346,7 @@ impl DWriteTextEngine {
                     custom: true,
                     metrics,
                     fallback: None,
+                    presentation: OnceCell::new(),
                 });
             }
             let metrics = find_font(self.system.as_ref()?, name, weight, italic)?;
@@ -2308,6 +2355,7 @@ impl DWriteTextEngine {
                 custom: false,
                 metrics,
                 fallback: None,
+                presentation: OnceCell::new(),
             })
         };
         let mut face = names
@@ -2327,6 +2375,7 @@ impl DWriteTextEngine {
                     custom: false,
                     metrics,
                     fallback: None,
+                    presentation: OnceCell::new(),
                 }
             });
         // The list's other families the system has, in order.
@@ -2339,7 +2388,7 @@ impl DWriteTextEngine {
                 others.push((found.name, found.custom));
             }
         }
-        face.fallback = self.fallback(&others, custom.as_ref());
+        face.fallback = self.fallback(&others, custom);
         let face = Rc::new(face);
         self.faces.borrow_mut().insert(key, face.clone());
         face
@@ -2528,7 +2577,6 @@ impl DWriteTextEngine {
             if let Some(first) = next_presentation(block.text, 0) {
                 let custom = self.custom();
                 let default = ResolvedTextStyle::default();
-                let mut stacks = FxHashMap::default();
                 let mut pieces = block.pieces;
                 apply_variation_selectors(
                     &layout,
@@ -2545,8 +2593,8 @@ impl DWriteTextEngine {
                             .spans
                             .get(span_at(&t.spans, orig))
                             .map_or((&default, 0), |s| (&s.style, s.end.saturating_sub(orig)));
-                        let key = (style.font_family, style.font_weight, style.italic);
-                        let stack = stacks.entry(key).or_insert_with(|| {
+                        let face = self.face_in(style, custom.as_ref());
+                        let stack = face.presentation.get_or_init(|| {
                             let family = style.font_family.map(FontFamily::name);
                             PresentationStack::new(
                                 &fonts.system,
@@ -6540,7 +6588,19 @@ mod tests {
         };
         let t = text(&[("Custom fonts", style)]);
         let before = engine.measure(&engine.prepare(&t), None);
+        assert!(engine.face(&style).presentation.get().is_none());
+        let emoji = text(&[("⚽", style)]);
+        let stack_has_registered_font = || {
+            layout_of(&engine, &emoji, None);
+            // Calling face() could clear the cache if a parallel test registered a font.
+            let faces = engine.faces.borrow();
+            let face = &faces[&(style.font_family, style.font_weight, style.italic)];
+            let stack = face.presentation.get().unwrap();
+            stack.0.iter().any(|family| family.custom)
+        };
+        assert!(!stack_has_registered_font());
         engine.register_font(data).expect("registered");
+        assert!(stack_has_registered_font());
         assert!(engine.register_font(b"not a font").is_err());
         let prepared = engine.prepare(&t);
         let after = engine.measure(&prepared, None);
@@ -7633,6 +7693,32 @@ mod tests {
         assert_eq!(
             stack.select(&mut fonts, &cluster),
             Some((HSTRING::from("Second"), false))
+        );
+    }
+
+    #[test]
+    fn emoji_skips_color_families_missing_the_base_character() {
+        let mut fonts = PresentationFonts::new(&crate::gfx::dwrite()).unwrap();
+        let mut stack = PresentationStack::new(&fonts.system, None, "Arial", None, 400, false);
+        let cluster: Vec<_> = "👩‍💻".encode_utf16().collect();
+
+        // Use Arial's coverage to simulate a color font with a limited character set.
+        assert!(!font_has_char(&stack.0[0].font, u32::from('👩')));
+        stack.0[0].color = true;
+        assert_eq!(
+            stack.select(&mut fonts, &cluster),
+            Some((HSTRING::from("Segoe UI Emoji"), false))
+        );
+
+        stack.0.push(PresentationFamily {
+            name: HSTRING::from("Custom Emoji"),
+            custom: true,
+            font: find_matching_font(&fonts.system, "Segoe UI Emoji", 400, false).unwrap(),
+            color: true,
+        });
+        assert_eq!(
+            stack.select(&mut fonts, &cluster),
+            Some((HSTRING::from("Custom Emoji"), true))
         );
     }
 
