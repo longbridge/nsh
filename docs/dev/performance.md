@@ -32,6 +32,31 @@ medians):
 `column_cache_survives_unrelated_updates_and_invalidates_locally` pins cache retention across unrelated ops/relayouts
 and local invalidation on direct-child transform and frame changes.
 
+Keep layout clean when mounting a culled view with its frame (`nsh-core` `core/mount.rs`, 2026-12-18, Apple M3,
+release, against `b10e27b00`):
+
+- `Core::ensure_created` previously called `Core::mount_state` unconditionally, which reset `node.frame = Bounds::UNSET`,
+  cleared `node.emitted = None`, and called `self.layout.mark_stale(layout)` (bubbling `stale = true` up to the scroll
+  container and root) — even when `ensure_created` immediately emitted the already-computed `culled_frame`. As a result,
+  every unrelated relayout after scrolling a new culled row into view bypassed `frames_stand` on the scroll container
+  and walked all `N` children in `emit_frames_in`.
+- `mount_state_inner` now preserves `node.frame`, `node.emitted`, and clean layout staleness when `culled_frame` and
+  `node.emitted` are both present on plain views (excluding `Kind::Input`, `Kind::Scroll`, `follow`, and terminal grid),
+  eliminating the redundant `mark_stale` propagation and `O(N)` `emit_frames_in` walk.
+
+`cargo test --release -p nsh-core --lib bench_culled_mount_relayout -- --ignored --nocapture` (20,000-row culled
+`<Scroll>` with a sibling header; three alternating rounds of saved baseline and optimized binaries, min–max of round
+medians):
+
+| Workload (20,000 rows) | Before | After | Speedup (median) |
+|---|---:|---:|---:|
+| `unrelated_relayout_after_culled_mount_20k` (scroll mount + unrelated header relayout) | 481.43–495.98 µs | 94.40–113.14 µs | 5.19× |
+| `scroll_mount_and_unrelated_relayout_20k` (scroll mount and header relayout in one commit) | 478.75–524.18 µs | 94.46–128.70 µs | 3.93× |
+| `unrelated_relayout_control_20k` (control: header relayout without new culled mount) | 93.96–122.88 µs | 94.00–111.65 µs | 0.98× |
+
+`culled_mount_keeps_layout_clean_and_emits_frame_and_input_content` pins clean ancestor staleness across culled mounts
+and unrelated relayouts while verifying `MountItem::Frame` and `MountItem::InputContent` emission.
+
 Backdrop shader invalidation (`mark_shader_inputs`) and hit-testing (`find_hit_child`) (`nsh-core`
 `core/{mod,config,props,style,order,tree,measure,overlay}.rs`, 2026-12-16, Linux x86_64, release, against `2a2d83bb3`):
 

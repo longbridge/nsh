@@ -226,6 +226,10 @@ struct RootState {
     /// `ios={{ zoomTransition }}` (screens): the shared element key the
     /// page zooms from; [`ScreenConfig::zoom_source`] is resolved from it.
     zoom_transition: Option<std::sync::Arc<str>>,
+    /// The keys of the heroes on the page when its links were last looked
+    /// for (`animation="shared"` screens): a view of one of them changing
+    /// makes it look again ([`Core::hero_keys_changed`]).
+    hero_names: Vec<std::sync::Arc<str>>,
     /// Modal options (modals).
     modal: ModalConfig,
     /// `autoFocus={false}` (modals): opening it focuses no control in it
@@ -663,6 +667,8 @@ struct ShaderNode {
     overflow: Points,
     /// `renderScale` (`<Shader>`; `None`: 1).
     render_scale: Option<f32>,
+    /// `frameRate` for a fill's time-driven redraws, in Hz.
+    frame_rate: f32,
     /// `value` (transitions), and the one the transition last showed
     /// (`None` before the first: it starts no transition).
     value: Option<crate::shader::TransitionKey>,

@@ -1129,6 +1129,13 @@ Center)`, Compose's default scale, and the web's View Transitions, which scale s
 value: the content keeps the layout of its end and the moving frame clips it. Compose's other `ContentScale` and
 `Alignment` choices are left out until an app needs them; the enum is non-exhaustive so they can come as new values.
 
+## Shader frame rate
+
+`Shader.frameRate` (Rust `ShaderView::frame_rate`) caps how often a time-driven shader redraws, in frames per second.
+It uses the same name and unit as animation timing options and the same upper limit as `animationFrameRate`.
+Like MetalKit's `preferredFramesPerSecond` and Android's `Surface.setFrameRate`, it takes one rate in Hz.
+The shader skips submissions locally so other views keep their own timing.
+
 ## Test drag timing
 
 `nsh/test` uses `DragOptions.hold` for the total rest before movement, matching the existing native agent's

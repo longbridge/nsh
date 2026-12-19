@@ -87,6 +87,7 @@ mod test_ui;
 mod theme;
 mod ui_scale;
 mod url_scheme;
+mod web_url_schemes;
 mod websocket;
 
 /// Hands the engine's batches to the test.

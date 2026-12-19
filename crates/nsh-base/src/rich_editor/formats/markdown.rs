@@ -1189,14 +1189,14 @@ fn code_span(text: &str) -> String {
     format!("{fence}{pad}{text}{pad}{fence}")
 }
 
-/// A link destination and title: angle brackets when the URL has spaces
+/// A link or image destination and title: angle brackets when the URL has spaces
 /// or parentheses, the title quoted with its quotes escaped.
 fn destination(url: &str, title: &str) -> String {
-    let url = if url.contains([' ', '(', ')', '<', '>']) || url.is_empty() {
-        format!("<{}>", url.replace('<', "\\<").replace('>', "\\>"))
-    } else {
-        url.to_string()
-    };
+    // Escape literal backslashes before adding escapes for angle brackets.
+    let mut url = url.replace('\\', "\\\\");
+    if url.contains([' ', '(', ')', '<', '>']) || url.is_empty() {
+        url = format!("<{}>", url.replace('<', "\\<").replace('>', "\\>"));
+    }
     if title.is_empty() {
         url
     } else {
@@ -1657,6 +1657,26 @@ mod tests {
         ] {
             let (_, out) = round_trip(md);
             assert_eq!(out, md);
+        }
+    }
+
+    #[test]
+    fn link_destinations_preserve_backslashes() {
+        for md in [r"[folder](C:\\docs\\)", r"[guide](guides\\#intro)"] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out.trim_end(), md);
+        }
+    }
+
+    #[test]
+    fn image_destinations_preserve_backslashes() {
+        for md in [
+            r#"![plan](<C:\\My Docs\\> "Plan")"#,
+            r"![chart](plots\\#1.png)",
+            r"![arrow](<a\\\>b>)",
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out.trim_end(), md);
         }
     }
 

@@ -416,9 +416,14 @@ impl<M: TextEngine> Core<M> {
         if env.platform != self.class_env.platform {
             self.resolved_styles.clear();
         }
+        let motion = env.reduce_motion != self.class_env.reduce_motion;
         self.class_env = env;
         if env.reduce_motion {
             self.clear_pressed_impulses();
+        }
+        // Heroes link with nothing with reduced motion.
+        if motion && !self.shared.heroes.is_empty() {
+            self.all_hero_links_changed();
         }
         self.restyle_where(changed);
         self.parts_restyled();

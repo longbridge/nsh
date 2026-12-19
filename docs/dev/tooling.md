@@ -1207,7 +1207,7 @@ program that describes them, builds the hosts and runners with them, and does ev
   NSH tries to start a new generated workspace with a copy of the app's `Cargo.lock`. Cargo can reuse compatible
   versions and resolve additional host dependencies. Later changes to the app lock do not replace the generated lock.
   Every crate those workspaces depend on
-  is published by `release-crate.yml`, the hosts and runners included; the binaries are named after the app
+  is published to crates.io by the release (publisher `nsh.yml`), the hosts and runners included; the binaries are named after the app
   (`nsh-app-<package>-describe`; with several crates the first one's package and the first 8 hex digits of the SHA-256
   of all their packages, sorted, `nsh-app-charts-ef5aa537-test`, so the names stay short for Windows' 260-character
   paths), and so are the libraries (the web runtime's, the Android `cdylib`s: `libnsh_app_charts_android.so`,
@@ -1405,8 +1405,10 @@ Builds that link nothing of the app's own (`rust_app.rs`):
   so build scripts see `PROFILE=release`.
 - `BuiltOnce` skips Cargo for a build whose manifests name only generated or installed paths: it records a fingerprint
   (this nsh's binary, the manifests and lock, the package's generated files, the command line and Cargo's environment)
-  with the binary's size and time in `<workspace>/.built/`, and returns the binary while both hold. Even a no-op Cargo
-  takes a moment, and a Cargo that copies its binaries anew each time makes macOS check the signature again on launch.
+  with the binary's size and time in `<workspace>/.built/`, and returns the binary while both hold. The record also
+  keeps the variables the last build's units read (a build script's `rerun-if-env-changed`, a crate's `env!`), so a
+  change to one runs Cargo as it would rebuild those units. Even a no-op Cargo takes a moment, and a Cargo that copies
+  its binaries anew each time makes macOS check the signature again on launch.
 
 `nsh check` does not `cargo check` nshm (only `nsh.json`'s crates outside `~/.nsh/nshms`). Not yet: a registry of TSX nshm, prebuilt
 binaries, cleaning old versions, per-target support checks and an OTA check of the shell's linked modules.
