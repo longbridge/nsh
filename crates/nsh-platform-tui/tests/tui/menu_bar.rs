@@ -197,16 +197,57 @@ fn a_press_on_a_title_opens_its_menu_and_its_shortcut_chooses_without_it() {
     draw_until(&mut view, &mut terminal, &rx, "chose open");
 }
 
-/// A surface whose terminal reports Command (`command_key`) or not.
-fn surface_with(command_key: bool) -> (nsh_platform_tui::AppView, crossbeam_channel::Receiver<()>) {
+fn surface_with(
+    configure: impl FnOnce(&mut nsh_platform_tui::TerminalCapabilities),
+) -> (nsh_platform_tui::AppView, crossbeam_channel::Receiver<()>) {
     let (tx, rx) = crossbeam_channel::unbounded();
     let mut options = nsh_platform_tui::AppOptions::default();
     options.wake = Some(std::sync::Arc::new(move || {
         let _ = tx.send(());
     }));
     options.cache = nsh_engine::CacheOptions::off();
-    options.capabilities.command_key = command_key;
+    configure(&mut options.capabilities);
     (nsh_platform_tui::AppView::new(options), rx)
+}
+
+#[test]
+fn the_active_menu_bar_title_is_reversed_in_monochrome_and_accented_in_true_color() {
+    use nsh_platform_tui::ColorDepth;
+    use ratatui_core::{
+        buffer::Buffer,
+        layout::Rect,
+        style::{Color, Modifier},
+        widgets::Widget,
+    };
+
+    for depth in [ColorDepth::Monochrome, ColorDepth::TrueColor] {
+        let (mut view, rx) = surface_with(|caps| {
+            caps.colors = depth;
+            caps.background_color = Some([24; 3]);
+        });
+        let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
+        view.load(app(true)).unwrap();
+        draw_until(&mut view, &mut terminal, &rx, "chose none");
+        view.handle(key("F10"));
+        draw_until(&mut view, &mut terminal, &rx, "File");
+        let buffer = terminal.backend().buffer();
+        let title = &buffer[(2, 0)];
+        assert_eq!(title.symbol(), "F");
+        if depth == ColorDepth::Monochrome {
+            assert!(title.modifier.contains(Modifier::REVERSED));
+            for x in 0..buffer.area.width {
+                let cell = &buffer[(x, 0)];
+                assert_eq!([cell.fg, cell.bg, cell.underline_color], [Color::Reset; 3]);
+            }
+        } else {
+            assert_eq!(title.bg, crate::ACCENT);
+            assert_eq!(title.fg, Color::Rgb(0x11, 0x11, 0x1b));
+        }
+
+        let mut clipped = Buffer::empty(Rect::new(0, 1, 40, 9));
+        Widget::render(&mut view, Rect::new(0, 0, 40, 10), &mut clipped);
+        assert_eq!(clipped[(0, 1)].symbol(), "t");
+    }
 }
 
 #[test]
@@ -230,7 +271,7 @@ fn shortcuts_show_the_keys_to_press_where_ctrl_stands_in_for_command() {
     .unwrap();
     let mac = cfg!(target_os = "macos");
     for command_key in [false, true] {
-        let (mut view, rx) = surface_with(command_key);
+        let (mut view, rx) = surface_with(|caps| caps.command_key = command_key);
         let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
         view.load(Bundle::source(code.clone())).unwrap();
         // A macOS terminal that cannot report Command: Ctrl stands in.

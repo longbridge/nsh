@@ -623,6 +623,49 @@ fn the_cursor_is_a_bar_while_a_field_is_edited() {
     assert_eq!(changes.take(), [CursorStyle::Bar, CursorStyle::Default]);
 }
 
+#[test]
+fn system_dialogs_and_popup_menus_hide_the_field_cursor_until_they_close() {
+    use nsh_platform_tui::{AppView, CursorStyle};
+
+    let code = nsh_bundler::compile_module(
+        "App.tsx",
+        r#"
+        import { keymap, mount, View } from "nsh";
+        import { AlertDialog, Input } from "nsh/base";
+        import { Menu } from "nsh/desktop";
+        keymap.bind("f1", () => AlertDialog.show({
+            title: "Help", actions: [{ label: "Done", id: "done" }],
+        }));
+        keymap.bind("f2", () => Menu.popup([{ label: "Copy" }], { x: 128, y: 64 }));
+        mount(() => <View style={{ flex: 1 }}>
+            <Input defaultValue="Draft" style={{ position: "absolute", left: 120, top: 80, width: 120, height: 16 }} />
+        </View>);
+    "#,
+        &[],
+    )
+    .unwrap();
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+    view.load(Bundle::source(code)).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "Draft");
+    view.handle(key("Tab"));
+    let check_field = |view: &mut AppView, terminal: &mut Terminal<TestBackend>| {
+        draw_until(view, terminal, &rx, "Draft");
+        assert_eq!(view.cursor_style(), CursorStyle::Bar);
+        assert!(terminal.backend().cursor_visible());
+        terminal.backend_mut().assert_cursor_position((20, 5));
+    };
+    check_field(&mut view, &mut terminal);
+    for (open, label, close) in [("F1", "Done", "Enter"), ("F2", "Copy", "Escape")] {
+        view.handle(key(open));
+        draw_until(&mut view, &mut terminal, &rx, label);
+        assert_eq!(view.cursor_style(), CursorStyle::Default);
+        assert!(!terminal.backend().cursor_visible());
+        view.handle(key(close));
+        check_field(&mut view, &mut terminal);
+    }
+}
+
 /// A field with a clear `×` and a mask toggle after its text, each in a
 /// slot as the gallery's field buttons are in a terminal: one Cell blank
 /// each side of the mark (` × `, ` Show `), the whole slot pressable.
