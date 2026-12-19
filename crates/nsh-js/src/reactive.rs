@@ -638,6 +638,14 @@ fn object(cx: *mut JsContext, class: qjs::JSClassID, id: u32) -> JsValue {
     unsafe {
         let generation = graph(cx).generation(id);
         let obj = qjs::JS_NewObjectClass(cx, class);
+        if qjs::JS_IsException(obj) {
+            // Out of memory: no handle will ever finalize, so what the
+            // handle would own goes now (as `finalize` does).
+            if let Some(held) = graph(cx).drop_handle(id) {
+                held.free(Js::new(cx));
+            }
+            return obj;
+        }
         qjs::JS_SetOpaque(obj, pack(id, generation));
         obj
     }
