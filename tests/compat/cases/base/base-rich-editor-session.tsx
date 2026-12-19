@@ -70,6 +70,11 @@ function App() {
     step("Schema", () => `${tiny.nodes.join(",")} ${tiny.marks.length} ${tiny.topNode}`);
     step("Parse", () => `${tiny.parse("a\nb").content?.length} ${schema.parseMarkdown("# H").content?.[0].type}`);
     step("References", () => schema.serialize(schema.parseMarkdown("[Guide][doc]\n\n[doc]: /guide")).trim());
+    step("Link label", () => {
+      const label = schema.parseMarkdown('[https://example.org](/guide "Guide")').content?.[0].content?.[0];
+      const attrs = label?.marks?.[0].attrs;
+      return `${label?.text} ${attrs?.href} ${attrs?.title}`;
+    });
     step("Destinations", () => {
       const md = schema.serialize(schema.parseMarkdown(String.raw`[guide](docs\\#intro)![plan](<My Docs\\#1.png>)`));
       const nodes = schema.parseMarkdown(md).content?.[0].content;
