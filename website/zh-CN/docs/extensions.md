@@ -93,7 +93,7 @@ nsh publish Tools.tsx --extension --host com.example.notes --api 1.0 \
 ```
 
 - `id` 是扩展自己的 id。证书、吊销和回滚保护都按它工作，所以为 `com.example.notes.*` 签发的证书可以覆盖应用的所有扩展。
-- 入口的默认导出就是 `activate`，应用会用自己的 API 调用它。没有默认导出时构建失败。
+- 入口的默认导出就是 `activate`，应用会用自己的 API 调用它。没有默认导出时构建失败。`activate` 可以选择返回一个清理函数（`() => void | Promise<void>`），在运行时热升级或卸载该扩展前由 NSH 自动调用。
 - `capabilities` 声明扩展用到的能力，必须在应用的授权范围内，否则应用会拒绝它。
 - 扩展不能有自己的 Rust 代码（`"rust"`、`"root"`）。它运行在应用的二进制里，那里只有应用自己的原生代码。
 
@@ -153,16 +153,44 @@ nsh update-manifest --package .nsh/out/com.example.notes.tools-2.nshpkg --key ke
 
 清单按扩展自己的 id 提供这个包。如果希望命令同时检查签名，在扩展的 `nsh.json` 里把宿主的扩展根列为 `updater.packages.roots`。
 
-在应用里，用 [`nsh/updater`](../modules/nsh-updater.md) 检查和下载：
+在应用里，用 [`nsh/updater`](../modules/nsh-updater.md) 检查和下载，也可以直接通过 `nsh/extensions` 在不重启应用的情况下立即激活：
 
 ```tsx
+import { Extensions } from "nsh/extensions";
 import { checkForExtension, downloadExtension, installedExtensions } from "nsh/updater";
 
-const available = await checkForExtension("com.example.notes.tools");
-if (available) await downloadExtension(available); // 下次启动时生效
+const available = await checkForExtension("com.example.notes.tools", { url });
+if (available) {
+  await downloadExtension(available);
+  const result = await Extensions.install("com.example.notes.tools");
+  if (!result.ok) console.warn(result.error);
+}
 ```
 
 `installedExtensions()` 列出每个已安装扩展的版本、构建号和状态。
+
+## 运行时热安装、升级与卸载
+
+带有应用内扩展目录或按需插件市场的应用，可以在不重启应用的情况下安装、升级和卸载签名的 `.nshpkg` 扩展包：
+
+```tsx
+import { Extensions } from "nsh/extensions";
+
+// 直接从已签名的 .nshpkg 字节安装或热升级
+const bytes = new Uint8Array(await response.arrayBuffer());
+const installed = await Extensions.install(bytes, {
+  id: "com.example.notes.tools", // 可选：固定期望的扩展 id
+  sha256: expectedSha256,        // 可选：固定期望的包摘要
+});
+
+// 或仅校验并暂存到下次启动，暂不激活
+await Extensions.install(bytes, { activate: false });
+
+// 停用（调用扩展返回的清理函数）并从磁盘移除
+const removed = await Extensions.uninstall("com.example.notes.tools");
+```
+
+每次运行时安装都会在触碰磁盘或 VM 之前执行与启动时完全相同的加密与策略校验：受信任的 `extensions.roots`、吊销列表、回滚底线、宿主应用 id、API 版本、宿主能力画像（`minRuntime` 与所需的 nshm）以及权限上限。若 `activate(api)` 返回清理函数，升级和卸载前会自动执行清理；若激活抛出异常，试运行会立刻回滚，不影响应用自身或之前已安装的版本。卸载会清理扩展文件，同时在信任库中保留回滚底线。
 
 ## 试运行和回滚
 
@@ -181,5 +209,5 @@ nsh run ../notes --extension .
 ## 限制
 
 - 扩展和应用代码享有同样的信任。它运行在同一个 VM 里，权限也相同。需要和应用隔离的代码，请改用嵌入的小应用（[嵌入](./embedding.md)）。
-- 扩展无法卸载。停用扩展要到下次启动才生效。
+- QuickJS 在应用重启前不会释放已求值的 ES 模块记录。请在 `activate(api)` 中返回清理函数，确保运行时升级和 `Extensions.uninstall()` 能干净地撤销界面注册、定时器和监听器。
 - 扩展和应用共用存储，请用扩展的 id 作为键的前缀。

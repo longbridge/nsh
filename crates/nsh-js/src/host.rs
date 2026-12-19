@@ -633,6 +633,105 @@ impl Host {
         });
     }
 
+    /// Sets the host handler that verifies and stages a runtime
+    /// `Extensions.install` request off-thread.
+    pub fn set_extension_install_handler(&self, handler: crate::ExtensionInstallHandler) {
+        self.cx.with(|cx| {
+            // SAFETY: the context's state, for this call.
+            unsafe { &(*crate::state::state(cx.as_raw().as_ptr())).extensions }
+                .set_install_handler(handler)
+        });
+    }
+
+    /// Sets the host handler that removes an extension from disk for
+    /// `Extensions.uninstall`.
+    pub fn set_extension_uninstall_handler(&self, handler: crate::ExtensionUninstallHandler) {
+        self.cx.with(|cx| {
+            // SAFETY: the context's state, for this call.
+            unsafe { &(*crate::state::state(cx.as_raw().as_ptr())).extensions }
+                .set_uninstall_handler(handler)
+        });
+    }
+
+    /// Sets the callback invoked when a hot-installed extension's `activate`
+    /// completes without throwing or rejecting.
+    pub fn set_extension_activated_handler(&self, handler: crate::ExtensionActivatedHandler) {
+        self.cx.with(|cx| {
+            // SAFETY: the context's state, for this call.
+            unsafe { &(*crate::state::state(cx.as_raw().as_ptr())).extensions }
+                .set_activated_handler(handler)
+        });
+    }
+
+    /// Sets the callback invoked when a failed runtime upgrade preserved or
+    /// restored the previous working generation of an extension.
+    pub fn set_extension_restored_handler(&self, handler: crate::ExtensionRestoredHandler) {
+        self.cx.with(|cx| {
+            // SAFETY: the context's state, for this call.
+            unsafe { &(*crate::state::state(cx.as_raw().as_ptr())).extensions }
+                .set_restored_handler(handler)
+        });
+    }
+
+    /// Picks the next chunk specifier for extension `id` in this VM:
+    /// `("ext/<id>.js", true)` on first load (may use precompiled bytecode) or
+    /// `("ext/<id>#<gen>.js", false)` on subsequent reloads/upgrades (must use
+    /// verified source).
+    pub fn next_extension_chunk(&self, id: &str) -> (String, bool) {
+        self.cx.with(|cx| {
+            let raw = cx.as_raw().as_ptr();
+            // SAFETY: the context's state, for this call.
+            unsafe { &(*crate::state::state(raw)).extensions }.next_chunk(raw, id)
+        })
+    }
+
+    /// Settles a pending runtime `Extensions.install` request and runs the
+    /// resulting microtasks (including activation when `Ready`).
+    pub fn complete_extension_install(
+        &self,
+        request_id: u64,
+        result: Result<crate::ExtensionInstallOutcome, crate::ExtensionHostError>,
+    ) {
+        self.guarded(Phase::Call, || {
+            self.cx.with(|cx| {
+                let raw = cx.as_raw().as_ptr();
+                // SAFETY: the context's state, for this call.
+                unsafe { &(*crate::state::state(raw)).extensions }
+                    .complete_install(raw, request_id, result);
+            });
+            self.run_jobs();
+        });
+    }
+
+    /// Settles a pending runtime `Extensions.uninstall` request and runs the
+    /// resulting microtasks.
+    pub fn complete_extension_uninstall(
+        &self,
+        request_id: u64,
+        id: &str,
+        result: Result<bool, crate::ExtensionHostError>,
+    ) {
+        self.guarded(Phase::Call, || {
+            self.cx.with(|cx| {
+                let raw = cx.as_raw().as_ptr();
+                // SAFETY: the context's state, for this call.
+                unsafe { &(*crate::state::state(raw)).extensions }
+                    .complete_uninstall(raw, request_id, id, result);
+            });
+            self.run_jobs();
+        });
+    }
+
+    /// Updates the reported state of extension `id` in `Extensions.list()`
+    /// (for example, promoting `Trial` to `Running` once its trial passes).
+    pub fn set_extension_state(&self, id: &str, state: nsh_core::runtime::ExtensionState) {
+        self.cx.with(|cx| {
+            // SAFETY: the context's state, for this call.
+            unsafe { &(*crate::state::state(cx.as_raw().as_ptr())).extensions }
+                .set_state(id, state);
+        });
+    }
+
     /// Moves the ids of the chunks the app imports and the VM does not have
     /// (since the last call) into `out`: the host loads each and hands it
     /// over with [`Host::add_chunk_source`] or [`Host::chunk_failed`].

@@ -36,10 +36,12 @@
 //! Android.
 
 use std::{
+    collections::HashSet,
+    io::Read as _,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -58,6 +60,12 @@ pub const NEXT: &str = "next.nshpkg";
 pub const CURRENT: &str = "current.nshpkg";
 /// A package started and not yet healthy.
 pub const TRYING: &str = "trying.nshpkg";
+/// Prefix for digest-scoped runtime trial packages (`trying-<sha256>.nshpkg`).
+const TRYING_PREFIX: &str = "trying-";
+/// Maximum total extracted asset bytes allowed for a single extension package.
+pub(crate) const MAX_EXTENSION_EXTRACTED_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum number of asset files allowed in a single extension package.
+pub(crate) const MAX_EXTENSION_ASSET_FILES: usize = 1024;
 const TRUST: &str = "trust";
 const PACKAGES: &str = "packages";
 /// Installed extensions, a directory each; and the extensions an app ships
@@ -65,6 +73,9 @@ const PACKAGES: &str = "packages";
 /// `nsh-updater.json`, where `nsh package` puts them).
 pub const EXTENSIONS: &str = "extensions";
 const ASSETS: &str = "assets";
+
+/// Monotonic counter used to make temp staging names and trial generations unique.
+static STAGE_NONCE: AtomicU64 = AtomicU64::new(1);
 
 /// Held while the trust store's state is read, changed and written: the
 /// app's trial and its extensions' may accept at once.
@@ -625,9 +636,12 @@ pub fn extensions_to_run(
     bundle.unloaded_extensions = unloaded;
 }
 
-/// The host app, as its update configuration declares its extensions.
+/// The host app, as its immutable shipped update configuration declares its
+/// extensions. Validated once against `bundle.app_id` so runtime hot-install
+/// and uninstall can never trust replaceable package assets or another app's
+/// configuration.
 #[derive(Debug, Clone)]
-struct Host {
+pub(crate) struct ExtensionHost {
     app_id: String,
     api: ApiVersion,
     roots: Vec<PublicKey>,
@@ -637,10 +651,25 @@ struct Host {
     profile: HostProfile,
 }
 
-impl Host {
+type Host = ExtensionHost;
+
+/// Reads and validates the immutable extension host configuration from
+/// `bundle.updater_config` against `bundle.app_id`. Returns `None` when the
+/// app runs no extensions, has no trusted extension roots, or its config does
+/// not match `bundle.app_id`.
+pub(crate) fn read_extension_host(bundle: &Bundle, profile: &HostProfile) -> Option<ExtensionHost> {
+    let config = bundle.updater_config.as_deref()?;
+    let host = ExtensionHost::read(config, bundle, profile)?;
+    if bundle.app_id.as_deref() != Some(host.app_id.as_str()) {
+        return None;
+    }
+    (!host.roots.is_empty()).then_some(host)
+}
+
+impl ExtensionHost {
     /// `None` when the app runs no extensions, or its configuration is not
     /// for the bundle's app.
-    fn read(config: &[u8], bundle: &Bundle, profile: &HostProfile) -> Option<Host> {
+    fn read(config: &[u8], bundle: &Bundle, profile: &HostProfile) -> Option<ExtensionHost> {
         let config = nsh_updater::Config::parse(config).ok()?;
         let extensions = config.extensions.as_ref()?;
         if bundle.app_id.as_deref().is_some_and(|id| id != config.id) {
@@ -652,7 +681,7 @@ impl Host {
             );
             return None;
         }
-        Some(Host {
+        Some(ExtensionHost {
             app_id: config.id.clone(),
             api: extensions.api,
             roots: extensions
@@ -877,6 +906,17 @@ fn choose_extension(
         );
         remove(&trying);
     }
+    // Clean any unfinished digest-scoped runtime trials left by a crash.
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str()
+                && name.starts_with(TRYING_PREFIX)
+                && name.ends_with(".nshpkg")
+            {
+                remove(&entry.path());
+            }
+        }
+    }
     let open = |path: &Path| {
         std::fs::read(path)
             .map_err(|e| Refused::Invalid(format!("{}: {e}", path.display())))
@@ -945,9 +985,11 @@ fn choose_extension(
     let trial = on_trial.then(|| {
         Arc::new(ExtensionTrial {
             dir: dir.to_owned(),
+            trying_file: TRYING.to_owned(),
             updates: updates.to_owned(),
             roots: host.roots.clone(),
             receipt: package.receipt(),
+            failed_assets: None,
             done: AtomicBool::new(false),
             lock: Mutex::new(()),
         }) as Arc<dyn Trial>
@@ -975,26 +1017,292 @@ fn choose_extension(
     }))
 }
 
-/// Writes the assets of the verified extension `package` under
-/// `dir/assets/<package hash>/ext/<id>/` (once per package): that
-/// directory, or `None` when it has no assets.
+/// Rejects `path` if it exists and is a symlink.
+fn reject_symlink(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err(format!("{}: refusing to follow symlink", path.display()))
+        }
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("{}: {err}", path.display())),
+    }
+}
+
+/// Ensures `anchor` and every segment of `rel` form a real (non-symlink)
+/// directory chain confined under `anchor`.
+fn ensure_confined_dir(anchor: &Path, rel: &[&str]) -> Result<PathBuf, String> {
+    if !anchor.exists() {
+        std::fs::create_dir_all(anchor).map_err(|e| format!("{}: {e}", anchor.display()))?;
+    }
+    let anchor_meta =
+        std::fs::symlink_metadata(anchor).map_err(|e| format!("{}: {e}", anchor.display()))?;
+    if anchor_meta.file_type().is_symlink() || !anchor_meta.file_type().is_dir() {
+        return Err(format!(
+            "{}: expected a real directory (not a symlink)",
+            anchor.display()
+        ));
+    }
+    let canonical_anchor =
+        nsh_core::access::canonicalize(anchor).map_err(|e| format!("{}: {e}", anchor.display()))?;
+    let mut cur = anchor.to_path_buf();
+    for segment in rel {
+        if segment.is_empty()
+            || *segment == "."
+            || *segment == ".."
+            || segment.contains(['/', '\\', '\0'])
+        {
+            return Err(format!("invalid path segment {segment:?}"));
+        }
+        cur.push(segment);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(format!(
+                        "{}: expected a real directory (not a symlink)",
+                        cur.display()
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&cur).map_err(|e| format!("{}: {e}", cur.display()))?;
+            }
+            Err(err) => return Err(format!("{}: {err}", cur.display())),
+        }
+    }
+    let canonical_cur =
+        nsh_core::access::canonicalize(&cur).map_err(|e| format!("{}: {e}", cur.display()))?;
+    if !canonical_cur.starts_with(&canonical_anchor) {
+        return Err(format!(
+            "{}: escaped confined directory {}",
+            cur.display(),
+            anchor.display()
+        ));
+    }
+    Ok(cur)
+}
+
+/// Refuses case-insensitive directory aliasing under `root` (APFS/Windows):
+/// if any existing entry matches `id` ASCII case-insensitively with different
+/// spelling, returns an error so two ids never share one directory.
+fn check_no_case_alias(root: &Path, id: &str) -> Result<bool, String> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(format!("{}: {err}", root.display())),
+    };
+    let mut exact = false;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("{}: {e}", root.display()))?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if name == id {
+            let meta = entry
+                .metadata()
+                .map_err(|e| format!("{}: {e}", entry.path().display()))?;
+            let sym = std::fs::symlink_metadata(entry.path())
+                .map_err(|e| format!("{}: {e}", entry.path().display()))?;
+            if sym.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "{}: expected a real directory (not a symlink)",
+                    entry.path().display()
+                ));
+            }
+            exact = true;
+        } else if name.eq_ignore_ascii_case(id) {
+            return Err(format!(
+                "extension id {id:?} collides with existing directory {name:?} on a case-insensitive filesystem"
+            ));
+        }
+    }
+    Ok(exact)
+}
+
+/// Reads a regular non-symlink file `rel` under `anchor`, bounded by
+/// `max_bytes`. Uses `O_NOFOLLOW` on Unix to prevent symlink races.
+fn read_confined_file(anchor: &Path, rel: &[&str], max_bytes: usize) -> Result<Vec<u8>, String> {
+    let (file_name, parents) = rel
+        .split_last()
+        .ok_or_else(|| "empty relative file path".to_owned())?;
+    let mut cur = anchor.to_path_buf();
+    let anchor_meta =
+        std::fs::symlink_metadata(&cur).map_err(|e| format!("{}: {e}", cur.display()))?;
+    if anchor_meta.file_type().is_symlink() || !anchor_meta.file_type().is_dir() {
+        return Err(format!("{}: refusing to follow symlink", cur.display()));
+    }
+    let canonical_anchor =
+        nsh_core::access::canonicalize(&cur).map_err(|e| format!("{}: {e}", cur.display()))?;
+    for segment in parents {
+        if segment.is_empty()
+            || *segment == "."
+            || *segment == ".."
+            || segment.contains(['/', '\\', '\0'])
+        {
+            return Err(format!("invalid path segment {segment:?}"));
+        }
+        cur.push(segment);
+        let meta =
+            std::fs::symlink_metadata(&cur).map_err(|e| format!("{}: {e}", cur.display()))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(format!("{}: refusing to follow symlink", cur.display()));
+        }
+    }
+    if file_name.is_empty()
+        || *file_name == "."
+        || *file_name == ".."
+        || file_name.contains(['/', '\\', '\0'])
+    {
+        return Err(format!("invalid file name {file_name:?}"));
+    }
+    cur.push(file_name);
+    let meta = std::fs::symlink_metadata(&cur).map_err(|e| format!("{}: {e}", cur.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(format!(
+            "{}: expected a regular file (not a symlink)",
+            cur.display()
+        ));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(format!(
+            "{}: file size {} exceeds limit of {max_bytes} bytes",
+            cur.display(),
+            meta.len()
+        ));
+    }
+    let canonical_file =
+        nsh_core::access::canonicalize(&cur).map_err(|e| format!("{}: {e}", cur.display()))?;
+    if !canonical_file.starts_with(&canonical_anchor) {
+        return Err(format!("{}: escaped confined directory", cur.display()));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts
+        .open(&cur)
+        .map_err(|e| format!("{}: {e}", cur.display()))?;
+    let mut out = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|e| format!("{}: {e}", cur.display()))?;
+    if out.len() > max_bytes {
+        return Err(format!(
+            "{}: file size exceeds limit of {max_bytes} bytes",
+            cur.display()
+        ));
+    }
+    Ok(out)
+}
+
+/// Reads a single unpacked extension asset (`rel`, e.g. `ext/<id>/icon.png`)
+/// under `base` with symlink confinement and size bounds.
+pub(crate) fn read_confined_asset(base: &Path, rel: &str) -> Result<Vec<u8>, String> {
+    let segments: Vec<&str> = rel.split('/').collect();
+    read_confined_file(base, &segments, nsh_js::MAX_EXTENSION_PACKAGE_BYTES)
+}
+
+/// Writes the assets of verified extension `package` under
+/// `dir/assets/<package hash>/ext/<id>/` via a fresh staging directory,
+/// enforcing symlink confinement, case-collision rejection, file count and
+/// total byte bounds. Partial extractions are deleted on any error.
 fn unpack_extension(package: &VerifiedPackage, dir: &Path) -> Result<Option<PathBuf>, String> {
     if package.assets.is_empty() {
         return Ok(None);
     }
-    let base = dir.join(ASSETS).join(&package.sha256);
-    let done = base.join(".complete");
-    if !done.exists() {
-        let into = base.join(EXTENSIONS_URL).join(&package.app.id);
-        for (path, data) in &package.assets {
-            // Paths were checked (relative, no `..`) when the package was read.
-            let dest = into.join(path);
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            std::fs::write(&dest, data).map_err(|e| format!("{}: {e}", dest.display()))?;
+    if package.assets.len() > MAX_EXTENSION_ASSET_FILES {
+        return Err(format!(
+            "extension has {} assets, exceeding limit of {MAX_EXTENSION_ASSET_FILES}",
+            package.assets.len()
+        ));
+    }
+    let mut total_bytes: usize = 0;
+    let mut seen_lower = HashSet::with_capacity(package.assets.len());
+    for (path, data) in &package.assets {
+        total_bytes = total_bytes
+            .checked_add(data.len())
+            .ok_or_else(|| "extension assets size overflow".to_owned())?;
+        if total_bytes > MAX_EXTENSION_EXTRACTED_BYTES {
+            return Err(format!(
+                "extension extracted assets ({total_bytes} bytes) exceed limit of {MAX_EXTENSION_EXTRACTED_BYTES} bytes"
+            ));
         }
-        std::fs::write(&done, b"").map_err(|e| e.to_string())?;
+        if !seen_lower.insert(path.to_ascii_lowercase()) {
+            return Err(format!(
+                "extension asset {path:?} collides case-insensitively with another asset"
+            ));
+        }
+    }
+
+    let assets_root = ensure_confined_dir(dir, &[ASSETS])?;
+    let base = assets_root.join(&package.sha256);
+    reject_symlink(&base)?;
+    let done = base.join(".complete");
+    if let Ok(meta) = std::fs::symlink_metadata(&done)
+        && meta.file_type().is_file()
+        && !meta.file_type().is_symlink()
+    {
+        return Ok(Some(base));
+    }
+
+    let nonce = STAGE_NONCE.fetch_add(1, Ordering::Relaxed);
+    let stage_name = format!(".stage-{}-{}-{nonce}", package.sha256, std::process::id());
+    let stage = assets_root.join(&stage_name);
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir(&stage).map_err(|e| format!("{}: {e}", stage.display()))?;
+
+    let write_res = (|| -> Result<(), String> {
+        let into = ensure_confined_dir(&stage, &[EXTENSIONS_URL, &package.app.id])?;
+        for (path, data) in &package.assets {
+            let parts: Vec<&str> = path.split('/').collect();
+            let (file_name, parents) = parts
+                .split_last()
+                .ok_or_else(|| format!("invalid asset path {path:?}"))?;
+            if file_name.is_empty()
+                || *file_name == "."
+                || *file_name == ".."
+                || file_name.contains(['\\', '\0'])
+            {
+                return Err(format!("invalid asset file name {path:?}"));
+            }
+            let parent_dir = if parents.is_empty() {
+                into.clone()
+            } else {
+                ensure_confined_dir(&into, parents)?
+            };
+            let dest = parent_dir.join(file_name);
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&dest)
+                .map_err(|e| format!("{}: {e}", dest.display()))?;
+            std::io::Write::write_all(&mut file, data)
+                .map_err(|e| format!("{}: {e}", dest.display()))?;
+        }
+        let mut marker = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(stage.join(".complete"))
+            .map_err(|e| format!("{}: {e}", stage.display()))?;
+        std::io::Write::write_all(&mut marker, b"").map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_dir_all(&stage);
+        return Err(err);
+    }
+
+    if base.exists() {
+        reject_symlink(&base)?;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+    if let Err(err) = std::fs::rename(&stage, &base) {
+        let _ = std::fs::remove_dir_all(&stage);
+        return Err(format!("{}: {err}", base.display()));
     }
     Ok(Some(base))
 }
@@ -1007,21 +1315,33 @@ fn clean_assets(dir: &Path, keep: Option<&str>) {
     if let Ok(entries) = std::fs::read_dir(dir.join(ASSETS)) {
         for entry in entries.flatten() {
             if keep != entry.file_name().to_str() {
-                let _ = std::fs::remove_dir_all(entry.path());
+                let path = entry.path();
+                if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink())
+                {
+                    let _ = std::fs::remove_file(&path);
+                } else {
+                    let _ = std::fs::remove_dir_all(&path);
+                }
             }
         }
     }
 }
 
-/// The trial of an extension's `trying.nshpkg`: healthy, it becomes its
-/// `current.nshpkg` and its build is accepted (keyed by its id); failed,
-/// it is deleted. Neither touches the app's own files.
+/// The trial of an extension's staged package (`trying.nshpkg` at launch or
+/// `trying-<sha256>.nshpkg` at runtime): healthy, it verifies the exact
+/// digest matches its receipt before accepting in `TrustStore` and promoting
+/// to `current.nshpkg`; failed, it deletes only its own staged file and
+/// failed assets. Neither touches the app's own files.
 #[derive(Debug)]
-struct ExtensionTrial {
+pub(crate) struct ExtensionTrial {
     dir: PathBuf,
+    trying_file: String,
     updates: PathBuf,
     roots: Vec<PublicKey>,
     receipt: PackageReceipt,
+    /// Extracted assets directory of a runtime-installed trial build, cleaned
+    /// up on failure when `current.nshpkg` does not reference it.
+    failed_assets: Option<PathBuf>,
     done: AtomicBool,
     lock: Mutex<()>,
 }
@@ -1032,7 +1352,44 @@ impl ExtensionTrial {
         (!self.done.swap(true, Ordering::SeqCst)).then_some(guard)
     }
 
+    /// Cancels an undecided trial (used on runtime uninstall or superseding
+    /// upgrade) and deletes its own staged file so neither a timer nor
+    /// shutdown can later promote it.
+    pub(crate) fn cancel(&self) {
+        let Some(_guard) = self.decide() else { return };
+        remove(&self.dir.join(&self.trying_file));
+    }
+
+    /// Attempts to accept this trial once. Returns `true` ONLY when this call
+    /// won `decide()`, verified the staged file's exact `(id, build, sha256)`
+    /// against `self.receipt`, recorded it in `TrustStore`, and promoted it to
+    /// `current.nshpkg`.
+    pub(crate) fn try_accept(&self) -> bool {
+        let Some(_guard) = self.decide() else {
+            return false;
+        };
+        match self.accept() {
+            Ok(()) => {
+                log::info!(
+                    "extensions: {} build {} is healthy: installed",
+                    self.receipt.app.id,
+                    self.receipt.app.build
+                );
+                true
+            }
+            Err(err) => {
+                log::error!("extensions: cannot install the healthy extension: {err}");
+                false
+            }
+        }
+    }
+
     fn accept(&self) -> Result<(), String> {
+        let bytes = read_confined_file(
+            &self.dir,
+            &[&self.trying_file],
+            nsh_js::MAX_EXTENSION_PACKAGE_BYTES,
+        )?;
         {
             let _trust = TRUST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let mut trust =
@@ -1040,25 +1397,37 @@ impl ExtensionTrial {
             for root in &self.roots {
                 trust.add_root(*root);
             }
+            // Bind promotion strictly to the exact verified receipt digest & identity.
+            let verified = trust.verify(&bytes, "").map_err(|e| e.to_string())?;
+            if verified.sha256 != self.receipt.sha256
+                || verified.app.id != self.receipt.app.id
+                || verified.app.build != self.receipt.app.build
+            {
+                return Err(format!(
+                    "staged trial {} does not match receipt {} build {} ({})",
+                    self.trying_file,
+                    self.receipt.app.id,
+                    self.receipt.app.build,
+                    self.receipt.sha256
+                ));
+            }
             trust
                 .accept_receipt(&self.receipt)
                 .map_err(|e| e.to_string())?;
         }
-        std::fs::rename(self.dir.join(TRYING), self.dir.join(CURRENT)).map_err(|e| e.to_string())
+        let trying = self.dir.join(&self.trying_file);
+        let current = self.dir.join(CURRENT);
+        reject_symlink(&trying)?;
+        reject_symlink(&current)?;
+        std::fs::rename(&trying, &current).map_err(|e| e.to_string())?;
+        clean_assets(&self.dir, Some(&self.receipt.sha256));
+        Ok(())
     }
 }
 
 impl Trial for ExtensionTrial {
     fn healthy(&self) {
-        let Some(_guard) = self.decide() else { return };
-        match self.accept() {
-            Ok(()) => log::info!(
-                "extensions: {} build {} is healthy: installed",
-                self.receipt.app.id,
-                self.receipt.app.build
-            ),
-            Err(err) => log::error!("extensions: cannot install the healthy extension: {err}"),
-        }
+        let _ = self.try_accept();
     }
 
     fn failed(&self, error: &AppError) {
@@ -1069,8 +1438,291 @@ impl Trial for ExtensionTrial {
             self.receipt.app.build,
             error.message
         );
-        remove(&self.dir.join(TRYING));
+        remove(&self.dir.join(&self.trying_file));
+        if let Some(failed_assets) = &self.failed_assets {
+            let _ = std::fs::remove_dir_all(failed_assets);
+        }
     }
+}
+
+/// A verified extension package prepared for runtime activation in the
+/// running VM without restarting the app.
+pub(crate) struct RuntimeExtensionInstall {
+    pub(crate) info: nsh_core::runtime::ExtensionInfo,
+    pub(crate) source: String,
+    pub(crate) bytecode: Option<Vec<u8>>,
+    pub(crate) source_map: Option<Arc<str>>,
+    pub(crate) assets: Option<PathBuf>,
+    pub(crate) trial: Arc<ExtensionTrial>,
+    pub(crate) upgraded: bool,
+    pub(crate) previous_info: Option<nsh_core::runtime::ExtensionInfo>,
+}
+
+/// Result of [`install_extension_runtime`].
+pub(crate) enum RuntimeInstallOutcome {
+    /// Verified and written to `next.nshpkg` without activating (`activate: false`).
+    Staged {
+        info: nsh_core::runtime::ExtensionInfo,
+        upgraded: bool,
+    },
+    /// Verified, unpacked, and staged to `trying-<sha256>.nshpkg` ready to activate.
+    Ready(Box<RuntimeExtensionInstall>),
+}
+
+/// Reads and verifies metadata of an installed `current.nshpkg` in `dir`
+/// against `trust` and `host` (never trusting self-signatures alone).
+fn current_extension_info(
+    dir: &Path,
+    id: &str,
+    trust: &TrustStore,
+    host: &ExtensionHost,
+) -> Option<nsh_core::runtime::ExtensionInfo> {
+    let bytes = read_confined_file(dir, &[CURRENT], nsh_js::MAX_EXTENSION_PACKAGE_BYTES).ok()?;
+    let package = verify_extension(trust, &bytes, Some(id), host).ok()?;
+    let api = package.extension.as_ref()?.api;
+    Some(nsh_core::runtime::ExtensionInfo::new(
+        package.app.id,
+        package.app.version,
+        package.app.build,
+        api.to_string(),
+        nsh_core::runtime::ExtensionState::Running,
+    ))
+}
+
+/// Atomically writes `bytes` to `dir/filename` via a unique `create_new`
+/// sibling file (never follows pre-existing symlinks).
+fn write_atomic_confined(dir: &Path, filename: &str, bytes: &[u8]) -> Result<(), String> {
+    reject_symlink(dir)?;
+    let dest = dir.join(filename);
+    reject_symlink(&dest)?;
+    let nonce = STAGE_NONCE.fetch_add(1, Ordering::Relaxed);
+    let part = dir.join(format!(".{filename}.{}.{nonce}.part", std::process::id()));
+    let write_res = (|| -> Result<(), String> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&part)
+            .map_err(|e| format!("{}: {e}", part.display()))?;
+        std::io::Write::write_all(&mut file, bytes)
+            .map_err(|e| format!("{}: {e}", part.display()))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        remove(&part);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&part, &dest) {
+        remove(&part);
+        return Err(format!("{}: {err}", dest.display()));
+    }
+    Ok(())
+}
+
+/// Verifies and stages a signed extension package at runtime for
+/// `Extensions.install` (`docs/dev/extensions.md`).
+///
+/// Bound to the immutable [`ExtensionHost`] validated against `bundle.app_id`
+/// at startup. Enforces every launch-time security check (trusted root
+/// certificate chain, revocation list, trust-store rollback floor,
+/// single-segment extension id, case-alias check, symlink confinement, host
+/// app id, API compatibility, host profile, capability ceiling, and bounded
+/// sizes) before touching disk or the running VM.
+#[allow(clippy::too_many_arguments, reason = "each says what is checked")]
+pub(crate) fn install_extension_runtime(
+    source: nsh_js::ExtensionInstallSource,
+    expected_id: Option<&str>,
+    expected_sha256: Option<&str>,
+    activate: bool,
+    updates: &Path,
+    host: &ExtensionHost,
+    running_builds: &std::collections::HashMap<String, u64>,
+) -> Result<RuntimeInstallOutcome, String> {
+    if host.roots.is_empty() {
+        return Err("the app trusts no extension roots".into());
+    }
+    let extensions_root = ensure_confined_dir(updates, &[EXTENSIONS])?;
+
+    let (bytes, staged_id) = match source {
+        nsh_js::ExtensionInstallSource::Bytes(bytes) => {
+            if bytes.is_empty() {
+                return Err("extension package is empty".into());
+            }
+            if bytes.len() > nsh_js::MAX_EXTENSION_PACKAGE_BYTES {
+                return Err(format!(
+                    "extension package size {} exceeds limit of {} bytes",
+                    bytes.len(),
+                    nsh_js::MAX_EXTENSION_PACKAGE_BYTES
+                ));
+            }
+            (bytes, None)
+        }
+        nsh_js::ExtensionInstallSource::Staged(id) => {
+            if !nsh_core::js::is_valid_extension_id(&id) {
+                return Err(format!("{id:?} is no extension id"));
+            }
+            if let Some(expected) = expected_id
+                && expected != id
+            {
+                return Err(format!("expected extension {expected:?}, got {id:?}"));
+            }
+            let exact = check_no_case_alias(&extensions_root, &id)?;
+            if !exact {
+                return Err(format!("no staged package for extension {id:?}"));
+            }
+            let bytes = read_confined_file(
+                &extensions_root,
+                &[&id, NEXT],
+                nsh_js::MAX_EXTENSION_PACKAGE_BYTES,
+            )
+            .map_err(|e| format!("no staged package for extension {id:?}: {e}"))?;
+            (bytes, Some(id))
+        }
+    };
+
+    let expected_id = expected_id.or(staged_id.as_deref());
+    let (package, previous_info) = {
+        let _trust = TRUST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let trust = host.trust(updates)?;
+        let package =
+            verify_extension(&trust, &bytes, expected_id, host).map_err(|e| e.to_string())?;
+        if !nsh_core::js::is_valid_extension_id(&package.app.id) {
+            return Err(format!("{:?} is no extension id", package.app.id));
+        }
+        if let Some(expected) = expected_sha256
+            && package.sha256 != expected
+        {
+            return Err(format!(
+                "extension package sha256 mismatch: expected {expected}, got {}",
+                package.sha256
+            ));
+        }
+        let exact = check_no_case_alias(&extensions_root, &package.app.id)?;
+        let previous_info = if exact {
+            current_extension_info(
+                &extensions_root.join(&package.app.id),
+                &package.app.id,
+                &trust,
+                host,
+            )
+        } else {
+            None
+        };
+        (package, previous_info)
+    };
+
+    let id = package.app.id.clone();
+    let existing_build = previous_info
+        .as_ref()
+        .map(|info| info.build)
+        .into_iter()
+        .chain(running_builds.get(&id).copied())
+        .max();
+    if let Some(installed_build) = existing_build
+        && package.app.build <= installed_build
+    {
+        return Err(format!(
+            "build {} is not newer than the installed build {installed_build}",
+            package.app.build
+        ));
+    }
+    let upgraded = existing_build.is_some();
+
+    let dir = ensure_confined_dir(&extensions_root, &[&id])?;
+    let api = package
+        .extension
+        .as_ref()
+        .map(|e| e.api)
+        .unwrap_or_default();
+
+    if !activate {
+        if staged_id.is_none() {
+            write_atomic_confined(&dir, NEXT, &bytes)?;
+        }
+        let info = nsh_core::runtime::ExtensionInfo::new(
+            id,
+            package.app.version,
+            package.app.build,
+            api.to_string(),
+            nsh_core::runtime::ExtensionState::Trial,
+        );
+        return Ok(RuntimeInstallOutcome::Staged { info, upgraded });
+    }
+
+    // Extract assets FIRST before touching staged package files so a failed
+    // extraction never consumes `next.nshpkg` or disturbs active trials.
+    let assets = unpack_extension(&package, &dir)
+        .map_err(|err| format!("cannot unpack assets for {id}: {err}"))?;
+    let trying_file = format!("{TRYING_PREFIX}{}.nshpkg", package.sha256);
+    if let Err(err) = write_atomic_confined(&dir, &trying_file, &bytes) {
+        if let Some(unpacked) = &assets {
+            let _ = std::fs::remove_dir_all(unpacked);
+        }
+        return Err(err);
+    }
+    if staged_id.is_some()
+        && read_confined_file(&dir, &[NEXT], nsh_js::MAX_EXTENSION_PACKAGE_BYTES)
+            .is_ok_and(|next_bytes| next_bytes == bytes)
+    {
+        remove(&dir.join(NEXT));
+    }
+    let receipt = package.receipt();
+    let trial = Arc::new(ExtensionTrial {
+        dir,
+        trying_file,
+        updates: updates.to_owned(),
+        roots: host.roots.clone(),
+        receipt,
+        failed_assets: assets.clone(),
+        done: AtomicBool::new(false),
+        lock: Mutex::new(()),
+    });
+    for ignored in &package.ignored {
+        log::warn!("extension {id}: ignored {ignored}");
+    }
+    let bytecode = package.bytecode().map(<[u8]>::to_vec);
+    let info = nsh_core::runtime::ExtensionInfo::new(
+        id,
+        package.app.version,
+        package.app.build,
+        api.to_string(),
+        nsh_core::runtime::ExtensionState::Trial,
+    );
+    Ok(RuntimeInstallOutcome::Ready(Box::new(
+        RuntimeExtensionInstall {
+            info,
+            source: package.source,
+            bytecode,
+            source_map: package.source_map.as_deref().map(Arc::from),
+            assets,
+            trial,
+            upgraded,
+            previous_info,
+        },
+    )))
+}
+
+/// Removes extension `id`'s installed files under `updates/extensions/<id>/`
+/// while preserving `updates/trust/` (so rollback floors and revocations
+/// remain enforced). Refuses symlinks and case-insensitive aliases.
+/// Returns `true` if the exact extension directory existed.
+pub(crate) fn uninstall_extension_runtime(id: &str, updates: &Path) -> Result<bool, String> {
+    if !nsh_core::js::is_valid_extension_id(id) {
+        return Err(format!("{id:?} is no extension id"));
+    }
+    let extensions_root = updates.join(EXTENSIONS);
+    if !extensions_root.exists() {
+        return Ok(false);
+    }
+    reject_symlink(updates)?;
+    reject_symlink(&extensions_root)?;
+    let exact = check_no_case_alias(&extensions_root, id)?;
+    if !exact {
+        return Ok(false);
+    }
+    let dir = extensions_root.join(id);
+    reject_symlink(&dir)?;
+    std::fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    Ok(true)
 }
 
 /// The app's trial and its extensions' ([`extensions_to_run`]): healthy
@@ -1975,6 +2627,570 @@ mod tests {
             launch(shipped, &resources, None, &any_host())
                 .extensions()
                 .is_empty()
+        );
+    }
+
+    fn runtime_host_for(config: &str, policy: Policy) -> ExtensionHost {
+        let mut bundle =
+            crate::Bundle::source("export default () => {};".to_string()).with_app_id(Some(ID));
+        bundle.policy = policy;
+        bundle.updater_config = Some(Arc::from(config.as_bytes()));
+        read_extension_host(&bundle, &any_host()).expect("valid test extension host")
+    }
+
+    #[test]
+    fn runtime_install_upgrade_rollback_and_uninstall_enforce_security_boundaries() {
+        let ext_keys = extension_keys(&["com.example.app.*"]);
+        let updates = temp("ext-runtime");
+        let config = serde_json::json!({
+            "id": ID,
+            "version": "1.0.0",
+            "github": "o/r",
+            "build": 1,
+            "extensions": { "api": "1.4", "roots": [ext_keys.root.public().to_base64()] },
+        })
+        .to_string();
+        let policy = Policy {
+            declared: Some(crate::parse_capabilities(r#"{"clipboard":false}"#).unwrap()),
+            ..Policy::default()
+        };
+        let host = runtime_host_for(&config, policy);
+        let empty_running = std::collections::HashMap::new();
+
+        // 1. Fresh runtime install (stage-only first, then activate staged).
+        let v2 = ext_keys.extension(Ext {
+            build: 2,
+            ..Ext::default()
+        });
+        let staged = install_extension_runtime(
+            nsh_js::ExtensionInstallSource::Bytes(v2.clone()),
+            Some(EXT),
+            None,
+            false,
+            &updates,
+            &host,
+            &empty_running,
+        )
+        .unwrap();
+        let RuntimeInstallOutcome::Staged { info, upgraded } = staged else {
+            panic!("expected staged outcome");
+        };
+        assert_eq!((info.id.as_str(), info.build, upgraded), (EXT, 2, false));
+        let ext_dir = updates.join(EXTENSIONS).join(EXT);
+        assert!(ext_dir.join(NEXT).exists());
+
+        // Activate staged package -> writes trying-<sha256>.nshpkg and unpacks assets.
+        let ready = install_extension_runtime(
+            nsh_js::ExtensionInstallSource::Staged(EXT.into()),
+            None,
+            None,
+            true,
+            &updates,
+            &host,
+            &empty_running,
+        )
+        .unwrap();
+        let RuntimeInstallOutcome::Ready(v2_install) = ready else {
+            panic!("expected ready outcome");
+        };
+        assert!(!v2_install.upgraded);
+        assert!(v2_install.previous_info.is_none());
+        let v2_trying = ext_dir.join(&v2_install.trial.trying_file);
+        assert!(v2_trying.exists() && !ext_dir.join(NEXT).exists());
+        let v2_assets = v2_install.assets.clone().expect("v2 has assets");
+        assert!(v2_assets.join("ext").join(EXT).join("a.txt").exists());
+        assert!(v2_install.trial.try_accept());
+        assert!(ext_dir.join(CURRENT).exists() && !v2_trying.exists());
+
+        // 2. Security rejections leave current.nshpkg untouched.
+        let mut tampered = ext_keys.extension(Ext {
+            build: 3,
+            ..Ext::default()
+        });
+        let mid = tampered.len() / 2;
+        tampered[mid] ^= 1;
+        let untrusted = extension_keys(&["com.example.app.*"]).extension(Ext {
+            build: 3,
+            ..Ext::default()
+        });
+        let wrong_host = ext_keys.extension(Ext {
+            build: 3,
+            host: "com.example.other",
+            ..Ext::default()
+        });
+        let bad_api = ext_keys.extension(Ext {
+            build: 3,
+            api: (2, 0),
+            ..Ext::default()
+        });
+        let unmet_profile = ext_keys.extension(Ext {
+            build: 3,
+            needs: &[("acme-ui", "0.3.0")],
+            ..Ext::default()
+        });
+        let excess_cap = ext_keys.extension(Ext {
+            build: 3,
+            capabilities: Some(serde_json::json!({ "clipboard": true })),
+            ..Ext::default()
+        });
+        let app_pkg = Keys::new().package(ID, 3);
+        let same_build = v2.clone();
+        for (label, bytes, expected_id, expected_sha) in [
+            ("tampered", tampered, None, None),
+            ("untrusted", untrusted, None, None),
+            ("wrong_host", wrong_host, None, None),
+            ("bad_api", bad_api, None, None),
+            ("unmet_profile", unmet_profile, None, None),
+            ("excess_cap", excess_cap, None, None),
+            ("app_pkg", app_pkg, None, None),
+            ("same_build", same_build, None, None),
+            (
+                "wrong_expected_id",
+                ext_keys.extension(Ext {
+                    build: 3,
+                    ..Ext::default()
+                }),
+                Some("com.example.app.other"),
+                None,
+            ),
+            (
+                "wrong_sha256",
+                ext_keys.extension(Ext {
+                    build: 3,
+                    ..Ext::default()
+                }),
+                Some(EXT),
+                Some("0000000000000000000000000000000000000000000000000000000000000000"),
+            ),
+        ] {
+            let err = install_extension_runtime(
+                nsh_js::ExtensionInstallSource::Bytes(bytes),
+                expected_id,
+                expected_sha,
+                true,
+                &updates,
+                &host,
+                &empty_running,
+            );
+            assert!(err.is_err(), "{label} must be refused");
+        }
+        // Traversal ids refused in staged install and uninstall.
+        for bad_id in ["", ".", "..", "../escape", "a/b", "ext#1"] {
+            assert!(
+                install_extension_runtime(
+                    nsh_js::ExtensionInstallSource::Staged(bad_id.into()),
+                    None,
+                    None,
+                    true,
+                    &updates,
+                    &host,
+                    &empty_running,
+                )
+                .is_err(),
+                "staged {bad_id:?}"
+            );
+            assert!(uninstall_extension_runtime(bad_id, &updates).is_err());
+        }
+        assert!(ext_dir.join(CURRENT).exists());
+
+        // 3. Upgrade build 2 -> 3 that fails its trial deletes trying + v3 assets, keeps current build 2.
+        let v3 = ext_keys.extension(Ext {
+            build: 3,
+            ..Ext::default()
+        });
+        let RuntimeInstallOutcome::Ready(v3_fail) = install_extension_runtime(
+            nsh_js::ExtensionInstallSource::Bytes(v3),
+            Some(EXT),
+            None,
+            true,
+            &updates,
+            &host,
+            &empty_running,
+        )
+        .unwrap() else {
+            panic!("expected ready upgrade");
+        };
+        assert!(v3_fail.upgraded);
+        assert_eq!(v3_fail.previous_info.as_ref().map(|i| i.build), Some(2));
+        let v3_trying = ext_dir.join(&v3_fail.trial.trying_file);
+        let v3_assets = v3_fail.assets.clone().expect("v3 assets");
+        assert!(v3_trying.exists() && v3_assets.exists());
+        v3_fail.trial.failed(&fatal());
+        assert!(!v3_trying.exists());
+        assert!(!v3_assets.exists(), "failed upgrade assets cleaned up");
+        assert!(ext_dir.join(CURRENT).exists());
+        assert!(v2_assets.exists(), "previous current assets preserved");
+
+        // 4. Upgrade build 2 -> 4 that passes trial replaces current and cleans old assets.
+        let v4 = ext_keys.extension(Ext {
+            build: 4,
+            ..Ext::default()
+        });
+        let RuntimeInstallOutcome::Ready(v4_ok) = install_extension_runtime(
+            nsh_js::ExtensionInstallSource::Bytes(v4.clone()),
+            Some(EXT),
+            None,
+            true,
+            &updates,
+            &host,
+            &empty_running,
+        )
+        .unwrap() else {
+            panic!("expected ready upgrade");
+        };
+        assert!(v4_ok.trial.try_accept());
+        let trust = host.trust(&updates).unwrap();
+        assert_eq!(
+            current_extension_info(&ext_dir, EXT, &trust, &host).map(|i| i.build),
+            Some(4)
+        );
+        assert!(!v2_assets.exists(), "old assets cleaned after promotion");
+
+        // 5. Uninstall removes extension dir, keeps trust floor:
+        //    - older build 3 is still rejected (anti-rollback),
+        //    - same accepted build 4 can be cleanly reinstalled.
+        assert!(uninstall_extension_runtime(EXT, &updates).unwrap());
+        assert!(!ext_dir.exists());
+        assert!(!uninstall_extension_runtime(EXT, &updates).unwrap());
+        assert!(
+            install_extension_runtime(
+                nsh_js::ExtensionInstallSource::Bytes(ext_keys.extension(Ext {
+                    build: 3,
+                    ..Ext::default()
+                })),
+                None,
+                None,
+                true,
+                &updates,
+                &host,
+                &empty_running,
+            )
+            .is_err(),
+            "rollback below accepted build 4 must stay blocked after uninstall"
+        );
+        let RuntimeInstallOutcome::Ready(reinstalled) = install_extension_runtime(
+            nsh_js::ExtensionInstallSource::Bytes(v4),
+            None,
+            None,
+            true,
+            &updates,
+            &host,
+            &empty_running,
+        )
+        .unwrap() else {
+            panic!("reinstall of accepted build 4 should succeed");
+        };
+        assert!(!reinstalled.upgraded);
+        // Cancelling a trial prevents later promotion.
+        reinstalled.trial.cancel();
+        assert!(!reinstalled.trial.try_accept());
+        assert!(!ext_dir.join(CURRENT).exists());
+    }
+
+    #[test]
+    fn read_extension_host_binds_bundle_app_id_and_rejects_mismatch() {
+        let ext_keys = extension_keys(&["com.example.app.*"]);
+        let config = serde_json::json!({
+            "id": ID,
+            "version": "1.0.0",
+            "github": "o/r",
+            "build": 1,
+            "extensions": { "api": "1.4", "roots": [ext_keys.root.public().to_base64()] },
+        })
+        .to_string();
+        let make_bundle = |app_id: Option<&str>, updater_config: Option<&str>| {
+            let mut b = crate::Bundle::source("export default () => {};".to_string());
+            b.app_id = app_id.map(str::to_owned);
+            b.updater_config = updater_config.map(|s| Arc::from(s.as_bytes()));
+            b
+        };
+        assert!(
+            read_extension_host(&make_bundle(Some(ID), None), &any_host()).is_none(),
+            "missing host updater_config must not enable runtime extensions"
+        );
+        assert!(
+            read_extension_host(&make_bundle(None, Some(&config)), &any_host()).is_none(),
+            "bundle without app_id must not match config.id"
+        );
+        assert!(
+            read_extension_host(
+                &make_bundle(Some("com.example.other"), Some(&config)),
+                &any_host()
+            )
+            .is_none(),
+            "mismatched bundle.app_id vs config.id must be rejected"
+        );
+        let host = read_extension_host(&make_bundle(Some(ID), Some(&config)), &any_host())
+            .expect("matching bundle.app_id and updater_config.id should succeed");
+        assert_eq!(host.app_id, ID);
+        assert_eq!(host.roots.len(), 1);
+    }
+
+    #[test]
+    fn current_extension_info_rejects_untrusted_self_signed_package() {
+        let ext_keys = extension_keys(&["com.example.app.*"]);
+        let rogue_keys = extension_keys(&["com.example.app.*"]);
+        let updates = temp("ext-untrusted-current");
+        let config = serde_json::json!({
+            "id": ID,
+            "version": "1.0.0",
+            "github": "o/r",
+            "build": 1,
+            "extensions": { "api": "1.4", "roots": [ext_keys.root.public().to_base64()] },
+        })
+        .to_string();
+        let host = runtime_host_for(&config, Policy::default());
+        let ext_dir = updates.join(EXTENSIONS).join(EXT);
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        let rogue_pkg = rogue_keys.extension(Ext {
+            build: 9,
+            ..Ext::default()
+        });
+        std::fs::write(ext_dir.join(CURRENT), &rogue_pkg).unwrap();
+
+        let trust = host.trust(&updates).unwrap();
+        assert!(
+            current_extension_info(&ext_dir, EXT, &trust, &host).is_none(),
+            "self-signed package not rooted in host trust must be ignored"
+        );
+    }
+
+    #[test]
+    fn runtime_trials_are_independent_and_digest_bound() {
+        let ext_keys = extension_keys(&["com.example.app.*"]);
+        let updates = temp("ext-digest-bound");
+        let config = serde_json::json!({
+            "id": ID,
+            "version": "1.0.0",
+            "github": "o/r",
+            "build": 1,
+            "extensions": { "api": "1.4", "roots": [ext_keys.root.public().to_base64()] },
+        })
+        .to_string();
+        let host = runtime_host_for(&config, Policy::default());
+        let empty_running = std::collections::HashMap::new();
+        let ext_dir = updates.join(EXTENSIONS).join(EXT);
+
+        let v2 = ext_keys.extension(Ext {
+            build: 2,
+            ..Ext::default()
+        });
+        let v3 = ext_keys.extension(Ext {
+            build: 3,
+            ..Ext::default()
+        });
+        let RuntimeInstallOutcome::Ready(r2) = install_extension_runtime(
+            nsh_js::ExtensionInstallSource::Bytes(v2.clone()),
+            Some(EXT),
+            None,
+            true,
+            &updates,
+            &host,
+            &empty_running,
+        )
+        .unwrap() else {
+            panic!("expected ready v2");
+        };
+        let RuntimeInstallOutcome::Ready(r3) = install_extension_runtime(
+            nsh_js::ExtensionInstallSource::Bytes(v3.clone()),
+            Some(EXT),
+            None,
+            true,
+            &updates,
+            &host,
+            &empty_running,
+        )
+        .unwrap() else {
+            panic!("expected ready v3");
+        };
+        // Both trial files coexist independently under distinct sha256 names.
+        assert_ne!(r2.trial.trying_file, r3.trial.trying_file);
+        assert!(ext_dir.join(&r2.trial.trying_file).exists());
+        assert!(ext_dir.join(&r3.trial.trying_file).exists());
+
+        // Swapping v3's bytes into v2's trying file must fail digest-bound try_accept.
+        std::fs::write(ext_dir.join(&r2.trial.trying_file), &v3).unwrap();
+        assert!(
+            !r2.trial.try_accept(),
+            "stale receipt must refuse to promote replacement bytes"
+        );
+        assert!(!ext_dir.join(CURRENT).exists());
+
+        // r3 still promotes cleanly under its own matching receipt.
+        assert!(r3.trial.try_accept());
+        assert!(ext_dir.join(CURRENT).exists());
+    }
+
+    #[test]
+    fn runtime_install_and_uninstall_reject_case_aliases_and_symlinks() {
+        let ext_keys = extension_keys(&["com.example.app.*"]);
+        let updates = temp("ext-alias-symlink");
+        let config = serde_json::json!({
+            "id": ID,
+            "version": "1.0.0",
+            "github": "o/r",
+            "build": 1,
+            "extensions": { "api": "1.4", "roots": [ext_keys.root.public().to_base64()] },
+        })
+        .to_string();
+        let host = runtime_host_for(&config, Policy::default());
+        let empty_running = std::collections::HashMap::new();
+
+        // Install `com.example.app.tools` (lowercase).
+        let v1 = ext_keys.extension(Ext {
+            id: "com.example.app.tools",
+            build: 1,
+            ..Ext::default()
+        });
+        let RuntimeInstallOutcome::Ready(r1) = install_extension_runtime(
+            nsh_js::ExtensionInstallSource::Bytes(v1),
+            None,
+            None,
+            true,
+            &updates,
+            &host,
+            &empty_running,
+        )
+        .unwrap() else {
+            panic!("expected ready");
+        };
+        assert!(r1.trial.try_accept());
+
+        // Installing or uninstalling case-alias `com.example.app.Tools` must be rejected.
+        let alias = ext_keys.extension(Ext {
+            id: "com.example.app.Tools",
+            build: 1,
+            ..Ext::default()
+        });
+        assert!(
+            install_extension_runtime(
+                nsh_js::ExtensionInstallSource::Bytes(alias),
+                None,
+                None,
+                true,
+                &updates,
+                &host,
+                &empty_running,
+            )
+            .is_err(),
+            "case-insensitive alias install must be rejected"
+        );
+        assert!(
+            uninstall_extension_runtime("com.example.app.Tools", &updates).is_err(),
+            "case-insensitive alias uninstall must be rejected"
+        );
+        assert!(
+            updates
+                .join(EXTENSIONS)
+                .join("com.example.app.tools")
+                .join(CURRENT)
+                .exists(),
+            "original extension directory must stay intact"
+        );
+
+        #[cfg(unix)]
+        {
+            let outside = temp("ext-symlink-outside");
+            let sym_id = "com.example.app.sym";
+            let sym_dir = updates.join(EXTENSIONS).join(sym_id);
+            std::os::unix::fs::symlink(&outside, &sym_dir).unwrap();
+            let sym_pkg = ext_keys.extension(Ext {
+                id: sym_id,
+                build: 1,
+                ..Ext::default()
+            });
+            assert!(
+                install_extension_runtime(
+                    nsh_js::ExtensionInstallSource::Bytes(sym_pkg),
+                    None,
+                    None,
+                    true,
+                    &updates,
+                    &host,
+                    &empty_running,
+                )
+                .is_err(),
+                "symlinked extension directory must be refused on install"
+            );
+            assert!(
+                uninstall_extension_runtime(sym_id, &updates).is_err(),
+                "symlinked extension directory must be refused on uninstall"
+            );
+            assert!(outside.exists(), "symlink target must not be deleted");
+        }
+    }
+
+    #[test]
+    fn runtime_install_rejects_oversized_and_case_colliding_assets() {
+        let ext_keys = extension_keys(&["com.example.app.*"]);
+        let updates = temp("ext-bounds");
+        let config = serde_json::json!({
+            "id": ID,
+            "version": "1.0.0",
+            "github": "o/r",
+            "build": 1,
+            "extensions": { "api": "1.4", "roots": [ext_keys.root.public().to_base64()] },
+        })
+        .to_string();
+        let host = runtime_host_for(&config, Policy::default());
+        let empty_running = std::collections::HashMap::new();
+
+        // Oversized staged next.nshpkg rejected before reading into memory.
+        let ext_dir = updates.join(EXTENSIONS).join(EXT);
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        let oversized = std::fs::File::create(ext_dir.join(NEXT)).unwrap();
+        oversized
+            .set_len((nsh_js::MAX_EXTENSION_PACKAGE_BYTES + 1) as u64)
+            .unwrap();
+        assert!(
+            install_extension_runtime(
+                nsh_js::ExtensionInstallSource::Staged(EXT.into()),
+                None,
+                None,
+                true,
+                &updates,
+                &host,
+                &empty_running,
+            )
+            .is_err(),
+            "oversized staged package must be rejected"
+        );
+        let _ = std::fs::remove_file(ext_dir.join(NEXT));
+
+        // Intra-package case-colliding assets must be rejected cleanly.
+        let contents = Contents::new(
+            nsh_package::App {
+                id: EXT.into(),
+                name: "Tools".into(),
+                version: "0.1.1".into(),
+                build: 1,
+            },
+            "export default () => 1;",
+        )
+        .asset("Icon.png", b"a".to_vec())
+        .asset("icon.png", b"b".to_vec())
+        .extension(nsh_package::Extension::new(ID, ApiVersion::new(1, 2)));
+        let colliding = build(&contents, &ext_keys.release, &ext_keys.cert).unwrap();
+        assert!(
+            install_extension_runtime(
+                nsh_js::ExtensionInstallSource::Bytes(colliding),
+                None,
+                None,
+                true,
+                &updates,
+                &host,
+                &empty_running,
+            )
+            .is_err(),
+            "case-colliding asset paths inside one package must be rejected"
+        );
+        assert!(
+            !ext_dir.join("assets").exists()
+                || std::fs::read_dir(ext_dir.join("assets"))
+                    .unwrap()
+                    .next()
+                    .is_none(),
+            "failed extraction must leave no partial asset directories"
         );
     }
 }
