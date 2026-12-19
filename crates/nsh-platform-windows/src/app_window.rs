@@ -1584,6 +1584,7 @@ pub(crate) fn handle(
         m if m >= WM_APP => {
             if m == crate::notifications::taskbar_button_created() {
                 crate::notifications::reapply_badge(surface, hwnd);
+                crate::shell::button_created(hwnd);
             }
             Some(None)
         }
