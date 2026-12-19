@@ -1475,9 +1475,13 @@ impl AppView {
             crate::key_scheme::editing(stroke, config.multiline)
         };
         if let Some(action) = action {
+            let extend = match action {
+                crate::key_scheme::EditAction::Document(_) if stroke.modifiers.alt => false,
+                _ => stroke.modifiers.shift,
+            };
             if field.edit(
                 action,
-                stroke.modifiers.shift,
+                extend,
                 crate::text_input::EditContext {
                     config,
                     kill: &mut self.kill,
