@@ -3272,6 +3272,47 @@ mod tests {
         );
     }
 
+    /// A text out of sight when it is mounted (a list's overscan rows) is
+    /// not drawn into a backing store of Core Animation's in the next
+    /// commit: it waits, as one changed out of sight does, and draws once
+    /// it shows.
+    #[test]
+    fn a_text_mounted_out_of_sight_draws_when_it_shows() {
+        let _guard = detached_views_lock();
+        const HIDDEN: u32 = 711;
+        let engine = CoreTextEngine::default();
+        let surface = mounted_surface();
+        let mut state = State::default();
+
+        let mut items = Vec::new();
+        items.extend(create_and_insert(HIDDEN, 0.0, 0.0, 180.0, 32.0));
+        items.push(hidden_item(HIDDEN, true));
+        items.push(positioned_text_item(&engine, HIDDEN, "below the fold", 4.0));
+        submit(&surface, &MountBatch { items }, &mut state);
+        let hidden = mounted_view(&surface, HIDDEN);
+        let layer = hidden.shown_layer().expect("a text layer");
+        assert!(hidden.is_stale(), "it waits until it shows");
+        assert!(
+            !layer.needsDisplay(),
+            "Core Animation does not draw it in the next commit"
+        );
+        assert_eq!(layer_contents(&layer), None, "it holds no picture");
+
+        submit(
+            &surface,
+            &MountBatch {
+                items: vec![hidden_item(HIDDEN, false)],
+            },
+            &mut state,
+        );
+        assert!(!hidden.is_stale(), "the shown text was revisited");
+        layer.displayIfNeeded();
+        assert!(
+            alpha_from(&layer_pixels(&layer), 0),
+            "it draws once it shows"
+        );
+    }
+
     /// A leaf text emptied at a zero frame (a `display: none` panel) and
     /// given its frame back draws on its own surface: what Core Animation
     /// shows of that picture is all of it, not the place its text had in

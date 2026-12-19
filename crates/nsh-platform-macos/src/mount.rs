@@ -197,6 +197,7 @@ impl Mounter {
         } else {
             // Drawn when it shows, if ever: no picture waits for it.
             crate::text::drop_raster(view);
+            view.skip_first_draw();
             if view.set_stale(true) {
                 self.stale.borrow_mut().push(view.clone());
             }
