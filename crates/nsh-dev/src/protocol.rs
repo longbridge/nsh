@@ -1111,16 +1111,17 @@ pub enum TestStep {
         /// Milliseconds the clock moves by.
         ms: u64,
     },
-    /// The texts on screen, in order: a list of strings.
-    Texts,
-    /// The text content of each view `selector` matches (`app.textsOf`): a
-    /// list of strings, one per match in [`TestStep::Count`]'s order. Each
-    /// is the text of the view and of every view inside it in tree order,
-    /// joined with nothing between, as DOM's `textContent`: hidden ones
-    /// included, untrimmed, labels aside, inputs' values aside.
-    TextsOf {
-        /// The selector.
-        selector: String,
+    /// The texts on screen, in order (`app.texts()`): a list of strings.
+    /// With a selector (`app.texts(selector)`), the text each view it
+    /// matches shows, one string per match in [`TestStep::Count`]'s order:
+    /// what the texts on screen hold of the view and the views inside it,
+    /// joined with nothing between, a text's inline views where they stand
+    /// in it; untrimmed, labels and inputs' values aside.
+    Texts {
+        /// The selector (`None`: every text on screen). Left out of the
+        /// wire when `None`, as before it was taken (`{"step":"texts"}`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selector: Option<String>,
     },
     /// How many views match: a number.
     Count {
@@ -1908,7 +1909,7 @@ mod tests {
         let step = AttachRequest::Step {
             id: 2,
             host: 5,
-            step: TestStep::Texts,
+            step: TestStep::Texts { selector: None },
             timeout_ms: 30_000,
         };
         assert_eq!(
@@ -2225,13 +2226,18 @@ mod tests {
     }
 
     #[test]
-    fn texts_of_travels_with_its_selector() {
-        let step = TestStep::TextsOf {
-            selector: "id:row".into(),
+    fn texts_travels_with_a_selector_and_without_one_as_before() {
+        let step = TestStep::Texts {
+            selector: Some("id:row".into()),
         };
         let wire = serde_json::to_string(&step).unwrap();
-        assert_eq!(wire, r#"{"step":"texts_of","selector":"id:row"}"#);
+        assert_eq!(wire, r#"{"step":"texts","selector":"id:row"}"#);
         assert_eq!(serde_json::from_str::<TestStep>(&wire).unwrap(), step);
+        let all = TestStep::Texts { selector: None };
+        assert_eq!(serde_json::to_string(&all).unwrap(), r#"{"step":"texts"}"#);
+        for wire in [r#"{"step":"texts"}"#, r#"{"step":"texts","selector":null}"#] {
+            assert_eq!(serde_json::from_str::<TestStep>(wire).unwrap(), all);
+        }
     }
 
     #[test]

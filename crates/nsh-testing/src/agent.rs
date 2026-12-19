@@ -938,13 +938,11 @@ pub trait Scene: Send + Sync {
     fn long_press_delay(&self, id: NodeId) -> Result<Option<f32>, String>;
     /// Whether scroll view `id` scrolls horizontally.
     fn horizontal(&self, id: NodeId) -> Result<bool, String>;
-    /// The texts on screen, in order.
-    fn texts(&self) -> Result<Vec<String>, String>;
+    /// The texts on screen, in order; with a selector, the text each view
+    /// it matches shows ([`Screen::match_texts`]).
+    fn texts(&self, selector: Option<&str>) -> Result<Vec<String>, String>;
     /// How many views `selector` matches.
     fn count(&self, selector: &str) -> Result<usize, String>;
-    /// The text content of each view `selector` matches
-    /// ([`Screen::texts_of`]).
-    fn texts_of(&self, selector: &str) -> Result<Vec<String>, String>;
     /// Whether a view matches `selector`.
     fn matches(&self, selector: &str) -> Result<bool, String>;
     /// Whether the view `selector` names takes input.
@@ -1184,20 +1182,20 @@ impl Scene for Model {
     fn horizontal(&self, id: NodeId) -> Result<bool, String> {
         Ok(self.lock().screen.scroll(id).is_some_and(|s| s.horizontal))
     }
-    fn texts(&self) -> Result<Vec<String>, String> {
-        Ok(self
-            .lock()
-            .screen
-            .texts()
-            .into_iter()
-            .map(str::to_owned)
-            .collect())
+    fn texts(&self, selector: Option<&str>) -> Result<Vec<String>, String> {
+        let model = self.lock();
+        match selector {
+            Some(selector) => model.screen.match_texts(selector),
+            None => Ok(model
+                .screen
+                .texts()
+                .into_iter()
+                .map(str::to_owned)
+                .collect()),
+        }
     }
     fn count(&self, selector: &str) -> Result<usize, String> {
         self.lock().screen.count(selector)
-    }
-    fn texts_of(&self, selector: &str) -> Result<Vec<String>, String> {
-        self.lock().screen.texts_of(selector)
     }
     fn matches(&self, selector: &str) -> Result<bool, String> {
         self.lock().screen.matches(selector)
@@ -1437,9 +1435,8 @@ pub fn answer(model: &Model, step: &TestStep) -> Option<Result<serde_json::Value
     use serde_json::{Value, to_value};
     let json = |r: Result<Value, serde_json::Error>| r.map_err(|e| e.to_string());
     Some(match step {
-        TestStep::Texts => model.texts().map(Value::from),
+        TestStep::Texts { selector } => model.texts(selector.as_deref()).map(Value::from),
         TestStep::Count { selector } => model.count(selector).map(Value::from),
-        TestStep::TextsOf { selector } => model.texts_of(selector).map(Value::from),
         TestStep::Shows { selector } => model.matches(selector).map(Value::from),
         TestStep::Enabled { selector } => model.enabled(selector).map(Value::from),
         TestStep::SpanStyle { selector } => {
@@ -1623,16 +1620,13 @@ impl Scene for RemoteScene {
     fn horizontal(&self, id: NodeId) -> Result<bool, String> {
         self.query(SceneQuery::Horizontal { id })
     }
-    fn texts(&self) -> Result<Vec<String>, String> {
-        self.get(TestStep::Texts)
+    fn texts(&self, selector: Option<&str>) -> Result<Vec<String>, String> {
+        self.get(TestStep::Texts {
+            selector: selector.map(Into::into),
+        })
     }
     fn count(&self, selector: &str) -> Result<usize, String> {
         self.get(TestStep::Count {
-            selector: selector.into(),
-        })
-    }
-    fn texts_of(&self, selector: &str) -> Result<Vec<String>, String> {
-        self.get(TestStep::TextsOf {
             selector: selector.into(),
         })
     }
@@ -2590,8 +2584,7 @@ impl Agent {
                 }
                 done(self.check())
             }
-            TestStep::Texts => Ok(Value::from(self.scene.texts()?)),
-            TestStep::TextsOf { selector } => Ok(Value::from(self.scene.texts_of(&selector)?)),
+            TestStep::Texts { selector } => Ok(Value::from(self.scene.texts(selector.as_deref())?)),
             TestStep::Count { selector } => {
                 let count = self.scene.count(&selector)?;
                 let count = if count == 0 && self.system_control(&selector).is_some() {
@@ -3825,7 +3818,7 @@ impl Agent {
     }
 
     fn on_screen(&self) -> String {
-        let texts = self.scene.texts().unwrap_or_default();
+        let texts = self.scene.texts(None).unwrap_or_default();
         format!(
             "on screen: [{}]",
             crate::failure::screen_texts(&texts, Some(crate::failure::SCREEN_TEXT_LIMIT))
@@ -4835,14 +4828,14 @@ mod tests {
         let (old, batch) = first(&model);
         model.apply(&batch);
         model.engine_started(old.control());
-        assert!(model.texts().unwrap().contains(&"Count: 0".to_owned()));
+        assert!(model.texts(None).unwrap().contains(&"Count: 0".to_owned()));
         // The app reloads: the next engine's first batch comes before it
         // started, as on the web.
         model.set_up_engine(&mut config);
         let (new, batch) = first(&model);
         model.apply(&batch);
         model.engine_started(new.control());
-        let texts = model.texts().unwrap();
+        let texts = model.texts(None).unwrap();
         assert_eq!(
             texts.iter().filter(|t| *t == "Count: 0").count(),
             1,
@@ -5155,7 +5148,7 @@ mod tests {
         };
         assert_eq!(agent.take(TestStep::Ready { timeout_ms: 5000 }), ok);
         assert_eq!(
-            agent.take(TestStep::Texts),
+            agent.take(TestStep::Texts { selector: None }),
             StepOutcome::Done {
                 value: serde_json::json!(["Count: 0", "Add"])
             }
@@ -5265,7 +5258,7 @@ mod tests {
     }
 
     #[test]
-    fn local_and_remote_scenes_read_the_texts_of_each_match() {
+    fn local_and_remote_scenes_read_the_text_each_match_shows() {
         use nsh_core::{MountItem, ViewKind, ViewProps};
         let model = Arc::new(Model::default());
         let frame = |id, y| MountItem::Frame {
@@ -5352,13 +5345,16 @@ mod tests {
                     focused: Mutex::new(false),
                 }),
             );
+            // Without a selector, the texts on screen; with one, what each
+            // match shows, the hidden text left out.
             for (selector, texts) in [
-                ("id:row", serde_json::json!(["One  two", ""])),
-                ("id:none", serde_json::json!([])),
+                (None, serde_json::json!(["One "])),
+                (Some("id:row"), serde_json::json!(["One ", ""])),
+                (Some("id:none"), serde_json::json!([])),
             ] {
                 assert_eq!(
-                    agent.take(TestStep::TextsOf {
-                        selector: selector.into()
+                    agent.take(TestStep::Texts {
+                        selector: selector.map(Into::into)
                     }),
                     StepOutcome::Done { value: texts }
                 );
@@ -5593,14 +5589,11 @@ mod tests {
         fn horizontal(&self, id: NodeId) -> Result<bool, String> {
             self.inner.horizontal(id)
         }
-        fn texts(&self) -> Result<Vec<String>, String> {
-            self.inner.texts()
+        fn texts(&self, selector: Option<&str>) -> Result<Vec<String>, String> {
+            self.inner.texts(selector)
         }
         fn count(&self, selector: &str) -> Result<usize, String> {
             self.inner.count(selector)
-        }
-        fn texts_of(&self, selector: &str) -> Result<Vec<String>, String> {
-            self.inner.texts_of(selector)
         }
         fn matches(&self, selector: &str) -> Result<bool, String> {
             self.inner.matches(selector)
@@ -5737,7 +5730,7 @@ mod tests {
             assert_eq!(scene.take_waits(), 0);
         }
         assert_eq!(
-            agent.take(TestStep::Texts),
+            agent.take(TestStep::Texts { selector: None }),
             StepOutcome::Done {
                 value: serde_json::json!(["Count: 10", "Add"])
             }
@@ -5970,7 +5963,7 @@ mod tests {
             ok
         );
         assert_eq!(
-            agent.take(TestStep::Texts),
+            agent.take(TestStep::Texts { selector: None }),
             StepOutcome::Done {
                 value: serde_json::json!(["Count: 1", "Add"])
             }
@@ -6019,7 +6012,7 @@ mod tests {
         );
         assert_eq!(*lost.lock().unwrap(), 0);
         assert_eq!(
-            agent.take(TestStep::Texts),
+            agent.take(TestStep::Texts { selector: None }),
             StepOutcome::Done {
                 value: serde_json::json!(["Count: 1", "Add"])
             }
@@ -7172,7 +7165,7 @@ mod tests {
             ok
         );
         assert_eq!(agent.take(TestStep::PendingPick), ok);
-        let StepOutcome::Done { value } = agent.take(TestStep::Texts) else {
+        let StepOutcome::Done { value } = agent.take(TestStep::Texts { selector: None }) else {
             panic!("texts failed");
         };
         let texts: Vec<String> = serde_json::from_value(value).unwrap();
@@ -7208,7 +7201,7 @@ mod tests {
             }),
             ok
         );
-        let StepOutcome::Done { value } = agent.take(TestStep::Texts) else {
+        let StepOutcome::Done { value } = agent.take(TestStep::Texts { selector: None }) else {
             panic!("texts failed");
         };
         let texts: Vec<String> = serde_json::from_value(value).unwrap();
@@ -7227,7 +7220,7 @@ mod tests {
             ok
         );
         assert_eq!(agent.take(TestStep::AnswerPick { files: Vec::new() }), ok);
-        let StepOutcome::Done { value } = agent.take(TestStep::Texts) else {
+        let StepOutcome::Done { value } = agent.take(TestStep::Texts { selector: None }) else {
             panic!("texts failed");
         };
         let texts: Vec<String> = serde_json::from_value(value).unwrap();

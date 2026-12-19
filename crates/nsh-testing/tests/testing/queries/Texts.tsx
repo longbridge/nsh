@@ -16,6 +16,10 @@ mount(() => <Window id="main">{() => (
       <View style={{ height: 20, visibility: "hidden" }}><Text>Ghost</Text></View>
       <Text>a<Text style={{ visibility: "hidden" }}>b</Text>c</Text>
     </View>
+    <View testID="clip" style={{ height: 20, overflow: "hidden" }}>
+      <Text>In</Text>
+      <Text style={{ position: "absolute", top: 40 }}>Out</Text>
+    </View>
     <Text testID="spaced">{"  padded  "}</Text>
     <View testID="labelled" accessibilityLabel="Label" style={{ height: 20 }}><Text>Body</Text></View>
     <View testID="form" style={{ height: 60 }}>
