@@ -3556,6 +3556,10 @@ final class Mounter {
             case 0:
                 focus(id, v);
                 break;
+            case 72:
+                // `Command::FocusInPlace`: the pointer's focus.
+                focusInPlace(id, v);
+                break;
             case 1:
                 blurPending(id, v);
                 if (v instanceof InputBox) {
@@ -4395,6 +4399,23 @@ final class Mounter {
         // (`inputFocusWaits`), so a newer request or a blur ends it.
         if (v instanceof InputBox) ((InputBox) v).focus();
         else focusManaged(id);
+    }
+
+    /**
+     * {@link #focus} without the scroll views around `v` bringing it into
+     * view (`Command::FocusInPlace`): the pointer gave it the focus, so it
+     * is where the pointer is, and scrolling would put another view under
+     * the still pointer. A `ScrollView` reveals a newly focused view only
+     * when its reveal-on-focus hint is set (`requestChildFocus`).
+     */
+    private void focusInPlace(int id, View v) {
+        boolean reveal = v != null && v.getRevealOnFocusHint();
+        if (reveal) v.setRevealOnFocusHint(false);
+        try {
+            focus(id, v);
+        } finally {
+            if (reveal) v.setRevealOnFocusHint(true);
+        }
     }
 
     /**
