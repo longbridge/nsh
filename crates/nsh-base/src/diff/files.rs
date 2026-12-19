@@ -1057,22 +1057,23 @@ deleted file mode 100644
             assert!(!joined.sections.is_empty());
             let mut changes = 0;
             for section in &joined.sections {
-                let full = DiffModel::compute_with(&section.old, &section.new, false);
+                let (old, new) = (
+                    &joined.old[section.old.clone()],
+                    &joined.new[section.new.clone()],
+                );
+                let full = DiffModel::compute_with(old, new, false);
                 assert_eq!(section.model, full);
                 for index in 0..full.hunks.len() {
-                    let pairs = full.pairs(index, &section.old, &section.new);
-                    assert_eq!(
-                        section.model.pairs(index, &section.old, &section.new),
-                        pairs
-                    );
+                    let pairs = full.pairs(index, old, new);
+                    assert_eq!(section.model.pairs(index, old, new), pairs);
                     for pair in pairs {
                         let (Some(o), Some(n)) = (pair.old, pair.new) else {
                             continue;
                         };
                         let lines = |model: &DiffModel| {
                             DiffModel::inline(
-                                model.old_line(&section.old, o),
-                                model.new_line(&section.new, n),
+                                model.old_line(old, o),
+                                model.new_line(new, n),
                                 InlineMode::WordAlt,
                             )
                         };
@@ -1133,7 +1134,11 @@ deleted file mode 100644
         let section = &ignoring.sections[0];
         assert_eq!(
             section.model,
-            DiffModel::compute_with(&section.old, &section.new, true)
+            DiffModel::compute_with(
+                &ignoring.old[section.old.clone()],
+                &ignoring.new[section.new.clone()],
+                true
+            )
         );
     }
 
