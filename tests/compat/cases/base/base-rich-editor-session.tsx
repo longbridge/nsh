@@ -90,6 +90,11 @@ function App() {
       const nodes = schema.parseMarkdown(md).content?.[0].content;
       return `${nodes?.[0]?.marks?.[0]?.attrs?.title === "a\n\nb"} ${nodes?.[1]?.attrs?.title === "c\r\n\r\nd"}`;
     });
+    step("Label blank lines", () => {
+      const md = schema.serialize(schema.parseMarkdown("[a&#10;&#10;b](/doc)![c&#13;&#10;&#13;&#10;d](/map.png)"));
+      const nodes = schema.parseMarkdown(md).content?.[0].content;
+      return `${nodes?.[0]?.marks?.[0]?.attrs?.href} ${nodes?.[0]?.text === "a\n\nb"} ${nodes?.[1]?.attrs?.src} ${nodes?.[1]?.attrs?.alt === "c\r\n\r\nd"}`;
+    });
     step("Literal entities", () => {
       const md = schema.serialize(schema.parseMarkdown('[doc](/&amp;copy;)![map](/&amp;#35;.png "&amp;amp;")'));
       const nodes = schema.parseMarkdown(md).content?.[0].content;
