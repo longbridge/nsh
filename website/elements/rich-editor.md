@@ -302,7 +302,10 @@ A `RichSchema` reads and writes documents: `parse(content, format?)` (plain text
 `parseMarkdown(markdown)`, `serialize(doc, format?)` (Markdown by default, `"text"`, `"html"`, `"json"`) and `check(doc)`, which
 returns the document with its attribute defaults filled in. `nodes`, `marks` and `topNode` name its types. Markdown
 maps to the starter schema's names (`paragraph`, `heading`, `blockquote`, `codeBlock`, `bulletList`,
-`orderedList`, `listItem`, `bold`, `italic`, `code`, `link`, `strike`). Reference links and images can use a
+`orderedList`, `listItem`, `bold`, `italic`, `code`, `link`, `strike`).
+
+RichEditor displays `[https://example.org](/guide "Guide")` as `https://example.org`.
+The link points to `/guide` and has the title `Guide`. Reference links and images can use a
 definition anywhere in the document. Export writes their destinations and optional titles inline.
 RichEditor writes carriage returns and line feeds in URLs as `&#13;` and `&#10;` so they survive import.
 It wraps URLs containing spaces, tabs or other ASCII control characters in angle brackets.
