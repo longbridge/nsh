@@ -483,8 +483,8 @@ javac --release 11 -classpath "$ANDROID_HOME/platforms/android-35/android.jar" -
 jar cf java/out/glue.jar -C java/classes .
 ```
 
-A thread Rust started finds only the system's classes through JNI's `FindClass`; load the app's classes from the
-activity's class loader (`Context.getClassLoader()`) there.
+A thread Rust started finds only the system's classes through JNI's `FindClass`; load the app's or a library's classes
+with `nsh::find_class(env, name)` (backed by the cached application `ClassLoader`, `nsh::class_loader()`) there.
 
 An NSH app has no `Application` class of its own, so an SDK that must be initialized from one, or must be its
 subclass, cannot be used. An SDK that starts with the app is initialized by a content provider, which its AAR declares

@@ -401,6 +401,13 @@ let application = unsafe { jni::objects::JObject::from_raw(context.context().cas
 `ndk_context::initialize_android_context`。要从前台的 activity 显示系统界面，通过下面的 `activity` 启动并取回结果，或通过上面的
 `permissions` 申请权限。
 
+在 Rust 启动的线程（引擎线程、`blocking` 任务、工作线程）里，JNI 的 `FindClass` 只能看到系统类加载器，找不到应用或自带 `android.libraries`
+里的类。此时请使用 `nsh::find_class(env, name)`（在 `nsh::with_env` 或任意 `JNIEnv` 内均可）：它通过已缓存的应用
+`ClassLoader`（`nsh::class_loader()`，返回 `Option<&'static JObject<'static>>`，在 `JNI_OnLoad` 成功前为 `None`）加载类，同时支持
+Java 二进制名（`"com.example.Bridge"`）和 JNI 内部名（`"com/example/Bridge"`）。在首个 `NshView` 初始化 `context` 之前会回退到
+`NshView.class.getClassLoader()`。若需要反复使用，可将返回的 `JClass` 存为 `GlobalRef`；遇到接收 `ClassLoader` 参数的 Android API
+（如 `Bundle.setClassLoader`、`Thread.setContextClassLoader`）时，在检查 `nsh::class_loader()` 为 `Some` 后传入即可。
+
 ## 在 Rust 中启动 activity
 
 需要启动另一个应用并取回结果（相机应用、文档选择器）的 Rust 代码，使用同一个 crate 的 `activity`。`start_for_result(env, &intent)`

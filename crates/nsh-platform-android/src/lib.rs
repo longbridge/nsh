@@ -187,12 +187,62 @@ pub use jni;
 /// Runs `f` with the current thread's JNI env (attaching the thread to the
 /// VM for good), inside a local frame, for Rust code that calls into Java
 /// ([`activity`], an nshm's own calls): what `f` returns, or why it failed
-/// (a Java exception is described to the log and cleared, so later calls
-/// work). Any thread, once the library is loaded.
+/// (returns `Err(jni::errors::Error::NullPtr(_))` before `JNI_OnLoad`
+/// initializes JNI state; a Java exception is described to the log and
+/// cleared, so later calls work). Any thread, once the library is loaded.
 pub fn with_env<R>(
     f: impl FnOnce(&mut jni::JNIEnv<'_>) -> jni::errors::Result<R>,
 ) -> jni::errors::Result<R> {
     java::try_with_env(f)
+}
+
+/// The application's `java.lang.ClassLoader`, cached for Rust code that calls
+/// into Java from native threads (where JNI's `FindClass` sees only the system
+/// class loader): to load app or bundled library classes ([`find_class`]), or
+/// to hand to Android APIs that take a class loader (`Bundle.setClassLoader`,
+/// `Thread.setContextClassLoader`).
+///
+/// Uses `Application.getClassLoader()` once the first `NshView` is created
+/// (when it differs from `NshView`'s loader), falling back to
+/// `NshView.class.getClassLoader()` cached in `JNI_OnLoad`. Returns `None`
+/// before `JNI_OnLoad` succeeds (or if JNI initialization failed). Any thread.
+pub fn class_loader() -> Option<&'static jni::objects::JObject<'static>> {
+    java::class_loader().map(jni::objects::GlobalRef::as_obj)
+}
+
+/// Finds a Java class by `name` through the application's [`class_loader`],
+/// for Rust code running on native threads where [`jni::JNIEnv::find_class`]
+/// sees only system classes and cannot find classes from the app or its
+/// bundled `android.libraries`.
+///
+/// Accepts both Java binary names (`"com.example.Bridge"`,
+/// `"com.example.Outer$Inner"`) and JNI internal names
+/// (`"com/example/Bridge"`), as well as array descriptors
+/// (`"[Lcom.example.Bridge;"`, `"[Lcom/example/Bridge;"`, `"[B"`). Loads the
+/// class without running its static initializer (`Class.forName(name, false,
+/// loader)`); the JVM initializes it on first active use. Returns
+/// `Err(jni::errors::Error::NullPtr(_))` before JNI state is initialized, or
+/// `Err(jni::errors::Error::JavaException)` with a pending
+/// `ClassNotFoundException` for a missing class (logged and cleared if
+/// propagated out of [`with_env`]). Cache the returned `JClass` with
+/// [`jni::JNIEnv::new_global_ref`] if it is called repeatedly. Any thread,
+/// once the library is loaded.
+///
+/// ```no_run
+/// // The library of the `nsh-platform-android` crate is `nsh`.
+/// # fn ping() -> nsh::jni::errors::Result<()> {
+/// nsh::with_env(|env| {
+///     let class = nsh::find_class(env, "com.example.Bridge")?;
+///     env.call_static_method(&class, "ping", "()V", &[])?;
+///     Ok(())
+/// })
+/// # }
+/// ```
+pub fn find_class<'local>(
+    env: &mut jni::JNIEnv<'local>,
+    name: &str,
+) -> jni::errors::Result<jni::objects::JClass<'local>> {
+    java::find_class(env, name)
 }
 use jni::{JavaVM, sys::jint};
 

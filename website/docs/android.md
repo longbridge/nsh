@@ -439,6 +439,15 @@ let application = unsafe { jni::objects::JObject::from_raw(context.context().cas
 `ndk_context::initialize_android_context` yourself in an NSH app. To show a system UI from the activity in front,
 start one for a result through `activity` below, or ask for permissions through `permissions` above.
 
+On a thread Rust started (the engine thread, a `blocking` task, a worker thread), JNI's `FindClass` sees only the
+system class loader and cannot find the app's classes or bundled `android.libraries`. Use `nsh::find_class(env, name)`
+instead (inside `nsh::with_env`, or with any `JNIEnv`): it loads the class through the cached application
+`ClassLoader` (`nsh::class_loader()`, which returns `Option<&'static JObject<'static>>`, `None` before `JNI_OnLoad`
+succeeds), accepting both Java binary names (`"com.example.Bridge"`) and JNI internal names (`"com/example/Bridge"`).
+Before the first `NshView` runs `context::init`, it falls back to `NshView.class.getClassLoader()`. Cache the returned
+`JClass` as a `GlobalRef` if it is called repeatedly; unwrap or check `nsh::class_loader()` when passing the
+`ClassLoader` to Android APIs such as `Bundle.setClassLoader` or `Thread.setContextClassLoader`.
+
 ## Activities from Rust
 
 Rust code that starts another app for a result (the camera app, a document picker) uses `activity` of the same crate.

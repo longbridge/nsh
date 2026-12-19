@@ -37,6 +37,7 @@ pub(crate) fn init(env: &mut JNIEnv<'_>, view: &JObject<'_>) {
     static DONE: Once = Once::new();
     DONE.call_once(|| {
         let context = application_context(env, view).and_then(|context| {
+            crate::java::cache_application_class_loader(env, &context);
             // Kept for the life of the process, as `ndk-context` asks.
             let global = env.new_global_ref(context)?;
             let raw = global.as_obj().as_raw();
