@@ -3628,6 +3628,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             frame_turn: false,
             frames_seen: false,
             ops: Vec::new(),
+            op_runs: Vec::new(),
             binds: Vec::new(),
             events: Vec::new(),
             trace: config.trace,
@@ -4599,6 +4600,9 @@ struct State<M: TextEngine> {
     /// every turn, or it would wait for good.
     frames_seen: bool,
     ops: Vec<Op>,
+    /// Where in `ops` each run of one component's props, which one element
+    /// update wrote together, begins and ends (sorted, not overlapping).
+    op_runs: Vec<std::ops::Range<usize>>,
     /// List render requests not yet sent to JS.
     binds: Vec<ListBind>,
     /// Events raised by the core (e.g. `onLoadMore`, `onLayout`).
@@ -5495,12 +5499,12 @@ impl<M: TextEngine> State<M> {
                 // left to bind from the items it has: it applies those ops
                 // first, and the overscan waits for the next round, or a
                 // cell would be bound to an item that is gone.
-                script.take_ops(&mut self.ops);
+                script.take_ops(&mut self.ops, &mut self.op_runs);
                 let unapplied = !self.ops.is_empty();
                 for bind in binds {
                     script.bind_list(bind.list, &bind.binds);
                 }
-                script.take_ops(&mut self.ops);
+                script.take_ops(&mut self.ops, &mut self.op_runs);
                 let mut binds = Vec::new();
                 while frame && !unapplied && paced.left() && self.core.has_paced_list_binds() {
                     let start = Instant::now();
@@ -5510,7 +5514,7 @@ impl<M: TextEngine> State<M> {
                         paced.cells += bind.binds.len();
                         script.bind_list(bind.list, &bind.binds);
                     }
-                    script.take_ops(&mut self.ops);
+                    script.take_ops(&mut self.ops, &mut self.op_runs);
                     paced.ops += self.ops.len() - ops;
                     paced.time += start.elapsed();
                 }
@@ -5527,7 +5531,7 @@ impl<M: TextEngine> State<M> {
             // order with Rust components' events and calls' results.
             self.deliver_events(script);
             if let Some(script) = script {
-                script.take_ops(&mut self.ops);
+                script.take_ops(&mut self.ops, &mut self.op_runs);
             }
             if let Some(js_start) = js_start {
                 js += js_start.elapsed();
@@ -5536,10 +5540,19 @@ impl<M: TextEngine> State<M> {
             let apply_start = start.is_some().then(Instant::now);
             // A stop drops the rest of the ops, releasing what they hold
             // for Rust classes.
-            let mut ops = self.ops.drain(..);
+            let total = self.ops.len();
+            let mut ops = self.ops.drain(..).peekable();
+            let mut runs = self.op_runs.drain(..).peekable();
+            let mut run_end = 0;
             while let Some(op) = ops.next() {
                 self.nodes_changed_since_gc |= changes_nodes(&op);
-                match self.core.apply(op) {
+                // How many ops after this one belong to its run of props.
+                let at = total - ops.len() - 1;
+                while let Some(run) = runs.next_if(|run| run.start <= at) {
+                    run_end = run.end;
+                }
+                let joinable = run_end.saturating_sub(at + 1);
+                match self.core.apply_run(op, &mut ops, joinable) {
                     Ok(()) => {}
                     Err(err) if err.is_fatal() => {
                         self.core.discard_ops(ops.by_ref());
@@ -5561,6 +5574,7 @@ impl<M: TextEngine> State<M> {
                 }
             }
             drop(ops);
+            drop(runs);
             release_spare_ops(&mut self.ops);
             if let Some(apply_start) = apply_start {
                 apply += apply_start.elapsed();

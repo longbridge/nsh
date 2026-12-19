@@ -85,6 +85,13 @@ pub trait Host {
     fn initialize(&self, services: Services) -> Result<(), String>;
     /// Take operations queued by completed JavaScript calls.
     fn take_ops(&self, out: &mut Vec<Op>);
+    /// As [`Host::take_ops`], and append to `runs` where in `out` each run
+    /// of one component's props that the ops hold begins and ends
+    /// ([`nsh_core::PropRuns`]). By default the host records no runs.
+    fn take_ops_and_runs(&self, out: &mut Vec<Op>, runs: &mut Vec<std::ops::Range<usize>>) {
+        let _ = runs;
+        self.take_ops(out);
+    }
     /// Deliver a native input event.
     fn dispatch_event(&self, id: NodeId, event: EventKind, payload: &EventPayload);
     /// Deliver typed Rust results, component events and render requests.
@@ -319,8 +326,8 @@ impl Script {
     pub(crate) fn animations_finished(&self, finished: &[nsh_core::animation::Finished]) {
         self.0.animations_finished(finished);
     }
-    pub(crate) fn take_ops(&self, out: &mut Vec<Op>) {
-        self.0.take_ops(out);
+    pub(crate) fn take_ops(&self, out: &mut Vec<Op>, runs: &mut Vec<std::ops::Range<usize>>) {
+        self.0.take_ops_and_runs(out, runs);
     }
     pub(crate) fn run_posted(&self) {
         self.0.run_posted();
