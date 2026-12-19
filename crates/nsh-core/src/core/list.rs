@@ -1762,7 +1762,7 @@ impl ListState {
     /// from following the end. `Settling` quiet for [`SETTLE_QUIET`]
     /// heals to `Idle`: a release that never glides (or a `ScrollEnd` a
     /// platform never sent) still recovers.
-    fn user_owns_scroll(&mut self) -> bool {
+    pub(super) fn user_owns_scroll(&mut self) -> bool {
         match self.ownership {
             ScrollOwnership::Idle => false,
             ScrollOwnership::Dragging => true,
