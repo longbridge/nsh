@@ -3756,43 +3756,8 @@ impl DWriteTextEngine {
             grown: None,
         }
     }
-}
 
-impl TextEngine for DWriteTextEngine {
-    type Prepared = Prepared;
-
-    fn supports_input_font_features(&self) -> bool {
-        // Native RichEdit inputs do not apply explicit OpenType features.
-        false
-    }
-
-    fn draws_colors_from_text(&self) -> bool {
-        // Colors and decorations are read from the drawn text's spans.
-        true
-    }
-
-    fn prepare(&self, t: &AttributedText) -> Prepared {
-        self.prepare_options(t, &nsh_core::AttachmentAlignments::default(), None)
-    }
-
-    fn prepare_aligned(
-        &self,
-        t: &AttributedText,
-        alignments: &nsh_core::AttachmentAlignments,
-    ) -> Prepared {
-        self.prepare_options(t, alignments, None)
-    }
-
-    fn prepare_with(
-        &self,
-        t: &AttributedText,
-        alignments: &nsh_core::AttachmentAlignments,
-        options: &nsh_core::TextOptions,
-    ) -> Prepared {
-        self.prepare_options(t, alignments, options.indent)
-    }
-
-    fn measure(&self, p: &Prepared, max_width: Option<Points>) -> Size<Points> {
+    fn measure_exact(&self, p: &Prepared, max_width: Option<Points>) -> Size<Points> {
         let max_width = max_width.map(|m| m.0);
         p.pending_measure_width.set(max_width.map(width_bits));
         // A grown text's lines stack on from its pieces', as when typeset whole.
@@ -3839,12 +3804,56 @@ impl TextEngine for DWriteTextEngine {
         {
             width = width.min(max.max(0.0));
         }
+        Size::new(Points(width), Points(height))
+    }
+}
+
+impl TextEngine for DWriteTextEngine {
+    type Prepared = Prepared;
+
+    fn supports_input_font_features(&self) -> bool {
+        // Native RichEdit inputs do not apply explicit OpenType features.
+        false
+    }
+
+    fn draws_colors_from_text(&self) -> bool {
+        // Colors and decorations are read from the drawn text's spans.
+        true
+    }
+
+    fn prepare(&self, t: &AttributedText) -> Prepared {
+        self.prepare_options(t, &nsh_core::AttachmentAlignments::default(), None)
+    }
+
+    fn prepare_aligned(
+        &self,
+        t: &AttributedText,
+        alignments: &nsh_core::AttachmentAlignments,
+    ) -> Prepared {
+        self.prepare_options(t, alignments, None)
+    }
+
+    fn prepare_with(
+        &self,
+        t: &AttributedText,
+        alignments: &nsh_core::AttachmentAlignments,
+        options: &nsh_core::TextOptions,
+    ) -> Prepared {
+        self.prepare_options(t, alignments, options.indent)
+    }
+
+    fn measure(&self, p: &Prepared, max_width: Option<Points>) -> Size<Points> {
+        let size = self.measure_exact(p, max_width);
         // The width rounds up so a measured width never wraps the text when
         // laid out at it. The height stays exact: a fractional line height
         // (22.75) must stack like a View of that height, and layout snaps the
         // final edges to device pixels (rounding up per label accumulated
         // 0.25 pt per line, #4717).
-        Size::new(Points(width.ceil()), Points(height))
+        Size::new(Points(size.width.0.ceil()), size.height)
+    }
+
+    fn measure_advance(&self, p: &Prepared) -> Points {
+        self.measure_exact(p, None).width
     }
 
     fn first_baseline(&self, p: &Prepared, width: Points) -> Option<Points> {
@@ -6247,6 +6256,33 @@ mod tests {
         let size = engine.measure(&engine.prepare(&t), None);
         assert!((size.height.0 - 22.75).abs() < 0.01, "{size:?}");
         assert!((10.0 * size.height.0 - 227.5).abs() < 0.1, "{size:?}");
+    }
+
+    #[test]
+    fn canvas_keeps_directwrite_advances_while_layout_rounds_up() {
+        use nsh_core::canvas::{CanvasFont, measure_line};
+
+        let engine = engine();
+        let mut font = CanvasFont::default();
+        let mut fractional = false;
+        for size in [12.0, 12.5, 13.0] {
+            font.size = px(size);
+            for sample in ["0", "0 "] {
+                let prepared = engine.prepare(&text(&[(sample, font.text_style())]));
+                let boxed = engine.measure(&prepared, None).width.0;
+                let dwrite = prepared.transient.dwrite.borrow();
+                let metrics = DWriteTextEngine::metrics(&dwrite.as_ref().unwrap().layout);
+                let advance = metrics.widthIncludingTrailingWhitespace;
+                fractional |= advance.fract() != 0.0;
+                assert_eq!(boxed, advance.ceil());
+                let canvas = measure_line(&engine, &font, sample).0;
+                assert!(
+                    (canvas - advance).abs() < 0.001,
+                    "{sample:?} at {size}: {canvas} vs {advance}"
+                );
+            }
+        }
+        assert!(fractional, "the samples must exercise fractional widths");
     }
 
     /// A text's first baseline (what `align-items: baseline` lines it up
