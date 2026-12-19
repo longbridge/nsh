@@ -1562,6 +1562,17 @@ public class NshView extends FrameLayout {
         }
     }
 
+    /**
+     * The view or one of its ancestors was hidden or shown again: whether the app wants Back depends on it (a
+     * stack pops only while it shows). A stopped activity hides its decor view, so the callback a batch released
+     * meanwhile is registered again as the activity starts, with no batch to ask (#6850).
+     */
+    @Override
+    protected void onVisibilityChanged(View changedView, int visibility) {
+        super.onVisibilityChanged(changedView, visibility);
+        if (handle != 0 && mounter != null && isAttachedToWindow()) mounter.updateBack();
+    }
+
     @Override
     protected void onWindowVisibilityChanged(int visibility) {
         super.onWindowVisibilityChanged(visibility);
