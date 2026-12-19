@@ -64,17 +64,25 @@ pub(crate) fn number(s: &str) -> Option<f32> {
     s.trim().parse::<f32>().ok().filter(|n| n.is_finite())
 }
 
+/// `s` without the unit `unit` at its end, in any case (CSS units are
+/// ASCII case-insensitive: `4PX` is `4px`).
+fn strip_unit<'a>(s: &'a str, unit: &str) -> Option<&'a str> {
+    let at = s.len().checked_sub(unit.len())?;
+    let (number, suffix) = (s.get(..at)?, s.get(at..)?);
+    suffix.eq_ignore_ascii_case(unit).then_some(number)
+}
+
 /// A length in points: `4`, `4px`, `0.5rem`, `1pt` (CSS's point, 4/3 of
 /// a pixel).
 pub(crate) fn length(s: &str) -> Option<f32> {
     let s = s.trim();
-    if let Some(n) = s.strip_suffix("px") {
+    if let Some(n) = strip_unit(s, "px") {
         return number(n);
     }
-    if let Some(n) = s.strip_suffix("pt") {
+    if let Some(n) = strip_unit(s, "pt") {
         return number(n).map(|n| n * 4.0 / 3.0).filter(|n| n.is_finite());
     }
-    if let Some(n) = s.strip_suffix("rem") {
+    if let Some(n) = strip_unit(s, "rem") {
         return number(n).map(|n| n * REM).filter(|n| n.is_finite());
     }
     number(s)
@@ -91,16 +99,16 @@ pub(crate) fn length_or_percent(s: &str) -> Option<DefiniteLength> {
 /// An angle in degrees: `45deg`, `0.5turn`, `1rad`, `100grad`, `0`.
 pub(crate) fn angle(s: &str) -> Option<f32> {
     let s = s.trim();
-    if let Some(n) = s.strip_suffix("deg") {
+    if let Some(n) = strip_unit(s, "deg") {
         return number(n);
     }
-    if let Some(n) = s.strip_suffix("grad") {
+    if let Some(n) = strip_unit(s, "grad") {
         return number(n).map(|n| n * 0.9);
     }
-    if let Some(n) = s.strip_suffix("rad") {
+    if let Some(n) = strip_unit(s, "rad") {
         return number(n).map(f32::to_degrees).filter(|n| n.is_finite());
     }
-    if let Some(n) = s.strip_suffix("turn") {
+    if let Some(n) = strip_unit(s, "turn") {
         return number(n).map(|n| n * 360.0).filter(|n| n.is_finite());
     }
     number(s).filter(|&n| n == 0.0)
@@ -2230,6 +2238,17 @@ mod tests {
         // CSS's absolute units: 1pt is 1/72 of an inch, 4/3 of a pixel.
         assert_eq!(length("12pt"), Some(16.0));
         assert_eq!(angle("0.25turn"), Some(90.0));
+        // Units are ASCII case-insensitive, as CSS's keywords are.
+        assert_eq!(length("4PX"), Some(4.0));
+        assert_eq!(length("0.5Rem"), Some(8.0));
+        assert_eq!(length("12PT"), Some(16.0));
+        assert_eq!(angle("45DEG"), Some(45.0));
+        assert_eq!(angle("100Grad"), Some(90.0));
+        assert_eq!(angle("0.25TURN"), Some(90.0));
+        assert!(angle("1RAD").is_some());
+        assert_eq!(color("hsl(120DEG 100% 50%)"), color("hsl(120deg 100% 50%)"));
+        assert_eq!(length("4pxx"), None);
+        assert_eq!(length("é"), None);
         assert_eq!(words("a rgb(0 0 0) b"), ["a", "rgb(0 0 0)", "b"]);
         assert_eq!(split_top("a(1,2), b", ','), ["a(1,2)", "b"]);
     }
