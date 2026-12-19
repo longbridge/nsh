@@ -2212,6 +2212,38 @@ fn sticky_views_stick_in_the_viewport_of_the_scroll_view_around_them() {
 }
 
 #[test]
+fn zoomable_scroll_views_do_not_pin_sticky_views_or_rows() {
+    use StyleValue::{Number, Str};
+    let mut c = core();
+    let zoom = |id, max| prop_op(id, Prop::Scroll(ScrollProp::MaxZoom(max)));
+    let sticky = [("position", Str("sticky")), ("top", Number(0.0))];
+    page(&mut c, 100.0, &[20]);
+    let mut ops = tagged(5, 3, Tag::Scroll, &[("height", Number(100.0))]);
+    ops.extend(child_view(6, 5, 40.0, &sticky));
+    ops.extend(child_view(7, 5, 500.0, &[]));
+    ops.extend([prop_op(4, Prop::StickyIndices(vec![0])), zoom(5, 2.0)]);
+    apply(&mut c, ops);
+    let first = c.commit().unwrap();
+    assert_eq!(sticky_of(&first, 5), None);
+    assert_eq!(sticky_of(&first, 2), None);
+
+    let (mut next_id, mut cells) = (100, Vec::new());
+    render_binds(&mut c, &mut next_id, &mut cells, 50.0);
+    c.apply(zoom(2, 2.0)).unwrap();
+    assert_eq!(sticky_of(&c.commit().unwrap(), 2), None);
+
+    apply(&mut c, vec![zoom(2, 1.0), zoom(5, 1.0)]);
+    let batch = c.commit().unwrap();
+    assert_eq!(sticky_of(&batch, 2), Some(vec![(cells[0], 100.0, 1050.0)]));
+    assert_eq!(sticky_of(&batch, 5), Some(vec![(6, 0.0, 500.0)]));
+
+    apply(&mut c, vec![zoom(2, 2.0), zoom(5, 2.0)]);
+    let batch = c.commit().unwrap();
+    assert_eq!(sticky_of(&batch, 2), Some(vec![]));
+    assert_eq!(sticky_of(&batch, 5), Some(vec![]));
+}
+
+#[test]
 fn sticky_views_in_a_horizontal_scroll_view_stick_at_their_left() {
     let mut c = core();
     let mut ops = vec![
