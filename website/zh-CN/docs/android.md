@@ -13,7 +13,7 @@ Android 上，`os()` 是 `Os::Android`（TSX 中 `platform.os` 是 `"android"`�
 
 ## 环境要求
 
-- **Android SDK**（包括 `platforms;android-35`、build tools 和 `platform-tools`）和 **JDK**，可在 macOS、Windows 或 Linux
+- **Android SDK**（包括 `platforms;android-36`、build tools 和 `platform-tools`）和 **JDK**，可在 macOS、Windows 或 Linux
   上使用。见[安装](./installation.md#android)。
 - 一个模拟器，或通过 `adb` 连接的设备。
 
