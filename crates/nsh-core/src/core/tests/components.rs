@@ -7830,6 +7830,114 @@ fn notifications_need_the_capability() {
     assert_eq!(shown.last().unwrap(), "said unavailable shown false");
 }
 
+#[component]
+fn PendingNotifier() -> impl IntoElement {
+    let summary = signal(String::from("idle"));
+    view()
+        .child(text(move || summary.get()))
+        .child(view().h(px(10.0)).on_press(move |_: &()| {
+            spawn(async move {
+                let scheduled = show_notification(
+                    crate::notifications::Notification::new("rem:1", "Standup", "In 5 min")
+                        .at(1_750_000_000_000),
+                )
+                .await;
+                let list = pending_notifications().await;
+                let ids: Vec<String> = list
+                    .into_iter()
+                    .map(|p| format!("{}@{}", p.id, p.at))
+                    .collect();
+                summary.set(format!("scheduled:{scheduled} pending:[{}]", ids.join(",")));
+            });
+        }))
+}
+
+#[test]
+fn scheduled_and_pending_notifications_round_trip() {
+    use crate::notifications::{
+        NotificationCommand as N, NotificationEvent as Field, PendingNotification,
+    };
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        notifications: true,
+        ..Default::default()
+    });
+    c.mount_root(&crate::element::Root::new::<PendingNotifier>(|| ()));
+    let batch = c.commit().unwrap();
+    let button = batch
+        .items
+        .iter()
+        .find_map(|i| match i {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .unwrap();
+    assert!(c.component_event(button, EventKind::Press, &EventPayload::None));
+    let mut commands = notification_commands(&c.commit().map(|b| b.items).unwrap_or_default());
+    commands.extend(tasks_commands(&mut c));
+    let [
+        N::Show {
+            id: 0,
+            notification,
+        },
+    ] = &commands[..]
+    else {
+        panic!("expected scheduled Show: {commands:?}");
+    };
+    assert_eq!(
+        *notification,
+        crate::notifications::Notification::new("rem:1", "Standup", "In 5 min")
+            .at(1_750_000_000_000)
+    );
+    notification_event(
+        &mut c,
+        vec![
+            (Field::ID, PayloadValue::Number(0.0)),
+            (Field::SHOWN, PayloadValue::Bool(true)),
+        ],
+    );
+    let commands = tasks_commands(&mut c);
+    assert_eq!(commands, vec![N::Pending { id: 1 }]);
+    let encoded = PendingNotification::encode_list(&[
+        PendingNotification::new("rem:2", "Later", "", 1_750_000_060_000),
+        PendingNotification::new("rem:1", "Standup", "In 5 min", 1_750_000_000_000),
+    ]);
+    notification_event(
+        &mut c,
+        vec![
+            (Field::ID, PayloadValue::Number(1.0)),
+            (Field::PENDING, PayloadValue::Str(encoded)),
+        ],
+    );
+    let shown = run_until(&mut c, |s| s.iter().any(|t| t.contains("pending:[")));
+    assert_eq!(
+        shown.last().unwrap(),
+        "scheduled:true pending:[rem:1@1750000000000,rem:2@1750000060000]"
+    );
+}
+
+#[test]
+fn pending_notifications_answer_empty_without_platform_or_capability() {
+    let mut c = core();
+    c.mount_root(&crate::element::Root::new::<PendingNotifier>(|| ()));
+    let batch = c.commit().unwrap();
+    let button = batch
+        .items
+        .iter()
+        .find_map(|i| match i {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .unwrap();
+    assert!(c.component_event(button, EventKind::Press, &EventPayload::None));
+    assert_eq!(
+        notification_commands(&c.commit().map(|b| b.items).unwrap_or_default()),
+        vec![]
+    );
+    let shown = run_until(&mut c, |s| s.iter().any(|t| t.contains("pending:[]")));
+    assert_eq!(shown.last().unwrap(), "scheduled:false pending:[]");
+}
+
 /// Shows whether a web view's ref gives trusted input here.
 #[component]
 fn WebInputCheck() -> impl IntoElement {

@@ -1387,6 +1387,11 @@ fn manifest_xml(
             xml_attribute(&apk.share_mime_types.join(" "))
         )
     };
+    let notification_receiver = if apk.notifications {
+        "\n        <!-- Delivers scheduled local notifications (`Notifications.show` with `at`)\n            and re-arms pending alarms after app updates or reboot (when permitted). -->\n        <receiver android:name=\"com.longbridge.nsh.ScheduledNotificationReceiver\"\n            android:exported=\"false\">\n            <intent-filter>\n                <action android:name=\"android.intent.action.BOOT_COMPLETED\" />\n                <action android:name=\"android.intent.action.MY_PACKAGE_REPLACED\" />\n            </intent-filter>\n        </receiver>"
+    } else {
+        ""
+    };
     let queries = &additions.queries;
     let components = &additions.application;
     format!(
@@ -1411,7 +1416,7 @@ fn manifest_xml(
         <provider android:name="com.longbridge.nsh.FilesProvider"
             android:authorities="{package}.files"
             android:exported="false"
-            android:grantUriPermissions="true" />
+            android:grantUriPermissions="true" />{notification_receiver}
         <activity android:name="{activity}" android:exported="true"{launch_mode}{screen_orientation}
             android:windowSoftInputMode="adjustResize"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection">
@@ -2820,8 +2825,37 @@ mod tests {
     #[test]
     fn only_an_app_granted_notifications_declares_their_permission() {
         let permission = "android.permission.POST_NOTIFICATIONS";
-        assert!(manifest_of(&apk(false, true)).contains(permission));
-        assert!(!manifest_of(&apk(false, false)).contains(permission));
+        let receiver_open =
+            r#"<receiver android:name="com.longbridge.nsh.ScheduledNotificationReceiver""#;
+        let with = manifest_of(&apk(false, true));
+        let without = manifest_of(&apk(false, false));
+        assert!(with.contains(permission), "{with}");
+        let receiver_start = with.find(receiver_open).expect("scheduled receiver");
+        let receiver_end = with[receiver_start..]
+            .find("</receiver>")
+            .expect("closing receiver tag")
+            + receiver_start
+            + "</receiver>".len();
+        let receiver_block = &with[receiver_start..receiver_end];
+        assert!(
+            receiver_block.contains(r#"android:exported="false""#),
+            "{receiver_block}"
+        );
+        assert!(
+            receiver_block.contains(r#"android:name="android.intent.action.MY_PACKAGE_REPLACED""#),
+            "{receiver_block}"
+        );
+        assert!(
+            receiver_block.contains(r#"android:name="android.intent.action.BOOT_COMPLETED""#),
+            "{receiver_block}"
+        );
+        // Restricted Play exact-alarm permissions and boot permission are never
+        // added unconditionally.
+        assert!(!with.contains("SCHEDULE_EXACT_ALARM"), "{with}");
+        assert!(!with.contains("USE_EXACT_ALARM"), "{with}");
+        assert!(!with.contains("RECEIVE_BOOT_COMPLETED"), "{with}");
+        assert!(!without.contains(permission), "{without}");
+        assert!(!without.contains(receiver_open), "{without}");
     }
 
     #[test]

@@ -34,19 +34,22 @@ use std::{
     path::{Path, PathBuf},
     rc::{Rc, Weak},
     sync::OnceLock,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use nsh_core::{
     EventKind, EventPayload, PayloadValue, ROOT_ID,
     notifications::{
         Notification, NotificationCommand, NotificationEvent, NotificationPermission,
-        windows_registry,
+        PendingNotification, windows_registry,
     },
 };
 use windows::{
     Data::Xml::Dom::XmlDocument,
+    Foundation::DateTime,
     UI::Notifications::{
-        NotificationSetting, ToastNotification, ToastNotificationManager, ToastNotifier,
+        NotificationSetting, ScheduledToastNotification, ToastNotification,
+        ToastNotificationManager, ToastNotifier,
     },
     Win32::{
         Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND, HWND, RECT},
@@ -93,6 +96,8 @@ const MAX_APP_ID: usize = 129;
 const ACTIVATED_ARG: &str = "-ToastActivated";
 /// The largest count the overlay icon has room for.
 const MAX_BADGE: u32 = 99;
+/// Milliseconds between WinRT's epoch (`1601-01-01T00:00:00Z`) and the Unix epoch.
+const WINRT_EPOCH_OFFSET_MS: i64 = 11_644_473_600_000;
 
 thread_local! {
     /// The app's id and name, when the process is an app of its own.
@@ -183,6 +188,16 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &NotificationCommand) {
             if let Err(err) = close_all() {
                 log::warn!("notifications: cannot close them: {err}");
             }
+        }
+        NotificationCommand::Pending { id } => {
+            let items = match pending() {
+                Ok(items) => items,
+                Err(err) => {
+                    log::warn!("notifications: cannot list pending: {err}");
+                    Vec::new()
+                }
+            };
+            answer_pending(surface, *id, &items);
         }
         NotificationCommand::Listen => {
             LISTENER.with(|l| *l.borrow_mut() = Some(Rc::downgrade(surface)));
@@ -344,6 +359,122 @@ fn setting(notifier: &ToastNotifier) -> Result<NotificationSetting> {
     }
 }
 
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Converts Unix epoch milliseconds to WinRT [`DateTime`] (100-ns intervals since 1601-01-01 UTC).
+fn unix_ms_to_datetime(ms: u64) -> Option<DateTime> {
+    let ms = i64::try_from(ms).ok()?;
+    let ticks = ms.checked_add(WINRT_EPOCH_OFFSET_MS)?.checked_mul(10_000)?;
+    Some(DateTime {
+        UniversalTime: ticks,
+    })
+}
+
+/// Converts WinRT [`DateTime`] back to Unix epoch milliseconds.
+fn datetime_to_unix_ms(dt: DateTime) -> Option<u64> {
+    let ms = (dt.UniversalTime / 10_000).checked_sub(WINRT_EPOCH_OFFSET_MS)?;
+    u64::try_from(ms).ok()
+}
+
+/// Runs `remove` on every item in `items` without short-circuiting on the
+/// first failure, returning the first error encountered (if any).
+fn remove_all_matching<T, E>(
+    items: impl IntoIterator<Item = T>,
+    mut remove: impl FnMut(T) -> std::result::Result<(), E>,
+) -> std::result::Result<(), E> {
+    let mut first_err = None;
+    for item in items {
+        if let Err(err) = remove(item)
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+/// Removes any scheduled toast with `id` in [`GROUP`], attempting every
+/// matching entry rather than stopping on the first WinRT failure.
+fn remove_scheduled(notifier: &ToastNotifier, id: &str) -> Result<()> {
+    let target_tag = tag(id);
+    let scheduled = notifier.GetScheduledToastNotifications()?;
+    let count = scheduled.Size()?;
+    let mut matches = Vec::new();
+    let mut first_err = None;
+    for index in 0..count {
+        let toast = match scheduled.GetAt(index) {
+            Ok(toast) => toast,
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+                continue;
+            }
+        };
+        let matches_target = toast
+            .Group()
+            .and_then(|g| Ok((g, toast.Tag()?)))
+            .map(|(g, t)| g.to_string_lossy() == GROUP && t.to_string_lossy() == target_tag);
+        match matches_target {
+            Ok(true) => matches.push(toast),
+            Ok(false) => {}
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+    }
+    let remove_err =
+        remove_all_matching(matches, |toast| notifier.RemoveFromSchedule(&toast)).err();
+    match first_err.or(remove_err) {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+/// Removes every scheduled toast NSH owns ([`GROUP`]), attempting every
+/// matching entry rather than stopping on the first WinRT failure.
+fn remove_all_scheduled(notifier: &ToastNotifier) -> Result<()> {
+    let scheduled = notifier.GetScheduledToastNotifications()?;
+    let count = scheduled.Size()?;
+    let mut to_remove = Vec::new();
+    let mut first_err = None;
+    for index in 0..count {
+        let toast = match scheduled.GetAt(index) {
+            Ok(toast) => toast,
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+                continue;
+            }
+        };
+        match toast.Group() {
+            Ok(group) if group.to_string_lossy() == GROUP => to_remove.push(toast),
+            Ok(_) => {}
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+    }
+    let remove_err =
+        remove_all_matching(to_remove, |toast| notifier.RemoveFromSchedule(&toast)).err();
+    match first_err.or(remove_err) {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
 /// Whether the system took `notification`.
 fn show(notification: &Notification) -> Result<bool> {
     let Some(notifier) = notifier() else {
@@ -353,8 +484,23 @@ fn show(notification: &Notification) -> Result<bool> {
     if setting(&notifier)? != NotificationSetting::Enabled {
         return Ok(false);
     }
+    if let Err(err) = remove_scheduled(&notifier, &notification.id) {
+        log::warn!("notifications: cannot remove replaced scheduled toast: {err}");
+    }
     let document = XmlDocument::new()?;
     document.LoadXml(&HSTRING::from(toast_xml(notification)))?;
+    if let Some(at_ms) = notification.at.filter(|&at| at > now_unix_ms()) {
+        let Some(delivery) = unix_ms_to_datetime(at_ms) else {
+            return Ok(false);
+        };
+        let toast =
+            ScheduledToastNotification::CreateScheduledToastNotification(&document, delivery)?;
+        toast.SetTag(&HSTRING::from(tag(&notification.id)))?;
+        toast.SetGroup(&HSTRING::from(GROUP))?;
+        toast.SetSuppressPopup(crate::headless::is_enabled())?;
+        notifier.AddToSchedule(&toast)?;
+        return Ok(true);
+    }
     let toast = ToastNotification::CreateToastNotification(&document)?;
     toast.SetTag(&HSTRING::from(tag(&notification.id)))?;
     toast.SetGroup(&HSTRING::from(GROUP))?;
@@ -368,11 +514,24 @@ fn close(id: &str) -> Result<()> {
     let Some((app, _)) = app() else {
         return Ok(());
     };
-    ToastNotificationManager::History()?.RemoveGroupedTagWithId(
-        &HSTRING::from(tag(id)),
-        &HSTRING::from(GROUP),
-        &HSTRING::from(app),
-    )
+    let scheduled_err = match notifier() {
+        Some(Ok(notifier)) => remove_scheduled(&notifier, id).err(),
+        Some(Err(err)) => Some(err),
+        None => None,
+    };
+    let history_err = ToastNotificationManager::History()
+        .and_then(|history| {
+            history.RemoveGroupedTagWithId(
+                &HSTRING::from(tag(id)),
+                &HSTRING::from(GROUP),
+                &HSTRING::from(app),
+            )
+        })
+        .err();
+    match scheduled_err.or(history_err) {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 /// Removes NSH's toasts of the app from the notification center, those an
@@ -381,8 +540,60 @@ fn close_all() -> Result<()> {
     let Some((app, _)) = app() else {
         return Ok(());
     };
-    ToastNotificationManager::History()?
-        .RemoveGroupWithId(&HSTRING::from(GROUP), &HSTRING::from(app))
+    let scheduled_err = match notifier() {
+        Some(Ok(notifier)) => remove_all_scheduled(&notifier).err(),
+        Some(Err(err)) => Some(err),
+        None => None,
+    };
+    let history_err = ToastNotificationManager::History()
+        .and_then(|history| history.RemoveGroupWithId(&HSTRING::from(GROUP), &HSTRING::from(app)))
+        .err();
+    match scheduled_err.or(history_err) {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+/// The scheduled toasts NSH owns ([`GROUP`]) that have not fired yet.
+fn pending() -> Result<Vec<PendingNotification>> {
+    let Some(notifier) = notifier() else {
+        return Ok(Vec::new());
+    };
+    let notifier = notifier?;
+    let scheduled = notifier.GetScheduledToastNotifications()?;
+    let count = scheduled.Size()?;
+    let mut items = Vec::new();
+    for index in 0..count {
+        let toast = scheduled.GetAt(index)?;
+        if toast.Group()?.to_string_lossy() != GROUP {
+            continue;
+        }
+        let Some(at) = datetime_to_unix_ms(toast.DeliveryTime()?) else {
+            continue;
+        };
+        let content = toast.Content()?;
+        let launch = content
+            .DocumentElement()?
+            .GetAttribute(&HSTRING::from("launch"))?
+            .to_string_lossy();
+        let Some(id) = from_hex(&launch).filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        let texts = content.GetElementsByTagName(&HSTRING::from("text"))?;
+        let text_count = texts.Length()?;
+        let title = if text_count > 0 {
+            texts.Item(0)?.InnerText()?.to_string_lossy()
+        } else {
+            String::new()
+        };
+        let body = if text_count > 1 {
+            texts.Item(1)?.InnerText()?.to_string_lossy()
+        } else {
+            String::new()
+        };
+        items.push(PendingNotification::new(id, title, body, at));
+    }
+    Ok(items)
 }
 
 /// The toast showing `notification`. The press hands back its `launch`
@@ -569,6 +780,20 @@ fn answer_shown(surface: &Surface, id: u32, shown: bool) {
         EventPayload::Map(vec![
             (NotificationEvent::ID, PayloadValue::Number(f64::from(id))),
             (NotificationEvent::SHOWN, PayloadValue::Bool(shown)),
+        ]),
+    );
+}
+
+fn answer_pending(surface: &Surface, id: u32, items: &[PendingNotification]) {
+    surface.event(
+        ROOT_ID,
+        EventKind::Notification,
+        EventPayload::Map(vec![
+            (NotificationEvent::ID, PayloadValue::Number(f64::from(id))),
+            (
+                NotificationEvent::PENDING,
+                PayloadValue::Str(PendingNotification::encode_list(items)),
+            ),
         ]),
     );
 }
@@ -809,6 +1034,31 @@ mod tests {
         assert_eq!(badge_label(7), "7");
         assert_eq!(badge_label(99), "99");
         assert_eq!(badge_label(100), "99+");
+    }
+
+    #[test]
+    fn winrt_datetime_round_trips_unix_milliseconds() {
+        for ms in [0_u64, 1_000, 1_750_000_123_456] {
+            let dt = unix_ms_to_datetime(ms).expect("valid timestamp");
+            assert_eq!(datetime_to_unix_ms(dt), Some(ms));
+        }
+        assert_eq!(unix_ms_to_datetime(u64::MAX), None);
+    }
+
+    #[test]
+    fn scheduled_removal_attempts_every_item_after_error() {
+        let mut attempted = Vec::new();
+        let result = remove_all_matching([1, 2, 3], |item| {
+            attempted.push(item);
+            if item == 1 {
+                Err("first failed")
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(attempted, vec![1, 2, 3]);
+        assert_eq!(result, Err("first failed"));
+        assert_eq!(remove_all_matching([1, 2], |_| Ok::<(), &str>(())), Ok(()));
     }
 
     #[test]

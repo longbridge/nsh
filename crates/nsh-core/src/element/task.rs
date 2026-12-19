@@ -352,6 +352,8 @@ pub(crate) enum NotificationAction {
     SetBadge(u32),
     /// The id of the next notification pressed resolves the slot.
     NextPress(AnswerSlot<String>),
+    /// The app's scheduled notifications waiting to show resolve the slot.
+    Pending(AnswerSlot<Vec<crate::notifications::PendingNotification>>),
 }
 
 /// What the app asks of the system's media controls ([`Action::MediaSession`]).

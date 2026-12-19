@@ -1876,6 +1876,85 @@ test("reset forgets a replaced app's notifications without closing them", () => 
   assert.equal(player.notifications.size, 0);
 });
 
+test("scheduled notifications list in pending, replace by id, cancel, and fire when due", async () => {
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const shown = [];
+  let perm = "granted";
+  globalThis.window = {
+    focus() {},
+    Notification: class {
+      static get permission() { return perm; }
+      constructor(title, opts) {
+        this.title = title;
+        this.opts = opts;
+        shown.push(this);
+      }
+      close() {}
+    },
+  };
+  try {
+    const { player, sent } = fakePlayer();
+    player.app = 1;
+    const farA = Date.now() + 60_000;
+    const farB = Date.now() + 120_000;
+    const soon = Date.now() + 25;
+
+    // Permission denied does not schedule.
+    perm = "denied";
+    player.showNotification(1, "blocked", "No", "", false, farA);
+    assert.deepEqual(sent.pop(), ["onNotification", { id: 1, shown: false }]);
+
+    // Schedule two future notifications and replace one by id.
+    perm = "granted";
+    player.showNotification(2, "b", "Second", "Later", false, farB);
+    player.showNotification(3, "a", "First", "Soon", true, farA);
+    player.showNotification(4, "a", "First Updated", "Sooner", false, soon);
+    assert.deepEqual(sent.slice(-3), [
+      ["onNotification", { id: 2, shown: true }],
+      ["onNotification", { id: 3, shown: true }],
+      ["onNotification", { id: 4, shown: true }],
+    ]);
+
+    // Pending returns them ordered by `at` then `id`.
+    player.pendingNotifications(5);
+    const pendingEvent = sent.pop();
+    assert.equal(pendingEvent[0], "onNotification");
+    assert.equal(pendingEvent[1].id, 5);
+    assert.deepEqual(JSON.parse(pendingEvent[1].pending), [
+      { id: "a", title: "First Updated", body: "Sooner", at: soon },
+      { id: "b", title: "Second", body: "Later", at: farB },
+    ]);
+
+    // Cancel `b` before it fires.
+    player.closeNotification("b");
+    player.pendingNotifications(6);
+    assert.deepEqual(JSON.parse(sent.pop()[1].pending), [
+      { id: "a", title: "First Updated", body: "Sooner", at: soon },
+    ]);
+
+    // Wait for `a` to fire.
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(shown.length, 1);
+    assert.equal(shown[0].title, "First Updated");
+    assert.equal(shown[0].opts.tag, "a");
+    shown[0].onclick();
+    assert.deepEqual(sent.pop(), ["onNotification", { pressed: "a" }]);
+
+    // After firing, pending is empty.
+    player.pendingNotifications(7);
+    assert.deepEqual(JSON.parse(sent.pop()[1].pending), []);
+
+    // closeAllNotifications cancels remaining scheduled timers.
+    player.showNotification(8, "c", "Cancel me", "", false, farB);
+    player.closeAllNotifications();
+    player.pendingNotifications(9);
+    assert.deepEqual(JSON.parse(sent.pop()[1].pending), []);
+  } finally {
+    if (saved) Object.defineProperty(globalThis, "window", saved);
+    else delete globalThis.window;
+  }
+});
+
 test("a browser-cancelled pan reports cancellation rather than a release", () => {
   for (const [cancelled, phase] of [[true, 3], [false, 2]]) {
     const { player } = fakePlayer();

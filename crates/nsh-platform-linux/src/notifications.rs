@@ -24,12 +24,16 @@ use std::{
     cell::RefCell,
     collections::{HashMap, VecDeque},
     rc::{Rc, Weak},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use gtk4::{self as gtk, gio, glib, glib::prelude::*, prelude::*};
 use nsh_core::{
     EventKind, EventPayload, PayloadValue, ROOT_ID,
-    notifications::{Notification, NotificationCommand, NotificationEvent, NotificationPermission},
+    notifications::{
+        Notification, NotificationCommand, NotificationEvent, NotificationPermission,
+        PendingNotification,
+    },
 };
 use nsh_engine::EngineControl;
 
@@ -41,6 +45,8 @@ const LAUNCHER_PATH: &str = "/com/canonical/unity/launcherentry/nsh";
 const LAUNCHER_INTERFACE: &str = "com.canonical.Unity.LauncherEntry";
 /// Milliseconds a daemon has to answer, which holds up the calls behind it.
 const TIMEOUT: i32 = 5000;
+/// Largest single GLib timeout slice (fits in `u32` milliseconds).
+const MAX_GLIB_TIMEOUT_MS: u64 = i32::MAX as u64;
 
 /// A call waiting for those before it.
 enum Call {
@@ -56,10 +62,32 @@ enum Call {
         sound: Option<String>,
         surface: Weak<Surface>,
     },
+    /// Delivers a previously scheduled notification whose timer expired,
+    /// unless its generation token was invalidated before dequeue.
+    DeliverScheduled {
+        token: u64,
+        notification: Notification,
+        sound: Option<String>,
+        surface: Weak<Surface>,
+    },
+    Pending {
+        control: EngineControl,
+        id: u32,
+    },
     Close(String),
     /// Every notification this process shows, once those before it have
     /// their ids.
     CloseAll,
+}
+
+/// A notification scheduled to fire while this process runs.
+struct Scheduled {
+    token: u64,
+    notification: Notification,
+    at: u64,
+    sound: Option<String>,
+    surface: Weak<Surface>,
+    source: glib::SourceId,
 }
 
 /// A notification the daemon shows.
@@ -80,6 +108,12 @@ struct State {
     calls: VecDeque<Call>,
     calling: bool,
     shown: HashMap<String, Shown>,
+    scheduled: HashMap<String, Scheduled>,
+    /// Live generation token per scheduled notification id, retained across
+    /// timer expiry until [`Call::DeliverScheduled`] actually dequeues so
+    /// `Close` / `CloseAll` / replacement / teardown invalidate queued deliveries.
+    scheduled_tokens: HashMap<String, u64>,
+    next_schedule_token: u64,
     /// The activation token of the last action, sent just before it.
     token: Option<(u32, String)>,
     /// The engine that listens to presses, once the app does.
@@ -135,15 +169,30 @@ pub(crate) fn command(
             control: control.clone(),
             id: *id,
         },
-        NotificationCommand::Show { id, notification } => Call::Show {
+        NotificationCommand::Show { id, notification } => {
+            // Invalidate any pending timer or queued delivery for the same id
+            // immediately, before an already-queued `DeliverScheduled` can run.
+            cancel_scheduled(&notification.id);
+            Call::Show {
+                control: control.clone(),
+                id: *id,
+                notification: notification.clone(),
+                sound: sound_file(notification, base),
+                surface: Rc::downgrade(surface),
+            }
+        }
+        NotificationCommand::Close(id) => {
+            cancel_scheduled(id);
+            Call::Close(id.clone())
+        }
+        NotificationCommand::CloseAll => {
+            cancel_all_scheduled();
+            Call::CloseAll
+        }
+        NotificationCommand::Pending { id } => Call::Pending {
             control: control.clone(),
             id: *id,
-            notification: notification.clone(),
-            sound: sound_file(notification, base),
-            surface: Rc::downgrade(surface),
         },
-        NotificationCommand::Close(id) => Call::Close(id.clone()),
-        NotificationCommand::CloseAll => Call::CloseAll,
         _ => return,
     };
     STATE.with(|s| s.borrow_mut().calls.push_back(call));
@@ -294,15 +343,69 @@ fn run(bus: Option<gio::DBusConnection>, call: Call) {
             sound,
             surface,
         } => {
+            cancel_scheduled(&notification.id);
             let Some(bus) = bus else {
                 answer_shown(&control, id, false);
                 return finished();
             };
+            if let Some(at) = notification.at.filter(|&at| at > now_unix_ms()) {
+                call_daemon(&bus, "GetServerInformation", None, move |reply| {
+                    let ok = reply.is_ok();
+                    if ok {
+                        schedule_timer(notification, at, sound, surface);
+                    }
+                    answer_shown(&control, id, ok);
+                    finished();
+                });
+                return;
+            }
             with_markup(&bus.clone(), move |markup| {
-                show(&bus, control, id, &notification, sound, surface, markup);
+                show(
+                    &bus,
+                    Some((control, id)),
+                    &notification,
+                    sound,
+                    surface,
+                    markup,
+                );
             });
         }
+        Call::DeliverScheduled {
+            token,
+            notification,
+            sound,
+            surface,
+        } => {
+            if !take_live_schedule_token(&notification.id, token) {
+                return finished();
+            }
+            let Some(bus) = bus else {
+                return finished();
+            };
+            with_markup(&bus.clone(), move |markup| {
+                show(&bus, None, &notification, sound, surface, markup);
+            });
+        }
+        Call::Pending { control, id } => {
+            let items: Vec<PendingNotification> = STATE.with(|s| {
+                s.borrow()
+                    .scheduled
+                    .values()
+                    .map(|entry| {
+                        PendingNotification::new(
+                            entry.notification.id.clone(),
+                            entry.notification.title.clone(),
+                            entry.notification.body.clone(),
+                            entry.at,
+                        )
+                    })
+                    .collect()
+            });
+            answer_pending(&control, id, &items);
+            finished();
+        }
         Call::Close(id) => {
+            cancel_scheduled(&id);
             let number = STATE
                 .with(|s| s.borrow_mut().shown.remove(&id))
                 .map(|n| n.number);
@@ -317,6 +420,7 @@ fn run(bus: Option<gio::DBusConnection>, call: Call) {
             );
         }
         Call::CloseAll => {
+            cancel_all_scheduled();
             // One `Close` each, next in line.
             STATE.with(|s| {
                 let mut s = s.borrow_mut();
@@ -344,10 +448,173 @@ fn with_markup(bus: &gio::DBusConnection, f: impl FnOnce(bool) + 'static) {
     });
 }
 
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Arms an in-process GLib timeout for `notification` at `at` (Unix ms),
+/// slicing delays longer than `MAX_GLIB_TIMEOUT_MS`.
+fn schedule_timer(
+    notification: Notification,
+    at: u64,
+    sound: Option<String>,
+    surface: Weak<Surface>,
+) {
+    let token = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.next_schedule_token = s.next_schedule_token.wrapping_add(1).max(1);
+        let token = s.next_schedule_token;
+        s.scheduled_tokens.insert(notification.id.clone(), token);
+        token
+    });
+    arm_timer_slice(token, notification, at, sound, surface);
+}
+
+fn arm_timer_slice(
+    token: u64,
+    notification: Notification,
+    at: u64,
+    sound: Option<String>,
+    surface: Weak<Surface>,
+) {
+    let key = notification.id.clone();
+    let remaining = at.saturating_sub(now_unix_ms());
+    let slice = remaining.min(MAX_GLIB_TIMEOUT_MS);
+    let key_for_cb = key.clone();
+    let source = glib::timeout_add_local_once(Duration::from_millis(slice), move || {
+        let entry = STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            if s.scheduled
+                .get(&key_for_cb)
+                .is_some_and(|e| e.token == token)
+            {
+                s.scheduled.remove(&key_for_cb)
+            } else {
+                None
+            }
+        });
+        let Some(entry) = entry else { return };
+        if entry.at > now_unix_ms() {
+            arm_timer_slice(
+                entry.token,
+                entry.notification,
+                entry.at,
+                entry.sound,
+                entry.surface,
+            );
+            return;
+        }
+        STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            if s.scheduled_tokens.get(&entry.notification.id) == Some(&entry.token) {
+                s.calls.push_back(Call::DeliverScheduled {
+                    token: entry.token,
+                    notification: entry.notification,
+                    sound: entry.sound,
+                    surface: entry.surface,
+                });
+            }
+        });
+        next();
+    });
+    STATE.with(|s| {
+        if let Some(old) = s.borrow_mut().scheduled.insert(
+            key,
+            Scheduled {
+                token,
+                notification,
+                at,
+                sound,
+                surface,
+                source,
+            },
+        ) {
+            old.source.remove();
+        }
+    });
+}
+
+/// Consumes `token` if it is still the live scheduled generation for `id`.
+fn take_live_schedule_token(id: &str, token: u64) -> bool {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.scheduled_tokens.get(id) == Some(&token) {
+            s.scheduled_tokens.remove(id);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+fn cancel_scheduled(id: &str) {
+    let removed = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.scheduled_tokens.remove(id);
+        s.scheduled.remove(id)
+    });
+    if let Some(entry) = removed {
+        entry.source.remove();
+    }
+}
+
+fn cancel_all_scheduled() {
+    let entries: Vec<Scheduled> = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.scheduled_tokens.clear();
+        s.scheduled.drain().map(|(_, v)| v).collect()
+    });
+    for entry in entries {
+        entry.source.remove();
+    }
+}
+
+/// Cancels scheduled notifications owned by `surface` when it tears down.
+pub(crate) fn clear(surface: &Surface) {
+    let removed: Vec<Scheduled> = STATE
+        .try_with(|s| {
+            let mut s = s.borrow_mut();
+            let mut to_remove = Vec::new();
+            let mut invalidated_ids = Vec::new();
+            for (id, entry) in &s.scheduled {
+                if std::ptr::eq(entry.surface.as_ptr(), surface) {
+                    to_remove.push(id.clone());
+                }
+            }
+            for call in &s.calls {
+                if let Call::DeliverScheduled {
+                    notification,
+                    surface: queued_surface,
+                    ..
+                } = call
+                    && std::ptr::eq(queued_surface.as_ptr(), surface)
+                {
+                    invalidated_ids.push(notification.id.clone());
+                }
+            }
+            let mut sources = Vec::with_capacity(to_remove.len());
+            for id in to_remove {
+                s.scheduled_tokens.remove(&id);
+                if let Some(entry) = s.scheduled.remove(&id) {
+                    sources.push(entry);
+                }
+            }
+            for id in invalidated_ids {
+                s.scheduled_tokens.remove(&id);
+            }
+            sources
+        })
+        .unwrap_or_default();
+    for entry in removed {
+        entry.source.remove();
+    }
+}
+
 fn show(
     bus: &gio::DBusConnection,
-    control: EngineControl,
-    id: u32,
+    answer: Option<(EngineControl, u32)>,
     notification: &Notification,
     sound: Option<String>,
     surface: Weak<Surface>,
@@ -374,7 +641,9 @@ fn show(
             let shown = Shown { number, surface };
             STATE.with(|s| s.borrow_mut().shown.insert(name, shown));
         }
-        answer_shown(&control, id, number.is_some());
+        if let Some((control, id)) = answer {
+            answer_shown(&control, id, number.is_some());
+        }
         finished();
     });
 }
@@ -498,6 +767,20 @@ fn answer_shown(control: &EngineControl, id: u32, shown: bool) {
         EventPayload::Map(vec![
             (NotificationEvent::ID, PayloadValue::Number(f64::from(id))),
             (NotificationEvent::SHOWN, PayloadValue::Bool(shown)),
+        ]),
+    );
+}
+
+fn answer_pending(control: &EngineControl, id: u32, items: &[PendingNotification]) {
+    control.dispatch_event(
+        ROOT_ID,
+        EventKind::Notification,
+        EventPayload::Map(vec![
+            (NotificationEvent::ID, PayloadValue::Number(f64::from(id))),
+            (
+                NotificationEvent::PENDING,
+                PayloadValue::Str(PendingNotification::encode_list(items)),
+            ),
         ]),
     );
 }
@@ -640,6 +923,65 @@ mod tests {
             );
             STATE.with(|s| *s.borrow_mut() = State::default());
             host.destroy();
+        });
+    }
+
+    #[test]
+    fn queued_delivery_is_invalidated_by_cancel_replace_and_teardown() {
+        crate::gtk_test::run(|| {
+            STATE.with(|s| *s.borrow_mut() = State::default());
+            let first = crate::gtk_test::surface();
+            let second = crate::gtk_test::surface();
+
+            // Simulate a timer firing while D-Bus is busy: token stays live until dequeue.
+            STATE.with(|s| {
+                let mut s = s.borrow_mut();
+                s.scheduled_tokens.insert("rem:1".into(), 10);
+                s.scheduled_tokens.insert("rem:2".into(), 20);
+                s.calls.push_back(Call::DeliverScheduled {
+                    token: 10,
+                    notification: Notification::new("rem:1", "One", ""),
+                    sound: None,
+                    surface: Rc::downgrade(&first),
+                });
+                s.calls.push_back(Call::DeliverScheduled {
+                    token: 20,
+                    notification: Notification::new("rem:2", "Two", ""),
+                    sound: None,
+                    surface: Rc::downgrade(&second),
+                });
+            });
+
+            // Closing `rem:1` invalidates its already-queued delivery token.
+            cancel_scheduled("rem:1");
+            assert!(!take_live_schedule_token("rem:1", 10));
+            // `rem:2` on the other surface remains live until consumed once.
+            assert!(take_live_schedule_token("rem:2", 20));
+            assert!(!take_live_schedule_token("rem:2", 20));
+
+            // Host teardown invalidates queued deliveries belonging only to that surface.
+            STATE.with(|s| {
+                let mut s = s.borrow_mut();
+                s.scheduled_tokens.insert("rem:first".into(), 30);
+                s.scheduled_tokens.insert("rem:second".into(), 40);
+                s.calls.push_back(Call::DeliverScheduled {
+                    token: 30,
+                    notification: Notification::new("rem:first", "First", ""),
+                    sound: None,
+                    surface: Rc::downgrade(&first),
+                });
+                s.calls.push_back(Call::DeliverScheduled {
+                    token: 40,
+                    notification: Notification::new("rem:second", "Second", ""),
+                    sound: None,
+                    surface: Rc::downgrade(&second),
+                });
+            });
+            clear(&first);
+            assert!(!take_live_schedule_token("rem:first", 30));
+            assert!(take_live_schedule_token("rem:second", 40));
+
+            STATE.with(|s| *s.borrow_mut() = State::default());
         });
     }
 }

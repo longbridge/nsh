@@ -38,13 +38,17 @@ use std::{
     ffi::CStr,
     rc::Rc,
     sync::OnceLock,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use block2::{DynBlock, RcBlock};
 use dispatch2::DispatchQueue;
 use nsh_core::{
     EventKind, EventPayload, JsonValue, PayloadValue, ROOT_ID,
-    notifications::{Notification, NotificationCommand, NotificationEvent, NotificationPermission},
+    notifications::{
+        Notification, NotificationCommand, NotificationEvent, NotificationPermission,
+        PendingNotification,
+    },
 };
 use nsh_engine::EngineControl;
 use objc2::{
@@ -55,7 +59,7 @@ use objc2::{
     runtime::{AnyClass, AnyObject, Bool, NSObject, NSObjectProtocol},
 };
 use objc2_core_foundation::{CFBoolean, CFType};
-use objc2_foundation::{NSArray, NSBundle, NSDictionary, NSError, NSNumber, NSString};
+use objc2_foundation::{NSArray, NSBundle, NSDate, NSDictionary, NSError, NSNumber, NSString};
 
 /// `UNAuthorizationOptionBadge | Sound | Alert`.
 const AUTHORIZATION: usize = 1 | 2 | 4;
@@ -63,6 +67,9 @@ const AUTHORIZATION: usize = 1 | 2 | 4;
 /// all removes, so an embedding app's own stay. It lives in the content,
 /// so the notifications of an earlier run carry it too.
 const MARKER: &str = "nsh";
+/// The key in `userInfo` holding a scheduled notification's Unix epoch
+/// delivery timestamp in milliseconds (`Notification::at`).
+const AT_KEY: &str = "nsh_at";
 /// `UNNotificationDefaultActionIdentifier`: the user pressed the
 /// notification itself, not one of its actions or its dismissal.
 const DEFAULT_ACTION: &str = "com.apple.UNNotificationDefaultActionIdentifier";
@@ -429,6 +436,7 @@ pub fn command(control: &EngineControl, command: &NotificationCommand) {
                 answer_permission(control, *id, NotificationPermission::Unavailable)
             }
             NotificationCommand::Show { id, .. } => answer_shown(control, *id, false),
+            NotificationCommand::Pending { id } => answer_pending(control, *id, &[]),
             _ => {}
         }
         return;
@@ -443,6 +451,10 @@ pub fn command(control: &EngineControl, command: &NotificationCommand) {
         NotificationCommand::Show { id, notification } => match center() {
             Some(center) => show(&center, control.clone(), *id, notification),
             None => answer_shown(control, *id, false),
+        },
+        NotificationCommand::Pending { id } => match center() {
+            Some(center) => pending(&center, control.clone(), *id),
+            None => answer_pending(control, *id, &[]),
         },
         NotificationCommand::Close(id) => {
             let Some(center) = center() else { return };
@@ -539,6 +551,61 @@ fn report_permission(center: &AnyObject, control: EngineControl, id: u32) {
     let () = unsafe { msg_send![center, getNotificationSettingsWithCompletionHandler: &*done] };
 }
 
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Delay in seconds for a scheduled notification at `at` relative to `now_ms`,
+/// or `None` when it should show immediately. `UNTimeIntervalNotificationTrigger`
+/// requires a strictly positive interval.
+fn trigger_delay_secs(at: Option<u64>, now_ms: u64) -> Option<f64> {
+    let at = at?;
+    let diff = at.checked_sub(now_ms).filter(|&d| d > 0)?;
+    Some((diff as f64 / 1000.0).max(0.001))
+}
+
+/// Builds the `userInfo` dictionary NSH attaches to its notifications.
+fn notification_user_info(at: Option<u64>) -> Retained<NSDictionary<NSString, AnyObject>> {
+    let marker = NSString::from_str(MARKER);
+    let yes = NSNumber::new_bool(true);
+    match at {
+        Some(at_ms) => {
+            let at_key = NSString::from_str(AT_KEY);
+            let at_num = NSNumber::new_u64(at_ms);
+            NSDictionary::<NSString, AnyObject>::from_slices(
+                &[&*marker, &*at_key],
+                &[yes.as_ref(), at_num.as_ref()],
+            )
+        }
+        None => NSDictionary::<NSString, AnyObject>::from_slices(&[&*marker], &[yes.as_ref()]),
+    }
+}
+
+/// Reads the scheduled delivery timestamp (Unix ms) from `info` (`AT_KEY`) or
+/// falls back to `trigger.nextTriggerDate`.
+fn scheduled_at(info: &NSDictionary, trigger: Option<&AnyObject>) -> Option<u64> {
+    let key = NSString::from_str(AT_KEY);
+    // SAFETY: documented dictionary lookup by string key.
+    let value: Option<Retained<AnyObject>> = unsafe { msg_send![info, objectForKey: &*key] };
+    if let Some(num) = value.and_then(|v| v.downcast::<NSNumber>().ok()) {
+        return Some(num.as_u64());
+    }
+    let trigger = trigger?;
+    // SAFETY: `nextTriggerDate` is implemented on `UNTimeIntervalNotificationTrigger`
+    // and `UNCalendarNotificationTrigger`.
+    let responds: bool =
+        unsafe { msg_send![trigger, respondsToSelector: objc2::sel!(nextTriggerDate)] };
+    if !responds {
+        return None;
+    }
+    // SAFETY: checked `respondsToSelector:` above.
+    let date: Option<Retained<NSDate>> = unsafe { msg_send![trigger, nextTriggerDate] };
+    let secs = date?.timeIntervalSince1970();
+    (secs.is_finite() && secs >= 0.0).then(|| (secs * 1000.0).round() as u64)
+}
+
 fn show(center: &AnyObject, control: EngineControl, id: u32, notification: &Notification) {
     install();
     let (Some(content), Some(request), Some(sound)) = (
@@ -549,15 +616,23 @@ fn show(center: &AnyObject, control: EngineControl, id: u32, notification: &Noti
         answer_shown(&control, id, false);
         return;
     };
+    let delay = trigger_delay_secs(notification.at, now_unix_ms());
+    let trigger_class = if delay.is_some() {
+        let Some(cls) = AnyClass::get(c"UNTimeIntervalNotificationTrigger") else {
+            answer_shown(&control, id, false);
+            return;
+        };
+        Some(cls)
+    } else {
+        None
+    };
     // SAFETY: documented classes, properties and factory methods; a nil
-    // trigger shows the notification now.
+    // trigger shows the notification now, a time-interval trigger schedules it.
     unsafe {
         let content: Retained<AnyObject> = msg_send![content, new];
         let () = msg_send![&*content, setTitle: &*NSString::from_str(&notification.title)];
         let () = msg_send![&*content, setBody: &*NSString::from_str(&notification.body)];
-        let marker = NSString::from_str(MARKER);
-        let yes = NSNumber::new_bool(true);
-        let info = NSDictionary::<NSString, AnyObject>::from_slices(&[&*marker], &[yes.as_ref()]);
+        let info = notification_user_info(delay.and(notification.at));
         let () = msg_send![&*content, setUserInfo: &*info];
         // A content without a sound plays none (nor vibrates an iPhone),
         // though the presentation in front (`Presentation::default`) lets
@@ -587,12 +662,19 @@ fn show(center: &AnyObject, control: EngineControl, id: u32, notification: &Noti
             }
             let () = msg_send![&*content, setSound: None::<&AnyObject>];
         }
-        let trigger: Option<&AnyObject> = None;
+        let trigger: Option<Retained<AnyObject>> = match (trigger_class, delay) {
+            (Some(cls), Some(seconds)) => Some(msg_send![
+                cls,
+                triggerWithTimeInterval: seconds,
+                repeats: Bool::NO
+            ]),
+            _ => None,
+        };
         let request: Retained<AnyObject> = msg_send![
             request,
             requestWithIdentifier: &*NSString::from_str(&notification.id),
             content: &*content,
-            trigger: trigger
+            trigger: trigger.as_deref()
         ];
         let done = RcBlock::new(move |error: *mut NSError| {
             // SAFETY: an error of the call or nil.
@@ -608,6 +690,45 @@ fn show(center: &AnyObject, control: EngineControl, id: u32, notification: &Noti
             withCompletionHandler: &*done
         ];
     }
+}
+
+/// Reports the scheduled NSH-marked notifications waiting to show.
+fn pending(center: &AnyObject, control: EngineControl, id: u32) {
+    let done = RcBlock::new(move |requests: *mut NSArray<AnyObject>| {
+        let mut items = Vec::new();
+        // SAFETY: the array the framework passes, or nil.
+        if let Some(requests) = unsafe { requests.as_ref() } {
+            for request in requests.iter() {
+                // SAFETY: documented properties of `UNNotificationRequest` and
+                // `UNNotificationContent`.
+                let item = unsafe {
+                    let content: Retained<AnyObject> = msg_send![&*request, content];
+                    let info: Option<Retained<NSDictionary>> = msg_send![&*content, userInfo];
+                    let Some(info) = info.filter(|i| is_marked(i)) else {
+                        continue;
+                    };
+                    let trigger: Option<Retained<AnyObject>> = msg_send![&*request, trigger];
+                    let Some(at) = scheduled_at(&info, trigger.as_deref()) else {
+                        continue;
+                    };
+                    let req_id: Retained<NSString> = msg_send![&*request, identifier];
+                    let title: Retained<NSString> = msg_send![&*content, title];
+                    let body: Retained<NSString> = msg_send![&*content, body];
+                    PendingNotification::new(
+                        req_id.to_string(),
+                        title.to_string(),
+                        body.to_string(),
+                        at,
+                    )
+                };
+                items.push(item);
+            }
+        }
+        answer_pending(&control, id, &items);
+    });
+    // SAFETY: documented method and its block's signature.
+    let () =
+        unsafe { msg_send![center, getPendingNotificationRequestsWithCompletionHandler: &*done] };
 }
 
 /// Removes the notifications NSH showed ([`MARKER`]), pending and
@@ -757,6 +878,20 @@ fn answer_shown(control: &EngineControl, id: u32, shown: bool) {
     );
 }
 
+fn answer_pending(control: &EngineControl, id: u32, items: &[PendingNotification]) {
+    control.dispatch_event(
+        ROOT_ID,
+        EventKind::Notification,
+        EventPayload::Map(vec![
+            (NotificationEvent::ID, PayloadValue::Number(f64::from(id))),
+            (
+                NotificationEvent::PENDING,
+                PayloadValue::Str(PendingNotification::encode_list(items)),
+            ),
+        ]),
+    );
+}
+
 fn main(f: impl FnOnce() + Send + 'static) {
     DispatchQueue::main().exec_async(f);
 }
@@ -780,7 +915,6 @@ fn load(framework: &CStr) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use objc2_foundation::NSDate;
     use serde_json::json;
 
     use super::*;
@@ -1018,5 +1152,29 @@ mod tests {
     #[should_panic(expected = "main thread")]
     fn setting_a_handler_off_the_main_thread_panics() {
         set_foreign_handler(Recorder(Rc::default()));
+    }
+
+    #[test]
+    fn trigger_delay_is_only_positive_for_future_timestamps() {
+        assert_eq!(trigger_delay_secs(None, 1_000), None);
+        assert_eq!(trigger_delay_secs(Some(1_000), 1_000), None);
+        assert_eq!(trigger_delay_secs(Some(500), 1_000), None);
+        assert_eq!(trigger_delay_secs(Some(1_001), 1_000), Some(0.001));
+        assert_eq!(trigger_delay_secs(Some(61_000), 1_000), Some(60.0));
+    }
+
+    #[test]
+    fn scheduled_user_info_is_marked_and_keeps_its_timestamp() {
+        let immediate = notification_user_info(None);
+        // SAFETY: a dictionary of string keys is a dictionary of objects.
+        let immediate_any: Retained<NSDictionary> = unsafe { Retained::cast_unchecked(immediate) };
+        assert!(is_marked(&immediate_any));
+        assert_eq!(scheduled_at(&immediate_any, None), None);
+
+        let scheduled = notification_user_info(Some(1_750_000_000_000));
+        // SAFETY: a dictionary of string keys is a dictionary of objects.
+        let scheduled_any: Retained<NSDictionary> = unsafe { Retained::cast_unchecked(scheduled) };
+        assert!(is_marked(&scheduled_any));
+        assert_eq!(scheduled_at(&scheduled_any, None), Some(1_750_000_000_000));
     }
 }
