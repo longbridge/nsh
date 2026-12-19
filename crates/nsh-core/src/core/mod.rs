@@ -46,6 +46,7 @@ mod terminal_layout;
 mod tests;
 mod text;
 mod text_measure;
+mod theme;
 mod touch;
 mod tree;
 mod ui_scale;
@@ -834,6 +835,8 @@ struct Node {
     /// Inside a text block: a nested `<text>` span or a raw text run.
     inline: bool,
     parent: Key,
+    /// Nearest provider, including this node, or NO_KEY for the surface.
+    theme_scope: Key,
     children: Vec<Key>,
     /// How many levels of views are under it, at most: what an insert
     /// under it raised it to, and what leaves it does not lower
@@ -1446,6 +1449,7 @@ impl Node {
             kind,
             inline: false,
             parent: NO_KEY,
+            theme_scope: NO_KEY,
             children: Vec::new(),
             height: 0,
             layout: None,
@@ -2520,6 +2524,7 @@ pub struct Core<M: TextEngine> {
     needs_layout: bool,
     /// Parsed classes and the theme.
     tailwind: Tailwind,
+    themes: rustc_hash::FxHashMap<Key, theme::Provider>,
     /// Resolved class styles shared by the nodes whose classes resolve alike
     /// (the same `ClassList` under the same inputs it reads,
     /// `classes::ResolvedKey`).

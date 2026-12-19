@@ -219,6 +219,7 @@ impl<M: TextEngine> Core<M> {
             context_menu_fallbacks: Default::default(),
             needs_layout: true,
             tailwind: Tailwind::new(),
+            themes: Default::default(),
             resolved_styles: rustc_hash::FxHashMap::default(),
             #[cfg(test)]
             resolve_uncached: false,

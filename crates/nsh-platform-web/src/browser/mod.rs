@@ -214,7 +214,12 @@ impl Runtime {
                 use nsh_core::element::Token;
                 let name = args.index(0)?.as_string().unwrap_or_default();
                 let dark = args.index(1)?.truthy();
-                let token = self.tokens.borrow().as_ref().and_then(|t| t.get(&name));
+                let local = self.dom.scope_tokens(&args.index(2)?);
+                let surface = self.tokens.borrow();
+                let token = local
+                    .as_ref()
+                    .or(surface.as_ref())
+                    .and_then(|t| t.get(&name));
                 match token {
                     Some(Token::Number(n)) => Ok(Value::number(n.into())),
                     Some(Token::Font(f)) => Value::string(&f),
@@ -224,6 +229,34 @@ impl Runtime {
                     )),
                     None => Ok(Value(0)),
                 }
+            }
+            // A provider owns its snapshot for as long as its view lives.
+            411 => {
+                use nsh_core::element::JsError;
+                let node = args.index(0)?;
+                let value = args.index(1)?;
+                let parent = self
+                    .dom
+                    .scope_tokens(&args.index(2)?)
+                    .or_else(|| self.tokens.borrow().clone())
+                    .unwrap_or_default();
+                let json = if value.is_nullish() {
+                    r#"{"cssVars":{}}"#.to_owned()
+                } else {
+                    protocol::to_json(&compat::Value::new(value))?.to_string()
+                };
+                let tokens = self
+                    .theme
+                    .borrow()
+                    .as_ref()
+                    .cloned()
+                    .unwrap_or_default()
+                    .scoped(&parent, &json)
+                    .map_err(|message| {
+                        self.throw(JsError::Type(format!("ThemeProvider: {message}")))
+                    })?;
+                self.dom.set_scope_tokens(&node, tokens, json)?;
+                Ok(Value(0))
             }
             403 => {
                 let json = args.index(0)?.as_string().unwrap_or_default();

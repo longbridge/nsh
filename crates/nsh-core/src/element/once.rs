@@ -9,13 +9,16 @@
 //! Rust render run's cleanup or releasing the host disposes the owner,
 //! and with it everything the component made.
 
-use std::{any::Any, marker::PhantomData};
+use std::{any::Any, marker::PhantomData, sync::Arc};
 
 use super::{
     AnyValue, Component, Event, IntoElement, JsResult, MethodCall, Owner, PropError, Props,
     builder::{AnyEvent, ElNode},
 };
 use crate::NodeId;
+
+#[derive(Clone, Copy)]
+pub(super) struct LocalTokens(pub super::Signal<Option<Arc<super::Tokens>>>);
 
 /// What a component that runs once has of its own: it emits its events
 /// (TS: calling an `on…` prop). `Copy`: closures capture it as it is.
@@ -153,6 +156,7 @@ pub(crate) struct OnceInstance<C: Component> {
     /// What does not depend on the component: one copy of its code for
     /// all of them.
     state: OnceState,
+    tokens: Option<LocalTokens>,
     _component: PhantomData<fn() -> C>,
 }
 
@@ -182,6 +186,7 @@ impl<C: Component> OnceInstance<C> {
         let (initial, props) = super::create_root(C::Props::initial);
         Self {
             props,
+            tokens: None,
             state: OnceState {
                 initial: Some(initial),
                 owner: None,
@@ -326,9 +331,20 @@ impl<C: Component> super::component::AnyInstance for OnceInstance<C> {
         self.state.cleanup();
     }
 
-    fn view(&mut self) -> ElNode {
+    fn set_scope_tokens(&self, tokens: Option<Arc<super::Tokens>>) {
+        if let Some(LocalTokens(signal)) = self.tokens
+            && signal.is_live()
+        {
+            signal.set(tokens);
+        }
+    }
+
+    fn view(&mut self, tokens: Option<Arc<super::Tokens>>) -> ElNode {
         let props = &mut self.props;
         self.state.view(&mut |host| {
+            let local = LocalTokens(super::signal(tokens.clone()));
+            self.tokens = Some(local);
+            super::provide_context(local);
             let scope = Scope {
                 host,
                 _event: PhantomData,

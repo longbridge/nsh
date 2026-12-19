@@ -130,6 +130,8 @@ struct Classes {
 }
 
 struct NodeData {
+    /// The token() snapshot of a ThemeProvider, owned by its view.
+    theme: Option<std::sync::Arc<nsh_core::element::Tokens>>,
     id: NodeId,
     /// A text node.
     text: bool,
@@ -862,6 +864,7 @@ fn new_node(cx: *mut JsContext, id: NodeId, text: bool, tag: Option<Tag>) -> JsV
         d.dialogs.set(d.dialogs.get() + 1);
     }
     let data = Box::into_raw(Box::new(NodeData {
+        theme: None,
         id,
         text,
         tag,
@@ -947,6 +950,25 @@ pub(crate) fn node_value(cx: *mut JsContext, id: NodeId) -> JsValue {
     // SAFETY: live node data (it leaves the table when its object is
     // finalized); the object is live while it is there.
     unsafe { qjs::JS_DupValue(cx, (*p).object) }
+}
+
+pub(crate) fn scope_tokens(
+    cx: *mut JsContext,
+    node: JsValue,
+) -> Option<std::sync::Arc<nsh_core::element::Tokens>> {
+    // SAFETY: the borrowed node is live throughout this clone.
+    unsafe { node_ptr(cx, node).as_ref() }?.theme.clone()
+}
+
+pub(crate) fn set_scope_tokens(
+    cx: *mut JsContext,
+    node: JsValue,
+    tokens: std::sync::Arc<nsh_core::element::Tokens>,
+) {
+    // SAFETY: a live provider view, with no JS calls during the write.
+    if let Some(data) = unsafe { node_ptr(cx, node).as_mut() } {
+        data.theme = Some(tokens);
+    }
 }
 
 /// The id of node object `v`, if it is one.

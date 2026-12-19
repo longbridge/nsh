@@ -16,6 +16,7 @@ use super::{
 };
 
 struct Node {
+    theme: Option<std::sync::Arc<nsh_core::element::Tokens>>,
     text: Option<String>,
     tag: Option<Tag>,
     parent: Option<NodeId>,
@@ -71,6 +72,7 @@ impl Dom {
                 content: None,
                 disposed: false,
                 removed: false,
+                theme: None,
             },
         );
         Self {
@@ -86,6 +88,33 @@ impl Dom {
             .node()
             .ok_or_else(|| PropError("nsh: not a node".into()))
     }
+    pub(super) fn scope_tokens(
+        &self,
+        value: &Value,
+    ) -> Option<std::sync::Arc<nsh_core::element::Tokens>> {
+        let slot = Self::slot(value.node()?)?;
+        self.nodes.borrow().get(slot)?.theme.clone()
+    }
+
+    pub(super) fn set_scope_tokens(
+        &self,
+        value: &Value,
+        tokens: nsh_core::element::Tokens,
+        json: String,
+    ) -> Result<(), PropError> {
+        let id = Self::id(value)?;
+        let mut nodes = self.nodes.borrow_mut();
+        let node = Self::slot(id)
+            .and_then(|slot| nodes.get_mut(slot))
+            .ok_or_else(|| PropError("ThemeProvider: missing view".into()))?;
+        node.theme = Some(std::sync::Arc::new(tokens));
+        self.bindings.ops.borrow_mut().push(Op::SetProp {
+            id,
+            prop: nsh_core::Prop::UiTheme(json.into()),
+        });
+        Ok(())
+    }
+
     fn new_node(&self, tag: Option<Tag>, text: Option<String>) -> Result<Value, PropError> {
         let id = self.next.get();
         let next = id
@@ -107,6 +136,7 @@ impl Dom {
                     content: None,
                     disposed: false,
                     removed: false,
+                    theme: None,
                 },
             );
         }

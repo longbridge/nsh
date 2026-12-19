@@ -31,6 +31,7 @@ export function createEnvironment(reactive, invoke, dom) {
       firstDayOfWeek: 7, measurementSystem: "us", temperatureUnit: "fahrenheit" } };
   const fields = Object.fromEntries(Object.entries(initial).map(([name, value]) => [name, reactive.signal(value)]));
   const tokens = reactive.signal(0);
+  const scope = reactive.context(null);
   // What the user last gave the page input with, as the engine reports it
   // (`setInputModality`): none before any.
   const inputModality = reactive.signal(null);
@@ -105,7 +106,32 @@ export function createEnvironment(reactive, invoke, dom) {
     appInfo: () => appInfo,
     safeArea: () => fields.safeArea(), safeAreaInsets: () => insets(), keyboardFrame: () => fields.keyboard(),
     screenReader: () => fields.screenReader(),
-    token(name) { tokens(); return invoke(402, [name, fields.colorScheme() === "dark"]); },
+    token(name) {
+      tokens();
+      const local = scope();
+      const args = [name, fields.colorScheme() === "dark"];
+      if (local) args.push(local().view);
+      return invoke(402, args);
+    },
+    ThemeProvider(props) {
+      const parent = scope();
+      const view = dom.rt.element("view");
+      const binding = reactive.computed(() => {
+        tokens();
+        invoke(411, [view, props.theme, parent?.().view]);
+        return { view };
+      });
+      reactive.renderEffect(() => binding());
+      const [, rest] = reactive.split(props, ["theme", "children"]);
+      return scope.Provider({
+        value: binding,
+        get children() {
+          dom.rt.spread(view, rest);
+          dom.rt.insert(view, () => props.children);
+          return view;
+        },
+      });
+    },
     // nsh-js's `setTheme` (`env.rs`): the engine checks and applies it, or
     // throws its `TypeError`; what read a token follows once it took.
     setTheme(theme) { invoke(406, [theme]); tokens.update(value => value + 1); },

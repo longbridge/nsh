@@ -842,6 +842,32 @@ surface its own (`Core::set_host_tokens`, `EngineControl::set_tokens`; sent from
 are in the first frame and JS's first render): they win over the app's until cleared, and the app's names they lack
 stay, so an embedded app looks like its host (`embedding.md`, "GPUI and GPUI Kit apps").
 
+### Local design tokens
+
+`ThemeProvider` from `nsh` is a view. It takes view props plus `theme: Theme | null`.
+The view and its descendants use the nearest overrides for classes, TSX
+`token()` reads and Rust component `tokens()` bindings. Omitted names inherit
+from the enclosing provider or surface. A null theme inherits everything.
+The embedding host still has final precedence. Only `setTheme` changes the
+app theme and native platform defaults.
+
+```tsx
+<ThemeProvider theme={{ cssVars: { light: { primary: "#00695c" }, dark: { primary: "#80cbc4" } } }}>
+  <View class="bg-primary">
+    <Text>{() => token("primary")}</Text>
+  </View>
+</ThemeProvider>
+```
+
+Declare custom names in the app's `nsh.json` theme so the class checker
+and the generated `Tokens` interface know them. Providers can override
+those defaults at runtime.
+
+The JS owner tracks the provider's token snapshot independently of its
+children. The core propagates the scope on insertion and reparenting.
+Each provider has its own class parser, so the same class string can
+resolve differently in two branches without clearing the surface cache.
+
 ## The host node and ids
 
 In JS a component is a view (the host element `view`) with a `component` prop naming it (its registered name,

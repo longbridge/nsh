@@ -14,7 +14,8 @@
         "ring-gap": "2px"
       },
       "light": {
-        "up": "#138a5a"
+        "up": "#138a5a",
+        "m3-primary": "#445566"
       },
       "dark": {
         "up": "#45d49a"

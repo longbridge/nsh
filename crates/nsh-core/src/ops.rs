@@ -4383,8 +4383,7 @@ pub enum Prop {
     /// The app's Tailwind theme (JSON, on the root).
     #[prop(js = "tailwindTheme", with = crate::js::host_values::tailwind_theme, internal)]
     TailwindTheme(Box<str>),
-    /// The theme of Rust components (`nsh.json` `theme`, JSON), on the
-    /// root.
+    /// The app theme on the root, or a local theme on a provider view.
     #[prop(js = "uiTheme", with = crate::js::host_values::ui_theme, internal)]
     UiTheme(Box<str>),
     /// The distance overlays without a `margin` keep from the window's

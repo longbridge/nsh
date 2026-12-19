@@ -27,6 +27,7 @@ use rquickjs::qjs;
 use crate::{
     modules::{Export, Item, Ts},
     reactive::{self, arg},
+    web::js::{self, V},
 };
 
 type JsValue = qjs::JSValue;
@@ -441,6 +442,99 @@ pub(crate) const SET_SNAP_TO_WINDOW_MARGIN_EXPORT: crate::modules::Item = (
     ),
 );
 
+// The surface token signal is also a private, stable context key. The
+// binding returns its view on each change, with a fresh version so a
+// memo's identity comparison cannot suppress updates.
+fn scoped_tokens(cx: *mut JsContext) -> js::R<Option<Arc<Tokens>>> {
+    let Some(binding) = reactive::lookup(cx, env(cx).tokens_signal.get()) else {
+        return Ok(None);
+    };
+    let binding = V::own(cx, binding);
+    let result = js::call(cx, binding.raw(), UNDEFINED, &[])?;
+    let node = js::get(cx, result.raw(), "0")?;
+    Ok(crate::dom::scope_tokens(cx, node.raw()))
+}
+
+js::native! {
+    fn theme_provider(cx, _this, args) {
+        let props = V::dup(cx, args.get(0));
+        let render = js::closure(cx, vec![props], |cx, captured, _| {
+            reactive::untracked_with(cx, || mount_provider(cx, captured[0].raw()))
+        })?;
+        let node = reactive::render_effect(cx, render.take());
+        V::checked(cx, reactive::finish_value(cx, node))
+    }
+}
+
+fn mount_provider(cx: *mut JsContext, props: JsValue) -> js::R<V> {
+    use crate::dom;
+    let node = V::own(
+        cx,
+        dom::create_element(cx, nsh_core::Tag::View).map_err(|_| js::Throw)?,
+    );
+    let id =
+        dom::node_id(cx, node.raw()).ok_or_else(|| js::type_error(cx, "missing provider view"))?;
+    let reader = V::own(cx, dom::prop_reader(cx, props, "theme"));
+    let bind = js::closure(
+        cx,
+        vec![node.clone_ref(), reader],
+        move |cx, captured, _| {
+            let e = env(cx);
+            js::call(cx, e.tokens_signal.get(), UNDEFINED, &[])?;
+            let parent = scoped_tokens(cx)?.unwrap_or_else(|| e.tokens.borrow().clone());
+            let value = js::call(cx, captured[1].raw(), UNDEFINED, &[])?;
+            let json = if value.is_nullish() {
+                NO_THEME.to_owned()
+            } else {
+                // SAFETY: a context reference and a dup for the converter.
+                let value = unsafe {
+                    let rcx = rquickjs::Ctx::from_raw(ptr::NonNull::new_unchecked(cx));
+                    rquickjs::Value::from_raw(rcx, value.take())
+                };
+                crate::protocol::to_json(&value)
+                    .map_err(|_| js::Throw)?
+                    .to_string()
+            };
+            let tokens = e
+                .theme
+                .borrow()
+                .scoped(&parent, &json)
+                .map_err(|message| js::type_error(cx, &format!("ThemeProvider: {message}")))?;
+            dom::push_op(
+                cx,
+                nsh_core::Op::SetProp {
+                    id,
+                    prop: nsh_core::Prop::UiTheme(json.into()),
+                },
+            )
+            .map_err(|_| js::Throw)?;
+            dom::set_scope_tokens(cx, captured[0].raw(), Arc::new(tokens));
+            js::new_array(cx, vec![captured[0].clone_ref()])
+        },
+    )?;
+    let binding = V::own(cx, reactive::memo(cx, bind.take(), false));
+    // Keep the binding active even if only native classes read the theme.
+    let watch = js::closure(cx, vec![binding.clone_ref()], |cx, captures, _| {
+        js::call(cx, captures[0].raw(), UNDEFINED, &[])
+    })?;
+    let first = reactive::render_effect(cx, watch.take());
+    V::checked(cx, reactive::finish_value(cx, first))?;
+    reactive::provide(cx, env(cx).tokens_signal.get(), binding.raw());
+    dom::spread_except(cx, node.raw(), props, &["theme", "children"]).map_err(|_| js::Throw)?;
+    let children = V::own(cx, dom::prop_reader(cx, props, "children"));
+    dom::insert_value_at(cx, node.raw(), children.raw(), None).map_err(|_| js::Throw)?;
+    Ok(node)
+}
+
+pub(crate) const PROVIDER_EXPORT: Item = (
+    "ThemeProvider",
+    Export::Function(theme_provider, 1),
+    Ts::function(
+        "A view with local design tokens. Its classes, descendants and token() reads inherit unspecified values from the nearest provider or the app. Pass null to inherit everything.",
+        &["(props: ViewProps & { theme: Theme | null }): JSX.Element"],
+    ),
+);
+
 /// `token(name)`: the design token `name` in the appearance shown (a
 /// color as `#rrggbbaa`, a number, a font family), `undefined` when there
 /// is none. Reading it tracks the tokens and the appearance.
@@ -468,7 +562,11 @@ unsafe extern "C" fn token(
         return UNDEFINED;
     };
     let dark = scheme(e, &current(cx)) == "dark";
-    let value = e.tokens.borrow().get(&name);
+    let value = match scoped_tokens(cx) {
+        Ok(Some(tokens)) => tokens.get(&name),
+        Ok(None) => e.tokens.borrow().get(&name),
+        Err(_) => return qjs::JS_EXCEPTION,
+    };
     match value {
         Some(Token::Color(c)) => {
             let c = nsh_core::Color::from(if dark { c.dark } else { c.light });
@@ -485,7 +583,7 @@ pub(crate) const TOKEN_EXPORT: crate::modules::Item = (
     "token",
     Export::Function(token, 1),
     Ts::function(
-        "The design token `name` of the app's theme (`nsh.json` `\"theme\"`, over\nshadcn/ui's tokens) in the appearance shown, reactive: a color as\n`#rrggbbaa`, a number (a length in points), a font family. The names are\nthe theme's CSS variables without `--`, which classes name too\n(`bg-primary`, `bg-up/30`, `rounded-(--radius)`).",
+        "The design token `name` of the nearest provider or the app's theme (`nsh.json` `\"theme\"`, over\nshadcn/ui's tokens) in the appearance shown, reactive: a color as\n`#rrggbbaa`, a number (a length in points), a font family. The names are\nthe theme's CSS variables without `--`, which classes name too\n(`bg-primary`, `bg-up/30`, `rounded-(--radius)`).",
         &["<K extends keyof Tokens>(name: K): Tokens[K]"],
     ),
 );

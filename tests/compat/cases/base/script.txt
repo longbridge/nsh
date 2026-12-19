@@ -4503,6 +4503,34 @@ style id:themed borderRadius 10
 style id:themed-calc borderRadius 5
 covers [nsh] setTheme
 
+# base-scoped-theme
+tap id:case-base-scoped-theme
+expect local #112233ff 6 0
+expect outer #112233ff 14
+expect partial #112233ff
+style id:brand backgroundColor #00695cff
+expect outside #138a5aff
+style id:outer backgroundColor #112233ff
+style id:swatch backgroundColor #112233ff
+style id:swatch borderRadius 6
+style id:outside backgroundColor #138a5aff
+tap id:swatch
+tap id:dark
+expect partial #eeddccff
+expect local #bbccddff 6 1
+style id:swatch backgroundColor #bbccddff
+tap id:global
+expect outside #884422ff
+expect local #bbccddff 6 1
+tap id:toggle
+expect local #884422ff 6 1
+style id:swatch backgroundColor #884422ff
+style id:brand backgroundColor #445566ff
+tap id:toggle
+expect local #bbccddff 6 1
+style id:swatch backgroundColor #bbccddff
+covers [nsh] ThemeProvider
+
 # base-token-steps
 # `rounded-<step>` and `text-<step>` read the theme's `radius-<step>` and
 # `text-<step>`; without them, Tailwind's steps.

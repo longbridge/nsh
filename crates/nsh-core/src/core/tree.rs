@@ -403,6 +403,7 @@ impl<M: TextEngine> Core<M> {
                 root.held = false;
             }
         }
+        self.inherit_theme(new_key);
         if self.nodes[new_key as usize].rare().parent_corners {
             self.mark(new_key, dirty::VIEW);
         }
@@ -765,6 +766,9 @@ impl<M: TextEngine> Core<M> {
                 }
             }
         }
+        if old_parent != parent {
+            self.inherit_theme(child);
+        }
         let mut keys = self.components.executor.keys.borrow_mut();
         if keys.has_tracked_hosts()
             && (!self.nodes[child as usize].children.is_empty()
@@ -779,6 +783,7 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn detach(&mut self, key: Key) {
         self.input_bar_moves(key);
         self.unlink(key, true);
+        self.inherit_theme(key);
         let mut keys = self.components.executor.keys.borrow_mut();
         if keys.has_tracked_hosts()
             && (!self.nodes[key as usize].children.is_empty()
@@ -1191,6 +1196,9 @@ impl<M: TextEngine> Core<M> {
         }
         self.invalidate_column(key);
         self.invalidate_parent_column(key);
+        if !self.themes.is_empty() {
+            self.themes.remove(&key);
+        }
         let node = self.nodes.remove(key as usize);
         self.ch_readers -= usize::from(node.reads_ch);
         self.slots.remove(id as usize);
@@ -1259,6 +1267,7 @@ impl<M: TextEngine> Core<M> {
                 && child.parent == key
             {
                 child.parent = NO_KEY;
+                self.inherit_theme(c);
             }
         }
         if node.states & crate::tailwind::state::FOCUS_WITHIN != 0 {

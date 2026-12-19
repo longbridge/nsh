@@ -2264,6 +2264,65 @@ fn Swatch(_props: SwatchProps) -> impl IntoElement {
 }
 
 #[test]
+fn scoped_theme_follows_a_mounted_component_when_it_moves() {
+    let mut c = core();
+    let mut registry = Registry::new();
+    registry
+        .register::<Swatch>()
+        .tokens_from(test_tokens)
+        .theme_layer(|parent, json| {
+            let mut tokens = parent.clone();
+            let color = Color::parse(json).ok_or("not a color")?;
+            tokens.set_color("primary", color.into());
+            Ok(tokens)
+        });
+    c.set_components(registry);
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let theme = |value: &str| Op::SetProp {
+        id: 2,
+        prop: Prop::UiTheme(value.into()),
+    };
+    let background = |batch: &MountBatch| {
+        batch.items.iter().find_map(|item| match item {
+            MountItem::ViewStyle { id: 4, style } => Some(style.background_color),
+            _ => None,
+        })
+    };
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            theme("#00695c"),
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            Op::SetProp {
+                id: 4,
+                prop: Prop::Component(std::any::type_name::<Swatch>().into()),
+            },
+            insert(2, 4),
+            insert(ROOT_ID, 2),
+        ],
+    );
+    assert_eq!(background(&c.commit().unwrap()), Color::parse("#00695c"));
+    apply(&mut c, vec![theme("#112233")]);
+    assert_eq!(background(&c.commit().unwrap()), Color::parse("#112233"));
+    apply(&mut c, vec![insert(ROOT_ID, 4)]);
+    assert_eq!(
+        background(&c.commit().unwrap()),
+        Some(Color::from(token("primary").light))
+    );
+}
+
+#[test]
 fn theme_colors_and_press_styles_switch_natively() {
     let mut c = core();
     let mut registry = Registry::new();

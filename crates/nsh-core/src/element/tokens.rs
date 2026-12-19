@@ -160,6 +160,9 @@ pub enum Token {
 /// `Err`: the content is no theme file at all.
 pub type TokenSource = fn(Option<&str>) -> Result<(Tokens, Vec<String>), String>;
 
+/// Reads a scoped theme over the tokens of its enclosing provider.
+pub type ThemeLayer = fn(&Tokens, &str) -> Result<Tokens, String>;
+
 /// The tokens a surface is drawn with once the app's theme file reaches its
 /// root ([`crate::Core::theme_tokens`]). The entry hands the theme to the
 /// renderer in the turn of its first render, before the theme's op reaches
@@ -170,13 +173,22 @@ pub type TokenSource = fn(Option<&str>) -> Result<(Tokens, Vec<String>), String>
 pub struct ThemeTokens {
     /// How the UI sets read a theme file (`None`: none does).
     source: Option<TokenSource>,
+    layer: Option<ThemeLayer>,
     /// The embedding app's tokens, which win over the app's.
     host: Option<Arc<Tokens>>,
 }
 
 impl ThemeTokens {
-    pub(crate) fn new(source: Option<TokenSource>, host: Option<Arc<Tokens>>) -> Self {
-        Self { source, host }
+    pub(crate) fn new(
+        source: Option<TokenSource>,
+        layer: Option<ThemeLayer>,
+        host: Option<Arc<Tokens>>,
+    ) -> Self {
+        Self {
+            source,
+            layer,
+            host,
+        }
     }
 
     /// The tokens drawn with when the app's theme file is `json`: its own
@@ -197,6 +209,13 @@ impl ThemeTokens {
             Ok((_, left_out)) => Err(left_out.join("; ")),
             Err(e) => Err(e),
         })
+    }
+
+    /// Resolve a provider without changing the surface or its siblings.
+    /// The same reader serves the first JS render and the mounted tree.
+    pub fn scoped(&self, parent: &Tokens, json: &str) -> Result<Tokens, String> {
+        let read = self.layer.ok_or("no UI set reads scoped themes")?;
+        read(parent, json).map(|tokens| self.under_host(tokens))
     }
 
     /// `app` under the embedding app's tokens.

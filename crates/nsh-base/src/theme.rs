@@ -1016,11 +1016,24 @@ pub fn theme_overrides(json: &str) -> Result<Tokens, ThemeError> {
     Ok(tokens)
 }
 
+/// Only the explicit entries override the parent. Resolve references
+/// against it, then recompute inherited aliases that depend on this layer.
+pub(crate) fn read_layer(parent: &Tokens, json: &str) -> Result<Tokens, String> {
+    let mut layer = Tokens::default();
+    let ignored = apply_onto(&mut layer, parent, json, Layer::Provider).map_err(|e| e.0)?;
+    if !ignored.is_empty() {
+        return Err(ignored.join("; "));
+    }
+    Ok(layer.over(parent))
+}
+
 /// What a theme file is read as.
 #[derive(Clone, Copy, PartialEq)]
 enum Layer {
     /// A whole theme, over the default.
     Theme,
+    /// A provider knows its parent, so missing references are errors.
+    Provider,
     /// An embedding app's overrides, laid over the app's tokens later: a
     /// color they name may be the app's, so one `base` does not have is
     /// not reported.
@@ -1273,14 +1286,14 @@ fn apply_css_vars(
             given.filter(|v| find_var_open(v).is_some() && written_as_color_or_var(v));
         let colored = light_color.is_some() || dark_color.is_some();
         // Given in `dark` only, an override's light color is the app's.
-        let dark_only = layer == Layer::Overrides && light_value.is_none() && colored;
+        let dark_only = layer != Layer::Theme && light_value.is_none() && colored;
         if (!is_number && derived.any(|v| colored || deferred(v))) || dark_only {
             // Not written in `light`: an override leaves it to the tokens
             // it is laid over; a whole theme has what is under it now (the
             // default's), which stays its own over others' tokens.
             let light_value = match (light_value, layer) {
                 (Some(value), _) => Some(value.clone()),
-                (None, Layer::Overrides) => None,
+                (None, Layer::Overrides | Layer::Provider) => None,
                 (None, Layer::Theme) => tokens
                     .color(name)
                     .map(|c| format!("#{:08x}", Color::from(c.light).0)),

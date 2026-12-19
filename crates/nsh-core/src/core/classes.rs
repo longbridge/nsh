@@ -231,7 +231,7 @@ pub(super) struct NodeParts {
     /// The names a part's classes were set by (`headerClass`,
     /// `contentClass`; a typed list has none): they are parsed again when
     /// the theme or the design tokens they read change.
-    class_names: Vec<(Part, Box<str>)>,
+    pub(super) class_names: Vec<(Part, Box<str>)>,
     /// The group whose press it shows as a part (`Prop::ProjectedActive`).
     active_group: Option<&'static str>,
     /// It was last styled with that group's press.
@@ -1207,7 +1207,7 @@ impl<M: TextEngine> Core<M> {
     /// Sets the classes of `key`'s `part` (a page's header, a list's
     /// content).
     pub(super) fn set_part_class(&mut self, key: Key, part: Part, names: &str) {
-        let classes = (!names.trim().is_empty()).then(|| self.tailwind.classes(names));
+        let classes = (!names.trim().is_empty()).then(|| self.theme_classes(key).classes(names));
         let named = classes.is_some();
         self.set_part_class_list(key, part, classes);
         if named && let Some(parts) = self.nodes[key as usize].parts.as_deref_mut() {
@@ -1352,7 +1352,7 @@ impl<M: TextEngine> Core<M> {
                     group: &group,
                 };
                 let mut props = ClassProps::default();
-                classes.apply(&cx, self.tailwind.theme(), &mut style, &mut props, apply);
+                classes.apply(&cx, self.node_theme(key), &mut style, &mut props, apply);
             }
             None => apply(&mut style),
         }
@@ -1414,6 +1414,10 @@ impl<M: TextEngine> Core<M> {
         list: Option<Vec<Box<str>>>,
     ) {
         let node = &mut self.nodes[key as usize];
+        let parser = self
+            .themes
+            .get_mut(&node.theme_scope)
+            .map_or(&mut self.tailwind, |scope| &mut scope.classes);
         let current = node.class_names.get_or_insert_default();
         if let Some(n) = names {
             current.class = n;
@@ -1425,7 +1429,7 @@ impl<M: TextEngine> Core<M> {
             if current.class.trim().is_empty() {
                 (None, false)
             } else {
-                let (classes, fresh) = self.tailwind.get(&current.class);
+                let (classes, fresh) = parser.get(&current.class);
                 (Some(classes), fresh)
             }
         } else {
@@ -1438,7 +1442,7 @@ impl<M: TextEngine> Core<M> {
             if combined.trim().is_empty() {
                 (None, false)
             } else {
-                let (classes, fresh) = self.tailwind.get(&combined);
+                let (classes, fresh) = parser.get(&combined);
                 (Some(classes), fresh)
             }
         };
@@ -1564,6 +1568,9 @@ impl<M: TextEngine> Core<M> {
                 return;
             }
         };
+        for provider in self.themes.values_mut() {
+            provider.classes.set_theme(theme.clone());
+        }
         self.tailwind.set_theme(theme);
         self.resolved_styles.clear();
         self.components.merges.clear();
@@ -1633,7 +1640,7 @@ impl<M: TextEngine> Core<M> {
             })
             .collect();
         for (host, class) in given {
-            if changed == u16::MAX || self.app_class_list(&class).deps() & changed != 0 {
+            if changed == u16::MAX || self.app_class_list(host, &class).deps() & changed != 0 {
                 self.components.mark(host);
             }
         }
@@ -1645,7 +1652,7 @@ impl<M: TextEngine> Core<M> {
             .map(|(&id, entry)| (id, entry.clone()))
             .collect();
         for (id, (own, class, outer)) in nodes {
-            let app = self.app_class_list(&class);
+            let app = self.app_class_list(id, &class);
             let user = self.merge_user(Some(app), outer);
             let list = self.merge_user(own, user);
             if let Ok(key) = self.key(id) {
@@ -2654,7 +2661,7 @@ impl<M: TextEngine> Core<M> {
             classes.apply_with_current(
                 &cx,
                 &crate::tailwind::NO_TREE,
-                self.tailwind.theme(),
+                self.node_theme(key),
                 crate::tailwind::CurrentColor {
                     inherited: inherited_color,
                     inline: None,
@@ -2981,7 +2988,7 @@ impl<M: TextEngine> Core<M> {
                 classes.apply_with_current(
                     &cx,
                     &data,
-                    self.tailwind.theme(),
+                    self.node_theme(key),
                     current,
                     Some(text_color),
                     ch,
@@ -2999,7 +3006,7 @@ impl<M: TextEngine> Core<M> {
                 classes.apply_with_current(
                     &cx,
                     &data,
-                    self.tailwind.theme(),
+                    self.node_theme(key),
                     current,
                     None,
                     ch,

@@ -6063,6 +6063,7 @@
 			}
 		}).map(([name, value]) => [name, reactive.signal(value)]));
 		const tokens = reactive.signal(0);
+		const scope = reactive.context(null);
 		const inputModality = reactive.signal(null);
 		const insets = reactive.context(() => fields.safeArea());
 		const platform = {
@@ -6144,7 +6145,33 @@
 				screenReader: () => fields.screenReader(),
 				token(name) {
 					tokens();
-					return invoke(402, [name, fields.colorScheme() === "dark"]);
+					const local = scope();
+					const args = [name, fields.colorScheme() === "dark"];
+					if (local) args.push(local().view);
+					return invoke(402, args);
+				},
+				ThemeProvider(props) {
+					const parent = scope();
+					const view = dom.rt.element("view");
+					const binding = reactive.computed(() => {
+						tokens();
+						invoke(411, [
+							view,
+							props.theme,
+							parent?.().view
+						]);
+						return { view };
+					});
+					reactive.renderEffect(() => binding());
+					const [, rest] = reactive.split(props, ["theme", "children"]);
+					return scope.Provider({
+						value: binding,
+						get children() {
+							dom.rt.spread(view, rest);
+							dom.rt.insert(view, () => props.children);
+							return view;
+						}
+					});
 				},
 				setTheme(theme) {
 					invoke(406, [theme]);

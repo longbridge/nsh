@@ -633,6 +633,11 @@ pub fn is_desktop() -> bool {
 /// The design tokens the app is drawn with (reading them subscribes: new
 /// tokens reach what read them).
 pub fn tokens() -> Arc<Tokens> {
+    if let Some(local) = super::use_context::<super::once::LocalTokens>()
+        && let Some(tokens) = local.0.get()
+    {
+        return tokens;
+    }
     with_data(|d| d.ambient.tokens)
         .expect("the core sets the tokens")
         .get()

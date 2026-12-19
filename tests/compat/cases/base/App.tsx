@@ -110,6 +110,7 @@ import BaseTree from "./base-tree";
 import BaseTreeItemPress from "./base-tree-item-press";
 import BaseTreeSlots from "./base-tree-slots";
 import BaseToken from "./base-token";
+import BaseScopedTheme from "./base-scoped-theme";
 import BaseSetTheme from "./base-set-theme";
 import BaseTokenSteps from "./base-token-steps";
 import BaseTokenLineHeights from "./base-token-line-heights";
@@ -226,6 +227,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-toast": BaseToast,
   "base-token": BaseToken,
   "base-set-theme": BaseSetTheme,
+  "base-scoped-theme": BaseScopedTheme,
   "base-token-steps": BaseTokenSteps,
   "base-token-line-heights": BaseTokenLineHeights,
   "base-transition-shader": BaseTransitionShader,

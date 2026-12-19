@@ -1887,7 +1887,11 @@ impl<M: TextEngine> Core<M> {
                 return Ok(());
             }
             Prop::UiTheme(json) => {
-                self.set_ui_theme(&json);
+                if key == self.root {
+                    self.set_ui_theme(&json);
+                } else {
+                    self.set_scoped_theme(key, json);
+                }
                 return Ok(());
             }
             Prop::SnapToWindowMargin(margin) => {

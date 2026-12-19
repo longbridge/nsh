@@ -1,0 +1,146 @@
+//! Scoped design tokens. A provider owns its parser, so identical class
+//! strings from different scopes cannot alias in the resolved-style cache.
+use std::sync::Arc;
+
+use super::{Core, Key, NO_KEY, NodeId, Tailwind, TextEngine};
+use crate::{element::Tokens, tailwind::Theme};
+
+pub(super) struct Provider {
+    json: Box<str>,
+    tokens: Arc<Tokens>,
+    pub(super) classes: Tailwind,
+}
+
+impl<M: TextEngine> Core<M> {
+    pub(super) fn local_tokens(&self, key: Key) -> Option<Arc<Tokens>> {
+        let scope = self.nodes[key as usize].theme_scope;
+        self.themes.get(&scope).map(|p| p.tokens.clone())
+    }
+
+    pub(super) fn theme_classes(&mut self, key: Key) -> &mut Tailwind {
+        let scope = self.nodes[key as usize].theme_scope;
+        self.themes
+            .get_mut(&scope)
+            .map_or(&mut self.tailwind, |p| &mut p.classes)
+    }
+
+    pub(super) fn host_classes(&mut self, host: NodeId) -> &mut Tailwind {
+        match self.key(host) {
+            Ok(key) => self.theme_classes(key),
+            Err(_) => &mut self.tailwind,
+        }
+    }
+
+    pub(super) fn node_theme(&self, key: Key) -> &Theme {
+        let scope = self.nodes[key as usize].theme_scope;
+        self.themes
+            .get(&scope)
+            .map_or(&self.tailwind, |p| &p.classes)
+            .theme()
+    }
+
+    fn parent_scope(&self, key: Key) -> Key {
+        let parent = self.nodes[key as usize].parent;
+        if parent == NO_KEY {
+            NO_KEY
+        } else {
+            self.nodes[parent as usize].theme_scope
+        }
+    }
+
+    pub(super) fn set_scoped_theme(&mut self, key: Key, json: Box<str>) {
+        if let Some(provider) = self.themes.get_mut(&key) {
+            if provider.json == json {
+                return;
+            }
+            provider.json = json;
+        } else {
+            let mut classes = Tailwind::new();
+            classes.set_theme(self.tailwind.theme().clone());
+            let tokens = self.tokens().clone();
+            self.themes.insert(
+                key,
+                Provider {
+                    json,
+                    tokens,
+                    classes,
+                },
+            );
+        }
+        self.retheme(key);
+    }
+
+    pub(super) fn inherit_theme(&mut self, key: Key) {
+        let scope = self.nodes[key as usize].theme_scope;
+        if scope != self.parent_scope(key) {
+            self.retheme(key);
+        }
+    }
+
+    pub(super) fn refresh_themes(&mut self) {
+        let roots: Vec<_> = self
+            .themes
+            .keys()
+            .copied()
+            .filter(|&key| self.parent_scope(key) == NO_KEY)
+            .collect();
+        for root in roots {
+            self.retheme(root);
+        }
+    }
+
+    // Process parents before their children, including nested providers.
+    // A subtree may already have classes when JS inserts it into a view.
+    fn retheme(&mut self, root: Key) {
+        let reader = self.theme_tokens();
+        let mut pending = vec![(root, self.parent_scope(root))];
+        while let Some((key, mut scope)) = pending.pop() {
+            let parent = self.themes.get(&scope).map(|p| p.tokens.clone());
+            if let Some(provider) = self.themes.get_mut(&key) {
+                let parent = parent.as_ref().unwrap_or(&self.components.tokens);
+                match reader.scoped(parent, &provider.json) {
+                    Ok(tokens) => {
+                        provider.classes.set_tokens(&tokens);
+                        provider.tokens = Arc::new(tokens);
+                    }
+                    Err(error) => {
+                        // A detached provider can still be waiting for a
+                        // reference supplied by the tree it will join.
+                        if self.in_tree(key) {
+                            log::warn!("theme provider: {error}");
+                        }
+                    }
+                }
+                scope = key;
+            }
+            let node = &mut self.nodes[key as usize];
+            node.theme_scope = scope;
+            let id = node.id;
+            let named = node.class_names.is_some();
+            let parts = node.parts.as_ref().map(|parts| parts.class_names.clone());
+            pending.extend(
+                self.nodes[key as usize]
+                    .children
+                    .iter()
+                    .copied()
+                    .filter(|&child| self.own_child(key, child))
+                    .map(|child| (child, scope)),
+            );
+            if named {
+                self.set_classes(key, None, None);
+            }
+            if let Some(parts) = parts {
+                for (part, name) in parts {
+                    self.set_part_class(key, part, &name);
+                }
+            }
+            self.retheme_component(key);
+            if let Some((own, class, outer)) = self.components.app_classes.get(&id).cloned() {
+                let app = self.app_class_list(id, &class);
+                let user = self.merge_user(Some(app), outer);
+                let list = self.merge_user(own, user);
+                self.set_class_list(key, list);
+            }
+        }
+    }
+}

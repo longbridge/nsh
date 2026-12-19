@@ -588,7 +588,9 @@ pub(crate) trait AnyInstance {
     /// The component goes away: what its view made goes with it.
     fn cleanup(&mut self);
     /// Its view, made once.
-    fn view(&mut self) -> ElNode;
+    fn view(&mut self, tokens: Option<Arc<super::Tokens>>) -> ElNode;
+    /// Update the placement of a mounted component without rebuilding it.
+    fn set_scope_tokens(&self, tokens: Option<Arc<super::Tokens>>);
     /// Its registered name.
     fn name(&self) -> &'static str;
     /// A method of its ref (its arguments decoded); `None` when it has no
@@ -1104,6 +1106,7 @@ pub struct Registry {
     assets: Arc<Vec<(&'static [crate::platform::Os], &'static [super::AssetFile])>>,
     /// Makes the design tokens of a theme ([`Registry::tokens_from`]).
     tokens: Option<super::TokenSource>,
+    layer: Option<super::tokens::ThemeLayer>,
     /// Makes the views' built-in scroll bars ([`Registry::scrollbars_from`]).
     scrollbars: Option<ScrollbarSource>,
     /// The UI sets served under paths of this one's specifier
@@ -1341,7 +1344,10 @@ impl Registry {
     pub fn merged(sets: &[Registry]) -> Self {
         let mut out = Self::default();
         for set in sets.iter().flat_map(Registry::sets) {
-            out.tokens = out.tokens.or(set.tokens);
+            if out.tokens.is_none() {
+                out.tokens = set.tokens;
+                out.layer = set.layer;
+            }
             out.scrollbars = out.scrollbars.or(set.scrollbars);
             Arc::make_mut(&mut out.setups).extend(set.setups.iter().cloned());
             let fakes = Arc::make_mut(&mut out.fakes);
@@ -1520,6 +1526,16 @@ impl Registry {
     pub fn tokens_from(&mut self, source: super::TokenSource) -> &mut Self {
         self.tokens = Some(source);
         self
+    }
+
+    /// Registers the reader for a provider's theme over its parent.
+    pub fn theme_layer(&mut self, read: super::tokens::ThemeLayer) -> &mut Self {
+        self.layer = Some(read);
+        self
+    }
+
+    pub(crate) fn layer_reader(&self) -> Option<super::tokens::ThemeLayer> {
+        self.layer
     }
 
     /// Makes the built-in bar of the scroll views and lists that show one
