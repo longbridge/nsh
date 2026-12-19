@@ -2588,6 +2588,7 @@ fn a_culled_diff_numbers_every_line_it_scrolls_to() {
     core.mount_root(&nsh_core::element::Root::of::<NewFile>());
     let mut texts: HashMap<NodeId, String> = HashMap::new();
     let mut contents: HashMap<NodeId, f32> = HashMap::new();
+    let mut frames: HashMap<NodeId, f32> = HashMap::new();
     let mut settle = |core: &mut nsh_core::Core<nsh_core::ApproxTextEngine>| {
         while let Some(batch) = core.commit() {
             for item in &batch.items {
@@ -2601,6 +2602,9 @@ fn a_culled_diff_numbers_every_line_it_scrolls_to() {
                     MountItem::ScrollContent { id, size } => {
                         contents.insert(*id, size.height.0);
                     }
+                    MountItem::Frame { id, frame } => {
+                        frames.insert(*id, frame.size.height.0);
+                    }
                     _ => {}
                 }
             }
@@ -2611,18 +2615,27 @@ fn a_culled_diff_numbers_every_line_it_scrolls_to() {
             numbers.dedup();
             numbers
         };
-        (numbers(&texts), contents.clone())
+        // Each scroll view with how far its content reaches past its frame:
+        // the sides' horizontal ones are as high as their rows.
+        let overflow: Vec<(NodeId, f32)> = contents
+            .iter()
+            .map(|(&id, &content)| (id, content - frames.get(&id).copied().unwrap_or(content)))
+            .collect();
+        (numbers(&texts), overflow)
     };
-    let (_, contents) = settle(&mut core);
-    // The vertical scroll view: the one whose content is the tallest.
-    let (&vscroll, &height) = contents
-        .iter()
-        .max_by(|a, b| a.1.total_cmp(b.1))
+    let (_, overflow) = settle(&mut core);
+    // The vertical scroll view: the one whose rows reach furthest past it.
+    let (vscroll, height) = overflow
+        .into_iter()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
         .expect("a scroll view");
-    assert!(height > 3_000.0, "{height} points of rows");
+    assert!(
+        height > 3_000.0,
+        "{height} points of rows past the viewport"
+    );
     let mut numbers = Vec::new();
     for step in 1..=12 {
-        let y = (step as f32 * 300.0).min(height - 400.0);
+        let y = (step as f32 * 300.0).min(height);
         // As a platform does: the offset, then the scroll view's event.
         core.set_scroll_offset(vscroll, point(px(0.), px(y)), u32::MAX);
         core.component_event(
