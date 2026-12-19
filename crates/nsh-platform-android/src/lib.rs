@@ -187,8 +187,9 @@ pub use jni;
 /// Runs `f` with the current thread's JNI env (attaching the thread to the
 /// VM for good), inside a local frame, for Rust code that calls into Java
 /// ([`activity`], an nshm's own calls): what `f` returns, or why it failed
-/// (a Java exception is described to the log and cleared, so later calls
-/// work). Any thread, once the library is loaded.
+/// (returns `Err(jni::errors::Error::NullPtr(_))` before `JNI_OnLoad`
+/// initializes JNI state; a Java exception is described to the log and
+/// cleared, so later calls work). Any thread, once the library is loaded.
 pub fn with_env<R>(
     f: impl FnOnce(&mut jni::JNIEnv<'_>) -> jni::errors::Result<R>,
 ) -> jni::errors::Result<R> {
