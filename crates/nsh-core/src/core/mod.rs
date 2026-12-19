@@ -2525,6 +2525,11 @@ pub struct Core<M: TextEngine> {
     /// `classes::ResolvedKey`).
     resolved_styles:
         rustc_hash::FxHashMap<classes::ResolvedKey, std::rc::Rc<classes::ResolvedClassStyle>>,
+    /// Set while a binding's new style is applied (`Patch::Style`): its
+    /// values change with every write (a position each frame), so they are
+    /// resolved without entering [`Self::resolved_styles`] or the lowered
+    /// style cache, which they would only churn.
+    restyling_bound: bool,
     /// Tests resolve every class style afresh, to compare with the cache.
     #[cfg(test)]
     resolve_uncached: bool,

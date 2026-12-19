@@ -2714,10 +2714,12 @@ impl<M: TextEngine> Core<M> {
                 rtl,
                 has_logical,
             });
-            if self.resolved_styles.len() >= RESOLVED_STYLE_CACHE {
-                self.resolved_styles.clear();
+            if !self.restyling_bound {
+                if self.resolved_styles.len() >= RESOLVED_STYLE_CACHE {
+                    self.resolved_styles.clear();
+                }
+                self.resolved_styles.insert(cache_key, entry.clone());
             }
-            self.resolved_styles.insert(cache_key, entry.clone());
             entry
         };
         self.finish_restyle_metadata(key, pos, positional);
