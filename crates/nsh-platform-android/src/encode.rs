@@ -964,10 +964,14 @@ pub(crate) fn encode(
                         });
                         canvas(&mut e, &drawing);
                     }
+                    // `NshView.setMeasuring` (`Mounter`'s kind 73): on or off.
+                    Command::PerfMonitor(on) => {
+                        e.int(73);
+                        e.int(on as i32);
+                    }
                     // Trusted web view input is macOS's for now.
                     | Command::SendInput(_)
-                    // No performance monitor on Android yet.
-                    | Command::PerfMonitor(_)
+                    // The monitor shows no panel here, only its log lines.
                     | Command::PerfMonitorMode(_) => e.int(-1),
                     // `Audio.java`: the sub-opcode, then the command's
                     // fields (see `audio_command`).
