@@ -579,6 +579,10 @@ pub(crate) struct Shell {
     /// The material is the zoomed one's ([`set_material`]): square
     /// corners, no border over the screen's edges.
     pub(crate) zoomed_material: Cell<bool>,
+    /// The system backdrop was set while the window was hidden: DWM keeps
+    /// an opaque fallback for it until it is set again on the shown window
+    /// ([`shown`]).
+    pub(crate) backdrop_hidden: Cell<bool>,
 }
 
 impl Shell {
@@ -599,6 +603,7 @@ impl Shell {
             closing: Cell::new(false),
             title_bar: Cell::new(None),
             zoomed_material: Cell::new(false),
+            backdrop_hidden: Cell::new(false),
         }
     }
 
@@ -664,6 +669,13 @@ pub(crate) fn shown(hwnd: HWND) {
     let attrs = shell.attrs();
     if attrs.progress.is_some() {
         set_progress(hwnd, attrs.progress);
+    }
+    if shell.backdrop_hidden.replace(false) && system_backdrop(attrs.backdrop) != Backdrop::None {
+        // A backdrop set (or tinted dark) on the hidden window shows as
+        // DWM's opaque gray fallback: the frame and backdrop set again on
+        // the shown window bring the live material (#6706).
+        crate::window::frame_changed(hwnd);
+        refresh_backdrop(hwnd);
     }
 }
 
@@ -963,6 +975,7 @@ fn set_material(hwnd: HWND, attrs: &Attrs) {
     let _ = unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) };
     if let Some(shell) = crate::window::shell(hwnd) {
         shell.zoomed_material.set(zoomed);
+        mark_hidden_backdrop(&shell, hwnd);
     }
 }
 
@@ -1002,6 +1015,7 @@ fn refresh_backdrop(hwnd: HWND) {
     let Some(shell) = crate::window::shell(hwnd) else {
         return;
     };
+    mark_hidden_backdrop(&shell, hwnd);
     for kind in backdrop_refresh(system_backdrop(shell.attrs().backdrop)) {
         // SAFETY: an i32-sized attribute value; fails quietly where the
         // system lacks it.
@@ -1014,6 +1028,22 @@ fn refresh_backdrop(hwnd: HWND) {
             )
         };
     }
+}
+
+/// Notes a system backdrop set on hidden window `hwnd`, for [`shown`].
+fn mark_hidden_backdrop(shell: &Shell, hwnd: HWND) {
+    // SAFETY: a plain query on a live window.
+    let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+    shell.backdrop_hidden.set(backdrop_needs_show(
+        system_backdrop(shell.attrs().backdrop),
+        visible,
+    ));
+}
+
+/// Whether a system backdrop `backdrop` set while the window is (or is
+/// not) `visible` has to be set again once it is shown.
+fn backdrop_needs_show(backdrop: Backdrop, visible: bool) -> bool {
+    !visible && backdrop != Backdrop::None
 }
 
 /// The `DWMWA_SYSTEMBACKDROP_TYPE` values that set system backdrop
@@ -1421,6 +1451,16 @@ mod tests {
                 [backdrop_type(Backdrop::None), backdrop_type(backdrop)]
             );
         }
+    }
+
+    #[test]
+    fn a_backdrop_set_while_hidden_is_set_again_when_shown() {
+        // #6706: a dark popover opened hidden showed DWM's opaque fallback.
+        for backdrop in [Backdrop::Window, Backdrop::Sidebar, Backdrop::Popover] {
+            assert!(backdrop_needs_show(backdrop, false));
+            assert!(!backdrop_needs_show(backdrop, true));
+        }
+        assert!(!backdrop_needs_show(Backdrop::None, false));
     }
 
     #[test]
