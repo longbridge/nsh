@@ -70,7 +70,7 @@ TSX app adds its entry (`nsh package App.tsx --target …`).
 `nsh.json` also holds `rust` and `root` (the app's crates and its root component, [Building with Rust](./rust.md)),
 `theme` and `appearance`, `tailwind` (see [Tailwind](./tailwind.md)), `capabilities` (see
 [Sandbox and capabilities](./sandbox-and-capabilities.md)), `android` (`targetSdk`, `minSdk`, `screenOrientation`, `usesCleartextTraffic`, `allowBackup`, `extractNativeLibs`, `permissions`, `libraries`, `manifestPlaceholders`, `queries` and `application`, [below](#target-api-level)), `ios` and `macos` (the `Info.plist` keys and entitlements
-of their packages, [below](#infoplist-keys-and-entitlements); `ios.extensions` and `macos.extensions`, [iOS app extensions](#app-extensions) and [macOS app extensions](#macos-app-extensions); `macos.activationPolicy`, a [menu bar app](./macos.md#menu-bar-apps)) and `updater`, which makes desktop packages update themselves
+of their packages, [below](#infoplist-keys-and-entitlements); `ios.extensions` and `macos.extensions`, [iOS app extensions](#app-extensions) and [macOS app extensions](#macos-app-extensions); `ios.resources`, [iOS bundle resources](#bundle-resources); `macos.activationPolicy`, a [menu bar app](./macos.md#menu-bar-apps)) and `updater`, which makes desktop packages update themselves
 (see [App Updates](./app-updates.md)) and every native package take [OTA updates](./ota-updates.md); [Project structure](./project-structure.md#nshjson) lists
 every key. A key or value NSH cannot read is reported as a warning and left out, so an app written for a newer NSH
 still builds with an older one, and the warning catches a typo.
@@ -236,6 +236,27 @@ data through an app group, which both list in their entitlements. An app that st
   "ios": { "infoPlist": { "NSSupportsLiveActivities": true } }
 }
 ```
+
+### Bundle resources
+
+Native code and static iOS SDKs often read companion files directly from `NSBundle.mainBundle`: vendor `.bundle` resource bundles, compiled CoreML or ONNX models, archives, or third-party license directories. List them under `ios.resources` in `nsh.json` (relative to `nsh.json`), or in a crate's `[package.metadata.nsh.ios]` ([What the packaged app needs](./nshm.md#what-the-packaged-app-needs)):
+
+```json
+{
+  "ios": {
+    "resources": [
+      "vendor/SdkResources.bundle",
+      { "from": "native/linux/licenses", "to": "ThirdPartyLicenses/LinuxShell" }
+    ]
+  }
+}
+```
+
+Each entry is either a relative source path string (copied to the root of `<Name>.app` under its file name) or an object with `from` and an optional `to` (the relative path inside `<Name>.app`, defaulting to the file name of `from`).
+
+- Both `nsh package --target ios` (signed `.ipa` and unsigned `.app`), `nsh package --target ios-simulator`, `nsh run --target ios` (simulator and device), and `nsh test --target ios` copy these resources into the `.app` bundle **before** `codesign` seals it.
+- During `nsh run --target ios` and `nsh test --target ios`, NSH fingerprints the declared resources so unchanged files skip re-signing while updated or removed entries refresh the bundle and re-sign automatically.
+- Source paths must stay inside the app or crate root (no absolute paths, `..` traversal, or escaping/cyclic symbolic links) and cannot overlap the output `.app` bundle. Targets cannot collide (case-insensitively, under Unicode/APFS aliases, or by overlapping directory prefixes) or overwrite core bundle entries (`Info.plist`, the executable, `_CodeSignature`, `embedded.mobileprovision`, `PrivacyInfo.xcprivacy`, `nsh/`, `PlugIns/`, `Frameworks/`, `Assets.car`, `PkgInfo`, or `*.lproj/InfoPlist.strings`, including nested files inside copied directories).
 
 ## Android
 

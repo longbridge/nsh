@@ -20,6 +20,7 @@ mod headless;
 mod icon_resize;
 mod init;
 mod ios_device;
+mod ios_resources;
 mod linux_pkg;
 mod linux_store;
 mod logger;

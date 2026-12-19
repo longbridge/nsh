@@ -57,10 +57,11 @@
 //! project in the app's directory would, or in `CARGO_TARGET_DIR`.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     env, fs,
     path::{Path, PathBuf},
     process::Command,
+    sync::{Arc, Mutex},
 };
 
 use anyhow::{Context as _, bail};
@@ -184,6 +185,15 @@ impl RustApp {
     pub(crate) fn workspace(&self) -> &Path {
         &self.workspace
     }
+
+    /// Trusted mapping from generated retargeted manifest directories to the
+    /// crates' original source directories.
+    pub(crate) fn retargeted_roots(&self) -> BTreeMap<PathBuf, PathBuf> {
+        self.retargeted_roots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
 }
 
 /// The app of this command, if it has Rust crates of its own.
@@ -236,6 +246,10 @@ pub(crate) struct RustApp {
     /// Its crates ask for another version of nsh: they build from manifests
     /// in the workspace ([`write_retargeted`]), its own left as they are.
     retargeted: bool,
+    /// Trusted mapping from each generated retargeted manifest directory
+    /// (`<ws>/app-crates/<name>`) to the crate's original source directory,
+    /// populated by [`write_retargeted_into`].
+    retargeted_roots: Arc<Mutex<BTreeMap<PathBuf, PathBuf>>>,
     /// The command builds programs for this machine besides the describing
     /// one (the headless runner, a host or runner of its desktop): they
     /// share one build of what they have in common

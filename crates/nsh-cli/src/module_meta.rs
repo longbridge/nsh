@@ -5,6 +5,10 @@
 //! ```toml
 //! [package.metadata.nsh.ios]                # always, when the crate is linked
 //! linkerArgs = ["-ObjC"]                    # each one an argument of the linker
+//! resources = [                             # files or directories copied into the `.app` bundle
+//!   "vendor/SdkResources.bundle",
+//!   { from = "assets/model.onnx", to = "Models/model.onnx" },
+//! ]
 //!
 //! [package.metadata.nsh.ios.infoPlist]
 //! NSExampleUsageDescription = "..."
@@ -49,6 +53,8 @@
 //! ([`ModuleMeta::crate_strings`]).
 //!
 //! `ios.infoPlist`, `ios.infoPlistStrings`, `ios.entitlements`,
+//! `ios.resources` (files or directories relative to the crate's source
+//! directory copied into the `.app` bundle before signing, as in `nsh.json`),
 //! `macos.infoPlist`, `macos.infoPlistStrings`, `macos.entitlements` (named
 //! as in `nsh.json`, which has no `linkerArgs` of its own), `ios.linkerArgs`,
 //! `android.permissions` (checked and spelled out as `nsh.json`'s are),
@@ -77,7 +83,9 @@ use std::{
 use anyhow::{Context as _, bail};
 use serde_json::{Map, Value};
 
-use crate::{android::Library, apple::ApplePlatform, package::AppConfig, ui};
+use crate::{
+    android::Library, apple::ApplePlatform, ios_resources::IosResource, package::AppConfig, ui,
+};
 
 /// The elements `android.queries` takes.
 const QUERY_ELEMENTS: &[&str] = &["intent", "package", "provider"];
@@ -99,6 +107,9 @@ pub(crate) struct ModuleMeta {
     /// Linker arguments of iOS packages, each one a `cargo:rustc-link-arg-bins`
     /// line of the generated host or runner's `build.rs`.
     pub(crate) ios_linker_args: Vec<String>,
+    /// Additional files or directories copied into the iOS `.app` bundle
+    /// before code signing ([`crate::ios_resources`]).
+    pub(crate) ios_resources: Vec<IosResource>,
     /// `Info.plist` keys of macOS packages.
     pub(crate) macos_info: Map<String, Value>,
     /// Entitlements of macOS packages.
@@ -174,33 +185,50 @@ impl std::fmt::Display for Clash {
 /// could not be read (the same for every caller in this process).
 type Reading = Result<Arc<ModuleMeta>, Arc<str>>;
 
-/// What the crates declare, read once per workspace and set of triples
-/// ([`ModuleMeta::cached`]): a universal macOS package reads both its
-/// architectures in one go, and each of its builds asks for the same.
-static META: Mutex<BTreeMap<(PathBuf, String), Reading>> = Mutex::new(BTreeMap::new());
+/// What the crates declare, read once per workspace, set of triples, and
+/// trusted retargeted-root map ([`ModuleMeta::cached_with_roots`]): a
+/// universal macOS package reads both its architectures in one go, and each
+/// of its builds asks for the same.
+type CacheKey = (PathBuf, String, BTreeMap<PathBuf, PathBuf>);
+static META: Mutex<BTreeMap<CacheKey, Reading>> = Mutex::new(BTreeMap::new());
 
 impl ModuleMeta {
     /// What the packages of the generated workspace `manifest` declare, as
-    /// Cargo resolves it for `triples` together (none: every platform): a
-    /// universal macOS package links the crates of both its architectures,
-    /// so one reading of both finds what two of them disagree on.
-    pub(crate) fn of_workspace(manifest: &Path, triples: &[&str]) -> anyhow::Result<Self> {
-        let meta = Self::cached(manifest, triples).map_err(|error| anyhow::anyhow!("{error}"))?;
+    /// Cargo resolves it for `triples` together (none: every platform),
+    /// mapping trusted retargeted manifest directories in `retargeted_roots`
+    /// back to their original crate directories without trusting arbitrary
+    /// files in dependency crates.
+    pub(crate) fn of_workspace_with_roots(
+        manifest: &Path,
+        triples: &[&str],
+        retargeted_roots: &BTreeMap<PathBuf, PathBuf>,
+    ) -> anyhow::Result<Self> {
+        let meta = Self::cached_with_roots(manifest, triples, retargeted_roots)
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
         Ok((*meta).clone())
     }
 
     /// What the packages of the generated workspace `manifest` declare, read
-    /// once for `triples`: [`Self::of_workspace`] and a build of the app ask
-    /// for the same, and the second reading answers nothing new.
-    pub(crate) fn cached(manifest: &Path, triples: &[&str]) -> Reading {
+    /// once for `triples` and `retargeted_roots`: [`Self::of_workspace_with_roots`]
+    /// and a build of the app ask for the same, and the second reading answers
+    /// nothing new.
+    pub(crate) fn cached_with_roots(
+        manifest: &Path,
+        triples: &[&str],
+        retargeted_roots: &BTreeMap<PathBuf, PathBuf>,
+    ) -> Reading {
         let mut key_triples = triples.to_vec();
         key_triples.sort_unstable();
-        let key = (manifest.to_path_buf(), key_triples.join(","));
+        let key = (
+            manifest.to_path_buf(),
+            key_triples.join(","),
+            retargeted_roots.clone(),
+        );
         let mut cache = META.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(meta) = cache.get(&key) {
             return meta.clone();
         }
-        let read = match Self::read_workspace(manifest, triples) {
+        let read = match Self::read_workspace_with_roots(manifest, triples, retargeted_roots) {
             Ok((meta, warnings)) => {
                 for warning in warnings {
                     ui::warn(warning);
@@ -215,18 +243,23 @@ impl ModuleMeta {
         if triples.len() > 1 {
             for triple in triples {
                 cache
-                    .entry((manifest.to_path_buf(), (*triple).to_owned()))
+                    .entry((
+                        manifest.to_path_buf(),
+                        (*triple).to_owned(),
+                        retargeted_roots.clone(),
+                    ))
                     .or_insert_with(|| read.clone());
             }
         }
         read
     }
 
-    /// [`Self::of_workspace`], with the warnings about what was left out
-    /// returned rather than shown.
-    pub(crate) fn read_workspace(
+    /// [`Self::of_workspace_with_roots`], with the warnings about what was
+    /// left out returned rather than shown.
+    pub(crate) fn read_workspace_with_roots(
         manifest: &Path,
         triples: &[&str],
+        retargeted_roots: &BTreeMap<PathBuf, PathBuf>,
     ) -> anyhow::Result<(Self, Vec<String>)> {
         let mut cmd = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
         cmd.args(["metadata", "--format-version", "1", "--manifest-path"])
@@ -245,13 +278,23 @@ impl ModuleMeta {
         }
         let json: Value =
             serde_json::from_slice(&out.stdout).context("cargo metadata printed no JSON")?;
-        Self::from_metadata(&json)
+        Self::from_metadata_with_roots(&json, retargeted_roots)
     }
 
     /// What `cargo metadata`'s output `json` declares: each resolved
     /// package's `[package.metadata.nsh]`, its sections for the features
     /// Cargo turned on; and the warnings about what was left out.
     pub(crate) fn from_metadata(json: &Value) -> anyhow::Result<(Self, Vec<String>)> {
+        Self::from_metadata_with_roots(json, &BTreeMap::new())
+    }
+
+    /// Like [`Self::from_metadata`], resolving any generated retargeted crate
+    /// directory listed in `retargeted_roots` back to its trusted original
+    /// source directory.
+    pub(crate) fn from_metadata_with_roots(
+        json: &Value,
+        retargeted_roots: &BTreeMap<PathBuf, PathBuf>,
+    ) -> anyhow::Result<(Self, Vec<String>)> {
         let packages: BTreeMap<&str, &Value> = json["packages"]
             .as_array()
             .into_iter()
@@ -275,10 +318,13 @@ impl ModuleMeta {
                 continue;
             };
             let name = package["name"].as_str().unwrap_or("?");
-            // What the crate's paths are relative to.
+            // What the crate's paths are relative to: trusted original source
+            // directory when retargeted, otherwise its Cargo.toml directory.
             let dir = package["manifest_path"]
                 .as_str()
-                .and_then(|manifest| Path::new(manifest).parent());
+                .and_then(|manifest| Path::new(manifest).parent())
+                .map(|manifest_dir| resolve_trusted_dir(manifest_dir, retargeted_roots));
+            let dir = dir.as_deref();
             meta.merge_section(name, dir, "[package.metadata.nsh]", nsh, &mut warnings)?;
             let features = nsh.get("features").and_then(Value::as_object);
             let enabled = node["features"].as_array().into_iter().flatten();
@@ -310,8 +356,10 @@ impl ModuleMeta {
             match key.as_str() {
                 // Read by itself: a feature's section is merged only when on.
                 "features" if at == "[package.metadata.nsh]" => {}
-                "ios" => self.merge_apple(name, at, ApplePlatform::Ios, value, warnings)?,
-                "macos" => self.merge_apple(name, at, ApplePlatform::Macos, value, warnings)?,
+                "ios" => self.merge_apple(name, dir, at, ApplePlatform::Ios, value, warnings)?,
+                "macos" => {
+                    self.merge_apple(name, dir, at, ApplePlatform::Macos, value, warnings)?
+                }
                 "android" => self.merge_android(name, dir, at, value, warnings)?,
                 _ => warnings.push(format!(
                     "{name}: {at} `{key}` is not something this nsh reads: left out"
@@ -324,6 +372,7 @@ impl ModuleMeta {
     fn merge_apple(
         &mut self,
         name: &str,
+        dir: Option<&Path>,
         at: &str,
         platform: ApplePlatform,
         table: &Value,
@@ -351,6 +400,20 @@ impl ModuleMeta {
                 // are two entries, and one de-duplicated away would leave the
                 // linker reading the name as a file.
                 self.ios_linker_args.extend(args);
+                continue;
+            }
+            if key == "resources" && platform == ApplePlatform::Ios {
+                let dir = dir.with_context(|| {
+                    format!(
+                        "{name}: {at} `ios.resources`: cargo metadata names no Cargo.toml for the crate"
+                    )
+                })?;
+                let resources =
+                    crate::ios_resources::parse_metadata_list(name, dir, at, value, warnings)?;
+                // Cross-crate destination collisions are checked when applying
+                // for iOS (`apply`, `stage_dev_host`, `copy_to_bundle`), so an
+                // iOS resource clash never blocks Android or macOS packages.
+                self.ios_resources.extend(resources);
                 continue;
             }
             let kind = match (platform, key.as_str()) {
@@ -659,6 +722,9 @@ impl ModuleMeta {
         add_strings(&mut config.macos.info_plist_strings, &macos_strings);
         under(&mut config.ios.info_plist, &self.ios_info);
         under(&mut config.ios.entitlements, &self.ios_entitlements);
+        if platform == Platform::Ios {
+            crate::ios_resources::merge(&mut config.ios.resources, self.ios_resources.clone())?;
+        }
         under(&mut config.macos.info_plist, &self.macos_info);
         under(&mut config.macos.entitlements, &self.macos_entitlements);
         self.apply_android(&mut config.android);
@@ -682,7 +748,11 @@ pub(crate) fn for_dev_host(triple: &str, platform: Platform) -> ModuleMeta {
     let Some(app) = crate::rust_app::current() else {
         return ModuleMeta::default();
     };
-    let meta = match ModuleMeta::cached(&app.workspace().join("Cargo.toml"), &[triple]) {
+    let meta = match ModuleMeta::cached_with_roots(
+        &app.workspace().join("Cargo.toml"),
+        &[triple],
+        &app.retargeted_roots(),
+    ) {
         Ok(meta) => (*meta).clone(),
         Err(error) => {
             ui::warn(format!(
@@ -707,8 +777,31 @@ pub(crate) fn for_dev_host(triple: &str, platform: Platform) -> ModuleMeta {
 ///
 /// A failure is an error: a binary that links without what a crate needs
 /// fails at launch, which is harder to trace than a failed build.
-pub(crate) fn for_ios_build(manifest: &Path, triple: &str) -> anyhow::Result<Arc<ModuleMeta>> {
-    ModuleMeta::cached(manifest, &[triple]).map_err(|error| anyhow::anyhow!("{error}"))
+pub(crate) fn for_ios_build(
+    manifest: &Path,
+    triple: &str,
+    retargeted_roots: &BTreeMap<PathBuf, PathBuf>,
+) -> anyhow::Result<Arc<ModuleMeta>> {
+    ModuleMeta::cached_with_roots(manifest, &[triple], retargeted_roots)
+        .map_err(|error| anyhow::anyhow!("{error}"))
+}
+
+/// Resolves a crate's manifest directory through the trusted `retargeted_roots`
+/// map populated by `rust_app::write_retargeted_into`. Never consults
+/// untrusted files such as `nsh-source-dir` inside dependency crates.
+fn resolve_trusted_dir(
+    manifest_dir: &Path,
+    retargeted_roots: &BTreeMap<PathBuf, PathBuf>,
+) -> PathBuf {
+    if let Some(source) = retargeted_roots.get(manifest_dir) {
+        return source.clone();
+    }
+    if let Ok(canon) = dunce::canonicalize(manifest_dir)
+        && let Some(source) = retargeted_roots.get(&canon)
+    {
+        return source.clone();
+    }
+    manifest_dir.to_path_buf()
 }
 
 /// Forgets what the crates declare: a development session that starts again
@@ -1964,5 +2057,137 @@ mod tests {
                 .to_string();
             assert!(error.starts_with("x: "), "{error}");
         }
+    }
+
+    #[test]
+    fn ios_resources_from_metadata_features_and_platform_scoped_collisions() {
+        let a = json!({ "nsh": {
+            "ios": {
+                "resources": [
+                    "vendor/SdkResources.bundle",
+                    { "from": "native/linux/licenses", "to": "ThirdPartyLicenses/LinuxShell" },
+                ]
+            },
+            "features": {
+                "wake": {
+                    "ios": {
+                        "resources": [
+                            { "from": "models/kws.onnx", "to": "Models/kws.onnx" }
+                        ]
+                    }
+                }
+            }
+        } });
+        let b = json!({ "nsh": {
+            "ios": {
+                "resources": [
+                    { "from": "native/licenses/camera", "to": "ThirdPartyLicenses/Camera" }
+                ]
+            }
+        } });
+
+        // With feature `wake` on: all three entries merge in deterministic package order.
+        let (meta, warnings) = ModuleMeta::from_metadata(&metadata(&[
+            ("b", b.clone(), &[]),
+            ("a", a.clone(), &["wake"]),
+        ]))
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let targets: Vec<&str> = meta.ios_resources.iter().map(|r| r.to.as_str()).collect();
+        assert_eq!(
+            targets,
+            [
+                "SdkResources.bundle",
+                "ThirdPartyLicenses/LinuxShell",
+                "Models/kws.onnx",
+                "ThirdPartyLicenses/Camera",
+            ]
+        );
+
+        // With feature `wake` off: its resource is omitted.
+        let (off, warnings) =
+            ModuleMeta::from_metadata(&metadata(&[("a", a.clone(), &[])])).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(off.ios_resources.len(), 2);
+
+        // App's own `nsh.json` entries come first when applying for iOS.
+        let mut config = AppConfig::default();
+        config
+            .ios
+            .resources
+            .push(crate::ios_resources::IosResource::new(
+                "/app",
+                "rootfs.tar.gz",
+                "debian-fakefs.tar.gz",
+                "nsh.json `ios.resources[0]`",
+            ));
+        meta.apply(&mut config, Platform::Ios).unwrap();
+        let applied: Vec<&str> = config.ios.resources.iter().map(|r| r.to.as_str()).collect();
+        assert_eq!(
+            applied,
+            [
+                "debian-fakefs.tar.gz",
+                "SdkResources.bundle",
+                "ThirdPartyLicenses/LinuxShell",
+                "Models/kws.onnx",
+                "ThirdPartyLicenses/Camera",
+            ]
+        );
+
+        // Cross-crate iOS resource collision fails on Platform::Ios, naming both crates,
+        // without blocking Android or macOS packages.
+        let clash_a = json!({ "nsh": { "ios": { "resources": ["a.bin"] } } });
+        let clash_b =
+            json!({ "nsh": { "ios": { "resources": [{ "from": "b.bin", "to": "A.BIN" }] } } });
+        let (clash_meta, _) = ModuleMeta::from_metadata(&metadata(&[
+            ("alpha", clash_a, &[]),
+            ("beta", clash_b, &[]),
+        ]))
+        .unwrap();
+        let err = clash_meta
+            .apply(&mut AppConfig::default(), Platform::Ios)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("alpha") && err.contains("beta") && err.contains("A.BIN"),
+            "{err}"
+        );
+        clash_meta
+            .apply(&mut AppConfig::default(), Platform::Android)
+            .unwrap();
+        clash_meta
+            .apply(&mut AppConfig::default(), Platform::Macos)
+            .unwrap();
+
+        // App vs crate collision fails on Platform::Ios too.
+        let mut app_clash = AppConfig::default();
+        app_clash
+            .ios
+            .resources
+            .push(crate::ios_resources::IosResource::new(
+                "/app",
+                "custom.bundle",
+                "SdkResources.bundle",
+                "nsh.json `ios.resources[0]`",
+            ));
+        let err = off
+            .apply(&mut app_clash, Platform::Ios)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("nsh.json") && err.contains("a:") && err.contains("SdkResources.bundle"),
+            "{err}"
+        );
+
+        // `macos.resources` is not supported and produces an unknown-key warning.
+        let (mac_meta, warnings) = ModuleMeta::from_metadata(&metadata(&[(
+            "x",
+            json!({ "nsh": { "macos": { "resources": ["a.bin"] } } }),
+            &[],
+        )]))
+        .unwrap();
+        assert_eq!(mac_meta, ModuleMeta::default());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("macos.resources"), "{warnings:?}");
     }
 }

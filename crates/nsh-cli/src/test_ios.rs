@@ -33,8 +33,9 @@ const LAUNCH: Duration = Duration::from_secs(180);
 /// How long the launched host may take to connect.
 const CONNECT: Duration = Duration::from_secs(90);
 
-/// One installation serves the suite: take only its Composer icon, never
-/// a test app's bundle ID, entitlements or signing identity.
+/// One installation serves the suite: take its Composer icon and declared iOS
+/// bundle resources, never a test app's bundle ID, entitlements or signing
+/// identity.
 fn host_config(work: &Path) -> anyhow::Result<crate::package::AppConfig> {
     let entry = nsh_bundler::app_dir::app_dir(work).join("nsh.json");
     let project = crate::package::read_config_or_default_on_parse_error(&entry)?;
@@ -45,6 +46,7 @@ fn host_config(work: &Path) -> anyhow::Result<crate::package::AppConfig> {
     {
         config.icon = project.icon;
     }
+    config.ios.resources = project.ios.resources;
     Ok(config)
 }
 
@@ -410,5 +412,67 @@ mod tests {
         assert_eq!(signs.get(), 3);
         assert!(!catalog.exists() && !png.exists());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn host_config_preserves_app_ios_resources_and_stages_them_before_signing() {
+        use std::fs;
+        let dir =
+            std::env::temp_dir().join(format!("nsh-test-ios-resources-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let work = dir.join(".nsh/test");
+        fs::create_dir_all(dir.join("licenses")).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        fs::write(dir.join("rootfs.tar.gz"), b"rootfs-bytes").unwrap();
+        fs::write(dir.join("licenses/NOTICE"), b"notice").unwrap();
+        fs::write(
+            dir.join("nsh.json"),
+            r#"{
+                "id": "com.example.secret",
+                "ios": {
+                    "entitlements": { "com.apple.security.application-groups": ["group.example"] },
+                    "resources": [
+                        { "from": "rootfs.tar.gz", "to": "debian-fakefs.tar.gz" },
+                        { "from": "licenses", "to": "ThirdPartyLicenses/LinuxShell" }
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let config = super::host_config(&work).unwrap();
+        assert!(config.id.is_none());
+        assert!(config.ios.entitlements.is_empty());
+        assert_eq!(config.ios.resources.len(), 2);
+
+        let host = dir.join("host");
+        fs::write(&host, "host").unwrap();
+        let saw_resources = std::cell::Cell::new(false);
+        let app = crate::run::package_ios_with(
+            &work,
+            "ios",
+            &host,
+            &config,
+            super::BUNDLE_ID,
+            &Default::default(),
+            false,
+            &Default::default(),
+            |app, _, _| {
+                saw_resources.set(
+                    fs::read(app.join("debian-fakefs.tar.gz")).ok().as_deref()
+                        == Some(b"rootfs-bytes".as_slice())
+                        && fs::read(app.join("ThirdPartyLicenses/LinuxShell/NOTICE"))
+                            .ok()
+                            .as_deref()
+                            == Some(b"notice".as_slice()),
+                );
+                fs::create_dir_all(app.join("_CodeSignature"))?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(saw_resources.get());
+        assert!(app.join("debian-fakefs.tar.gz").is_file());
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

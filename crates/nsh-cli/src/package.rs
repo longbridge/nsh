@@ -1499,6 +1499,8 @@ pub(crate) fn read_config(entry: &Path) -> anyhow::Result<AppConfig> {
         ApplePlatform::Ios,
         &mut ignored,
     );
+    config.ios.resources =
+        crate::ios_resources::read(std::mem::take(&mut config.ios.resources), dir, &mut ignored);
     config.macos.extensions = crate::app_extensions::read(
         std::mem::take(&mut config.macos.extensions),
         dir,
@@ -2175,8 +2177,12 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     if let Some((triples, platform)) = options.target.module_meta_triples(options.arch)
         && let Some(app) = crate::rust_app::current()
     {
-        crate::module_meta::ModuleMeta::of_workspace(&app.workspace().join("Cargo.toml"), triples)?
-            .apply(&mut options.config, platform)?;
+        crate::module_meta::ModuleMeta::of_workspace_with_roots(
+            &app.workspace().join("Cargo.toml"),
+            triples,
+            &app.retargeted_roots(),
+        )?
+        .apply(&mut options.config, platform)?;
         match platform {
             crate::module_meta::Platform::Ios => options.config.ios.check(ApplePlatform::Ios)?,
             crate::module_meta::Platform::Macos => options.config.macos.check()?,
@@ -2444,6 +2450,7 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     crate::apple::write_localized_info(&app, &localized)?;
     plist::Value::Dictionary(info).to_file_xml(app.join("Info.plist"))?;
     crate::apple::write_privacy_manifest(&config.ios.privacy_manifest, &app)?;
+    crate::ios_resources::copy_to_bundle(&config.ios.resources, &app, &executable)?;
 
     match options.target {
         PackageTarget::IosSimulator => {
@@ -7396,5 +7403,165 @@ mod tests {
             error.contains("macos.infoPlist.LSMinimumSystemVersion: \"13.0\" is below"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn ios_resources_in_nsh_json_are_relative_and_validated() {
+        let dir = std::env::temp_dir().join(format!(
+            "nsh-cli-ios-resources-config-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("nsh.json"),
+            r#"{ "ios": { "resources": [
+                "vendor/SdkResources.bundle",
+                { "from": "native/linux/licenses", "to": "ThirdPartyLicenses/LinuxShell" }
+            ] } }"#,
+        )
+        .unwrap();
+        let config = read_config(&dir.join("App.tsx")).unwrap();
+        assert_eq!(config.ios.resources.len(), 2);
+        assert_eq!(config.ios.resources[0].root, dir);
+        assert_eq!(config.ios.resources[0].from, "vendor/SdkResources.bundle");
+        assert_eq!(config.ios.resources[0].to, "SdkResources.bundle");
+        assert_eq!(config.ios.resources[1].from, "native/linux/licenses");
+        assert_eq!(config.ios.resources[1].to, "ThirdPartyLicenses/LinuxShell");
+
+        // Malformed JSON entries and unknown keys are reported in `ignored`,
+        // while keeping the original index for subsequent entries.
+        let (parsed, mut ignored) = parse_config(
+            r#"{ "ios": { "resources": [
+                123,
+                { "from": "a.bin", "extraKey": true }
+            ] } }"#,
+        )
+        .unwrap();
+        let resources = crate::ios_resources::read(parsed.ios.resources, &dir, &mut ignored);
+        assert_eq!(resources.len(), 1);
+        assert_eq!(resources[0].listed, "nsh.json `ios.resources[1]`");
+        assert!(
+            ignored.iter().any(|w| w.contains("ios.resources[0]")),
+            "{ignored:?}"
+        );
+        assert!(
+            ignored
+                .iter()
+                .any(|w| w.contains("ios.resources[1].extraKey")),
+            "{ignored:?}"
+        );
+
+        // Path traversal, protected targets and collisions fail `read_config`.
+        for bad in [
+            r#"{ "ios": { "resources": ["../escape.bin"] } }"#,
+            r#"{ "ios": { "resources": ["/etc/passwd"] } }"#,
+            r#"{ "ios": { "resources": [{ "from": "a.bin", "to": "Info.plist" }] } }"#,
+            r#"{ "ios": { "resources": [{ "from": "a.bin", "to": "_CodeSignature/x" }] } }"#,
+            r#"{ "ios": { "resources": [{ "from": "a.bin", "to": "embedded.mobileprovision" }] } }"#,
+            r#"{ "ios": { "resources": ["dir/a.bin", { "from": "other/b.bin", "to": "a.bin" }] } }"#,
+        ] {
+            std::fs::write(dir.join("nsh.json"), bad).unwrap();
+            assert!(
+                read_config(&dir.join("App.tsx")).is_err(),
+                "expected error for {bad}"
+            );
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ios_package_merges_and_copies_module_resources_before_signing() {
+        use crate::module_meta::{ModuleMeta, Platform};
+
+        let dir = std::env::temp_dir().join(format!(
+            "nsh-cli-ios-package-resources-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let app_src = dir.join("app");
+        let crate_src = dir.join("crate-sdk");
+        let app_bundle = dir.join("out/Demo.app");
+        std::fs::create_dir_all(app_src.join("native/licenses")).unwrap();
+        std::fs::create_dir_all(crate_src.join("vendor/SdkResources.bundle")).unwrap();
+        std::fs::create_dir_all(&app_bundle).unwrap();
+        std::fs::write(app_src.join("debian-fakefs.tar.gz"), b"rootfs-bytes").unwrap();
+        std::fs::write(app_src.join("native/licenses/NOTICE"), b"notice").unwrap();
+        std::fs::write(
+            crate_src.join("vendor/SdkResources.bundle/config.json"),
+            b"{}",
+        )
+        .unwrap();
+        std::fs::write(
+            app_src.join("nsh.json"),
+            r#"{
+                "name": "Demo",
+                "id": "com.example.demo",
+                "ios": {
+                    "resources": [
+                        "debian-fakefs.tar.gz",
+                        { "from": "native/licenses", "to": "ThirdPartyLicenses/LinuxShell" }
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let mut config = read_config(&app_src.join("App.tsx")).unwrap();
+        let mut meta = ModuleMeta::default();
+        meta.ios_resources
+            .push(crate::ios_resources::IosResource::new(
+                &crate_src,
+                "vendor/SdkResources.bundle",
+                "SdkResources.bundle",
+                "sdk: [package.metadata.nsh] `ios.resources[0]`",
+            ));
+        meta.apply(&mut config, Platform::Ios).unwrap();
+        config.ios.check(ApplePlatform::Ios).unwrap();
+
+        let executable = executable_name("Demo");
+        let exec_path = app_bundle.join(&executable);
+        std::fs::write(&exec_path, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&exec_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let info = info_plist(
+            "Demo",
+            "com.example.demo",
+            &executable,
+            &config,
+            "iphonesimulator",
+        )
+        .unwrap();
+        plist::Value::Dictionary(info)
+            .to_file_xml(app_bundle.join("Info.plist"))
+            .unwrap();
+        crate::apple::write_privacy_manifest(&config.ios.privacy_manifest, &app_bundle).unwrap();
+        crate::ios_resources::copy_to_bundle(&config.ios.resources, &app_bundle, &executable)
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read(app_bundle.join("debian-fakefs.tar.gz")).unwrap(),
+            b"rootfs-bytes"
+        );
+        assert_eq!(
+            std::fs::read(app_bundle.join("ThirdPartyLicenses/LinuxShell/NOTICE")).unwrap(),
+            b"notice"
+        );
+        assert_eq!(
+            std::fs::read(app_bundle.join("SdkResources.bundle/config.json")).unwrap(),
+            b"{}"
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            codesign(&app_bundle, "-", None).unwrap();
+            codesign_verify(&app_bundle).unwrap();
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

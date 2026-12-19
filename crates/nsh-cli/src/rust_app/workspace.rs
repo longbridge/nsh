@@ -160,13 +160,18 @@ incremental = false
             let _ = fs::remove_dir_all(ws.join(old));
         }
         let _ = fs::remove_file(ws.join("app.json"));
+        let mut retargeted_roots = BTreeMap::new();
         if self.retargeted {
             // One from a registry or Git keeps its source, as the app's
             // crates' retargeted manifests do (`retargeted_dependency`).
             for c in self.crates.iter().filter(|c| !c.is_fetched()) {
-                write_retargeted(ws, &c.dir, &self.nsh)?;
+                write_retargeted_into(ws, &c.dir, &self.nsh, &mut retargeted_roots)?;
             }
         }
+        *self
+            .retargeted_roots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = retargeted_roots;
         self.write_hack_placeholder(ws)?;
         self.write_describe(ws)?;
         self.write_test(ws)?;

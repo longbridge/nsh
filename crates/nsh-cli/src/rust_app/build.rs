@@ -206,8 +206,11 @@ impl RustApp {
             && ApplePlatform::of_triple(Some(triple)) == Some(ApplePlatform::Ios)
             && let Some((kind, dir)) = self.ios_binary(workspace, package)
         {
-            let meta =
-                crate::module_meta::for_ios_build(&self.workspace.join("Cargo.toml"), triple)?;
+            let meta = crate::module_meta::for_ios_build(
+                &self.workspace.join("Cargo.toml"),
+                triple,
+                &self.retargeted_roots(),
+            )?;
             let package_id = PACKAGE
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())

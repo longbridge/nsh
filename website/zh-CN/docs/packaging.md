@@ -59,7 +59,7 @@ nsh package App.tsx --target ios-simulator --run
 | `build` | number | `1` | 构建号（`CFBundleVersion`、`versionCode`）。每次上传新版本都要递增。 |
 | `icon` | string \| object | 无 | SVG、正方形 PNG（最好是 1024×1024）或 Apple `.icon`，路径相对于 `nsh.json`；也可按平台分别提供（[图标](#图标)）。 |
 
-`nsh.json` 还包含 `rust` 和 `root`（应用的 crate 和根组件，见[用 Rust 开发](./rust.md)）、`theme` 和 `appearance`、`tailwind`（见 [Tailwind](./tailwind.md)）、`capabilities`（见[沙箱与能力](./sandbox-and-capabilities.md)）、`android`（`targetSdk`、`minSdk`、`screenOrientation`、`usesCleartextTraffic`、`allowBackup`、`extractNativeLibs`、`permissions`、`libraries`、`manifestPlaceholders`、`queries` 和 `application`，见下文“目标 API 级别”“最低 API 级别”“屏幕方向”“明文 HTTP”“备份”“原生库解压”“权限”“Java 代码”和“组件与 queries”）、`ios` 和 `macos`（对应包的 `Info.plist` 键和 entitlements，见[下文](#infoplist-键与-entitlements)；`ios.extensions` 和 `macos.extensions` 分别是 [iOS 应用扩展](#应用扩展)和 [macOS 应用扩展](#macos-应用扩展)；`macos.activationPolicy` 用于[菜单栏应用](./macos.md#菜单栏应用)）以及让桌面包自我更新、让所有原生包接收 [OTA 更新](./ota-updates.md)的 `updater`（见[应用更新](./app-updates.md)）；[项目结构](./project-structure.md#nshjson)列出了所有键。NSH 读不懂的键或值会给出警告并被略过：为更新的 NSH 写的应用在较旧的 NSH 上照样能构建，拼写错误也会在警告里看到。
+`nsh.json` 还包含 `rust` 和 `root`（应用的 crate 和根组件，见[用 Rust 开发](./rust.md)）、`theme` 和 `appearance`、`tailwind`（见 [Tailwind](./tailwind.md)）、`capabilities`（见[沙箱与能力](./sandbox-and-capabilities.md)）、`android`（`targetSdk`、`minSdk`、`screenOrientation`、`usesCleartextTraffic`、`allowBackup`、`extractNativeLibs`、`permissions`、`libraries`、`manifestPlaceholders`、`queries` 和 `application`，见下文“目标 API 级别”“最低 API 级别”“屏幕方向”“明文 HTTP”“备份”“原生库解压”“权限”“Java 代码”和“组件与 queries”）、`ios` 和 `macos`（对应包的 `Info.plist` 键和 entitlements，见[下文](#infoplist-键与-entitlements)；`ios.extensions` 和 `macos.extensions` 分别是 [iOS 应用扩展](#应用扩展)和 [macOS 应用扩展](#macos-应用扩展)；`ios.resources` 用于[iOS Bundle 资源](#bundle-资源)；`macos.activationPolicy` 用于[菜单栏应用](./macos.md#菜单栏应用)）以及让桌面包自我更新、让所有原生包接收 [OTA 更新](./ota-updates.md)的 `updater`（见[应用更新](./app-updates.md)）；[项目结构](./project-structure.md#nshjson)列出了所有键。NSH 读不懂的键或值会给出警告并被略过：为更新的 NSH 写的应用在较旧的 NSH 上照样能构建，拼写错误也会在警告里看到。
 
 上表中除 `localizedNames` 外的每个键都可以在命令行上覆盖，这在 CI 中很方便：
 
@@ -211,6 +211,27 @@ nsh package --target ios \
   "ios": { "infoPlist": { "NSSupportsLiveActivities": true } }
 }
 ```
+
+### Bundle 资源
+
+原生代码与静态 iOS SDK 常通过 `NSBundle.mainBundle` 直接读取配套资源，例如厂商 `.bundle` 资源包、CoreML / ONNX 模型、压缩归档或第三方许可证目录。可以在 `nsh.json` 的 `ios.resources`（路径相对于 `nsh.json`）或 crate 的 `[package.metadata.nsh.ios]` 中声明（见[打包的应用需要什么](./nshm.md#打包的应用需要什么)）：
+
+```json
+{
+  "ios": {
+    "resources": [
+      "vendor/SdkResources.bundle",
+      { "from": "native/linux/licenses", "to": "ThirdPartyLicenses/LinuxShell" }
+    ]
+  }
+}
+```
+
+每一项可以是相对源路径字符串（按文件名复制到 `<Name>.app` 根目录），也可以是包含 `from` 与可选 `to`（`<Name>.app` 内的相对目标路径，省略时默认取 `from` 的文件名）的对象。
+
+- `nsh package --target ios`（签名 `.ipa` 与未签名 `.app`）、`nsh package --target ios-simulator`、`nsh run --target ios`（模拟器与真机）以及 `nsh test --target ios` 都会在 `codesign` 签名**之前**把这些资源复制到 `.app` 中。
+- `nsh run --target ios` 和 `nsh test --target ios` 会对已声明资源计算内容指纹：资源未变时跳过重签，新增、修改或删除资源时自动清理旧文件并重新签名。
+- 源路径必须位于应用或 crate 根目录内（拒绝绝对路径、`..` 遍历、逃逸或成环符号链接）且不能与输出 `.app` 目录重叠；目标路径不能冲突（按 Unicode 大小写不敏感、文件系统独占创建和目录前缀重叠检查），也不能覆盖受保护的核心 bundle 条目（`Info.plist`、可执行文件、`_CodeSignature`、`embedded.mobileprovision`、`PrivacyInfo.xcprivacy`、`nsh/`、`PlugIns/`、`Frameworks/`、`Assets.car`、`PkgInfo` 以及 `*.lproj/InfoPlist.strings`，包括被复制目录内的嵌套文件）。
 
 ## Android
 

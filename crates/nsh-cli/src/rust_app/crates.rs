@@ -698,6 +698,7 @@ pub(crate) fn runner_only(entry: &Path) -> anyhow::Result<RustApp> {
         watch_ignored: Vec::new(),
         root: None,
         retargeted: false,
+        retargeted_roots: Arc::default(),
         unify: true,
         modules: Vec::new(),
         minimums,
@@ -732,6 +733,7 @@ pub(crate) fn for_crate(
         watch_ignored: Vec::new(),
         root: None,
         retargeted,
+        retargeted_roots: Arc::default(),
         unify: false,
         modules: Vec::new(),
         minimums: AppleMinimums::default(),
@@ -870,6 +872,7 @@ pub(crate) fn of(
         watch_ignored,
         root,
         retargeted,
+        retargeted_roots: Arc::default(),
         unify,
         modules: module_patches,
         minimums,
@@ -2171,7 +2174,21 @@ pub(super) fn retargeted_dependency(
 /// for another version shares one core with the generated code without its
 /// own `Cargo.toml` changing. A local crate it depends on that uses nsh gets
 /// one too. Written from `cargo metadata`, so inherited values are resolved.
+#[cfg(test)]
 pub(super) fn write_retargeted(ws: &Path, dir: &Path, nsh: &Nsh) -> anyhow::Result<PathBuf> {
+    let mut roots = BTreeMap::new();
+    write_retargeted_into(ws, dir, nsh, &mut roots)
+}
+
+/// Like [`write_retargeted`], recording every generated manifest directory and
+/// its original crate directory in `roots` (including recursively retargeted
+/// local path dependencies).
+pub(super) fn write_retargeted_into(
+    ws: &Path,
+    dir: &Path,
+    nsh: &Nsh,
+    roots: &mut BTreeMap<PathBuf, PathBuf>,
+) -> anyhow::Result<PathBuf> {
     let package = package_metadata(dir)?;
     let name = package["name"].as_str().context("package name")?;
     let out = ws.join("app-crates").join(name);
@@ -2224,7 +2241,7 @@ pub(super) fn write_retargeted(ws: &Path, dir: &Path, nsh: &Nsh) -> anyhow::Resu
                     .as_array()
                     .is_some_and(|deps| deps.iter().any(is_nsh));
                 if uses_nsh {
-                    Some(write_retargeted(ws, path, nsh)?)
+                    Some(write_retargeted_into(ws, path, nsh, roots)?)
                 } else {
                     None
                 }
@@ -2252,6 +2269,11 @@ pub(super) fn write_retargeted(ws: &Path, dir: &Path, nsh: &Nsh) -> anyhow::Resu
     for (table, lines) in tables {
         text.push_str(&format!("\n[{table}]\n{lines}"));
     }
+    if let Some(nsh_meta) = package["metadata"]["nsh"].as_object()
+        && !nsh_meta.is_empty()
+    {
+        write_toml_table(&mut text, "package.metadata.nsh", nsh_meta);
+    }
     write(&out.join("Cargo.toml"), &text)?;
     // Where the crate's own folder is, for what the generated folder
     // stands in for: `assets!` (`nsh-macros` `assets.rs`) and the crate's
@@ -2259,7 +2281,70 @@ pub(super) fn write_retargeted(ws: &Path, dir: &Path, nsh: &Nsh) -> anyhow::Resu
     // A documented contract (`website/docs/nshm.md`, "Build scripts"):
     // its name and content, an absolute path in UTF-8, stay.
     write(&out.join("nsh-source-dir"), &dir.to_string_lossy())?;
+    let source = dunce::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    roots.insert(out.clone(), source.clone());
+    if let Ok(canon_out) = dunce::canonicalize(&out) {
+        roots.insert(canon_out, source);
+    }
     Ok(out)
+}
+
+/// Appends a JSON object as a TOML `[header]` table (and its nested subtables)
+/// so `[package.metadata.nsh]` survives retargeting intact.
+fn write_toml_table(
+    out: &mut String,
+    header: &str,
+    map: &serde_json::Map<String, serde_json::Value>,
+) {
+    let mut scalars = Vec::new();
+    let mut subtables = Vec::new();
+    for (key, value) in map {
+        match value {
+            serde_json::Value::Null => {}
+            serde_json::Value::Object(child) => subtables.push((key, child)),
+            other => scalars.push((key, other)),
+        }
+    }
+    if !scalars.is_empty() || subtables.is_empty() {
+        out.push_str(&format!("\n[{header}]\n"));
+        for (key, value) in scalars {
+            if let Some(formatted) = format_toml_value(value) {
+                out.push_str(&format!("{} = {formatted}\n", quote_toml_key(key)));
+            }
+        }
+    }
+    for (key, child) in subtables {
+        let child_header = format!("{header}.{}", quote_toml_key(key));
+        write_toml_table(out, &child_header, child);
+    }
+}
+
+/// Formats a JSON value as a TOML inline value (`None` for JSON `null`).
+fn format_toml_value(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::Null => None,
+        serde_json::Value::Bool(b) => Some(b.to_string()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::String(s) => serde_json::to_string(s).ok(),
+        serde_json::Value::Array(items) => {
+            let formatted: Vec<String> = items.iter().filter_map(format_toml_value).collect();
+            Some(format!("[{}]", formatted.join(", ")))
+        }
+        serde_json::Value::Object(map) => {
+            let pairs: Vec<String> = map
+                .iter()
+                .filter_map(|(k, v)| {
+                    format_toml_value(v).map(|val| format!("{} = {val}", quote_toml_key(k)))
+                })
+                .collect();
+            Some(format!("{{ {} }}", pairs.join(", ")))
+        }
+    }
+}
+
+/// Quotes a TOML table/inline-table key safely.
+fn quote_toml_key(key: &str) -> String {
+    serde_json::to_string(key).unwrap_or_else(|_| format!("{key:?}"))
 }
 
 /// The `name` of the `[package]` of `manifest`.

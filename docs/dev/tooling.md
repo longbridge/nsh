@@ -1419,13 +1419,25 @@ binaries, cleaning old versions, per-target support checks and an OTA check of t
 
 `crates/nsh-cli/src/module_meta.rs`. A crate the app links (an nshm, the app's own crate or anything they depend on)
 may declare what the packaged app needs, for itself or per feature: `Info.plist` keys, their translations and
-entitlements on iOS and macOS, linker arguments on iOS, permissions, queries and components on Android. The CLI reads them from the app's dependency graph with the features
+entitlements on iOS and macOS, linker arguments and bundle resources (`ios.resources`, `crates/nsh-cli/src/ios_resources.rs`) on iOS, permissions, queries, components and libraries on Android. The CLI reads them from the app's dependency graph with the features
 Cargo turns on (for each architecture of a macOS package, in one `cargo metadata` run with `--filter-platform` once per
 triple) and adds them to iOS, macOS and Android packages; `nsh run`'s development hosts get the iOS `Info.plist`
-keys, the Android entries and the linker arguments, not the entitlements. The app's `nsh.json` wins and settles what two crates disagree on
+keys, the Android entries, the linker arguments and the iOS bundle resources (staged incrementally with `resources.stamp` before signing), not the entitlements. The app's `nsh.json` wins and settles what two crates disagree on
 (checked per target platform: an iOS clash never stops a macOS or Android package, nor does a macOS clash stop an iOS or
 Android one); keys NSH sets itself stay NSH's. Android permissions are checked and spelled out as `nsh.json`'s are. Keys
 this CLI does not know are reported and left out, so the format can grow.
+
+Bundle resources (`ios.resources` in `[package.metadata.nsh.ios]` and `nsh.json` `ios.resources`) accept relative path
+strings or `{ from, to? }` entries. For retargeted crates, `write_retargeted_into` preserves `[package.metadata.nsh]`
+in the generated manifest and records a trusted generated-manifest → original-directory mapping on `RustApp`
+(`retargeted_roots`, never trusting arbitrary `nsh-source-dir` files inside dependency crates). Both `nsh package` and
+`nsh run` / `nsh test` validate source containment (no absolute paths, `..` traversal, relocation-escaping or cyclic
+symlinks, or overlap with the output `.app`), reject destination collisions (Unicode case-insensitively, across
+overlapping prefixes, and via exclusive file/directory creation) and protected `.app` bundle entries including every
+projected nested destination (`Info.plist`, the executable, `_CodeSignature`, `embedded.mobileprovision`,
+`PrivacyInfo.xcprivacy`, `nsh/`, `PlugIns/`, `Frameworks/`, `Assets.car`, `PkgInfo`, and
+`*.lproj/InfoPlist.strings`), roll back newly created targets on mid-copy failure, verify parent components are not
+symlinks during cleanup, and copy deterministically before `codesign`.
 
 Linker arguments (`ios.linkerArgs`) are one per array entry and reach the link of the app's iOS binary
 through the `build.rs` of the generated package that links it (`RustApp::build_with` writes it again

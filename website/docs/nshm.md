@@ -933,6 +933,7 @@ libraries = ["android/libs/scanner-glue.jar"]
 | `ios.infoPlistStrings` | The text of those keys in other languages, by language, as `nsh.json`'s `ios.infoPlistStrings` ([Packaging](./packaging.md#infoplist-text-in-other-languages)) |
 | `ios.entitlements` | The iOS app's entitlements |
 | `ios.linkerArgs` | Arguments of the linker that links the app's iOS binary, each one an entry of its own: `-ObjC` for a static framework's categories, `-Wl,-rpath,/usr/lib/swift` for its Swift code, `-force_load` and the archive as the entry after it |
+| `ios.resources` | Files or directories relative to the crate's source directory copied into the iOS `.app` bundle before code signing, as `nsh.json`'s `ios.resources` are ([Bundle resources](./packaging.md#bundle-resources)) |
 | `macos.infoPlist` | Keys of the macOS app's `Info.plist`, as `nsh.json`'s `macos.infoPlist` |
 | `macos.infoPlistStrings` | The text of those keys in other languages, as `ios.infoPlistStrings` |
 | `macos.entitlements` | The macOS app's entitlements |
@@ -945,9 +946,16 @@ libraries = ["android/libs/scanner-glue.jar"]
 [package.metadata.nsh.ios]
 # A static framework's categories load, and its Swift code finds its runtime.
 linkerArgs = ["-ObjC", "-Wl,-rpath,/usr/lib/swift"]
+# Companion resource bundles, models or notices copied into the `.app` before signing.
+resources = [
+  "vendor/SdkResources.bundle",
+  { from = "assets/model.onnx", to = "Models/model.onnx" },
+]
 ```
 
-Each entry is one argument of the linker, not of `rustc` (`-ObjC`, `-Wl,-rpath,/usr/lib/swift`). A framework a crate depends on is not one of them: `cargo:rustc-link-lib=framework=<name>` in its `build.rs` already reaches the app's binary, and this key is for what that cannot say. The arguments join the app's iOS binary in the order the crates are read, each crate's entries together so a `-force_load` keeps the archive after it, and a development host built for the app links them too, so `nsh run` and `nsh test` need nothing extra.
+Each entry of `ios.linkerArgs` is one argument of the linker, not of `rustc` (`-ObjC`, `-Wl,-rpath,/usr/lib/swift`). A framework a crate depends on is not one of them: `cargo:rustc-link-lib=framework=<name>` in its `build.rs` already reaches the app's binary, and this key is for what that cannot say. The arguments join the app's iOS binary in the order the crates are read, each crate's entries together so a `-force_load` keeps the archive after it, and a development host built for the app links them too, so `nsh run` and `nsh test` need nothing extra.
+
+Each entry of `ios.resources` is a relative source path string (copied to the root of the `.app` under its file name) or a table `{ from = "…", to = "…" }` (`to` optional, relative to the `.app` root). Source paths must stay inside the crate's source directory (no absolute paths, `..` traversal or escaping symbolic links), and targets cannot collide with another resource or overwrite protected bundle paths (`Info.plist`, the executable, `_CodeSignature`, `embedded.mobileprovision`, `PrivacyInfo.xcprivacy`, `nsh/`, `PlugIns/`, `Frameworks/`, `Assets.car`, `PkgInfo`, or `*.lproj/InfoPlist.strings`). Both `nsh package --target ios` / `ios-simulator` and `nsh run --target ios` (and `nsh test --target ios`) stage them before code signing.
 
 A crate does not set `android.manifestPlaceholders`, which is an error: the values of placeholders (a service's key) are
 the app's, set in its `nsh.json`. The version of an Android library two crates carry in different versions is the one
@@ -1112,4 +1120,4 @@ After `nsh add nsh-harmony`, the app's `nsh run`, `nsh dev`, `nsh test` and `nsh
 
 ## Security
 
-An nshm's build scripts and procedural macros run when the app builds, and its code, TSX or Rust, runs with the app's permissions. Any crate in the app's dependency graph can also add system permissions, manifest components, Java and Android libraries (with their native code), entitlements and linker arguments to the packaged app through `[package.metadata.nsh]`. Review its source and the changes to `nsh.lock` as you review the app's own code.
+An nshm's build scripts and procedural macros run when the app builds, and its code, TSX or Rust, runs with the app's permissions. Any crate in the app's dependency graph can also add system permissions, manifest components, Java and Android libraries (with their native code), entitlements, linker arguments and iOS bundle resources to the packaged app through `[package.metadata.nsh]`. Review its source and the changes to `nsh.lock` as you review the app's own code.

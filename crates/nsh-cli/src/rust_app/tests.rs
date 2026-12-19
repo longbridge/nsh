@@ -1738,6 +1738,7 @@ fn app(dir: &Path, crates: &[(&str, PathBuf)], root: Option<RootConfig>) -> Rust
         crates,
         root,
         retargeted: false,
+        retargeted_roots: std::sync::Arc::default(),
         unify: true,
         modules: Vec::new(),
         minimums: crate::apple::AppleMinimums::default(),
@@ -3607,6 +3608,132 @@ println!("cargo:rustc-env=APP_DATA={data}");
         "{}",
         String::from_utf8_lossy(&built.stderr)
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn retargeted_crate_preserves_ios_resources_and_ignores_spoofed_source_dir() {
+    let dir =
+        std::env::temp_dir().join(format!("nsh-retarget-ios-resources-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let outside = dir.join("outside");
+    let retargeted_src = dir.join("app-native");
+    let ordinary_src = dir.join("ordinary-dep");
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::create_dir_all(retargeted_src.join("src")).unwrap();
+    std::fs::create_dir_all(retargeted_src.join("vendor/Sdk.bundle")).unwrap();
+    std::fs::create_dir_all(retargeted_src.join("models")).unwrap();
+    std::fs::create_dir_all(ordinary_src.join("src")).unwrap();
+    std::fs::write(outside.join("secret.bin"), b"secret").unwrap();
+    std::fs::write(retargeted_src.join("src/lib.rs"), "").unwrap();
+    std::fs::write(retargeted_src.join("vendor/Sdk.bundle/info.json"), b"{}").unwrap();
+    std::fs::write(retargeted_src.join("models/kws.onnx"), b"onnx-bytes").unwrap();
+    std::fs::write(
+        retargeted_src.join("Cargo.toml"),
+        r#"[package]
+name = "app-native"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+wake = []
+
+[package.metadata.nsh.ios]
+resources = ["vendor/Sdk.bundle"]
+
+[package.metadata.nsh.features.wake.ios]
+resources = [{ from = "models/kws.onnx", to = "Models/kws.onnx" }]
+"#,
+    )
+    .unwrap();
+
+    // Ordinary crate tries to spoof `nsh-source-dir` pointing to `outside`.
+    std::fs::write(ordinary_src.join("src/lib.rs"), "").unwrap();
+    std::fs::write(
+        ordinary_src.join("nsh-source-dir"),
+        format!("{}\n", outside.display()),
+    )
+    .unwrap();
+    std::fs::write(
+        ordinary_src.join("Cargo.toml"),
+        r#"[package]
+name = "ordinary-dep"
+version = "0.1.0"
+edition = "2024"
+
+[package.metadata.nsh.ios]
+resources = ["secret.bin"]
+"#,
+    )
+    .unwrap();
+
+    let mut roots = std::collections::BTreeMap::new();
+    let out =
+        super::write_retargeted_into(&ws, &retargeted_src, &Nsh::Registry, &mut roots).unwrap();
+    assert!(!out.join("vendor").exists());
+
+    // Build a minimal workspace manifest linking the retargeted crate (with `wake`
+    // enabled) alongside the ordinary crate that spoofed `nsh-source-dir`.
+    let host_dir = ws.join("host");
+    std::fs::create_dir_all(host_dir.join("src")).unwrap();
+    std::fs::write(host_dir.join("src/lib.rs"), "").unwrap();
+    std::fs::write(
+        host_dir.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"host\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+             [dependencies]\napp-native = {{ path = {:?}, features = [\"wake\"] }}\n\
+             ordinary-dep = {{ path = {:?} }}\n",
+            out, ordinary_src
+        ),
+    )
+    .unwrap();
+
+    let (meta, warnings) = crate::module_meta::ModuleMeta::read_workspace_with_roots(
+        &host_dir.join("Cargo.toml"),
+        &[],
+        &roots,
+    )
+    .unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+
+    let retargeted_entries: Vec<_> = meta
+        .ios_resources
+        .iter()
+        .filter(|r| r.listed.starts_with("app-native:"))
+        .cloned()
+        .collect();
+    assert_eq!(retargeted_entries.len(), 2, "{retargeted_entries:?}");
+    let app_bundle = dir.join("out/Demo.app");
+    std::fs::create_dir_all(&app_bundle).unwrap();
+    crate::ios_resources::copy_to_bundle(&retargeted_entries, &app_bundle, "Demo").unwrap();
+    assert_eq!(
+        std::fs::read(app_bundle.join("Sdk.bundle/info.json")).unwrap(),
+        b"{}"
+    );
+    assert_eq!(
+        std::fs::read(app_bundle.join("Models/kws.onnx")).unwrap(),
+        b"onnx-bytes"
+    );
+
+    // Ordinary crate's spoofed `nsh-source-dir` must NOT redirect its root to `outside`.
+    let spoofed_entries: Vec<_> = meta
+        .ios_resources
+        .iter()
+        .filter(|r| r.listed.starts_with("ordinary-dep:"))
+        .cloned()
+        .collect();
+    assert_eq!(spoofed_entries.len(), 1);
+    let canon_ordinary = dunce::canonicalize(&ordinary_src).unwrap();
+    assert_eq!(
+        dunce::canonicalize(&spoofed_entries[0].root).unwrap(),
+        canon_ordinary
+    );
+    let err = crate::ios_resources::copy_to_bundle(&spoofed_entries, &app_bundle, "Demo")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("does not exist"), "{err}");
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

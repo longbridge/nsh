@@ -1548,6 +1548,14 @@ fn package_catalyst(
         dev_host_info(info_plist(Target::Catalyst), &meta, config, &strings)?,
     )?;
     crate::apple::write_localized_info(&contents.join("Resources"), &localized)?;
+    let mut resources = config.ios.resources.clone();
+    crate::ios_resources::merge(&mut resources, meta.ios_resources.clone())?;
+    crate::ios_resources::stage_dev_host(
+        &resources,
+        &contents.join("Resources"),
+        &work.join("catalyst-resources.stamp"),
+        "nsh-ios-host",
+    )?;
     install_binary(
         host,
         &macos.join("nsh-ios-host"),
@@ -1651,6 +1659,17 @@ pub(crate) fn package_ios_with(
         unsign()?;
     }
     let (extensions, extensions_changed) = dev_host_extensions(config, &app, &info)?;
+    let mut resources = config.ios.resources.clone();
+    crate::ios_resources::merge(&mut resources, meta.ios_resources.clone())?;
+    let resources_changed = crate::ios_resources::stage_dev_host(
+        &resources,
+        &app,
+        &work.join(dir).join("resources.stamp"),
+        "nsh-ios-host",
+    )?;
+    if resources_changed {
+        unsign()?;
+    }
     // When the simulator host was built through `RustApp`, it already embeds
     // the unified simulated entitlements in Mach-O `__TEXT,__entitlements`.
     // Passing `--entitlements` to ad-hoc `codesign` would split entitlements
@@ -1679,6 +1698,7 @@ pub(crate) fn package_ios_with(
         || icon_changed
         || strings_changed
         || extensions_changed
+        || resources_changed
         || entitlements_changed
         || !app.join("_CodeSignature").exists()
     {
@@ -3878,5 +3898,117 @@ mod tests {
         );
         assert_ne!(enabled, unset);
         assert_ne!(enabled, disabled);
+    }
+
+    #[test]
+    fn package_ios_stages_resources_before_codesign_and_resigns_on_change() {
+        let dir =
+            std::env::temp_dir().join(format!("nsh-package-ios-resources-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let app_root = dir.join("app");
+        let crate_root = dir.join("sdk-crate");
+        let work = dir.join("work");
+        std::fs::create_dir_all(app_root.join("licenses")).unwrap();
+        std::fs::create_dir_all(crate_root.join("vendor/Sdk.bundle")).unwrap();
+        let host = dir.join("nsh-ios-host");
+        std::fs::write(&host, "host v1").unwrap();
+        std::fs::write(app_root.join("rootfs.tar.gz"), b"rootfs-v1").unwrap();
+        std::fs::write(app_root.join("licenses/GPL.txt"), b"gpl").unwrap();
+        std::fs::write(crate_root.join("vendor/Sdk.bundle/data.bin"), b"sdk-v1").unwrap();
+
+        let mut cfg = crate::package::AppConfig::default();
+        cfg.ios.resources = vec![
+            crate::ios_resources::IosResource::new(
+                &app_root,
+                "rootfs.tar.gz",
+                "debian-fakefs.tar.gz",
+                "nsh.json `ios.resources[0]`",
+            ),
+            crate::ios_resources::IosResource::new(
+                &app_root,
+                "licenses",
+                "ThirdPartyLicenses/LinuxShell",
+                "nsh.json `ios.resources[1]`",
+            ),
+        ];
+        let mut meta = crate::module_meta::ModuleMeta::default();
+        meta.ios_resources
+            .push(crate::ios_resources::IosResource::new(
+                &crate_root,
+                "vendor/Sdk.bundle",
+                "Sdk.bundle",
+                "sdk: [package.metadata.nsh] `ios.resources[0]`",
+            ));
+
+        let signs = std::cell::Cell::new(0usize);
+        let saw_pre_sign = std::cell::RefCell::new(Vec::<Vec<u8>>::new());
+        let run_package = |cfg: &crate::package::AppConfig,
+                           meta: &crate::module_meta::ModuleMeta| {
+            super::package_ios_with(
+                &work,
+                "ios",
+                &host,
+                cfg,
+                super::dev_host_id(cfg.id.as_deref()),
+                meta,
+                false,
+                &plist::Dictionary::new(),
+                |app, _, _| {
+                    signs.set(signs.get() + 1);
+                    // Resources must already exist inside `.app` before `codesign` runs.
+                    if let Ok(bytes) = std::fs::read(app.join("Sdk.bundle/data.bin")) {
+                        saw_pre_sign.borrow_mut().push(bytes);
+                    }
+                    assert_eq!(
+                        std::fs::read(app.join("debian-fakefs.tar.gz")).unwrap(),
+                        b"rootfs-v1"
+                    );
+                    std::fs::create_dir_all(app.join("_CodeSignature"))?;
+                    Ok(())
+                },
+            )
+        };
+
+        let app = run_package(&cfg, &meta).unwrap();
+        assert_eq!(signs.get(), 1);
+        assert_eq!(saw_pre_sign.borrow().as_slice(), &[b"sdk-v1".to_vec()]);
+        assert_eq!(
+            std::fs::read(app.join("ThirdPartyLicenses/LinuxShell/GPL.txt")).unwrap(),
+            b"gpl"
+        );
+
+        // Unchanged resources do not re-trigger signing.
+        run_package(&cfg, &meta).unwrap();
+        assert_eq!(signs.get(), 1);
+
+        // Updating a crate resource updates the bundle BEFORE signing runs again.
+        std::fs::write(crate_root.join("vendor/Sdk.bundle/data.bin"), b"sdk-v2").unwrap();
+        run_package(&cfg, &meta).unwrap();
+        assert_eq!(signs.get(), 2);
+        assert_eq!(
+            saw_pre_sign.borrow().as_slice(),
+            &[b"sdk-v1".to_vec(), b"sdk-v2".to_vec()]
+        );
+
+        // Removing a resource cleans up its files and empty parent dir and re-signs.
+        cfg.ios.resources.pop();
+        run_package(&cfg, &meta).unwrap();
+        assert_eq!(signs.get(), 3);
+        assert!(!app.join("ThirdPartyLicenses").exists());
+        assert!(app.join("debian-fakefs.tar.gz").exists());
+
+        // A destination collision between app and crate fails BEFORE signing.
+        meta.ios_resources
+            .push(crate::ios_resources::IosResource::new(
+                &crate_root,
+                "vendor/Sdk.bundle",
+                "debian-fakefs.tar.gz",
+                "sdk: [package.metadata.nsh] `ios.resources[1]`",
+            ));
+        let err = run_package(&cfg, &meta).unwrap_err().to_string();
+        assert!(err.contains("debian-fakefs.tar.gz"), "{err}");
+        assert_eq!(signs.get(), 3);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

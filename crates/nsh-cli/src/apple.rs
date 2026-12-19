@@ -131,6 +131,10 @@ pub(crate) struct AppleConfig {
     /// is not one of its keys in its form).
     #[serde(default)]
     pub(crate) privacy_manifest: serde_json::Map<String, serde_json::Value>,
+    /// Additional files or directories copied into the iOS `.app` bundle
+    /// before code signing ([`crate::ios_resources`]).
+    #[serde(default)]
+    pub(crate) resources: Vec<crate::ios_resources::IosResource>,
 }
 
 /// `nsh.json` `ios.launchScreen`: a background color and an image in the
@@ -468,6 +472,9 @@ impl AppleConfig {
                  set one of them",
                 platform.key()
             );
+        }
+        if platform == ApplePlatform::Ios {
+            crate::ios_resources::check_all(&self.resources)?;
         }
         Ok(())
     }
