@@ -6061,12 +6061,14 @@ pub(crate) fn commit_composition(view: &NshView) {
     input.cx.composition_changed();
 }
 
-/// Ends editing and gives the keyboard focus to the root `window` shows.
-/// The window takes it first: the root refuses it while a field edits
-/// during a click (`input::down` decides where a click leaves it).
+/// Ends editing and gives the keyboard focus to the root `window` shows,
+/// or leaves it in the overlay panel the field edits in
+/// ([`crate::input::release_focus`]). The window takes it first: the root
+/// refuses it while a field edits during a click (`input::down` decides
+/// where a click leaves it).
 fn to_root(window: &objc2_app_kit::NSWindow, surface: &Surface) {
     crate::popup::make_first_responder(window, None);
-    crate::popup::make_first_responder(window, Some(crate::input::root_in(surface, window).ns()));
+    crate::input::release_focus(surface, window);
 }
 
 /// Whether one of the surface's inputs has the keyboard focus in the window
