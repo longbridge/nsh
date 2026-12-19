@@ -16,70 +16,39 @@ pub(super) fn hack_key_line(key: &str, manifest: &[u8]) -> String {
     format!("{key} {}", crate::hex(&Sha256::digest(manifest)))
 }
 
-/// The packages the describing program builds on its own, as
-/// `(name, version)`: `cargo tree -p <describe>` resolves its features
-/// alone, as `cargo build -p` does, with the hack empty.
-pub(super) fn describe_packages(
-    ws: &Path,
-    describe: &str,
-    triple: &str,
-) -> Option<HashSet<(String, String)>> {
-    let output = Command::new(cargo())
-        .args([
-            "tree",
-            "-p",
-            describe,
-            "-e",
-            "normal,build",
-            "--prefix",
-            "none",
-        ])
-        .args(["-f", "{p}", "--target", triple, "--manifest-path"])
-        .arg(ws.join("Cargo.toml"))
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+/// The development host directory of this machine's Rust target
+/// ([`crate::runtime::rustc_host`]), whose member shares the hack with
+/// the headless runner.
+fn native_host_dir(triple: &str) -> &'static str {
+    if triple.contains("windows") {
+        "windows-host"
+    } else if triple.contains("apple-darwin") {
+        "macos-host"
+    } else if triple.contains("linux") {
+        "linux-host"
+    } else {
+        "ios-host"
     }
-    let text = String::from_utf8(output.stdout).ok()?;
-    let packages = parse_tree_packages(&text);
-    (!packages.is_empty()).then_some(packages)
-}
-
-/// The `(name, version)` of each line of `cargo tree -f "{p}"`.
-pub(super) fn parse_tree_packages(text: &str) -> HashSet<(String, String)> {
-    text.lines()
-        .filter_map(|line| {
-            let mut words = line.split_whitespace();
-            let name = words.next()?;
-            let version = words.next()?.strip_prefix('v')?;
-            Some((name.to_owned(), version.to_owned()))
-        })
-        .collect()
 }
 
 /// The `[target.'<triple>'.dependencies]` and `build-dependencies` of the
-/// hack, from `cargo metadata`: every package the workspace member
-/// `describe` depends on, normally or to build (`hack` itself left out),
-/// with the features Cargo resolved for it; only what builds build scripts
-/// as build dependencies.
+/// hack, from `cargo metadata`: every package the workspace members
+/// `programs` (the programs sharing the hack on this machine: the headless
+/// runner and the native development host) each depend on, normally or to
+/// build (`hack` itself left out), with the features Cargo resolved for
+/// it; only what builds build scripts as build dependencies.
 ///
-/// Empty unless every one of those packages is one of `own`, what the
-/// describing program builds on its own ([`describe_packages`]), and is
-/// told apart from every other package by its name and version: features
-/// the other programs turn on (`nsh-engine`'s `js`, which the test runner
-/// and the hosts take) can add packages to the workspace's graph, and the
-/// hack would make the describing program build them (a JS engine it never
-/// links). Telling which features are safe would mean redoing Cargo's
-/// feature resolution, so such a workspace goes without the hack and each
-/// program builds its own copy, as before.
+/// A package only some of the programs build stays out: features the
+/// other programs turn on (`nsh-engine`'s `js`, which the test runner and
+/// the hosts take) can add packages to the workspace's graph, and the hack
+/// would make a program build what it never links. The describing program
+/// does not depend on the hack at all, so `nsh check` and `nsh build` keep
+/// their own feature set.
 pub(super) fn hack_dependencies(
     metadata: &serde_json::Value,
-    describe: &str,
+    programs: &[&str],
     hack: &str,
     triple: &str,
-    own: &HashSet<(String, String)>,
 ) -> String {
     use std::collections::{BTreeMap, HashMap};
     let packages: HashMap<&str, &serde_json::Value> = metadata["packages"]
@@ -101,42 +70,50 @@ pub(super) fn hack_dependencies(
         .filter_map(|m| m.as_str())
         .collect();
     let name = |id: &str| packages.get(id).and_then(|p| p["name"].as_str());
-    let Some(root) = members
-        .iter()
-        .copied()
-        .find(|id| name(id) == Some(describe))
-    else {
-        return String::new();
-    };
-    // (package, whether it builds for a build script)
-    let mut seen: HashSet<(&str, bool)> = HashSet::new();
-    let mut stack = vec![(root, false)];
-    while let Some((id, build)) = stack.pop() {
-        if !seen.insert((id, build)) {
-            continue;
-        }
-        let Some(node) = nodes.get(id) else { continue };
-        // The dependencies only a host's feature turns on are the host's.
-        let hosts = packages
-            .get(id)
-            .map(|p| host_only_dependencies(p, node))
-            .unwrap_or_default();
-        for dep in node["deps"].as_array().into_iter().flatten() {
-            let Some(pkg) = dep["pkg"].as_str() else {
-                continue;
-            };
-            if name(pkg) == Some(hack) || name(pkg).is_some_and(|n| hosts.contains(n)) {
+    let mut shared: Option<HashSet<(String, bool)>> = None;
+    for program in programs {
+        let Some(root) = members.iter().copied().find(|id| name(id) == Some(program)) else {
+            return String::new();
+        };
+        // (package, whether it builds for a build script)
+        let mut seen: HashSet<(String, bool)> = HashSet::new();
+        let mut stack = vec![(root, false)];
+        while let Some((id, build)) = stack.pop() {
+            if !seen.insert((id.to_owned(), build)) {
                 continue;
             }
-            for kind in dep["dep_kinds"].as_array().into_iter().flatten() {
-                match kind["kind"].as_str() {
-                    None => stack.push((pkg, build)),
-                    Some("build") => stack.push((pkg, true)),
-                    _ => {}
+            let Some(node) = nodes.get(id) else { continue };
+            // The dependencies only a host's feature turns on are the host's.
+            let hosts = packages
+                .get(id)
+                .map(|p| host_only_dependencies(p, node))
+                .unwrap_or_default();
+            for dep in node["deps"].as_array().into_iter().flatten() {
+                let Some(pkg) = dep["pkg"].as_str() else {
+                    continue;
+                };
+                if name(pkg) == Some(hack) || name(pkg).is_some_and(|n| hosts.contains(n)) {
+                    continue;
+                }
+                for kind in dep["dep_kinds"].as_array().into_iter().flatten() {
+                    match kind["kind"].as_str() {
+                        None => stack.push((pkg, build)),
+                        Some("build") => stack.push((pkg, true)),
+                        _ => {}
+                    }
                 }
             }
         }
+        // Every program's own member is not a dependency of the others.
+        seen.retain(|(id, _)| id.as_str() != root);
+        shared = Some(match shared {
+            None => seen,
+            Some(previous) => previous.intersection(&seen).cloned().collect(),
+        });
     }
+    let Some(mut seen) = shared else {
+        return String::new();
+    };
     // `cargo tree` names a package by name and version only.
     fn identity(p: &serde_json::Value) -> Option<(&str, &str)> {
         Some((p["name"].as_str()?, p["version"].as_str()?))
@@ -147,37 +124,29 @@ pub(super) fn hack_dependencies(
             *sources.entry(id).or_default() += 1;
         }
     }
-    for &(id, _) in &seen {
-        if id == root {
-            continue;
-        }
-        let Some((name, version)) = packages.get(id).and_then(|p| identity(p)) else {
+    for (id, _) in &seen {
+        let Some((name, version)) = packages.get(id.as_str()).and_then(|p| identity(p)) else {
             return String::new();
         };
-        if sources.get(&(name, version)) != Some(&1)
-            || !own.contains(&(name.to_owned(), version.to_owned()))
-        {
+        if sources.get(&(name, version)) != Some(&1) {
             return String::new();
         }
     }
     let mut normal = BTreeMap::new();
     let mut builds = BTreeMap::new();
     let mut keys: HashMap<String, usize> = HashMap::new();
-    let mut key_of: HashMap<&str, String> = HashMap::new();
-    let mut seen: Vec<(&str, bool)> = seen.into_iter().collect();
+    let mut key_of: HashMap<String, String> = HashMap::new();
+    let mut seen: Vec<(String, bool)> = seen.drain().collect();
     seen.sort();
-    for &(id, build) in &seen {
-        if id == root {
-            continue;
-        }
-        let Some(package) = packages.get(id) else {
+    for (id, build) in &seen {
+        let Some(package) = packages.get(id.as_str()) else {
             continue;
         };
-        let Some(spec) = hack_spec(package, nodes.get(id).copied()) else {
+        let Some(spec) = hack_spec(package, nodes.get(id.as_str()).copied()) else {
             continue;
         };
         let key = key_of
-            .entry(id)
+            .entry(id.clone())
             .or_insert_with(|| {
                 let base = format!(
                     "{}-{}",
@@ -190,7 +159,7 @@ pub(super) fn hack_dependencies(
                 if *n == 1 { base } else { format!("{base}-{n}") }
             })
             .clone();
-        if build {
+        if *build {
             builds.insert(key, spec);
         } else {
             normal.insert(key, spec);
@@ -386,22 +355,23 @@ impl RustApp {
         line == hack_key_line(key, &manifest)
     }
 
-    /// Makes the describing program, the headless runner and this
-    /// machine's development host build one copy of what they share.
+    /// Makes the headless runner and this machine's development host
+    /// build one copy of what they share.
     ///
     /// The CLI builds each with its own `cargo build -p`, and Cargo
     /// unifies features only within one invocation: each program resolved
     /// `nsh-core`, `nsh-base`, their dependencies and the app's crates with
     /// its own features, and built them once per program (#1684). `<ws>/hack`,
-    /// which the three depend on, names every package of the describing
-    /// program's dependency tree with the features Cargo unifies over the
-    /// workspace (`cargo metadata`), as cargo-hakari does, for this
-    /// machine's target only. Cargo's `resolver.feature-unification =
-    /// "workspace"` will replace it once it is stable.
+    /// which both depend on, names every package both programs build, with
+    /// the features Cargo unifies over the workspace (`cargo metadata`), as
+    /// cargo-hakari does, for this machine's target only. The describing
+    /// program does not depend on the hack: `nsh check` and `nsh build` keep
+    /// their own feature set, which never pulls the hosts' crates (a JS
+    /// engine, the platform backend) into it. Cargo's
+    /// `resolver.feature-unification = "workspace"` will replace it once it
+    /// is stable.
     ///
-    /// Best effort: when Cargo cannot say, or when the workspace's features
-    /// would make the describing program build a package it does not build
-    /// on its own ([`hack_dependencies`]), the hack stays empty and each
+    /// Best effort: when Cargo cannot say, the hack stays empty and each
     /// program builds as before. It stays empty too when only the
     /// describing program is built for this machine (`nsh build`, `nsh
     /// check`, a package or a host for another target): it has nothing to
@@ -428,10 +398,6 @@ impl RustApp {
         if self.write_hack(ws, "", "").is_err() {
             return;
         }
-        // What the describing program builds alone, with the hack empty.
-        let Some(own) = describe_packages(ws, &self.bin("describe"), &triple) else {
-            return;
-        };
         let metadata = Command::new(cargo())
             .args(["metadata", "--format-version", "1", "--filter-platform"])
             .arg(&triple)
@@ -446,13 +412,13 @@ impl RustApp {
         let Ok(metadata) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
             return;
         };
-        let dependencies = hack_dependencies(
-            &metadata,
-            &self.bin("describe"),
-            &self.bin("hack"),
-            &triple,
-            &own,
-        );
+        // The programs sharing the hack on this machine: the headless
+        // runner and the native development host (`nsh test`, `nsh run`,
+        // `nsh dev`). The describing program does not depend on the hack.
+        let host = native_host_dir(&triple);
+        let programs = [self.bin("test"), self.bin(host)];
+        let programs: Vec<&str> = programs.iter().map(String::as_str).collect();
+        let dependencies = hack_dependencies(&metadata, &programs, &self.bin("hack"), &triple);
         // Keyed after the hack is in Cargo.lock's terms: the key leaves out
         // the hack's own entry.
         let _ = self.write_hack(ws, &key, &dependencies);
@@ -464,9 +430,9 @@ impl RustApp {
         let mut hash = Sha256::new();
         hash.update(triple);
         hash.update(env!("CARGO_PKG_VERSION"));
-        // How the hack is made: one made before it was checked against the
-        // describing program's own packages is made again.
-        hash.update("own packages");
+        // How the hack is made: a hack written before the shared programs'
+        // package intersection is made again.
+        hash.update("shared programs");
         // What the hack leaves out: a hack written before a change to it
         // is written again.
         hash.update(format!("{HOST_ONLY_FEATURES:?}"));
