@@ -2143,3 +2143,67 @@ fn headers_pairs_must_be_objects() {
         )
     );
 }
+
+#[test]
+fn multipart_form_data_validates_rfc_2046_delimiter_boundaries() {
+    let host = Host::new().unwrap();
+    let out = run_async(
+        &host,
+        r#"
+        const ct = { "content-type": "multipart/form-data; boundary=abc" };
+
+        // (a) Field values containing --{boundary}-extra and --{boundary}--extra lines.
+        const bodyWithFakeDelims = [
+            "--abc",
+            'Content-Disposition: form-data; name="msg"',
+            "",
+            "a",
+            "--abc-extra",
+            "--abc--extra",
+            "b",
+            "--abc--",
+            "",
+        ].join("\r\n");
+        const respForm = await new Response(bodyWithFakeDelims, { headers: ct }).formData();
+        const reqForm = await new Request("https://e.com/", {
+            method: "POST",
+            headers: ct,
+            body: bodyWithFakeDelims,
+        }).formData();
+
+        // (b) Preamble with --{boundary}-extra + (c) trailing SP/HTAB transport padding.
+        const bodyWithPreambleAndOws = [
+            "--abc-extra",
+            "note--abc",
+            "--abc \t",
+            'Content-Disposition: form-data; name="k"',
+            "",
+            "ok",
+            "--abc-- \t",
+        ].join("\r\n");
+        const paddedForm = await new Response(bodyWithPreambleAndOws, { headers: ct }).formData();
+
+        // (d) Malformed / missing closing delimiters reject with TypeError.
+        const fails = async (body) => {
+            try {
+                await new Response(body, { headers: ct }).formData();
+                return false;
+            } catch (e) {
+                return e instanceof TypeError;
+            }
+        };
+
+        return [
+            respForm.get("msg"),
+            reqForm.get("msg"),
+            paddedForm.get("k"),
+            await fails('--abc\r\nContent-Disposition: form-data; name="k"\r\n\r\nv'),
+            await fails('--abc\r\nContent-Disposition: form-data; name="k"\r\n\r\nv\r\n--abc--extra\r\n'),
+        ];
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"["a\r\n--abc-extra\r\n--abc--extra\r\nb","a\r\n--abc-extra\r\n--abc--extra\r\nb","ok",true,true]"#
+    );
+}
