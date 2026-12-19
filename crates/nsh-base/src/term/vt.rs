@@ -459,14 +459,14 @@ impl State {
         }
     }
 
-    fn set_mode(&mut self, params: &Params, private: bool, on: bool) {
+    fn set_mode(&mut self, params: &Params, on: bool) {
         for p in params.iter() {
-            match (private, p[0]) {
-                (true, 1) => self.modes.application_cursor = on,
-                (true, 7) => self.auto_wrap = on,
-                (true, 25) => self.cursor_visible = on,
-                (true, 2004) => self.modes.bracketed_paste = on,
-                (true, 47 | 1047 | 1049) => self.alternate(on, p[0] == 1049),
+            match p[0] {
+                1 => self.modes.application_cursor = on,
+                7 => self.auto_wrap = on,
+                25 => self.cursor_visible = on,
+                2004 => self.modes.bracketed_paste = on,
+                47 | 1047 | 1049 => self.alternate(on, p[0] == 1049),
                 _ => {}
             }
         }
@@ -624,19 +624,18 @@ impl Perform for State {
         if ignore {
             return;
         }
-        let private = intermediates.first() == Some(&b'?');
         let n = arg(params, 0, 1);
-        match action {
-            'A' => self.goto(self.x, self.y.saturating_sub(n)),
-            'B' | 'e' => self.goto(self.x, self.y + n),
-            'C' | 'a' => self.goto(self.x + n, self.y),
-            'D' => self.goto(self.x.saturating_sub(n), self.y),
-            'E' => self.goto(0, self.y + n),
-            'F' => self.goto(0, self.y.saturating_sub(n)),
-            'G' | '`' => self.goto(n - 1, self.y),
-            'd' => self.goto(self.x, n - 1),
-            'H' | 'f' => self.goto(arg(params, 1, 1) - 1, n - 1),
-            'J' => {
+        match (intermediates, action) {
+            ([], 'A') => self.goto(self.x, self.y.saturating_sub(n)),
+            ([], 'B' | 'e') => self.goto(self.x, self.y + n),
+            ([], 'C' | 'a') => self.goto(self.x + n, self.y),
+            ([], 'D') => self.goto(self.x.saturating_sub(n), self.y),
+            ([], 'E') => self.goto(0, self.y + n),
+            ([], 'F') => self.goto(0, self.y.saturating_sub(n)),
+            ([], 'G' | '`') => self.goto(n - 1, self.y),
+            ([], 'd') => self.goto(self.x, n - 1),
+            ([], 'H' | 'f') => self.goto(arg(params, 1, 1) - 1, n - 1),
+            ([], 'J') => {
                 let (x, y) = (self.x, self.y);
                 match arg(params, 0, 0) {
                     0 => {
@@ -660,7 +659,7 @@ impl Perform for State {
                     _ => {}
                 }
             }
-            'K' => {
+            ([], 'K') => {
                 let (x, y) = (self.x, self.y);
                 match arg(params, 0, 0) {
                     0 => self.erase(y, x, self.cols),
@@ -669,11 +668,11 @@ impl Perform for State {
                     _ => {}
                 }
             }
-            'X' => {
+            ([], 'X') => {
                 let (x, y) = (self.x, self.y);
                 self.erase(y, x, x + n);
             }
-            '@' => {
+            ([], '@') => {
                 // Cells from the cursor move right; those past the last
                 // column (from `cols - n`) are gone.
                 let (x, y, cols) = (self.x, self.y, self.cols);
@@ -686,7 +685,7 @@ impl Perform for State {
                 row[x..x + n].fill(cell);
                 self.check_row(y);
             }
-            'P' => {
+            ([], 'P') => {
                 // Cells `x..x + n` are gone; those after them move left.
                 let (x, y, cols) = (self.x, self.y, self.cols);
                 let n = n.min(cols - x);
@@ -699,7 +698,7 @@ impl Perform for State {
                 row[cols - n..].fill(cell);
                 self.check_row(y);
             }
-            'L' | 'M' if (self.top..=self.bottom).contains(&self.y) => {
+            ([], 'L' | 'M') if (self.top..=self.bottom).contains(&self.y) => {
                 let top = self.top;
                 self.top = self.y;
                 if action == 'L' {
@@ -711,9 +710,9 @@ impl Perform for State {
                 self.x = 0;
                 self.wrap_pending = false;
             }
-            'S' => self.scroll_up_no_scrollback(n),
-            'T' => self.scroll_down(n),
-            'r' if !private => {
+            ([], 'S') => self.scroll_up_no_scrollback(n),
+            ([], 'T') => self.scroll_down(n),
+            ([], 'r') => {
                 let top = arg(params, 0, 1) - 1;
                 let bottom = arg(params, 1, self.rows).min(self.rows) - 1;
                 if top < bottom {
@@ -722,30 +721,32 @@ impl Perform for State {
                     self.goto(0, 0);
                 }
             }
-            'm' if intermediates.is_empty() => self.sgr(params),
-            'h' => self.set_mode(params, private, true),
-            'l' => self.set_mode(params, private, false),
-            'n' if !private && arg(params, 0, 0) == 6 => {
+            ([], 'm') => self.sgr(params),
+            ([b'?'], 'h' | 'l') => self.set_mode(params, action == 'h'),
+            ([], 'n') if arg(params, 0, 0) == 6 => {
                 let reply = format!("\x1b[{};{}R", self.y + 1, self.x.min(self.cols - 1) + 1);
                 self.events
                     .push(TerminalEmulatorEvent::Reply(reply.into_bytes()));
             }
-            'n' if !private && arg(params, 0, 0) == 5 => {
+            ([], 'n') if arg(params, 0, 0) == 5 => {
                 self.events
                     .push(TerminalEmulatorEvent::Reply(b"\x1b[0n".to_vec()));
             }
-            'c' if intermediates.is_empty() && arg(params, 0, 0) == 0 => {
+            ([], 'c') if arg(params, 0, 0) == 0 => {
                 // A VT220 with no options.
                 self.events
                     .push(TerminalEmulatorEvent::Reply(b"\x1b[?62;22c".to_vec()));
             }
-            's' if !private => self.save(),
-            'u' if !private => self.restore(),
+            ([], 's') => self.save(),
+            ([], 'u') => self.restore(),
             _ => {}
         }
     }
 
-    fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
+    fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
+        if ignore {
+            return;
+        }
         match (intermediates, byte) {
             ([], b'7') => self.save(),
             ([], b'8') => self.restore(),
@@ -1121,6 +1122,54 @@ mod tests {
                 TerminalEmulatorEvent::Bell,
             ]
         );
+    }
+
+    #[test]
+    fn unsupported_csi_intermediates_leave_the_terminal_unchanged() {
+        let mut t = term(8, 5);
+        t.feed(b"first\r\nsecond\r\nthird\r\nfourth\r\nlast\x1b[s");
+        let saved = t.cursor();
+        t.feed(b"\x1b[2;4r\x1b[3;2H\x1b[1;31m");
+        let cursor = t.cursor();
+        let style = t.state.style;
+        let cells = t.state.screen.clone();
+
+        for (prefix, intermediate) in [
+            (">", ""),
+            ("<", ""),
+            ("=", ""),
+            ("?", ""),
+            ("", "$"),
+            ("", " "),
+            ("", "!"),
+            ("?", " "),
+        ] {
+            let mut check = |params: &str, action: char| {
+                let csi = format!("\x1b[{prefix}{params}{intermediate}{action}");
+                t.feed(csi.as_bytes());
+                assert_eq!(t.cursor(), cursor, "{csi:?}");
+                assert_eq!(t.state.style, style, "{csi:?}");
+                assert_eq!((t.state.top, t.state.bottom), (1, 3), "{csi:?}");
+                assert_eq!(t.state.screen, cells, "{csi:?}");
+                assert_eq!(t.modes(), TerminalModes::default(), "{csi:?}");
+                assert!(t.state.auto_wrap, "{csi:?}");
+                assert!(t.take_events().is_empty(), "{csi:?}");
+            };
+            for action in "@ABCDEFGHJKLMPSTX`acdefmrsu".chars() {
+                check("", action);
+            }
+            check("5", 'n');
+            check("6", 'n');
+            if (prefix, intermediate) != ("?", "") {
+                check("1;2004", 'h');
+                check("7;25", 'l');
+            }
+        }
+
+        t.state.esc_dispatch(&[], true, b'7');
+        t.feed(b"\x1b[u");
+        assert_eq!(t.cursor(), saved);
+        assert_eq!(t.state.style, TerminalStyle::default());
     }
 
     #[test]
