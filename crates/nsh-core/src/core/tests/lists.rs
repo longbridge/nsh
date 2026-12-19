@@ -2678,6 +2678,58 @@ fn placeholders_ask_for_their_rows_as_they_come_near() {
 }
 
 #[test]
+fn placeholders_among_absolutely_placed_rows_ask_for_their_rows_at_once() {
+    let mut c = core();
+    // A 100-high scroll view (2) over a 5000-high column (3) holding ten
+    // rows placed absolutely where the view is scrolled to (3000 on), then
+    // the placeholders of the rows after them.
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::Scroll,
+        },
+        style_op(2, &[("height", StyleValue::Number(100.0))]),
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        },
+    ];
+    ops.extend(child_view(3, 2, 5000.0, &[]));
+    for i in 0..10u32 {
+        let top = StyleValue::Number(3000.0 + 50.0 * i as f32);
+        ops.extend(child_view(
+            10 + 2 * i,
+            3,
+            50.0,
+            &[("position", StyleValue::Str("absolute")), ("top", top)],
+        ));
+    }
+    for i in 0..20u32 {
+        let id = 100 + 2 * i;
+        ops.extend([
+            Op::Create { id, tag: Tag::View },
+            Op::Placeholder { id },
+            Op::Insert {
+                parent: 3,
+                child: id,
+                before: None,
+            },
+        ]);
+    }
+    apply(&mut c, ops);
+    c.set_scroll_offset(2, point(Points::ZERO, Points(3000.0)), 0);
+    let batch = c.commit().unwrap();
+    // Stacked at the column's top, the placeholders would be far from the
+    // viewport: every one asks for its row, and none gets a view.
+    assert!(created_in(&batch).iter().all(|&id| id < 100));
+    assert_eq!(
+        asked_rows(&mut c),
+        (100..140).step_by(2).collect::<Vec<NodeId>>()
+    );
+}
+
+#[test]
 fn a_row_replacing_its_placeholder_keeps_the_scroll_view_where_it_is() {
     let mut c = core();
     apply(&mut c, rows_and_placeholders(100));

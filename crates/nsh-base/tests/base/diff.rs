@@ -2551,3 +2551,92 @@ fn bench_diff_scroll() {
         );
     }
 }
+
+/// A patch adding a file of 260 lines: one hunk, a row each.
+fn new_file_patch() -> String {
+    let mut patch =
+        String::from("diff --git a/a.ts b/a.ts\nnew file mode 100644\n--- /dev/null\n+++ b/a.ts\n");
+    patch.push_str("@@ -0,0 +1,260 @@\n");
+    for i in 1..=260 {
+        patch.push_str(&format!("+export const value{i} = {i};\n"));
+    }
+    patch
+}
+
+#[component]
+fn NewFile() -> impl IntoElement {
+    diff_view()
+        .patch(new_file_patch())
+        .layout(DiffLayout::Split)
+        .soft_wrap(true)
+        .size_full()
+}
+
+/// The rows a long diff makes as it scrolls are lazy rows of the core,
+/// placed absolutely where their lines go: scrolled far down with the
+/// app's scroll views culling their content (as apps run, unlike tests),
+/// the gutter numbers every line it shows, with no run of lines left
+/// without its number.
+#[test]
+fn a_culled_diff_numbers_every_line_it_scrolls_to() {
+    use std::collections::HashMap;
+
+    use nsh_core::NodeId;
+
+    let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, Size::new(px(800.), px(400.)));
+    core.set_content_culling(true);
+    core.mount_root(&nsh_core::element::Root::of::<NewFile>());
+    let mut texts: HashMap<NodeId, String> = HashMap::new();
+    let mut contents: HashMap<NodeId, f32> = HashMap::new();
+    let mut settle = |core: &mut nsh_core::Core<nsh_core::ApproxTextEngine>| {
+        while let Some(batch) = core.commit() {
+            for item in &batch.items {
+                match item {
+                    MountItem::Text { id, text, .. } => {
+                        texts.insert(*id, text.text.clone());
+                    }
+                    MountItem::Delete { id } => {
+                        texts.remove(id);
+                    }
+                    MountItem::ScrollContent { id, size } => {
+                        contents.insert(*id, size.height.0);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let numbers = |texts: &HashMap<NodeId, String>| {
+            let mut numbers: Vec<u32> = texts.values().filter_map(|t| t.parse().ok()).collect();
+            numbers.sort_unstable();
+            numbers.dedup();
+            numbers
+        };
+        (numbers(&texts), contents.clone())
+    };
+    let (_, contents) = settle(&mut core);
+    // The vertical scroll view: the one whose content is the tallest.
+    let (&vscroll, &height) = contents
+        .iter()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .expect("a scroll view");
+    assert!(height > 3_000.0, "{height} points of rows");
+    let mut numbers = Vec::new();
+    for step in 1..=12 {
+        let y = (step as f32 * 300.0).min(height - 400.0);
+        // As a platform does: the offset, then the scroll view's event.
+        core.set_scroll_offset(vscroll, point(px(0.), px(y)), u32::MAX);
+        core.component_event(
+            vscroll,
+            nsh_core::EventKind::Scroll,
+            &nsh_core::EventPayload::Scroll(point(px(0.), px(y))),
+        );
+        numbers = settle(&mut core).0;
+    }
+    let (first, last) = (numbers[0], *numbers.last().unwrap());
+    assert!(last >= 150, "the gutter shows lines {first} to {last}");
+    assert_eq!(
+        numbers,
+        (first..=last).collect::<Vec<_>>(),
+        "every line between {first} and {last} has its number"
+    );
+}
