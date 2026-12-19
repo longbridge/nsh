@@ -213,6 +213,8 @@ stack change); the platform moves the heroes along its own transition and tells 
 `Dismiss` (`EngineControl::heroes_returned`), and the core then moves nothing back when the app takes the page out.
 On Android, `StackBox` flies them in a layer above both pages, on the same progress as the pages (the finger, then
 the stack's own animation), and dismisses the page once they land.
+On iOS, the navigation delegate's `willShow` flies them above both pages alongside UIKit's transition (the finger,
+then UIKit's own curve), and the page's `Dismiss` follows once it completes.
 The pages hear `onTransitionStart` / `onTransitionEnd` / `onGestureCancel` (payload `navigation::transition_payload`)
 from the backend that runs the motion: `Nav::start` / `end` on the desktops, `moveScreens` on the web, `StackBox` on
 Android, the navigation delegate's `willShow`, `didShow` and its coordinator on iOS; a change at once sends start and
