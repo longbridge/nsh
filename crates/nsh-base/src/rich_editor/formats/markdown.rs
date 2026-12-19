@@ -5,8 +5,9 @@
 //! A reference link or image uses the first matching definition in the
 //! document and is written with an inline destination and title.
 //! Both escape literal character references so they survive a second read.
-//! The writer encodes CR and LF as character references and encloses
-//! destinations with spaces or other ASCII controls in angle brackets.
+//! The writer encodes CR and LF in destinations and titles as character
+//! references and encloses destinations with spaces or other ASCII
+//! controls in angle brackets.
 //!
 //! Tables (the schema's types with table roles, `tables::table_role`)
 //! read from GFM pipe tables, the first row as header cells, and from
@@ -1212,17 +1213,18 @@ fn starts_character_reference(rest: &str) -> bool {
 
 /// A link or image destination and its optional quoted title.
 fn destination(url: &str, title: &str) -> String {
-    fn push_escaped(out: &mut String, value: &str, special: &[char]) {
+    fn push_escaped(out: &mut String, value: &str, delimiters: &[char]) {
         for (i, c) in value.char_indices() {
+            // Line endings are forbidden in destinations and can start a
+            // new block even inside a quoted title.
+            if matches!(c, '\r' | '\n') {
+                out.push_str(if c == '\r' { "&#13;" } else { "&#10;" });
+                continue;
+            }
             if c == '\\'
-                || special.contains(&c)
+                || delimiters.contains(&c)
                 || (c == '&' && starts_character_reference(&value[i + 1..]))
             {
-                // A destination cannot contain a line ending even inside angle brackets.
-                if matches!(c, '\r' | '\n') {
-                    out.push_str(if c == '\r' { "&#13;" } else { "&#10;" });
-                    continue;
-                }
                 out.push('\\');
             }
             out.push(c);
@@ -1239,7 +1241,7 @@ fn destination(url: &str, title: &str) -> String {
     if wrap {
         out.push('<');
     }
-    push_escaped(&mut out, url, &['<', '>', '\r', '\n']);
+    push_escaped(&mut out, url, &['<', '>']);
     if wrap {
         out.push('>');
     }
@@ -1778,6 +1780,25 @@ mod tests {
             let (_, out) = round_trip(md);
             assert_eq!(out.trim_end(), md);
         }
+    }
+
+    #[test]
+    fn titles_preserve_line_endings() {
+        for md in [
+            r#"[doc](/a "first&#10;&#10;last")"#,
+            r#"![map](/map.png "a&#13;&#10;&#13;&#10;b")"#,
+            r#"[doc](/a "a&#13;  &#13;b")"#,
+            r#"![map](/map.png "a&#10;# heading")"#,
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out.trim_end(), md);
+        }
+    }
+
+    #[test]
+    fn reference_image_title_preserves_blank_lines_and_literal_references() {
+        let (_, out) = round_trip("![map][id]\n\n[id]: /map.png \"a&#10;&#10;&amp;#10;\"");
+        assert_eq!(out.trim_end(), r#"![map](/map.png "a&#10;&#10;\&#10;")"#);
     }
 
     #[test]
