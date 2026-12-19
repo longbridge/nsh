@@ -1605,6 +1605,7 @@ impl Drop for Surface {
         crate::global_shortcut::clear(self);
         crate::tray::clear(self);
         crate::media_session::clear(self);
+        crate::notifications::clear(self);
         let key = self.key;
         let _ = SURFACES.try_with(|s| s.borrow_mut().remove(&key));
     }

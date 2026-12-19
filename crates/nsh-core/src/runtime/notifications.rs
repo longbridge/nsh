@@ -11,8 +11,13 @@ use std::{
 
 use crate::{
     element::{Callback, JsError, JsObject, Local, PropEnum, Stop, System, module},
-    notifications::{Notification, NotificationPermission},
+    notifications::{
+        Notification, NotificationPermission, PendingNotification as CorePendingNotification,
+    },
 };
+
+/// Largest exact integer timestamp representable in JS (`Number.MAX_SAFE_INTEGER`).
+const MAX_AT_MS: f64 = 9_007_199_254_740_991.0;
 
 /// Whether the app may use notifications: why not when it may not.
 fn granted(sys: &System) -> Result<(), JsError> {
@@ -54,11 +59,12 @@ impl Notifications {
         Ok(crate::prelude::request_notification_permission().await)
     }
 
-    /// Shows a notification, resolving with whether the system took it
-    /// (`false` without the permission). They also show while the app is in
-    /// front. Showing another with the same `id` replaces it. Rejects with
-    /// `ERR_ACCESS_DENIED` when the `notifications` capability is not
-    /// granted, and with a `RangeError` for an empty `id` or `title`.
+    /// Shows a notification (or schedules it when `at` is set), resolving with
+    /// whether the system took it (`false` without the permission). They also
+    /// show while the app is in front. Showing another with the same `id`
+    /// replaces it. Rejects with `ERR_ACCESS_DENIED` when the `notifications`
+    /// capability is not granted, and with a `RangeError` for an empty `id` or
+    /// `title`, an invalid `sound`, or a negative or non-finite `at`.
     pub(crate) async fn show(
         options: ShowNotificationOptions,
         sys: System,
@@ -66,6 +72,20 @@ impl Notifications {
         granted(&sys)?;
         let notification = options.notification()?;
         Ok(crate::prelude::show_notification(notification).await)
+    }
+
+    /// The scheduled notifications of the app's waiting to show, ordered by
+    /// `at` then `id`. On Apple platforms, Android and Windows these survive
+    /// the app closing; on Linux and the web only those scheduled by the
+    /// running app are kept. Rejects with `ERR_ACCESS_DENIED` when the
+    /// `notifications` capability is not granted.
+    pub(crate) async fn pending(sys: System) -> Result<Vec<PendingNotification>, JsError> {
+        granted(&sys)?;
+        Ok(crate::prelude::pending_notifications()
+            .await
+            .into_iter()
+            .map(PendingNotification::from)
+            .collect())
     }
 
     /// Removes the notification called `id`, if it still shows. Rejects
@@ -161,6 +181,9 @@ pub(crate) struct ShowNotificationOptions {
     /// `.ogg`, `.mp3` and `.wav`; Windows (unpackaged), the web and a
     /// platform that cannot read it play the default.
     sound: Option<String>,
+    /// When to show it, in milliseconds since the Unix epoch (as `Date.now()`
+    /// returns). Omit to show it now; a time in the past also shows it now.
+    at: Option<f64>,
 }
 
 impl ShowNotificationOptions {
@@ -182,7 +205,39 @@ impl ShowNotificationOptions {
             }
             notification = notification.sound(sound);
         }
+        if let Some(at) = self.at {
+            if !at.is_finite() || at < 0.0 || at > MAX_AT_MS {
+                return Err(JsError::Range(format!(
+                    "Notifications.show: `at` must be a non-negative timestamp in milliseconds, not {at}"
+                )));
+            }
+            notification = notification.at(at.trunc() as u64);
+        }
         Ok(notification)
+    }
+}
+
+/// A scheduled notification waiting to show (`Notifications.pending`).
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub(crate) struct PendingNotification {
+    /// Its `id`.
+    id: String,
+    /// Its title.
+    title: String,
+    /// Its text, `""` for none.
+    body: String,
+    /// When it is scheduled to show, in milliseconds since the Unix epoch.
+    at: f64,
+}
+
+impl From<CorePendingNotification> for PendingNotification {
+    fn from(value: CorePendingNotification) -> Self {
+        Self {
+            id: value.id,
+            title: value.title,
+            body: value.body,
+            at: value.at as f64,
+        }
     }
 }
 

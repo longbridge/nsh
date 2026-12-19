@@ -26,6 +26,13 @@ use crate::text::{WebLayout, css_font, font_variant_numeric};
 
 mod input;
 
+/// Largest integer JavaScript `number` represents exactly (`Number.MAX_SAFE_INTEGER`).
+const MAX_JS_SAFE_INTEGER: u64 = (1_u64 << 53) - 1;
+
+fn clamp_js_safe_u64(n: u64) -> u64 {
+    n.min(MAX_JS_SAFE_INTEGER)
+}
+
 /// JSON output.
 pub(crate) struct Out {
     pub(crate) s: String,
@@ -69,6 +76,15 @@ impl Out {
         } else {
             self.s.push_str("null");
         }
+        self
+    }
+
+    /// Emits a non-negative integer timestamp directly as JSON digits, clamped
+    /// to JS's exact safe integer range (`Number.MAX_SAFE_INTEGER`).
+    fn safe_u64(&mut self, n: u64) -> &mut Self {
+        self.s.push(',');
+        let safe = clamp_js_safe_u64(n);
+        let _ = write!(self.s, "{safe}");
         self
     }
 
@@ -2121,15 +2137,26 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
                 N::Show {
                     id: request,
                     notification,
-                } => out
+                } => {
+                    out.item("cmd")
+                        .num(id)
+                        .str("showNotification")
+                        .num(*request)
+                        .str(&notification.id)
+                        .str(&notification.title)
+                        .str(&notification.body)
+                        .bool(notification.silent);
+                    match notification.at {
+                        Some(at) => out.safe_u64(at),
+                        None => out.raw("null"),
+                    };
+                    out.end();
+                }
+                N::Pending { id: request } => out
                     .item("cmd")
                     .num(id)
-                    .str("showNotification")
+                    .str("pendingNotifications")
                     .num(*request)
-                    .str(&notification.id)
-                    .str(&notification.title)
-                    .str(&notification.body)
-                    .bool(notification.silent)
                     .end(),
                 N::Close(name) => out
                     .item("cmd")
@@ -3147,5 +3174,55 @@ mod tests {
         encode(&mut out, &colored(3, (1, 2, 3)));
         page.apply(out);
         assert_eq!(page.defined, 2 * first, "the class is defined again");
+    }
+
+    #[test]
+    fn scheduled_notification_timestamp_emits_exact_safe_digits() {
+        use nsh_core::notifications::{Notification, NotificationCommand};
+        let mut out = Out::new();
+        encode(
+            &mut out,
+            &MountItem::Command {
+                id: 1,
+                command: Command::Notification(NotificationCommand::Show {
+                    id: 7,
+                    notification: Notification::new("r1", "Standup", "Soon").at(1_750_000_123_456),
+                }),
+            },
+        );
+        encode(
+            &mut out,
+            &MountItem::Command {
+                id: 1,
+                command: Command::Notification(NotificationCommand::Show {
+                    id: 8,
+                    notification: Notification::new("r2", "Far", "").at(u64::MAX),
+                }),
+            },
+        );
+        encode(
+            &mut out,
+            &MountItem::Command {
+                id: 1,
+                command: Command::Notification(NotificationCommand::Pending { id: 9 }),
+            },
+        );
+        let json = out.finish();
+        assert!(
+            json.contains(
+                r#"["cmd",1,"showNotification",7,"r1","Standup","Soon",false,1750000123456]"#
+            ),
+            "{json}"
+        );
+        assert!(
+            json.contains(&format!(
+                r#"["cmd",1,"showNotification",8,"r2","Far","",false,{MAX_JS_SAFE_INTEGER}]"#
+            )),
+            "{json}"
+        );
+        assert!(
+            json.contains(r#"["cmd",1,"pendingNotifications",9]"#),
+            "{json}"
+        );
     }
 }

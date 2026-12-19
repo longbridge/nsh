@@ -2308,6 +2308,7 @@ fn intern_event_key(key: &str) -> Option<&'static str> {
         "permission" => "permission",
         "shown" => "shown",
         "pressed" => "pressed",
+        "pending" => "pending",
         "reason" => "reason",
         "composing" => "composing",
         "caretX" => "caretX",

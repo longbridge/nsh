@@ -78,6 +78,9 @@ pub struct Notification {
     /// over it, and a platform that cannot play it plays the default. See
     /// [`Self::sound`].
     pub sound: Option<String>,
+    /// When to show it, in milliseconds since the Unix epoch; `None` shows
+    /// it now. A time in the past also shows it now.
+    pub at: Option<u64>,
 }
 
 impl Notification {
@@ -89,12 +92,20 @@ impl Notification {
             body: body.into(),
             silent: false,
             sound: None,
+            at: None,
         }
     }
 
     /// Shows it without a sound or vibration ([`Self::silent`]).
     pub fn silent(mut self, silent: bool) -> Self {
         self.silent = silent;
+        self
+    }
+
+    /// Schedules it to show at `at_ms` milliseconds since the Unix epoch
+    /// ([`Self::at`]).
+    pub fn at(mut self, at_ms: u64) -> Self {
+        self.at = Some(at_ms);
         self
     }
 
@@ -150,6 +161,52 @@ impl Notification {
     }
 }
 
+/// A scheduled notification waiting to show (`Notifications.pending`,
+/// [`crate::element::pending_notifications`]).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
+pub struct PendingNotification {
+    /// The app's name for it.
+    pub id: String,
+    /// Its title.
+    pub title: String,
+    /// Its text, `""` for none.
+    pub body: String,
+    /// When it is scheduled to show, in milliseconds since the Unix epoch.
+    pub at: u64,
+}
+
+impl PendingNotification {
+    /// A pending scheduled notification called `id`, titled `title`, with
+    /// `body`, scheduled for `at` milliseconds since the Unix epoch.
+    pub fn new(
+        id: impl Into<String>,
+        title: impl Into<String>,
+        body: impl Into<String>,
+        at: u64,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            body: body.into(),
+            at,
+        }
+    }
+
+    /// Encodes `items` as the JSON payload of [`NotificationEvent::PENDING`].
+    pub fn encode_list(items: &[Self]) -> String {
+        serde_json::to_string(items).unwrap_or_else(|_| "[]".to_owned())
+    }
+
+    /// Decodes the JSON payload of [`NotificationEvent::PENDING`], returning
+    /// them ordered by `at` then `id`.
+    pub fn decode_list(json: &str) -> Vec<Self> {
+        let mut items: Vec<Self> = serde_json::from_str(json).unwrap_or_default();
+        items.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.id.cmp(&b.id)));
+        items
+    }
+}
+
 /// What the core asks of the platform (on the root,
 /// [`crate::Command::Notification`]). Sent only where
 /// [`Environment::notifications`](crate::platform::Environment::notifications)
@@ -165,8 +222,8 @@ pub enum NotificationCommand {
         /// Show the system's prompt when it has not shown yet.
         ask: bool,
     },
-    /// Show `notification` and report whether the system took it as
-    /// request `id`.
+    /// Show `notification` (or schedule it when `notification.at` is set)
+    /// and report whether the system took it as request `id`.
     Show {
         /// The request.
         id: u32,
@@ -185,6 +242,12 @@ pub enum NotificationCommand {
     /// Shows `count` on the app's icon; 0 clears it. Where the platform has
     /// no badge, nothing happens.
     SetBadge(u32),
+    /// Report the app's scheduled notifications waiting to show as request
+    /// `id` ([`NotificationEvent::PENDING`]).
+    Pending {
+        /// The request.
+        id: u32,
+    },
 }
 
 /// The fields of a platform's [`EventKind::Notification`](crate::EventKind::Notification)
@@ -193,8 +256,8 @@ pub enum NotificationCommand {
 pub struct NotificationEvent;
 
 impl NotificationEvent {
-    /// The answered request (a number), with [`Self::PERMISSION`] or
-    /// [`Self::SHOWN`].
+    /// The answered request (a number), with [`Self::PERMISSION`],
+    /// [`Self::SHOWN`] or [`Self::PENDING`].
     pub const ID: &'static str = "id";
     /// The permission's name ([`NotificationPermission::as_str`]).
     pub const PERMISSION: &'static str = "permission";
@@ -202,6 +265,9 @@ impl NotificationEvent {
     pub const SHOWN: &'static str = "shown";
     /// The id of the notification the user pressed.
     pub const PRESSED: &'static str = "pressed";
+    /// The pending scheduled notifications, as JSON
+    /// ([`PendingNotification::encode_list`]).
+    pub const PENDING: &'static str = "pending";
 }
 
 #[cfg(test)]
@@ -226,6 +292,34 @@ mod tests {
         );
         assert_eq!(Notification::sound_resource_name("1-up.wav"), "_1_up");
         assert_eq!(Notification::sound_resource_name("ding"), "ding");
+    }
+
+    #[test]
+    fn a_scheduled_notification_carries_its_timestamp() {
+        let now = Notification::new("a", "T", "B");
+        assert_eq!(now.at, None);
+        let later = now.at(1_750_000_000_000);
+        assert_eq!(later.at, Some(1_750_000_000_000));
+    }
+
+    #[test]
+    fn pending_notifications_round_trip_in_delivery_order() {
+        let items = vec![
+            PendingNotification::new("b", "Second", "", 2_000),
+            PendingNotification::new("c", "Tie 2", "hi", 1_000),
+            PendingNotification::new("a", "Tie 1", "yo", 1_000),
+        ];
+        let encoded = PendingNotification::encode_list(&items);
+        let decoded = PendingNotification::decode_list(&encoded);
+        assert_eq!(
+            decoded,
+            vec![
+                PendingNotification::new("a", "Tie 1", "yo", 1_000),
+                PendingNotification::new("c", "Tie 2", "hi", 1_000),
+                PendingNotification::new("b", "Second", "", 2_000),
+            ]
+        );
+        assert!(PendingNotification::decode_list("not json").is_empty());
     }
 }
 

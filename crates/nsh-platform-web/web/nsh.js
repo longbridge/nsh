@@ -2873,6 +2873,7 @@ class Player {
       this.syncTitleSoon();
     }
     this.app = (this.app ?? 0) + 1;
+    this.clearScheduledNotifications();
     this.notifications?.clear();
     const root = this.root;
     root.textContent = "";
@@ -10514,12 +10515,10 @@ class Player {
         break;
       }
       case "notificationPermission": this.notificationPermission(args[0], args[1]); break;
-      case "showNotification": this.showNotification(args[0], args[1], args[2], args[3], args[4]); break;
-      case "closeNotification": this.notifications?.get(args[0])?.close(); break;
-      case "closeAllNotifications":
-        for (const notification of this.notifications?.values() ?? []) notification.close();
-        this.notifications?.clear();
-        break;
+      case "showNotification": this.showNotification(args[0], args[1], args[2], args[3], args[4], args[5]); break;
+      case "closeNotification": this.closeNotification(args[0]); break;
+      case "closeAllNotifications": this.closeAllNotifications(); break;
+      case "pendingNotifications": this.pendingNotifications(args[0]); break;
       case "mediaSessionMetadata": this.setMediaSessionMetadata(args[0], args[1], args[2]); break;
       case "mediaSessionPlaybackState": this.setMediaSessionPlaybackState(args[0]); break;
       case "mediaSessionActions": this.setMediaSessionActions(args[0], args[1], args[2]); break;
@@ -11145,26 +11144,90 @@ class Player {
     if (app === this.app) this.event(ROOT_ID, "onNotification", { id: request, permission });
   }
 
-  // `Notifications.show`: replaces the one of the same id (`tag`). Android's
-  // browsers have the class but throw: only a service worker shows there.
-  showNotification(request, id, title, body, silent) {
-    const app = this.app;
-    let shown = false;
-    if (window.Notification.permission === "granted") {
-      try {
-        const notification = new window.Notification(title, { body, tag: id, silent });
-        notification.onclick = () => {
-          window.focus();
-          notification.close();
-          if (app === this.app) this.event(ROOT_ID, "onNotification", { pressed: id });
-        };
-        (this.notifications ??= new Map()).set(id, notification);
-        shown = true;
-      } catch (err) {
-        console.warn(`[nsh] notifications: ${err}`);
-      }
+  // `Notifications.show`: replaces the one of the same id (`tag`). When `at`
+  // is in the future, schedules an in-page timer that delivers while the page
+  // stays open. Android's browsers have the class but throw: only a service
+  // worker shows there.
+  showNotification(request, id, title, body, silent, at = null) {
+    this.cancelScheduledNotification(id);
+    if (at != null && at > Date.now()) {
+      const granted = window.Notification.permission === "granted";
+      if (granted) this.scheduleNotification(id, title, body, silent, at);
+      this.event(ROOT_ID, "onNotification", { id: request, shown: granted });
+      return;
     }
+    const shown = this.presentNotification(id, title, body, silent);
     this.event(ROOT_ID, "onNotification", { id: request, shown });
+  }
+
+  presentNotification(id, title, body, silent) {
+    const app = this.app;
+    if (window.Notification.permission !== "granted") return false;
+    try {
+      const notification = new window.Notification(title, { body, tag: id, silent });
+      notification.onclick = () => {
+        window.focus();
+        notification.close();
+        if (app === this.app) this.event(ROOT_ID, "onNotification", { pressed: id });
+      };
+      (this.notifications ??= new Map()).set(id, notification);
+      return true;
+    } catch (err) {
+      console.warn(`[nsh] notifications: ${err}`);
+      return false;
+    }
+  }
+
+  scheduleNotification(id, title, body, silent, at) {
+    const MAX_TIMEOUT = 2_147_483_647;
+    const app = this.app;
+    const map = (this.scheduledNotifications ??= new Map());
+    const entry = { id, title, body, silent, at, timer: null };
+    const arm = () => {
+      const remaining = at - Date.now();
+      if (remaining <= 0) {
+        if (map.get(id) !== entry) return;
+        map.delete(id);
+        if (app === this.app) this.presentNotification(id, title, body, silent);
+        return;
+      }
+      entry.timer = setTimeout(arm, Math.min(remaining, MAX_TIMEOUT));
+    };
+    map.set(id, entry);
+    arm();
+  }
+
+  cancelScheduledNotification(id) {
+    const entry = this.scheduledNotifications?.get(id);
+    if (!entry) return;
+    if (entry.timer != null) clearTimeout(entry.timer);
+    this.scheduledNotifications.delete(id);
+  }
+
+  clearScheduledNotifications() {
+    for (const entry of this.scheduledNotifications?.values() ?? []) {
+      if (entry.timer != null) clearTimeout(entry.timer);
+    }
+    this.scheduledNotifications?.clear();
+  }
+
+  closeNotification(id) {
+    this.cancelScheduledNotification(id);
+    this.notifications?.get(id)?.close();
+    this.notifications?.delete(id);
+  }
+
+  closeAllNotifications() {
+    this.clearScheduledNotifications();
+    for (const notification of this.notifications?.values() ?? []) notification.close();
+    this.notifications?.clear();
+  }
+
+  pendingNotifications(request) {
+    const items = [...(this.scheduledNotifications?.values() ?? [])]
+      .sort((a, b) => (a.at - b.at) || a.id.localeCompare(b.id))
+      .map(({ id, title, body, at }) => ({ id, title, body, at }));
+    this.event(ROOT_ID, "onNotification", { id: request, pending: JSON.stringify(items) });
   }
 
   // `Notifications.setBadge`: an installed web app's icon, where browsers

@@ -6,7 +6,9 @@ use std::time::Duration;
 use nsh_core::{
     ApproxTextEngine, Command, EventKind, EventPayload, MountItem, PayloadValue, ROOT_ID, Size,
     geometry::px,
-    notifications::{Notification, NotificationCommand as N, NotificationEvent as Field},
+    notifications::{
+        Notification, NotificationCommand as N, NotificationEvent as Field, PendingNotification,
+    },
 };
 use nsh_engine::{Bundle, Capabilities, Engine, EngineConfig};
 
@@ -28,6 +30,12 @@ function App() {
     say(`shown:${await Notifications.show({ id: "a", title: "T", body: "B" })}`);
     await Notifications.show({ id: "c", title: "T", sound: "https://x/y.caf" }).catch((e) => say(e.name));
     await Notifications.show({ id: "d", title: "T", sound: "asset:/sounds/ding.caf" });
+    for (const bad of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      await Notifications.show({ id: "e", title: "T", at: bad }).catch((e) => say(`at:${e.name}`));
+    }
+    say(`scheduled:${await Notifications.show({ id: "rem:1", title: "Standup", body: "Soon", at: 1750000000000 })}`);
+    const list = await Notifications.pending();
+    say(`pending:${list.map((p) => `${p.id}:${p.title}:${p.at}`).join(",")}`);
     say(`silent:${await Notifications.show({ id: "b", title: "T", silent: true })}`);
   })();
   return <Text>{said()}</Text>;
@@ -48,6 +56,7 @@ function App() {
   (async () => {
     await Notifications.setBadge(1).catch(say);
     await Notifications.permission().catch(say);
+    await Notifications.pending().catch(say);
   })();
   return <Text>{said()}</Text>;
 }
@@ -108,6 +117,20 @@ fn play(config: EngineConfig, end: &str) -> (String, Vec<N>) {
                             (Field::ID, PayloadValue::Number(f64::from(*id))),
                             (Field::SHOWN, PayloadValue::Bool(true)),
                         ],
+                        N::Pending { id } => vec![
+                            (Field::ID, PayloadValue::Number(f64::from(*id))),
+                            (
+                                Field::PENDING,
+                                PayloadValue::Str(PendingNotification::encode_list(&[
+                                    PendingNotification::new(
+                                        "rem:1",
+                                        "Standup",
+                                        "Soon",
+                                        1_750_000_000_000,
+                                    ),
+                                ])),
+                            ),
+                        ],
                         _ => vec![],
                     };
                     let shown = matches!(command, N::Show { .. });
@@ -158,7 +181,15 @@ fn the_platform_answers_the_app() {
         "{text}"
     );
     assert!(text.contains("shown:true RangeError"), "{text}");
-    assert!(text.contains("shown:true"), "{text}");
+    assert!(
+        text.contains("at:RangeError at:RangeError at:RangeError"),
+        "{text}"
+    );
+    assert!(text.contains("scheduled:true"), "{text}");
+    assert!(
+        text.contains("pending:rem:1:Standup:1750000000000"),
+        "{text}"
+    );
     assert!(text.contains("pressed:a"), "{text}");
     assert!(commands.contains(&N::SetBadge(4)));
     assert!(commands.contains(&N::Close("old".into())));
@@ -175,6 +206,11 @@ fn the_platform_answers_the_app() {
     }));
     assert!(commands.contains(&N::Show {
         id: 3,
+        notification: Notification::new("rem:1", "Standup", "Soon").at(1_750_000_000_000),
+    }));
+    assert!(commands.contains(&N::Pending { id: 4 }));
+    assert!(commands.contains(&N::Show {
+        id: 5,
         notification: Notification::new("b", "T", "").silent(true),
     }));
 }
@@ -187,7 +223,7 @@ fn the_capability_refuses() {
     config.environment.notifications = true;
     let (_, commands) = play(
         config,
-        "ERR_ACCESS_DENIED/notifications ERR_ACCESS_DENIED/notifications ERR_ACCESS_DENIED/notifications",
+        "ERR_ACCESS_DENIED/notifications ERR_ACCESS_DENIED/notifications ERR_ACCESS_DENIED/notifications ERR_ACCESS_DENIED/notifications",
     );
     assert_eq!(commands, vec![]);
 }
