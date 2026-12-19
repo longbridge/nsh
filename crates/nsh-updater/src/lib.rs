@@ -35,6 +35,8 @@ use sha2::{Digest as _, Sha256};
 ))]
 pub mod install;
 
+pub mod apk;
+
 #[cfg(any(
     all(target_os = "linux", not(target_env = "ohos")),
     target_os = "macos",
@@ -487,7 +489,11 @@ impl Config {
         if version <= current {
             return Ok(None);
         }
-        let Some(asset) = parsed.platforms.get(platform) else {
+        let Some(asset) = parsed.platforms.get(platform).or_else(|| {
+            platform
+                .strip_prefix("android-")
+                .and_then(|_| parsed.platforms.get("android"))
+        }) else {
             return Ok(None);
         };
         let url = resolve(&self.manifest_url(), &asset.url);
@@ -722,9 +728,9 @@ pub struct Manifest {
     /// which ignore this.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub localized_notes: BTreeMap<String, NotesFile>,
-    /// By [`platform`]: `linux-x86_64`, `macos-aarch64`, `android`, `ios`.
-    /// Empty in a release that only has a package (still written: older
-    /// runtimes require it).
+    /// By [`platform`]: `linux-x86_64`, `macos-aarch64`, `android-aarch64`
+    /// (or universal/store `android`), `ios`. Empty in a release that only
+    /// has a package (still written: older runtimes require it).
     #[serde(default)]
     pub platforms: BTreeMap<String, Asset>,
     /// A signed package of the app's code, for every platform: apps that
@@ -906,9 +912,11 @@ pub struct Available {
     pub delta: Option<Delta>,
 }
 
-/// This machine's key in [`Manifest::platforms`]: `<os>-<arch>` on the
-/// desktop; `android`, `ios` or `harmonyos`, which update through a store or
-/// a page (HarmonyOS's Rust target counts as Linux: `target_env = "ohos"`).
+/// This machine's key in [`Manifest::platforms`]: `<os>-<arch>` on desktop
+/// and Android (`android-aarch64`, `android-arm`, `android-x86_64`, falling
+/// back to universal or store `android` in [`Config::check`]); `ios` or
+/// `harmonyos`, which update through a store or a page (HarmonyOS's Rust
+/// target counts as Linux: `target_env = "ohos"`).
 pub fn platform() -> String {
     let os = if cfg!(target_env = "ohos") {
         "harmonyos"
@@ -917,7 +925,7 @@ pub fn platform() -> String {
     };
     let arch = std::env::consts::ARCH;
     match os {
-        "android" | "ios" | "harmonyos" => os.to_owned(),
+        "ios" | "harmonyos" => os.to_owned(),
         _ => format!("{os}-{arch}"),
     }
 }
@@ -2544,5 +2552,67 @@ mod tests {
         let mut short = Download::new(&sha256(b"arc"), Some(7));
         short.update(b"arc").unwrap();
         assert!(short.finish().is_err());
+    }
+
+    #[test]
+    fn android_selects_abi_specific_entry_before_universal_or_store_fallback() {
+        let per_abi_and_universal = serde_json::to_vec(&serde_json::json!({
+            "id": "com.example.app",
+            "version": "2.0.0",
+            "platforms": {
+                "android-aarch64": { "url": "app-2.0.0-android-aarch64.apk", "sha256": "aa", "size": 10 },
+                "android": { "url": "app-2.0.0-android.apk", "sha256": "bb", "size": 20 },
+            },
+        }))
+        .unwrap();
+        let arm64 = config()
+            .check(&per_abi_and_universal, None, "android-aarch64")
+            .unwrap()
+            .unwrap();
+        assert!(arm64.url.ends_with("/app-2.0.0-android-aarch64.apk"));
+        assert_eq!(arm64.sha256.as_deref(), Some("aa"));
+
+        // An ABI without a dedicated entry falls back to universal `"android"`.
+        let arm32 = config()
+            .check(&per_abi_and_universal, None, "android-arm")
+            .unwrap()
+            .unwrap();
+        assert!(arm32.url.ends_with("/app-2.0.0-android.apk"));
+        assert_eq!(arm32.sha256.as_deref(), Some("bb"));
+
+        // Store-link manifests (`--link android=https://...`, no sha256) remain compatible.
+        let store_link = serde_json::to_vec(&serde_json::json!({
+            "id": "com.example.app",
+            "version": "2.0.0",
+            "platforms": {
+                "android": { "url": "https://play.google.com/store/apps/details?id=com.example.app" },
+            },
+        }))
+        .unwrap();
+        let linked = config()
+            .check(&store_link, None, "android-aarch64")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            linked.url,
+            "https://play.google.com/store/apps/details?id=com.example.app"
+        );
+        assert!(linked.sha256.is_none());
+
+        // Without a universal `"android"` entry, a mismatched ABI is never offered.
+        let arm64_only = serde_json::to_vec(&serde_json::json!({
+            "id": "com.example.app",
+            "version": "2.0.0",
+            "platforms": {
+                "android-aarch64": { "url": "app-2.0.0-android-aarch64.apk", "sha256": "aa", "size": 10 },
+            },
+        }))
+        .unwrap();
+        assert!(
+            config()
+                .check(&arm64_only, None, "android-x86_64")
+                .unwrap()
+                .is_none()
+        );
     }
 }
