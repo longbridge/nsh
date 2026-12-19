@@ -292,12 +292,31 @@ fn open(path: &Path) -> windows::core::Result<()> {
             SW_SHOWNORMAL,
         )
     };
-    // Above 32 is success; the rest are error codes.
-    if instance.0 as isize > 32 {
-        Ok(())
-    } else {
-        Err(windows::core::Error::from_thread())
-    }
+    shell_execute_result(instance.0 as isize)
+}
+
+fn shell_execute_result(code: isize) -> windows::core::Result<()> {
+    use windows::Win32::Foundation::{
+        E_FAIL, E_OUTOFMEMORY, ERROR_DLL_NOT_FOUND, ERROR_NO_ASSOCIATION, ERROR_SHARING_VIOLATION,
+    };
+
+    // ShellExecuteW returns a value above 32 on success. Some SE_ERR_*
+    // values differ from their Win32 error codes.
+    let hr = match code {
+        33.. => return Ok(()),
+        0 => E_OUTOFMEMORY,
+        2 | 3 | 5 | 8 | 11 => HRESULT::from_win32(code as u32),
+        26 => HRESULT::from_win32(ERROR_SHARING_VIOLATION.0),
+        31 => HRESULT::from_win32(ERROR_NO_ASSOCIATION.0),
+        32 => HRESULT::from_win32(ERROR_DLL_NOT_FOUND.0),
+        _ => {
+            return Err(windows::core::Error::new(
+                E_FAIL,
+                format!("ShellExecuteW failed with code {code}"),
+            ));
+        }
+    };
+    Err(windows::core::Error::from_hresult(hr))
 }
 
 /// Shows `path` selected in File Explorer.
@@ -335,4 +354,28 @@ fn trash(path: &Path) -> windows::core::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::Foundation::{
+        E_FAIL, E_OUTOFMEMORY, ERROR_ACCESS_DENIED, ERROR_DLL_NOT_FOUND, ERROR_FILE_NOT_FOUND,
+        ERROR_NO_ASSOCIATION,
+    };
+
+    use super::*;
+
+    #[test]
+    fn shell_execute_reports_its_own_result() {
+        let error = |code| shell_execute_result(code).unwrap_err().code();
+        assert_eq!(error(0), E_OUTOFMEMORY);
+        assert_eq!(error(2), HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0));
+        assert_eq!(error(5), HRESULT::from_win32(ERROR_ACCESS_DENIED.0));
+        assert_eq!(error(31), HRESULT::from_win32(ERROR_NO_ASSOCIATION.0));
+        assert_eq!(error(32), HRESULT::from_win32(ERROR_DLL_NOT_FOUND.0));
+        let unknown = shell_execute_result(17).unwrap_err();
+        assert_eq!(unknown.code(), E_FAIL);
+        assert!(unknown.message().contains("17"));
+        assert!(shell_execute_result(33).is_ok());
+    }
 }
