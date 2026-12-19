@@ -350,11 +350,18 @@ Android 自己的权限（`android.permission.<NAME>`），带点的名字按原
 
 ```json
 {
-  "android": { "permissions": ["ACCESS_WIFI_STATE", "com.example.permission.READ_ORDERS"] }
+  "android": {
+    "permissions": [
+      "ACCESS_WIFI_STATE",
+      "com.example.permission.READ_ORDERS",
+      { "name": "BLUETOOTH_SCAN", "usesPermissionFlags": "neverForLocation" },
+      { "name": "ACCESS_FINE_LOCATION", "maxSdkVersion": 30 }
+    ]
+  }
 }
 ```
 
-`ACCESS_WIFI_STATE` 这样的普通权限在安装应用时授予。运行时权限（例如 `ACCESS_FINE_LOCATION`）只是被声明：仍需应用自己的代码向用户
+每一项可以是权限名称字符串，也可以是带 `name` 和可选 `<uses-permission>` 属性的对象：`maxSdkVersion`（`android:maxSdkVersion`，正整数 API 级别）与 `usesPermissionFlags`（`android:usesPermissionFlags`，例如 `"neverForLocation"`；NSH 校验标志位语法，打包时由 `aapt2` 对照目标 Android SDK 校验具体标志名）。`nsh.json` 里显式声明的权限优先于 crate 和 AAR 库（并可裁决它们之间的 `usesPermissionFlags` 冲突）；NSH 自身内置功能所需的权限（`INTERNET`、`ACCESS_NETWORK_STATE`，以及启用时的 `POST_NOTIFICATIONS`、`RECORD_AUDIO` 和 `CAMERA`）始终保持无条件声明。`ACCESS_WIFI_STATE` 这样的普通权限在安装应用时授予。运行时权限（例如 `ACCESS_FINE_LOCATION`）只是被声明：仍需应用自己的代码向用户
 申请。`nsh run --target android` 也会声明这些额外权限。
 
 ### Java 代码
