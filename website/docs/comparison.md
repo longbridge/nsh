@@ -122,8 +122,7 @@ These come from the [performance report](./performance-report.md) and the [NSH p
 | One tap (JS plus commit) | ~0.12 ms |
 | Rust app memory on macOS | ~22 MB, against ~19 MB for an AppKit window with one label |
 | Sorting 100,000 rows in a Rust module called from TSX | ~3 ms, on par with pure Rust |
-| 500-row quote table, 1,000 updates a second (macOS, 120 Hz) | NSH 56–57% of one core, GPUI Fast 56%; a quote reaches the screen in 4.3–4.4 ms, against 8.6 ms |
-| Startup to first frame, benchmark app (macOS) | 167–201 ms, against 225–242 ms for GPUI Fast |
+| 500-row quote table, 1,000 updates a second (Linux) | NSH Rust 18% of one core, GPUI Fast 20% |
 | Stocks demo: 22 live sparklines, intraday chart, order book, trades (Linux) | 117–120 FPS, 25–29% CPU |
 
 ## Challenging the mainstream UI frameworks
@@ -157,7 +156,7 @@ How NSH answers:
 | ~150 MB installers, often 1 GB+ memory (typical) | 9.7–11.7 MB Linux archives for hello worlds, sysmon and Omasend ([App size](./performance-report.md#app-size)); ~22 MB for a Rust app on macOS, against ~19 MB for an AppKit window with one label ([Performance report](./performance-report.md)) |
 | Detached DOM retained after closing a panel | Native NSH controls run on the Rust runtime and create no DOM subtree to retain. Pure Rust apps also avoid JS garbage collection. TSX apps still need to release callbacks held by application code. |
 | Slow start | Engine start ~75–155 µs; counter app first frame ~1.05–1.15 ms |
-| DOM layout under live data | Fine-grained signals push only the properties that changed to platform views; a 500-row quote table at 1,000 updates a second puts each quote on screen in about 4.4 ms on macOS |
+| DOM layout under live data | Fine-grained signals push only the properties that changed to platform views; a 500-row quote table at 1,000 updates a second uses 18% of one core on Linux |
 | Browser text, menus and accessibility | AppKit, Win32 + Direct2D and GTK 4 controls, input methods and accessibility ([Introduction](./index.md#what-native-means)) |
 | Desktop only | The same app on iOS, Android and the web ([Platforms](./platforms.md)) |
 | App-managed security | Delivered UI runs in a sandboxed VM with host-granted capabilities and signed, revocable packages ([Sandbox and capabilities](./sandbox-and-capabilities.md)) |
@@ -270,7 +269,7 @@ Where that hurts, for a general app:
 
 How NSH answers: the same Rust-first engine, with apps in TSX and Rust where it pays, reaches iOS, Android, the web and the terminal; retained mode with fine-grained signals skips recomputing and redrawing unrelated parts when little changes, cutting CPU and unnecessary GPU work; tab focus, keyboard navigation and accessibility are left to the platform where possible; text input, selection and input methods are the platform's; TSX with hot updates and signed, sandboxed delivery are built in. NSH's GPUI backend embeds NSH apps in existing GPUI and GPUI Kit apps, so screens can move one at a time instead of in a rewrite ([GPUI](./gpui.md)).
 
-**The numbers, honestly.** In the [NSH performance benchmark](https://github.com/longbridge/nsh-perf-bench) (NSH 0.10.1 against GPUI Fast 0.1.23, a MacBook Pro M3 on its 120 Hz screen, three runs each), NSH starts faster (167–201 ms to the first frame, against 225–242 ms) and puts updates on screen sooner: a quote at 1,000 a second in 4.3–4.4 ms against 8.6 ms, a row selection in 9.4 ms against 12.4 ms. Everyday load costs the same CPU: 56–57% of one core against 56% at 1,000 quotes a second, and a native animation of 1,000 boxes uses 50% against 66%. GPUI Fast leads under sustained heavy work: at 20,000 quotes a second it uses 56% against NSH's 76–91%, switching a tab reaches the screen in 19 ms against 27–57 ms, filtering 50,000 rows in 16 ms against 49 ms, and sorting 100,000 rows in TSX takes 116 ms against 15 ms (15 ms when the sort runs in a Rust module). During development we have also observed the CPU use below in specific scenarios. They come from different scenarios and past experience, without a common device, workload or measurement method, and **are not a like-for-like comparison under one load**:
+**The numbers, honestly.** In the [NSH performance benchmark](https://github.com/longbridge/nsh-perf-bench) (Linux, a 500-row quote table, NSH on GTK 4), everyday load costs the same: at 1,000 quotes a second NSH Rust uses 18% of one core and GPUI Fast 20%. Under sustained heavy updates GPUI Fast leads: at 20,000 quotes a second it uses 25% against NSH's 73–78%, and on an animation of 1,000 boxes computed every frame about a third of NSH's CPU. During development we have also observed the CPU use below in specific scenarios. They come from different scenarios and past experience, without a common device, workload or measurement method, and **are not a like-for-like comparison under one load**:
 
 | Scenario | CPU (development observation) |
 |---|---:|
