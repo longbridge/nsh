@@ -431,27 +431,18 @@ impl State {
                 49 => s.bg = None,
                 n @ 90..=97 => s.fg = Some(TerminalColor::Indexed((n - 90 + 8) as u8)),
                 n @ 100..=107 => s.bg = Some(TerminalColor::Indexed((n - 100 + 8) as u8)),
-                n @ (38 | 48) => {
+                n @ (38 | 48 | 58) => {
                     // `38;5;n` / `38;2;r;g;b`, or the colon forms in one param.
-                    let color = if p.len() > 1 {
-                        extended(&p[1..])
-                    } else {
-                        let mut rest = Vec::new();
-                        if let Some(kind) = it.next() {
-                            rest.push(kind[0]);
-                            let more = if kind[0] == 2 { 3 } else { 1 };
-                            for _ in 0..more {
-                                if let Some(v) = it.next() {
-                                    rest.push(v[0]);
-                                }
-                            }
-                        }
-                        extended(&rest)
+                    let color = match &p[1..] {
+                        [] => extended(it.by_ref().map(|v| v[0])),
+                        // The colon form may carry a color space id first.
+                        [2, _, r, g, b, ..] => extended([2, *r, *g, *b].into_iter()),
+                        args => extended(args.iter().copied()),
                     };
-                    if n == 38 {
-                        s.fg = color;
-                    } else {
-                        s.bg = color;
+                    match (n, color) {
+                        (38, Some(c)) => s.fg = Some(c),
+                        (48, Some(c)) => s.bg = Some(c),
+                        _ => {}
                     }
                 }
                 _ => {}
@@ -512,12 +503,17 @@ fn is_blank(row: &Row) -> bool {
 }
 
 /// `5;n` or `2;r;g;b`.
-fn extended(p: &[u16]) -> Option<TerminalColor> {
-    match p {
-        [5, n, ..] => Some(TerminalColor::Indexed(*n as u8)),
-        // The colon form may carry a color space id first.
-        [2, _, r, g, b] => Some(TerminalColor::Rgb(*r as u8, *g as u8, *b as u8)),
-        [2, r, g, b, ..] => Some(TerminalColor::Rgb(*r as u8, *g as u8, *b as u8)),
+fn extended(mut p: impl Iterator<Item = u16>) -> Option<TerminalColor> {
+    match p.next()? {
+        5 => Some(TerminalColor::Indexed(p.next()?.try_into().ok()?)),
+        2 => {
+            let (r, g, b) = (p.next()?, p.next()?, p.next()?);
+            Some(TerminalColor::Rgb(
+                r.try_into().ok()?,
+                g.try_into().ok()?,
+                b.try_into().ok()?,
+            ))
+        }
         _ => None,
     }
 }
@@ -874,6 +870,19 @@ mod tests {
         assert_eq!(runs[1].style.fg, Some(TerminalColor::Indexed(200)));
         assert_eq!(runs[2].style.fg, Some(TerminalColor::Rgb(1, 2, 3)));
         assert_eq!(runs[3].style, TerminalStyle::default());
+    }
+
+    #[test]
+    fn extended_colors_consume_only_their_arguments() {
+        let mut t = term(10, 1);
+        t.feed(b"\x1b[32;44;4mA\x1b[58;2;255;0;0mB\x1b[58;5;7mC\x1b[58;5;31mD");
+        t.feed(b"\x1b[38;5;300mE\x1b[48;2;300;0;0mF\x1b[38;2;255;0mG\x1b[48;5mH");
+        t.feed(b"\x1b[38;0;1mI\x1b[38:2:0:255:0:0::mJ");
+        let runs = t.line(0).runs;
+        assert_eq!(runs[0].text, "ABCDEFGH");
+        assert!(runs[1].style.bold);
+        assert_eq!(runs[1].style.fg, runs[0].style.fg);
+        assert_eq!(runs[2].style.fg, Some(TerminalColor::Rgb(255, 0, 0)));
     }
 
     #[test]
