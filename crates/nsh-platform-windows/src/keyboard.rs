@@ -622,15 +622,31 @@ pub(crate) fn blur_within(surface: &Surface, ancestor: &NshView) {
 }
 
 /// `view` (or one of its views) is gone: forget the focus without an
-/// event (a removed view has no one to tell).
+/// event (a removed view has no one to tell), while still blurring any
+/// hosted component that held it.
 pub(crate) fn forget(surface: &Surface, view: &NshView) {
-    let mut focus = surface.keyboard.focus.borrow_mut();
-    focus.retain(|_, focused| &*focused != view && !within(focused, view));
-    surface
-        .keyboard
-        .pending_activation
-        .borrow_mut()
-        .retain(|window| focus.contains_key(window));
+    let mut forgotten = Vec::new();
+    {
+        let mut focus = surface.keyboard.focus.borrow_mut();
+        focus.retain(|_, focused| {
+            if &*focused == view || within(focused, view) {
+                forgotten.push(focused.clone());
+                false
+            } else {
+                true
+            }
+        });
+        surface
+            .keyboard
+            .pending_activation
+            .borrow_mut()
+            .retain(|window| focus.contains_key(window));
+    }
+    for focused in forgotten {
+        for item in hosted(&focused) {
+            item.blur();
+        }
+    }
 }
 
 /// The window showing dialog root `window` was destroyed.
@@ -640,7 +656,33 @@ pub(crate) fn forget_window(surface: &Surface, window: NodeId) {
         .pending_activation
         .borrow_mut()
         .remove(&window);
-    surface.keyboard.focus.borrow_mut().remove(&window);
+    let removed = surface.keyboard.focus.borrow_mut().remove(&window);
+    if let Some(view) = removed {
+        for item in hosted(&view) {
+            item.blur();
+        }
+    }
+}
+
+/// Removes `view` from keyboard focus without emitting a JS blur event,
+/// returning whether it was a `focusable` view whose hosted component
+/// should be blurred.
+pub(crate) fn take_focused_hosted(surface: &Surface, view: &NshView) -> bool {
+    let removed = {
+        let mut focus = surface.keyboard.focus.borrow_mut();
+        let window = focus
+            .iter()
+            .find_map(|(&window, focused)| (focused == view).then_some(window));
+        window.and_then(|window| {
+            surface
+                .keyboard
+                .pending_activation
+                .borrow_mut()
+                .remove(&window);
+            focus.remove(&window)
+        })
+    };
+    removed.is_some_and(|v| v.state().props.focusable == Some(true))
 }
 
 /// Whether `view` is `ancestor` or inside it.
