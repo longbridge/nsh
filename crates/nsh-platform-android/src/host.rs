@@ -2940,11 +2940,15 @@ extern "system" fn Java_com_longbridge_nsh_Native_shaderTransition(
     handle: jlong,
     id: jint,
     ms: jfloat,
+    reverse: jboolean,
 ) -> jboolean {
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
     let mut ui = host.ui.lock().expect("ui");
     let duration = std::time::Duration::from_secs_f32(ms.max(0.0) / 1000.0);
+    if reverse != 0 {
+        return ui.shaders.reverse_transition(id as u32).into();
+    }
     ui.shaders.start_transition(id as u32, duration).into()
 }
 

@@ -879,7 +879,8 @@ final class Mounter {
                 case SHADER_TRANSITION: {
                     View v = views.get(b.getInt());
                     float ms = b.getFloat();
-                    if (v instanceof Box) ((Box) v).startTransition(ms);
+                    boolean reverse = b.getInt() != 0;
+                    if (v instanceof Box) ((Box) v).startTransition(ms, reverse);
                     break;
                 }
                 case SHADER_INPUT: {

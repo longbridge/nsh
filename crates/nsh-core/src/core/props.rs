@@ -1180,13 +1180,35 @@ impl<M: TextEngine> Core<M> {
         if transition && state.value != state.shown {
             let before = std::mem::replace(&mut state.shown, state.value.clone());
             let ms = state.duration.unwrap_or(DEFAULT_TRANSITION_MS).max(0.0);
-            if before.is_some() && layer.is_some() && ms > 0.0 {
-                self.transition_starts.push(MountItem::ShaderTransition {
-                    id,
-                    duration: std::time::Duration::from_micros(
-                        (f64::from(ms) * 1000.0).round() as u64
-                    ),
-                });
+            let now = std::time::Instant::now();
+            let running = state
+                .run
+                .take()
+                .filter(|(_, since, d)| now.saturating_duration_since(*since) < *d);
+            if let (Some(before), true, true) = (before, layer.is_some(), ms > 0.0) {
+                let duration =
+                    std::time::Duration::from_micros((f64::from(ms) * 1000.0).round() as u64);
+                match running {
+                    // Back to the value the run left: it turns around from
+                    // where it is, over the time it has run so far.
+                    Some((left, since, d)) if state.value.as_ref() == Some(&left) => {
+                        let elapsed = now.saturating_duration_since(since);
+                        state.run = Some((before, now - (d - elapsed), d));
+                        self.transition_starts.push(MountItem::ShaderTransition {
+                            id,
+                            duration,
+                            reverse: true,
+                        });
+                    }
+                    _ => {
+                        state.run = Some((before, now, duration));
+                        self.transition_starts.push(MountItem::ShaderTransition {
+                            id,
+                            duration,
+                            reverse: false,
+                        });
+                    }
+                }
             }
         }
         let state = self.nodes[key as usize]
