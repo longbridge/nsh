@@ -4,6 +4,26 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+List cell geometry during rebinding (`nsh-core` `core/lists.rs`, 2026-12-19, AMD Ryzen AI 9 H 365, Linux under WSL,
+release against `eb7429f7a`). `Core::update_list` rounds a cell's size once per update and uses the same content
+coordinate for the overscan bounds and placement. No geometry is reused across updates.
+
+`cargo test --release -p nsh-engine --test engine bench_gallery_scroll -- --ignored --nocapture` and
+`nsh test --trace`: medians of eight alternating pairs of saved release binaries pinned to the same logical CPU.
+The benchmark times 196 rebinding frames per mode. Trace times are commit time, summed over the 48 scroll commits
+for the last row, not elapsed time including the gesture.
+
+| Workload | Before | After | Mount items before / after |
+|---|---:|---:|---:|
+| Gallery back to back | 49.75 µs/frame | 24.31 µs/frame | — |
+| Gallery with caches flushed | 195.73 µs/frame | 175.52 µs/frame | — |
+| Counter open (control) | 208.5 µs | 156 µs | 50 / 50 |
+| Gallery open | 4794.5 µs | 4510 µs | 1633 / 1633 |
+| Gallery `app.scroll("id:photos", 3000)` | 10352 µs | 8530 µs | 269 / 269 |
+
+The scroll's lists phase fell from 3110.5 to 1772 µs. The trace printed the same mount items in the same order.
+The counter does not exercise the changed path; its single-commit timings illustrate the noise in startup numbers.
+
 Local culling `Column` cache invalidation (`nsh-core`
 `core/{cull,frames,tree,mount,nodes,overlay,sticky,follow,style,props,mod,config}.rs`, 2026-12-18, Apple M3, release,
 against `d47f1f3c5`):

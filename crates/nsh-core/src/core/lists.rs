@@ -2,6 +2,13 @@
 
 use super::*;
 
+pub(super) struct CellGeometry {
+    index: u32,
+    cell: Key,
+    size: taffy::Size<f32>,
+    main_at: f32,
+}
+
 impl<M: TextEngine> Core<M> {
     /// Records list `key`'s laid-out content `size` and queues an
     /// `onContentSizeChange` check when a listener is attached.
@@ -377,15 +384,28 @@ impl<M: TextEngine> Core<M> {
         };
         let main_of = |s: taffy::Size<f32>| if horizontal { s.width } else { s.height };
 
-        // Sizes of cells showing their item, and of the extras.
+        // Updating the window can reassign slots or append empty ones,
+        // but cannot change a cell's layout. Keep its rounded size by
+        // slot until placement, never across updates.
+        let geometry = |this: &Self, index, cell: Key| {
+            let layout = this.nodes.get(cell as usize)?.layout?;
+            Some(CellGeometry {
+                index,
+                cell,
+                size: this.rounded_layout(layout).size,
+                main_at: 0.0,
+            })
+        };
         let mut ready = std::mem::take(&mut self.cells_scratch);
         ready.clear();
-        ready.extend(
-            list.slots
-                .iter()
-                .filter_map(|s| list.item_to_measure(s).map(|i| (i, s.cell))),
-        );
-        let extras = list.extras;
+        ready.extend(list.slots.iter().map(|slot| {
+            let index = list.item_to_measure(slot)?;
+            geometry(self, index, slot.cell)
+        }));
+        let extras = list.extras.map(|extra| {
+            let layout = self.nodes.get(extra.cell as usize)?.layout?;
+            Some((extra.cell, self.rounded_layout(layout).size))
+        });
         // An inverted list that loads at its start keeps its rows in
         // place when scrolled away from it (`keeps_visible_rows`).
         self.nodes[key as usize]
@@ -401,28 +421,20 @@ impl<M: TextEngine> Core<M> {
             .into_iter()
             .zip(extras)
         {
-            if self.awaiting_renders.binary_search(&extra.cell).is_ok() {
-                continue;
-            }
-            if let Some(cell_layout) = self.nodes.get(extra.cell as usize).and_then(|c| c.layout) {
-                let size = main_of(self.rounded_layout(cell_layout).size);
+            if let Some((cell, size)) = extra
+                && self.awaiting_renders.binary_search(&cell).is_err()
+            {
                 let list = self.nodes[key as usize].list.as_mut().expect("list");
-                anchor += list.measured_extra(kind, size);
+                anchor += list.measured_extra(kind, main_of(size));
             }
         }
 
-        for &(index, cell) in &ready {
-            // Waiting for JS's render: it keeps its estimate (or the size
-            // measured last) until the holder arrives and lays it out
-            // again. A list in a view sized by its content would otherwise
-            // shrink to nothing and leave no row in its window to render.
-            if self.awaiting_renders.binary_search(&cell).is_ok() {
-                continue;
-            }
-            if let Some(cell_layout) = self.nodes.get(cell as usize).and_then(|c| c.layout) {
-                let size = main_of(self.rounded_layout(cell_layout).size);
-                let list = self.nodes[key as usize].list.as_mut().expect("list");
-                anchor += list.measured(index, size);
+        let list = self.nodes[key as usize].list.as_mut().expect("list");
+        for row in ready.iter().flatten() {
+            // A cell waiting for JS keeps its estimate until the holder
+            // arrives, even when the cell already has a layout.
+            if self.awaiting_renders.binary_search(&row.cell).is_err() {
+                anchor += list.measured(row.index, main_of(row.size));
             }
         }
 
@@ -664,32 +676,34 @@ impl<M: TextEngine> Core<M> {
         // Position cells that show their item (the window may have
         // changed which ones). Descendant frames only change when the
         // cell was laid out again or hidden (`relaid`).
-        let list = self.nodes[key as usize].list.as_ref().expect("list");
-        let sticky = list.sticky_enabled();
-        ready.clear();
-        ready.extend(
-            list.slots
-                .iter()
-                .filter_map(|s| s.ready().map(|i| (i, s.cell))),
-        );
-        // A cell bound just now to the row it already shows (it took it
-        // back after the items changed) gets no render to lay it out
-        // again, and was not ready when the list measured above: measured
-        // now, the rows after it are placed after its real size.
-        for &(index, cell) in &ready {
-            if self.awaiting_renders.binary_search(&cell).is_ok() {
+        // New slots have no cell yet. Existing ones keep their rendered
+        // item, but a different assignment can make them ready or not.
+        for (i, entry) in ready.iter_mut().enumerate() {
+            let slot = self.nodes[key as usize].list.as_ref().expect("list").slots[i];
+            let Some(index) = slot.ready() else {
+                *entry = None;
+                continue;
+            };
+            if let Some(row) = entry {
+                debug_assert_eq!((row.index, row.cell), (index, slot.cell));
                 continue;
             }
-            if let Some(cell_layout) = self.nodes.get(cell as usize).and_then(|c| c.layout) {
-                let size = main_of(self.rounded_layout(cell_layout).size);
+            // A reclaimed row can become ready without a render. Measure
+            // it before computing any positions, without moving the anchor.
+            *entry = geometry(self, index, slot.cell);
+            if let Some(row) = entry
+                && self.awaiting_renders.binary_search(&row.cell).is_err()
+            {
                 let list = self.nodes[key as usize].list.as_mut().expect("list");
-                list.measured_unknown(index, size);
+                list.measured_unknown(index, main_of(row.size));
             }
         }
         let list = self.nodes[key as usize].list.as_ref().expect("list");
+        let sticky = list.sticky_enabled();
         let content_len = list.content_len();
         let blocks = list.blocks();
-        let inverted_shifted = list.inverted
+        let inverted = list.inverted;
+        let inverted_shifted = inverted
             && list.content_size.is_some_and(|c| {
                 let prev = if horizontal { c.width.0 } else { c.height.0 };
                 prev != content_len
@@ -713,16 +727,19 @@ impl<M: TextEngine> Core<M> {
         let (window_start, window_end) = list.render_window();
         let (raw_bound_start, raw_bound_end) = list.bound_window();
         let (mut bound_start, mut bound_end) = (raw_bound_start, raw_bound_end);
-        for &(index, cell) in &ready {
-            let Some(cell_layout) = self.nodes.get(cell as usize).and_then(|c| c.layout) else {
-                continue;
+        for row in ready.iter_mut().flatten() {
+            let cell_main = main_of(row.size);
+            // Only inverted rows need their tallest cell to locate the
+            // leading edge. Placement uses this same content coordinate.
+            let extent = if inverted {
+                list.row_extent(row.index).max(cell_main)
+            } else {
+                cell_main
             };
-            let cell_main = main_of(self.rounded_layout(cell_layout).size);
-            let main_at =
-                list.to_content(list.item_at(index), list.row_extent(index).max(cell_main));
-            let cell_end = main_at + cell_main;
-            if cell_end > raw_bound_start && main_at < raw_bound_end {
-                bound_start = bound_start.min(main_at);
+            row.main_at = list.to_content(list.item_at(row.index), extent);
+            let cell_end = row.main_at + cell_main;
+            if cell_end > raw_bound_start && row.main_at < raw_bound_end {
+                bound_start = bound_start.min(row.main_at);
                 bound_end = bound_end.max(cell_end);
             }
         }
@@ -799,11 +816,12 @@ impl<M: TextEngine> Core<M> {
             }
         }
         let mut sticky_cells = Vec::new();
-        let place = |this: &mut Self, cell: Key, at: f32, row: f32, (x, width): (f32, f32)| {
-            let cell_layout = this.nodes.get(cell as usize).and_then(|c| c.layout)?;
-            let size = this.rounded_layout(cell_layout).size;
+        let place = |this: &mut Self,
+                     cell: Key,
+                     size: taffy::Size<f32>,
+                     mut main_at: f32,
+                     (x, width): (f32, f32)| {
             let list = this.nodes[key as usize].list.as_ref().expect("list");
-            let mut main_at = list.to_content(at, row.max(main_of(size)));
             let mut x = x;
             if outer.is_some() {
                 main_at += inset.0;
@@ -842,7 +860,6 @@ impl<M: TextEngine> Core<M> {
                 this.update_overflow(cell);
                 this.cells_framed = true;
             }
-            Some(main_of(size))
         };
         // In a terminal the columns are whole Cells of the width the cells
         // were laid out at (`layout_cells`: without the scroll bar's
@@ -864,13 +881,16 @@ impl<M: TextEngine> Core<M> {
             }
         };
         let mut placed = list_motion::Placed::default();
-        for &(index, cell) in &ready {
+        for &CellGeometry {
+            index,
+            cell,
+            size,
+            main_at,
+        } in ready.iter().flatten()
+        {
             let list = self.nodes[key as usize].list.as_ref().expect("list");
-            let (at, row) = (list.item_at(index), list.row_extent(index));
             let column = list.column(columns_cross, list.column_of(index), unit);
-            let Some(size) = place(self, cell, at, row, column) else {
-                continue;
-            };
+            place(self, cell, size, main_at, column);
             let list = self.nodes[key as usize].list.as_mut().expect("list");
             if list.place(index) {
                 placed.new.push(cell);
@@ -879,7 +899,7 @@ impl<M: TextEngine> Core<M> {
             }
             let list = self.nodes[key as usize].list.as_ref().expect("list");
             if sticky && list.sticky.binary_search(&index).is_ok() {
-                let range = list.sticky_range(index, self.nodes[cell as usize].id, size);
+                let range = list.sticky_range(index, self.nodes[cell as usize].id, main_of(size));
                 sticky_cells.push(range);
             }
         }
@@ -889,11 +909,14 @@ impl<M: TextEngine> Core<M> {
             .expect("list")
             .full_width(columns_cross);
         for (extra, at) in extras
-            .iter()
+            .into_iter()
             .zip([blocks.header, blocks.footer, blocks.body])
         {
-            if extra.cell != u32::MAX && place(self, extra.cell, at, 0.0, full).is_some() {
-                placed.kept.push(extra.cell);
+            if let Some((cell, size)) = extra {
+                let list = self.nodes[key as usize].list.as_ref().expect("list");
+                let main_at = list.to_content(at, 0.0_f32.max(main_of(size)));
+                place(self, cell, size, main_at, full);
+                placed.kept.push(cell);
             }
         }
         self.cells_scratch = ready;

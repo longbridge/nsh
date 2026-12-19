@@ -2290,8 +2290,8 @@ pub struct Core<M: TextEngine> {
     /// Lists whose laid-out content size changed and need an
     /// `onContentSizeChange` check at the end of the commit (reused buffer).
     list_content_changed: Vec<NodeId>,
-    /// Reused buffer of `(item index, cell)` for list updates.
-    cells_scratch: Vec<(u32, Key)>,
+    /// Cell geometry by recycling slot, reused within one list update.
+    cells_scratch: Vec<Option<lists::CellGeometry>>,
     /// The list cells whose content waits for the app's render functions
     /// this round (sorted; [`Core::cells_awaiting_renders`]): not measured.
     awaiting_renders: Vec<Key>,
