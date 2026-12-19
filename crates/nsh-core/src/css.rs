@@ -265,16 +265,21 @@ fn parse_hex(hex: &[u8]) -> Option<Color> {
 }
 
 /// The channels of a color function, either legacy (`1, 2, 3, 0.5`) or
-/// modern (`1 2 3 / 50%`), and the alpha (1 when absent).
+/// modern (`1 2 3 / 50%`), and the alpha (1 when absent). In the modern
+/// syntax a `none` is a missing component, which CSS Color 4 reads as 0.
 fn channels(args: &str) -> Option<([&str; 3], f32)> {
     let (main, alpha) = match args.split_once('/') {
         Some((m, a)) => (m, Some(a.trim())),
         None => (args, None),
     };
-    let parts: Vec<&str> = if main.contains(',') {
+    let legacy = main.contains(',');
+    let alpha = alpha.map(|part| missing_as_zero(part, legacy));
+    let parts: Vec<&str> = if legacy {
         main.split(',').map(str::trim).collect()
     } else {
-        main.split_whitespace().collect()
+        main.split_whitespace()
+            .map(|part| missing_as_zero(part, legacy))
+            .collect()
     };
     let (c, alpha) = match (parts.as_slice(), alpha) {
         ([a, b, c], alpha) => ([*a, *b, *c], alpha),
@@ -286,6 +291,15 @@ fn channels(args: &str) -> Option<([&str; 3], f32)> {
         None => 1.0,
     };
     Some((c, alpha))
+}
+
+/// `part`, or `0` for the `none` of a modern (space-separated) color.
+fn missing_as_zero(part: &str, legacy: bool) -> &str {
+    if !legacy && part.eq_ignore_ascii_case("none") {
+        "0"
+    } else {
+        part
+    }
 }
 
 fn rgb(args: &str) -> Option<Color> {
@@ -323,13 +337,7 @@ fn oklab(args: &str, polar: bool) -> Option<Color> {
             Some(p) => number(p)? / 100.0 * 0.4,
             None => number(c[1])?,
         };
-        // `none` is a missing component, which CSS Color 4 reads as 0.
-        let h = if c[2].eq_ignore_ascii_case("none") {
-            0.0
-        } else {
-            angle(c[2]).or_else(|| number(c[2]))?
-        }
-        .to_radians();
+        let h = angle(c[2]).or_else(|| number(c[2]))?.to_radians();
         (chroma * h.cos(), chroma * h.sin())
     } else {
         let axis = |s: &str| -> Option<f32> {
@@ -1540,6 +1548,33 @@ mod tests {
         assert_eq!(color("oklch(0.7 0.1 none)"), color("oklch(0.7 0.1 0)"));
         assert_eq!(color("oklch(0.7 0.1 NONE)"), color("oklch(0.7 0.1 0)"));
         assert!(color("oklch(0.7 0.1 none)").is_some());
+    }
+
+    /// CSS Color 4: `none` is a missing component, read as 0, in the
+    /// space-separated syntax of every color function and its alpha; the
+    /// comma-separated legacy syntax does not take it.
+    #[test]
+    fn none_is_a_missing_component() {
+        for (with_none, zero) in [
+            ("rgb(none 128 255)", "rgb(0 128 255)"),
+            ("rgb(255 0 0 / none)", "rgb(255 0 0 / 0)"),
+            ("hsl(none 100% 50%)", "hsl(0 100% 50%)"),
+            ("hsl(120 none 50%)", "hsl(120 0% 50%)"),
+            ("hsl(120 100% 50% / NONE)", "hsl(120 100% 50% / 0)"),
+            ("oklab(none 0.1 0.1)", "oklab(0 0.1 0.1)"),
+            ("oklch(0.7 none 30)", "oklch(0.7 0 30)"),
+            ("oklch(0.7 0.1 30 / none)", "oklch(0.7 0.1 30 / 0)"),
+        ] {
+            assert!(color(with_none).is_some(), "{with_none}");
+            assert_eq!(color(with_none), color(zero), "{with_none}");
+        }
+        for legacy in [
+            "rgb(none, 0, 0)",
+            "rgba(255, 0, 0, none)",
+            "hsl(none, 100%, 50%)",
+        ] {
+            assert_eq!(color(legacy), None, "{legacy}");
+        }
     }
 
     /// Whether two packed colors differ by at most one step per channel:
