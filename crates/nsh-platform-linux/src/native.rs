@@ -259,7 +259,7 @@ pub(crate) struct NativeState {
     /// ([`NativeComponent::focus`]) or a widget of their own taking it
     /// ([`focus_entered`]), until it leaves; and whether the view reported
     /// it (a focus in a widget of its own: else [`crate::key_focus`] does as
-    /// for any stop). One a window at most: a window keeps its focus while
+    /// for any stop). At most one per window: a window keeps its focus while
     /// another has the keyboard.
     focused: RefCell<Vec<(NshView, bool)>>,
 }
