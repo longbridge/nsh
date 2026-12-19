@@ -11776,3 +11776,105 @@ test("mediaSession drives navigator.mediaSession, ignores unsupported actions, a
     else globalThis.MediaMetadata = savedMediaMetadata;
   }
 });
+
+// Minimal valid WebAssembly binary:
+// (module (import "env" "custom_now" (func (result i32))) (export "now" (func 0)))
+const CUSTOM_IMPORT_WASM = new Uint8Array([
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+  0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
+  0x02, 0x12, 0x01, 0x03, 0x65, 0x6e, 0x76, 0x0a,
+  0x63, 0x75, 0x73, 0x74, 0x6f, 0x6d, 0x5f, 0x6e, 0x6f, 0x77, 0x00, 0x00,
+  0x07, 0x07, 0x01, 0x03, 0x6e, 0x6f, 0x77, 0x00, 0x00,
+]);
+
+test("load() reuses a compiled WebAssembly.Module across players and merges wasmImports", async () => {
+  const module = await WebAssembly.compile(CUSTOM_IMPORT_WASM);
+  const savedFetch = globalThis.fetch;
+  const savedResizeObserver = globalThis.ResizeObserver;
+  const savedMatchMedia = globalThis.matchMedia;
+  globalThis.fetch = () => {
+    throw new Error("fetch must not be called when a compiled WebAssembly.Module is passed");
+  };
+  globalThis.ResizeObserver = class { observe() {} };
+  globalThis.matchMedia = () => ({ addEventListener() {} });
+  const makeStubPlayer = (customNow) => {
+    const player = Object.create(Player.prototype);
+    player.options = { wasmImports: { env: { custom_now: customNow } } };
+    player.baseURL = "https://example.test/";
+    player.root = {};
+    player.withStrings = () => {};
+    player.installEnvironment = () => {};
+    player.installInput = () => {};
+    return player;
+  };
+  try {
+    const p1 = makeStubPlayer(() => 42);
+    await p1.load(module);
+
+    const p2 = makeStubPlayer(() => 99);
+    await p2.load(module);
+
+    assert.equal(p1.wasm.now(), 42);
+    assert.equal(p2.wasm.now(), 99);
+    assert.notEqual(p1.wasm, p2.wasm);
+  } finally {
+    globalThis.fetch = savedFetch;
+    globalThis.ResizeObserver = savedResizeObserver;
+    globalThis.matchMedia = savedMatchMedia;
+  }
+});
+
+test("load() rejects wasmImports that conflict with NSH's own imports", async () => {
+  const module = await WebAssembly.compile(CUSTOM_IMPORT_WASM);
+  const player = Object.create(Player.prototype);
+  player.options = { wasmImports: { env: { __nsh_random_fill: () => 0 } } };
+  await assert.rejects(
+    () => player.load(module),
+    /wasmImports\.env\.__nsh_random_fill conflicts with an NSH import/,
+  );
+
+  const player2 = Object.create(Player.prototype);
+  player2.options = { wasmImports: { nsh: { now_ms: () => 0 } } };
+  await assert.rejects(
+    () => player2.load(module),
+    /wasmImports\.nsh\.now_ms conflicts with an NSH import/,
+  );
+});
+
+test("runRust({ start, params }) sets host params and invokes the custom start callback", () => {
+  const { player } = fakePlayer();
+  const savedDpr = globalThis.devicePixelRatio;
+  globalThis.devicePixelRatio = 2;
+  const decode = (ptr, len) =>
+    new TextDecoder().decode(new Uint8Array(player.wasm.memory.buffer, ptr, len));
+  let capturedParams = null;
+  let capturedEnv = null;
+  let capturedStart = null;
+  player.dark = true;
+  player.reset = () => [800, 600];
+  player.begin = (_width, fn) => fn('{"appearance":"dark"}');
+  player.wasm.nsh_set_host_params = (ptr, len) => {
+    capturedParams = JSON.parse(decode(ptr, len));
+  };
+  player.wasm.nsh_environment = (ptr, len) => {
+    capturedEnv = JSON.parse(decode(ptr, len));
+  };
+  try {
+    player.runRust({
+      params: { instanceId: "ws-1" },
+      start: (ctx) => {
+        capturedStart = ctx;
+        return 16;
+      },
+    });
+    assert.deepEqual(capturedParams, { instanceId: "ws-1" });
+    assert.deepEqual(capturedEnv, { appearance: "dark" });
+    assert.equal(capturedStart.wasm, player.wasm);
+    assert.equal(capturedStart.width, 800);
+    assert.equal(capturedStart.height, 600);
+    assert.equal(capturedStart.dark, 1);
+    assert.equal(capturedStart.pixelRatio, 2);
+  } finally {
+    globalThis.devicePixelRatio = savedDpr;
+  }
+});
