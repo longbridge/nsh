@@ -88,7 +88,9 @@ pub struct TextViewProps {
     /// does) and `{ id: "copyLink" }` (copies its URL), shown over a link;
     /// `{ id: "copy" }`, the platform's Copy of the selection. Other ids are
     /// the app's, shown everywhere in the view. Every choice is reported
-    /// (`onContextMenuSelect`). A `label` replaces a built-in item's own.
+    /// (`onContextMenuSelect`). A `label` replaces a built-in item's own;
+    /// `linkSchemes` restricts an item to links with one of those schemes,
+    /// `"path"` matching paths.
     /// The default is the link's two items; `[]` leaves every right click
     /// to the platform. Whether the text outside links listens (an item
     /// that is not a link's) is read when the view is made.
@@ -196,6 +198,10 @@ pub struct TextViewMenuItem {
     /// What it shows; a built-in item has its own.
     #[prop(skip_none)]
     pub label: Option<SharedString>,
+    /// Restricts this item to links with one of these URI schemes.
+    /// `"path"` matches links without a scheme, including Windows drive paths.
+    #[prop(skip_none)]
+    pub link_schemes: Option<Vec<SharedString>>,
 }
 
 impl TextViewMenuItem {
@@ -211,6 +217,7 @@ impl TextViewMenuItem {
         Self {
             id: id.into(),
             label: None,
+            link_schemes: None,
         }
     }
 
@@ -220,9 +227,33 @@ impl TextViewMenuItem {
         self
     }
 
-    /// Whether it is one of the link's built-in items.
-    fn of_link(&self) -> bool {
-        self.id == Self::OPEN_LINK || self.id == Self::COPY_LINK
+    fn visible_for(&self, url: Option<&str>) -> bool {
+        let Some(schemes) = &self.link_schemes else {
+            return url.is_some() || (self.id != Self::OPEN_LINK && self.id != Self::COPY_LINK);
+        };
+        let Some(url) = url.map(str::trim) else {
+            return false;
+        };
+        if url.is_empty() || url.starts_with(['#', '?']) {
+            return false;
+        }
+        // `None`: a path (no scheme), matched by `"path"`.
+        let scheme = match url.split_once(':') {
+            Some((drive, tail)) if drive.len() == 1 && tail.starts_with(['/', '\\']) => None,
+            Some((name, _))
+                if name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) =>
+            {
+                Some(name)
+            }
+            _ => None,
+        };
+        schemes.iter().any(|s| match scheme {
+            Some(scheme) => s.as_ref() != "path" && s.eq_ignore_ascii_case(scheme),
+            None => s.as_ref() == "path",
+        })
     }
 }
 
@@ -1424,10 +1455,12 @@ impl Cx {
         if item.checked.is_some() {
             self.task.set(self.task.get() + 1);
         }
-        let pressable = move |marker: View| match press.clone() {
-            Some((label, press)) => marker.label(label).on_press(press),
-            None => marker,
-        };
+        fn pressable<E: Accessible + Interactive>(
+            marker: E,
+            press: Option<(String, impl Fn() + 'static)>,
+        ) -> E {
+            marker.when_some(press, |m, (label, press)| m.label(label).on_press(press))
+        }
         let marker = match item.checked {
             // A ballot box and a space before the content.
             Some(checked) if terminal => {
@@ -1453,7 +1486,7 @@ impl Cx {
                         }),
                         ..AccessibilityState::default()
                     });
-                self.parts(marker, &parts).into_element()
+                self.parts(pressable(marker, press), &parts).into_element()
             }
             None if terminal => {
                 let marker = if ordered {
@@ -1505,7 +1538,7 @@ impl Cx {
                 } else {
                     marker.border_color(move || theme().muted_foreground)
                 };
-                self.parts(pressable(marker), &parts).into_element()
+                self.parts(pressable(marker, press), &parts).into_element()
             }
             None => {
                 let marker = if ordered {
@@ -3121,19 +3154,17 @@ fn has_link_url(url: &str) -> bool {
     !url.trim().is_empty()
 }
 
-/// What a right click shows of `items`: over the link to `url`, every
-/// item; outside links, all but the link's. None when that is nothing, so
-/// the platform's own menu shows.
+/// None when no items apply, so the platform's own menu shows.
 fn context_menu(
     items: &[TextViewMenuItem],
     url: Option<SharedString>,
     scope: Scope<TextViewEvent>,
     links: TextViewLinks,
 ) -> Option<impl Fn(&ContextMenuEvent) + Clone + 'static> {
-    let items: Vec<TextViewMenuItem> = items
+    let items: Vec<_> = items
         .iter()
-        .filter(|item| url.is_some() || !item.of_link())
-        .cloned()
+        .filter(|item| item.visible_for(url.as_deref()))
+        .map(|item| (item.id.clone(), item.label.clone()))
         .collect();
     if items.is_empty() {
         return None;
@@ -3141,8 +3172,8 @@ fn context_menu(
     Some(move |e: &ContextMenuEvent| {
         let menu = items
             .iter()
-            .map(|item| {
-                let id = item.id.clone();
+            .map(|(item_id, label)| {
+                let id = item_id.clone();
                 let url = url.clone();
                 let chosen = move || {
                     match (&*id, &url) {
@@ -3161,13 +3192,13 @@ fn context_menu(
                         },
                     ));
                 };
-                let entry = match &*item.id {
+                let entry = match item_id.as_ref() {
                     TextViewMenuItem::OPEN_LINK => MenuItem::new("Open Link"),
                     TextViewMenuItem::COPY_LINK => MenuItem::new("Copy Link"),
                     TextViewMenuItem::COPY => MenuItem::role(MenuRole::Copy),
                     other => MenuItem::new(other),
                 };
-                let entry = match &item.label {
+                let entry = match label {
                     Some(label) => entry.label(label.to_string()),
                     None => entry,
                 };
@@ -4057,6 +4088,41 @@ mod tests {
     use nsh_core::geometry::{Percentage, Points};
 
     use super::*;
+
+    #[test]
+    fn context_menu_link_schemes() {
+        let mut item = TextViewMenuItem::new("custom");
+        assert!(item.visible_for(None));
+        assert!(!TextViewMenuItem::new("openLink").visible_for(None));
+        assert!(TextViewMenuItem::new("copyLink").visible_for(Some("#heading")));
+        item.link_schemes = Some(vec!["path".into(), "file".into(), "app+doc".into()]);
+        assert!(!item.visible_for(None));
+        for url in [
+            "docs/a.md",
+            "src/main.rs:42",
+            "/tmp/a",
+            r"C:\a",
+            "D:/a",
+            "FILE:///a",
+            "app+doc:1",
+        ] {
+            assert!(item.visible_for(Some(url)), "{url}");
+        }
+        for url in [
+            "",
+            " #heading",
+            "?q=1",
+            "https://x",
+            "mailto:a",
+            "data:text",
+            "app+doc2:x",
+            "path:x",
+        ] {
+            assert!(!item.visible_for(Some(url)), "{url}");
+        }
+        item.link_schemes = Some(vec![]);
+        assert!(!item.visible_for(Some("docs/a.md")));
+    }
 
     #[test]
     fn streaming_table_retains_completed_cells_and_restores_column_floors() {

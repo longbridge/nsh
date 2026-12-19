@@ -69,6 +69,16 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     }
 
     boolean clip;
+    /** Whether its style clips its children ({@link #clip} also does while a shared element's move runs). */
+    private boolean styleClip;
+    /**
+     * A shared element's move its children follow ({@link #follow}), or null: they clip to its moving
+     * bounds, and with {@link #followScale} are drawn scaled from {@link #followWidth} by
+     * {@link #followHeight} (px, the size they are laid out at) to its current size.
+     */
+    private android.animation.Animator followMove;
+    private boolean followScale;
+    private float followWidth, followHeight;
     /** 0 auto, 1 none, 2 box-none, 3 box-only. */
     int pointerEvents;
     /** Opacity factor while pressed, or NaN. */
@@ -496,7 +506,20 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
                 return false;
             }
         }
-        if (child != shaderTexture && child != gpuTexture) return super.drawChild(canvas, child, drawingTime);
+        if (child != shaderTexture && child != gpuTexture && child != content) {
+            Box owner = scaling();
+            if (owner == null) return super.drawChild(canvas, child, drawingTime);
+            // A shared element's move scales the children it laid out at their size to its current one,
+            // inside the clip, computed per frame as the frame moves.
+            float k = owner.getWidth() / owner.followWidth;
+            canvas.save();
+            canvas.translate(0, (owner.getHeight() - owner.followHeight * k) / 2);
+            canvas.scale(k, k);
+            boolean more = super.drawChild(canvas, child, drawingTime);
+            canvas.restore();
+            return more;
+        }
+        if (child == content) return super.drawChild(canvas, child, drawingTime);
         Rect bounds = shaderBounds();
         bounds.set(0, 0, getWidth(), getHeight());
         canvas.save();
@@ -943,13 +966,22 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     /**
      * A transition starts (`SHADER_TRANSITION`), before the rest of its batch:
      * what shows now becomes its `from`, and its progress runs over `ms`.
+     * `reverse`: the value went back to the one the running transition
+     * left, which turns around from where it is (its `from` kept).
      */
-    void startTransition(float ms) {
+    void startTransition(float ms, boolean reverse) {
         long handle = mounter.handle();
         boolean transition = shaderRole == TRANSITION || shaderRole == SCREEN_TRANSITION;
         if (!shader || !transition || handle == 0 || !Pictures.supported()) return;
         if (shown().getWidth() <= 0 || shown().getHeight() <= 0) return;
-        if (!picture(FROM, true, null) || !Native.shaderTransition(handle, id, ms)) {
+        if (reverse && transitioning() && Native.shaderTransition(handle, id, ms, true)) {
+            stale = true;
+            shown().invalidate();
+            mounter.host.requestFrames();
+            watch();
+            return;
+        }
+        if (!picture(FROM, true, null) || !Native.shaderTransition(handle, id, ms, false)) {
             // No run (no GPU): the children show as they are, not the
             // picture of what showed.
             if (!transitioning()) fromBitmap = null;
@@ -1019,6 +1051,41 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     /** Draws the surface's frame for a screen shader; false where the surface shows as it is. */
     boolean drawScreen(Canvas canvas) {
         return drawFrame(canvas);
+    }
+
+    /** Its style clips its children ({@code overflow: hidden}) or not. */
+    void setStyleClip(boolean clips) {
+        styleClip = clips;
+        clip = clips || followMove != null;
+        updateClip();
+    }
+
+    /**
+     * Its children follow its frame's move {@code move} (`MountItem::FrameContent`): clipped to its
+     * bounds whatever its {@code overflow}, and with {@code scale} drawn scaled from {@code width} by
+     * {@code height} (px) to its current size, filling its width, centered. Null: they go back to
+     * its own {@code overflow} and size.
+     */
+    void follow(android.animation.Animator move, boolean scale, float width, float height) {
+        if (move == null && followMove == null) return;
+        followMove = move;
+        followScale = move != null && scale && width > 0;
+        followWidth = width;
+        followHeight = height;
+        clip = styleClip || move != null;
+        updateClip();
+        if (content != null) content.invalidate();
+    }
+
+    /** The move {@code move} ended: unless a later one took over, its children stop following it. */
+    void followEnded(android.animation.Animator move) {
+        if (followMove == move) follow(null, false, 0, 0);
+    }
+
+    /** The box whose children a shared element's move scales ({@link #follow}): the one it wraps for a wrapper. */
+    private Box scaling() {
+        Box owner = contentWrapper && getParent() instanceof Box ? (Box) getParent() : this;
+        return owner.followScale ? owner : null;
     }
 
     /** Applies clipping after a style change. */
@@ -1091,7 +1158,9 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             // corner's through a layer, and the WebView's Vulkan functor aborts when a frame
             // draws it that way (SIGTRAP in `WebViewFunctor::drawVk`, WebView 157 on Android
             // 17). A box holding one clips to the path instead, which draws its children once.
-            if (decor.continuous && canvas.isHardwareAccelerated() && !StackBox.showsWebView(this) && outside(shape, inset)) {
+            // Nor while a shared element's move scales the children: the pieces take their unscaled bounds.
+            if (decor.continuous && canvas.isHardwareAccelerated() && !StackBox.showsWebView(this) && scaling() == null
+                    && outside(shape, inset)) {
                 drawInCorners(canvas);
                 return;
             }

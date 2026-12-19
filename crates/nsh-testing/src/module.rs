@@ -95,6 +95,9 @@ pub(crate) struct Case {
     pub(crate) body: Option<Callback>,
     pub(crate) mode: Mode,
     pub(crate) timeout: Duration,
+    /// `test.fails`: passes when `body` throws or rejects, fails when it
+    /// completes without error.
+    pub(crate) expected_failure: bool,
 }
 
 /// A `beforeAll`, `afterAll`, `beforeEach` or `afterEach` function.
@@ -151,6 +154,7 @@ fn declare_test(
     body: Option<Callback>,
     mode: Mode,
     timeout: Option<f64>,
+    expected_failure: bool,
 ) -> Result<(), String> {
     let timeout = milliseconds(timeout)?;
     declare("`test`", |suite| {
@@ -159,6 +163,7 @@ fn declare_test(
             body,
             mode,
             timeout,
+            expected_failure,
         }));
     })
 }
@@ -213,7 +218,7 @@ impl Testing {
     /// after `timeout` milliseconds (30 000). The apps it opened are closed
     /// when it ends.
     pub fn test(name: String, body: Callback, timeout: Option<f64>) -> Result<(), String> {
-        declare_test(name, Some(body), Mode::Run, timeout)
+        declare_test(name, Some(body), Mode::Run, timeout, false)
     }
 
     /// Groups the tests and blocks `body` declares (at once) under `name`:
@@ -353,6 +358,7 @@ impl Testing {
             run,
             promise,
             not: false,
+            prefix: "",
         }
     }
 }
@@ -365,18 +371,24 @@ pub(crate) struct TestVariants;
 impl TestVariants {
     /// Declares a test that does not run: it is reported as skipped.
     pub(crate) fn skip(name: String, body: Callback, timeout: Option<f64>) -> Result<(), String> {
-        declare_test(name, Some(body), Mode::Skip, timeout)
+        declare_test(name, Some(body), Mode::Skip, timeout, false)
     }
 
     /// Declares a test that runs while the file's other tests, but those
     /// declared with `only`, are skipped: to focus on it for a while.
     pub(crate) fn only(name: String, body: Callback, timeout: Option<f64>) -> Result<(), String> {
-        declare_test(name, Some(body), Mode::Only, timeout)
+        declare_test(name, Some(body), Mode::Only, timeout, false)
     }
 
     /// Declares a test still to write: it is reported as one.
     pub(crate) fn todo(name: String) -> Result<(), String> {
-        declare_test(name, None, Mode::Todo, None)
+        declare_test(name, None, Mode::Todo, None, false)
+    }
+
+    /// Declares a test expected to fail: it passes when `body` throws or
+    /// rejects, and fails if `body` completes without error.
+    pub(crate) fn fails(name: String, body: Callback, timeout: Option<f64>) -> Result<(), String> {
+        declare_test(name, Some(body), Mode::Run, timeout, true)
     }
 }
 
@@ -1198,7 +1210,8 @@ pub struct PasteContent {
     pub text: Option<String>,
     /// The same content as HTML, as a browser or an office suite copies it.
     pub html: Option<String>,
-    /// Paths of files whose bytes are pasted (a screenshot: an image file),
+    /// Files whose bytes are pasted (a screenshot: an image file), as
+    /// filesystem paths or `file:` URLs (`new URL("./shot.png", import.meta.url).href`),
     /// each a `File` of `onPaste`, its type from its extension.
     pub files: Option<Vec<String>>,
     /// `file:` URLs of local files, as a file manager copies them.
@@ -1210,19 +1223,43 @@ impl PasteContent {
     fn read(self) -> Result<nsh_core::PasteEvent, String> {
         let mut paste = nsh_core::PasteEvent::new(self.text.unwrap_or_default());
         paste.html = self.html.unwrap_or_default();
-        for path in self.files.unwrap_or_default() {
-            let data = std::fs::read(&path).map_err(|e| format!("paste: {path}: {e}"))?;
-            let name = std::path::Path::new(&path)
-                .file_name()
-                .map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
-            paste.files.push(nsh_core::PastedFile::new(
-                name.clone(),
-                mime_of(&name),
-                data,
-            ));
+        for entry in self.files.unwrap_or_default() {
+            let path = paste_file_path(&entry)?;
+            let data = std::fs::read(&path).map_err(|e| format!("paste: {entry}: {e}"))?;
+            let name = path.file_name().map_or_else(
+                || path.to_string_lossy().into_owned(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            let mime = mime_of(&name);
+            paste
+                .files
+                .push(nsh_core::PastedFile::new(name, mime, data));
         }
         paste.uris = self.uris.unwrap_or_default();
         Ok(paste)
+    }
+}
+
+/// Resolves one entry of [`PasteContent::files`]: a `file:` URL becomes its
+/// local path; anything else stays a filesystem path as written.
+fn paste_file_path(entry: &str) -> Result<std::path::PathBuf, String> {
+    if entry
+        .get(..5)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"))
+    {
+        let url =
+            url::Url::parse(entry).map_err(|e| format!("paste: {entry}: invalid file URL: {e}"))?;
+        if let Some(host) = url.host_str()
+            && !host.eq_ignore_ascii_case("localhost")
+        {
+            return Err(format!(
+                "paste: {entry}: file URL must name a local file (got host `{host}`)"
+            ));
+        }
+        url.to_file_path()
+            .map_err(|()| format!("paste: {entry}: file URL does not name a local file"))
+    } else {
+        Ok(std::path::PathBuf::from(entry))
     }
 }
 
@@ -1667,6 +1704,26 @@ impl From<crate::screen::NativeComponent> for NativeComponent {
     }
 }
 
+/// A command a registered native component was sent (`ref.command`), as
+/// `app.nativeCommands` reports it.
+#[derive(Debug, Clone, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct NativeCommand {
+    /// The command's name.
+    pub name: String,
+    /// Its arguments, as JSON.
+    pub args: JsonValue,
+}
+
+impl From<crate::screen::NativeCommand> for NativeCommand {
+    fn from(command: crate::screen::NativeCommand) -> Self {
+        NativeCommand {
+            name: command.name.to_string(),
+            args: command.args,
+        }
+    }
+}
+
 /// Where layout placed a view (`app.layout`), in the root's points.
 #[derive(Debug, Clone, PartialEq, JsObject)]
 #[non_exhaustive]
@@ -1736,15 +1793,6 @@ pub struct LayoutTreeNode {
     pub children: Vec<LayoutTreeNode>,
 }
 
-fn view_type(kind: nsh_core::ViewKind) -> String {
-    let name = format!("{kind:?}");
-    let mut chars = name.chars();
-    chars
-        .next()
-        .map(|c| c.to_ascii_lowercase().to_string() + chars.as_str())
-        .unwrap_or_default()
-}
-
 /// Builds the tree of [`crate::Screen::layout_nodes`], which lists every
 /// view after the view it is in.
 fn layout_tree(nodes: &[crate::screen::LayoutNode]) -> Vec<LayoutTreeNode> {
@@ -1780,7 +1828,7 @@ fn layout_tree(nodes: &[crate::screen::LayoutNode]) -> Vec<LayoutTreeNode> {
             clip
         };
         LayoutTreeNode {
-            kind: view_type(node.kind),
+            kind: crate::screen::view_kind_name(node.kind).to_owned(),
             test_id: node.test_id.as_deref().map(str::to_owned),
             frame: LayoutFrame {
                 x: f64::from(x),
@@ -2740,8 +2788,8 @@ impl App {
     /// points (positive `y`: content moves up, as DOM's `deltaY`). The
     /// nearest view there listening hears `onWheel`, with the modifier keys
     /// `keyboard.down` holds (Ctrl-wheel zoom); otherwise the scroll view
-    /// the platform's rule picks moves. Headless only for now; elsewhere it
-    /// rejects (`ERR_NSH_TEST_UNSUPPORTED`).
+    /// the platform's rule picks moves. Desktops and the web, headless and on
+    /// Windows for now; elsewhere it rejects (`ERR_NSH_TEST_UNSUPPORTED`).
     pub async fn wheel(this: Instance<Self>, selector: String, by: WheelBy) -> Result<(), JsError> {
         let delta = nsh_core::geometry::point(by.x, by.y);
         step(&this, move |app| app.wheel(&selector, delta)).await
@@ -2849,9 +2897,9 @@ impl App {
 
     /// Pastes `content` into the input `selector` names (or the first input
     /// in it), as the user's paste does with it on the clipboard: the input
-    /// takes the focus and hears `onPaste` (`files` are paths whose bytes
-    /// it gets as `File`s), then its text goes in as `pasteBehavior` says.
-    /// The machine's clipboard stays as it was.
+    /// takes the focus and hears `onPaste` (`files` are filesystem paths or
+    /// `file:` URLs whose bytes it gets as `File`s), then its text goes in
+    /// as `pasteBehavior` says. The machine's clipboard stays as it was.
     pub async fn paste(
         this: Instance<Self>,
         selector: String,
@@ -3056,6 +3104,20 @@ impl App {
         })
     }
 
+    /// The commands the registered native component the view `selector`
+    /// names was sent (`ref.command`) since it mounted, in order: each
+    /// its `name` and `args`. Reading does not clear the log. `null` when
+    /// no view matches, and empty when it was sent none. Throws when the
+    /// view hosts no native component or the selector is ambiguous.
+    /// Headless runs only (`ERR_NSH_TEST_UNSUPPORTED` with `--target`).
+    pub fn native_commands(&self, selector: String) -> Result<Option<Vec<NativeCommand>>, JsError> {
+        self.with(|app| {
+            app.native_commands(&selector).map(|commands| {
+                commands.map(|commands| commands.into_iter().map(NativeCommand::from).collect())
+            })
+        })
+    }
+
     /// Where layout placed the view `selector` names, in the root's
     /// points: `x`, `y`, `width`, `height`, whether it is `hidden`, and
     /// whether a view around it that clips cuts it (`clipped`); `null`
@@ -3068,7 +3130,6 @@ impl App {
     /// `type`, `testID` (absent without one), `frame` in the window's
     /// points, `hidden`, `clipped` and the nodes inside it (`children`).
     /// Styles are not here: read them with `viewStyle` and `spanStyle`.
-    /// Headless runs only.
     pub fn layout_tree(&self) -> Result<Vec<LayoutTreeNode>, JsError> {
         self.with(|app| app.layout_nodes().map(|nodes| layout_tree(&nodes)))
     }
@@ -3130,8 +3191,8 @@ impl App {
     /// `Picker.pickFiles`; the request's `kind` says which):
     /// `handler` gets what the pick asks and returns the files the user
     /// picks, given as they are (no scaling or conversion), or `null` to
-    /// cancel. Without a handler, every pick is cancelled. Headless runs
-    /// only: a real platform shows its picker.
+    /// cancel. Without a handler, every pick is cancelled. Works headless and
+    /// on every `--target`, without opening a system picker dialog.
     pub fn on_pick(&mut self, #[args(pick)] handler: Callback<PickRequest, Option<Vec<PickFile>>>) {
         *self.steps.pick.borrow_mut() = Some(handler);
     }
@@ -3465,8 +3526,7 @@ impl App {
     }
 
     /// The item on the clipboard now, `{ text, html? }` (`Clipboard.write`;
-    /// text alone has no `html`), `null` when it holds none. Headless tests
-    /// only.
+    /// text alone has no `html`), `null` when it holds none.
     pub fn clipboard_item(&self) -> Result<Option<ClipboardItem>, JsError> {
         self.with(|app| app.clipboard_item())
     }
@@ -3598,14 +3658,18 @@ pub struct Expectation {
     /// `expect` was given a promise.
     promise: bool,
     not: bool,
+    /// Matcher prefix (`""` or `"resolves."`) for structured failure reporting.
+    prefix: &'static str,
 }
 
 /// What a matcher shows of the value it expected: the value as
-/// [`values::show`] writes it, and a note after it (why `toBe` failed when
-/// the values are equal but not the same).
+/// [`values::show`] writes it, a note after it (why `toBe` failed when
+/// the values are equal but not the same), and the first mismatching
+/// JSONPath-like path (`$.items[2].price`) for deep matchers.
 struct Want {
     shown: String,
     note: &'static str,
+    path: Option<String>,
 }
 
 #[class]
@@ -3618,6 +3682,7 @@ impl Expectation {
             run: self.run.clone(),
             promise: self.promise,
             not: !self.not,
+            prefix: self.prefix,
         }
     }
 
@@ -3654,7 +3719,7 @@ impl Expectation {
     /// it (a string), or matches it (a `RegExp`, run by the JS engine as
     /// `text.search(pattern)` runs it).
     pub fn to_match(&self, pattern: Pattern) -> Check {
-        self.verdict("to match", move |host, value| {
+        self.verdict("toMatch", "to match", move |host, value| {
             let holds = match value.as_string() {
                 Some(text) => pattern.matches(host, &text)?,
                 None => false,
@@ -3664,6 +3729,7 @@ impl Expectation {
                 Some(Want {
                     shown: pattern.describe(),
                     note: "",
+                    path: None,
                 }),
             ))
         })
@@ -3673,7 +3739,7 @@ impl Expectation {
     /// counts them), an array, a typed array, or any object with a numeric
     /// `length`.
     pub fn to_have_length(&self, length: f64) -> Check {
-        self.verdict("to have length", move |_, value| {
+        self.verdict("toHaveLength", "to have length", move |_, value| {
             let len = match value.kind() {
                 JsKind::String => value.as_string().map(|s| s.encode_utf16().count() as f64),
                 JsKind::Array | JsKind::Function | JsKind::Object => {
@@ -3686,6 +3752,7 @@ impl Expectation {
                 Some(Want {
                     shown: values::number(length),
                     note: "",
+                    path: None,
                 }),
             ))
         })
@@ -3693,21 +3760,21 @@ impl Expectation {
 
     /// The value is `null` (`toBeUndefined` checks for `undefined`).
     pub fn to_be_null(&self) -> Check {
-        self.verdict("to be null", |_, value| {
+        self.verdict("toBeNull", "to be null", |_, value| {
             Ok((value.kind() == JsKind::Null, None))
         })
     }
 
     /// The value is `undefined`.
     pub fn to_be_undefined(&self) -> Check {
-        self.verdict("to be undefined", |_, value| {
+        self.verdict("toBeUndefined", "to be undefined", |_, value| {
             Ok((value.kind() == JsKind::Undefined, None))
         })
     }
 
     /// The value is defined: anything but `undefined`, `null` included.
     pub fn to_be_defined(&self) -> Check {
-        self.verdict("to be defined", |_, value| {
+        self.verdict("toBeDefined", "to be defined", |_, value| {
             Ok((value.kind() != JsKind::Undefined, None))
         })
     }
@@ -3715,29 +3782,66 @@ impl Expectation {
     /// The value is `NaN`.
     #[allow(non_snake_case)]
     pub fn to_be_NaN(&self) -> Check {
-        self.verdict("to be NaN", |_, value| {
+        self.verdict("toBeNaN", "to be NaN", |_, value| {
             Ok((value.as_number().is_some_and(f64::is_nan), None))
         })
     }
 
     /// The value (a number) is more than `n`.
     pub fn to_be_greater_than(&self, n: f64) -> Check {
-        self.compare(n, "to be greater than", move |a| a > n)
+        self.compare(n, "toBeGreaterThan", "to be greater than", move |a| a > n)
     }
 
     /// The value (a number) is `n` or more.
     pub fn to_be_greater_than_or_equal(&self, n: f64) -> Check {
-        self.compare(n, "to be greater than or equal to", move |a| a >= n)
+        self.compare(
+            n,
+            "toBeGreaterThanOrEqual",
+            "to be greater than or equal to",
+            move |a| a >= n,
+        )
     }
 
     /// The value (a number) is less than `n`.
     pub fn to_be_less_than(&self, n: f64) -> Check {
-        self.compare(n, "to be less than", move |a| a < n)
+        self.compare(n, "toBeLessThan", "to be less than", move |a| a < n)
     }
 
     /// The value (a number) is `n` or less.
     pub fn to_be_less_than_or_equal(&self, n: f64) -> Check {
-        self.compare(n, "to be less than or equal to", move |a| a <= n)
+        self.compare(
+            n,
+            "toBeLessThanOrEqual",
+            "to be less than or equal to",
+            move |a| a <= n,
+        )
+    }
+
+    /// The value (a number) is close to `n` within `numDigits` decimal digits
+    /// (2 by default: `|actual - n| < 10^(-numDigits) / 2`).
+    pub fn to_be_close_to(&self, n: f64, num_digits: Option<f64>) -> Check {
+        let digits = num_digits.unwrap_or(2.0);
+        self.verdict("toBeCloseTo", "to be close to", move |_, value| {
+            let holds = value.as_number().is_some_and(|actual| {
+                if actual.is_infinite() && n.is_infinite() {
+                    actual.is_sign_positive() == n.is_sign_positive()
+                } else {
+                    (actual - n).abs() < 10_f64.powf(-digits) / 2.0
+                }
+            });
+            Ok((
+                holds,
+                Some(Want {
+                    shown: format!(
+                        "{} (within {} digits)",
+                        values::number(n),
+                        values::number(digits)
+                    ),
+                    note: "",
+                    path: None,
+                }),
+            ))
+        })
     }
 
     /// The function throws; given `expected`, an error that matches it: a
@@ -3767,20 +3871,26 @@ impl Expectation {
                 error.as_ref(),
                 expected.as_ref(),
                 not,
-                "the function",
-                "to throw",
+                ThrowSource::Sync,
             )
         }))
     }
 
-    fn compare(&self, n: f64, what: &'static str, holds: impl Fn(f64) -> bool + 'static) -> Check {
-        self.verdict(what, move |_, value| {
+    fn compare(
+        &self,
+        n: f64,
+        matcher: &'static str,
+        what: &'static str,
+        holds: impl Fn(f64) -> bool + 'static,
+    ) -> Check {
+        self.verdict(matcher, what, move |_, value| {
             let holds = value.kind() == JsKind::Number && value.as_number().is_some_and(holds);
             Ok((
                 holds,
                 Some(Want {
                     shown: values::number(n),
                     note: "",
+                    path: None,
                 }),
             ))
         })
@@ -3789,11 +3899,25 @@ impl Expectation {
     /// The value is `expected`, as `Object.is` says (Jest's `toBe`): the
     /// same primitive (`NaN` is `NaN`, `0` is not `-0`), or the same object.
     pub fn to_be(&self, expected: Kept) -> Check {
-        self.verdict("to be", move |host, value| {
+        let not = self.not;
+        self.verdict("toBe", "to be", move |host, value| {
             let expected = expected.get(host)?;
             let expected = expected.get();
-            if value.same_value(expected) {
-                return Ok((true, None));
+            let same = value.same_value(expected);
+            // Describing the operands reads their members, getters included:
+            // only a failing check does it (#6673).
+            if same != not {
+                return Ok((same, None));
+            }
+            if same {
+                return Ok((
+                    true,
+                    Some(Want {
+                        shown: values::show(expected),
+                        note: "",
+                        path: None,
+                    }),
+                ));
             }
             let note = if values::equals(value, expected).map_err(|e| e.0)? {
                 " (an equal value, not the same one: `toEqual` compares members)"
@@ -3805,6 +3929,7 @@ impl Expectation {
                 Some(Want {
                     shown: values::show(expected),
                     note,
+                    path: None,
                 }),
             ))
         })
@@ -3817,14 +3942,15 @@ impl Expectation {
     /// `ArrayBuffer`s and typed arrays by their bytes, errors by name and
     /// message; `NaN` equals `NaN`; classes are not compared.
     pub fn to_equal(&self, expected: Kept) -> Check {
-        self.verdict("to equal", move |host, value| {
+        self.verdict("toEqual", "to equal", move |host, value| {
             let expected = expected.get(host)?;
-            let holds = values::equals(value, expected.get()).map_err(|e| e.0)?;
+            let mismatch = values::first_mismatch(value, expected.get()).map_err(|e| e.0)?;
             Ok((
-                holds,
+                mismatch.is_none(),
                 Some(Want {
                     shown: values::show(expected.get()),
                     note: "",
+                    path: mismatch,
                 }),
             ))
         })
@@ -3836,15 +3962,16 @@ impl Expectation {
     /// item by item, all of them):
     /// `expect(app.dialogs()[0]).toMatchObject({ title: "Delete?" })`.
     pub fn to_match_object(&self, subset: Kept) -> Check {
-        self.verdict("to match object", move |host, value| {
+        self.verdict("toMatchObject", "to match object", move |host, value| {
             let subset = subset.get(host)?;
             subset_of(subset.get())?;
-            let holds = values::matches_object(value, subset.get()).map_err(|e| e.0)?;
+            let mismatch = values::first_subset_mismatch(value, subset.get()).map_err(|e| e.0)?;
             Ok((
-                holds,
+                mismatch.is_none(),
                 Some(Want {
                     shown: values::show(subset.get()),
                     note: "",
+                    path: mismatch,
                 }),
             ))
         })
@@ -3854,7 +3981,7 @@ impl Expectation {
     /// holds `item`, as `===` says (Jest's `toContain`); or (a string)
     /// contains it.
     pub fn to_contain(&self, item: Kept) -> Check {
-        self.verdict("to contain", move |host, value| {
+        self.verdict("toContain", "to contain", move |host, value| {
             let item = item.get(host)?;
             let holds = match (value.as_string(), item.get().as_string()) {
                 (Some(text), Some(part)) => text.contains(&part),
@@ -3868,6 +3995,7 @@ impl Expectation {
                 Some(Want {
                     shown: values::show(item.get()),
                     note: "",
+                    path: None,
                 }),
             ))
         })
@@ -3877,7 +4005,7 @@ impl Expectation {
     /// holds an item equal to `item`, as `toEqual` says (Jest's
     /// `toContainEqual`).
     pub fn to_contain_equal(&self, item: Kept) -> Check {
-        self.verdict("to contain equal", move |host, value| {
+        self.verdict("toContainEqual", "to contain equal", move |host, value| {
             let item = item.get(host)?;
             let mut holds = false;
             for i in items(value)? {
@@ -3891,6 +4019,7 @@ impl Expectation {
                 Some(Want {
                     shown: values::show(item.get()),
                     note: "",
+                    path: None,
                 }),
             ))
         })
@@ -3898,22 +4027,27 @@ impl Expectation {
 
     /// The value is truthy, as JS sees it.
     pub fn to_be_truthy(&self) -> Check {
-        self.verdict("to be truthy", |_, value| Ok((values::truthy(value), None)))
+        self.verdict("toBeTruthy", "to be truthy", |_, value| {
+            Ok((values::truthy(value), None))
+        })
     }
 
     /// The value is falsy, as JS sees it.
     pub fn to_be_falsy(&self) -> Check {
-        self.verdict("to be falsy", |_, value| Ok((!values::truthy(value), None)))
+        self.verdict("toBeFalsy", "to be falsy", |_, value| {
+            Ok((!values::truthy(value), None))
+        })
     }
 
     /// The check `holds` makes of the value, made as it goes back to JS:
     /// whether it holds, and what it expected, shown (`None`: nothing).
     fn verdict(
         &self,
+        matcher: &'static str,
         what: &'static str,
         holds: impl FnOnce(&dyn JsHost, JsIn<'_>) -> Result<(bool, Option<Want>), String> + 'static,
     ) -> Check {
-        let (value, not) = (self.value.clone(), self.not);
+        let (value, not, prefix) = (self.value.clone(), self.not, self.prefix);
         let hint = match (&self.run, self.promise) {
             (_, true) => {
                 "; `expect` was given a promise: check what it settles to with `resolves` or `rejects`"
@@ -3929,22 +4063,44 @@ impl Expectation {
             if holds != not {
                 return Ok(());
             }
-            let not = if not { "not " } else { "" };
+            let not_word = if not { "not " } else { "" };
+            let matcher_name = if not {
+                format!("{prefix}not.{matcher}")
+            } else {
+                format!("{prefix}{matcher}")
+            };
             let shown = values::show(value.get());
             let limit = crate::failure::SCREEN_TEXT_LIMIT;
-            Err(match wanted {
+            let (message, actual, expected, path) = match wanted {
                 Some(Want {
                     shown: expected,
                     note,
+                    path,
                 }) => {
                     let (shown, expected) = values::show_pair(&shown, &expected, limit);
-                    format!("expected {shown} {not}{what} {expected}{note}{hint}")
+                    let message =
+                        format!("expected {shown} {not_word}{what} {expected}{note}{hint}");
+                    (
+                        message,
+                        Some(shown),
+                        Some(expected),
+                        if not { None } else { path },
+                    )
                 }
-                None => format!(
-                    "expected {} {not}{what}{hint}",
-                    values::shorten(&shown, limit)
-                ),
-            })
+                None => {
+                    let shown = values::shorten(&shown, limit);
+                    let message = format!("expected {shown} {not_word}{what}{hint}");
+                    (message, Some(shown), None, None)
+                }
+            };
+            crate::run::record_assertion(crate::run::AssertionDetail {
+                message: message.clone(),
+                matcher: matcher_name,
+                expected,
+                actual,
+                path,
+            });
+            Err(message)
         })
     }
 }
@@ -3990,8 +4146,7 @@ impl Rejection {
                 error.as_ref(),
                 expected.as_ref(),
                 not,
-                subject(promise),
-                "to reject",
+                ThrowSource::Rejects { promise },
             )
         }))
     }
@@ -4014,32 +4169,56 @@ impl Rejection {
                 Some(json) => Some(JsOwned::new(host, host.json(json).map_err(|e| e.0)?)),
                 None => None,
             };
-            let holds = match &error {
+            let mismatch = match &error {
                 Some(error) => {
-                    values::matches_object(error.get(), subset.get()).map_err(|e| e.0)?
+                    let mismatch = values::first_subset_mismatch(error.get(), subset.get())
+                        .map_err(|e| e.0)?;
+                    if mismatch.is_none() != not {
+                        return Ok(());
+                    }
+                    mismatch
                 }
-                None => false,
+                // A resolved promise always fails `.rejects`, even with `.not`.
+                None => None,
             };
-            if holds != not {
-                return Ok(());
-            }
             let not_ = if not { "not " } else { "" };
             let subject = subject(promise);
             let limit = crate::failure::SCREEN_TEXT_LIMIT;
             let subset = values::show(subset.get());
-            Err(match error {
+            let (message, expected, actual, path) = match error {
                 Some(error) => {
                     let rejected = values::show(error.get());
                     let (subset, rejected) = values::show_pair(&subset, &rejected, limit);
-                    format!(
+                    let message = format!(
                         "expected {subject} {not_}to reject with a value matching {subset}; it rejected with {rejected}"
+                    );
+                    (
+                        message,
+                        Some(subset),
+                        Some(rejected),
+                        if not { None } else { mismatch },
                     )
                 }
-                None => format!(
-                    "expected {subject} {not_}to reject with a value matching {}; it resolved",
-                    values::shorten(&subset, limit)
-                ),
-            })
+                None => {
+                    let subset = values::shorten(&subset, limit);
+                    let message = format!(
+                        "expected {subject} to reject with a value {not_}matching {subset}; it resolved"
+                    );
+                    (message, Some(subset), None, None)
+                }
+            };
+            crate::run::record_assertion(crate::run::AssertionDetail {
+                message: message.clone(),
+                matcher: if not {
+                    "rejects.not.toMatchObject".into()
+                } else {
+                    "rejects.toMatchObject".into()
+                },
+                expected,
+                actual,
+                path,
+            });
+            Err(message)
         }))
     }
 }
@@ -4093,6 +4272,7 @@ async fn resolved(this: Instance<Resolution>) -> Result<Expectation, String> {
             run: None,
             promise: false,
             not,
+            prefix: "resolves.",
         }),
         Err(error) => Err(format!(
             "expected {} to resolve; it rejected with {}",
@@ -4134,33 +4314,80 @@ fn error_json(error: &Exception) -> JsonValue {
         .unwrap_or_else(|| serde_json::json!({ "name": "Error", "message": error.message }))
 }
 
+/// Whether [`thrown`] checks a sync function (`toThrow`) or a promise
+/// rejection (`rejects.toThrow`, where a resolved promise always fails even
+/// with `.not`).
+#[derive(Clone, Copy)]
+enum ThrowSource {
+    Sync,
+    Rejects { promise: bool },
+}
+
 /// Checks what a function threw or a promise rejected with (`error`;
-/// `None`: nothing) against `expected`; `subject` names what was checked.
+/// `None`: nothing) against `expected`.
 fn thrown(
     host: &dyn JsHost,
     error: Option<&Exception>,
     expected: Option<&ErrorMatch>,
     not: bool,
-    subject: &str,
-    what: &str,
+    source: ThrowSource,
 ) -> Result<(), String> {
-    let holds = match (error, expected) {
-        (Some(error), Some(expected)) => expected.matches(host, error)?,
-        (Some(_), None) => true,
-        (None, _) => false,
-    };
-    if holds != not {
+    let require_error = matches!(source, ThrowSource::Rejects { .. });
+    if let Some(error) = error {
+        let holds = match expected {
+            Some(expected) => expected.matches(host, error)?,
+            None => true,
+        };
+        if holds != not {
+            return Ok(());
+        }
+    } else if !require_error && not {
         return Ok(());
     }
-    let not_ = if not { "not " } else { "" };
-    let wanted = expected.map_or(String::new(), |e| format!(" {}", e.describe()));
-    Err(match error {
-        Some(error) => format!(
-            "expected {subject} {not_}{what}{wanted}; it threw {}",
-            describe_error(error)
+    let (subject, what, matcher) = match source {
+        ThrowSource::Sync => (
+            "the function",
+            "to throw",
+            if not { "not.toThrow" } else { "toThrow" },
         ),
-        None => format!("expected {subject} {not_}{what}{wanted}; it did not"),
-    })
+        ThrowSource::Rejects { promise } => (
+            subject(promise),
+            "to reject",
+            if not {
+                "rejects.not.toThrow"
+            } else {
+                "rejects.toThrow"
+            },
+        ),
+    };
+    let expected_desc = expected.map(ErrorMatch::describe);
+    let wanted = expected_desc
+        .as_deref()
+        .map_or(String::new(), |e| format!(" {e}"));
+    let actual_desc = error.map(describe_error);
+    let message = match (&actual_desc, require_error) {
+        (Some(actual), _) => {
+            let not_ = if not { "not " } else { "" };
+            format!("expected {subject} {not_}{what}{wanted}; it threw {actual}")
+        }
+        (None, false) => format!("expected {subject} {what}{wanted}; it did not"),
+        (None, true) => {
+            let detail = match (not, expected_desc.as_deref()) {
+                (false, Some(e)) => format!(" {e}"),
+                (true, Some(e)) => format!(" (not {e})"),
+                (_, None) => String::new(),
+            };
+            format!("expected {subject} {what}{detail}; it resolved")
+        }
+    };
+    crate::run::record_assertion(crate::run::AssertionDetail {
+        message: message.clone(),
+        matcher: matcher.to_owned(),
+        expected: expected_desc,
+        actual: actual_desc,
+        path: None,
+    });
+    Err(message)
 }
 
 /// `error` as failure messages say it: its class, message and `code`
@@ -4402,6 +4629,11 @@ const fails = (f, message) => {{
             expect(o).toBe(o);
             const f = () => 1;
             expect(f).toBe(f);
+            let reads = 0;
+            const lazy = { get updated() { reads++; return 1; } };
+            expect(lazy).toBe(lazy);
+            expect(lazy).not.toBe({ updated: 1 });
+            expect(reads).toBe(0);
             fails(() => expect({}).toBe({}), "expected {} to be {} (an equal value, not the same one: `toEqual` compares members)");
             fails(() => expect([1]).toBe([2]), "expected [1] to be [2]");
             fails(() => expect(1).toBe("1"), 'expected 1 to be "1"');
@@ -4576,6 +4808,8 @@ const fails = (f, message) => {{
             expect(boom).not.toThrow(new Error("not a"));
             // A string thrown is no error of any class.
             expect(() => { throw "x"; }).not.toThrow(Error);
+            expect(() => {}).not.toThrow();
+            expect(() => {}).not.toThrow("x");
             fails(() => expect(() => {}).toThrow("x"), 'expected the function to throw "x"; it did not');
             fails(
                 () => expect(() => {
@@ -4682,6 +4916,24 @@ const fails = (f, message) => {{
             expect("3").not.toBeGreaterThan(2);
             fails(() => expect(3).toBeLessThan(2.5), "expected 3 to be less than 2.5");
             fails(() => expect(3).toBeLessThan(2), "expected 3 to be less than 2");
+            expect(0.1 + 0.2).toBeCloseTo(0.3);
+            expect(0.1 + 0.2).toBeCloseTo(0.3, 5);
+            expect(0.1 + 0.2).not.toBeCloseTo(0.3, 20);
+            expect(100.4).toBeCloseTo(100, 0);
+            expect(104).toBeCloseTo(100, -1);
+            expect(Infinity).toBeCloseTo(Infinity);
+            expect(-Infinity).toBeCloseTo(-Infinity);
+            expect(Infinity).not.toBeCloseTo(-Infinity);
+            expect(NaN).not.toBeCloseTo(NaN);
+            expect("0.3").not.toBeCloseTo(0.3);
+            fails(
+                () => expect(0.1 + 0.2).toBeCloseTo(0.4),
+                "expected 0.30000000000000004 to be close to 0.4 (within 2 digits)",
+            );
+            fails(
+                () => expect(0.1 + 0.2).not.toBeCloseTo(0.3, 5),
+                "expected 0.30000000000000004 not to be close to 0.3 (within 5 digits)",
+            );
         "#);
     }
 
@@ -4765,5 +5017,112 @@ const fails = (f, message) => {{
             stub_response(&json!({ "open": 1 })).unwrap_err().0,
             "expected a boolean, got 1"
         );
+    }
+
+    #[test]
+    fn paste_file_path_accepts_plain_paths_and_local_file_urls() {
+        assert_eq!(
+            paste_file_path("fixtures/shot 1.png").unwrap(),
+            std::path::PathBuf::from("fixtures/shot 1.png")
+        );
+        assert_eq!(
+            paste_file_path("100% real.png").unwrap(),
+            std::path::PathBuf::from("100% real.png")
+        );
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                paste_file_path("file:///tmp/shot%201.png").unwrap(),
+                std::path::PathBuf::from("/tmp/shot 1.png")
+            );
+            assert_eq!(
+                paste_file_path("FILE:///tmp/%E4%B8%AD%E6%96%87.txt").unwrap(),
+                std::path::PathBuf::from("/tmp/中文.txt")
+            );
+            assert_eq!(
+                paste_file_path("file://localhost/tmp/a.png").unwrap(),
+                std::path::PathBuf::from("/tmp/a.png")
+            );
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                paste_file_path("file:///C:/Users/me/shot%201.png").unwrap(),
+                std::path::PathBuf::from(r"C:\Users\me\shot 1.png")
+            );
+            assert_eq!(
+                paste_file_path("FILE:///D:/My%20Docs/%E4%B8%AD%E6%96%87.txt").unwrap(),
+                std::path::PathBuf::from(r"D:\My Docs\中文.txt")
+            );
+            assert_eq!(
+                paste_file_path("file://localhost/C:/a.png").unwrap(),
+                std::path::PathBuf::from(r"C:\a.png")
+            );
+            let missing_drive = paste_file_path("file:///tmp/a.png").unwrap_err();
+            assert!(
+                missing_drive.contains("does not name a local file"),
+                "{missing_drive}"
+            );
+        }
+        let remote = paste_file_path("file://example.com/tmp/a.png").unwrap_err();
+        assert!(remote.contains("local file"), "{remote}");
+        assert!(remote.contains("example.com"), "{remote}");
+        let malformed = paste_file_path("file://[::1").unwrap_err();
+        assert!(malformed.contains("invalid file URL"), "{malformed}");
+    }
+
+    #[test]
+    fn paste_content_read_loads_paths_and_decoded_file_urls() {
+        let dir = std::env::temp_dir().join(format!("nsh-paste-file-urls-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("my shot.png");
+        let bytes = b"\x89PNG-fixture".to_vec();
+        std::fs::write(&file, &bytes).unwrap();
+        let file_url = url::Url::from_file_path(&file).unwrap().to_string();
+        assert!(file_url.contains("my%20shot.png"), "{file_url}");
+        let upper_url = file_url.replacen("file:", "FILE:", 1);
+
+        let from_path = PasteContent {
+            files: Some(vec![file.to_string_lossy().into_owned()]),
+            ..Default::default()
+        }
+        .read()
+        .unwrap();
+        assert_eq!(from_path.files.len(), 1);
+        assert_eq!(from_path.files[0].name, "my shot.png");
+        assert_eq!(from_path.files[0].mime, "image/png");
+        assert_eq!(from_path.files[0].data, bytes);
+
+        for url in [file_url, upper_url] {
+            let from_url = PasteContent {
+                files: Some(vec![url]),
+                ..Default::default()
+            }
+            .read()
+            .unwrap();
+            assert_eq!(from_url.files.len(), 1);
+            assert_eq!(from_url.files[0].name, "my shot.png");
+            assert_eq!(from_url.files[0].mime, "image/png");
+            assert_eq!(from_url.files[0].data, bytes);
+        }
+
+        let err = PasteContent {
+            files: Some(vec!["file://example.com/my%20shot.png".to_owned()]),
+            ..Default::default()
+        }
+        .read()
+        .unwrap_err();
+        assert!(err.contains("local file"), "{err}");
+
+        let err = PasteContent {
+            files: Some(vec!["file://[::1".to_owned()]),
+            ..Default::default()
+        }
+        .read()
+        .unwrap_err();
+        assert!(err.contains("invalid file URL"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

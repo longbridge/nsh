@@ -532,6 +532,12 @@ pub(crate) struct Rv {
     /// what the core reveals in the editor's scroll view and the scroll
     /// views around it (`Rv::scroll_into_view`).
     pub(crate) reveal_target: ElementRef,
+    /// Where `reveal_target` stands: the rect the last selection reveal
+    /// brought into view. Set by the reveal itself, not derived from the
+    /// layout: an edit renders the changed block anew before its text is
+    /// measured, and a box read from the geometry then would stand at the
+    /// content's origin when the core reveals it.
+    pub(crate) reveal_rect: Signal<Bounds<Points>>,
     pub(crate) scroll_y: Signal<Points>,
     /// `scroll_y` outside the reactive graph, for the page queries JS
     /// asks (`pageCoordsAtPos`, `posAtPageCoords`).
@@ -654,6 +660,7 @@ impl Rv {
             scroll: element_ref(),
             content: element_ref(),
             reveal_target: element_ref(),
+            reveal_rect: signal(Bounds::default()),
             scroll_y: signal(px(0.0)),
             scrolled: Rc::default(),
             viewport: signal(Size::default()),
@@ -4455,7 +4462,9 @@ impl Rv {
         // An editor without a height scrolls nothing of its own, and the
         // scroll views around it can clip the caret too. Reveal the same
         // box in them as well, nearest edge first and without animation,
-        // as the scroll above.
+        // as the scroll above. The box moves there in this commit, before
+        // the core turns the reveal into scrolls.
+        self.reveal_rect.set(caret);
         self.reveal_target.reveal(
             RevealOptions::default()
                 .vertical(ScrollAlignment::Nearest)
@@ -5334,6 +5343,28 @@ fn word_bounds(text: &str) -> Vec<(usize, usize)> {
     out
 }
 
+/// The platform's dictionary word (UTF-16 range) at UTF-16 offset `off` of
+/// `text` when the character there (the one before, at the end) is Chinese
+/// or Japanese; `nsh_core::words`.
+fn spaceless_word_at(text: &str, off: usize) -> Option<(usize, usize)> {
+    let mut units = 0;
+    let mut probe = None;
+    for (i, c) in text.char_indices() {
+        if units >= off {
+            probe = Some(i);
+            break;
+        }
+        units += c.len_utf16();
+    }
+    let probe = match probe {
+        Some(i) => i,
+        None => text.char_indices().next_back()?.0,
+    };
+    let word = nsh_core::words::spaceless_word_at(text, probe)?;
+    let a = utf16_len(&text[..word.start]);
+    Some((a, a + utf16_len(&text[word])))
+}
+
 /// The word at `pos` (document positions), for a double press.
 pub(crate) fn word_at(doc: &Node, pos: usize) -> Option<(usize, usize)> {
     let p = doc.resolve(pos).ok()?;
@@ -5344,6 +5375,9 @@ pub(crate) fn word_at(doc: &Node, pos: usize) -> Option<(usize, usize)> {
     let text = inline_text(p.parent());
     let off = pos - start;
     let end = utf16_len(&text);
+    if let Some((a, b)) = spaceless_word_at(&text, off) {
+        return Some((start + a, start + b));
+    }
     let mut at = 0;
     for w in text.split_word_bounds() {
         let len = w.encode_utf16().count();

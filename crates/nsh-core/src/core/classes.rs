@@ -416,9 +416,14 @@ impl<M: TextEngine> Core<M> {
         if env.platform != self.class_env.platform {
             self.resolved_styles.clear();
         }
+        let motion = env.reduce_motion != self.class_env.reduce_motion;
         self.class_env = env;
         if env.reduce_motion {
             self.clear_pressed_impulses();
+        }
+        // Heroes link with nothing with reduced motion.
+        if motion && !self.shared.heroes.is_empty() {
+            self.all_hero_links_changed();
         }
         self.restyle_where(changed);
         self.parts_restyled();
@@ -522,7 +527,7 @@ impl<M: TextEngine> Core<M> {
             .pressed_impulses
             .iter()
             .any(|&(k, imp_id, _)| k == key && imp_id == id);
-        let held = self.held_pressed() == Some(key) || impulse_held;
+        let held = self.components.touch.pressed.contains(&Some(id)) || impulse_held;
         let node = &mut self.nodes[key as usize];
         let mut new = node.states & !REPORTED | states & REPORTED;
         if held {
@@ -872,37 +877,19 @@ impl<M: TextEngine> Core<M> {
             .is_ok_and(|k| self.nodes[k as usize].states & state::FOCUS_WITHIN != 0)
     }
 
-    /// The node whose pressed state the touch responder holds.
-    fn held_pressed(&self) -> Option<Key> {
-        self.components
-            .touch
-            .pressed
-            .and_then(|id| self.key(id).ok())
-    }
-
-    /// Holds the `active:` (and `group-active:`) state on the components'
-    /// touch responder `id` until its touches end (`None`): a drag that
-    /// leaves its view, which the platform stops reporting as pressed,
-    /// keeps it pressed, as CSS's `:active` holds until the button is
-    /// released. The one held before is released.
-    pub(super) fn hold_pressed(&mut self, id: Option<NodeId>) {
-        let before = self.held_pressed();
-        self.components.touch.pressed = id;
-        if let Some(key) = before {
-            let prev_id = self.nodes[key as usize].id;
-            let impulse_held = self
-                .pressed_impulses
-                .iter()
-                .any(|&(k, imp_id, _)| k == key && imp_id == prev_id);
-            if !impulse_held {
-                let node = &mut self.nodes[key as usize];
-                if node.states & state::PRESSED != 0 {
-                    node.states &= !state::PRESSED;
-                    self.states_changed(key);
-                }
-            }
+    /// Hold `active:` and `group-active:` across drags outside the responder.
+    /// Releasing one side leaves the other responder and tap feedback intact.
+    pub(super) fn hold_pressed(&mut self, side: super::touch::Side, id: Option<NodeId>) {
+        let previous = std::mem::replace(&mut self.components.touch.pressed[side as usize], id);
+        if let Some(previous) = previous
+            && let Ok(key) = self.key(previous)
+        {
+            let states = self.nodes[key as usize].states;
+            self.set_node_states(key, states & !state::PRESSED);
         }
-        if let Some(key) = self.held_pressed() {
+        if let Some(id) = id
+            && let Ok(key) = self.key(id)
+        {
             let node = &mut self.nodes[key as usize];
             if node.states & state::PRESSED == 0 {
                 node.states |= state::PRESSED;
@@ -2727,10 +2714,12 @@ impl<M: TextEngine> Core<M> {
                 rtl,
                 has_logical,
             });
-            if self.resolved_styles.len() >= RESOLVED_STYLE_CACHE {
-                self.resolved_styles.clear();
+            if !self.restyling_bound {
+                if self.resolved_styles.len() >= RESOLVED_STYLE_CACHE {
+                    self.resolved_styles.clear();
+                }
+                self.resolved_styles.insert(cache_key, entry.clone());
             }
-            self.resolved_styles.insert(cache_key, entry.clone());
             entry
         };
         self.finish_restyle_metadata(key, pos, positional);

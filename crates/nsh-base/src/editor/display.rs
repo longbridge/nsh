@@ -3110,6 +3110,7 @@ mod tests {
         Font {
             family: "serif".into(),
             size: px(size),
+            weight: nsh_core::element::FontWeight::NORMAL,
             line_height: px(height),
         }
     }
@@ -3933,5 +3934,28 @@ mod tests {
             assert_rows_between_units(&map, text);
             assert_row_widths(&map, text);
         }
+    }
+
+    #[test]
+    fn weight_runs_measure_without_growing_rows() {
+        let buffer = Buffer::new("ab cd\nef");
+        let mut map = map(&buffer, None, vec![]);
+        let bold = Font {
+            weight: nsh_core::element::FontWeight::SEMIBOLD,
+            ..font(10.0, 20.0)
+        };
+        let measure = |f: &Font| -> Rc<dyn Fn(&str) -> Points> {
+            let w = if f.weight.0 >= 600 { 15.0 } else { 10.0 };
+            Rc::new(move |text: &str| px(text.chars().count() as f32 * w))
+        };
+        map.set_fonts(&buffer, vec![bold], vec![run(3..5, 0)], measure);
+        // `ab ` 10 points a char, bold `cd` 15 points a char -> 60 points total.
+        assert_eq!(map.x_of(&buffer, 4), px(45.0));
+        assert_eq!(map.x_of(&buffer, 5), px(60.0));
+        assert_eq!(map.widest_row(), px(60.0));
+        assert_eq!(map.offset_at(&buffer, 0, px(40.0)), 4);
+        // Weight alone keeps every row at the base line height with no row tops.
+        assert!(map.tops.is_empty());
+        assert_eq!(map.row_top(1), px(20.0));
     }
 }

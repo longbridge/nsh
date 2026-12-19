@@ -449,12 +449,10 @@ const KEYFRAMES = `
    the first one shows at once. */
 @starting-style { .nsh-bar.nsh-faded > div { opacity: 0; } }
 .nsh-dark .nsh-bar > div { background: rgba(255,255,255,.55); }
-/* Underlines unbroken, as the native backends draw them (skipping
-   descenders left a link's "gp" without one), and clear of the text: a
-   browser's auto position touches the baseline. A run's own
-   textUnderlineOffset (its style class) replaces the offset. */
-.nsh-run { position: absolute; white-space: pre; text-decoration-skip-ink: none;
-  text-underline-offset: 0.2em; }
+/* Underlines take the browser's own position and skip the descenders
+   they cross (text-decoration-skip-ink: auto), as the native backends draw
+   them. A run's own textUnderlineOffset (its style class) sets the offset. */
+.nsh-run { position: absolute; white-space: pre; }
 .nsh-run.nsh-rtl { direction: rtl; unicode-bidi: bidi-override; }
 .nsh-run-bg { position: absolute; pointer-events: none; }
 .nsh-border { position: absolute; inset: 0; pointer-events: none; }
@@ -478,6 +476,8 @@ const KEYFRAMES = `
 .nsh-box-none { pointer-events: none; }
 .nsh-inert, .nsh-inert * { pointer-events: none !important; }
 .nsh-clip { overflow: clip; }
+/* A shared element's move clips its children to its moving bounds, whatever its \`overflow\` (\`op_fc\`). */
+.nsh-move-clip.nsh-move-clip { overflow: clip; }
 /* \`hitSlop\`: a view takes presses this far around its bounds, as on the native backends. The browser hit-tests
    the box around it as the view: outside its parent too, under the views drawn over it, and cut by an ancestor
    that clips its overflow. */
@@ -1795,6 +1795,9 @@ class Player {
     this.measureUses = 0;
     this.metricsCache = new Map();
     this.layoutAnimation = null;
+    // The batches applied (`apply`): a view styled twice in one starts
+    // its transition from the first style (`op_s`).
+    this.batchCount = 0;
     // Views created and removed while a layout animation is configured.
     this.appearing = [];
     this.disappearing = [];
@@ -2873,8 +2876,11 @@ class Player {
    */
   runRust({ start, params } = {}) {
     if (!start && !this.wasm.nsh_start_rust) throw new Error("this runtime has no Rust app");
+    if (params !== undefined && !this.wasm.nsh_set_host_params) {
+      throw new Error("this runtime does not support host params");
+    }
     const [width, height] = this.reset();
-    if (params !== undefined && this.wasm.nsh_set_host_params) {
+    if (params !== undefined) {
       this.withStrings([JSON.stringify(params)], (p, l) => this.wasm.nsh_set_host_params(p, l));
     }
     this.begin(width, (environment) => {
@@ -3212,8 +3218,15 @@ class Player {
    */
   keepDeadline() {
     if (this.trapped || !this.wasm?.nsh_deadline) return;
+    // Through `call` like every other entry: run inside another call into
+    // the engine (a microtask or timer reached from a batch being applied),
+    // the engine still holds its state, so the query waits until it returns.
+    this.call((wasm) => this.keepDeadlineAt(wasm));
+  }
+
+  keepDeadlineAt(wasm) {
     const now = performance.now();
-    const at = this.wasm.nsh_deadline(now);
+    const at = wasm.nsh_deadline(now);
     if (at < 0) return;
     // One timer at a time: the one waiting for an earlier deadline
     // schedules the next when it fires.
@@ -3515,6 +3528,7 @@ class Player {
   // Mounting ------------------------------------------------------------
 
   apply(batch) {
+    this.batchCount += 1;
     this.measureBatchBaselines(batch);
     // The inputs whose value from JS the batch dropped as stale: a
     // selection JS set with it in the batch is stale too (its offsets are
@@ -4146,8 +4160,12 @@ class Player {
     // does a sticky cell's (the browser keeps it in its track).
     const update = this.layoutAnimation?.update;
     const from = update && el._frame && !el._track && !this.navigated(el, el.parentNode) ? this.shownFrame(el) : null;
+    // What `op_fc` said holds for this frame alone.
+    const content = this.frameContent?.[0] === id ? this.frameContent : null;
+    if (content) this.frameContent = null;
     el._frameAnimation?.cancel();
     el._frameAnimation = null;
+    this.endContent(el);
     const resized = !el._frame || el._frame[2] !== w || el._frame[3] !== h;
     // A stack laid out at no size (`display: none`: a tab not selected) or
     // at one again changes whether it shows (`stackShown`).
@@ -4173,8 +4191,13 @@ class Player {
     if (from && from.some((v, i) => v !== el._frame[i])) {
       const box = (f) => ({ left: `${f[0]}px`, top: `${f[1]}px`, width: `${f[2]}px`, height: `${f[3]}px` });
       const a = this.animateLayout(el, [box(from), box(el._frame)], update);
-      a.onfinish = () => { if (el._frameAnimation === a) el._frameAnimation = null; };
+      a.onfinish = () => {
+        if (el._frameAnimation !== a) return;
+        el._frameAnimation = null;
+        this.endContent(el);
+      };
       el._frameAnimation = a;
+      if (content) this.followContent(el, content, from, update);
     }
     // A canvas moved keeps its pixels (rows of a table move every scroll).
     if (el._kind === "canvas" && resized) this.drawSoon(el);
@@ -4247,7 +4270,17 @@ class Player {
   op_s([, id, css, border, tint, transform, ...corners]) {
     const el = this.view(id);
     if (!el) return;
-    swapClass(el, "_class", this.styleClass(css));
+    const name = this.styleClass(css);
+    // Styled twice in one batch, the second time with a transition (a
+    // shared element's corners, a `sharedBounds` view fading in): the
+    // first style is where the transition starts, so the browser takes it
+    // in before the second replaces it, as it would one batch apart.
+    if (el._styledIn === this.batchCount && name !== el._class && el.isConnected) {
+      const t = CLASSES.rules.get(name)?.style.transitionProperty;
+      if (t && t !== "none") void getComputedStyle(el).opacity;
+    }
+    el._styledIn = this.batchCount;
+    swapClass(el, "_class", name);
     if (el._screen) this.screenFill(el);
     const nextTransform = transform || "";
     if (nextTransform !== (el._transform || "")) {
@@ -5147,6 +5180,62 @@ class Player {
     this.layoutAnimation = this.reduceMotion() ? null : { create, update, delete: del };
   }
 
+  /** How the content of view `id` follows its next frame, a shared
+   * element's move (`MountItem::FrameContent`): `mode` 0 clips it, 1 also
+   * scales it from `w` × `h`, the size it is laid out at. */
+  op_fc([, id, mode, w, h]) {
+    this.frameContent = [id, mode, w, h];
+  }
+
+  /** While `el` moves from `from` to its frame with `t`, its children are
+   * clipped to its moving bounds (its border drawn over them, as for a view
+   * that clips), and with `mode` 1 scaled from the size they are laid out
+   * at to the bounds' width, centered (`SharedResize::scale_to`). The scale
+   * is linear in the bounds' size, so each child's runs from its start to
+   * its end on the frame's curve: its own `translate` and `scale` over its
+   * place and transform, about its transform origin. */
+  followContent(el, [, mode, w, h], from, t) {
+    el.classList.add("nsh-move-clip");
+    const run = { border: false, anims: [] };
+    el._contentRun = run;
+    if (el._border && !el._borderOver) {
+      el.appendChild(el._border);
+      run.border = true;
+    }
+    if (mode !== 1 || !(w > 0)) return;
+    const fit = (bw, bh) => {
+      const k = bw / w;
+      return [k, (bw - w * k) / 2, (bh - h * k) / 2];
+    };
+    const ends = [fit(from[2], from[3]), fit(el._frame[2], el._frame[3])];
+    for (const c of el.children) {
+      if (c._kind === undefined || !c._frame) continue;
+      const [ox, oy] = getComputedStyle(c).transformOrigin.split(" ").map((v) => parseFloat(v) || 0);
+      const px = c._frame[0] + ox;
+      const py = c._frame[1] + oy;
+      const frames = ends.map(([k, ax, ay]) => ({
+        translate: `${(k - 1) * px + ax}px ${(k - 1) * py + ay}px`,
+        scale: `${k}`,
+      }));
+      run.anims.push(this.animateLayout(c, frames, t));
+    }
+  }
+
+  /** `el`'s move ended (or another frame replaced it): its children show as
+   * its style says again. */
+  endContent(el) {
+    const run = el._contentRun;
+    if (!run) return;
+    el._contentRun = null;
+    el.classList.remove("nsh-move-clip");
+    for (const a of run.anims) a.cancel();
+    if (run.border && el._border?.parentNode === el && !el._borderOver) {
+      let next = el.firstChild;
+      while (next && (next === el._border || next._kind === undefined)) next = next.nextSibling;
+      el.insertBefore(el._border, next);
+    }
+  }
+
   /** Views whose frames, appearing and disappearing belong to navigation. */
   navigated(el, parent) {
     return NAVIGATED.has(el._kind) || parent?._kind === "stack";
@@ -5177,6 +5266,7 @@ class Player {
    * disappear. */
   endLayoutAnimation() {
     this.layoutAnimation = null;
+    this.frameContent = null;
     const appearing = this.appearing;
     const disappearing = this.disappearing;
     if (appearing.length) this.appearing = [];
@@ -5504,11 +5594,24 @@ class Player {
   // dialog's `transitionShader` runs over the stack or the root
   // (`shaderNav`). A view renders when what it reads changed (size,
   // uniforms, animated slots, pictures) or, reading the time or running a
-  // transition, on every animation frame while it is in sight.
+  // transition, on animation frames while it is in sight. A fill can
+  // limit the frames driven only by time.
 
-  op_sh([, id, layer]) {
+  op_sh(item) {
+    const [, id, layer] = item;
     const el = this.view(id);
     if (!el) return;
+    // Changed constant words only. The live buffer also holds the latest
+    // animated values, and the view keeps its clock and pictures.
+    if (typeof layer === "number") {
+      const s = el._shader;
+      if (!s) return;
+      for (let i = 2; i < item.length; i += 2) s.words[item[i]] = item[i + 1];
+      // A new layer also retries a refused frame and restores its effect.
+      if (s.failed) return this.op_sh(["sh", id, { ...s.layer, words: s.words }]);
+      this.shaderDirty(el);
+      return;
+    }
     if (!layer) {
       this.dropShader(el);
       return;
@@ -5704,10 +5807,21 @@ class Player {
    * `sample_from`, its children painted after the batch its `sample_to`,
    * and `nsh.progress` goes from 0 to 1 over `ms` on animation frames.
    */
-  op_sht([, id, ms]) {
+  op_sht([, id, ms, reverse]) {
     const el = this.view(id);
     const s = el?._shader;
     if (!s || (s.layer.role !== 2 && s.layer.role !== 4) || s.failed || !this.shaderDraws(s.layer)) return;
+    const now = performance.now();
+    const r = s.running;
+    if (reverse && r && now - r.start < r.ms && s.pictures[3]) {
+      // Back to the value the run left: it turns around from where it is,
+      // its `sample_to` held while it goes back toward `sample_from`.
+      s.running = { start: now - (r.ms - (now - r.start)), ms: r.ms, reverse: !r.reverse, held: !r.held };
+      if (!s.running.held) s.stale |= 8;
+      if (this.renderShader(el, now)) this.shaderDirty(el);
+      else this.shaderFailed(el);
+      return;
+    }
     const host = this.shaderHost(el);
     const box = this.shaderBox(el);
     if (!box) return;
@@ -6132,7 +6246,7 @@ class Player {
     const transition = role === 2 || role === 4;
     const host = this.shaderHost(el);
     const base = host.getBoundingClientRect();
-    const children = transition ? (s.running ? stale & 8 : 0) : role !== 0 ? stale & 1 : 0;
+    const children = transition ? (s.running && !s.running.held ? stale & 8 : 0) : role !== 0 ? stale & 1 : 0;
     if (children) {
       const { cx } = this.pictureCanvas(el, transition ? 3 : 0, box);
       this.paintHost(cx, host, base, null, host);
@@ -6337,6 +6451,12 @@ class Player {
       }
       const runs = (s.layer.animated && s.since != null) || Boolean(s.running);
       if (!el._shaderVisible || !(s.dirty || runs || s.stale)) continue;
+      const hz = s.layer.frameRate;
+      const changed = s.dirty || s.stale;
+      if (hz && !changed && !s.running && t + 1e-6 < s.nextFrame) {
+        again = true;
+        continue;
+      }
       if (!shared) {
         shared = true;
         this.shareBackdrops();
@@ -6348,6 +6468,13 @@ class Player {
       if (!this.renderShader(el, now)) {
         this.shaderFailed(el);
         continue;
+      }
+      if (hz) {
+        // As in the native shader clock, keep fractional display ticks,
+        // and start afresh after a change or a missed interval.
+        const step = 1000 / hz;
+        if (changed || s.nextFrame == null || t >= s.nextFrame + step) s.nextFrame = t;
+        s.nextFrame += step;
       }
       again ||= runs;
     }

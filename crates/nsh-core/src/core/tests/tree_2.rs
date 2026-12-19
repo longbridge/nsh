@@ -1280,6 +1280,403 @@ fn a_backdrop_follows_the_order_views_draw_in() {
     );
 }
 
+#[test]
+fn backdrop_marking_matches_reference_across_random_trees_and_z_indices() {
+    fn ref_stacks_before(c: &Core<FakeEngine>, parent: Key, a: Key, b: Key) -> bool {
+        let children = &c.nodes[parent as usize].children;
+        let rank = |k: Key| {
+            let index = children
+                .iter()
+                .position(|&ch| ch == k)
+                .unwrap_or(usize::MAX);
+            (c.nodes[k as usize].stack_rank(), index)
+        };
+        rank(a) < rank(b)
+    }
+
+    fn ref_draws_before(c: &Core<FakeEngine>, views: &[Key], reader: Key) -> bool {
+        if views.is_empty() {
+            return false;
+        }
+        let mut up = Vec::new();
+        let mut key = reader;
+        while key != NO_KEY {
+            up.push(key);
+            key = c.nodes[key as usize].parent;
+        }
+        let at: rustc_hash::FxHashMap<Key, usize> =
+            up.iter().enumerate().map(|(i, &k)| (k, i)).collect();
+        views.iter().any(|&view| {
+            let mut below = NO_KEY;
+            let mut key = view;
+            while key != NO_KEY {
+                if let Some(&i) = at.get(&key) {
+                    if i == 0 {
+                        return false;
+                    }
+                    if below == NO_KEY {
+                        return true;
+                    }
+                    return ref_stacks_before(c, key, below, up[i - 1]);
+                }
+                below = key;
+                key = c.nodes[key as usize].parent;
+            }
+            true
+        })
+    }
+
+    let mut state: u64 = 0x5EED_CAFE_1234_ABCD;
+    let mut next_u64 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+
+    for trial in 0..80usize {
+        let mut c = core();
+        let mut ids = vec![ROOT_ID];
+        let mut next_id: NodeId = 2;
+        let node_count = 12 + (next_u64() as usize % 45);
+        // Occasionally add a second detached root so cross-root semantics are exercised.
+        let extra_roots = if trial % 5 == 0 { 1 } else { 0 };
+        for _ in 0..extra_roots {
+            let id = next_id;
+            next_id += 1;
+            c.apply(Op::Create { id, tag: Tag::View }).unwrap();
+            ids.push(id);
+        }
+        for _ in 0..node_count {
+            let id = next_id;
+            next_id += 1;
+            let parent = ids[next_u64() as usize % ids.len()];
+            c.apply(Op::Create { id, tag: Tag::View }).unwrap();
+            let r = next_u64() % 10;
+            if r < 4 {
+                let z = match r {
+                    0 => -2.0,
+                    1 => -1.0,
+                    2 => 1.0,
+                    _ => 2.0,
+                };
+                c.apply(style_op(id, &[("zIndex", StyleValue::Number(z))]))
+                    .unwrap();
+            } else if r == 4 {
+                c.apply(style_op(
+                    id,
+                    &[
+                        ("position", StyleValue::Str("sticky")),
+                        ("top", StyleValue::Number(0.0)),
+                    ],
+                ))
+                .unwrap();
+            }
+            c.apply(Op::Insert {
+                parent,
+                child: id,
+                before: None,
+            })
+            .unwrap();
+            ids.push(id);
+        }
+        // Randomly flip a few existing nodes' zIndex so `ranked_ordered` is sometimes false.
+        for _ in 0..4 {
+            let id = ids[1 + (next_u64() as usize % (ids.len() - 1))];
+            let z = ((next_u64() % 5) as i32 - 2) as f32;
+            c.apply(style_op(id, &[("zIndex", StyleValue::Number(z))]))
+                .unwrap();
+        }
+        let _ = c.commit();
+
+        let keys: Vec<(NodeId, Key)> = ids
+            .iter()
+            .filter_map(|&id| c.key(id).ok().map(|k| (id, k)))
+            .collect();
+
+        for _ in 0..10 {
+            let k_count = 1 + (next_u64() as usize % 12).min(keys.len());
+            let m_count = 1 + (next_u64() as usize % 12).min(keys.len());
+            let mut backdrops = Vec::with_capacity(k_count);
+            let mut used_b = rustc_hash::FxHashSet::default();
+            while backdrops.len() < k_count {
+                let pair = keys[next_u64() as usize % keys.len()];
+                if used_b.insert(pair.0) {
+                    backdrops.push(pair);
+                }
+            }
+            let mut changed = Vec::with_capacity(m_count);
+            let mut used_m = rustc_hash::FxHashSet::default();
+            while changed.len() < m_count {
+                let (_, key) = keys[next_u64() as usize % keys.len()];
+                if used_m.insert(key) {
+                    changed.push(key);
+                }
+            }
+
+            let mut got = Vec::new();
+            c.mark_backdrop_readers(&changed, &backdrops, &mut got);
+            let expected: Vec<NodeId> = backdrops
+                .iter()
+                .filter_map(|&(id, key)| ref_draws_before(&c, &changed, key).then_some(id))
+                .collect();
+            assert_eq!(
+                got, expected,
+                "trial {trial}: backdrops={backdrops:?} changed={changed:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn backdrop_and_subtree_effect_on_same_node_marks_once() {
+    let mut c = core();
+    let source =
+        "fn shade(uv: vec2f) -> vec4f { return sample_content(uv) + sample_backdrop(uv); }";
+    let size = |id| {
+        style_op(
+            id,
+            &[
+                ("width", StyleValue::Number(100.0)),
+                ("height", StyleValue::Number(50.0)),
+            ],
+        )
+    };
+    let mut ops = Vec::new();
+    for (id, tag) in [(5, Tag::View), (2, Tag::ShaderEffect), (6, Tag::View)] {
+        ops.push(Op::Create { id, tag });
+        ops.push(size(id));
+    }
+    ops.push(Op::SetProp {
+        id: 2,
+        prop: Prop::ShaderSource(Some(source.into())),
+    });
+    for (parent, child) in [(ROOT_ID, 5), (2, 6), (ROOT_ID, 2)] {
+        ops.push(Op::Insert {
+            parent,
+            child,
+            before: None,
+        });
+    }
+    apply(&mut c, ops);
+    c.commit().unwrap();
+
+    // Change BOTH a view behind 2 (triggers backdrop) AND a view inside 2 (triggers subtree):
+    // 2 must receive exactly ONE `MountItem::ShaderInput { id: 2 }`.
+    apply(
+        &mut c,
+        vec![
+            style_op(5, &[("backgroundColor", StyleValue::Str("red"))]),
+            style_op(6, &[("backgroundColor", StyleValue::Str("blue"))]),
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let count = batch
+        .items
+        .iter()
+        .filter(|i| matches!(i, MountItem::ShaderInput { id: 2 }))
+        .count();
+    assert_eq!(count, 1, "{:?}", batch.items);
+}
+
+/// `cargo test -p nsh-core --release bench_backdrop_shader_inputs -- --ignored --nocapture`
+///
+/// Measures `Core::commit` when backdrop-reading shaders (`sample_backdrop`)
+/// coexist with many sibling views and changed views in the same commit.
+#[test]
+#[ignore = "benchmark"]
+fn bench_backdrop_shader_inputs() {
+    use std::time::Instant;
+
+    let source = "fn shade(uv: vec2f) -> vec4f { return sample_backdrop(uv); }";
+    let median_us = |mut samples: Vec<f64>| -> f64 {
+        samples.sort_by(|a, b| a.total_cmp(b));
+        samples[samples.len() / 2]
+    };
+
+    let run_flat = |n: usize, k: usize, m: usize, mixed: bool| {
+        let mut c = core();
+        let mut ops = Vec::with_capacity(n * 3 + k + 4);
+        ops.push(Op::Create {
+            id: 2,
+            tag: Tag::View,
+        });
+        ops.push(style_op(
+            2,
+            &[
+                ("width", StyleValue::Number(400.0)),
+                ("height", StyleValue::Number(400.0)),
+            ],
+        ));
+        ops.push(Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        });
+
+        let mut backdrop_ids = Vec::with_capacity(k);
+        let stride = if mixed { (n / k).max(1) } else { 1 };
+        for i in 0..n {
+            let id = 100 + i as NodeId;
+            let is_backdrop = if mixed {
+                i % stride == 0 && backdrop_ids.len() < k
+            } else {
+                i < k
+            };
+            ops.push(Op::Create {
+                id,
+                tag: if is_backdrop {
+                    Tag::ShaderEffect
+                } else {
+                    Tag::View
+                },
+            });
+            ops.push(style_op(
+                id,
+                &[
+                    ("position", StyleValue::Str("absolute")),
+                    ("width", StyleValue::Number(10.0)),
+                    ("height", StyleValue::Number(10.0)),
+                ],
+            ));
+            if is_backdrop {
+                ops.push(Op::SetProp {
+                    id,
+                    prop: Prop::ShaderSource(Some(source.into())),
+                });
+                backdrop_ids.push(id);
+            }
+            ops.push(Op::Insert {
+                parent: 2,
+                child: id,
+                before: None,
+            });
+        }
+        apply(&mut c, ops);
+        c.commit().unwrap();
+
+        let change_start = if mixed { n / 2 } else { n - m };
+        let colors = ["red", "blue"];
+        let mut samples = Vec::with_capacity(5);
+        for iter in 0..6 {
+            let color = colors[iter % 2];
+            for i in change_start..(change_start + m) {
+                let id = 100 + i as NodeId;
+                c.apply(style_op(id, &[("backgroundColor", StyleValue::Str(color))]))
+                    .unwrap();
+            }
+            let t0 = Instant::now();
+            let batch = c.commit().unwrap();
+            let dt = t0.elapsed().as_secs_f64() * 1e6;
+            let marked = batch
+                .items
+                .iter()
+                .filter(|item| matches!(item, MountItem::ShaderInput { .. }))
+                .count();
+            if !mixed {
+                assert_eq!(marked, 0);
+            } else {
+                assert!(marked > 0 && marked < k);
+            }
+            if iter > 0 {
+                samples.push(dt);
+            }
+        }
+        let kind = if mixed { "mixed" } else { "after" };
+        eprintln!(
+            "bench_backdrop_shader_inputs [flat n={n} k={k} m={m} {kind}] median={:.1} us",
+            median_us(samples),
+        );
+    };
+
+    run_flat(4_000, 64, 256, false);
+    run_flat(10_000, 64, 256, false);
+    run_flat(10_000, 64, 256, true);
+
+    // Huge untouched branch A (10,000 nodes) + tiny touched branch B (1 backdrop + 1 view).
+    {
+        let mut c = core();
+        let mut ops = Vec::new();
+        for id in [2, 3] {
+            ops.push(Op::Create { id, tag: Tag::View });
+            ops.push(style_op(
+                id,
+                &[
+                    ("width", StyleValue::Number(400.0)),
+                    ("height", StyleValue::Number(400.0)),
+                ],
+            ));
+            ops.push(Op::Insert {
+                parent: ROOT_ID,
+                child: id,
+                before: None,
+            });
+        }
+        for i in 0..10_000u32 {
+            let id = 1000 + i;
+            ops.push(Op::Create { id, tag: Tag::View });
+            ops.push(style_op(
+                id,
+                &[
+                    ("position", StyleValue::Str("absolute")),
+                    ("width", StyleValue::Number(10.0)),
+                    ("height", StyleValue::Number(10.0)),
+                ],
+            ));
+            ops.push(Op::Insert {
+                parent: 2,
+                child: id,
+                before: None,
+            });
+        }
+        for (id, tag) in [(10, Tag::View), (11, Tag::ShaderEffect)] {
+            ops.push(Op::Create { id, tag });
+            ops.push(style_op(
+                id,
+                &[
+                    ("width", StyleValue::Number(10.0)),
+                    ("height", StyleValue::Number(10.0)),
+                ],
+            ));
+            ops.push(Op::Insert {
+                parent: 3,
+                child: id,
+                before: None,
+            });
+        }
+        ops.push(Op::SetProp {
+            id: 11,
+            prop: Prop::ShaderSource(Some(source.into())),
+        });
+        apply(&mut c, ops);
+        c.commit().unwrap();
+
+        let colors = ["red", "blue"];
+        let mut samples = Vec::with_capacity(20);
+        for iter in 0..25 {
+            let color = colors[iter % 2];
+            c.apply(style_op(10, &[("backgroundColor", StyleValue::Str(color))]))
+                .unwrap();
+            let t0 = Instant::now();
+            let batch = c.commit().unwrap();
+            let dt = t0.elapsed().as_secs_f64() * 1e6;
+            assert!(
+                batch
+                    .items
+                    .iter()
+                    .any(|item| matches!(item, MountItem::ShaderInput { id: 11 }))
+            );
+            if iter >= 5 {
+                samples.push(dt);
+            }
+        }
+        eprintln!(
+            "bench_backdrop_shader_inputs [untouched_10k_k1_m1] median={:.1} us",
+            median_us(samples),
+        );
+    }
+}
+
 /// A view inside a text that holds text of its own tells the engine how
 /// far below its top the baseline of that text is (its padding, then the
 /// text's first baseline), so the engine stands it on the line by that, as
@@ -1734,6 +2131,189 @@ fn a_shared_element_starts_where_its_pair_showed_and_moves_to_its_frame() {
     );
 }
 
+/// The `FrameContent` items of `batch` for view `id`, each with whether
+/// the next frame of `id` after it animates.
+fn frame_contents(
+    batch: &MountBatch,
+    id: NodeId,
+) -> Vec<(crate::SharedResize, Size<Points>, bool)> {
+    let mut current = None;
+    let mut pending = None;
+    let mut out = Vec::new();
+    for item in &batch.items {
+        match item {
+            MountItem::LayoutAnimation(a) => current = a.update,
+            MountItem::FrameContent {
+                id: v,
+                resize,
+                size,
+            } if *v == id => {
+                pending = Some((*resize, *size));
+            }
+            MountItem::Frame { id: v, .. } if *v == id => {
+                if let Some((resize, size)) = pending.take() {
+                    out.push((resize, size, current.is_some()));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+#[test]
+fn a_shared_element_clips_its_content_to_its_moving_bounds() {
+    let mut c = core();
+    shared_scene(&mut c);
+    c.commit().unwrap();
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 4,
+                child: 8,
+            },
+            Op::Release { id: 8 },
+            Op::Create {
+                id: 10,
+                tag: Tag::View,
+            },
+            style_op(
+                10,
+                &[
+                    ("width", StyleValue::Number(40.0)),
+                    ("height", StyleValue::Number(40.0)),
+                ],
+            ),
+            prop_op(10, Prop::SharedResize(crate::SharedResize::Clip)),
+            prop_op(10, Prop::SharedElement(Some("photo".into()))),
+            Op::Insert {
+                parent: 6,
+                child: 10,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    // Its content, laid out at its own 40×40, is clipped while it moves,
+    // and the core sends nothing more for it.
+    assert_eq!(
+        frame_contents(&batch, 10),
+        vec![(
+            crate::SharedResize::Clip,
+            crate::geometry::size(px(40.0), px(40.0)),
+            true
+        )]
+    );
+}
+
+#[test]
+fn a_shared_element_scales_its_content_from_its_own_size() {
+    let mut c = core();
+    shared_scene(&mut c);
+    c.commit().unwrap();
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 4,
+                child: 8,
+            },
+            Op::Release { id: 8 },
+            Op::Create {
+                id: 10,
+                tag: Tag::View,
+            },
+            style_op(
+                10,
+                &[
+                    ("width", StyleValue::Number(40.0)),
+                    ("height", StyleValue::Number(30.0)),
+                ],
+            ),
+            Op::SetProp {
+                id: 10,
+                prop: Prop::SharedResize(crate::SharedResize::Scale),
+            },
+            Op::SetProp {
+                id: 10,
+                prop: Prop::SharedElement(Some("photo".into())),
+            },
+            Op::Insert {
+                parent: 6,
+                child: 10,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(
+        frame_contents(&batch, 10),
+        vec![(
+            crate::SharedResize::Scale,
+            crate::geometry::size(px(40.0), px(30.0)),
+            true
+        )]
+    );
+}
+
+#[test]
+fn a_view_without_a_pair_follows_no_content() {
+    let mut c = core();
+    shared_scene(&mut c);
+    c.commit().unwrap();
+    let batch = move_shared(&mut c, None);
+    assert!(
+        !batch
+            .items
+            .iter()
+            .any(|m| matches!(m, MountItem::FrameContent { .. }))
+    );
+}
+
+#[test]
+fn a_shared_resize_alone_is_forgotten_when_reset() {
+    let mut c = core();
+    shared_scene(&mut c);
+    c.commit().unwrap();
+    let key = c.key(8).unwrap();
+    apply(
+        &mut c,
+        vec![prop_op(8, Prop::SharedResize(crate::SharedResize::Scale))],
+    );
+    // Nothing to mount: it is kept beside the node.
+    let _ = c.commit();
+    assert_eq!(c.shared.views[&key].resize, crate::SharedResize::Scale);
+    apply(
+        &mut c,
+        vec![
+            prop_op(8, Prop::SharedElement(None)),
+            prop_op(8, Prop::SharedResize(crate::SharedResize::Layout)),
+        ],
+    );
+    let _ = c.commit();
+    assert!(c.shared.views.is_empty());
+}
+
+#[test]
+fn shared_scale_fills_the_width_and_centers() {
+    let content = crate::geometry::size(px(340.0), px(400.0));
+    let (k, at) =
+        crate::SharedResize::scale_to(content, crate::geometry::size(px(120.0), px(80.0))).unwrap();
+    assert_eq!(k, 120.0 / 340.0);
+    assert_eq!(at.x, px(0.0));
+    assert!((at.y.0 - (80.0 - 400.0 * k) / 2.0).abs() < 1e-4);
+    // At its own size it is drawn as it is.
+    assert_eq!(
+        crate::SharedResize::scale_to(content, content),
+        Some((1.0, crate::geometry::point(px(0.0), px(0.0))))
+    );
+    assert_eq!(
+        crate::SharedResize::scale_to(crate::geometry::size(px(0.0), px(10.0)), content),
+        None
+    );
+}
+
 #[test]
 fn a_shared_element_moves_with_its_transition() {
     let mut c = core();
@@ -1988,6 +2568,10 @@ fn shared_bounds_crossfade_and_take_their_pairs_corners() {
         batch.items[at + 1],
         MountItem::LayoutAnimation(crate::LayoutAnimation { delete: None, .. })
     ));
+    // Their content follows the bounds by its layout: nothing is clipped
+    // or scaled.
+    assert!(frame_contents(&batch, 10).is_empty());
+    assert!(frame_contents(&batch, 8).is_empty());
 }
 
 #[test]

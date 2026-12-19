@@ -208,6 +208,13 @@ impl AppView {
         }
     }
 
+    /// Where the apps this view loads keep their data
+    /// ([`SurfaceOptions::support_dir`]).
+    #[cfg(feature = "embed")]
+    pub(crate) fn support_dir(&self) -> Option<std::path::PathBuf> {
+        self.inner.state.borrow().options.support_dir.clone()
+    }
+
     /// The directory the storage (`nsh/storage`) of the apps this view loads
     /// is kept in (`storage.json` in it), overriding each app's own in
     /// [`SurfaceOptions::support_dir`] (`None`: theirs). A change applies from
@@ -439,6 +446,18 @@ impl Inner {
     #[cfg(feature = "dev")]
     pub(crate) fn with_mounter<R>(&self, f: impl FnOnce(&crate::mount::Mounter) -> R) -> Option<R> {
         self.state.borrow().surface.as_ref()?.with_mounter(f)
+    }
+
+    /// Whether `nsh test` drives the apps this view runs.
+    #[cfg(feature = "dev")]
+    pub(crate) fn tested(&self) -> bool {
+        self.state.borrow().test_model.is_some()
+    }
+
+    /// The channel with the apps this view runs ([`AppView::host`]).
+    #[cfg(feature = "dev")]
+    pub(crate) fn host(&self) -> nsh_engine::HostChannel {
+        self.state.borrow().options.host.clone()
     }
 
     #[cfg(feature = "dev")]

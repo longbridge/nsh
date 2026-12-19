@@ -163,7 +163,7 @@ pub trait Host {
     fn stop(&self, reason: String);
 }
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     static NEXT: RefCell<Option<Rc<dyn Host>>> = RefCell::new(None);
 }
 
@@ -384,6 +384,9 @@ impl Script {
     }
     pub(crate) fn heap_usage(&self) -> (u64, u64) {
         (0, 0)
+    }
+    pub(crate) fn heap_bytes(&self) -> u64 {
+        0
     }
     pub(crate) fn fatal(&self) -> Option<String> {
         self.0.fatal()

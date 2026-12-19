@@ -410,7 +410,8 @@ pub(crate) fn deliver(cx: *mut JsContext, event: JsEvent) -> Result<(), JsValue>
             // live callback is entitled to the native event's payload.
             unsafe {
                 if qjs::JS_IsException(handler.1) {
-                    return Err(qjs::JS_GetException(cx));
+                    // Pending: the host reports it.
+                    return Err(qjs::JS_EXCEPTION);
                 }
                 if !qjs::JS_IsFunction(cx, handler.1) {
                     return Ok(());
@@ -439,16 +440,15 @@ pub(crate) fn deliver(cx: *mut JsContext, event: JsEvent) -> Result<(), JsValue>
                 }
             };
             let data = Owned(cx, crate::classes::from_raw(data));
-            // SAFETY: the callback and its argument stay alive through the call.
-            let mut args = [data.1];
-            unsafe {
-                let result = Owned(
-                    cx,
-                    qjs::JS_Call(cx, handler.1, UNDEFINED, 1, args.as_mut_ptr()),
-                );
-                if qjs::JS_IsException(result.1) {
-                    return Err(qjs::JS_GetException(cx));
-                }
+            // One handler batch, as for a view's listener (#6525): the
+            // effects its writes queue run once, after it.
+            let threw = crate::reactive::call_listener(cx, handler.1, data.1);
+            // Its effects ran at the batch's end: what error boundaries
+            // caught shows now, an uncaught error becomes this call's.
+            let failed = crate::reactive::finish_listener(cx);
+            if threw || failed {
+                // Left pending: the host reports it.
+                return Err(qjs::JS_EXCEPTION);
             }
             Ok(())
         }
@@ -1506,7 +1506,7 @@ unsafe extern "C" fn call_method(
     // What the running listener wrote reaches the component first: its
     // props follow the app's signals through effects, which a listener's
     // batch runs only at its end.
-    nsh_core::reactive::flush(crate::reactive::Js(cx));
+    nsh_core::reactive::flush(crate::reactive::Js::new(cx));
     // A wrong argument's error names the component (`Stepper.setValue`).
     crate::classes::send(cx, this, args, method.promises(), |host| {
         make(host)

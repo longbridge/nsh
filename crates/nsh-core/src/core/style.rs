@@ -351,11 +351,10 @@ impl<M: TextEngine> Core<M> {
             && node.kind == Kind::Text
             && (span_background(&node.view_style, node.id) != span_background(new_view, node.id)
                 || node.view_style.hidden != new_view.hidden);
+        let overflow_clip_changed =
+            !view_same && node.view_style.overflow_hidden != new_view.overflow_hidden;
         // Clipping decides whether a nowrap line takes its ellipsis.
-        let clip_changed = !view_same
-            && !node.inline
-            && node.kind == Kind::Text
-            && node.view_style.overflow_hidden != new_view.overflow_hidden;
+        let clip_changed = overflow_clip_changed && !node.inline && node.kind == Kind::Text;
         let text_same = text.same(&node.text_style);
         let text_changed = !text_same || span_drawing_changed;
         // What its children inherit as `currentColor`.
@@ -376,6 +375,8 @@ impl<M: TextEngine> Core<M> {
         let color_transition_changed = !view_same
             && text.get().color.is_some()
             && color_transition(&node.view_style) != color_transition(new_view);
+        let transform_plain_changed = !view_same
+            && node.view_style.transform.ops().is_empty() != new_view.transform.ops().is_empty();
         view.install(&mut node.view_style);
         text.install(&mut node.text_style);
         if paint_changed {
@@ -384,11 +385,17 @@ impl<M: TextEngine> Core<M> {
         node.set_rare(animated, |r| &mut r.animated);
         node.z_index = z_index;
         node.set_rare(vertical_align, |r| &mut r.vertical_align);
+        if transform_plain_changed {
+            self.invalidate_parent_column(key);
+        }
         if !view_same || animation_changed {
             self.sync_reclaim_self(key);
         }
         // Its fill, border and corners (`terminal_layout::Role`).
         self.sync_grid_role(key);
+        if overflow_clip_changed {
+            self.hit_epoch += 1;
+        }
         if clip_changed {
             self.mark(key, dirty::TEXT_BUILD);
         }

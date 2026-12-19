@@ -438,12 +438,14 @@ fn relative(path: &Path, base: &Path, alt_base: &Path) -> String {
         .unwrap_or_else(|| path.to_string_lossy().replace('\\', "/"))
 }
 
-/// The pixel-density variants of image `path` (a file without a density
+/// The pixel-density variants of bitmap image `path` (a file with an
+/// [`IMAGE_EXTENSIONS`] extension other than SVG and without a density
 /// suffix): its siblings `<stem>@<scale>x.<ext>` for the scales of
 /// [`nsh_core::IMAGE_SCALES`] above 1 that exist. Stat calls only: no
 /// directory listing.
 pub(crate) fn variants(path: &Path) -> Vec<(f32, PathBuf)> {
-    if has_density(path) {
+    if !has_extension(path, IMAGE_EXTENSIONS) || has_extension(path, &["svg"]) || has_density(path)
+    {
         return Vec::new();
     }
     let (Some(stem), Some(ext)) = (
@@ -556,6 +558,17 @@ impl NshPlugin {
                     .ok_or(())
                     .and_then(|root| path.strip_prefix(root).map_err(|_| ()))
             })
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/")
+    }
+
+    /// `path` relative to the app's directory (`asset_root`, `/`-separated)
+    /// when inside it, else the full `/`-separated path: what `metaUrl(...)`
+    /// resolves against `${pluginDir}` (or `asset:/` when there is none).
+    fn meta_path(&self, path: &Path) -> String {
+        path.strip_prefix(&self.asset_root)
+            .or_else(|_| path.strip_prefix(&self.bundler_asset_root))
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/")
@@ -1025,7 +1038,7 @@ impl Plugin for NshPlugin {
             args.code,
             prologue.as_deref(),
             instrumentation,
-            Some(&self.rel(path)),
+            Some(&self.meta_path(path)),
             &self.modules,
             // A JSX module's classes, checked on its one parse.
             jsx_module.then_some(&self.tailwind.theme),
@@ -1775,6 +1788,7 @@ mod tests {
         for file in ["mark.svg", "mark@2x.svg", "mark@3x.svg"] {
             std::fs::write(dir.join("img").join(file), svg("")).unwrap();
         }
+        assert!(variants(&dir.join("img/mark.svg")).is_empty());
         let bundle = bundled(&dir);
         assert!(!bundle.code.contains("scales"), "{}", bundle.code);
         assert_eq!(assets(&bundle), ["img/mark.svg"]);

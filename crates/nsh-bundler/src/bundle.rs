@@ -337,19 +337,19 @@ pub fn application(dir: &std::path::Path) -> Result<Option<String>, BundleError>
 /// How bare imports resolve: the `"resolve"` of the app's `nsh.json`,
 /// checked.
 #[derive(Debug, Default)]
-struct ResolveSetup {
+pub(crate) struct ResolveSetup {
     /// The export conditions of npm packages (`None`: `browser`).
-    conditions: Option<Vec<String>>,
+    pub(crate) conditions: Option<Vec<String>>,
     /// Specifiers replaced: by a path or another specifier (`None`: an
     /// empty module).
-    alias: Vec<(String, Vec<Option<String>>)>,
+    pub(crate) alias: Vec<(String, Vec<Option<String>>)>,
     /// The Rust modules of the app's nshm (`nsh.lock`,
     /// [`crate::nshm::modules`]): package and specifier.
-    nshm_modules: Vec<(String, String)>,
+    pub(crate) nshm_modules: Vec<(String, String)>,
 }
 
 impl ResolveSetup {
-    fn read(dir: &std::path::Path) -> Result<Self, BundleError> {
+    pub(crate) fn read(dir: &std::path::Path) -> Result<Self, BundleError> {
         let Some(text) = config_text(dir)? else {
             return Ok(Self::default());
         };
@@ -413,7 +413,7 @@ impl ResolveSetup {
     /// The TSX the app's nshm export (`nsh.lock`, [`crate::nshm`]),
     /// imported by their specifiers as the app's own modules are; an alias
     /// of `nsh.json` `"resolve"` wins.
-    fn with_nshm(mut self, dir: &std::path::Path) -> Result<Self, BundleError> {
+    pub(crate) fn with_nshm(mut self, dir: &std::path::Path) -> Result<Self, BundleError> {
         for (specifier, file) in crate::nshm::exports(dir).map_err(BundleError::other)? {
             if self.alias.iter().any(|(from, _)| *from == specifier) {
                 continue;
@@ -2929,6 +2929,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn bundles_explicit_ts_and_tsx_relative_extensions() {
+        let dir = single(
+            "explicit-ts-ext",
+            "import { mount } from \"nsh\";\n\
+             import { greet } from \"./helper.ts\";\n\
+             import { Badge } from \"./Badge.tsx\";\n\
+             mount(() => <Badge label={greet(\"NSH\")} />);\n",
+        );
+        std::fs::write(
+            dir.join("helper.ts"),
+            "export function greet(name: string): string { return `Hello, ${name}`; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("Badge.tsx"),
+            "import { Text } from \"nsh\";\n\
+             export function Badge(props: { label: string }) { return <Text>{props.label}</Text>; }\n",
+        )
+        .unwrap();
+
+        let bundled = bundle_app(&dir, false);
+        assert!(bundled.code.contains("Hello,"), "{}", bundled.code);
+        let hot = bundle_hot(&dir.join("App.tsx"), &[]).unwrap();
+        assert!(
+            hot.modules.iter().any(|m| m.code.contains("Hello,")),
+            "hot bundle should include helper.ts"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     use super::*;
 
     fn config_dir(name: &str) -> PathBuf {
@@ -4541,13 +4572,19 @@ mod tests {
             };
             let uses = &bundle.native_use;
             assert_eq!(
-                uses.props.get("nsh/base").and_then(|e| e.get("Button")).cloned(),
+                uses.props
+                    .get("nsh/base")
+                    .and_then(|e| e.get("Button"))
+                    .cloned(),
                 names(&["disabled", "onClick", "title"]),
                 "{}",
                 bundle.code
             );
             assert_eq!(
-                uses.members.get("nsh").and_then(|e| e.get("platform")).cloned(),
+                uses.members
+                    .get("nsh")
+                    .and_then(|e| e.get("platform"))
+                    .cloned(),
                 names(&["os"]),
                 "{}",
                 bundle.code
@@ -4743,6 +4780,30 @@ mod tests {
              mount(() => <Button title=\"Go\" />);\n",
         )
         .unwrap();
+        bundle_hot(&dir.join("App.tsx"), &ui_sets).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[nsh_core::prelude::module]
+    struct FlatErrorCodes;
+
+    #[nsh_core::prelude::module(flat)]
+    impl FlatErrorCodes {
+        /// An error code exported flat from a UI set.
+        pub(crate) const EACCES: &'static str = "EACCES";
+    }
+
+    #[test]
+    fn bundles_accept_constants_of_flat_modules_in_a_ui_set() {
+        let mut registry = nsh_core::element::Registry::ui_set("test/flat-constants");
+        registry.module::<FlatErrorCodes>();
+        let ui_sets = [(&registry).into()];
+        let dir = single(
+            "flat-constants",
+            "import { mount, Text } from \"nsh\";\n\
+             import { EACCES } from \"test/flat-constants\";\n\
+             mount(() => <Text>{EACCES}</Text>);\n",
+        );
         bundle_hot(&dir.join("App.tsx"), &ui_sets).unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }

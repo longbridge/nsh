@@ -25,6 +25,7 @@ pub(crate) struct Java {
     pub(crate) text_caret_rect: JStaticMethodID,
     pub(crate) text_range_rects: JStaticMethodID,
     pub(crate) text_register_font: JStaticMethodID,
+    pub(crate) text_word_at: JStaticMethodID,
     /// `com.longbridge.nsh.Net`: HTTP (any thread).
     pub(crate) net: GlobalRef,
     pub(crate) net_fetch: JStaticMethodID,
@@ -167,6 +168,7 @@ pub(crate) fn init(vm: JavaVM) -> jni::errors::Result<()> {
             "registerFont",
             "(Ljava/lang/String;[BIIZ)Ljava/lang/String;",
         )?,
+        text_word_at: env.get_static_method_id(text_class, "wordAt", "(Ljava/lang/String;I)J")?,
         net_fetch: env.get_static_method_id(
             net_class,
             "fetch",

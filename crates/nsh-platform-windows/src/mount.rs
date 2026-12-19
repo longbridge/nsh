@@ -72,6 +72,14 @@ pub(crate) struct Mounter {
     /// Animates the frame changes, insertions and removals of the rest of
     /// the batch.
     pub(crate) layout_animation: Option<LayoutAnimation>,
+    /// How the content of a view follows its next frame
+    /// (`MountItem::FrameContent`): the view, the mode and the size its
+    /// children are laid out at.
+    frame_content: Option<(
+        NodeId,
+        nsh_core::SharedResize,
+        nsh_core::Size<nsh_core::Points>,
+    )>,
     /// The surface lays out right to left.
     pub(crate) rtl: bool,
     /// The inputs whose value from JS this batch dropped as stale: a
@@ -97,6 +105,7 @@ impl Mounter {
             views,
             root,
             layout_animation: None,
+            frame_content: None,
             rtl: false,
             stale_values: Vec::new(),
             dirty_sticky: FxHashSet::default(),
@@ -136,6 +145,7 @@ impl Mounter {
         }
         self.views.insert(ROOT_ID, root);
         self.layout_animation = None;
+        self.frame_content = None;
         self.dirty_sticky.clear();
     }
 
@@ -151,6 +161,7 @@ impl Mounter {
             }
         }
         self.layout_animation = None;
+        self.frame_content = None;
         self.stale_values.clear();
         crate::selectable_view::end_batch(surface);
         crate::navigation::end_batch(surface);
@@ -263,7 +274,12 @@ impl Mounter {
                     }
                 }
             }
+            MountItem::FrameContent { id, resize, size } => {
+                self.frame_content = Some((*id, *resize, *size));
+            }
             MountItem::Frame { id, frame } => {
+                // What `FrameContent` said holds for this frame alone.
+                let content = self.frame_content.take_if(|(v, ..)| v == id);
                 let Some(view) = &self.get(*id) else { return };
                 // A window's root takes its window's size, which the core
                 // lays it out at (`set_root_size`).
@@ -299,6 +315,9 @@ impl Mounter {
                     old,
                     self.layout_animation.as_ref(),
                 );
+                if let Some((_, resize, size)) = content {
+                    crate::transition::follow_content(view, resize, size);
+                }
                 match view.kind() {
                     ViewKind::Stack => crate::navigation::stack_resized(surface, view),
                     ViewKind::Canvas if !same_size => view.changed(),
@@ -444,9 +463,13 @@ impl Mounter {
             }
             // A shader's pictures are taken as the window draws.
             MountItem::ShaderInput { .. } => {}
-            MountItem::ShaderTransition { id, duration } => {
+            MountItem::ShaderTransition {
+                id,
+                duration,
+                reverse,
+            } => {
                 if let Some(view) = &self.get(*id) {
-                    crate::shader::start_transition(surface, view, *duration);
+                    crate::shader::start_transition(surface, view, *duration, *reverse);
                 }
             }
             MountItem::NavShader { id, shader } => {
@@ -459,9 +482,18 @@ impl Mounter {
             }
             MountItem::ViewProps { id, props } => {
                 let Some(view) = &self.get(*id) else { return };
-                view.state_mut().props = props.clone();
+                let mut old = std::mem::replace(&mut view.state_mut().props, props.clone());
                 crate::input::props_changed(surface, view);
                 crate::access::props_changed(view);
+
+                // Moving a Select highlight changes the trigger's active descendant.
+                // The popup paints the row. Only other changes can affect the trigger.
+                if old.accessibility.active_descendant != props.accessibility.active_descendant {
+                    old.accessibility.active_descendant = props.accessibility.active_descendant;
+                    if old == *props {
+                        return;
+                    }
+                }
             }
             MountItem::LayoutAnimation(a) => self.layout_animation = Some(*a),
             MountItem::Input { id, config } => {
@@ -591,6 +623,13 @@ impl Mounter {
                 }
                 _ => {}
             },
+            Command::FocusInPlace => match view {
+                Some(view) if view.kind() == ViewKind::Input => crate::text_input::focus(view),
+                Some(view) if view.id() != ROOT_ID => {
+                    crate::keyboard::focus_pointer(surface, view);
+                }
+                _ => {}
+            },
             // A view that is not an input lets go of its own focus only: a
             // field editing elsewhere keeps it. The root (`dismiss_keyboard`)
             // ends any editing.
@@ -653,7 +692,7 @@ impl Mounter {
             Command::CloseEditMenu => crate::chrome::close_edit_menu(surface),
             Command::ImageInfo { .. } => crate::image::command(surface, id, command),
             Command::SetJsResponder { .. } | Command::ClearJsResponder => {
-                crate::input::command(surface, id, command);
+                crate::input::command(surface, view, command);
             }
             Command::Reload
             | Command::GoBack
@@ -750,7 +789,9 @@ fn redrawn(item: &MountItem) -> Redraw {
         | MountItem::GpuView { .. }
         | MountItem::NavShader { .. }
         // `Frame` and `ViewStyle` call `moved()` or `moved_translation_only()`
-        // themselves so pure 2D translations keep `content_changes` intact.
+        // themselves so pure 2D translations keep `content_changes` intact;
+        // `FrameContent` only holds for the `Frame` that follows it.
+        | MountItem::FrameContent { .. }
         | MountItem::Frame { .. }
         | MountItem::ViewStyle { .. } => Redraw::Nothing,
         MountItem::Text { id, .. }

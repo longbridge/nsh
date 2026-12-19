@@ -38,7 +38,8 @@
 //! Limits: a frame is at most [`MAX_SIDE`] pixels a side (the scale drops
 //! for larger views); a shader is rendered only when something it reads
 //! changed (its size, its uniforms, `nsh.time` for animated ones), never
-//! more than once per call. A shader that loops forever is stopped by the
+//! more than once per call. A fill's `frameRate` limits only redraws
+//! driven by time alone. A shader that loops forever is stopped by the
 //! operating system's GPU watchdog, as a web page's is.
 
 use std::{
@@ -192,6 +193,24 @@ pub(crate) fn backend_order() -> Vec<wgpu::Backends> {
     }
 }
 
+/// Adapter power preference for an entry of [`backend_order`].
+///
+/// On Windows Direct3D 12 alone, `PowerPreference::None` preserves DXGI's
+/// `EnumAdapters1(0)` order so the D3D12 device opens the same default adapter
+/// as the window's Direct3D 11 device and shares textures without read-back.
+/// Fallback entries and other platforms keep `fallback` so hardware adapters
+/// sort ahead of software ones (WARP).
+pub(crate) fn power_preference(
+    backends: wgpu::Backends,
+    fallback: wgpu::PowerPreference,
+) -> wgpu::PowerPreference {
+    if cfg!(windows) && backends == wgpu::Backends::DX12 {
+        wgpu::PowerPreference::None
+    } else {
+        fallback
+    }
+}
+
 /// Whether the renderer tries `adapter`, found by an entry of
 /// [`backend_order`]. On Windows a software one (WARP, Direct3D 12's only
 /// adapter on Haswell's integrated GPUs and in many virtual machines) only
@@ -280,7 +299,7 @@ impl Renderer {
             });
             let adapter =
                 match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: wgpu::PowerPreference::LowPower,
+                    power_preference: power_preference(backends, wgpu::PowerPreference::LowPower),
                     ..Default::default()
                 })) {
                     Ok(adapter) => adapter,
@@ -877,14 +896,33 @@ struct Clock {
     since: Option<Instant>,
     /// The time it showed when it last stopped.
     kept: Duration,
+    /// Next time-driven frame in seconds on this clock, for a capped fill.
+    next: f64,
 }
 
 impl Clock {
-    fn time(&self, now: Instant) -> f32 {
+    fn elapsed(&self, now: Instant) -> Duration {
         let running = self
             .since
             .map_or(Duration::ZERO, |s| now.saturating_duration_since(s));
-        (self.kept + running).as_secs_f32()
+        self.kept + running
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        // Display timestamps round fractional periods to whole nanoseconds.
+        self.elapsed(now).as_secs_f64() + 1e-9 >= self.next
+    }
+
+    fn submitted(&mut self, now: Instant, hz: f32, changed: bool) {
+        // Advance from the deadline so 60 Hz on a 144 Hz display alternates
+        // two and three ticks. Rebase after a change or a missed interval:
+        // never submit a burst of frames to catch up.
+        let time = self.elapsed(now).as_secs_f64();
+        let step = f64::from(hz).recip();
+        if changed || time >= self.next + step {
+            self.next = time;
+        }
+        self.next += step;
     }
 }
 
@@ -936,14 +974,17 @@ pub struct ShaderView {
     transition: Option<(Instant, Duration)>,
     /// It runs backwards: `nsh.progress` goes from 1 to 0.
     backwards: bool,
+    /// The run was turned around ([`Self::reverse_transition`]): its `to`
+    /// picture stays as it was, whatever the platform gives.
+    to_held: bool,
 }
 
 impl ShaderView {
     /// Shows `layer` (`None`: nothing). The animated slots keep the values
-    /// written into them while the program stays.
+    /// written into them while the program and bindings stay.
     pub fn set_layer(&mut self, layer: Option<Arc<ShaderLayer>>) {
         let same_program = match (&self.layer, &layer) {
-            (Some(a), Some(b)) => a.shader == b.shader && a.slots == b.slots,
+            (Some(a), Some(b)) => a.shader == b.shader && a.slots == b.slots && a.nodes == b.nodes,
             _ => false,
         };
         match &layer {
@@ -1025,6 +1066,9 @@ impl ShaderView {
                         }
                     }
                 });
+        if self.to_held && input == ShaderInput::To && self.transition.is_some() {
+            return;
+        }
         let slot = &mut self.pictures[input.index()];
         let Some((pixels, width, height, stride)) = picture else {
             if slot.take().is_some() {
@@ -1046,6 +1090,9 @@ impl ShaderView {
     /// that starts over a running one starts from where it is); `false`
     /// when it shows none. On the GPU when the frame is on a surface.
     pub fn set_input_from_frame(&mut self, renderer: &Renderer, input: ShaderInput) -> bool {
+        if self.to_held && input == ShaderInput::To && self.transition.is_some() {
+            return true;
+        }
         #[cfg(any(target_vendor = "apple", windows))]
         if let Some(texture) = self.frames.shown_texture() {
             let (width, height) = (texture.width(), texture.height());
@@ -1094,7 +1141,29 @@ impl ShaderView {
         }
         self.transition = Some((now, duration));
         self.backwards = false;
+        self.to_held = false;
         self.dirty = true;
+    }
+
+    /// Turns the running transition around from where it is: `nsh.progress`
+    /// goes back the way it came at the same pace, the `from` picture stays,
+    /// and the `to` picture is held as it is while the run goes back toward
+    /// `from` (the children have gone back already). Turning it around again
+    /// lets `to` follow the children once more. `false`: none runs at `now`
+    /// (or it has no `to` picture yet), and nothing changed.
+    pub fn reverse_transition(&mut self, now: Instant) -> bool {
+        let Some((since, duration)) = self.transition else {
+            return false;
+        };
+        let elapsed = now.saturating_duration_since(since);
+        if elapsed >= duration || self.collapsed() || !self.has_input(ShaderInput::To) {
+            return false;
+        }
+        self.transition = Some((now - (duration - elapsed), duration));
+        self.backwards = !self.backwards;
+        self.to_held = !self.to_held;
+        self.dirty = true;
+        true
     }
 
     /// Starts a transition that runs backwards, `nsh.progress` from 1 to 0
@@ -1146,6 +1215,7 @@ impl ShaderView {
         if self.transition.take().is_none() {
             return false;
         }
+        self.to_held = false;
         self.pictures[ShaderInput::From.index()] = None;
         self.pictures_changed = true;
         true
@@ -1277,7 +1347,7 @@ impl ShaderView {
         self.due() || (self.layer.is_some() && !self.collapsed() && self.pending())
     }
 
-    /// Whether [`Self::render`] renders a new frame: something changed, or
+    /// Whether [`Self::render`] needs display ticks: something changed, or
     /// its time runs ([`Self::animates`]). One that is only
     /// [`Self::pending`] waits for the GPU ([`Renderer::when_done`]); one
     /// whose pipeline compiles stays due ([`Self::compiling`]).
@@ -1286,8 +1356,8 @@ impl ShaderView {
     }
 
     /// Whether its frames change with time alone: it reads `nsh.time` and
-    /// is not paused, or a transition runs. Such a view renders on every
-    /// display frame; one that does not, only when something changed.
+    /// is not paused, or a transition runs. Keep the display clock running
+    /// even between frames of a fill with a frame rate limit.
     pub fn animates(&self) -> bool {
         self.active() && !self.collapsed() && self.time_runs()
     }
@@ -1430,6 +1500,11 @@ impl ShaderView {
             self.compiling = false;
             return self.frames.clear_frame();
         }
+        // A pending readback can be ready before the next time-driven
+        // frame. Keep collecting it even on ticks that submit nothing.
+        if !self.dirty && !running && layer.frame_rate.is_some() && !self.clock.due(now) {
+            return self.pending() && self.collect_frame(renderer);
+        }
         let collected = self.collect_frame(renderer);
         if !self.active() {
             self.dirty = false;
@@ -1475,7 +1550,7 @@ impl ShaderView {
         let bindings = self.bindings.as_ref().expect("bindings");
         let overflow = layer.overflow;
         let scale = width as f32 / (box_size.width.0 + 2.0 * overflow.0).max(f32::MIN_POSITIVE);
-        let time = self.clock.time(now);
+        let time = self.clock.elapsed(now).as_secs_f32();
         // Written with the frame, wherever it is submitted.
         let writes = Writes {
             builtins: Some((
@@ -1530,6 +1605,9 @@ impl ShaderView {
             && let Some(guard) = &renderer.vulkan_guard
         {
             guard.note_frame_succeeded();
+        }
+        if let Some(hz) = layer.frame_rate {
+            self.clock.submitted(now, hz, self.dirty);
         }
         self.dirty = false;
         let revision = layer.source_revision;
@@ -1834,6 +1912,41 @@ mod tests {
     }
 
     #[test]
+    fn shader_uniform_updates_keep_only_unchanged_bindings() {
+        use UniformValue::{Animated, List, Number};
+        let source = "struct Uniforms { level: f32, center: vec2f }\n\
+            fn shade(uv: vec2f) -> vec4f { return vec4f(uniforms.center, uniforms.level, 1.0); }";
+        let fill = |level: f32, x, y| {
+            Some(layer(
+                source,
+                &[("level", Number(level)), ("center", List(vec![x, y]))],
+            ))
+        };
+        let mut view = ShaderView::default();
+        view.set_layer(fill(0.25, Animated(7), Number(0.5)));
+        view.set_slot(0, AnimationValue::Number(0.75));
+        view.set_layer(fill(1.0, Animated(7), Number(-0.0)));
+        assert_eq!(
+            view.words,
+            [1.0f32.to_bits(), 0, 0.75f32.to_bits(), (-0.0f32).to_bits()]
+        );
+        // A different binding must not inherit its predecessor's value.
+        view.set_layer(fill(1.0, Animated(8), Number(0.0)));
+        assert_eq!(view.words[2], 0);
+        view.set_slot(0, AnimationValue::Number(0.125));
+        view.set_layer(fill(1.0, Number(0.25), Animated(8)));
+        assert_eq!(view.words[2..], [0.25f32.to_bits(), 0]);
+        view.set_slot(0, AnimationValue::Number(0.5));
+        view.set_layer(fill(1.0, Number(0.25), Number(0.75)));
+        assert_eq!(view.words[3], 0.75f32.to_bits());
+        view.set_layer(Some(layer(
+            "fn shade(uv: vec2f) -> vec4f { return vec4f(1.0); }",
+            &[],
+        )));
+        assert!(view.words.is_empty());
+    }
+
+    #[test]
     fn an_animated_slot_dirties_the_view_only_when_its_words_change() {
         let mut view = ShaderView::default();
         view.set_layer(Some(layer(
@@ -2031,6 +2144,63 @@ mod tests {
         assert_eq!(pixel(&rebound, 0, 0), [0, 255, 0, 255]);
         assert!(rebound.serial > first.serial);
         assert!(!view.wants_frame());
+    }
+
+    #[test]
+    fn a_capped_shader_keeps_its_rate_across_fractional_display_ticks() {
+        let start = Instant::now();
+        for (display, hz) in [(144, 60), (120, 30), (60, 24), (60, 120)] {
+            let mut clock = Clock {
+                since: Some(start),
+                ..Default::default()
+            };
+            let mut frames = 0;
+            for tick in 0..display {
+                let now = start + Duration::from_secs_f64(f64::from(tick) / f64::from(display));
+                if clock.due(now) {
+                    clock.submitted(now, hz as f32, false);
+                    frames += 1;
+                }
+            }
+            assert_eq!(frames, hz.min(display));
+            let late = start + Duration::from_millis(2002);
+            assert!(clock.due(late));
+            clock.submitted(late, hz as f32, false);
+            assert!(!clock.due(late + Duration::from_millis(5)), "no catch-up");
+        }
+    }
+
+    #[test]
+    fn a_capped_shader_draws_size_and_uniform_changes_between_ticks() {
+        let Some(renderer) = Renderer::new(PixelFormat::Rgba) else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let mut view = ShaderView::default();
+        view.set_size(size(px(1.0), px(1.0)), 1.0);
+        let source = "struct Uniforms { x: f32 }
+            fn shade(uv: vec2f) -> vec4f { return vec4f(uniforms.x, fract(nsh.time), 0.0, 1.0); }";
+        let fill = layer(source, &[("x", UniformValue::Animated(3))]);
+        let fill = (*fill).clone().with_frame_rate(10.0);
+        view.set_layer(Some(Arc::new(fill)));
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        // Collecting the first frame must work even before the next is due.
+        let first = frame_at(&mut view, &renderer, start);
+        assert!(view.wants_frame());
+        assert!(!view.render(&renderer, at(5)));
+        assert!(!view.pending());
+        view.set_slot(0, AnimationValue::Number(1.0));
+        let moved = frame_at(&mut view, &renderer, at(10));
+        assert!(moved.serial > first.serial);
+        assert_eq!(pixel(&moved, 0, 0)[0], 255);
+        view.set_size(size(px(2.0), px(1.0)), 1.0);
+        let resized = frame_at(&mut view, &renderer, at(20));
+        assert_eq!(resized.width, 2);
+        assert!(!view.render(&renderer, at(119)));
+        assert!(!view.pending());
+        let next = frame_at(&mut view, &renderer, at(120));
+        assert!(next.serial > resized.serial);
     }
 
     #[test]
@@ -2527,6 +2697,60 @@ mod tests {
     }
 
     #[test]
+    fn a_reversed_transition_goes_back_from_where_it_is() {
+        let Some(renderer) = Renderer::new(PixelFormat::Rgba) else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let mut view = ShaderView::default();
+        view.set_size(size(px(1.0), px(1.0)), 1.0);
+        let Some(crossfade) = nsh_core::shader::crossfade() else {
+            eprintln!("no cross-fade: skipped");
+            return;
+        };
+        let fade =
+            ShaderLayer::new(crossfade, &[], &mut Vec::new()).with_role(ShaderRole::Transition);
+        view.set_layer(Some(Arc::new(fade)));
+        let start = Instant::now();
+        assert!(
+            !view.reverse_transition(start),
+            "nothing runs to turn around"
+        );
+        view.set_input(
+            &renderer,
+            ShaderInput::From,
+            Some((&[255, 0, 0, 255], 1, 1, 4)),
+        );
+        view.set_input(
+            &renderer,
+            ShaderInput::To,
+            Some((&[0, 0, 255, 255], 1, 1, 4)),
+        );
+        view.start_transition(Duration::from_millis(1000), start);
+        // Turned around at 0.8: back to 0 over 800 ms, `to` held (the
+        // children show `from`'s side again).
+        let at = start + Duration::from_millis(800);
+        assert!(view.reverse_transition(at));
+        view.set_input(
+            &renderer,
+            ShaderInput::To,
+            Some((&[255, 0, 0, 255], 1, 1, 4)),
+        );
+        assert!((view.progress_at(at) - 0.8).abs() < 1e-3);
+        let f = frame_at(&mut view, &renderer, at + Duration::from_millis(400));
+        let p = pixel(&f, 0, 0);
+        assert!(
+            (145..=160).contains(&p[0]) && (95..=110).contains(&p[2]),
+            "at 0.4 on the way back, the held `to` still blue: {p:?}"
+        );
+        assert!(view.replaces_children(at + Duration::from_millis(790)));
+        assert!(
+            !view.replaces_children(at + Duration::from_millis(810)),
+            "it ended"
+        );
+    }
+
+    #[test]
     fn collapsing_retires_frames_and_idles_until_expanded() {
         let Some(renderer) = Renderer::new(PixelFormat::Rgba) else {
             eprintln!("no GPU: skipped");
@@ -2877,6 +3101,25 @@ mod tests {
                 backend_order().last(),
                 Some(&(wgpu::Backends::PRIMARY | wgpu::Backends::GL)),
                 "the last entry offers every backend"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_dx12_entry_uses_default_adapter_preference() {
+        for fallback in [
+            wgpu::PowerPreference::LowPower,
+            wgpu::PowerPreference::HighPerformance,
+        ] {
+            let dx12 = power_preference(wgpu::Backends::DX12, fallback);
+            if cfg!(windows) {
+                assert_eq!(dx12, wgpu::PowerPreference::None);
+            } else {
+                assert_eq!(dx12, fallback);
+            }
+            assert_eq!(
+                power_preference(wgpu::Backends::PRIMARY | wgpu::Backends::GL, fallback),
+                fallback
             );
         }
     }

@@ -14,7 +14,7 @@ can embed modules in an `NshView` and load signed packages it downloads, under l
 
 ## Requirements
 
-- **The Android SDK** (with `platforms;android-35`, build tools and `platform-tools`) and **a JDK**, on macOS, Windows
+- **The Android SDK** (with `platforms;android-36`, build tools and `platform-tools`) and **a JDK**, on macOS, Windows
   or Linux. See [Installation](./installation.md#android).
 - An emulator, or a device connected over `adb`.
 
@@ -242,7 +242,7 @@ ViewCompat.setOnApplyWindowInsetsListener(webView, (v, insets) -> {
 | `registerFont(byte[] data)` | Registers a font file (TrueType, OpenType, WOFF or WOFF2) the host ships. Apps name its family in `fontFamily` and do not bundle the file. A font registered before a load is in that app's first frame; one registered while an app runs is used from the next layout. Throws `IllegalArgumentException` when `data` is not a font. Registering the same file again does nothing. |
 | `setStorageDirectory(File dir)` | Where the apps loaded next keep their [storage](../modules/nsh.md#storage); `null`: `files/nsh/<app id>` in the app's private directory, by the app's own id. |
 | `setCacheOptions(NshCacheOptions options)` | Where the apps loaded next keep their caches, the [images they download](./images-and-assets.md#kept-on-disk), and how much each keeps. Build one with `NshCacheOptions.builder()`: `location(File)`, `systemLocation()` (the default: `nsh` in the cache directory, each app in `<app id>`) or `noDiskCache()`; `imagesMaxMegabytes(int)` (256 by default) or `imagesOff()`. |
-| `loadAssetBundle(String dir)` | Runs `dir/bundle.nshc` from the APK's assets; app assets come from `dir/assets/`. Returns `false` if it cannot be read (also reported to the error listener). |
+| `loadAssetBundle(String dir)` | Runs `dir/bundle.nshc` from the APK's assets; app assets come from `dir/assets/`. Returns `false` if it cannot be read (also reported to the error listener). When `dir/assets/nsh-updater.json` is there, a newer [signed package](ota-updates.md) the app downloaded runs instead, on trial; one that fails is reported to the error listener and not run again. |
 | `loadBundleFile(File file)` | Runs a `bundle.js` file; assets come from `assets/` next to it. Refuses `.nshc` files. |
 | `runPackage(NshPackage pkg)` | Runs a verified signed package, replacing the running app. A package runs once. |
 | `registerComponent(String name, NshComponent.Factory factory)` | Registers a [native component](./native-components.md). |
@@ -566,6 +566,7 @@ executor.execute(() -> {
 | `boolean addRoot(String publicKey)` | Trusts a root public key (base64, the contents of a `.pub` file). `false` for an invalid key. |
 | `boolean updateRevocations(String json)` | Applies a revocation list from `nsh revoke`, signed by a trusted root and newer than the store's. |
 | `NshPackage openPackage(File file) throws NshPackage.RefusedException` | Verifies, extracts the assets and accepts the package (older builds of the app are refused from then on). Slow for large packages: call it off the UI thread. |
+| `static String getHostProfile()` | What this build offers packages, as JSON: its runtime version, the Rust nshm it links and its runtime parts, the [host profile](./signed-packages.md#native-code-a-package-needs) `openPackage` checks against. Send it to the service you fetch packages from, so it offers only packages this build runs. Any thread. |
 | `NshPackage` | `appId`, `appName`, `version`, `build`; `close()` if it will not run. |
 
 How keys, certificates and revocation work: [Signed packages](./signed-packages.md).

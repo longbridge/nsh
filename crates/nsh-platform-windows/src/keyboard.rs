@@ -60,6 +60,9 @@ use windows::Win32::UI::{
     WindowsAndMessaging::{MSG, WM_KEYDOWN, WM_SYSKEYDOWN},
 };
 
+mod child_focus;
+pub(crate) use child_focus::FocusWatch;
+
 use crate::{app_window::window_of, input::KeyEvent, surface::Surface, view::NshView};
 
 /// `ToUnicodeEx`'s "keyboard state is not changed" flag (Windows 10
@@ -326,7 +329,7 @@ pub(crate) fn focus_control_toward(
     if view.kind() == ViewKind::Input || view.id() == nsh_core::ROOT_ID || !is_stop(view) {
         return false;
     }
-    focus_view(surface, view, true, direction, true);
+    focus_view(surface, view, true, direction, Activation::Request);
     true
 }
 
@@ -344,7 +347,17 @@ pub(crate) fn restore_control(surface: &std::rc::Rc<Surface>, view: &NshView) ->
     let active = crate::text_input::window_active_in(surface, window)
         || (!crate::text_input::another_window_active(surface, window)
             && window_is_active_hwnd(surface, view));
-    focus_view(surface, view, true, FocusDirection::Programmatic, active);
+    focus_view(
+        surface,
+        view,
+        true,
+        FocusDirection::Programmatic,
+        if active {
+            Activation::Request
+        } else {
+            Activation::Defer
+        },
+    );
     true
 }
 
@@ -387,11 +400,18 @@ pub(crate) fn focus_target(surface: &Surface, view: &NshView) -> Option<NshView>
     None
 }
 
-/// A press focused `view`: as [`focus_control`], without scrolling it into
-/// view (the pointer is on it).
+/// A press, or the pointer moving onto it (`Command::FocusInPlace`),
+/// focused `view`: as [`focus_control`], without scrolling it into view
+/// (the pointer is on it).
 pub(crate) fn focus_pointer(surface: &std::rc::Rc<Surface>, view: &NshView) {
     if is_stop(view) {
-        focus_view(surface, view, false, FocusDirection::Programmatic, true);
+        focus_view(
+            surface,
+            view,
+            false,
+            FocusDirection::Programmatic,
+            Activation::Request,
+        );
     }
 }
 
@@ -435,17 +455,37 @@ pub(crate) fn window_activated(surface: &std::rc::Rc<Surface>, from_child: bool)
     complete_activation(surface, window);
 }
 
-/// Moves the keyboard focus to `view` in its window, reporting the blur of
-/// the view that had it and the focus of the new one. When `activate` is
-/// false, the window is in the background, so native `SetFocus`, hosted child
-/// focus, and UIA focus events are skipped until `WM_SETFOCUS` (or a later
-/// activating focus call).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Activation {
+    Request,
+    Defer,
+    AlreadyFocused,
+}
+
+/// A hosted child already owns the keys. Record the stop for Tab and
+/// accessibility without moving focus out of the child and back.
+fn child_focused(surface: &std::rc::Rc<Surface>, view: &NshView) {
+    if view.state().props.focusable == Some(true)
+        && is_stop(view)
+        && !crate::system::dialog_shown_in(surface, window_of(surface, view))
+    {
+        focus_view(
+            surface,
+            view,
+            false,
+            FocusDirection::Programmatic,
+            Activation::AlreadyFocused,
+        );
+    }
+}
+
+/// Moves NSH focus and reports blur and focus in the view's own window.
 fn focus_view(
     surface: &std::rc::Rc<Surface>,
     view: &NshView,
     reveal: bool,
     direction: FocusDirection,
-    activate: bool,
+    activation: Activation,
 ) {
     let window = window_of(surface, view);
     if surface
@@ -455,17 +495,21 @@ fn focus_view(
         .get(&window)
         .is_some_and(|held| held == view)
     {
-        if activate
+        if activation != Activation::Defer
             && surface
                 .keyboard
                 .pending_activation
                 .borrow_mut()
                 .remove(&window)
         {
-            take_keyboard(surface, view);
+            if activation == Activation::Request {
+                take_keyboard(surface, view);
+            }
             crate::access::focus_changed(surface, view);
-            for item in hosted(view) {
-                item.focus(direction);
+            if activation == Activation::Request {
+                for item in hosted(view) {
+                    item.focus(direction);
+                }
             }
         }
         return;
@@ -478,7 +522,7 @@ fn focus_view(
         crate::text_input::blur(&field);
     }
     clear(surface, window);
-    if activate {
+    if activation == Activation::Request {
         take_keyboard(surface, view);
     }
     surface
@@ -491,12 +535,14 @@ fn focus_view(
     // Focused stops report it to assistive technologies, as fields do, when
     // their window is active; otherwise only clear stale explicit UIA focus in
     // that window and defer hosted focus / UIA notification to `WM_SETFOCUS`.
-    if activate {
+    if activation != Activation::Defer {
         crate::access::focus_changed(surface, view);
         // A native component's child window takes the keys from here on (after
         // `take_keyboard` gave them to the window).
-        for item in hosted(view) {
-            item.focus(direction);
+        if activation == Activation::Request {
+            for item in hosted(view) {
+                item.focus(direction);
+            }
         }
     } else {
         crate::access::clear_focus(surface, window);
@@ -762,17 +808,17 @@ fn logical_char(event: &KeyEvent) -> Option<char> {
 /// Windows key is held and the key does not type AltGr's character.
 pub(crate) fn holds_shortcut(event: &KeyEvent) -> bool {
     let m = event.modifiers;
-    (m.ctrl || m.alt || m.meta) && !(m.ctrl && m.alt && !m.meta && alt_graph(event))
+    (m.ctrl || m.alt || m.meta) && !alt_graph(event)
 }
 
 /// Whether `event` types its character from the layout's AltGr level, as
 /// the DOM's `getModifierState("AltGraph")` reports: Windows sends AltGr
-/// as Left Control plus Right Alt, so Control and Alt are held, Right Alt
-/// is down, and the key translates to a character with them held. A
+/// as Left Control plus Right Alt, without the Windows key, and the
+/// key translates to a character with those modifiers held. A
 /// Ctrl+Alt shortcut (left Alt, or a key with no AltGr character) is not.
-fn alt_graph(event: &KeyEvent) -> bool {
+pub(crate) fn alt_graph(event: &KeyEvent) -> bool {
     let m = event.modifiers;
-    if !(m.ctrl && m.alt) || dead_key(event.vk) {
+    if !(m.ctrl && m.alt && !m.meta) || dead_key(event.vk) {
         return false;
     }
     let state = actual_state();
@@ -1061,14 +1107,6 @@ fn dom_code(event: &KeyEvent) -> &'static str {
     }
 }
 
-/// The capture rule's keystroke: the same shortcut key [`crate::keymap`]
-/// matches (virtual keys, US letters under non-Latin layouts), or `None`
-/// for a key no shortcut names (a modifier key, an unidentified one) —
-/// only [`nsh_core::KeyCapture::All`] takes those.
-fn capture_keystroke(event: &KeyEvent) -> Option<Keystroke> {
-    crate::keymap::virtual_keystroke(event.vk, event.modifiers.core())
-}
-
 /// The core event of `event`, with the transition's capture decision.
 #[allow(
     clippy::field_reassign_with_default,
@@ -1096,7 +1134,7 @@ pub(crate) fn press(surface: &std::rc::Rc<Surface>, event: &KeyEvent) -> bool {
     if !listens(surface, &view) {
         return false;
     }
-    let stroke = capture_keystroke(event);
+    let stroke = crate::keymap::keystroke(event);
     let captured = captures(surface, &view, stroke.as_ref());
     let mut key = core_event(event, true, captured);
     key.is_composing |= crate::text_input::is_composing(&view);
@@ -1240,7 +1278,7 @@ pub(crate) fn release(surface: &std::rc::Rc<Surface>, event: &KeyEvent) {
     if crate::system::dialog_shown(surface) {
         return;
     }
-    let stroke = capture_keystroke(event);
+    let stroke = crate::keymap::keystroke(event);
     let captured = captures(surface, &view, stroke.as_ref());
     let mut key = core_event(event, false, captured);
     key.is_composing |= crate::text_input::is_composing(&view);
@@ -1302,7 +1340,7 @@ fn captured_now(surface: &Surface, window: NodeId, event: &KeyEvent) -> bool {
     if !listens(surface, &view) {
         return false;
     }
-    let stroke = capture_keystroke(event);
+    let stroke = crate::keymap::keystroke(event);
     captures(surface, &view, stroke.as_ref())
 }
 
@@ -1376,6 +1414,75 @@ mod tests {
         fn blur(&self) {
             self.0.borrow_mut().push(None);
         }
+    }
+
+    #[test]
+    fn native_focus_does_not_request_focus_again() {
+        use windows::{
+            Win32::UI::{
+                Accessibility::NotifyWinEvent,
+                WindowsAndMessaging::{
+                    CreateWindowExW, DestroyWindow, DispatchMessageW, EVENT_OBJECT_FOCUS,
+                    OBJID_CLIENT, PM_REMOVE, PeekMessageW, WINDOW_EX_STYLE, WS_CHILD,
+                },
+            },
+            core::w,
+        };
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 400.0);
+        let hosting = focusable(surface, 2);
+        let after = focusable(surface, 3);
+        let heard = std::rc::Rc::new(Heard::default());
+        let item: std::rc::Rc<dyn crate::view::Hosted> = heard.clone();
+        hosting.set_native(&item, rect(0.0, 0.0, 100.0, 40.0));
+        let child = |parent| {
+            // SAFETY: temporary child windows on the test thread.
+            unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("EDIT"),
+                    w!(""),
+                    WS_CHILD,
+                    0,
+                    0,
+                    40,
+                    20,
+                    Some(parent),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            }
+        };
+        let container = child(app.hwnd());
+        let editor = child(container);
+        let watch = FocusWatch::new(surface, &hosting, container).unwrap();
+        // SAFETY: focus and dispatch messages on the test thread's own windows.
+        unsafe {
+            let _ = SetFocus(Some(editor));
+            assert_eq!(GetFocus(), editor);
+            // A renderer can also announce focus on its accessible client.
+            NotifyWinEvent(EVENT_OBJECT_FOCUS, editor, OBJID_CLIENT.0, 0);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let mut msg = MSG::default();
+            while focused_in(surface, ROOT_ID).is_none() && std::time::Instant::now() < deadline {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert_eq!(GetFocus(), editor);
+        }
+        assert_eq!(focused_in(surface, ROOT_ID).as_ref(), Some(&hosting));
+        assert!(heard.0.borrow().is_empty());
+        assert!(crate::input::tab_from(surface, None, false));
+        assert_eq!(focused_in(surface, ROOT_ID).as_ref(), Some(&after));
+        assert_eq!(*heard.0.borrow(), [None]);
+        drop(watch);
+        // SAFETY: destroying the test host also destroys its children.
+        unsafe { DestroyWindow(app.hwnd()).unwrap() };
     }
 
     /// Tab into a focusable view hosting a native component focuses the
@@ -1642,7 +1749,7 @@ mod tests {
     fn the_capture_uses_the_keymaps_shortcut_key() {
         let mut event = key(0x41);
         assert_eq!(
-            capture_keystroke(&event),
+            crate::keymap::keystroke(&event),
             Some(Keystroke {
                 modifiers: CoreModifiers::default(),
                 key: Key::Char('a'),
@@ -1650,7 +1757,7 @@ mod tests {
         );
         event.modifiers.ctrl = true;
         assert_eq!(
-            capture_keystroke(&event),
+            crate::keymap::keystroke(&event),
             Some(Keystroke {
                 modifiers: CoreModifiers {
                     ctrl: true,
@@ -1660,7 +1767,49 @@ mod tests {
             })
         );
         // A modifier key has no shortcut.
-        assert!(capture_keystroke(&key(0x10)).is_none());
+        assert!(crate::keymap::keystroke(&key(0x10)).is_none());
+    }
+
+    #[test]
+    fn altgr_text_bypasses_ctrl_alt_bindings_and_captures() {
+        use nsh_core::keymap::{KeyBinding, KeyMatch, Keymap, When};
+
+        let mut event = key(0x30);
+        event.scan = 0x0B;
+        event.modifiers.ctrl = true;
+        event.modifiers.alt = true;
+        let shortcut = stroke("ctrl+alt+0");
+        let capture = nsh_core::KeyCapture::keys([shortcut]);
+        let map = Keymap::new(vec![KeyBinding::new(7, shortcut, When::Always, false)]);
+
+        let previous = actual_state();
+        let set = |state: &[u8; 256]| {
+            // SAFETY: a full keyboard-state array for this thread.
+            unsafe { SetKeyboardState(state) }.unwrap();
+        };
+        let mut state = [0u8; 256];
+        state[0x11] = 0x80; // Control
+        state[0x12] = 0x80; // Alt
+        state[0xA5] = 0x80; // Right Alt
+        set(&state);
+        let right = crate::keymap::keystroke(&event).unwrap();
+        let types_text = translated(&event, &state).is_some() && !dead_key(event.vk);
+        state[0xA5] = 0;
+        state[0xA4] = 0x80; // Left Alt
+        set(&state);
+        let left = crate::keymap::keystroke(&event).unwrap();
+        set(&previous);
+
+        // AltGr+0 types e.g. '}' on a German layout, nothing on a US one.
+        if types_text {
+            assert_eq!(map.find(right, false, false), KeyMatch::None);
+            assert!(!capture.captures_key(Some(&right)));
+        } else {
+            assert_eq!(map.find(right, false, false), KeyMatch::Fire(7));
+            assert!(capture.captures_key(Some(&right)));
+        }
+        assert_eq!(map.find(left, false, false), KeyMatch::Fire(7));
+        assert!(capture.captures_key(Some(&left)));
     }
 
     #[test]

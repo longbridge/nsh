@@ -111,6 +111,7 @@ pub(crate) const ITEMS_PROPS: &[&str] = &[
     "each",
     "children",
     "keyExtractor",
+    "estimatedItemSize",
     "stickyHeaderIndices",
     "initialScrollIndex",
     "initialScrollAtEnd",
@@ -120,6 +121,8 @@ pub(crate) const ITEMS_PROPS: &[&str] = &[
     "onRefresh",
     "onLoadMore",
     "loadMoreThreshold",
+    "onLoadMoreAtStart",
+    "loadMoreAtStartThreshold",
     "header",
     "footer",
     "empty",
@@ -1907,7 +1910,7 @@ unsafe extern "C" fn separated_run(
             drop(component);
             // The cached separator lives with the cell, not this rerunning
             // computation: so does what its getter makes (an `<If>`'s memo).
-            separator = nsh_core::reactive::with_owner(reactive::Js(cx), owner as u32, || {
+            separator = nsh_core::reactive::with_owner(reactive::Js::new(cx), owner as u32, || {
                 let next = get_atom(cx, props, atoms.separator);
                 if qjs::JS_IsException(next) {
                     return next;
@@ -2449,7 +2452,7 @@ export interface ListProps<T> extends Omit<ViewProps, "children" | "ref">, Scrol
 /** What an app passes to a Rust component that lays out a list of rows
  * (an `Items` prop): the data and the rows; the component decides the
  * layout. */
-export type ListItemsProps<T> = Pick<ListProps<T>, "each" | "children" | "keyExtractor" | "stickyHeaderIndices" | "initialScrollIndex" | "initialScrollAtEnd" | "onViewableItemsChange" | "viewabilityConfig" | "refreshing" | "onRefresh" | "onLoadMore" | "loadMoreThreshold" | "header" | "footer" | "empty">;
+export type ListItemsProps<T> = Pick<ListProps<T>, "each" | "children" | "keyExtractor" | "estimatedItemSize" | "stickyHeaderIndices" | "initialScrollIndex" | "initialScrollAtEnd" | "onViewableItemsChange" | "viewabilityConfig" | "refreshing" | "onRefresh" | "onLoadMore" | "loadMoreThreshold" | "onLoadMoreAtStart" | "loadMoreAtStartThreshold" | "header" | "footer" | "empty">;
 "#;
 
 #[cfg(test)]

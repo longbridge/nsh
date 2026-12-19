@@ -427,8 +427,23 @@ impl Dt {
                         }
                         other => other,
                     };
+                    // Keep a column context-menu mark on its column while it stays visible.
+                    st.active = match st.active {
+                        Some((row, Some(c))) => kept(c)
+                            .filter(|&c| st.columns.display_of(c).is_some())
+                            .map(|c| (row, Some(c))),
+                        other => other,
+                    };
                     st.defs = defs;
                 }
+                // Cancel active column drags, resizes and pending double-press
+                // fits because their display/definition indexes belong to the
+                // previous column set.
+                if dt.column_drag.get_untracked().is_some() {
+                    dt.column_drag.set(None);
+                }
+                dt.resizing.borrow_mut().take();
+                dt.handle_tap.borrow_mut().take();
                 dt.bump_layout();
                 dt.bump_data();
                 dt.auto_fit();
@@ -1199,8 +1214,7 @@ impl Dt {
             let esc = dt.clone();
             on_key_with("escape", KeyOptions::default(), move |_| {
                 if esc.st.borrow().selection == Selection::None {
-                    esc.set_focus(false);
-                    esc.hit.blur();
+                    esc.give_up_focus();
                 } else {
                     esc.set_selection(Selection::None, true);
                 }
@@ -1248,6 +1262,22 @@ impl Dt {
         if self.focused.get_untracked() != focused {
             self.focused.set(focused);
         }
+    }
+
+    /// Gives the table the keyboard and its hit layer the platform focus,
+    /// as a drag over the cells does: a press elsewhere then blurs it, so
+    /// its keys (the copy shortcut, the arrows) stop acting (#6664). Asked
+    /// for even when `focused` is set: `DataTableApi::focus` may have set
+    /// it with the platform focus elsewhere.
+    pub(crate) fn take_focus(&self) {
+        self.set_focus(true);
+        self.hit.focus();
+    }
+
+    /// Takes the keyboard and the platform focus from the table.
+    pub(crate) fn give_up_focus(&self) {
+        self.set_focus(false);
+        self.hit.blur();
     }
 
     /// Scrolls the selection into view.
@@ -1387,7 +1417,7 @@ impl Dt {
     /// The two axes of one touchpad event move the same viewport together.
     pub(super) fn pan_by_wheel(&self, event: &nsh_core::WheelEvent) {
         let g = untracked(|| self.geo());
-        let delta = event.delta.points(px(g.row_height));
+        let delta = wheel_points(event, px(g.row_height));
         if delta.y != Points::ZERO {
             self.scroll_goal_y.set(None);
         }
@@ -1798,7 +1828,7 @@ impl Dt {
     /// cells do not select. Shift or the secondary modifier selects only
     /// when `selectOnModifierPress`; the press is reported either way.
     fn press_hit(&self, hit: Hit, clicks: u32, modifiers: Modifiers) {
-        self.set_focus(true);
+        self.take_focus();
         let cleared_active = self.st.borrow_mut().active.take().is_some();
         let Some(row) = hit.row else {
             if cleared_active {
@@ -1904,7 +1934,7 @@ impl Dt {
     /// Marks what `hit` names as the menu's and tells the app
     /// (`onContextMenu`).
     fn open_context_menu(&self, hit: Hit, page: Point<Points>) {
-        self.set_focus(true);
+        self.take_focus();
         let column = hit.column.filter(|_| !hit.header);
         // Where rows select and cells do not, the row is the menu's, as
         // gpui-component marks it.
@@ -1990,7 +2020,7 @@ impl Dt {
             header: true,
         };
         let clicks = self.clicks_on(title, clicks);
-        self.set_focus(true);
+        self.take_focus();
         if self.props.column_selectable.get_untracked()
             && self.selectable(def)
             && self.selects_on(modifiers)
@@ -2061,7 +2091,13 @@ impl Dt {
     }
 
     pub(crate) fn resize_start(&self, def: usize) {
-        let width = self.st.borrow().columns.width(def);
+        let width = {
+            let st = self.st.borrow();
+            if st.columns.display_of(def).is_none() {
+                return;
+            }
+            st.columns.width(def)
+        };
         *self.resizing.borrow_mut() = Some((def, width));
     }
 
@@ -2069,6 +2105,10 @@ impl Dt {
         let Some((def, from)) = *self.resizing.borrow() else {
             return;
         };
+        if self.st.borrow().columns.display_of(def).is_none() {
+            self.resizing.borrow_mut().take();
+            return;
+        }
         self.set_width(def, from + offset.0, true);
         // As gpui-component's: the edge being dragged stays in view, the
         // table scrolling as it passes the viewport's end.
@@ -2103,7 +2143,7 @@ impl Dt {
         let Some((def, _)) = self.resizing.borrow_mut().take() else {
             return;
         };
-        if offset.0.abs() > MOVE_SLOP {
+        if offset.0.abs() > MOVE_SLOP || self.st.borrow().columns.display_of(def).is_none() {
             *self.handle_tap.borrow_mut() = None;
             return;
         }
@@ -2215,6 +2255,9 @@ impl Dt {
 
     /// A title was grabbed to move its column.
     pub(crate) fn move_start(&self, display: usize) {
+        if display >= self.st.borrow().columns.len() {
+            return;
+        }
         self.column_drag.set(Some(MoveDrag {
             from: display,
             to: display,
@@ -2230,6 +2273,11 @@ impl Dt {
         let g = untracked(|| self.geo());
         let to = {
             let st = self.st.borrow();
+            if drag.from >= st.columns.len() {
+                drop(st);
+                self.column_drag.set(None);
+                return;
+            }
             let table_x = (x - g.lead) as f64;
             let at = st
                 .columns
@@ -2251,17 +2299,23 @@ impl Dt {
     }
 
     pub(crate) fn move_end(&self, drop: bool) {
-        let drag = self.column_drag.get_untracked();
-        self.column_drag.set(None);
-        let Some(drag) = drag else {
+        let Some(drag) = self.column_drag.get_untracked() else {
             return;
         };
+        self.column_drag.set(None);
         if !drop || !drag.moving || drag.from == drag.to {
             return;
         }
         let event = {
             let mut st = self.st.borrow_mut();
-            let key = st.defs[st.columns.def(drag.from)].key.clone();
+            if drag.from >= st.columns.len() || drag.to >= st.columns.len() {
+                return;
+            }
+            let def = st.columns.def(drag.from);
+            let Some(column) = st.defs.get(def) else {
+                return;
+            };
+            let key = column.key.clone();
             if !st.columns.move_to(drag.from, drag.to) {
                 return;
             }
@@ -2610,5 +2664,65 @@ mod tests {
         let at = Points(anchor.scroll as f32);
         let again = settle(&axis, content, 2.0, &mut anchor, at);
         assert_eq!(again, None, "once there, it stays");
+    }
+}
+
+/// A wheel's delta in points, a line being `line_height`. Shift turns a
+/// mouse's vertical notches horizontal, as scroll views take them on
+/// Windows and Linux (AppKit already reports them horizontal).
+pub(super) fn wheel_points(event: &nsh_core::WheelEvent, line_height: Points) -> Point<Points> {
+    let delta = event.delta.points(line_height);
+    if event.modifiers.shift && !event.delta.precise() && delta.x == Points::ZERO {
+        Point {
+            x: delta.y,
+            y: Points::ZERO,
+        }
+    } else {
+        delta
+    }
+}
+
+#[cfg(test)]
+mod wheel_tests {
+    use nsh_core::{WheelDelta, WheelEvent, geometry::point, keymap::Modifiers};
+
+    use super::*;
+
+    fn wheel(delta: WheelDelta, shift: bool) -> WheelEvent {
+        let at = point(Points::ZERO, Points::ZERO);
+        WheelEvent::new(
+            at,
+            at,
+            delta,
+            Modifiers {
+                shift,
+                ..Modifiers::default()
+            },
+        )
+    }
+
+    #[test]
+    fn shift_turns_mouse_notches_horizontal() {
+        let line = px(20.0);
+        let notch = WheelDelta::Lines(point(0.0, 3.0));
+        assert_eq!(
+            wheel_points(&wheel(notch, true), line),
+            point(px(60.0), Points::ZERO)
+        );
+        assert_eq!(
+            wheel_points(&wheel(notch, false), line),
+            point(Points::ZERO, px(60.0))
+        );
+        // Precise and already horizontal deltas are left as they are.
+        let precise = WheelDelta::Points(point(Points::ZERO, px(7.0)));
+        assert_eq!(
+            wheel_points(&wheel(precise, true), line),
+            point(Points::ZERO, px(7.0))
+        );
+        let sideways = WheelDelta::Lines(point(2.0, 0.0));
+        assert_eq!(
+            wheel_points(&wheel(sideways, true), line),
+            point(px(40.0), Points::ZERO)
+        );
     }
 }

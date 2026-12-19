@@ -33,6 +33,7 @@ impl<M: TextEngine> Core<M> {
     /// [`Core::commit`] without counting it.
     pub(super) fn commit_items(&mut self) -> Option<MountBatch> {
         self.start_laps();
+        self.measure_cache.commit_seq += 1;
         self.attachments_fitted.clear();
         self.flush_detached_all();
         // The last round's events were dispatched: a geometry no one took
@@ -53,7 +54,8 @@ impl<M: TextEngine> Core<M> {
             c.seen.clear();
         }
         self.lap(Phase::Components);
-        self.commit_round();
+        let mut commit_anchors = Vec::new();
+        self.commit_round(&mut commit_anchors);
         // The components' own lists bind the cells the layout asked for
         // here, and lay out again (JS's lists ask JS, through the engine);
         // a list in its parent's viewport that changed length lays the
@@ -82,7 +84,7 @@ impl<M: TextEngine> Core<M> {
             if settled {
                 break;
             }
-            self.commit_round();
+            self.commit_round(&mut commit_anchors);
         }
         // Rounds that never settled stop here. A measure watch still
         // moving its own element (its placing moves it again) takes this
@@ -97,7 +99,7 @@ impl<M: TextEngine> Core<M> {
         let quit = self.sync_quit_requests();
         self.lap(Phase::Lists);
         if quit {
-            self.commit_round();
+            self.commit_round(&mut Vec::new());
         }
         // Commands too can make culled views after layout.
         self.flush_overflow();
@@ -109,12 +111,18 @@ impl<M: TextEngine> Core<M> {
                 self.flush_dirty();
             }
         }
-        // The typesetting states equal texts shared in this commit's rounds
-        // go once it is laid out, as each block's own went in its round.
+        // The shared elements pair once the commit is laid out: the copies
+        // of their content laid out at their other ends take the states
+        // equal texts shared in its rounds.
+        self.pair_shared_elements();
+        // Those states go once it is laid out, as each block's own went in
+        // its round.
         if self.measure_cache.resizing.is_none() {
             self.measure_cache.shared.clear();
         }
-        self.pair_shared_elements();
+        if !self.shared.hero_changed.is_empty() {
+            self.send_hero_links();
+        }
         if !self.shared.zoom_changed.is_empty() {
             self.send_zoom_sources();
         }
@@ -211,7 +219,7 @@ impl<M: TextEngine> Core<M> {
 
     /// One round of a commit: views, layout, lists, commands, into the
     /// mount items.
-    pub(super) fn commit_round(&mut self) {
+    pub(super) fn commit_round(&mut self, commit_anchors: &mut Vec<resize_anchor::ResizeAnchor>) {
         // Pointers components pass on, onto the layout they were over.
         if !self.components.hovers.is_empty() {
             self.pass_hovers();
@@ -261,10 +269,11 @@ impl<M: TextEngine> Core<M> {
             self.sync_key_parents();
             self.sync_key_contents();
         }
-        // The rows holding the focus or an open overlay stay rendered,
-        // before the lists update their windows.
+        // The rows holding the focus, an open overlay or a drag's source
+        // stay rendered, before the lists update their windows.
         if self.focus.is_some()
             || !self.overlay_state.shown_overlays.is_empty()
+            || self.drag.source().is_some()
             || !self.kept_lists.is_empty()
         {
             self.sync_kept();
@@ -290,11 +299,9 @@ impl<M: TextEngine> Core<M> {
             self.needs_layout = false;
             self.cull_epoch += 1;
             let settling = std::mem::take(&mut self.resize_settling);
-            let anchors = if settling || self.measure_cache.resizing.is_some() {
-                self.resize_anchors()
-            } else {
-                Vec::new()
-            };
+            if (settling || self.measure_cache.resizing.is_some()) && commit_anchors.is_empty() {
+                *commit_anchors = self.resize_anchors();
+            }
             if self.measure_cache.resizing.is_some() {
                 self.mark_near_screen();
             }
@@ -319,7 +326,9 @@ impl<M: TextEngine> Core<M> {
             for key in relaid {
                 self.emit_frames(key);
             }
-            self.keep_resize_anchors(anchors);
+            if !commit_anchors.is_empty() {
+                self.keep_resize_anchors(commit_anchors);
+            }
             if !self.edge_pinned.is_empty() {
                 self.keep_edge_pins();
             }
@@ -444,19 +453,17 @@ impl<M: TextEngine> Core<M> {
                 self.key(to)
                     .is_ok_and(|key| from.is_none_or(|from| !self.is_ancestor(from, key)))
             };
-            let moved = self
-                .commands
-                .iter()
-                .any(|(to, c)| matches!(c, Command::Focus) && moved_out(*to))
-                || self.mount.iter().any(|m| {
-                    matches!(
-                        m,
-                        MountItem::Command {
-                            id: to,
-                            command: Command::Focus,
-                        } if moved_out(*to)
-                    )
-                });
+            let moved = self.commands.iter().any(|(to, c)| {
+                matches!(c, Command::Focus | Command::FocusInPlace) && moved_out(*to)
+            }) || self.mount.iter().any(|m| {
+                matches!(
+                    m,
+                    MountItem::Command {
+                        id: to,
+                        command: Command::Focus | Command::FocusInPlace,
+                    } if moved_out(*to)
+                )
+            });
             // A Tab that closed the popup (or left a view unhandled) moves on
             // from `id`, however it opened: the key says where the focus goes.
             if let Some(forward) = past {

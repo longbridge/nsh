@@ -256,6 +256,10 @@ mod imp {
                 }
                 errors.report(&error);
             }));
+            #[cfg(debug_assertions)]
+            let map = symbolicator.clone();
+            #[cfg(debug_assertions)]
+            host.set_source_mapper(Rc::new(move |site| map.borrow_mut().rewrite(site)));
             // Unhandled rejections are logged only, as browsers do: the
             // app's error handler and the overlay get exceptions.
             let (map, stopping) = (symbolicator.clone(), stop.clone());
@@ -546,6 +550,10 @@ mod imp {
             self.host.heap_usage()
         }
 
+        pub(crate) fn heap_bytes(&self) -> u64 {
+            self.host.heap_bytes()
+        }
+
         pub(crate) fn fatal(&self) -> Option<String> {
             self.host.fatal()
         }
@@ -740,6 +748,10 @@ mod stub {
         }
 
         pub(crate) fn heap_usage(&self) -> (u64, u64) {
+            match *self {}
+        }
+
+        pub(crate) fn heap_bytes(&self) -> u64 {
             match *self {}
         }
 

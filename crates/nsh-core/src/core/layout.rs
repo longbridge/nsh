@@ -500,13 +500,16 @@ impl<M: TextEngine> Core<M> {
                 },
             ),
         };
+        let hidden = parent != NO_KEY && self.displays_none(parent);
         let header_border = self.drawn_header_border(key);
         let origin_changed = kind == Kind::HeaderItem
             && !native_header
             && root.slot == HeaderSlot::Header
             && !self.drawn_header_hidden(key)
             && node.frame.origin != Point::new(header_border.left, header_border.top);
-        let changed = root.laid_out != Some((size, header)) || origin_changed;
+        let changed = root.laid_out != Some((size, header))
+            || root.laid_out_hidden != hidden
+            || origin_changed;
         if !changed && !self.layout.dirty(layout) {
             return;
         }
@@ -572,11 +575,9 @@ impl<M: TextEngine> Core<M> {
             self.layout.set_style(layout, style);
         }
         let header_changed = root.laid_out.is_none_or(|(_, h)| h != header);
-        self.nodes[key as usize]
-            .root
-            .as_mut()
-            .expect("root state")
-            .laid_out = Some((size, header));
+        let root_state = self.nodes[key as usize].root.as_mut().expect("root state");
+        root_state.laid_out = Some((size, header));
+        root_state.laid_out_hidden = hidden;
         self.layout_root(layout, available);
         if kind == Kind::Modal {
             self.fit_window(key, layout);
@@ -591,13 +592,7 @@ impl<M: TextEngine> Core<M> {
             _ => None,
         };
         if let Some(screen) = screen {
-            let id = self.nodes[screen as usize].id;
-            if let Some(config) = self.screen_config(screen) {
-                self.mount.push(MountItem::ScreenConfig {
-                    id,
-                    config: Box::new(config),
-                });
-            }
+            self.emit_screen_config(screen);
         }
     }
 
@@ -675,10 +670,11 @@ impl<M: TextEngine> Core<M> {
         let root = node.root.as_ref().filter(|_| node.kind == Kind::Screen)?;
         let mut config = root.screen.clone();
         config.header_height = Points(root.laid_out.map_or(0.0, |(_, h)| h));
-        config.zoom_source = root
-            .zoom_transition
-            .as_deref()
-            .and_then(|name| self.shared_source(name, key));
+        config.zoom_source = root.zoom_transition.as_deref().and_then(|name| {
+            // In the page's own scope, as a hero's source is.
+            let scope = self.shared_scope(key).map(|s| &**s);
+            self.shared_source(name, scope, key)
+        });
         for &c in &node.children {
             let child = &self.nodes[c as usize];
             if child.kind != Kind::HeaderItem || !child.created {

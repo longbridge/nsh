@@ -859,6 +859,7 @@ crate::static_reactive!(Length: Length, Points, Rems, AbsoluteLength, DefiniteLe
 crate::static_reactive!(DefiniteLength: Points, Rems, AbsoluteLength, DefiniteLength, Percentage);
 crate::static_reactive!(AbsoluteLength: Points, Rems, AbsoluteLength);
 crate::static_reactive!(Points: Points);
+crate::static_reactive!(Option<Points>: Points);
 crate::static_reactive!(LineHeight: LineHeight, Points, Rems, AbsoluteLength);
 crate::static_reactive!(Radians: Radians);
 crate::static_reactive!(Percentage: Percentage);

@@ -542,7 +542,7 @@ impl<M: TextEngine> Core<M> {
     /// ([`MountItem::ShaderInput`]): the effects and transitions with a
     /// changed view in their subtree (themselves included) or one that left
     /// it; every shader that reads what is behind it once a view drawn
-    /// before it changed ([`Core::draws_before`]: not the view, what it holds
+    /// before it changed ([`Core::mark_backdrop_readers`]: not the view, what it holds
     /// or what draws over it), or anything that shows everywhere (the
     /// appearance, the tree's order); and every screen effect or
     /// transition, once anything changed.
@@ -610,42 +610,59 @@ impl<M: TextEngine> Core<M> {
                     }
                 }
             }
-            for &id in &unlinked_from {
-                if seen.insert(id)
-                    && let Ok(key) = self.key(id)
-                {
-                    changed.push(key);
+            if !everywhere {
+                for &id in &unlinked_from {
+                    if seen.insert(id)
+                        && let Ok(key) = self.key(id)
+                    {
+                        changed.push(key);
+                    }
                 }
             }
-            for &(id, key) in &backdrops {
-                if everywhere || self.draws_before(&changed, key) {
+            if everywhere {
+                for &(id, _) in &backdrops {
                     marked.push(id);
                 }
+            } else if !changed.is_empty() {
+                self.mark_backdrop_readers(&changed, &backdrops, &mut marked);
             }
         }
         if !subtrees.is_empty() {
-            let mut seen = rustc_hash::FxHashSet::default();
-            // A view that left (`Remove`, `Delete`) has no parent to walk
-            // up from any more: its old parent stands in for it.
-            let views = self.mount.iter().filter_map(MountItem::view);
-            for view in views.chain(unlinked_from) {
-                if !seen.insert(view) {
-                    continue;
+            let mut marked_set: rustc_hash::FxHashSet<NodeId> = marked.iter().copied().collect();
+            let mut subtree_by_key: rustc_hash::FxHashMap<Key, NodeId> =
+                rustc_hash::FxHashMap::default();
+            subtree_by_key.reserve(subtrees.len());
+            for &(id, key) in &subtrees {
+                if !marked_set.contains(&id) {
+                    subtree_by_key.insert(key, id);
                 }
-                let Ok(mut key) = self.key(view) else {
-                    continue;
-                };
-                loop {
-                    if let Some(&(id, _)) = subtrees.iter().find(|(_, k)| *k == key)
-                        && !marked.contains(&id)
-                    {
-                        marked.push(id);
+            }
+            if !subtree_by_key.is_empty() {
+                let mut remaining = subtree_by_key.len();
+                let mut visited = rustc_hash::FxHashSet::default();
+                // A view that left (`Remove`, `Delete`) has no parent to walk
+                // up from any more: its old parent stands in for it.
+                let views = self.mount.iter().filter_map(MountItem::view);
+                'views: for view in views.chain(unlinked_from) {
+                    let Ok(mut key) = self.key(view) else {
+                        continue;
+                    };
+                    while visited.insert(key) {
+                        if let Some(&id) = subtree_by_key.get(&key)
+                            && marked_set.insert(id)
+                        {
+                            marked.push(id);
+                            remaining -= 1;
+                            if remaining == 0 {
+                                break 'views;
+                            }
+                        }
+                        let parent = self.nodes[key as usize].parent;
+                        if parent == NO_KEY {
+                            break;
+                        }
+                        key = parent;
                     }
-                    let parent = self.nodes[key as usize].parent;
-                    if parent == NO_KEY {
-                        break;
-                    }
-                    key = parent;
                 }
             }
         }
@@ -654,57 +671,330 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// Whether one of `views` draws before `reader` (under it): an ancestor
-    /// of it (its own box is behind it), or a view that comes before it in
-    /// the order the views draw in, siblings by [`Node::stack_rank`] then in
-    /// order. The reader, what it holds and what draws over it do not: they
-    /// are not in its backdrop. A view whose way up does not meet the
-    /// reader's (another root, an overlay's) is taken to draw before it.
-    pub(super) fn draws_before(&self, views: &[Key], reader: Key) -> bool {
-        if views.is_empty() {
-            return false;
-        }
-        // The reader's way up, the reader first: where each ancestor is on it.
-        let mut up: Vec<Key> = Vec::new();
-        let mut key = reader;
-        while key != NO_KEY {
-            up.push(key);
-            key = self.nodes[key as usize].parent;
-        }
-        let at: rustc_hash::FxHashMap<Key, usize> =
-            up.iter().enumerate().map(|(i, &k)| (k, i)).collect();
-        views.iter().any(|&view| {
-            let mut below = NO_KEY;
-            let mut key = view;
-            while key != NO_KEY {
-                if let Some(&i) = at.get(&key) {
-                    if i == 0 {
-                        // The reader, or a view in it.
-                        return false;
-                    }
-                    if below == NO_KEY {
-                        // An ancestor of the reader.
-                        return true;
-                    }
-                    // `key` holds both: the side of the view and the
-                    // reader's.
-                    return self.stacks_before(key, below, up[i - 1]);
-                }
-                below = key;
-                key = self.nodes[key as usize].parent;
+    /// Marks every backdrop shader in `backdrops` that has at least one view
+    /// in `changed` drawing before (under) it: an ancestor of it, a view
+    /// earlier in pre-order draw order (siblings by [`Node::stack_rank`] then
+    /// in tree order), or a view under a different root. The reader, what it
+    /// holds and what draws over it do not count.
+    ///
+    /// In any single tree, pre-order draw order is a strict total order, so
+    /// `∃ c ∈ changed : draws_before(c, reader)` holds iff the single earliest
+    /// drawn `c* ∈ changed` draws before `reader`. If `changed` spans two or
+    /// more roots, every reader sees a view from another root and is marked.
+    pub(super) fn mark_backdrop_readers(
+        &self,
+        changed: &[Key],
+        backdrops: &[(NodeId, Key)],
+        marked: &mut Vec<NodeId>,
+    ) {
+        let Some(earliest) = self.earliest_drawn(changed) else {
+            for &(id, _) in backdrops {
+                marked.push(id);
             }
-            true
-        })
+            return;
+        };
+
+        // Ancestor chain of `earliest`: `path[0] == earliest`, last is its root.
+        let mut path = Vec::new();
+        let mut k = earliest;
+        while k != NO_KEY {
+            path.push(k);
+            k = self.nodes[k as usize].parent;
+        }
+
+        // Fast path for a single backdrop reader: no hash maps needed.
+        if backdrops.len() == 1 {
+            let (id, reader) = backdrops[0];
+            if self.single_draws_before(&path, reader) {
+                marked.push(id);
+            }
+            return;
+        }
+
+        #[derive(Clone, Copy)]
+        enum BackdropStatus {
+            Marked,
+            Unmarked,
+            Tied { level: usize, branch: Key },
+        }
+
+        let mut at: rustc_hash::FxHashMap<Key, usize> = rustc_hash::FxHashMap::default();
+        at.reserve(path.len());
+        for (i, &p) in path.iter().enumerate() {
+            at.insert(p, i);
+        }
+
+        let mut resolved: rustc_hash::FxHashMap<Key, BackdropStatus> =
+            rustc_hash::FxHashMap::default();
+        let mut tied_levels: rustc_hash::FxHashMap<usize, rustc_hash::FxHashMap<Key, bool>> =
+            rustc_hash::FxHashMap::default();
+        let mut statuses = Vec::with_capacity(backdrops.len());
+        let mut walk = Vec::new();
+
+        for &(_, reader) in backdrops {
+            if at.contains_key(&reader) {
+                // `reader` is `earliest` or a strict ancestor of `earliest`:
+                // `earliest` is inside `reader`, not in its backdrop.
+                statuses.push(BackdropStatus::Unmarked);
+                continue;
+            }
+            walk.clear();
+            let mut cur = reader;
+            let status = loop {
+                if let Some(&cached) = resolved.get(&cur) {
+                    break cached;
+                }
+                let parent = self.nodes[cur as usize].parent;
+                if parent == NO_KEY {
+                    // Different root from `earliest`.
+                    break BackdropStatus::Marked;
+                }
+                if let Some(&i) = at.get(&parent) {
+                    if i == 0 {
+                        // `earliest` is a strict ancestor of `reader`.
+                        break BackdropStatus::Marked;
+                    }
+                    let a = path[i - 1];
+                    match self.nodes[a as usize]
+                        .stack_rank()
+                        .cmp(&self.nodes[cur as usize].stack_rank())
+                    {
+                        std::cmp::Ordering::Less => break BackdropStatus::Marked,
+                        std::cmp::Ordering::Greater => break BackdropStatus::Unmarked,
+                        std::cmp::Ordering::Equal => {
+                            break BackdropStatus::Tied {
+                                level: i,
+                                branch: cur,
+                            };
+                        }
+                    }
+                }
+                walk.push(cur);
+                cur = parent;
+            };
+            resolved.insert(cur, status);
+            for &w in &walk {
+                resolved.insert(w, status);
+            }
+            if let BackdropStatus::Tied { level, branch } = status {
+                tied_levels.entry(level).or_default().insert(branch, false);
+            }
+            statuses.push(status);
+        }
+
+        // Resolve each LCA level where backdrops tied `stack_rank` with
+        // `earliest`'s branch in a single linear pass over that LCA's children.
+        for (&level, branches) in &mut tied_levels {
+            let parent = path[level];
+            let a = path[level - 1];
+            let pnode = &self.nodes[parent as usize];
+            let slice =
+                if self.nodes[a as usize].stack_rank() != (0, false) && pnode.ranked_ordered() {
+                    pnode.ranked_children()
+                } else {
+                    &pnode.children
+                };
+            let mut seen_a = false;
+            let mut remaining = branches.len();
+            for &c in slice {
+                if c == a {
+                    seen_a = true;
+                } else if let Some(after) = branches.get_mut(&c) {
+                    *after = seen_a;
+                    remaining -= 1;
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        for (&(id, _), status) in backdrops.iter().zip(statuses) {
+            let hit = match status {
+                BackdropStatus::Marked => true,
+                BackdropStatus::Unmarked => false,
+                BackdropStatus::Tied { level, branch } => {
+                    tied_levels[&level].get(&branch).copied().unwrap_or(false)
+                }
+            };
+            if hit {
+                marked.push(id);
+            }
+        }
+    }
+
+    /// The single view in `changed` (non-empty) that draws earliest in
+    /// pre-order draw order, or `None` if `changed` spans two or more roots.
+    fn earliest_drawn(&self, changed: &[Key]) -> Option<Key> {
+        debug_assert!(!changed.is_empty());
+        if changed.len() == 1 {
+            return Some(changed[0]);
+        }
+
+        enum Branch {
+            One(Key),
+            Many(Vec<Key>),
+        }
+        impl Branch {
+            fn push(&mut self, key: Key) {
+                match self {
+                    Branch::One(first) => *self = Branch::Many(vec![*first, key]),
+                    Branch::Many(list) => list.push(key),
+                }
+            }
+        }
+
+        let mut is_changed = rustc_hash::FxHashSet::default();
+        is_changed.reserve(changed.len());
+        for &c in changed {
+            is_changed.insert(c);
+        }
+
+        let mut visited = rustc_hash::FxHashSet::default();
+        let mut branches: rustc_hash::FxHashMap<Key, Branch> = rustc_hash::FxHashMap::default();
+        let mut root = NO_KEY;
+
+        for &start in changed {
+            let mut cur = start;
+            if !visited.insert(cur) {
+                continue;
+            }
+            loop {
+                let parent = self.nodes[cur as usize].parent;
+                if parent == NO_KEY {
+                    if root == NO_KEY {
+                        root = cur;
+                    } else if root != cur {
+                        return None;
+                    }
+                    break;
+                }
+                branches
+                    .entry(parent)
+                    .and_modify(|b| b.push(cur))
+                    .or_insert(Branch::One(cur));
+                if !visited.insert(parent) {
+                    break;
+                }
+                cur = parent;
+            }
+        }
+
+        let mut cur = root;
+        while !is_changed.contains(&cur) {
+            cur = match branches.get(&cur) {
+                Some(Branch::One(only)) => *only,
+                Some(Branch::Many(kids)) => self.earliest_child(cur, kids),
+                None => break,
+            };
+        }
+        Some(cur)
+    }
+
+    /// The child of `parent` among `candidates` (non-empty) that draws first:
+    /// lowest [`Node::stack_rank`], breaking ties by earliest index in
+    /// `parent`'s children.
+    fn earliest_child(&self, parent: Key, candidates: &[Key]) -> Key {
+        let mut min_rank = self.nodes[candidates[0] as usize].stack_rank();
+        let mut winner = candidates[0];
+        let mut tied = 1usize;
+        for &c in &candidates[1..] {
+            let r = self.nodes[c as usize].stack_rank();
+            match r.cmp(&min_rank) {
+                std::cmp::Ordering::Less => {
+                    min_rank = r;
+                    winner = c;
+                    tied = 1;
+                }
+                std::cmp::Ordering::Equal => tied += 1,
+                std::cmp::Ordering::Greater => {}
+            }
+        }
+        if tied == 1 {
+            return winner;
+        }
+        let pnode = &self.nodes[parent as usize];
+        let slice = if min_rank != (0, false) && pnode.ranked_ordered() {
+            pnode.ranked_children()
+        } else {
+            &pnode.children
+        };
+        if tied <= 8 {
+            let mut small = [0 as Key; 8];
+            let mut len = 0usize;
+            for &c in candidates {
+                if self.nodes[c as usize].stack_rank() == min_rank {
+                    small[len] = c;
+                    len += 1;
+                }
+            }
+            for &c in slice {
+                if small[..len].contains(&c) {
+                    return c;
+                }
+            }
+        } else {
+            let mut set = rustc_hash::FxHashSet::default();
+            set.reserve(tied);
+            for &c in candidates {
+                if self.nodes[c as usize].stack_rank() == min_rank {
+                    set.insert(c);
+                }
+            }
+            for &c in slice {
+                if set.contains(&c) {
+                    return c;
+                }
+            }
+        }
+        winner
+    }
+
+    /// Whether `path[0]` (whose ancestor chain to its root is `path`) draws
+    /// before `reader`.
+    fn single_draws_before(&self, path: &[Key], reader: Key) -> bool {
+        let mut below = NO_KEY;
+        let mut cur = reader;
+        while cur != NO_KEY {
+            if let Some(i) = path.iter().position(|&p| p == cur) {
+                if below == NO_KEY {
+                    return false;
+                }
+                if i == 0 {
+                    return true;
+                }
+                return self.stacks_before(cur, path[i - 1], below);
+            }
+            below = cur;
+            cur = self.nodes[cur as usize].parent;
+        }
+        true
     }
 
     /// Whether `parent`'s child `a` draws before (under) its child `b`.
     pub(super) fn stacks_before(&self, parent: Key, a: Key, b: Key) -> bool {
-        let children = &self.nodes[parent as usize].children;
-        let rank = |k: Key| {
-            let index = children.iter().position(|&c| c == k).unwrap_or(usize::MAX);
-            (self.nodes[k as usize].stack_rank(), index)
+        let rank_a = self.nodes[a as usize].stack_rank();
+        let rank_b = self.nodes[b as usize].stack_rank();
+        match rank_a.cmp(&rank_b) {
+            std::cmp::Ordering::Less => return true,
+            std::cmp::Ordering::Greater => return false,
+            std::cmp::Ordering::Equal => {}
+        }
+        let pnode = &self.nodes[parent as usize];
+        let slice = if rank_a != (0, false) && pnode.ranked_ordered() {
+            pnode.ranked_children()
+        } else {
+            &pnode.children
         };
-        rank(a) < rank(b)
+        for &c in slice {
+            if c == a {
+                return true;
+            }
+            if c == b {
+                return false;
+            }
+        }
+        false
     }
 
     /// Takes the error of the mounted fill that the device refused. The
@@ -832,6 +1122,7 @@ impl<M: TextEngine> Core<M> {
             Prop::ShaderProgress(progress) => state.progress = progress,
             Prop::MaxSampleOffset(overflow) => state.overflow = overflow.max(Points::ZERO),
             Prop::ShaderRenderScale(scale) => state.render_scale = Some(scale),
+            Prop::ShaderFrameRate(hz) => state.frame_rate = hz,
             Prop::TransitionValue(value) => state.value = value,
             Prop::TransitionDuration(duration) => state.duration = duration,
             Prop::TransitionFallback(fallback) => state.fallback = fallback,
@@ -874,11 +1165,13 @@ impl<M: TextEngine> Core<M> {
                 };
             }
             // Effects and transitions picture their children at full
-            // resolution: only a fill renders at a lower one.
-            let layer = match state.render_scale {
-                Some(scale) if state.role == R::Fill => layer.with_render_scale(scale),
-                _ => layer,
-            };
+            // resolution and follow their display clock.
+            if state.role == R::Fill {
+                layer = layer.with_frame_rate(state.frame_rate);
+                if let Some(scale) = state.render_scale {
+                    layer = layer.with_render_scale(scale);
+                }
+            }
             for warning in warnings {
                 log::warn!(target: "js", "the shader of node {id}: {warning}");
             }
@@ -887,13 +1180,35 @@ impl<M: TextEngine> Core<M> {
         if transition && state.value != state.shown {
             let before = std::mem::replace(&mut state.shown, state.value.clone());
             let ms = state.duration.unwrap_or(DEFAULT_TRANSITION_MS).max(0.0);
-            if before.is_some() && layer.is_some() && ms > 0.0 {
-                self.transition_starts.push(MountItem::ShaderTransition {
-                    id,
-                    duration: std::time::Duration::from_micros(
-                        (f64::from(ms) * 1000.0).round() as u64
-                    ),
-                });
+            let now = std::time::Instant::now();
+            let running = state
+                .run
+                .take()
+                .filter(|(_, since, d)| now.saturating_duration_since(*since) < *d);
+            if let (Some(before), true, true) = (before, layer.is_some(), ms > 0.0) {
+                let duration =
+                    std::time::Duration::from_micros((f64::from(ms) * 1000.0).round() as u64);
+                match running {
+                    // Back to the value the run left: it turns around from
+                    // where it is, over the time it has run so far.
+                    Some((left, since, d)) if state.value.as_ref() == Some(&left) => {
+                        let elapsed = now.saturating_duration_since(since);
+                        state.run = Some((before, now - (d - elapsed), d));
+                        self.transition_starts.push(MountItem::ShaderTransition {
+                            id,
+                            duration,
+                            reverse: true,
+                        });
+                    }
+                    _ => {
+                        state.run = Some((before, now, duration));
+                        self.transition_starts.push(MountItem::ShaderTransition {
+                            id,
+                            duration,
+                            reverse: false,
+                        });
+                    }
+                }
             }
         }
         let state = self.nodes[key as usize]
@@ -908,19 +1223,20 @@ impl<M: TextEngine> Core<M> {
         } else {
             self.pictured.remove(&id);
         }
-        match (&layer, &state.layer) {
+        let slots_changed = match (&layer, &state.layer) {
             (None, None) => return,
-            (Some(next), Some(old))
-                if next.source_revision == old.source_revision && next == old =>
-            {
-                return;
+            (Some(next), Some(old)) => {
+                if next.source_revision == old.source_revision && next == old {
+                    return;
+                }
+                // Replay settled values when a node moves to a different
+                // word, slot kind or program.
+                next.nodes != old.nodes
+                    || next.slots != old.slots
+                    || (!next.slots.is_empty() && next.shader != old.shader)
             }
-            _ => {}
-        }
-        let nodes_of = |l: &Option<Arc<crate::shader::ShaderLayer>>| {
-            l.as_ref().map_or(&[][..], |l| &l.nodes[..]).to_vec()
+            (Some(l), None) | (None, Some(l)) => !l.nodes.is_empty(),
         };
-        let slots_changed = nodes_of(&layer) != nodes_of(&state.layer);
         state.layer = layer;
         self.mark(
             key,
@@ -1003,6 +1319,14 @@ impl<M: TextEngine> Core<M> {
                 self.set_shared_transition(key, transition);
                 return Ok(());
             }
+            Prop::SharedResize(resize) => {
+                self.set_shared_resize(key, resize);
+                return Ok(());
+            }
+            Prop::SharedScope(scope) => {
+                self.set_shared_scope(key, scope);
+                return Ok(());
+            }
             Prop::Accessibility(AccessibilityProp::ActiveDescendant(target)) => {
                 self.set_relation(key, relations::Relation::ActiveDescendant, target);
                 return Ok(());
@@ -1043,6 +1367,7 @@ impl<M: TextEngine> Core<M> {
         | Prop::ShaderProgress(_)
         | Prop::MaxSampleOffset(_)
         | Prop::ShaderRenderScale(_)
+        | Prop::ShaderFrameRate(_)
         | Prop::TransitionValue(_)
         | Prop::TransitionDuration(_)
         | Prop::TransitionFallback(_) = prop
@@ -1145,6 +1470,7 @@ impl<M: TextEngine> Core<M> {
                     && scroll.horizontal != horizontal
                 {
                     scroll.horizontal = horizontal;
+                    self.columns.clear();
                     flags |= dirty::SCROLL;
                     let rtl = node.rtl;
                     if let Some(list) = node.list.as_mut() {
@@ -1853,7 +2179,17 @@ impl<M: TextEngine> Core<M> {
                     AccessibilityProp::Label(v) => a.label = v,
                     AccessibilityProp::Hint(v) => a.hint = v,
                     AccessibilityProp::Description(v) => a.description = v,
-                    AccessibilityProp::Role(v) => a.role = v,
+                    AccessibilityProp::Role(v) => {
+                        let summary = crate::AccessibilityRole::Summary;
+                        if (a.role == summary) != (v == summary)
+                            && self.layout.grid().is_some()
+                            && let Some(layout) = node.layout
+                        {
+                            self.layout.mark_dirty(layout);
+                            self.needs_layout = true;
+                        }
+                        a.role = v;
+                    }
                     AccessibilityProp::State(v) => a.state = v,
                     AccessibilityProp::Value(v) => a.value = v,
                     AccessibilityProp::Hidden(v) => a.hidden = v,
@@ -1932,12 +2268,26 @@ impl<M: TextEngine> Core<M> {
                         ScreenProp::PopOnSwipe(v) => c.gesture_enabled = v,
                         ScreenProp::PopOnBack(v) => c.prevent_back = !v,
                         ScreenProp::Animation(v) => {
+                            if c.animation == v {
+                                return Ok(());
+                            }
                             c.animation = v;
                             let heroes = &mut self.shared.heroes;
                             heroes.retain(|&k| k != key);
                             if v == ScreenAnimation::Shared {
                                 heroes.push(key);
+                                // Its links are looked for once the commit is laid out.
+                                if !self.shared.hero_changed.contains(&key) {
+                                    self.shared.hero_changed.push(key);
+                                }
+                            } else {
+                                c.hero_links.clear();
+                                root.hero_names.clear();
                             }
+                            // The transition leaves the header's measured height intact,
+                            // even when the page goes away before the next layout.
+                            self.mark(key, dirty::SCREEN | dirty::SCREEN_ANIMATION);
+                            return Ok(());
                         }
                         ScreenProp::ZoomTransition(v) => {
                             let on = v.is_some();
@@ -2206,12 +2556,30 @@ impl<M: TextEngine> Core<M> {
                     // `disabled:` classes, on any element.
                     self.set_disabled(key, d);
                 }
-                let node = &mut self.nodes[key as usize];
                 // The platforms make a web view with its website data store
-                // and the URL schemes it serves, from its first props.
-                if node.created
-                    && let Some(NativeProps::WebView(p)) = node.rare().control.as_deref()
-                {
+                // and the URL schemes it serves, from its first props: once
+                // they have, those cannot change. A view whose `Create` is
+                // still in this batch (a component's root, its host made
+                // before its view's props are applied: #6734) still takes
+                // them, in the props the platform makes it from.
+                let node = &self.nodes[key as usize];
+                let id = node.id;
+                let read_at_make = node.created
+                    && node.kind == Kind::WebView
+                    && matches!(
+                        prop,
+                        NativeProp::Incognito(_)
+                            | NativeProp::Zoomable(_)
+                            | NativeProp::UrlSchemes(_)
+                    );
+                // Sent: the platform made it in an earlier batch.
+                let sent = read_at_make
+                    && !self
+                        .mount
+                        .iter()
+                        .any(|m| matches!(m, MountItem::Create { id: n, .. } if *n == id));
+                let node = &mut self.nodes[key as usize];
+                if sent && let Some(NativeProps::WebView(p)) = node.rare().control.as_deref() {
                     let changed = match &prop {
                         NativeProp::Incognito(on) => Some(("`incognito` is", *on != p.incognito)),
                         NativeProp::Zoomable(on) => Some(("`zoomable` is", *on != p.zoomable)),
@@ -2239,6 +2607,24 @@ impl<M: TextEngine> Core<M> {
                 if let Some(control) = node.rare.as_deref_mut().and_then(|r| r.control.as_mut()) {
                     apply_native(control, prop);
                     flags |= dirty::NATIVE;
+                    // Props already queued for the view in this batch are the
+                    // first it is made from: they take these too (only these:
+                    // their URLs were checked as they were queued; in place,
+                    // as `Core::drop_retagged` counts the items by position).
+                    if read_at_make && let NativeProps::WebView(now) = &**control {
+                        for item in &mut self.mount {
+                            if let MountItem::NativeProps {
+                                id: n,
+                                props: NativeProps::WebView(queued),
+                            } = item
+                                && *n == id
+                            {
+                                queued.incognito = now.incognito;
+                                queued.zoomable = now.zoomable;
+                                queued.url_schemes = now.url_schemes.clone();
+                            }
+                        }
+                    }
                 }
             }
             Prop::Value(value) => {

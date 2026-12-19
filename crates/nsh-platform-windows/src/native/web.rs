@@ -99,7 +99,7 @@ use std::{
 use nsh_core::{
     Color, Command, EventKind, EventPayload, JsonValue, NodeId, PayloadValue, ROOT_ID, WebProps,
     WebSource,
-    access::WebMedia,
+    access::{WebHosts, WebMedia, WebOrigin},
     webview::{
         self, DownloadEnd, DownloadOffer, DownloadOutcome, WebDownloadSource, WebViewOperation,
         WebViewRequest,
@@ -574,6 +574,10 @@ pub(crate) struct WebItem {
     default_agent: RefCell<Option<String>>,
     /// The HTML served at its base URL (`baseUrl`).
     html: RefCell<Option<(String, Arc<str>)>>,
+    /// The HTML loaded without a base URL (`NavigateToString`): WebView2
+    /// reports that load in `NavigationStarting` as a `data:text/html` URI
+    /// carrying this exact document.
+    inline_html: RefCell<Option<Arc<str>>>,
     /// The document requests are watched (for `html`).
     serving: Cell<bool>,
     /// Serves the URL schemes of its first props (`url_scheme`).
@@ -634,6 +638,7 @@ impl WebItem {
             scroll_script: Rc::default(),
             default_agent: RefCell::new(None),
             html: RefCell::new(None),
+            inline_html: RefCell::new(None),
             serving: Cell::new(false),
             schemes: RefCell::new(None),
             at: Cell::new(None),
@@ -1073,6 +1078,11 @@ impl WebItem {
             let _ = controller.SetIsVisible(false);
             if let Ok(settings) = webview.Settings() {
                 let _ = settings.SetIsStatusBarEnabled(false);
+                // DevTools (F12, Ctrl+Shift+I, the context menu's Inspect)
+                // open in development hosts only, never in packaged apps:
+                // WebView2 has them on unless told, here before the first
+                // navigation.
+                let _ = settings.SetAreDevToolsEnabled(cfg!(feature = "dev"));
                 if let Ok(settings) = settings.cast::<ICoreWebView2Settings2>() {
                     let mut agent = PWSTR::null();
                     if settings.UserAgent(&mut agent).is_ok() {
@@ -1176,8 +1186,7 @@ impl WebItem {
                     item.downloads_unavailable_error();
                     return Ok(());
                 }
-            }
-            if !item.allows(&url) {
+            } else if !item.allows(&url, true) {
                 // SAFETY: as above.
                 let _ = unsafe { args.SetCancel(true) };
                 item.navigation_refused(&url);
@@ -1292,7 +1301,7 @@ impl WebItem {
             let mut uri = PWSTR::null();
             // SAFETY: as above; the string is taken over.
             let url = unsafe { args.Uri(&mut uri).map(|()| take_pwstr(uri)) }.unwrap_or_default();
-            if !item.allows(&url) {
+            if !item.allows(&url, false) {
                 item.navigation_refused(&url);
             }
             Ok(())
@@ -1865,20 +1874,24 @@ impl WebItem {
         self.focused.set(false);
     }
 
+    /// Whether the app is granted web views at all (`None` when unknown).
+    fn allows_webviews(&self) -> bool {
+        let Some(surface) = self.surface.upgrade() else {
+            return false;
+        };
+        surface
+            .native
+            .access
+            .borrow()
+            .as_ref()
+            .is_none_or(|a| a.allows_webviews())
+    }
+
     /// True when the app may show `url` at the top level (with the web
-    /// view's `allowOrigin`).
-    fn allows(&self, url: &str) -> bool {
-        // Pages the app gave as HTML, and the empty document.
-        if url.starts_with("data:")
-            || url == "about:blank"
-            || self
-                .html
-                .borrow()
-                .as_ref()
-                .is_some_and(|(base, _)| same_document(url, base))
-        {
-            return true;
-        }
+    /// view's `allowOrigin` and `allowNavigation`). `allow_inline_html` is
+    /// true only for `NavigationStarting`, where WebView2's `NavigateToString`
+    /// arrives as a `data:text/html` URI carrying the app's own HTML.
+    fn allows(&self, url: &str, allow_inline_html: bool) -> bool {
         let Some(surface) = self.surface.upgrade() else {
             return false;
         };
@@ -1889,10 +1902,16 @@ impl WebItem {
             .as_ref()
             .map(|p| (p.allow_origin.clone(), p.allow_navigation.clone()))
             .unwrap_or_default();
-        if hosts.as_ref().is_some_and(|h| !h.allows(url)) {
-            return false;
-        }
-        access.is_none_or(|a: Arc<nsh_engine::Access>| a.allows_webview_with(url, origin.as_ref()))
+        let inline_html = allow_inline_html
+            .then(|| self.inline_html.borrow().clone())
+            .flatten();
+        navigation_allowed(
+            access.as_deref(),
+            origin.as_ref(),
+            hosts.as_ref(),
+            inline_html.as_deref(),
+            url,
+        )
     }
 
     /// Whether the page may capture `media` (`webview.media`): never
@@ -1951,6 +1970,8 @@ impl WebItem {
             // app's document scripts are removed so the blank page cannot
             // start anything either.
             if !self.downloads_blank.replace(true) {
+                self.html.borrow_mut().take();
+                self.inline_html.borrow_mut().take();
                 // SAFETY: WebView2 calls on the live web view.
                 unsafe {
                     for id in self.scripts.borrow_mut().drain(..) {
@@ -2021,6 +2042,7 @@ impl WebItem {
                 let result = match &p.source {
                     WebSource::Uri(uri) => {
                         self.html.borrow_mut().take();
+                        self.inline_html.borrow_mut().take();
                         webview.Navigate(&HSTRING::from(&**uri))
                     }
                     WebSource::Html {
@@ -2028,16 +2050,29 @@ impl WebItem {
                         base_url: Some(base),
                     } if !base.is_empty() => {
                         *self.html.borrow_mut() = Some((base.to_string(), html.clone()));
+                        self.inline_html.borrow_mut().take();
                         self.serve_html(&webview);
                         webview.Navigate(&HSTRING::from(&**base))
                     }
                     WebSource::Html { html, .. } => {
                         self.html.borrow_mut().take();
-                        webview.NavigateToString(&HSTRING::from(&**html))
+                        if self.allows_webviews() {
+                            *self.inline_html.borrow_mut() = Some(html.clone());
+                            webview.NavigateToString(&HSTRING::from(&**html))
+                        } else {
+                            self.inline_html.borrow_mut().take();
+                            self.navigation_refused("about:blank");
+                            Ok(())
+                        }
                     }
                     WebSource::None => {
                         self.html.borrow_mut().take();
-                        webview.Navigate(w!("about:blank"))
+                        self.inline_html.borrow_mut().take();
+                        if self.allows_webviews() {
+                            webview.Navigate(w!("about:blank"))
+                        } else {
+                            Ok(())
+                        }
                     }
                 };
                 if let Err(err) = result {
@@ -2204,6 +2239,8 @@ impl WebItem {
             });
             return Ok(());
         };
+        self.html.borrow_mut().take();
+        self.inline_html.borrow_mut().take();
         // `Name: value` lines; `WebLoad` has no CR or LF in them.
         let headers: String = load
             .headers
@@ -2444,6 +2481,8 @@ impl WebItem {
             self.focus_window();
         }
         // Its requests under way are cancelled with the page.
+        self.html.borrow_mut().take();
+        self.inline_html.borrow_mut().take();
         self.schemes.borrow_mut().take();
         self.webview.borrow_mut().take();
         self.queued.borrow_mut().clear();
@@ -2963,6 +3002,151 @@ impl WebItem {
             let _ = unsafe { controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) };
         }
     }
+}
+
+/// Whether a top-level navigation to `url` is allowed by the app's `webview`
+/// capability (`access`, `None` when unknown), the web view's `allowOrigin`
+/// (`origin`), and its `allowNavigation` (`hosts`, which only narrows).
+///
+/// `inline_html` is the raw HTML the app itself passed to WebView2's
+/// `NavigateToString` (never set for `NewWindowRequested` or URL sources):
+/// WebView2 reports that load in `NavigationStarting` as a `data:text/html`
+/// URI carrying that exact document, which is allowed only when web views are
+/// granted and the payload matches verbatim.
+fn navigation_allowed(
+    access: Option<&nsh_engine::Access>,
+    origin: Option<&WebOrigin>,
+    hosts: Option<&WebHosts>,
+    inline_html: Option<&str>,
+    url: &str,
+) -> bool {
+    if hosts.is_some_and(|h| !h.allows(url)) {
+        return false;
+    }
+    let Some(access) = access else {
+        return true;
+    };
+    if let Some(html) = inline_html
+        && access.allows_webviews()
+        && matches_inline_html(url, html)
+    {
+        return true;
+    }
+    access.allows_webview_with(url, origin)
+}
+
+/// Whether `url` is the `data:` document WebView2 emits in `NavigationStarting`
+/// for `NavigateToString(html)`: `data:text/html` (with optional
+/// `charset=utf-8`) whose payload matches `html` verbatim (either base64 or
+/// percent-encoded, ignoring any in-page `#fragment`).
+fn matches_inline_html(url: &str, html: &str) -> bool {
+    let Some(rest) = url
+        .get(..5)
+        .filter(|s| s.eq_ignore_ascii_case("data:"))
+        .map(|_| &url[5..])
+    else {
+        return false;
+    };
+    let Some((meta, payload)) = rest.split_once(',') else {
+        return false;
+    };
+    let mut parts = meta.split(';').map(str::trim);
+    let Some(mime) = parts.next() else {
+        return false;
+    };
+    if !mime.eq_ignore_ascii_case("text/html") {
+        return false;
+    }
+    let mut base64 = false;
+    let mut has_charset = false;
+    for part in parts {
+        if !base64 && part.eq_ignore_ascii_case("base64") {
+            base64 = true;
+        } else if !base64 && !has_charset && part.eq_ignore_ascii_case("charset=utf-8") {
+            has_charset = true;
+        } else {
+            return false;
+        }
+    }
+    let payload = payload.split('#').next().unwrap_or(payload);
+    if base64 {
+        matches_base64(payload, html.as_bytes())
+    } else {
+        matches_percent_encoded(payload, html.as_bytes())
+    }
+}
+
+/// Whether `encoded` is the standard Base64 encoding (with `=` padding) of
+/// `raw`, without allocating.
+fn matches_base64(encoded: &str, raw: &[u8]) -> bool {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    if raw.len().div_ceil(3).checked_mul(4) != Some(encoded.len()) {
+        return false;
+    }
+    let encoded = encoded.as_bytes();
+    let (chunks, remainder) = raw.as_chunks::<3>();
+    let (out, out_rem) = encoded.as_chunks::<4>();
+    if !out_rem.is_empty() {
+        return false;
+    }
+    let mut out = out.iter();
+    for (&[b0, b1, b2], dst) in chunks.iter().zip(&mut out) {
+        let want = [
+            TABLE[(b0 >> 2) as usize],
+            TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize],
+            TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize],
+            TABLE[(b2 & 0x3f) as usize],
+        ];
+        if dst != &want {
+            return false;
+        }
+    }
+    match (remainder, out.next()) {
+        (&[], None) => true,
+        (&[b0], Some(dst)) => {
+            dst == &[
+                TABLE[(b0 >> 2) as usize],
+                TABLE[((b0 & 0x03) << 4) as usize],
+                b'=',
+                b'=',
+            ]
+        }
+        (&[b0, b1], Some(dst)) => {
+            dst == &[
+                TABLE[(b0 >> 2) as usize],
+                TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize],
+                TABLE[((b1 & 0x0f) << 2) as usize],
+                b'=',
+            ]
+        }
+        _ => false,
+    }
+}
+
+/// Whether `encoded` percent-decodes to `raw`, without allocating.
+fn matches_percent_encoded(encoded: &str, raw: &[u8]) -> bool {
+    let hex = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    };
+    let mut enc = encoded.bytes();
+    let mut raw = raw.iter().copied();
+    while let Some(b) = enc.next() {
+        let decoded = if b == b'%' {
+            let (Some(hi), Some(lo)) = (enc.next().and_then(hex), enc.next().and_then(hex)) else {
+                return false;
+            };
+            (hi << 4) | lo
+        } else {
+            b
+        };
+        if raw.next() != Some(decoded) {
+            return false;
+        }
+    }
+    raw.next().is_none()
 }
 
 /// True when `a` and `b` name the same document (fragments aside; a URL
@@ -3797,6 +3981,278 @@ mod tests {
             preferred_color_scheme(false),
             COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT
         );
+    }
+
+    #[test]
+    fn decides_navigations() {
+        let access = |json: &str| nsh_engine::Access {
+            declared: nsh_engine::Capabilities::from_json(&serde_json::from_str(json).unwrap())
+                .unwrap(),
+            granted: None,
+        };
+        let app = access(r#"{ "webview": { "hosts": ["example.com"] } }"#);
+        let native = nsh_engine::Policy::default().access();
+        let none = access("{}");
+        let hosts = WebHosts::parse(&["127.0.0.1"]).unwrap();
+        let empty_hosts = WebHosts::default();
+
+        // Unknown capabilities: allowed unless narrowed by `allowNavigation`.
+        assert!(navigation_allowed(
+            None,
+            None,
+            None,
+            None,
+            "https://anything.test/"
+        ));
+        assert!(navigation_allowed(None, None, None, None, "about:blank"));
+        assert!(navigation_allowed(
+            None,
+            None,
+            Some(&hosts),
+            None,
+            "http://127.0.0.1:8001/"
+        ));
+        assert!(!navigation_allowed(
+            None,
+            None,
+            Some(&hosts),
+            None,
+            "http://127.0.0.1.evil.test/"
+        ));
+
+        // Granted hosts and `about:blank`, narrowed by `allowNavigation`.
+        assert!(navigation_allowed(
+            Some(&app),
+            None,
+            None,
+            None,
+            "https://example.com/a"
+        ));
+        assert!(!navigation_allowed(
+            Some(&app),
+            None,
+            None,
+            None,
+            "https://other.test/"
+        ));
+        assert!(navigation_allowed(
+            Some(&app),
+            None,
+            None,
+            None,
+            "about:blank"
+        ));
+        assert!(!navigation_allowed(
+            Some(&app),
+            None,
+            Some(&hosts),
+            None,
+            "https://example.com/a"
+        ));
+        assert!(!navigation_allowed(
+            Some(&app),
+            None,
+            Some(&empty_hosts),
+            None,
+            "https://example.com/a"
+        ));
+        assert!(navigation_allowed(
+            Some(&app),
+            None,
+            Some(&hosts),
+            None,
+            "about:blank"
+        ));
+
+        // `allowOrigin` works with `runtimeOrigin` and is still narrowed by `allowNavigation`.
+        let with_runtime = access(r#"{ "webview": { "runtimeOrigin": true } }"#);
+        let origin = WebOrigin::parse("http://127.0.0.1:8001").unwrap();
+        assert!(navigation_allowed(
+            Some(&with_runtime),
+            Some(&origin),
+            None,
+            None,
+            "http://127.0.0.1:8001/page"
+        ));
+        assert!(!navigation_allowed(
+            Some(&with_runtime),
+            Some(&origin),
+            Some(&empty_hosts),
+            None,
+            "http://127.0.0.1:8001/page"
+        ));
+
+        // Arbitrary `data:` and non-web schemes are refused, even under an
+        // unrestricted native policy or when hosts are granted.
+        for url in [
+            "data:text/html,<p>x</p>",
+            "data:text/html;charset=utf-8;base64,PHA+eDwvcD4=",
+            "DATA:text/html,<p>x</p>",
+            "data:image/svg+xml,<svg/>",
+            "javascript:alert(1)",
+            "custom://host/path",
+        ] {
+            assert!(
+                !navigation_allowed(Some(&app), None, None, None, url),
+                "app grant must refuse {url}"
+            );
+            assert!(
+                !navigation_allowed(Some(&native), None, None, None, url),
+                "native policy must refuse {url}"
+            );
+        }
+
+        // `blob:` URLs follow their embedded origin and `allowNavigation`.
+        assert!(navigation_allowed(
+            Some(&app),
+            None,
+            None,
+            None,
+            "blob:https://example.com/uuid"
+        ));
+        assert!(!navigation_allowed(
+            Some(&app),
+            None,
+            Some(&hosts),
+            None,
+            "blob:https://example.com/uuid"
+        ));
+        assert!(!navigation_allowed(
+            Some(&app),
+            None,
+            None,
+            None,
+            "blob:https://other.test/uuid"
+        ));
+        assert!(!navigation_allowed(
+            Some(&app),
+            None,
+            None,
+            None,
+            "blob:null/uuid"
+        ));
+
+        // Without `capabilities.webview`, even `about:blank` and `data:` are refused.
+        assert!(!navigation_allowed(
+            Some(&none),
+            None,
+            None,
+            None,
+            "about:blank"
+        ));
+        assert!(!navigation_allowed(
+            Some(&none),
+            None,
+            None,
+            None,
+            "https://example.com/a"
+        ));
+        assert!(!navigation_allowed(
+            Some(&none),
+            None,
+            None,
+            None,
+            "data:text/html,<p>x</p>"
+        ));
+    }
+
+    #[test]
+    fn allows_only_matching_inline_html_data_uris() {
+        let access = |json: &str| nsh_engine::Access {
+            declared: nsh_engine::Capabilities::from_json(&serde_json::from_str(json).unwrap())
+                .unwrap(),
+            granted: None,
+        };
+        let inline_only = access(r#"{ "webview": {} }"#);
+        let none = access("{}");
+        let empty_hosts = WebHosts::default();
+        let html = "<p>hi</p>";
+
+        // Matching `NavigateToString` data URIs pass when web views are granted.
+        for url in [
+            "data:text/html;charset=utf-8;base64,PHA+aGk8L3A+",
+            "data:text/html;charset=utf-8;base64,PHA+aGk8L3A+#top",
+            "DATA:TEXT/HTML;CHARSET=UTF-8;BASE64,PHA+aGk8L3A+",
+            "data:text/html;base64,PHA+aGk8L3A+",
+            "data:text/html;charset=utf-8,%3Cp%3Ehi%3C%2Fp%3E",
+            "data:text/html,<p>hi</p>",
+            "about:blank",
+        ] {
+            assert!(
+                navigation_allowed(
+                    Some(&inline_only),
+                    None,
+                    Some(&empty_hosts),
+                    Some(html),
+                    url
+                ),
+                "expected inline HTML load allowed: {url}"
+            );
+        }
+
+        // Without `capabilities.webview`, even a matching inline HTML URI is refused.
+        assert!(!navigation_allowed(
+            Some(&none),
+            None,
+            None,
+            Some(html),
+            "data:text/html;charset=utf-8;base64,PHA+aGk8L3A+"
+        ));
+
+        // Without an active `NavigateToString` source (e.g. `NewWindowRequested`
+        // or a URL source), the exact same URI is refused.
+        assert!(!navigation_allowed(
+            Some(&inline_only),
+            None,
+            None,
+            None,
+            "data:text/html;charset=utf-8;base64,PHA+aGk8L3A+"
+        ));
+
+        // Attacker-controlled `data:` URIs and malformed headers are refused
+        // even while an inline HTML document is loaded.
+        for url in [
+            "data:text/html,<script>alert(1)</script>",
+            "data:text/html;charset=utf-8;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==",
+            "data:text/plain;charset=utf-8;base64,PHA+aGk8L3A+",
+            "data:image/svg+xml;base64,PHA+aGk8L3A+",
+            "data:text/html;charset=latin1,<p>hi</p>",
+            "data:text/html;base64;charset=utf-8,PHA+aGk8L3A+",
+            "data:text/html;charset=utf-8,%3",
+            "data:text/html;charset=utf-8,%ZZ",
+            "你好",
+        ] {
+            assert!(
+                !navigation_allowed(Some(&inline_only), None, None, Some(html), url),
+                "expected refusal: {url}"
+            );
+        }
+
+        // Base64 remainder lengths (0, 1, 2, 3) and multibyte UTF-8.
+        assert!(matches_inline_html(
+            "data:text/html;charset=utf-8;base64,",
+            ""
+        ));
+        assert!(matches_inline_html(
+            "data:text/html;charset=utf-8;base64,YQ==",
+            "a"
+        ));
+        assert!(matches_inline_html(
+            "data:text/html;charset=utf-8;base64,YWI=",
+            "ab"
+        ));
+        assert!(matches_inline_html(
+            "data:text/html;charset=utf-8;base64,YWJj",
+            "abc"
+        ));
+        assert!(matches_inline_html(
+            "data:text/html;charset=utf-8;base64,PHA+5L2g5aW9PC9wPg==",
+            "<p>你好</p>"
+        ));
+        assert!(matches_inline_html(
+            "data:text/html;charset=utf-8,%3Cp%3E%E4%BD%A0%E5%A5%BD%3C%2Fp%3E",
+            "<p>你好</p>"
+        ));
     }
 }
 

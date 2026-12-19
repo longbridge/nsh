@@ -202,7 +202,8 @@ pub fn ColorPicker(props: ColorPickerProps, cx: Scope<ColorPickerEvent>) -> impl
         reported.with(Vec::clear);
         let now = model.get_untracked();
         if packed != Color::from(now.hsla()).0 {
-            model.set(now.follow(value));
+            let next = now.follow(value);
+            untracked(|| model.set(next));
         }
     });
     provide_context(Picker {

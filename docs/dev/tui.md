@@ -87,10 +87,11 @@ and disappear in one frame, and everything a pointer reveals is also reachable f
 apps (ratatui's, gitui, MS Edit) do is the reference; the desktop look and motion are not. `nsh-base`'s
 components branch on `terminal::is_terminal()` for this, so the desktops and mobile keep their own behavior.
 
-The viewport's bottom row is the status line (`crates/nsh-base/src/status_line.rs`): a toast's message and the
-tooltip of what the pointer or the focus the keyboard moved is on show there, one at a time. The components claim it
-(`claim`) and draw it (`line`) through that module, so they share its place and its rule: a toast wins over a hint,
-and of two claims of a kind the newer shows.
+A terminal `ToastStack` keeps a status line at the viewport's bottom (`crates/nsh-base/src/status_line.rs`).
+The newest claim shows and other stacks leave their rows invisible. Tooltips open next to their triggers.
+The root reports one Cell of bottom safe area while it hosts a status line (a `Summary` overlay), even when
+the stack is empty, so a footer using `paddingBottom: "env(safe-area-inset-bottom)"` stays put between toasts.
+A one-row terminal keeps its only row. This leaves the viewport unchanged. Pages and modals keep their own insets.
 
 A pressable mark of one Cell (a trigger's `▾`, a field's clear `×`, a mask toggle, a stepper's `−` / `+`) takes a slot
 of three Cells, ` ▾ `, and the whole slot takes the press, so a pointer need not land on the glyph itself. Slots
@@ -701,6 +702,8 @@ What the system draws on other platforms is drawn in the same look (`dialog.rs`,
 - **Alerts** (`AlertDialog.show`, `Command::Dialog`): the screen is dimmed and the dialog is a centered box (at
   most 64 Cells wide) cleared of what is under it, with a rounded dim border, the title in the top border, the
   message wrapped inside and the buttons as `< OK >` in a row at the bottom right; a sheet lists them one per row.
+  On a short terminal the buttons take priority. A sheet keeps at least one message row if it can also show an option.
+  The last visible message row ends in `…` if more follow. A sheet scrolls to keep the focused option in view.
   The focused button is reversed, the default one bold, a destructive one red. An alert puts its cancel button
   first and a sheet last; focus starts on the default button. Tab and the arrows move between buttons, Enter and
   Space choose, Escape chooses cancel or dismisses a cancelable dialog; a press on a button chooses it, one
@@ -714,7 +717,8 @@ What the system draws on other platforms is drawn in the same look (`dialog.rs`,
   whose box opens beside its row; a box with a checkable item keeps a one-Cell column at its rows' right end, a
   Cell inside the line and a Cell after the shortcuts, for the `✓` of a checked item and a submenu's `›`, as
   `nsh/base`'s `Menu`, `Select` and `Combobox` place their marks; disabled items faint, separators a line across the box, the focused row on the
-  selection band (reversed without surfaces). Up / Down, Tab / Shift+Tab and Ctrl+N / Ctrl+P go round the items that
+  selection band (reversed without surfaces). Each menu scrolls independently to keep the focused row in view.
+  Up / Down, Tab / Shift+Tab and Ctrl+N / Ctrl+P go round the items that
   can be chosen, Home / End to the ends, a letter to the next item it starts; Right, Enter or Space opens a submenu,
   Left closes it; Enter or Space chooses, Escape (Ctrl+G) closes a submenu, then the menu. The pointer moves the
   focus and opens submenus; a press on an item chooses it, outside the boxes closes the menu and reaches nothing

@@ -340,6 +340,9 @@ pub struct Prepared {
     /// where CoreText can leave a fallback-font last line shorter than
     /// `line_height`.
     may_undermeasure_last_line: bool,
+    /// It has CJK punctuation, which CoreText can set narrower than it
+    /// breaks a line with ([`Prepared::breaking_width`]).
+    compresses_punctuation: bool,
     /// How far the root strut's baseline is below its line's top with a
     /// fixed `lineHeight` (`None`: no fixed line height).
     strut_up: Option<CGFloat>,
@@ -740,10 +743,9 @@ pub(crate) struct CoreTextLayout {
     line_height: CGFloat,
     /// Some run carries a strikethrough or an underline.
     pub(crate) strikethrough: bool,
-    /// How far below the box's top its underlines reach (0: none): moved
-    /// below the descenders (`TextDecoration::underline_top`), the last
-    /// line's go under a box sized to its text, and its view draws them
-    /// there ([`crate::text_view::TextView`]'s overflow layer).
+    /// How far below the box's top its underlines reach (0: none): a
+    /// last line's can go under a box sized to its text, and its view
+    /// draws them there ([`crate::text_view::TextView`]'s overflow layer).
     pub(crate) underline_bottom: CGFloat,
     /// Top left of each attachment's placeholder (y down), if shown.
     attachments: Vec<Option<(f32, f32)>>,
@@ -817,8 +819,13 @@ impl CoreTextEngine {
                 strut_font.leading(),
             )
         };
+        // CoreText places a fixed-height line's baseline a whole number of
+        // points below its top but reports a run delegate's descent as
+        // given: round the strut as `prepare_options` does, so that a line
+        // the attachment fits measures exactly `line_height`.
         let half = (line_height - (strut_ascent + strut_descent + strut_leading)) / 2.0;
-        let (strut_up, strut_down) = (strut_ascent + half, strut_descent + half);
+        let strut_up = (strut_ascent + half).round();
+        let strut_down = line_height - strut_leading - strut_up;
         if align == nsh_core::VerticalAlign::Middle {
             let grow = (up - strut_up).max(down - strut_down).max(0.0);
             (top, strut_up + grow, strut_down + grow)
@@ -1024,8 +1031,8 @@ impl CoreTextEngine {
                 let array = CFArray::from_retained_objects(&numbers);
                 set(range, decoration_key(), array.as_ref());
             }
-            // Every underline is drawn by `draw_decorations`: CoreText's
-            // own breaks around descenders, NSH's goes below them.
+            // Every underline is drawn by `draw_decorations`, which breaks
+            // it around the glyphs that cross it, as CoreText's own does.
             if style.decoration.underline {
                 set(range, underline_key(), decoration.as_ref());
             }
@@ -1118,6 +1125,19 @@ fn run_delegate(
 
 /// The UTF-16 offset and length of every hard line break in `text` (a CRLF
 /// is one), in order: the caret never goes after one.
+/// Whether `c` is CJK punctuation: the CJK Symbols and Punctuation,
+/// vertical and compatibility forms, and full- and half-width punctuation
+/// blocks.
+fn is_cjk_punctuation(c: char) -> bool {
+    matches!(
+        c,
+        '\u{3000}'..='\u{303F}'
+            | '\u{FE10}'..='\u{FE1F}'
+            | '\u{FE30}'..='\u{FE4F}'
+            | '\u{FF00}'..='\u{FF65}'
+    )
+}
+
 fn hard_breaks(text: &str) -> Vec<(CFIndex, CFIndex)> {
     let mut breaks = Vec::new();
     let mut at: CFIndex = 0;
@@ -1327,8 +1347,64 @@ impl Prepared {
                 NonNull::from(&mut origin),
             );
             let height = (MEASURE_HEIGHT - origin.y + descent).ceil();
+            let widest = self.breaking_width(&lines, widest, width.min(MEASURE_WIDTH));
             Some((frame, CGSize::new(widest, height)))
         }
+    }
+
+    /// The narrowest box, from `widest` up to `width` (the box `lines` were
+    /// typeset in), that CoreText breaks into the same lines. It can decide
+    /// a break on more than the width the line then takes (a line of Han
+    /// with a `，` after Latin letters by an eighth of an em, #6694):
+    /// typeset as wide as its widest line, such a line wraps its last
+    /// character, and the text takes a line more than it measured. Only a
+    /// text with CJK punctuation is checked ([`Prepared::compresses_punctuation`]):
+    /// breaking every line again costs as much as typesetting it.
+    ///
+    /// # Safety
+    ///
+    /// `lines` is the line array (of `CTLine`s) of a frame of this text.
+    unsafe fn breaking_width(&self, lines: &CFArray, widest: CGFloat, width: CGFloat) -> CGFloat {
+        if !self.compresses_punctuation || width <= widest {
+            return widest;
+        }
+        let typesetter = self.typesetter();
+        // As the frame breaks a paragraph's first line: its indent off the
+        // width, its tab stops from the indent.
+        // SAFETY: a line's start in this text.
+        let breaks_at = |range: CFRange, indent: CGFloat, at: CGFloat| unsafe {
+            typesetter.suggest_line_break_with_offset(range.location, at - indent, indent)
+                >= range.length
+        };
+        let mut starts_paragraph = true;
+        // SAFETY: the frame's own lines.
+        let wrapping: Vec<(CFRange, CGFloat)> = (0..lines.count())
+            .filter_map(|i| {
+                let range = unsafe { (*lines.value_at_index(i).cast::<CTLine>()).string_range() };
+                let indent = if starts_paragraph { self.indent } else { 0.0 };
+                starts_paragraph = line_ends_paragraph(&self.string, range);
+                (!breaks_at(range, indent, widest)).then_some((range, indent))
+            })
+            .collect();
+        if wrapping.is_empty() {
+            return widest;
+        }
+        // The least 64th of a point they break the same at, so that every
+        // box it fits in measures it the same (the core shares one measure
+        // between them, `breaks_lines_greedily`); a 64th is exact in `f32`.
+        let (mut narrower, mut wider) = ((widest * 64.0).floor(), (width * 64.0).ceil());
+        while wider - narrower > 1.0 {
+            let mid = ((narrower + wider) / 2.0).floor();
+            if wrapping
+                .iter()
+                .all(|&(range, indent)| breaks_at(range, indent, mid / 64.0))
+            {
+                wider = mid;
+            } else {
+                narrower = mid;
+            }
+        }
+        (wider / 64.0).min(width)
     }
 
     fn typesetter(&self) -> CFRetained<CTTypesetter> {
@@ -1532,6 +1608,7 @@ fn prepare_options(
         line_height: lh,
         max_line_height,
         may_undermeasure_last_line,
+        compresses_punctuation: text.text.chars().any(is_cjk_punctuation),
         strut_size: strut_style.font_size.0 as CGFloat,
         strut_up,
         attachments: text
@@ -2934,6 +3011,46 @@ mod frame_measure {
             .collect();
         out.push(format!("{} {:?}", laid.height, laid.attachments));
         out
+    }
+
+    /// Laid out as wide as it measured, a text keeps the lines it was
+    /// measured with, though CoreText breaks one of them on more than the
+    /// width it takes (#6694: a `，` after Latin letters in a line of Han).
+    #[test]
+    fn a_text_laid_out_as_wide_as_it_measured_keeps_its_lines() {
+        let engine = CoreTextEngine::default();
+        for (size, line_height) in [(17.0, 22.0), (14.0, 0.0)] {
+            let mut t = AttributedText::default();
+            t.push(
+                "继续，注意沙盒里浏览器没有webgpu，所以可以写好我来验证",
+                ResolvedTextStyle {
+                    font_size: Points(size),
+                    line_height: Points(line_height),
+                    ..Default::default()
+                },
+            );
+            let p = engine.prepare(&t);
+            let lines = |size: Size<Points>| {
+                *p.typesetting.borrow_mut() = Typesetting::default();
+                engine
+                    .layout(&p, size)
+                    .downcast::<CoreTextLayout>()
+                    .expect("a CoreText layout")
+                    .lines
+                    .iter()
+                    .map(|l| (l.range.location, l.range.length))
+                    .collect::<Vec<_>>()
+            };
+            for max in (160..=320).step_by(2).map(|w| Points(w as f32)) {
+                let measured = engine.measure(&p, Some(max));
+                assert!(measured.width <= max, "{measured:?} in {max:?}");
+                assert_eq!(
+                    lines(measured),
+                    lines(Size::new(max, Points(1000.0))),
+                    "{size} pt at {max:?}, measured {measured:?}"
+                );
+            }
+        }
     }
 
     /// Measuring from a frame's lines gives CoreText's suggested size,

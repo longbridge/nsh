@@ -691,3 +691,71 @@ fn bench_rust_each_placeholder_materialize() {
         assert_eq!(c.components.shift_work.get(), 0);
     }
 }
+
+thread_local! {
+    static WINDOW: Cell<Option<Signal<std::ops::Range<usize>>>> = const { Cell::new(None) };
+}
+
+/// The rows of a window over a long list, each placed where it is in the
+/// list (`position: absolute`), as a virtualized view places its rows.
+#[component]
+fn AbsoluteRows() -> impl IntoElement {
+    let window = signal(0..60usize);
+    WINDOW.with(|w| w.set(Some(window)));
+    scroll().size_full().child(
+        view()
+            .test_id("rows")
+            .relative()
+            .h(px(1_000.0 * 20.0))
+            .child(each(
+                move || window.get().collect::<Vec<_>>(),
+                |row: &usize| *row,
+                |row, _| {
+                    let row = row.get_untracked();
+                    view()
+                        .test_id(&format!("row-{row}"))
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .top(px(row as f32 * 20.0))
+                        .h(px(20.0))
+                },
+            )),
+    )
+}
+
+/// A placeholder stands in the flow of its column for a row not made yet:
+/// rows placed absolutely leave the column no flow to estimate them in, so
+/// their placeholders would wait at its top, far from where their rows go,
+/// and a window scrolled down the column would show none of those rows.
+#[test]
+fn placeholders_of_absolutely_placed_rows_ask_for_their_rows() {
+    let mut c = core();
+    c.mount_root(&Root::of::<AbsoluteRows>());
+    while c.commit().is_some() {}
+    let scroll = find_scroll(&c);
+    let rows = find_by_test_id(&c, "rows").expect("rows");
+    let window = WINDOW.with(Cell::get).expect("window");
+    let placeholders = |c: &Core<FakeEngine>| {
+        let key = c.key(rows).unwrap();
+        c.nodes[key as usize]
+            .children
+            .iter()
+            .filter(|&&k| c.nodes[k as usize].placeholder)
+            .count()
+    };
+    assert_eq!(placeholders(&c), 0);
+    // The window moves down the list with the scroll view.
+    c.set_scroll_offset(scroll, point(px(0.0), px(500.0 * 20.0)), u32::MAX);
+    {
+        let _entered = c.components.runtime.enter();
+        window.set(490..550);
+    }
+    while c.commit().is_some() {}
+    assert_eq!(placeholders(&c), 0);
+    for row in 490..550 {
+        let id = find_by_test_id(&c, &format!("row-{row}"))
+            .unwrap_or_else(|| panic!("row {row} is made"));
+        assert_eq!(c.measure(id).unwrap().frame.origin.y, px(row as f32 * 20.0));
+    }
+}

@@ -668,18 +668,44 @@ impl Editor {
             if (mask & !TXTBIT_CLIENTRECTCHANGE) != 0 {
                 self.host().visual_dirty.set(true);
             }
-            let prev_changed = self.host().notes.get().changed;
-            // SAFETY: a plain call; the services read the props again.
-            let _ = unsafe { self.services.OnTxPropertyBitsChange(mask, new | changes) };
             // Formatting / client-rect property updates do not edit text;
             // do not let a synchronous `EN_CHANGE` from RichEdit look like an
             // undelivered user edit blocking pending backend migration.
-            if !prev_changed {
-                let mut notes = self.host().notes.get();
-                if notes.changed {
-                    notes.changed = false;
-                    self.host().notes.set(notes);
-                }
+            self.not_an_edit(|| {
+                // SAFETY: a plain call; the services read the props again.
+                let _ = unsafe { self.services.OnTxPropertyBitsChange(mask, new | changes) };
+            });
+        }
+    }
+
+    /// Runs `f`, which changes properties or formatting but not the text.
+    /// RichEdit raises `EN_CHANGE` for a format change too, synchronously:
+    /// that note goes again unless an edit was noted before, or the field
+    /// would take it for an edit still to report (`has_notes`) after
+    /// `process` took the real ones and then set a run's face or locale.
+    fn not_an_edit(&self, f: impl FnOnce()) {
+        let prev_changed = self.host().notes.get().changed;
+        f();
+        if !prev_changed {
+            let mut notes = self.host().notes.get();
+            if notes.changed {
+                notes.changed = false;
+                self.host().notes.set(notes);
+            }
+        }
+    }
+
+    /// Runs `f`, which adjusts RichEdit's internal selection without being a
+    /// new user selection change: drops the synchronous `EN_SELCHANGE` it
+    /// raises unless a selection change was already noted.
+    fn not_a_selection_note(&self, f: impl FnOnce()) {
+        let prev_selection = self.host().notes.get().selection;
+        f();
+        if !prev_selection {
+            let mut notes = self.host().notes.get();
+            if notes.selection {
+                notes.selection = false;
+                self.host().notes.set(notes);
             }
         }
     }
@@ -760,19 +786,81 @@ impl Editor {
         let Ok(doc) = self.services.cast::<ITextDocument>() else {
             return;
         };
-        self.without_undo(|| {
-            // SAFETY: valid live COM interface queried from `self.services`.
-            if let Ok(range) = unsafe { doc.Range(start as i32, end as i32) }
-                && let Ok(font) = unsafe { range.GetFont() }
-            {
-                let _ = unsafe { font.SetLanguageID(lcid as i32) };
-            }
+        self.not_an_edit(|| {
+            self.without_undo(|| {
+                // SAFETY: valid live COM interface queried from `self.services`.
+                if let Ok(range) = unsafe { doc.Range(start as i32, end as i32) }
+                    && let Ok(font) = unsafe { range.GetFont() }
+                {
+                    let _ = unsafe { font.SetLanguageID(lcid as i32) };
+                }
+            });
+        });
+    }
+
+    /// Sets the face of the UTF-16 range `start..end` via TOM without
+    /// touching selection or the user's undo stack.
+    pub(crate) fn set_range_face(&self, start: u32, end: u32, face: &str, reset: bool) {
+        use windows::{
+            Win32::UI::Controls::RichEdit::{
+                ITextDocument, ITextRange2, tomBIG5, tomDefaultCharRep, tomGB2312, tomHangul,
+                tomShiftJIS,
+            },
+            core::{BSTR, Interface},
+        };
+        if start >= end {
+            return;
+        }
+        let Ok(doc) = self.services.cast::<ITextDocument>() else {
+            return;
+        };
+        let name = BSTR::from(face);
+        self.not_an_edit(|| {
+            self.without_undo(|| {
+                // SAFETY: valid live COM interface queried from `self.services`.
+                let Ok(range) = (unsafe { doc.Range(start as i32, end as i32) }) else {
+                    return;
+                };
+                let Ok(font) = (unsafe { range.cast::<ITextRange2>().and_then(|r| r.GetFont2()) })
+                else {
+                    return;
+                };
+                let took = || unsafe { font.GetName() }.is_ok_and(|n| n == face);
+                if reset {
+                    // SAFETY: as above. Undo an earlier repertoire move: let
+                    // RichEdit bind the run from its text again.
+                    let _ = unsafe { font.SetCharRep(tomDefaultCharRep.0) };
+                }
+                let _ = unsafe { font.SetName(&name) };
+                if took() || reset {
+                    return;
+                }
+                // RichEdit's font binding keeps a CJK run in a face that covers
+                // the run's character repertoire (e.g. Shift JIS for a Japanese
+                // face) and ignores the new name. Move the run to a repertoire
+                // the fallback face covers, then set the name again.
+                // SAFETY: as above.
+                let original = unsafe { font.GetCharRep() }.unwrap_or(tomDefaultCharRep.0);
+                for rep in [tomGB2312, tomBIG5, tomShiftJIS, tomHangul] {
+                    // SAFETY: as above.
+                    unsafe {
+                        let _ = font.SetCharRep(rep.0);
+                        let _ = font.SetName(&name);
+                    }
+                    if took() {
+                        return;
+                    }
+                }
+                // No repertoire took the face: leave the run as it was.
+                // SAFETY: as above.
+                let _ = unsafe { font.SetCharRep(original) };
+            });
         });
     }
 
     /// Current RichEdit selection as raw UTF-16 offsets via `EM_EXGETSEL`,
     /// without reading the document text.
-    fn raw_selection(&self) -> (u32, u32) {
+    pub(crate) fn raw_selection(&self) -> (u32, u32) {
         let mut range = CHARRANGE::default();
         let mut result = LRESULT(0);
         // SAFETY: valid `CHARRANGE` out-pointer for `EM_EXGETSEL`.
@@ -833,6 +921,11 @@ impl Editor {
             }
         }
         (result, hr == S_OK)
+    }
+
+    /// Whether RichEdit has notifications waiting to be delivered (`NOTES_LATER`).
+    pub(crate) fn has_notes(&self) -> bool {
+        !self.host().notes.get().is_empty()
     }
 
     /// Takes the notifications since the last time.
@@ -1016,6 +1109,85 @@ impl Editor {
             0
         };
         self.try_selection(len).unwrap_or((0, 0))
+    }
+
+    /// Selects the whole document text without rich text's implicit trailing
+    /// paragraph mark.
+    pub(crate) fn select_all(&self) {
+        let len = if self.host().props.borrow().bits & TXTBIT_RICHTEXT != 0 {
+            self.text_units().len().min(i32::MAX as usize) as u32
+        } else {
+            // Plain text has no trailing paragraph mark; `EM_EXSETSEL(0, -1)`
+            // selects the entire buffer.
+            let mut range = CHARRANGE {
+                cpMin: 0,
+                cpMax: -1,
+            };
+            let _ = self.send(EM_EXSETSEL, 0, &mut range as *mut _ as isize);
+            return;
+        };
+        let _ = self.try_set_selection(0, len);
+    }
+
+    /// Keeps RichEdit's internal selection within the document's UTF-16 text
+    /// (`0..=len`), leaving out rich text's implicit trailing paragraph mark
+    /// (`\r` at offset `len`). Returns `true` when the selection was clamped.
+    ///
+    /// Without clamping, selecting all, double-clicking, dragging, or extending
+    /// with Shift past the end leaves RichEdit selecting `(0, 1)` on an empty
+    /// field (or `(start, len + 1)` on a non-empty field), which paints a
+    /// phantom selection highlight (over an empty field's placeholder) and
+    /// hides the caret.
+    pub(crate) fn clamp_selection(&self) -> bool {
+        if self.host().props.borrow().bits & TXTBIT_RICHTEXT == 0 {
+            return false;
+        }
+        let (raw_start, raw_end) = self.raw_selection();
+        if raw_end == 0 {
+            return false;
+        }
+        let Some(units) = self.try_text_units() else {
+            return false;
+        };
+        let len = units.len().min(i32::MAX as usize) as u32;
+        let start = raw_start.min(len);
+        let end = raw_end.min(len);
+        if start == raw_start && end == raw_end {
+            return false;
+        }
+        self.not_a_selection_note(|| {
+            if !self.set_selection_preserving_active_end(start, end) {
+                let _ = self.try_set_selection(start, end);
+            }
+        });
+        true
+    }
+
+    /// Sets the selection to `start..end` via TOM while keeping a backward
+    /// selection's active start (`tomSelStartActive`) intact.
+    fn set_selection_preserving_active_end(&self, start: u32, end: u32) -> bool {
+        use windows::Win32::UI::Controls::RichEdit::{ITextDocument, tomSelStartActive};
+        if start == end {
+            return self.try_set_selection(start, end);
+        }
+        let Ok(doc) = self.services.cast::<ITextDocument>() else {
+            return false;
+        };
+        // SAFETY: valid live COM interface queried from `self.services`.
+        let Ok(sel) = (unsafe { doc.GetSelection() }) else {
+            return false;
+        };
+        // SAFETY: valid live `ITextSelection` returned by `GetSelection`.
+        let start_active =
+            unsafe { sel.GetFlags() }.is_ok_and(|flags| (flags & tomSelStartActive.0) != 0);
+        let (anchor, active) = if start_active {
+            (end as i32, start as i32)
+        } else {
+            (start as i32, end as i32)
+        };
+        // SAFETY: valid live `ITextSelection`; `SetRange(cpanchor, cpactive)`
+        // keeps the active end on the same side as before.
+        unsafe { sel.SetRange(anchor, active) }.is_ok()
     }
 
     /// The vertical scroll: minimum, maximum, position and page (pixels).
@@ -2604,5 +2776,93 @@ mod tests {
             host_dropped.get(),
             "Host must be released immediately once timer_proc drops HostRef"
         );
+    }
+
+    #[test]
+    fn clamp_selection_excludes_trailing_paragraph_mark_and_preserves_direction() {
+        use windows::Win32::UI::Controls::RichEdit::{
+            EM_SETTEXTMODE, ITextDocument, TM_MULTICODEPAGE, TM_MULTILEVELUNDO, TM_RICHTEXT,
+            TXTBIT_D2DDWRITE, TXTBIT_MULTILINE, tomSelStartActive,
+        };
+        const EM_SETSEL: u32 = 0x00B1;
+
+        for bits in [
+            TXTBIT_RICHTEXT | TXTBIT_D2DDWRITE,
+            TXTBIT_RICHTEXT | TXTBIT_MULTILINE | TXTBIT_D2DDWRITE,
+        ] {
+            let e = Editor::new(
+                HWND::default(),
+                Props {
+                    client: RECT {
+                        right: 400,
+                        bottom: 120,
+                        ..Default::default()
+                    },
+                    bits,
+                    ..Default::default()
+                },
+                Box::new(|| {}),
+                Box::new(|| {}),
+            )
+            .expect("RichEdit");
+            let mode = (TM_RICHTEXT.0 | TM_MULTILEVELUNDO.0 | TM_MULTICODEPAGE.0) as usize;
+            e.send(EM_SETTEXTMODE, mode, 0);
+            e.take_notes();
+
+            // Empty document: `EM_SETSEL(0, -1)` selects the implicit trailing `\r` `(0, 1)`.
+            e.send(EM_SETSEL, 0, -1);
+            assert_eq!(e.raw_selection(), (0, 1));
+            e.take_notes();
+            assert!(e.clamp_selection());
+            assert_eq!(e.raw_selection(), (0, 0));
+            assert!(
+                !e.has_notes(),
+                "clamping must not leave a pending selection note"
+            );
+            assert!(!e.clamp_selection(), "second clamp must be a no-op");
+
+            // `select_all` on empty keeps raw selection at `(0, 0)`.
+            e.select_all();
+            assert_eq!(e.raw_selection(), (0, 0));
+
+            // Non-empty document: clamping removes only the trailing `\r`.
+            e.set_text("hello");
+            e.send(EM_SETSEL, 0, -1);
+            assert_eq!(e.raw_selection(), (0, 6));
+            e.take_notes();
+            assert!(e.clamp_selection());
+            assert_eq!(e.raw_selection(), (0, 5));
+            assert!(!e.has_notes());
+
+            // Backward selection extending into the trailing `\r` keeps `tomSelStartActive`.
+            let doc = e.services.cast::<ITextDocument>().expect("ITextDocument");
+            // SAFETY: valid live COM interface queried from `e.services`.
+            let sel = unsafe { doc.GetSelection() }.expect("ITextSelection");
+            // SAFETY: `SetRange(cpanchor = 6, cpactive = 2)` makes the start active.
+            unsafe { sel.SetRange(6, 2) }.expect("SetRange");
+            assert_eq!(e.raw_selection(), (2, 6));
+            // SAFETY: valid live `ITextSelection`.
+            assert_ne!(
+                unsafe { sel.GetFlags() }.expect("flags") & tomSelStartActive.0,
+                0
+            );
+            e.take_notes();
+            assert!(e.clamp_selection());
+            assert_eq!(e.raw_selection(), (2, 5));
+            assert!(!e.has_notes());
+            // SAFETY: valid live `ITextSelection`.
+            assert_ne!(
+                unsafe { sel.GetFlags() }.expect("flags after clamp") & tomSelStartActive.0,
+                0,
+                "clamping must preserve a backward selection's active start"
+            );
+
+            // Real trailing newline in multiline text stays selectable; only the implicit EOP is excluded.
+            if bits & TXTBIT_MULTILINE != 0 {
+                e.set_text("a\r");
+                e.select_all();
+                assert_eq!(e.raw_selection(), (0, 2));
+            }
+        }
     }
 }

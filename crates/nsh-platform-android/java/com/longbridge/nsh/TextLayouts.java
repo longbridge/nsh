@@ -69,6 +69,20 @@ final class TextLayouts {
 
     private static final HashMap<String, List<Face>> FAMILIES = new HashMap<>();
 
+    /**
+     * The word that holds the character at UTF-16 offset {@code at} of {@code text}, as the
+     * system's text views find it ({@code BreakIterator}, with its Chinese and Japanese
+     * dictionaries): its start in the high 32 bits and its end in the low ones.
+     */
+    static long wordAt(String text, int at) {
+        java.text.BreakIterator words = java.text.BreakIterator.getWordInstance();
+        words.setText(text);
+        int end = words.following(at);
+        int start = end == java.text.BreakIterator.DONE ? end : words.previous();
+        if (start == java.text.BreakIterator.DONE) return -1;
+        return ((long) start << 32) | end;
+    }
+
     /** Registers a font file; returns an error message, or null. */
     static String registerFont(String family, byte[] data, int minWeight, int maxWeight, boolean italic) {
         try {
@@ -1454,14 +1468,38 @@ final class TextLayouts {
         }
 
         /**
-         * {@code nsh_core::TextDecoration::underline_top} in px ({@code point}
-         * px a point): the top of a solid underline below the baseline, moved
-         * from {@code fontTop} to below the {@code descender} ink with a gap
-         * of its {@code thickness}, at least a point.
+         * The pieces, in pairs of x, of a solid underline from {@code x1} to {@code x2} that skips ink
+         * ({@code text-decoration-skip-ink: auto}): the first {@code count} values of {@code crossings} are pairs of
+         * x where glyph ink crosses the line, in any order; each is widened by {@code pad} on both sides, and pieces
+         * shorter than {@code min} left between them are dropped.
          */
-        static float underlineTop(float fontTop, float thickness, float descender, float point) {
-            if (descender <= 0) return fontTop;
-            return Math.max(fontTop, descender + Math.max(thickness, point));
+        static float[] skipInk(float x1, float x2, float[] crossings, int count, float pad, float min) {
+            if (count == 0) return x2 - x1 >= min ? new float[] {x1, x2} : new float[0];
+            long[] order = new long[count / 2];
+            for (int i = 0; i < order.length; i++) {
+                // Sorted by left edge: the edge's sortable float bits above, the index below.
+                int bits = Float.floatToIntBits(crossings[i * 2]);
+                order[i] = ((long) (bits ^ ((bits >> 31) & 0x7fffffff)) << 32) | i;
+            }
+            java.util.Arrays.sort(order);
+            float[] out = new float[order.length * 2 + 2];
+            int n = 0;
+            float at = x1;
+            for (long o : order) {
+                int i = (int) o;
+                float left = crossings[i * 2] - pad, right = crossings[i * 2 + 1] + pad;
+                if (left - at >= min) {
+                    out[n++] = at;
+                    out[n++] = Math.min(left, x2);
+                }
+                at = Math.max(at, right);
+                if (at >= x2) break;
+            }
+            if (x2 - at >= min) {
+                out[n++] = at;
+                out[n++] = x2;
+            }
+            return java.util.Arrays.copyOf(out, n);
         }
 
         /**

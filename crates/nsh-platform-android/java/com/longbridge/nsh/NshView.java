@@ -252,12 +252,18 @@ public class NshView extends FrameLayout {
         // ... and the images they download in <cacheDir>/<app id>/images: nsh
         // in the cache directory.
         handle = Native.create(this, density, trace, dataDir.getPath(), cacheDir.getPath());
+        if (Native.perfMonitorAtLaunch()) setMeasuring(true);
         String[] rustComponents = Native.componentNames(handle);
         if (rustComponents != null) {
             for (String name : rustComponents) {
                 mounter.components.put(name, c -> new RustComponent(this, handle, c, name));
             }
         }
+        // The app starts as the view is first sized, before its first layout
+        // reports the environment. In a window already open no insets come
+        // sooner either, and what an app reads once as it starts (`platform`)
+        // would keep the defaults: version 0, and a phone.
+        publishEnvironment(null);
     }
 
     /**
@@ -512,29 +518,25 @@ public class NshView extends FrameLayout {
 
     /**
      * Runs {@code dir/bundle.nshc} from the APK's assets; app assets come
-     * from {@code dir/assets/}.
+     * from {@code dir/assets/}. When the bundle ships an updater
+     * configuration ({@code dir/assets/nsh-updater.json}, from
+     * {@code nsh.json}'s {@code "updater"}), a newer signed package of the
+     * app's code it downloaded ({@code nsh/updater}'s
+     * {@code downloadPackage}) runs instead, as in a packaged app: a new
+     * package runs on trial, and one that fails is reported to the error
+     * listener and not run again.
      *
      * @param dir the directory in the APK's assets
      * @return false (reported to the error listener) if it cannot be read
      */
     public boolean loadAssetBundle(String dir) {
-        return loadAssetBundle(dir, false);
-    }
-
-    /**
-     * {@link #loadAssetBundle(String)} for the activity of packaged apps
-     * ({@link AppActivity}): with {@code packages}, a newer signed package of
-     * the app's code it downloaded ({@code nsh/updater}'s
-     * {@code downloadPackage}) runs instead, when the app's
-     * {@code assets/nsh-updater.json} trusts package roots.
-     */
-    boolean loadAssetBundle(String dir, boolean packages) {
         try {
             byte[] code = Net.readAll(getContext().getAssets().open(dir + "/bundle.nshc"));
             // Null when the app declares no capabilities / has no id.
             String capabilities = readAssetText(dir + "/capabilities.json");
             String app = readAssetText(dir + "/app.json");
-            String updater = packages ? readAssetText(dir + "/assets/nsh-updater.json") : null;
+            // Null when the app takes no updates: the shipped bundle runs.
+            String updater = readAssetText(dir + "/assets/nsh-updater.json");
             assetHttp = null;
             assetDir = null;
             assetApk = dir + "/assets/";
@@ -821,6 +823,10 @@ public class NshView extends FrameLayout {
         synchronized (hostLock) {
             taken = handle;
             handle = 0;
+        }
+        if (measuring) {
+            measuring = false;
+            Choreographer.getInstance().removeFrameCallback(perfFrame);
         }
         // A send already in JNI finished before the handle was taken.
         // Joining the engine needs no Java lock.
@@ -1332,9 +1338,14 @@ public class NshView extends FrameLayout {
         // this call: the focused view hears the release here, before the
         // press goes back (`KeyDispatch` reports it once, whichever way it
         // comes; a press that did not come as a key reports nothing).
-        keys.releaseBack(android.os.SystemClock.uptimeMillis());
+        releaseBack();
         if (exiting || handle == 0) return false;
         return mounter.handleBack();
+    }
+
+    /** Back's release, reported once to the focused view: before the press goes back, or alone when it goes nowhere. */
+    void releaseBack() {
+        keys.releaseBack(android.os.SystemClock.uptimeMillis());
     }
 
     /** {@code onBackCancelled}: a held Back's release is cancelled, without going back. */
@@ -1500,7 +1511,43 @@ public class NshView extends FrameLayout {
             framesParked = true;
             return;
         }
-        if (handle != 0) mounter.outputs(Native.tick(handle, nanos));
+        if (handle == 0) return;
+        long start = measuring ? System.nanoTime() : 0;
+        float[] out = Native.tick(handle, nanos);
+        mounter.outputs(out);
+        // Values moved: the bound values follow the flag (`Native.tick`).
+        if (start != 0) Native.perfWork(handle, PERF_TICK, System.nanoTime() - start, out != null && out.length > 1);
+    }
+
+    // --- Performance monitor ---------------------------------------------------
+
+    /** What {@link Native#perfWork} timed: native animations, a batch, a scroll view's move. */
+    static final int PERF_TICK = 0, PERF_DRAIN = 1, PERF_SCROLL = 2;
+
+    /**
+     * The performance monitor runs ({@code fps.rs}): the UI thread's work on the surface is timed and every display
+     * refresh closes a frame ({@link #perfFrame}). Nothing is timed while it is off.
+     */
+    boolean measuring;
+
+    private final Choreographer.FrameCallback perfFrame = new Choreographer.FrameCallback() {
+        @Override
+        public void doFrame(long nanos) {
+            if (!measuring || handle == 0) return;
+            android.view.Display display = getDisplay();
+            float rate = display != null ? display.getRefreshRate() : 0;
+            Native.perfVsync(handle, rate > 0 ? (long) (1e9 / rate) : 0);
+            Choreographer.getInstance().postFrameCallback(this);
+        }
+    };
+
+    /** Starts or stops the performance monitor: at launch ({@code NSH_FPS}) or as the app asks (`setFpsEnabled`). */
+    void setMeasuring(boolean on) {
+        if (on == measuring || handle == 0) return;
+        measuring = on;
+        Native.perfMonitor(handle, on);
+        if (on) Choreographer.getInstance().postFrameCallback(perfFrame);
+        else Choreographer.getInstance().removeFrameCallback(perfFrame);
     }
 
     /** Keeps frames coming while animated values animate. */
@@ -1513,6 +1560,17 @@ public class NshView extends FrameLayout {
             ticking = true;
             Choreographer.getInstance().postFrameCallback(frame);
         }
+    }
+
+    /**
+     * The view or one of its ancestors was hidden or shown again: whether the app wants Back depends on it (a
+     * stack pops only while it shows). A stopped activity hides its decor view, so the callback a batch released
+     * meanwhile is registered again as the activity starts, with no batch to ask (#6850).
+     */
+    @Override
+    protected void onVisibilityChanged(View changedView, int visibility) {
+        super.onVisibilityChanged(changedView, visibility);
+        if (handle != 0 && mounter != null && isAttachedToWindow()) mounter.updateBack();
     }
 
     @Override
@@ -1637,7 +1695,12 @@ public class NshView extends FrameLayout {
 
     void submit(byte[] ops, Object[] objects, long seq) {
         toUi(() -> {
-            if (handle != 0) mounter.apply(ops, objects, seq);
+            if (handle == 0) return;
+            long start = measuring ? System.nanoTime() : 0;
+            mounter.apply(ops, objects, seq);
+            if (start != 0 && measuring && handle != 0) {
+                Native.perfWork(handle, PERF_DRAIN, System.nanoTime() - start, true);
+            }
         });
     }
 

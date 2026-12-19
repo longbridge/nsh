@@ -4,6 +4,10 @@
 //! moved outside delimiters, fences longer than the code's backtick runs.
 //! A reference link or image uses the first matching definition in the
 //! document and is written with an inline destination and title.
+//! Both escape literal character references so they survive a second read.
+//! The writer encodes CR and LF in destinations and titles as character
+//! references and encloses destinations with spaces or other ASCII
+//! controls in angle brackets.
 //!
 //! Tables (the schema's types with table roles, `tables::table_role`)
 //! read from GFM pipe tables, the first row as header cells, and from
@@ -882,11 +886,15 @@ impl Writer<'_> {
                 .and_then(Value::as_u64)
                 .unwrap_or(1)
                 .clamp(1, 6);
-            format!(
-                "{} {}",
-                "#".repeat(level as usize),
-                self.inline(node.content())
-            )
+            // A final run of hashes after a space or tab closes an ATX
+            // heading. Escaping the first hash keeps the whole run as text.
+            let mut title = self.inline(node.content());
+            let end = title.trim_end_matches([' ', '\t']);
+            let before = end.trim_end_matches('#');
+            if before.len() < end.len() && before.ends_with([' ', '\t']) {
+                title.insert(before.len(), '\\');
+            }
+            format!("{} {title}", "#".repeat(level as usize))
         } else if name == n.blockquote {
             prefix_lines(&self.blocks(node), "> ", ">")
         } else if name == n.code_block {
@@ -1185,22 +1193,64 @@ fn code_span(text: &str) -> String {
     format!("{fence}{pad}{text}{pad}{fence}")
 }
 
-/// A link destination and title: angle brackets when the URL has spaces
-/// or parentheses, the title quoted with its quotes escaped.
-fn destination(url: &str, title: &str) -> String {
-    let url = if url.contains([' ', '(', ')', '<', '>']) || url.is_empty() {
-        format!("<{}>", url.replace('<', "\\<").replace('>', "\\>"))
-    } else {
-        url.to_string()
+/// Whether the text after an `&` starts a CommonMark character reference.
+fn starts_character_reference(rest: &str) -> bool {
+    // The longest name has 31 bytes. Bound the search even for a URL
+    // with many query parameters and no semicolon.
+    let Some(end) = rest.bytes().take(32).position(|b| b == b';') else {
+        return false;
     };
-    if title.is_empty() {
-        url
-    } else {
-        format!(
-            "{url} \"{}\"",
-            title.replace('\\', "\\\\").replace('"', "\\\"")
-        )
+    match &rest.as_bytes()[..end] {
+        [b'#', b'x' | b'X', digits @ ..] => {
+            (1..=6).contains(&digits.len()) && digits.iter().all(u8::is_ascii_hexdigit)
+        }
+        [b'#', digits @ ..] => {
+            (1..=7).contains(&digits.len()) && digits.iter().all(u8::is_ascii_digit)
+        }
+        _ => html5ever::data::NAMED_ENTITIES.contains_key(&rest[..=end]),
     }
+}
+
+/// A link or image destination and its optional quoted title.
+fn destination(url: &str, title: &str) -> String {
+    fn push_escaped(out: &mut String, value: &str, delimiters: &[char]) {
+        for (i, c) in value.char_indices() {
+            // Line endings are forbidden in destinations and can start a
+            // new block even inside a quoted title.
+            if matches!(c, '\r' | '\n') {
+                out.push_str(if c == '\r' { "&#13;" } else { "&#10;" });
+                continue;
+            }
+            if c == '\\'
+                || delimiters.contains(&c)
+                || (c == '&' && starts_character_reference(&value[i + 1..]))
+            {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+    }
+
+    let mut out = String::with_capacity(url.len() + title.len() + 5);
+    let wrap = url.is_empty()
+        || url.bytes().any(|b| match b {
+            b'\r' | b'\n' => false,
+            b' ' | b'(' | b')' | b'<' | b'>' => true,
+            _ => b.is_ascii_control(),
+        });
+    if wrap {
+        out.push('<');
+    }
+    push_escaped(&mut out, url, &['<', '>']);
+    if wrap {
+        out.push('>');
+    }
+    if !title.is_empty() {
+        out.push_str(" \"");
+        push_escaped(&mut out, title, &['"']);
+        out.push('"');
+    }
+    out
 }
 
 /// Escapes text so it reads back as the same text: the characters that
@@ -1327,6 +1377,32 @@ mod tests {
             Some(&Value::from("rust"))
         );
         assert_eq!(doc.child(4).ty().name(), "horizontalRule");
+    }
+
+    #[test]
+    fn headings_keep_literal_trailing_hashes() {
+        for (md, expected) in [
+            ("# Version \\#\n", "# Version \\#\n"),
+            ("Version ##\n==========\n", "# Version \\##\n"),
+            ("## **Version** &#35;\n", "## **Version** \\#\n"),
+            ("# Version\t\\###\n", "# Version\t\\###\n"),
+            ("# C#\n", "# C#\n"),
+            ("# \\##\n", "# \\##\n"),
+            ("# Version # tag\n", "# Version # tag\n"),
+            ("# Version ###\n", "# Version\n"),
+            ("Paragraph #\n", "Paragraph #\n"),
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out, expected);
+        }
+    }
+
+    #[test]
+    fn heading_hashes_before_trailing_whitespace_are_escaped() {
+        let schema = starter::schema();
+        let f = MarkdownFormat::default();
+        let doc = f.parse(&schema, "# Version &#35;&#32;&#9;\n").unwrap();
+        assert_eq!(f.serialize(&doc).unwrap(), "# Version \\# \t\n");
     }
 
     #[test]
@@ -1628,6 +1704,117 @@ mod tests {
             let (_, out) = round_trip(md);
             assert_eq!(out, md);
         }
+    }
+
+    #[test]
+    fn link_destinations_preserve_backslashes() {
+        for md in [r"[folder](C:\\docs\\)", r"[guide](guides\\#intro)"] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out.trim_end(), md);
+        }
+    }
+
+    #[test]
+    fn image_destinations_preserve_backslashes() {
+        for md in [
+            r#"![plan](<C:\\My Docs\\> "Plan")"#,
+            r"![chart](plots\\#1.png)",
+            r"![arrow](<a\\\>b>)",
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out.trim_end(), md);
+        }
+    }
+
+    #[test]
+    fn destinations_preserve_tabs() {
+        for md in [
+            "[doc](<docs\tv2>)",
+            "![map](<maps\t1.png> \"Map\")",
+            "[start](<\tstart>)",
+            "![end](<end\t>)",
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out.trim_end(), md);
+        }
+    }
+
+    #[test]
+    fn reference_image_preserves_decoded_tab() {
+        let (_, out) = round_trip("![map][id]\n\n[id]: maps&#9;1.png");
+        assert_eq!(out, "![map](<maps\t1.png>)\n");
+    }
+
+    #[test]
+    fn destinations_preserve_ascii_controls() {
+        for c in ('\0'..='\x1f').chain(['\x7f']) {
+            if matches!(c, '\r' | '\n') {
+                continue;
+            }
+            let md = format!("[doc](<a{c}b>)![map](<c{c}d.png>)");
+            let (_, out) = round_trip(&md);
+            assert_eq!(out.trim_end(), md);
+        }
+    }
+
+    #[test]
+    fn destinations_preserve_line_endings() {
+        for md in [
+            "[doc](a&#13;b)",
+            "![map](a&#10;b.png \"Map\")",
+            r"[both](<a b&#13;&#10;c\&#10;>)",
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out.trim_end(), md);
+        }
+    }
+
+    #[test]
+    fn destinations_preserve_literal_character_references() {
+        for md in [
+            r"[doc](docs/\&copy;.html)",
+            r"![map](<My Maps/\&#35;1.png>)",
+            r"[path](dir\\\&#x2F;file)",
+            r"[math](/\&CounterClockwiseContourIntegral;\&#X00003B;)",
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out.trim_end(), md);
+        }
+    }
+
+    #[test]
+    fn titles_preserve_line_endings() {
+        for md in [
+            r#"[doc](/a "first&#10;&#10;last")"#,
+            r#"![map](/map.png "a&#13;&#10;&#13;&#10;b")"#,
+            r#"[doc](/a "a&#13;  &#13;b")"#,
+            r#"![map](/map.png "a&#10;# heading")"#,
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out.trim_end(), md);
+        }
+    }
+
+    #[test]
+    fn reference_image_title_preserves_blank_lines_and_literal_references() {
+        let (_, out) = round_trip("![map][id]\n\n[id]: /map.png \"a&#10;&#10;&amp;#10;\"");
+        assert_eq!(out.trim_end(), r#"![map](/map.png "a&#10;&#10;\&#10;")"#);
+    }
+
+    #[test]
+    fn titles_preserve_literal_character_references() {
+        let (_, out) = round_trip(r#"![plan](/plan.png "A &amp;amp; \"B\"")"#);
+        assert_eq!(out.trim_end(), r#"![plan](/plan.png "A \&amp; \"B\"")"#);
+    }
+
+    #[test]
+    fn destinations_leave_other_ampersands_unescaped() {
+        let (_, out) = round_trip("[search](/?q=a&amp;sort=asc&page=2)");
+        assert_eq!(out.trim_end(), "[search](/?q=a&sort=asc&page=2)");
+
+        let md = "[doc](/&unknown;/&copy/&#xZZ;/&#12345678;)";
+        let (_, out) = round_trip(md);
+        assert_eq!(out.trim_end(), md);
     }
 
     #[test]

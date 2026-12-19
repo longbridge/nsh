@@ -694,8 +694,8 @@ fn key_move(key: gdk::Key, modifiers: gdk::ModifierType) -> Option<(bool, KeyMov
         Key::Right | Key::KP_Right => (true, KeyMove::Points(KEY_LINE)),
         Key::Page_Up | Key::KP_Page_Up => (false, KeyMove::Pages(-1.0)),
         Key::Page_Down | Key::KP_Page_Down => (false, KeyMove::Pages(1.0)),
-        Key::space if shift => (false, KeyMove::Pages(-1.0)),
-        Key::space => (false, KeyMove::Pages(1.0)),
+        Key::space | Key::KP_Space if shift => (false, KeyMove::Pages(-1.0)),
+        Key::space | Key::KP_Space => (false, KeyMove::Pages(1.0)),
         Key::Home | Key::KP_Home => (false, KeyMove::Start),
         Key::End | Key::KP_End => (false, KeyMove::End),
         _ => return None,
@@ -746,10 +746,25 @@ pub(crate) fn watch_keys(surface: &Rc<Surface>, window: &gtk::Window, root: &Nsh
     window.connect_focus_widget_notify(move |window| {
         if let (Some(surface), Some(root), Some(focus)) =
             (weak.upgrade(), on.upgrade(), GtkWindowExt::focus(window))
+            && !IN_PLACE.get()
         {
             reveal(&surface, &root, &focus);
         }
     });
+}
+
+thread_local! {
+    /// A focus moving without scrolling its widget into view ([`in_place`]).
+    static IN_PLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `focus`, which moves the focus, leaving the scroll views where they
+/// are (`Command::FocusInPlace`, the pointer's focus: the view is where the
+/// pointer is). The window tells its new focus widget while `focus` runs.
+pub(crate) fn in_place(focus: impl FnOnce()) {
+    let before = IN_PLACE.replace(true);
+    focus();
+    IN_PLACE.set(before);
 }
 
 /// Scrolls the scroll views around the newly focused `focus` (animated)
@@ -951,6 +966,17 @@ mod tests {
             );
             assert!(pinned_to_viewport(&view.state(), 6), "the built-in bar");
         });
+    }
+
+    #[test]
+    fn keypad_space_scrolls_like_space() {
+        use gdk::{Key, ModifierType as M};
+        for modifiers in [M::empty(), M::SHIFT_MASK, M::CONTROL_MASK] {
+            assert_eq!(
+                key_move(Key::KP_Space, modifiers),
+                key_move(Key::space, modifiers)
+            );
+        }
     }
 
     #[test]

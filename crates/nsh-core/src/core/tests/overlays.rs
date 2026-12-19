@@ -3838,3 +3838,50 @@ fn an_overlay_closing_from_js_passes_escape_back_and_presses_outside_through() {
     assert!(c.closes_on_press_outside(4), "back to hearing them");
     assert!(c.overlay_cancel(ROOT_ID, true));
 }
+
+/// A chat list is long enough that taking one row out leaves its key in
+/// `children` until the detach flush, while `Release` has already freed the
+/// slab slot. Opening a quote (an overlay) walks those children before the
+/// flush. That walk used to panic with `invalid key`.
+#[test]
+fn overlay_walk_skips_a_released_child_still_listed() {
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[]);
+    add(&mut c, 4, Tag::Overlay, 2, &[]);
+    // Nested, so the overlay's own count does not end the walk before the
+    // children. It stays: the released row is a plain view.
+    add(&mut c, 6, Tag::Overlay, 4, &[]);
+    let views: Vec<NodeId> = (0..40).map(|i| 8 + i * 2).collect();
+    for id in &views {
+        add(&mut c, *id, Tag::View, 4, &[]);
+    }
+    c.commit();
+
+    let overlay = c.key(4).unwrap();
+    assert!(
+        c.nodes[overlay as usize].subtree_overlays > 1,
+        "the walk must enter the children"
+    );
+    assert!(c.nodes[overlay as usize].children.len() > 32);
+    let released = views[10];
+    let stale = c.key(released).unwrap();
+    assert_ne!(
+        c.nodes[overlay as usize].children.last().copied(),
+        Some(stale),
+        "a tail detach is removed at once"
+    );
+    c.apply(Op::Release { id: released }).unwrap();
+    // No commit: a commit flushes the stale keys first, which hides the bug.
+    assert!(c.key(released).is_err(), "the slab key is freed");
+    assert!(
+        c.nodes[overlay as usize].detached_children,
+        "the key stays listed until the flush"
+    );
+    assert!(c.nodes[overlay as usize].children.contains(&stale));
+    assert!(!c.own_child(overlay, stale));
+
+    c.overlay_state.hosts_dirty = false;
+    c.queue_overlays_in(overlay, true);
+    c.queue_overlays_in(c.key(2).unwrap(), true);
+    c.sync_overlays();
+}

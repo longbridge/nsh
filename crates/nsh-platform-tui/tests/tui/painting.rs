@@ -4,15 +4,16 @@
 //! overlays over what is behind them.
 
 use nsh_core::{AccessibilityState, BoxShadow, prelude::*};
-use nsh_platform_tui::{App, Input, Root};
+use nsh_platform_tui::{App, AppOptions, AppView, ColorDepth, Input, MouseKind, Root};
 use ratatui_core::{
     backend::TestBackend,
     buffer::Buffer,
-    style::{Color, Modifier},
-    terminal::Terminal,
+    layout::Rect,
+    style::{Color, Modifier, Style},
+    terminal::{Terminal, TerminalOptions, Viewport},
 };
 
-use super::app::{draw_until, reversed, selected, surface};
+use super::app::{draw_until, mouse, reversed, selected, surface};
 
 fn row(buffer: &Buffer, y: u16, columns: std::ops::Range<u16>) -> String {
     columns.map(|x| buffer[(x, y)].symbol()).collect()
@@ -686,6 +687,104 @@ fn an_icon_button_shows_its_accessibility_label() {
         reversed(terminal.backend().buffer(), 3, 0),
         "focused, reversed"
     );
+}
+
+#[component]
+fn PhotoAlbums() -> impl IntoElement {
+    let cover = view()
+        .w(px(56.0))
+        .h(px(48.0))
+        .border_1()
+        .border_color(nsh_core::color::rgb(0xffffff))
+        .label("Cover")
+        .on_press(|_: &()| {})
+        .accessibility_state(selected())
+        .child(image("missing.png").flex_1());
+    scroll()
+        .flex_1()
+        .scrollbar(false)
+        .child(text("Photos\nRecent"))
+        .child(
+            scroll()
+                .horizontal()
+                .scrollbar(false)
+                .child(text("").child(cover).child(" Summer")),
+        )
+}
+
+#[test]
+fn a_scrolled_icon_button_draws_only_its_visible_border() {
+    for depth in [ColorDepth::Ansi16, ColorDepth::Monochrome] {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut options = AppOptions::default();
+        options.capabilities.colors = depth;
+        options.wake = Some(std::sync::Arc::new(move || {
+            let _ = tx.send(());
+        }));
+        options.cache = nsh_engine::CacheOptions::off();
+        let mut view = AppView::new(options);
+        let mut terminal = Terminal::new(TestBackend::new(8, 3)).unwrap();
+        view.load(App::Rust(Root::of::<PhotoAlbums>())).unwrap();
+        draw_until(&mut view, &mut terminal, &rx, "Recent");
+        assert_eq!(row(terminal.backend().buffer(), 2, 0..8), "┌─────┐ ");
+
+        view.handle(key("Tab"));
+        draw_until(&mut view, &mut terminal, &rx, "Cover");
+        let buffer = terminal.backend().buffer();
+        assert_eq!(row(buffer, 1, 0..7), "│Cover│");
+        assert!(
+            buffer[(1, 1)]
+                .modifier
+                .contains(Modifier::BOLD | Modifier::REVERSED)
+        );
+
+        view.handle(mouse(MouseKind::Wheel { x: 1, y: 0 }, 2, 1));
+        draw_until(&mut view, &mut terminal, &rx, "Summer");
+        let buffer = terminal.backend().buffer();
+        assert_eq!(row(buffer, 1, 0..8), "│       ");
+        assert!(!reversed(buffer, 0, 1));
+    }
+}
+
+#[component]
+fn IconPanel() -> impl IntoElement {
+    view().flex_1().child(text("财报要点")).child(
+        nsh_base::dialog().child(
+            view()
+                .absolute()
+                .top(px(0.0))
+                .left(px(32.0))
+                .w(px(48.0))
+                .h(px(32.0))
+                .bg(nsh_core::color::rgb(0x123456))
+                .child(icon_button()),
+        ),
+    )
+}
+
+#[test]
+fn an_offset_viewport_keeps_icon_labels_and_clips_wide_characters() {
+    let (mut view, rx) = surface();
+    let viewport = Viewport::Fixed(Rect::new(2, 4, 14, 4));
+    let mut terminal =
+        Terminal::with_options(TestBackend::new(16, 8), TerminalOptions { viewport }).unwrap();
+    view.load(App::Rust(Root::new::<IconPanel>(|| ()))).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "ready");
+    assert_eq!(row(terminal.backend().buffer(), 4, 2..13), "财  │More  │");
+
+    for (width, expected) in [(13, "上 一 页 │"), (12, "上 一   │")] {
+        terminal
+            .draw(|frame| {
+                frame
+                    .buffer_mut()
+                    .set_string(9, 7, "上一页│", Style::new().bg(Color::Green));
+                view.render(frame, Rect::new(2, 4, width, 4));
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(row(buffer, 7, 9..16), expected);
+        assert_eq!(buffer[(13, 7)].bg, Color::Green);
+    }
 }
 
 #[component]

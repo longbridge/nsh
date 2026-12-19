@@ -54,7 +54,7 @@ struct ByName {
     caller: crate::element::Owner,
 }
 
-thread_local! {
+crate::pooled_thread_local! {
     /// What asks the platform for the part that registers a component
     /// made by name ([`set_part_requester`]).
     static PART_REQUESTER: std::cell::Cell<Option<fn(&str)>> = const { std::cell::Cell::new(None) };
@@ -1102,6 +1102,25 @@ impl OldKeys {
     }
 }
 
+/// Whether element `el` is a shared element or container now: its key
+/// read from its props, static or bound (a bound one read once, untracked;
+/// its binding reads it again when the node takes it).
+fn carries_shared_key(el: &ElNode) -> bool {
+    let carries = |attrs: &Attrs| {
+        attrs.props.iter().any(|p| {
+            matches!(
+                p,
+                Prop::SharedElement(Some(_)) | Prop::SharedBounds(Some(_))
+            )
+        })
+    };
+    if el.bound_attrs.is_empty() {
+        carries(&el.attrs)
+    } else {
+        crate::element::untracked(|| carries(&el.resolved_attrs()))
+    }
+}
+
 /// Whether a slot's place only places it: no styles, props, listeners or
 /// children of its own (what fills it then needs no node around it).
 fn is_plain(el: &ElNode) -> bool {
@@ -1532,6 +1551,11 @@ pub(super) struct Components {
     /// While a view's slot content is matched: the nested component's host
     /// and the slot (its regions are the slot's).
     pub(super) filling: Option<(NodeId, &'static str)>,
+    /// While the elements of the branch a `when` or a `catch_error`
+    /// flipped to are matched with the other's, down through the nodes
+    /// they take over: a view with a shared element key, old or new, takes
+    /// part in no matching ([`Core::match_child`]).
+    pub(super) flipping: bool,
     /// The parents nodes moved out of and into since the order watches
     /// last looked (`core/watch.rs`), as an app's keyed reorder moves its
     /// rows: only a watch whose elements share one of them (or an ancestor
@@ -1793,6 +1817,7 @@ impl Default for Components {
             styles: FxHashMap::default(),
             merges: FxHashMap::default(),
             filling: None,
+            flipping: false,
             moved: Vec::new(),
             lists: FxHashMap::default(),
             environment: Environment::default(),
@@ -2282,6 +2307,17 @@ impl<M: TextEngine> Core<M> {
     #[doc(hidden)]
     pub fn take_main_thread_tasks(&mut self) -> Vec<crate::main_thread::MainThreadTask> {
         std::mem::take(&mut self.components.main_thread)
+    }
+
+    /// Queues `f`, the engine's own work, for the platform's main thread
+    /// behind the app's functions: [`Core::take_main_thread_tasks`] hands
+    /// it over with them, after the commit. (The app's own
+    /// `element::run_on_main_thread` needs a component's context.)
+    #[doc(hidden)]
+    pub fn queue_main_thread_task(&mut self, f: impl FnOnce() + Send + 'static) {
+        self.components
+            .main_thread
+            .push(crate::main_thread::MainThreadTask::new(f));
     }
 
     /// The embedding app's design tokens (`None`: the app's again): an app
@@ -4834,6 +4870,10 @@ impl<M: TextEngine> Core<M> {
             old.0.clone()
         } else if style.is_empty() {
             None
+        } else if self.restyling_bound && !style.is_bound() {
+            // A binding's value: lowered afresh, not cached (see
+            // `Core::restyling_bound`).
+            Some(std::rc::Rc::new(style.lower()))
         } else {
             Some(self.components.lowered(style))
         };
@@ -5694,13 +5734,27 @@ impl<M: TextEngine> Core<M> {
                     ElKind::Raw => Part::Raw,
                     _ => Part::Node,
                 };
+                // Across a `when`'s (or a `catch_error`'s) flip, views with
+                // a shared element key are the ends of a shared element's
+                // move, as TSX's branches made anew are: they take part in
+                // no matching. A new one is made anew, and an old one is no
+                // candidate (it takes no place of what has no key, which
+                // keeps its node in order), so it leaves with what is not
+                // matched.
+                let flipping = self.components.flipping;
                 // A component made again is a new one, as in TSX: it runs
                 // once, so an old instance cannot take a new element (its
                 // view would keep what it made from the old props).
-                let at = if matches!(part, Part::Component(_)) {
+                let at = if matches!(part, Part::Component(_))
+                    || (flipping && carries_shared_key(&el))
+                {
                     None
                 } else {
-                    let matches = |o: &Expanded| o.tag == el.tag && o.part == part;
+                    let matches = |o: &Expanded| {
+                        o.tag == el.tag
+                            && o.part == part
+                            && !(flipping && self.key(o.id).is_ok_and(|k| self.has_shared_key(k)))
+                    };
                     match &el.key {
                         Some(k) => keys.find(old, k, matches),
                         None if keys.is_missed_unkeyed(el.tag, part) => None,
@@ -7417,6 +7471,13 @@ impl<M: TextEngine> Core<M> {
     }
 
     fn release_id(&mut self, id: NodeId) {
+        self.release_id_in(id, None);
+    }
+
+    /// [`Self::release_id`] for a node taken out of fill holder `left`
+    /// before what was in it was released ([`Self::take_out_released`]):
+    /// its parent no longer tells.
+    fn release_id_in(&mut self, id: NodeId, left: Option<NodeId>) {
         if let Some(host) = self.components.owners.remove(&id) {
             // Cells can replace/empty their static root outside a region's
             // matching pass. Their released bindings need the same cleanup
@@ -7430,8 +7491,8 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         // A fill's node in a holder: the slot's props follow what is left.
-        let holder = if self.components.fill_holders.is_empty() {
-            None
+        let holder = if left.is_some() || self.components.fill_holders.is_empty() {
+            left
         } else {
             self.key(id)
                 .ok()
@@ -7449,6 +7510,16 @@ impl<M: TextEngine> Core<M> {
     /// Frees an expanded element and what it rendered (a slot's node is
     /// JS's: it only leaves the tree).
     pub(super) fn release_expanded(&mut self, e: Expanded) {
+        // While a view carries a shared element key, a view leaves the tree
+        // before what is in it is released, as JS takes a view out before
+        // releasing it: a shared element it takes away is noted with all it
+        // holds (`shared.rs`), and the views in it leave a view that no
+        // longer shows. Otherwise each leaves its parent as it is released.
+        let left = if self.shared.views.is_empty() {
+            None
+        } else {
+            self.take_out_released(&e)
+        };
         match e.part {
             Part::Slot => {
                 // A newer placeholder placed this node since this one did:
@@ -7525,7 +7596,32 @@ impl<M: TextEngine> Core<M> {
         if let Some((_, raw)) = e.text {
             self.release_id(raw);
         }
-        self.release_id(e.id);
+        self.release_id_in(e.id, left);
+    }
+
+    /// Takes the node of `e`, about to be released with what is in it, out
+    /// of its parent ([`Self::release_expanded`]); not an alias (its node
+    /// is the host's, which stays). Returns the fill holder it left: the
+    /// slot's props follow what is left once it is released
+    /// ([`Self::release_id_in`]), not before, which would apply them to a
+    /// node about to be deleted and take them back.
+    fn take_out_released(&mut self, e: &Expanded) -> Option<NodeId> {
+        if !matches!(e.part, Part::Node | Part::Component(_) | Part::VirtualList)
+            || self.is_alias(e.id)
+        {
+            return None;
+        }
+        let key = self.key(e.id).ok()?;
+        let parent = self.nodes[key as usize].parent;
+        if parent == NO_KEY {
+            return None;
+        }
+        let parent_id = self.nodes[parent as usize].id;
+        let holder = (!self.components.fill_holders.is_empty()
+            && self.components.fill_holders.contains(&parent_id))
+        .then_some(parent_id);
+        self.unlink(key, false);
+        holder
     }
 
     /// Frees what a component made (not its host nor its JS children,
@@ -10614,7 +10710,13 @@ impl<M: TextEngine> Core<M> {
                     .and_then(|inst| inst.event_handlers.of(host).get(from).cloned())
                 {
                     from += 1;
-                    if let Err(message) = caught(|| listener.call(event.as_any())) {
+                    // One batch per handler, as a view's listener (#6525):
+                    // the emit is delivered after the event's own batch.
+                    let called =
+                        crate::reactive::handler_batch(crate::element::reactive::Rust, || {
+                            caught(|| listener.call(event.as_any()))
+                        });
+                    if let Err(message) = called {
                         self.component_failed(owner, message);
                     }
                     self.apply_actions();

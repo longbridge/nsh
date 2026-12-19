@@ -248,6 +248,39 @@ fn review() -> impl IntoElement {
   label, and it has no gutter or overview ruler mark: these fields of the `Editor`'s decorations are not part of
   `DiffDecoration`.
 
+### Decorating the lines in view
+
+A long file decorated whole, every token of both sides, makes a list too long to pass: an app decorates the lines in
+view instead. `onVisibleRangeChange({ visibleRange })` reports them once the view is laid out and again when they
+change: a scroll, a resize, a layout switch, new texts, lines or a file expanded or collapsed, an annotation laid out.
+A scroll that keeps the same rows in view reports nothing. `visibleRange()` gives the same value. A
+`DiffVisibleRange` is `{ old, new }`, each side's lines as `DiffVisibleLines` runs: `{ path?, start, end }`, lines
+`start` to `end` (both included, from 0). Rows partly in view count, and nothing is added around them. A run holds
+consecutive lines only: collapsed lines, a hunk header or a file header between rows starts the next one, so a run
+never covers lines the view hides. With a `patch`, a run's `path` names its file and its lines count in that file, as
+a decoration's do. Before the view is laid out, both lists are empty.
+
+```tsx
+let decorations = signal<DiffDecoration[]>([]);
+
+// `colors(side, start, end)` stands for the app's highlighter: the decorations of those lines.
+function decorate({ visibleRange }: { visibleRange: DiffVisibleRange }) {
+  decorations.set([
+    ...visibleRange.old.flatMap((run) => colors("old", run.start, run.end)),
+    ...visibleRange.new.flatMap((run) => colors("new", run.start, run.end)),
+  ]);
+}
+
+<DiffView
+  oldValue={OLD}
+  newValue={NEW}
+  highlighting={false}
+  decorations={decorations()}
+  onVisibleRangeChange={decorate}
+  class="flex-1"
+/>
+```
+
 ## Collapsed lines
 
 Around each change `contextLines` unchanged lines show (3 by default); the unchanged lines between changes, and those
@@ -369,6 +402,7 @@ size; the last one called wins, and `setScrollOffset` drops a waiting one.
 | `hunkBounds()` | `Promise<DiffHunkBounds[]>`: where each change is in the rows, in order ([An overview ruler](#an-overview-ruler)). |
 | `scrollOffset()` | `Promise<Point>`: how far the rows are scrolled (`x` is 0). |
 | `setScrollOffset(offset)` | Scrolls the rows to `offset.y` at once, as far as they go, as a thumb follows the pointer that drags it. |
+| `visibleRange()` | `Promise<DiffVisibleRange>`: the lines of each side in view ([Decorating the lines in view](#decorating-the-lines-in-view)). |
 
 `nextHunk()` and `previousHunk()` go on from the change they went to while the view stays there, and otherwise from
 the top of the view, so a change near the end that cannot scroll to the top still counts. Next and previous change
@@ -728,6 +762,7 @@ and the rows and sides grow with it.
 | `onFileToggle` | `.on_file_toggle(\|file: &DiffFile\| ..)` | A file of the patch was collapsed or expanded (its header, or the ref): `{ file }`, the `DiffFile` now. |
 | `onScroll` | `.on_scroll(\|e: &DiffViewEvent\| ..)` | The rows scrolled, or they or the viewport changed size: `{ offset, contentSize, size }`, as a `Scroll`'s (`DiffViewEvent::Scroll(offset, content_size, size)` in Rust). It fires once the view is laid out and again when one of them changes. |
 | `onHunkBoundsChange` | `.on_hunk_bounds_change(\|bounds: &Vec<DiffHunkBounds>\| ..)` | Where the changes are in the rows changed: `{ hunkBounds }`, the list `hunkBounds()` gives. It fires once the view is laid out and again when a change moves or changes size, the rows' height kept or not, for an overview ruler's marks. |
+| `onVisibleRangeChange` | `.on_visible_range_change(\|range: &DiffVisibleRange\| ..)` | The lines in view changed: `{ visibleRange }`, the value `visibleRange()` gives. It fires once the view is laid out and again when a scroll, a resize or a change of the rows changes them, never for the same lines twice. |
 
 ## Related
 

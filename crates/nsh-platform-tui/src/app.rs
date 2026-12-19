@@ -1319,6 +1319,16 @@ impl AppView {
         control.dispatch_event(id, phase.kind(), nsh_core::EventPayload::Key(event));
     }
 
+    /// The app keeps the full viewport. Only a root that asks for
+    /// safe-area padding gives the status line its own row.
+    fn status_line_inset(&self) -> Points {
+        if self.area.height > 1 && self.tree.has_status_line() {
+            self.options.cells.height()
+        } else {
+            Points::ZERO
+        }
+    }
+
     fn apply_batch(&mut self, batch: nsh_core::MountBatch) {
         #[cfg(feature = "dev")]
         let observed = self.test.as_ref().map(|test| {
@@ -1330,6 +1340,15 @@ impl AppView {
             )
         });
         self.tree.apply(batch);
+        if std::mem::take(&mut self.tree.status_line_dirty) {
+            let bottom = self.status_line_inset();
+            if self.environment.safe_area.bottom != bottom {
+                self.environment.safe_area.bottom = bottom;
+                if let Some(engine) = &self.surface.engine {
+                    engine.control().set_environment(self.environment);
+                }
+            }
+        }
         if let Some(enabled) = self.tree.perf_monitor.take() {
             self.set_fps_monitor(enabled);
         }
@@ -1699,7 +1718,7 @@ impl AppView {
             return;
         }
         let mut style = crate::CursorStyle::Default;
-        if self.focused {
+        if self.focused && !self.tree.dialogs.is_shown() && !self.tree.menus.is_open() {
             if let Some(cursor) = self.minibuffer.cursor() {
                 frame.set_cursor_position(cursor);
             } else if let Some(cursor) = self.keyboard.cursor(&self.tree, &self.geometry) {
@@ -1728,7 +1747,7 @@ impl AppView {
 
     fn draw(&mut self, area: Rect, buffer: &mut Buffer) {
         let started = self.perf.as_ref().map(|_| Instant::now());
-        let drawn = area;
+        let drawn = area.intersection(buffer.area);
         // The application menu's bar is the top row; the app has the rows
         // below it (all of them while the bar hides itself).
         let reserved = self.tree.menus.reserves_row() && area.height > 1;
@@ -1758,6 +1777,7 @@ impl AppView {
             );
             self.area = area;
             self.environment.window = self.size();
+            self.environment.safe_area.bottom = self.status_line_inset();
             if let Some(engine) = &self.surface.engine {
                 engine.control().resize(self.size());
                 engine.control().set_environment(self.environment);
@@ -2011,9 +2031,9 @@ impl AppView {
         #[cfg(feature = "dev")]
         self.diagnostics.draw(area, buffer);
         if self.options.capabilities.colors == ColorDepth::Monochrome {
-            crate::palette::strip_colors(buffer, area);
+            crate::palette::strip_colors(buffer, drawn);
         } else if self.options.capabilities.colors == ColorDepth::TrueColor {
-            crate::palette::brand_accent(buffer, area, self.environment.color_scheme);
+            crate::palette::brand_accent(buffer, drawn, self.environment.color_scheme);
         }
         if let (Some(drawing), Some(perf)) = (drawing, &mut self.perf) {
             perf.pending.draw = drawing.elapsed();
@@ -2088,6 +2108,7 @@ impl AppView {
         self.surface.stop();
         self.tree.images.stop();
         self.tree.clear();
+        self.environment.safe_area.bottom = Points::ZERO;
         self.hits.clear();
         self.geometry.clear();
         self.keyboard = Default::default();

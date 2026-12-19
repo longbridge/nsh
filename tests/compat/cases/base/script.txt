@@ -532,9 +532,23 @@ event text:"Detail page" onTransitionStart closing=true
 expect Heard: start true
 event text:"Detail page" onGestureCancel closing=true
 expect Heard: cancel true
+# Change the animation and pop together. The engine test checks the
+# leaving page's config, which the headless script can no longer query.
+tap text:Fade back
+expect List page
+absent Detail page
 covers [events] onTransitionStart
 covers [events] onTransitionEnd
 covers [events] onGestureCancel
+# base-nav-shared-scope
+tap id:case-base-nav-shared-scope
+# Two groups carry the same keys in scopes of their own; the page opened
+# from one sets its scope, so its hero grows out of that group's view. The
+# headless runtime runs no motion and no step reads where a move starts,
+# so the script checks that the scoped pages mount and push.
+expect List page
+tap text:Open favorites
+expect Detail from favorites
 # base-nav-header-items
 tap id:case-base-nav-header-items
 # iOS bar buttons at both ends (`ios.headerLeftItems`, `ios.headerRightItems`)
@@ -2400,6 +2414,14 @@ expect Red
 tap label:Red
 expect One: red
 absent Green
+# Typing matches an item's `keywords` as well as its `title`.
+type id:one-input jade
+expect Green
+absent Red
+absent Blue
+tap label:Green
+expect One: green
+prop label:One accessibilityValue text=Green
 covers [nsh/base] Combobox
 covers [props] Combobox.items
 covers [props] Combobox.multiple
@@ -3342,6 +3364,19 @@ expect Carrot
 tap below:parent:scroll:label:Apple
 expect Find: false backdropPress
 absent Apple
+# Search matches `keywords` as well as `title`, ignoring case, and drops
+# sections with no match.
+tap id:find
+expect Apple
+type id:find-search ROOT
+expect Carrot
+expect Vegetables
+absent Apple
+absent Fruits
+absent Rice
+event label:Carrot onCancel
+expect Find: false cancel
+absent Carrot
 covers [props] Select.searchable
 covers [props] Select.searchPlaceholder
 covers [props] Select.searchAccessibilityLabel
@@ -5015,6 +5050,26 @@ covers [props] Editor.tabSize
 covers [props] Editor.hardTabs
 covers [props] Editor.cursorSurroundingLines
 
+# base-editor-paste
+tap id:case-base-editor-paste
+# The default `pasteBehavior` reports `onPaste` and inserts the pasted text.
+expect InsertPaste: none
+expect InsertValue: init
+event label:PasteInsert onPaste text=hello
+expect InsertPaste: hello html 0 files 0 tooLarge 0 uris 0
+expect InsertValue: helloinit
+# With `pasteBehavior="report"` the editor reports `onPaste` and inserts nothing
+# unless the app inserts it.
+event label:PasteReport onPaste text=blocked
+expect ReportPaste: blocked html 0 files 0 tooLarge 0 uris 0
+expect ReportValue: init
+absent ReportValue: blockedinit
+event label:PasteReport onPaste text=insert:ok
+expect ReportPaste: insert:ok html 0 files 0 tooLarge 0 uris 0
+expect ReportValue: okinit
+covers [events] onPaste
+covers [props] pasteBehavior
+
 # base-diff
 tap id:case-base-diff
 # Two changes, one line each, with a line of context around them: the
@@ -5290,7 +5345,13 @@ tap text:RunSession
 expect Schema: doc,paragraph,text 0 doc
 expect Parse: 2 heading
 expect References: [Guide](/guide)
+expect Destinations: docs\#intro My Docs\#1.png
+expect Destination tabs: true true
+expect Destination controls: true true
+expect Title blank lines: true true
+expect Literal entities: /&copy; /&#35;.png &amp;
 expect Code span: [ a ]
+expect Heading hashes: Issue ###
 expect Serialize: a|b
 expect Check: 1
 expect Plugin: watch true
@@ -5880,6 +5941,17 @@ style span:"let more" color #0a0a0aff
 covers [props] DiffView.decorations
 covers [props] DiffView.highlighting
 
+# base-diff-visible-range
+tap id:case-base-diff-visible-range
+# Once laid out: rows 0 to 4 of 20 points in a viewport of 100.
+expect Visible: old 0-4 new 0-4
+# Scrolled to 470: rows 23 (partly) to 28 (row 29 starts below).
+tap id:scroll-down
+expect Visible: old 23-28 new 23-28
+tap id:read-visible
+expect Read: old 23-28 new 23-28
+covers [events] DiffView.onVisibleRangeChange
+
 # base-diff-reveal
 tap id:case-base-diff-reveal
 expect line 1 changed
@@ -5962,6 +6034,24 @@ absent No files
 expect Pinned files
 covers [props] Tree.header
 covers [props] Tree.empty
+
+# base-tree-item-press
+# `onItemPress` reports each tap of an enabled row with its clicks, a tap on
+# the selected row too, and a folder's after it expands.
+tap id:case-base-tree-item-press
+expect Selected: none
+expect Presses: none
+tap label:lib.rs
+expect Selected: src/lib.rs
+expect Presses: src/lib.rs:1
+wait 600
+tap label:lib.rs
+expect Presses: src/lib.rs:1,src/lib.rs:1
+wait 600
+tap label:lazy
+expect Expanded: src,lazy
+expect Presses: src/lib.rs:1,src/lib.rs:1,lazy:1
+covers [events] Tree.onItemPress
 
 # base-host-accessibility
 # A component's host takes a view's accessibility props, as a view does.

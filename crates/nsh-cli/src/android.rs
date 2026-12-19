@@ -66,8 +66,9 @@ pub(crate) use libraries::{Library, file_sha256};
 /// Minimum Android version (API 26, Android 8.0), as the runtime is built.
 pub(crate) const MIN_SDK: u32 = 26;
 /// The Android version apps target unless `nsh.json` `android.targetSdk`
-/// names another (API 35, Android 15: what Google Play requires).
-pub(crate) const DEFAULT_TARGET_SDK: u32 = 35;
+/// names another (API 36, Android 16: what Google Play requires of new apps
+/// and updates since 2026-08-31).
+pub(crate) const DEFAULT_TARGET_SDK: u32 = 36;
 /// The ABIs the runtime is built for: `nsh package --abi`'s values.
 pub(crate) const ABIS: [&str; 3] = ["arm64-v8a", "armeabi-v7a", "x86_64"];
 /// The ABIs `nsh package` puts into an APK unless `--abi` names others:
@@ -144,6 +145,11 @@ impl Sdk {
                 exact.display()
             ),
         }
+    }
+
+    /// The SDK's directory.
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
     }
 
     pub(crate) fn adb(&self) -> PathBuf {
@@ -1836,30 +1842,52 @@ const SERIAL_ENV: &str = "ANDROID_SERIAL";
 /// device named but not ready is an error: another one would get the app.
 pub(crate) fn device(sdk: &Sdk, wanted: Option<&str>) -> anyhow::Result<String> {
     let from_env = env::var(SERIAL_ENV).ok();
-    let wanted = match wanted {
+    let chosen = choose_device(&devices(sdk)?, named(wanted, from_env.as_deref()))?;
+    if let Some(warning) = chosen.warning {
+        crate::ui::warn(warning);
+    }
+    Ok(chosen.serial)
+}
+
+/// The serial `wanted` (`--device`) or `ANDROID_SERIAL` names, when that
+/// device is connected; an error when it is and is not ready. `None`: none
+/// is named, or `wanted` names none that is connected.
+pub(crate) fn named_device(sdk: &Sdk, wanted: Option<&str>) -> anyhow::Result<Option<String>> {
+    let from_env = env::var(SERIAL_ENV).ok();
+    let Some(named) = named(wanted, from_env.as_deref()) else {
+        return Ok(None);
+    };
+    let devices = devices(sdk)?;
+    if named.from != SERIAL_ENV && !devices.iter().any(|d| d.serial == named.serial) {
+        return Ok(None);
+    }
+    Ok(Some(choose_device(&devices, Some(named))?.serial))
+}
+
+/// The device asked for: `--device`'s, else `ANDROID_SERIAL`'s.
+fn named<'a>(wanted: Option<&'a str>, from_env: Option<&'a str>) -> Option<Wanted<'a>> {
+    match wanted {
         Some(serial) => Some(Wanted {
             serial,
             from: "--device",
         }),
         None => from_env
-            .as_deref()
             .map(str::trim)
             .filter(|serial| !serial.is_empty())
             .map(|serial| Wanted {
                 serial,
                 from: SERIAL_ENV,
             }),
-    };
+    }
+}
+
+/// What `adb devices` lists.
+fn devices(sdk: &Sdk) -> anyhow::Result<Vec<AdbDevice>> {
     let output = Command::new(sdk.adb())
         .arg("devices")
         .output()
         .context("run adb devices")?;
-    let devices = parse_devices(&String::from_utf8_lossy(&output.stdout));
-    let chosen = choose_device(&devices, wanted)?;
-    if let Some(warning) = chosen.warning {
-        crate::ui::warn(warning);
-    }
-    Ok(chosen.serial)
+    Ok(parse_devices(&String::from_utf8_lossy(&output.stdout)))
 }
 
 /// A device or emulator `adb devices` lists.
@@ -3297,7 +3325,7 @@ mod tests {
             "",
             &[(
                 "META-INF/com/android/build/gradle/aar-metadata.properties",
-                b"minCompileSdk=36\n",
+                b"minCompileSdk=37\n",
             )],
         );
         let error = super::libraries::prepare(&apk, &dir)
@@ -3305,7 +3333,7 @@ mod tests {
             .to_string();
         assert!(
             error.contains(
-                "(its minCompileSdk), the app against 35: set nsh.json `android.targetSdk` to 36"
+                "(its minCompileSdk), the app against 36: set nsh.json `android.targetSdk` to 37"
             ),
             "{error}"
         );

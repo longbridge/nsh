@@ -646,7 +646,7 @@ impl Position {
     /// The last one.
     #[track_caller]
     pub fn is_last(&self) -> bool {
-        self.index() + 1 == self.count()
+        self.index().checked_add(1) == Some(self.count())
     }
 }
 
@@ -3110,6 +3110,18 @@ impl View {
         self
     }
 
+    /// The scope of the shared element keys on it and in it (TS:
+    /// `sharedScope`): views pair, and a hero page or a zooming page finds
+    /// its source, only with the same key in the same scope, the nearest
+    /// one set around a view (itself included) being its scope. Two lists
+    /// showing the same items keep their keys apart this way; a page set
+    /// to the scope of one of them grows out of that one. Changing it moves
+    /// nothing. `None` (the default): keys pair as they do without scopes.
+    pub fn shared_scope(mut self, scope: impl IntoReactive<Option<std::sync::Arc<str>>>) -> Self {
+        super::host::bind_prop(&mut self.0, scope, Prop::SharedScope);
+        self
+    }
+
     /// How it moves as a shared element (TS: `sharedTransition`); `None`
     /// (the default) eases in and out over 300ms.
     pub fn shared_transition(
@@ -3117,6 +3129,29 @@ impl View {
         transition: impl IntoReactive<Option<crate::LayoutTransition>>,
     ) -> Self {
         super::host::bind_prop(&mut self.0, transition, Prop::SharedTransition);
+        self
+    }
+
+    /// How its content follows its bounds while it moves as a shared
+    /// element (TS: `sharedResize`). [`SharedResize::Layout`] (the
+    /// default) lays it out at both ends and moves each view in it from one
+    /// layout to the other with the bounds; [`SharedResize::Clip`] keeps
+    /// the layout of where it is going and clips it to the moving bounds,
+    /// [`SharedResize::Scale`] scales that layout to them, evenly, filling
+    /// their width (Compose's `ScaleToBounds`). Its own background, border
+    /// and corners follow the bounds either way, and once they settle the
+    /// content shows as its `overflow` says.
+    ///
+    /// ```
+    /// # use nsh_core::{SharedResize, element::view};
+    /// let photo = view().shared_resize(SharedResize::Scale);
+    /// ```
+    ///
+    /// [`SharedResize::Layout`]: crate::SharedResize::Layout
+    /// [`SharedResize::Clip`]: crate::SharedResize::Clip
+    /// [`SharedResize::Scale`]: crate::SharedResize::Scale
+    pub fn shared_resize(mut self, resize: impl IntoReactive<crate::SharedResize>) -> Self {
+        super::host::bind_prop(&mut self.0, resize, Prop::SharedResize);
         self
     }
 }
@@ -3292,7 +3327,47 @@ impl Image {
     }
 }
 
+impl Interactive for ListElement {}
 impl super::Scrollable for ListElement {}
+
+impl ListElement {
+    /// The list's laid-out content size changed (in points; TS:
+    /// `onContentSizeChange`): reported at most once per commit without
+    /// requiring a scroll, after visible rows finish measuring.
+    pub fn on_content_size_change<M>(self, listener: impl IntoListener<Size<Points>, M>) -> Self {
+        self.on(
+            EventKind::ContentSizeChange,
+            events::typed(listener.into_listener(), events::size),
+        )
+    }
+
+    /// The viewable rows changed (TS: `onViewableItemsChange`).
+    pub fn on_viewable_items_change<M>(
+        self,
+        listener: impl IntoListener<super::virtual_list::ViewableItems, M>,
+    ) -> Self {
+        self.on(
+            EventKind::ViewableItemsChange,
+            events::typed(listener.into_listener(), super::virtual_list::viewable),
+        )
+    }
+
+    /// Scrolled close to the start, once the user or a scroll command
+    /// moved the list (TS: `onLoadMoreAtStart`).
+    pub fn on_load_more_at_start<M>(self, listener: impl IntoListener<(), M>) -> Self {
+        self.on(
+            EventKind::LoadMoreAtStart,
+            events::typed(listener.into_listener(), events::unit),
+        )
+    }
+
+    /// How close to the start [`Self::on_load_more_at_start`] fires, in
+    /// viewports (default 1; TS: `loadMoreAtStartThreshold`).
+    pub fn load_more_at_start_threshold(mut self, viewports: f32) -> Self {
+        super::host::set(&mut self.0, Prop::LoadMoreAtStartThreshold(viewports));
+        self
+    }
+}
 
 impl super::ListLayout for ListElement {
     fn config(&mut self) -> &mut ListConfig {
@@ -4092,5 +4167,116 @@ mod style_tests {
         assert!(declared.then(&typed).is_typed());
         assert!(typed.then(&declared).is_typed());
         assert!(!declared.then(&declared).is_typed());
+    }
+}
+
+#[cfg(test)]
+mod list_element_tests {
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::{
+        PayloadValue,
+        element::{ListLayout, virtual_list},
+        geometry::px,
+    };
+
+    #[test]
+    fn list_element_builders_register_events_and_threshold() {
+        let content_size = Rc::new(Cell::new(None));
+        let viewable = Rc::new(Cell::new(None));
+        let load_more_at_start = Rc::new(Cell::new(0_u32));
+        let pressed = Rc::new(Cell::new(0_u32));
+
+        let cs = content_size.clone();
+        let vw = viewable.clone();
+        let lms = load_more_at_start.clone();
+        let pr = pressed.clone();
+
+        let mut host = view().list(
+            Items::__new("items"),
+            move |l| {
+                l.on_content_size_change(move |size: &Size<Points>| cs.set(Some(*size)))
+                    .on_viewable_items_change(move |items: &virtual_list::ViewableItems| {
+                        vw.set(Some(*items))
+                    })
+                    .on_load_more_at_start(move || lms.set(lms.get() + 1))
+                    .load_more_at_start_threshold(1.5)
+                    .on_press(move || pr.set(pr.get() + 1))
+            },
+            |c, _| c,
+        );
+        let list_node = host.node().children.pop().expect("list child");
+
+        assert!(
+            list_node
+                .attrs
+                .props
+                .iter()
+                .any(|p| matches!(p, Prop::LoadMoreAtStartThreshold(v) if *v == 1.5))
+        );
+
+        let fire = |kind: EventKind, payload: &EventPayload| {
+            let (_, listener) = list_node
+                .handlers
+                .iter()
+                .find(|(k, _)| *k == kind)
+                .unwrap_or_else(|| panic!("missing handler for {kind:?}"));
+            listener.call(payload);
+        };
+
+        fire(
+            EventKind::ContentSizeChange,
+            &EventPayload::Map(vec![
+                ("width", PayloadValue::Number(320.0)),
+                ("height", PayloadValue::Number(960.0)),
+            ]),
+        );
+        assert_eq!(content_size.get(), Some(Size::new(px(320.0), px(960.0))));
+
+        fire(
+            EventKind::ViewableItemsChange,
+            &virtual_list::viewable_payload(Some((2, 5)), Some((0, 3))),
+        );
+        assert_eq!(
+            viewable.get(),
+            Some(virtual_list::ViewableItems {
+                viewable: Some((2, 5)),
+                previous: Some((0, 3)),
+            })
+        );
+
+        fire(EventKind::LoadMoreAtStart, &EventPayload::None);
+        assert_eq!(load_more_at_start.get(), 1);
+
+        fire(EventKind::Press, &EventPayload::None);
+        assert_eq!(pressed.get(), 1);
+    }
+
+    #[test]
+    fn follow_end_accepts_points_and_optional_points() {
+        let config_of = |configure: fn(ListElement) -> ListElement| -> Option<f32> {
+            let mut host = view().list(Items::__new("items"), configure, |c, _| c);
+            let mut list_node = host.node().children.pop().expect("list child");
+            list_node.list_config().expect("list config").follow_end
+        };
+
+        assert_eq!(config_of(|l| l.follow_end(px(40.0))), Some(40.0));
+        assert_eq!(config_of(|l| l.follow_end(Some(px(24.0)))), Some(24.0));
+        assert_eq!(config_of(|l| l.follow_end(None)), None);
+        assert_eq!(config_of(|l| l.follow_end(px(-5.0))), Some(0.0));
+    }
+
+    #[test]
+    fn position_is_last_handles_usize_max_without_overflow() {
+        let runtime = super::super::reactive::Runtime::default();
+        let _entered = runtime.enter();
+        let (owner, ()) = super::super::reactive::create_root(|| {
+            assert!(!Position::fixed(usize::MAX, 0).is_last());
+            assert!(!Position::fixed(usize::MAX, usize::MAX).is_last());
+            assert!(Position::fixed(2, 3).is_last());
+            assert!(!Position::fixed(1, 3).is_last());
+        });
+        owner.dispose();
     }
 }

@@ -355,6 +355,36 @@ impl JsValue for crate::geometry::Radians {
     }
 }
 
+/// A font weight: `"normal"` (400), `"bold"` (700), or an integer 100–900.
+impl JsValue for super::FontWeight {
+    fn ts_type(_types: &mut TsTypes) -> String {
+        "\"normal\" | \"bold\" | number".into()
+    }
+
+    fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
+        if let Some(n) = value.as_number() {
+            if n.is_finite() && n.fract() == 0.0 && (100.0..=900.0).contains(&n) {
+                return Ok(Self(n as u16));
+            }
+            return Err(value.expected("a font weight (\"normal\", \"bold\", or 100–900)"));
+        }
+        if let Some(s) = value.as_string() {
+            let weight = match s.as_str() {
+                "normal" => Some(Self::NORMAL),
+                "bold" => Some(Self::BOLD),
+                _ => None,
+            };
+            return weight
+                .ok_or_else(|| value.expected("a font weight (\"normal\", \"bold\", or 100–900)"));
+        }
+        Err(value.expected("a font weight (\"normal\", \"bold\", or 100–900)"))
+    }
+
+    fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
+        self.0.to_js(host)
+    }
+}
+
 /// A fraction, a number (`0.35` is 35%, as `opacity` takes it).
 impl JsValue for crate::geometry::Percentage {
     fn ts_type(_types: &mut TsTypes) -> String {
@@ -766,6 +796,55 @@ impl JsValue for crate::keymap::Modifiers {
         ] {
             host.set_field(object, key, held.to_js(host)?.into_raw())?;
         }
+        Ok(owned)
+    }
+}
+
+/// What the user pasted into an input or editor: TS's `PasteEvent`
+/// (`{ text, html, files, tooLarge, uris }`), as `<Input>`'s `onPaste`
+/// delivers it (`files` as `File`s).
+impl JsValue for crate::PasteEvent {
+    fn ts_type(_types: &mut TsTypes) -> String {
+        "PasteEvent".into()
+    }
+
+    fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
+        Err(value.expected("no value: a paste event is only reported"))
+    }
+
+    fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
+        let owned = JsOwned::new(host, host.new_object()?);
+        let object = owned.get().raw();
+        host.set_field(object, "text", self.text.to_js(host)?.into_raw())?;
+        host.set_field(object, "html", self.html.to_js(host)?.into_raw())?;
+        let mut files = Vec::with_capacity(self.files.len());
+        for file in &self.files {
+            let data = crate::ImageData::new(file.data.clone());
+            files.push(JsOwned::new(
+                host,
+                host.new_file(&data, &file.mime, &file.name, None)?,
+            ));
+        }
+        let files = JsOwned::new(
+            host,
+            host.new_array(files.into_iter().map(JsOwned::into_raw).collect())?,
+        );
+        host.set_field(object, "files", files.into_raw())?;
+        let mut too_large = Vec::with_capacity(self.too_large.len());
+        for file in &self.too_large {
+            let unread = JsOwned::new(host, host.new_object()?);
+            let raw = unread.get().raw();
+            host.set_field(raw, "name", file.name.to_js(host)?.into_raw())?;
+            host.set_field(raw, "type", file.mime.to_js(host)?.into_raw())?;
+            host.set_field(raw, "size", file.len.to_js(host)?.into_raw())?;
+            too_large.push(unread);
+        }
+        let too_large = JsOwned::new(
+            host,
+            host.new_array(too_large.into_iter().map(JsOwned::into_raw).collect())?,
+        );
+        host.set_field(object, "tooLarge", too_large.into_raw())?;
+        host.set_field(object, "uris", self.uris.to_js(host)?.into_raw())?;
         Ok(owned)
     }
 }
@@ -1303,6 +1382,49 @@ mod tests {
         assert_eq!(percent("NaN%"), None);
     }
 
+    #[test]
+    fn font_weight_reads_strings_and_numbers() {
+        use crate::element::{FontWeight, TsTypes, from_json, to_json};
+
+        assert_eq!(
+            FontWeight::ts_type(&mut TsTypes::default()),
+            "\"normal\" | \"bold\" | number"
+        );
+        assert_eq!(
+            from_json::<FontWeight>(&serde_json::json!(600)).unwrap(),
+            FontWeight::SEMIBOLD
+        );
+        assert_eq!(
+            from_json::<FontWeight>(&serde_json::json!("normal")).unwrap(),
+            FontWeight::NORMAL
+        );
+        assert_eq!(
+            from_json::<FontWeight>(&serde_json::json!("bold")).unwrap(),
+            FontWeight::BOLD
+        );
+        assert_eq!(
+            to_json(&FontWeight::SEMIBOLD).unwrap(),
+            serde_json::json!(600)
+        );
+        let host = JsonHost::default();
+        assert!(
+            FontWeight::from_js(JsIn::new(&host, host.value(serde_json::json!(f64::NAN)))).is_err()
+        );
+        for bad in [
+            serde_json::json!(0),
+            serde_json::json!(99),
+            serde_json::json!(901),
+            serde_json::json!(600.5),
+            serde_json::json!("semibold"),
+            serde_json::json!("600"),
+            serde_json::json!(""),
+            serde_json::json!({}),
+            serde_json::json!(null),
+        ] {
+            assert!(from_json::<FontWeight>(&bad).is_err(), "{bad}");
+        }
+    }
+
     /// Generic `BTreeMap<String, V>` and `HashMap<String, V, S>` convert
     /// directly through `JsHost`, declare `Record<string, V>` (registering
     /// named value types), and report key-scoped errors.
@@ -1791,6 +1913,36 @@ mod tests {
         assert_eq!(
             from_json::<EdgeCaseUnion>(&empty_json).unwrap(),
             EdgeCaseUnion::Empty {}
+        );
+    }
+
+    #[test]
+    fn paste_event_js_value_shape() {
+        use crate::{
+            PasteEvent, PastedFile,
+            element::{JsValue, TsTypes, from_json, to_json},
+        };
+
+        let mut types = TsTypes::default();
+        assert_eq!(PasteEvent::ts_type(&mut types), "PasteEvent");
+        assert!(types.declarations().next().is_none());
+        assert!(from_json::<PasteEvent>(&serde_json::json!({})).is_err());
+
+        let mut paste = PasteEvent::new("hello");
+        paste.html = "<b>hello</b>".into();
+        paste
+            .too_large
+            .push(PastedFile::too_large("clip.mp4", "video/mp4", 42));
+        paste.uris.push("file:///tmp/a.png".into());
+        assert_eq!(
+            to_json(&paste).unwrap(),
+            serde_json::json!({
+                "text": "hello",
+                "html": "<b>hello</b>",
+                "files": [],
+                "tooLarge": [{ "name": "clip.mp4", "type": "video/mp4", "size": 42 }],
+                "uris": ["file:///tmp/a.png"],
+            })
         );
     }
 }

@@ -10,11 +10,11 @@ user-facing page is `website/elements/diff-view.md`; how each module works insid
 
 | File | What |
 |---|---|
-| `mod.rs` | The component: `DiffViewProps`, `DiffViewEvent` (`Change`, `LineNumberPress`, `StatsChange`, `LineSelectionChange`, `FileToggle`, `Scroll`, `HunkBoundsChange`), `DiffViewApi` (the ref's methods); the values: `DiffLayout`, `DiffInline`, `DiffIndicators`, `DiffSide`, `DiffExpand`, `DiffFileStatus` (`PropEnum`s), `DiffHunk`, `DiffHunkBounds`, `DiffStats`, `DiffSeparator`, `DiffChange`, `DiffLine`, `DiffLineRange`, `DiffAnnotation`, `DiffDecoration`, `DiffRevealOptions`, `DiffFile` (`JsObject`s) |
+| `mod.rs` | The component: `DiffViewProps`, `DiffViewEvent` (`Change`, `LineNumberPress`, `StatsChange`, `LineSelectionChange`, `FileToggle`, `Scroll`, `HunkBoundsChange`, `VisibleRangeChange`), `DiffViewApi` (the ref's methods); the values: `DiffLayout`, `DiffInline`, `DiffIndicators`, `DiffSide`, `DiffExpand`, `DiffFileStatus` (`PropEnum`s), `DiffHunk`, `DiffHunkBounds`, `DiffStats`, `DiffSeparator`, `DiffChange`, `DiffLine`, `DiffLineRange`, `DiffAnnotation`, `DiffDecoration`, `DiffRevealOptions`, `DiffFile`, `DiffVisibleLines`, `DiffVisibleRange` (`JsObject`s) |
 | `parts.rs` | The parts the app styles: one `parts!` list makes `DiffViewClasses`, `DiffViewStyles` (each a `PartStyle`) and `DiffViewPart` |
 | `model.rs` | `DiffModel`: the line diff and its hunks, the pairs of changed lines that are alike, the words changed within a pair, reverting and accepting one hunk |
 | `layout.rs` | `rows`: the rows a diff shows (`Row::Line`, `Row::Separator`; `Row::File`, a file header, made by `files.rs`), `Expansions` (what the user expanded of each gap), patch hunk headers |
-| `files.rs` | A patch's files: each diffed on its own and joined into the two sides (`join`), their header rows (`Row::File`) and collapsing (`Files`), each file's highlighting (`Segment`), the default file header |
+| `files.rs` | A patch's files: each diffed on its own and joined into the two sides (`join`), their header rows (`Row::File`) and collapsing (`Files`), each hunk's highlighting (`Segment`), the default file header |
 | `patch.rs` | Unified diffs: `parse_patch` into `FilePatch`es and `PatchHunk`s, the texts a view shows of a file (`FilePatch::texts`), applying a patch (`FilePatch::apply`) |
 | `controller.rs` | `Dv` and `State`: the two sides (text, rope, line starts, highlighter, numbering, the app's decorations as `Piece`s), the model and rows, the revisions bindings subscribe to, what props and the ref do; the cells and spans of a row |
 | `highlight.rs` | Exact edits to a side's rope and cached syntax tokens |
@@ -85,8 +85,9 @@ A header row (`Row::File`, one row tall) is above each file when the patch has s
 while a new patch still has them. `collapseFile`, `expandFile` and `toggleFile` (the ref, by path) collapse and
 expand, and each change is reported with `onFileToggle` (the default header toggles on a press; the app's calls
 `toggleFile`). `files()` lists the files, `scrollToFile(path)` scrolls a header to the top, and `goToHunk` expands a
-collapsed file first. Each file and side is highlighted on its own (`Segment`, a highlighter and rope per file), so
-one file's syntax state never runs into the next; a frame's budget is shared among the files in view.
+collapsed file first. Each hunk and side is highlighted on its own (`Segment`, a highlighter and rope per hunk): the
+lines between two hunks are not in the patch, so neither a file's nor a hunk's syntax state runs into the next (a
+comment left open at a hunk's end colors only that hunk); a frame's budget is shared among the hunks in view.
 `FilePatch::apply` applies a patch to the old file's text, giving the new one.
 
 ## The view
@@ -175,6 +176,17 @@ their height (one changed line becoming another), which `onScroll`'s values cann
 `scroll_y` and scrolls the view without an animation, clamped to the rows, for a thumb that follows the pointer
 (`goToHunk` and `scrollToFile`, discrete jumps, animate).
 
+**Lines in view.** `visibleRange()` and `onVisibleRangeChange` give the lines of each side in the viewport, for an
+app that decorates only those (a decoration per token of a long file, both sides, is a list too long to cross to the
+view). `review::rows_in_view` finds the rows in the viewport with two `Geometry::row_at` searches (rows partly shown
+included, a row starting at the bottom edge not; no overscan, as the `Editor`'s `visibleRange`), and
+`State::visible_lines` walks only those rows, joining each side's lines into runs of consecutive lines, in a patch's
+file lines with its path (`Side::number`, `Files::file_of`): a separator, a hunk header or a file header between rows
+breaks the numbering and so the run, and a run never spans hidden lines. A third effect (`report_visible_range`)
+follows `scroll_y`, the viewport, the content inset, `rev` and `geo`; it lists the lines only when the rows in view or
+the rows themselves changed (the same rows under `rev` and `geo` are the same lines), and emits when they differ from
+those reported last, so a scroll within the same rows costs two searches and reports nothing.
+
 `onStatsChange` reports `{ stats }`, a `DiffStats` (`{ added, deleted, hunks }`), once when the view is made and again whenever the
 texts are diffed to counts other than those reported last (new props, a hunk kept or reverted), so an app's "+8 −8 ·
 5 changes" line follows the props with no ref call. The ref's methods that return a value (`hunks()`, `stats()`) give
@@ -190,7 +202,7 @@ Each side has its own `editor::highlight::Highlighter` over a rope of its text, 
 engine's registered languages and highlighters first, then the built-in ones. The
 controller hands both sides' jobs (and guesses, for lines far past the parse) to one blocking thread at a time, up to
 1000 lines past each side's last line in view, as the `Editor` does; the syntaxes load in the first job (on
-WebAssembly after a frame, from the page). A patch's files each have a highlighter per side, in their own language
+WebAssembly after a frame, from the page). A patch's hunks each have a highlighter per side, in their file's language
 (`files::Segment`), whose jobs go out with the others'. Colors are `crate::syntax`'s tokens, as the `Editor`'s and
 `TextView`'s code blocks.
 

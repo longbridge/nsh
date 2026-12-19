@@ -450,6 +450,26 @@ impl Native for WindowsNative {
             .ok_or_else(|| self.gone())
     }
 
+    fn wheel(&self, at: Point<Points>, delta: Point<Points>) -> Result<(), String> {
+        let (x, y) = (at.x.0, at.y.0);
+        let (dx, dy) = (delta.x.0, delta.y.0);
+        self.in_target(move |s| {
+            crate::input::wheel(
+                s,
+                WheelEvent {
+                    x,
+                    y,
+                    dx,
+                    dy,
+                    precise: true,
+                    modifiers: synth::held_keys(),
+                    time: s.clock(),
+                },
+            );
+        })
+        .ok_or_else(|| self.gone())
+    }
+
     fn press_keys(&self, keys: &str) -> Result<(), String> {
         let stroke = nsh_core::keymap::Keystroke::parse(keys, nsh_core::platform::Os::Windows)
             .map_err(|e| e.to_string())?;

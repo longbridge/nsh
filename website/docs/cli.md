@@ -43,8 +43,10 @@ warn iOS Simulator: image failed: An SSL error has occurred and a secure connect
 ```
 
 `✓` is a finished step, `→` where to connect, `•` what a device did; `warn` and `error` lines are problems, and
-plain lines are your app's own output (`console.log`). On a terminal a spinner shows the step that is running, and
-lines are colored (unless `NO_COLOR` is set); redirected to a file, only the result lines are written, without colors.
+plain lines are your app's own output (`console.log`). On a terminal a spinner shows the step that is running, with its
+progress (bytes downloaded, the crate compiling), and lines are colored (unless `NO_COLOR` is set); redirected to a
+file, the result lines are written without colors, and a step still running after 2 seconds gets one line saying what
+it does.
 The output of the tools NSH runs (cargo for an app's Rust crate, the development hosts) is printed below an `error`
 line when one of them fails.
 
@@ -78,7 +80,7 @@ Apps whose Rust crates depend on NSH through Git use the checkout Cargo resolves
 ## nsh run
 
 ```sh
-nsh run [ENTRY] [--target macos|linux|windows|ios|android|gpui|tui|web|catalyst] [--device <DEVICE>] [--port <PORT>] [--release] [--auto-reload] [--limits [<LIMITS>]] [--trace] [--fps] [--name <NAME>] [--points-per-cell <WIDTHxHEIGHT>] [--window-size <WIDTHxHEIGHT>] [--display <N>] [--background] [--sign <IDENTITY>] [--extension <ENTRY>]... [-- <ARG>...]
+nsh run [ENTRY] [--target macos|linux|windows|ios|android|gpui|tui|web|catalyst] [--device <DEVICE>] [--port <PORT>] [--release] [--auto-reload] [--limits [<LIMITS>]] [--trace] [--fps] [--name <NAME>] [--points-per-cell <WIDTHxHEIGHT>] [--window-size <WIDTHxHEIGHT>] [--display <N>] [--background] [--headless] [--sign <IDENTITY>] [--extension <ENTRY>]... [-- <ARG>...]
 ```
 
 ```sh
@@ -101,12 +103,13 @@ On the native window and mobile targets, a Rust app (`nsh.json` `"root"`, [Build
 | `--auto-reload` | Off; `NSH_AUTO_RELOAD=1` turns it on | Apply each build as soon as it is ready instead of showing **Update ready · Reload** ([Reloading on your terms](./dev-server-and-debugging.md#reloading-on-your-terms)): a change to the app's Rust code restarts the app at once too. A way out when the prompt gets in the way, such as a window whose title bar covers it. The desktop hosts; the others already apply each build. |
 | `--limits [<LIMITS>]` | | Runs the app as an app embedded in another one, within the limits its host app sets: `memory` and `stack` (in `KB`, `MB` or `GB`), `load` and `call` (in `ms` or `s`) and `nodes`, such as `--limits memory=128MB,call=500ms`. The ones left out keep the embedding defaults, which `--limits` alone runs with ([Sandbox and capabilities](./sandbox-and-capabilities.md#limits)). Without it the app runs on its own, as a packaged app does. TSX entries. |
 | `--trace` | | The host logs the timing of every commit (JS, layout, mount items) to the terminal. |
-| `--fps` | | The performance monitor: frame rate, what frames and commits cost, CPU, GPU and memory, shown over the app on macOS ([macOS](./macos.md#performance-monitor)) and logged once a second on macOS, Linux, Windows and iOS, shown with `-v`. On `tui`, a corner line shows FPS/idle, frame p95, apply/draw/flush times, bytes and changed Cells; `C-h p` toggles it. |
+| `--fps` | | The performance monitor: frame rate, what frames and commits cost, CPU, GPU and memory, shown over the app on macOS ([macOS](./macos.md#performance-monitor)) and logged once a second on macOS, Linux, Windows, iOS and Android, shown with `-v`. On `tui`, a corner line shows FPS/idle, frame p95, apply/draw/flush times, bytes and changed Cells; `C-h p` toggles it. |
 | `--name <NAME>` | `nsh.json` name | Application display name in the menu bar and initial window title (`--target macos`, TSX entries). |
 | `--points-per-cell <WIDTHxHEIGHT>` | `nsh.json` `tui.pointsPerCell`, otherwise `8x16` | Terminal Cell width and height in points (`--target tui`). |
 | `--window-size <WIDTHxHEIGHT>` | Host default | Initial window size in points, such as `800x600` (`--target macos`, `linux`, `windows` and `gpui`, TSX entries). |
 | `--display <N>` | The main display | The display the window opens on, centered: `1` is the primary display (the one with the menu bar), `2` the next, and so on; a number with no display opens it on the main one (`--target macos`, TSX entries). |
 | `--background` | | The app never becomes the active app, as `nsh test` runs its apps: its window shows, the keyboard stays with the app you type in, and input sent to its windows (an agent driving it, a UI test) still reaches it. On macOS it has no Dock icon or menu bar while it runs. For a run you do not watch, such as an agent checking a change while you work (`--target macos`, `linux`, `windows` and `gpui`, TSX entries). |
+| `--headless` | | Nothing of the app shows on this machine's screen, and what the run started ends with it: the app runs as `nsh test --target <TARGET> --headless` runs its apps ([Without a window](./testing-and-trace.md#without-a-window)), for an agent or a script that drives it (`nsh test --attach`, where the host takes it) or reads its logs (`--target macos`, `linux`, `windows`, `gpui`, `ios` and `android`, TSX entries). |
 | `--sign <IDENTITY>` | Signed ad hoc | The code signing identity the macOS host is signed with, as `nsh package --sign` takes it, such as `"Apple Development: …"`. The host's signature then stays the same from one build to the next, so the app keeps access to its keychain items when its Rust code is rebuilt ([macOS](./macos.md#signing-the-development-host)) (`--target macos`). |
 | `--extension <ENTRY>` | | An [extension package](./extensions.md)'s entry or directory to run on top of the app, as an installed one runs. It is built and served with the app; a change to it reloads the app. Repeatable. The app declares the API it offers (`nsh.json` `"extensions"`). TSX entries. |
 
@@ -138,7 +141,7 @@ Use `nsh dev --server-only` with an app that embeds the development SDK (`Native
 ## nsh test
 
 ```sh
-nsh test [PATH] [--filter <NAME>] [--release] [--coverage] [--trace] [--fps] [--junit <FILE>] [--jobs <N>] [--target <TARGET>] [--browser <PATH>] [--web-host <JS>] [--device <DEVICE>] [--display <N>] [--foreground] [--attach[=<PORT>]]
+nsh test [PATH] [--filter <NAME>] [--release] [--coverage] [--trace] [--fps] [--junit <FILE>] [--jobs <N>] [--target <TARGET>] [--browser <PATH>] [--web-host <JS>] [--device <DEVICE>] [--display <N>] [--foreground] [--headless] [--attach[=<PORT>]]
 ```
 
 Runs the app's tests headless ([Testing](./testing-and-trace.md)): the test files (`*.test.tsx`, `*.test.ts`, importing `nsh/test`) in `PATH`, a directory (default: the current one; hidden directories, `node_modules`, `target` and what Git ignores are skipped, unless `PATH` is that directory), or the test file `PATH`. Given a directory of an app with Rust crates of its own (`nsh.json` `"rust"`: a Rust app or a TSX app with a crate), it first runs `cargo test` for each crate in the directory, in the crate's own directory, and shows and counts each Rust test with the TypeScript tests, under the file of its test target (`src/lib.rs › tests::adds`); a Rust app with only Rust tests is tested this way too. Each test file runs on an engine of its own and each app its tests open on another, fresh one. It prints a line per test, and for a failure what was thrown, where in the test file and the texts on screen; any failure makes it exit with a non-zero code. Given the app's entry (`nsh test App.tsx`; a Rust app's: `nsh test nsh.json`), it opens the app on the network, lets it run for 1.2 s and takes the steps standard input gives (`await app.press("Add")`, with `app` the app). A TSX app runs in the CLI's own process; an app with Rust crates of its own runs in a headless runner built with them, which the CLI builds the entries for. Headless runs behave as iOS unless a test opens the app as Android (`open`'s `platform`): `platform.os` is `"ios"`, and `ios:` classes and `ios={{…}}` props apply.
@@ -154,7 +157,7 @@ Runs the app's tests headless ([Testing](./testing-and-trace.md)): the test file
 | `--release` | Minifies and strips debug info from the app bundles under test. For an app with Rust crates (`nsh.json` `"rust"` or a Rust nshm), also runs `cargo test --release` on its crates and builds its headless runner and development hosts optimized (`--release`), as in a package. |
 | `--coverage` | Collects line and function coverage during headless tests. |
 | `--trace` | Prints every mount batch of the apps the tests open, under the step it came in (`── press(Add): 7 items`), and the time of every commit: what the first frame, a step or a frame of scrolling costs. With `--target`, the host's batches and timings. |
-| `--fps` | With `--target linux`, `macos`, `windows` or `ios`: the host logs its performance monitor's readings once a second (frame rate, frame phases, commits, CPU, memory), shown with `-v`. |
+| `--fps` | With `--target linux`, `macos`, `windows`, `ios` or `android`: the host logs its performance monitor's readings once a second (frame rate, frame phases, commits, CPU, memory), shown with `-v`. |
 | `--junit <FILE>` | Also writes the results to `FILE` as a JUnit XML report, the format CI services show test results from: a `testsuite` per test file, a `testcase` per test. |
 | `-j, --jobs <N>` | How many test files run at once, each on its own engine (default: the number of cores). Results still show file by file, in order. Headless runs only: with `--target` or `--trace` files run one at a time. |
 | `--target <TARGET>` | Runs the apps the tests open on this platform's development host instead of headless (`macos`, `linux`, `windows`, `gpui`, `tui`, `web`, `ios` and `android`; `tui` runs them in an in-memory terminal, `web` in a headless Chrome, Edge or Chromium): the steps act with the platform's own input ([Testing](./testing-and-trace.md#on-a-real-platform)), and `open` checks its options against the platform, rejecting one it cannot honor (`ERR_NSH_TEST_UNSUPPORTED`: `width` and `height` on iOS and Android, a `platform` of another kind of device). The crates' Rust tests run on this machine, in runs without `--target`. |
@@ -162,6 +165,7 @@ Runs the app's tests headless ([Testing](./testing-and-trace.md)): the test file
 | `--device <DEVICE>` | With `--target ios`: the simulator the apps run in, by name (`"iPhone 16 Pro"`) or UDID. Default: a booted one, else the newest iPhone, which is booted. With `--target android`: the device or emulator, by its serial (as `adb devices` lists it). Default: the one `ANDROID_SERIAL` names, else the first one. With `--attach`: the session's host that takes the steps, by its name as the session's terminal shows it or by its platform as `--target` names it (`gpui`). Default: the one that connected last. |
 | `--display <N>` | With `--target macos` or `gpui`: the display the apps' windows open on, centered: `1` is the primary display (on macOS the one with the menu bar), `2` the next, and so on; a number with no display opens them on the main one. By default they open on a secondary display (the first besides the primary one, not a mirror of it), so a test run keeps to a screen of its own, and on the primary one when it is the only one. The tests run the same on every display. |
 | `--foreground` | With `--target macos`, `windows`, `gpui` or `linux`: the apps become the active app, as they do for a user. By default they run in the background: their windows show, the keyboard stays with the app you type in, and the tests' clicks, keys and shortcuts go to the windows directly. On a Linux desktop the background keys are typed into the widgets, as on Wayland; a test of Tab, the arrow keys or an input method runs with `--foreground` there. On a display nobody types on (Xvfb), Linux apps run as in the foreground either way. A test that depends on the app being active (`lifecycle()` follows whether the app is active) or a measurement such as `examples/gallery/tools/perf.py` (which passes it) should run with it. |
+| `--headless` | With `--target`: nothing of the apps shows on this machine's screen, and nothing the run started is left running after it. The host, its input and its pictures are the platform's own, as with windows ([Without a window](./testing-and-trace.md#without-a-window)). On iOS and Android the apps run in a simulator or an emulator of NSH's own: one like the device `--device` names, else the newest iPhone, or the newest Android system image installed. Runs without `--target`, and on `web` and `tui`, show nothing either way. Not with `--foreground` or `--attach`. |
 | `--attach[=<PORT>]` | Drives the app of a running `nsh run` or `nsh dev` session in its window, as it is, instead of opening one: the session on `PORT`, else the one running on this machine (this app's, when several run). Takes the steps of standard input, or a test file whose `open` attaches to the app; the app keeps running after. From this machine only ([Driving a running session](./testing-and-trace.md#driving-a-running-session)). |
 | `--web-host <JS>` | The web page's host module the apps opened headless get (default: `nsh.json` `web.host`; it exports `createHost(player)`): it answers their [`host`](../modules/nsh.md#host) calls and its `player.hostEvent` reaches `host.on` ([Testing](./testing-and-trace.md#the-pages-host)). Headless runs only; `--target web` runs `nsh.json`'s `web.host`. |
 
@@ -191,9 +195,11 @@ Type checks the app. An app with Rust crates of its own (`nsh.json` `"rust"`) ha
 
 If the compiler download stalls, `nsh check` reports the URL and the timeout.
 
+In TSX and JSX, `nsh check` runs the runtime WGSL compiler on static [Shader](../elements/shader.md) sources. A warning identifies the expression in the file and gives the line and column within the WGSL string when the compiler can locate the problem.
+
 ### JSON output
 
-`nsh check --format json` prints one JSON document on stdout and keeps its progress lines on stderr. It lists the type errors, the warnings of NSH's own source checks (unknown Tailwind classes, locale files, `capabilities.fs` roots, keys of `nsh.json`) and, when something stops the check (no `tsconfig.json`, a crate that does not compile), that error. Files are relative to `root`, the app's directory. The exit code is non-zero when `errors` is.
+`nsh check --format json` prints one JSON document on stdout and keeps its progress lines on stderr. It lists the type errors, the warnings of NSH's own source checks (unknown Tailwind classes, invalid WGSL, locale files, `capabilities.fs` roots, keys of `nsh.json`) and, when something stops the check (no `tsconfig.json`, a crate that does not compile), that error. Files are relative to `root`, the app's directory. The exit code is non-zero when `errors` is.
 
 ```json
 {
@@ -214,6 +220,7 @@ If the compiler download stalls, `nsh check` reports the URL and the timeout.
 | `TS<number>` | `tsc` | error or warning | A TypeScript diagnostic, with its file, line and column. |
 | `tsc` | `tsc` | error | `tsc` failed without a diagnostic of its own; the message holds its output. |
 | `nsh-unknown-class` | `nsh` | warning | A class in `class`, `classList` or `contentContainerClass` that Tailwind and the app's theme do not define. |
+| `nsh-invalid-shader` | `nsh` | warning | The WGSL in a static `source` failed to compile. |
 | `nsh-locale` | `nsh` | warning | A key missing from a locale, or a `%{name}` placeholder that differs between locales. |
 | `nsh-fs-root` | `nsh` | warning | A `capabilities.fs` root that grants nothing on some platform. |
 | `nsh-tsconfig` | `nsh` | warning | `tsconfig.json` does not extend `./.nsh/tsconfig.json`. |
@@ -270,7 +277,7 @@ Builds an installable app in release mode. A Rust app (`nsh.json` `"root"`) is p
 | `--id <ID>` | Bundle identifier, e.g. `com.example.app`. |
 | `--app-version <VERSION>` | Version, e.g. `1.2.0`. |
 | `--build <BUILD>` | Build number. |
-| `--icon <ICON>` | App icon: a square PNG, ideally 1024×1024. |
+| `--icon <ICON>` | App icon: an SVG, square PNG (ideally 1024×1024) or an Icon Composer `.icon` on iOS and macOS. |
 | `--sign <IDENTITY>` | iOS devices and macOS: code signing identity, e.g. `"Apple Development: …"` or `"Developer ID Application: …"`. On macOS, enables Hardened Runtime and secure timestamping; `-` signs ad hoc. Without it iOS and macOS packages are unsigned ([Unsigned packages](./packaging.md#unsigned-packages)). |
 | `--profile <FILE>` | iOS devices: provisioning profile (`.mobileprovision`). Entitlements come from it. Repeat it to give each app extension (`nsh.json` `ios.extensions`) its own. macOS: the app's profile (`.provisionprofile`), embedded, granting the entitlements only a profile can and the app's identity; with `--format pkg` a Mac App Store profile ([Packaging](./packaging.md#the-mac-app-store)). |
 | `--installer-sign <IDENTITY>` | macOS `--format pkg`: the identity that signs the installer package, e.g. `"3rd Party Mac Developer Installer: …"`. |

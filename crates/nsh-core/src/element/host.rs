@@ -84,6 +84,7 @@ crate::static_reactive!(JsonValue: JsonValue);
 crate::static_reactive!(StatusBarSetting: StatusBarSetting, crate::StatusBarStyle);
 crate::static_reactive!(Placement: Placement);
 crate::static_reactive!(Align: Align);
+crate::static_reactive!(crate::SharedResize: crate::SharedResize);
 
 /// Sets `prop` among `props`, replacing one of its kind.
 pub(crate) fn set_in(props: &mut Vec<Prop>, prop: Prop) {
@@ -688,6 +689,13 @@ impl ShaderView {
         self.bind_prop(scale, Prop::ShaderRenderScale)
     }
 
+    /// Caps how often a time-driven shader redraws, in frames per second.
+    /// A nonpositive or nonfinite rate restores the display rate.
+    /// Changes to the size, uniforms and pictures still draw immediately.
+    pub fn frame_rate(self, hz: impl IntoReactive<f32>) -> Self {
+        self.bind_prop(hz, Prop::ShaderFrameRate)
+    }
+
     /// A transition's value: when it changes, the transition runs (not for
     /// the first one).
     pub fn value(self, value: impl IntoReactive<crate::shader::TransitionKey>) -> Self {
@@ -1041,6 +1049,15 @@ impl NavPage {
         self.bind_prop(title, |t| {
             Prop::Screen(ScreenProp::Title(Some(Arc::from(t.as_str()))))
         })
+    }
+
+    /// The scope of the shared element keys on the page (TS:
+    /// `sharedScope`), as [`super::View::shared_scope`] sets it: with
+    /// `animation="shared"` its heroes grow out of the views of their keys
+    /// in that scope on the page below, and a zoom transition zooms from
+    /// the view of its key in it.
+    pub fn shared_scope(self, scope: impl IntoReactive<Option<Arc<str>>>) -> Self {
+        self.bind_prop(scope, Prop::SharedScope)
     }
 
     /// Whether the header shows (default true).

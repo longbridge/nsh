@@ -73,6 +73,11 @@ pub(crate) trait Hosted {
         x >= 0.0 && y >= 0.0 && x < size.0 && y < size.1
     }
 
+    /// Offer non-primary mouse presses before the view handles them.
+    fn accepts_aux_buttons(&self) -> bool {
+        false
+    }
+
     /// A pointer event while the item has the pointer (it was pressed on
     /// it, or it is under the pointer). True when handled.
     fn pointer(&self, event: &ItemPointer) -> bool {
@@ -315,13 +320,23 @@ impl ViewState {
         self.style.radii().fit(self.frame.size)
     }
 
-    /// True if its children are clipped to its rounded bounds.
+    /// True if its children are clipped to its rounded bounds: by its
+    /// `overflow`, its kind, or a shared element's move
+    /// ([`nsh_core::transition::Live::clips_content`]).
     pub(crate) fn clips(&self) -> bool {
         self.style.overflow_hidden
             || matches!(
                 self.kind,
                 ViewKind::Scroll | ViewKind::Image | ViewKind::Stack | ViewKind::Input
             )
+            || self.live.as_ref().is_some_and(|l| l.clips_content())
+    }
+
+    /// While a shared element's move scales its children
+    /// ([`nsh_core::transition::Live::content_scale`]): their scale and
+    /// where their top left corner goes, at its current frame.
+    pub(crate) fn content_scale(&self) -> Option<(f32, nsh_core::geometry::Point<Points>)> {
+        self.live.as_ref()?.content_scale(self.frame.size)
     }
 
     /// Its transform (static entries, overridden by animated ones) around
@@ -401,10 +416,11 @@ impl ViewState {
     pub(crate) fn child_place(&self, frame: Bounds<Points>, shift: (f32, f32)) -> Mat4 {
         let (x, y) = self.child_origin(frame, shift);
         let place = Mat4::new().translate(x, y);
-        match self.child_scale() {
+        let place = match self.child_scale() {
             1.0 => place,
             z => place.scale(z, z),
-        }
+        };
+        self.scale_content(place)
     }
 
     /// The transform from `child`'s coordinates to this view's: its place
@@ -414,6 +430,16 @@ impl ViewState {
         match child.transform() {
             Some(t) => Mat4::mul(&t, &place),
             None => place,
+        }
+    }
+
+    /// `m`, a child's place in its coordinates, then the scale a shared
+    /// element's move draws its children at ([`Self::content_scale`]):
+    /// drawing and hit testing both go through [`Self::child_place`].
+    pub(crate) fn scale_content(&self, m: Mat4) -> Mat4 {
+        match self.content_scale() {
+            Some((k, at)) => m.then(&Mat4::new().translate(at.x.0, at.y.0).scale(k, k)),
+            None => m,
         }
     }
 }

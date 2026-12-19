@@ -9,7 +9,7 @@
 //! Native animation items stay in Rust ([`crate::animation::UiAnimation`]); the DOM
 //! gets their results each frame.
 
-use std::{cell::RefCell, fmt::Write as _};
+use std::{cell::RefCell, fmt::Write as _, sync::Arc};
 
 use nsh_core::{
     BorderStyle, ClipInset, Color, Command, EventKind, EventMask, Filter, FontSmoothing, Gradient,
@@ -18,6 +18,7 @@ use nsh_core::{
     Transform, TransformKind, TransitionProps, ViewKind, ViewProps, ViewStyle, WebSource,
     element::PropEnum,
     geometry::{DefiniteLength, Percentage, REM_SIZE, Radians, Size, relative},
+    shader::ShaderLayer,
 };
 use rustc_hash::FxHashMap;
 
@@ -1394,6 +1395,57 @@ fn sampled_easing(curve: impl Fn(f32) -> f32) -> String {
     out
 }
 
+/// The last shader snapshot sent to each DOM view. A changed constant
+/// needs neither another copy of the GLSL nor a replay of animated slots.
+#[derive(Default)]
+pub(crate) struct ShaderLayers(FxHashMap<u32, Arc<ShaderLayer>>);
+
+impl ShaderLayers {
+    /// Writes `["sh", id, word, bits, ...]` for changed constants. Returns
+    /// false for a full mount, including layers awaiting the shader gate.
+    pub(crate) fn update(&mut self, out: &mut Out, item: &MountItem) -> bool {
+        let (id, layer) = match item {
+            MountItem::Shader {
+                id,
+                layer: Some(layer),
+            } => (*id, layer),
+            MountItem::Shader { id, layer: None } | MountItem::Delete { id } => {
+                self.0.remove(id);
+                return false;
+            }
+            _ => return false,
+        };
+        if !crate::shader::available() {
+            return false;
+        }
+        let Some(previous) = self.0.insert(id, layer.clone()) else {
+            return false;
+        };
+        // Usually the core has released the previous snapshot. When
+        // several batches flush at once they can still share it. Even
+        // then the program and words stay shared; only nonempty lists
+        // of animated slots and nodes need a copy. Use layer equality
+        // to include every setting; a new revision needs a full mount too.
+        let mut previous = Arc::unwrap_or_clone(previous);
+        let words = std::mem::replace(&mut previous.uniforms, layer.uniforms.clone());
+        if previous.source_revision != layer.source_revision
+            || previous != **layer
+            || words.len() != layer.uniforms.len()
+            || words == layer.uniforms
+        {
+            return false;
+        }
+        out.item("sh").num(id);
+        for (i, (&old, &new)) in words.iter().zip(layer.uniforms.iter()).enumerate() {
+            if old != new {
+                let _ = write!(out.s, ",{i},{new}");
+            }
+        }
+        out.end();
+        true
+    }
+}
+
 /// Appends `item` (all but the animation items, which the caller keeps).
 pub(crate) fn encode(out: &mut Out, item: &MountItem) {
     match item {
@@ -1428,6 +1480,17 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 .num(frame.origin.y.0)
                 .num(frame.size.width.0)
                 .num(frame.size.height.0)
+                .end();
+        }
+        MountItem::FrameContent { id, resize, size } => {
+            out.item("fc")
+                .num(*id)
+                .num(match resize {
+                    nsh_core::SharedResize::Scale => 1,
+                    _ => 0,
+                })
+                .num(size.width.0)
+                .num(size.height.0)
                 .end();
         }
         MountItem::ViewStyle { id, style } => {
@@ -1738,10 +1801,15 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 .raw(&crate::canvas::encode(drawing))
                 .end();
         }
-        MountItem::ShaderTransition { id, duration } => {
+        MountItem::ShaderTransition {
+            id,
+            duration,
+            reverse,
+        } => {
             out.item("sht")
                 .num(*id)
                 .num(duration.as_secs_f64() * 1000.0)
+                .num(u8::from(*reverse))
                 .end();
         }
         MountItem::ShaderInput { id } => {
@@ -1924,7 +1992,9 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
 
 fn encode_command(out: &mut Out, id: u32, command: &Command) {
     match command {
-        Command::Focus => out.item("cmd").num(id).str("focus").end(),
+        // The page's `focus()` never scrolls a view into view
+        // (`preventScroll`): in place, as the pointer's focus asks.
+        Command::Focus | Command::FocusInPlace => out.item("cmd").num(id).str("focus").end(),
         Command::Blur => out.item("cmd").num(id).str("blur").end(),
         Command::ClearSelection => out.item("cmd").num(id).str("clearSelection").end(),
         Command::SelectAll => out.item("cmd").num(id).str("selectAll").end(),
@@ -2451,6 +2521,57 @@ mod tests {
     use nsh_core::desktop::{DesktopCommand, WindowAttributes, WindowRequest};
 
     use super::*;
+
+    #[test]
+    fn shader_uniform_updates_send_one_patch_until_the_layer_changes() {
+        use nsh_core::shader::{
+            Shader,
+            UniformValue::{Animated, Number},
+        };
+
+        crate::shader::nsh_feature_shader();
+        let shader = Shader::compile(
+            "struct Uniforms { x: f32, y: f32, z: f32 }\n\
+             fn shade(uv: vec2f) -> vec4f { return vec4f(uniforms.x, uniforms.y, uniforms.z, 1.0); }",
+        ).unwrap();
+        let fill = |revision, x, y, z| {
+            let mut layer = ShaderLayer::new(
+                shader.clone(),
+                &[
+                    ("x".into(), Number(x)),
+                    ("y".into(), y),
+                    ("z".into(), Number(z)),
+                ],
+                &mut Vec::new(),
+            );
+            layer.source_revision = revision;
+            MountItem::Shader {
+                id: 2,
+                layer: Some(Arc::new(layer)),
+            }
+        };
+        let mut layers = ShaderLayers::default();
+        let mut out = Out::new();
+        let first = fill(1, 0.0, Animated(7), 0.0);
+        assert!(!layers.update(&mut out, &first));
+        // The first batch may still hold the previous layer.
+        assert!(layers.update(&mut out, &fill(1, 1.0, Animated(7), -0.0)));
+        assert_eq!(out.finish(), r#"[["sh",2,0,1065353216,2,2147483648]]"#);
+        let mut out = Out::new();
+        // An identical snapshot is a forced remount, not an empty patch.
+        assert!(!layers.update(&mut out, &fill(1, 1.0, Animated(7), -0.0)));
+        assert!(!layers.update(&mut out, &fill(1, 2.0, Animated(8), 0.0)));
+        assert!(!layers.update(&mut out, &fill(1, 3.0, Number(1.0), 0.0)));
+        assert!(!layers.update(&mut out, &fill(2, 4.0, Number(1.0), 0.0)));
+        for (clear, x) in [
+            (MountItem::Shader { id: 2, layer: None }, 5.0),
+            (MountItem::Delete { id: 2 }, 6.0),
+        ] {
+            assert!(!layers.update(&mut out, &clear));
+            assert!(!layers.update(&mut out, &fill(2, x, Number(1.0), 0.0)));
+        }
+        assert!(out.is_empty());
+    }
 
     #[test]
     fn font_features_follow_the_font_and_variant() {

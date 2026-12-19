@@ -883,6 +883,24 @@ impl Parts {
 
 // --- Values -----------------------------------------------------------------
 
+/// Unquotes a single quoted family name (`'Fira Code'` -> `Fira Code`),
+/// keeping quotes on comma-separated fallback stacks (`'JetBrains Mono',
+/// monospace`), names with commas or escapes (`'ACME, Inc'`, `"A\"B"`),
+/// and quoted CSS generic keywords (`"serif"`).
+fn unquote_single_family(value: &str) -> &str {
+    let bytes = value.as_bytes();
+    if bytes.len() >= 2 && matches!(bytes[0], b'"' | b'\'') && bytes[bytes.len() - 1] == bytes[0] {
+        let quote = bytes[0] as char;
+        let inner = &value[1..value.len() - 1];
+        if !inner.contains([quote, ',', '\\'])
+            && !crate::style::is_css_generic_keyword(inner.trim())
+        {
+            return inner;
+        }
+    }
+    value
+}
+
 /// `[...]` contents with `_` as spaces (`\_` stays an underscore).
 fn arbitrary(v: &str) -> Option<Cow<'_, str>> {
     let inner = v.strip_prefix('[')?.strip_suffix(']')?;
@@ -984,7 +1002,7 @@ fn class_length_literal(theme: &Theme, value: &str) -> Option<f32> {
     if css::number(value).is_some_and(|n| n != 0.0) {
         return None;
     }
-    if let Some(n) = value.strip_suffix("rem") {
+    if let Some(n) = css::strip_unit(value, "rem") {
         return css::number(n).map(|n| n * theme.rem);
     }
     css::length(value)
@@ -1422,9 +1440,9 @@ fn millis(v: &str) -> Option<f32> {
     match arbitrary(v) {
         Some(a) => {
             let a = a.trim();
-            if let Some(n) = a.strip_suffix("ms") {
+            if let Some(n) = crate::css::strip_unit(a, "ms") {
                 arbitrary_num(n)
-            } else if let Some(n) = a.strip_suffix('s') {
+            } else if let Some(n) = crate::css::strip_unit(a, "s") {
                 arbitrary_num(n).map(|s| s * 1000.0)
             } else {
                 arbitrary_num(a)
@@ -2149,6 +2167,11 @@ fn keyword(u: &str) -> Option<Vec<Decl>> {
             K::PointerEvents,
             PropertyValue::PointerEvents(Some(PointerEvents::Auto)),
         ),
+        // NSH's React Native value, for the view alone (not inherited).
+        "pointer-events-box-none" => Decl::Set(
+            K::PointerEvents,
+            PropertyValue::PointerEvents(Some(PointerEvents::BoxNone)),
+        ),
         // `user-select` of a text that says `auto` is its parent's: the
         // classes of the views around it reach it (`Core::rebuild_text`).
         "select-none" => Decl::Set(K::UserSelect, PropertyValue::OptBool(Some(false))),
@@ -2533,11 +2556,11 @@ static PREFIXES: &[(&str, Handler)] = &[
         }
         let a = arbitrary(v)?;
         if let Some(family) = arbitrary_hinted(&a, "family-name") {
-            return one(sets(K::FontFamily, family.trim_matches(['"', '\''])));
+            return one(sets(K::FontFamily, unquote_single_family(family)));
         }
         match arbitrary_num(&a) {
             Some(w) => one(setn(K::FontWeight, w)),
-            None => one(sets(K::FontFamily, a.trim_matches(['"', '\'']))),
+            None => one(sets(K::FontFamily, unquote_single_family(&a))),
         }
     }),
     ("text-shadow", |t, v, _| {
@@ -3057,15 +3080,7 @@ static PREFIXES: &[(&str, Handler)] = &[
                 };
                 return part(Part::Spring(crate::style::spring_of(physics)?));
             }
-            None => {
-                let a = arbitrary(v)?;
-                let args = a.strip_prefix("cubic-bezier(")?.strip_suffix(')')?;
-                let n: Vec<f32> = args.split(',').map(css::number).collect::<Option<_>>()?;
-                let [a, b, c, d] = n.as_slice() else {
-                    return None;
-                };
-                [*a, *b, *c, *d]
-            }
+            None => crate::style::cubic_bezier_function(&arbitrary(v)?)?,
         };
         part(Part::Ease(e))
     }),
@@ -3530,6 +3545,21 @@ fn preset(keyframes: Keyframes) -> KeyframeAnimation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arbitrary_rem_lengths_use_the_theme_rem_in_any_case() {
+        let mut theme = Theme::default();
+        theme.rem = 10.0;
+        assert_eq!(class_length_literal(&theme, "1.5rem"), Some(15.0));
+        assert_eq!(class_length_literal(&theme, "1.5REM"), Some(15.0));
+    }
+
+    #[test]
+    fn arbitrary_durations_read_their_unit_in_any_case() {
+        assert_eq!(millis("[300ms]"), Some(300.0));
+        assert_eq!(millis("[300MS]"), Some(300.0));
+        assert_eq!(millis("[0.3S]"), Some(300.0));
+    }
 
     /// The linear prefix scan the bucketed dispatch replaces.
     fn reference(theme: &Theme, utility: &str) -> Option<Vec<Decl>> {

@@ -82,6 +82,48 @@ fn strings_moving_to_another_row_are_not_prepared_again() {
 }
 
 #[test]
+fn inverted_columns_place_both_cells_after_measuring_the_whole_row() {
+    let mut c = core();
+    estimated_list(&mut c);
+    for prop in [Prop::Count(4), Prop::Columns(2), Prop::Inverted(true)] {
+        c.apply(Op::SetProp { id: 2, prop }).unwrap();
+    }
+    c.commit();
+    let mut cells = Vec::new();
+    let heights = [40.0, 70.0, 80.0, 30.0];
+    assert_eq!(
+        render_sized_binds(
+            &mut c,
+            &mut 100,
+            &mut cells,
+            &|i| heights[i as usize],
+            usize::MAX
+        ),
+        4
+    );
+    c.commit();
+    let frame = |c: &Core<FakeEngine>, i| c.measure(cell_showing(c, 2, i)).unwrap().frame;
+    assert_eq!(frame(&c, 0), rect(0.0, 330.0, 160.0, 40.0));
+    assert_eq!(frame(&c, 1), rect(160.0, 330.0, 160.0, 70.0));
+    assert_eq!(frame(&c, 2), rect(0.0, 250.0, 160.0, 80.0));
+
+    // The last cell becomes the tallest. Its peer must move this turn.
+    let last = cell_showing(&c, 2, 3);
+    c.apply(style_op(last, &[("height", StyleValue::Number(125.0))]))
+        .unwrap();
+    let batch = c.commit().unwrap();
+    assert_eq!(
+        frame_of(&batch, cell_showing(&c, 2, 2)),
+        Some(rect(0.0, 205.0, 160.0, 80.0))
+    );
+    assert_eq!(
+        frame_of(&batch, last),
+        Some(rect(160.0, 205.0, 160.0, 125.0))
+    );
+    assert!(c.commit().is_none());
+}
+
+#[test]
 fn list_renders_window_and_recycles_cells() {
     let mut c = core();
     apply(
@@ -1373,6 +1415,38 @@ fn spare_list_cells_waiting_for_a_paced_bind_show_when_it_lands() {
         rows,
         (8..25).map(|row| 50.0 * row as f32).collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn changing_follow_end_keeps_the_readers_place() {
+    let follow = |threshold| Op::SetProp {
+        id: 2,
+        prop: Prop::FollowEnd(threshold, false),
+    };
+    for prop in [
+        Prop::ListAlignment(crate::ListAlignment::Bottom),
+        Prop::Inverted(true),
+    ] {
+        let mut c = core();
+        estimated_list(&mut c);
+        c.apply(Op::SetProp { id: 2, prop }).unwrap();
+        c.apply(follow(Some(px(40.0)))).unwrap();
+        c.apply(follow(Some(px(0.0)))).unwrap();
+        let (mut next_id, mut cells) = (100, Vec::new());
+        let mut platform = ScrollingPlatform::default();
+        platform.settle(&mut c, &mut next_id, &mut cells, &|_| 50.0);
+        assert_eq!(platform.y, 4600.0);
+
+        platform.y -= 400.0;
+        let applied = platform.applied;
+        c.set_scroll_offset(2, point(px(0.0), px(platform.y)), applied);
+        for threshold in [None, Some(px(0.0)), Some(px(40.0))] {
+            c.apply(follow(threshold)).unwrap();
+            platform.settle(&mut c, &mut next_id, &mut cells, &|_| 50.0);
+            assert_eq!(platform.y, 4200.0, "threshold {threshold:?}");
+            assert_eq!(platform.applied, applied);
+        }
+    }
 }
 
 #[test]
@@ -2675,6 +2749,58 @@ fn placeholders_ask_for_their_rows_as_they_come_near() {
     c.set_scroll_offset(2, point(Points::ZERO, Points(590.0)), 0);
     c.commit();
     assert_eq!(asked_rows(&mut c), Vec::<NodeId>::new());
+}
+
+#[test]
+fn placeholders_among_absolutely_placed_rows_ask_for_their_rows_at_once() {
+    let mut c = core();
+    // A 100-high scroll view (2) over a 5000-high column (3) holding ten
+    // rows placed absolutely where the view is scrolled to (3000 on), then
+    // the placeholders of the rows after them.
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::Scroll,
+        },
+        style_op(2, &[("height", StyleValue::Number(100.0))]),
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        },
+    ];
+    ops.extend(child_view(3, 2, 5000.0, &[]));
+    for i in 0..10u32 {
+        let top = StyleValue::Number(3000.0 + 50.0 * i as f32);
+        ops.extend(child_view(
+            10 + 2 * i,
+            3,
+            50.0,
+            &[("position", StyleValue::Str("absolute")), ("top", top)],
+        ));
+    }
+    for i in 0..20u32 {
+        let id = 100 + 2 * i;
+        ops.extend([
+            Op::Create { id, tag: Tag::View },
+            Op::Placeholder { id },
+            Op::Insert {
+                parent: 3,
+                child: id,
+                before: None,
+            },
+        ]);
+    }
+    apply(&mut c, ops);
+    c.set_scroll_offset(2, point(Points::ZERO, Points(3000.0)), 0);
+    let batch = c.commit().unwrap();
+    // Stacked at the column's top, the placeholders would be far from the
+    // viewport: every one asks for its row, and none gets a view.
+    assert!(created_in(&batch).iter().all(|&id| id < 100));
+    assert_eq!(
+        asked_rows(&mut c),
+        (100..140).step_by(2).collect::<Vec<NodeId>>()
+    );
 }
 
 #[test]
