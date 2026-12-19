@@ -5109,9 +5109,9 @@ mod tests {
         let error = min(serde_json::json!({ "android": { "minSdk": 21 } })).unwrap_err();
         assert!(error.contains("below the minimum, 26"), "{error}");
         // No higher than the level the app targets, the default one too.
-        let error = min(serde_json::json!({ "android": { "minSdk": 36 } })).unwrap_err();
+        let error = min(serde_json::json!({ "android": { "minSdk": 37 } })).unwrap_err();
         assert!(
-            error.contains("above the level the app targets, 35: set android.targetSdk to 36"),
+            error.contains("above the level the app targets, 36: set android.targetSdk to 37"),
             "{error}"
         );
         assert_eq!(
