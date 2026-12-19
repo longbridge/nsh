@@ -3189,6 +3189,11 @@ impl RevealOptions {
 pub enum Command {
     /// Focus an input (show the keyboard).
     Focus,
+    /// [`Command::Focus`], leaving the scroll views around the view where
+    /// they are: the pointer gave it the focus, so it is where the pointer
+    /// is (`ElementRef::focus_in_place`). Where a focus never scrolls, the
+    /// same as [`Command::Focus`].
+    FocusInPlace,
     /// Unfocus an input; on the root view, unfocus whatever is focused.
     Blur,
     /// Clear the selection of a selectable view (`ViewProps::selectable_view`)

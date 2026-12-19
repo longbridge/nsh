@@ -441,7 +441,7 @@ impl Mounter {
                 }
                 MountItem::Command {
                     id,
-                    command: Command::Focus,
+                    command: Command::Focus | Command::FocusInPlace,
                 } => self.focus_requests.push((id, true)),
                 MountItem::Command {
                     id,

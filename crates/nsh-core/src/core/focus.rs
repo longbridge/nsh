@@ -336,19 +336,17 @@ impl<M: TextEngine> Core<M> {
             let inside = |this: &Self, id: NodeId| {
                 this.key(id).is_ok_and(|key| this.is_ancestor(modal, key))
             };
-            let asked = self
-                .commands
-                .iter()
-                .any(|(to, c)| matches!(c, Command::Focus) && inside(self, *to))
-                || self.mount.iter().any(|m| {
-                    matches!(
-                        m,
-                        MountItem::Command {
-                            id: to,
-                            command: Command::Focus,
-                        } if inside(self, *to)
-                    )
-                });
+            let asked = self.commands.iter().any(|(to, c)| {
+                matches!(c, Command::Focus | Command::FocusInPlace) && inside(self, *to)
+            }) || self.mount.iter().any(|m| {
+                matches!(
+                    m,
+                    MountItem::Command {
+                        id: to,
+                        command: Command::Focus | Command::FocusInPlace,
+                    } if inside(self, *to)
+                )
+            });
             if asked {
                 continue;
             }

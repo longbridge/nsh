@@ -621,7 +621,9 @@ pub(crate) fn encode(
                 e.int(COMMAND);
                 e.int(id as i32);
                 match command {
-                    Command::Focus => e.int(0),
+                    // A stop the pointer focuses still scrolls into view
+                    // (`ScrollView`'s `requestChildFocus`).
+                    Command::Focus | Command::FocusInPlace => e.int(0),
                     Command::Blur => e.int(1),
                     Command::ClearSelection => e.int(62),
                     Command::SelectAll => e.int(69),

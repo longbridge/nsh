@@ -453,19 +453,17 @@ impl<M: TextEngine> Core<M> {
                 self.key(to)
                     .is_ok_and(|key| from.is_none_or(|from| !self.is_ancestor(from, key)))
             };
-            let moved = self
-                .commands
-                .iter()
-                .any(|(to, c)| matches!(c, Command::Focus) && moved_out(*to))
-                || self.mount.iter().any(|m| {
-                    matches!(
-                        m,
-                        MountItem::Command {
-                            id: to,
-                            command: Command::Focus,
-                        } if moved_out(*to)
-                    )
-                });
+            let moved = self.commands.iter().any(|(to, c)| {
+                matches!(c, Command::Focus | Command::FocusInPlace) && moved_out(*to)
+            }) || self.mount.iter().any(|m| {
+                matches!(
+                    m,
+                    MountItem::Command {
+                        id: to,
+                        command: Command::Focus | Command::FocusInPlace,
+                    } if moved_out(*to)
+                )
+            });
             // A Tab that closed the popup (or left a view unhandled) moves on
             // from `id`, however it opened: the key says where the focus goes.
             if let Some(forward) = past {
