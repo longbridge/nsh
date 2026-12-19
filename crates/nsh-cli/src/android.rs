@@ -66,8 +66,9 @@ pub(crate) use libraries::{Library, file_sha256};
 /// Minimum Android version (API 26, Android 8.0), as the runtime is built.
 pub(crate) const MIN_SDK: u32 = 26;
 /// The Android version apps target unless `nsh.json` `android.targetSdk`
-/// names another (API 35, Android 15: what Google Play requires).
-pub(crate) const DEFAULT_TARGET_SDK: u32 = 35;
+/// names another (API 36, Android 16: what Google Play requires of new apps
+/// and updates since 2026-08-31).
+pub(crate) const DEFAULT_TARGET_SDK: u32 = 36;
 /// The ABIs the runtime is built for: `nsh package --abi`'s values.
 pub(crate) const ABIS: [&str; 3] = ["arm64-v8a", "armeabi-v7a", "x86_64"];
 /// The ABIs `nsh package` puts into an APK unless `--abi` names others:
@@ -3462,7 +3463,7 @@ mod tests {
             "",
             &[(
                 "META-INF/com/android/build/gradle/aar-metadata.properties",
-                b"minCompileSdk=36\n",
+                b"minCompileSdk=37\n",
             )],
         );
         let error = super::libraries::prepare(&apk, &dir)
@@ -3470,7 +3471,7 @@ mod tests {
             .to_string();
         assert!(
             error.contains(
-                "(its minCompileSdk), the app against 35: set nsh.json `android.targetSdk` to 36"
+                "(its minCompileSdk), the app against 36: set nsh.json `android.targetSdk` to 37"
             ),
             "{error}"
         );

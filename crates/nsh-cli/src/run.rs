@@ -268,11 +268,16 @@ pub(crate) fn run(
     if fps
         && !matches!(
             target,
-            Target::Macos | Target::Linux | Target::Ios | Target::Windows | Target::Tui
+            Target::Macos
+                | Target::Linux
+                | Target::Ios
+                | Target::Windows
+                | Target::Tui
+                | Target::Android
         )
     {
         bail!(
-            "--fps needs --target macos, linux, windows, ios or tui (the other hosts have no performance monitor yet)"
+            "--fps needs --target macos, linux, windows, ios, android or tui (the other hosts have no performance monitor yet)"
         );
     }
     window.check(target, crate::rust_app::is_root(entry))?;
@@ -339,7 +344,9 @@ pub(crate) fn run(
         } else {
             AndroidDevice::connected(&sdk, device)?
         };
-        return run_android(entry, listen, release, limits, &work, trace, &sdk, &device);
+        return run_android(
+            entry, listen, release, limits, &work, trace, fps, &sdk, &device,
+        );
     }
     if target == Target::Web {
         return run_web(entry, listen, release, limits);
@@ -1119,6 +1126,7 @@ fn run_android(
     limits: Option<HostLimits>,
     work: &Path,
     trace: bool,
+    fps: bool,
     sdk: &crate::android::Sdk,
     device: &AndroidDevice,
 ) -> anyhow::Result<()> {
@@ -1169,6 +1177,9 @@ fn run_android(
     }
     let env = android_app_env(&config);
     start.extend(env.iter().map(String::as_str));
+    if fps {
+        start.extend(ANDROID_FPS_EXTRA);
+    }
     let step = ui::Step::start("launching the development host");
     android::wake_for_run(sdk, serial)?;
     android::adb(sdk, serial, &start)?;
@@ -2052,6 +2063,12 @@ fn simctl_child_env(
     }
     env
 }
+
+/// `--fps` on Android: `NSH_FPS` as an `nsh.env.*` extra
+/// ([`android_app_env`]), which the development host sets in its
+/// environment before the app starts; its view then turns the performance
+/// monitor on (`Native.perfMonitorAtLaunch`).
+pub(crate) const ANDROID_FPS_EXTRA: [&str; 3] = ["--es", "nsh.env.NSH_FPS", "1"];
 
 /// The variables of this environment that the app's `nsh.json` declares in
 /// `capabilities.process.env`, as `adb shell am start` arguments for the

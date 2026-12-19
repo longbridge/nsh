@@ -245,8 +245,8 @@ enum Command {
         trace: bool,
         /// Log the performance monitor's readings of the apps the tests
         /// open, once a second: frame rate, frame and commit costs, CPU,
-        /// memory (`--target linux`, `macos`, `windows` or `ios`; shown with
-        /// `-v`).
+        /// memory (`--target linux`, `macos`, `windows`, `ios` or `android`;
+        /// shown with `-v`).
         #[arg(long)]
         fps: bool,
         /// Output format for test results: `default` (terminal on stderr) or
@@ -446,8 +446,8 @@ enum Command {
         trace: bool,
         /// Show the performance monitor over the app: frame rate, frame and
         /// commit costs, CPU, GPU, memory (`--target macos` and `linux`; on
-        /// `macos`, `linux`, `windows` and `ios` the host also logs its
-        /// readings once a second, shown with `-v`). On `tui`, show FPS/idle,
+        /// `macos`, `linux`, `windows`, `ios` and `android` the host also logs
+        /// its readings once a second, shown with `-v`). On `tui`, show FPS/idle,
         /// frame p95, apply/draw/flush times, bytes and changed Cells; C-h p
         /// toggles the line.
         #[arg(long)]

@@ -1238,7 +1238,10 @@ impl Painter<'_> {
                     self.buffer[(x + drawn - 1, y)].set_symbol("…");
                 }
             }
-            if control && let Some(label) = &icon {
+            if control
+                && let Some(label) = &icon
+                && !inner_visible.is_empty()
+            {
                 let (x, y) = (inner_visible.x, inner_visible.y);
                 let room = (inner.right - inner.left).max(0);
                 // An icon-only popup trigger shows its name and which way
@@ -3959,6 +3962,9 @@ fn underline(buffer: &mut Buffer, rect: Rect) {
 /// underlined on a terminal without colors. Only the label's span (its first
 /// glyph to its last) when `label`, else every Cell of `rect`.
 fn focus_reverse(buffer: &mut Buffer, rect: Rect, mono: bool, label: bool) {
+    if rect.is_empty() {
+        return;
+    }
     let modifier = if mono {
         Modifier::REVERSED | Modifier::UNDERLINED
     } else {

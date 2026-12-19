@@ -14,7 +14,7 @@ can embed modules in an `NshView` and load signed packages it downloads, under l
 
 ## Requirements
 
-- **The Android SDK** (with `platforms;android-35`, build tools and `platform-tools`) and **a JDK**, on macOS, Windows
+- **The Android SDK** (with `platforms;android-36`, build tools and `platform-tools`) and **a JDK**, on macOS, Windows
   or Linux. See [Installation](./installation.md#android).
 - An emulator, or a device connected over `adb`.
 

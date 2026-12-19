@@ -879,7 +879,8 @@ final class Mounter {
                 case SHADER_TRANSITION: {
                     View v = views.get(b.getInt());
                     float ms = b.getFloat();
-                    if (v instanceof Box) ((Box) v).startTransition(ms);
+                    boolean reverse = b.getInt() != 0;
+                    if (v instanceof Box) ((Box) v).startTransition(ms, reverse);
                     break;
                 }
                 case SHADER_INPUT: {
@@ -3560,6 +3561,10 @@ final class Mounter {
                 // `Command::FocusInPlace`: the pointer's focus.
                 focusInPlace(id, v);
                 break;
+            case 73:
+                // `Command::PerfMonitor`: the app turns the performance monitor on or off (`setFpsEnabled`).
+                host.setMeasuring(b.getInt() != 0);
+                break;
             case 1:
                 blurPending(id, v);
                 if (v instanceof InputBox) {
@@ -5020,7 +5025,9 @@ final class Mounter {
     void scroll(int id, float x, float y, int applied) {
         long handle = handle();
         if (handle == 0) return;
+        long start = host.measuring ? System.nanoTime() : 0;
         outputs(Native.scroll(handle, id, x, y, applied));
+        if (start != 0) Native.perfWork(handle, NshView.PERF_SCROLL, System.nanoTime() - start, true);
     }
 
     void inputScroll(int id, float y, float contentWidth, float contentHeight, float width, float height) {

@@ -873,7 +873,7 @@ pub(super) struct ListState {
     /// it opens at is not an approach (`onLoadMoreAtStart`).
     moved_by_scroll: bool,
     /// `content_len - viewport` when the offset was last anchored
-    /// (inverted lists and `follow_end`; NaN before the first layout).
+    /// (inverted, bottom-aligned or following the end), or NaN until then.
     anchored_end: f32,
     /// Who holds the scroll while the list follows its end: a held drag
     /// or a settling glide keeps its place against the growing end.
@@ -2355,7 +2355,9 @@ impl ListState {
         }
         if threshold != self.follow_end {
             self.follow_end = threshold;
-            self.anchored_end = f32::NAN;
+            if !self.bottom() && !self.inverted {
+                self.anchored_end = f32::NAN;
+            }
             self.dirty = true;
         }
         self.unwatch_scroll_ownership();

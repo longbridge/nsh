@@ -26,6 +26,7 @@ mod context;
 #[cfg(feature = "dev")]
 mod dev;
 mod encode;
+mod fps;
 mod gpu;
 mod host;
 mod image_cache;
@@ -48,6 +49,7 @@ mod svg;
 mod text;
 #[cfg(feature = "shader")]
 mod vulkan_guard;
+mod words;
 
 use std::ffi::c_void;
 
@@ -198,8 +200,10 @@ use jni::{JavaVM, sys::jint};
 #[unsafe(no_mangle)]
 pub extern "system" fn JNI_OnLoad(vm: JavaVM, _: *mut c_void) -> jint {
     logger::init();
-    if let Err(err) = java::init(vm) {
-        log::error!("nsh: JNI setup failed: {err}");
+    match java::init(vm) {
+        // Chinese and Japanese words for long presses and double taps.
+        Ok(()) => nsh_core::words::install(words::word_at),
+        Err(err) => log::error!("nsh: JNI setup failed: {err}"),
     }
     jni::sys::JNI_VERSION_1_6
 }

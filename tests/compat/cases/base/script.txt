@@ -5347,6 +5347,8 @@ expect Parse: 2 heading
 expect References: [Guide](/guide)
 expect Destinations: docs\#intro My Docs\#1.png
 expect Destination tabs: true true
+expect Destination controls: true true
+expect Title blank lines: true true
 expect Literal entities: /&copy; /&#35;.png &amp;
 expect Code span: [ a ]
 expect Heading hashes: Issue ###

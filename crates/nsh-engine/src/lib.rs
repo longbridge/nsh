@@ -4790,6 +4790,14 @@ struct Inflight {
     reading: bool,
 }
 
+impl Drop for Net {
+    fn drop(&mut self) {
+        for (_, inflight) in self.inflight.drain() {
+            inflight.task.cancel();
+        }
+    }
+}
+
 impl Net {
     /// Whether no request waits for the network.
     fn idle(&self) -> bool {
@@ -4859,6 +4867,12 @@ impl Net {
         }
     }
 
+    fn track(&mut self, who: Requester, inflight: Inflight) {
+        if let Some(previous) = self.inflight.insert(who, inflight) {
+            previous.task.cancel();
+        }
+    }
+
     /// Makes `who`'s request, if the app may (else why not). Bundled files
     /// are the app's own: their requests need no capability.
     fn request(&mut self, who: Requester, mut request: HttpRequest) -> Result<(), access::Refused> {
@@ -4902,7 +4916,7 @@ impl Net {
             notify.wake();
         });
         let task = network.fetch(request, events);
-        self.inflight.insert(
+        self.track(
             id,
             Inflight {
                 task,
@@ -4923,7 +4937,7 @@ impl Net {
         let file = asset_file(&request.url).to_owned();
         self.hops += 1;
         let hop = self.hops;
-        self.inflight.insert(
+        self.track(
             who,
             Inflight {
                 task: Box::new(AssetTask),
