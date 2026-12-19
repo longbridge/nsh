@@ -389,6 +389,49 @@ fn multiline_wrapping_keeps_the_caret_visible_and_shift_up_selects_a_visual_line
     draw_until(&mut view, &mut terminal, &rx, "\"aX\"");
 }
 
+#[test]
+fn vertical_moves_and_clicks_stay_on_the_target_row_of_a_wrapped_prompt() {
+    let (mut view, mut terminal, rx) = field("multiline");
+    // The first and last rows fill all 19 columns. The middle row has
+    // one cell left when the two-cell 中 wraps.
+    let prompt = "Please check if the composer handles 中文 input in chat.";
+    let original = format!("\"{prompt}\"");
+    view.handle(Input::Paste(prompt.into()));
+    draw_until_text(&mut view, &mut terminal, &rx, &original);
+    terminal.backend_mut().assert_cursor_position((19, 2));
+
+    // Replay from End because typing resets the desired column.
+    let arrows = ["Up", "Up", "Down", "Down"];
+    for (steps, position, edited) in [
+        (1, (17, 1), "handlesX 中文"),
+        (2, (18, 0), "thXe composer"),
+        (3, (17, 1), "handlesX 中文"),
+        (4, (19, 2), "chat.X"),
+    ] {
+        view.handle(key("End"));
+        for arrow in &arrows[..steps] {
+            view.handle(key(arrow));
+        }
+        terminal
+            .draw(|frame| view.render(frame, frame.area()))
+            .unwrap();
+        terminal.backend_mut().assert_cursor_position(position);
+        view.handle(key("X"));
+        draw_until_text(&mut view, &mut terminal, &rx, edited);
+        view.handle(modified("z", true, false, false));
+        draw_until_text(&mut view, &mut terminal, &rx, &original);
+    }
+
+    view.handle(modified("Up", false, false, true));
+    draw_until(&mut view, &mut terminal, &rx, "sel:36-54");
+    view.handle(modified("Down", false, false, true));
+    draw_until(&mut view, &mut terminal, &rx, "sel:54-54");
+
+    press_cell(&mut view, 18, 1);
+    view.handle(key("!"));
+    draw_until_text(&mut view, &mut terminal, &rx, "handles! 中文");
+}
+
 fn draw_until_text(
     view: &mut nsh_platform_tui::AppView,
     terminal: &mut Terminal<TestBackend>,
