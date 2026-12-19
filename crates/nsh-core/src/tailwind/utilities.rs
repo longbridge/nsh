@@ -1002,7 +1002,7 @@ fn class_length_literal(theme: &Theme, value: &str) -> Option<f32> {
     if css::number(value).is_some_and(|n| n != 0.0) {
         return None;
     }
-    if let Some(n) = value.strip_suffix("rem") {
+    if let Some(n) = css::strip_unit(value, "rem") {
         return css::number(n).map(|n| n * theme.rem);
     }
     css::length(value)
@@ -3545,6 +3545,14 @@ fn preset(keyframes: Keyframes) -> KeyframeAnimation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arbitrary_rem_lengths_use_the_theme_rem_in_any_case() {
+        let mut theme = Theme::default();
+        theme.rem = 10.0;
+        assert_eq!(class_length_literal(&theme, "1.5rem"), Some(15.0));
+        assert_eq!(class_length_literal(&theme, "1.5REM"), Some(15.0));
+    }
 
     #[test]
     fn arbitrary_durations_read_their_unit_in_any_case() {
