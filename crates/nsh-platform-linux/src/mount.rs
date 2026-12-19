@@ -423,9 +423,13 @@ impl Mounter {
                     crate::shader::input_changed(view);
                 }
             }
-            MountItem::ShaderTransition { id, duration } => {
+            MountItem::ShaderTransition {
+                id,
+                duration,
+                reverse,
+            } => {
                 if let Some(view) = self.get(*id) {
-                    crate::shader::start_transition(view, *duration);
+                    crate::shader::start_transition(view, *duration, *reverse);
                 }
             }
             MountItem::NavShader { id, shader } => {
