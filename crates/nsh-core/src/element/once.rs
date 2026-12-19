@@ -17,8 +17,8 @@ use super::{
 };
 use crate::NodeId;
 
-#[derive(Clone, Copy)]
-pub(super) struct LocalTokens(pub super::Signal<Option<Arc<super::Tokens>>>);
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LocalTokens(pub super::Signal<Option<Arc<super::Tokens>>>);
 
 /// What a component that runs once has of its own: it emits its events
 /// (TS: calling an `on…` prop). `Copy`: closures capture it as it is.

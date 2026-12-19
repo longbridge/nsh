@@ -4349,6 +4349,9 @@ impl<M: TextEngine> Core<M> {
     /// list), holds it (a region), or is the host of a component as the
     /// root ([`Self::expand_rooted`]).
     fn expand_root(&mut self, host: NodeId, inst: &mut Instance, mut el: ElNode) {
+        if let Some(owner) = self.bind_provider(&mut el) {
+            return owner.run(|| self.expand_root(host, inst, el));
+        }
         if matches!(el.kind, ElKind::Component(_))
             && matches!(inst.inner, Inner::Component(_))
             && inst
@@ -4805,6 +4808,16 @@ impl<M: TextEngine> Core<M> {
                 }
                 if let Some(r) = new {
                     r.attach(node);
+                }
+            }
+            if nr.theme != or.theme
+                && let Ok(key) = self.key(id)
+            {
+                if let Some((tokens, local)) = &nr.theme {
+                    self.set_scoped_theme(key, super::theme::Layer::Rust(tokens.clone(), *local));
+                } else {
+                    self.themes.remove(&key);
+                    self.inherit_theme(key);
                 }
             }
             if nr.render != or.render {
@@ -6651,6 +6664,9 @@ impl<M: TextEngine> Core<M> {
         host: NodeId,
         inst: &mut Instance,
     ) -> Expanded {
+        if let Some(owner) = self.bind_provider(&mut el) {
+            return owner.run(|| self.reconcile_node(prev, el, part, host, inst));
+        }
         // A text whose content is bound, with spans: the content is its
         // first span.
         if !el.children.is_empty()

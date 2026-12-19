@@ -1890,7 +1890,7 @@ impl<M: TextEngine> Core<M> {
                 if key == self.root {
                     self.set_ui_theme(&json);
                 } else {
-                    self.set_scoped_theme(key, json);
+                    self.set_scoped_theme(key, super::theme::Layer::Json(json));
                 }
                 return Ok(());
             }

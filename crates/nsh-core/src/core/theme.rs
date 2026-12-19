@@ -3,10 +3,19 @@
 use std::sync::Arc;
 
 use super::{Core, Key, NO_KEY, NodeId, Tailwind, TextEngine};
-use crate::{element::Tokens, tailwind::Theme};
+use crate::{
+    element::{self, ElKind, ElNode, LocalTokens, Owner, Reactive, Tokens},
+    tailwind::Theme,
+};
+
+#[derive(PartialEq)]
+pub(super) enum Layer {
+    Json(Box<str>),
+    Rust(Arc<Tokens>, LocalTokens),
+}
 
 pub(super) struct Provider {
-    json: Box<str>,
+    layer: Layer,
     tokens: Arc<Tokens>,
     pub(super) classes: Tailwind,
 }
@@ -48,12 +57,41 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    pub(super) fn set_scoped_theme(&mut self, key: Key, json: Box<str>) {
+    // Bind the layer in the enclosing context. Only the view and its children
+    // should see the result, even when they belong to the same Rust component.
+    pub(super) fn bind_provider(&self, el: &mut ElNode) -> Option<Owner> {
+        let ElKind::ThemeProvider(theme) = &el.kind else {
+            return None;
+        };
+        let theme = theme.clone();
+        el.kind = ElKind::Plain;
+        let parent = Owner::current();
+        let (owner, ()) = element::create_root(|| {
+            let layer = match theme {
+                Reactive::Static(tokens) => Reactive::Static(tokens),
+                Reactive::Bound(read) => {
+                    let overrides = element::computed(move || read());
+                    Reactive::Bound(std::rc::Rc::new(move || overrides.get()))
+                }
+            };
+            let inherited = element::tokens();
+            let initial = self.theme_tokens().under_host(layer.get().over(&inherited));
+            let local = LocalTokens(element::signal(Some(Arc::new(initial))));
+            element::provide_context(local);
+            el.bind_attr(layer, move |attrs, tokens| {
+                attrs.rare_mut().theme = Some((tokens, local));
+            });
+        });
+        owner.dispose_with(parent);
+        Some(owner)
+    }
+
+    pub(super) fn set_scoped_theme(&mut self, key: Key, layer: Layer) {
         if let Some(provider) = self.themes.get_mut(&key) {
-            if provider.json == json {
+            if provider.layer == layer {
                 return;
             }
-            provider.json = json;
+            provider.layer = layer;
         } else {
             let mut classes = Tailwind::new();
             classes.set_theme(self.tailwind.theme().clone());
@@ -61,7 +99,7 @@ impl<M: TextEngine> Core<M> {
             self.themes.insert(
                 key,
                 Provider {
-                    json,
+                    layer,
                     tokens,
                     classes,
                 },
@@ -98,10 +136,23 @@ impl<M: TextEngine> Core<M> {
             let parent = self.themes.get(&scope).map(|p| p.tokens.clone());
             if let Some(provider) = self.themes.get_mut(&key) {
                 let parent = parent.as_ref().unwrap_or(&self.components.tokens);
-                match reader.scoped(parent, &provider.json) {
+                let resolved = match &provider.layer {
+                    Layer::Json(json) => reader.scoped(parent, json),
+                    Layer::Rust(overrides, _) => Ok(reader.under_host(overrides.over(parent))),
+                };
+                match resolved {
                     Ok(tokens) => {
                         provider.classes.set_tokens(&tokens);
                         provider.tokens = Arc::new(tokens);
+                        // Rust builds children before insertion. Keep their
+                        // enclosing context until the whole path is attached.
+                        if let Layer::Rust(_, local) = provider.layer {
+                            let tokens = provider.tokens.clone();
+                            let _entered = self.components.runtime.enter();
+                            if local.0.is_live() && self.in_tree(key) {
+                                local.0.set(Some(tokens));
+                            }
+                        }
                     }
                     Err(error) => {
                         // A detached provider can still be waiting for a

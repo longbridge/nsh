@@ -220,6 +220,7 @@ pub(crate) struct RareAttrs {
     pub(crate) description: Option<SharedString>,
     pub(crate) value: Option<AccessibilityValue>,
     pub(crate) src: Option<super::ImageSrc>,
+    pub(crate) theme: Option<(Arc<super::Tokens>, super::LocalTokens)>,
     pub(crate) inset_padding: Option<EdgeInsets>,
     pub(crate) inset_margin: Option<EdgeInsets>,
     /// A canvas's drawing.
@@ -275,6 +276,7 @@ impl RareAttrs {
             && self.description.is_none()
             && self.value.is_none()
             && self.src.is_none()
+            && self.theme.is_none()
             && self.inset_padding.is_none()
             && self.inset_margin.is_none()
             && self.drawing.is_none()
@@ -727,6 +729,7 @@ pub(crate) struct ListEl {
 #[derive(Clone)]
 pub(crate) enum ElKind {
     Plain,
+    ThemeProvider(Reactive<Arc<super::Tokens>>),
     /// Where slot `name` goes (a view placing it).
     Slot(&'static str),
     /// What a view fills a nested component's slot `name` with: its
@@ -3491,6 +3494,17 @@ impl IntoElement for Child {
 /// A view.
 pub fn view() -> View {
     View(ElNode::new(Tag::View))
+}
+
+crate::static_reactive!(super::Tokens: super::Tokens);
+
+/// A view that overrides design tokens for its subtree. Pass a signal or
+/// closure to update the overrides, or empty tokens to inherit everything.
+/// Read [`super::tokens()`] inside bindings to follow changes.
+pub fn theme_provider(theme: impl IntoReactive<super::Tokens>) -> View {
+    let mut node = ElNode::new(Tag::View);
+    node.kind = ElKind::ThemeProvider(theme.into_reactive().map(Arc::new));
+    View(node)
 }
 
 /// A text block showing `content`, then its children (spans:

@@ -859,6 +859,22 @@ app theme and native platform defaults.
 </ThemeProvider>
 ```
 
+In Rust, `theme_provider` from `nsh_core::prelude` returns a view. Pass
+`Tokens` directly, or bind a signal, memo or closure returning `Tokens`.
+Empty tokens inherit everything, like `theme={null}`. Read tokens inside
+bindings so they follow changes. The same scope applies to nested components.
+
+```rust
+use nsh_core::prelude::*;
+
+fn preview() -> impl IntoElement {
+    let mut palette = Tokens::default();
+    palette.set_color("primary", rgb(0x00695c).into());
+    theme_provider(palette)
+        .child(view().bg(|| nsh_base::theme().primary).size_10())
+}
+```
+
 Declare custom names in the app's `nsh.json` theme so the class checker
 and the generated `Tokens` interface know them. Providers can override
 those defaults at runtime.

@@ -265,6 +265,7 @@ pub use crate::element::{
     size,
     svg,
     text,
+    theme_provider,
     transparent_black,
     transparent_white,
     video,

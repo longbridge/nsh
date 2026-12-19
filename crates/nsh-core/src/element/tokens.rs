@@ -219,7 +219,7 @@ impl ThemeTokens {
     }
 
     /// `app` under the embedding app's tokens.
-    fn under_host(&self, app: Tokens) -> Tokens {
+    pub(crate) fn under_host(&self, app: Tokens) -> Tokens {
         match &self.host {
             Some(host) => host.over(&app),
             None => app,

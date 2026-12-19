@@ -2263,6 +2263,73 @@ fn Swatch(_props: SwatchProps) -> impl IntoElement {
         .active(|s| s.bg(rgb(0xff0000)))
 }
 
+#[component]
+fn RustThemePreview() -> impl IntoElement {
+    let active = signal(true);
+    let mut outer = Tokens::default();
+    outer.set_number("gap", 12.0);
+    outer.set_color("primary", Color::parse("#112233").unwrap().into());
+    theme_provider(outer)
+        .on_press(move |_: &()| active.update(|value| *value = !*value))
+        .child(
+            theme_provider(move || {
+                let mut inner = Tokens::default();
+                if active.get() {
+                    inner.set_color("primary", Color::parse("#00695c").unwrap().into());
+                }
+                inner
+            })
+            .child(swatch())
+            .child(text(|| {
+                format!(
+                    "inner {} {}",
+                    tokens().number("gap").unwrap(),
+                    Color::from(tokens().color("primary").unwrap().light).0
+                )
+            })),
+        )
+        .child(text(|| {
+            format!(
+                "outer {}",
+                Color::from(tokens().color("primary").unwrap().light).0
+            )
+        }))
+}
+
+#[test]
+fn scoped_theme_rust_builder_updates_bindings_and_components() {
+    let mut c = core();
+    let mut registry = Registry::new();
+    registry.tokens_from(test_tokens);
+    c.set_components(registry);
+    c.mount_root(&crate::element::Root::new::<RustThemePreview>(|| ()));
+    let first = c.commit().unwrap();
+    let inner = Color::parse("#00695c").unwrap();
+    let outer = Color::parse("#112233").unwrap();
+    let labels = texts(&first);
+    assert!(
+        labels.contains(&format!("inner 12 {}", inner.0)),
+        "{labels:?}"
+    );
+    assert!(labels.contains(&format!("outer {}", outer.0)), "{labels:?}");
+    let swatch = first
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::ViewStyle { id, style } if style.background_color == inner => Some(*id),
+            _ => None,
+        })
+        .unwrap();
+    let button = pressable(&first.items);
+    for color in [outer, inner] {
+        assert!(c.component_event(button, EventKind::Press, &EventPayload::None));
+        let batch = c.commit().unwrap();
+        assert_eq!(texts(&batch), [format!("inner 12 {}", color.0)]);
+        assert!(batch.items.iter().any(|item| matches!(item,
+            MountItem::ViewStyle { id, style } if *id == swatch && style.background_color == color)));
+    }
+}
+
 #[test]
 fn scoped_theme_follows_a_mounted_component_when_it_moves() {
     let mut c = core();

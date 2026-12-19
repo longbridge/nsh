@@ -121,6 +121,7 @@ pub(crate) use self::{
     back::BackListener,
     builder::{ElKind, JsText, PlaceFn},
     component::{AnyInstance, caught, panic_message},
+    once::LocalTokens,
     system::take_listens,
     task::{
         Action, AfterAnswer, AnswerSlot, AudioAction, ClipboardRead, Executor, FileAnswer,
@@ -144,7 +145,7 @@ pub use self::{
         ComponentBuilder, ComponentElement, ElNode, Element, FluentBuilder, Image, InputPartStyle,
         Interactive, IntoChild, IntoElement, IntoListener, IntoTooltip, Items, ListConfig,
         ListElement, Listener, ParentElement, Position, Slot, SlotElement, Style, Text,
-        TextPartStyle, View, image, text, view,
+        TextPartStyle, View, image, text, theme_provider, view,
     },
     call::{
         AnyValue, EventToJs, JsEvent, JsResult, MethodCall, OpCall, ParkedPost, Posts, RustCall,
