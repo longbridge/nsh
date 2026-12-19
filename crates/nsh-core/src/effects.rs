@@ -343,10 +343,10 @@ impl GradientKind {
                     .atan()
                     .to_degrees();
                 Some(deg(match (right, bottom) {
-                    (true, false) => 90.0 - a,
-                    (true, true) => 90.0 + a,
-                    (false, true) => 270.0 - a,
-                    (false, false) => 270.0 + a,
+                    (true, false) => a,
+                    (true, true) => 180.0 - a,
+                    (false, true) => 180.0 + a,
+                    (false, false) => 360.0 - a,
                 }))
             }
             _ => None,
@@ -2012,6 +2012,28 @@ mod tests {
         assert!((apply(1.0) - 0.0).abs() < 1e-6);
         assert!((apply(0.0) - 0.5).abs() < 1e-6);
         assert!(compose_color_matrices(&[Filter::Blur(px(2.0))]).is_none());
+    }
+
+    #[test]
+    fn corner_angles_are_perpendicular_to_the_other_diagonal() {
+        // CSS Images 3: `to top right` points into the top right quadrant
+        // and is perpendicular to the line through the other two corners,
+        // so those get the 50% color. Only a square makes it 45°.
+        let (w, h) = (200.0_f32, 100.0_f32);
+        for (right, bottom, other_diagonal) in [
+            (true, false, (w, h)),
+            (true, true, (w, -h)),
+            (false, true, (w, h)),
+            (false, false, (w, -h)),
+        ] {
+            let k = GradientKind::LinearCorner { right, bottom };
+            let angle = k.linear_angle(size(px(w), px(h))).unwrap().0;
+            let (dx, dy) = (angle.sin(), -angle.cos());
+            let dot = dx * other_diagonal.0 + dy * other_diagonal.1;
+            assert!(dot.abs() < 1e-3, "right {right}, bottom {bottom}: {dot}");
+            assert_eq!(dx > 0.0, right, "right {right}, bottom {bottom}");
+            assert_eq!(dy > 0.0, bottom, "right {right}, bottom {bottom}");
+        }
     }
 
     #[test]
