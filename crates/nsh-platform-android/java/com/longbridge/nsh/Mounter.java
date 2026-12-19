@@ -4880,6 +4880,24 @@ final class Mounter {
             }
         }
         if (v.getParent() != null) v.getParent().requestDisallowInterceptTouchEvent(true);
+        // And the scroll views inside it that the touch went through: the pan has the drag now, as on the other
+        // platforms. In the move that activates it, the finger can pass their touch slop too (a mostly sideways
+        // diagonal on a sideways pan around a vertical list): unblocked, the list scrolled along with the pan.
+        blockInside(v);
+    }
+
+    /** {@link #gateBlock}'s scroll views under the touch inside {@code v}. */
+    private void blockInside(View v) {
+        if (!(v instanceof ViewGroup)) return;
+        ViewGroup group = (ViewGroup) v;
+        for (int i = 0; i < group.getChildCount(); i++) {
+            View child = group.getChildAt(i);
+            if (child instanceof ScrollBox && ((ScrollBox) child).touching) {
+                ((ScrollBox) child).gateBlocked = true;
+                gatedScrolls.add((ScrollBox) child);
+            }
+            blockInside(child);
+        }
     }
 
     /** The touches of an activated pan gate ended. */
