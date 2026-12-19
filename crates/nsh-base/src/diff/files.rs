@@ -238,7 +238,13 @@ pub(crate) fn join(text: &str, language: Option<&str>, ignore_whitespace: bool) 
     let (mut old_at, mut new_at, mut header_at) = (0, 0, 0);
     for (index, file) in files.iter().enumerate() {
         let (old, new, firsts) = file.texts();
-        let model = DiffModel::compute_with(&old, &new, ignore_whitespace);
+        // Only whitespace-blind lines need the whole diff: the patch lists
+        // every other change itself.
+        let model = if ignore_whitespace {
+            DiffModel::compute_with(&old, &new, true)
+        } else {
+            DiffModel::within(&old, &new, &file.blocks())
+        };
         let mut headers = Vec::with_capacity(file.hunks.len());
         let starts = file.text_starts();
         let places = file.hunks.iter().zip(firsts).zip(starts.iter().copied());
@@ -669,7 +675,7 @@ fn header(dv: Dv, row: usize, file: DiffFile) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::diff::layout::Kind;
+    use crate::diff::{layout::Kind, model::InlineMode};
 
     const PATCH: &str = "\
 diff --git a/a.rs b/a.rs
@@ -1106,6 +1112,305 @@ deleted file mode 100644
                 loc_med.as_secs_f64() * 1000.0,
                 set_med.as_secs_f64() * 1000.0,
             );
+        }
+    }
+
+    /// A one-file patch of about 5 000 lines: `hunks` hunks of 53 lines, each with two changed blocks.
+    fn big_patch(hunks: usize) -> String {
+        use std::fmt::Write;
+        let mut patch = String::from(
+            "diff --git a/src/big.rs b/src/big.rs\n--- a/src/big.rs\n+++ b/src/big.rs\n",
+        );
+        let line = |n: usize| format!("    let value_{n} = compute(arg_{n}, {n});");
+        for h in 0..hunks {
+            let at = h * 60;
+            let _ = writeln!(
+                patch,
+                "@@ -{},48 +{},49 @@ fn hunk_{h}() {{",
+                at + 1,
+                at + 1
+            );
+            for n in 0..15 {
+                let _ = writeln!(patch, " {}", line(at + n));
+            }
+            for n in 15..18 {
+                let _ = writeln!(patch, "-{}", line(at + n));
+            }
+            for n in 15..18 {
+                let _ = writeln!(patch, "+{}", line(at + n).replace("compute", "calculate"));
+            }
+            for n in 18..33 {
+                let _ = writeln!(patch, " {}", line(at + n));
+            }
+            let _ = writeln!(patch, "-{}", line(at + 33));
+            let _ = writeln!(patch, "+{}", line(at + 33).replace("arg", "input"));
+            let _ = writeln!(patch, "+    let extra_{h} = {h};");
+            for n in 34..48 {
+                let _ = writeln!(patch, " {}", line(at + n));
+            }
+        }
+        patch
+    }
+
+    #[test]
+    fn a_patch_gives_the_models_of_its_texts() {
+        let blend = "diff --git a/m.rs b/m.rs\n--- a/m.rs\n+++ b/m.rs\n@@ -1,7 +1,7 @@\n head\n-alpha\n-beta\n-gamma\n+beta\n+gamma\n+delta\n tail\n-x\n+y\n end\n";
+        let adjacent = "--- a/u\n+++ b/u\n@@ -2 +2 @@\n-b\n+B\n@@ -3 +3,2 @@\n-c\n+C\n+D\n";
+        let no_newline =
+            "--- a/e\n+++ b/e\n@@ -1,2 +1,2 @@\n-x\n a\n+y\n\\ No newline at end of file\n";
+        let same = "--- a/s\n+++ b/s\n@@ -1,3 +1,3 @@\n a\n-b\n+b\n c\n";
+        let large = big_patch(95);
+        for patch in [PATCH, blend, adjacent, no_newline, same, &large] {
+            let joined = join(patch, None, false);
+            assert!(!joined.sections.is_empty());
+            let mut changes = 0;
+            for section in &joined.sections {
+                let (old, new) = (
+                    &joined.old[section.old.clone()],
+                    &joined.new[section.new.clone()],
+                );
+                let full = DiffModel::compute_with(old, new, false);
+                assert_eq!(section.model, full);
+                for index in 0..full.hunks.len() {
+                    let pairs = full.pairs(index, old, new);
+                    assert_eq!(section.model.pairs(index, old, new), pairs);
+                    for pair in pairs {
+                        let (Some(o), Some(n)) = (pair.old, pair.new) else {
+                            continue;
+                        };
+                        let lines = |model: &DiffModel| {
+                            DiffModel::inline(
+                                model.old_line(old, o),
+                                model.new_line(new, n),
+                                InlineMode::WordAlt,
+                            )
+                        };
+                        assert_eq!(lines(&section.model), lines(&full));
+                    }
+                }
+                changes += full.hunks.len();
+            }
+            assert_eq!(joined.model.hunks.len(), changes);
+        }
+        let joined = join(blend, None, false);
+        let hunks: Vec<_> = joined
+            .model
+            .hunks
+            .iter()
+            .map(|h| (h.old.clone(), h.new.clone()))
+            .collect();
+        assert_eq!(hunks, vec![(1..2, 1..1), (4..4, 3..4), (5..6, 5..6)]);
+    }
+
+    #[test]
+    fn hunks_with_skipped_lines_between_stay_apart() {
+        // `git diff -U0` of a line moved down three lines: the lines between
+        // the headers are not in the texts, so only the headers say the
+        // delete and the add are not one change.
+        let moved =
+            "--- a/m\n+++ b/m\n@@ -2 +1,0 @@ head\n-move me\n@@ -5,0 +5 @@ anchor c\n+move me\n";
+        let joined = join(moved, None, false);
+        let hunks: Vec<_> = joined
+            .model
+            .hunks
+            .iter()
+            .map(|h| (h.old.clone(), h.new.clone()))
+            .collect();
+        assert_eq!(hunks, vec![(0..1, 0..0), (1..1, 0..1)]);
+    }
+
+    #[test]
+    fn a_malformed_missing_newline_leaves_no_hunk_outside_the_text() {
+        let patch = "--- /dev/null\n+++ b/x\n@@ -0,0 +1 @@\n+\n\\ No newline at end of file\n";
+        let joined = join(patch, None, false);
+        let lines = joined.model.new_lines;
+        assert!(
+            joined
+                .model
+                .hunks
+                .iter()
+                .all(|h| h.new.end <= lines && h.old.end <= joined.model.old_lines)
+        );
+    }
+
+    #[test]
+    fn ignoring_whitespace_still_diffs_the_whole_texts() {
+        let patch = "--- a/w\n+++ b/w\n@@ -1,3 +1,3 @@\n a\n-b  c\n+b c\n d\n";
+        assert_eq!(join(patch, None, false).model.hunks.len(), 1);
+        let ignoring = join(patch, None, true);
+        assert!(ignoring.model.hunks.is_empty());
+        let section = &ignoring.sections[0];
+        assert_eq!(
+            section.model,
+            DiffModel::compute_with(
+                &ignoring.old[section.old.clone()],
+                &ignoring.new[section.new.clone()],
+                true
+            )
+        );
+    }
+
+    /// `cargo test --release -p nsh-base --lib bench_diff_join -- --ignored
+    /// --nocapture`: `join` and `parse_patch` of a 5 000-line patch.
+    #[test]
+    #[ignore]
+    fn bench_diff_join() {
+        use std::{hint::black_box, time::Instant};
+
+        let median = |mut times: Vec<std::time::Duration>| {
+            times.sort();
+            times[times.len() / 2].as_secs_f64() * 1000.0
+        };
+        let patch = big_patch(95);
+        let lines = patch.lines().count();
+        for _ in 0..3 {
+            black_box(join(&patch, None, false));
+        }
+        let timed = |f: &dyn Fn()| {
+            median(
+                (0..31)
+                    .map(|_| {
+                        let t0 = Instant::now();
+                        f();
+                        t0.elapsed()
+                    })
+                    .collect(),
+            )
+        };
+        let whole = timed(&|| {
+            black_box(join(&patch, None, false));
+        });
+        let parse = timed(&|| {
+            black_box(patch::parse_patch(&patch).unwrap());
+        });
+        println!("diff join ({lines} patch lines): join {whole:.3}ms, parse {parse:.3}ms");
+    }
+
+    /// `NSH_DIFF_PATCHES=<dir> cargo test --release -p nsh-base --lib measure_block_diff_against_full_diff -- --ignored
+    /// --nocapture`: how often `DiffModel::within` (the patch's own blocks) differs from `DiffModel::compute_with`
+    /// (the full diff) over every non-binary file section of the patch files in `<dir>`.
+    #[test]
+    #[ignore]
+    fn measure_block_diff_against_full_diff() {
+        use std::ops::Range;
+
+        type Row = (String, String, (Vec<Range<usize>>, Vec<Range<usize>>));
+
+        let dir = std::env::var("NSH_DIFF_PATCHES")
+            .expect("set NSH_DIFF_PATCHES to a directory of patch files");
+        let mut paths: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read the patch directory")
+            .map(|entry| entry.expect("directory entry").path())
+            .collect();
+        paths.sort();
+
+        let (mut patches, mut skipped_patches, mut sections) = (0usize, 0usize, 0usize);
+        let (mut full_hunks, mut within_hunks) = (0usize, 0usize);
+        let (mut hunks_differ, mut pairs_differ, mut inline_differ) = (0usize, 0usize, 0usize);
+        let mut examples = Vec::new();
+
+        for path in &paths {
+            let text = String::from_utf8_lossy(&std::fs::read(path).expect("read a patch file"))
+                .into_owned();
+            let files = match patch::parse_patch(&text) {
+                Ok(files) => files,
+                Err(e) => {
+                    skipped_patches += 1;
+                    if skipped_patches <= 5 {
+                        println!("unparsable: {} {e}", path.display());
+                    }
+                    continue;
+                }
+            };
+            patches += 1;
+            for file in files.iter().filter(|file| !file.binary) {
+                sections += 1;
+                let (old, new, _) = file.texts();
+                let within = DiffModel::within(&old, &new, &file.blocks());
+                let full = DiffModel::compute_with(&old, &new, false);
+                full_hunks += full.hunks.len();
+                within_hunks += within.hunks.len();
+
+                // The paired lines of hunk `index` as the view shows them: both texts and their inline word ranges.
+                let rows = |model: &DiffModel, index: usize| -> Vec<Row> {
+                    model
+                        .pairs(index, &old, &new)
+                        .into_iter()
+                        .filter_map(|pair| {
+                            let (Some(o), Some(n)) = (pair.old, pair.new) else {
+                                return None;
+                            };
+                            let (ol, nl) = (model.old_line(&old, o), model.new_line(&new, n));
+                            Some((
+                                ol.to_string(),
+                                nl.to_string(),
+                                DiffModel::inline(ol, nl, InlineMode::WordAlt),
+                            ))
+                        })
+                        .collect()
+                };
+                let n = within.hunks.len().max(full.hunks.len());
+                let (mut pair_diff, mut inline_diff) = (false, false);
+                for index in 0..n {
+                    pair_diff |= within.pairs(index, &old, &new) != full.pairs(index, &old, &new);
+                    inline_diff |= rows(&within, index) != rows(&full, index);
+                }
+                let hunks_diff = within.hunks != full.hunks;
+                hunks_differ += usize::from(hunks_diff);
+                pairs_differ += usize::from(pair_diff);
+                inline_differ += usize::from(inline_diff);
+
+                if (hunks_diff || pair_diff || inline_diff) && examples.len() < 5 {
+                    let at = (0..n)
+                        .find(|&i| {
+                            within.hunks.get(i) != full.hunks.get(i)
+                                || within.pairs(i, &old, &new) != full.pairs(i, &old, &new)
+                                || rows(&within, i) != rows(&full, i)
+                        })
+                        .unwrap_or(0);
+                    let hunk = full
+                        .hunks
+                        .get(at)
+                        .or(within.hunks.get(at))
+                        .map(|h| (h.old.clone(), h.new.clone()));
+                    let starts = file.text_starts();
+                    let header = hunk
+                        .as_ref()
+                        .and_then(|(old_range, _)| {
+                            let idx = starts
+                                .iter()
+                                .rposition(|&(old_start, _)| old_start <= old_range.start)?;
+                            let ph = file.hunks.get(idx)?;
+                            Some(format!(
+                                "@@ -{},{} +{},{} @@",
+                                ph.old_start, ph.old_count, ph.new_start, ph.new_count
+                            ))
+                        })
+                        .unwrap_or_default();
+                    let name = file
+                        .new_path
+                        .clone()
+                        .or_else(|| file.old_path.clone())
+                        .unwrap_or_default();
+                    examples.push(format!(
+                        "{} {name} {header} model hunk {hunk:?} (within {} hunks, full {})",
+                        path.file_name().unwrap_or_default().to_string_lossy(),
+                        within.hunks.len(),
+                        full.hunks.len(),
+                    ));
+                }
+            }
+        }
+
+        println!(
+            "block diff vs full diff: {patches} patches ({skipped_patches} unparsable), {sections} non-binary sections"
+        );
+        println!("hunks: full {full_hunks}, within {within_hunks}");
+        println!(
+            "sections whose hunks differ: {hunks_differ}; whose pairs differ: {pairs_differ}; whose inline word ranges differ: {inline_differ}"
+        );
+        for example in &examples {
+            println!("example: {example}");
         }
     }
 }
