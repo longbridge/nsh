@@ -3931,8 +3931,8 @@ fn git_resolution_finds_dependencies_by_package_not_library_name() {
 
 /// The app declares nsh from crates.io and its workspace's `[patch]`
 /// sends it to Git (a nightly's tag): the crates build that checkout,
-/// so the runner does too, and its locked revision must be this nsh's
-/// (POBT 0.15.0 linked crates.io's runtime beside a nightly's bundle).
+/// so the runner does too, whatever its locked revision (POBT 0.15.0
+/// linked crates.io's runtime beside a nightly's bundle).
 #[test]
 fn a_patched_crates_io_dependency_uses_the_patched_checkout() {
     let dir = std::env::temp_dir().join(format!("nsh-rust-patched-{}", std::process::id()));
@@ -4007,11 +4007,12 @@ fn a_patched_crates_io_dependency_uses_the_patched_checkout() {
     };
     assert_eq!(resolved_url, &url);
     assert_eq!(super::checkout_rev(&repo).as_deref(), Some(rev.as_str()));
-    let error = Nsh::of_with(std::slice::from_ref(&app_crate), &"0".repeat(40))
-        .unwrap_err()
-        .to_string();
-    // The message names the pinned revision by its short hash.
-    assert!(error.contains(&rev[..7]), "{error}");
+    // Another nsh's revision builds with the patch's checkout (the warning
+    // names it, `check_checkout`).
+    assert_eq!(
+        Nsh::of_with(std::slice::from_ref(&app_crate), &"0".repeat(40)).unwrap(),
+        nsh
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -4141,11 +4142,15 @@ fn git_dependencies_use_the_locked_checkout_and_patch_both_sources() {
         .as_deref()
         .expect("Cargo locks the Git dependency's revision");
     assert_eq!(super::checkout_rev(checkout).as_deref(), Some(resolved_rev));
-    // The production entry point refuses a checkout of another revision,
-    // naming both, and accepts the revision this nsh was built from.
+    // The production entry point builds a checkout of another revision as
+    // it is (warning, naming both), and the revision this nsh was built
+    // from alike.
     let built = "0".repeat(40);
-    let error = Nsh::of_with(std::slice::from_ref(&app_crate), &built).unwrap_err();
-    let message = error.to_string();
+    assert!(matches!(
+        Nsh::of_with(std::slice::from_ref(&app_crate), &built),
+        Ok(Nsh::Git { .. })
+    ));
+    let message = super::check_checkout(checkout, Some(resolved_rev), &built).unwrap();
     assert!(message.contains(&resolved_rev[..7]), "{message}");
     assert!(message.contains(&built), "{message}");
     assert!(matches!(
@@ -4200,54 +4205,49 @@ fn a_git_pin_mismatch_names_both_versions_and_the_change_that_fixes_it() {
         "[workspace.package]\nversion = \"0.9.0\"\n",
     )
     .unwrap();
-    let message = super::check_checkout_on(&dir, Some(pinned), built, false)
-        .unwrap_err()
-        .to_string();
+    let message = super::check_checkout_on(&dir, Some(pinned), built, false).unwrap();
     assert_eq!(
         message,
         format!(
-            "this app pins nsh 0.9.0 (24aaed6), but this nsh is {version} (138a434); \
-             to build it with this nsh, set its nsh Git dependencies in Cargo.toml to \
-             `rev = \"{built}\"`, or run it with nsh 0.9.0 (24aaed6)"
+            "this app pins nsh 0.9.0 (24aaed6) and this nsh is {version} (138a434); \
+             building it with nsh 0.9.0 (24aaed6). If it fails to build or run, `nsh update` moves \
+             the app to this nsh (or set its nsh Git dependencies in Cargo.toml to \
+             `rev = \"{built}\"`)"
         )
     );
     // A nightly says so.
-    let message = super::check_checkout_on(&dir, Some(pinned), built, true)
-        .unwrap_err()
-        .to_string();
+    let message = super::check_checkout_on(&dir, Some(pinned), built, true).unwrap();
     assert!(
         message.contains(&format!("this nsh is {version} nightly (138a434)")),
         "{message}"
     );
     // This nsh's revision unknown: versions alone are compared, and the
     // pin moves to its version's release tag.
-    let message = super::check_checkout_on(&dir, Some(pinned), "unknown", false)
-        .unwrap_err()
-        .to_string();
+    let message = super::check_checkout_on(&dir, Some(pinned), "unknown", false).unwrap();
     assert_eq!(
         message,
         format!(
-            "this app pins nsh 0.9.0 (24aaed6), but this nsh is {version}; \
-             to build it with this nsh, set its nsh Git dependencies in Cargo.toml to \
-             `tag = \"v{version}\"`, or run it with nsh 0.9.0 (24aaed6)"
+            "this app pins nsh 0.9.0 (24aaed6) and this nsh is {version}; \
+             building it with nsh 0.9.0 (24aaed6). If it fails to build or run, `nsh update` moves \
+             the app to this nsh (or set its nsh Git dependencies in Cargo.toml to \
+             `tag = \"v{version}\"`)"
         )
     );
     // A checkout with no version to read: the pinned side falls back to
     // its short revision.
     std::fs::remove_file(dir.join("Cargo.toml")).unwrap();
-    let message = super::check_checkout_on(&dir, Some(pinned), built, false)
-        .unwrap_err()
-        .to_string();
+    let message = super::check_checkout_on(&dir, Some(pinned), built, false).unwrap();
     assert_eq!(
         message,
         format!(
-            "this app pins nsh at revision 24aaed6, but this nsh is {version} (138a434); \
-             to build it with this nsh, set its nsh Git dependencies in Cargo.toml to \
-             `rev = \"{built}\"`, or run it with nsh at revision 24aaed6"
+            "this app pins nsh at revision 24aaed6 and this nsh is {version} (138a434); \
+             building it with nsh at revision 24aaed6. If it fails to build or run, `nsh update` moves \
+             the app to this nsh (or set its nsh Git dependencies in Cargo.toml to \
+             `rev = \"{built}\"`)"
         )
     );
     // The same revision is no mismatch.
-    assert!(super::check_checkout_on(&dir, Some(built), built, false).is_ok());
+    assert!(super::check_checkout_on(&dir, Some(built), built, false).is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -4264,21 +4264,20 @@ fn a_git_pin_is_checked_by_version_when_a_revision_is_unknown() {
     let rev = "1".repeat(40);
     // This nsh does not know its own revision: the checkout's version
     // is all that can be compared.
-    let error = super::check_checkout(&dir, Some(&rev), "unknown").unwrap_err();
-    let message = error.to_string();
+    let message = super::check_checkout(&dir, Some(&rev), "unknown").unwrap();
     assert!(message.contains("0.0.0"), "{message}");
     assert!(message.contains(super::VERSION), "{message}");
     // Nor can Git read the checkout (this directory is no repository):
     // the same version comparison applies.
-    let error = super::check_checkout(&dir, None, &rev).unwrap_err();
-    assert!(error.to_string().contains("0.0.0"), "{error}");
+    let message = super::check_checkout(&dir, None, &rev).unwrap();
+    assert!(message.contains("0.0.0"), "{message}");
     std::fs::write(
         dir.join("Cargo.toml"),
         format!("[workspace.package]\nversion = \"{}\"\n", super::VERSION),
     )
     .unwrap();
-    assert!(super::check_checkout(&dir, Some(&rev), "unknown").is_ok());
-    assert!(super::check_checkout(&dir, None, &rev).is_ok());
+    assert!(super::check_checkout(&dir, Some(&rev), "unknown").is_none());
+    assert!(super::check_checkout(&dir, None, &rev).is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
