@@ -1524,7 +1524,7 @@ impl Items {
                         Err(answer) => answer.await,
                     };
                     order.push((place as u32, i as u32));
-                    folded.push(text.trim_start().to_lowercase().into_boxed_str());
+                    folded.push(crate::fold::fold(text.trim_start()).into_boxed_str());
                 }
                 let at = at.map(|at| at as u32);
                 if let Some(i) = listbox::find_typed_among(&order, at, &folded, &typed) {

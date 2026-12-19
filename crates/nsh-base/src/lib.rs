@@ -38,6 +38,7 @@ pub mod dock;
 pub mod editor;
 #[cfg(feature = "emoji-picker")]
 mod emoji_picker;
+mod fold;
 mod hover_card;
 mod keys;
 mod link;
