@@ -213,6 +213,9 @@ RichEditor 会将链接和图片的地址、标题中的回车和换行分别导
 地址中含有空格、制表符或其他 ASCII 控制字符时，RichEditor 会用尖括号括住地址。
 如果链接或图片的地址或标题里含有 `&copy;` 这六个字符，RichEditor 会将它们导出为 `\&copy;`，再次导入时保留原文。
 
+取消链接后，将文档导出为 Markdown 再导入，原来的网址或邮箱仍是普通文本。
+例如，RichEditor 会将纯文本 `https://example.org` 写成 `https\://example.org`，也会转义 `www.example.org` 中的第一个点和邮箱地址中的 `@`。
+
 ## 命令
 
 命令是一个值：`toggleMark("bold")` 创建一个对象，应用可以保存它、绑定到按键、传给编辑器。`editor.run(command)` 运行它并返回是否生效；`editor.can(command)` 只询问而不做任何修改，工具栏用它决定按钮是否可用。`editor.isActive(name, attrs?)` 判断某个标记或节点在选区处是否生效（`isActive("heading", { level: 2 })`）。
