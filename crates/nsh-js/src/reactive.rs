@@ -81,7 +81,15 @@ pub(crate) struct JsData {
     listener_call: Option<(JsValue, JsValue)>,
     /// The batches of the listeners running now, innermost last.
     listener_batches: Vec<(bool, bool)>,
+    /// Maps a script location to the app's sources (`bundle.js:3:5` →
+    /// `App.tsx:12:5`), for the write sites of debug warnings.
+    #[cfg(debug_assertions)]
+    pub(crate) source_mapper: Option<SourceMapper>,
 }
+
+#[cfg(debug_assertions)]
+/// Maps a script location to the app's sources.
+pub(crate) type SourceMapper = std::rc::Rc<dyn Fn(&str) -> String>;
 
 /// A context value set by a provider.
 pub(crate) struct JsFrame {
@@ -234,6 +242,41 @@ unsafe impl r::Host for Js {
             }
         }
     }
+
+    #[cfg(debug_assertions)]
+    fn write_site(self) -> Option<String> {
+        // SAFETY: a new error object, read and freed here.
+        let stack = unsafe {
+            let error = qjs::JS_NewError(self.cx);
+            let stack = qjs::JS_GetPropertyStr(self.cx, error, c"stack".as_ptr());
+            qjs::JS_FreeValue(self.cx, error);
+            let text = crate::web::js::opt_string(self.cx, stack).ok().flatten();
+            qjs::JS_FreeValue(self.cx, stack);
+            text
+        }?;
+        let site = first_frame(&stack)?;
+        // SAFETY: a short borrow of the graph; the mapper runs no JS.
+        let mapper = unsafe { self.graph() }.data.source_mapper.clone();
+        Some(match mapper {
+            Some(map) => map(&site),
+            None => site,
+        })
+    }
+}
+
+#[cfg(debug_assertions)]
+/// The first frame of a JS `stack` (`at f (App.tsx:3:5)` → `f (App.tsx:3:5)`).
+fn first_frame(stack: &str) -> Option<String> {
+    stack
+        .lines()
+        .map(str::trim)
+        .find(|line| {
+            !line.is_empty()
+                && !line.contains("<native>")
+                && !line.ends_with("(native)")
+                && !line.contains("(<nsh:")
+        })
+        .map(|line| line.strip_prefix("at ").unwrap_or(line).to_owned())
 }
 
 /// The class ids of the graph's JS objects.
@@ -995,6 +1038,8 @@ pub(crate) fn new_graph(raw: *mut JsContext) -> Graph {
             running: 0,
             listener_call: None,
             listener_batches: Vec::new(),
+            #[cfg(debug_assertions)]
+            source_mapper: None,
         })
     }
 }

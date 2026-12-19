@@ -81,11 +81,16 @@ pub(crate) fn app_config(
     let bytecode = nsh_js::compile_bytecode_with(&bundle.code, false, &described).unwrap();
     EngineConfig {
         // SAFETY: compiled just now by this runtime.
-        app: nsh_engine::App::Js(
-            unsafe { Bundle::bytecode(bytecode) }
+        app: nsh_engine::App::Js({
+            let app = unsafe { Bundle::bytecode(bytecode) }
                 .with_capabilities_json(capabilities)
-                .unwrap(),
-        ),
+                .unwrap();
+            // Stacks and warnings name the app's lines, as in `nsh dev`.
+            match bundle.source_map {
+                Some(map) => app.with_source_map(map),
+                None => app,
+            }
+        }),
         viewport: Size::new(px(390.0), px(844.0)),
         trace: false,
         content_culling: false,
@@ -14332,4 +14337,28 @@ fn base_popups_take_platform_view_props_from_tsx() {
         (None, None),
         "none given, none taken"
     );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn signal_writes_in_effects_name_the_app_source_line() {
+    crate::logs::capture();
+    let (_engine, rx) = start(
+        r#"import { effect, mount, signal, Text } from "nsh";
+console.log("effect write site app starts");
+const source = signal("one");
+const copy = signal("");
+effect(() => copy.set(source()));
+mount(() => <Text>{() => copy() === "two" ? "Copied" : "Ready"}</Text>);
+setTimeout(() => source.set("two"), 0);
+"#,
+    );
+    until(&rx, |b| shows(b, "Copied"));
+    let warned = crate::logs::lines_containing_on_thread_of(
+        "effect write site app starts",
+        "a signal was written in",
+    );
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    // The bundle's location is mapped back to the app's file and line.
+    assert!(warned[0].contains(".tsx:5:"), "{warned:?}");
 }
