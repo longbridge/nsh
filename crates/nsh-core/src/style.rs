@@ -3634,22 +3634,26 @@ fn timing_function(v: StyleValue<'_>) -> Result<[f32; 4], StyleError> {
         "ease-in" => [0.42, 0.0, 1.0, 1.0],
         "ease-out" => [0.0, 0.0, 0.58, 1.0],
         "ease-in-out" => [0.42, 0.0, 0.58, 1.0],
-        s => {
-            let args = s
-                .strip_prefix("cubic-bezier(")
-                .and_then(|a| a.strip_suffix(')'))
-                .ok_or(StyleError::InvalidValue)?;
-            let n: Vec<f32> = args
-                .split(',')
-                .map(css::number)
-                .collect::<Option<_>>()
-                .ok_or(StyleError::InvalidValue)?;
-            let [a, b, c, d] = n.as_slice() else {
-                return Err(StyleError::InvalidValue);
-            };
-            [*a, *b, *c, *d]
-        }
+        s => cubic_bezier_function(s).ok_or(StyleError::InvalidValue)?,
     })
+}
+
+/// A CSS `cubic-bezier(x1, y1, x2, y2)` timing function. Per CSS Easing
+/// Functions Level 1, `x1` and `x2` must be in `0..=1`; `y1` and `y2` may
+/// overshoot outside `0..=1`.
+pub(crate) fn cubic_bezier_function(s: &str) -> Option<[f32; 4]> {
+    let args = s.strip_prefix("cubic-bezier(")?.strip_suffix(')')?;
+    let mut parts = args.split(',').map(css::number);
+    let [x1, y1, x2, y2] = [
+        parts.next()??,
+        parts.next()??,
+        parts.next()??,
+        parts.next()??,
+    ];
+    if parts.next().is_some() {
+        return None;
+    }
+    ((0.0..=1.0).contains(&x1) && (0.0..=1.0).contains(&x2)).then_some([x1, y1, x2, y2])
 }
 
 /// `spring(stiffness, damping)` or `spring(stiffness, damping, mass)`, NSH's
@@ -6566,6 +6570,45 @@ mod tests {
             "cubic-bezier(0.4, 0, , 0.2, 1)",
             "cubic-bezier(0.4, 0, 0.2, 1,)",
             "cubic-bezier(0.4, oops, 0, 0.2, 1)",
+        ] {
+            for key in ["transitionTimingFunction", "animationTimingFunction"] {
+                assert!(s.set(key, Str(bad)).is_err(), "{key}: {bad}");
+            }
+        }
+    }
+
+    #[test]
+    fn cubic_bezier_validates_x_control_points_in_unit_range() {
+        use StyleValue::Str;
+        let mut s = Style::default();
+        s.set("animationName", Str("spin")).unwrap();
+        // Boundary x1/x2 values (0 and 1) and overshooting y1/y2 values are valid.
+        for (input, expected) in [
+            ("cubic-bezier(0, 0, 1, 1)", [0.0, 0.0, 1.0, 1.0]),
+            ("cubic-bezier(0, -0.5, 1, 1.5)", [0.0, -0.5, 1.0, 1.5]),
+            (
+                "cubic-bezier(0.3, 1.25, 0.6, -0.25)",
+                [0.3, 1.25, 0.6, -0.25],
+            ),
+            ("cubic-bezier(1, 0, 0, 1)", [1.0, 0.0, 0.0, 1.0]),
+        ] {
+            s.set("transitionTimingFunction", Str(input)).unwrap();
+            assert_eq!(s.view.transition.unwrap().easing, expected, "{input}");
+            s.set("animationTimingFunction", Str(input)).unwrap();
+            assert_eq!(s.view.animation.unwrap().easing, expected, "{input}");
+        }
+        // Per CSS Easing Functions Level 1 §2.2.1, x1 and x2 must lie in [0, 1],
+        // and all control points must be finite numbers.
+        for bad in [
+            "cubic-bezier(-0.1, 0, 0.5, 1)",
+            "cubic-bezier(1.5, 0, 0.5, 1)",
+            "cubic-bezier(0.5, 0, -0.1, 1)",
+            "cubic-bezier(0.5, 0, 1.5, 1)",
+            "cubic-bezier(-0.5, 0, 1.5, 1)",
+            "cubic-bezier(NaN, 0, 0.5, 1)",
+            "cubic-bezier(0.5, 0, inf, 1)",
+            "cubic-bezier(0.5, NaN, 0.5, 1)",
+            "cubic-bezier(0.5, 0, 0.5, -inf)",
         ] {
             for key in ["transitionTimingFunction", "animationTimingFunction"] {
                 assert!(s.set(key, Str(bad)).is_err(), "{key}: {bad}");

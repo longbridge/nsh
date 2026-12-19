@@ -3080,15 +3080,7 @@ static PREFIXES: &[(&str, Handler)] = &[
                 };
                 return part(Part::Spring(crate::style::spring_of(physics)?));
             }
-            None => {
-                let a = arbitrary(v)?;
-                let args = a.strip_prefix("cubic-bezier(")?.strip_suffix(')')?;
-                let n: Vec<f32> = args.split(',').map(css::number).collect::<Option<_>>()?;
-                let [a, b, c, d] = n.as_slice() else {
-                    return None;
-                };
-                [*a, *b, *c, *d]
-            }
+            None => crate::style::cubic_bezier_function(&arbitrary(v)?)?,
         };
         part(Part::Ease(e))
     }),
