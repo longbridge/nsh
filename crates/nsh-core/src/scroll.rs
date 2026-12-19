@@ -36,6 +36,8 @@
 //! focused field scrolls, and the frame clock.
 
 #[doc(hidden)]
+pub mod handoff;
+#[doc(hidden)]
 pub mod wheel_glide;
 
 use std::f32::consts::PI;
@@ -488,6 +490,67 @@ fn span(viewport: f32, total: f32, offset: f32, before: f32, after: f32) -> Opti
     let len = (track * viewport / total - over).max(MIN_LENGTH).min(track);
     let t = (offset / max).clamp(0.0, 1.0);
     Some((before + INDICATOR_MARGIN + (track - len) * t, len))
+}
+
+/// How strongly the content fades at an edge of a scroll view with a
+/// fading edge `length` long ([`crate::ScrollBehavior::fading_edge`]),
+/// `beyond` points of content lying past that edge: 0 with none (the end
+/// it has reached), growing to 1 once `beyond` reaches `length`, as
+/// Android's fading edges grow in. Every platform fades by it, so the
+/// fade looks the same wherever it is drawn.
+pub fn fading_edge_strength(length: Points, beyond: Points) -> f32 {
+    if length.0 <= 0.0 {
+        return 0.0;
+    }
+    (beyond.0 / length.0).clamp(0.0, 1.0)
+}
+
+/// The fade at one end of a scroll view's axis
+/// ([`fading_edges`]): the content's opacity runs from `1 - strength` at
+/// the edge to full `length` points in.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct EdgeFade {
+    /// How far in from the edge the content reaches full opacity.
+    pub length: Points,
+    /// How strong the fade is (0: none, 1: the content is clear at the
+    /// edge).
+    pub strength: f32,
+}
+
+impl EdgeFade {
+    /// The content's opacity at the edge itself.
+    pub fn edge_opacity(&self) -> f32 {
+        1.0 - self.strength
+    }
+
+    /// Whether it draws anything.
+    pub fn is_visible(&self) -> bool {
+        self.length.0 > 0.0 && self.strength > 0.0
+    }
+}
+
+/// The fades at the start (top / left) and the end (bottom / right) of a
+/// scroll view's axis, `viewport` long, over content `total` long scrolled
+/// to `offset` (an overscroll counts as nothing beyond that end). A
+/// length is held to half the viewport, so the two fades never overlap.
+pub fn fading_edges(
+    fade: crate::FadingEdge,
+    viewport: Points,
+    total: Points,
+    offset: Points,
+) -> (EdgeFade, EdgeFade) {
+    let half = Points((viewport.0 / 2.0).max(0.0));
+    let max = (total.0 - viewport.0).max(0.0);
+    let before = Points(offset.0.clamp(0.0, max));
+    let after = Points((max - offset.0).clamp(0.0, max));
+    let end = |length: Points, beyond: Points| {
+        let length = length.max(Points::ZERO).min(half);
+        EdgeFade {
+            length,
+            strength: fading_edge_strength(length, beyond),
+        }
+    };
+    (end(fade.start, before), end(fade.end, after))
 }
 
 /// Where along its `travel` the thumb of a view scrolled to `offset` of
@@ -4335,5 +4398,48 @@ mod tests {
         assert!(!pull.state.borrow().live.refreshing);
         assert!(!pull.events.borrow().contains(&EventKind::Refresh));
         assert_eq!(pull.ticks_started.get(), 1);
+    }
+    #[test]
+    fn fading_edges_grow_in_with_the_content_beyond_them() {
+        let fade = crate::FadingEdge {
+            start: Points(12.0),
+            end: Points(20.0),
+        };
+        // At the top: nothing above, the whole length below.
+        let (top, bottom) = fading_edges(fade, Points(100.0), Points(300.0), Points(0.0));
+        assert_eq!(top.strength, 0.0);
+        assert!(!top.is_visible());
+        assert_eq!((bottom.length, bottom.strength), (Points(20.0), 1.0));
+        // Six points down: the top fade is half grown in.
+        let (top, _) = fading_edges(fade, Points(100.0), Points(300.0), Points(6.0));
+        assert_eq!(top.strength, 0.5);
+        assert_eq!(top.edge_opacity(), 0.5);
+        // At the end, and overscrolled past it: nothing below.
+        let (_, bottom) = fading_edges(fade, Points(100.0), Points(300.0), Points(200.0));
+        assert_eq!(bottom.strength, 0.0);
+        let (_, bottom) = fading_edges(fade, Points(100.0), Points(300.0), Points(230.0));
+        assert_eq!(bottom.strength, 0.0);
+    }
+
+    #[test]
+    fn fading_edges_do_not_fade_content_that_fits() {
+        let (top, bottom) = fading_edges(
+            crate::FadingEdge::both(Points(12.0)),
+            Points(100.0),
+            Points(80.0),
+            Points(0.0),
+        );
+        assert!(!top.is_visible() && !bottom.is_visible());
+    }
+
+    #[test]
+    fn a_fading_edge_is_held_to_half_the_viewport() {
+        let (top, bottom) = fading_edges(
+            crate::FadingEdge::both(Points(80.0)),
+            Points(100.0),
+            Points(400.0),
+            Points(150.0),
+        );
+        assert_eq!((top.length, bottom.length), (Points(50.0), Points(50.0)));
     }
 }

@@ -1,6 +1,6 @@
 ---
 title: Menu
-description: "Menu and ContextMenu with MenuItem, MenuSeparator and Submenu: a popup with cascading submenus on desktops and tablets in a regular width, a sheet with submenus in place on phones, styled by the app; MenuButton for the system's own menu, and ContextMenu's items for the system's context menu on iOS and Android."
+description: "Menu and ContextMenu with MenuItem, MenuSeparator and Submenu: a popup with cascading submenus on desktops, on tablets in a regular width and on a foldable iPhone's inner screen, a sheet with submenus in place on phones, styled by the app; MenuButton for the system's own menu, and ContextMenu's items for the system's context menu on iOS and Android."
 group: base
 demo: el-menu
 ---
@@ -9,15 +9,17 @@ demo: el-menu
 
 A menu is a list of actions its trigger opens. One structure serves every device, presented as each expects:
 
-- On the desktops, in desktop browsers and on a tablet (an iPad, an Android tablet, a touch tablet's browser) whose window is regular in width, a popup at the trigger; a
+- On the desktops, in desktop browsers, on a tablet (an iPad, an Android tablet, a touch tablet's browser) whose window is regular in width, and on a foldable iPhone's inner screen, a popup at the trigger; a
   `Submenu` cascades beside its item as the pointer comes over it or presses it, its first item level with that item
   (inside the padding and border of your `popupClass`).
 - On phones, and on a tablet in a compact width (an iPad's Slide Over, a narrow Split View or Stage Manager window, an
   Android tablet's split screen or narrow freeform window), a sheet at the bottom of the screen over a backdrop; a `Submenu` shows its items in the sheet in
   place of the menu's, with a row of yours leading back.
 
-An iPad follows UIKit's horizontal size class, as the system's own menus do: resizing its window across it presents
-the menu the other way. A page on a touch tablet's browser (the `pad` idiom on the web) does the same with its
+An iPad follows UIKit's horizontal size class, as the system's own menus and popovers do: resizing its window across it
+presents the menu the other way. An iPhone follows both of its size classes: a foldable iPhone's inner screen, which UIKit reports
+regular in width and height as an iPad's window, gets the popup, while a large iPhone in landscape, regular in width
+but compact in height, keeps the sheet. A page on a touch tablet's browser (the `pad` idiom on the web) does the same with its
 window's width, since the page cannot reliably tell an iPad from another tablet, and so does an Android tablet (by its
 window's width, below 600 points compact): split screen or a narrow freeform window gets the sheet, full screen the popup.
 
@@ -43,7 +45,8 @@ letters typed in quick succession match a prefix, a Space between them included.
 menu keeps them, and an item out of view scrolls into it.
 In a popup and in a terminal, Right, Return or Space on a `Submenu`'s item opens it with the keyboard focus on
 its first enabled item; Left on one of its items, or Escape, closes it and puts the focus back on its item. A submenu
-the pointer opened closes when the arrow keys move the focus to another item of its menu.
+the pointer opened closes when the arrow keys move the focus to another item of its menu. Its `trigger` can be a `MenuItem` styled like the other items: that item opens the
+submenu, as a press, Right, Return or Space, and is not chosen (no `onSelect`, the menu stays open).
 
 ```tsx tabs
 import { Image, Text, View } from "nsh";
@@ -157,16 +160,18 @@ it, unindented, between separators (see [Checkable items](#checkable-items)).
 All five come from [`nsh/base`](../modules/nsh-base.md). The items reach their menu on their own, so you arrange them
 freely: groups in views, labels, items that come and go with `If`. `popupClass` styles the popup or the sheet,
 whichever the menu is. A style that differs between them follows the same rule, read in a style getter or a binding
-so that it changes as an iPad's window is resized:
+so that it changes as an iPad's window is resized or an iPhone folded:
 
 ```tsx
-import { horizontalSizeClass, platform } from "nsh";
+import { horizontalSizeClass, platform, verticalSizeClass } from "nsh";
 
 // The menu is a popup here, a sheet elsewhere.
 const popup = () =>
   platform.desktop ||
-  (platform.idiom === "pad" && !platform.catalyst && horizontalSizeClass() === "regular" &&
-    (platform.os === "ios" || platform.os === "android" || platform.os === "web"));
+  (horizontalSizeClass() === "regular" &&
+    ((platform.os === "ios" && !platform.catalyst &&
+      (platform.idiom === "pad" || verticalSizeClass() === "regular")) ||
+      (platform.idiom === "pad" && (platform.os === "android" || platform.os === "web"))));
 ```
 
 The popup is never taller than the room on the side it opens on, and a submenu's popup never taller than its own: a
@@ -681,6 +686,7 @@ iOS only.
 | `popupClass`, `popupStyle` | `.popup_class(..)`, `.popup_style(..)` | `string`, `StyleProp<ViewStyle>` | none | The popup or the sheet, and the submenus' popups. |
 | `popupStartingClass`, `popupStartingStyle` | `.popup_starting_class(..)`, `.popup_starting_style(..)` | `string`, `StyleProp<ViewStyle>` | none | As a popup: the popups' look in their first frame, over their own. |
 | `popupEndingClass`, `popupEndingStyle` | `.popup_ending_class(..)`, `.popup_ending_style(..)` | `string`, `StyleProp<ViewStyle>` | none | As a popup: the popups' look once closed, kept while their transitions run. |
+| `popupMacos`, `popupWindows` | `.popup_macos(..)`, `.popup_windows(..)` | `MacOSProps`, `WindowsProps` | none | The view props of that platform for the popup (or the sheet), as a view's `macos` / `windows` take: `backdrop` gives it the system's material, `{ material: "menu", blending: "behindWindow" }` on macOS, `{ material: "blur" }` on Windows 11. Its submenus' popups take them too. Give the popup a translucent background, or none, for it to show. |
 | `backdropClass`, `backdropStyle` | `.backdrop_class(..)`, `.backdrop_style(..)` | `string`, `StyleProp<ViewStyle>` | none | As a sheet: the backdrop behind it. |
 | `grabber` | `.grabber(..)` | `boolean` | `false` | As a sheet: shows a pinned grabber above the scrolling items. Ignored in popup presentation. |
 | `grabberClass`, `grabberStyle` | `.grabber_class(..)`, `.grabber_style(..)` | `string`, `StyleProp<ViewStyle>` | none | As a sheet: the grabber's classes and inline style. |
@@ -691,7 +697,7 @@ iOS only.
 
 ### ContextMenu
 
-`open`, `presentation` (ignored for system menus with `items`), `popupClass` / `popupStyle`, the starting and ending looks, `backdropClass` / `backdropStyle`, `grabber` / `grabberClass` / `grabberStyle` / `grabberContent` / `grabberAccessibilityLabel`, `trigger` and
+`open`, `presentation` (ignored for system menus with `items`), `popupClass` / `popupStyle`, the starting and ending looks, `popupMacos` / `popupWindows`, `backdropClass` / `backdropStyle`, `grabber` / `grabberClass` / `grabberStyle` / `grabberContent` / `grabberAccessibilityLabel`, `trigger` and
 `children` as for `Menu`, and:
 
 | Prop | Rust | Type | Default | Description |

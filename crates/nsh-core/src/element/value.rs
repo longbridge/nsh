@@ -355,6 +355,36 @@ impl JsValue for crate::geometry::Radians {
     }
 }
 
+/// A font weight: `"normal"` (400), `"bold"` (700), or an integer 100–900.
+impl JsValue for super::FontWeight {
+    fn ts_type(_types: &mut TsTypes) -> String {
+        "\"normal\" | \"bold\" | number".into()
+    }
+
+    fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
+        if let Some(n) = value.as_number() {
+            if n.is_finite() && n.fract() == 0.0 && (100.0..=900.0).contains(&n) {
+                return Ok(Self(n as u16));
+            }
+            return Err(value.expected("a font weight (\"normal\", \"bold\", or 100–900)"));
+        }
+        if let Some(s) = value.as_string() {
+            let weight = match s.as_str() {
+                "normal" => Some(Self::NORMAL),
+                "bold" => Some(Self::BOLD),
+                _ => None,
+            };
+            return weight
+                .ok_or_else(|| value.expected("a font weight (\"normal\", \"bold\", or 100–900)"));
+        }
+        Err(value.expected("a font weight (\"normal\", \"bold\", or 100–900)"))
+    }
+
+    fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
+        self.0.to_js(host)
+    }
+}
+
 /// A fraction, a number (`0.35` is 35%, as `opacity` takes it).
 impl JsValue for crate::geometry::Percentage {
     fn ts_type(_types: &mut TsTypes) -> String {
@@ -770,6 +800,55 @@ impl JsValue for crate::keymap::Modifiers {
     }
 }
 
+/// What the user pasted into an input or editor: TS's `PasteEvent`
+/// (`{ text, html, files, tooLarge, uris }`), as `<Input>`'s `onPaste`
+/// delivers it (`files` as `File`s).
+impl JsValue for crate::PasteEvent {
+    fn ts_type(_types: &mut TsTypes) -> String {
+        "PasteEvent".into()
+    }
+
+    fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
+        Err(value.expected("no value: a paste event is only reported"))
+    }
+
+    fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
+        let owned = JsOwned::new(host, host.new_object()?);
+        let object = owned.get().raw();
+        host.set_field(object, "text", self.text.to_js(host)?.into_raw())?;
+        host.set_field(object, "html", self.html.to_js(host)?.into_raw())?;
+        let mut files = Vec::with_capacity(self.files.len());
+        for file in &self.files {
+            let data = crate::ImageData::new(file.data.clone());
+            files.push(JsOwned::new(
+                host,
+                host.new_file(&data, &file.mime, &file.name, None)?,
+            ));
+        }
+        let files = JsOwned::new(
+            host,
+            host.new_array(files.into_iter().map(JsOwned::into_raw).collect())?,
+        );
+        host.set_field(object, "files", files.into_raw())?;
+        let mut too_large = Vec::with_capacity(self.too_large.len());
+        for file in &self.too_large {
+            let unread = JsOwned::new(host, host.new_object()?);
+            let raw = unread.get().raw();
+            host.set_field(raw, "name", file.name.to_js(host)?.into_raw())?;
+            host.set_field(raw, "type", file.mime.to_js(host)?.into_raw())?;
+            host.set_field(raw, "size", file.len.to_js(host)?.into_raw())?;
+            too_large.push(unread);
+        }
+        let too_large = JsOwned::new(
+            host,
+            host.new_array(too_large.into_iter().map(JsOwned::into_raw).collect())?,
+        );
+        host.set_field(object, "tooLarge", too_large.into_raw())?;
+        host.set_field(object, "uris", self.uris.to_js(host)?.into_raw())?;
+        Ok(owned)
+    }
+}
+
 impl JsValue for SharedString {
     fn ts_type(_types: &mut TsTypes) -> String {
         "string".into()
@@ -922,34 +1001,63 @@ impl JsValue for Vec<u8> {
     }
 }
 
-/// An object of strings by name (`process.env`): `Record<string, string>`.
-impl JsValue for std::collections::BTreeMap<String, String> {
-    fn ts_type(_types: &mut TsTypes) -> String {
-        "Record<string, string>".into()
+fn map_from_js<V: JsValue, M: FromIterator<(String, V)>>(value: JsIn<'_>) -> Result<M, PropError> {
+    if value.kind() != JsKind::Object {
+        return Err(value.expected("an object"));
+    }
+    value
+        .keys()?
+        .into_iter()
+        .map(|key| {
+            let field = value.field(&key)?;
+            let v = V::from_js(field.get()).map_err(|e| PropError(format!("`{key}`: {e}")))?;
+            Ok((key, v))
+        })
+        .collect()
+}
+
+fn map_to_js<'a, 'b, V: JsValue + 'b>(
+    entries: impl IntoIterator<Item = (&'b String, &'b V)>,
+    host: &'a dyn JsHost,
+) -> Result<JsOwned<'a>, PropError> {
+    let object = JsOwned::new(host, host.new_object()?);
+    let raw = object.get().raw();
+    for (key, value) in entries {
+        host.set_field(raw, key, value.to_js(host)?.into_raw())?;
+    }
+    Ok(object)
+}
+
+/// An object of values by string key (`process.env`, typed dictionaries):
+/// `Record<string, V>`.
+impl<V: JsValue> JsValue for std::collections::BTreeMap<String, V> {
+    fn ts_type(types: &mut TsTypes) -> String {
+        format!("Record<string, {}>", V::ts_type(types))
     }
 
     fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
-        if value.kind() != JsKind::Object {
-            return Err(value.expected("an object of strings"));
-        }
-        let JsonValue::Object(fields) = value.to_json()? else {
-            return Err(value.expected("an object of strings"));
-        };
-        fields
-            .into_iter()
-            .map(|(key, v)| match v {
-                JsonValue::String(s) => Ok((key, s)),
-                other => Err(PropError::expected("a string", &other)),
-            })
-            .collect()
+        map_from_js(value)
     }
 
     fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
-        let object = JsOwned::new(host, host.new_object()?);
-        for (key, value) in self {
-            host.set_field(object.get().raw(), key, host.new_string(value)?)?;
-        }
-        Ok(object)
+        map_to_js(self, host)
+    }
+}
+
+/// An object of values by string key (`Record<string, V>`).
+impl<V: JsValue, S: std::hash::BuildHasher + Default> JsValue
+    for std::collections::HashMap<String, V, S>
+{
+    fn ts_type(types: &mut TsTypes) -> String {
+        format!("Record<string, {}>", V::ts_type(types))
+    }
+
+    fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
+        map_from_js(value)
+    }
+
+    fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
+        map_to_js(self, host)
     }
 }
 
@@ -1274,6 +1382,223 @@ mod tests {
         assert_eq!(percent("NaN%"), None);
     }
 
+    #[test]
+    fn font_weight_reads_strings_and_numbers() {
+        use crate::element::{FontWeight, TsTypes, from_json, to_json};
+
+        assert_eq!(
+            FontWeight::ts_type(&mut TsTypes::default()),
+            "\"normal\" | \"bold\" | number"
+        );
+        assert_eq!(
+            from_json::<FontWeight>(&serde_json::json!(600)).unwrap(),
+            FontWeight::SEMIBOLD
+        );
+        assert_eq!(
+            from_json::<FontWeight>(&serde_json::json!("normal")).unwrap(),
+            FontWeight::NORMAL
+        );
+        assert_eq!(
+            from_json::<FontWeight>(&serde_json::json!("bold")).unwrap(),
+            FontWeight::BOLD
+        );
+        assert_eq!(
+            to_json(&FontWeight::SEMIBOLD).unwrap(),
+            serde_json::json!(600)
+        );
+        let host = JsonHost::default();
+        assert!(
+            FontWeight::from_js(JsIn::new(&host, host.value(serde_json::json!(f64::NAN)))).is_err()
+        );
+        for bad in [
+            serde_json::json!(0),
+            serde_json::json!(99),
+            serde_json::json!(901),
+            serde_json::json!(600.5),
+            serde_json::json!("semibold"),
+            serde_json::json!("600"),
+            serde_json::json!(""),
+            serde_json::json!({}),
+            serde_json::json!(null),
+        ] {
+            assert!(from_json::<FontWeight>(&bad).is_err(), "{bad}");
+        }
+    }
+
+    /// Generic `BTreeMap<String, V>` and `HashMap<String, V, S>` convert
+    /// directly through `JsHost`, declare `Record<string, V>` (registering
+    /// named value types), and report key-scoped errors.
+    #[test]
+    fn generic_maps_round_trip_and_declare_ts_types() {
+        use std::{
+            collections::{BTreeMap, HashMap},
+            time::{Duration, SystemTime, UNIX_EPOCH},
+        };
+
+        use rustc_hash::FxHashMap;
+
+        use crate::element::{JsHost, TsTypes, from_json, to_json};
+
+        // Backward compatibility for `BTreeMap<String, String>`.
+        let mut types = TsTypes::default();
+        assert_eq!(
+            BTreeMap::<String, String>::ts_type(&mut types),
+            "Record<string, string>"
+        );
+        let env = BTreeMap::from([
+            ("HOME".to_owned(), "/root".to_owned()),
+            ("LANG".to_owned(), "en_US".to_owned()),
+        ]);
+        let env_json = to_json(&env).unwrap();
+        assert_eq!(
+            env_json,
+            serde_json::json!({ "HOME": "/root", "LANG": "en_US" })
+        );
+        assert_eq!(
+            from_json::<BTreeMap<String, String>>(&env_json).unwrap(),
+            env
+        );
+
+        // Nested `JsObject` values register their named TS declarations.
+        let mut types = TsTypes::default();
+        assert_eq!(
+            BTreeMap::<String, ObjectFields>::ts_type(&mut types),
+            "Record<string, ObjectFields>"
+        );
+        assert!(
+            types
+                .declarations()
+                .any(|d| d.starts_with("export interface ObjectFields {"))
+        );
+
+        let mut fx_types = TsTypes::default();
+        assert_eq!(
+            FxHashMap::<String, ObjectFields>::ts_type(&mut fx_types),
+            "Record<string, ObjectFields>"
+        );
+        assert!(
+            fx_types
+                .declarations()
+                .any(|d| d.starts_with("export interface ObjectFields {"))
+        );
+
+        let item = ObjectFields {
+            required: "ok".into(),
+            optional: Some("opt".into()),
+            count: 3,
+            custom: 7,
+            nullable: None,
+        };
+        let btree = BTreeMap::from([("first".to_owned(), item)]);
+        let btree_json = to_json(&btree).unwrap();
+        assert_eq!(
+            from_json::<BTreeMap<String, ObjectFields>>(&btree_json).unwrap(),
+            btree
+        );
+
+        // Nested collection values (`BTreeMap<String, Vec<String>>`).
+        assert_eq!(
+            BTreeMap::<String, Vec<String>>::ts_type(&mut TsTypes::default()),
+            "Record<string, (string)[]>"
+        );
+        let nested_vec = BTreeMap::from([
+            ("tags".to_owned(), vec!["rust".to_owned(), "ts".to_owned()]),
+            ("empty".to_owned(), vec![]),
+        ]);
+        let nested_vec_json = to_json(&nested_vec).unwrap();
+        assert_eq!(
+            from_json::<BTreeMap<String, Vec<String>>>(&nested_vec_json).unwrap(),
+            nested_vec
+        );
+
+        // `HashMap` with default hasher and custom hasher (`FxHashMap`).
+        let hash = HashMap::from([
+            ("a".to_owned(), vec!["x".to_owned(), "y".to_owned()]),
+            ("b".to_owned(), vec![]),
+        ]);
+        let hash_json = to_json(&hash).unwrap();
+        assert_eq!(
+            from_json::<HashMap<String, Vec<String>>>(&hash_json).unwrap(),
+            hash
+        );
+
+        let mut fx: FxHashMap<String, Option<u32>> = FxHashMap::default();
+        fx.insert("present".to_owned(), Some(42));
+        fx.insert("absent".to_owned(), None);
+        let fx_json = to_json(&fx).unwrap();
+        assert_eq!(
+            from_json::<FxHashMap<String, Option<u32>>>(&fx_json).unwrap(),
+            fx
+        );
+
+        // Empty maps and non-JSON `JsValue` values (`Uint8Array`, `Date`).
+        assert_eq!(
+            from_json::<BTreeMap<String, i32>>(&serde_json::json!({})).unwrap(),
+            BTreeMap::new()
+        );
+        assert_eq!(
+            from_json::<HashMap<String, i32>>(&serde_json::json!({})).unwrap(),
+            HashMap::new()
+        );
+        let bytes = BTreeMap::from([("bin".to_owned(), vec![1u8, 2, 255])]);
+        let bytes_json = to_json(&bytes).unwrap();
+        assert_eq!(
+            from_json::<BTreeMap<String, Vec<u8>>>(&bytes_json).unwrap(),
+            bytes
+        );
+        assert_eq!(
+            BTreeMap::<String, Vec<u8>>::ts_type(&mut TsTypes::default()),
+            "Record<string, Uint8Array>"
+        );
+        let times = BTreeMap::from([(
+            "created".to_owned(),
+            UNIX_EPOCH + Duration::from_millis(1_700_000_000_000),
+        )]);
+        let times_json = to_json(&times).unwrap();
+        assert_eq!(
+            from_json::<BTreeMap<String, SystemTime>>(&times_json).unwrap(),
+            times
+        );
+        assert_eq!(
+            BTreeMap::<String, SystemTime>::ts_type(&mut TsTypes::default()),
+            "Record<string, Date>"
+        );
+
+        // Non-object inputs are rejected (including `undefined` and arrays).
+        let host = JsonHost::default();
+        assert!(
+            BTreeMap::<String, i32>::from_js(JsIn::new(&host, host.undefined()))
+                .unwrap_err()
+                .0
+                .starts_with("expected an object, got ")
+        );
+        for bad in [
+            serde_json::json!(null),
+            serde_json::json!([1, 2]),
+            serde_json::json!(42),
+            serde_json::json!("text"),
+            serde_json::json!(true),
+        ] {
+            let err = from_json::<BTreeMap<String, i32>>(&bad).unwrap_err().0;
+            assert!(err.starts_with("expected an object, got "), "{bad}: {err}");
+            let err = from_json::<HashMap<String, i32>>(&bad).unwrap_err().0;
+            assert!(err.starts_with("expected an object, got "), "{bad}: {err}");
+        }
+
+        // Value errors carry the offending key path.
+        let bad_val = serde_json::json!({ "good": 1, "bad": "nope" });
+        let err = from_json::<BTreeMap<String, i32>>(&bad_val).unwrap_err().0;
+        assert!(err.starts_with("`bad`: "), "{err}");
+        let err = from_json::<HashMap<String, i32>>(&bad_val).unwrap_err().0;
+        assert!(err.starts_with("`bad`: "), "{err}");
+
+        let bad_nested = serde_json::json!({ "item": {} });
+        let err = from_json::<BTreeMap<String, ObjectFields>>(&bad_nested)
+            .unwrap_err()
+            .0;
+        assert_eq!(err, "`item`: `required` is missing");
+    }
+
     /// A change applied to a row.
     #[derive(Debug, PartialEq, JsObject)]
     #[prop(tag = "kind", exact)]
@@ -1588,6 +1913,36 @@ mod tests {
         assert_eq!(
             from_json::<EdgeCaseUnion>(&empty_json).unwrap(),
             EdgeCaseUnion::Empty {}
+        );
+    }
+
+    #[test]
+    fn paste_event_js_value_shape() {
+        use crate::{
+            PasteEvent, PastedFile,
+            element::{JsValue, TsTypes, from_json, to_json},
+        };
+
+        let mut types = TsTypes::default();
+        assert_eq!(PasteEvent::ts_type(&mut types), "PasteEvent");
+        assert!(types.declarations().next().is_none());
+        assert!(from_json::<PasteEvent>(&serde_json::json!({})).is_err());
+
+        let mut paste = PasteEvent::new("hello");
+        paste.html = "<b>hello</b>".into();
+        paste
+            .too_large
+            .push(PastedFile::too_large("clip.mp4", "video/mp4", 42));
+        paste.uris.push("file:///tmp/a.png".into());
+        assert_eq!(
+            to_json(&paste).unwrap(),
+            serde_json::json!({
+                "text": "hello",
+                "html": "<b>hello</b>",
+                "files": [],
+                "tooLarge": [{ "name": "clip.mp4", "type": "video/mp4", "size": 42 }],
+                "uris": ["file:///tmp/a.png"],
+            })
         );
     }
 }

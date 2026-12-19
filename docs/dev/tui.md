@@ -87,10 +87,11 @@ and disappear in one frame, and everything a pointer reveals is also reachable f
 apps (ratatui's, gitui, MS Edit) do is the reference; the desktop look and motion are not. `nsh-base`'s
 components branch on `terminal::is_terminal()` for this, so the desktops and mobile keep their own behavior.
 
-The viewport's bottom row is the status line (`crates/nsh-base/src/status_line.rs`): a toast's message and the
-tooltip of what the pointer or the focus the keyboard moved is on show there, one at a time. The components claim it
-(`claim`) and draw it (`line`) through that module, so they share its place and its rule: a toast wins over a hint,
-and of two claims of a kind the newer shows.
+A terminal `ToastStack` keeps a status line at the viewport's bottom (`crates/nsh-base/src/status_line.rs`).
+The newest claim shows and other stacks leave their rows invisible. Tooltips open next to their triggers.
+The root reports one Cell of bottom safe area while it hosts a status line (a `Summary` overlay), even when
+the stack is empty, so a footer using `paddingBottom: "env(safe-area-inset-bottom)"` stays put between toasts.
+A one-row terminal keeps its only row. This leaves the viewport unchanged. Pages and modals keep their own insets.
 
 A pressable mark of one Cell (a trigger's `▾`, a field's clear `×`, a mask toggle, a stepper's `−` / `+`) takes a slot
 of three Cells, ` ▾ `, and the whole slot takes the press, so a pointer need not land on the glyph itself. Slots
@@ -336,8 +337,10 @@ placeholders (`TERM` naming kitty or Ghostty, `TERM_PROGRAM=ghostty`, `KITTY_WIN
 pass the query through: they get half blocks. Without a `CSI 16 t` answer the Cell's pixels come from the window's
 size (`TIOCGWINSZ`), else they are guessed from the Cell's proportion. Embedding defaults to bounded limits; the Development host explicitly selects standalone limits.
 `register_component` creates per-node widgets with ordered property updates, commands and buffer rendering;
-reserved `nsh/` names are rejected. Native component input, sizing and richer context belong to the native
-component ticket. The Release runner is a separate slice.
+reserved `nsh/` names are rejected. The view's registry is a `Components`: an app's crate registers into it with
+`#[native_components(tui)]`, whose entry the generated `tui-host` passes to `set_components`, and `AppView::new` calls
+that before the code holding the view can register, so a name registered on the view afterwards replaces the crate's.
+Native component input, sizing and richer context belong to the native component ticket. The Release runner is a separate slice.
 
 The surface reports the Terminal idiom (`Idiom::Terminal`, `platform.idiom` `"terminal"`) and the machine's
 operating system (macOS, Windows or Linux), as the desktop development hosts report theirs, so `fs/promises` and

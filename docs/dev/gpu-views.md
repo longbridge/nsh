@@ -26,8 +26,9 @@ handle) and `crates/nsh-engine/src/gpu.rs` (the runtime) are the reference; this
   props, children, the renderer's props (`spec.props`, plain or animated values) and its events (`spec.events` as
   `on<Name>`). Its declaration is generated with the module's.
 - **The runtime** (`nsh_engine::gpu::GpuViews`, feature `shader`; `gpu_off.rs` without it) is one per surface. The first
-  view starts a render thread that opens the device (high-performance adapter, the shaders' backend order and Android
-  `VulkanGuard`, all of the
+  view starts a render thread that opens the device (the default adapter on Windows Direct3D 12 so it matches the
+  window's Direct3D 11 device for shared textures, otherwise a high-performance adapter; the shaders' backend order and
+  Android `VulkanGuard`, all of the
   adapter's features except the experimental ones, its limits; no backend validation layer, in debug builds too: Direct3D
   12's is process-wide and would take the shaders' device away) and owns the renderers. The main thread sends it
   commands (source, props, animated values, size, visibility) and, on its frame clock, asks for the frames due
@@ -85,7 +86,8 @@ handle) and `crates/nsh-engine/src/gpu.rs` (the runtime) are the reference; this
 | macOS, iOS (and Mac Catalyst) | each frame's IOSurface set as the contents of a sublayer under the children, shaped as a shader's fill (rounded, continuous corners), no copy; a frame without a surface is read back as a CGImage. macOS ticks on the surface's display link draw callback (`crates/nsh-platform-macos/src/gpu_view.rs`), iOS on a `CADisplayLink` up to 120 Hz (`crates/nsh-platform-ios/src/gpu.rs`) | done |
 | Android | presented by the render thread straight into the window (`ANativeWindow`) of a `TextureView` under the children (`Box.setGpuView`), clipped to the box's shape, never read back; ticks on the `NshView`'s `Choreographer` frames, which park while its window does not show (`crates/nsh-platform-android/src/gpu.rs`) | done |
 | Windows | each frame rendered on a texture shared with the window's Direct3D 11 device (Direct3D 12 on the same adapter) and drawn as a Direct2D bitmap under the children, clipped to the rounded box as a shader's fill, no copy; the fence is signalled after `EndDraw`; a texture that cannot be opened (another adapter, no shared fences) sends the view back to frames read back into a bitmap. Ticks on the surface's frame ticker; the render thread wakes the window for events (`crates/nsh-platform-windows/src/gpu_view.rs`) | done |
-| Web, GPUI | readback / a canvas of its own | not yet: draws nothing |
+| Web | a WebGPU `<canvas>` first among the view's children (`nsh.js`, `op_gpu`), inheriting its corners, composited by the browser with no copy; the renderer runs on the page's main thread (no render thread on `wasm32`), the device requested once asynchronously, frames on `requestAnimationFrame`, sized by a `ResizeObserver` (`devicePixelContentBoxSize`) times zoom and paused out of sight by an `IntersectionObserver` (`crates/nsh-gpu/src/web.rs`, `crates/nsh-platform-web/src/gpu.rs`). Only apps whose crate makes GPU renderers link it (`nsh_core::gpu::web`); browsers without WebGPU show the view's own style and children and log once | in progress: no animated props yet |
+| GPUI | readback / a canvas of its own | not yet: draws nothing |
 
 A view out of sight (unmapped, or outside a clipping ancestor or the window) renders nothing until it comes into sight.
 
@@ -103,7 +105,7 @@ HWUI releases, and the UI thread never waits for it.
 ## Tests
 
 `crates/nsh-gpu` tests the registration, `crates/nsh-engine/src/gpu.rs` renders offscreen and reads pixels back (skipped
-where no GPU answers), `core/tests.rs` the mount items (`a_gpu_view_…`), `crates/nsh-platform-linux/src/gpu.rs` a frame
+where no GPU answers), `core/tests/` the mount items (`a_gpu_view_…`), `crates/nsh-platform-linux/src/gpu.rs` a frame
 shown by GTK, `crates/nsh-engine/src/gpu.rs` also the visibility and lock rules Android relies on
 (`a_view_out_of_sight_waits_for_sight`, `the_main_thread_does_not_wait_for_frames_held_by_the_render_thread`),
 `crates/nsh-platform-macos/tests/native/gpu_view.rs` a frame shown as a layer's IOSurface (`NSH_GPU_VIEW_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored`), `crates/nsh-platform-windows/src/gpu_view.rs` a frame drawn by Direct2D in an offscreen snapshot, clipped to its rounded box, and its event (`cargo test -p nsh-platform-windows --lib gpu_view`, on Windows; skipped where no GPU answers). The compat case `tests/compat/cases/core/core-gpu-view.tsx` covers the export.

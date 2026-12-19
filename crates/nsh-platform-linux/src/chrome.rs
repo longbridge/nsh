@@ -48,8 +48,8 @@ use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
 use nsh_core::{
     EventKind, EventPayload, ImageSource, PayloadValue, ROOT_ID,
     desktop::{
-        CloseReason, DesktopCommand, Key, MenuItem, MenuRole, Shortcut, TitleBarOptions,
-        TitleBarStyle,
+        CloseReason, DesktopCommand, Key, MenuItem, MenuRole, Shortcut, TitleBarControls,
+        TitleBarOptions, TitleBarStyle,
     },
     geometry::{Edges, Points},
 };
@@ -68,6 +68,9 @@ const MARGIN: i32 = 6;
 #[derive(Default)]
 pub(crate) struct Chrome {
     style: Cell<TitleBarStyle>,
+    /// Who draws the window buttons over a hidden title bar (`App`: none
+    /// are added).
+    controls_by: Cell<TitleBarControls>,
     /// The app's title bar's height (its `titleBar` attribute's).
     height: Cell<Option<f32>>,
     /// The `AppView`'s overlay (the window buttons go in it) and the box
@@ -145,6 +148,12 @@ pub(crate) fn window(surface: &Surface) -> Option<gtk::Window> {
 
 fn hidden(surface: &Surface) -> bool {
     surface.chrome.style.get() == TitleBarStyle::Hidden
+}
+
+/// GTK's window buttons go over the hidden title bar: not when the app
+/// draws its own (`controls: "app"`).
+fn system_controls(surface: &Surface) -> bool {
+    hidden(surface) && surface.chrome.controls_by.get() == TitleBarControls::System
 }
 
 /// Applies the title bar and the menu to the window (again: the window
@@ -230,6 +239,8 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         DesktopCommand::OpenWindow(_) => {}
         // GTK's menu bar always shows.
         DesktopCommand::SetMenuBar(_) => {}
+        // The Dock menu is macOS's.
+        DesktopCommand::SetDockMenu(_) => {}
         // This backend retains its existing GTK and role-label behavior.
         DesktopCommand::SetMenuLabels(_) => {}
         DesktopCommand::SetTray(tray) => crate::tray::set(surface, tray.as_ref()),
@@ -255,10 +266,12 @@ pub(crate) fn set_title_bar(surface: &Rc<Surface>, options: &TitleBarOptions) {
     let style = options.style;
     let height = options.height.map(|h| h.0);
     let resized = c.height.replace(height) != height;
-    if resized && c.style.get() == style {
+    let restyled = c.style.replace(style) != style;
+    let controls_changed = c.controls_by.replace(options.controls) != options.controls;
+    if resized && !restyled && !controls_changed {
         update_area(surface);
     }
-    if c.style.replace(style) != style
+    if (restyled || controls_changed)
         && let Some(window) = window(surface)
     {
         apply_title_bar(surface, &window);
@@ -319,6 +332,10 @@ fn apply_title_bar(surface: &Rc<Surface>, window: &gtk::Window) {
     let overlay = c.overlay.borrow().as_ref().and_then(|w| w.upgrade());
     if hidden(surface) {
         hide_header(surface, window);
+    } else {
+        show_header(surface, window);
+    }
+    if system_controls(surface) {
         let layout = hidden_layout(window);
         let existing = c.controls.borrow().clone();
         if let Some((start, end)) = existing {
@@ -364,7 +381,6 @@ fn apply_title_bar(surface: &Rc<Surface>, window: &gtk::Window) {
             drop(old);
         }
     } else {
-        show_header(surface, window);
         let old = c.decoration_watch.borrow_mut().take();
         drop(old);
         let taken = c.controls.borrow_mut().take();
@@ -499,6 +515,12 @@ fn update_area(surface: &Surface) {
                 }
             }
         }
+        // The app draws its own buttons: the bar keeps its height, no
+        // buttons take its ends.
+        None if hidden(surface) && !fullscreen => Edges {
+            top: Points(surface.chrome.height.get().unwrap_or(HEADER_HEIGHT)),
+            ..Edges::default()
+        },
         None => Edges::default(),
     };
     let mut env = surface.environment.get();
@@ -639,6 +661,7 @@ pub(crate) fn accelerator(shortcut: &Shortcut) -> Option<String> {
         Key::PageUp => "Page_Up".into(),
         Key::PageDown => "Page_Down".into(),
         Key::F(n) => format!("F{n}"),
+        Key::PrintScreen => "Print".into(),
     };
     out.push_str(&key);
     Some(out)
@@ -1317,6 +1340,60 @@ mod tests {
             assert!(window_controls(&surface).is_none());
             assert!(surface.chrome.decoration_watch.borrow().is_none());
             assert_eq!(surface.environment.get().title_bar, Edges::default());
+
+            window.destroy();
+            drop(restore);
+        });
+    }
+
+    #[test]
+    fn app_drawn_controls_add_no_gtk_buttons_and_keep_the_bar_height() {
+        gtk_test::run(|| {
+            let restore = RestoreDecorationLayout::set(":minimize,maximize,close");
+            let surface = gtk_test::surface();
+            let overlay = gtk::Overlay::new();
+            overlay.set_child(Some(&surface.root));
+            let slot = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            let outer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            outer.append(&slot);
+            outer.append(&overlay);
+            attach(&surface, &overlay, &slot);
+
+            let window = gtk::Window::new();
+            window.set_default_size(320, 200);
+            window.set_child(Some(&outer));
+            window.present();
+            assert!(wait_until(|| surface.root.is_mapped()));
+
+            let mut app = TitleBarOptions::default();
+            app.style = TitleBarStyle::Hidden;
+            app.height = Some(Points(51.0));
+            app.controls = TitleBarControls::App;
+            set_title_bar(&surface, &app);
+            let bar = Edges {
+                top: Points(51.0),
+                ..Edges::default()
+            };
+            assert!(wait_until(|| surface.environment.get().title_bar == bar));
+            assert!(window_controls(&surface).is_none());
+            assert!(surface.chrome.decoration_watch.borrow().is_none());
+            // The header is hidden, not removed: GTK keeps drawing the
+            // client-side frame (shadow, rounded corners, resize edges).
+            let header = header(&window).expect("a header kept for client-side decorations");
+            assert!(!header.is_visible());
+            assert!(window.is_decorated());
+
+            // Back to the system's buttons, then to the app's again.
+            let mut system = app;
+            system.controls = TitleBarControls::System;
+            set_title_bar(&surface, &system);
+            assert!(wait_until(|| {
+                surface.environment.get().title_bar.right > Points(0.0)
+            }));
+            assert!(window_controls(&surface).is_some());
+            set_title_bar(&surface, &app);
+            assert!(wait_until(|| surface.environment.get().title_bar == bar));
+            assert!(window_controls(&surface).is_none());
 
             window.destroy();
             drop(restore);

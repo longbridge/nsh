@@ -45,6 +45,29 @@ fn start_labelled(doc: Value, label: &str) -> Headless {
 }
 
 #[test]
+fn selection_rects_follow_the_clamped_sink() {
+    let mut app = start_labelled(paragraphs(&["line"; 32]), "Message");
+    let y = Arc::new(std::sync::Mutex::new(None));
+    let seen = y.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let nsh_core::MountItem::ViewProps { props, .. } = item
+                && let Some(value) = &props.accessibility.value
+                && let Some(rect) = value.text_selection_rects.first()
+            {
+                *seen.lock().unwrap() = Some(rect.origin.y);
+            }
+        }
+    });
+
+    // Once the sink reaches the top, the caret continues to move with the text.
+    app.scroll("id:editor", px(80.0)).unwrap();
+    let first = y.lock().unwrap().expect("caret above the viewport");
+    app.scroll("id:editor", px(7.0)).unwrap();
+    assert_eq!(*y.lock().unwrap(), Some(first - px(7.0)));
+}
+
+#[test]
 fn the_editor_is_one_text_box() {
     let app = start_labelled(paragraphs(&["hello world"]), "Message");
     let tree = app.screen().accessibility(None).unwrap().unwrap();

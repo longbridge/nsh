@@ -139,7 +139,7 @@ touches and UI tests meet each row once.
 
 Lists also take the scrolling props of [`Scroll`](./scroll.md#scrolling) (the `Scrollable` methods in Rust):
 `pagingEnabled`, `snapToInterval`, `snapToOffsets`, `snapToAlignment`, `disableIntervalMomentum`, `decelerationRate`,
-`bounces`, `contentInset`, `scrollbarInset`, `contentOffset`, `keyboardShouldPersistTaps`, `scrollEventThrottle`,
+`bounces`, `contentInset`, `scrollbarInset`, `fadingEdgeLength`, `contentOffset`, `keyboardShouldPersistTaps`, `scrollEventThrottle`,
 `scrollable`, `smoothWheel` and `wheelLineHeight`.
 Lists keep their scale.
 

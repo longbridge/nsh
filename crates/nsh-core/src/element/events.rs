@@ -316,7 +316,7 @@ fn cancel_reason(name: &str) -> Option<crate::webview::CancelReason> {
     }
 }
 
-thread_local! {
+crate::pooled_thread_local! {
     /// The web view a download event is being dispatched to: its node and
     /// the executor that reaches it. Set only while its listener runs, so
     /// the event's handle cannot be made anywhere else.
@@ -852,6 +852,13 @@ pub(crate) fn mouse(p: &EventPayload) -> Option<Cow<'_, MouseEvent>> {
     match p {
         EventPayload::Mouse(e) => Some(Cow::Borrowed(e)),
         _ => Some(Cow::Owned(MouseEvent::default())),
+    }
+}
+
+pub(crate) fn aux_click(p: &EventPayload) -> Option<Cow<'_, crate::AuxClickEvent>> {
+    match p {
+        EventPayload::AuxClick(e) => Some(Cow::Borrowed(e)),
+        _ => None,
     }
 }
 

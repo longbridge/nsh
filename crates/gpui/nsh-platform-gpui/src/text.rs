@@ -44,8 +44,8 @@ use std::{
 };
 
 use gpui::{
-    Font, FontFeatures, FontId, FontStyle, FontWeight, GlyphId, LineLayout, SharedString, TextRun,
-    TextSystem, WindowTextSystem, px,
+    Font, FontFeatureTag, FontFeatures, FontId, FontStyle, FontWeight, GlyphId, LineLayout,
+    SharedString, TextRun, TextSystem, WindowTextSystem, px,
 };
 use nsh_core::{
     ATTACHMENT_CHAR, Affinity, AttributedText, Bounds, Color, DecorationStyle, EllipsizeMode,
@@ -554,20 +554,19 @@ impl GpuiTextEngine {
             fallbacks.extend(platform.into_iter().flatten());
             Some(gpui::FontFallbacks::from_fonts(fallbacks))
         };
-        let features: Vec<(String, u32)> = style
+        // GPUI takes tags of letters and digits; nsh also accepts `_`, which
+        // no registered OpenType feature uses, so such a tag is left out.
+        let mut features = style
             .font_feature_settings
             .effective(style.font_variant)
-            .map(|(tag, value)| {
-                let tag = std::str::from_utf8(&tag).expect("validated ASCII tag");
-                (tag.to_owned(), value)
-            })
-            .collect();
+            .filter_map(|(tag, value)| Some((FontFeatureTag::new(tag)?, value)))
+            .peekable();
         let font = Font {
             family,
-            features: if features.is_empty() {
+            features: if features.peek().is_none() {
                 FontFeatures::default()
             } else {
-                FontFeatures(Arc::new(features))
+                FontFeatures::new(features)
             },
             fallbacks,
             weight: FontWeight(f32::from(style.font_weight)),
@@ -1250,37 +1249,8 @@ impl Builder<'_> {
             })
             .collect();
         flat.sort_by(|a, b| a.0.total_cmp(&b.0));
-        // (index, left, right, glyphs in `flat`)
-        let mut groups: Vec<(usize, f32, f32, Range<usize>)> = Vec::new();
-        for (k, g) in flat.iter().enumerate() {
-            match groups.last_mut() {
-                Some(last) if last.0 == g.5 => last.3.end = k + 1,
-                _ => groups.push((g.5, g.0, g.0, k..k + 1)),
-            }
-        }
         let width = f32::from(layout.width);
-        for k in 0..groups.len() {
-            groups[k].2 = groups.get(k + 1).map_or(width, |n| n.1).max(groups[k].1);
-        }
-        // Text order; a cluster split in two places is one.
-        groups.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
-        let mut merged: Vec<(usize, f32, f32, Vec<Range<usize>>)> = Vec::new();
-        for (index, left, right, glyphs) in groups {
-            match merged.last_mut() {
-                Some(m) if m.0 == index => {
-                    m.2 += right - left;
-                    m.1 = m.1.min(left);
-                    m.3.push(glyphs);
-                }
-                _ => merged.push((index, left, right - left, vec![glyphs])),
-            }
-        }
-        if merged.is_empty() {
-            // Nothing drawn (a zero-width character): one empty cluster.
-            merged.push((0, 0.0, width, Vec::new()));
-        }
-        // Characters before the first glyph's belong to its cluster.
-        merged[0].0 = 0;
+        let merged = glyph_clusters(text, flat.iter().map(|g| (g.0, g.5)), width);
         let n = merged.len();
         for k in 0..n {
             let (index, left, advance, ref glyphs) = merged[k];
@@ -1759,6 +1729,68 @@ struct Row {
     paragraph: u32,
     /// How far it starts in (`textIndent`; only a paragraph's first line).
     indent: f32,
+}
+
+/// True for a character that draws nothing and that no glyph of its
+/// neighbours stands for (unlike a joiner or a variation selector).
+fn draws_nothing(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{2060}' | '\u{FEFF}'
+    )
+}
+
+/// The clusters of `text`, shaped `width` wide into `glyphs` (left edge and
+/// byte index, in visual order), in text order: their byte index, left
+/// edge, advance and glyphs.
+fn glyph_clusters(
+    text: &str,
+    glyphs: impl Iterator<Item = (f32, usize)>,
+    width: f32,
+) -> Vec<(usize, f32, f32, Vec<Range<usize>>)> {
+    // (index, left, right, glyphs)
+    let mut groups: Vec<(usize, f32, f32, Range<usize>)> = Vec::new();
+    for (k, (x, index)) in glyphs.enumerate() {
+        match groups.last_mut() {
+            Some(last) if last.0 == index => last.3.end = k + 1,
+            _ => groups.push((index, x, x, k..k + 1)),
+        }
+    }
+    for k in 0..groups.len() {
+        groups[k].2 = groups.get(k + 1).map_or(width, |n| n.1).max(groups[k].1);
+    }
+    // Text order; a cluster split in two places is one.
+    groups.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    let mut merged: Vec<(usize, f32, f32, Vec<Range<usize>>)> = Vec::new();
+    for (index, left, right, glyphs) in groups {
+        match merged.last_mut() {
+            Some(m) if m.0 == index => {
+                m.2 += right - left;
+                m.1 = m.1.min(left);
+                m.3.push(glyphs);
+            }
+            _ => merged.push((index, left, right - left, vec![glyphs])),
+        }
+    }
+    if merged.is_empty() {
+        // Nothing drawn (a zero-width character): one empty cluster.
+        merged.push((0, 0.0, width, Vec::new()));
+    }
+    // A shaper may give a character that draws nothing no glyph (Core
+    // Text's has none). It is an empty cluster of its own: in a neighbour's,
+    // that one would take its style, and its carets would share the width.
+    let bare: Vec<_> = text
+        .char_indices()
+        .filter(|&(i, c)| draws_nothing(c) && merged.binary_search_by_key(&i, |m| m.0).is_err())
+        .map(|(i, _)| (i, 0.0, 0.0, Vec::new()))
+        .collect();
+    if !bare.is_empty() {
+        merged.extend(bare);
+        merged.sort_by_key(|m| m.0);
+    }
+    // Other characters before the first glyph's belong to its cluster.
+    merged[0].0 = 0;
+    merged
 }
 
 /// The order in which items of bidi `levels` show from left to right
@@ -2799,12 +2831,19 @@ fn stroke(
                 }
             }
             DecorationStyle::Dashed => {
-                let (dash, gap) = (3.0 * t, 2.0 * t);
-                let mut at = x;
-                while at < x + width {
-                    let w = dash.min(x + width - at);
-                    cx.fill_rect(crate::geom::rect(at, top, w, t), [0.0; 4], color);
-                    at += dash + gap;
+                // Whole dashes at both ends, their edges on whole device
+                // pixels.
+                let edge = |v: f32| (v / px1).round() * px1;
+                let dashes = nsh_core::DecorationDashes::new(Points(width), Points(t));
+                for (start, end) in dashes.within(Points::ZERO, Points(width)) {
+                    let (start, end) = (edge(x + start.0), edge(x + end.0));
+                    if end > start {
+                        cx.fill_rect(
+                            crate::geom::rect(start, top, end - start, t),
+                            [0.0; 4],
+                            color,
+                        );
+                    }
                 }
             }
             DecorationStyle::Dotted => {
@@ -4552,13 +4591,19 @@ pub(crate) mod tests {
         assert_eq!(&*engine.face(&style).font.family, "Pacifico");
         let featured = ResolvedTextStyle {
             font_variant: nsh_core::FontVariant(nsh_core::FontVariant::TABULAR_NUMS),
-            font_feature_settings: nsh_core::FontFeatureSettings::parse("'tnum' 0, 'ss01' 3")
-                .unwrap(),
+            // `ss_1` is no tag GPUI takes: it is left out.
+            font_feature_settings: nsh_core::FontFeatureSettings::parse(
+                "'tnum' 0, 'ss01' 3, 'ss_1' 1",
+            )
+            .unwrap(),
             ..style
         };
         assert_eq!(
             engine.font(&featured).features.tag_value_list(),
-            &[("ss01".to_owned(), 3), ("tnum".to_owned(), 0)]
+            &[
+                (FontFeatureTag::expect_valid(*b"ss01"), 3),
+                (FontFeatureTag::expect_valid(*b"tnum"), 0)
+            ]
         );
         assert!(engine.font(&style).features.tag_value_list().is_empty());
         // Pacifico is tall: its lines are more than 1.5 ems.
@@ -4611,6 +4656,37 @@ pub(crate) mod tests {
         let latin = h("Grace");
         assert_eq!(h("Grace你好世界"), latin, "CJK");
         assert_eq!(h("Grace😀"), latin, "emoji");
+    }
+
+    /// What shapers give, without one: Core Text leaves out the glyphs of
+    /// characters that draw nothing.
+    #[test]
+    fn characters_without_a_glyph_are_clusters_of_their_own() {
+        let clusters = |text: &str, glyphs: &[(f32, usize)], width| {
+            glyph_clusters(text, glyphs.iter().copied(), width)
+                .into_iter()
+                .map(|(index, _, advance, glyphs)| (index, advance, glyphs.len()))
+                .collect::<Vec<_>>()
+        };
+        // Before the text, in it and at its end.
+        assert_eq!(
+            clusters("\u{200B}ab", &[(0.0, 3), (10.0, 4)], 20.0),
+            [(0, 0.0, 0), (3, 10.0, 1), (4, 10.0, 1)]
+        );
+        assert_eq!(
+            clusters("a\u{2060}b\u{200B}", &[(0.0, 0), (10.0, 4)], 20.0),
+            [(0, 10.0, 1), (1, 0.0, 0), (4, 10.0, 1), (5, 0.0, 0)]
+        );
+        // With a glyph, as other shapers give, the same.
+        assert_eq!(
+            clusters("\u{200B}a", &[(0.0, 0), (0.0, 3)], 10.0),
+            [(0, 0.0, 1), (3, 10.0, 1)]
+        );
+        assert_eq!(clusters("\u{200B}", &[], 0.0), [(0, 0.0, 0)]);
+        // A ligature and a joined emoji stay whole.
+        assert_eq!(clusters("fi", &[(0.0, 0)], 10.0), [(0, 10.0, 1)]);
+        let family = "\u{1F468}\u{200D}\u{1F469}";
+        assert_eq!(clusters(family, &[(0.0, 0)], 20.0), [(0, 20.0, 1)]);
     }
 
     /// Nothing of a hidden run is drawn: not its emoji, which keep their

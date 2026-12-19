@@ -681,6 +681,10 @@ export interface PinchEvent {
 /** A mouse button (GPUI's `MouseButton`). */
 export type MouseButton = "left" | "right" | "middle" | "back" | "forward";
 
+/** A non-primary mouse button click: the payload of `onAuxClick` (`nsh_core::AuxClickEvent`). */
+export type AuxClickEvent = Pick<MouseEvent, "position" | "pagePosition" | "modifiers"> &
+  ({ button: Exclude<MouseButton, "left"> } | { button: "other"; nativeButton: number });
+
 /** The kind of pointer behind an event (the DOM's `pointerType`). */
 export type PointerType = "mouse" | "pen" | "touch";
 
@@ -850,6 +854,12 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         on::ALL,
         "(e: MouseEvent) => void",
         "A mouse button was released over the view (or a view inside it): which button (`e.button`), where, and with the modifiers. The primary button's release also reports `onPressUp`. Desktops, the terminal and the web; a release outside the view is not reported.",
+    ),
+    (
+        EventKind::AuxClick,
+        on::ALL,
+        "(e: AuxClickEvent) => void",
+        "A non-primary mouse button was pressed and released within the press slop without an existing action (such as a context menu or back navigation) taking either transition: which button (`e.button`, with `e.nativeButton` when `\"other\"`), where, and with the modifiers. Dispatched after `onMouseUp`, bubbling inside out from the nearest live view shared by the press and release hit paths to enabled listening ancestors. Desktops, the terminal and the web.",
     ),
     (
         EventKind::ContextMenu,
@@ -1257,8 +1267,10 @@ pub const INTERNAL_EVENTS: &[EventKind] = &[
     EventKind::CanvasImage,
     EventKind::FileRequest,
     EventKind::Notification,
+    EventKind::MediaSession,
     EventKind::UrlScheme,
     EventKind::SecondInstance,
+    EventKind::ShareText,
     EventKind::Audio,
     EventKind::Window,
     EventKind::EditAction,

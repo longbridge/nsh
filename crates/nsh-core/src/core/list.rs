@@ -11,7 +11,9 @@
 //! # Binding cells
 //!
 //! The window (sparse prefix sums over measured row deltas) renders one extra screen above
-//! and below the viewport. The core asks JS to bind cells with
+//! and below the viewport, at most [`MAX_OVERSCAN`], less once its rows are
+//! laid out and cost many native views ([`ListState::update_cost`]). The core
+//! asks JS to bind cells with
 //! `__nsh_list(listId, [slot, index, …])`; JS updates a cell's content inside
 //! `batch` and then sets its `cellIndex` to confirm, and only confirmed cells
 //! are measured and positioned. New cells are created with their first
@@ -36,8 +38,8 @@
 //! screen readers until they are placed again (`Core::set_spare`). An item
 //! shows in one cell at most: a cell whose item went reads the item now at
 //! its old index, which is its own unless another cell moved there with
-//! it; then the components' lists let its content go before it reads
-//! there, and it is the first cell a new item takes. The
+//! it; then the lists let its content go before it reads there, and it
+//! is the first cell a new item takes. The
 //! header, footer and empty placeholder are cells with a role
 //! (`slot="header"`, ...) and are never recycled. A list under
 //! `display: none` has no size and is not updated: it keeps its window
@@ -419,6 +421,17 @@ const OVERSCAN: f32 = 1.0;
 /// ahead. Phone and ordinary window lists are shorter and keep a full
 /// viewport.
 const MAX_OVERSCAN: f32 = 1000.0;
+/// The native views a list keeps in its overscan on each side: rows that
+/// cost more views per point than this over [`MAX_OVERSCAN`] get less
+/// overscan ([`ListState::update_cost`]). Rows of a few views (a text, an
+/// icon, a button) stay well under it and keep the whole cap; a dense
+/// table's rows of dozens of views get about [`MIN_OVERSCAN`], which keeps
+/// a third fewer layers mounted for a few percent more binding (#6022).
+const OVERSCAN_VIEWS: f32 = 512.0;
+/// The least overscan costly rows bring the cap down to: what a fling's
+/// next [`URGENT_STEPS`] frames reach at 50 pt a frame, so its rows are
+/// bound before they show.
+const MIN_OVERSCAN: f32 = 200.0;
 /// How many of the scroll's recent steps ahead of the viewport bind with
 /// the window, not paced: the rows a commit binds show a frame after the
 /// report at best (the engine's turn, then the main thread's), two or three
@@ -472,10 +485,13 @@ pub(super) struct Slot {
     pub(super) placed: Option<u32>,
     /// The cell's content was bound to an item that went, and the item now
     /// at its index is another cell's (or there is none): it shows nothing
-    /// (a component's list let its content go), or that other cell's item.
-    /// Such a cell is the first a new item takes
+    /// (its list let its content go), or the item that went. Such a cell
+    /// is the first a new item takes
     /// ([`ListState::adopt_orphans`]).
     pub(super) stale: bool,
+    /// Native views in its cell when it was last laid out (0 before):
+    /// what its row costs ([`ListState::update_cost`]).
+    pub(super) views: u32,
 }
 
 impl Slot {
@@ -810,6 +826,20 @@ pub(super) struct ListState {
     pub(super) revealing: bool,
     /// `loadMoreAtStartThreshold`, in viewports.
     pub(super) start_threshold: f32,
+    /// The most overscan on each side, in points: [`MAX_OVERSCAN`], less
+    /// for costly rows ([`Self::update_cost`]).
+    max_overscan: f32,
+    /// A cell was laid out since [`Self::update_cost`] last costed the
+    /// rows.
+    cost_stale: bool,
+    /// The core binds and lays out this list's cells itself, in the rounds
+    /// of one commit (a Rust component's list): its first window binds the
+    /// viewport, and the overscan the next round, within the cap the
+    /// viewport's rows set ([`Self::windowed`]).
+    pub(super) cost_first: bool,
+    /// The list worked out a window, or had no rows. Only its first window
+    /// holds: one that opened empty binds rows that come later as before.
+    windowed: bool,
     /// The lookahead `onPrefetch` last covered (items `first..=last`); `None`
     /// after a change of the items that moves or replaces rows, which starts
     /// over.
@@ -945,6 +975,10 @@ impl ListState {
             revealing: false,
             resized: false,
             start_threshold: START_THRESHOLD,
+            max_overscan: MAX_OVERSCAN,
+            cost_stale: false,
+            cost_first: false,
+            windowed: false,
             prefetched: None,
             offset: 0.0,
             viewport: 0.0,
@@ -1335,10 +1369,11 @@ impl ListState {
     /// content reads, and whether it showed the item there) show the item
     /// now at that index. One no other cell shows is that item's (it takes
     /// the cell back as it is, as a spare cell's); one another cell shows
-    /// too (an item moved there with its cell) shows nothing, as do those
-    /// past the end: the components' lists let its content go before it
-    /// reads there (`move_rows` in `core/components.rs`, by the same rule),
-    /// and it is the first a new item takes ([`Slot::stale`]).
+    /// too (an item moved there with its cell) shows nothing: the lists
+    /// let its content go before it reads there (`move_rows` in
+    /// `core/components.rs`, which does the same past the end, and the
+    /// runtimes' lists), and it is the first a new item takes
+    /// ([`Slot::stale`]).
     fn adopt_orphans(&mut self, orphans: Vec<(usize, u32, bool)>) {
         let mut shown: Vec<u32> = self.slots.iter().filter_map(|s| s.requested).collect();
         shown.sort_unstable();
@@ -1797,7 +1832,6 @@ impl ListState {
     }
 
     /// Whether a scroll command's target is still followed.
-    #[cfg(test)]
     pub(super) fn pinned(&self) -> bool {
         self.pin.is_some()
     }
@@ -2390,6 +2424,16 @@ impl ListState {
         }
     }
 
+    /// A spare or pending paced cell can resize and return without a render.
+    /// Measure it before anchoring, leaving newly adopted rows to
+    /// [`Self::measured_unknown`].
+    pub(super) fn item_to_measure(&self, slot: &Slot) -> Option<u32> {
+        slot.ready().or_else(|| {
+            let i = slot.rendered?;
+            (slot.requested == Some(i) && self.sizes.items.contains_key(&i)).then_some(i)
+        })
+    }
+
     /// Records a measured size. Returns the change if the item's row lies
     /// above the visible rows (the caller scrolls by it so the visible
     /// content stays put): entirely before the viewport, or, measured for
@@ -2695,6 +2739,7 @@ impl ListState {
                     requested: None,
                     placed: None,
                     stale: false,
+                    views: 0,
                 },
             );
         }
@@ -2780,7 +2825,62 @@ impl ListState {
 
     /// How far beyond the viewport, on each side, items stay rendered.
     fn overscan(&self) -> f32 {
-        (self.viewport * OVERSCAN).min(MAX_OVERSCAN)
+        (self.viewport * OVERSCAN).min(self.max_overscan)
+    }
+
+    /// Cell `slot` was laid out with `views` native views in it.
+    pub(super) fn cell_laid_out(&mut self, slot: u32, views: u32) {
+        if let Some(s) = self.slots.get_mut(slot as usize) {
+            s.views = views;
+            self.cost_stale = true;
+        }
+    }
+
+    /// Sets [`Self::max_overscan`] from what the rows the list shows cost:
+    /// [`OVERSCAN_VIEWS`] spread over their views per point of the main
+    /// axis, within [`MIN_OVERSCAN`]..=[`MAX_OVERSCAN`]. A cap within an
+    /// eighth of [`MAX_OVERSCAN`] is [`MAX_OVERSCAN`], and a change of less
+    /// than an eighth is kept out, so rows that vary a little do not move
+    /// the window as they scroll by. Runs before the window is worked out,
+    /// so a list's first window binds whole, as one did before rows were
+    /// costed: the runtime's lists bind its overscan over their turns'
+    /// budget, nearest the viewport first, and the cells laid out in the
+    /// meantime set the cap the rest binds within.
+    fn update_cost(&mut self) {
+        if !self.cost_stale {
+            return;
+        }
+        let (mut views, mut length) = (0u64, 0.0f64);
+        for s in &self.slots {
+            if let Some(i) = s.ready()
+                && s.views > 0
+                && let Some(&size) = self.sizes.items.get(&i)
+            {
+                views += u64::from(s.views);
+                length += f64::from(size);
+            }
+        }
+        // Cells laid out before they show their item or are measured count
+        // once they do: their layout may not change then.
+        if views == 0 {
+            return;
+        }
+        self.cost_stale = false;
+        // Items side by side share their row's length.
+        let length = length / f64::from(self.columns.max(1));
+        let cap = (f64::from(OVERSCAN_VIEWS) * length / views as f64) as f32;
+        let cap = if cap > MAX_OVERSCAN * 7.0 / 8.0 {
+            MAX_OVERSCAN
+        } else {
+            cap.max(MIN_OVERSCAN)
+        };
+        if (cap - self.max_overscan).abs() > self.max_overscan / 8.0 {
+            log::debug!(
+                "list overscan cap {:.0} pt: {views} views over {length:.0} pt of rows",
+                cap
+            );
+            self.max_overscan = cap;
+        }
     }
 
     /// The span of content (main axis, content coordinates) whose items
@@ -2791,6 +2891,20 @@ impl ListState {
             self.offset - overscan,
             self.offset + self.viewport + overscan,
         )
+    }
+
+    /// The span of content (main axis, content coordinates) where
+    /// `update_window` currently binds items: the viewport and overscan with
+    /// unused overscan near an end folded to the opposite side.
+    pub(super) fn bound_window(&self) -> (f32, f32) {
+        let (start, end) = self.item_window(self.natural_offset());
+        if self.inverted {
+            let len = self.content_len();
+            (len - end, len - start)
+        } else {
+            let lead = self.leading();
+            (start + lead, end + lead)
+        }
     }
 
     /// The natural span whose items are bound with the viewport at `at`:
@@ -2889,11 +3003,14 @@ impl ListState {
     /// viewport or just ahead of it (all of them unless `paced`). Returns
     /// the load-more events to raise.
     pub(super) fn update_window(&mut self, binds: &mut Vec<(u32, u32)>) -> Edges {
+        self.update_cost();
         self.dirty = false;
         // Cells whose item moved: the runtime learns their new index (cheap:
         // the cell shows the same item) before anything else binds.
         binds.append(&mut self.moved);
         if self.count == 0 || self.viewport <= 0.0 {
+            // Opened empty: rows that come later bind whole.
+            self.windowed |= self.count == 0;
             for slot in 0..self.slots.len() {
                 self.unbind(slot as u32);
             }
@@ -2930,10 +3047,10 @@ impl ListState {
         // was resized): they take it back as it is, nothing to make again.
         // Then the rest, each in any free cell. Cells that show no item of
         // their own (`Slot::stale`; data changes leave them, scrolling none)
-        // show another cell's in the runtime's lists: those go first, to
-        // show it once. A component's list let their content go: those go
-        // last, after the cells that still show an item, which are bound
-        // again rather than made.
+        // show an item that went in the runtime's lists: those go first. A
+        // component's list let their content go: those go last, after the
+        // cells that still show an item, which are bound again rather than
+        // made.
         let stale = (self.free.iter()).any(|&s| self.slots[s as usize].stale);
         let first = self.paced;
         let bind = |this: &mut Self, i: u32, own: bool| {
@@ -2967,6 +3084,7 @@ impl ListState {
                             requested: None,
                             placed: None,
                             stale: false,
+                            views: 0,
                         });
                         this.slots.len() as u32 - 1
                     }
@@ -2995,6 +3113,13 @@ impl ListState {
             }
         }
         let (start, end) = self.urgent_span(at);
+        // A list that costs its rows first binds its first window's
+        // viewport alone, and goes round once for the overscan.
+        let hold = self.cost_first
+            && !std::mem::replace(&mut self.windowed, true)
+            && range.is_some_and(|(first, last)| {
+                (first..=last).any(|i| self.item_overlaps(i, at, at + self.viewport))
+            });
         let new = binds.len();
         for slot in 0..self.slots.len() {
             let s = self.slots[slot];
@@ -3002,7 +3127,7 @@ impl ListState {
             if s.requested == Some(i) {
                 continue;
             }
-            if !self.paced
+            if (!self.paced && !hold)
                 || sticky == Some(i)
                 || before == Some(i)
                 || kept.contains(&i)
@@ -3015,6 +3140,9 @@ impl ListState {
         }
         binds[new..].sort_unstable_by_key(|b| b.1);
         self.kept = kept;
+        // The overscan binds the next round, once the viewport's rows are
+        // laid out.
+        self.dirty |= hold;
 
         let total = self.blocks().total;
         let near_end = at + self.viewport >= total - self.viewport * self.end_threshold;
@@ -3313,6 +3441,174 @@ mod tests {
         // A phone-sized list keeps a full viewport each side.
         let l = list(1000, 50.0, 800.0);
         assert_eq!(l.render_window(), (-800.0, 1600.0));
+    }
+
+    /// The overscan follows what the rows cost. A list's first window
+    /// binds whole, as before rows were costed; rows of a few views keep
+    /// it. Once costly rows are laid out the cap comes down (to
+    /// [`MIN_OVERSCAN`] at least): a paced list's overscan still waiting
+    /// binds within it and no cell is made past it, and a list that bound
+    /// its whole window at once keeps those cells for recycling, unless it
+    /// costs its rows first. A cheaper row raises the cap again; small
+    /// changes keep it.
+    #[test]
+    fn costly_rows_lower_the_overscan_cap() {
+        // 1000 rows of 50 pt in a 2000 pt viewport at 10000: rows 200..=239
+        // in view. Cells are made, render and are laid out with `views`.
+        let lay_out = |l: &mut ListState, binds: &mut Vec<(u32, u32)>, views: u32| {
+            for (slot, index) in binds.drain(..) {
+                l.add_slot_cell(CellSlot::Item(slot), 100 + slot);
+                l.rendered(100 + slot, index);
+                l.measured(index, 50.0);
+                l.cell_laid_out(slot, views);
+            }
+        };
+        let window = |l: &ListState| {
+            let mut rows: Vec<u32> = l.slots.iter().filter_map(|s| s.index).collect();
+            rows.sort_unstable();
+            (rows[0], *rows.last().unwrap(), rows.len())
+        };
+        // Cells the runtime made: a slot assigned but never asked for has
+        // none.
+        let cells = |l: &ListState| l.slots.iter().filter(|s| s.cell != u32::MAX).count();
+        let new = |paced: bool| {
+            let mut l = ListState::new();
+            l.set_estimated(50.0);
+            l.set_count(1000);
+            l.viewport = 2000.0;
+            l.offset = 10_000.0;
+            l.paced = paced;
+            l
+        };
+        let mut binds = Vec::new();
+
+        // Bound at once: the whole 1000 pt each side, 9000..13000 -> rows
+        // 180..=260. Rows of 3 views (0.06 a point, under the budget) keep
+        // it.
+        let mut l = new(false);
+        l.update_window(&mut binds);
+        assert_eq!(binds.len(), 81);
+        lay_out(&mut l, &mut binds, 3);
+        l.update_window(&mut binds);
+        assert!(binds.is_empty());
+        assert_eq!((window(&l), cells(&l)), ((180, 260, 81), 81));
+
+        // Paced: the viewport binds with the window, the overscan waits.
+        // Rows of 60 views (1.2 a point) cap it at 512 / 1.2 = 426.7 pt,
+        // 9573..12427 -> rows 191..=248: what still waits binds within it,
+        // and no cell is made past it.
+        let mut l = new(true);
+        l.update_window(&mut binds);
+        let mut bound: Vec<u32> = binds.iter().map(|b| b.1).collect();
+        bound.sort_unstable();
+        assert_eq!(bound, (200..240).collect::<Vec<_>>());
+        assert!(l.has_paced());
+        lay_out(&mut l, &mut binds, 60);
+        l.update_window(&mut binds);
+        while l.take_paced(16, &mut binds) > 0 {}
+        lay_out(&mut l, &mut binds, 60);
+        assert_eq!((window(&l), cells(&l)), ((191, 248, 58), 58));
+
+        // Rows of 500 views (10 a point, 51 pt) stop at the 200 pt floor:
+        // 9800..12200 -> rows 196..=244.
+        for slot in 0..l.slots.len() as u32 {
+            l.cell_laid_out(slot, 500);
+        }
+        l.update_window(&mut binds);
+        assert_eq!(window(&l), (196, 244, 49));
+        // Rows of 3 views again: the whole window comes back.
+        for slot in 0..l.slots.len() as u32 {
+            l.cell_laid_out(slot, 3);
+        }
+        l.update_window(&mut binds);
+        while l.take_paced(16, &mut binds) > 0 {}
+        lay_out(&mut l, &mut binds, 3);
+        assert_eq!(window(&l), (180, 260, 81));
+        // Rows of 28 views (914 pt) are within an eighth of the most: the
+        // whole window stays.
+        for slot in 0..l.slots.len() as u32 {
+            l.cell_laid_out(slot, 28);
+        }
+        l.update_window(&mut binds);
+        assert_eq!(window(&l), (180, 260, 81));
+
+        // Bound at once, then costed: the window narrows to the cap, and
+        // the cells made for the whole one stay for recycling. 61 views
+        // (419.7 pt) is within an eighth of 426.7: the window stays.
+        let mut l = new(false);
+        l.update_window(&mut binds);
+        lay_out(&mut l, &mut binds, 60);
+        l.update_window(&mut binds);
+        assert_eq!((window(&l), cells(&l)), ((191, 248, 58), 81));
+        for slot in 0..l.slots.len() as u32 {
+            l.cell_laid_out(slot, 61);
+        }
+        l.update_window(&mut binds);
+        assert_eq!(window(&l), (191, 248, 58));
+
+        // Cells laid out before they show their item cost nothing then, and
+        // count once they show it, with no layout in between.
+        let mut l = new(true);
+        l.update_window(&mut binds);
+        for &(slot, _) in &binds {
+            l.add_slot_cell(CellSlot::Item(slot), 100 + slot);
+            l.cell_laid_out(slot, 60);
+        }
+        let mut waiting = Vec::new();
+        l.update_window(&mut waiting);
+        assert_eq!(window(&l), (180, 260, 81));
+        for (slot, index) in binds.drain(..) {
+            l.rendered(100 + slot, index);
+            l.measured(index, 50.0);
+        }
+        l.update_window(&mut binds);
+        assert_eq!(window(&l), (191, 248, 58));
+
+        // A list that costs its rows first (a Rust component's) binds its
+        // first window's viewport alone and goes round once: the overscan
+        // binds the next round within the cap the viewport's rows set, and
+        // no cell is made past it.
+        let viewport_first = |l: &mut ListState, binds: &mut Vec<(u32, u32)>| {
+            l.cost_first = true;
+            l.update_window(binds);
+            let mut bound: Vec<u32> = binds.iter().map(|b| b.1).collect();
+            bound.sort_unstable();
+            assert_eq!(bound, (200..240).collect::<Vec<_>>());
+            assert!(l.dirty, "it goes round for the overscan");
+        };
+        let mut l = new(false);
+        viewport_first(&mut l, &mut binds);
+        lay_out(&mut l, &mut binds, 60);
+        l.update_window(&mut binds);
+        lay_out(&mut l, &mut binds, 60);
+        assert_eq!((window(&l), cells(&l)), ((191, 248, 58), 58));
+        // Rows of a few views get the whole window the same round.
+        let mut l = new(false);
+        viewport_first(&mut l, &mut binds);
+        lay_out(&mut l, &mut binds, 3);
+        l.update_window(&mut binds);
+        lay_out(&mut l, &mut binds, 3);
+        assert_eq!((window(&l), cells(&l)), ((180, 260, 81), 81));
+        // It holds once: rows not laid out by the next round leave the
+        // whole window to bind.
+        let mut l = new(false);
+        viewport_first(&mut l, &mut binds);
+        binds.clear();
+        l.update_window(&mut binds);
+        assert_eq!(binds.len(), 41);
+        assert!(!l.dirty);
+        // Only the first window holds: a list that opened with no rows binds
+        // the rows that come later whole, as before.
+        let mut l = new(false);
+        l.cost_first = true;
+        l.set_count(0);
+        binds.clear();
+        l.update_window(&mut binds);
+        assert!(binds.is_empty());
+        l.set_count(1000);
+        l.update_window(&mut binds);
+        assert_eq!(binds.len(), 81);
+        assert!(!l.dirty);
     }
 
     #[test]

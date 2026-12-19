@@ -1,8 +1,8 @@
 ---
 title: nshm
 description: "nshm（NSH 模块）：任何 Native Shell 应用都能用 nsh add 安装的组件、模块和类，可以是 Rust crate 或纯 TSX；版本、锁文件、共享安装、平台 nshm，以及如何编写和发布。"
-order: 5.7
-group: start
+order: 20
+group: rust
 ---
 
 # nshm
@@ -126,7 +126,7 @@ nsh remove nsh-omarchy     # 从 nsh.json、nsh.lock 和应用的 crate 中移�
 
 Rust 只来自 nshm 的应用，宿主用运行它的那个 nsh 构建：正式版用 crates.io 上它那个版本的 crate，nightly 用它自己那个提交的 crate，在源码目录里构建的 `nsh` 用该目录里的 crate。`nsh-extra` 与 nsh 一起发布，所以按版本要求依赖它的应用拿到的就是同一个 nsh 的 `nsh-extra`（有自己 crate 的应用，则是该 crate 所用 nsh 的那一份），并记录在 `nsh.lock` 中。为更早 nsh 写的要求（如 nsh 0.8 下的 `"^0.7"`）使用当前 nsh 的版本，`nsh update` 会把要求改成该版本；要求更新的 nsh 时会报错，同时指出两者，并提示用 `nsh upgrade` 升级 nsh（与 `bun upgrade` 升级 Bun 一致）。写了 `"path"`、`"github"` 或 `"git"` 的条目按原样使用。
 
-有自己 crate 的应用也可以只在 `Cargo.toml` 里依赖 Rust nshm，和依赖其他 crate 一样，来自 crates.io、Git（仓库子目录里的 crate 也可以）或本地路径。`nsh` 会在该 crate 的依赖（直接或间接）里找出 Rust nshm，像 `"dependencies"` 里的一样链接：它们的 `#[native_module]` 入口在应用启动时运行，启用该 crate 打开的 feature，`nsh run`、`nsh test` 和打包都一样，TSX 也按标识导入它们。同时列在 `"dependencies"` 里的只链接一次。
+有自己 crate 的应用也可以只在 `Cargo.toml` 里依赖 Rust nshm，和依赖其他 crate 一样，来自 crates.io、Git（仓库子目录里的 crate 也可以）或本地路径。`nsh` 会在该 crate 的依赖（直接或间接）里找出 Rust nshm，像 `"dependencies"` 里的一样链接：它们的 `#[native_module]` 入口在应用启动时运行，启用该 crate 打开的 feature，`nsh run`、`nsh test` 和打包都一样，TSX 也按标识导入它们。签名包会把 bundle 导入的这类 nshm 列入它需要的 nshm，和 `nsh.lock` 里的一样（[签名包](./signed-packages.md)）。同时列在 `"dependencies"` 里的只链接一次。
 
 包含多个模块的 crate 把每个模块放在一个 Cargo feature 后面，应用只开启自己用到的，也只承担这些模块的体积、权限和商店声明。`--features` 用来开启它们，条目随之写成对象形式：
 
@@ -534,10 +534,11 @@ function toggle() {
 }
 ```
 
-- `start` 立即返回会话。会话按顺序报告：麦克风打开、识别器开始监听时 `start`；转写每次变化时 `result`（`text` 始终是到目前为止的完整转写，应用照原样显示即可）；最后一次 `end`，之后不再有事件。`stop()` 停止监听，让识别器处理完已听到的内容：最后一个 `isFinal: true` 的结果，然后 `end`。`abort()` 立即结束会话，不带错误。麦克风只有一个，所以同一时间只运行一个会话：开始新会话会结束正在运行的会话。同一个应用在同一个视图里开始的新会话像 `abort()` 一样结束它，不带错误；进程里另一个应用或视图（嵌入应用的另一个 `AppView`）开始的会话以 `"audio-capture"` 结束它，因为麦克风被拿走了。
+- `start` 立即返回会话。会话按顺序报告：麦克风打开、识别器开始监听时 `start`；转写每次变化时 `result`（`text` 始终是到目前为止的完整转写，应用照原样显示即可）；最后一次 `end`，之后不再有事件。`stop()` 停止监听，让识别器处理完已听到的内容。成功时会先收到一个 `isFinal: true` 的结果，再收到 `end`。`abort()` 立即结束会话，不带错误。麦克风只有一个，所以同一时间只运行一个会话：开始新会话会结束正在运行的会话。同一个应用在同一个视图里开始的新会话像 `abort()` 一样结束它，不带错误；进程里另一个应用或视图（嵌入应用的另一个 `AppView`）开始的会话以 `"audio-capture"` 结束它，因为麦克风被拿走了。
 - `end` 带有最后的转写，会话失败时还带有 `error`，名称与 Web Speech API 一致：`"not-allowed"`（用户或系统不允许使用麦克风或语音识别，或应用在后台）、`"no-speech"`（没有听到说话）、`"audio-capture"`（无法使用麦克风）、`"network"`（识别器需要网络）、`"language-not-supported"`（识别器不认识 `lang`）、`"unavailable"`（这里没有识别器，或暂时不可用）和 `"failed"`。
 - 选项类型不对时 `start` 抛出 `TypeError`，`lang` 不是语言标签时抛出 `RangeError`。
 - macOS 和 iOS 上、有语音识别服务的 Android 设备上、有听写语言和麦克风的 Windows 上、支持 Web Speech API 的浏览器里（Chrome、Edge 等基于 Chromium 的浏览器，以及 Safari），以及应用给模块设置了自己的识别器的地方，`available()` 为 `true`。Linux 上和终端应用里为 `false`。
+- 在 iOS 上，录音被打断或音频设备发生变化时，会话以 `"audio-capture"` 结束。识别失败或 `stop()` 超时时，请检查 `end.error`。`end.text` 可能仍是临时文本，只有 `isFinal: true` 的 `result` 才是最终结果。
 - 在 Web 上，页面需要安全上下文（HTTPS，开发时也可以是 `localhost`）才能使用麦克风；用 iframe 嵌入应用的页面需要允许麦克风（`allow="microphone"`）。Chrome 使用它的在线服务识别，所以连接断开时报告 `"network"`。
 - 声明了 `"capabilities"` 的应用用 [`"speech": true`](./sandbox-and-capabilities.md#speech) 授予 `Speech`。没有授予时 `start` 抛出一个 `Error`，其 `code` 为 `"ERR_ACCESS_DENIED"`，`permission` 为 `"speech"`。
 
@@ -553,7 +554,7 @@ async fn dictate() -> String {
     let mut text = String::new();
     while let Some(event) = recognition.next().await {
         match event {
-            SpeechEvent::Result { text: heard, .. } => text = heard,
+            SpeechEvent::Result { text: heard, is_final: true } => text = heard,
             SpeechEvent::End { .. } => break,
             _ => {}
         }
@@ -698,6 +699,59 @@ pub fn Gauge(props: GaugeProps) -> impl IntoElement {
 nshm 兼容的 NSH 版本就是它自己对 `nsh-core` 的版本要求（`nsh-core = "0.6"`，或用 `nsh-core.workspace = true` 沿用工作区的要求），`nsh add` 在编译前会与当前 `nsh` 比对。在 Cargo 工作区里开发的 nshm 会像 Cargo 一样从工作区取得版本号和这项要求；它本身就是工作区的根 package 时，取自它自己的清单。它的 TypeScript 声明由 Rust 类型生成，应用检查 TSX 时会像检查自己的 crate 一样检查对它的使用。
 
 [nsh-omarchy 的 `src/lib.rs`](https://github.com/native-shell/nsh-omarchy/blob/main/src/lib.rs) 是一个完整的例子：它的组件由 `#[native_module("nsh-omarchy")]` 导出给 TSX，另有 `Omarchy` 主题模块。
+
+应用按每个 `#[native_module]` set 所在的 crate 报告它链接的 Rust nshm：crate 的包名和版本。连同运行时版本和它提供的可选部件（`plot`、`rich-editor`、`zlib` 模块、`nsh-extra` 的 `extra-camera`……），这就是应用的宿主描述（`nsh_engine::host_profile`）；包在运行前会对照它检查自己的需要（[签名包](./signed-packages.md)）。发布 nshm 时像发布任何 crate 一样用版本号说明改了什么：链接 `0.3.4` 的应用能运行针对 `0.3.0` 到 `0.3.4` 构建的包；不兼容的改动发布 `0.4.0`。`nsh-extra` 等 NSH 自己的 nshm 跟随运行时的版本，包的 `minRuntime` 已经覆盖它们。
+
+### 记录它的 API
+
+宿主链接某个 nshm 的一个版本，却要运行针对其他版本构建的包，所以 Rust nshm 的每个版本都要说明自己提供了什么。在 nshm 的 crate 里运行 `nsh compat record`，写出它的 API 记录：
+
+```text
+nsh-api/
+  types/my-gauge.d.ts   应用据以构建的声明
+  since.txt             每个声明和成员首次出现的版本
+```
+
+```text
+my-gauge.d.ts: Gauge 0.1.0
+my-gauge.d.ts: GaugeProps 0.1.0
+my-gauge.d.ts: GaugeProps.size 0.2.0
+my-gauge.d.ts: GaugeProps.value 0.1.0
+```
+
+在设定好一次发布的版本号之后记录，并和 crate 一起提交：已记录的声明保留首次记录时的版本，新的声明取 crate 当前的版本。记录随 crate 一起发布，所以 `Cargo.toml` 的 `include` 列表要包含 `nsh-api/`。记录默认用 crate 的全部 feature 描述它，也就是任何应用都能链接到的 API；`--features` 可改为只描述指定的 feature。描述 crate 的程序生成在它的 `.nsh/` 里，和应用一样不纳入版本控制。
+
+应用读取它锁定版本的记录。包要求的版本早于首次提供包所用内容（组件及其 props、模块的成员、类，以及它传入和拿到的值的类型）
+的版本时，`nsh publish` 拒绝签名；应用的 `nsh.json` 接受这样的版本时，`nsh check` 给出警告
+（[签名包](./signed-packages.md#native-code-a-package-needs)）。bundle 看不出的用法（例如用展开传入的 props）一律按全部
+计算，类和函数返回的对象也是如此，因为包可能用到它们的任何成员。内联声明的成员（按所属导出计算）、给已有 prop 或参数的类型
+新增的取值在记录里没有自己的版本，记录也不描述行为：检查看不到这些地方的变化。来自 Git 的 nshm 只按版本号区分：给每个版本打标签
+（`v0.3.0`），打标签之后再改版本号；锁定的提交不是其版本标签时，`nsh publish` 和 `nsh check` 会给出警告。
+
+### 在 CI 中检查它
+
+在 nshm 的 crate 里运行 `nsh compat check`，当一次发布会让针对上个版本构建的包失效时，它会失败：
+
+1. **最新。** 提交的 `nsh-api/` 与 `nsh compat record` 现在从源码写出的一致。
+2. **随包发布。** `cargo package` 会把记录放进 crate。
+3. **兼容。** 它把记录与不高于 crate 当前版本的最高已发布版本的记录比较。这个版本来自 crates.io；对 `publish = false` 的 crate，则来自其 `repository` 的版本标签（`v0.3.1`）。它像 `nsh add` 安装 nshm 一样被安装。在一条兼容的版本线内（宿主接受的范围，如 `0.3.0` 到 `0.3.4`），已发布的内容要保留：不能删除；声明只能放宽（联合类型增加取值、参数变为可选）；应用传入的对象只能增加可选成员；每个名字保留它的版本。新名字的版本要晚于上一次发布。不兼容的版本（`0.4.0`）会列出改动，但不会失败。出于安全原因的删除列在 `nsh-api/closed.txt` 中，每行一个 `<name> -- <reason>`，名字写法与检查报告的一致。
+
+nshm 兼容或没有已发布的版本可比较时，它以 0 退出；不兼容、记录过时或没有随包发布时以 1 退出；读不到任何已发布版本（注册表或网络出错）时以 2 退出，这样 CI 能区分“未知”和“不兼容”。`--baseline 0.3.1` 与该版本比较，`--baseline <DIR>` 与某个目录中的 crate 比较，`--format json` 以带稳定代码的 JSON 输出结果。
+
+```yaml
+# .github/workflows/api.yml
+name: API
+on: [push, pull_request]
+jobs:
+  api:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: native-shell/setup-nsh@v1
+      - run: nsh compat check
+```
+
+已发布的版本保留它发布时的记录，新名字在被记录时取 crate 当前的版本。所以在下一次发布的第一个 API 改动时就在 `Cargo.toml` 里设好它的版本，每次改动都运行 `nsh compat record` 并提交，然后发布。
 
 ### 打包的应用需要什么
 

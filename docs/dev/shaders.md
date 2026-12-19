@@ -89,7 +89,8 @@ videos' `paused`). `Core::set_shader_prop` keeps them in the node's `ShaderNode`
 - **The layer.** Each prop change makes a new `ShaderLayer` (`ShaderLayer::new`): the program, the uniform words as
   the app set them, the animated slots and their animation nodes, `paused`. A uniform name the struct lacks, or a
   value that does not fit its type, is left out with a warning. When the layer equals the previous one nothing is
-  sent; otherwise the node is marked `dirty::SHADER`, and `dirty::ANIMATION` too when the slots' nodes changed.
+  sent. A change marks the node `dirty::SHADER`. A new, removed or moved animated slot, a different binding
+  or a replacement program using slots also marks it `dirty::ANIMATION` to replay even settled values.
 - **Mount item.** `MountItem::Shader { id, layer }` (`None`: nothing to draw) carries an `Arc<ShaderLayer>`; the
   platforms keep the `Arc`, nothing is copied per frame.
 - **Pipeline refusal.** Each fill's source assignment gets a process-unique `ShaderLayer::source_revision`.
@@ -294,6 +295,9 @@ first among the view's children and inherits its `border-radius`. The shared can
 drew once they have needed less for a second (`fitSharedCanvas`). `shaderFrame` runs on `requestAnimationFrame` for
 views that are connected, in sight (an `IntersectionObserver`) and dirty or running, one callback at a time
 (`shaderFrameQueued`); animated values arrive as `op_a`'s `canvas:N` props and are written by `shaderSlot`.
+
+When only constant uniforms change, `encode::ShaderLayers` sends the changed word offsets and bits in one
+`sh` item. The DOM view updates its live buffer in place and keeps its clock, animated slots and pictures.
 
 ## Effects, transitions and pictures
 

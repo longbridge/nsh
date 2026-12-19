@@ -18,7 +18,7 @@
 //! drawn in one pass, so damage is the window.
 
 use std::{
-    cell::{Ref, RefCell, RefMut},
+    cell::{Cell, Ref, RefCell, RefMut},
     rc::{Rc, Weak},
 };
 
@@ -28,6 +28,7 @@ use nsh_core::{
     Bounds, EventMask, NodeId, Points, TransformKind, ViewKind, ViewProps, ViewStyle,
     animation::AnimValues,
 };
+use rustc_hash::FxHashSet;
 
 use crate::{geom::Mat4, render::DrawCx};
 
@@ -210,13 +211,23 @@ impl ViewState {
         r
     }
 
-    /// True if its children are clipped to its rounded bounds.
+    /// True if its children are clipped to its rounded bounds: by its
+    /// `overflow`, its kind, or a shared element's move
+    /// ([`nsh_core::transition::Live::clips_content`]).
     pub(crate) fn clips(&self) -> bool {
         self.style.overflow_hidden
             || matches!(
                 self.kind,
                 ViewKind::Scroll | ViewKind::Image | ViewKind::Stack | ViewKind::Input
             )
+            || self.live.as_ref().is_some_and(|l| l.clips_content())
+    }
+
+    /// While a shared element's move scales its children
+    /// ([`nsh_core::transition::Live::content_scale`]): their scale and
+    /// where their top left corner goes, at its current frame.
+    pub(crate) fn content_scale(&self) -> Option<(f32, nsh_core::geometry::Point<Points>)> {
+        self.live.as_ref()?.content_scale(self.frame.size)
     }
 
     /// Its transform (static entries, overridden by animated ones) around
@@ -307,9 +318,20 @@ impl ViewState {
         if z != 1.0 {
             local = local.scale(z, z);
         }
-        match child.transform() {
+        let m = match child.transform() {
             Some(t) => Mat4::mul(&t, &local),
             None => local,
+        };
+        self.scale_content(m)
+    }
+
+    /// `m`, a child's transform into its coordinates, then the scale a
+    /// shared element's move draws its children at ([`Self::content_scale`]):
+    /// drawing and hit testing both go through it.
+    pub(crate) fn scale_content(&self, m: Mat4) -> Mat4 {
+        match self.content_scale() {
+            Some((k, at)) => m.then(&Mat4::new().translate(at.x.0, at.y.0).scale(k, k)),
+            None => m,
         }
     }
 }
@@ -323,6 +345,23 @@ struct Node {
     children: RefCell<Vec<NshView>>,
     /// Set on a surface's root only.
     invalidate: RefCell<Option<Invalidate>>,
+}
+
+thread_local! {
+    /// Monotonic epoch bumped whenever any view state, tree link, or drawn
+    /// content changes, used by [`crate::access`] to reuse cached AccessKit
+    /// trees across unchanged frames.
+    static A11Y_EPOCH: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Current accessibility invalidation epoch.
+pub(crate) fn a11y_epoch() -> u64 {
+    A11Y_EPOCH.with(Cell::get)
+}
+
+/// Bumps [`a11y_epoch`].
+pub(crate) fn bump_a11y_epoch() {
+    A11Y_EPOCH.with(|e| e.set(e.get().wrapping_add(1)));
 }
 
 /// The view of one node (a cheap, reference-counted handle).
@@ -347,6 +386,12 @@ impl std::fmt::Debug for NshView {
 }
 
 impl NshView {
+    /// Stable pointer identity of this view's node for O(1) deduplication
+    /// without borrowing [`ViewState`].
+    pub(crate) fn ptr_id(&self) -> usize {
+        Rc::as_ptr(&self.0) as usize
+    }
+
     /// A new, detached view of node `id`.
     pub(crate) fn new(id: NodeId, kind: ViewKind) -> Self {
         NshView(Rc::new(Node {
@@ -365,6 +410,7 @@ impl NshView {
     /// Its state, to change. Call [`NshView::changed`] or
     /// [`NshView::moved`] afterwards.
     pub(crate) fn state_mut(&self) -> RefMut<'_, ViewState> {
+        bump_a11y_epoch();
         self.0.state.borrow_mut()
     }
 
@@ -397,6 +443,7 @@ impl NshView {
     /// Something it draws changed: its surface draws again (if it is in
     /// one).
     pub(crate) fn changed(&self) {
+        bump_a11y_epoch();
         let mut node = self.0.clone();
         loop {
             let parent = node.parent.borrow().upgrade();
@@ -518,6 +565,7 @@ impl NshView {
     /// Inserts this view into `parent`, below `before` (on top when `None`
     /// or not a child of `parent`). Detaches it from its old parent first.
     pub(crate) fn insert_before(&self, parent: &NshView, before: Option<&NshView>) {
+        bump_a11y_epoch();
         self.unparent();
         *self.0.parent.borrow_mut() = Rc::downgrade(&parent.0);
         let mut children = parent.0.children.borrow_mut();
@@ -531,11 +579,48 @@ impl NshView {
 
     /// Takes this view out of its parent.
     pub(crate) fn unparent(&self) {
+        bump_a11y_epoch();
         let parent = self.0.parent.replace(Weak::new()).upgrade();
         if let Some(parent) = parent {
             parent.children.borrow_mut().retain(|c| c != self);
             NshView(parent).changed();
         }
+    }
+
+    /// Takes `children` out of `self` in a single $O(N + K)$ pass and notifies
+    /// the root once instead of once per removed child.
+    pub(crate) fn unparent_children(&self, children: &[NshView]) {
+        if children.is_empty() {
+            return;
+        }
+        if children.len() == 1 {
+            if children[0].parent_view().as_ref() == Some(self) {
+                children[0].unparent();
+            }
+            return;
+        }
+        let mut removed = FxHashSet::with_capacity_and_hasher(children.len(), Default::default());
+        for child in children {
+            if child.parent_view().as_ref() == Some(self) && removed.insert(child.ptr_id()) {
+                child.0.parent.replace(Weak::new());
+            }
+        }
+        if removed.is_empty() {
+            return;
+        }
+        self.0
+            .children
+            .borrow_mut()
+            .retain(|c| !removed.contains(&c.ptr_id()));
+        self.changed();
+    }
+
+    /// Drops parent and child links on a detached view in $O(1)$ (used by
+    /// `Mounter::clear`).
+    pub(crate) fn clear_detached_links(&self) {
+        bump_a11y_epoch();
+        self.0.parent.replace(Weak::new());
+        self.0.children.borrow_mut().clear();
     }
 
     /// Hosts `item` at `rect` (or moves it there).
@@ -632,5 +717,94 @@ impl NshView {
 
     fn attached_root(&self, root: &NshView) -> bool {
         root.0.invalidate.borrow().is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    #[test]
+    fn unparent_children_detaches_in_one_pass_and_notifies_once() {
+        let root = NshView::new(0, ViewKind::View);
+        let parent = NshView::new(1, ViewKind::View);
+        parent.insert_before(&root, None);
+
+        let invalidations = Rc::new(Cell::new(0usize));
+        let inv = invalidations.clone();
+        root.set_invalidate(Rc::new(move || inv.set(inv.get() + 1)));
+
+        let mut kids = Vec::new();
+        for i in 0..50u32 {
+            let child = NshView::new(10 + i, ViewKind::View);
+            child.insert_before(&parent, None);
+            kids.push(child);
+        }
+        let kept = NshView::new(999, ViewKind::View);
+        kept.insert_before(&parent, None);
+        invalidations.set(0);
+
+        let epoch_before = a11y_epoch();
+        parent.unparent_children(&kids);
+        assert_ne!(a11y_epoch(), epoch_before);
+
+        assert_eq!(parent.child_views(), vec![kept]);
+        for child in &kids {
+            assert!(child.parent_view().is_none());
+        }
+        assert_eq!(invalidations.get(), 1);
+
+        let epoch_before_clear = a11y_epoch();
+        parent.clear_detached_links();
+        assert_ne!(a11y_epoch(), epoch_before_clear);
+    }
+
+    #[test]
+    #[ignore = "micro-benchmark; run with --ignored --nocapture"]
+    fn bench_gpui_bulk_unparent() {
+        let n = 4_000u32;
+        let setup = || {
+            let root = NshView::new(0, ViewKind::View);
+            let mut cur = root.clone();
+            for d in 1..8u32 {
+                let next = NshView::new(d, ViewKind::View);
+                next.insert_before(&cur, None);
+                cur = next;
+            }
+            let invalidations = Rc::new(Cell::new(0usize));
+            let inv = invalidations.clone();
+            root.set_invalidate(Rc::new(move || inv.set(inv.get() + 1)));
+            let mut kids = Vec::with_capacity(n as usize);
+            for i in 0..n {
+                let c = NshView::new(100 + i, ViewKind::View);
+                c.insert_before(&cur, None);
+                kids.push(c);
+            }
+            invalidations.set(0);
+            (root, cur, kids, invalidations)
+        };
+
+        let (_r1, p1, kids1, inv1) = setup();
+        let t0 = std::time::Instant::now();
+        for c in &kids1 {
+            c.unparent();
+        }
+        let before = t0.elapsed();
+        assert!(p1.child_views().is_empty());
+        assert_eq!(inv1.get(), n as usize);
+
+        let (_r2, p2, kids2, inv2) = setup();
+        let t1 = std::time::Instant::now();
+        p2.unparent_children(&kids2);
+        let after = t1.elapsed();
+        assert!(p2.child_views().is_empty());
+        assert_eq!(inv2.get(), 1);
+
+        println!(
+            "GPUI bulk unparent (N={n}, depth=8): before={before:?}, after={after:?}, speedup={:.1}x",
+            before.as_secs_f64() / after.as_secs_f64()
+        );
     }
 }

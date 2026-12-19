@@ -631,11 +631,15 @@ impl Surface {
     /// pixels per point.
     pub(crate) fn resized(self: &Rc<Self>, width: f32, height: f32, scale: f32) {
         let scale_changed = (self.scale.replace(scale) - scale).abs() > f32::EPSILON;
-        {
+        let size_changed = {
+            let s = self.root.state();
+            s.frame.size.width.0 != width || s.frame.size.height.0 != height
+        };
+        if !scale_changed && !size_changed {
+            return;
+        }
+        if size_changed {
             let mut s = self.root.state_mut();
-            if !scale_changed && s.frame.size.width.0 == width && s.frame.size.height.0 == height {
-                return;
-            }
             s.frame.size.width.0 = width;
             s.frame.size.height.0 = height;
         }
@@ -1201,6 +1205,7 @@ pub(crate) mod tests {
             .set(nsh_core::platform::HostEnvironment {
                 locale: zh,
                 font_scale: Some(1.5),
+                ui_scale: None,
             });
         // What the system reports goes under the host's settings.
         surface.set_environment(nsh_engine::Environment {

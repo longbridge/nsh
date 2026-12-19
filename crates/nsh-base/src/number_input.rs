@@ -357,7 +357,7 @@ impl Ctl {
             Some((n, text)) if Some(n) == value => text,
             _ => value.map(numeric::number_text).unwrap_or_default(),
         };
-        self.text.set(shown);
+        untracked(|| self.text.set(shown));
     }
 
     /// What screen readers get of the field: the number it reads as
@@ -527,8 +527,8 @@ pub fn NumberInput(props: NumberInputProps, cx: Scope<NumberInputEvent>) -> impl
             .child(content.place(|c| c))
     };
     let root = view().disabled(props.disabled);
-    let prefix = props.prefix.place(|c| c);
-    let suffix = props.suffix.place(|c| c);
+    let prefix = props.prefix.place(move |c| c.disabled(props.disabled));
+    let suffix = props.suffix.place(move |c| c.disabled(props.disabled));
     if props.controls_right.get_untracked() {
         // A terminal sets the pair side by side on the field's row, − then
         // +, as a row reads, where a column of them would be two rows high

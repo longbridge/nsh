@@ -77,6 +77,7 @@ const SHADER_TRANSITION: i32 = 36;
 const SHADER_INPUT: i32 = 37;
 const NAV_SHADER: i32 = 38;
 const GPU_VIEW: i32 = 39;
+const FRAME_CONTENT: i32 = 40;
 
 /// An entry of the object table.
 pub(crate) enum Obj {
@@ -197,6 +198,13 @@ pub(crate) fn encode(
                 ] {
                     e.float(v);
                 }
+            }
+            MountItem::FrameContent { id, resize, size } => {
+                e.int(FRAME_CONTENT);
+                e.int(id as i32);
+                e.int(i32::from(resize == nsh_core::SharedResize::Scale));
+                e.float(size.width.0);
+                e.float(size.height.0);
             }
             MountItem::ViewStyle { id, style } => {
                 e.int(VIEW_STYLE);
@@ -476,6 +484,8 @@ pub(crate) fn encode(
                 e.float(i.right.0);
                 e.float(i.bottom.0);
                 e.float(i.left.0);
+                e.float(b.fading_edge.start.0);
+                e.float(b.fading_edge.end.0);
             }
             MountItem::ScrollBy { id, dx, dy } => {
                 e.int(SCROLL_BY);
@@ -964,6 +974,38 @@ pub(crate) fn encode(
                         e.int(47);
                         audio_command(&mut e, command);
                     }
+                    // `MediaSessions.java` (`Mounter`'s op 71): the sub-opcode,
+                    // then the command's fields.
+                    Command::MediaSession(command) => {
+                        use nsh_core::media_session::{
+                            MediaSessionCommand as M, MediaSessionPlaybackState as S,
+                        };
+                        e.int(71);
+                        match command {
+                            M::SetMetadata(None) => e.int(0),
+                            M::SetMetadata(Some(meta)) => {
+                                e.int(1);
+                                e.string(meta.title);
+                                e.opt_string(meta.artist.as_deref());
+                                e.opt_string(meta.album.as_deref());
+                            }
+                            M::SetPlaybackState(state) => {
+                                e.int(2);
+                                e.int(match state {
+                                    S::Playing => 1,
+                                    S::Paused => 2,
+                                    _ => 0,
+                                });
+                            }
+                            M::SetActions(actions) => {
+                                e.int(3);
+                                e.bool(actions.play);
+                                e.bool(actions.pause);
+                                e.bool(actions.stop);
+                            }
+                            _ => e.int(-1),
+                        }
+                    }
                     Command::Notification(command) => {
                         use nsh_core::notifications::NotificationCommand as N;
                         e.int(44);
@@ -1293,9 +1335,9 @@ fn gradients(e: &mut Encoded, gradients: &[nsh_core::Gradient]) {
 }
 
 /// The effects of `Mounter.java` `style`: shadows, gradients, filters,
-/// blend mode, outline, visibility, cursor, transition, animation.
+/// blend mode, outline, visibility, cursor, transition, animation, glass.
 fn effects(e: &mut Encoded, s: &ViewStyle) {
-    use nsh_core::{BlendMode, Cursor, Filter, Keyframes};
+    use nsh_core::{BlendMode, Cursor, Filter, GlassEffect, Keyframes};
     let fx = s.effects.as_deref();
     let shadows = fx.map_or(&[][..], |f| &f.box_shadows[..]);
     e.int(shadows.len() as i32);
@@ -1432,6 +1474,8 @@ fn effects(e: &mut Encoded, s: &ViewStyle) {
                 e.float(v);
             }
             e.int(a.iterations.map_or(-1, |n| n as i32));
+            // `animationFrameRate` (0: the screen's): `Effects.animationFrameRate`.
+            e.float(a.frame_rate.unwrap_or(0.0));
         }
         None => {
             e.int(0);
@@ -1439,8 +1483,18 @@ fn effects(e: &mut Encoded, s: &ViewStyle) {
                 e.float(0.0);
             }
             e.int(0);
+            e.float(0.0);
         }
     }
+    // `glassEffect` (0 none, 1 regular, 2 clear), its tint, then whether it
+    // reacts to presses (`interactive`).
+    e.int(match s.glass_effect {
+        GlassEffect::None => 0,
+        GlassEffect::Regular => 1,
+        GlassEffect::Clear => 2,
+    });
+    opt_color(e, s.glass_tint_color);
+    e.bool(s.glass_interactive);
 }
 
 /// An [`nsh_core::EventMask`]: a bit set indexed by `EventKind as u8`, as
@@ -2269,6 +2323,34 @@ mod tests {
         );
     }
 
+    /// The glass material, its tint and `interactive` close the effects
+    /// record, in the order `Effects.read` takes its last four ints: the
+    /// material, whether there is a tint, its ARGB, then whether the glass
+    /// reacts to presses.
+    #[test]
+    fn glass_and_its_tint_close_the_effects_record() {
+        let tail = |style: &ViewStyle| {
+            let mut e = Encoded::default();
+            effects(&mut e, style);
+            let words: Vec<i32> = e
+                .bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| i32::from_le_bytes(*chunk))
+                .collect();
+            words[words.len() - 4..].to_vec()
+        };
+        assert_eq!(tail(&ViewStyle::default()), vec![0, 0, 0, 0]);
+        let style = ViewStyle {
+            glass_effect: nsh_core::GlassEffect::Clear,
+            glass_tint_color: Some(Color::rgba(0x3b, 0x82, 0xf6, 0x80)),
+            glass_interactive: true,
+            ..ViewStyle::default()
+        };
+        assert_eq!(tail(&style), vec![2, 1, 0x803b_82f6_u32 as i32, 1]);
+    }
+
     /// `drawImage(uri, 1, 2)` encoded for `CanvasPainter.java`: the URI,
     /// no source, the source's four floats, the file name's density, then
     /// the destination with its missing size NaN.
@@ -2301,6 +2383,34 @@ mod tests {
             assert!(floats[7].is_nan() && floats[8].is_nan());
             assert_eq!(floats.len(), 9);
         }
+    }
+
+    /// How a shared element's content follows its frame reaches Java in
+    /// its own words (`Mounter.java` `FRAME_CONTENT`), before the frame.
+    #[test]
+    fn frame_content_goes_to_java() {
+        let e = encode(
+            MountBatch {
+                items: vec![MountItem::FrameContent {
+                    id: 7,
+                    resize: nsh_core::SharedResize::Scale,
+                    size: nsh_core::geometry::size(nsh_core::Points(120.0), nsh_core::Points(80.0)),
+                }],
+            },
+            0,
+            &mut FxHashSet::default(),
+        );
+        let words: Vec<u32> = e
+            .bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| u32::from_le_bytes(*chunk))
+            .collect();
+        assert_eq!(&words[..3], &[FRAME_CONTENT as u32, 7, 1]);
+        assert_eq!(f32::from_bits(words[3]), 120.0);
+        assert_eq!(f32::from_bits(words[4]), 80.0);
+        assert_eq!(words.len(), 5);
     }
 
     /// A GPU view's renderer and its props go to the UI thread's GPU views,
@@ -2394,18 +2504,21 @@ mod tests {
         );
 
         assert_eq!(
-            ints(FileRequest::OpenDialog(file_dialog::OpenDialog::files())),
+            ints(FileRequest::OpenDialog(file_dialog::OpenDialog::default())),
             vec![COMMAND, 3, 57, 7, 0, 0, 0]
         );
         assert_eq!(
-            ints(FileRequest::OpenDialog(
-                file_dialog::OpenDialog::folders().multiple(true)
-            )),
+            ints(FileRequest::OpenDialog({
+                let mut dialog = file_dialog::OpenDialog::default();
+                dialog.kind = file_dialog::OpenDialogKind::Folders;
+                dialog.multiple = true;
+                dialog
+            })),
             vec![COMMAND, 3, 57, 7, 1, 1, 0]
         );
         // `Environment::file_requests` is set, so the core waits for an
         // answer to every request: op 30 fails the rest instead of leaving
-        // `pick_save_path`, `reveal_path` and `move_to_trash`
+        // `FileDialog::save_file`, `reveal_path` and `move_to_trash`
         // pending forever.
         for request in [
             FileRequest::SaveDialog(file_dialog::SaveDialog::default()),

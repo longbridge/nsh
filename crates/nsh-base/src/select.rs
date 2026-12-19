@@ -61,7 +61,7 @@ use nsh_core::{
 use crate::{
     MenuPresentation,
     listbox::{self, Hooks, Listbox, Move, Parts, Query, Shown},
-    popup::{DropdownFrame, OpenChangeReason, OpenState},
+    popup::{DropdownFrame, OpenChangeReason, OpenState, PopupPlatform},
     terminal::{
         CLEAR, Tone, cell_height, is_terminal, mark_slot, tone_color, trigger_marks,
         trigger_marks_width,
@@ -79,6 +79,10 @@ pub struct SelectItem {
     /// screen readers say, what search and typeahead match, and the
     /// trigger's value for screen readers while it is chosen.
     pub title: SharedString,
+    /// More words search matches besides the title (`CommandItem::keywords`):
+    /// synonyms, an English name for a translated title.
+    #[prop(default)]
+    pub keywords: Vec<SharedString>,
     /// It cannot be chosen: the keys pass over it, presses do nothing,
     /// `disabled:` styles apply and screen readers say it is dimmed.
     #[prop(default)]
@@ -97,6 +101,16 @@ impl SelectItem {
             title: title.into(),
             ..Self::default()
         }
+    }
+
+    /// More words search matches ([`SelectItem::keywords`]).
+    pub fn keywords<I, S>(mut self, keywords: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<SharedString>,
+    {
+        self.keywords.extend(keywords.into_iter().map(Into::into));
+        self
     }
 
     /// Whether it cannot be chosen ([`SelectItem::disabled`]).
@@ -239,8 +253,8 @@ pub struct SelectProps {
     /// trigger shows it, muted, where the app gives no `trigger`; screen
     /// readers hear it as the trigger's value then.
     pub placeholder: Prop<Option<SharedString>>,
-    /// A search field above the items filters them by title (ignoring
-    /// case); `empty` shows while none matches.
+    /// A search field above the items filters them by title and keywords
+    /// (ignoring case); `empty` shows while none matches.
     #[prop(default)]
     pub searchable: Prop<bool>,
     /// The search field's placeholder.
@@ -264,7 +278,7 @@ pub struct SelectProps {
     #[prop(default)]
     pub cleanable: Prop<bool>,
     /// It does not open: no presses, no keyboard focus, `disabled:` styles
-    /// apply to the trigger and screen readers say it is dimmed.
+    /// apply to the select and its parts, and screen readers say it is dimmed.
     #[prop(default)]
     pub disabled: Prop<bool>,
     /// What screen readers call it: what the choice is about.
@@ -308,6 +322,21 @@ pub struct SelectProps {
     /// The inline style of the popup or sheet, over its classes.
     #[prop(default)]
     pub popup_style: Prop<Style>,
+    /// The popup's macOS-only view props, as a view's `macos={{…}}` (a
+    /// sheet's panel's too):
+    /// `backdrop` gives it a material, `{ material: "menu", blending:
+    /// "behindWindow" }` the system's menu material. The popup is a window
+    /// of its own, so `behindWindow` shows what is behind that window; give
+    /// the popup a translucent background, or none, for it to show.
+    #[prop(default)]
+    pub popup_macos: Prop<MacOsViewProps>,
+    /// The popup's Windows-only view props, as a view's `windows={{…}}` (a
+    /// sheet's panel's too):
+    /// `backdrop` gives it the system's blur of what is behind it on
+    /// Windows 11 and later, as a flyout's Acrylic, under a translucent
+    /// popup background.
+    #[prop(default)]
+    pub popup_windows: Prop<WindowsViewProps>,
     /// As a popup: classes the popup has in its first frame, which its
     /// `transition` classes animate from (Tailwind's `starting:`, CSS's
     /// `@starting-style`): its entrance. A state's classes apply over
@@ -413,6 +442,11 @@ pub enum SelectEvent {
     /// The user tried to close the list without choosing (Escape or back,
     /// a press outside or on the backdrop).
     Cancel,
+    /// As a popup: the popup was placed: the side it went on (the other
+    /// side of `placement` when only that one had room), its frame in the
+    /// root view and the room on that side.
+    #[args(placement, bounds, available)]
+    Position(Placement, Bounds<Points>, Size<Points>),
 }
 
 /// The value, the app's when it sets one, else the select's own.
@@ -515,6 +549,7 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
     let lb = Listbox::new(
         props.items,
         props.searchable,
+        Prop::new(true),
         Query {
             controlled: props.query,
             default: props.default_query,
@@ -717,6 +752,9 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
                 anchor.focus_back(popup);
             }
         }),
+        position: Rc::new(move |p: &OverlayPosition| {
+            cx.emit(SelectEvent::Position(p.placement, p.bounds, p.available));
+        }),
     };
     let parts = Parts {
         frame: DropdownFrame {
@@ -733,6 +771,10 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
             popup_ending_style: props.popup_ending_style,
             backdrop_class: props.backdrop_class,
             backdrop_style: props.backdrop_style,
+            platform: PopupPlatform {
+                macos: props.popup_macos,
+                windows: props.popup_windows,
+            },
         },
         list_class: props.list_class,
         list_style: props.list_style,
@@ -750,6 +792,7 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
         render_item: props.render_item,
         render_group: props.render_group,
         empty: props.empty,
+        loading: Prop::new(false),
         footer: None,
         // Unless the app says otherwise (`cover`), on macOS the list opens
         // with the chosen item over the trigger, as the system's pop-up
@@ -959,6 +1002,7 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
         },
     );
     view()
+        .disabled(props.disabled)
         .child(trigger)
         .child(clear)
         .child(listbox::present(lb, anchor, width, parts, hooks))

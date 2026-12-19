@@ -358,7 +358,12 @@ the parts of components it makes by type register before it starts, and a compon
 (`ComponentElement::by_name`) loads with its part when first made, like a part of `nsh/base`; the generated library
 tells the runtime which component each such part registers (`ui_set_parts_on_demand`). A set whose only component
 in a part of its own is the root, always made by type, registers whole, and only a runtime with a part to load on
-demand is built with `nsh-platform-web`'s `rust-app-parts`, so the others link none of that path. This is the Rust
+demand is built with `nsh-platform-web`'s `rust-app-parts`, so the others link none of that path. A TSX entry
+whose Rust code makes a component of the app's own sets only by name (a Rust shell picking its pages) gets the same
+boundary: the TSX runtime's library exports `nsh_feature_app_parts` (the table, and the requester, feature
+`app-parts`), and `nsh package` splits off, of the parts the JS imports leave out, those whose component the code it
+links makes by name (`web::tsx_app_parts`, `prune::unused_app_parts`), keeping that gate in the main module only
+then; `nsh/base`'s parts still follow the imports. This is the Rust
 counterpart of a TSX app's `import()`: the boundary is a component of the app's set, so a screen's own code moves with
 the components it makes by type. A component made by name reads the same context and takes the same Rust props as
 one made by type, also when its part loads after its element was built. A part whose download failed is loaded again
@@ -554,6 +559,10 @@ the page pump: `LocalEngine::set_wake` hooks the engine's notifications to the `
   coming cannot hold off timers and commits, and what the rounds leave calls the `set_wake` wake. The threaded
   `Engine` and `LocalEngine` share `Driver` (setup, `deadline`, `handle`, `turn`, idle collection); `Engine` and the
   shared tokio runtime are `cfg(not(target_arch = "wasm32"))`.
+  On the web, `pump()` flushes the deferred DOM batch after the engine returns its deadline. Applying that batch can
+  re-enter the app and queue JS ops after the engine's turn, so `nsh-platform-web` pumps again (bounded like the
+  engine's rounds) while `LocalEngine::has_pending_ops()` reports ops nothing has taken instead of leaving them for the
+  next timer or idle-GC wake.
 - **No clock.** `std::time::Instant::now` panics on `wasm32-unknown-unknown`. Shared code uses
   `nsh_core::time::Instant` (std's elsewhere; `performance.now()` through the `nsh.now_ms` import there) and
   `nsh_core::time::unix_ms`. Rust components' `cx.timer()` returns `nsh_core::time::Sleep` there, whose wakers the
@@ -660,7 +669,8 @@ on the native backends, which draw inside a view's bounds (a CSS border-box is n
 children still show. Native animation items stay in Rust (`src/animation.rs`); bound properties are applied after each
 batch and each `requestAnimationFrame` tick (or a frame a deadline runs without one: "Animation" below).
 
-Shader views (`["sh", id, layer]`) draw with one WebGL 2 context (`docs/dev/shaders.md`, "The web"); effects and
+Shader views (`["sh", id, layer]`) draw with one WebGL 2 context (`docs/dev/shaders.md`, "The web").
+When only constants change, `["sh", id, word, bits, ...]` patches their 32-bit words in place. Effects and
 transitions (`["sht"]`, `["shi"]`, `["shn"]`) take pictures of the DOM with a 2D canvas (`paintTree`), and pages and
 dialogs come and go through their shaders on an overlay (`shaderNav`): `docs/dev/shaders.md`, "On the web".
 
@@ -682,7 +692,7 @@ measured against it frame by frame (`requestAnimationFrame` samplers of computed
   frame nothing however many views hold them.
 - **Without frames** (a hidden tab, and often an iframe out of view: browsers run no `requestAnimationFrame` there),
   what an animation ends still happens on time, as on macOS (`Surface::keep_deadline`). After each call into the
-  engine that asked for a frame, `Player.keepDeadline` asks `nsh_deadline` when the graph next has an animation that
+  engine that asked for a frame, `Player.keepDeadline` asks `nsh_deadline` (through `Player.call`, so a query reached from inside another engine call waits for it) when the graph next has an animation that
   ends by itself to end (`Animator::deadline`'s, in ms on `nsh_frame`'s clock) and keeps one timer at that time plus
   `LATE_MS` (50 ms); if no animation frame ran since it came due, the timer runs `nsh_frame` at the current time,
   which ends what ended (its `finished` reaches the app) and gives the next deadline. While frames come it does
@@ -965,7 +975,7 @@ browsers' touches into what phones report:
   size, which hides nothing in a browser, so such a view is no stop (`tabindex=-1` where the browser would stop at it
   without one: a link's `<a href>`, a `web={{ element }}` button), nor is an input's field there (`fieldStop`:
   `tabindex=-1` while its view or its content box has no area), as on macOS (`NshView::seen_by_keys`). A view that is
-  shown but has no area (a pressable holding only an absolutely positioned child) is no stop either. So Tab and Shift+Tab reach them in DOM order, but for a shown overlay's content, which follows the view the core places it after (`tabAfter`, `overlayTab`, as `nsh_core::input::tab_order` does: a popover's content right after its trigger), and a scroll view's content and a list's cells in its parent's viewport (`ViewProps::screen_order`,
+  shown but has no area (a pressable holding only an absolutely positioned child) is no stop either. So Tab and Shift+Tab reach them in DOM order, but for a view a `zIndex` moved after its siblings in the DOM, which keeps its place in the core's tree order (`MountItem::TreeOrder`, `op_tord`, #6276), for a shown overlay's content, which follows the view the core places it after (`tabAfter`, `overlayTab`, as `nsh_core::input::tab_order` does: a popover's content right after its trigger), and a scroll view's content and a list's cells in its parent's viewport (`ViewProps::screen_order`,
   `screenOrder`): where the browser takes
   `reading-flow` (Chromium), it is read in the order it is on screen (`orderReading`: `reading-order` on its children,
   the DOM, which is also their paint order, left alone but in a selectable view as a selection starts, `orderSelecting`), as a list's recycled cells are not in their rows' order in it; `focus:` states follow the keyboard focus (`focus-visible:` while it shows, as the browser's `:focus-visible`), and
@@ -1295,7 +1305,8 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
   takes before the PNG, so a GIF read back keeps its frames. A write that fails is a console warning; `writeImage` has resolved already.
 - **Images**: `<img>` with `object-fit` (`center` is `scale-down`; SVG files too: the browser draws them, so the
   runtime links no SVG renderer and `tintColor`'s mask works on them as on bitmaps), `placeholder` as a second
-  image until the load (faded over `fadeDuration`), `blurRadius` as a CSS blur, a failed image hidden
+  image until the load (faded over `fadeDuration`), `blurRadius` as a CSS blur, and the `<img>` hidden until its
+  source loads (and when empty or failed; a new source hides the previous one until it loads, as on macOS)
   (`Image.getSize` / `prefetch`: under Networking). `onProgress` is not reported.
 - **Web views** are `<iframe>`s. HTML loads as `srcdoc` in a sandbox without `allow-same-origin` (an origin of its
   own: it cannot reach the player's page), after a bridge script (`webBridge`): the first message from the player

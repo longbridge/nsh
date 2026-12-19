@@ -1309,7 +1309,20 @@ fn hit(texts: &impl SelectionTexts, point: Point<Points>) -> Option<TextPosition
             point.x.clamp(frame.left(), frame.right().max(frame.left())),
             point.y.clamp(frame.top(), frame.bottom().max(frame.top())),
         );
-        clamp_position(texts, TextPosition::new(i, texts.offset_at(i, clamped)))
+        let pos = clamp_position(texts, TextPosition::new(i, texts.offset_at(i, clamped)));
+        // A text the next one continues (a long line's wrapped part) ends in
+        // the whitespace it wrapped at, which the platforms leave out of its
+        // box (it hangs past the edge, as a browser's does): past the box's
+        // end that whitespace is taken too, as on any line, so the selection
+        // runs up to the next part with nothing left out between them.
+        if point.x > frame.right() && continues(texts, i + 1) {
+            let content = texts.content(i);
+            let rest = &content[byte_offset(content, pos.offset)..];
+            if !rest.is_empty() && rest.chars().all(|c| c.is_whitespace() && c != '\n') {
+                return TextPosition::new(i, utf16_len(content));
+            }
+        }
+        pos
     };
     let end_of = |i: usize| TextPosition::new(i, utf16_len(texts.content(i)));
     let start_of = |i: usize| TextPosition::new(i, 0);
@@ -2171,8 +2184,16 @@ fn word_range(text: &str, offset: u32, tokens: bool) -> Range<u32> {
             last += 1;
         }
     }
-    let end = chars[last].0 + chars[last].1.len_utf16() as u32;
-    chars[first].0..end
+    let (start, end) = (
+        chars[first].0,
+        chars[last].0 + chars[last].1.len_utf16() as u32,
+    );
+    // A word never ends inside a cluster: an emoji with a skin tone, a flag
+    // or a joined family is one emoji, not its parts.
+    let stops = caret_stops(text);
+    let before = stops.partition_point(|&s| s <= start) - 1;
+    let after = stops.partition_point(|&s| s < end);
+    stops[before]..stops.get(after).copied().unwrap_or(end)
 }
 
 /// Punctuation that joins the words on both sides of it into one: a
@@ -3040,6 +3061,35 @@ mod tests {
         assert_eq!(word_range("", 0, false), 0..0);
     }
 
+    #[test]
+    fn a_word_takes_a_whole_emoji_cluster() {
+        // A skin tone, a joined family, a flag and an emoji presentation
+        // are each one emoji: a double click takes all of it.
+        for emoji in [
+            "👍🏽",
+            "👨\u{200D}👩\u{200D}👧",
+            "🇺🇸",
+            "❤\u{FE0F}",
+            "#\u{FE0F}\u{20E3}",
+        ] {
+            let text = format!("a {emoji} b");
+            let len = utf16_len(emoji);
+            for skip in 0..len {
+                assert_eq!(
+                    word_range(&text, 2 + skip, false),
+                    2..2 + len,
+                    "{emoji:?} at {skip}"
+                );
+            }
+            // The end of the line takes the emoji before it whole.
+            let text = format!("a {emoji}");
+            assert_eq!(word_range(&text, 2 + len, false), 2..2 + len, "{emoji:?}");
+        }
+        // Two flags side by side stay two.
+        assert_eq!(word_range("🇺🇸🇬🇧", 0, false), 0..4);
+        assert_eq!(word_range("🇺🇸🇬🇧", 4, false), 4..8);
+    }
+
     /// The word `word_range` finds at each `at` of `text` (the first
     /// occurrence of `at`, then `skip` characters into it).
     fn word_at(text: &str, at: &str, skip: usize) -> String {
@@ -3358,6 +3408,40 @@ mod tests {
         fn continues(&self, i: usize) -> bool {
             self.1[i]
         }
+    }
+
+    /// A wrapped part that ends in the space it wrapped at: the platforms
+    /// measure it without that space (it hangs past the box), so a drag
+    /// past the box's end takes the space too, and a copy across the wrap
+    /// keeps it (#6110).
+    #[test]
+    fn a_drag_past_a_wrapped_part_takes_the_space_it_wrapped_at() {
+        // `time zone ` is 10 characters, its box 9 wide (8pt each).
+        let texts = Wrapped(
+            Fake::new(&[
+                ("time zone ", (0.0, 0.0, 72.0, 20.0)),
+                ("DEFAULT now()", (0.0, 20.0, 104.0, 20.0)),
+            ]),
+            vec![false, true],
+        );
+        let mut model = SelectionModel::new();
+        model.press(&texts, at(8.0, 5.0), 1, false);
+        model.drag(&texts, at(150.0, 5.0));
+        assert_eq!(model.focus(), Some(pos(0, 10)));
+        assert_eq!(model.ranges(&texts), vec![(0, 1..10)]);
+        assert_eq!(model.text(&texts), "ime zone ");
+        // On into the next part: the line as written.
+        model.drag(&texts, at(56.0, 25.0));
+        assert_eq!(model.text(&texts), "ime zone DEFAULT");
+        // A text no part continues keeps its box's end.
+        let alone = Wrapped(
+            Fake::new(&[("time zone ", (0.0, 0.0, 72.0, 20.0))]),
+            vec![false],
+        );
+        let mut model = SelectionModel::new();
+        model.press(&alone, at(8.0, 5.0), 1, false);
+        model.drag(&alone, at(150.0, 5.0));
+        assert_eq!(model.focus(), Some(pos(0, 9)));
     }
 
     /// `first line` alone, then `a long li` + `ne wrapped` (one line in two

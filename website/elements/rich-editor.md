@@ -113,8 +113,10 @@ or bottom of the editor scrolls the document along, faster the further the point
 An editor is sized as a block with `height: auto`: without a height it is as tall as its document laid out at its
 width, plus its padding, and it grows and shrinks with each edit. `maxHeight` (`max-h-*`) stops it there, and the
 document scrolls inside it from then on, keeping the caret in view, as a multiline `Input` does; `minHeight`
-(`min-h-*`) keeps it at least that tall. A height or flex sizing (`h-*`, `flex-1`) gives it a fixed box that the
-document scrolls in. A chat composer is an editor with a `maxHeight` and no height:
+(`min-h-*`) keeps it at least that tall. Scroll views around the editor keep the caret in view too, so an editor
+without a height inside a `Scroll` follows the line being typed as it grows. A height or flex sizing (`h-*`,
+`flex-1`) gives it a fixed box that the document scrolls in. A chat composer is an editor with a `maxHeight` and
+no height:
 
 ```tsx
 <RichEditor editor={editor} class="max-h-40 px-3 py-2" />
@@ -562,7 +564,10 @@ editor.setDecorations("suggestions", [{ from: 5, to: 9, kind: "inline", attrs: {
 ```
 
 - `captureKeys(keys, handler)`: while `capturing` is true the editor consumes these keys and tells `handler` which
-  one was pressed, right after; the keyboard stays as quick as with no plugin.
+  one was pressed, right after; the keyboard stays as quick as with no plugin. A handler that returns `false` hands the key back
+  (ProseMirror's `handleKeyDown` returning `false`): the editor then moves the caret or deletes as if the key had not
+  been captured. The answer comes a JS turn later, so a hand-back is dropped when the document or selection changed
+  meanwhile (another key typed first).
 - `editor.setDecorations(key, decorations)`: inline attributes, node attributes and widgets the view draws over the
   document without changing it. They follow every change until set again.
 - `filterTransaction(hook)` and `appendTransaction(hook)` see the transactions the app's own calls make (`run`,

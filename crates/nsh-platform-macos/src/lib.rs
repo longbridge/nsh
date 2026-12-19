@@ -34,6 +34,7 @@ mod chrome;
 mod decor;
 #[cfg(feature = "dev")]
 pub mod dev;
+mod dock;
 mod edit_menu;
 mod file_drop;
 mod file_requests;
@@ -60,7 +61,7 @@ mod selectable_view;
 mod shader;
 mod sight;
 // Shared with iOS.
-use nsh_platform_apple::{audio, notifications};
+use nsh_platform_apple::{audio, media_session, notifications};
 mod surface;
 #[cfg(feature = "dev")]
 mod synth;
@@ -74,7 +75,10 @@ mod visual;
 mod window;
 mod window_state;
 
-pub use nsh_core::platform::{Appearance, Locale};
+pub use nsh_core::{
+    FocusDirection,
+    platform::{Appearance, Locale},
+};
 pub use nsh_engine::{
     App, Bundle, ByteSize, CacheLocation, CacheOptions, CachePolicy, Limits, Root, perf,
 };
@@ -82,6 +86,8 @@ pub use objc2;
 pub use objc2_app_kit;
 pub use objc2_foundation;
 
+#[cfg(feature = "js")]
+pub use crate::app::host_profile;
 #[cfg(feature = "dev")]
 pub use crate::app::set_root;
 pub use crate::{

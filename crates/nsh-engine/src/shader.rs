@@ -192,6 +192,24 @@ pub(crate) fn backend_order() -> Vec<wgpu::Backends> {
     }
 }
 
+/// Adapter power preference for an entry of [`backend_order`].
+///
+/// On Windows Direct3D 12 alone, `PowerPreference::None` preserves DXGI's
+/// `EnumAdapters1(0)` order so the D3D12 device opens the same default adapter
+/// as the window's Direct3D 11 device and shares textures without read-back.
+/// Fallback entries and other platforms keep `fallback` so hardware adapters
+/// sort ahead of software ones (WARP).
+pub(crate) fn power_preference(
+    backends: wgpu::Backends,
+    fallback: wgpu::PowerPreference,
+) -> wgpu::PowerPreference {
+    if cfg!(windows) && backends == wgpu::Backends::DX12 {
+        wgpu::PowerPreference::None
+    } else {
+        fallback
+    }
+}
+
 /// Whether the renderer tries `adapter`, found by an entry of
 /// [`backend_order`]. On Windows a software one (WARP, Direct3D 12's only
 /// adapter on Haswell's integrated GPUs and in many virtual machines) only
@@ -280,7 +298,7 @@ impl Renderer {
             });
             let adapter =
                 match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: wgpu::PowerPreference::LowPower,
+                    power_preference: power_preference(backends, wgpu::PowerPreference::LowPower),
                     ..Default::default()
                 })) {
                     Ok(adapter) => adapter,
@@ -940,10 +958,10 @@ pub struct ShaderView {
 
 impl ShaderView {
     /// Shows `layer` (`None`: nothing). The animated slots keep the values
-    /// written into them while the program stays.
+    /// written into them while the program and bindings stay.
     pub fn set_layer(&mut self, layer: Option<Arc<ShaderLayer>>) {
         let same_program = match (&self.layer, &layer) {
-            (Some(a), Some(b)) => a.shader == b.shader && a.slots == b.slots,
+            (Some(a), Some(b)) => a.shader == b.shader && a.slots == b.slots && a.nodes == b.nodes,
             _ => false,
         };
         match &layer {
@@ -1831,6 +1849,41 @@ mod tests {
         drop(third);
         let fourth = frame_uniform_bytes(&mut last, &[7, 8, 9]);
         assert_eq!(*fourth, *words_bytes(&[7, 8, 9]));
+    }
+
+    #[test]
+    fn shader_uniform_updates_keep_only_unchanged_bindings() {
+        use UniformValue::{Animated, List, Number};
+        let source = "struct Uniforms { level: f32, center: vec2f }\n\
+            fn shade(uv: vec2f) -> vec4f { return vec4f(uniforms.center, uniforms.level, 1.0); }";
+        let fill = |level: f32, x, y| {
+            Some(layer(
+                source,
+                &[("level", Number(level)), ("center", List(vec![x, y]))],
+            ))
+        };
+        let mut view = ShaderView::default();
+        view.set_layer(fill(0.25, Animated(7), Number(0.5)));
+        view.set_slot(0, AnimationValue::Number(0.75));
+        view.set_layer(fill(1.0, Animated(7), Number(-0.0)));
+        assert_eq!(
+            view.words,
+            [1.0f32.to_bits(), 0, 0.75f32.to_bits(), (-0.0f32).to_bits()]
+        );
+        // A different binding must not inherit its predecessor's value.
+        view.set_layer(fill(1.0, Animated(8), Number(0.0)));
+        assert_eq!(view.words[2], 0);
+        view.set_slot(0, AnimationValue::Number(0.125));
+        view.set_layer(fill(1.0, Number(0.25), Animated(8)));
+        assert_eq!(view.words[2..], [0.25f32.to_bits(), 0]);
+        view.set_slot(0, AnimationValue::Number(0.5));
+        view.set_layer(fill(1.0, Number(0.25), Number(0.75)));
+        assert_eq!(view.words[3], 0.75f32.to_bits());
+        view.set_layer(Some(layer(
+            "fn shade(uv: vec2f) -> vec4f { return vec4f(1.0); }",
+            &[],
+        )));
+        assert!(view.words.is_empty());
     }
 
     #[test]
@@ -2877,6 +2930,25 @@ mod tests {
                 backend_order().last(),
                 Some(&(wgpu::Backends::PRIMARY | wgpu::Backends::GL)),
                 "the last entry offers every backend"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_dx12_entry_uses_default_adapter_preference() {
+        for fallback in [
+            wgpu::PowerPreference::LowPower,
+            wgpu::PowerPreference::HighPerformance,
+        ] {
+            let dx12 = power_preference(wgpu::Backends::DX12, fallback);
+            if cfg!(windows) {
+                assert_eq!(dx12, wgpu::PowerPreference::None);
+            } else {
+                assert_eq!(dx12, fallback);
+            }
+            assert_eq!(
+                power_preference(wgpu::Backends::PRIMARY | wgpu::Backends::GL, fallback),
+                fallback
             );
         }
     }

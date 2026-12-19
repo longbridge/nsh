@@ -1,8 +1,8 @@
 ---
 title: Navigation
 description: Native navigation stacks with createNavStack, NavStack and NavPage, headers on every platform, keeping the user on a page with popOnBack, dialogs, and the Android back button.
-order: 41
-group: ui
+order: 40
+group: interaction
 ---
 
 # Navigation
@@ -254,7 +254,7 @@ In Rust, each prop below is a method of `nav_page()` in snake case: `.title(..)`
 | `ios={{ headerRightSystemItem }}` | `"add" \| "done" \| "close" \| "edit" \| "compose" \| "search" \| "share" \| "trash" \| "save" \| "cancel"` | | iOS: UIKit's own bar button at the end of the header, with the system's look, symbol or label, in place of `headerRight`'s views; a press on it is a press on the first pressable view of `headerRight`, so keep one there. Android shows `headerRight` as it is. |
 | `ios={{ headerLeftSystemItem }}` | same as `headerRightSystemItem` | | iOS: the same, at the start of the header, pressing `headerLeft`. |
 | `ios={{ headerRightSymbol }}` | `string` | | iOS: UIKit's own bar button showing the SF Symbol of that name (`"slider.horizontal.3"`) in place of `headerRight`'s views; a press on it is a press on the first pressable view of `headerRight`, and VoiceOver reads that view's label. `headerRightSystemItem` wins over it; a name SF Symbols does not have shows `headerRight` as it is. Android shows `headerRight` as it is. |
-| `ios={{ zoomTransition }}` | `string` | | iOS 18 and later: the page zooms in from the view carrying this `sharedElement` / `sharedBounds` key on the pages below it, and zooms back into it on the way back, as UIKit's `preferredTransition = .zoom` does; the swipe back and a pinch follow the finger. With no such view showing, on older iOS and on the other platforms, the page moves with its `animation`. |
+| `ios={{ zoomTransition }}` | `string` | | iOS 18 and later: the page zooms in from the view carrying this `sharedElement` / `sharedBounds` key, in the page's `sharedScope`, on the pages below it, and zooms back into it on the way back, as UIKit's `preferredTransition = .zoom` does; the swipe back and a pinch follow the finger. With no such view showing, on older iOS and on the other platforms, the page moves with its `animation`. |
 | `ios={{ headerLeftSymbol }}` | `string` | | iOS: the same, at the start of the header, pressing `headerLeft`. |
 | `ios={{ headerRightItems }}` | `HeaderItem[]` | | iOS: several UIKit bar buttons at the end of the header (first at the trailing edge). Each item shows exactly one of `systemItem`, `symbol` or `label` (the button's title when it has neither system item nor symbol; otherwise VoiceOver's label); a `symbol` item can add a `title`, shown after the symbol in the same button (VoiceOver reads it unless `label` is set). On iOS 26 and later, neighboring buttons share one glass capsule; `sharesBackground: false` gives a button a capsule of its own (earlier iOS versions ignore it). `badge` is the button's badge, on its corner: a text such as `"3"` or `"New"`, or `""` for a badge with no text, a small dot; left out (the default), none (iOS 26 and later; earlier versions show a symbol button's badge variant, such as `bell.badge` for `bell`, with its badge in red where SF Symbols has one, and no badge on other buttons). Items take an optional `key` (to keep the `UIBarButtonItem` across updates; also its accessibility identifier, which tests press it by: `id:<key>`), `disabled`, `onPress` (when it has no menu), and `menu` (`nsh/desktop`'s [`MenuItem`](../modules/nsh-desktop.md#menu-items) items: `onSelect`, `destructive`, `inline`, `symbol`). A non-empty list wins over `headerRightSystemItem` / `headerRightSymbol` and leaves `headerRight`'s views out of the iOS bar (they stay the fallback on Android, the desktops and the web). An empty list is unset. |
 | `ios={{ headerLeftItems }}` | `HeaderItem[]` | | iOS: the same, at the start of the header (first at the leading edge, after the back button when one shows); a non-empty list wins over `headerLeftSystemItem` / `headerLeftSymbol` and leaves `headerLeft`'s views out of the iOS bar. |
@@ -297,6 +297,8 @@ On iOS, several trailing system bar buttons (with optional native menus) stand i
   }}
 />
 ```
+
+In TSX, if you update or clear `headerLeftItems` or `headerRightItems` while a menu is open, choosing an item still calls the `onSelect` from that menu. Once the page is disposed, NSH ignores any pending selections.
 
 In Rust, build the same list with `nsh_core::element::header::HeaderItem` and `nsh_core::element::desktop::MenuItem`:
 

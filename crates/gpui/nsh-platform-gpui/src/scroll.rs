@@ -497,6 +497,193 @@ pub(crate) fn draw_indicator(cx: &mut DrawCx<'_>, view: &NshView, state: &ViewSt
     fill_rounded(cx, x, y, rw, rh, INDICATOR_THICK.0 / 2.0, knob);
 }
 
+/// Bands a fading edge is drawn in at most: each costs a pass over the
+/// content in sight, so more bands smooth the ramp for a linear cost.
+const MAX_FADE_BANDS: u32 = 10;
+
+/// The narrowest band of a fading edge, in device pixels: narrower ones
+/// would not make the ramp look any smoother.
+const MIN_FADE_BAND_PX: f32 = 2.0;
+
+/// A scroll view's fading edges (`fadingEdgeLength`) this frame.
+pub(crate) struct ContentFade {
+    horizontal: bool,
+    start: shared::EdgeFade,
+    end: shared::EdgeFade,
+    /// Children pinned to the viewport (a built-in scroll bar): chrome over
+    /// the content, never faded.
+    pinned: Vec<NodeId>,
+}
+
+/// The fades of a scroll view's content at the current offset, or `None`
+/// when it fades nowhere (no `fadingEdgeLength`, or no content beyond
+/// either edge): its children are then drawn as any view's.
+pub(crate) fn content_fade(state: &ViewState) -> Option<ContentFade> {
+    let s = state.scroll.as_ref()?;
+    let fade = s.behavior.fading_edge;
+    if fade.start.0 <= 0.0 && fade.end.0 <= 0.0 {
+        return None;
+    }
+    let size = state.frame.size;
+    let max = s.max(size);
+    let (viewport, max, offset) = if s.horizontal {
+        (size.width, max.x, s.x)
+    } else {
+        (size.height, max.y, s.y)
+    };
+    let (start, end) = shared::fading_edges(fade, viewport, viewport + max, offset);
+    if !start.is_visible() && !end.is_visible() {
+        return None;
+    }
+    let pinned = s
+        .sticky
+        .iter()
+        .filter(|c| c.pinned)
+        .map(|c| c.cell)
+        .collect();
+    Some(ContentFade {
+        horizontal: s.horizontal,
+        start,
+        end,
+        pinned,
+    })
+}
+
+/// Draws a scroll view's children with its content faded toward the edges
+/// of its axis; the context is in the view's coordinates, clipped to it.
+///
+/// GPUI has no alpha mask and no group opacity (no offscreen pass), so the
+/// ramp is drawn in steps: the content is drawn once in each band across
+/// the axis, clipped to the band (a content mask) at the band's opacity,
+/// which every color, image and canvas is drawn with ([`DrawCx::color`]).
+/// Bands are cut at device pixels, so each pixel is drawn in exactly one.
+/// Each band is a pass over the children in sight; GPUI drops what falls
+/// outside the band's mask. Pinned children (a built-in scroll bar) are
+/// drawn after the bands at full opacity, as the indicator is.
+pub(crate) fn draw_faded_children(
+    cx: &mut DrawCx<'_>,
+    view: &NshView,
+    world: Mat4,
+    fade: &ContentFade,
+) {
+    let unpinned = |child: &NshView| !fade.pinned.contains(&child.id());
+    cx.set_transform(world);
+    let size = view.state().frame.size;
+    let window = cx.rect(0.0, 0.0, size.width.0, size.height.0);
+    // Under a rotation or skew the bands' masks (rectangles of the window)
+    // would overlap and draw the content twice: it is drawn unfaded.
+    if !cx.axis_aligned() {
+        crate::render::draw_children(cx, view, world, |_| true);
+        return;
+    }
+    let [a, _, _, d, _, _] = cx.transform.affine();
+    let (k, lo, hi) = if fade.horizontal {
+        (a, f32::from(window.left()), f32::from(window.right()))
+    } else {
+        (d, f32::from(window.top()), f32::from(window.bottom()))
+    };
+    // A mirroring transform puts the view's start at the window's far side.
+    let (first, last) = if k < 0.0 {
+        (fade.end, fade.start)
+    } else {
+        (fade.start, fade.end)
+    };
+    let bands = fade_bands(lo, hi, k.abs(), cx.scale, first, last);
+    let drawn = cx.drawn.len();
+    for (from, to, opacity) in bands {
+        let band = if fade.horizontal {
+            gpui::Bounds::from_corners(
+                gpui::point(gpui::px(from), cx.clip.origin.y),
+                gpui::point(gpui::px(to), cx.clip.origin.y + cx.clip.size.height),
+            )
+        } else {
+            gpui::Bounds::from_corners(
+                gpui::point(cx.clip.origin.x, gpui::px(from)),
+                gpui::point(cx.clip.origin.x + cx.clip.size.width, gpui::px(to)),
+            )
+        };
+        cx.push_clip_window(band);
+        cx.push_opacity(opacity);
+        if !cx.culled() {
+            crate::render::draw_children(cx, view, world, unpinned);
+        }
+        cx.pop();
+        cx.pop();
+    }
+    // A hosted item (a web view) drawn in several bands is placed once.
+    let mut i = drawn;
+    while i < cx.drawn.len() {
+        let item = cx.drawn[i].0.clone();
+        if cx.drawn[drawn..i]
+            .iter()
+            .any(|(seen, _)| Rc::ptr_eq(seen, &item))
+        {
+            cx.drawn.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    if !fade.pinned.is_empty() {
+        crate::render::draw_children(cx, view, world, |child| !unpinned(child));
+    }
+}
+
+/// The bands, `(from, to, opacity)` in window coordinates along the axis,
+/// a view spanning `lo..hi` of the window (scaled by `k`, at `px` device
+/// pixels a point) is drawn in, with fade `first` at `lo` and `last` at
+/// `hi`: each fade in bands of stepped opacity, sampled at the band's
+/// middle of the linear ramp, and the content between them whole.
+fn fade_bands(
+    lo: f32,
+    hi: f32,
+    k: f32,
+    px: f32,
+    first: shared::EdgeFade,
+    last: shared::EdgeFade,
+) -> Vec<(f32, f32, f32)> {
+    let snap = |v: f32| (v * px).round() / px;
+    // One edge's bands, from the edge at `edge` inward (`dir` ±1).
+    let edge_bands = |fade: shared::EdgeFade, edge: f32, dir: f32| -> Vec<(f32, f32, f32)> {
+        if !fade.is_visible() {
+            return Vec::new();
+        }
+        let length = fade.length.0 * k;
+        let n = ((length * px / MIN_FADE_BAND_PX).ceil() as u32).clamp(1, MAX_FADE_BANDS);
+        let at = |i: u32| {
+            if i == 0 {
+                edge
+            } else {
+                snap(edge + dir * length * i as f32 / n as f32)
+            }
+        };
+        let e = fade.edge_opacity();
+        (0..n)
+            .map(|i| {
+                let opacity = e + (1.0 - e) * (i as f32 + 0.5) / n as f32;
+                let (a, b) = (at(i), at(i + 1));
+                (a.min(b), a.max(b), opacity)
+            })
+            .collect()
+    };
+    let mut bands = edge_bands(first, lo, 1.0);
+    let mut tail = edge_bands(last, hi, -1.0);
+    tail.reverse();
+    let from = bands.last().map_or(lo, |b| b.1);
+    // Fades held to half the viewport may meet; snapped, the end's first
+    // band could reach a pixel into the start's last one.
+    for band in &mut tail {
+        band.0 = band.0.max(from);
+        band.1 = band.1.max(from);
+    }
+    let to = tail.first().map_or(hi, |b| b.0);
+    if to > from {
+        bands.push((from, to, 1.0));
+    }
+    bands.extend(tail);
+    bands.retain(|(a, b, _)| b > a);
+    bands
+}
+
 /// Fills a rounded rectangle.
 fn fill_rounded(cx: &mut DrawCx<'_>, x: f32, y: f32, w: f32, h: f32, radius: f32, color: Color) {
     cx.fill_rounded(x, y, w, h, radius, color);
@@ -745,6 +932,70 @@ mod tests {
             s.horizontal = horizontal;
         }
         view
+    }
+
+    #[test]
+    fn content_fades_only_with_a_length_and_content_beyond_an_edge() {
+        let view = scroll_view(300.0, 400.0, (300.0, 1000.0), false);
+        // No `fadingEdgeLength`: drawn as any view's children, at no cost.
+        assert!(content_fade(&view.state()).is_none());
+        view.state_mut()
+            .scroll
+            .as_mut()
+            .unwrap()
+            .behavior
+            .fading_edge = nsh_core::FadingEdge::both(Points(20.0));
+        // At the top only the bottom fades.
+        let fade = content_fade(&view.state()).unwrap();
+        assert!(!fade.start.is_visible());
+        assert_eq!((fade.end.length, fade.end.strength), (Points(20.0), 1.0));
+        // Ten points down the top fade is half grown in.
+        view.state_mut().scroll.as_mut().unwrap().y = Points(10.0);
+        let fade = content_fade(&view.state()).unwrap();
+        assert_eq!(fade.start.strength, 0.5);
+        // Content that fits fades nowhere.
+        let fits = scroll_view(300.0, 400.0, (300.0, 300.0), false);
+        fits.state_mut()
+            .scroll
+            .as_mut()
+            .unwrap()
+            .behavior
+            .fading_edge = nsh_core::FadingEdge::both(Points(20.0));
+        assert!(content_fade(&fits.state()).is_none());
+    }
+
+    #[test]
+    fn fade_bands_tile_the_view_and_ramp_toward_the_edges() {
+        let fade = |length: f32, strength: f32| shared::EdgeFade {
+            length: Points(length),
+            strength,
+        };
+        // A view at 10..410 of the window, 2 device pixels a point: 20
+        // points of fade are 40 pixels, ten bands of 2 points.
+        let bands = fade_bands(10.0, 410.0, 1.0, 2.0, fade(20.0, 1.0), fade(20.0, 0.5));
+        assert_eq!(bands.len(), 21);
+        // Contiguous, without gaps or overlaps, from edge to edge.
+        assert_eq!(bands[0].0, 10.0);
+        assert_eq!(bands.last().unwrap().1, 410.0);
+        for pair in bands.windows(2) {
+            assert_eq!(pair[0].1, pair[1].0);
+        }
+        // Clear toward the start, half toward the end, whole between.
+        assert!((bands[0].2 - 0.05).abs() < 1e-6);
+        assert!(bands[..10].windows(2).all(|p| p[0].2 < p[1].2));
+        assert_eq!(bands[10], (30.0, 390.0, 1.0));
+        assert!((bands[20].2 - 0.525).abs() < 1e-6);
+        // Inner edges fall on device pixels.
+        assert!(bands.iter().all(|b| (b.0 * 2.0).fract() == 0.0));
+        // No fade at the start: the content runs whole to it.
+        let bands = fade_bands(0.0, 100.0, 1.0, 1.0, fade(10.0, 0.0), fade(10.0, 1.0));
+        assert_eq!(bands[0], (0.0, 90.0, 1.0));
+        // Fades that meet leave no band between them.
+        let bands = fade_bands(0.0, 33.0, 1.0, 1.0, fade(16.5, 1.0), fade(16.5, 1.0));
+        assert!(bands.iter().all(|b| b.2 < 1.0));
+        for pair in bands.windows(2) {
+            assert!(pair[0].1 <= pair[1].0);
+        }
     }
 
     #[test]

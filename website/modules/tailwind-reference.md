@@ -372,7 +372,7 @@ Shadows, rings and inset shadows combine into one `boxShadow` list, as in CSS. A
 | `backdrop-blur`, `backdrop-blur-<size>`, `backdrop-blur-[<length>]` | blurs what is behind the view |
 | `backdrop-brightness-<n>`, `backdrop-contrast-<n>`, `backdrop-grayscale`, `backdrop-hue-rotate-<deg>`, `backdrop-invert`, `backdrop-opacity-<n>`, `backdrop-saturate-<n>`, `backdrop-sepia` | backdrop filters |
 | `backdrop-filter-none` | removes them |
-| `glass`, `glass-clear`, `glass-none` | `glassEffect`: `"regular"`, `"clear"`, `"none"` (Liquid Glass on iOS 26 and macOS 26; pair with `backdrop-blur-*` for other systems) |
+| `glass`, `glass-clear`, `glass-none` | `glassEffect`: `"regular"`, `"clear"`, `"none"` (Liquid Glass on iOS 26 and macOS 26, a matching material on Android 13; pair with `backdrop-blur-*` for other systems) |
 
 > [!WARNING]
 > iOS applies only `opacity`, `brightness` up to 1 and `drop-shadow` to views; `<Image>` takes every color filter and `blur`. Android needs API 31 for `blur`, `drop-shadow` and backdrop blur. See the [Style reference](./style-reference.md#filters-and-blending).
@@ -414,6 +414,7 @@ Transitions run on the UI thread when a value changes, including when a variant 
 | Class | Sets |
 |---|---|
 | `pointer-events-none`, `pointer-events-auto` | `pointerEvents: "none"` / `"auto"`: whether the view is a target for touches and the pointer, inherited as in CSS: inside a `pointer-events-none` view, a `pointer-events-auto` one is a target again |
+| `pointer-events-box-none` | `pointerEvents: "box-none"` (NSH extension, not inherited): skips the view itself while keeping its children as targets |
 | `cursor-<name>`, `cursor-[<name>]` | `cursor`: `cursor-pointer`, `cursor-grab`, `cursor-not-allowed`, ... (every CSS cursor keyword) |
 | `select-none`, `select-text`, `select-auto` | text selection (see Typography) |
 

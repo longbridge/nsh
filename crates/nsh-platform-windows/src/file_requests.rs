@@ -64,6 +64,8 @@ pub(crate) fn request(surface: &Rc<Surface>, id: u32, request: &FileRequest) {
 
 /// Runs `f` in a single-threaded COM apartment of this thread.
 pub(crate) fn with_com<T>(f: impl FnOnce() -> T) -> windows::core::Result<T> {
+    // Dialogs open on it.
+    let _cover = crate::headless::cover_thread();
     // SAFETY: COM is initialized for this thread and uninitialized after
     // `f`, which released every interface it made.
     unsafe {
@@ -78,7 +80,7 @@ fn answer(id: u32, owner: HWND, request: &FileRequest) -> EventPayload {
     let result = match request {
         FileRequest::OpenDialog(dialog) => pick_paths(owner, dialog),
         FileRequest::SaveDialog(dialog) => {
-            pick_save_path(owner, dialog).map(|p| p.into_iter().collect())
+            save_file(owner, dialog).map(|p| p.into_iter().collect())
         }
         FileRequest::OpenPath(path) => open(path).map(|()| Vec::new()),
         FileRequest::RevealPath(path) => reveal(path).map(|()| Vec::new()),
@@ -185,9 +187,9 @@ unsafe fn show(dialog: &IFileDialog, owner: HWND) -> windows::core::Result<bool>
     }
 }
 
-/// `Picker.pickFiles`: the shell's open dialog for `request`, on a thread of
-/// its own as every request's; the files picked are read there and answer
-/// pick `id` as a root `Pick` event.
+/// `Picker.pickFiles`: the shell's open dialog for `request`, on a thread
+/// of its own as every request's; the files picked are read there and answer pick `id` as a
+/// root `Pick` event.
 pub(crate) fn pick_files(surface: &Rc<Surface>, id: u32, request: &FilePickRequest) {
     let mut control = None;
     surface.control(|c| control = Some(c.clone()));
@@ -222,7 +224,7 @@ fn pick_paths(owner: HWND, request: &OpenDialog) -> windows::core::Result<Vec<Pa
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
         let mut options = dialog.GetOptions()? | FOS_FORCEFILESYSTEM;
-        let folders = !request.picks_files();
+        let folders = request.kind == nsh_core::file_dialog::OpenDialogKind::Folders;
         options |= if folders {
             FOS_PICKFOLDERS
         } else {
@@ -253,7 +255,7 @@ fn pick_paths(owner: HWND, request: &OpenDialog) -> windows::core::Result<Vec<Pa
 }
 
 /// The path chosen in the dialog; none when it was cancelled.
-fn pick_save_path(owner: HWND, request: &SaveDialog) -> windows::core::Result<Option<PathBuf>> {
+fn save_file(owner: HWND, request: &SaveDialog) -> windows::core::Result<Option<PathBuf>> {
     // SAFETY: COM calls on a dialog this thread owns until it returns; the
     // name outlives the call that reads it.
     unsafe {

@@ -45,12 +45,14 @@ mod geom;
 mod gfx;
 mod global_shortcut;
 mod gpu_view;
+mod headless;
 mod image;
 mod input;
 mod keyboard;
 mod keymap;
 mod linking;
 mod login_item;
+mod media_session;
 mod mount;
 mod native;
 mod navigation;
@@ -81,7 +83,7 @@ mod window_close;
 mod window_state;
 
 pub use nsh_core::{
-    Cursor, file_type,
+    Cursor, FocusDirection, file_type,
     platform::{Appearance, Locale},
 };
 pub use nsh_engine::{
@@ -89,6 +91,8 @@ pub use nsh_engine::{
 };
 pub use windows;
 
+#[cfg(feature = "js")]
+pub use crate::app::host_profile;
 #[cfg(feature = "dev")]
 pub use crate::app::set_root;
 pub use crate::{
@@ -100,7 +104,7 @@ pub use crate::{
     image::AssetBase,
     native::{
         ComponentContext, ComponentFactory, Components, NativeComponent, Pointer, PointerKind,
-        Wheel,
+        Wheel, WindowPlacement,
     },
     presenting::{ElementBounds, element_bounds, presenting_window},
     text::DWriteTextEngine,

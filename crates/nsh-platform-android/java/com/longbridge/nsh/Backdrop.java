@@ -45,13 +45,14 @@ import android.view.ViewTreeObserver;
  * the backdrop holds any of those ({@link #needsRenderNodes}), it is recorded
  * into the node directly, as it is every frame. So is a backdrop whatever is
  * behind it changes on frame after frame (an animation under it) when drawing
- * that in software is costly ({@link #COSTLY}, a canvas of hundreds of shapes
+ * that in software is costly ({@link #costly}, a canvas of hundreds of shapes
  * under the blur): a picture would draw all of it again on each frame, while
  * the node only refers to the display lists the views already recorded, and
- * the layer is blurred again anyway. Cheap content (rows of text scrolling
- * under the blur) stays in pictures, which hold only what is in the blur's
- * reach, where the node would make the RenderThread walk every view of the
- * siblings it refers to, for each backdrop. Once nothing behind it changed
+ * the layer is blurred again anyway. Content that is cheap for the views it
+ * has (rows of text or cards scrolling under the blur) stays in pictures,
+ * which hold only what is in the blur's reach, where the node would make the
+ * RenderThread walk every view of the siblings it refers to, for each
+ * backdrop. Once nothing behind it changed
  * for a frame, it is recorded into a picture again, which lets go of those
  * references; while it keeps changing, every {@link #RETRY}th frame tries a
  * picture again, its cost having maybe been a first frame's (classes loaded,
@@ -117,8 +118,14 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
     private boolean wasStale;
     /** How long drawing the last picture took, in nanoseconds. */
     private long pictureNanos;
-    /** A picture slower than this to draw is not drawn again on every frame ({@link #onPreDraw}). */
+    /** How many views the last picture drew from, in its reach or not: what the node would refer to instead. */
+    private int pictureViews;
+    /** Views counted by {@link #softwareCannotDraw} since {@link #needsRenderNodes} began. */
+    private int views;
+    /** A picture slower than this to draw may not be drawn again on every frame ({@link #costly}). */
     private static final long COSTLY = 1_000_000;
+    /** What the RenderThread takes to walk one view a node refers to, at the least (ns); several times that under other blurs. */
+    private static final long WALK = 20_000;
     /** Frames recorded into the node in a row because a picture was costly, and how many before one is tried again. */
     private int costlyFrames;
     private static final int RETRY = 30;
@@ -211,6 +218,14 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         return false;
     }
 
+    /**
+     * Whether any view blurs its backdrop. A blur draws what is behind it from beyond its bounds and on the
+     * RenderThread, so a change inside a box's bounds may show anywhere over the blur ({@link BackdropWatch}).
+     */
+    static boolean any() {
+        return !attached.isEmpty();
+    }
+
     /** Whether `view` is a descendant of `group`, both under `outer`. */
     private static boolean within(View view, View group, View outer) {
         for (android.view.ViewParent p = view.getParent(); p instanceof View; p = p.getParent()) {
@@ -252,7 +267,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         // Nothing that shows in the backdrop changed since it was recorded, which only boxes can tell.
         View start = chain.get(from);
         boolean observed = from > 0 && start instanceof Box && chain.get(from - 1) instanceof Box;
-        boolean animating = stale && wasStale && pictureNanos > COSTLY && costlyFrames < RETRY;
+        boolean animating = stale && wasStale && costly() && costlyFrames < RETRY;
         costlyFrames = animating ? costlyFrames + 1 : 0;
         wasStale = stale;
         if (pictured && observed && this.observed && !stale && node.hasDisplayList() && start == recordedFrom
@@ -279,6 +294,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
             record(picture.beginRecording(sw, sh), chain, from, sw, sh, w, h, null);
             picture.endRecording();
             pictureNanos = System.nanoTime() - started;
+            pictureViews = views;
             RecordingCanvas canvas = node.beginRecording(sw, sh);
             canvas.drawPicture(picture);
             node.endRecording();
@@ -307,6 +323,17 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         sampledWebViews.clear();
         if (!had) view.invalidate();
         return true;
+    }
+
+    /**
+     * Whether drawing the last picture took longer than the node would take
+     * instead: what it costs the RenderThread to walk the views behind, again
+     * for every backdrop and every frame. A canvas of hundreds of shapes is a
+     * single view; cards with shadows scrolling under several blurs are
+     * hundreds, and a picture of them takes a millisecond or two.
+     */
+    private boolean costly() {
+        return pictureNanos > Math.max(COSTLY, pictureViews * WALK);
     }
 
     /**
@@ -354,6 +381,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
      * recorded into the node directly.
      */
     private boolean needsRenderNodes(java.util.List<View> chain, int from) {
+        views = 0;
         for (int depth = from; depth + 1 < chain.size(); depth++) {
             ViewGroup group = (ViewGroup) chain.get(depth);
             View next = chain.get(depth + 1);
@@ -379,6 +407,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
      * recording into the node, its whole backdrop again on every frame.
      */
     private boolean softwareCannotDraw(View v) {
+        views++;
         if (v instanceof WebBox || v instanceof VideoBox || v instanceof android.view.TextureView
                 || v instanceof android.view.SurfaceView) {
             return true;

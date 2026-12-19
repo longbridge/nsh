@@ -1,7 +1,7 @@
 //! Speech recognition on macOS and iOS: the Speech framework's
 //! `SFSpeechRecognizer` fed by the microphone through an `AVAudioEngine`
-//! tap. The frameworks are loaded and messaged dynamically, so an app that
-//! does not turn the module on links neither.
+//! tap. Speech and AVFoundation are loaded dynamically; iOS also links
+//! AVFAudio for its notification names.
 //!
 //! A session asks for speech recognition, then for the microphone (the
 //! system's prompts, the first time; the app's `Info.plist` must explain
@@ -29,6 +29,9 @@ use objc2_foundation::NSString;
 
 use super::{Begin, SpeechControl, SpeechError, SpeechRequest, SpeechSink};
 
+#[cfg(target_os = "ios")]
+mod ios;
+
 /// The usage descriptions the system requires before it asks the user.
 const USAGE_KEYS: [&str; 2] = [
     "NSSpeechRecognitionUsageDescription",
@@ -38,7 +41,7 @@ const USAGE_KEYS: [&str; 2] = [
 /// `SFSpeechRecognizerAuthorizationStatusAuthorized`.
 const AUTHORIZED: isize = 3;
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     /// The session running, on the main thread.
     static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
     /// The id the next session takes, on the main thread.
@@ -54,18 +57,24 @@ struct Session {
     audio: Option<Audio>,
     /// `stop()` came: the recognizer finishes what it heard.
     stopping: bool,
-    /// The transcript so far.
+    /// Only macOS can use an interim transcript when the recognizer stops.
+    #[cfg(target_os = "macos")]
     text: String,
 }
 
 /// What a listening session holds.
 struct Audio {
+    // Drop observers before the engine and restore the session last.
+    #[cfg(target_os = "ios")]
+    _observers: ios::Observers,
     engine: Retained<AnyObject>,
     input: Retained<AnyObject>,
     request: Retained<AnyObject>,
     task: Option<Retained<AnyObject>>,
     /// Keeps the recognizer while its task runs.
     _recognizer: Retained<AnyObject>,
+    #[cfg(target_os = "ios")]
+    _session: ios::AudioSession,
 }
 
 /// Whether the frameworks load: the system recognizes speech. Whether the
@@ -151,6 +160,7 @@ fn begin(id: u64, request: SpeechRequest, sink: SpeechSink) {
             sink,
             audio: None,
             stopping: false,
+            #[cfg(target_os = "macos")]
             text: String::new(),
         })
     });
@@ -275,8 +285,15 @@ fn open(id: u64, request: &SpeechRequest) -> Result<Audio, SpeechError> {
             let _: () = msg_send![&buffers, setAddsPunctuation: true];
         }
 
-        audio_session(true);
+        #[cfg(target_os = "ios")]
+        let session = ios::AudioSession::record()?;
         let engine: Retained<AnyObject> = msg_send![engine_class, new];
+        #[cfg(target_os = "ios")]
+        let observers = session.observe(&engine, move || {
+            // Engine notifications run on an internal queue. Synchronous
+            // teardown there can deadlock; finish also checks the session id.
+            main(move || finish(id, Some(SpeechError::AudioCapture)));
+        });
         let input: Retained<AnyObject> = msg_send![&engine, inputNode];
         let format: Option<Retained<AnyObject>> = msg_send![&input, outputFormatForBus: 0usize];
         let format = format.ok_or(SpeechError::AudioCapture)?;
@@ -284,7 +301,6 @@ fn open(id: u64, request: &SpeechRequest) -> Result<Audio, SpeechError> {
         let channels: u32 = msg_send![&format, channelCount];
         if rate <= 0.0 || channels == 0 {
             // No microphone.
-            audio_session(false);
             return Err(SpeechError::AudioCapture);
         }
         // The tap runs on an audio thread: it holds its own reference.
@@ -306,7 +322,6 @@ fn open(id: u64, request: &SpeechRequest) -> Result<Audio, SpeechError> {
         let started: bool = msg_send![&engine, startAndReturnError: &mut error];
         if !started {
             let _: () = msg_send![&input, removeTapOnBus: 0usize];
-            audio_session(false);
             return Err(SpeechError::AudioCapture);
         }
 
@@ -318,13 +333,23 @@ fn open(id: u64, request: &SpeechRequest) -> Result<Audio, SpeechError> {
             recognitionTaskWithRequest: &*buffers,
             resultHandler: &*handler
         ];
-        Ok(Audio {
+        let audio = Audio {
+            #[cfg(target_os = "ios")]
+            _observers: observers,
             engine,
             input,
             request: buffers,
             task,
             _recognizer: recognizer,
-        })
+            #[cfg(target_os = "ios")]
+            _session: session,
+        };
+        #[cfg(target_os = "ios")]
+        if audio.task.is_none() {
+            silence(&audio);
+            return Err(SpeechError::Failed);
+        }
+        Ok(audio)
     }
 }
 
@@ -351,6 +376,7 @@ unsafe fn recognized(id: u64, result: Option<&AnyObject>, error: Option<&AnyObje
             let is_final: bool = msg_send![result, isFinal];
             (text.to_string(), is_final)
         };
+        #[cfg(target_os = "macos")]
         SESSION.with(|s| {
             if let Some(session) = s.borrow_mut().as_mut().filter(|s| s.id == id) {
                 session.text = text.clone();
@@ -376,7 +402,8 @@ unsafe fn recognized(id: u64, result: Option<&AnyObject>, error: Option<&AnyObje
                 .is_some_and(|s| s.id == id && s.stopping)
         });
         let error = speech_error(&domain, code, stopping);
-        // A stop that heard something ends with it, final.
+        // Only macOS treats cancellation as a final result.
+        #[cfg(target_os = "macos")]
         if error.is_none() {
             let text = SESSION.with(|s| {
                 s.borrow()
@@ -397,7 +424,9 @@ fn speech_error(domain: &str, code: isize, stopping: bool) -> Option<SpeechError
     match (domain, code) {
         // Nothing was said (1110), or not enough to recognize (203).
         ("kAFAssistantErrorDomain", 1110 | 203) => Some(SpeechError::NoSpeech),
-        // The request was cancelled: by a stop or an abort.
+        // On iOS our own abort already detached the session. A cancellation
+        // that reaches us is a failure, never a final transcript.
+        #[cfg(target_os = "macos")]
         ("kAFAssistantErrorDomain", 216 | 209 | 301) | ("kLSRErrorDomain", 301) => None,
         // Siri and Dictation are off, or the user turned them off.
         ("kAFAssistantErrorDomain", 1700) | ("kLSRErrorDomain", 201) => {
@@ -406,7 +435,7 @@ fn speech_error(domain: &str, code: isize, stopping: bool) -> Option<SpeechError
         // The language's model is not on the device.
         ("kLSRErrorDomain", 102) => Some(SpeechError::LanguageNotSupported),
         ("NSURLErrorDomain", _) | ("kAFAssistantErrorDomain", 1107) => Some(SpeechError::Network),
-        _ if stopping => None,
+        _ if stopping && cfg!(target_os = "macos") => None,
         _ => Some(SpeechError::Failed),
     }
 }
@@ -418,6 +447,10 @@ fn stop(id: u64) {
         let Some(session) = s.as_mut().filter(|s| s.id == id) else {
             return false;
         };
+        #[cfg(target_os = "ios")]
+        if session.stopping {
+            return false;
+        }
         session.stopping = true;
         if let Some(audio) = &session.audio {
             // SAFETY: AVAudioEngine's and the request's documented API.
@@ -429,20 +462,27 @@ fn stop(id: u64) {
     });
     if listening {
         // A recognizer that never answers still ends the session.
-        later(3000, move || {
-            let text = SESSION.with(|s| {
-                s.borrow()
-                    .as_ref()
-                    .filter(|s| s.id == id)
-                    .map(|s| (s.text.clone(), s.sink.clone()))
-            });
-            if let Some((text, sink)) = text {
-                if !text.is_empty() {
-                    sink.result(text, true);
-                }
-                finish(id, None);
-            }
+        later(3000, move || stop_timeout(id));
+    }
+}
+
+fn stop_timeout(id: u64) {
+    #[cfg(target_os = "ios")]
+    finish(id, Some(SpeechError::Failed));
+    #[cfg(target_os = "macos")]
+    {
+        let text = SESSION.with(|s| {
+            s.borrow()
+                .as_ref()
+                .filter(|s| s.id == id)
+                .map(|s| (s.text.clone(), s.sink.clone()))
         });
+        if let Some((text, sink)) = text {
+            if !text.is_empty() {
+                sink.result(text, true);
+            }
+            finish(id, None);
+        }
     }
 }
 
@@ -483,12 +523,14 @@ fn close(session: Session) {
     if let Some(audio) = session.audio {
         // SAFETY: the documented API of the objects the session made.
         unsafe {
-            silence(&audio);
+            // On iOS, stop() already called silence; removing the tap twice is invalid.
+            if cfg!(target_os = "macos") || !session.stopping {
+                silence(&audio);
+            }
             if let Some(task) = &audio.task {
                 let _: () = msg_send![task, cancel];
             }
         }
-        audio_session(false);
     }
 }
 
@@ -498,12 +540,14 @@ fn close(session: Session) {
 ///
 /// On the main thread.
 unsafe fn silence(audio: &Audio) {
-    // SAFETY: guaranteed by the caller; documented API, harmless when
-    // repeated.
+    // SAFETY: on iOS stop/close remove the installed tap exactly once.
+    // A hardware configuration change can already have stopped the engine.
     unsafe {
         let running: bool = msg_send![&audio.engine, isRunning];
         if running {
             let _: () = msg_send![&audio.engine, stop];
+        }
+        if running || cfg!(target_os = "ios") {
             let _: () = msg_send![&audio.input, removeTapOnBus: 0usize];
         }
         let _: () = msg_send![&audio.request, endAudio];
@@ -592,44 +636,6 @@ fn usage_described() -> bool {
     true
 }
 
-/// Activates the app's audio session for recording (iOS), or deactivates
-/// it, letting other apps' audio go on.
-#[cfg(target_os = "ios")]
-fn audio_session(active: bool) {
-    let Some(class) = AnyClass::get(c"AVAudioSession") else {
-        return;
-    };
-    // SAFETY: AVAudioSession's documented API; the category and mode are
-    // the values of AVFoundation's string constants.
-    unsafe {
-        let session: Retained<AnyObject> = msg_send![class, sharedInstance];
-        let mut error: *mut AnyObject = ptr::null_mut();
-        if active {
-            let category = NSString::from_str("AVAudioSessionCategoryRecord");
-            let mode = NSString::from_str("AVAudioSessionModeMeasurement");
-            // AVAudioSessionCategoryOptionDuckOthers.
-            let _: bool = msg_send![
-                &session,
-                setCategory: &*category,
-                mode: &*mode,
-                options: 2usize,
-                error: &mut error
-            ];
-        }
-        // AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation.
-        let _: bool = msg_send![
-            &session,
-            setActive: active,
-            withOptions: 1usize,
-            error: &mut error
-        ];
-    }
-}
-
-/// macOS has no audio session: the microphone is the app's to open.
-#[cfg(not(target_os = "ios"))]
-fn audio_session(_active: bool) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -641,10 +647,71 @@ mod tests {
             error("kAFAssistantErrorDomain", 1110),
             Some(SpeechError::NoSpeech)
         );
+        #[cfg(target_os = "macos")]
         assert_eq!(error("kAFAssistantErrorDomain", 216), None);
+        #[cfg(target_os = "ios")]
+        for (domain, code) in [
+            ("kAFAssistantErrorDomain", 216),
+            ("kAFAssistantErrorDomain", 209),
+            ("kAFAssistantErrorDomain", 301),
+            ("kLSRErrorDomain", 301),
+        ] {
+            for stopping in [false, true] {
+                assert_eq!(
+                    speech_error(domain, code, stopping),
+                    Some(SpeechError::Failed)
+                );
+            }
+        }
         assert_eq!(error("kLSRErrorDomain", 201), Some(SpeechError::NotAllowed));
+        assert_eq!(
+            error("kLSRErrorDomain", 102),
+            Some(SpeechError::LanguageNotSupported)
+        );
         assert_eq!(error("NSURLErrorDomain", -1009), Some(SpeechError::Network));
         assert_eq!(error("SomeDomain", 1), Some(SpeechError::Failed));
+        #[cfg(target_os = "ios")]
+        assert_eq!(
+            speech_error("SomeDomain", 1, true),
+            Some(SpeechError::Failed)
+        );
+        #[cfg(target_os = "macos")]
         assert_eq!(speech_error("SomeDomain", 1, true), None);
+    }
+
+    #[cfg(target_os = "ios")]
+    #[test]
+    fn stop_timeout_fails_only_the_matching_session_without_a_final_result() {
+        use std::task::{Context, Poll, Waker};
+
+        use super::super::{SpeechEvent, channel};
+
+        let (sink, mut events) = channel();
+        sink.result("interim", false);
+        SESSION.set(Some(Session {
+            id: 2,
+            request: SpeechRequest::default(),
+            sink,
+            audio: None,
+            stopping: true,
+        }));
+        let mut cx = Context::from_waker(Waker::noop());
+        stop_timeout(1);
+        assert_eq!(
+            events.poll_next(&mut cx),
+            Poll::Ready(Some(SpeechEvent::Result {
+                text: "interim".into(),
+                is_final: false,
+            }))
+        );
+        assert_eq!(events.poll_next(&mut cx), Poll::Pending);
+        stop_timeout(2);
+        assert_eq!(
+            events.poll_next(&mut cx),
+            Poll::Ready(Some(SpeechEvent::End {
+                error: Some(SpeechError::Failed),
+            }))
+        );
+        assert_eq!(events.poll_next(&mut cx), Poll::Ready(None));
     }
 }
