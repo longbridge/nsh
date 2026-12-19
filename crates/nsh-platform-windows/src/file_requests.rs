@@ -19,7 +19,7 @@ use nsh_core::{
 };
 use windows::{
     Win32::{
-        Foundation::{ERROR_CANCELLED, HWND},
+        Foundation::{E_INVALIDARG, ERROR_CANCELLED, ERROR_FILENAME_EXCED_RANGE, HWND, MAX_PATH},
         System::Com::{
             CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
             CoTaskMemFree, CoUninitialize,
@@ -104,9 +104,109 @@ fn answer(id: u32, owner: HWND, request: &FileRequest) -> EventPayload {
     }
 }
 
+fn shell_path(path: &Path) -> windows::core::Result<HSTRING> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let mut units: Vec<_> = path.as_os_str().encode_wide().collect();
+    let plain = normalize_shell_path(&mut units).ok_or_else(|| {
+        windows::core::Error::new(E_INVALIDARG, "no equivalent Windows shell path")
+    })?;
+    Ok(HSTRING::from_wide(plain))
+}
+
+fn normalize_shell_path(path: &mut [u16]) -> Option<&[u16]> {
+    const BACKSLASH: u16 = b'\\' as u16;
+    const SLASH: u16 = b'/' as u16;
+    const QUESTION: u16 = b'?' as u16;
+    const DOT: u16 = b'.' as u16;
+
+    // Folding separators first could turn a UNC spelling into a device path
+    // or change a literal slash in a verbatim name.
+    let rest = match path {
+        [BACKSLASH, BACKSLASH, QUESTION, BACKSLASH, rest @ ..] => rest,
+        [
+            BACKSLASH | SLASH,
+            BACKSLASH | SLASH,
+            QUESTION | DOT,
+            BACKSLASH | SLASH,
+            ..,
+        ] => {
+            return None;
+        }
+        _ => {
+            for unit in &mut *path {
+                if *unit == SLASH {
+                    *unit = BACKSLASH;
+                }
+            }
+            return Some(path);
+        }
+    };
+
+    let eq_ascii = |units: &[u16], name: &str| {
+        units.len() == name.len()
+            && units
+                .iter()
+                .zip(name.bytes())
+                .all(|(&u, b)| u8::try_from(u).is_ok_and(|c| c.eq_ignore_ascii_case(&b)))
+    };
+    // Only strip a verbatim prefix when plain Win32 parsing preserves the target.
+    let (plain, tail) = if rest.len() >= 4 && rest[3] == BACKSLASH && eq_ascii(&rest[..3], "UNC") {
+        rest[2] = BACKSLASH;
+        let tail = &rest[4..];
+        if tail
+            .split(|&u| u == BACKSLASH)
+            .nth(1)
+            .is_none_or(<[u16]>::is_empty)
+        {
+            return None;
+        }
+        (&rest[2..], tail)
+    } else if rest.len() >= 3
+        && u8::try_from(rest[0]).is_ok_and(|c| c.is_ascii_alphabetic())
+        && rest[1] == b':' as u16
+        && rest[2] == BACKSLASH
+    {
+        (&rest[..], &rest[3..])
+    } else {
+        return None;
+    };
+    if plain.len() >= MAX_PATH as usize {
+        return None;
+    }
+    let tail = tail.strip_suffix(&[BACKSLASH]).unwrap_or(tail);
+    if !tail.is_empty() {
+        for part in tail.split(|&u| u == BACKSLASH) {
+            if part.is_empty()
+                || part.contains(&SLASH)
+                || part.ends_with(&[DOT])
+                || part.ends_with(&[b' ' as u16])
+            {
+                return None;
+            }
+            let stem = part.split(|&u| u == DOT).next().unwrap();
+            let stem = &stem[..stem
+                .iter()
+                .rposition(|&u| u != b' ' as u16)
+                .map_or(0, |i| i + 1)];
+            if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+                .iter()
+                .any(|name| eq_ascii(stem, name))
+                || (stem.len() == 4
+                    && (eq_ascii(&stem[..3], "COM") || eq_ascii(&stem[..3], "LPT"))
+                    && matches!(stem[3], 0x31..=0x39 | 0xB9 | 0xB2 | 0xB3))
+            {
+                return None;
+            }
+        }
+    }
+    Some(plain)
+}
+
 fn item(path: &Path) -> windows::core::Result<IShellItem> {
+    let target = shell_path(path)?;
     // SAFETY: a NUL-terminated path that outlives the call.
-    unsafe { SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None) }
+    unsafe { SHCreateItemFromParsingName(&target, None) }
 }
 
 fn item_path(item: &IShellItem) -> windows::core::Result<Option<PathBuf>> {
@@ -281,12 +381,13 @@ fn save_file(owner: HWND, request: &SaveDialog) -> windows::core::Result<Option<
 
 /// Opens `path` with its default app (its `open` verb).
 fn open(path: &Path) -> windows::core::Result<()> {
+    let target = shell_path(path)?;
     // SAFETY: plain call with valid NUL-terminated strings.
     let instance = unsafe {
         ShellExecuteW(
             None,
             w!("open"),
-            &HSTRING::from(path.as_os_str()),
+            &target,
             PCWSTR::null(),
             PCWSTR::null(),
             SW_SHOWNORMAL,
@@ -302,11 +403,17 @@ fn open(path: &Path) -> windows::core::Result<()> {
 
 /// Shows `path` selected in File Explorer.
 fn reveal(path: &Path) -> windows::core::Result<()> {
+    let target = shell_path(path)?;
+    if target.len() >= MAX_PATH as usize {
+        return Err(windows::core::Error::from_hresult(HRESULT::from_win32(
+            ERROR_FILENAME_EXCED_RANGE.0,
+        )));
+    }
     // SAFETY: the ID list made of a NUL-terminated path is freed after the
     // call that reads it; with no items, the shell selects the item the
     // list names.
     unsafe {
-        let list = ILCreateFromPathW(&HSTRING::from(path.as_os_str()));
+        let list = ILCreateFromPathW(&target);
         if list.is_null() {
             return Err(windows::core::Error::from_thread());
         }
@@ -335,4 +442,97 @@ fn trash(path: &Path) -> windows::core::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_paths_use_plain_drive_and_unc_names() {
+        for (source, expected) in [
+            ("C:/dir/demo.txt", r"C:\dir\demo.txt"),
+            ("//server/share/demo.txt", r"\\server\share\demo.txt"),
+            (r"\\?\C:\", r"C:\"),
+            (r"\\?\C:\dir\demo.txt", r"C:\dir\demo.txt"),
+            (r"\\?\UNC\server\share\", r"\\server\share\"),
+            (r"\\?\unc\server\share\demo.txt", r"\\server\share\demo.txt"),
+        ] {
+            assert_eq!(shell_path(Path::new(source)).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn shell_paths_reject_devices_and_non_equivalent_verbatim_names() {
+        for path in [
+            r"\\.\pipe\demo",
+            "//./pipe/demo",
+            r"\/.\pipe/demo",
+            r"\\./pipe/demo",
+            "//?/C:/dir/demo",
+            r"/\?\C:\dir\demo",
+            r"\\?/C:\dir\demo",
+            r"\\?\C:\dir/leaf",
+            r"\\?\C:\dir/",
+            r"\\?\C:/dir",
+            r"\\?\C:",
+            r"\\?\C:\dir\..",
+            r"\\?\C:\.\file",
+            r"\\?\C:\dir\\file",
+            r"\\?\C:\dir\file.",
+            r"\\?\C:\file ",
+            r"\\?\C:\NUL.txt",
+            r"\\?\C:\COM1",
+            r"\\?\C:\com¹.txt",
+            r"\\?\UNC\server",
+            r"\\?\UNC\server\share\dir/file",
+            r"\\?\Volume{123}\file",
+        ] {
+            assert_eq!(
+                shell_path(Path::new(path)).unwrap_err().code(),
+                E_INVALIDARG,
+                "{path}"
+            );
+        }
+        let long = format!(r"C:\{}", "a".repeat(MAX_PATH as usize));
+        assert_eq!(
+            reveal(Path::new(&long)).unwrap_err().code(),
+            HRESULT::from_win32(ERROR_FILENAME_EXCED_RANGE.0)
+        );
+        assert_eq!(
+            shell_path(Path::new(&format!(r"\\?\{long}")))
+                .unwrap_err()
+                .code(),
+            E_INVALIDARG
+        );
+    }
+
+    #[test]
+    fn shell_items_accept_canonical_and_forward_slash_paths() {
+        let file = std::env::current_exe().unwrap();
+        let canonical = std::fs::canonicalize(&file).unwrap();
+        let forward = PathBuf::from(
+            shell_path(&canonical)
+                .unwrap()
+                .to_string()
+                .replace('\\', "/"),
+        );
+        with_com(|| {
+            for path in [canonical, forward] {
+                let target = shell_path(&path).unwrap();
+                // SAFETY: the path lives through the call. Free the returned PIDL once.
+                unsafe {
+                    let list = ILCreateFromPathW(&target);
+                    assert!(!list.is_null(), "{path:?}");
+                    ILFree(Some(list));
+                }
+                let resolved = item_path(&item(&path).unwrap()).unwrap().unwrap();
+                assert_eq!(
+                    std::fs::canonicalize(resolved).unwrap(),
+                    std::fs::canonicalize(&file).unwrap()
+                );
+            }
+        })
+        .unwrap();
+    }
 }
