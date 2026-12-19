@@ -777,7 +777,7 @@ libraries = ["android/libs/scanner-glue.jar"]
 | `macos.infoPlist` | macOS 应用 `Info.plist` 的键，与 `nsh.json` 的 `macos.infoPlist` 相同 |
 | `macos.infoPlistStrings` | 这些键在其他语言下的文字，与 `ios.infoPlistStrings` 相同 |
 | `macos.entitlements` | macOS 应用的 entitlements |
-| `android.permissions` | `<uses-permission>` 元素，写法与 `nsh.json` 相同（`CAMERA` 即 `android.permission.CAMERA`） |
+| `android.permissions` | `<uses-permission>` 元素，写法与 `nsh.json` 相同（`CAMERA` 即 `android.permission.CAMERA`），支持字符串或 `{ name, maxSdkVersion?, usesPermissionFlags? }` 对象（例如 `{ name = "BLUETOOTH_SCAN", usesPermissionFlags = "neverForLocation" }`） |
 | `android.queries` | manifest `<queries>` 里的 `<intent>`、`<package>`、`<provider>` 元素 |
 | `android.application` | `<application>` 里的 `<service>`、`<receiver>`、`<provider>`、`<activity>`、`<meta-data>` 元素；`${applicationId}` 是应用的包名，其他占位符取应用的 `android.manifestPlaceholders` |
 | `android.libraries` | Java 库：jar、Android 库（`.aar`）和 dex 文件，路径相对于 crate 的 `Cargo.toml`，打包方式与 `nsh.json` 的 `android.libraries` 相同（[Java 代码](./packaging.md#java-代码)） |
@@ -794,7 +794,7 @@ crate 不能设置 `android.manifestPlaceholders`，设置了会报错：占位�
 两个 crate 带了同一个 Android 库的不同版本时，用应用在自己的 `android.libraries` 里列出的那个版本。两个库定义了同名资源时，
 应用列出的库优先，其次是 crate 名排序靠前的（[Java 代码](./packaging.md#java-代码)）。
 
-应用自己的 `nsh.json` 优先：它设置过的键保留它的值，数组（例如 `UIBackgroundModes`）合并。两个 crate 给同一个键设置了不同的值时（例如两段不同的相机用途说明），由应用在 `ios.infoPlist`、`ios.entitlements`、`macos.infoPlist` 或 `macos.entitlements` 里写这个键来决定；应用没写之前，打包该平台应用会报错并指出这两个 crate。NSH 自己设置的键（包标识、版本等）不能由 crate 设置。
+应用自己的 `nsh.json` 优先：它设置过的键保留它的值，数组（例如 `UIBackgroundModes`）合并，`android.permissions` 里列出的权限也保留应用自己的属性（覆盖 crate 和 AAR 库的声明；NSH 为自身内置功能声明的权限始终保持无条件声明）。多个 crate 或 AAR 库声明同一权限时，`maxSdkVersion` 取更宽的范围（省略表示适用全部 API 级别）。两个 crate 给同一个键设置了不同的值（例如两段不同的相机用途说明），或多个 crate / AAR 库对同一 Android 权限设置了不同的 `usesPermissionFlags`（包括设置 `"neverForLocation"` 与省略的差异）时，由应用在 `ios.infoPlist`、`ios.entitlements`、`macos.infoPlist`、`macos.entitlements` 或 `android.permissions` 里写这个键来决定；应用没写之前，Android 构建（打包与 `nsh run --target android`）或对应 Apple 平台的打包会报错并指出冲突双方。NSH 自己设置的键（包标识、版本等）不能由 crate 设置。
 
 crate 翻译的是各 crate 在 `ios.infoPlist`（macOS 是 `macos.infoPlistStrings` 翻译 `macos.infoPlist`）里设置的键，按它们的措辞翻译；按应用开启的 feature 没有 crate 设置的键（例如所在 feature 没开），它的翻译会被略过并给出警告。应用只采用自己支持的语言的 crate 翻译，即 `locales` 里的语言或应用自己 `ios.infoPlistStrings`（`macos.infoPlistStrings`）里的语言（写一个空的 `{}` 就是只声明语言、不写自己的文字），所以 crate 可以带上很多语言，而不会给应用增加语言。应用自己设置了的键不采用任何 crate 的翻译，因为那些翻译说的不是应用自己的文字。两个 crate 对同一个键给出不同的翻译时，同样由应用在 `ios.infoPlistStrings`（`macos.infoPlistStrings`）里写这个键来决定。
 

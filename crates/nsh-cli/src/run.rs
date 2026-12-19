@@ -1240,7 +1240,7 @@ fn android_host_manifest(
 ) -> anyhow::Result<crate::package::AndroidConfig> {
     let mut android = app.cloned().unwrap_or_default();
     android.permissions = android.permissions()?;
-    meta.apply_android(&mut android);
+    meta.apply_android(&mut android)?;
     Ok(android)
 }
 
@@ -1263,8 +1263,21 @@ fn android_host_version(
     if let Some(icon) = app.and_then(|app| app.icon) {
         version.push_str(&format!("\nicon {}", android_icon_version(icon)));
     }
+    if !android.permissions.is_empty() {
+        let permissions: Vec<String> = android.permissions.iter().map(|p| p.stamp()).collect();
+        version.push_str(&format!("\npermissions {permissions:?}"));
+    }
+    // When libraries are present, app vs crate provenance changes how AAR
+    // `<uses-permission>` entries merge (app wins; crates widen/clash).
+    if !android.libraries.is_empty() && !android.crate_permission_owners.is_empty() {
+        let owners: Vec<&str> = android
+            .crate_permission_owners
+            .keys()
+            .map(String::as_str)
+            .collect();
+        version.push_str(&format!("\ncratePermissions {owners:?}"));
+    }
     for (section, entries) in [
-        ("permissions", &android.permissions),
         ("queries", &android.queries),
         ("application", &android.application),
     ] {
@@ -1389,10 +1402,7 @@ pub(crate) fn install_android_host(
     // What the app's crates declare for the manifest (the apps they start,
     // their components) and the Java libraries they list: part of the
     // build, as the runtime is.
-    let meta = crate::module_meta::for_dev_host(
-        "aarch64-linux-android",
-        crate::module_meta::Platform::Android,
-    );
+    let meta = crate::module_meta::for_android_dev_host("aarch64-linux-android");
     let manifest = android_host_manifest(app.map(|app| app.android), &meta)?;
     // The platform the host compiles against: the app's, when newer, which
     // its libraries may need (`minCompileSdk`).
@@ -1437,6 +1447,7 @@ pub(crate) fn install_android_host(
                 library_cache: &work.join("android/libraries"),
                 manifest_placeholders: placeholders,
                 permissions: &manifest.permissions,
+                permission_owners: Some(&manifest.crate_permission_owners),
                 queries: &manifest.queries,
                 application: &manifest.application,
                 schemes,
@@ -3719,8 +3730,8 @@ mod tests {
         assert_eq!(
             merged.permissions,
             [
-                "android.permission.WAKE_LOCK",
-                "android.permission.FOREGROUND_SERVICE"
+                crate::package::AndroidPermission::new("android.permission.WAKE_LOCK"),
+                crate::package::AndroidPermission::new("android.permission.FOREGROUND_SERVICE"),
             ]
         );
         assert_eq!(merged.queries, app.queries);
@@ -3730,6 +3741,104 @@ mod tests {
         assert_eq!(shared.application, meta.android_application);
         app.permissions.push("bad permission".into());
         assert!(super::android_host_manifest(Some(&app), &meta).is_err());
+
+        // Structured permission attributes participate in the dev host stamp
+        // so changing `maxSdkVersion` or `usesPermissionFlags` rebuilds the APK.
+        let mut attr_meta = ModuleMeta::default();
+        attr_meta
+            .android_permissions
+            .push(crate::package::AndroidPermission {
+                name: "android.permission.BLUETOOTH_SCAN".into(),
+                max_sdk_version: None,
+                uses_permission_flags: Some("neverForLocation".into()),
+            });
+        let stamp_attr = |app: &AndroidConfig| {
+            let merged = super::android_host_manifest(Some(app), &attr_meta).unwrap();
+            super::android_host_version("runtime".into(), &merged, None)
+        };
+        let mut attr_app = AndroidConfig::default();
+        let crate_only = stamp_attr(&attr_app);
+        attr_app
+            .permissions
+            .push(crate::package::AndroidPermission {
+                name: "BLUETOOTH_SCAN".into(),
+                max_sdk_version: None,
+                uses_permission_flags: Some("neverForLocation".into()),
+            });
+        assert_eq!(crate_only, stamp_attr(&attr_app));
+        attr_app.permissions[0].max_sdk_version = Some(34);
+        let with_max_sdk = stamp_attr(&attr_app);
+        assert_ne!(crate_only, with_max_sdk);
+        attr_app.permissions[0].uses_permission_flags = None;
+        let without_flags = stamp_attr(&attr_app);
+        assert_ne!(with_max_sdk, without_flags);
+
+        // Development host enforces the same crate clash / app-override rules
+        // as Android packaging.
+        let clash_json = serde_json::json!({
+            "packages": [
+                {
+                    "id": "ble-a 0.1.0",
+                    "name": "ble-a",
+                    "manifest_path": "/ble-a/Cargo.toml",
+                    "metadata": { "nsh": { "android": { "permissions": [
+                        { "name": "BLUETOOTH_SCAN", "usesPermissionFlags": "neverForLocation" }
+                    ] } } }
+                },
+                {
+                    "id": "ble-b 0.1.0",
+                    "name": "ble-b",
+                    "manifest_path": "/ble-b/Cargo.toml",
+                    "metadata": { "nsh": { "android": { "permissions": ["BLUETOOTH_SCAN"] } } }
+                }
+            ],
+            "resolve": { "nodes": [
+                { "id": "ble-a 0.1.0", "features": [] },
+                { "id": "ble-b 0.1.0", "features": [] }
+            ] }
+        });
+        let (clash_meta, _) = ModuleMeta::from_metadata(&clash_json).unwrap();
+        let err = super::android_host_manifest(Some(&AndroidConfig::default()), &clash_meta)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ble-a") && err.contains("ble-b"), "{err}");
+        assert!(super::android_host_manifest(None, &clash_meta).is_err());
+
+        let mut override_app = AndroidConfig::default();
+        override_app.permissions.push("BLUETOOTH_SCAN".into());
+        let settled = super::android_host_manifest(Some(&override_app), &clash_meta).unwrap();
+        assert_eq!(
+            settled.permissions,
+            [crate::package::AndroidPermission::new(
+                "android.permission.BLUETOOTH_SCAN"
+            )]
+        );
+        assert!(
+            !settled
+                .crate_permission_owners
+                .contains_key("android.permission.BLUETOOTH_SCAN")
+        );
+
+        // When libraries are present, moving a permission from crate-only to an
+        // explicit app declaration changes provenance and updates the stamp.
+        let mut with_lib_crate_only = AndroidConfig::default();
+        with_lib_crate_only.libraries.push(crate::android::Library {
+            path: std::path::PathBuf::from("vendor.aar"),
+            listed: "nsh.json".into(),
+            owner: None,
+        });
+        let mut with_lib_app_override = with_lib_crate_only.clone();
+        with_lib_app_override
+            .permissions
+            .push(crate::package::AndroidPermission {
+                name: "BLUETOOTH_SCAN".into(),
+                max_sdk_version: None,
+                uses_permission_flags: Some("neverForLocation".into()),
+            });
+        assert_ne!(
+            stamp_attr(&with_lib_crate_only),
+            stamp_attr(&with_lib_app_override)
+        );
     }
 
     #[test]

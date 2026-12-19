@@ -375,7 +375,12 @@ pub(crate) struct Apk<'a> {
     pub(crate) library_cache: &'a Path,
     /// The permissions the app declares itself (nsh.json
     /// `android.permissions`), in full: declared after NSH's, each once.
-    pub(crate) permissions: &'a [String],
+    pub(crate) permissions: &'a [crate::package::AndroidPermission],
+    /// Canonical names of permissions in `permissions` that came from crates'
+    /// `[package.metadata.nsh.android]` rather than the app's own `nsh.json`,
+    /// mapped to their owning crate. Entries absent from this map have
+    /// explicit app provenance and take precedence over AAR libraries.
+    pub(crate) permission_owners: Option<&'a BTreeMap<String, String>>,
     /// Elements the app's crates add to the manifest's `<queries>`
     /// ([`crate::module_meta`]): the other apps they start.
     pub(crate) queries: &'a [String],
@@ -1219,13 +1224,14 @@ fn receiver_permission(package: &str) -> String {
     format!("{package}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION")
 }
 
-/// The permissions NSH declares: its own, then the app's
-/// (`android.permissions`), each once.
-fn declared_permissions(apk: &Apk<'_>) -> Vec<String> {
+/// The permissions NSH's own runtime features declare unconditionally.
+fn nsh_builtin_permissions(apk: &Apk<'_>) -> Vec<crate::package::AndroidPermission> {
+    use crate::package::AndroidPermission;
+
     // `ACCESS_NETWORK_STATE`: the default network's callback (`network()`).
     let mut permissions = vec![
-        "android.permission.INTERNET".to_owned(),
-        "android.permission.ACCESS_NETWORK_STATE".to_owned(),
+        AndroidPermission::new("android.permission.INTERNET"),
+        AndroidPermission::new("android.permission.ACCESS_NETWORK_STATE"),
     ];
     for (declared, name) in [
         (apk.notifications, "POST_NOTIFICATIONS"),
@@ -1233,12 +1239,59 @@ fn declared_permissions(apk: &Apk<'_>) -> Vec<String> {
         (apk.camera, "CAMERA"),
     ] {
         if declared {
-            permissions.push(format!("android.permission.{name}"));
+            permissions.push(AndroidPermission::new(format!("android.permission.{name}")));
         }
     }
-    for name in apk.permissions {
-        if !permissions.contains(name) {
-            permissions.push(name.clone());
+    permissions
+}
+
+/// Permissions with NSH built-in or explicit app (`nsh.json`) provenance:
+/// these stay as declared and override crates and AAR libraries.
+fn fixed_permissions(apk: &Apk<'_>) -> Vec<crate::package::AndroidPermission> {
+    let mut permissions = nsh_builtin_permissions(apk);
+    for permission in apk.permissions {
+        let from_crate = apk
+            .permission_owners
+            .is_some_and(|owners| owners.contains_key(&permission.name));
+        if !from_crate && !permissions.iter().any(|have| have.name == permission.name) {
+            permissions.push(permission.clone());
+        }
+    }
+    permissions
+}
+
+/// Permissions contributed by crates (not NSH built-ins and not overridden by
+/// the app's `nsh.json`), paired with their owning crate name.
+fn crate_permissions<'a>(
+    apk: &'a Apk<'a>,
+) -> Vec<(&'a crate::package::AndroidPermission, &'a str)> {
+    let Some(owners) = apk.permission_owners else {
+        return Vec::new();
+    };
+    let fixed = fixed_permissions(apk);
+    let mut out = Vec::new();
+    for permission in apk.permissions {
+        if let Some(owner) = owners.get(&permission.name)
+            && !fixed.iter().any(|have| have.name == permission.name)
+            && !out
+                .iter()
+                .any(|(have, _): &(&crate::package::AndroidPermission, &str)| {
+                    have.name == permission.name
+                })
+        {
+            out.push((permission, owner.as_str()));
+        }
+    }
+    out
+}
+
+/// The permissions NSH declares: its own, then the app's and crates'
+/// (`android.permissions`), each once.
+fn declared_permissions(apk: &Apk<'_>) -> Vec<crate::package::AndroidPermission> {
+    let mut permissions = nsh_builtin_permissions(apk);
+    for permission in apk.permissions {
+        if !permissions.iter().any(|have| have.name == permission.name) {
+            permissions.push(permission.clone());
         }
     }
     permissions
@@ -1285,11 +1338,36 @@ fn manifest_xml(
     } else {
         format!("@string/{LABEL_RESOURCE}")
     };
-    // NSH's own, then the app's (`android.permissions`), then the
-    // libraries'.
-    let permissions: String = declared_permissions(apk)
+    // NSH's own and explicit app (`nsh.json`) permissions first; when AAR
+    // libraries are merged, crate permissions participate in `additions.top`
+    // so dependency bounds widen and flag conflicts are checked consistently.
+    let initial_permissions = if additions.merged_crate_permissions {
+        fixed_permissions(apk)
+    } else {
+        declared_permissions(apk)
+    };
+    let permissions: String = initial_permissions
         .iter()
-        .map(|name| format!("\n    <uses-permission android:name=\"{name}\" />"))
+        .map(|permission| {
+            let mut xml = format!(
+                "\n    <uses-permission android:name=\"{}\"",
+                xml_attribute(&permission.name)
+            );
+            if let Some(max_sdk) = permission.max_sdk_version {
+                let _ = std::fmt::Write::write_fmt(
+                    &mut xml,
+                    format_args!(" android:maxSdkVersion=\"{max_sdk}\""),
+                );
+            }
+            if let Some(flags) = &permission.uses_permission_flags {
+                let _ = std::fmt::Write::write_fmt(
+                    &mut xml,
+                    format_args!(" android:usesPermissionFlags=\"{}\"", xml_attribute(flags)),
+                );
+            }
+            xml.push_str(" />");
+            xml
+        })
         .collect();
     let receiver = receiver_permission(apk.package);
     let permissions = format!(
@@ -2561,6 +2639,7 @@ mod tests {
             library_cache: std::path::Path::new("."),
             manifest_placeholders: Some(&NO_PLACEHOLDERS),
             permissions: &[],
+            permission_owners: None,
             queries: &[],
             application: &[],
             schemes: &[],
@@ -3384,11 +3463,11 @@ mod tests {
     #[test]
     fn an_app_declares_the_permissions_it_lists_once() {
         let listed = [
-            "android.permission.READ_CONTACTS".to_owned(),
-            "android.permission.ACCESS_NETWORK_STATE".to_owned(),
-            "android.permission.POST_NOTIFICATIONS".to_owned(),
-            "com.example.permission.READ".to_owned(),
-            "android.permission.INTERNET".to_owned(),
+            crate::package::AndroidPermission::new("android.permission.READ_CONTACTS"),
+            crate::package::AndroidPermission::new("android.permission.ACCESS_NETWORK_STATE"),
+            crate::package::AndroidPermission::new("android.permission.POST_NOTIFICATIONS"),
+            crate::package::AndroidPermission::new("com.example.permission.READ"),
+            crate::package::AndroidPermission::new("android.permission.INTERNET"),
         ];
         let manifest = manifest_of(&super::Apk {
             permissions: &listed,
@@ -3432,6 +3511,84 @@ mod tests {
         let at = manifest.find("READ_CONTACTS").unwrap();
         assert!(at < application, "{manifest}");
         assert!(!manifest_of(&apk(false, false)).contains("READ_CONTACTS"));
+    }
+
+    #[test]
+    fn manifest_emits_permission_xml_attributes_and_escapes_values() {
+        use crate::package::AndroidPermission;
+
+        let listed = [
+            AndroidPermission {
+                name: "android.permission.BLUETOOTH".into(),
+                max_sdk_version: Some(30),
+                uses_permission_flags: None,
+            },
+            AndroidPermission {
+                name: "android.permission.BLUETOOTH_SCAN".into(),
+                max_sdk_version: None,
+                uses_permission_flags: Some("neverForLocation".into()),
+            },
+            AndroidPermission {
+                name: "android.permission.NEARBY_WIFI_DEVICES".into(),
+                max_sdk_version: Some(34),
+                uses_permission_flags: Some("neverForLocation".into()),
+            },
+            AndroidPermission::new("android.permission.BLUETOOTH_CONNECT"),
+            // NSH's built-in INTERNET stays unconditional even if listed with attributes.
+            AndroidPermission {
+                name: "android.permission.INTERNET".into(),
+                max_sdk_version: Some(30),
+                uses_permission_flags: Some("neverForLocation".into()),
+            },
+            // Defense-in-depth XML escaping if an AndroidPermission is constructed directly.
+            AndroidPermission {
+                name: "com.example.A&B".into(),
+                max_sdk_version: None,
+                uses_permission_flags: Some("a\"<>&'b".into()),
+            },
+        ];
+        let manifest = manifest_of(&super::Apk {
+            permissions: &listed,
+            ..apk(false, false)
+        });
+        assert!(
+            manifest.contains(
+                r#"<uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />"#
+            ),
+            "{manifest}"
+        );
+        assert!(
+            manifest.contains(
+                r#"<uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />"#
+            ),
+            "{manifest}"
+        );
+        assert!(
+            manifest.contains(
+                r#"<uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES" android:maxSdkVersion="34" android:usesPermissionFlags="neverForLocation" />"#
+            ),
+            "{manifest}"
+        );
+        assert!(
+            manifest.contains(
+                r#"<uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />"#
+            ),
+            "{manifest}"
+        );
+        assert_eq!(
+            manifest
+                .matches(r#"<uses-permission android:name="android.permission.INTERNET" />"#)
+                .count(),
+            1,
+            "{manifest}"
+        );
+        assert!(!manifest.contains(r#"android.permission.INTERNET" android:maxSdkVersion"#));
+        assert!(
+            manifest.contains(
+                r#"<uses-permission android:name="com.example.A&amp;B" android:usesPermissionFlags="a&quot;&lt;&gt;&amp;&apos;b" />"#
+            ),
+            "{manifest}"
+        );
     }
 
     #[test]

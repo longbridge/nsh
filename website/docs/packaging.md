@@ -404,10 +404,23 @@ others, for code of the app or an extension that calls Android itself: a bare na
 
 ```json
 {
-  "android": { "permissions": ["ACCESS_WIFI_STATE", "com.example.permission.READ_ORDERS"] }
+  "android": {
+    "permissions": [
+      "ACCESS_WIFI_STATE",
+      "com.example.permission.READ_ORDERS",
+      { "name": "BLUETOOTH_SCAN", "usesPermissionFlags": "neverForLocation" },
+      { "name": "ACCESS_FINE_LOCATION", "maxSdkVersion": 30 }
+    ]
+  }
 }
 ```
 
+An entry may be a string or an object with `name` and optional `<uses-permission>` attributes: `maxSdkVersion`
+(`android:maxSdkVersion`, a positive API level integer) and `usesPermissionFlags` (`android:usesPermissionFlags`, such as
+`"neverForLocation"`; NSH checks the flag token syntax, and `aapt2` validates the flag names against the target Android
+SDK when building). An entry in `nsh.json` takes precedence over crates and AAR libraries for that permission name
+(settling any `usesPermissionFlags` clash between them), while NSH's own built-in permissions (`INTERNET`,
+`ACCESS_NETWORK_STATE`, and when enabled `POST_NOTIFICATIONS`, `RECORD_AUDIO` and `CAMERA`) always stay unconditional.
 A normal permission such as `ACCESS_WIFI_STATE` is granted when the app is installed. A runtime permission
 (`ACCESS_FINE_LOCATION`, say) is only declared: the app's own code still asks the user for it. `nsh run --target android`
 declares the same extra permissions as the packaged app.
