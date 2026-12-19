@@ -1128,21 +1128,34 @@ mod write_warnings {
                 let by_set = signal(0);
                 let by_try_set = signal(0);
                 let by_update = signal(0);
+                let made = line!() + 1;
                 effect(move || {
                     let value = source.get();
                     by_set.set(value);
                     by_try_set.try_set(value);
                     by_update.update(|n| *n = value);
                 });
-                (source, by_set, by_try_set, by_update)
+                (source, by_set, by_try_set, by_update, made)
             },
-            |(source, _, _, _)| {
+            |(source, _, _, _, made)| {
                 let warnings = take();
                 assert_eq!(warnings.len(), 3, "{warnings:?}");
                 assert!(
                     warnings.iter().all(|w| w.contains("written in an effect")),
                     "{warnings:?}"
                 );
+                // Each names the line that wrote and where the effect was made.
+                let file = file!();
+                for (warning, line) in warnings.iter().zip([made + 2, made + 3, made + 4]) {
+                    assert!(
+                        warning.contains(&format!(" at {file}:{line}:")),
+                        "{warning}"
+                    );
+                    assert!(
+                        warning.contains(&format!("(effect made at {file}:{made}:")),
+                        "{warning}"
+                    );
+                }
                 // Once per signal and generation, as `update` already was.
                 source.set(1);
                 assert!(take().is_empty());
