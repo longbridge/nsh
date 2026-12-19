@@ -2727,6 +2727,7 @@ fn package_android(
             &["-r"],
             android::AppData::Kept,
         )?;
+        android::wake_for_run(&sdk, &serial)?;
         android::adb(
             &sdk,
             &serial,

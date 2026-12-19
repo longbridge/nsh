@@ -820,6 +820,7 @@ fn run_rust_app(
             let activity = format!("{id}/com.longbridge.nsh.AppActivity");
             let mut start = android::dev_start(&activity);
             start.extend(env.iter().map(String::as_str));
+            android::wake_for_run(&sdk, &serial)?;
             android::adb(&sdk, &serial, &start)?;
             step.done(format!("launched {id} on {serial}"));
             let _stoppable = ui::Stoppable::new();
@@ -1169,6 +1170,7 @@ fn run_android(
     let env = android_app_env(&config);
     start.extend(env.iter().map(String::as_str));
     let step = ui::Step::start("launching the development host");
+    android::wake_for_run(sdk, serial)?;
     android::adb(sdk, serial, &start)?;
     step.finish();
     let result = session.watch(|| Ok(false));

@@ -26,7 +26,9 @@ nsh run --target android               # Rust 应用
 nsh run App.tsx --target android       # TSX 应用
 ```
 
-先启动模拟器或连接设备（`adb devices` 会列出它们）。NSH 使用 `--device <serial>` 或 `ANDROID_SERIAL` 指定的那台，否则使用第一台；
+先启动模拟器或连接设备（`adb devices` 会列出它们）。应用的视图只在亮着且已解锁的屏幕上绘制，所以 `nsh run`、`nsh test` 和
+`nsh package --run` 会点亮熄灭的屏幕，并关掉不需要凭据的锁屏；设了 PIN、图案或密码的锁屏需要你自己解锁（`nsh test` 会立即停下并说明，
+`nsh run` 给出警告）。NSH 使用 `--device <serial>` 或 `ANDROID_SERIAL` 指定的那台，否则使用第一台；
 连着多台时会提示用的是哪一台。对 Rust 应用，`nsh` 用你的 crate 构建应用的 `libnsh.so`，
 安装 APK 并启动它；修改 crate 的 Rust 代码会重新构建并安装。对 TSX 应用，`nsh` 会安装一个开发宿主 APK（只在运行时变化时重新构建），并通过
 `adb reverse` 转发开发服务器的端口，因此通过 USB 即可工作，无需共享网络；你保存时应用会更新，日志显示在终端中。宿主以应用的包名

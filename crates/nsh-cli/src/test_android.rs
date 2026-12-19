@@ -47,6 +47,12 @@ pub(crate) fn starter(
     } else {
         AndroidDevice::connected(&sdk, device)?
     });
+    // The steps reach the app's views only on a screen that shows them: a
+    // locked one fails every step as "not on screen". Checked before the
+    // host is built, so a lock only the user can open stops the run at once.
+    if crate::android::wake(&sdk, &device.serial)? {
+        anyhow::bail!(crate::android::locked_message(&device.serial));
+    }
     // Runs at the same time build and install one host.
     let _lock = crate::rust_app::lock_file(&work.join("android.lock"))?;
     let abis = crate::android::dev_abis(&sdk, &device.serial)?;
@@ -166,6 +172,11 @@ fn start(
         crate::android::dev_start("com.longbridge.nsh.host/com.longbridge.nsh.DevActivity");
     start.extend(["--es", "url", &url, "--es", "dataDir", &data]);
     start.extend(env.iter().map(String::as_str));
+    // Again for each app: the screen may have gone off while the host
+    // was built and installed, or between tests.
+    if crate::android::wake(sdk, serial).map_err(|e| format!("{e:#}"))? {
+        return Err(crate::android::locked_message(serial));
+    }
     host.adb(&start)?;
     let deadline = Instant::now() + CONNECT;
     while !host.server.has_tester() {
