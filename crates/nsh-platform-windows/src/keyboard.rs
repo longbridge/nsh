@@ -808,17 +808,17 @@ fn logical_char(event: &KeyEvent) -> Option<char> {
 /// Windows key is held and the key does not type AltGr's character.
 pub(crate) fn holds_shortcut(event: &KeyEvent) -> bool {
     let m = event.modifiers;
-    (m.ctrl || m.alt || m.meta) && !(m.ctrl && m.alt && !m.meta && alt_graph(event))
+    (m.ctrl || m.alt || m.meta) && !alt_graph(event)
 }
 
 /// Whether `event` types its character from the layout's AltGr level, as
 /// the DOM's `getModifierState("AltGraph")` reports: Windows sends AltGr
-/// as Left Control plus Right Alt, so Control and Alt are held, Right Alt
-/// is down, and the key translates to a character with them held. A
+/// as Left Control plus Right Alt, without the Windows key, and the
+/// key translates to a character with those modifiers held. A
 /// Ctrl+Alt shortcut (left Alt, or a key with no AltGr character) is not.
 pub(crate) fn alt_graph(event: &KeyEvent) -> bool {
     let m = event.modifiers;
-    if !(m.ctrl && m.alt) || dead_key(event.vk) {
+    if !(m.ctrl && m.alt && !m.meta) || dead_key(event.vk) {
         return false;
     }
     let state = actual_state();
@@ -1107,14 +1107,6 @@ fn dom_code(event: &KeyEvent) -> &'static str {
     }
 }
 
-/// The capture rule's keystroke: the same shortcut key [`crate::keymap`]
-/// matches (virtual keys, US letters under non-Latin layouts), or `None`
-/// for a key no shortcut names (a modifier key, an unidentified one) —
-/// only [`nsh_core::KeyCapture::All`] takes those.
-fn capture_keystroke(event: &KeyEvent) -> Option<Keystroke> {
-    crate::keymap::virtual_keystroke(event.vk, event.modifiers.core())
-}
-
 /// The core event of `event`, with the transition's capture decision.
 #[allow(
     clippy::field_reassign_with_default,
@@ -1142,7 +1134,7 @@ pub(crate) fn press(surface: &std::rc::Rc<Surface>, event: &KeyEvent) -> bool {
     if !listens(surface, &view) {
         return false;
     }
-    let stroke = capture_keystroke(event);
+    let stroke = crate::keymap::keystroke(event);
     let captured = captures(surface, &view, stroke.as_ref());
     let mut key = core_event(event, true, captured);
     key.is_composing |= crate::text_input::is_composing(&view);
@@ -1286,7 +1278,7 @@ pub(crate) fn release(surface: &std::rc::Rc<Surface>, event: &KeyEvent) {
     if crate::system::dialog_shown(surface) {
         return;
     }
-    let stroke = capture_keystroke(event);
+    let stroke = crate::keymap::keystroke(event);
     let captured = captures(surface, &view, stroke.as_ref());
     let mut key = core_event(event, false, captured);
     key.is_composing |= crate::text_input::is_composing(&view);
@@ -1348,7 +1340,7 @@ fn captured_now(surface: &Surface, window: NodeId, event: &KeyEvent) -> bool {
     if !listens(surface, &view) {
         return false;
     }
-    let stroke = capture_keystroke(event);
+    let stroke = crate::keymap::keystroke(event);
     captures(surface, &view, stroke.as_ref())
 }
 
@@ -1757,7 +1749,7 @@ mod tests {
     fn the_capture_uses_the_keymaps_shortcut_key() {
         let mut event = key(0x41);
         assert_eq!(
-            capture_keystroke(&event),
+            crate::keymap::keystroke(&event),
             Some(Keystroke {
                 modifiers: CoreModifiers::default(),
                 key: Key::Char('a'),
@@ -1765,7 +1757,7 @@ mod tests {
         );
         event.modifiers.ctrl = true;
         assert_eq!(
-            capture_keystroke(&event),
+            crate::keymap::keystroke(&event),
             Some(Keystroke {
                 modifiers: CoreModifiers {
                     ctrl: true,
@@ -1775,7 +1767,49 @@ mod tests {
             })
         );
         // A modifier key has no shortcut.
-        assert!(capture_keystroke(&key(0x10)).is_none());
+        assert!(crate::keymap::keystroke(&key(0x10)).is_none());
+    }
+
+    #[test]
+    fn altgr_text_bypasses_ctrl_alt_bindings_and_captures() {
+        use nsh_core::keymap::{KeyBinding, KeyMatch, Keymap, When};
+
+        let mut event = key(0x30);
+        event.scan = 0x0B;
+        event.modifiers.ctrl = true;
+        event.modifiers.alt = true;
+        let shortcut = stroke("ctrl+alt+0");
+        let capture = nsh_core::KeyCapture::keys([shortcut]);
+        let map = Keymap::new(vec![KeyBinding::new(7, shortcut, When::Always, false)]);
+
+        let previous = actual_state();
+        let set = |state: &[u8; 256]| {
+            // SAFETY: a full keyboard-state array for this thread.
+            unsafe { SetKeyboardState(state) }.unwrap();
+        };
+        let mut state = [0u8; 256];
+        state[0x11] = 0x80; // Control
+        state[0x12] = 0x80; // Alt
+        state[0xA5] = 0x80; // Right Alt
+        set(&state);
+        let right = crate::keymap::keystroke(&event).unwrap();
+        let types_text = translated(&event, &state).is_some() && !dead_key(event.vk);
+        state[0xA5] = 0;
+        state[0xA4] = 0x80; // Left Alt
+        set(&state);
+        let left = crate::keymap::keystroke(&event).unwrap();
+        set(&previous);
+
+        // AltGr+0 types e.g. '}' on a German layout, nothing on a US one.
+        if types_text {
+            assert_eq!(map.find(right, false, false), KeyMatch::None);
+            assert!(!capture.captures_key(Some(&right)));
+        } else {
+            assert_eq!(map.find(right, false, false), KeyMatch::Fire(7));
+            assert!(capture.captures_key(Some(&right)));
+        }
+        assert_eq!(map.find(left, false, false), KeyMatch::Fire(7));
+        assert!(capture.captures_key(Some(&left)));
     }
 
     #[test]
