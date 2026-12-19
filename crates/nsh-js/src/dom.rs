@@ -3379,6 +3379,9 @@ fn new_shown(cx: *mut JsContext) -> JsValue {
     // SAFETY: a registered class owning its boxed data.
     unsafe {
         let obj = qjs::JS_NewObjectClass(cx, dom(cx).classes.shown as _);
+        if qjs::JS_IsException(obj) {
+            return obj;
+        }
         qjs::JS_SetOpaque(
             obj,
             Box::into_raw(Box::new(ShownData { nodes: Vec::new() })) as *mut c_void,
@@ -4803,9 +4806,17 @@ pub(crate) unsafe extern "C" fn each(
     argv: *mut JsValue,
 ) -> JsValue {
     let version = reactive::new_signal(cx, qjs::JS_NewFloat64(0.0));
+    if unsafe { qjs::JS_IsException(version) } {
+        return version;
+    }
     // SAFETY: a new object of the each class owning its boxed data.
     let rows = unsafe {
         let obj = qjs::JS_NewObjectClass(cx, dom(cx).classes.each as _);
+        if qjs::JS_IsException(obj) {
+            // Out of memory: nothing holds the signal, so it goes now.
+            qjs::JS_FreeValue(cx, version);
+            return obj;
+        }
         let data = EachData {
             rows: Vec::new(),
             scratch_next: Vec::new(),
@@ -4841,6 +4852,16 @@ pub(crate) unsafe extern "C" fn each(
     // SAFETY: a new callable handle owning `rows` and `rows_memo`.
     let handle = unsafe {
         let obj = qjs::JS_NewObjectClass(cx, dom(cx).classes.each_handle as _);
+        if qjs::JS_IsException(obj) || qjs::JS_IsException(rows_memo) {
+            // Out of memory: nothing will own them, so they go now.
+            qjs::JS_FreeValue(cx, rows);
+            qjs::JS_FreeValue(cx, rows_memo);
+            if qjs::JS_IsException(obj) {
+                return obj;
+            }
+            qjs::JS_FreeValue(cx, obj);
+            return qjs::JS_EXCEPTION;
+        }
         let h = EachHandle { rows, rows_memo };
         qjs::JS_SetOpaque(obj, Box::into_raw(Box::new(h)) as *mut c_void);
         obj
@@ -5736,6 +5757,9 @@ pub(crate) unsafe extern "C" fn context(
     // provider function keeps a dup of it.
     unsafe {
         let obj = qjs::JS_NewObjectClass(cx, dom(cx).classes.context as _);
+        if qjs::JS_IsException(obj) {
+            return obj;
+        }
         let data = Box::new(ContextData {
             default: qjs::JS_DupValue(cx, arg(argc, argv, 0)),
         });
@@ -6912,6 +6936,47 @@ mod tests {
             "#,
         );
         assert!(host.fatal().is_some());
+    }
+
+    /// A VM out of memory while a native object holding JS values is being
+    /// made (an `each`, its handle, a context, a resource, a signal, an
+    /// animation node) fails the call and keeps none of those values: the
+    /// runtime is then freed without finding live objects (#6940). The
+    /// starting reserve is swept so the failing allocation lands on each
+    /// step of the calls in turn.
+    #[test]
+    fn natives_that_run_out_of_memory_leave_nothing_behind() {
+        for reserve in 0..48 {
+            let host = Host::with_options(crate::HostOptions {
+                limits: nsh_core::js::Limits {
+                    memory_bytes: 4 << 20,
+                    ..nsh_core::js::Limits::default()
+                },
+                ..crate::HostOptions::default()
+            })
+            .unwrap();
+            let r = host.eval_source(&format!(
+                r#"
+                import {{ each }} from "nsh:rt";
+                import {{ context, signal, resource, Animated, AnimatedValue }} from "nsh";
+                const pad = new Uint8Array({pad});
+                const kept = [pad];
+                const list = () => [1];
+                const render = () => null;
+                for (;;) {{
+                    kept.push(each(list, render, "index"));
+                    kept.push(context({{ a: 1 }}));
+                    kept.push(signal({{ b: 2 }}));
+                    kept.push(resource(() => 1, async () => 2));
+                    const v = new AnimatedValue(0);
+                    kept.push(v, Animated.add(v, v), Animated.timing(v, {{ toValue: 1 }}));
+                }}
+                "#,
+                pad = reserve * 8
+            ));
+            assert!(host.fatal().is_some(), "reserve {reserve}: {r:?}");
+            drop(host);
+        }
     }
 
     #[test]
