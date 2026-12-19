@@ -89,6 +89,12 @@ pub use crate::{
     declarations::type_definitions,
     env::Release,
     error::JsError,
+    extensions::{
+        ExtensionActivatedHandler, ExtensionHostError, ExtensionInstallHandler,
+        ExtensionInstallOutcome, ExtensionInstallRequest, ExtensionInstallSource,
+        ExtensionRestoredHandler, ExtensionUninstallHandler, ExtensionUninstallRequest,
+        MAX_EXTENSION_PACKAGE_BYTES,
+    },
     host::{
         ErrorHandler, ExtensionFailureHandler, Host, HostOptions, LineExtentMeasurer, TextMeasurer,
     },

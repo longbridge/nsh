@@ -1635,6 +1635,119 @@ pub trait Assets: Send + Sync + 'static {
     }
 }
 
+/// Maps extension ids to their extracted asset base directories
+/// (`<updates>/extensions/<id>/assets/<sha256>`) for runtime-installed
+/// extensions.
+#[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+pub(crate) type ExtensionAssetDirs =
+    Arc<std::sync::RwLock<std::collections::BTreeMap<String, std::path::PathBuf>>>;
+
+/// Updates the dynamic asset base directory for extension `id`, returning its
+/// previous value (if any) so activation failures can restore it cleanly.
+#[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+pub(crate) fn set_extension_asset_dir(
+    dirs: &ExtensionAssetDirs,
+    id: &str,
+    dir: Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    let mut map = dirs.write().unwrap_or_else(|e| e.into_inner());
+    match dir {
+        Some(path) => map.insert(id.to_owned(), path),
+        None => map.remove(id),
+    }
+}
+
+/// Overlays runtime-installed extension asset directories onto the host's
+/// `Assets` so `asset:/ext/<id>/…` reads work immediately after
+/// `Extensions.install` without restarting the app.
+#[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+struct DynamicAssets {
+    inner: Option<Arc<dyn Assets>>,
+    extension_dirs: ExtensionAssetDirs,
+}
+
+#[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+impl DynamicAssets {
+    fn new(inner: Option<Arc<dyn Assets>>, extension_dirs: ExtensionAssetDirs) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            extension_dirs,
+        })
+    }
+}
+
+#[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+impl Assets for DynamicAssets {
+    fn read(&self, uri: &str) -> Result<Vec<u8>, String> {
+        let stripped_query = uri.split(['?', '#']).next().unwrap_or(uri);
+        let rel = stripped_query
+            .strip_prefix("asset:/")
+            .unwrap_or(stripped_query)
+            .trim_start_matches('/');
+        let asset_url = format!("asset:/{rel}");
+        if let Some(rest) = rel.strip_prefix("ext/")
+            && let Some((id, _)) = rest.split_once('/')
+            && nsh_core::js::is_valid_extension_id(id)
+            && nsh_core::access::is_inside_assets(&asset_url)
+        {
+            let base = self
+                .extension_dirs
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(id)
+                .cloned();
+            if let Some(base) = base {
+                return updates::read_confined_asset(&base, rel).map_err(|e| format!("{uri}: {e}"));
+            }
+        }
+        match &self.inner {
+            Some(inner) => inner.read(uri),
+            None => Err(format!("asset not found: {uri}")),
+        }
+    }
+
+    fn url(&self, uri: &str) -> Option<String> {
+        self.inner.as_ref()?.url(uri)
+    }
+
+    fn base(&self) -> Option<nsh_core::image::loader::AssetBase> {
+        let inner = self.inner.as_ref().and_then(|a| a.base());
+        let extras: Vec<std::path::PathBuf> = self
+            .extension_dirs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        if extras.is_empty() {
+            return inner;
+        }
+        // Put runtime-installed extension asset roots ahead of launch-time
+        // directories so an upgraded extension's new assets win over an older
+        // launch-time copy until trial acceptance cleans it up.
+        let mut dirs = extras;
+        match inner {
+            Some(nsh_core::image::AssetBase::Http(url)) => {
+                return Some(nsh_core::image::AssetBase::Http(url));
+            }
+            Some(nsh_core::image::AssetBase::Directory(dir)) => {
+                if !dirs.contains(&dir) {
+                    dirs.push(dir);
+                }
+            }
+            Some(nsh_core::image::AssetBase::Directories(inner_dirs)) => {
+                for dir in inner_dirs {
+                    if !dirs.contains(&dir) {
+                        dirs.push(dir);
+                    }
+                }
+            }
+            None => {}
+        }
+        Some(nsh_core::image::AssetBase::Directories(dirs))
+    }
+}
+
 /// Engine settings.
 #[derive(Clone)]
 pub struct EngineConfig {
@@ -2072,6 +2185,37 @@ enum Message {
     /// thread so the trial's files stay off the main thread.
     #[cfg(not(target_arch = "wasm32"))]
     TrialHealthy(Arc<dyn Trial>),
+    /// A runtime `Extensions.install` request from JS.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    ExtensionInstall(Box<nsh_js::ExtensionInstallRequest>),
+    /// Off-thread verification/staging result for a runtime `Extensions.install`.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    ExtensionInstallDone(
+        u64,
+        Box<Result<updates::RuntimeInstallOutcome, nsh_js::ExtensionHostError>>,
+    ),
+    /// A hot-installed extension's `activate(api)` completed cleanly: start
+    /// its `TRIAL_PERIOD` timer.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    ExtensionActivated(String),
+    /// A failed runtime upgrade preserved or restored the previous working
+    /// generation: restore its state and refresh asset roots.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    ExtensionRestored(String),
+    /// Dynamic extension assets changed on rollback: refresh `image_context`
+    /// and `system_asset_base`.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    ExtensionAssetsChanged,
+    /// A runtime `Extensions.uninstall` request from JS (after any disposer ran).
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    ExtensionUninstall(nsh_js::ExtensionUninstallRequest),
+    /// Off-thread removal result for a runtime `Extensions.uninstall`.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    ExtensionUninstallDone(u64, String, Result<bool, nsh_js::ExtensionHostError>),
+    /// A hot-installed extension survived its `TRIAL_PERIOD` with the main
+    /// thread answering: accept its build and mark it `Running`.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    ExtensionTrialHealthy(String, Arc<updates::ExtensionTrial>),
     ShaderPipelineRefused(NodeId, u64),
     ShaderFirstFrame(NodeId, u64),
     /// The displays (desktops).
@@ -2965,6 +3109,10 @@ fn run<M: TextEngine + 'static, F: FnOnce() -> M, S: MountSink>(
     if let Some(trial) = &driver.trial {
         trial.healthy();
     }
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    for trial in driver.active_extension_trials.values() {
+        trial.healthy();
+    }
     with_autorelease_pool(|| drop(driver));
 }
 
@@ -3329,11 +3477,40 @@ struct Driver<M: TextEngine + 'static> {
     /// end on ([`Message::TrialHealthy`]).
     #[cfg(not(target_arch = "wasm32"))]
     trial_tx: Sender<Message>,
+    /// Context needed to verify and stage runtime `Extensions.install` and
+    /// `Extensions.uninstall` requests off-thread.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    extension_runtime: Option<RuntimeExtensionContext>,
+    /// Shared asset overlay for runtime-installed extensions.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    dynamic_assets: Option<Arc<DynamicAssets>>,
+    /// Core image loader context kept so dynamic extension asset updates can
+    /// refresh `asset_base` without rebuilding the engine.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    image_context: nsh_core::image::loader::Context,
+    /// Deadlines for runtime-installed extensions currently on trial.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    extension_trial_ends: Vec<(Instant, String, Arc<updates::ExtensionTrial>)>,
+    /// Active runtime-installed extension trials whose `activate` succeeded
+    /// and that should be accepted on clean shutdown if not yet promoted.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    active_extension_trials: std::collections::HashMap<String, Arc<updates::ExtensionTrial>>,
     /// Tells the dropping [`Engine`] whether the app has quit listeners.
     quit_listeners: Arc<std::sync::atomic::AtomicBool>,
     /// The quit listeners run ([`Driver::quit`]): frames are not submitted
     /// any more.
     quitting: bool,
+}
+
+/// Immutable host configuration bound at startup for verifying, staging, and
+/// removing extensions at run time. Never falls back to replaceable package
+/// assets.
+#[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+#[derive(Clone)]
+struct RuntimeExtensionContext {
+    host: Option<updates::ExtensionHost>,
+    updates_dir: Option<std::path::PathBuf>,
+    extensions: ExtensionStates,
 }
 
 /// Resources opened once at engine launch and shared between [`Engine`] (the
@@ -3455,10 +3632,27 @@ impl<M: TextEngine + 'static> Driver<M> {
         // reads files (where it has a file system: the desktops).
         let media_files = resources.media_files;
         core.set_media_files(media_files.clone());
+        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+        let extension_assets: ExtensionAssetDirs = Default::default();
+        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+        let (dynamic_assets, effective_assets): (
+            Option<Arc<DynamicAssets>>,
+            Option<Arc<dyn Assets>>,
+        ) = match &config.app {
+            App::Js(_) => {
+                let dyn_assets =
+                    DynamicAssets::new(config.assets.clone(), extension_assets.clone());
+                let as_trait: Arc<dyn Assets> = dyn_assets.clone();
+                (Some(dyn_assets), Some(as_trait))
+            }
+            App::Rust(_) => (None, config.assets.clone()),
+        };
+        #[cfg(not(all(feature = "js-core", not(target_arch = "wasm32"))))]
+        let effective_assets = config.assets.clone();
         #[cfg(not(target_arch = "wasm32"))]
-        core.set_image_context(nsh_core::image::loader::Context {
-            asset_base: config.assets.as_ref().and_then(|a| a.base()),
-            read_asset: config.assets.clone().map(|assets| {
+        let image_context = nsh_core::image::loader::Context {
+            asset_base: effective_assets.as_ref().and_then(|a| a.base()),
+            read_asset: effective_assets.clone().map(|assets| {
                 Arc::new(move |uri: &str| assets.read(uri)) as nsh_core::image::loader::ReadAsset
             }),
             access: access.clone(),
@@ -3467,7 +3661,11 @@ impl<M: TextEngine + 'static> Driver<M> {
             disk: resources.image_cache,
             // The platform's, if it set one ([`nsh_core::image::loader::set_transport`]).
             transport: None,
-        });
+        };
+        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+        core.set_image_context(image_context.clone());
+        #[cfg(all(not(feature = "js-core"), not(target_arch = "wasm32")))]
+        core.set_image_context(image_context);
         core.set_storage(app_storage(&config));
         core.set_data_dir(data_dir(&config));
         // What a Rust app's `prompt_for_update` checks with; a JS app's VM
@@ -3674,7 +3872,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                 abandoned: Vec::new(),
                 access: access.clone(),
                 hops: 0,
-                assets: config.assets.clone(),
+                assets: effective_assets.clone(),
                 #[cfg(not(target_arch = "wasm32"))]
                 runtime: config.runtime.clone(),
             },
@@ -3688,7 +3886,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             state,
             script: None,
             sink: sink.clone(),
-            assets: config.assets.clone(),
+            assets: effective_assets.clone(),
             stopped: false,
             last_gc: Instant::now(),
             heap_after_gc: 0,
@@ -3708,6 +3906,16 @@ impl<M: TextEngine + 'static> Driver<M> {
             trial_ends: None,
             #[cfg(not(target_arch = "wasm32"))]
             trial_tx,
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            extension_runtime: None,
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            dynamic_assets,
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            image_context,
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            extension_trial_ends: Vec::new(),
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            active_extension_trials: std::collections::HashMap::new(),
             quit_listeners: Arc::default(),
             quitting: false,
         };
@@ -3716,6 +3924,53 @@ impl<M: TextEngine + 'static> Driver<M> {
                 #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
                 let system = {
                     let extensions = extension_states(bundle);
+                    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+                    let (
+                        extension_install,
+                        extension_uninstall,
+                        extension_activated,
+                        extension_restored,
+                        extension_assets_changed,
+                    ) = {
+                        let profile = host_profile(&config.ui_sets);
+                        driver.extension_runtime = Some(RuntimeExtensionContext {
+                            host: updates::read_extension_host(bundle, &profile),
+                            updates_dir: data_dir(&config).map(|d| d.join(updates::DIR)),
+                            extensions: extensions.clone(),
+                        });
+                        let install_tx = system_tx.clone();
+                        let install_handler: nsh_js::ExtensionInstallHandler =
+                            Rc::new(move |req| {
+                                let _ = install_tx.send(Message::ExtensionInstall(Box::new(req)));
+                            });
+                        let uninstall_tx = system_tx.clone();
+                        let uninstall_handler: nsh_js::ExtensionUninstallHandler =
+                            Rc::new(move |req| {
+                                let _ = uninstall_tx.send(Message::ExtensionUninstall(req));
+                            });
+                        let activated_tx = system_tx.clone();
+                        let activated_handler: nsh_js::ExtensionActivatedHandler =
+                            Rc::new(move |id| {
+                                let _ =
+                                    activated_tx.send(Message::ExtensionActivated(id.to_owned()));
+                            });
+                        let restored_tx = system_tx.clone();
+                        let restored_handler: nsh_js::ExtensionRestoredHandler =
+                            Rc::new(move |id| {
+                                let _ = restored_tx.send(Message::ExtensionRestored(id.to_owned()));
+                            });
+                        let assets_tx = system_tx.clone();
+                        let assets_changed: Rc<dyn Fn()> = Rc::new(move || {
+                            let _ = assets_tx.send(Message::ExtensionAssetsChanged);
+                        });
+                        (
+                            Some(install_handler),
+                            Some(uninstall_handler),
+                            Some(activated_handler),
+                            Some(restored_handler),
+                            Some(assets_changed),
+                        )
+                    };
                     script::SystemConfig {
                         access: (*access).clone(),
                         websocket: config.websocket.clone(),
@@ -3729,12 +3984,24 @@ impl<M: TextEngine + 'static> Driver<M> {
                             &config.ui_sets,
                         ),
                         extensions,
+                        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+                        extension_assets,
+                        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+                        extension_install,
+                        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+                        extension_uninstall,
+                        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+                        extension_activated,
+                        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+                        extension_restored,
+                        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+                        extension_assets_changed,
                         app_url: app_url.clone(),
                         media_session: media_session.clone(),
                         data_dir: data_dir(&config),
                         // Nowhere on the web, where no file runs.
                         #[cfg(not(target_arch = "wasm32"))]
-                        asset_base: config.assets.as_ref().and_then(|a| a.base()),
+                        asset_base: effective_assets.as_ref().and_then(|a| a.base()),
                         #[cfg(target_arch = "wasm32")]
                         asset_base: None,
                         paths: resources
@@ -3789,10 +4056,26 @@ impl<M: TextEngine + 'static> Driver<M> {
             .into_iter()
             .chain(std::iter::from_fn(|| rx.try_recv().ok()));
         for message in pending {
-            if let Message::Advance(..) | Message::Flush(..) | Message::HoldClock(..) = message {
-                moves.push(message);
-            } else if !handle(script, state, message) {
-                return None;
+            match message {
+                Message::Advance(..) | Message::Flush(..) | Message::HoldClock(..) => {
+                    moves.push(message);
+                }
+                #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+                Message::ExtensionInstall(..)
+                | Message::ExtensionInstallDone(..)
+                | Message::ExtensionActivated(..)
+                | Message::ExtensionRestored(..)
+                | Message::ExtensionAssetsChanged
+                | Message::ExtensionUninstall(..)
+                | Message::ExtensionUninstallDone(..)
+                | Message::ExtensionTrialHealthy(..) => {
+                    moves.push(message);
+                }
+                other => {
+                    if !handle(script, state, other) {
+                        return None;
+                    }
+                }
             }
         }
         // Workers may finish while the first bundle evaluates. Deliver their
@@ -3849,10 +4132,23 @@ impl<M: TextEngine + 'static> Driver<M> {
             let trial_ends = self.trial_ends;
             #[cfg(target_arch = "wasm32")]
             let trial_ends = None;
-            [self.due(), self.state.text_kept_until, trial_ends]
-                .into_iter()
-                .flatten()
-                .min()
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            let ext_trial_ends = self
+                .extension_trial_ends
+                .iter()
+                .map(|(ends, _, _)| *ends)
+                .min();
+            #[cfg(not(all(feature = "js-core", not(target_arch = "wasm32"))))]
+            let ext_trial_ends = None;
+            [
+                self.due(),
+                self.state.text_kept_until,
+                trial_ends,
+                ext_trial_ends,
+            ]
+            .into_iter()
+            .flatten()
+            .min()
         };
         [due, gc_deadline, self.state.perf_stats_at]
             .into_iter()
@@ -3917,6 +4213,181 @@ impl<M: TextEngine + 'static> Driver<M> {
         .into_iter()
         .flatten()
         .min()
+    }
+
+    /// Syncs the core image loader and JS system asset base with the current
+    /// runtime-installed extension asset directories and invalidates cached
+    /// decoded images so upgraded or removed assets take effect immediately.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    fn refresh_extension_asset_base(&mut self) {
+        let Some(dynamic) = &self.dynamic_assets else {
+            return;
+        };
+        nsh_core::image::loader::loader().clear();
+        let base = dynamic.base();
+        self.image_context.asset_base = base.clone();
+        self.state
+            .core
+            .set_image_context(self.image_context.clone());
+        if let Some(script) = &self.script {
+            script.set_system_asset_base(base);
+        }
+    }
+
+    /// Verifies and stages a runtime `Extensions.install` request off the
+    /// engine thread.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    fn start_extension_install(&mut self, request: nsh_js::ExtensionInstallRequest) {
+        let request_id = request.request_id;
+        let Some(ctx) = self.extension_runtime.clone() else {
+            if let Some(script) = &self.script {
+                script.install_extension_done(
+                    request_id,
+                    Err(nsh_js::ExtensionHostError::with_code(
+                        "this host runs no extensions",
+                        nsh_core::element::codes::UNAVAILABLE,
+                    )),
+                );
+            }
+            return;
+        };
+        let Some(host) = ctx.host.clone() else {
+            if let Some(script) = &self.script {
+                script.install_extension_done(
+                    request_id,
+                    Err(nsh_js::ExtensionHostError::with_code(
+                        "the app has no valid host extension configuration",
+                        nsh_core::element::codes::UNAVAILABLE,
+                    )),
+                );
+            }
+            return;
+        };
+        let Some(updates_dir) = ctx.updates_dir.clone() else {
+            if let Some(script) = &self.script {
+                script.install_extension_done(
+                    request_id,
+                    Err(nsh_js::ExtensionHostError::with_code(
+                        "the app has no data directory for extensions",
+                        nsh_core::element::codes::UNAVAILABLE,
+                    )),
+                );
+            }
+            return;
+        };
+        let running_builds: std::collections::HashMap<String, u64> = ctx
+            .extensions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|info| {
+                matches!(
+                    info.state,
+                    nsh_core::runtime::ExtensionState::Running
+                        | nsh_core::runtime::ExtensionState::Trial
+                )
+            })
+            .map(|info| (info.id.clone(), info.build))
+            .collect();
+        let tx = self.trial_tx.clone();
+        let notify = self.state.net.notify.clone();
+        let runtime = self.state.net.runtime.get_or_insert_with(shared_runtime);
+        drop(runtime.spawn_blocking(move || {
+            let outcome = updates::install_extension_runtime(
+                request.source,
+                request.expected_id.as_deref(),
+                request.expected_sha256.as_deref(),
+                request.activate,
+                &updates_dir,
+                &host,
+                &running_builds,
+            )
+            .map_err(|msg| {
+                if msg == "the app runs no extensions" || msg == "the app trusts no extension roots"
+                {
+                    nsh_js::ExtensionHostError::with_code(
+                        msg,
+                        nsh_core::element::codes::UNAVAILABLE,
+                    )
+                } else {
+                    nsh_js::ExtensionHostError::new(msg)
+                }
+            });
+            let _ = tx.send(Message::ExtensionInstallDone(request_id, Box::new(outcome)));
+            notify.wake();
+        }));
+    }
+
+    /// Cancels active trials and removes an extension's on-disk files off the
+    /// engine thread while preserving trust-store rollback floors. Runtime
+    /// registry and asset state are cleared only after disk removal succeeds.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    fn start_extension_uninstall(&mut self, request: nsh_js::ExtensionUninstallRequest) {
+        let request_id = request.request_id;
+        let id = request.id;
+        let Some(ctx) = self.extension_runtime.clone() else {
+            if let Some(script) = &self.script {
+                script.uninstall_extension_done(
+                    request_id,
+                    &id,
+                    Err(nsh_js::ExtensionHostError::with_code(
+                        "this host runs no extensions",
+                        nsh_core::element::codes::UNAVAILABLE,
+                    )),
+                );
+            }
+            return;
+        };
+        if ctx.host.is_none() {
+            if let Some(script) = &self.script {
+                script.uninstall_extension_done(
+                    request_id,
+                    &id,
+                    Err(nsh_js::ExtensionHostError::with_code(
+                        "the app has no valid host extension configuration",
+                        nsh_core::element::codes::UNAVAILABLE,
+                    )),
+                );
+            }
+            return;
+        }
+        let Some(updates_dir) = ctx.updates_dir.clone() else {
+            if let Some(script) = &self.script {
+                script.uninstall_extension_done(
+                    request_id,
+                    &id,
+                    Err(nsh_js::ExtensionHostError::with_code(
+                        "the app has no data directory for extensions",
+                        nsh_core::element::codes::UNAVAILABLE,
+                    )),
+                );
+            }
+            return;
+        };
+        let was_listed = ctx
+            .extensions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|info| info.id == id);
+        if let Some(trial) = self.active_extension_trials.remove(&id) {
+            trial.cancel();
+        }
+        self.extension_trial_ends
+            .retain(|(_, existing, _)| existing != &id);
+        if let Some(script) = &self.script {
+            script.cancel_extension_trials(&id);
+        }
+        let tx = self.trial_tx.clone();
+        let notify = self.state.net.notify.clone();
+        let runtime = self.state.net.runtime.get_or_insert_with(shared_runtime);
+        drop(runtime.spawn_blocking(move || {
+            let result = updates::uninstall_extension_runtime(&id, &updates_dir)
+                .map(|removed_dir| removed_dir || was_listed)
+                .map_err(nsh_js::ExtensionHostError::new);
+            let _ = tx.send(Message::ExtensionUninstallDone(request_id, id, result));
+            notify.wake();
+        }));
     }
 
     /// Handles one message; false on shutdown.
@@ -3992,6 +4463,90 @@ impl<M: TextEngine + 'static> Driver<M> {
                 let running = self.advance(by, rx, self.frames_on_the_way());
                 done();
                 running
+            }
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            Message::ExtensionInstall(request) => {
+                self.start_extension_install(*request);
+                true
+            }
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            Message::ExtensionInstallDone(request_id, result) => {
+                if let Some(script) = &self.script {
+                    let assets_changed = script.install_extension_done(request_id, *result);
+                    if assets_changed {
+                        self.refresh_extension_asset_base();
+                    }
+                }
+                true
+            }
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            Message::ExtensionActivated(id) => {
+                if let Some(script) = &self.script
+                    && let Some(trial) = script.on_extension_activated(&id)
+                {
+                    let ends = nsh_core::time::now() + TRIAL_PERIOD;
+                    self.extension_trial_ends
+                        .retain(|(_, existing, _)| existing != &id);
+                    self.extension_trial_ends
+                        .push((ends, id.clone(), trial.clone()));
+                    if let Some(old) = self.active_extension_trials.insert(id, trial) {
+                        old.cancel();
+                    }
+                }
+                true
+            }
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            Message::ExtensionRestored(id) => {
+                if let Some(script) = &self.script {
+                    script.on_extension_restored(&id);
+                    self.refresh_extension_asset_base();
+                }
+                true
+            }
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            Message::ExtensionAssetsChanged => {
+                self.refresh_extension_asset_base();
+                true
+            }
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            Message::ExtensionUninstall(request) => {
+                self.start_extension_uninstall(request);
+                true
+            }
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            Message::ExtensionUninstallDone(request_id, id, result) => {
+                let assets_changed = result.is_ok()
+                    && self
+                        .script
+                        .as_ref()
+                        .is_some_and(|script| script.finalize_extension_uninstall(&id));
+                if assets_changed {
+                    self.refresh_extension_asset_base();
+                }
+                if let Some(script) = &self.script {
+                    script.uninstall_extension_done(request_id, &id, result);
+                }
+                true
+            }
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            Message::ExtensionTrialHealthy(id, trial) => {
+                let same = self
+                    .active_extension_trials
+                    .get(&id)
+                    .is_some_and(|active| Arc::ptr_eq(active, &trial));
+                if same {
+                    let promoted = trial.try_accept();
+                    self.active_extension_trials.remove(&id);
+                    if let Some(script) = &self.script {
+                        let state = if promoted {
+                            nsh_core::runtime::ExtensionState::Running
+                        } else {
+                            nsh_core::runtime::ExtensionState::Failed
+                        };
+                        script.mark_extension_state(&id, state);
+                    }
+                }
+                true
             }
             Message::HoldClock(held, done) => {
                 // (Nothing holds the system's clock.)
@@ -4285,6 +4840,22 @@ impl<M: TextEngine + 'static> Driver<M> {
                     let _ = tx.send(Message::TrialHealthy(trial));
                 });
             }
+        }
+        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+        if !self.extension_trial_ends.is_empty() {
+            let now = nsh_core::time::now();
+            let mut remaining = Vec::with_capacity(self.extension_trial_ends.len());
+            for (ends, id, trial) in self.extension_trial_ends.drain(..) {
+                if ends <= now {
+                    let tx = self.trial_tx.clone();
+                    state.core.queue_main_thread_task(move || {
+                        let _ = tx.send(Message::ExtensionTrialHealthy(id, trial));
+                    });
+                } else {
+                    remaining.push((ends, id, trial));
+                }
+            }
+            self.extension_trial_ends = remaining;
         }
         state.run_on_main_thread(&**sink);
         self.after_submit();
@@ -6474,6 +7045,17 @@ fn handle<M: TextEngine>(
         }
         #[cfg(not(target_arch = "wasm32"))]
         Message::TrialHealthy(trial) => trial.healthy(),
+        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+        Message::ExtensionInstall(..)
+        | Message::ExtensionInstallDone(..)
+        | Message::ExtensionActivated(..)
+        | Message::ExtensionRestored(..)
+        | Message::ExtensionAssetsChanged
+        | Message::ExtensionUninstall(..)
+        | Message::ExtensionUninstallDone(..)
+        | Message::ExtensionTrialHealthy(..) => {
+            unreachable!("handled by Driver::handle")
+        }
         Message::Shutdown => return false,
     }
     true
