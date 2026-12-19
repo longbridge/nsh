@@ -19,6 +19,7 @@ Linux, so `fs/promises` and `process` work as on that desktop. Desktop behavior 
 `platform.select`'s `desktop` key, `platform.desktop`, keyboard shortcuts, hover, tooltips and context menus. The
 application menu (`Menu.setApplicationMenu`) is a menu bar on the top row, as in mc and htop: F10 or a click on a title
 opens its menu, and its items' shortcuts work with the bar closed.
+Long context menus and menus opened from the bar scroll to keep the focused item in view.
 
 ## Running an app
 
