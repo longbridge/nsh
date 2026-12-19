@@ -1201,6 +1201,7 @@ App shortcuts run before editing, with the existing `When::Editing` policy.
 | Ctrl+Shift+A, Cmd+A | Select all; the test agent's clear step uses Ctrl+Shift+A |
 | Ctrl+Z / Ctrl+Shift+Z, Cmd+Z / Cmd+Shift+Z | Undo / redo |
 | Ctrl+Home / Ctrl+End, M-< / M-> | Start / end of the text |
+| Ctrl+Shift+Home / Ctrl+Shift+End | Extend the selection to the start / end of the text |
 | Enter | `InputConfig::submit()`: newline, submit, or submit and blur |
 | Shift+Enter / Alt+Enter (multiline) | Insert a newline even in a field configured to submit |
 | Esc / C-g | Leave the field |
