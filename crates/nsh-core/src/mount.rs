@@ -100,6 +100,9 @@ pub struct WebProps {
     /// ([`crate::web_resource`]). Read when the platform makes the web
     /// view, as `incognito`.
     pub url_schemes: Vec<crate::web_resource::WebUrlScheme>,
+    /// The HTTP CONNECT proxy its requests to some domains go through
+    /// (`proxy`; none: every request goes as the system routes it).
+    pub proxy: Option<WebViewProxy>,
     /// Internal: an `on_download` or `on_download_pending` listener asks
     /// the platform to hold every download for the core. Read by the
     /// web view's backend.
@@ -124,8 +127,84 @@ impl Default for WebProps {
             incognito: false,
             zoomable: false,
             url_schemes: Vec::new(),
+            proxy: None,
             defer_downloads: false,
         }
+    }
+}
+
+/// An HTTP CONNECT proxy for a web view's requests to some domains
+/// (`proxy`): each domain matches itself and its subdomains; requests to
+/// other hosts go as the system routes them. Pages on names the system does
+/// not resolve (such as `*.localhost` before macOS 26) load through a proxy
+/// that does.
+///
+/// The proxy belongs to the web view's website data store: an `incognito`
+/// web view's applies to it alone, while one on the app's shared store
+/// applies to every web view on that store. macOS 14 and iOS 17 and later
+/// take it; other platforms ignore it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WebViewProxy {
+    /// The proxy's host: a name or an IP address.
+    pub host: Arc<str>,
+    /// The proxy's port.
+    pub port: u16,
+    /// The domains whose requests go through it, lower case.
+    pub domains: Vec<Arc<str>>,
+}
+
+impl WebViewProxy {
+    /// The HTTP CONNECT proxy at `host:port`, for no domain yet.
+    pub fn new(host: impl Into<Arc<str>>, port: u16) -> Self {
+        Self {
+            host: host.into(),
+            port,
+            domains: Vec::new(),
+        }
+    }
+
+    /// Requests to `domain` and its subdomains go through it.
+    pub fn domain(mut self, domain: impl AsRef<str>) -> Self {
+        self.domains
+            .push(domain.as_ref().to_ascii_lowercase().into());
+        self
+    }
+
+    /// `connect` (`host:port`, the host in brackets for IPv6) and
+    /// `domains` read as the `proxy` prop gives them; why not, when they
+    /// cannot be: a missing or zero port, an empty host or domain, or no
+    /// domain at all.
+    pub fn parse(connect: &str, domains: &[&str]) -> Result<Self, String> {
+        let (host, port) = connect
+            .rsplit_once(':')
+            .ok_or_else(|| format!("`connect` is `host:port`, not {connect:?}"))?;
+        let host = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(host);
+        let port = port
+            .parse::<u16>()
+            .ok()
+            .filter(|p| *p != 0)
+            .ok_or_else(|| format!("`connect` has no port: {connect:?}"))?;
+        if host.is_empty() || host.contains(['/', ' ']) {
+            return Err(format!("`connect` has no host: {connect:?}"));
+        }
+        if domains.is_empty() {
+            return Err("`domains` names no domain".into());
+        }
+        let mut proxy = Self::new(host, port);
+        for domain in domains {
+            let domain = domain.trim().trim_end_matches('.');
+            if domain.is_empty() || domain.contains(['/', ':', ' ', '*']) {
+                return Err(format!(
+                    "`domains` has a name that is not a domain: {domain:?}"
+                ));
+            }
+            proxy = proxy.domain(domain);
+        }
+        Ok(proxy)
     }
 }
 

@@ -3,9 +3,10 @@
 // page of HTML with its base URL, the scripts injected before and after
 // each page's own, scripts turned off, the user agent, scrolling turned
 // off, the swipes back and forward and website data kept only as long as
-// the web view (`incognito`), pinch zoom (`zoomable`) and one more origin
-// it may show (`allowOrigin`, in its one written form). Its script checks
-// each.
+// the web view (`incognito`), pinch zoom (`zoomable`), one more origin
+// it may show (`allowOrigin`, in its one written form) and the proxy its
+// requests to some domains go through (`proxy`, its domains lower case).
+// Its script checks each.
 import { Text, View, signal } from "nsh";
 import { WebView } from "nsh";
 
@@ -29,6 +30,7 @@ function App() {
         scrollable={false}
         incognito
         zoomable
+        proxy={{ connect: "127.0.0.1:8899", domains: ["App.localhost"] }}
         ios={{ allowsBackForwardNavigationGestures: true }}
         style={{ width: 200, height: 120 }}
       />

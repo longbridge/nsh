@@ -451,6 +451,116 @@ fn web_view_incognito_is_read_when_it_is_made() {
 }
 
 #[test]
+fn web_view_proxy_reaches_the_platform_and_follows_a_change() {
+    let mut c = core();
+    let proxy = |batch: &MountBatch| {
+        batch.items.iter().rev().find_map(|item| match item {
+            MountItem::NativeProps {
+                id: 2,
+                props: crate::NativeProps::WebView(p),
+            } => Some(p.proxy.clone()),
+            _ => None,
+        })
+    };
+    let first = crate::WebViewProxy::new("127.0.0.1", 8899).domain("App.localhost");
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::WebView,
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Native(NativeProp::Proxy(Some(first.clone()))),
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    // Made with it, its domains lower case.
+    let made = proxy(&c.commit().unwrap()).flatten();
+    assert_eq!(made, Some(first));
+    assert_eq!(
+        made.unwrap().domains,
+        vec![std::sync::Arc::<str>::from("app.localhost")]
+    );
+    // Unlike `incognito`, a change is the platform's to apply.
+    let second = crate::WebViewProxy::new("127.0.0.1", 8900).domain("b.localhost");
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 2,
+            prop: Prop::Native(NativeProp::Proxy(Some(second.clone()))),
+        }],
+    );
+    assert_eq!(proxy(&c.commit().unwrap()), Some(Some(second)));
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 2,
+            prop: Prop::Native(NativeProp::Proxy(None)),
+        }],
+    );
+    assert_eq!(proxy(&c.commit().unwrap()), Some(None));
+}
+
+#[test]
+fn a_web_view_proxy_is_a_host_a_port_and_domains() {
+    use crate::WebViewProxy;
+    let parsed = WebViewProxy::parse("127.0.0.1:8899", &["a.localhost", " B.Localhost. "]).unwrap();
+    assert_eq!((&*parsed.host, parsed.port), ("127.0.0.1", 8899));
+    assert_eq!(
+        parsed.domains,
+        vec![
+            "a.localhost".into(),
+            std::sync::Arc::<str>::from("b.localhost")
+        ]
+    );
+    assert_eq!(
+        &*WebViewProxy::parse("[::1]:3128", &["x.localhost"])
+            .unwrap()
+            .host,
+        "::1"
+    );
+    for (connect, domains) in [
+        ("127.0.0.1", &["a.localhost"][..]),
+        ("127.0.0.1:0", &["a.localhost"]),
+        (":8899", &["a.localhost"]),
+        ("127.0.0.1:8899", &[]),
+        ("127.0.0.1:8899", &[""]),
+        ("127.0.0.1:8899", &["*.localhost"]),
+        ("127.0.0.1:8899", &["http://a.localhost"]),
+    ] {
+        assert!(
+            WebViewProxy::parse(connect, domains).is_err(),
+            "{connect} {domains:?}"
+        );
+    }
+    // Its declaration is generated with the prop's: `proxy?: WebViewProxy`.
+    use crate::js::host::HostProps as _;
+    let mut types = crate::element::TsTypes::default();
+    let mut specs = Vec::new();
+    Prop::specs(&mut types, &mut specs);
+    let spec = specs
+        .iter()
+        .find(|s| s.name == "proxy")
+        .expect("a `proxy` prop");
+    assert_eq!(spec.ts, "WebViewProxy");
+    assert_ne!(spec.on & crate::js::host::on::WEBVIEW, 0);
+    let declared: String = types.declarations().collect();
+    assert!(
+        declared.contains("export interface WebViewProxy {")
+            && declared.contains("connect: string;")
+            && declared.contains("domains: string[];"),
+        "{declared}"
+    );
+}
+
+#[test]
 fn web_view_zoomable_is_read_when_it_is_made() {
     let mut c = core();
     let web = |batch: &MountBatch| {

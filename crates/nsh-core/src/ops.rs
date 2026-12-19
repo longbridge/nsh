@@ -4690,6 +4690,16 @@ pub enum NativeProp {
     /// when the web view is made, as `incognito`.
     #[prop(js = "zoomable", on = WEBVIEW, shared)]
     Zoomable(bool),
+    /// `proxy` (web views): an HTTP CONNECT proxy for the page's requests
+    /// to some domains (`{ connect: "host:port", domains: [...] }`, each
+    /// domain with its subdomains): a page on a name the system does not
+    /// resolve (`*.localhost` before macOS 26) loads through a proxy that
+    /// does. It belongs to the web view's website data store: an
+    /// `incognito` web view's applies to it alone, one on the app's shared
+    /// store to every web view on it. A change applies to the requests made
+    /// from then on. macOS 14 and iOS 17 and later; ignored elsewhere.
+    #[prop(js = "proxy", on = WEBVIEW)]
+    Proxy(Option<crate::WebViewProxy>),
     /// The URL schemes a web view serves from the app (Rust's
     /// `WebView::url_scheme`). Read when the web view is made, as
     /// `incognito`.
