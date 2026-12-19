@@ -336,7 +336,10 @@ ancestors within the same window:
 - `capture_keys` is read from the mounted props of the focused view and its enabled ancestors, with the app
   keymap's own keystrokes (`crate::keymap`: virtual keys, so Ctrl+C is the same key under a Cyrillic layout):
   `KeyCapture::All` takes every key, `KeyCapture::keys([...])` the listed shortcuts, and a key without a shortcut
-  (a modifier key, an unidentified one) only `All`. A captured key is consumed before the application menu's
+  (a modifier key, an unidentified one) only `All` — except Windows' close shortcut (`Alt+F4`) and IME-processed keys
+  (`VK_PROCESSKEY`), which are never captured even under `All` (the view still hears them with
+  `default_prevented: false`, while `TranslateMessage` and `DefWindowProcW` run normally; `Ctrl+Q` and `F11` stay
+  capturable for terminal and editor views). A captured key is consumed before the application menu's
   shortcuts and every native default (Tab's traversal, Return/Space pressing, a context menu, scrolling); the
   app's keymap, the window's shortcuts (F11, the dev host's Ctrl+R) and the dialogs over the app keep their
   precedence. The event is still dispatched, with `default_prevented` set; the listener runs on the app's frame
@@ -344,7 +347,9 @@ ancestors within the same window:
 - A captured key is not translated into characters at all: the thread's `WH_GETMESSAGE` hook (and the standalone
   loop, should the hook be unavailable) asks `keyboard::suppress_translation` before `TranslateMessage`, and a
   consumed key down becomes the private `WM_NSH_KEYDOWN` / `WM_NSH_SYSKEYDOWN`, which `TranslateMessage` ignores and
-  the window procedure handles as the key down it was. No `WM_CHAR` / `WM_SYSCHAR` is made, and the message queue is
+  the window procedure handles as the key down it was. `suppress_translation` leaves keys untouched while a modal
+  alert dialog is shown over that window (`system::dialog_shown_in`), for `VK_PROCESSKEY`, and for `Alt+F4`. No
+  `WM_CHAR` / `WM_SYSCHAR` is made, and the message queue is
   never inspected, moved or restamped: a character queued before, around or after the key keeps its place and its
   delivery. The hook is thread-scoped, so an embedding host's own message loop is covered without a DLL.
 - Keyboard ancestry for interest and capture follows `ViewProps::key_parent` when core sets it (a view a native
