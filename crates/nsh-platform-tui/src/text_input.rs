@@ -419,7 +419,8 @@ impl Field {
     }
 
     fn at_cell(&self, column: usize, row: usize) -> usize {
-        let row = &self.rows[row.min(self.rows.len() - 1)];
+        let index = row.min(self.rows.len() - 1);
+        let row = &self.rows[index];
         let mut x = row.indent;
         for glyph in &row.glyphs {
             if column < x + glyph.width.div_ceil(2) {
@@ -427,7 +428,11 @@ impl Field {
             }
             x += glyph.width;
         }
-        row.end
+        // At a soft wrap, caret_cell assigns the shared offset to the next row.
+        match (row.glyphs.last(), self.rows.get(index + 1)) {
+            (Some(last), Some(next)) if row.end == next.start => last.start,
+            _ => row.end,
+        }
     }
 
     /// The text offset at a Cell of the field, as the last frame drew it.
