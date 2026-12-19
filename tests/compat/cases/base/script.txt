@@ -5501,6 +5501,7 @@ expect Autolink: true https://nsh.dev
 expect SetLink: false true true
 expect UnsetLink: true false
 expect ToggleLink: true true
+expect Unlink Markdown: true https://example.org false
 expect Count: 11 2 12 15
 expect Limit: true Hello world!
 expect SetLimit: null Hello world!?
