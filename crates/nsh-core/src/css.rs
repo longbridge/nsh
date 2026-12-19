@@ -66,7 +66,7 @@ pub(crate) fn number(s: &str) -> Option<f32> {
 
 /// `s` without the unit `unit` at its end, in any case (CSS units are
 /// ASCII case-insensitive: `4PX` is `4px`).
-fn strip_unit<'a>(s: &'a str, unit: &str) -> Option<&'a str> {
+pub(crate) fn strip_unit<'a>(s: &'a str, unit: &str) -> Option<&'a str> {
     let at = s.len().checked_sub(unit.len())?;
     let (number, suffix) = (s.get(..at)?, s.get(at..)?);
     suffix.eq_ignore_ascii_case(unit).then_some(number)

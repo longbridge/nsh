@@ -3611,9 +3611,9 @@ fn duration(v: StyleValue<'_>) -> Result<f32, StyleError> {
         StyleValue::Null => Ok(0.0),
         StyleValue::Str(s) => {
             let s = s.trim();
-            let ms = if let Some(n) = s.strip_suffix("ms") {
+            let ms = if let Some(n) = css::strip_unit(s, "ms") {
                 css::number(n)
-            } else if let Some(n) = s.strip_suffix('s') {
+            } else if let Some(n) = css::strip_unit(s, "s") {
                 css::number(n).map(|n| n * 1000.0)
             } else {
                 css::number(s)
@@ -5479,6 +5479,14 @@ mod tests {
         assert_eq!(shift(VerticalAlign::Length(px(-2.0))), Some(px(-2.0)));
         assert_eq!(shift(VerticalAlign::Baseline), Some(px(0.0)));
         assert_eq!(shift(VerticalAlign::Middle), None);
+    }
+
+    #[test]
+    fn durations_read_their_unit_in_any_case() {
+        use super::{StyleValue, duration};
+        assert_eq!(duration(StyleValue::Str("150ms")), Ok(150.0));
+        assert_eq!(duration(StyleValue::Str("150MS")), Ok(150.0));
+        assert_eq!(duration(StyleValue::Str("0.2S")), Ok(200.0));
     }
 
     #[test]
