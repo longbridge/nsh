@@ -1418,6 +1418,38 @@ fn spare_list_cells_waiting_for_a_paced_bind_show_when_it_lands() {
 }
 
 #[test]
+fn changing_follow_end_keeps_the_readers_place() {
+    let follow = |threshold| Op::SetProp {
+        id: 2,
+        prop: Prop::FollowEnd(threshold, false),
+    };
+    for prop in [
+        Prop::ListAlignment(crate::ListAlignment::Bottom),
+        Prop::Inverted(true),
+    ] {
+        let mut c = core();
+        estimated_list(&mut c);
+        c.apply(Op::SetProp { id: 2, prop }).unwrap();
+        c.apply(follow(Some(px(40.0)))).unwrap();
+        c.apply(follow(Some(px(0.0)))).unwrap();
+        let (mut next_id, mut cells) = (100, Vec::new());
+        let mut platform = ScrollingPlatform::default();
+        platform.settle(&mut c, &mut next_id, &mut cells, &|_| 50.0);
+        assert_eq!(platform.y, 4600.0);
+
+        platform.y -= 400.0;
+        let applied = platform.applied;
+        c.set_scroll_offset(2, point(px(0.0), px(platform.y)), applied);
+        for threshold in [None, Some(px(0.0)), Some(px(40.0))] {
+            c.apply(follow(threshold)).unwrap();
+            platform.settle(&mut c, &mut next_id, &mut cells, &|_| 50.0);
+            assert_eq!(platform.y, 4200.0, "threshold {threshold:?}");
+            assert_eq!(platform.applied, applied);
+        }
+    }
+}
+
+#[test]
 fn bottom_aligned_list_does_not_mount_scrolls_during_native_bounce() {
     let mut c = core();
     estimated_list(&mut c);
