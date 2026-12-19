@@ -1582,6 +1582,29 @@ fn request_bodies_stream_chunk_by_chunk() {
 }
 
 #[test]
+fn invalid_upload_chunk_errors_the_response_and_cancels_the_upload() {
+    let host = Host::new().unwrap();
+    host.eval_source(
+        r#"
+        globalThis.out = [];
+        let canceled;
+        const body = new ReadableStream({
+            start(c) { c.enqueue(new Uint16Array([1])); },
+            cancel(reason) { canceled = reason; },
+        });
+        fetch("https://example.com/up", { method: "POST", body, duplex: "half" })
+            .then(r => r.text().catch(e => out.push(e instanceof TypeError, e === canceled)));
+        "#,
+    )
+    .unwrap();
+    let id = take(&host)[0].0;
+    host.fetch_event(id, FetchEvent::Head(head(200, &[])));
+    host.fetch_event(id, FetchEvent::BodyWanted);
+    assert_eq!(take(&host), vec![(id, FetchOp::Cancel)]);
+    assert_eq!(read_out(&host), "[true,true]");
+}
+
+#[test]
 fn fetch_answers_locally_aborts_and_redirects() {
     let host = Host::new().unwrap();
     host.eval_source(
