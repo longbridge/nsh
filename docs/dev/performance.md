@@ -2414,7 +2414,7 @@ costs grows with what the app holds.
 A text whose colors the platform draws from its [`AttributedText`] (`TextEngine::draws_colors_from_text`) keeps its
 final layout by content: a box that a text equal to it (colors aside, decorations included, as `SharedPrepared`
 matches texts) laid out before, in a box of the same size, shows the same layout, so the text is neither prepared nor
-laid out again (`MeasureCache::laid_out`, two generations of 512). A text new to the tree is still prepared in the
+laid out again (`MeasureCache::laid_out`, two generations of 2048 (`MeasureCache::LAYOUTS`)). A text new to the tree is still prepared in the
 parallel batch; only a text whose exact box already has a kept layout takes it at layout, without a new layout. A text
 that gives up its layout (its string moved to another row) puts it back. Texts with attachments, spacers or
 `text-pretty` are laid out per text. During a live resize nothing is looked up or kept for a new layout, but a text
