@@ -205,6 +205,31 @@ pub enum FamilyName<'a> {
     Named(&'a str),
 }
 
+/// A family of a `fontFamily` list: a bare generic name is a keyword in any
+/// case (`Monospace`), as CSS keywords are and as [`css_font_families`]
+/// writes it; a quoted one always names a family.
+fn family_name(name: &str, quoted: bool) -> FamilyName<'_> {
+    const GENERIC: [(&str, FamilyName<'static>); 10] = [
+        ("system-ui", FamilyName::System),
+        ("sans-serif", FamilyName::System),
+        ("ui-sans-serif", FamilyName::System),
+        ("-apple-system", FamilyName::System),
+        ("BlinkMacSystemFont", FamilyName::System),
+        ("serif", FamilyName::Serif),
+        ("ui-serif", FamilyName::Serif),
+        ("monospace", FamilyName::Monospace),
+        ("ui-monospace", FamilyName::Monospace),
+        ("ui-rounded", FamilyName::Rounded),
+    ];
+    if quoted {
+        return FamilyName::Named(name);
+    }
+    GENERIC
+        .iter()
+        .find(|(keyword, _)| keyword.eq_ignore_ascii_case(name))
+        .map_or(FamilyName::Named(name), |(_, family)| *family)
+}
+
 /// Scans a quoted `fontFamily` item after its opening `quote`: returns the
 /// unescaped, trimmed family name (borrowing when no `\` escape appears) and
 /// the slice after the closing quote (or `""` if unclosed).
@@ -288,15 +313,7 @@ pub fn font_families(value: &str) -> impl Iterator<Item = FamilyName<'_>> {
                 if family.is_empty() {
                     continue;
                 }
-                return Some(match family {
-                    name if quoted => FamilyName::Named(name),
-                    "system-ui" | "sans-serif" | "ui-sans-serif" | "-apple-system"
-                    | "BlinkMacSystemFont" => FamilyName::System,
-                    "serif" | "ui-serif" => FamilyName::Serif,
-                    "monospace" | "ui-monospace" => FamilyName::Monospace,
-                    "ui-rounded" => FamilyName::Rounded,
-                    name => FamilyName::Named(name),
-                });
+                return Some(family_name(family, quoted));
             }
         },
     )
@@ -333,15 +350,7 @@ pub fn for_each_font_family(value: &str, mut resolve: impl FnMut(FamilyName<'_>)
             (name, false)
         };
         if !family.is_empty() {
-            resolve(match family {
-                name if quoted => FamilyName::Named(name),
-                "system-ui" | "sans-serif" | "ui-sans-serif" | "-apple-system"
-                | "BlinkMacSystemFont" => FamilyName::System,
-                "serif" | "ui-serif" => FamilyName::Serif,
-                "monospace" | "ui-monospace" => FamilyName::Monospace,
-                "ui-rounded" => FamilyName::Rounded,
-                name => FamilyName::Named(name),
-            });
+            resolve(family_name(family, quoted));
         }
     }
 }
@@ -5514,6 +5523,33 @@ mod tests {
             [FamilyName::Rounded]
         );
         assert_eq!(font_families(" , ").count(), 0);
+    }
+
+    #[test]
+    fn generic_families_are_keywords_in_any_case() {
+        use super::{FamilyName, css_font_families, font_families, for_each_font_family};
+        let value = "Monospace, SANS-SERIF, Serif, UI-Rounded, 'Monospace'";
+        let expected = [
+            FamilyName::Monospace,
+            FamilyName::System,
+            FamilyName::Serif,
+            FamilyName::Rounded,
+            FamilyName::Named("Monospace"),
+        ];
+        assert_eq!(font_families(value).collect::<Vec<_>>(), expected);
+        let mut resolved = Vec::new();
+        for_each_font_family(value, |family| {
+            resolved.push(match family {
+                FamilyName::Named(name) => format!("named {name}"),
+                generic => format!("{generic:?}"),
+            })
+        });
+        assert_eq!(
+            resolved,
+            ["Monospace", "System", "Serif", "Rounded", "named Monospace"]
+        );
+        // The web runtime already writes them as keywords.
+        assert_eq!(css_font_families("Monospace"), "Monospace");
     }
 
     #[test]
