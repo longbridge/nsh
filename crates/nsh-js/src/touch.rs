@@ -161,6 +161,7 @@ pub(crate) struct Touches {
     /// Listening views around each finger, innermost first.
     paths: RefCell<FxHashMap<u32, Vec<NodeId>>>,
     responder: Cell<Option<NodeId>>,
+    last_point: Cell<Option<(TouchPoint, f64, Modifiers)>>,
     /// How many grants there were: tells a responder from one granted
     /// after it (by a dispatch that a handler re-entered), even the same view.
     grants: Cell<u32>,
@@ -530,6 +531,27 @@ fn release(cx: *mut JsContext) -> Result<(), JsValue> {
     Ok(())
 }
 
+pub(crate) fn on_removed(cx: *mut JsContext, subtree: NodeId, notify: bool) -> Result<(), JsValue> {
+    let t = touches(cx);
+    let removed = |id| dom::is_ancestor_of(cx, subtree, id);
+    for path in t.paths.borrow_mut().values_mut() {
+        path.retain(|&id| !removed(id));
+    }
+    let Some(id) = t.responder.get().filter(|&id| removed(id)) else {
+        return Ok(());
+    };
+    if !notify {
+        release_after_throw(cx);
+        return Ok(());
+    }
+    let (point, timestamp, modifiers) = t.last_point.take().expect("active responder");
+    release(cx)?;
+    let e = event(cx, &point, &[], &[&point], timestamp, &modifiers)?;
+    let result = run(cx, id, index("onResponderTerminate"), e);
+    free(cx, e);
+    result
+}
+
 /// [`release`] after a handler threw: what it threw stays the pending
 /// exception (the release's own, past the op limit, is dropped for it).
 fn release_after_throw(cx: *mut JsContext) {
@@ -663,6 +685,10 @@ fn take_over(
                 return run(cx, wanting, index("onResponderReject"), e);
             }
         }
+        if current_grant(touches(cx)) != *granted {
+            return Ok(());
+        }
+        release(cx)?;
         run(cx, r, index("onResponderTerminate"), e)?;
     }
     grant(cx, wanting, e, granted)
@@ -704,6 +730,17 @@ pub(crate) fn dispatch(cx: *mut JsContext, touch: &TouchEvent) -> Result<(), JsV
     let Some(about) = changed.first().copied() else {
         return Ok(());
     };
+    // An unmount can re-enter from the grant itself. The point survives
+    // dispatch, but the path and already delivered samples do not.
+    t.last_point.set(Some((
+        TouchPoint {
+            path: Vec::new(),
+            coalesced: Vec::new(),
+            ..*about
+        },
+        touch.timestamp,
+        touch.modifiers,
+    )));
     let path = t.paths.borrow().get(&about.id).cloned().unwrap_or_default();
     let e = event(
         cx,
@@ -731,6 +768,11 @@ pub(crate) fn dispatch(cx: *mut JsContext, touch: &TouchEvent) -> Result<(), JsV
             TouchPhase::Cancel => "onTouchCancel",
         };
         two_phase(cx, &path, raw, e)?;
+        // A raw handler may have removed the responder. Negotiating on
+        // the old path would immediately grant it again.
+        if current_grant(t) != ours {
+            return Ok(());
+        }
         set(cx, e, c"stopped", qjs::JS_FALSE);
         // A pan the platform activated: its view takes the touches.
         if let Some(id) = touch.activated
@@ -747,8 +789,8 @@ pub(crate) fn dispatch(cx: *mut JsContext, touch: &TouchEvent) -> Result<(), JsV
         }
         if let Some(r) = touches(cx).responder.get() {
             if phase == TouchPhase::Cancel {
-                run(cx, r, index("onResponderTerminate"), e)?;
                 release(cx)?;
+                run(cx, r, index("onResponderTerminate"), e)?;
             } else {
                 let handler = match phase {
                     TouchPhase::Start => "onResponderStart",
@@ -756,7 +798,7 @@ pub(crate) fn dispatch(cx: *mut JsContext, touch: &TouchEvent) -> Result<(), JsV
                     _ => "onResponderEnd",
                 };
                 run(cx, r, index(handler), e)?;
-                if phase == TouchPhase::End && down.is_empty() {
+                if terminal && current_grant(t) == ours {
                     release(cx)?;
                     run(cx, r, index("onResponderRelease"), e)?;
                 }
@@ -1570,6 +1612,158 @@ mod tests {
             })
             .collect();
         EventPayload::Touch(e)
+    }
+
+    #[test]
+    fn removing_a_responder_during_handoff() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { signal } from "nsh";
+            import { element, insert, spread } from "nsh:rt";
+            const shown = signal(true);
+            const outer = globalThis.outer = element("view");
+            const inner = globalThis.inner = element("view");
+            const log = globalThis.log = [];
+            spread(outer, {
+                onMoveShouldSetResponder: () => true,
+                onResponderGrant: () => log.push("outer"),
+            });
+            spread(inner, {
+                onStartShouldSetResponder: () => true,
+                onResponderGrant: () => log.push("inner"),
+                onResponderTerminate: () => { log.push("terminate"); shown.set(false); },
+            });
+            insert(outer, () => shown() ? inner : null);
+        "#,
+        )
+        .unwrap();
+        host.dispatch_event(
+            4,
+            EventKind::Touch,
+            &touch(TouchPhase::Start, 5.0, 1.0, 0.0),
+        );
+        host.dispatch_event(
+            4,
+            EventKind::Touch,
+            &touch(TouchPhase::Move, 15.0, 1.0, 1.0),
+        );
+        assert!(
+            host.eval_script("handoff.js", "log.join('|') === 'inner|terminate|outer'")
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn removing_a_responder_subtree_terminates_with_the_last_point() {
+        use nsh_core::PointerType;
+
+        for (pointer, remove, expected) in [
+            (
+                PointerType::Pen,
+                TouchPhase::Move,
+                "grant|move|pen,7,25,15,26,true,0",
+            ),
+            (
+                PointerType::Touch,
+                TouchPhase::Move,
+                "grant|touch,7,25,15,26,true,0",
+            ),
+            (
+                PointerType::Touch,
+                TouchPhase::End,
+                "grant|move|end|touch,7,30,20,31,true,0",
+            ),
+            (
+                PointerType::Touch,
+                TouchPhase::Cancel,
+                "grant|move|touch,7,30,20,31,true,0",
+            ),
+        ] {
+            let host = Host::new().unwrap();
+            host.eval_source(r#"
+                import { signal } from "nsh";
+                import { element, append, insert, spread } from "nsh:rt";
+                const shown = signal(true);
+                const root = globalThis.root = element("view");
+                const branch = element("view");
+                const drag = globalThis.drag = element("view");
+                const log = globalThis.log = [];
+                globalThis.hide = () => shown.set(false);
+                append(branch, drag);
+                spread(drag, {
+                    onTouchMove: () => { if (globalThis.hideDuringMove) hide(); },
+                    onStartShouldSetResponder: () => true,
+                    onMoveShouldSetResponder: () => true,
+                    onResponderGrant: () => (log.push("grant"), true),
+                    onResponderMove: () => log.push("move"),
+                    onResponderEnd: () => { log.push("end"); hide(); },
+                    onResponderRelease: () => log.push("release"),
+                    onResponderTerminate: e => {
+                        log.push([e.pointerType, e.identifier, e.pageX, e.locationX, e.timestamp, e.modifiers.alt, e.touches.length].join(","));
+                        hide();
+                    },
+                });
+                insert(root, () => shown() ? branch : null);
+            "#).unwrap();
+            let mut ops = Vec::new();
+            host.take_ops(&mut ops);
+            let id = ops
+                .iter()
+                .find_map(|op| match op {
+                    Op::Listen {
+                        id,
+                        event: EventKind::Touch,
+                        ..
+                    } => Some(*id),
+                    _ => None,
+                })
+                .unwrap();
+            let send = |phase, x| {
+                let mut payload = touch(phase, x, 10.0, x as f64 + 1.0);
+                if let EventPayload::Touch(t) = &mut payload {
+                    t.modifiers.alt = x > 10.0;
+                    let p = &mut t.points[0];
+                    p.target = id;
+                    p.path = vec![id];
+                    p.id = 7;
+                    p.pointer_type = pointer;
+                    p.location.x = px(x - 10.0);
+                }
+                host.dispatch_event(id, EventKind::Touch, &payload);
+            };
+            if remove == TouchPhase::Move && pointer == PointerType::Touch {
+                host.eval_script("move.js", "globalThis.hideDuringMove = true")
+                    .unwrap();
+            }
+            send(TouchPhase::Start, 10.0);
+            send(TouchPhase::Move, 25.0);
+            if remove == TouchPhase::Move {
+                host.eval_script("remove.js", "hide()").unwrap();
+                send(TouchPhase::Move, 35.0);
+                send(TouchPhase::End, 45.0);
+            } else {
+                send(remove, 30.0);
+            }
+            assert!(
+                host.eval_script("check.js", &format!("log.join('|') === '{expected}'"))
+                    .unwrap()
+            );
+            ops.clear();
+            host.take_ops(&mut ops);
+            assert_eq!(
+                ops.iter()
+                    .filter(|op| matches!(
+                        op,
+                        Op::Command {
+                            command: nsh_core::Command::ClearJsResponder,
+                            ..
+                        }
+                    ))
+                    .count(),
+                1
+            );
+        }
     }
 
     #[test]
