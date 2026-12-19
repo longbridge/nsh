@@ -16,8 +16,10 @@
 //!   the files'.
 //! - **Hunk headers.** Their separators' `gap` counts across files.
 //!
-//! Each file is highlighted with its own language (a [`Segment`] per file
-//! and side), so a file's syntax state never runs into the next file's.
+//! Each hunk is highlighted on its own with its file's language (a
+//! [`Segment`] per hunk and side): the lines between two hunks are not in
+//! the patch, so neither a file's nor a hunk's syntax state runs into the
+//! next one's.
 
 use std::ops::Range;
 
@@ -45,7 +47,7 @@ use crate::{
     theme,
 };
 
-/// The lines of one file on one side, highlighted with its file's language.
+/// The lines of one hunk on one side, highlighted with its file's language.
 pub(crate) struct Segment {
     /// Its first line in the joined text.
     first: usize,
@@ -238,7 +240,8 @@ pub(crate) fn join(text: &str, language: Option<&str>, ignore_whitespace: bool) 
         let (old, new, firsts) = file.texts();
         let model = DiffModel::compute_with(&old, &new, ignore_whitespace);
         let mut headers = Vec::with_capacity(file.hunks.len());
-        let places = file.hunks.iter().zip(firsts).zip(file.text_starts());
+        let starts = file.text_starts();
+        let places = file.hunks.iter().zip(firsts).zip(starts.iter().copied());
         for ((hunk, (old_first, new_first)), (old_line, new_line)) in places {
             headers.push(Header {
                 old: old_line,
@@ -252,14 +255,20 @@ pub(crate) fn join(text: &str, language: Option<&str>, ignore_whitespace: bool) 
         let path = file.new_path.clone().or_else(|| file.old_path.clone());
         let name = language.map(str::to_string).or_else(|| path.clone());
         let (_, syntax) = languages::resolve(name.as_deref().unwrap_or(""));
-        if !old.is_empty() {
-            out.segments
-                .0
-                .push(Segment::new(old_at, &old, syntax.clone()));
-        }
-        if !new.is_empty() {
-            out.segments.1.push(Segment::new(new_at, &new, syntax));
-        }
+        push_hunks(
+            &mut out.segments.0,
+            old_at,
+            &old,
+            starts.iter().map(|s| s.0),
+            &syntax,
+        );
+        push_hunks(
+            &mut out.segments.1,
+            new_at,
+            &new,
+            starts.iter().map(|s| s.1),
+            &syntax,
+        );
         let old_bytes = out.old.len()..out.old.len() + old.len();
         let new_bytes = out.new.len()..out.new.len() + new.len();
         let (old_lines, new_lines) = (
@@ -310,6 +319,33 @@ pub(crate) fn join(text: &str, language: Option<&str>, ignore_whitespace: bool) 
     }
     out.model = DiffModel::joined(&out.old, &out.new, hunks);
     out
+}
+
+/// A segment for the lines of each hunk of `text`, a file's side whose
+/// first line is joined line `at`; hunk `i` starts on line `starts[i]` of
+/// `text`. The lines between two hunks are not in the patch, so each hunk
+/// is highlighted from a fresh state: a comment or string a hunk leaves
+/// open ends in those lines, and must not color the hunks after it.
+fn push_hunks(
+    segments: &mut Vec<Segment>,
+    at: usize,
+    text: &str,
+    starts: impl Iterator<Item = usize>,
+    syntax: &Syntax,
+) {
+    let lines = model::line_starts(text);
+    let mut starts = starts.peekable();
+    while let Some(start) = starts.next() {
+        let end = starts.peek().copied().unwrap_or(lines.len());
+        if start < end {
+            let byte = |line: usize| lines.get(line).copied().unwrap_or(text.len());
+            segments.push(Segment::new(
+                at + start,
+                &text[byte(start)..byte(end)],
+                syntax.clone(),
+            ));
+        }
+    }
 }
 
 /// `text` after `joined`, ending with a line break so the next file's
@@ -688,8 +724,80 @@ Binary files a/logo.png and b/logo.png differ
                 .iter()
                 .all(|segment| segment.highlighter.is_some())
         );
-        assert!(after.segments.1[0].highlighter.is_none());
-        assert!(after.segments.1[1].highlighter.is_some());
+        // a.rs's first hunk changed; its second and c.txt's did not.
+        let kept: Vec<_> = after
+            .segments
+            .1
+            .iter()
+            .map(|segment| segment.highlighter.is_some())
+            .collect();
+        assert_eq!(kept, [false, true, true]);
+    }
+
+    /// The joined side's segments, highlighted to their ends.
+    #[cfg(feature = "highlight")]
+    fn highlighted(segments: &mut [Segment]) {
+        make_highlighters(segments);
+        for segment in segments {
+            let highlighter = segment.highlighter.as_mut().unwrap();
+            assert!(
+                highlighter
+                    .highlight(&segment.rope, segment.lines, std::time::Duration::MAX)
+                    .1
+            );
+        }
+    }
+
+    #[cfg(feature = "highlight")]
+    #[test]
+    fn a_comment_left_open_at_a_hunks_end_stays_in_its_hunk() {
+        // The first hunk ends on "/**"; the comment closes in lines the
+        // patch leaves out, before the second hunk.
+        let patch = "\
+--- a/shapes.ts
++++ b/shapes.ts
+@@ -1,6 +1,7 @@
+ export interface Shape {
+   width: number;
+   height: number;
++  depth?: number;
+ }
+
+ /**
+@@ -12,5 +13,6 @@ export interface Shape {
+ export function area(shape: Shape): number {
+   const w = shape.width;
+   const h = shape.height;
+-  return w * h;
++  const d = shape.depth ?? 1;
++  return w * h * d;
+ }
+";
+        let mut joined = join(patch, None, false);
+        highlighted(&mut joined.segments.0);
+        highlighted(&mut joined.segments.1);
+        let comment = |segments: &[Segment], line| {
+            tokens(segments, line)
+                .iter()
+                .any(|(_, token)| *token == Token::Comment)
+        };
+        // "/**" is the old side's line 5 and the new side's line 6; the
+        // second hunk starts on the next line.
+        for (segments, text, open) in [
+            (&joined.segments.0, &joined.old, 5),
+            (&joined.segments.1, &joined.new, 6),
+        ] {
+            assert!(comment(segments, open));
+            assert!(
+                text.lines()
+                    .nth(open + 1)
+                    .unwrap()
+                    .starts_with("export function")
+            );
+            for line in open + 1..text.lines().count() {
+                assert!(!comment(segments, line), "line {line} is a comment");
+            }
+        }
     }
 
     #[test]
