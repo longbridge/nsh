@@ -27,6 +27,8 @@ pub(crate) struct LanguageConfig {
     pub(crate) file_names: &'static [&'static str],
     /// "//", "#", "--".
     pub(crate) line_comment: Option<&'static str>,
+    /// Alternate markers accepted when uncommenting or indenting.
+    pub(crate) alternate_comments: &'static [&'static str],
     /// "/*" and "*/", "<!--" and "-->".
     pub(crate) block_comment: Option<(&'static str, &'static str)>,
     /// The pairs bracket matching and indentation use.
@@ -120,12 +122,24 @@ impl LanguageConfig {
         c.is_alphanumeric() || c == '_' || self.word_chars.contains(c)
     }
 
+    /// Prefer the longest match when one marker prefixes another.
+    pub(crate) fn line_marker(&self, text: &str) -> Option<&'static str> {
+        if self.alternate_comments.is_empty() {
+            return self.line_comment.filter(|marker| text.starts_with(marker));
+        }
+        self.line_comment
+            .into_iter()
+            .chain(self.alternate_comments.iter().copied())
+            .filter(|marker| !marker.is_empty() && text.starts_with(marker))
+            .max_by_key(|marker| marker.len())
+    }
+
     /// The line without its trailing comment (a line comment outside strings, or a block comment closing the
     /// line), trimmed.
     fn code<'a>(&self, line: &'a str) -> &'a str {
         let mut code = line;
-        if let Some(marker) = self.line_comment
-            && let Some(at) = self.comment_start(line, marker)
+        if self.line_comment.is_some()
+            && let Some(at) = self.comment_start(line)
         {
             code = &line[..at];
         }
@@ -139,8 +153,8 @@ impl LanguageConfig {
         code
     }
 
-    /// The byte offset of `marker` outside strings, if the line has one.
-    fn comment_start(&self, line: &str, marker: &str) -> Option<usize> {
+    /// The byte offset of a line comment outside strings, if the line has one.
+    fn comment_start(&self, line: &str) -> Option<usize> {
         let mut quote: Option<char> = None;
         let mut escaped = false;
         let mut prev: Option<char> = None;
@@ -156,7 +170,7 @@ impl LanguageConfig {
                     }
                 }
                 None => {
-                    if line[at..].starts_with(marker)
+                    if let Some(marker) = self.line_marker(&line[at..])
                         // `#` starts a comment only as a word of its own (shell `$#`, `${#a}`, Nix `a#b`).
                         && (marker != "#" || prev.is_none_or(char::is_whitespace))
                     {
@@ -197,6 +211,7 @@ const C_LIKE: LanguageConfig = LanguageConfig {
     extensions: &[],
     file_names: &[],
     line_comment: Some("//"),
+    alternate_comments: &[],
     block_comment: C_BLOCK,
     brackets: BRACKETS,
     auto_close: PAIRS,
