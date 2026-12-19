@@ -486,10 +486,10 @@ pub struct Environment {
     /// The user asked for less motion (iOS Reduce Motion, Android's
     /// animator duration scale at 0).
     pub reduce_motion: bool,
-    /// The user asked for less transparency, or the system draws no blur
-    /// behind windows: Reduce Transparency on macOS and iOS, transparency
-    /// effects off on Windows, `prefers-reduced-transparency` on the web,
-    /// cross-window blur off on Android. Linux and the terminal report none.
+    /// The user asked for less transparency: Reduce Transparency on macOS
+    /// and iOS, transparency effects off on Windows,
+    /// `prefers-reduced-transparency` on the web. Android has no such
+    /// setting; it, Linux and the terminal report none.
     pub reduce_transparency: bool,
     /// Device pixels per point.
     pub pixel_ratio: f32,

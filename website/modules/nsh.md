@@ -4014,7 +4014,7 @@ let open = move || {
 const reduceTransparency: Accessor<boolean>;
 ```
 
-Whether the user asked for less transparency (Reduce Transparency on macOS and iOS, transparency effects off on Windows, `prefers-reduced-transparency` on the web, cross-window blur off on Android; always false on Linux). Reactive. Rust: `reduce_transparency() -> bool`. Tailwind classes follow it too with the `transparency-reduce:` variant: draw a solid surface in place of a blur.
+Whether the user asked for less transparency (Reduce Transparency on macOS and iOS, transparency effects off on Windows, `prefers-reduced-transparency` on the web; always false on Android, which has no such setting, and on Linux). Reactive. Rust: `reduce_transparency() -> bool`. Tailwind classes follow it too with the `transparency-reduce:` variant: draw a solid surface in place of a blur.
 
 ```tsx
 <View class="bg-popover/90 backdrop-blur-xl transparency-reduce:bg-popover transparency-reduce:backdrop-blur-none" />

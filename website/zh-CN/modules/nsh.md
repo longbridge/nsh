@@ -3813,7 +3813,7 @@ let open = move || {
 const reduceTransparency: Accessor<boolean>;
 ```
 
-用户是否要求降低透明度（macOS 与 iOS 的“降低透明度”，Windows 关闭“透明效果”，Web 的 `prefers-reduced-transparency`，Android 关闭跨窗口模糊；Linux 恒为 false）。响应式。Rust：`reduce_transparency() -> bool`。Tailwind 的 `transparency-reduce:` 变体也会跟随它：用不透明的表面代替模糊。
+用户是否要求降低透明度（macOS 与 iOS 的“降低透明度”，Windows 关闭“透明效果”，Web 的 `prefers-reduced-transparency`；Android 没有对应的系统设置，与 Linux 一样恒为 false）。响应式。Rust：`reduce_transparency() -> bool`。Tailwind 的 `transparency-reduce:` 变体也会跟随它：用不透明的表面代替模糊。
 
 ```tsx
 <View class="bg-popover/90 backdrop-blur-xl transparency-reduce:bg-popover transparency-reduce:backdrop-blur-none" />

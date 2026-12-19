@@ -1621,7 +1621,7 @@ pub(crate) const ACCESSIBILITY_EXPORTS: &[Item] = &[
         "reduceTransparency",
         Export::Value(|cx| accessor(cx, Part::ReduceTransparency)),
         Ts::value(
-            "Whether the user asked for less transparency (reactive; also `transparency-reduce:`): Reduce Transparency on macOS and iOS, transparency effects off on Windows, `prefers-reduced-transparency` on the web, cross-window blur off on Android; always false on Linux. Draw solid surfaces in place of blurs and translucent ones.",
+            "Whether the user asked for less transparency (reactive; also `transparency-reduce:`): Reduce Transparency on macOS and iOS, transparency effects off on Windows, `prefers-reduced-transparency` on the web; always false on Android, which has no such setting, and on Linux. Draw solid surfaces in place of blurs and translucent ones.",
             "Accessor<boolean>",
         ),
     ),
