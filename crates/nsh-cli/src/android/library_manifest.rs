@@ -1194,6 +1194,7 @@ mod tests {
             screen_orientation: None,
             activity: "com.example.Main",
             dev: false,
+            profileable: false,
             cleartext: false,
             backup: true,
             extract_native_libs: None,

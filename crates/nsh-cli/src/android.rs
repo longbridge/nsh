@@ -332,6 +332,10 @@ pub(crate) struct Apk<'a> {
     pub(crate) activity: &'a str,
     /// Development builds: debuggable, uncompressed native libraries.
     pub(crate) dev: bool,
+    /// `<profileable android:shell="true">`: a release APK that profilers
+    /// run from `adb shell` may attach to (`simpleperf`, Perfetto's heap
+    /// and CPU profiles), from Android 10 (`--profileable`).
+    pub(crate) profileable: bool,
     /// Plain HTTP is allowed to any host (`android:usesCleartextTraffic`):
     /// apps whose `nsh.json` sets `android.usesCleartextTraffic`. When false
     /// on the development host (`DevActivity`), plain HTTP is limited to
@@ -1277,6 +1281,11 @@ fn manifest_xml(
     } else {
         ""
     };
+    let profileable = if apk.profileable {
+        "\n        <profileable android:shell=\"true\" />"
+    } else {
+        ""
+    };
     let label = if apk.localized_labels.is_empty() {
         apk.label
             .replace('&', "&amp;")
@@ -1403,7 +1412,7 @@ fn manifest_xml(
         android:extractNativeLibs="{extract}"
         android:enableOnBackInvokedCallback="true"
         android:supportsRtl="true"
-        android:theme="{theme}">{rust}{share_meta}
+        android:theme="{theme}">{rust}{profileable}{share_meta}
         <!-- Serves the app's own files to the apps that open them
             (`SystemUi.openPath`): the authority matches what
             `FilesProvider.uriFor` builds. -->
@@ -2506,6 +2515,24 @@ mod tests {
         std::collections::BTreeMap::new();
 
     /// The manifest of `apk`, which lists no libraries.
+    /// `--profileable`: the shell may profile the app; a package without it
+    /// says nothing.
+    #[test]
+    fn a_profileable_apk_lets_the_shell_profile_it() {
+        let element = r#"<profileable android:shell="true" />"#;
+        let manifest = manifest_of(&super::Apk {
+            profileable: true,
+            ..apk(false, false)
+        });
+        assert!(manifest.contains(element), "{manifest}");
+        let application = manifest.find("<application").unwrap();
+        let end = manifest.find("</application>").unwrap();
+        let at = manifest.find(element).unwrap();
+        assert!(application < at && at < end, "{manifest}");
+        let plain = manifest_of(&apk(false, false));
+        assert!(!plain.contains("profileable"), "{plain}");
+    }
+
     fn manifest_of(apk: &super::Apk<'_>) -> String {
         super::manifest_xml(
             apk,
@@ -2551,6 +2578,7 @@ mod tests {
             screen_orientation: None,
             activity: "com.longbridge.nsh.AppActivity",
             dev: false,
+            profileable: false,
             cleartext: false,
             backup: true,
             extract_native_libs: None,

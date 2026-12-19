@@ -951,6 +951,12 @@ struct PackageArgs {
     /// `--installer-sign`.
     #[arg(long, value_enum, default_value_t)]
     format: crate::android::Format,
+    /// Android: let profilers attach to the APK, a release build, from
+    /// `adb shell` (`simpleperf`, Perfetto's CPU and heap profiles;
+    /// Android 10 and later): what a performance measurement runs. It
+    /// stays not debuggable. Not for `--format aab`.
+    #[arg(long)]
+    profileable: bool,
     /// macOS: the processors the app runs on, `arm64` (Apple silicon),
     /// `x86_64` (Intel) or `universal` (both, in one executable). Default:
     /// this Mac's.
@@ -1731,6 +1737,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                 keystore_password,
                 abi,
                 format,
+                profileable,
                 arch,
                 run,
                 device,
@@ -1767,6 +1774,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                 asset_url: asset_url.as_deref(),
                 shared_runtime,
                 development: false,
+                profileable,
             })
         }
         Command::Run {

@@ -1172,6 +1172,8 @@ pub(crate) struct PackageOptions<'a> {
     /// A development build for `nsh run`. Android: the APK is debuggable,
     /// so `AppActivity` takes the environment `nsh run` passes it.
     pub(crate) development: bool,
+    /// Android: a release APK profilers may attach to (`--profileable`).
+    pub(crate) profileable: bool,
 }
 
 /// `nsh.json` `"icon"`: one PNG or SVG for every target, or one per platform
@@ -2151,6 +2153,16 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
             );
         }
     }
+    if options.profileable {
+        if options.target != PackageTarget::Android {
+            bail!("--profileable only applies to --target android");
+        }
+        if options.format != crate::android::Format::Apk {
+            bail!(
+                "--profileable makes an APK to measure, not a Google Play bundle: drop --format aab"
+            );
+        }
+    }
     if options.installer_sign.is_some() && options.format != crate::android::Format::Pkg {
         bail!("--installer-sign signs a Mac App Store package: add --target macos --format pkg");
     }
@@ -2682,6 +2694,7 @@ fn package_android(
             screen_orientation,
             activity: "com.longbridge.nsh.AppActivity",
             dev: options.development,
+            profileable: options.profileable,
             cleartext: config.android.uses_cleartext_traffic,
             backup: config.android.allow_backup(),
             extract_native_libs: config.android.extract_native_libs,
@@ -4837,6 +4850,7 @@ mod tests {
                 asset_url: None,
                 shared_runtime: false,
                 development: false,
+                profileable: false,
             })
             .unwrap_err();
             assert_eq!(
@@ -4845,6 +4859,51 @@ mod tests {
                 "{target:?}"
             );
         }
+    }
+
+    /// `--profileable` makes an APK to measure: other targets and Google
+    /// Play's App Bundle refuse it before anything is built.
+    #[test]
+    fn only_android_apks_are_profileable() {
+        let options = |target, format| PackageOptions {
+            entry: Path::new("App.tsx"),
+            target,
+            out: Path::new(".nsh/out"),
+            config: AppConfig::default(),
+            id: None,
+            sign: None,
+            profiles: &[],
+            installer_sign: None,
+            keystore: None,
+            abis: &[],
+            format,
+            arch: None,
+            run: false,
+            device: None,
+            asset_url: None,
+            shared_runtime: false,
+            development: false,
+            profileable: true,
+        };
+        let error = |options| package(options).unwrap_err().to_string();
+        for target in [
+            PackageTarget::Macos,
+            PackageTarget::Linux,
+            PackageTarget::Windows,
+            PackageTarget::Ios,
+            PackageTarget::IosSimulator,
+            PackageTarget::Web,
+        ] {
+            assert_eq!(
+                error(options(target, crate::android::Format::Apk)),
+                "--profileable only applies to --target android",
+                "{target:?}"
+            );
+        }
+        assert_eq!(
+            error(options(PackageTarget::Android, crate::android::Format::Aab)),
+            "--profileable makes an APK to measure, not a Google Play bundle: drop --format aab"
+        );
     }
 
     /// A Mac App Store package (`--format pkg`) refuses what the store or
@@ -4879,6 +4938,7 @@ mod tests {
             asset_url: None,
             shared_runtime: false,
             development: false,
+            profileable: false,
         };
         let error = |options| package(options).unwrap_err().to_string();
         let dist = Some("Apple Distribution: Acme (TEAMID)");
@@ -4967,6 +5027,7 @@ mod tests {
             asset_url: None,
             shared_runtime: false,
             development: false,
+            profileable: false,
         };
         for target in [
             PackageTarget::Macos,

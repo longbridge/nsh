@@ -122,6 +122,7 @@ nsh package --target android --app-version 1.4.0 --build 42
 | `--keystore-password <password>` | Android：keystore 密码；也可从 `NSH_KEYSTORE_PASSWORD` 读取。 |
 | `--abi <abi>` | Android：APK 包含的 ABI，可重复或用逗号分隔（默认：`arm64-v8a` 和 `armeabi-v7a`）。 |
 | `--format <apk \| aab>` | Android：写出 APK（默认，直接安装）或用于 Google Play 的 Android App Bundle（见下文“Google Play：App Bundle”）。 |
+| `--profileable` | Android：性能分析工具可以从 `adb shell` 附加的 APK，仍是 release 构建（见下文[分析 release 构建的性能](#分析-release-构建的性能)）。不能与 `--format aab` 同时使用。 |
 | `--arch <arm64 \| x86_64 \| universal>` | macOS：应用运行的处理器：Apple 芯片、Intel，或两者合在一个通用可执行文件里（见下文 [macOS](#macos)）。默认：本机的。 |
 | `--run` | 构建完成后安装并启动：在 iOS 模拟器中，或在 `adb` 能看到的 Android 设备或模拟器上；macOS、Linux 和 Windows 应用在本机启动；Web 站点在本机提供服务并在浏览器中打开。不适用于 `--target ios`。 |
 | `--asset-url <URL>` | Web：站点文件所在的 http(s) 地址（CDN），页面按它引用这些文件；`index.html` 和 `manifest.webmanifest` 仍在页面自己的地址下（和不带它时一样按相对路径引用），CDN 要返回 `Access-Control-Allow-Origin`。默认：放在页面旁边，用相对路径引用。`--run` 从本机直接提供站点，所以不带它。 |
@@ -249,6 +250,19 @@ NSH_KEYSTORE_PASSWORD=… nsh package --target android \
 ```
 
 建议使用环境变量而不是 `--keystore-password`，以免密码留在 shell 历史记录中。
+
+### 分析 release 构建的性能
+
+性能要在 release 构建上测：可调试的构建会慢好几倍。`--profileable` 在 manifest 中加入
+`<profileable android:shell="true" />`，在 Android 10 及以上，shell 的性能分析工具可以附加到应用上，而应用仍是不可调试的 release 构建：
+
+```sh
+nsh package --target android --profileable
+adb install -r .nsh/out/Notes.apk
+adb shell simpleperf record --app com.example.notes --duration 10 -o /data/local/tmp/perf.data
+```
+
+Perfetto 的 CPU 和堆分析同样可用。Google Play 的构建不带它，所以 `--format aab` 不接受这个参数。
 
 ### 目标 API 级别
 

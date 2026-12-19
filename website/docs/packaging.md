@@ -141,6 +141,7 @@ writes them in its platform's own form:
 | `--keystore-password <password>` | Android: the keystore password; also read from `NSH_KEYSTORE_PASSWORD`. |
 | `--abi <abi>` | Android: the ABIs of the APK, repeated or separated by commas (default: `arm64-v8a` and `armeabi-v7a`). |
 | `--format <apk \| aab>` | Android: an APK (default), installed directly, or an Android App Bundle for Google Play ([below](#google-play-app-bundles)). |
+| `--profileable` | Android: an APK profilers may attach to from `adb shell`, still a release build ([below](#profiling-a-release-build)). Not with `--format aab`. |
 | `--arch <arm64 \| x86_64 \| universal>` | macOS: the processors the app runs on: Apple silicon, Intel, or both in one universal executable ([below](#macos)). Default: this Mac's. |
 | `--run` | Install and launch afterwards: in the iOS simulator, or on the Android device or emulator `adb` sees; macOS, Linux and Windows apps are launched on this machine; a web site is served on this machine and opened in the browser. Not for `--target ios`. |
 | `--asset-url <URL>` | Web: the http(s) URL the site's files are served from, a CDN, as the page names them; `index.html` and `manifest.webmanifest` stay at the page's address (named relatively, as without the flag), and the CDN answers with `Access-Control-Allow-Origin`. Default: next to the page, named relatively. `--run` serves the site from this machine as it is, so it goes without it. |
@@ -281,6 +282,20 @@ NSH_KEYSTORE_PASSWORD=… nsh package --target android \
 ```
 
 Prefer the environment variable over `--keystore-password` so the password does not end up in your shell history.
+
+### Profiling a release build
+
+Measure performance on a release build: a debuggable one runs several times slower. `--profileable` adds
+`<profileable android:shell="true" />` to the manifest, so on Android 10 and later the shell's profilers may attach to the
+app while it stays a release build, not debuggable:
+
+```sh
+nsh package --target android --profileable
+adb install -r .nsh/out/Notes.apk
+adb shell simpleperf record --app com.example.notes --duration 10 -o /data/local/tmp/perf.data
+```
+
+Perfetto's CPU and heap profiles take it too. Google Play builds go without it, so `--format aab` does not take the flag.
 
 ### Target API level
 
