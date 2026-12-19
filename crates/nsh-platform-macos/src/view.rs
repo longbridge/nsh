@@ -644,8 +644,10 @@ pub(crate) struct Ivars {
     /// The last frame written to this `NSView` by [`NshView::place`].
     ns_frame: Cell<NSRect>,
     /// Its layer shows its shift, its `NSView` frame not yet
-    /// ([`NshView::shift_layer`]).
+    /// ([`NshView::shift_layer`], [`NshView::show_by_layer`]).
     layer_shifted: Cell<bool>,
+    /// Placed by its layer alone for now ([`crate::resizing`]).
+    held: Cell<bool>,
     /// The address of the parent whose [`LeafChildren::leaves`] holds this view as
     /// a leaf layer (0: not a leaf layer).
     leaf_of: Cell<usize>,
@@ -2998,6 +3000,7 @@ impl NshView {
             test_top_shown: Cell::new(None),
             ns_frame: Cell::new(NSRect::ZERO),
             layer_shifted: Cell::new(false),
+            held: Cell::new(false),
             leaf_of: Cell::new(0),
             leaf_kids: RefCell::new(None),
             listed_in: Cell::new(0),
@@ -3190,7 +3193,7 @@ impl NshView {
             return c;
         }
         let mtm = content_delegate_mtm(&self.0);
-        let c = Container::new(mtm, self.ns().bounds());
+        let c = Container::new(mtm, CGRect::new(CGPoint::new(0.0, 0.0), self.box_size()));
         setup(&c);
         let children = self.child_views();
         let body = self.with_body(|v| v.retain());
@@ -3377,7 +3380,7 @@ impl NshView {
     /// Desired frame of its `content` layer in the view's space, or `None`
     /// when nothing visible is painted (avoiding empty backing stores).
     fn desired_content_bounds(&self) -> Option<CGRect> {
-        let size = self.ns().frame().size;
+        let size = self.box_size();
         if size.width <= 0.0 || size.height <= 0.0 {
             return None;
         }
@@ -3576,7 +3579,7 @@ impl NshView {
             .state()
             .canvas
             .as_ref()
-            .and_then(|canvas| canvas.layer_bounds(self.ns().frame().size));
+            .and_then(|canvas| canvas.layer_bounds(self.box_size()));
         let mut extra = self.ivars().canvas_layers.borrow_mut();
         let Some(bounds) = bounds else {
             if let Some(c) = extra.as_deref_mut()
@@ -3754,7 +3757,7 @@ impl NshView {
         if let Some((layer, _)) = self.ivars().content.borrow().as_deref() {
             return layer.clone();
         }
-        let size = self.ns().frame().size;
+        let size = self.box_size();
         let layer = self.new_content_layer(CGRect::new(CGPoint::new(0.0, 0.0), size));
         layer.setNeedsDisplay();
         layer
@@ -3847,7 +3850,7 @@ impl NshView {
             }
             return;
         }
-        let size = self.ns().frame().size;
+        let size = self.box_size();
         let bounds = CGRect::new(CGPoint::new(0.0, 0.0), size);
         let clip = &mut extra.get_or_insert_with(Box::default).pan_clip;
         crate::surface::quiet(|| {
@@ -4229,6 +4232,9 @@ impl NshView {
     /// shift) and sets its layer's transform, opacity and visibility.
     pub(crate) fn place(&self) {
         let rect = self.placed_rect();
+        if self.ivars().held.get() && self.show_by_layer(rect) {
+            return;
+        }
         self.ivars().layer_shifted.set(false);
         let root = {
             let s = self.state();
@@ -4278,6 +4284,68 @@ impl NshView {
         let origin = self.placed_rect().origin;
         if layer.position() != origin {
             layer.setPosition(origin);
+        }
+    }
+
+    /// Whether [`crate::resizing`] holds back its `NSView` frame.
+    pub(crate) fn held(&self) -> bool {
+        self.ivars().held.get()
+    }
+
+    pub(crate) fn set_held(&self, held: bool) {
+        self.ivars().held.set(held);
+    }
+
+    /// Whether its layers alone can show a new frame for a while: a view
+    /// placed before, with nothing in it that AppKit sizes (a hosted native
+    /// view, glass or a blur behind it, a scroll view's bounds).
+    pub(crate) fn can_hold(&self) -> bool {
+        let s = self.state();
+        matches!(s.kind, ViewKind::View | ViewKind::Text | ViewKind::Canvas)
+            && s.id != ROOT_ID
+            && s.scroll.is_none()
+            && s.live.is_none()
+            && s.natives().is_empty()
+            && !crate::visual::has_backdrop(s.style())
+            && !self.ivars().has_window()
+            && !self.is_leaf_layer()
+            && self.placed_once()
+            && self.ns().layer().is_some()
+    }
+
+    /// Shows the view at `rect` by its layers, leaving its `NSView` frame as
+    /// it was ([`crate::resizing`]); `false` when it has no layer.
+    fn show_by_layer(&self, rect: NSRect) -> bool {
+        let Some(layer) = self.ns().layer() else {
+            return false;
+        };
+        let old = layer.bounds().size;
+        self.ivars().layer_shifted.set(true);
+        crate::sight::moved();
+        let resize = |layer: &CALayer| {
+            let bounds = layer.bounds();
+            if bounds.size != rect.size {
+                layer.setBounds(CGRect::new(bounds.origin, rect.size));
+            }
+        };
+        resize(&layer);
+        if let Some(container) = self.container_view().and_then(|c| c.layer()) {
+            resize(&container);
+        }
+        if old != rect.size {
+            self.resize_content_layers();
+        }
+        self.set_layer_geometry();
+        true
+    }
+
+    /// The size it shows at: its frame's, or its layer's while that alone
+    /// follows ([`NshView::show_by_layer`]).
+    pub(crate) fn box_size(&self) -> CGSize {
+        if self.held() {
+            self.placed_rect().size
+        } else {
+            self.ns().frame().size
         }
     }
 
@@ -4351,7 +4419,7 @@ impl NshView {
     /// view or attaches it: this runs again after each.
     fn set_layer_geometry(&self) {
         if let Some(b) = &*self.ivars().cell_box.borrow() {
-            let size = self.ns().frame().size;
+            let size = self.box_size();
             if b.bounds().size != size {
                 b.setBounds(CGRect::new(CGPoint::new(0.0, 0.0), size));
             }
@@ -4927,7 +4995,7 @@ impl NshView {
         }
         let b = CALayer::new();
         b.setAnchorPoint(CGPoint::new(0.0, 0.0));
-        b.setBounds(CGRect::new(CGPoint::new(0.0, 0.0), self.ns().frame().size));
+        b.setBounds(CGRect::new(CGPoint::new(0.0, 0.0), self.box_size()));
         b.setMasksToBounds(self.state().clips());
         self.ivars().box_paint.set(Default::default());
         for leaf in self.leaf_children() {

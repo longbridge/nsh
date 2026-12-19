@@ -2435,7 +2435,7 @@ pub(crate) fn to_top(view: &NshView, p: (f32, f32), transforms: bool) -> Option<
         if transforms && let Some(m) = child.state().transform() {
             p = project(&m, p)?;
         }
-        let origin = child.ns().frame().origin;
+        let origin = child.layer_origin();
         let (o, z) = container_offset(parent);
         p = (
             (p.0 + origin.x as f32 - o.0) * z,
