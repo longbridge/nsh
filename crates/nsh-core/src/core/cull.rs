@@ -1370,7 +1370,10 @@ impl<M: TextEngine> Core<M> {
     /// stack at the top of the parent, far from where their rows go, and
     /// a viewport scrolled away from there would never ask for them. A
     /// placeholder whose rendered siblings are all absolutely placed asks
-    /// for its row now instead.
+    /// for its row now instead. A virtualized view hands its `each` only
+    /// the rows near its viewport, so that makes a few rows; an `each` of
+    /// a whole long list placed absolutely makes all its rows at once, as
+    /// without culling.
     ///
     /// Rows that share the room their placeholders leave them (a row of
     /// views that grow into it) are sized by them in turn: sized 8, the
