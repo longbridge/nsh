@@ -438,6 +438,65 @@ fn cluster_has_vs15(text: &[u16], start: u32) -> bool {
     text.get(next) == Some(&VS_TEXT)
 }
 
+/// Length in UTF-16 units and presentation of a candidate font cluster.
+fn emoji_cluster_utf16(units: &[u16]) -> (usize, bool) {
+    use unicode_properties::{
+        EmojiStatus, UnicodeEmoji,
+        emoji::{is_regional_indicator, is_tag_character},
+    };
+
+    fn is_skin_tone(ch: char) -> bool {
+        matches!(ch, '\u{1F3FB}'..='\u{1F3FF}')
+    }
+
+    fn is_zwj_base(ch: char) -> bool {
+        !ch.is_ascii() && !is_regional_indicator(ch) && !is_skin_tone(ch) && ch.is_emoji_char()
+    }
+
+    fn emoji_presentation(ch: char) -> bool {
+        matches!(
+            ch.emoji_status(),
+            EmojiStatus::EmojiPresentation
+                | EmojiStatus::EmojiPresentationAndModifierBase
+                | EmojiStatus::EmojiPresentationAndEmojiComponent
+                | EmojiStatus::EmojiPresentationAndModifierAndEmojiComponent
+        )
+    }
+
+    let Some((mut len, base)) = decode_next_scalar(units, 0) else {
+        return (units.len().min(1), false);
+    };
+    if !base.is_emoji_char() {
+        return (len, false);
+    }
+    let mut emoji = emoji_presentation(base);
+    let mut flag = is_regional_indicator(base);
+    while let Some((end, ch)) = decode_next_scalar(units, len) {
+        match ch {
+            '\u{200D}' => {
+                // A joiner must not pull adjacent text or a VS15 base into the emoji font.
+                let Some((next, right)) = decode_next_scalar(units, end) else {
+                    break;
+                };
+                if !is_zwj_base(base) || !is_zwj_base(right) || units.get(next) == Some(&VS_TEXT) {
+                    break;
+                }
+                emoji = emoji || emoji_presentation(right);
+                len = next;
+                continue;
+            }
+            '\u{FE0F}' => emoji = true,
+            '\u{FE00}'..='\u{FE0E}' | '\u{E0100}'..='\u{E01EF}' | '\u{20E3}' => {}
+            _ if is_skin_tone(ch) => emoji = true,
+            _ if is_tag_character(ch) => {}
+            _ if flag && is_regional_indicator(ch) => flag = false,
+            _ => break,
+        }
+        len = end;
+    }
+    (len, emoji && !units[..len].contains(&VS_TEXT))
+}
+
 /// Visit whole clusters in layout coordinates, skipping ordinary text without
 /// any font lookups or allocations.
 fn next_presentation(units: &[u16], mut start: usize) -> Option<std::ops::Range<usize>> {
@@ -484,7 +543,7 @@ fn next_presentation(units: &[u16], mut start: usize) -> Option<std::ops::Range<
                 && units.get(end + 1) == Some(&COMBINING_KEYCAP);
             return Some(start..end + 1 + usize::from(keycap));
         }
-        let (len, emoji) = nsh_core::text_edit::emoji_cluster_utf16(&units[start..]);
+        let (len, emoji) = emoji_cluster_utf16(&units[start..]);
         if emoji {
             return Some(start..start + len);
         }
@@ -7720,6 +7779,27 @@ mod tests {
             stack.select(&mut fonts, &cluster),
             Some((HSTRING::from("Custom Emoji"), true))
         );
+    }
+
+    #[test]
+    fn emoji_cluster_utf16_stops_before_adjacent_text_and_emoji() {
+        for (input, len, emoji) in [
+            ("⚽A", 1, true),
+            ("⚠\u{FE0E}", 2, false),
+            ("⚠\u{FE0F}", 2, true),
+            ("1", 1, false),
+            ("1\u{FE0F}", 2, true),
+            ("#\u{FE0F}", 2, true),
+            ("*\u{FE0F}", 2, true),
+            ("1\u{FE0F}\u{20E3}", 3, true),
+            ("❤\u{FE0F}\u{200D}🔥", 5, true),
+            ("🇨🇳🇯🇵", 4, true),
+            ("☝🏽中", 3, true),
+            ("😀\u{200D}A", 2, true),
+        ] {
+            let units: Vec<_> = input.encode_utf16().collect();
+            assert_eq!(emoji_cluster_utf16(&units), (len, emoji), "{input:?}");
+        }
     }
 
     #[test]

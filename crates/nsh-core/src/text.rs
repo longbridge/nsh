@@ -674,27 +674,22 @@ impl AttachmentAlignments {
     }
 }
 
-/// Whether the grapheme cluster is drawn as a color emoji: a character
+/// Whether the grapheme cluster `c` is drawn as a color emoji: a character
 /// of emoji presentation or one asked for with U+FE0F, unless U+FE0E asks
 /// for text.
-pub(crate) fn is_emoji_presentation(cluster: impl Iterator<Item = char>) -> bool {
+fn is_emoji_presentation(c: &str) -> bool {
     use unicode_properties::{EmojiStatus, UnicodeEmoji};
-    let mut emoji = false;
-    for ch in cluster {
-        if ch == '\u{FE0E}' {
-            return false;
-        }
-        emoji = emoji
-            || ch == '\u{FE0F}'
-            || matches!(
-                ch.emoji_status(),
-                EmojiStatus::EmojiPresentation
-                    | EmojiStatus::EmojiPresentationAndModifierBase
-                    | EmojiStatus::EmojiPresentationAndEmojiComponent
-                    | EmojiStatus::EmojiPresentationAndModifierAndEmojiComponent
-            );
-    }
-    emoji
+    !c.contains('\u{FE0E}')
+        && c.chars().any(|ch| {
+            ch == '\u{FE0F}'
+                || matches!(
+                    ch.emoji_status(),
+                    EmojiStatus::EmojiPresentation
+                        | EmojiStatus::EmojiPresentationAndModifierBase
+                        | EmojiStatus::EmojiPresentationAndEmojiComponent
+                        | EmojiStatus::EmojiPresentationAndModifierAndEmojiComponent
+                )
+        })
 }
 
 /// The length of `s` in UTF-16 units.
@@ -1328,7 +1323,7 @@ impl AttributedText {
         let (mut run, mut at) = (0, 0);
         while at < s.len() {
             let end = crate::text_edit::next_cluster(s, at);
-            if is_emoji_presentation(s[at..end].chars()) {
+            if is_emoji_presentation(&s[at..end]) {
                 self.push_run(&s[run..at], style);
                 self.push_run(&s[at..end], upright);
                 run = end;
