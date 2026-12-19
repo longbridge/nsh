@@ -6189,7 +6189,10 @@ pub(crate) fn insert_text(view: &NshView, text: &str) {
     // separate from typing on either side in the undo manager.
     editor.breakUndoCoalescing();
     input.clipping.set(true);
-    unsafe { editor.insertText_replacementRange(&replacement, range) };
+    if editor.shouldChangeTextInRange_replacementString(range, Some(&replacement)) {
+        editor.replaceCharactersInRange_withString(range, &replacement);
+        editor.didChangeText();
+    }
     input.clipping.set(false);
     editor.breakUndoCoalescing();
 }
