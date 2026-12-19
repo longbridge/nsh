@@ -1286,6 +1286,53 @@ fn tab_reaches_a_texts_links_in_order_shows_the_focused_one_and_return_presses_i
     );
 }
 
+#[cfg(feature = "js")]
+#[test]
+fn text_view_task_boxes_toggle_by_click_and_keyboard() {
+    use nsh_platform_tui::{Bundle, MouseButton::Left, MouseKind};
+
+    use super::{app::mouse, dock::find};
+
+    let code = nsh_bundler::compile_module(
+        "App.tsx",
+        r#"
+        import { mount, signal, Text, View } from "nsh";
+        import { TextView } from "nsh/base";
+        const markdown = signal("- [ ] Ship fix\n- [x] Write docs");
+        const pressed = signal("");
+        mount(() => <View>
+            <TextView selectable markdown={markdown()} onTaskPress={({ index, checked }) => {
+                const lines = markdown().split("\n");
+                lines[index] = lines[index].replace(/\[.\]/, checked ? "[x]" : "[ ]");
+                markdown.set(lines.join("\n"));
+                pressed.set(`${index}:${checked}`);
+            }} />
+            <Text>{pressed()}</Text>
+        </View>);
+    "#,
+        &[],
+    )
+    .unwrap();
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(12, 4)).unwrap();
+    view.load(Bundle::source(code)).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "☑ Write docs");
+    let (x, y) = find(&terminal, "☐ Ship fix").unwrap();
+    view.handle(mouse(MouseKind::Down(Left), x, y));
+    view.handle(mouse(MouseKind::Up(Left), x, y));
+    draw_until(&mut view, &mut terminal, &rx, "0:true");
+    assert_eq!(find(&terminal, "☑ Ship fix"), Some((x, y)));
+
+    let none = Modifiers::default();
+    view.handle(key("Tab", none));
+    view.handle(key("Enter", none));
+    draw_until(&mut view, &mut terminal, &rx, "1:false");
+    assert_eq!(find(&terminal, "☐ Write docs"), Some((x, y + 1)));
+    view.handle(key(" ", none));
+    draw_until(&mut view, &mut terminal, &rx, "1:true");
+    assert_eq!(find(&terminal, "☑ Write docs"), Some((x, y + 1)));
+}
+
 /// What a raw key transition reported, as the test reads it: the logical
 /// key's name, whether the event says Shift, a repeat, the capture decision,
 /// and the terminal's absent physical code.
