@@ -541,7 +541,8 @@ pub(super) fn check_checkout_on(
 /// version, the pinned checkout's (`pinned`, its `[workspace.package]`) and
 /// [`VERSION`], with the short revision that tells two builds of one version
 /// apart, or the pinned revision alone when the checkout has no version;
-/// and the `Cargo.toml` change that points the app at this `nsh`: its
+/// `nsh update`, which moves the pin to this `nsh`; and the `Cargo.toml`
+/// change that does the same by hand: its
 /// revision when known (a build of a stable version need not be its tag's
 /// commit), else its version's release tag, which the version check takes.
 fn pin_mismatch(
@@ -567,8 +568,9 @@ fn pin_mismatch(
         None => format!("tag = \"v{VERSION}\""),
     };
     format!(
-        "this app pins {app}, but this nsh is {this}; to build it with this nsh, \
-         set its nsh Git dependencies in Cargo.toml to `{pin}`, or run it with {app}"
+        "this app pins {app}, but this nsh is {this}; run `nsh update` to point the \
+         app at this nsh (or set its nsh Git dependencies in Cargo.toml to `{pin}`), \
+         or run it with {app}"
     )
 }
 

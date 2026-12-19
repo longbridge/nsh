@@ -4207,8 +4207,8 @@ fn a_git_pin_mismatch_names_both_versions_and_the_change_that_fixes_it() {
         message,
         format!(
             "this app pins nsh 0.9.0 (24aaed6), but this nsh is {version} (138a434); \
-             to build it with this nsh, set its nsh Git dependencies in Cargo.toml to \
-             `rev = \"{built}\"`, or run it with nsh 0.9.0 (24aaed6)"
+             run `nsh update` to point the app at this nsh (or set its nsh Git \
+             dependencies in Cargo.toml to `rev = \"{built}\"`), or run it with nsh 0.9.0 (24aaed6)"
         )
     );
     // A nightly says so.
@@ -4228,8 +4228,8 @@ fn a_git_pin_mismatch_names_both_versions_and_the_change_that_fixes_it() {
         message,
         format!(
             "this app pins nsh 0.9.0 (24aaed6), but this nsh is {version}; \
-             to build it with this nsh, set its nsh Git dependencies in Cargo.toml to \
-             `tag = \"v{version}\"`, or run it with nsh 0.9.0 (24aaed6)"
+             run `nsh update` to point the app at this nsh (or set its nsh Git \
+             dependencies in Cargo.toml to `tag = \"v{version}\"`), or run it with nsh 0.9.0 (24aaed6)"
         )
     );
     // A checkout with no version to read: the pinned side falls back to
@@ -4242,8 +4242,8 @@ fn a_git_pin_mismatch_names_both_versions_and_the_change_that_fixes_it() {
         message,
         format!(
             "this app pins nsh at revision 24aaed6, but this nsh is {version} (138a434); \
-             to build it with this nsh, set its nsh Git dependencies in Cargo.toml to \
-             `rev = \"{built}\"`, or run it with nsh at revision 24aaed6"
+             run `nsh update` to point the app at this nsh (or set its nsh Git \
+             dependencies in Cargo.toml to `rev = \"{built}\"`), or run it with nsh at revision 24aaed6"
         )
     );
     // The same revision is no mismatch.
