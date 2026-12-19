@@ -619,6 +619,30 @@ fn focus_visits_editable_fields_and_skips_disabled_or_opted_out_views() {
     terminal.backend_mut().assert_cursor_position((0, 1));
 }
 
+#[test]
+fn alt_document_jumps_move_the_caret_without_selecting_text() {
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
+    view.load(App::Rust(Root::new::<EditableFocus>(|| ())))
+        .unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "focus none");
+    view.handle(ctrl("n"));
+    draw_until(&mut view, &mut terminal, &rx, "focus input");
+    view.handle(Input::Paste("hello world".into()));
+    for (start, end, shift) in [("<", ">", false), (",", ".", true)] {
+        let modifiers = Modifiers {
+            alt: true,
+            shift,
+            ..Default::default()
+        };
+        view.handle(key(start, modifiers));
+        view.handle(key("[", Default::default()));
+        view.handle(key(end, modifiers));
+        view.handle(key("]", Default::default()));
+    }
+    draw_until(&mut view, &mut terminal, &rx, "[[hello world]]");
+}
+
 #[component]
 fn NestedBack() -> impl IntoElement {
     let app = signal(0);
