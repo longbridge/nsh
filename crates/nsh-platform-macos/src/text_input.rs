@@ -5163,20 +5163,22 @@ fn placeholder(
     }
 }
 
-/// Focuses the input once it is in a window (`autoFocus`): the view is
-/// configured before it is inserted.
+/// A new window can contain the input before its first frame is ready
+/// and the window is ordered front (`autoFocus`).
 fn auto_focus(surface: &Rc<Surface>, input: &Rc<InputState>) {
     let weak = Rc::downgrade(input);
     let mut frames = 0;
-    surface.add_draw_callback(move |_, _| {
+    surface.add_draw_callback(move |surface, _| {
         frames += 1;
         let Some(input) = weak.upgrade() else {
             return false;
         };
-        let editor = input.editor.borrow().clone();
-        if editor.responder().window().is_none() {
+        let Some(window) = input.editor.borrow().responder().window() else {
             // Not on screen yet; an input never shown stops trying.
             return frames < 120;
+        };
+        if crate::window::awaiting_first_frame(surface, &window) {
+            return true;
         }
         input.focus_editor(false);
         false
