@@ -816,6 +816,7 @@ crate 翻译的是各 crate 在 `ios.infoPlist`（macOS 是 `macos.infoPlistStri
 | 让另一个应用读取应用存储中的文件（Android） | `nsh::activity::content_uri(env, path)` |
 | Java 监听器或回调（Android） | `nsh::proxy::implement`（[Android](./android.md#用-rust-实现-java-监听器)） |
 | API 以广播作答（Android） | `nsh::receiver::register(env, action, handler)`（[Android](./android.md#在-rust-中接收广播)） |
+| 在 Rust 线程里加载应用或自带的 Java 类（Android） | `nsh::find_class(env, name)` 与 `nsh::class_loader()`（[Android](./android.md#在-rust-中获取-javavm-和-context)） |
 
 先检查路径再交出：应用无权读取的文件不会到达另一个应用。原生视图和窗口只用于锚定和显示系统界面：模块绝不修改、重新挂载、改变样式或移除 NSH 拥有的视图。在没有这些扩展点的嵌入后端（GPUI）下，视图和窗口为 `None`，模块应退回其他做法或报告该界面不可用。
 

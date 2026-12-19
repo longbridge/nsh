@@ -141,7 +141,7 @@ and the renames decided so far).
   public extension points (iOS: `presenting_controller`, `native_view`, `prepare_image`, the application delegate's
   callbacks `on_application_event`, and `nsh-platform-apple`'s `set_foreign_handler` for the notifications NSH did not
   show; macOS: `presenting_view`, `native_view`; Android: `activity` (with `content_uri`), `permissions`,
-  `picker::prepare_image`, `with_env`, `presenting_activity`, `native_view`, `proxy` for a Java listener or callback
+  `picker::prepare_image`, `with_env`, `find_class`, `class_loader`, `presenting_activity`, `native_view`, `proxy` for a Java listener or callback
   and `receiver` for a broadcast, both implemented in Rust; Windows: `presenting_window`, `element_bounds` (NSH draws
   its elements, so an element is its window and bounds there); Linux: `presenting_window`, `native_view`; every
   platform: `System::readable_file` for a file the app hands over), the same

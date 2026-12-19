@@ -987,6 +987,7 @@ same public hooks NSH's own modules use, so it behaves as they do:
 | A file of the app's storage another app reads (Android) | `nsh::activity::content_uri(env, path)` |
 | A Java listener or callback (Android) | `nsh::proxy::implement` ([Android](./android.md#java-listeners-in-rust)) |
 | A broadcast an API answers with (Android) | `nsh::receiver::register(env, action, handler)` ([Android](./android.md#broadcasts-in-rust)) |
+| An app or bundled Java class from a Rust thread (Android) | `nsh::find_class(env, name)` and `nsh::class_loader()` ([Android](./android.md#the-javavm-and-context-from-rust)) |
 
 Check the path first, then hand it on: a file the app may not read never reaches the other app. Native views and
 windows are for anchoring and presenting system UI only: a module never changes, re-parents, restyles or removes a

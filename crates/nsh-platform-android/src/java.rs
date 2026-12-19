@@ -4,11 +4,12 @@
 //! engine thread) only see the system class loader, which cannot find the
 //! app's classes.
 
-use std::sync::OnceLock;
+use std::{borrow::Cow, sync::OnceLock};
 
 use jni::{
     JNIEnv, JavaVM,
-    objects::{GlobalRef, JClass, JMethodID, JStaticMethodID},
+    objects::{GlobalRef, JClass, JMethodID, JObject, JStaticMethodID, JValue},
+    signature::ReturnType,
 };
 
 /// Everything Rust calls in Java.
@@ -98,9 +99,22 @@ pub(crate) struct Java {
     /// (any thread; it does its work on the UI thread).
     #[cfg(feature = "dev")]
     pub(crate) test_agent: GlobalRef,
+    /// `java.lang.Class` and `Class.forName(String, boolean, ClassLoader)`:
+    /// class lookup through the application's class loader on any thread
+    /// ([`crate::find_class`]).
+    pub(crate) java_class: GlobalRef,
+    pub(crate) class_for_name: JStaticMethodID,
+    /// `NshView.class.getClassLoader()`: cached in `JNI_OnLoad` so
+    /// [`crate::class_loader`] and [`crate::find_class`] work on any thread
+    /// once `libnsh.so` is loaded (superseded by `Application.getClassLoader()`
+    /// once [`crate::context::init`] runs, if they differ).
+    pub(crate) class_loader: GlobalRef,
 }
 
 static JAVA: OnceLock<Java> = OnceLock::new();
+/// `Application.getClassLoader()`, stored when it differs from
+/// `NshView.class.getClassLoader()`.
+static APP_CLASS_LOADER: OnceLock<GlobalRef> = OnceLock::new();
 
 /// The cached classes; panics before `JNI_OnLoad`.
 pub(crate) fn java() -> &'static Java {
@@ -112,11 +126,28 @@ pub(crate) fn init(vm: JavaVM) -> jni::errors::Result<()> {
     let mut env = vm.get_env()?;
     let class = |env: &mut JNIEnv<'_>, name: &str| -> jni::errors::Result<GlobalRef> {
         let class = env.find_class(name)?;
-        env.new_global_ref(class)
+        let global = non_null_global_ref(env, &class, "cached Java class");
+        let _ = env.delete_local_ref(class);
+        global
     };
     let text = class(&mut env, "com/longbridge/nsh/TextLayouts")?;
     let net = class(&mut env, "com/longbridge/nsh/Net")?;
     let view = class(&mut env, "com/longbridge/nsh/NshView")?;
+    let java_class = class(&mut env, "java/lang/Class")?;
+    let java_class_ref: &JClass<'_> = java_class.as_obj().into();
+    let class_loader = {
+        let loader = env
+            .call_method(
+                view.as_obj(),
+                "getClassLoader",
+                "()Ljava/lang/ClassLoader;",
+                &[],
+            )?
+            .l()?;
+        let global = non_null_global_ref(&env, &loader, "nsh class loader");
+        let _ = env.delete_local_ref(loader);
+        global?
+    };
     let permissions = class(&mut env, "com/longbridge/nsh/Permissions")?;
     let text_class: &JClass<'_> = text.as_obj().into();
     let net_class: &JClass<'_> = net.as_obj().into();
@@ -267,6 +298,13 @@ pub(crate) fn init(vm: JavaVM) -> jni::errors::Result<()> {
         )?,
         #[cfg(feature = "dev")]
         test_agent: class(&mut env, "com/longbridge/nsh/TestAgent")?,
+        class_for_name: env.get_static_method_id(
+            java_class_ref,
+            "forName",
+            "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;",
+        )?,
+        java_class,
+        class_loader,
         text,
         net,
         permissions,
@@ -290,13 +328,31 @@ pub(crate) fn with_env<R: Default>(f: impl FnOnce(&mut JNIEnv<'_>) -> jni::error
     })
 }
 
+/// Promotes `obj` to a `GlobalRef`, rejecting null input and null global refs.
+fn non_null_global_ref(
+    env: &JNIEnv<'_>,
+    obj: &JObject<'_>,
+    what: &'static str,
+) -> jni::errors::Result<GlobalRef> {
+    if obj.is_null() {
+        return Err(jni::errors::Error::NullPtr(what));
+    }
+    let global = env.new_global_ref(obj)?;
+    if global.as_obj().is_null() {
+        return Err(jni::errors::Error::NullPtr(what));
+    }
+    Ok(global)
+}
+
 /// Runs `f` with the current thread's JNI env (attaching the thread to the
 /// VM for good), inside a local frame: its result, or why it failed. A
 /// Java exception is described to the log and cleared, so later calls work.
 pub(crate) fn try_with_env<R>(
     f: impl FnOnce(&mut JNIEnv<'_>) -> jni::errors::Result<R>,
 ) -> jni::errors::Result<R> {
-    let java = java();
+    let Some(java) = JAVA.get() else {
+        return Err(jni::errors::Error::NullPtr("nsh JNI state not initialized"));
+    };
     let mut env = java.vm.attach_current_thread_permanently()?;
     let result = env.with_local_frame(32, |env| f(env));
     // Whatever `f` returned: a call that failed and was mapped to `Ok` by
@@ -306,4 +362,212 @@ pub(crate) fn try_with_env<R>(
         let _ = env.exception_clear();
     }
     result
+}
+
+/// Caches `application`'s `ClassLoader` when it differs from the loader that
+/// loaded `NshView` (for example, a custom `Application` subclass or split
+/// loader). Called once from [`crate::context::init`].
+pub(crate) fn cache_application_class_loader(env: &mut JNIEnv<'_>, application: &JObject<'_>) {
+    if application.is_null() {
+        return;
+    }
+    let loader = env
+        .call_method(
+            application,
+            "getClassLoader",
+            "()Ljava/lang/ClassLoader;",
+            &[],
+        )
+        .and_then(|value| value.l());
+    let loader = match loader {
+        Ok(loader) if !loader.is_null() => loader,
+        Ok(_) => return,
+        Err(err) => {
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_describe();
+                let _ = env.exception_clear();
+            }
+            log::warn!("nsh: cannot read Application ClassLoader: {err}");
+            return;
+        }
+    };
+    let same = JAVA.get().is_some_and(|java| {
+        env.is_same_object(&loader, java.class_loader.as_obj())
+            .unwrap_or(false)
+    });
+    if !same {
+        match non_null_global_ref(env, &loader, "application class loader") {
+            Ok(global) => {
+                let _ = APP_CLASS_LOADER.set(global);
+            }
+            Err(err) => {
+                if env.exception_check().unwrap_or(false) {
+                    let _ = env.exception_describe();
+                    let _ = env.exception_clear();
+                }
+                log::warn!("nsh: cannot cache Application ClassLoader: {err}");
+            }
+        }
+    }
+    let _ = env.delete_local_ref(loader);
+}
+
+/// The cached application `ClassLoader` (`Application.getClassLoader()` once
+/// [`crate::context::init`] has run and differs, else
+/// `NshView.class.getClassLoader()` cached in `JNI_OnLoad`), or `None` if
+/// Android JNI state has not been initialized.
+pub(crate) fn class_loader() -> Option<&'static GlobalRef> {
+    APP_CLASS_LOADER
+        .get()
+        .or_else(|| JAVA.get().map(|java| &java.class_loader))
+        .filter(|loader| !loader.as_obj().is_null())
+}
+
+/// Converts a JNI internal class name (`com/example/Foo`, `[Lcom/example/Foo;`)
+/// to the Java binary name `Class.forName` takes, borrowing unchanged when the
+/// name already uses dots.
+pub(crate) fn binary_class_name(name: &str) -> Cow<'_, str> {
+    if name.contains('/') {
+        Cow::Owned(name.replace('/', "."))
+    } else {
+        Cow::Borrowed(name)
+    }
+}
+
+/// Loads `name` through [`class_loader`] via `Class.forName(name, false, loader)`.
+pub(crate) fn find_class<'local>(
+    env: &mut JNIEnv<'local>,
+    name: &str,
+) -> jni::errors::Result<JClass<'local>> {
+    let Some(java) = JAVA.get() else {
+        return Err(jni::errors::Error::NullPtr("nsh JNI state not initialized"));
+    };
+    let Some(loader) = class_loader() else {
+        return Err(jni::errors::Error::NullPtr("nsh class loader"));
+    };
+    let binary = binary_class_name(name);
+    let class_name = env.new_string(binary.as_ref())?;
+    // SAFETY: the signature checked in `java::init`.
+    let loaded = unsafe {
+        env.call_static_method_unchecked(
+            <&JClass<'_>>::from(java.java_class.as_obj()),
+            java.class_for_name,
+            ReturnType::Object,
+            &[
+                JValue::Object(&class_name).as_jni(),
+                JValue::Bool(false.into()).as_jni(),
+                JValue::Object(loader.as_obj()).as_jni(),
+            ],
+        )
+    };
+    let _ = env.delete_local_ref(class_name);
+    let class = loaded?.l()?;
+    if class.is_null() {
+        return Err(jni::errors::Error::NullPtr("loaded class"));
+    }
+    Ok(JClass::from(class))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binary_names_are_borrowed_unchanged() {
+        for name in [
+            "",
+            "Bridge",
+            "com.example.Bridge",
+            "com.example.Outer$Inner",
+            "java.lang.String",
+            "[B",
+            "[[I",
+            "[Lcom.example.Bridge;",
+        ] {
+            let converted = binary_class_name(name);
+            assert!(matches!(converted, Cow::Borrowed(_)));
+            assert_eq!(converted.as_ref(), name);
+        }
+    }
+
+    #[test]
+    fn jni_internal_names_replace_slashes_with_dots() {
+        for (input, expected) in [
+            ("com/example/Bridge", "com.example.Bridge"),
+            ("com/example/Outer$Inner", "com.example.Outer$Inner"),
+            ("java/lang/String", "java.lang.String"),
+            ("[Lcom/example/Bridge;", "[Lcom.example.Bridge;"),
+            ("[[Ljava/lang/String;", "[[Ljava.lang.String;"),
+        ] {
+            let converted = binary_class_name(input);
+            assert!(matches!(converted, Cow::Owned(_)));
+            assert_eq!(converted.as_ref(), expected);
+        }
+    }
+
+    #[test]
+    fn class_loader_is_none_before_init() {
+        assert!(class_loader().is_none());
+        assert!(crate::class_loader().is_none());
+    }
+
+    #[test]
+    fn try_with_env_returns_error_before_init() {
+        let err = try_with_env(|_| Ok(())).unwrap_err();
+        assert!(matches!(err, jni::errors::Error::NullPtr(_)));
+        let err = crate::with_env(|_| Ok(())).unwrap_err();
+        assert!(matches!(err, jni::errors::Error::NullPtr(_)));
+    }
+
+    #[test]
+    fn find_class_and_null_ref_guard_return_error_before_touching_env() {
+        let ptr = std::ptr::NonNull::<jni::sys::JNIEnv>::dangling().as_ptr();
+        // SAFETY: `JNIEnv::from_raw` only performs a non-null check without
+        // dereferencing `ptr`, and both calls below return early before
+        // invoking any JNI function on `env`.
+        let mut env = unsafe { JNIEnv::from_raw(ptr) }.expect("dangling ptr is non-null");
+        assert!(matches!(
+            crate::find_class(&mut env, "com.example.Bridge"),
+            Err(jni::errors::Error::NullPtr(_))
+        ));
+        assert!(matches!(
+            non_null_global_ref(&env, &JObject::null(), "null test"),
+            Err(jni::errors::Error::NullPtr("null test"))
+        ));
+    }
+
+    #[test]
+    #[ignore = "requires an Android JVM with libnsh loaded via JNI_OnLoad"]
+    fn attached_thread_loads_app_class_and_recovers_from_missing_class() {
+        let loader = crate::class_loader().expect("class loader cached in JNI_OnLoad");
+        assert!(!loader.is_null());
+
+        std::thread::spawn(|| {
+            let loaded = crate::with_env(|env| {
+                let by_dot = crate::find_class(env, "com.longbridge.nsh.NshView")?;
+                let by_slash = crate::find_class(env, "com/longbridge/nsh/NshView")?;
+                let array = crate::find_class(env, "[Ljava/lang/String;")?;
+                assert!(env.is_same_object(&by_dot, &by_slash)?);
+                assert!(!array.is_null());
+                env.new_global_ref(by_dot)
+            });
+            assert!(loaded.is_ok());
+
+            let missing = crate::with_env(|env| {
+                let _ = crate::find_class(env, "com.example.DoesNotExist")?;
+                Ok(())
+            });
+            assert!(matches!(missing, Err(jni::errors::Error::JavaException)));
+
+            // `with_env` clears the pending `ClassNotFoundException`, so
+            // subsequent lookups on the same attached thread succeed.
+            let recovered = crate::with_env(|env| {
+                let class = crate::find_class(env, "java.lang.String")?;
+                Ok(!class.is_null())
+            });
+            assert_eq!(recovered.ok(), Some(true));
+        })
+        .join()
+        .expect("worker thread completed");
+    }
 }

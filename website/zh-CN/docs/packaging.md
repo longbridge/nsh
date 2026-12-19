@@ -407,7 +407,7 @@ javac --release 11 -classpath "$ANDROID_HOME/platforms/android-35/android.jar" -
 jar cf java/out/glue.jar -C java/classes .
 ```
 
-在 Rust 启动的线程里，JNI 的 `FindClass` 只能找到系统的类；在那里要通过 activity 的类加载器（`Context.getClassLoader()`）加载应用的类。
+在 Rust 启动的线程里，JNI 的 `FindClass` 只能找到系统的类；在那里请用 `nsh::find_class(env, name)`（底层使用缓存的应用 `ClassLoader`，`nsh::class_loader()`）加载应用或库的类。
 
 NSH 应用没有自己的 `Application` 类，所以必须在 `Application` 里初始化、或必须继承它的 SDK 无法使用。随应用启动的 SDK 通过
 content provider 初始化：由它的 AAR 自己声明，或由 nshm 在 `android.application` 里声明：
