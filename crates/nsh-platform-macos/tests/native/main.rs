@@ -167,6 +167,8 @@ mod scrollbar_pinning;
 #[cfg(target_os = "macos")]
 mod scrollbar_selection;
 #[cfg(target_os = "macos")]
+mod secure_keymap;
+#[cfg(target_os = "macos")]
 mod selection_autoscroll;
 #[cfg(target_os = "macos")]
 mod selection_keys;
@@ -412,6 +414,8 @@ fn main() {
                 editor_selection_copy::run();
             } else if std::env::var_os("NSH_IME_KEYMAP_CHECK_ONLY").is_some() {
                 keymap_ime::run();
+            } else if std::env::var_os("NSH_SECURE_KEYMAP_CHECK_ONLY").is_some() {
+                secure_keymap::run();
             } else if std::env::var_os("NSH_KEYBOARD_CHECK_ONLY").is_some() {
                 window_press::run();
                 keyboard::run();
