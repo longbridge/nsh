@@ -479,13 +479,14 @@ pub(crate) fn put(
     let mut at = x;
     for grapheme in text.graphemes(true) {
         let text = crate::control::cell_text(grapheme);
-        let w = text.width() as u16;
+        let w = text.width();
         if w == 0 {
             continue;
         }
-        if at + w > end {
+        if w > usize::from(end.saturating_sub(at)) {
             break;
         }
+        let w = w as u16;
         if grapheme.chars().any(char::is_control) || text.bytes().all(|b| b == b' ') {
             // Continuation Cells of a wide glyph are single spaces; keep
             // a blank run in that form rather than storing several spaces

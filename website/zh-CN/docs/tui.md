@@ -16,6 +16,7 @@ NSH 应用也能在终端里运行。终端后端用 [ratatui](https://ratatui.r
 `fs/promises` 和 `process` 的行为与在该桌面上一致。桌面行为在终端里同样适用：`desktop={{…}}` 属性、`platform.select`
 的 `desktop` 键、`platform.desktop`、键盘快捷键、悬停、工具提示和右键菜单。应用菜单（`Menu.setApplicationMenu`）是屏幕顶上一行的
 菜单栏，和 mc、htop 的一样：按 F10 或点击标题打开它的菜单，菜单栏收起时菜单项的快捷键照样可用。
+右键菜单和菜单栏里的下拉菜单如果一屏显示不完，会随焦点滚动，让当前菜单项始终可见。
 
 ## 运行应用
 

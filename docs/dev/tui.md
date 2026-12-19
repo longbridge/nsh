@@ -715,7 +715,8 @@ What the system draws on other platforms is drawn in the same look (`dialog.rs`,
   whose box opens beside its row; a box with a checkable item keeps a one-Cell column at its rows' right end, a
   Cell inside the line and a Cell after the shortcuts, for the `✓` of a checked item and a submenu's `›`, as
   `nsh/base`'s `Menu`, `Select` and `Combobox` place their marks; disabled items faint, separators a line across the box, the focused row on the
-  selection band (reversed without surfaces). Up / Down, Tab / Shift+Tab and Ctrl+N / Ctrl+P go round the items that
+  selection band (reversed without surfaces). Each menu scrolls independently to keep the focused row in view.
+  Up / Down, Tab / Shift+Tab and Ctrl+N / Ctrl+P go round the items that
   can be chosen, Home / End to the ends, a letter to the next item it starts; Right, Enter or Space opens a submenu,
   Left closes it; Enter or Space chooses, Escape (Ctrl+G) closes a submenu, then the menu. The pointer moves the
   focus and opens submenus; a press on an item chooses it, outside the boxes closes the menu and reaches nothing

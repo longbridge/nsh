@@ -1,4 +1,4 @@
-//! The application menu as a menu bar on the surface's top row.
+//! The application menu on the surface's top row and context menus.
 
 use nsh_platform_tui::{Bundle, Handled, Input, Modifiers, MouseButton, MouseKind};
 use ratatui_core::{backend::TestBackend, terminal::Terminal};
@@ -22,6 +22,10 @@ fn app(menu: bool) -> Bundle {
     } else {
         ""
     };
+    app_with_menu(set)
+}
+
+fn app_with_menu(set: &str) -> Bundle {
     let code = nsh_bundler::compile_module(
         "App.tsx",
         &format!(
@@ -50,6 +54,11 @@ fn key(name: &str) -> Input {
     }
 }
 
+fn click(view: &mut nsh_platform_tui::AppView, x: u16, y: u16) {
+    view.handle(mouse(MouseKind::Down(MouseButton::Left), x, y));
+    view.handle(mouse(MouseKind::Up(MouseButton::Left), x, y));
+}
+
 fn row(terminal: &Terminal<TestBackend>, y: u16) -> String {
     let buffer = terminal.backend().buffer();
     (0..buffer.area.width)
@@ -62,6 +71,55 @@ fn screen(terminal: &Terminal<TestBackend>) -> String {
     (0..buffer.area.height)
         .map(|y| row(terminal, y) + "\n")
         .collect()
+}
+
+#[test]
+fn a_tall_popup_scrolls_to_the_focused_item_and_opens_its_submenu_beside_it() {
+    let app = app_with_menu(
+        r#"Menu.popup([
+            ...Array.from({ length: 19 }, (_, i) => ({ label: `File ${i + 1}` })),
+            { label: "Share", submenu: [{ label: "Mail", onSelect: () => log.set("mail") }] },
+        ]);"#,
+    );
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(40, 7)).unwrap();
+    view.load(app).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "File 1");
+    view.handle(key("End"));
+    draw_until(&mut view, &mut terminal, &rx, "Share");
+    view.handle(key("ArrowRight"));
+    draw_until(&mut view, &mut terminal, &rx, "Mail");
+    let last = row(&terminal, 5);
+    assert!(
+        last.starts_with("│ Share") && last.contains("› ││ Mail"),
+        "{}",
+        screen(&terminal)
+    );
+    view.handle(key("ArrowLeft"));
+    view.handle(mouse(MouseKind::Move, 2, 5));
+    draw_until(&mut view, &mut terminal, &rx, "Mail");
+    click(&mut view, 17, 5);
+    draw_until(&mut view, &mut terminal, &rx, "chose mail");
+}
+
+#[test]
+fn an_empty_popup_takes_keys_and_the_next_popup_fits_at_a_distant_point() {
+    let app = app_with_menu(
+        r#"Menu.popup([]).then(() => Menu.popup([
+            { label: "Open", onSelect: () => log.set("open") },
+        ], { x: 1e7, y: 1e7 }));"#,
+    );
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(40, 8)).unwrap();
+    view.load(app).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "╭");
+    for name in ["a", "ArrowDown", "z", "Escape"] {
+        assert_eq!(view.handle(key(name)), Handled::Yes);
+    }
+    draw_until(&mut view, &mut terminal, &rx, "Open");
+    assert!(row(&terminal, 7).ends_with('╯'), "{}", screen(&terminal));
+    click(&mut view, 30, 6);
+    draw_until(&mut view, &mut terminal, &rx, "chose open");
 }
 
 #[test]
@@ -162,10 +220,6 @@ fn a_press_on_a_title_opens_its_menu_and_its_shortcut_chooses_without_it() {
     let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
     view.load(app(true)).unwrap();
     draw_until(&mut view, &mut terminal, &rx, "chose none");
-    let click = |view: &mut nsh_platform_tui::AppView, x, y| {
-        view.handle(mouse(MouseKind::Down(MouseButton::Left), x, y));
-        view.handle(mouse(MouseKind::Up(MouseButton::Left), x, y));
-    };
     // ` Edit ` is Cells 7 to 12.
     click(&mut view, 8, 0);
     draw_until(&mut view, &mut terminal, &rx, "Find");
