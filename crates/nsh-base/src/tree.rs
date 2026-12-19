@@ -313,13 +313,6 @@ impl Open {
     }
 }
 
-/// Whether `label`, in lower case, starts with `prefix` (in lower case):
-/// typeahead folds only the characters it compares.
-fn starts_folded(label: &str, prefix: &str) -> bool {
-    let mut label = label.chars().flat_map(char::to_lowercase);
-    prefix.chars().all(|c| label.next() == Some(c))
-}
-
 /// The rows the items show: every top item, and the children of each
 /// expanded item that shows.
 #[derive(Debug, Default, PartialEq)]
@@ -419,7 +412,7 @@ impl Shown {
         };
         (0..count)
             .map(|k| self.rows[(start + k) % count] as usize)
-            .find(|&n| flat.enabled(n) && starts_folded(&flat.nodes[n].label, prefix))
+            .find(|&n| flat.enabled(n) && crate::fold::starts_with(&flat.nodes[n].label, prefix))
     }
 
     /// The node the keys act on: `selected`'s row, else (hidden under a
@@ -1348,8 +1341,8 @@ mod tests {
         assert_eq!(typed(Some("src/lib.rs"), "o").as_deref(), None);
         assert_eq!(typed(Some("src"), "re").as_deref(), Some("README.md"));
         // Folded as it is compared: `README.md` by `READ`'s lower case.
-        assert!(super::starts_folded("README.md", "read"));
-        assert!(!super::starts_folded("RE", "read"));
+        assert!(crate::fold::starts_with("README.md", "read"));
+        assert!(!crate::fold::starts_with("RE", "read"));
     }
 
     #[test]
