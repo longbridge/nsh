@@ -334,6 +334,12 @@ ancestors within the same window:
   app's keymap, the window's shortcuts (F11, the dev host's Ctrl+R) and the dialogs over the app keep their
   precedence. The event is still dispatched, with `default_prevented` set; the listener runs on the app's frame
   afterwards, so it reports the decision made before `TranslateMessage` rather than vetoing it synchronously.
+  `KeyCapture::Text` (`captureKeys="text"`) leaves `WM_KEYDOWN` in `TranslateMessage`: when a typing key (a
+  printable character, a dead key, an AltGr character or dead key, or a `VK_PACKET` character — not Space, named
+  keys or shortcuts) arrives on a non-input view inside an enabled rule ancestor, it focuses the first visible,
+  enabled, editable `Input` in that ancestor's subtree within the same window, reports `KeyDown` with
+  `default_prevented` set on the previously focused view, and lets the queued `WM_CHAR` (or pending dead key)
+  deliver to that input.
 - A captured key is not translated into characters at all: the thread's `WH_GETMESSAGE` hook (and the standalone
   loop, should the hook be unavailable) asks `keyboard::suppress_translation` before `TranslateMessage`, and a
   consumed key down becomes the private `WM_NSH_KEYDOWN` / `WM_NSH_SYSKEYDOWN`, which `TranslateMessage` ignores and

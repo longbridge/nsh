@@ -223,7 +223,7 @@ fn drop_char(surface: &Surface, window: NodeId) {
 
 /// `TranslateMessage` posts to the key's window. Focus can already be
 /// elsewhere by dispatch. A null HWND would search the whole thread.
-fn keyboard_window(surface: &Surface, window: NodeId) -> Option<HWND> {
+pub(crate) fn keyboard_window(surface: &Surface, window: NodeId) -> Option<HWND> {
     let hwnd = if window == ROOT_ID {
         surface.hwnd()
     } else {
