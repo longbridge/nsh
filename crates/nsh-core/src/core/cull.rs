@@ -126,6 +126,16 @@ const RECLAIM_MAX_NODES: usize = 200;
 /// How high a placeholder is until rows rendered beside it give its size.
 const PLACEHOLDER_HEIGHT: f32 = 44.0;
 
+/// How a parent lays out the rows rendered beside its placeholders
+/// ([`Core::size_placeholders`]).
+#[derive(Clone, Copy)]
+enum Rendered {
+    /// In its flow, this wide and high on average.
+    Flow(f32, f32),
+    /// All placed absolutely.
+    Placed,
+}
+
 impl<M: TextEngine> Core<M> {
     /// Invalidates the cached [`Column`] for `parent`, if any.
     #[inline]
@@ -1354,6 +1364,17 @@ impl<M: TextEngine> Core<M> {
     /// average (as lists estimate rows not measured); whether any changed
     /// (then laid out again).
     ///
+    /// A placeholder stands in the flow of its parent for its row. Rows
+    /// placed absolutely (the window a virtualized view renders of a long
+    /// list) leave no flow to estimate them in: their placeholders would
+    /// stack at the top of the parent, far from where their rows go, and
+    /// a viewport scrolled away from there would never ask for them. A
+    /// placeholder whose rendered siblings are all absolutely placed asks
+    /// for its row now instead. A virtualized view hands its `each` only
+    /// the rows near its viewport, so that makes a few rows; an `each` of
+    /// a whole long list placed absolutely makes all its rows at once, as
+    /// without culling.
+    ///
     /// Rows that share the room their placeholders leave them (a row of
     /// views that grow into it) are sized by them in turn: sized 8, the
     /// placeholders leave their rows 7, and sized 7, 8. A placeholder that
@@ -1362,7 +1383,7 @@ impl<M: TextEngine> Core<M> {
     /// layout, and culling, which waits for placeholders to settle
     /// (`Core::commit_round`), would never look.
     pub(super) fn size_placeholders(&mut self) -> bool {
-        let mut sizes: Vec<(Key, Option<(f32, f32)>)> = Vec::new();
+        let mut sizes: Vec<(Key, Option<Rendered>)> = Vec::new();
         let mut changed = false;
         let mut settle_anchor = false;
         let mut i = 0;
@@ -1394,8 +1415,13 @@ impl<M: TextEngine> Core<M> {
                     size
                 }
             };
-            let Some((width, height)) = size else {
-                continue;
+            let (width, height) = match size {
+                Some(Rendered::Flow(width, height)) => (width, height),
+                Some(Rendered::Placed) => {
+                    self.ask_row(key);
+                    continue;
+                }
+                None => continue,
             };
             let style = self.layout.style(layout);
             let settled = |size: taffy::Size<taffy::Dimension>| {
@@ -1434,10 +1460,12 @@ impl<M: TextEngine> Core<M> {
         changed
     }
 
-    /// The average size of the children of `parent` in its flow that are
-    /// not placeholders, when it has any.
-    fn rendered_size(&self, parent: Key) -> Option<(f32, f32)> {
+    /// How `parent` lays out the children rendered in it that are not
+    /// placeholders: the average size of those in its flow, or that all
+    /// of them are placed absolutely; `None` without any.
+    fn rendered_size(&self, parent: Key) -> Option<Rendered> {
         let (mut width, mut height, mut count) = (0.0f32, 0.0f32, 0u32);
+        let mut placed = false;
         for &child in &self.nodes[parent as usize].children {
             let node = &self.nodes[child as usize];
             let Some(layout) = node.layout else { continue };
@@ -1445,8 +1473,11 @@ impl<M: TextEngine> Core<M> {
                 || node.is_layout_root()
                 || node.is_overlay()
                 || self.layout.displays_none(layout)
-                || self.layout.style(layout).position == Position::Absolute
             {
+                continue;
+            }
+            if self.layout.style(layout).position == Position::Absolute {
+                placed = true;
                 continue;
             }
             let size = self.layout.unrounded_layout(layout).size;
@@ -1454,12 +1485,14 @@ impl<M: TextEngine> Core<M> {
             height += size.height;
             count += 1;
         }
-        (count > 0).then(|| {
-            (
+        if count > 0 {
+            Some(Rendered::Flow(
                 (width / count as f32).round(),
                 (height / count as f32).round(),
-            )
-        })
+            ))
+        } else {
+            placed.then_some(Rendered::Placed)
+        }
     }
 }
 
