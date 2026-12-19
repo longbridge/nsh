@@ -1,7 +1,7 @@
 //! A secure text field keeps the characters typed into it from the app's
 //! keymap (nsh#6800): a hosted `NSSecureTextField` with the focus gets a
-//! typed key that a `when: "always"` binding (consuming or passing its key
-//! through) binds, and no binding fires. A key held with Command still
+//! typed key (and Backspace) that a `when: "always"` binding (consuming or
+//! passing its key through) binds, and no binding fires. A key held with Command still
 //! fires its binding there, and the typed key fires again once the focus
 //! leaves the field. Keys go through real AppKit application dispatch and
 //! NSH's installed keyboard monitor.
@@ -25,6 +25,7 @@ use nsh_platform_macos::{
 static CONSUMING: AtomicUsize = AtomicUsize::new(0);
 static PASSING: AtomicUsize = AtomicUsize::new(0);
 static COMMAND: AtomicUsize = AtomicUsize::new(0);
+static BACKSPACE: AtomicUsize = AtomicUsize::new(0);
 
 #[component]
 fn Fixture() -> impl IntoElement {
@@ -57,6 +58,16 @@ fn Fixture() -> impl IntoElement {
         },
         |_| {
             COMMAND.fetch_add(1, Ordering::SeqCst);
+        },
+    );
+    on_key_with(
+        "backspace",
+        KeyOptions {
+            when: When::Always,
+            ..Default::default()
+        },
+        |_| {
+            BACKSPACE.fetch_add(1, Ordering::SeqCst);
         },
     );
     view()
@@ -107,7 +118,7 @@ fn counts() -> (usize, usize, usize) {
 
 #[allow(clippy::field_reassign_with_default)]
 pub(super) fn run() {
-    for counter in [&CONSUMING, &PASSING, &COMMAND] {
+    for counter in [&CONSUMING, &PASSING, &COMMAND, &BACKSPACE] {
         counter.store(0, Ordering::SeqCst);
     }
     let mtm = MainThreadMarker::new().unwrap();
@@ -163,12 +174,14 @@ pub(super) fn run() {
     press(&app, &window, 12, "q", none);
     press(&app, &window, 13, "w", none);
     press(&app, &window, 1, "s", none);
+    press(&app, &window, 51, "\u{7f}", none);
     let typed = field.stringValue().to_string();
+    let backspace = BACKSPACE.load(Ordering::SeqCst);
     let in_field = counts();
     press(&app, &window, 40, "k", NSEventModifierFlags::Command);
     let command = counts().2 - in_field.2;
     println!(
-        "secure field: typed={typed:?} consuming={} passing={} mod+k={command}; expected \"aqws\" 0 0 1",
+        "secure field: typed={typed:?} consuming={} passing={} backspace={backspace} mod+k={command}; expected \"aqw\" 0 0 0 1",
         in_field.0, in_field.1
     );
 
@@ -185,7 +198,8 @@ pub(super) fn run() {
     surface.stop();
     window.close();
 
-    assert_eq!(typed, "aqws", "the secure field gets every typed key");
+    assert_eq!(typed, "aqw", "the secure field gets every typed key");
+    assert_eq!(backspace, 0, "a Backspace binding fired in a secure field");
     assert_eq!(in_field.0, 0, "a consuming binding fired in a secure field");
     assert_eq!(
         in_field.1, 0,

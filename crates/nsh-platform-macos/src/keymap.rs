@@ -98,7 +98,7 @@ pub(crate) fn pressed(surface: &Rc<Surface>, event: &NSEvent) -> bool {
     }
     // A secure field (a password) keeps the characters typed into it:
     // no binding takes them or hears them (nsh#6800).
-    if types_secret(&window, stroke) {
+    if types_secret(&window, event, stroke) {
         return false;
     }
     let repeat = event.isARepeat();
@@ -283,19 +283,22 @@ pub(crate) fn composing(window: &NSWindow) -> bool {
         })
 }
 
-/// Whether a key of `stroke` types a character into a secure text field
-/// that has the keyboard focus in `window` (an `NSSecureTextField`: a
-/// secure input's, or one a native component hosts). Such a key is the
+/// Whether key-down `event` (read as `stroke`) types into a secure text
+/// field that has the keyboard focus in `window` (an `NSSecureTextField`: a
+/// secure input's, or one a native component hosts): a character, or
+/// Backspace or Delete, with no Command or Control held. Such a key is the
 /// field's alone, whatever the bindings ask (`when: "always"`, a binding
 /// passing its key through): a password's characters never reach the app's
-/// keymap, as macOS keeps them from other apps (secure event input). Keys
-/// held with Command or Control, and those that type nothing (Return,
-/// Escape, Tab, arrows, function keys), keep their bindings. A key no US
-/// key matches (`stroke` none) types.
-fn types_secret(window: &NSWindow, stroke: Option<Keystroke>) -> bool {
-    let types = stroke
-        .is_none_or(|k| matches!(k.key, Key::Char(_)) && !k.modifiers.cmd && !k.modifiers.ctrl);
-    types && secure_focus(window)
+/// keymap, as macOS keeps them from other apps (secure event input).
+/// Shortcuts and the keys that type nothing (Return, Escape, Tab, arrows,
+/// function keys) keep their bindings. A key no US key matches (`stroke`
+/// none) types.
+fn types_secret(window: &NSWindow, event: &NSEvent, stroke: Option<Keystroke>) -> bool {
+    let shortcut = event
+        .modifierFlags()
+        .intersects(NSEventModifierFlags::Command | NSEventModifierFlags::Control);
+    let types = stroke.is_none_or(|k| matches!(k.key, Key::Char(_) | Key::Backspace | Key::Delete));
+    !shortcut && types && secure_focus(window)
 }
 
 /// Whether the keyboard focus of `window` is in an `NSSecureTextField`: on
