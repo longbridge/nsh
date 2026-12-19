@@ -46,10 +46,10 @@
 //! and Git dependencies on nsh patched to that checkout. Crates that ask for
 //! crates.io, built by a nightly or a checkout `nsh`, take that `nsh`'s own
 //! commit instead ([`Nsh::for_app`]): the runner runs the bundle this `nsh`
-//! compiles, so it is the runtime of the same commit. A direct Git pin Cargo resolves to a checkout must name
-//! this `nsh`'s own revision (or, when either revision is unknown, its
-//! version): a mismatch stops the command before it writes a workspace,
-//! instead of silently rewriting the app's manifests. A crates.io
+//! compiles, so it is the runtime of the same commit. A direct Git pin Cargo resolves to a checkout builds
+//! as it is, whatever its revision: one other than this `nsh`'s (or, when
+//! either revision is unknown, another version) is a warning that names
+//! both and `nsh update`, never a rewrite of the app's manifests. A crates.io
 //! requirement (an nshm's among them) that the version the workspace takes
 //! nsh at does not satisfy, this `nsh`'s or the checkout's, is rewritten to
 //! it ([`write_retargeted`]): a patch would not replace it, and Cargo would

@@ -826,7 +826,7 @@ fn shown_manifest(app: &App, manifest: &Path) -> String {
 }
 
 /// Points the app's own crates that take nsh's crates from Git at the
-/// revision this `nsh` was built from, which is the only one it builds
+/// revision this `nsh` was built from, the one it was released with
 /// (#6516): a stale `rev` or release tag in their `Cargo.toml` is rewritten
 /// ([`cargo_toml::with_nsh_rev`]), and the revision Cargo locked for a
 /// moving one (`tag = "nightly"`, a branch) is moved with

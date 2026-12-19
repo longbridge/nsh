@@ -1191,11 +1191,13 @@ program that describes them, builds the hosts and runners with them, and does ev
   generates calls their API, and the description and the trace protocol must be the ones it reads), which the app's
   requirements must accept, or by path from the checkout the app's crates depend on (nsh's own examples, as
   `examples/gallery-rs`, through the workspace's path dependencies), which must be of that version, with the app's
-  crates.io dependencies on nsh patched to it. A direct Git dependency Cargo resolves to a checkout uses it, and its
-  locked revision must be this `nsh`’s revision: another revision stops the command, naming both by version and
-  short revision with the `Cargo.toml` change that points the app at this `nsh` (its revision, or its
-  release tag when the revision is unknown), instead of rewriting the app’s manifests. When either revision is unknown, the checkout’s workspace
-  version is compared instead.
+  crates.io dependencies on nsh patched to it. A direct Git dependency Cargo resolves to a checkout uses it, whatever its
+  revision: another revision than this `nsh`’s is a warning, naming both by version and short revision with
+  `nsh update` and the `Cargo.toml` change that point the app at this `nsh` (its revision, or its release tag when the
+  revision is unknown), and the app builds with its pin, as nsh's crates work across nearby versions; a pin that cannot
+  fails in its build or, when this `nsh`’s bundle needs a runtime the pin lacks, when the app starts. The app’s manifests are never rewritten by `nsh run`. When either revision is unknown, the
+  checkout’s workspace version is compared instead. `nsh update` moves the pin to this `nsh`: a `rev` or release `tag`
+  in `Cargo.toml` is rewritten, and a moving one (`tag = "nightly"`) has its `Cargo.lock` commit moved.
   The generated workspaces patch both crates.io and the Git repository to that checkout, so the app and its
   hosts share the same core and native module types. The checkout keeps the spelling the app's crates give it,
   symlinks unresolved: Cargo identifies a path dependency by its path, and builds two copies of nsh's crates for two
