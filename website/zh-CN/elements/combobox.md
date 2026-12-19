@@ -9,7 +9,7 @@ demo: el-combobox
 
 组合框从一组条目中选出值，一个，或者在 `multiple` 时选多个：一篇文章的标签、一个频道的成员、一份文档的语言。它的触发元素是一个输入框：输入会打开列表并筛选它，和 shadcn/ui 的组合框一样。它是 [Select](./select.md) 的同类组件，和它共用同一个列表，并按每种设备的习惯呈现：
 
-- 在桌面平台和桌面浏览器上，是输入框下方的弹出层，和输入框所在的字段一样宽（应用的 `popupStyle` / `popupClass` 设置宽度时用它的），高度随条目增加，最多到字段旁边剩余的空间。
+- 在桌面平台和桌面浏览器上，是输入框下方的弹出层，至少和输入框所在的字段一样宽并按条目内容展开至可用空间上限（应用的 `popupStyle` / `popupClass` 宽度约束会覆盖默认行为），高度随条目增加，最多到字段旁边剩余的空间。
 - 在手机和平板上，是屏幕底部、覆盖在背景层之上的 sheet。
 
 `presentation` 可以在任何设备上指定其中一种，供惯例与设备不同的宿主使用：`"popover"` 在手机和平板上也把列表锚定在触发元素处（例如沿用网页下拉列表习惯的移动网页），`"sheet"` 在桌面平台上也以 sheet 打开。默认的 `"auto"` 就是上面的方式。
@@ -208,7 +208,7 @@ fn tag_picker() -> impl IntoElement {
 | `footer` | `.footer(..)` | `JSX.Element` | 无 | 显示在行下方的内容。 |
 | `renderItem` | `.render_item(..)` | `(item: SelectEntry) => JSX.Element` | 无 | 由应用根据条目本身绘制的条目行，从不收到状态：内容用 `group-focus:`、`group-selected:`、`group-disabled:` 跟随行的状态（`itemClass` 里加 `group`），所以高亮移动或切换选中时不再重新绘制；否则显示条目标题。 |
 | `renderGroup` | `.render_group(..)` | `(group: SelectGroup) => JSX.Element` | 无 | 由应用绘制的分组标题；否则显示其标题。 |
-| `class`、`style` | 样式方法 | `string`、`StyleProp<ViewStyle>` | 无 | 字段：前缀、输入框、按钮和后缀所在的一行；列表和它一样宽。 |
+| `class`、`style` | 样式方法 | `string`、`StyleProp<ViewStyle>` | 无 | 字段：前缀、输入框、按钮和后缀所在的一行；列表至少和它一样宽。 |
 
 <a id="events"></a>
 

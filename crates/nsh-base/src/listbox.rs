@@ -1228,9 +1228,6 @@ pub(crate) fn present(
     popup::dropdown(
         anchor,
         width,
-        // As wide as the trigger (`gpui-component`'s default
-        // `menu_width`); the app's popup style may set another.
-        false,
         parts.cover,
         frame,
         presence,
@@ -1272,6 +1269,18 @@ fn content(lb: Listbox, sheet: bool, parts: Parts, hooks: Hooks) -> Vec<AnyEleme
                 })
         },
     );
+    let terminal = is_terminal();
+    // Bump the cross-fit epoch whenever `items` changes so replacing items
+    // (even with identical keys and count) re-measures the popup width.
+    let fit_epoch = (!sheet && !terminal).then(|| {
+        let epoch = stored(0u64);
+        computed(move || {
+            lb.items.with(|_| {});
+            let next = epoch.get().wrapping_add(1).max(1);
+            epoch.replace(next);
+            next
+        })
+    });
     let rows = {
         let hooks = hooks.clone();
         list(
@@ -1280,6 +1289,7 @@ fn content(lb: Listbox, sheet: bool, parts: Parts, hooks: Hooks) -> Vec<AnyEleme
         )
         .keys(move || lb.shown.with(|s| s.keys.clone()))
         .viewport(ListViewport::Parent)
+        .when_some(fit_epoch, |l, epoch| l.fit_cross(move || epoch.get()))
         .viewability(Viewability {
             item_visible_threshold: Some(IN_VIEW),
             ..Viewability::default()
@@ -1308,11 +1318,12 @@ fn content(lb: Listbox, sheet: bool, parts: Parts, hooks: Hooks) -> Vec<AnyEleme
         })
         .flex_shrink(1.0)
         .min_h(px(0.0))
+        .min_w(px(0.0))
         // An option acts on the first tap while the software keyboard is
         // up (a combobox's own field, or an input outside): it does not
         // only dismiss the keyboard.
         .keyboard_taps(KeyboardTaps::Handled)
-        .when(is_terminal(), |v| v.min_w(move || Length::from(widest())))
+        .when(terminal, |v| v.min_w(move || Length::from(widest())))
         .app_class(parts.list_class)
         .inline_style(parts.list_style)
         .child(rows);

@@ -370,7 +370,14 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         let list = node.list.as_ref().expect("list");
-        if !(relayout || moved || list.dirty || self.commands.iter().any(|c| c.0 == node.id)) {
+        // `items_changed` covers sparse reorders that clear `cross_settled`
+        // without setting `list.dirty` or triggering a layout pass.
+        if !(relayout
+            || moved
+            || list.dirty
+            || list.items_changed
+            || self.commands.iter().any(|c| c.0 == node.id))
+        {
             return;
         }
         let (id, events) = (node.id, node.events);
@@ -954,6 +961,7 @@ impl<M: TextEngine> Core<M> {
             if outer_to.is_some() {
                 self.ask_outer(o.view, outer_to, 0.0);
             }
+            self.settle_list_fit_cross(key, false);
             self.sync_spacer(key, false);
             return;
         }

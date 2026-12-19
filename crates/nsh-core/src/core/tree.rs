@@ -1231,7 +1231,7 @@ impl<M: TextEngine> Core<M> {
             self.sticky_views.retain(|&k| k != key);
             self.sticky_scrollers.retain(|&k| k != key);
         }
-        if let Some((spacer, _)) = node.list.as_ref().and_then(|l| l.spacer) {
+        if let Some((spacer, _, _)) = node.list.as_ref().and_then(|l| l.spacer) {
             self.layout.remove(spacer);
         }
         if node.kind == Kind::Text {

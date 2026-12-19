@@ -803,7 +803,7 @@ impl<M: TextEngine> Core<M> {
                     Some(_) => extra_cross,
                 };
                 self.layout.set_host(cell_layout, list_layout);
-                if resized || self.layout.dirty(cell_layout) {
+                if resized || !self.layout.is_laid_out(cell_layout) {
                     self.layout_root(cell_layout, available(c));
                     self.nodes[cell as usize].relaid = true;
                     // What its row costs sets the list's overscan.

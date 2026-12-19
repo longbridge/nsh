@@ -1391,6 +1391,26 @@ impl<M: TextEngine> Core<M> {
             self.set_list_viewport(key, mode);
             return Ok(());
         }
+        if let Prop::ListFitCross(epoch) = prop {
+            let turn_off = if let Some(list) = self.nodes[key as usize].list.as_mut()
+                && list.fit_cross_epoch != epoch
+            {
+                list.fit_cross_epoch = epoch;
+                list.cross_settled = false;
+                if epoch == 0 {
+                    list.content_cross = 0.0;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if turn_off {
+                self.sync_spacer(key, false);
+            }
+            return Ok(());
+        }
         // How a list in its parent's viewport scrolls is the scroll view's
         // around it.
         if matches!(
@@ -1723,7 +1743,11 @@ impl<M: TextEngine> Core<M> {
                 if let Some(list) = node.list.as_mut()
                     && list.set_content(content)
                 {
+                    let sync = list.parent && list.fit_cross() && list.content_cross > 0.0;
                     self.needs_layout = true;
+                    if sync {
+                        self.sync_spacer(key, false);
+                    }
                 }
             }
             Prop::Viewability(config) => {

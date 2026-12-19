@@ -201,6 +201,10 @@ impl LayoutCache {
     pub(crate) fn is_empty(&self) -> bool {
         !self.laid_out && self.measures.is_empty()
     }
+
+    pub(crate) fn is_laid_out(&self) -> bool {
+        self.laid_out
+    }
 }
 
 #[cfg(test)]
