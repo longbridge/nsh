@@ -28,6 +28,7 @@ import BaseSplitView from "./base-split-view";
 import BaseEditor from "./base-editor";
 import BaseEditorFonts from "./base-editor-fonts";
 import BaseEditorBlocks from "./base-editor-blocks";
+import BaseEditorPaste from "./base-editor-paste";
 import BaseEditorProps from "./base-editor-props";
 import BaseHoverCard from "./base-hover-card";
 import BaseHostAccessibility from "./base-host-accessibility";
@@ -138,6 +139,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-editor": BaseEditor,
   "base-editor-fonts": BaseEditorFonts,
   "base-editor-blocks": BaseEditorBlocks,
+  "base-editor-paste": BaseEditorPaste,
   "base-editor-props": BaseEditorProps,
   "base-hover-card": BaseHoverCard,
   "base-host-accessibility": BaseHostAccessibility,

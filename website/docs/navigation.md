@@ -263,7 +263,7 @@ In Rust, each prop below is a method of `nav_page()` in snake case: `.title(..)`
 | `headerBackTitle` | `string` | | The label of the back button that leads back to this page (iOS; Android's up arrow says it to screen readers). |
 | `animation` | `"default" \| "slide" \| "fade" \| "shared" \| "none"` | `"default"` | How the page enters and leaves. |
 | `statusBar` | `{ foreground?, hidden?, animated? }` | | iOS and Android: the status bar while the page is on top ([Status bar](../modules/nsh-base.md#status-bar)). |
-| `popOnSwipe` | `boolean` | `true` | The interactive back gesture (iOS swipe back, Android predictive back) pops. The back buttons pop either way. |
+| `popOnSwipe` | `boolean` | `true` | The interactive back gesture (iOS swipe back, Android predictive back) pops; the page follows the finger ([Following the back gesture](#following-the-back-gesture)). The back buttons pop either way. |
 | `popOnBack` | `boolean` | `true` | Every way back pops the page: the back buttons, Android's back, the desktops' back keys, the browser's back button and the swipe. |
 | `onBackPress` | `() => void` | | The user pressed back on the page, whether or not `popOnBack` let it pop. |
 | `onDismiss` | `() => void` | | The user popped the page; its route is already removed. |
@@ -709,8 +709,13 @@ A listener made in an effect lasts until the effect runs again or its component 
 
 ### Following the back gesture
 
-On Android 14 and later the back gesture reports its progress while the finger moves (predictive back). A view your
-app moves itself, such as a drawer or a sheet, can follow it: `on_back_progress` in Rust,
+On Android 14 and later the back gesture reports its progress while the finger moves (predictive back). A stack
+follows it by itself: the page on top slides part of the way with the finger, or, with `animation="fade"` or
+`"shared"`, fades with it, and a `"shared"` page's shared elements move back toward the views they came from
+([Shared element transitions](../elements/nav-stack.md#shared-element-transitions)). Letting go finishes the pop from
+where the finger left it; cancelling puts the page back.
+
+A view your app moves itself, such as a drawer or a sheet, can follow it too: `on_back_progress` in Rust,
 `BackHandler.on("progress", listener)` in TSX. Each step has a `phase` (`start`, `move`, `end`, `cancel`), the
 `progress` from 0 to 1, and the `edge` the swipe started at (`left` or `right`). After `end` the press follows and
 your back listeners hear it as above; after `cancel` put the view back. While a progress listener is registered, the

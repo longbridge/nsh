@@ -904,7 +904,12 @@ pub(crate) struct Presence {
     /// component puts it (its trigger, unless what closed it took the
     /// focus elsewhere: [`ElementRef::focus_back`]).
     pub(crate) back: Rc<dyn Fn(ElementRef)>,
+    /// As a popup: the popup was placed (`Overlay::on_position`).
+    pub(crate) position: Option<OnPosition>,
 }
+
+/// What a popup is told when it is placed (`Overlay::on_position`).
+pub(crate) type OnPosition = Rc<dyn Fn(&OverlayPosition)>;
 
 /// Whether a dropdown is a sheet at the bottom of the screen for
 /// `presentation`: by default on every touch screen (phones and tablets
@@ -1108,6 +1113,7 @@ fn presented(
         }
         let room = signal(None::<Size<Points>>);
         let dismiss = presence.dismiss.clone();
+        let placed = presence.position.clone();
         // A terminal draws a popup's line a Cell outside its box on each
         // side (the core places it with that frame): the list there is two
         // Cells narrower than the trigger, so its frame, lines included,
@@ -1158,7 +1164,12 @@ fn presented(
                     .max_w(move || Length::from(room_w()))
                     .max_h(move || Length::from(room_h())),
             )
-            .on_position(move |p: &OverlayPosition| room.set(Some(p.available)))
+            .on_position(move |p: &OverlayPosition| {
+                room.set(Some(p.available));
+                if let Some(placed) = &placed {
+                    placed(p);
+                }
+            })
             .on_press_outside(move |_: &Point<Points>| dismiss(OpenChangeReason::PressOutside))
             .on_cancel(cancel)
             .children(content);

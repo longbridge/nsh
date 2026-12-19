@@ -197,6 +197,7 @@ impl Mounter {
         } else {
             // Drawn when it shows, if ever: no picture waits for it.
             crate::text::drop_raster(view);
+            view.skip_first_draw();
             if view.set_stale(true) {
                 self.stale.borrow_mut().push(view.clone());
             }
@@ -511,7 +512,7 @@ impl Mounter {
                 // here eagerly allocates AppKit's ~448-byte `_NSViewLayoutAux`
                 // on every leaf `View` and `Text` even though leaves live only
                 // as `CALayer` sublayers and never enter an `NSView` tree.
-                crate::access::created(&view);
+                crate::access::created();
                 match kind {
                     ViewKind::Input => crate::text_input::create(surface, &view),
                     ViewKind::Canvas => crate::canvas::create(&view),
@@ -993,6 +994,11 @@ impl Mounter {
                 Some(view) if id != ROOT_ID => crate::input::focus_control(surface, view),
                 _ => {}
             },
+            Command::FocusInPlace => match view {
+                Some(view) if view.kind() == ViewKind::Input => crate::text_input::focus(view),
+                Some(view) if id != ROOT_ID => crate::input::focus_control_in_place(surface, view),
+                _ => {}
+            },
             // A view that is not an input lets go of its own focus only: an
             // input editing elsewhere (a dialog's field that just took the
             // focus) keeps it. The root (`dismiss_keyboard`) ends any
@@ -1188,7 +1194,7 @@ fn release_later(surface: &Rc<Surface>, released: &Rc<RefCell<Vec<NshView>>>) {
         return;
     }
     let released = released.clone();
-    let after = objc2_quartz_core::CACurrentMediaTime();
+    let after = surface.now();
     surface.add_frame_callback(move |_, now| {
         // Not in the frame that applied the batch.
         if now <= after {

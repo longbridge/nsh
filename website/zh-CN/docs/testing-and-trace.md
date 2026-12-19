@@ -173,7 +173,7 @@ describe("the cart", () => {
 | `reducedMotion` | `false` | 用户要求减少动态效果（`reduceMotion()`）。 |
 | `fontScale` | `1` | 用户的文字大小相对默认值的比例（`fontScale()`）。使用 `--target` 时，测试没有给出就固定为 1，系统的文字大小设置（例如 Windows 的“文本大小”）不会改变测试的排版和截图。 |
 | `uiScale` | `1` | 宿主应用的[界面缩放](./device-and-environment.md#界面缩放)（0.5 到 3）：应用按这个倍数放大绘制，并在相应缩小的窗口中布局；无界面运行和使用 `--target` 时都一样。 |
-| `platform` | `"ios"` | headless 时应用运行所在的平台：`"ios"`、`"android"`，或桌面平台 `"macos"`、`"windows"`、`"linux"`，以及桌面形态的 `"web"`（`platform.os`、`ios={{…}}` / `android={{…}}` / `desktop={{…}}` 属性、键盘快捷键；桌面平台和 web 上页面的 `header` 放在页面顶部、与窗口同宽，iOS 和 Android 上导航头是系统的，左侧项在开头、右侧项在末尾、标题视图在两者之间）。使用 `--target` 时，应用以目标平台运行：桌面平台的 `platform` 可用于任何桌面目标和 web，且总以桌面形态运行（在浏览器中无论宽度都是桌面形态，`platform.os` 仍是 `"web"`），`"ios"` 和 `"android"` 只用于各自的目标。 |
+| `platform` | `"ios"` | headless 时应用运行所在的平台：`"ios"`、`"android"`，或桌面平台 `"macos"`、`"windows"`、`"linux"`，以及桌面形态的 `"web"`（`platform.os`、`ios={{…}}` / `android={{…}}` / `desktop={{…}}` 属性、键盘快捷键；桌面平台和 web 上页面的 `header` 放在页面顶部、与窗口同宽，iOS 和 Android 上导航头是系统的，左侧项在开头、右侧项在末尾、标题视图在两者之间，没有标题视图时是页面的 `title` 文字，在 iOS 上是标题（header））。使用 `--target` 时，应用以目标平台运行：桌面平台的 `platform` 可用于任何桌面目标和 web，且总以桌面形态运行（在浏览器中无论宽度都是桌面形态，`platform.os` 仍是 `"web"`），`"ios"` 和 `"android"` 只用于各自的目标。 |
 | `clock` | 系统时钟 | 手动时钟，它的时间只随测试推进：`{}`，或者用 `{ time }` 从某个 `Date`（或自 Unix 纪元起的毫秒数）开始。见[控制时间](#控制时间)。 |
 | `host` | 无 | 由测试扮演的宿主应用：`{ params, handlers }`。见[扮演宿主应用](#扮演宿主应用)。 |
 | `modules` | 无 | 按模块标识替换应用导入的原生模块的导出：见[替换原生模块](#替换原生模块)。仅限 headless 运行。 |
@@ -359,8 +359,8 @@ fn autosaves() {
 | `await app.clock.runFor(ms)` | 把时钟推进 `ms` 毫秒，每次一个显示帧：定时器、`requestAnimationFrame`、原生动画和延迟的响应在到期时按顺序执行，各自在自己的时刻；推进途中发出的请求，会等路由函数给出响应，响应在请求发出的时刻执行；应用空闲后 resolve。 |
 | `await app.clock.fastForward(ms)` | 一次把时钟推进 `ms` 毫秒，就像设备从睡眠中醒来：期间到期的定时器各执行一次。 |
 | `app.clock.setSystemTime(time)` | 把墙上时间（`Date.now()`、`new Date()`）设为某个 `Date` 或毫秒数，不触发任何定时器。 |
-| `app.clock.pause()` | 从此只有 `runFor`、`fastForward` 和手势（按其本身耗费的时间：长按的按住时长、拖动的各帧）推进时钟。其他步骤只执行当前时刻已到期的内容，时钟保持不动：应用请求的帧要等到下一次推进，原生动画停在当前值。`wait`、`waitFor` 和 `waitUntil` 只按真实时间等待，超时即 reject。无头运行可用，`--target windows` 也可用：Windows 上平台的动画按被暂停的时钟计时，所以 `runFor` 之后截图得到的就是那一刻的画面。其他真实平台会以 `ERR_NSH_TEST_UNSUPPORTED` 拒绝。 |
-| `app.clock.resume()` | 恢复 `pause()` 之前的行为：应用在动画时，步骤和等待会再次推进时钟。被平台按时钟暂停的动画（Windows）从停下的地方继续。 |
+| `app.clock.pause()` | 从此只有 `runFor`、`fastForward` 和手势（按其本身耗费的时间：长按的按住时长、拖动的各帧）推进时钟。其他步骤只执行当前时刻已到期的内容，时钟保持不动：应用请求的帧要等到下一次推进，原生动画停在当前值。`wait`、`waitFor` 和 `waitUntil` 只按真实时间等待，超时即 reject。无头运行可用，`--target windows`、`--target linux` 和 `--target macos` 也可用：Windows、Linux 和 macOS 上平台的动画按被暂停的时钟计时，所以 `runFor` 之后截图得到的就是那一刻的画面（Linux 和 macOS 上图片的淡入和动图仍按真实时间进行）。其他真实平台会以 `ERR_NSH_TEST_UNSUPPORTED` 拒绝。 |
+| `app.clock.resume()` | 恢复 `pause()` 之前的行为：应用在动画时，步骤和等待会再次推进时钟。被平台按时钟暂停的动画（Windows、Linux、macOS）从停下的地方继续。 |
 
 测试打开的应用运行在手动时钟上时，测试里的 `performance.now()` 读取的是和应用相同的时钟（有多个这样的应用时，取最新打开的那个）：
 即应用启动后时钟推进的毫秒数，不取整，与应用自己的 `performance.now()` 相同，就像 `tokio::time::Instant::now()` 读取暂停后的运行时时间一样。
@@ -439,6 +439,7 @@ fn autosaves() {
 | `app.layoutTree()` | 以树的形式返回屏幕上的所有视图，用于 UI lint 等布局检查：每个节点含 `type`（`view`、`text`、`image`、`scroll`、`input` 等）、`testID`（没有时省略）、`frame`（根视图坐标下的 `x`、`y`、`width`、`height`）、`hidden`（自身或祖先设了 `visibility: hidden`）、`clipped`（被设了 `overflow: hidden` 的祖先或滚动视图裁掉了一部分）和 `children`。不含样式，样式用 `app.viewStyle` 和 `app.spanStyle` 读取。无界面测试和各个 `--target` 均支持，并计入原生滚动偏移。 |
 | `app.nativeProps(selector)` | 返回匹配视图承载的已注册原生组件（`native()`、`nativeComponent`）：`name` 和应用最后设置的 `props`（JSON）。没有匹配时返回 `null`；视图不承载原生组件或选择器匹配不唯一时报错。仅无界面运行支持。 |
 | `await app.nativeEvent(selector, name, data?)` | 让匹配的原生组件像它的平台视图一样发出事件 `name`，携带 `data`（任意 JSON 值）：应用的 `onNativeEvent` 或组件的 `on<Name>` 处理函数会收到。应用安静后 resolve。组件没有声明的事件名找不到处理函数，会被忽略，与真实平台一致（拼错的事件名不会让该步骤失败）。没有匹配的视图、选择器匹配不唯一、视图不承载原生组件，或没有任何监听接收它的事件（没有 `onNativeEvent`；声明了 `events` 的 `nativeComponent` 有监听）时报错。仅无界面运行支持。 |
+| `app.nativeCommands(selector)` | 返回匹配的原生组件自挂载以来收到的命令（`ref.command`），按顺序排列：每条命令含 `name` 和 `args`（任意 JSON 值）。读取不会清除记录，视图移除时记录一并丢弃。没有匹配时返回 `null`，一条都没收到时返回 `[]`；视图不承载原生组件或选择器匹配不唯一时报错。仅无界面运行支持，加 `--target` 时报 `ERR_NSH_TEST_UNSUPPORTED`。 |
 | `app.accessibility(selector?)` | 返回无障碍树：屏幕上带 `role` 或 `accessibilityLabel` 的视图，每个节点含 `role`、`label`、`name`（`role:<role>[<name>]` 匹配的无障碍名称：有 `accessibilityLabel` 时取它，否则把视图内的文字拼起来；根节点为空字符串）、`disabled`、`selected`、`checked`（`"true"`、`"false"` 或 `"mixed"`）、`expanded`、`pressed`（切换按钮的切换状态：`"true"`、`"false"` 或 `"mixed"`；未设置 `accessibilityState.pressed` 时省略）、`current`（ARIA 标记，如 `"page"` 或 `"true"`，未设置时省略）、`busy`（`accessibilityState.busy`）、`value`（`accessibilityValue.text`；未设置时省略）、`level`、`description` 和 `children`。传 selector 时从匹配视图开始（屏幕上没有匹配时返回 `null`）；不传时从没有 role 的根节点开始。 |
 | `app.storage()` | 应用存储当前保存的内容。 |
 | `await app.back()` | 像用户那样返回（导航栏的返回按钮、下滑关闭弹出页；弹出页里推入了页面时按它标题栏的返回按钮）：最新的模态窗口里（没有模态窗口时就在整个屏幕上）最内层、布局尺寸不为零（不在尺寸为零的标签页里）的导航栈弹出栈顶页面（`onDismiss`），栈顶页面设置了 `preventBack` 时改为询问它（`onBackRequest`）；没有可返回的栈时，最新的模态窗口请求关闭（`onRequestClose`）。没有可返回的内容时 reject。 |
@@ -527,6 +528,8 @@ expect(app.nativeProps("id:wifi")).toEqual({
 ```
 
 组件在无界面运行中没有 role 和 label，请用 `id:` 选择。使用 `--target` 时由平台运行真实组件，`app.press` 可以操作它。
+
+它收到的命令同样会被保留，这些命令原本只有宿主应用能看到：按下调用 `ref.command("pulse")` 的视图后，`expect(app.nativeCommands("id:wifi")).toEqual([{ name: "pulse", args: null }]);` 能读到它。
 
 `app.spanStyle("id:guide")` 读取嵌套的 `<Text testID="guide">`；`text:word` 读取匹配文字的第一个字符。
 用 `id:note >> text:word` 限定范围，用 `>> nth=0` 选择重复匹配中的一个。
@@ -624,7 +627,7 @@ test("calls reach the page's host", async () => {
 - 选择器、等待和查询看到的应用模型与 headless 相同，由 host 绘制的内容建立，所以找到的是同样的视图；
 - 对话框是平台自己的：`app.dialogs()` 读取它们，回答对话框（`onDialog`，或测试没有回答时按它的取消按钮）会按下对应的按钮；
 - `Picker.pickImages` 和 `Picker.pickFiles` 交给测试自己的选取器，不会弹出系统选取框：`app.onPick` 回答选取（没有 handler 时取消），`app.picks()` 按顺序记录，与无界面运行一致；
-- `app.screenshot(path)` 截取应用显示的窗口（测试指定的窗口，否则最前面的那个），`app.window(id).screenshot(path)` 截取应用的其他窗口。两者都会像普通步骤一样，先等应用静止、没有会自行结束的原生动画在运行（最多 2 秒），所以画面出现时开始的过渡会以结束状态被截下。
+- `app.screenshot(path)` 截取应用显示的窗口（测试指定的窗口，否则最前面的那个），`app.window(id).screenshot(path)` 截取应用的其他窗口。两者都会像普通步骤一样，先等应用静止、没有会自行结束的原生动画在运行（最多 2 秒），所以画面出现时开始的过渡会以结束状态被截下。在 macOS 上，两者随后还会等窗口里显示的图片（看不见的图片视图和画布除外）读取、解码、绘制并淡入完成，最多 5 秒：超时照常截图，并在日志里列出缺了哪些图片；加载失败的图片按应用当时的样子截下。
 
 ```sh
 nsh test --target macos                       # 在 macOS 窗口里运行应用的测试
@@ -642,7 +645,7 @@ nsh test --target macos --headless            # 屏幕上什么都不显示：�
 窗口按视口大小打开（除非 `open` 指定，否则为 390 × 844），并且不会超出屏幕（在 macOS 上，`setViewport` 改变大小后窗口也不会超出屏幕；比屏幕还大时，左上角留在屏幕内）；在 iOS 和 Android 上，应用以设备的尺寸占满屏幕。在 macOS、Windows、GPUI 和 Linux 上，应用在后台运行：窗口照常显示，键盘留在你正在输入的应用里，步骤的点击、按键和快捷键直接发给这些窗口（`--foreground` 让它们成为当前活跃的应用）。应用以目标平台运行（`platform.os`）。
 手动 `clock` 和 headless 时一样：`app.clock.runFor`、
 `fastForward` 和 `setSystemTime` 立即推进应用的时间（计时器、每隔一帧的 `requestAnimationFrame`、`Date`），`app.wait(ms)`、`waitFor` 和 `waitUntil` 也会推进它；
-平台每显示一帧，时钟前进一帧（1/60 秒），所以应用在动画时时间照常流逝。平台自身的动画、路由的 `delay` 及其 `parts` 的延迟按真实时间进行。`app.clock.pause()` 在 Windows 上可用：平台的动画按被暂停的时钟计时，停在原地直到 `runFor` 推进它，`resume()` 之后从停下的地方继续；其他真实平台以 `ERR_NSH_TEST_UNSUPPORTED` 拒绝。应用的请求和 headless
+平台每显示一帧，时钟前进一帧（1/60 秒），所以应用在动画时时间照常流逝。平台自身的动画、路由的 `delay` 及其 `parts` 的延迟按真实时间进行。`app.clock.pause()` 在 Windows、Linux 和 macOS 上可用：平台的动画按被暂停的时钟计时，停在原地直到 `runFor` 推进它，`resume()` 之后从停下的地方继续；其他真实平台以 `ERR_NSH_TEST_UNSUPPORTED` 拒绝。应用的请求和 headless
 时一样交给测试：由 `network` 路由应答，没有路由匹配的请求会失败，`"live"` 则放行到 host 的真实网络；`app.requests()` 列出全部请求。
 使用 `"live"` 时，socket 和 WebSocket 在 host 的网络上连接，否则和 headless 时一样被拒绝。
 `storage` 在应用启动时就已写入应用存储，`app.storage()` 从应用中读取。`open` 给出的 `locale`、`localeSettings` 列出的语言与地区设置、`reducedMotion` 和 `safeArea`（包括取默认值时），`fontScale`（没有给出时为 1）以及 `uiScale` 不随平台上报的值变化，给出的 `colorScheme` 会切换系统外观（`"light"` 也一样），没有给出的则沿用平台自己的；

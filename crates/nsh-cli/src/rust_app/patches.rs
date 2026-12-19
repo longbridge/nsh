@@ -4,9 +4,75 @@
 
 use std::path::Path;
 
-/// The table being read: its source and, for `[patch.<source>.<name>]`,
-/// the crate and its keys so far.
-type Table = Option<(String, Option<(String, Vec<String>)>)>;
+/// An entry accumulated inside a `[patch.<source>]` table.
+enum Entry {
+    /// A complete value (`crate = { ... }`).
+    Value(String),
+    /// Dotted-key fields accumulated for one crate (`crate.path = "..."`).
+    Dotted(Vec<String>),
+}
+
+/// The table being read: `[patch.<source>]` or `[patch.<source>.<name>]`.
+enum Table {
+    /// `[patch.<source>]`, preserving entry order until the table ends.
+    Source {
+        source: String,
+        entries: Vec<(String, Entry)>,
+    },
+    /// `[patch.<source>.<name>]`, collecting its fields until the table ends.
+    Sub {
+        source: String,
+        name: String,
+        keys: Vec<String>,
+    },
+}
+
+impl Table {
+    fn push(&mut self, keys: Vec<String>, value: String) {
+        match self {
+            Self::Source { entries, .. } => {
+                let mut iter = keys.into_iter();
+                let Some(name) = iter.next() else {
+                    return;
+                };
+                let rest: Vec<String> = iter.collect();
+                if rest.is_empty() {
+                    if !entries.iter().any(|(n, _)| n == &name) {
+                        entries.push((name, Entry::Value(value)));
+                    }
+                } else {
+                    let field = format!("{} = {value}", format_keys(&rest));
+                    match entries.iter_mut().find(|(n, _)| n == &name) {
+                        Some((_, Entry::Dotted(fields))) => fields.push(field),
+                        Some((_, Entry::Value(_))) => {}
+                        None => entries.push((name, Entry::Dotted(vec![field]))),
+                    }
+                }
+            }
+            Self::Sub { keys: fields, .. } => {
+                fields.push(format!("{} = {value}", format_keys(&keys)));
+            }
+        }
+    }
+
+    fn flush(self, patches: &mut Patches, dir: &Path) {
+        match self {
+            Self::Source { source, entries } => {
+                for (name, entry) in entries {
+                    let value = match entry {
+                        Entry::Value(v) => v,
+                        Entry::Dotted(fields) => format!("{{ {} }}", fields.join(", ")),
+                    };
+                    patches.add(&source, &name, absolute_paths(&value, dir));
+                }
+            }
+            Self::Sub { source, name, keys } => {
+                let value = format!("{{ {} }}", keys.join(", "));
+                patches.add(&source, &name, absolute_paths(&value, dir));
+            }
+        }
+    }
+}
 
 /// The `[patch.<source>]` tables of a manifest, in order: each source
 /// (`crates-io` or a registry or Git URL, unquoted) with its entries, a
@@ -49,29 +115,24 @@ impl Patches {
     }
 
     /// The `[patch.*]` tables of the manifest `text` in `dir`, relative
-    /// `path`s made absolute. Both forms are read: entries of
-    /// `[patch.<source>]` and `[patch.<source>.<name>]` tables.
+    /// `path`s made absolute. Reads `[patch.<source>]` inline tables and
+    /// dotted-key entries as well as `[patch.<source>.<name>]` subtables.
     pub(super) fn of_manifest(text: &str, dir: &Path) -> Self {
         let mut patches = Self::default();
-        // The table being read: its source and, for `[patch.<s>.<name>]`,
-        // the crate and its keys so far.
-        let mut table: Table = None;
-        let mut pending: Option<(String, String)> = None;
-        let flush = |patches: &mut Self, table: &mut Table| {
-            if let Some((source, Some((name, keys)))) = table.take() {
-                let value = format!("{{ {} }}", keys.join(", "));
-                patches.add(&source, &name, absolute_paths(&value, dir));
-            }
-        };
+        let mut table: Option<Table> = None;
+        let mut pending: Option<(Vec<String>, String)> = None;
         for line in text.lines() {
             let t = line.trim();
             if let Some((_, value)) = &mut pending {
-                value.push(' ');
-                value.push_str(strip_comment(t));
+                let part = strip_comment(t);
+                if !part.is_empty() {
+                    value.push(' ');
+                    value.push_str(part);
+                }
                 if balanced(value) {
-                    let (name, value) = pending.take().unwrap();
-                    if let Some((source, None)) = &table {
-                        patches.add(source, &name, absolute_paths(&value, dir));
+                    let (keys, value) = pending.take().unwrap();
+                    if let Some(current) = &mut table {
+                        current.push(keys, value);
                     }
                 }
                 continue;
@@ -80,45 +141,54 @@ impl Patches {
                 continue;
             }
             if t.starts_with('[') {
-                flush(&mut patches, &mut table);
-                table = t
+                if let Some(prev) = table.take() {
+                    prev.flush(&mut patches, dir);
+                }
+                table = strip_comment(t)
                     .strip_prefix('[')
-                    .and_then(|h| h.split('#').next())
                     .and_then(|h| h.trim_end().strip_suffix(']'))
                     .filter(|h| !h.starts_with('['))
-                    .and_then(|h| h.trim().strip_prefix("patch."))
-                    .and_then(|rest| {
-                        let (source, rest) = first_key(rest)?;
-                        match rest.strip_prefix('.') {
-                            None if rest.is_empty() => Some((source, None)),
-                            Some(name) => {
-                                let (name, rest) = first_key(name)?;
-                                rest.is_empty()
-                                    .then_some((source, Some((name, Vec::new()))))
-                            }
-                            None => None,
+                    .and_then(|h| parse_keys(h.trim()))
+                    .and_then(|keys| {
+                        let mut iter = keys.into_iter();
+                        if iter.next().as_deref() != Some("patch") {
+                            return None;
+                        }
+                        let source = iter.next()?;
+                        match (iter.next(), iter.next()) {
+                            (None, None) => Some(Table::Source {
+                                source,
+                                entries: Vec::new(),
+                            }),
+                            (Some(name), None) => Some(Table::Sub {
+                                source,
+                                name,
+                                keys: Vec::new(),
+                            }),
+                            _ => None,
                         }
                     });
                 continue;
             }
-            let Some((source, sub)) = &mut table else {
+            let Some(current) = &mut table else {
                 continue;
             };
-            let Some((key, value)) = t.split_once('=') else {
+            let Some((key, value)) = split_assignment(t) else {
                 continue;
             };
-            let key = unquote(key.trim());
+            let Some(keys) = parse_keys(key.trim()) else {
+                continue;
+            };
             let value = strip_comment(value.trim()).to_owned();
-            match sub {
-                Some((_, keys)) => keys.push(format!("{} = {value}", table_key(&key))),
-                None if balanced(&value) => {
-                    let source = source.clone();
-                    patches.add(&source, &key, absolute_paths(&value, dir));
-                }
-                None => pending = Some((key, value)),
+            if balanced(&value) {
+                current.push(keys, value);
+            } else {
+                pending = Some((keys, value));
             }
         }
-        flush(&mut patches, &mut table);
+        if let Some(prev) = table.take() {
+            prev.flush(&mut patches, dir);
+        }
         patches
     }
 
@@ -145,6 +215,43 @@ fn table_key(key: &str) -> String {
     }
 }
 
+/// Formats a sequence of key segments as a TOML bare, quoted, or dotted key.
+fn format_keys(keys: &[String]) -> String {
+    keys.iter()
+        .map(|k| table_key(k))
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// Splits `line` on the first `=` outside quotes.
+fn split_assignment(line: &str) -> Option<(&str, &str)> {
+    let mut quote = None;
+    for (i, c) in line.char_indices() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '=') => return Some((&line[..i], &line[i + 1..])),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Splits a TOML bare, quoted, or dotted key into its unquoted segments.
+fn parse_keys(mut s: &str) -> Option<Vec<String>> {
+    let mut keys = Vec::new();
+    loop {
+        let (key, rest) = first_key(s)?;
+        keys.push(key);
+        let rest = rest.trim_start();
+        if rest.is_empty() {
+            return Some(keys);
+        }
+        s = rest.strip_prefix('.')?;
+    }
+}
+
 /// The first key of a dotted TOML key, unquoted, and the rest.
 fn first_key(s: &str) -> Option<(String, &str)> {
     let s = s.trim_start();
@@ -153,11 +260,8 @@ fn first_key(s: &str) -> Option<(String, &str)> {
         return Some((s[1..end].to_owned(), s[end + 1..].trim_start()));
     }
     let end = s.find('.').unwrap_or(s.len());
-    Some((s[..end].trim().to_owned(), &s[end..]))
-}
-
-fn unquote(s: &str) -> String {
-    first_key(s).map_or_else(|| s.to_owned(), |(k, _)| k)
+    let key = s[..end].trim();
+    (!key.is_empty()).then(|| (key.to_owned(), &s[end..]))
 }
 
 /// Whether `value` closes every `{` and `[` it opens, quotes aside.
@@ -299,6 +403,178 @@ opt-level = 1
         assert_eq!(
             Patches::of_manifest("[package]\nname = \"x\"\npath = \"y\"\n", Path::new("/")),
             Patches::default()
+        );
+    }
+
+    #[test]
+    fn dotted_keys_rewrite_paths_and_merge_fields() {
+        let text = r#"
+[patch.crates-io]
+wgpu-hal.path = "../vendor/wgpu-hal" # local fork
+abs-dep . path = '/abs/dep'
+foo.git = "https://example.com/foo.git"
+bar.git = "https://example.com/bar.git"
+foo.branch = "fix"
+bar.rev = "deadbeef"
+nested.a.b = "v"
+arr.git = "https://example.com/arr.git"
+arr.features = [
+  "x",
+]
+"#;
+        let p = Patches::of_manifest(text, Path::new("/app"));
+        let entries: Vec<_> = p.entries().collect();
+        assert_eq!(
+            entries,
+            vec![
+                (
+                    "crates-io",
+                    "wgpu-hal",
+                    r#"{ path = "/app/../vendor/wgpu-hal" }"#,
+                ),
+                ("crates-io", "abs-dep", r#"{ path = "/abs/dep" }"#),
+                (
+                    "crates-io",
+                    "foo",
+                    r#"{ git = "https://example.com/foo.git", branch = "fix" }"#,
+                ),
+                (
+                    "crates-io",
+                    "bar",
+                    r#"{ git = "https://example.com/bar.git", rev = "deadbeef" }"#,
+                ),
+                ("crates-io", "nested", r#"{ a.b = "v" }"#),
+                (
+                    "crates-io",
+                    "arr",
+                    r#"{ git = "https://example.com/arr.git", features = [ "x", ] }"#,
+                ),
+            ]
+        );
+        let toml = p.to_toml();
+        assert!(toml.contains("wgpu-hal = { path = \"/app/../vendor/wgpu-hal\" }\n"));
+        assert!(
+            toml.contains("foo = { git = \"https://example.com/foo.git\", branch = \"fix\" }\n")
+        );
+    }
+
+    #[test]
+    fn quoted_dotted_keys() {
+        let text = r#"
+[patch.crates-io]
+"foo.bar".path = "../vendor/foo-bar"
+'baz.qux'.git = "https://example.com/baz.git"
+'baz.qux'.rev = "1234"
+quoted-field."path" = "vendor/qf"
+
+[patch."https://github.com/o/r"]
+"dep.x".path = "vendor/depx"
+"#;
+        let p = Patches::of_manifest(text, Path::new("/app"));
+        let entries: Vec<_> = p.entries().collect();
+        assert_eq!(
+            entries,
+            vec![
+                (
+                    "crates-io",
+                    "foo.bar",
+                    r#"{ path = "/app/../vendor/foo-bar" }"#,
+                ),
+                (
+                    "crates-io",
+                    "baz.qux",
+                    r#"{ git = "https://example.com/baz.git", rev = "1234" }"#,
+                ),
+                (
+                    "crates-io",
+                    "quoted-field",
+                    r#"{ path = "/app/vendor/qf" }"#,
+                ),
+                (
+                    "https://github.com/o/r",
+                    "dep.x",
+                    r#"{ path = "/app/vendor/depx" }"#,
+                ),
+            ]
+        );
+        let toml = p.to_toml();
+        assert!(toml.contains("\"foo.bar\" = { path = \"/app/../vendor/foo-bar\" }\n"));
+        assert!(
+            toml.contains(
+                "\"baz.qux\" = { git = \"https://example.com/baz.git\", rev = \"1234\" }\n"
+            )
+        );
+    }
+
+    #[test]
+    fn dotted_keys_precedence_and_cross_manifest_dedup() {
+        // Within one manifest, the first patch wins across inline/dotted/subtable forms.
+        let m1 = r#"
+[patch.crates-io.d]
+path = "../d1"
+
+[patch.crates-io]
+a = { path = "../a1" }
+a.branch = "ignored"
+b.path = "../b1"
+b = { path = "../b2" }
+c.path = "../c1"
+d.path = "../d2"
+foo.git = "https://example.com/foo.git"
+foo.branch = "m1"
+baz = { path = "../m1-baz" }
+
+[patch.crates-io.c]
+path = "../c2"
+"#;
+        let m2 = r#"
+[patch.crates-io]
+foo.path = "../m2-foo"
+b = { path = "../m2-b" }
+baz.git = "https://example.com/baz.git"
+baz.branch = "m2"
+only2.path = "vendor/only2"
+"#;
+        let p1 = Patches::of_manifest(m1, Path::new("/m1"));
+        let p2 = Patches::of_manifest(m2, Path::new("/m2"));
+
+        let mut merged = Patches::default();
+        for (source, name, value) in p1.entries() {
+            assert_eq!(merged.add(source, name, value.to_owned()), None);
+        }
+        let mut ignored = Vec::new();
+        for (source, name, value) in p2.entries() {
+            if let Some(kept) = merged.add(source, name, value.to_owned()) {
+                ignored.push((name.to_owned(), kept.to_owned()));
+            }
+        }
+        assert_eq!(
+            ignored,
+            vec![
+                (
+                    "foo".to_owned(),
+                    r#"{ git = "https://example.com/foo.git", branch = "m1" }"#.to_owned(),
+                ),
+                ("b".to_owned(), r#"{ path = "/m1/../b1" }"#.to_owned()),
+                ("baz".to_owned(), r#"{ path = "/m1/../m1-baz" }"#.to_owned()),
+            ]
+        );
+        let entries: Vec<_> = merged.entries().collect();
+        assert_eq!(
+            entries,
+            vec![
+                ("crates-io", "d", r#"{ path = "/m1/../d1" }"#),
+                ("crates-io", "a", r#"{ path = "/m1/../a1" }"#),
+                ("crates-io", "b", r#"{ path = "/m1/../b1" }"#),
+                ("crates-io", "c", r#"{ path = "/m1/../c1" }"#),
+                (
+                    "crates-io",
+                    "foo",
+                    r#"{ git = "https://example.com/foo.git", branch = "m1" }"#,
+                ),
+                ("crates-io", "baz", r#"{ path = "/m1/../m1-baz" }"#),
+                ("crates-io", "only2", r#"{ path = "/m2/vendor/only2" }"#),
+            ]
         );
     }
 }

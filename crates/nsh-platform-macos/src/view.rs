@@ -1081,9 +1081,9 @@ define_class!(
                 if !self.is_window_root() {
                     surface.event(view.id(), nsh_core::EventKind::Focus, nsh_core::EventPayload::None);
                     // A stop the keyboard or the app focuses scrolls into
-                    // view, as a field does; one a click focuses is
-                    // where the pointer is already, and stays.
-                    if !pressing(self.mtm()) {
+                    // view, as a field does; one a click or the pointer
+                    // focuses is where the pointer is already, and stays.
+                    if !pressing(self.mtm()) && !crate::input::focusing_in_place() {
                         crate::scroll::reveal(&surface, &view);
                     }
                 }
@@ -1588,6 +1588,24 @@ define_class!(
                     // SAFETY: NSView's own geometry for an unattached view.
                     unsafe { msg_send![super(self), accessibilityFrame] }
                 })
+            })
+        }
+
+        // NSView's own answer goes through `hitTest:`, where the root takes
+        // its whole content, and leaves (#2066) are in no view hierarchy:
+        // go down the children clients read instead.
+        #[unsafe(method_id(accessibilityHitTest:))]
+        fn accessibility_hit_test(&self, point: NSPoint) -> Option<Retained<AnyObject>> {
+            crate::access::on_main(|| {
+                let child = self.accessibilityChildren().and_then(|children| {
+                    crate::access::drawn_at(&NshView(self.retain()), &children, point)
+                });
+                match child {
+                    // SAFETY: an accessibility child implements NSAccessibility.
+                    Some(child) => unsafe { msg_send![&*child, accessibilityHitTest: point] },
+                    // SAFETY: NSView's own hit test, which ends at an ancestor.
+                    None => unsafe { msg_send![super(self), accessibilityHitTest: point] },
+                }
             })
         }
 
@@ -3710,6 +3728,21 @@ impl NshView {
                 .map(|(l, _)| l.clone());
         }
         self.ns().layer()
+    }
+
+    /// Its content layer, made but never drawn, does not draw in the next
+    /// commit: it is out of sight, and draws when it shows
+    /// ([`crate::mount::Mounter::revisit`]).
+    pub(crate) fn skip_first_draw(&self) {
+        if let Some((layer, _)) = self.ivars().content.borrow().as_deref()
+            && layer.needsDisplay()
+            // SAFETY: only whether it has contents is read.
+            && unsafe { layer.contents() }.is_none()
+        {
+            // Setting `contents` takes back `setNeedsDisplay`.
+            // SAFETY: no contents is a valid `contents`.
+            unsafe { layer.setContents(None) };
+        }
     }
 
     /// Its content layer, made (empty, at its size) if it has none: what

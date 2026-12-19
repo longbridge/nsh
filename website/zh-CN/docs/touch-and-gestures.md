@@ -238,7 +238,7 @@ view().flex_1().child(map()).child(
 )
 ```
 
-`"none"` 与 CSS 的 `pointer-events` 一样会继承：其中设置了 `"auto"` 的视图会重新接收触摸。`"box-none"` 和 `"box-only"` 只作用于设置它们的视图。Tailwind 类 `pointer-events-none` 和 `pointer-events-auto` 分别设置 `"none"` 和 `"auto"`；作为样式键，`pointerEvents` 也能用在状态样式（`activeStyle` 等）和变体中。
+`"none"` 与 CSS 的 `pointer-events` 一样会继承：其中设置了 `"auto"` 的视图会重新接收触摸。`"box-none"` 和 `"box-only"` 只作用于设置它们的视图。Tailwind 类 `pointer-events-none`、`pointer-events-auto` 和 `pointer-events-box-none` 分别设置 `"none"`、`"auto"` 和 `"box-none"`；作为样式键，`pointerEvents` 也能用在状态样式（`activeStyle` 等）和变体中。
 
 ## 原生手势：拖动、捏合与旋转
 

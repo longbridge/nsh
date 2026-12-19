@@ -62,6 +62,16 @@ pub(crate) fn covered(surface: &Surface) -> bool {
 /// `focus()` on a view that is not an input: it takes the keyboard focus
 /// if it is a stop (a field that had it lets go).
 pub(crate) fn focus(surface: &Rc<Surface>, view: &NshView) {
+    focus_with(surface, view, true);
+}
+
+/// [`focus`] for the pointer (`Command::FocusInPlace`): the view is where
+/// the pointer is, and does not scroll into view.
+pub(crate) fn focus_in_place(surface: &Rc<Surface>, view: &NshView) {
+    focus_with(surface, view, false);
+}
+
+fn focus_with(surface: &Rc<Surface>, view: &NshView, reveal: bool) {
     if !is_stop(view) || focused(surface).as_ref() == Some(view) {
         return;
     }
@@ -71,7 +81,9 @@ pub(crate) fn focus(surface: &Rc<Surface>, view: &NshView) {
     surface.window_focus_requested.set(true);
     crate::input::set_state(surface, view, state::FOCUSED, true);
     surface.event(view.id(), EventKind::Focus, EventPayload::None);
-    crate::scroll::reveal(surface, view);
+    if reveal {
+        crate::scroll::reveal(surface, view);
+    }
     view.changed();
     surface.invalidate();
 }

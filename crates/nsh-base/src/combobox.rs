@@ -73,9 +73,9 @@ pub struct ComboboxProps {
     /// What the input shows while it is empty.
     pub placeholder: Prop<Option<SharedString>>,
     /// The query (controlled): what the user typed in the input, which
-    /// filters the items by title (ignoring case; `empty` shows while none
-    /// matches). The app owns it and sets the one `onQueryChange` reports.
-    /// Without it the input keeps its own.
+    /// filters the items by title and keywords (ignoring case; `empty`
+    /// shows while none matches). The app owns it and sets the one
+    /// `onQueryChange` reports. Without it the input keeps its own.
     pub query: Prop<Option<SharedString>>,
     /// The query each opening starts with, while `query` is not set.
     pub default_query: Prop<Option<SharedString>>,
@@ -277,6 +277,11 @@ pub enum ComboboxEvent {
     /// The user tried to close the list without a choice that closes it
     /// (Escape or back, a press outside or on the backdrop).
     Cancel,
+    /// As a popup: the popup was placed: the side it went on (the other
+    /// side of `placement` when only that one had room), its frame in the
+    /// root view and the room on that side.
+    #[args(placement, bounds, available)]
+    Position(Placement, Bounds<Points>, Size<Points>),
 }
 
 /// The value, the app's when it sets one, else the combobox's own.
@@ -665,6 +670,9 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
             {
                 field.focus_back(popup);
             }
+        }),
+        position: Rc::new(move |p: &OverlayPosition| {
+            cx.emit(ComboboxEvent::Position(p.placement, p.bounds, p.available));
         }),
     };
     let parts = Parts {

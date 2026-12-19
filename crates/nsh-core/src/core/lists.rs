@@ -363,6 +363,8 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         let list = node.list.as_ref().expect("list");
+        // `items_changed` covers sparse reorders that clear `cross_settled`
+        // without setting `list.dirty` or triggering a layout pass.
         if !(relayout
             || moved
             || list.dirty

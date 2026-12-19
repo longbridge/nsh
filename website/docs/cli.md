@@ -195,9 +195,11 @@ Type checks the app. An app with Rust crates of its own (`nsh.json` `"rust"`) ha
 
 If the compiler download stalls, `nsh check` reports the URL and the timeout.
 
+In TSX and JSX, `nsh check` runs the runtime WGSL compiler on static [Shader](../elements/shader.md) sources. A warning identifies the expression in the file and gives the line and column within the WGSL string when the compiler can locate the problem.
+
 ### JSON output
 
-`nsh check --format json` prints one JSON document on stdout and keeps its progress lines on stderr. It lists the type errors, the warnings of NSH's own source checks (unknown Tailwind classes, locale files, `capabilities.fs` roots, keys of `nsh.json`) and, when something stops the check (no `tsconfig.json`, a crate that does not compile), that error. Files are relative to `root`, the app's directory. The exit code is non-zero when `errors` is.
+`nsh check --format json` prints one JSON document on stdout and keeps its progress lines on stderr. It lists the type errors, the warnings of NSH's own source checks (unknown Tailwind classes, invalid WGSL, locale files, `capabilities.fs` roots, keys of `nsh.json`) and, when something stops the check (no `tsconfig.json`, a crate that does not compile), that error. Files are relative to `root`, the app's directory. The exit code is non-zero when `errors` is.
 
 ```json
 {
@@ -218,6 +220,7 @@ If the compiler download stalls, `nsh check` reports the URL and the timeout.
 | `TS<number>` | `tsc` | error or warning | A TypeScript diagnostic, with its file, line and column. |
 | `tsc` | `tsc` | error | `tsc` failed without a diagnostic of its own; the message holds its output. |
 | `nsh-unknown-class` | `nsh` | warning | A class in `class`, `classList` or `contentContainerClass` that Tailwind and the app's theme do not define. |
+| `nsh-invalid-shader` | `nsh` | warning | The WGSL in a static `source` failed to compile. |
 | `nsh-locale` | `nsh` | warning | A key missing from a locale, or a `%{name}` placeholder that differs between locales. |
 | `nsh-fs-root` | `nsh` | warning | A `capabilities.fs` root that grants nothing on some platform. |
 | `nsh-tsconfig` | `nsh` | warning | `tsconfig.json` does not extend `./.nsh/tsconfig.json`. |

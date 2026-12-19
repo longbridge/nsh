@@ -124,7 +124,7 @@ use windows::{
                 IMF_SPELLCHECKING, IMF_TKBPREDICTION, PFA_CENTER, PFA_JUSTIFY, PFA_LEFT, PFA_RIGHT,
                 PFM_ALIGNMENT, PFM_LINESPACING, PFM_RTLPARA, SCF_ALL, SCF_DEFAULT,
                 SES_EX_NOACETATESELECTION, SES_USECTF, TM_MULTICODEPAGE, TM_MULTILEVELUNDO,
-                TM_RICHTEXT, TO_ADVANCEDTYPOGRAPHY, TXTBIT_AUTOWORDSEL, TXTBIT_CHARFORMATCHANGE,
+                TM_RICHTEXT, TO_ADVANCEDTYPOGRAPHY, TXTBIT_CHARFORMATCHANGE,
                 TXTBIT_CLIENTRECTCHANGE, TXTBIT_D2DDWRITE, TXTBIT_DISABLEDRAG, TXTBIT_EXTENTCHANGE,
                 TXTBIT_HIDESELECTION, TXTBIT_MAXLENGTHCHANGE, TXTBIT_MULTILINE,
                 TXTBIT_PARAFORMATCHANGE, TXTBIT_READONLY, TXTBIT_RICHTEXT, TXTBIT_SCROLLBARCHANGE,
@@ -549,6 +549,10 @@ impl InputState {
 
     fn selection(&self) -> (u32, u32) {
         self.with_editor(Editor::selection).unwrap_or((0, 0))
+    }
+
+    fn select_all(&self) {
+        self.with_editor(Editor::select_all);
     }
 
     /// What of `text` may replace the selection: cut to what `maxLength`
@@ -1793,12 +1797,11 @@ const TEXT_MODE: i32 = TM_RICHTEXT.0 | TM_MULTILEVELUNDO.0 | TM_MULTICODEPAGE.0;
 /// drop stays off (the window is the drop target of files).
 fn base_bits(config: &InputConfig) -> u32 {
     // The selection shows only while the field has the keys, as on the
-    // other platforms.
-    let mut bits = TXTBIT_D2DDWRITE
-        | TXTBIT_RICHTEXT
-        | TXTBIT_AUTOWORDSEL
-        | TXTBIT_DISABLEDRAG
-        | TXTBIT_HIDESELECTION;
+    // other platforms. No `TXTBIT_AUTOWORDSEL`: a drag selects by
+    // characters as in Windows' plain text boxes and the other platforms;
+    // with it a drag snapped to whole words, so one CJK character could not
+    // be selected (a segmented word is often two).
+    let mut bits = TXTBIT_D2DDWRITE | TXTBIT_RICHTEXT | TXTBIT_DISABLEDRAG | TXTBIT_HIDESELECTION;
     if config.multiline {
         bits |= TXTBIT_MULTILINE | TXTBIT_WORDWRAP;
     }
@@ -2951,6 +2954,9 @@ fn process(surface: &Surface, view: &NshView, input: &InputState) -> bool {
         input.with_editor(Editor::invalidate_empty);
         input.follow_limit();
     }
+    if (notes.changed || notes.selection) && !input.is_composing() {
+        input.with_editor(Editor::clamp_selection);
+    }
     input.keep_left();
     if notes.changed || notes.composition_end {
         input.invalidate_native_line();
@@ -3202,6 +3208,7 @@ fn set_value(view: &NshView, input: &InputState, text: &str, count: u32) {
     // `process` below may not run (no surface yet, e.g. the first value).
     input.apply_fallback_faces();
     input.send(EM_SETSEL, usize::MAX >> 1, -1);
+    input.with_editor(Editor::clamp_selection);
     input.programmatic.set(false);
     input.reported_text.replace(input.text());
     if let Some(surface) = surface_of(view) {
@@ -3271,7 +3278,7 @@ fn focus_selecting(surface: &Rc<Surface>, view: &NshView) {
         && input.focused.get()
         && input.config.borrow().select_text_on_focus
     {
-        input.send(EM_SETSEL, 0, -1);
+        input.select_all();
         process(surface, view, &input);
     }
 }
@@ -3300,7 +3307,7 @@ pub(crate) fn tab_to(view: &NshView) {
     if let Some(input) = input_of(view)
         && input.focused.get()
     {
-        input.send(EM_SETSEL, 0, -1);
+        input.select_all();
         process(&surface, view, &input);
     }
 }
@@ -3319,6 +3326,7 @@ pub(crate) fn set_selection(view: &NshView, start: u32, end: u32) {
         cpMax: end.min(i32::MAX as u32) as i32,
     };
     input.send(EM_EXSETSEL, 0, &mut range as *mut _ as isize);
+    input.with_editor(Editor::clamp_selection);
     if input.focused.get() {
         input.wake_caret();
     }
@@ -3503,7 +3511,7 @@ pub(crate) fn pointer(surface: &Rc<Surface>, view: &NshView, event: &ItemPointer
         // A drag that selected a range keeps it.
         let (start, end) = input.selection();
         if start == end && matches!(event.kind, PointerKind::Up) {
-            input.send(EM_SETSEL, 0, -1);
+            input.select_all();
         }
     }
     process(surface, view, &input);
@@ -3740,7 +3748,15 @@ pub(crate) fn context_menu(
                 Some(MenuRole::SelectAll),
                 "",
                 len > 0 && !(start == 0 && end >= len),
-                command(EM_SETSEL, 0, -1),
+                {
+                    let view = view.clone();
+                    Rc::new(move |s: &Rc<Surface>| {
+                        if let Some(input) = input_of(&view) {
+                            input.select_all();
+                            process(s, &view, &input);
+                        }
+                    })
+                },
             ),
         ],
         at,
@@ -3913,6 +3929,11 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
             _ if vk == VK_INSERT.0 && !m.shift && copy_is_elsewhere(surface, &input) => false,
             // Select all, copy, cut, undo: RichEdit's (a password copies
             // and cuts nothing).
+            0x41 if !m.shift => {
+                input.select_all();
+                process(surface, &view, &input);
+                true
+            }
             0x41 | 0x43 | 0x58 => forward(&input),
             _ if vk == VK_INSERT.0 && !m.shift => forward(&input),
             0x56 => {
@@ -7343,5 +7364,277 @@ mod tests {
         let (sec, sec_sel) = accessible_utf16(&view).expect("secure utf16");
         assert!(sec.is_empty());
         assert_eq!(sec_sel, (0, 0));
+    }
+
+    #[test]
+    fn empty_field_selection_never_selects_trailing_mark_or_paints_highlight() {
+        let key_event = |vk: u16, modifiers: Modifiers| crate::input::KeyEvent {
+            vk,
+            down: true,
+            repeat: false,
+            modifiers,
+            scan: 0,
+            extended: false,
+            sys: false,
+            time: None,
+            translated: false,
+        };
+        let ptr_event = |kind: PointerKind, x: f32, y: f32, clicks: u32| ItemPointer {
+            kind,
+            x,
+            y,
+            clicks,
+            modifiers: Modifiers::default(),
+            button: 0,
+            pointer: 1,
+            touch: false,
+            pen: false,
+        };
+
+        for multiline in [false, true] {
+            let surface = Surface::new(Default::default());
+            surface.resized((800, 600), 1.0);
+            let (view, input, mut cfg) = make_input_with_family(&surface, 520, "Segoe UI", "");
+            view.state_mut().frame =
+                Bounds::new(Point::default(), Size::new(Points(340.0), Points(100.0)));
+            view.insert_before(&surface.root, None);
+            cfg.multiline = multiline;
+            cfg.caret_hidden = true;
+            cfg.select_text_on_focus = true;
+            cfg.selection_color = Some(Color(0xa855_f7ff));
+            config(&surface, &view, &cfg);
+            set_focus(&surface, Some(&view));
+            input.active.set(true);
+
+            // Initial draw establishes caret metrics and clean baseline pixels over the placeholder.
+            let (baseline, _) = render_input(&input);
+            let e = editor(&input);
+            assert_eq!(e.raw_selection(), (0, 0), "multiline {multiline} initial");
+            assert!(e.caret().shown, "multiline {multiline} initial caret shown");
+
+            let check_clean = |label: &str| {
+                let e = editor(&input);
+                assert_eq!(
+                    e.raw_selection(),
+                    (0, 0),
+                    "multiline {multiline} after {label}: raw selection leaked into trailing EOP"
+                );
+                assert!(
+                    e.caret().shown,
+                    "multiline {multiline} after {label}: caret was hidden by phantom selection"
+                );
+                assert!(
+                    !e.has_notes(),
+                    "multiline {multiline} after {label}: unexpected pending RichEdit notes"
+                );
+                let (pixels, _) = render_input(&input);
+                assert_eq!(
+                    pixels, baseline,
+                    "multiline {multiline} after {label}: phantom highlight painted over placeholder"
+                );
+            };
+
+            // 1. Ctrl+A
+            assert!(key(
+                &surface,
+                &key_event(
+                    b'A' as u16,
+                    Modifiers {
+                        ctrl: true,
+                        ..Default::default()
+                    }
+                )
+            ));
+            check_clean("Ctrl+A");
+
+            // 2. Shift+Right
+            assert!(key(
+                &surface,
+                &key_event(
+                    VK_RIGHT.0,
+                    Modifiers {
+                        shift: true,
+                        ..Default::default()
+                    }
+                )
+            ));
+            check_clean("Shift+Right");
+
+            // 3. Shift+End
+            assert!(key(
+                &surface,
+                &key_event(
+                    VK_END.0,
+                    Modifiers {
+                        shift: true,
+                        ..Default::default()
+                    }
+                )
+            ));
+            check_clean("Shift+End");
+
+            // 4. Double-click
+            assert!(pointer(
+                &surface,
+                &view,
+                &ptr_event(PointerKind::Down, 20.0, 14.0, 2)
+            ));
+            assert!(pointer(
+                &surface,
+                &view,
+                &ptr_event(PointerKind::Up, 20.0, 14.0, 2)
+            ));
+            check_clean("double-click");
+
+            // 5. Mouse drag across the empty field
+            assert!(pointer(
+                &surface,
+                &view,
+                &ptr_event(PointerKind::Down, 4.0, 14.0, 1)
+            ));
+            assert!(pointer(
+                &surface,
+                &view,
+                &ptr_event(PointerKind::Move, 140.0, 14.0, 1)
+            ));
+            check_clean("mid-drag");
+            assert!(pointer(
+                &surface,
+                &view,
+                &ptr_event(PointerKind::Up, 140.0, 14.0, 1)
+            ));
+            check_clean("drag-up");
+
+            // 6. Programmatic set_selection past end
+            set_selection(&view, 0, 10);
+            check_clean("set_selection(0, 10)");
+
+            // 7. Tab focus & selectTextOnFocus
+            set_focus(&surface, None);
+            tab_to(&view);
+            input.active.set(true);
+            check_clean("tab_to");
+
+            set_focus(&surface, None);
+            focus_selecting(&surface, &view);
+            input.active.set(true);
+            check_clean("focus_selecting");
+
+            destroyed(&surface);
+        }
+    }
+
+    #[test]
+    fn non_empty_field_select_all_and_drag_keep_trailing_mark_out() {
+        let key_event = |vk: u16, modifiers: Modifiers| crate::input::KeyEvent {
+            vk,
+            down: true,
+            repeat: false,
+            modifiers,
+            scan: 0,
+            extended: false,
+            sys: false,
+            time: None,
+            translated: false,
+        };
+        let ptr_event = |kind: PointerKind, x: f32, y: f32| ItemPointer {
+            kind,
+            x,
+            y,
+            clicks: 1,
+            modifiers: Modifiers::default(),
+            button: 0,
+            pointer: 1,
+            touch: false,
+            pen: false,
+        };
+
+        let surface = Surface::new(Default::default());
+        surface.resized((800, 600), 1.0);
+        let (view, input, _) =
+            make_input_with_family(&surface, 521, "Segoe UI", "First line\nSecond line");
+        view.state_mut().frame =
+            Bounds::new(Point::default(), Size::new(Points(340.0), Points(100.0)));
+        view.insert_before(&surface.root, None);
+        set_focus(&surface, Some(&view));
+        let _ = render_input(&input);
+
+        // Ctrl+A selects all 22 UTF-16 units without the implicit trailing `\r`.
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        assert!(key(&surface, &key_event(b'A' as u16, ctrl)));
+        assert_eq!(editor(&input).raw_selection(), (0, 22));
+        assert_eq!(input.selection(), (0, 22));
+
+        // Backspace deletes all selected text cleanly; Ctrl+Z restores it.
+        assert!(key(&surface, &key_event(VK_BACK.0, Modifiers::default())));
+        assert_eq!(input.text(), "");
+        assert_eq!(editor(&input).raw_selection(), (0, 0));
+        assert!(key(&surface, &key_event(b'Z' as u16, ctrl)));
+        assert_eq!(input.text(), "First line\nSecond line");
+
+        // Real trailing newline stays selected on Ctrl+A and deletes cleanly.
+        value(&view, "a\n", input.count.get() + 1);
+        assert!(key(&surface, &key_event(b'A' as u16, ctrl)));
+        assert_eq!(editor(&input).raw_selection(), (0, 2));
+        assert!(key(&surface, &key_event(VK_BACK.0, Modifiers::default())));
+        assert_eq!(input.text(), "");
+
+        // Extending selection past the end via Shift+End / Shift+Down / Shift+Right
+        // clamps out the trailing `\r` while keeping the anchor so Shift+Left steps
+        // back immediately from 22 to 21 (not 23 -> 22).
+        value(&view, "First line\nSecond line", input.count.get() + 1);
+        let _ = render_input(&input);
+        assert!(pointer(
+            &surface,
+            &view,
+            &ptr_event(PointerKind::Down, 45.0, 12.0)
+        ));
+        assert!(pointer(
+            &surface,
+            &view,
+            &ptr_event(PointerKind::Up, 45.0, 12.0)
+        ));
+        let anchor = input.selection().0;
+        assert!(
+            anchor > 0 && anchor < 10,
+            "expected anchor inside first line, got {anchor}"
+        );
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert!(key(&surface, &key_event(VK_END.0, ctrl_shift)));
+        assert_eq!(editor(&input).raw_selection(), (anchor, 22));
+        assert!(!editor(&input).has_notes());
+
+        // Extending further with Shift+Right at the end must stay clamped at 22,
+        // and Shift+Left must immediately step back from 22 to 21 (not 23 -> 22).
+        assert!(key(&surface, &key_event(VK_RIGHT.0, shift)));
+        assert_eq!(editor(&input).raw_selection(), (anchor, 22));
+        assert!(key(&surface, &key_event(VK_LEFT.0, shift)));
+        assert_eq!(editor(&input).raw_selection(), (anchor, 21));
+
+        // Backward selection from the end keeps the active start when extended
+        // and clamped (Shift+Right advances the start, not the end).
+        assert!(key(&surface, &key_event(VK_END.0, ctrl)));
+        assert_eq!(editor(&input).raw_selection(), (22, 22));
+        assert!(key(&surface, &key_event(VK_HOME.0, ctrl_shift)));
+        assert_eq!(editor(&input).raw_selection(), (0, 22));
+        assert!(key(&surface, &key_event(VK_RIGHT.0, shift)));
+        assert_eq!(
+            editor(&input).raw_selection(),
+            (1, 22),
+            "Shift+Right on a backward selection must advance its active start"
+        );
+
+        destroyed(&surface);
     }
 }

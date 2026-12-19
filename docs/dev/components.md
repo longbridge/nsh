@@ -930,10 +930,11 @@ what changed.
   own (the run of a `dynamic`, `when` or `catch_error`, the row of an `each`), disposed with what it made when the
   element leaves: a region that runs again disposes its last run's; a region in a nested component's content joins
   that component's children in place (`join_nested_at`). A run's elements take over the nodes of the same kind the
-  last run applied, which keeps their state; across a `when`'s flip, views with a shared element key, in either
-  branch, are the exception: they take part in no matching (the old one leaves, the new one is made anew), so the two
-  are the ends of a shared element's move, as JS makes each branch anew. A `dynamic`'s runs, and a `when` run on the
-  branch it shows, keep them all.
+  last run applied, which keeps their state; across a `when`'s flip (and a `catch_error` going between its view and
+  its fallback), views with a shared element key, in either branch, are the exception: they take part in no matching
+  (the old one leaves, the new one is made anew), so the two are the ends of a shared element's move, as JS makes each
+  branch anew. A `dynamic`'s runs, and a `when` or `catch_error` run on the branch it shows, match them all in place
+  by kind, with a shared element key or not.
 - **Failures**: Rust code of the view (its body, a binding, a listener, an effect, a task) runs shielded. A panic
   disposes the owner it happened under and goes to the nearest `catch_error` above it (`boundary_of`), else it is
   logged (`js` target). A panic never unwinds through the graph.
@@ -1194,7 +1195,7 @@ Their callbacks are one set, as `Dialog`'s (`popup.rs`: `OpenState`, `lifecycle`
   the one that made the content, so the app's refs inside it name their views and `focus()` there moves the
   keyboard focus in; a popup gone before then reports neither. `Tooltip` has these two and
   `onOpenChange`; `HoverCard` these three and `onPosition`.
-- **`onPosition({ placement, bounds, available })`** (`Popover`, `HoverCard`, and `Menu` / `ContextMenu` as popups): the
+- **`onPosition({ placement, bounds, available })`** (`Popover`, `HoverCard`, and `Menu` / `ContextMenu` / `Select` / `Combobox` as popups): the
   popup's overlay was placed (the core's `onPosition`, `elements.md` "Overlays"): the side it went on (the other side
   of `placement` when only that one had room), its frame in the root view, the room on that side, so an app points
   an arrow or an entrance at its trigger.

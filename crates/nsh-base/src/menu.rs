@@ -1362,14 +1362,17 @@ impl Items {
     /// focus, as the desktops' menus highlight one item for the pointer
     /// and the keys alike, so the keys go on from it. A move, not the
     /// pointer coming over it: a list scrolled under a still pointer
-    /// leaves the focus where the keys put it.
+    /// leaves the focus where the keys put it. The item stays where it is
+    /// (`focus_in_place`): one the viewport cuts off, scrolled into view
+    /// under the still pointer, would put the next item under it, and so
+    /// on to the end of the list.
     fn point(&self, key: u64, node: ElementRef) {
         self.pending.replace(None);
         self.cursor.set(None);
         self.keyed.replace(None);
         self.pointed.set(Some(key));
         if self.focused.get_untracked() != Some(key) {
-            node.focus();
+            node.focus_in_place();
         }
     }
 
@@ -1524,7 +1527,7 @@ impl Items {
                         Err(answer) => answer.await,
                     };
                     order.push((place as u32, i as u32));
-                    folded.push(text.trim_start().to_lowercase().into_boxed_str());
+                    folded.push(crate::fold::fold(text.trim_start()).into_boxed_str());
                 }
                 let at = at.map(|at| at as u32);
                 if let Some(i) = listbox::find_typed_among(&order, at, &folded, &typed) {

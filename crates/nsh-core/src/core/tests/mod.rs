@@ -5540,6 +5540,7 @@ fn row_around_max_width_text(
 mod animation;
 mod events;
 mod focus;
+mod hero_links;
 mod images;
 mod inputs;
 mod layout;
@@ -5547,6 +5548,7 @@ mod lists;
 mod misc;
 mod overlays;
 mod scroll;
+mod shared_crossfade;
 mod shared_layout;
 mod shared_scope;
 mod styles;

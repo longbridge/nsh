@@ -267,7 +267,7 @@ pub fn routes() -> Signal<Routes> {
 | `headerBackTitle` | `string` | | 返回到本页面的返回按钮上的文字（iOS；Android 的向上箭头把它读给屏幕阅读器）。 |
 | `animation` | `"default" \| "slide" \| "fade" \| "shared" \| "none"` | `"default"` | 页面进入和离开的方式。 |
 | `statusBar` | `{ foreground?, hidden?, animated? }` | | iOS 和 Android：页面在最上层时的状态栏（[状态栏](../modules/nsh-base.md#status-bar)）。 |
-| `popOnSwipe` | `boolean` | `true` | 交互式返回手势（iOS 侧滑返回、Android 预测性返回）会返回。返回按钮无论如何都会返回。 |
+| `popOnSwipe` | `boolean` | `true` | 交互式返回手势（iOS 侧滑返回、Android 预测性返回）会返回，页面跟随手指（见[跟随返回手势](#跟随返回手势)）。返回按钮无论如何都会返回。 |
 | `popOnBack` | `boolean` | `true` | 每一种返回方式都会弹出页面：返回按钮、Android 返回键、桌面的返回键、浏览器的返回按钮和侧滑。 |
 | `onBackPress` | `() => void` | | 用户在页面上按了返回，无论 `popOnBack` 是否让它弹出。 |
 | `onDismiss` | `() => void` | | 用户弹出了页面；路由已被移除。 |
@@ -712,7 +712,11 @@ pub fn editor() -> impl IntoElement {
 
 ### 跟随返回手势
 
-在 Android 14 及更高版本上，返回手势会在手指移动时报告进度（预测性返回）。应用自己移动的视图，例如抽屉或底部面板，可以跟随它：Rust
+在 Android 14 及更高版本上，返回手势会在手指移动时报告进度（预测性返回）。导航栈自己跟随它：顶层页面随手指滑出一段距离；
+设了 `animation="fade"` 或 `"shared"` 的页面则随手指淡出，`"shared"` 页面的共享元素同时移回它们来自的视图
+（见[共享元素转场](../elements/nav-stack.md#共享元素转场)）。松手后弹出从手指停下的位置继续完成；取消则让页面回到原处。
+
+应用自己移动的视图，例如抽屉或底部面板，也可以跟随它：Rust
 中用 `on_back_progress`，TSX 中用 `BackHandler.on("progress", listener)`。每一步带有 `phase`（`start`、`move`、`end`、
 `cancel`）、从 0 到 1 的 `progress`，以及滑动开始的屏幕边缘 `edge`（`left` 或 `right`）。`end` 之后紧接着是返回操作，你的返回监听器像上面那样收到它；
 `cancel` 之后把视图放回原处。注册了进度监听器时，导航栈把手势交给应用，不再预览弹出；对话框接管的手势不会报告。和返回监听器一样，只在视图打开时监听：

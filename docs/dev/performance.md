@@ -4,6 +4,59 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Local culling `Column` cache invalidation (`nsh-core`
+`core/{cull,frames,tree,mount,nodes,overlay,sticky,follow,style,props,mod,config}.rs`, 2026-12-18, Apple M3, release,
+against `d47f1f3c5`):
+
+- `Core::column_walk` previously cleared `self.columns` across all culled scroll views whenever `self.columns_epoch !=
+  self.cull_epoch`, and `self.cull_epoch` was bumped unconditionally on every `Op` (`apply_op`) and every `relayout`
+  (`commit_round`). Any unrelated update elsewhere in the tree (such as a header text tick or sibling relayout) forced
+  the next `sync_culled` pass to reallocate `starts`/`ends` vectors and linearly rescan all `N` children of every long
+  culled column.
+- `self.columns` is now invalidated locally per parent via `invalidate_column` / `invalidate_parent_column` only when
+  that parent's child list or a direct child's culling-relevant state (`frame`, `created` outside culling, `layout`,
+  `fixed_view`, `sticky`, `follow`, transform presence) changes, or when a scroll view flips `horizontal`.
+  `debug_verify_column` cross-checks cached columns against fresh `find_column` scans in debug tests.
+
+`cargo test --release -p nsh-core --lib bench_cull_local_invalidation -- --ignored --nocapture` (20,000-row culled
+`<Scroll>` with a sibling header; three alternating rounds of saved baseline and optimized binaries, min–max of round
+medians):
+
+| Workload (20,000 rows) | Before | After | Speedup (median) |
+|---|---:|---:|---:|
+| `unrelated_text_and_scroll_20k` (header `SetText` + scroll step) | 131.07–203.59 µs | 2.27–2.42 µs | 62.1× |
+| `unrelated_relayout_and_scroll_20k` (header width relayout + scroll step) | 441.29–635.76 µs | 105.98–156.58 µs | 3.95× |
+| `scroll_only_control_20k` (control: scroll without ops) | 2.27–2.55 µs | 2.30–3.31 µs | 1.01× |
+| `column_row_resize_control_20k` (control: direct row resize + scroll) | 4.93–5.76 ms | 5.18–6.23 ms | 0.97× |
+
+`column_cache_survives_unrelated_updates_and_invalidates_locally` pins cache retention across unrelated ops/relayouts
+and local invalidation on direct-child transform and frame changes.
+
+Keep layout clean when mounting a culled view with its frame (`nsh-core` `core/mount.rs`, 2026-12-18, Apple M3,
+release, against `b10e27b00`):
+
+- `Core::ensure_created` previously called `Core::mount_state` unconditionally, which reset `node.frame = Bounds::UNSET`,
+  cleared `node.emitted = None`, and called `self.layout.mark_stale(layout)` (bubbling `stale = true` up to the scroll
+  container and root) — even when `ensure_created` immediately emitted the already-computed `culled_frame`. As a result,
+  every unrelated relayout after scrolling a new culled row into view bypassed `frames_stand` on the scroll container
+  and walked all `N` children in `emit_frames_in`.
+- `mount_state_inner` now preserves `node.frame`, `node.emitted`, and clean layout staleness when `culled_frame` and
+  `node.emitted` are both present on plain views (excluding `Kind::Input`, `Kind::Scroll`, `follow`, and terminal grid),
+  eliminating the redundant `mark_stale` propagation and `O(N)` `emit_frames_in` walk.
+
+`cargo test --release -p nsh-core --lib bench_culled_mount_relayout -- --ignored --nocapture` (20,000-row culled
+`<Scroll>` with a sibling header; three alternating rounds of saved baseline and optimized binaries, min–max of round
+medians):
+
+| Workload (20,000 rows) | Before | After | Speedup (median) |
+|---|---:|---:|---:|
+| `unrelated_relayout_after_culled_mount_20k` (scroll mount + unrelated header relayout) | 481.43–495.98 µs | 94.40–113.14 µs | 5.19× |
+| `scroll_mount_and_unrelated_relayout_20k` (scroll mount and header relayout in one commit) | 478.75–524.18 µs | 94.46–128.70 µs | 3.93× |
+| `unrelated_relayout_control_20k` (control: header relayout without new culled mount) | 93.96–122.88 µs | 94.00–111.65 µs | 0.98× |
+
+`culled_mount_keeps_layout_clean_and_emits_frame_and_input_content` pins clean ancestor staleness across culled mounts
+and unrelated relayouts while verifying `MountItem::Frame` and `MountItem::InputContent` emission.
+
 Backdrop shader invalidation (`mark_shader_inputs`) and hit-testing (`find_hit_child`) (`nsh-core`
 `core/{mod,config,props,style,order,tree,measure,overlay}.rs`, 2026-12-16, Linux x86_64, release, against `2a2d83bb3`):
 
@@ -2361,7 +2414,7 @@ costs grows with what the app holds.
 A text whose colors the platform draws from its [`AttributedText`] (`TextEngine::draws_colors_from_text`) keeps its
 final layout by content: a box that a text equal to it (colors aside, decorations included, as `SharedPrepared`
 matches texts) laid out before, in a box of the same size, shows the same layout, so the text is neither prepared nor
-laid out again (`MeasureCache::laid_out`, two generations of 512). A text new to the tree is still prepared in the
+laid out again (`MeasureCache::laid_out`, two generations of 2048 (`MeasureCache::LAYOUTS`)). A text new to the tree is still prepared in the
 parallel batch; only a text whose exact box already has a kept layout takes it at layout, without a new layout. A text
 that gives up its layout (its string moved to another row) puts it back. Texts with attachments, spacers or
 `text-pretty` are laid out per text. During a live resize nothing is looked up or kept for a new layout, but a text

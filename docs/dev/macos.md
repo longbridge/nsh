@@ -655,6 +655,10 @@ The paths below keep their existing behavior:
   While the first responder has marked text, the input method keeps its keys before shortcut matching,
   including `when: "always"` bindings. This follows `NSTextInputClient` conformance for hosted inputs as well as
   AppKit text views; shortcuts resume once the client no longer has marked text.
+  A secure text field with the focus (an `NSSecureTextField`, or the field editor it edits with: a `secureTextEntry`
+  input's, or one a native component hosts) keeps the keys that type a character, Backspace and Delete (no Command or Control held) before
+  shortcut matching, `when: "always"` and pass-through bindings too, so a password's characters never reach JS
+  (`keymap::types_secret`, nsh#6800); its Command and Control shortcuts and the keys that type nothing keep their bindings.
 - Shortcuts NSH matches itself (Cmd+A / C / [ / R) read `input::shortcut_key`: the character without modifiers, or on
   a layout that types none in ASCII the US layout's key, as menus do.
 
@@ -1053,6 +1057,11 @@ desktop and the test window to be key so AppKit runs the actual keyboard monitor
 keyboard focus, launch the built native test as a macOS app through LaunchServices. Set
 `NSH_IME_KEYMAP_SCREENSHOT` to a PNG path to capture the results. Marked text is set through the protocol,
 so this checks native dispatch deterministically rather than a particular system input method.
+
+`tests/native/secure_keymap.rs` runs on its own with `NSH_SECURE_KEYMAP_CHECK_ONLY=1`: an `NSSecureTextField` hosted
+in the surface, with the focus, types `aqws` and Backspace (`aqw`) while `when: "always"` bindings of `q` (consuming), `w` (passing
+through) and Backspace stay silent and `mod+k` still fires; with the focus on an NSH view, `q` and `w` fire. The keys go through
+`-[NSApplication sendEvent:]`, whose local monitors run whether or not the window is key, so it runs on a locked desktop.
 
 For a real surface, with a window server and a keyboard:
 

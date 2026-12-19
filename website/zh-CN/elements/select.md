@@ -136,13 +136,13 @@ fn fruit_select() -> impl IntoElement {
 }
 ```
 
-`Select` 来自 [`nsh/base`](../modules/nsh-base.md)，在 Rust 中是 `nsh-base` crate。在 Rust 中，`select()` 创建一个选择框，每个属性有一个设置方法（`.items(..)`、`.value(..)`、`.item_style(..)`），每个事件有一个监听方法（`.on_change(..)`）；`SelectItem::new(value, title)` 创建一个条目，可再用 `.disabled(..)` 和 `.group(..)`。
+`Select` 来自 [`nsh/base`](../modules/nsh-base.md)，在 Rust 中是 `nsh-base` crate。在 Rust 中，`select()` 创建一个选择框，每个属性有一个设置方法（`.items(..)`、`.value(..)`、`.item_style(..)`），每个事件有一个监听方法（`.on_change(..)`）；`SelectItem::new(value, title)` 创建一个条目，可再用 `.keywords(..)`、`.disabled(..)` 和 `.group(..)`。
 
 <a id="items"></a>
 
 ## 条目
 
-`items` 是以数据形式给出的列表：每个条目有一个 `value`（在条目中唯一，选中它时值变为它）、一个 `title`（它的行显示的内容，也是搜索和输入跳转匹配的内容、屏幕阅读器读出的内容），以及可选的 `disabled` 和 `group`。相邻且 `group` 相同的条目组成一个分组，显示在以该名称为标题的分组标题下：
+`items` 是以数据形式给出的列表：每个条目有一个 `value`（在条目中唯一，选中它时值变为它）、一个 `title`（它的行显示的内容，也是搜索和输入跳转匹配的内容、屏幕阅读器读出的内容），以及可选的 `keywords`（搜索还会匹配的额外关键词，例如同义词或翻译后标题旁的英文名）、`disabled` 和 `group`。相邻且 `group` 相同的条目组成一个分组，显示在以该名称为标题的分组标题下：
 
 ```tsx
 <Select
@@ -208,7 +208,7 @@ fn fruit_select() -> impl IntoElement {
 
 ## 搜索
 
-`searchable` 在条目上方放一个搜索框：输入的内容按标题筛选条目（不区分大小写），没有匹配项的分组连同标题一起隐藏。高亮移到第一个匹配项，搜索框有键盘焦点时按键继续移动高亮，Return 选中它。`empty` 是没有任何匹配项时列表显示的内容：
+`searchable` 在条目上方放一个搜索框：输入的内容按标题和 `keywords` 筛选条目（不区分大小写），没有匹配项的分组连同标题一起隐藏。高亮移到第一个匹配项，搜索框有键盘焦点时按键继续移动高亮，Return 选中它。`empty` 是没有任何匹配项时列表显示的内容：
 
 ```tsx
 <Select
@@ -290,7 +290,7 @@ const split = (title: string, q: string) => {
 | `open` | `.open(..)` | `boolean` | 无 | 是否打开，由应用持有。 |
 | `defaultOpen` | `.default_open(..)` | `boolean` | `false` | 没有 `open` 时，初始是否打开。 |
 | `placeholder` | `.placeholder(..)` | `string` | 无 | 没有选中条目时触发元素显示的文字：终端里没有 `trigger` 时由触发元素显示，屏幕阅读器把它读作触发元素的值。 |
-| `searchable` | `.searchable(..)` | `boolean` | `false` | 条目上方的搜索框按标题筛选条目。 |
+| `searchable` | `.searchable(..)` | `boolean` | `false` | 条目上方的搜索框按标题和 `keywords` 筛选条目。 |
 | `searchPlaceholder` | `.search_placeholder(..)` | `string` | 无 | 搜索框的占位文字。 |
 | `searchAccessibilityLabel` | `.search_accessibility_label(..)` | `string` | 无 | 屏幕阅读器对搜索框的称呼：它搜索的是什么。 |
 | `searchTestID` | `.search_test_id(..)` | `string` | 无 | UI 测试查找搜索框所用的 id（`nsh/test` 的 `id:`），与 `testID` 指向选择框自己的视图一样。 |
@@ -335,6 +335,7 @@ const split = (title: string, q: string) => {
 | `onOpenChange` | `.on_open_change(\|e\| ..)` | 列表打开或关闭了，附带原因。设置 `open` 以跟随它。 |
 | `onOpen` | `.on_open(\|\| ..)` | 列表已显示；作为 sheet 时，在它完全进入之后。 |
 | `onClose` | `.on_close(\|\| ..)` | 列表已消失；作为 sheet 时，在它完全离开之后。应用关闭它时也会触发。 |
+| `onPosition` | `.on_position(\|e\| ..)` | 以弹出层呈现时：弹出层已放置：`placement`（它所在的一侧）、`bounds`（它的框）、`available`（那一侧的空间）。 |
 | `onCancel` | `.on_cancel(\|\| ..)` | 用户没有选择就关闭了列表（Escape 或返回、外部按压或按下背景层）。 |
 
 它们按这个顺序到来：选择时先是 `onChange`，没有选择就关闭时先是 `onCancel`，然后是 `onOpenChange`，列表显示或消失之后是 `onOpen` 或 `onClose`。
@@ -345,7 +346,7 @@ const split = (title: string, q: string) => {
 
 | 类型 | 成员 | 说明 |
 |---|---|---|
-| `SelectItem` | `value: string`、`title: string`、`disabled?: boolean`、`group?: string` | `items` 中的一个条目。 |
+| `SelectItem` | `value: string`、`title: string`、`keywords?: string[]`、`disabled?: boolean`、`group?: string` | `items` 中的一个条目。 |
 | `SelectEntry` | `value`、`title`、`disabled`、`group?`（条目的）、`index: number` | `renderItem` 收到的内容：条目本身和它在 `items` 中的序号，从不包含状态（状态是行的 `focus:`、`selected:` 和 `disabled:`）。 |
 | `SelectGroup` | `title: string` | `renderGroup` 收到的内容：分组的 `group`。 |
 

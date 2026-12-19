@@ -38,6 +38,7 @@ pub mod dock;
 pub mod editor;
 #[cfg(feature = "emoji-picker")]
 mod emoji_picker;
+mod fold;
 mod hover_card;
 mod keys;
 mod link;
@@ -616,6 +617,27 @@ pub fn specs() -> Vec<Arc<ComponentSpec>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn select_item_declares_keywords() {
+        let declarations = nsh_core::element::declarations(&super::registry(), &[]);
+        let item = declarations
+            .split_once("export interface SelectItem")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(item.contains("keywords?: (string)[];"), "{item}");
+        let entry = declarations
+            .split_once("export interface SelectEntry")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(!entry.contains("keywords"), "{entry}");
+    }
+
     /// A `ToggleGroup` may leave its axis out, keeping both pairs of arrow
     /// keys and no orientation: the generated declaration says so.
     #[test]

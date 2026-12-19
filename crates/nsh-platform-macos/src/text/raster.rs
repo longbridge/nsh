@@ -71,9 +71,12 @@ const BGRA: i32 = 0x4247_5241;
 /// (`view::content_density`), past which the main thread draws it.
 const MAX_SIDE: usize = 4096;
 
-/// Below this many texts a batch's are painted on the engine thread alone:
-/// a thread costs more than the few it would take over.
-const PER_THREAD: usize = 8;
+/// The fewest texts a thread paints: a batch of up to this many is painted
+/// on the engine thread alone. Waking GCD's threads costs more than the few
+/// dozen texts each would take over: a page whose texts keep changing (a
+/// quotes feed, about 100 batches a second) used about a quarter more CPU
+/// sharing them 8 a thread, for the same latency.
+const PER_THREAD: usize = 256;
 
 /// At most this many threads paint a batch's texts.
 const MAX_THREADS: usize = 8;
@@ -191,6 +194,9 @@ impl Rasters {
 /// thread at its known view size.
 #[derive(Default)]
 pub(crate) struct State {
+    /// Tests share batches smaller than [`PER_THREAD`] texts a thread.
+    #[cfg(test)]
+    per_thread: Option<usize>,
     /// Last known `MountItem::Frame` of each live node (origin + size).
     frames: FxHashMap<NodeId, Bounds<Points>>,
     /// Parent of each live node in the mounted tree, for off-screen culling.
@@ -460,6 +466,7 @@ pub(crate) fn prerender(batch: &MountBatch, scale: CGFloat, state: &mut State) -
 
 /// [`prerender`]'s painting.
 fn paint_batch(batch: &MountBatch, scale: CGFloat, state: &mut State) -> Rasters {
+    let per_thread = per_thread(state);
     let mut resized: FxHashSet<NodeId> = FxHashSet::default();
     let mut texts: FxHashMap<NodeId, usize> = FxHashMap::default();
     for (i, item) in batch.items.iter().enumerate() {
@@ -687,7 +694,7 @@ fn paint_batch(batch: &MountBatch, scale: CGFloat, state: &mut State) -> Rasters
     let threads = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
         .min(MAX_THREADS)
-        .min(targets.len().div_ceil(PER_THREAD))
+        .min(targets.len().div_ceil(per_thread))
         .max(1);
     let mut rasters = FxHashMap::default();
     if threads == 1 {
@@ -934,6 +941,15 @@ fn paint_share<'a>(
         CGContext::flush(cx.as_deref());
     }
     painted
+}
+
+/// The fewest texts a thread paints: [`PER_THREAD`], or a test's own.
+fn per_thread(#[allow(unused_variables)] state: &State) -> usize {
+    #[cfg(test)]
+    if let Some(n) = state.per_thread {
+        return n;
+    }
+    PER_THREAD
 }
 
 /// Runs `work` for each of `0..n` on GCD's threads (and this one), back
@@ -1959,12 +1975,16 @@ mod tests {
 
     #[test]
     fn a_batch_shared_by_threads_paints_each_text_as_core_animation_draws_it() {
-        // Past `PER_THREAD` texts a share each: painted on several threads,
-        // each through its own context over the one atlas.
-        packs_into_one_atlas(20..20 + 6 * super::PER_THREAD as u32);
+        // Past 8 texts a share each: painted on several threads, each
+        // through its own context over the one atlas.
+        packs_into_one_atlas_shared(20..20 + 6 * 8, Some(8));
     }
 
     fn packs_into_one_atlas(ids: std::ops::Range<u32>) {
+        packs_into_one_atlas_shared(ids, None);
+    }
+
+    fn packs_into_one_atlas_shared(ids: std::ops::Range<u32>, per_thread: Option<usize>) {
         let engine = CoreTextEngine::default();
         let scale: CGFloat = 2.0;
         let mut items = Vec::new();
@@ -1982,7 +2002,11 @@ mod tests {
             items.push(item.clone());
             views.push((item, view));
         }
-        let mut rasters = prerender(&MountBatch { items }, scale, &mut State::default());
+        let mut state = State {
+            per_thread,
+            ..State::default()
+        };
+        let mut rasters = prerender(&MountBatch { items }, scale, &mut state);
         let mut taken = Vec::new();
         for (item, view) in &views {
             let MountItem::Text {
@@ -3245,6 +3269,47 @@ mod tests {
         assert!(
             alpha_from(&shown, 90),
             "the first frame shows the latest text at the right"
+        );
+    }
+
+    /// A text out of sight when it is mounted (a list's overscan rows) is
+    /// not drawn into a backing store of Core Animation's in the next
+    /// commit: it waits, as one changed out of sight does, and draws once
+    /// it shows.
+    #[test]
+    fn a_text_mounted_out_of_sight_draws_when_it_shows() {
+        let _guard = detached_views_lock();
+        const HIDDEN: u32 = 711;
+        let engine = CoreTextEngine::default();
+        let surface = mounted_surface();
+        let mut state = State::default();
+
+        let mut items = Vec::new();
+        items.extend(create_and_insert(HIDDEN, 0.0, 0.0, 180.0, 32.0));
+        items.push(hidden_item(HIDDEN, true));
+        items.push(positioned_text_item(&engine, HIDDEN, "below the fold", 4.0));
+        submit(&surface, &MountBatch { items }, &mut state);
+        let hidden = mounted_view(&surface, HIDDEN);
+        let layer = hidden.shown_layer().expect("a text layer");
+        assert!(hidden.is_stale(), "it waits until it shows");
+        assert!(
+            !layer.needsDisplay(),
+            "Core Animation does not draw it in the next commit"
+        );
+        assert_eq!(layer_contents(&layer), None, "it holds no picture");
+
+        submit(
+            &surface,
+            &MountBatch {
+                items: vec![hidden_item(HIDDEN, false)],
+            },
+            &mut state,
+        );
+        assert!(!hidden.is_stale(), "the shown text was revisited");
+        layer.displayIfNeeded();
+        assert!(
+            alpha_from(&layer_pixels(&layer), 0),
+            "it draws once it shows"
         );
     }
 

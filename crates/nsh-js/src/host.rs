@@ -606,6 +606,21 @@ impl Host {
         });
     }
 
+    /// Maps script locations (`bundle.js:3:5`) to the app's sources in
+    /// debug warnings that name where app code ran (a signal written in an
+    /// effect).
+    pub fn set_source_mapper(&self, mapper: std::rc::Rc<dyn Fn(&str) -> String>) {
+        #[cfg(not(debug_assertions))]
+        let _ = mapper;
+        #[cfg(debug_assertions)]
+        self.cx.with(|cx| {
+            // SAFETY: the graph, for this call; no JS runs.
+            unsafe { crate::reactive::graph(cx.as_raw().as_ptr()) }
+                .data
+                .source_mapper = Some(mapper);
+        });
+    }
+
     /// Sets what is told that an extension's activation failed: its default
     /// export threw or its promise rejected. It gets the extension's id and
     /// what it threw (message and stack, as the VM has them). Without one,
@@ -4957,6 +4972,32 @@ source.set(2);"#,
             warnings.iter().all(|w| w.contains("written in an effect")),
             "{warnings:?}"
         );
+        // Each names the script line that wrote.
+        assert!(
+            warnings[0].contains(" at <anonymous> (bundle.js:8:"),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings[1].contains(" at <anonymous> (bundle.js:11:"),
+            "{warnings:?}"
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn signals_written_at_one_place_are_reported_once() {
+        logs::capture();
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"import { effect, signal } from "nsh";
+const source = signal(1);
+const rows = [signal(0), signal(0), signal(0)];
+for (const row of rows) effect(() => row.set(source()));
+source.set(2);"#,
+        )
+        .unwrap();
+        let warnings = logs::take_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
     }
 
     /// Lines about unhandled rejections among `lines`.

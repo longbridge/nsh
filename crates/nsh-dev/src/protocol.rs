@@ -856,6 +856,7 @@ pub struct AccessibilityNode {
 /// actions are native input at the view the selector names.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "step", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum TestStep {
     /// Waits for the app's first render, then until it is quiet.
     Ready {

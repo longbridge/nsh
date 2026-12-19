@@ -746,10 +746,25 @@ pub(crate) fn watch_keys(surface: &Rc<Surface>, window: &gtk::Window, root: &Nsh
     window.connect_focus_widget_notify(move |window| {
         if let (Some(surface), Some(root), Some(focus)) =
             (weak.upgrade(), on.upgrade(), GtkWindowExt::focus(window))
+            && !IN_PLACE.get()
         {
             reveal(&surface, &root, &focus);
         }
     });
+}
+
+thread_local! {
+    /// A focus moving without scrolling its widget into view ([`in_place`]).
+    static IN_PLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `focus`, which moves the focus, leaving the scroll views where they
+/// are (`Command::FocusInPlace`, the pointer's focus: the view is where the
+/// pointer is). The window tells its new focus widget while `focus` runs.
+pub(crate) fn in_place(focus: impl FnOnce()) {
+    let before = IN_PLACE.replace(true);
+    focus();
+    IN_PLACE.set(before);
 }
 
 /// Scrolls the scroll views around the newly focused `focus` (animated)

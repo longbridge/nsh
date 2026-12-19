@@ -150,6 +150,8 @@ mod reload_prompt;
 mod removed_focus;
 #[cfg(target_os = "macos")]
 mod scaled_input;
+#[cfg(all(target_os = "macos", feature = "dev"))]
+mod screenshot_images;
 #[cfg(target_os = "macos")]
 mod scroll_hover;
 #[cfg(all(target_os = "macos", feature = "dev"))]
@@ -164,6 +166,8 @@ mod scroll_thumb_press;
 mod scrollbar_pinning;
 #[cfg(target_os = "macos")]
 mod scrollbar_selection;
+#[cfg(target_os = "macos")]
+mod secure_keymap;
 #[cfg(target_os = "macos")]
 mod selection_autoscroll;
 #[cfg(target_os = "macos")]
@@ -200,6 +204,8 @@ mod web_background;
 mod web_file_input;
 #[cfg(target_os = "macos")]
 mod web_load_wait;
+#[cfg(target_os = "macos")]
+mod web_url_scheme_component;
 #[cfg(target_os = "macos")]
 mod window_alert;
 #[cfg(target_os = "macos")]
@@ -266,6 +272,14 @@ fn main() {
                 reload_prompt::run();
                 #[cfg(not(feature = "dev"))]
                 panic!("reload_prompt needs --features dev");
+            } else if std::env::var_os("NSH_SCREENSHOT_IMAGES_CASE").is_some() {
+                #[cfg(feature = "dev")]
+                screenshot_images::run_case();
+            } else if std::env::var_os("NSH_SCREENSHOT_IMAGES_CHECK_ONLY").is_some() {
+                #[cfg(feature = "dev")]
+                screenshot_images::run();
+                #[cfg(not(feature = "dev"))]
+                panic!("screenshot_images needs --features dev");
             } else if std::env::var_os("NSH_TITLE_BAR_CHECK_ONLY").is_some() {
                 title_bar::run();
             } else if std::env::var_os("NSH_BACKDROP_TEXT_CHECK_ONLY").is_some() {
@@ -400,6 +414,8 @@ fn main() {
                 editor_selection_copy::run();
             } else if std::env::var_os("NSH_IME_KEYMAP_CHECK_ONLY").is_some() {
                 keymap_ime::run();
+            } else if std::env::var_os("NSH_SECURE_KEYMAP_CHECK_ONLY").is_some() {
+                secure_keymap::run();
             } else if std::env::var_os("NSH_KEYBOARD_CHECK_ONLY").is_some() {
                 window_press::run();
                 keyboard::run();
@@ -428,6 +444,8 @@ fn main() {
                 download_redirect::run();
             } else if std::env::var_os("NSH_WEB_LOAD_WAIT_CHECK_ONLY").is_some() {
                 web_load_wait::run();
+            } else if std::env::var_os("NSH_WEB_URL_SCHEME_COMPONENT_CHECK_ONLY").is_some() {
+                web_url_scheme_component::run();
             } else if std::env::var_os("NSH_WEB_BACKGROUND_CHECK_ONLY").is_some() {
                 web_background::run();
             } else if std::env::var_os("NSH_INPUT_LAYER_SCROLL_CHECK_ONLY").is_some() {
@@ -498,6 +516,8 @@ fn main() {
                 title_bar::run();
                 #[cfg(feature = "dev")]
                 reload_prompt::run();
+                #[cfg(feature = "dev")]
+                screenshot_images::run();
                 window_dialog::run();
                 modal_fade::run();
                 modal_focus::run();
@@ -583,6 +603,7 @@ fn main() {
                 scroll_indicator_layout::run();
                 download_redirect::run();
                 web_load_wait::run();
+                web_url_scheme_component::run();
                 web_background::run();
                 mount::run();
                 multi_view::run();

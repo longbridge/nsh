@@ -454,6 +454,15 @@ impl ElementRef {
         self.send(Command::Focus);
     }
 
+    /// [`Self::focus`] for a view the pointer moved onto, without
+    /// scrolling it into view: it is where the pointer is, and a list
+    /// scrolled under a still pointer would otherwise go on scrolling as
+    /// the pointer meets the next row (a menu's items).
+    #[doc(hidden)]
+    pub fn focus_in_place(&self) {
+        self.send(Command::FocusInPlace);
+    }
+
     /// [`Self::focus`] as `from` closes, given way to any other move of the
     /// focus out of `from` in the same commit (a `focus()` from Rust or
     /// JS): a popup closing gives the keyboard focus back to its trigger,

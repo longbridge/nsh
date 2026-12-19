@@ -1924,6 +1924,18 @@ impl EngineConfig {
         self.context = self.context.clone().with(FirstWindowSize(size));
     }
 
+    /// Runs `hook` on the engine thread after a panic is caught, before
+    /// the thread returns. The hook hops to the host's thread and must not
+    /// join this thread. Without one the thread still ends and the process
+    /// stays up. Platform plumbing, not app API: an embedded view does not
+    /// install one, so a host process is not quit out from under it.
+    #[doc(hidden)]
+    pub fn __on_engine_panic(&mut self, hook: impl Fn() + Send + Sync + 'static) {
+        self.context = self.context.clone().with(OnEnginePanic {
+            hook: std::sync::Arc::new(hook),
+        });
+    }
+
     /// Where a runner opens the main window of an app with nsh.json
     /// `window.restoreBounds`: the placement its last run kept in its
     /// storage ([`EngineConfig::storage`], or the file in its data
@@ -2087,6 +2099,9 @@ enum Message {
     /// A press on a view's native content ([`EngineControl::press_on_native`]).
     PressOnNative(NodeId, nsh_core::Point<Points>),
     ScreenHeader(NodeId, Option<Points>),
+    /// The platform moved the heroes of page `id` back into their sources
+    /// itself ([`EngineControl::heroes_returned`]).
+    HeroesReturned(NodeId),
     /// A display frame, stamped with when it began ([`EngineControl::frame`]).
     Frame(Instant),
     States(NodeId, u16),
@@ -2491,6 +2506,24 @@ impl EngineControl {
         let _ = self.tx.send(Message::ScreenHeader(id, height));
     }
 
+    /// The platform popped page `id` itself (the user's back gesture or a
+    /// back button): when the app takes the page out, the core moves none of
+    /// its heroes back into their sources (`ScreenConfig::hero_links`); a
+    /// hero the platform did not move leaves with the page, and its source
+    /// stays. For the page the pop shows leaving (the one popped, or the top
+    /// one of several), called when the platform ran its hero transition for
+    /// it, however many heroes that moved; not when it ran none (no support,
+    /// no links, refused), so the core moves the sources back from that page
+    /// itself. A pop taking several pages also calls it, always, for each
+    /// page with links under the top one: those pages never showed. Called
+    /// only once the platform's pop has completed, before each page's
+    /// `Dismiss` event and on the same queue, so it arrives first; never when
+    /// a back gesture starts or is cancelled.
+    #[doc(hidden)]
+    pub fn heroes_returned(&self, id: NodeId) {
+        let _ = self.tx.send(Message::HeroesReturned(id));
+    }
+
     /// Applies a development update in place. When it cannot be applied,
     /// [`MountSink::hot_update_failed`] asks the platform to reload.
     pub fn hot_update(&self, update: HotUpdate) {
@@ -2663,11 +2696,28 @@ impl EngineControl {
     }
 }
 
+/// Runs on the engine thread after a panic is caught, before the thread
+/// returns. Installed by a platform backend
+/// ([`EngineConfig::__on_engine_panic`]). Not a public type.
+#[derive(Clone)]
+struct OnEnginePanic {
+    hook: std::sync::Arc<dyn Fn() + Send + Sync>,
+}
+
+impl OnEnginePanic {
+    fn call(&self) {
+        (self.hook)();
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 /// A running engine. Dropping it stops the thread.
 pub struct Engine {
     control: EngineControl,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// The engine thread panicked. Set before the panic hook runs, so a
+    /// host can see the thread is gone before `is_finished`.
+    panicked: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Serializes shutdown with the embedding app's sends.
     host: HostChannel,
     /// Interrupts running JS when the engine stops.
@@ -2725,20 +2775,39 @@ impl Engine {
         let engine_quit_listeners = quit_listeners.clone();
         let host = config.host.clone();
         let engine_downloads = downloads.clone();
+        // Taken before `config` moves onto the thread. The hook runs after a
+        // panic is caught, so it must not be read from the thread-local
+        // context `run` drops while unwinding.
+        let on_lost = config.context.get::<OnEnginePanic>();
+        let panicked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread_panicked = panicked.clone();
         let thread = std::thread::Builder::new()
             .name("nsh-engine".into())
             .stack_size(ENGINE_STACK_SIZE)
             .spawn(move || {
-                run(
-                    config,
-                    make_text_engine,
-                    sink,
-                    (engine_tx, rx),
-                    engine_stop,
-                    engine_quit_listeners,
-                    engine_downloads,
-                    resources,
-                )
+                let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run(
+                        config,
+                        make_text_engine,
+                        sink,
+                        (engine_tx, rx),
+                        engine_stop,
+                        engine_quit_listeners,
+                        engine_downloads,
+                        resources,
+                    )
+                }))
+                .is_err();
+                if !panicked {
+                    return;
+                }
+                // The panic hook already logged it. The thread ends here, so
+                // the host can join it; a Dock click must not be delivered to
+                // a thread that no longer reads its queue.
+                thread_panicked.store(true, std::sync::atomic::Ordering::Release);
+                if let Some(hook) = on_lost {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook.call()));
+                }
             })?;
         Ok(Engine {
             control: EngineControl {
@@ -2747,6 +2816,7 @@ impl Engine {
                 downloads,
             },
             thread: Some(thread),
+            panicked,
             host,
             stop,
             quit_listeners,
@@ -2773,6 +2843,17 @@ impl Engine {
     /// A handle for sending input from other threads.
     pub fn control(&self) -> EngineControl {
         self.control.clone()
+    }
+
+    /// The engine thread is still reading input. False after it panics, and
+    /// after it has returned. Platform plumbing, not app API.
+    #[doc(hidden)]
+    pub fn __reading_input(&self) -> bool {
+        !self.panicked.load(std::sync::atomic::Ordering::Acquire)
+            && self
+                .thread
+                .as_ref()
+                .is_some_and(|thread| !thread.is_finished())
     }
 }
 
@@ -6264,6 +6345,7 @@ fn handle<M: TextEngine>(
             press_outside(script, &mut state.core, pressed);
         }
         Message::ScreenHeader(id, height) => state.core.set_screen_header(id, height),
+        Message::HeroesReturned(id) => state.core.heroes_returned(id),
         Message::Frame(at) => {
             state.frame_requested = false;
             state.frame_turn = true;
@@ -8750,5 +8832,88 @@ mount(App);
             engine.driver.state.resize_burst_ends.is_some(),
             "the resize armed a burst of its own"
         );
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod engine_thread_lost_tests {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+
+    use nsh_core::{
+        ApproxTextEngine, AttributedText, MountBatch, Points, Size, TextEngine, TextLayout,
+        prelude::*,
+    };
+
+    use super::{App, Engine, EngineConfig, MountSink, Root};
+
+    /// Panics the first time text is prepared, which the first frame does.
+    struct PanickingText {
+        inner: ApproxTextEngine,
+    }
+
+    impl TextEngine for PanickingText {
+        type Prepared = <ApproxTextEngine as TextEngine>::Prepared;
+
+        fn prepare(&self, text: &AttributedText) -> Self::Prepared {
+            let _ = text;
+            panic!("the engine thread");
+        }
+
+        fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points> {
+            self.inner.measure(prepared, max_width)
+        }
+
+        fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout {
+            self.inner.layout(prepared, size)
+        }
+    }
+
+    struct NopSink;
+
+    impl MountSink for NopSink {
+        fn submit(&self, batch: MountBatch) {
+            let _ = batch;
+        }
+    }
+
+    #[component]
+    fn Label() -> impl IntoElement {
+        view().child(text("hi"))
+    }
+
+    /// A panic ends the engine thread instead of leaving it dead under a
+    /// process that still answers the Dock. The hook runs, and dropping the
+    /// engine joins the thread.
+    #[test]
+    fn a_panic_on_the_engine_thread_ends_it_and_runs_the_hook() {
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = ran.clone();
+        let mut config = EngineConfig::new(App::Rust(Root::of::<Label>()));
+        config.__on_engine_panic(move || flag.store(true, Ordering::SeqCst));
+        let engine = Engine::start(
+            config,
+            || PanickingText {
+                inner: ApproxTextEngine,
+            },
+            NopSink,
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ran.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ran.load(Ordering::SeqCst), "the panic hook did not run");
+        assert!(
+            !engine.__reading_input(),
+            "the engine thread is still reading"
+        );
+        drop(engine);
     }
 }

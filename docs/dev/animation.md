@@ -207,10 +207,18 @@ A page comes and goes with its `animation`. `"shared"` is a fade around the page
 below, noted as leaving without leaving, and on the pop that source with the leaving hero, as same-commit pairs
 (`pair_heroes`). Every pairing, and the iOS zoom source (`screen_config`), matches the key within one layout root
 and one `sharedScope`: the nearest one around the view, or for a zoom, the page's. The backends only fade the page.
+A pop the platform makes itself (a back gesture or back button) cannot wait for JS, so the core sends each hero page's
+pairs ahead, as `ScreenConfig::hero_links` (by the same rule as its own pop, sent again only when keys, scopes or the
+stack change); the platform moves the heroes along its own transition and tells the engine before the page's
+`Dismiss` (`EngineControl::heroes_returned`), and the core then moves nothing back when the app takes the page out.
+On Android, `StackBox` flies them in a layer above both pages, on the same progress as the pages (the finger, then
+the stack's own animation), and dismisses the page once they land.
+On iOS, the navigation delegate's `willShow` flies them above both pages alongside UIKit's transition (the finger,
+then UIKit's own curve), and the page's `Dismiss` follows once it completes.
 The pages hear `onTransitionStart` / `onTransitionEnd` / `onGestureCancel` (payload `navigation::transition_payload`)
 from the backend that runs the motion: `Nav::start` / `end` on the desktops, `moveScreens` on the web, `StackBox` on
-Android, the navigation delegate's `willShow` and its coordinator on iOS; a change at once sends start and end
-together.
+Android, the navigation delegate's `willShow`, `didShow` and its coordinator on iOS; a change at once sends start and
+end together.
 
 ## Shared moves and their content
 
@@ -225,16 +233,21 @@ in step with the frame animation it already runs (the shared stepper `transition
 its own `overflow` back when the move ends or another frame replaces it. The view's own paint (background, border,
 corners, shadow) follows the frame unscaled.
 
+How a `sharedBounds` pair crossfades is decided in the core as well (`core/shared.rs`): which end fades, and where the
+old view is drawn relative to the new one, so that two ends with opaque backgrounds never let the back show through
+halfway. The backends only run the removal fade and style transitions the batch asks for.
+
 A move lifts the element and the views it is in above their siblings (`zIndex`) until it settles. Moves that start
 in one commit are ranked so that two crossing ones never leave one under the other's lifted container: the one
-ending larger goes in front. A shared element moving inside another one that moves is carried by it and keeps its
-place among its siblings.
+ending larger goes in front, and one that starts inside another's view and moves on its own goes in front of that one.
+A shared element moving inside another one that moves is carried by it and keeps its place among its siblings. The
+hero links a page sends (`ScreenConfig::hero_links`) are listed in the same order.
 
 Rust components end a pair as JS does: while a view on the page carries a shared element key, a released view
 leaves the tree before what is in it is released (`release_expanded`), so the old end is noted with all it holds;
 with no key, views are released as before. A region's run keeps the views of the same kind the last one made, except
-across a `when`'s flip, which makes a view with a key anew (as JS makes each branch), so a pair's two ends can be its
-two branches; a `dynamic`'s runs keep every view.
+across a `when`'s flip (or a `catch_error` going between its view and its fallback), which makes a view with a key
+anew (as JS makes each branch), so a pair's two ends can be its two branches; a `dynamic`'s runs keep every view.
 
 ## Pointer-driven motion follows the pointer
 

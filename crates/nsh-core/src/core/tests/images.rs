@@ -609,6 +609,127 @@ fn a_drawn_header_hides_with_its_stack() {
     assert_eq!(frames_now[&23], hidden);
 }
 
+/// A native header item (`HeaderSlot::Left` / `Right`) is laid out on its own
+/// at `MaxContent`, independent of its screen's size. When its stack starts
+/// hidden with `display: none` (an inactive top-level tab), `emit_frames`
+/// zeroes its frames; showing or hiding the tab must re-emit its frames even
+/// though its own Taffy layout stayed clean (#5206).
+#[test]
+fn a_native_header_item_hides_and_shows_with_its_stack() {
+    let mut c = core();
+    c.set_viewport(size_pt(400.0, 800.0));
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let display = |id, shown: bool| {
+        style_op(
+            id,
+            &[(
+                "display",
+                StyleValue::Str(if shown { "flex" } else { "none" }),
+            )],
+        )
+    };
+    let tab = |base: NodeId, slot: crate::HeaderSlot, shown: bool| {
+        let (wrap, stack, screen, item, button) = (base, base + 1, base + 2, base + 3, base + 4);
+        vec![
+            Op::Create {
+                id: wrap,
+                tag: Tag::View,
+            },
+            style_op(wrap, &[("flex", StyleValue::Number(1.0))]),
+            display(wrap, shown),
+            Op::Create {
+                id: stack,
+                tag: Tag::Stack,
+            },
+            style_op(stack, &[("flex", StyleValue::Number(1.0))]),
+            Op::Create {
+                id: screen,
+                tag: Tag::Screen,
+            },
+            Op::Create {
+                id: item,
+                tag: Tag::HeaderItem,
+            },
+            Op::SetProp {
+                id: item,
+                prop: Prop::HeaderSlot(slot),
+            },
+            Op::Create {
+                id: button,
+                tag: Tag::View,
+            },
+            style_op(
+                button,
+                &[
+                    ("width", StyleValue::Number(44.0)),
+                    ("height", StyleValue::Number(44.0)),
+                ],
+            ),
+            insert(item, button),
+            insert(screen, item),
+            insert(stack, screen),
+            insert(wrap, stack),
+            insert(ROOT_ID, wrap),
+        ]
+    };
+    let mut ops = tab(10, crate::HeaderSlot::Right, true);
+    ops.extend(tab(20, crate::HeaderSlot::Right, false));
+    ops.extend(tab(30, crate::HeaderSlot::Left, false));
+    apply(&mut c, ops);
+    let mut frames = std::collections::HashMap::new();
+    let mut commit = |c: &mut Core<FakeEngine>| {
+        for item in c.commit().iter().flat_map(|b| &b.items) {
+            if let MountItem::Frame { id, frame } = item {
+                frames.insert(*id, *frame);
+            }
+        }
+        frames.clone()
+    };
+    let hidden = Bounds::default();
+    let button = rect(0.0, 0.0, 44.0, 44.0);
+    let frames_now = commit(&mut c);
+    assert_eq!(frames_now[&13], button, "the shown tab's right header item");
+    assert_eq!(
+        frames_now[&14], button,
+        "the button in the shown header item"
+    );
+    assert_eq!(
+        frames_now[&23], hidden,
+        "the hidden tab's right header item"
+    );
+    assert_eq!(
+        frames_now[&24], hidden,
+        "the button in the hidden right item"
+    );
+    assert_eq!(frames_now[&33], hidden, "the hidden tab's left header item");
+    assert_eq!(
+        frames_now[&34], hidden,
+        "the button in the hidden left item"
+    );
+    // Switching tabs shows the newly visible header items and hides the old one.
+    for (first, second, third) in [
+        (false, true, false),
+        (false, false, true),
+        (true, false, false),
+        (false, true, false),
+    ] {
+        apply(
+            &mut c,
+            vec![display(10, first), display(20, second), display(30, third)],
+        );
+        let frames_now = commit(&mut c);
+        for (base, shown) in [(10, first), (20, second), (30, third)] {
+            let expected = if shown { button } else { hidden };
+            assert_eq!(frames_now[&(base + 3)], expected, "item {}", base + 3);
+            assert_eq!(frames_now[&(base + 4)], expected, "button {}", base + 4);
+        }
+    }
+}
+
 /// A canvas checks its images on every draw. What it remembers of a
 /// network image's check goes with the grant: once the grant changes, the
 /// next draw is checked against the new one.

@@ -2167,6 +2167,11 @@ fn keyword(u: &str) -> Option<Vec<Decl>> {
             K::PointerEvents,
             PropertyValue::PointerEvents(Some(PointerEvents::Auto)),
         ),
+        // NSH's React Native value, for the view alone (not inherited).
+        "pointer-events-box-none" => Decl::Set(
+            K::PointerEvents,
+            PropertyValue::PointerEvents(Some(PointerEvents::BoxNone)),
+        ),
         // `user-select` of a text that says `auto` is its parent's: the
         // classes of the views around it reach it (`Core::rebuild_text`).
         "select-none" => Decl::Set(K::UserSelect, PropertyValue::OptBool(Some(false))),
@@ -3075,15 +3080,7 @@ static PREFIXES: &[(&str, Handler)] = &[
                 };
                 return part(Part::Spring(crate::style::spring_of(physics)?));
             }
-            None => {
-                let a = arbitrary(v)?;
-                let args = a.strip_prefix("cubic-bezier(")?.strip_suffix(')')?;
-                let n: Vec<f32> = args.split(',').map(css::number).collect::<Option<_>>()?;
-                let [a, b, c, d] = n.as_slice() else {
-                    return None;
-                };
-                [*a, *b, *c, *d]
-            }
+            None => crate::style::cubic_bezier_function(&arbitrary(v)?)?,
         };
         part(Part::Ease(e))
     }),

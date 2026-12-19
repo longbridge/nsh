@@ -9,11 +9,11 @@
 use std::{
     cell::RefCell,
     rc::Weak,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
-use dispatch2::DispatchQueue;
+use dispatch2::{DispatchQueue, MainThreadBound};
 use nsh_core::{
     NodeId,
     geometry::{Bounds, Point, Points, Size, point},
@@ -22,7 +22,7 @@ use nsh_testing::{
     DragOptions,
     agent::{Key, Native, SystemName},
 };
-use objc2::{Message, msg_send, rc::Retained};
+use objc2::{MainThreadMarker, Message, msg_send, rc::Retained};
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect};
 use objc2_foundation::NSObjectProtocol;
 use objc2_ui_kit::{UILabel, UIView, UIWindow};
@@ -65,6 +65,50 @@ thread_local! {
 /// The view `key` names to agents from now on (on the main thread).
 pub(crate) fn register(key: u64, view: Weak<Inner>) {
     VIEWS.with(|v| v.borrow_mut().insert(key, view));
+}
+
+/// The prefix of the calls [`handle_test_calls`] handles.
+pub(crate) const TEST_CALLS: &str = "nsh.ios.";
+
+/// The name of the call [`handle_test_calls`] handles.
+const POP_TO_ROOT: &str = "nsh.ios.popToRoot";
+
+/// What a UIKit regression test of this crate (`tests/`) needs of UIKit
+/// that a user's input cannot do in a test, as calls the app under test
+/// makes (`host.call`), on the main thread: `nsh.ios.popToRoot` pops the
+/// stack that shows to its first page, animated, as UIKit does for the
+/// back button's menu (a touch the agent makes does not open that menu).
+///
+/// Not part of `nsh test`'s steps: only for a test session of an app that
+/// declares these calls (`capabilities.host`), as the platform's own tests
+/// do, since handling them configures the view's channel
+/// ([`nsh_engine::HostChannel::handle`]), which other apps must find as
+/// their host left it.
+pub(crate) fn handle_test_calls(view: &Inner) {
+    let mtm = MainThreadMarker::new().expect("main thread");
+    let container = Arc::new(MainThreadBound::new(view.container.clone(), mtm));
+    view.host().handle(POP_TO_ROOT, move |call| {
+        let container = container.clone();
+        DispatchQueue::main().exec_async(move || {
+            let mtm = MainThreadMarker::new().expect("main queue");
+            let nav = container
+                .get(mtm)
+                .window()
+                .and_then(|w| crate::navigation::shown_stack(&w));
+            match nav {
+                Some(nav) => {
+                    nav.popToRootViewControllerAnimated(true);
+                    call.resolve(nsh_core::JsonValue::Null);
+                }
+                None => call.reject("no stack with pages to pop shows"),
+            }
+        });
+    });
+}
+
+/// Takes [`handle_test_calls`]'s handler out of `view`'s channel again.
+pub(crate) fn drop_test_calls(view: &Inner) {
+    view.host().remove_handler(POP_TO_ROOT);
 }
 
 /// The view the agent acts on, by key (its calls must be `Send`).

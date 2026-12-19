@@ -179,5 +179,8 @@ fn encode(layer: Option<&ShaderLayer>) -> String {
     if matches!(layer.role, ShaderRole::Fill | ShaderRole::Effect) && layer.source_revision != 0 {
         encoded["sourceRevision"] = layer.source_revision.to_string().into();
     }
+    if let Some(hz) = layer.frame_rate {
+        encoded["frameRate"] = hz.into();
+    }
     encoded.to_string()
 }

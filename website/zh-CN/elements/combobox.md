@@ -116,7 +116,7 @@ fn tag_picker() -> impl IntoElement {
 }
 ```
 
-`Combobox` 来自 [`nsh/base`](../modules/nsh-base.md)，在 Rust 中是 `nsh-base` crate。在 Rust 中，`combobox()` 创建一个组合框，每个属性有一个设置方法（`.items(..)`、`.value(..)`、`.multiple(..)`），每个事件有一个监听方法（`.on_change(..)`）。它的条目与 `Select` 的相同：`SelectItem::new(value, title)`，可以用 `.disabled(..)` 和 `.group(..)`，分组方式也和选择框一样（见[条目](./select.md#items)）。
+`Combobox` 来自 [`nsh/base`](../modules/nsh-base.md)，在 Rust 中是 `nsh-base` crate。在 Rust 中，`combobox()` 创建一个组合框，每个属性有一个设置方法（`.items(..)`、`.value(..)`、`.multiple(..)`），每个事件有一个监听方法（`.on_change(..)`）。它的条目与 `Select` 的相同：`SelectItem::new(value, title)`，可以用 `.keywords(..)`、`.disabled(..)` 和 `.group(..)`，分组方式也和选择框一样（见[条目](./select.md#items)）。
 
 <a id="value"></a>
 
@@ -137,11 +137,11 @@ fn tag_picker() -> impl IntoElement {
 
 触发元素是组合框这一行（它的 `class` 和 `style`：字段的边框和填充）中的一个文本输入框，前面是应用的 `prefix`（以标签形式显示的已选条目、一个图标），后面依次是清除按钮、应用的 `triggerButton`（一个箭头）和 `suffix`。
 
-- 输入会打开列表并按标题筛选条目，忽略大小写；没有匹配时显示 `empty`。Down 和 Up 也会打开列表，按触发按钮会打开或关闭它。按输入框也一样，除非其中显示着输入的搜索词：这时按压只放置光标。在触屏设备上，让输入框获得焦点的那次点按会打开它。
+- 输入会打开列表并按标题和 `keywords` 筛选条目，忽略大小写；没有匹配时显示 `empty`。Down 和 Up 也会打开列表，按触发按钮会打开或关闭它。按输入框也一样，除非其中显示着输入的搜索词：这时按压只放置光标。在触屏设备上，让输入框获得焦点的那次点按会打开它。
 - 单个值时，输入框显示已选条目的标题（没有时显示 `placeholder`）。输入框获得焦点时标题被选中，所以输入的内容会替换它。
 - 在 `multiple` 时，输入框显示搜索词；已选条目由应用显示，放在 `prefix` 中或组合框旁边。
 
-搜索词默认属于组合框自己，每次打开从 `defaultQuery`（没有则为空）开始；有 `query` 时由应用持有：`onQueryChange({ query })` 报告输入的内容，应用把 `query` 设为它以跟随，用来按自己的方式筛选，或给出一个起始搜索词。设置 `filterable={false}` 后，组合框会跳过内置按标题筛选，按原样显示 `items` 中的每一项（新的搜索词仍会高亮第一个可用项），便于应用在 `onQueryChange` 中向服务器或自定义匹配器请求结果；等待结果期间设置 `loading`，`empty` 会暂不显示且列表对屏幕阅读器处于忙碌状态。
+搜索词默认属于组合框自己，每次打开从 `defaultQuery`（没有则为空）开始；有 `query` 时由应用持有：`onQueryChange({ query })` 报告输入的内容，应用把 `query` 设为它以跟随，用来按自己的方式筛选，或给出一个起始搜索词。设置 `filterable={false}` 后，组合框会跳过内置筛选，按原样显示 `items` 中的每一项（新的搜索词仍会高亮第一个可用项），便于应用在 `onQueryChange` 中向服务器或自定义匹配器请求结果；等待结果期间设置 `loading`，`empty` 会暂不显示且列表对屏幕阅读器处于忙碌状态。
 
 <a id="footer"></a>
 
@@ -221,6 +221,7 @@ fn tag_picker() -> impl IntoElement {
 | `onQueryChange` | `.on_query_change(\|query\| ..)` | 用户在输入框中输入了内容：`{ query }`。设置 `query` 以跟随它。 |
 | `onOpenChange` | `.on_open_change(\|e\| ..)` | 列表打开或关闭了，以及原因（`{ open, reason }`）。设置 `open` 以跟随它。 |
 | `onOpen`、`onClose` | `.on_open(..)`、`.on_close(..)` | 列表已显示，或已消失。 |
+| `onPosition` | `.on_position(\|e\| ..)` | 以弹出层呈现时：弹出层已放置：`placement`（它所在的一侧）、`bounds`（它的框）、`available`（那一侧的空间）。 |
 | `onCancel` | `.on_cancel(..)` | 用户没有通过会关闭列表的选择而关闭了它（Escape 或返回、在外面或背景层上按压）。 |
 
 它们按这个顺序到来：选择时先是 `onChange`，没有选择就关闭时先是 `onCancel`，然后是 `onOpenChange`，列表关闭时是 `onConfirm`，列表显示或消失之后是 `onOpen` 或 `onClose`。

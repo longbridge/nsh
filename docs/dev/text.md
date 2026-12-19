@@ -108,8 +108,9 @@
   Taffy's fallback for a box without a baseline: texts of different sizes in a row then sit off each other's baseline
   by the difference of what is below their baselines. Only a text
   aligned by baseline is asked (`layout_tree::Aligned`, from its `align-self` or its container's `align-items`), and
-  only when it is laid out, not measured (Taffy's baseline pass lays its items out); a text measured by an estimate has
-  none.
+  only when it is laid out, not measured (Taffy's baseline pass lays its items out); a deferred single-style text
+  estimates its baseline from a cached one-character sample in `MeasureCache::lines` and still verifies its real
+  baseline once materialized.
 - CoreText (macOS and iOS) measures a text by typesetting it in a box as wide as the constraint and reading CoreText's
   suggested size from that frame's lines (`Prepared::frame_size`). Laying it out in a box that frame holds (as wide,
   or for flush-left text any width from its widest line to the one measured, and tall enough) takes those lines
