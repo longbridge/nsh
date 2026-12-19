@@ -492,12 +492,13 @@ impl CanvasFont {
 /// `14px` / `14px/1.2` / `1.5rem` / `12pt`: the size.
 fn font_size(word: &str) -> Option<Points> {
     let word = word.split('/').next()?;
-    let (num, scale) = if let Some(n) = word.strip_suffix("px") {
+    let unit = |unit| crate::css::strip_unit(word, unit);
+    let (num, scale) = if let Some(n) = unit("px") {
         (n, 1.0)
-    } else if let Some(n) = word.strip_suffix("rem").or_else(|| word.strip_suffix("em")) {
+    } else if let Some(n) = unit("rem").or_else(|| unit("em")) {
         (n, 16.0)
     } else {
-        (word.strip_suffix("pt")?, 4.0 / 3.0)
+        (unit("pt")?, 4.0 / 3.0)
     };
     num.parse::<f32>()
         .ok()
@@ -1917,6 +1918,12 @@ mod tests {
             crate::style::font_families(quoted_generic.family.as_deref().unwrap())
                 .collect::<Vec<_>>(),
             vec![crate::style::FamilyName::Named("serif")]
+        );
+        // Units are ASCII case-insensitive.
+        assert_eq!(CanvasFont::parse("14PX system-ui").unwrap().size, px(14.0));
+        assert_eq!(
+            CanvasFont::parse("1.5Rem system-ui").unwrap().size,
+            px(24.0)
         );
         let f = CanvasFont::parse("600 12px/1.5 system-ui").unwrap();
         assert_eq!((f.size, f.weight, f.family), (px(12.0), 600, None));
