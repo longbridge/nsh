@@ -1719,6 +1719,16 @@ function frameViewport(frame, colorScheme) {
   return { rect, release: () => state.release() };
 }
 
+/** Compiles `nsh.wasm` once so multiple players can instantiate isolated
+ * WASM instances from the same compiled module. */
+export async function compileWasm(url = new URL("nsh.wasm", import.meta.url)) {
+  const response = await (typeof url === "string" || url instanceof URL ? fetch(url) : url);
+  const type = response.headers.get("Content-Type")?.trim().toLowerCase();
+  return type === "application/wasm" && WebAssembly.compileStreaming
+    ? await WebAssembly.compileStreaming(response)
+    : await WebAssembly.compile(await response.arrayBuffer());
+}
+
 /** Loads the runtime and makes a player in `container`. */
 export async function createPlayer(container, options = {}) {
   const player = new Player(container, options);
@@ -2067,12 +2077,9 @@ class Player {
     // One request either way: a host that does not serve exactly
     // `application/wasm` (streaming compilation rejects any other type,
     // parameters such as `; charset=utf-8` included) gets the body compiled
-    // whole instead of streamed.
-    const response = await (typeof url === "string" || url instanceof URL ? fetch(url) : url);
-    const type = response.headers.get("Content-Type")?.trim().toLowerCase();
-    const module = type === "application/wasm" && WebAssembly.compileStreaming
-      ? await WebAssembly.compileStreaming(response)
-      : await WebAssembly.compile(await response.arrayBuffer());
+    // whole instead of streamed. A pre-compiled `WebAssembly.Module` skips
+    // fetching and compilation altogether.
+    const module = url instanceof WebAssembly.Module ? url : await compileWasm(url);
     const glue = glueLoad && (await glueLoad);
     if (glue) {
       if (typeof glue.__nsh_imports !== "function" || typeof glue.__nsh_finalize !== "function") {
@@ -2081,6 +2088,12 @@ class Player {
       // NSH's own imports (`nsh`, `env`) stay these.
       for (const [name, fields] of Object.entries(glue.__nsh_imports())) {
         imports[name] = name in imports ? { ...fields, ...imports[name] } : fields;
+      }
+    }
+    if (this.options.wasmImports) {
+      // Extra imports supplied by an embedding crate's host page; NSH's own imports win.
+      for (const [name, fields] of Object.entries(this.options.wasmImports)) {
+        imports[name] = name in imports ? { ...fields, ...imports[name] } : { ...fields };
       }
     }
     // A module that links wasm-bindgen without calling JS through it (the
@@ -2854,6 +2867,27 @@ class Player {
     this.begin(width, (environment) => {
       this.withStrings([environment], (p, l) => this.wasm.nsh_environment(p, l));
       return this.wasm.nsh_start_rust(width, height, this.dark ? 1 : 0, devicePixelRatio || 1);
+    });
+  }
+
+  /**
+   * Starts a custom app entry point exported by an embedding crate (`start_app`),
+   * applying optional host `params` and the current environment first.
+   */
+  start(fn, { params } = {}) {
+    const [width, height] = this.reset();
+    if (params !== undefined && this.wasm.nsh_set_host_params) {
+      this.withStrings([JSON.stringify(params)], (p, l) => this.wasm.nsh_set_host_params(p, l));
+    }
+    this.begin(width, (environment) => {
+      this.withStrings([environment], (p, l) => this.wasm.nsh_environment(p, l));
+      return fn({
+        wasm: this.wasm,
+        width,
+        height,
+        dark: this.dark ? 1 : 0,
+        pixelRatio: devicePixelRatio || 1,
+      });
     });
   }
 
