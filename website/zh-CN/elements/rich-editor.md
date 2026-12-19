@@ -209,7 +209,7 @@ const editor = createRichEditor({ schema, doc: schema.parse("Hello") });
 `RichSchema` 读写文档：`parse(content, format?)`（默认纯文本，也可以是 `"markdown"`、`"html"` 或 JSON）、`parseMarkdown(markdown)`、`serialize(doc, format?)`（默认 Markdown，也可以是 `"text"`、`"html"`、`"json"`）以及 `check(doc)`，它返回填好属性默认值的文档。`nodes`、`marks` 和 `topNode` 列出它的类型。Markdown 对应起步 schema 的名称（`paragraph`、`heading`、`blockquote`、`codeBlock`、`bulletList`、`orderedList`、`listItem`、`bold`、`italic`、`code`、`link`、`strike`）。
 
 引用式链接和图片可以使用文档中任意位置的定义。导出 Markdown 时，目标地址和可选标题会写在链接或图片旁边。
-RichEditor 会将链接和图片的地址、标题中的回车和换行分别导出为 `&#13;` 和 `&#10;`。这样即使标题中有空行，重新导入时也能保留完整的链接和图片。
+RichEditor 会将链接文字、图片替代文字、地址和标题中的回车和换行分别导出为 `&#13;` 和 `&#10;`。这样即使文字中有空行，重新导入时也能保留完整的链接和图片。
 地址中含有空格、制表符或其他 ASCII 控制字符时，RichEditor 会用尖括号括住地址。
 如果链接或图片的地址或标题里含有 `&copy;` 这六个字符，RichEditor 会将它们导出为 `\&copy;`，再次导入时保留原文。
 

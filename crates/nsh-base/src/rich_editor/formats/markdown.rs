@@ -5,8 +5,8 @@
 //! A reference link or image uses the first matching definition in the
 //! document and is written with an inline destination and title.
 //! Both escape literal character references so they survive a second read.
-//! The writer encodes CR and LF in destinations and titles as character
-//! references and encloses destinations with spaces or other ASCII
+//! The writer encodes CR and LF in labels, destinations and titles as
+//! character references and encloses destinations with spaces or other ASCII
 //! controls in angle brackets.
 //!
 //! Tables (the schema's types with table roles, `tables::table_role`)
@@ -1068,7 +1068,8 @@ impl Writer<'_> {
                 if code {
                     code_span(text)
                 } else {
-                    escape(text, line_start)
+                    let linked = marks.iter().any(|m| m.ty.name() == n.link);
+                    escape(text, line_start, !linked)
                 }
             } else if child.ty().name() == n.hard_break {
                 "\\\n".to_string()
@@ -1083,7 +1084,7 @@ impl Writer<'_> {
                 };
                 format!(
                     "![{}]({})",
-                    escape(&attr("alt"), false),
+                    escape(&attr("alt"), false, false),
                     destination(&attr("src"), &attr("title"))
                 )
             } else {
@@ -1211,14 +1212,22 @@ fn starts_character_reference(rest: &str) -> bool {
     }
 }
 
+/// Literal line endings can split a label or title into blocks and are
+/// forbidden in destinations.
+fn line_ending_reference(c: char) -> Option<&'static str> {
+    match c {
+        '\r' => Some("&#13;"),
+        '\n' => Some("&#10;"),
+        _ => None,
+    }
+}
+
 /// A link or image destination and its optional quoted title.
 fn destination(url: &str, title: &str) -> String {
     fn push_escaped(out: &mut String, value: &str, delimiters: &[char]) {
         for (i, c) in value.char_indices() {
-            // Line endings are forbidden in destinations and can start a
-            // new block even inside a quoted title.
-            if matches!(c, '\r' | '\n') {
-                out.push_str(if c == '\r' { "&#13;" } else { "&#10;" });
+            if let Some(reference) = line_ending_reference(c) {
+                out.push_str(reference);
                 continue;
             }
             if c == '\\'
@@ -1256,7 +1265,7 @@ fn destination(url: &str, title: &str) -> String {
 /// Escapes text so it reads back as the same text: the characters that
 /// open inline syntax everywhere, and what starts a block at a line's
 /// start (`#`, `>`, list markers, setext underlines).
-fn escape(text: &str, mut line_start: bool) -> String {
+fn escape(text: &str, mut line_start: bool, allow_line_breaks: bool) -> String {
     let mut out = String::with_capacity(text.len());
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0;
@@ -1293,8 +1302,12 @@ fn escape(text: &str, mut line_start: bool) -> String {
             '!' if chars.get(i + 1) == Some(&'[') => out.push('\\'),
             _ => {}
         }
-        out.push(c);
-        line_start = c == '\n';
+        if !allow_line_breaks && let Some(reference) = line_ending_reference(c) {
+            out.push_str(reference);
+        } else {
+            out.push(c);
+        }
+        line_start = allow_line_breaks && c == '\n';
         i += 1;
     }
     out
@@ -1802,6 +1815,28 @@ mod tests {
     }
 
     #[test]
+    fn link_text_and_image_alt_preserve_blank_lines() {
+        for md in [
+            r#"[first&#10;&#10;last](/doc "Guide")"#,
+            r#"![first&#13;&#10;&#13;&#10;last](/map.png "Map")"#,
+            r"[a&#13;  &#13;b](/doc)",
+            r"![a&#10;&#10;\&#10;](/map.png)",
+            r"[**a&#10;&#10;b**](/doc)",
+            r"[![a&#10;&#10;b](/map.png)](/doc)",
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out.trim_end(), md);
+        }
+    }
+
+    #[test]
+    fn reference_labels_preserve_blank_lines() {
+        let (_, out) =
+            round_trip("[a&#10;&#10;b][doc] ![c&#10;&#10;d][map]\n\n[doc]: /doc\n[map]: /map.png");
+        assert_eq!(out, "[a&#10;&#10;b](/doc) ![c&#10;&#10;d](/map.png)\n");
+    }
+
+    #[test]
     fn titles_preserve_literal_character_references() {
         let (_, out) = round_trip(r#"![plan](/plan.png "A &amp;amp; \"B\"")"#);
         assert_eq!(out.trim_end(), r#"![plan](/plan.png "A \&amp; \"B\"")"#);
@@ -1862,6 +1897,11 @@ mod tests {
         let (doc, out) = round_trip("one\\\ntwo\n");
         assert_eq!(out, "one\\\ntwo\n");
         assert_eq!(doc.child(0).child(1).ty().name(), "hardBreak");
+
+        let md = "one\ntwo\n\n[three\\\nfour](/doc)\n";
+        let (doc, out) = round_trip(md);
+        assert_eq!(out, md);
+        assert_eq!(doc.child(1).child(1).ty().name(), "hardBreak");
     }
 
     #[test]
