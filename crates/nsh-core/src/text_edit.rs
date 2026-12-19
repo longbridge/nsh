@@ -498,7 +498,8 @@ fn class_at(s: &str, at: usize, c: char) -> Class {
 }
 
 /// CJK ideographs, kana and Hangul: a run of them is one word (Windows'
-/// editors have no dictionary either).
+/// editors have no dictionary either) where the platform has no segmenter
+/// (`crate::words`).
 fn is_ideograph(c: char) -> bool {
     matches!(c as u32,
         0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF
@@ -566,6 +567,10 @@ pub fn word_at(s: &str, at: usize) -> (usize, usize) {
         // At the end of its line, or on the empty line past a trailing
         // line break (`probe` is the break before it then).
         return (at, at);
+    }
+    // Chinese or Japanese: the platform's dictionary word there, if any.
+    if let Some(word) = crate::words::spaceless_word_at(s, probe) {
+        return (word.start, word.end);
     }
     let kind = class_at(s, probe, c);
     let mut start = probe;

@@ -591,6 +591,8 @@ impl RootView {
 
     /// What JS sees through `windowSize()`, `safeArea()`, `keyboard()`...
     fn environment(&self) -> Environment {
+        // Chinese and Japanese words for long presses (once per process).
+        nsh_platform_apple::words::install();
         let size = self.bounds().size;
         let (keyboard, keyboard_duration) = self.ivars().keyboard.get();
         // SAFETY: plain getters.
