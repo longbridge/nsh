@@ -511,7 +511,7 @@ impl Mounter {
                 // here eagerly allocates AppKit's ~448-byte `_NSViewLayoutAux`
                 // on every leaf `View` and `Text` even though leaves live only
                 // as `CALayer` sublayers and never enter an `NSView` tree.
-                crate::access::created(&view);
+                crate::access::created();
                 match kind {
                     ViewKind::Input => crate::text_input::create(surface, &view),
                     ViewKind::Canvas => crate::canvas::create(&view),
