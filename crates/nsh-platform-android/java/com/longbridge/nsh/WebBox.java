@@ -56,7 +56,7 @@ import org.json.JSONTokener;
  */
 @SuppressLint({"ViewConstructor", "SetJavaScriptEnabled"})
 final class WebBox extends WidgetBox {
-    private WebView web;
+    private Page web;
     /** Captures sharing this page's texture; ordinary WebViews need no extra layer. */
     private int captureLayers;
     /** Source kind (0 none, 1 uri, 2 html) and fields; null before the first load. */
@@ -67,6 +67,11 @@ final class WebBox extends WidgetBox {
     /** {@code allowNavigation}: the hosts this view may show, one per line (null: not narrowed). */
     private String allowNavigation;
     private boolean scrollable = true;
+    /**
+     * A touch is on the page and the scroll views around are kept out of it ({@link #attach}); with
+     * {@code scrollable={false}}, until the page leaves its drag unused ({@link Page#overScrollBy}).
+     */
+    private boolean holdingTouch;
     // The last props, to set up a WebView made after a renderer ended.
     private boolean javaScriptEnabled, incognito, zoomable;
     private boolean disposed, processGone;
@@ -94,13 +99,14 @@ final class WebBox extends WidgetBox {
         }
     }
 
-    private WebBox(Context context, Mounter mounter, int id, WebView web) {
+    private WebBox(Context context, Mounter mounter, int id, Page web) {
         super(context, mounter, id, web);
         this.web = web;
         attach(web);
     }
 
-    private void attach(WebView web) {
+    private void attach(Page web) {
+        web.box = this;
         if (captureLayers > 0) web.setLayerType(View.LAYER_TYPE_HARDWARE, null);
         web.getSettings().setDomStorageEnabled(true);
         // Match WKWebView and desktop engines: media the page starts from a native message (WebRTC audio)
@@ -110,14 +116,48 @@ final class WebBox extends WidgetBox {
         web.setWebViewClient(new Client());
         web.setWebChromeClient(new Chrome());
         web.setOnTouchListener((v, e) -> {
-            if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
-                // The page handles its drags (scrolls, sliders, sortable lists): keep enclosing scroll views out.
+            int action = e.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                // The page handles its drags (scrolls, sliders, sortable lists): keep enclosing scroll views out,
+                // with `scrollable={false}` until the drag turns out to be one the page leaves unused (Page).
                 v.getParent().requestDisallowInterceptTouchEvent(true);
+                holdingTouch = true;
+            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                holdingTouch = false;
             }
             // Every touch reaches the page, also with `scrollable={false}`, which only stops its viewport
             // scrolling ({@link #NO_SCROLL}): its own drag handlers still hear the moves.
             return false;
         });
+    }
+
+    /**
+     * The page's WebView. Chromium moves the page's viewport through {@link #overScrollBy}: a drag reaches it there
+     * only when nothing inside the page took it (an inner scrollable element, a touch handler that cancels the
+     * moves).
+     */
+    static final class Page extends WebView {
+        WebBox box;
+
+        Page(Context context) {
+            super(context);
+        }
+
+        @Override
+        protected boolean overScrollBy(int deltaX, int deltaY, int scrollX, int scrollY, int scrollRangeX,
+                int scrollRangeY, int maxOverScrollX, int maxOverScrollY, boolean isTouchEvent) {
+            WebBox b = box;
+            if (b != null && !b.scrollable && b.holdingTouch && (deltaX != 0 || deltaY != 0)) {
+                // The drag went to the viewport, which does not scroll: the scroll views around take it, as they do
+                // around a UIScrollView with scrolling off on iOS. The one along the drag intercepts the next move
+                // and the page hears the touch cancelled; the viewport does not move for this step.
+                b.holdingTouch = false;
+                b.requestDisallowInterceptTouchEvent(false);
+                return false;
+            }
+            return super.overScrollBy(deltaX, deltaY, scrollX, scrollY, scrollRangeX, scrollRangeY, maxOverScrollX,
+                    maxOverScrollY, isTouchEvent);
+        }
     }
 
     @Override
@@ -174,9 +214,9 @@ final class WebBox extends WidgetBox {
      * and shows what it has instead.
      */
     static Box make(Context context, Mounter mounter, int id) {
-        WebView web;
+        Page web;
         try {
-            web = new WebView(context);
+            web = new Page(context);
         } catch (RuntimeException e) {
             android.util.Log.w("nsh", "WebView is not available: " + e);
             mounter.eventMap(id, Native.ERROR, new String[] {"message", "code"},
@@ -526,9 +566,9 @@ final class WebBox extends WidgetBox {
      */
     @SuppressWarnings("deprecation") // setSaveFormData, as in configure.
     private boolean revive() {
-        WebView fresh;
+        Page fresh;
         try {
-            fresh = new WebView(getContext());
+            fresh = new Page(getContext());
         } catch (RuntimeException e) {
             android.util.Log.w("nsh", "WebView is not available: " + e);
             mounter.eventMap(id, Native.ERROR, new String[] {"message", "code"},

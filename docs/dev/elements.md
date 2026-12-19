@@ -987,7 +987,10 @@ still scroll it, as a `UIScrollView` with `scrollEnabled` off on iOS. Android an
 put `html { overflow: hidden !important; }` in each document (Android from `WebBox.java`
 as the document starts and when the prop changes, never by keeping moves from the
 WebView), Linux a user style sheet hiding the top document's overflow; macOS keeps wheel
-and trackpad scrolls from the page.
+and trackpad scrolls from the page. A drag the page leaves to its viewport goes to the
+scroll views around, as on iOS: Android's `WebBox` keeps them out from the touch's start
+and lets them take the drag once Chromium hands it to the viewport, so the page's inner
+scrollable elements and its handlers that cancel moves keep theirs.
 
 A page's own full-screen request (`element.requestFullscreen()`, a video's full-screen
 button) needs no prop or capability. iOS and macOS turn on `WKPreferences`'
