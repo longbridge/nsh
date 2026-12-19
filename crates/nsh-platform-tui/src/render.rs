@@ -2151,7 +2151,7 @@ fn text(
     let TextCells {
         text: text_cells,
         links,
-        link,
+        link: outer_link,
     } = cells;
     let TextPlace {
         layout,
@@ -2161,6 +2161,21 @@ fn text(
         focused,
     } = place;
     let visible = bounds.clipped(visible);
+    let mut inline_links = None;
+    if let Some(text) = &view.text_content
+        && !text.link_hrefs.is_empty()
+    {
+        let mut pending = Vec::with_capacity(text.link_hrefs.len());
+        for href in &text.link_hrefs {
+            if let Some(span) = text.links.get(href.link as usize) {
+                pending.push((span, href));
+            }
+        }
+        pending.sort_unstable_by_key(|(span, href)| {
+            (std::cmp::Reverse(span.start), span.end, href.link)
+        });
+        inline_links = Some((pending, Vec::new()));
+    }
     // Where the scroll view's viewport, not the text's own box or a box
     // that clips it, cuts the text: what is cut there scrolls into view.
     let viewport_cuts_right = viewport
@@ -2243,11 +2258,12 @@ fn text(
                     }
                 }
             }
+            let range = glyph.range();
             // The focused link's characters are reversed, as a focused
             // control's label is.
             if let Some(focused) = &focused
-                && glyph.range().start < focused.end
-                && focused.start < glyph.range().end
+                && range.start < focused.end
+                && focused.start < range.end
             {
                 modifier = (modifier | Modifier::REVERSED) - Modifier::DIM;
             }
@@ -2297,6 +2313,21 @@ fn text(
                         buffer.content[before].set_symbol("…");
                     }
                 }
+            }
+            let mut link = outer_link;
+            if let Some((pending, active)) = &mut inline_links
+                && !range.is_empty()
+            {
+                while active.pop_if(|(end, _)| *end <= range.start).is_some() {}
+                while let Some((span, href)) = pending.pop_if(|(span, _)| span.start <= range.start)
+                {
+                    if range.start < span.end
+                        && let Some(open) = crate::link::open(span.node, &href.href)
+                    {
+                        active.push((span.end, open));
+                    }
+                }
+                link = active.last().map(|(_, open)| open).or(outer_link);
             }
             for (offset, cx) in (start..end).enumerate() {
                 let at = buffer.index_of(cx as u16, y);
