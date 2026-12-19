@@ -2661,6 +2661,45 @@ fn a_text_breaks_its_lines_within_its_maximum_width() {
 }
 
 #[test]
+fn a_legend_wraps_into_columns_beside_a_taller_chart() {
+    let mut ops = view(
+        2,
+        ROOT_ID,
+        &[
+            ("flexDirection", V::Str("row")),
+            ("maxHeight", V::Number(64.0)),
+        ],
+    );
+    ops.extend(view(
+        3,
+        2,
+        &[
+            ("alignSelf", V::Str("flex-start")),
+            ("flexWrap", V::Str("wrap")),
+            ("maxHeight", V::Number(32.0)),
+        ],
+    ));
+    for (id, day) in [(4, "Mon"), (6, "Tue"), (8, "Wed"), (10, "Thu")] {
+        ops.extend(text(id, 3, day));
+    }
+    ops.extend(view(
+        12,
+        2,
+        &[("width", V::Number(96.0)), ("minHeight", V::Number(80.0))],
+    ));
+    ops.extend(text(13, 2, "Total"));
+    ops.push(style_op(
+        13,
+        &[("minHeight", V::Number(64.0)), ("maxHeight", V::Str("50%"))],
+    ));
+    let batch = laid_out(ops);
+    assert_eq!(frame_of(&batch, 3), Some(rect(0.0, 0.0, 48.0, 32.0)));
+    assert_eq!(frame_of(&batch, 8), Some(rect(24.0, 0.0, 24.0, 16.0)));
+    assert_eq!(frame_of(&batch, 12), Some(rect(48.0, 0.0, 96.0, 80.0)));
+    assert_eq!(frame_of(&batch, 13), Some(rect(144.0, 0.0, 40.0, 32.0)));
+}
+
+#[test]
 fn a_wrapping_row_breaks_its_lines_at_its_fills_bases() {
     // Six tiles `flexGrow: 1` at `flexBasis: 28%` in a 320pt (40
     // columns) row that wraps: three on a line, as CSS's, each a
