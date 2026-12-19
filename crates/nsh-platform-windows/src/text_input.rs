@@ -2303,6 +2303,11 @@ pub(crate) fn follow_focused_in(surface_key: u64, ancestor: &NshView) {
     }
 }
 
+/// Whether `view`'s input is multiline (false for a view with none).
+pub(crate) fn multiline(view: &NshView) -> bool {
+    input_of(view).is_some_and(|i| i.multiline())
+}
+
 /// True while `view` hosts a text input with an active IME composition.
 pub(crate) fn is_composing(view: &NshView) -> bool {
     input_of(view).is_some_and(|i| i.is_composing())
