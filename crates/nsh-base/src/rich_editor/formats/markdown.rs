@@ -4,6 +4,7 @@
 //! moved outside delimiters, fences longer than the code's backtick runs.
 //! A reference link or image uses the first matching definition in the
 //! document and is written with an inline destination and title.
+//! Both escape literal character references so they survive a second read.
 //!
 //! Tables (the schema's types with table roles, `tables::table_role`)
 //! read from GFM pipe tables, the first row as header cells, and from
@@ -1189,22 +1190,53 @@ fn code_span(text: &str) -> String {
     format!("{fence}{pad}{text}{pad}{fence}")
 }
 
-/// A link or image destination and title: angle brackets when the URL has spaces
-/// or parentheses, the title quoted with its quotes escaped.
+/// Whether the text after an `&` starts a CommonMark character reference.
+fn starts_character_reference(rest: &str) -> bool {
+    // The longest name has 31 bytes. Bound the search even for a URL
+    // with many query parameters and no semicolon.
+    let Some(end) = rest.bytes().take(32).position(|b| b == b';') else {
+        return false;
+    };
+    match &rest.as_bytes()[..end] {
+        [b'#', b'x' | b'X', digits @ ..] => {
+            (1..=6).contains(&digits.len()) && digits.iter().all(u8::is_ascii_hexdigit)
+        }
+        [b'#', digits @ ..] => {
+            (1..=7).contains(&digits.len()) && digits.iter().all(u8::is_ascii_digit)
+        }
+        _ => html5ever::data::NAMED_ENTITIES.contains_key(&rest[..=end]),
+    }
+}
+
+/// A link or image destination and its optional quoted title.
 fn destination(url: &str, title: &str) -> String {
-    // Escape literal backslashes before adding escapes for angle brackets.
-    let mut url = url.replace('\\', "\\\\");
-    if url.contains([' ', '(', ')', '<', '>']) || url.is_empty() {
-        url = format!("<{}>", url.replace('<', "\\<").replace('>', "\\>"));
+    fn push_escaped(out: &mut String, value: &str, delimiters: &[char]) {
+        for (i, c) in value.char_indices() {
+            if c == '\\'
+                || delimiters.contains(&c)
+                || (c == '&' && starts_character_reference(&value[i + 1..]))
+            {
+                out.push('\\');
+            }
+            out.push(c);
+        }
     }
-    if title.is_empty() {
-        url
-    } else {
-        format!(
-            "{url} \"{}\"",
-            title.replace('\\', "\\\\").replace('"', "\\\"")
-        )
+
+    let mut out = String::with_capacity(url.len() + title.len() + 5);
+    let wrap = url.is_empty() || url.contains([' ', '(', ')', '<', '>']);
+    if wrap {
+        out.push('<');
     }
+    push_escaped(&mut out, url, &['<', '>']);
+    if wrap {
+        out.push('>');
+    }
+    if !title.is_empty() {
+        out.push_str(" \"");
+        push_escaped(&mut out, title, &['"']);
+        out.push('"');
+    }
+    out
 }
 
 /// Escapes text so it reads back as the same text: the characters that
@@ -1678,6 +1710,35 @@ mod tests {
             let (_, out) = round_trip(md);
             assert_eq!(out.trim_end(), md);
         }
+    }
+
+    #[test]
+    fn destinations_preserve_literal_character_references() {
+        for md in [
+            r"[doc](docs/\&copy;.html)",
+            r"![map](<My Maps/\&#35;1.png>)",
+            r"[path](dir\\\&#x2F;file)",
+            r"[math](/\&CounterClockwiseContourIntegral;\&#X00003B;)",
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out.trim_end(), md);
+        }
+    }
+
+    #[test]
+    fn titles_preserve_literal_character_references() {
+        let (_, out) = round_trip(r#"![plan](/plan.png "A &amp;amp; \"B\"")"#);
+        assert_eq!(out.trim_end(), r#"![plan](/plan.png "A \&amp; \"B\"")"#);
+    }
+
+    #[test]
+    fn destinations_leave_other_ampersands_unescaped() {
+        let (_, out) = round_trip("[search](/?q=a&amp;sort=asc&page=2)");
+        assert_eq!(out.trim_end(), "[search](/?q=a&sort=asc&page=2)");
+
+        let md = "[doc](/&unknown;/&copy/&#xZZ;/&#12345678;)";
+        let (_, out) = round_trip(md);
+        assert_eq!(out.trim_end(), md);
     }
 
     #[test]

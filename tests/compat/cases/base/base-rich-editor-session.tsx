@@ -75,6 +75,11 @@ function App() {
       const nodes = schema.parseMarkdown(md).content?.[0].content;
       return `${nodes?.[0].marks?.[0].attrs?.href} ${nodes?.[1].attrs?.src}`;
     });
+    step("Literal entities", () => {
+      const md = schema.serialize(schema.parseMarkdown('[doc](/&amp;copy;)![map](/&amp;#35;.png "&amp;amp;")'));
+      const nodes = schema.parseMarkdown(md).content?.[0].content;
+      return `${nodes?.[0].marks?.[0].attrs?.href} ${nodes?.[1].attrs?.src} ${nodes?.[1].attrs?.title}`;
+    });
     step("Code span", () => {
       const md = schema.serialize(schema.parseMarkdown("`  a  `"));
       return `[${schema.parseMarkdown(md).content?.[0].content?.[0].text}]`;
