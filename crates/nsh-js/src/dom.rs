@@ -928,6 +928,21 @@ unsafe extern "C" fn screen_gone(
     UNDEFINED
 }
 
+unsafe extern "C" fn selection_menu_gone(
+    cx: *mut JsContext,
+    _this: JsValue,
+    _argc: c_int,
+    _argv: *mut JsValue,
+    _magic: c_int,
+    data: *mut JsValue,
+) -> JsValue {
+    let mut id = 0f64;
+    // SAFETY: set_prop supplied the view id as the sole data value.
+    unsafe { qjs::JS_ToFloat64(cx, &mut id, *data) };
+    crate::desktop::clear_header(cx, id as NodeId, crate::desktop::Handlers::SelectionMenu);
+    UNDEFINED
+}
+
 /// Logs `message` with the VM's warnings (once), as a host prop's.
 pub(crate) fn warn(cx: *mut JsContext, message: String) {
     dom(cx).shared.warnings.borrow_mut().warn(message);
@@ -1387,6 +1402,9 @@ unsafe extern "C" fn node_mark(rt: *mut qjs::JSRuntime, obj: JsValue, mark: qjs:
             qjs::JS_MarkValue(rt, (*cur).object, mark);
             cur = (*cur).next_sibling;
         }
+    }
+    if data.tag == Some(Tag::Screen) || data.selection_menu {
+        crate::desktop::mark_header_rt(rt, data.id, mark);
     }
     for &(_, v) in &data.handlers {
         unsafe { qjs::JS_MarkValue(rt, v, mark) };
@@ -2351,8 +2369,21 @@ fn set_prop(
         _ => {}
     }
     if name == "selectionMenu" {
+        // A bound prop's effect can run again without replacing the menu.
+        // Register once with the owner that made the view instead.
         // SAFETY: live node data.
-        unsafe { (*p).selection_menu = true };
+        let had_menu = unsafe { std::mem::replace(&mut (*p).selection_menu, true) };
+        if !had_menu {
+            let owner = owner_of_node(cx, id);
+            if owner != reactive::NONE_OWNER {
+                let mut id = qjs::JS_NewFloat64(id as f64);
+                // SAFETY: only the numeric id, never the view, goes into the cleanup.
+                let cleanup = unsafe {
+                    qjs::JS_NewCFunctionData(cx, Some(selection_menu_gone), 0, 0, 1, &mut id)
+                };
+                reactive::with_owner(cx, owner, || reactive::add_cleanup(cx, cleanup));
+            }
+        }
         return crate::desktop::set_selection_menu(cx, id, value);
     }
     if name == "headerLeftItems" || name == "headerRightItems" {
@@ -8940,6 +8971,90 @@ mod tests {
         assert_eq!(&first[first.len() - 2..], ["release 2", "release 4"]);
         host.collect_garbage();
         assert!(ops(&host, true).is_empty(), "the kept view stays");
+    }
+
+    #[test]
+    fn selection_menu_capturing_a_parent_collects_after_unmount() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { mount } from "nsh";
+            import { append, element, prop } from "nsh:rt";
+            // Make the tree outside the mount owner so only GC can break the cycle.
+            (() => {
+                const ref = { current: element("view") };
+                const child = element("view");
+                append(ref.current, child);
+                prop(child, "selectionMenu", [{ label: "Copy", onSelect: () => ref.current }]);
+                globalThis.dispose = mount(() => ref.current);
+            })();
+            "#,
+        )
+        .unwrap();
+        ops(&host, true);
+        host.eval_script("unmount.js", "dispose()").unwrap();
+        host.collect_garbage();
+        let mut released = ops(&host, true);
+        released.retain(|op| op.starts_with("release "));
+        released.sort();
+        assert_eq!(released, ["release 2", "release 4"]);
+    }
+
+    #[test]
+    fn selection_menu_follows_the_view_owner_not_the_updating_effect() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { effect, mount, signal } from "nsh";
+            import { element, prop } from "nsh:rt";
+            const tick = signal(0);
+            const dispose = mount(() => {
+                const view = globalThis.kept = element("view");
+                const bind = () => {
+                    const onSelect = () => view;
+                    prop(view, "selectionMenu", [{ label: "Copy", onSelect }]);
+                    return new WeakRef(onSelect);
+                };
+                effect(() => {
+                    if (tick()) return;
+                    for (const clear of [undefined, []]) {
+                        const old = bind();
+                        prop(view, "selectionMenu", clear);
+                        if (old.deref()) throw Error("kept cleared menu");
+                    }
+                    const old = bind();
+                    globalThis.current = bind();
+                    if (old.deref()) throw Error("kept replaced menu");
+                });
+                return view;
+            });
+            tick.set(1);
+            if (!current.deref()) throw Error("lost active menu");
+            dispose();
+            if (current.deref()) throw Error("kept disposed menu");
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn header_items_capturing_their_screen_collect() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { element, prop } from "nsh:rt";
+            (() => {
+                const page = element("screen");
+                const items = [{ label: "Done", onPress: () => page }];
+                prop(page, "headerLeftItems", items);
+                prop(page, "headerRightItems", items);
+            })();
+            "#,
+        )
+        .unwrap();
+        ops(&host, true);
+        host.collect_garbage();
+        assert_eq!(ops(&host, true), ["release 2"]);
     }
 
     #[test]
