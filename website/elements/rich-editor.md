@@ -304,7 +304,8 @@ returns the document with its attribute defaults filled in. `nodes`, `marks` and
 maps to the starter schema's names (`paragraph`, `heading`, `blockquote`, `codeBlock`, `bulletList`,
 `orderedList`, `listItem`, `bold`, `italic`, `code`, `link`, `strike`). Reference links and images can use a
 definition anywhere in the document. Export writes their destinations and optional titles inline.
-RichEditor preserves literal text in link and image URLs and titles. For example, it exports `&copy;` as
+RichEditor wraps URLs containing spaces or tabs in angle brackets to preserve those characters on import.
+It also preserves literal text in link and image URLs and titles. For example, it exports `&copy;` as
 `\&copy;` so importing the Markdown keeps all six characters.
 
 ## Commands

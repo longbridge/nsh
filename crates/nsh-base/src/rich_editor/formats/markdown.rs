@@ -5,6 +5,7 @@
 //! A reference link or image uses the first matching definition in the
 //! document and is written with an inline destination and title.
 //! Both escape literal character references so they survive a second read.
+//! The writer encloses destinations with spaces or tabs in angle brackets.
 //!
 //! Tables (the schema's types with table roles, `tables::table_role`)
 //! read from GFM pipe tables, the first row as header cells, and from
@@ -1223,7 +1224,7 @@ fn destination(url: &str, title: &str) -> String {
     }
 
     let mut out = String::with_capacity(url.len() + title.len() + 5);
-    let wrap = url.is_empty() || url.contains([' ', '(', ')', '<', '>']);
+    let wrap = url.is_empty() || url.contains([' ', '\t', '(', ')', '<', '>']);
     if wrap {
         out.push('<');
     }
@@ -1710,6 +1711,25 @@ mod tests {
             let (_, out) = round_trip(md);
             assert_eq!(out.trim_end(), md);
         }
+    }
+
+    #[test]
+    fn destinations_preserve_tabs() {
+        for md in [
+            "[doc](<docs\tv2>)",
+            "![map](<maps\t1.png> \"Map\")",
+            "[start](<\tstart>)",
+            "![end](<end\t>)",
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out.trim_end(), md);
+        }
+    }
+
+    #[test]
+    fn reference_image_preserves_decoded_tab() {
+        let (_, out) = round_trip("![map][id]\n\n[id]: maps&#9;1.png");
+        assert_eq!(out, "![map](<maps\t1.png>)\n");
     }
 
     #[test]
