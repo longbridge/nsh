@@ -134,8 +134,10 @@ const COMPRESSION_ZSTD: &str = "zstd";
 /// Packages explicitly targeting an older `minRuntime` stay uncompressed so
 /// those runtimes can still load them.
 const COMPRESSION_MIN_RUNTIME: &str = "0.10.0";
-/// Zstd compression level used when assembling packages.
-const ZSTD_LEVEL: i32 = 3;
+/// Zstd compression level used when assembling packages. Packages are built
+/// once and downloaded many times, and zstd decompression speed is independent
+/// of compression level.
+const ZSTD_LEVEL: i32 = 19;
 /// Cap on any single decompressed file (256 MiB) to guard against compression bombs.
 const MAX_DECOMPRESSED_FILE: usize = 256 << 20;
 
@@ -516,12 +518,14 @@ pub fn resign(bytes: &[u8], key: &SecretKey, certificate: &Certificate) -> Resul
 }
 
 /// Compresses `data` with zstd when doing so shrinks it; otherwise returns the
-/// original bytes uncompressed.
+/// original bytes uncompressed. Uses `zstd::bulk::compress` so the exact
+/// uncompressed length is recorded in the zstd frame header for single-pass
+/// pre-allocated decoding.
 fn maybe_compress(data: &[u8]) -> Result<(Vec<u8>, Option<String>), Error> {
     if data.is_empty() {
         return Ok((Vec::new(), None));
     }
-    let compressed = zstd::stream::encode_all(data, ZSTD_LEVEL)
+    let compressed = zstd::bulk::compress(data, ZSTD_LEVEL)
         .map_err(|e| Error::Format(format!("zstd compress: {e}")))?;
     if compressed.len() < data.len() {
         Ok((compressed, Some(COMPRESSION_ZSTD.to_owned())))
@@ -536,10 +540,20 @@ fn decode_file_data(data: &[u8], file: &FileEntry) -> Result<Vec<u8>, Error> {
     match file.compression.as_deref() {
         None => Ok(data.to_vec()),
         Some(COMPRESSION_ZSTD) => {
+            let initial_cap = match zstd::zstd_safe::get_frame_content_size(data) {
+                Ok(Some(size)) if size > MAX_DECOMPRESSED_FILE as u64 => {
+                    return Err(Error::Format(format!(
+                        "file `{}` exceeds maximum decompressed size",
+                        file.path
+                    )));
+                }
+                Ok(Some(size)) => size as usize,
+                _ => 0,
+            };
             let decoder = zstd::stream::read::Decoder::new(data).map_err(|e| {
                 Error::Format(format!("file `{}`: invalid zstd stream: {e}", file.path))
             })?;
-            let mut out = Vec::new();
+            let mut out = Vec::with_capacity(initial_cap);
             decoder
                 .take((MAX_DECOMPRESSED_FILE + 1) as u64)
                 .read_to_end(&mut out)
