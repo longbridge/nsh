@@ -3730,6 +3730,21 @@ impl NshView {
         self.ns().layer()
     }
 
+    /// Its content layer, made but never drawn, does not draw in the next
+    /// commit: it is out of sight, and draws when it shows
+    /// ([`crate::mount::Mounter::revisit`]).
+    pub(crate) fn skip_first_draw(&self) {
+        if let Some((layer, _)) = self.ivars().content.borrow().as_deref()
+            && layer.needsDisplay()
+            // SAFETY: only whether it has contents is read.
+            && unsafe { layer.contents() }.is_none()
+        {
+            // Setting `contents` takes back `setNeedsDisplay`.
+            // SAFETY: no contents is a valid `contents`.
+            unsafe { layer.setContents(None) };
+        }
+    }
+
     /// Its content layer, made (empty, at its size) if it has none: what
     /// shows it as a leaf.
     fn leaf_content_layer(&self) -> Retained<CALayer> {
