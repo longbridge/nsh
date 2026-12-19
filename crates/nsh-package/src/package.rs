@@ -133,6 +133,13 @@ const COMPRESSION_ZSTD: &str = "zstd";
 /// First runtime version whose `nsh-package` reads zstd-compressed payloads.
 /// Packages explicitly targeting an older `minRuntime` stay uncompressed so
 /// those runtimes can still load them.
+///
+/// Matches `Cargo.toml`'s current `0.10.0` on `main` (so `open()` and
+/// `check_min_runtime()` accept it before a release bump); pre-PR `0.10.0` /
+/// `0.10.1` runtimes still refuse compressed packages via `header.critical`.
+/// Bump this to the first release version that ships zstd support (e.g.
+/// `0.10.2` or `0.11.0`) when cutting that release so `HostProfile::check`
+/// filters out older `0.10.x` hosts before download.
 const COMPRESSION_MIN_RUNTIME: &str = "0.10.0";
 /// Zstd compression level used when assembling packages. Packages are built
 /// once and downloaded many times, and zstd decompression speed is independent
@@ -140,6 +147,9 @@ const COMPRESSION_MIN_RUNTIME: &str = "0.10.0";
 const ZSTD_LEVEL: i32 = 19;
 /// Cap on any single decompressed file (256 MiB) to guard against compression bombs.
 const MAX_DECOMPRESSED_FILE: usize = 256 << 20;
+/// Cap on the initial pre-allocated decode buffer (16 MiB) so a forged zstd
+/// frame header cannot trigger a 256 MiB allocation before decoding fails.
+const MAX_INITIAL_DECOMPRESS_CAP: usize = 16 << 20;
 
 /// What a file in a package is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -547,7 +557,7 @@ fn decode_file_data(data: &[u8], file: &FileEntry) -> Result<Vec<u8>, Error> {
                         file.path
                     )));
                 }
-                Ok(Some(size)) => size as usize,
+                Ok(Some(size)) => (size as usize).min(MAX_INITIAL_DECOMPRESS_CAP),
                 _ => 0,
             };
             let decoder = zstd::stream::read::Decoder::new(data).map_err(|e| {
