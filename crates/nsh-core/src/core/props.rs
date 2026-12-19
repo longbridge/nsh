@@ -2157,7 +2157,17 @@ impl<M: TextEngine> Core<M> {
                     AccessibilityProp::Label(v) => a.label = v,
                     AccessibilityProp::Hint(v) => a.hint = v,
                     AccessibilityProp::Description(v) => a.description = v,
-                    AccessibilityProp::Role(v) => a.role = v,
+                    AccessibilityProp::Role(v) => {
+                        let summary = crate::AccessibilityRole::Summary;
+                        if (a.role == summary) != (v == summary)
+                            && self.layout.grid().is_some()
+                            && let Some(layout) = node.layout
+                        {
+                            self.layout.mark_dirty(layout);
+                            self.needs_layout = true;
+                        }
+                        a.role = v;
+                    }
                     AccessibilityProp::State(v) => a.state = v,
                     AccessibilityProp::Value(v) => a.value = v,
                     AccessibilityProp::Hidden(v) => a.hidden = v,
