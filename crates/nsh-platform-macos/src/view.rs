@@ -1081,9 +1081,9 @@ define_class!(
                 if !self.is_window_root() {
                     surface.event(view.id(), nsh_core::EventKind::Focus, nsh_core::EventPayload::None);
                     // A stop the keyboard or the app focuses scrolls into
-                    // view, as a field does; one a click focuses is
-                    // where the pointer is already, and stays.
-                    if !pressing(self.mtm()) {
+                    // view, as a field does; one a click or the pointer
+                    // focuses is where the pointer is already, and stays.
+                    if !pressing(self.mtm()) && !crate::input::focusing_in_place() {
                         crate::scroll::reveal(&surface, &view);
                     }
                 }

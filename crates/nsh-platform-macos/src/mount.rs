@@ -993,6 +993,11 @@ impl Mounter {
                 Some(view) if id != ROOT_ID => crate::input::focus_control(surface, view),
                 _ => {}
             },
+            Command::FocusInPlace => match view {
+                Some(view) if view.kind() == ViewKind::Input => crate::text_input::focus(view),
+                Some(view) if id != ROOT_ID => crate::input::focus_control_in_place(surface, view),
+                _ => {}
+            },
             // A view that is not an input lets go of its own focus only: an
             // input editing elsewhere (a dialog's field that just took the
             // focus) keeps it. The root (`dismiss_keyboard`) ends any

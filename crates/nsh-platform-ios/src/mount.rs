@@ -2556,7 +2556,7 @@ impl Mounter {
             ) => web.command(&c),
             (Command::WebViewRequest(request), Native::Web(web)) => web.web_request(&request),
             (Command::Seek(seconds), Native::Video(video)) => video.seek(seconds),
-            (Command::Focus, Native::Input(input)) => {
+            (Command::Focus | Command::FocusInPlace, Native::Input(input)) => {
                 input.editor_view().becomeFirstResponder();
                 crate::keyboard::request_focus(input.editor_view());
             }
@@ -2565,7 +2565,7 @@ impl Mounter {
             }
             // `ref.focus()` / `ref.blur()` on a view that is not an input:
             // the keyboard focus moves to it as Tab does, if it is a stop.
-            (Command::Focus, native) if id != nsh_core::ROOT_ID => {
+            (Command::Focus | Command::FocusInPlace, native) if id != nsh_core::ROOT_ID => {
                 if let Some(view) = native.focus_view()
                     && view.becomeFirstResponder()
                 {

@@ -837,13 +837,15 @@ impl Headless {
             };
             let id = *id;
             match command {
-                Command::Focus
+                Command::Focus | Command::FocusInPlace
                     if self.screen.input(id).is_some() && !self.screen.in_disabled_view(id) =>
                 {
                     to = None;
                     key = None;
                 }
-                Command::Focus if id != ROOT_ID && self.screen.accepts_key_focus(id) => {
+                Command::Focus | Command::FocusInPlace
+                    if id != ROOT_ID && self.screen.accepts_key_focus(id) =>
+                {
                     to = Some(Some(id));
                     key = Some(id);
                 }

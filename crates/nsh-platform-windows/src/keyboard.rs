@@ -400,8 +400,9 @@ pub(crate) fn focus_target(surface: &Surface, view: &NshView) -> Option<NshView>
     None
 }
 
-/// A press focused `view`: as [`focus_control`], without scrolling it into
-/// view (the pointer is on it).
+/// A press, or the pointer moving onto it (`Command::FocusInPlace`),
+/// focused `view`: as [`focus_control`], without scrolling it into view
+/// (the pointer is on it).
 pub(crate) fn focus_pointer(surface: &std::rc::Rc<Surface>, view: &NshView) {
     if is_stop(view) {
         focus_view(

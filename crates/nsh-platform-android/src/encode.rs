@@ -622,6 +622,7 @@ pub(crate) fn encode(
                 e.int(id as i32);
                 match command {
                     Command::Focus => e.int(0),
+                    Command::FocusInPlace => e.int(72),
                     Command::Blur => e.int(1),
                     Command::ClearSelection => e.int(62),
                     Command::SelectAll => e.int(69),
@@ -2547,6 +2548,27 @@ mod tests {
             assert_eq!(ints(request), vec![COMMAND, 3, 30, 7]);
         }
     }
+
+    #[test]
+    fn the_pointers_focus_has_an_op_of_its_own() {
+        // `Mounter.command`: op 0 focuses as `focus()` does, op 72 without
+        // the scroll views bringing the view into view.
+        let ints = |command: Command| -> Vec<i32> {
+            let batch = MountBatch {
+                items: vec![MountItem::Command { id: 3, command }],
+            };
+            encode(batch, 0, &mut Default::default())
+                .bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| i32::from_le_bytes(*chunk))
+                .collect()
+        };
+        assert_eq!(ints(Command::Focus), vec![COMMAND, 3, 0]);
+        assert_eq!(ints(Command::FocusInPlace), vec![COMMAND, 3, 72]);
+    }
+
     #[test]
     fn a_canvas_render_carries_its_size_scale_and_drawing() {
         use nsh_core::canvas::{CanvasOp, Drawing, Num, render::ImageFormat};

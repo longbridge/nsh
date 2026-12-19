@@ -1242,7 +1242,9 @@ impl Screen {
                 self.js_grants.push(*block);
             }
             Command::ClearJsResponder => self.js_block = false,
-            Command::Focus if self.input(id).is_some() && !self.in_disabled_view(id) => {
+            Command::Focus | Command::FocusInPlace
+                if self.input(id).is_some() && !self.in_disabled_view(id) =>
+            {
                 self.focused = Some(id)
             }
             Command::Blur if id == ROOT || self.focused == Some(id) => self.focused = None,
