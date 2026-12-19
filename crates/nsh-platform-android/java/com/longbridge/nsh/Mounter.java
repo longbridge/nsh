@@ -1073,7 +1073,8 @@ final class Mounter {
      * The app stopped (the view was destroyed, or another app replaced it):
      * its native components hear {@link NshComponent#destroy} now, since no
      * {@code DELETE} follows for them. Those already deleted are not told
-     * again.
+     * again, except the ones still shown in a page that leaves, which hear
+     * it now ({@link #dropKept}).
      */
     void destroyComponents() {
         Notifications.forget(this);
@@ -1086,6 +1087,7 @@ final class Mounter {
             audio = null;
         }
         clearMediaSession();
+        dropAllKept();
         for (int i = 0; i < views.size(); i++) {
             View v = views.valueAt(i);
             releaseImages(v);
@@ -1375,6 +1377,64 @@ final class Mounter {
         }
     }
 
+    /**
+     * Views deleted while the page holding them still shows leaving ({@link StackBox#keeps}): they stay in place,
+     * drawing as they were, until it is gone ({@link #dropKept}).
+     */
+    private final java.util.ArrayList<View> keptDeleted = new java.util.ArrayList<>();
+
+    /** A deleted view stops drawing what it held and leaves its parent. */
+    private void takeDown(View v) {
+        if (v instanceof Box) {
+            ((Box) v).dropShader();
+            ((Box) v).dropGpuView();
+        }
+        detach(v);
+        releaseImages(v);
+        if (v instanceof WebBox) ((WebBox) v).destroy();
+        if (v instanceof VideoBox) ((VideoBox) v).destroy();
+        if (v instanceof ComponentBox) ((ComponentBox) v).destroy();
+    }
+
+    /** Whether {@code v} is in a page a stack still shows leaving ({@link StackBox#keeps}). */
+    private boolean inKeptPage(View v) {
+        // Every delete of a view still in the tree asks: without a page leaving, it costs a look at each stack.
+        boolean any = false;
+        for (int i = stacks.size() - 1; i >= 0 && !any; i--) any = stacks.get(i).keepsAny();
+        if (!any) return false;
+        for (View p = v; p.getParent() instanceof View; p = (View) p.getParent()) {
+            if (p instanceof StackBox.ScreenBox && p.getParent() instanceof StackBox
+                    && ((StackBox) p.getParent()).keeps((StackBox.ScreenBox) p)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Takes down the views deleted while their page still showed leaving, once it no longer does. */
+    void dropKept() {
+        if (keptDeleted.isEmpty()) return;
+        // Taking one down can take a stack out of the window, which calls this again: the views going leave the
+        // list before any is taken down.
+        java.util.ArrayList<View> going = null;
+        for (int i = keptDeleted.size() - 1; i >= 0; i--) {
+            View v = keptDeleted.get(i);
+            if (v.getParent() != null && inKeptPage(v)) continue;
+            keptDeleted.remove(i);
+            if (going == null) going = new java.util.ArrayList<>();
+            going.add(v);
+        }
+        if (going != null) for (int i = 0; i < going.size(); i++) takeDown(going.get(i));
+    }
+
+    /** The app stopped: the views it deleted while their page still showed leaving go now, with the others'. */
+    private void dropAllKept() {
+        if (keptDeleted.isEmpty()) return;
+        java.util.ArrayList<View> going = new java.util.ArrayList<>(keptDeleted);
+        keptDeleted.clear();
+        for (int i = going.size() - 1; i >= 0; i--) takeDown(going.get(i));
+    }
+
     void delete(int id) {
         View v = views.get(id);
         // Still in the tree: a subtree released at once comes as deletes
@@ -1408,10 +1468,6 @@ final class Mounter {
         scrollFollowScreens.remove(id);
         if (v instanceof StackBox.ScreenBox) ((StackBox.ScreenBox) v).detachScroll();
         navShaders.delete(id);
-        if (v instanceof Box) {
-            ((Box) v).dropShader();
-            ((Box) v).dropGpuView();
-        }
         Animator running = layoutAnimators.get(id);
         if (running != null) running.cancel();
         stopEffects(id);
@@ -1420,11 +1476,12 @@ final class Mounter {
         stickyHosts.remove(id);
         forgetStickyOffset(id);
         if (v instanceof ScrollBox) ((ScrollBox) v).forgetSticky();
-        detach(v);
-        releaseImages(v);
-        if (v instanceof WebBox) ((WebBox) v).destroy();
-        if (v instanceof VideoBox) ((VideoBox) v).destroy();
-        if (v instanceof ComponentBox) ((ComponentBox) v).destroy();
+        if (v != null && v.getParent() != null && inKeptPage(v)) {
+            keptDeleted.add(v);
+            if (v instanceof VideoBox) ((VideoBox) v).silence();
+        } else {
+            takeDown(v);
+        }
         if (v instanceof ScrollBox) {
             ((ScrollBox) v).unmounted = true;
             ((ScrollBox) v).headerScrollListener = null;
@@ -1776,6 +1833,24 @@ final class Mounter {
         }
         if (clip) decor.clipPath = clipNow;
         a.start();
+    }
+
+    /**
+     * Ends the layout and style animations running on {@code view} and the views in it, at their ends: what the core
+     * set them to. A hero flight that kept them hidden drops the moves the core sent meanwhile ({@link HeroFlight}).
+     */
+    void finishMotion(View view) {
+        if (view instanceof Node) {
+            int id = ((Node) view).nodeId();
+            Animator move = layoutAnimators.get(id);
+            if (move != null) move.end();
+            ValueAnimator style = transitions.get(id);
+            if (style != null) style.end();
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = group.getChildCount() - 1; i >= 0; i--) finishMotion(group.getChildAt(i));
+        }
     }
 
     /**
@@ -2757,6 +2832,7 @@ final class Mounter {
                     if (sv instanceof StackBox.ScreenBox && so != null) {
                         ((StackBox.ScreenBox) sv).animation = so.animation;
                         ((StackBox.ScreenBox) sv).hidesBottomBar = so.hidesBottomBar;
+                        ((StackBox.ScreenBox) sv).heroLinks = so.heroLinks;
                     }
                 }
                 stack.reconcile();
@@ -2773,6 +2849,7 @@ final class Mounter {
             boolean canGoBack = index > 0;
             // The up arrow is named after the screen it leads back to.
             ScreenOptions below = canGoBack ? screenOptions.get(((StackBox) stack).screens.get(index - 1)) : null;
+            ((StackBox.ScreenBox) v).heroLinks = o.heroLinks;
             ((StackBox.ScreenBox) v).configure(this, o.title, o.shown, o.transparent, o.backgroundOnScroll,
                     o.tint, o.background, o.titleColor, o.backVisible, o.gesture, o.preventBack, o.animation,
                     o.left, o.right, o.titleView, o.headerHeight, o.centerTitle, o.hidesBottomBar, canGoBack,
@@ -4877,6 +4954,7 @@ final class Mounter {
     }
 
     void eventMap(int id, int kind, String[] keys, Object[] values) {
+        if (sends != null) sends.accept("event " + id + " " + kind);
         long handle = handle();
         if (handle == 0) return;
         Native.eventMap(handle, id, kind, keys, values);
@@ -4888,10 +4966,29 @@ final class Mounter {
      * no app to tell, and the native side takes a live handle only.
      */
     void event(int id, int kind, String text, int count, float x, float y) {
+        if (sends != null) sends.accept("event " + id + " " + kind);
         long handle = handle();
         if (handle == 0) return;
         Native.event(handle, id, kind, text, count, x, y);
     }
+
+    /**
+     * The stack popped page {@code id} itself and flew its heroes back ({@link HeroFlight}), however many showed at
+     * both ends: the core moves none of them again when the app takes the page out, and one that did not fly leaves
+     * with the page. Sent before the page's {@code DISMISS}.
+     */
+    void heroesReturned(int id) {
+        if (sends != null) sends.accept("heroesReturned " + id);
+        long handle = handle();
+        if (handle == 0) return;
+        Native.heroesReturned(handle, id);
+    }
+
+    /**
+     * Tests: hears what goes to the engine through {@link #event}, {@link #eventMap} and {@link #heroesReturned},
+     * in order, whether an engine runs or not. Null otherwise.
+     */
+    java.util.function.Consumer<String> sends;
 
     void zoom(int id, float scale) {
         long handle = handle();

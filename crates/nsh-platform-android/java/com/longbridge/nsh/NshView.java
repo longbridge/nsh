@@ -1333,9 +1333,14 @@ public class NshView extends FrameLayout {
         // this call: the focused view hears the release here, before the
         // press goes back (`KeyDispatch` reports it once, whichever way it
         // comes; a press that did not come as a key reports nothing).
-        keys.releaseBack(android.os.SystemClock.uptimeMillis());
+        releaseBack();
         if (exiting || handle == 0) return false;
         return mounter.handleBack();
+    }
+
+    /** Back's release, reported once to the focused view: before the press goes back, or alone when it goes nowhere. */
+    void releaseBack() {
+        keys.releaseBack(android.os.SystemClock.uptimeMillis());
     }
 
     /** {@code onBackCancelled}: a held Back's release is cancelled, without going back. */
