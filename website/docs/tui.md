@@ -242,6 +242,8 @@ stand raised on a band and cast a one-Cell shadow; the item under the keyboard o
 the accent. **Dialogs** center a framed box and fade what is behind them; focus stays inside the newest one, Escape
 asks it to close, and closing it gives the focus back to the control that opened it. `AlertDialog` is drawn
 the same way, its buttons `Cancel  OK` in a row (`< Cancel >  < OK >` on 16 colors).
+On a short terminal, the dialog makes room for the buttons by shortening the message with `…`.
+Action sheets scroll to keep the focused option in view.
 
 **Toasts** show on the status line, the screen's bottom row, one at a time: the newest toast's content in a row, and a
 new toast takes the line from the last. Nothing stacks or animates; Escape closes the toast there, as its own buttons

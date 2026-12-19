@@ -702,6 +702,8 @@ What the system draws on other platforms is drawn in the same look (`dialog.rs`,
 - **Alerts** (`AlertDialog.show`, `Command::Dialog`): the screen is dimmed and the dialog is a centered box (at
   most 64 Cells wide) cleared of what is under it, with a rounded dim border, the title in the top border, the
   message wrapped inside and the buttons as `< OK >` in a row at the bottom right; a sheet lists them one per row.
+  On a short terminal the buttons take priority. A sheet keeps at least one message row if it can also show an option.
+  The last visible message row ends in `…` if more follow. A sheet scrolls to keep the focused option in view.
   The focused button is reversed, the default one bold, a destructive one red. An alert puts its cancel button
   first and a sheet last; focus starts on the default button. Tab and the arrows move between buttons, Enter and
   Space choose, Escape chooses cancel or dismisses a cancelable dialog; a press on a button chooses it, one
