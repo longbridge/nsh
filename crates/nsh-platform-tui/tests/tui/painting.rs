@@ -8,8 +8,9 @@ use nsh_platform_tui::{App, Input, Root};
 use ratatui_core::{
     backend::TestBackend,
     buffer::Buffer,
-    style::{Color, Modifier},
-    terminal::Terminal,
+    layout::Rect,
+    style::{Color, Modifier, Style},
+    terminal::{Terminal, TerminalOptions, Viewport},
 };
 
 use super::app::{draw_until, reversed, selected, surface};
@@ -686,6 +687,47 @@ fn an_icon_button_shows_its_accessibility_label() {
         reversed(terminal.backend().buffer(), 3, 0),
         "focused, reversed"
     );
+}
+
+#[component]
+fn IconPanel() -> impl IntoElement {
+    view().flex_1().child(text("财报要点")).child(
+        nsh_base::dialog().child(
+            view()
+                .absolute()
+                .top(px(0.0))
+                .left(px(32.0))
+                .w(px(48.0))
+                .h(px(32.0))
+                .bg(nsh_core::color::rgb(0x123456))
+                .child(icon_button()),
+        ),
+    )
+}
+
+#[test]
+fn an_offset_viewport_keeps_icon_labels_and_clips_wide_characters() {
+    let (mut view, rx) = surface();
+    let viewport = Viewport::Fixed(Rect::new(2, 4, 14, 4));
+    let mut terminal =
+        Terminal::with_options(TestBackend::new(16, 8), TerminalOptions { viewport }).unwrap();
+    view.load(App::Rust(Root::new::<IconPanel>(|| ()))).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "ready");
+    assert_eq!(row(terminal.backend().buffer(), 4, 2..13), "财  │More  │");
+
+    for (width, expected) in [(13, "上 一 页 │"), (12, "上 一   │")] {
+        terminal
+            .draw(|frame| {
+                frame
+                    .buffer_mut()
+                    .set_string(9, 7, "上一页│", Style::new().bg(Color::Green));
+                view.render(frame, Rect::new(2, 4, width, 4));
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(row(buffer, 7, 9..16), expected);
+        assert_eq!(buffer[(13, 7)].bg, Color::Green);
+    }
 }
 
 #[component]
