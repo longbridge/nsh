@@ -60,7 +60,8 @@ impl ResolvedKey {
             | (u8::from(deps & deps::MOTION != 0 && env.reduce_motion) << 2)
             | (u8::from(deps & deps::DEVICE != 0 && env.pointer == Pointer::Fine) << 3)
             | (u8::from(deps & deps::DEVICE != 0 && env.terminal) << 4)
-            | (u8::from(has_current && inherited_color.is_some()) << 5);
+            | (u8::from(has_current && inherited_color.is_some()) << 5)
+            | (u8::from(deps & deps::TRANSPARENCY != 0 && env.reduce_transparency) << 6);
         Self {
             classes: std::ptr::from_ref(classes) as usize,
             states: if deps & deps::STATE != 0 { states } else { 0 },
@@ -373,7 +374,8 @@ const STATE_PARTS: [Part; 11] = [
 
 impl<M: TextEngine> Core<M> {
     /// Sets the environment class variants depend on (`dark:`, `ios:`,
-    /// `motion-reduce:`): nodes whose classes depend on it are styled again.
+    /// `motion-reduce:`, `transparency-reduce:`): nodes whose classes
+    /// depend on it are styled again.
     pub fn set_class_environment(&mut self, mut env: ClassEnvironment) {
         self.system_dark = env.dark;
         env.dark = self.shown_dark();
@@ -422,6 +424,11 @@ impl<M: TextEngine> Core<M> {
         }
         let changed = (if env.dark != self.class_env.dark { deps::DARK } else { 0 })
             | (if env.reduce_motion != self.class_env.reduce_motion { deps::MOTION } else { 0 })
+            | (if env.reduce_transparency != self.class_env.reduce_transparency {
+                deps::TRANSPARENCY
+            } else {
+                0
+            })
             | (if env.pointer != self.class_env.pointer || env.terminal != self.class_env.terminal {
                 deps::DEVICE
             } else {

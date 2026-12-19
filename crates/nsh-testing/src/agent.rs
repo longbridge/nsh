@@ -461,6 +461,7 @@ impl Model {
             .as_deref()
             .and_then(nsh_core::platform::TemperatureUnit::parse);
         pins.reduce_motion = environment.reduced_motion;
+        pins.reduce_transparency = environment.reduced_transparency;
         pins.font_scale = environment.font_scale.map(|s| s as f32);
         pins.ui_scale = environment.ui_scale.map(|s| s as f32);
         pins.safe_area =

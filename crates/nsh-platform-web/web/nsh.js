@@ -4435,6 +4435,8 @@ class Player {
     const changed = () => this.environmentChanged();
     this.reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
     this.reducedMotion.addEventListener("change", changed);
+    this.reducedTransparency = matchMedia("(prefers-reduced-transparency: reduce)");
+    this.reducedTransparency.addEventListener("change", changed);
     // The pixel ratio changes with the page's zoom and the screen: a query
     // for the current one says when it no longer holds.
     const resolution = () => {
@@ -4558,6 +4560,7 @@ class Player {
       // The page's own, which stands whatever language the app shows.
       explicitDirection: directed,
       reduceMotion: this.reducedMotion.matches,
+      reduceTransparency: this.reducedTransparency.matches,
       // Pages hear of no change of it; it is read again with the rest.
       accentColor: webAccent(),
       fontScale: Math.round(fontSize / 16 * 100) / 100,

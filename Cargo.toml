@@ -218,6 +218,7 @@ windows = { version = "0.62", features = [
   "UI_Composition",
   "UI_Composition_Desktop",
   "UI_Notifications",
+  "UI_ViewManagement",
   "Win32_Foundation",
   "Win32_Globalization",
   "Win32_Graphics_Direct2D",

@@ -781,6 +781,7 @@ fn update(surface: &Surface) -> Lifecycle {
     env.locale_settings = settings;
     env.font_scale = 1.0;
     env.reduce_motion = workspace.accessibilityDisplayShouldReduceMotion();
+    env.reduce_transparency = workspace.accessibilityDisplayShouldReduceTransparency();
     env.screen_reader = workspace.isVoiceOverEnabled();
     env.rtl = rtl;
     env.pixel_ratio =

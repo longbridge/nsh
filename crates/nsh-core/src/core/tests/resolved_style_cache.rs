@@ -551,7 +551,7 @@ fn resolved_class_style_cache_matches_uncached_extended() {
                     id,
                     "p-1 sm:dark:hover:bg-red-500 dark:md:px-8 rtl:ms-4 \
                          motion-safe:transition-transform motion-reduce:transition-none \
-                         landscape:p-4 portrait:p-2 pointer-coarse:m-2 pointer-fine:m-1 \
+                         transparency-reduce:bg-white landscape:p-4 portrait:p-2 pointer-coarse:m-2 pointer-fine:m-1 \
                          terminal:rounded-none",
                 ),
                 Op::Insert {
@@ -692,10 +692,11 @@ fn resolved_class_style_cache_matches_uncached_extended() {
     ids.extend(360..365);
 
     let env =
-        |dark: bool, reduce_motion: bool, pointer: Pointer, terminal: bool| ClassEnvironment {
+        |dark: bool, reduce: (bool, bool), pointer: Pointer, terminal: bool| ClassEnvironment {
             dark,
             platform: Platform::Ios,
-            reduce_motion,
+            reduce_motion: reduce.0,
+            reduce_transparency: reduce.1,
             pointer,
             terminal,
         };
@@ -703,13 +704,15 @@ fn resolved_class_style_cache_matches_uncached_extended() {
     apply_both(&mut cached, &mut uncached, build_ops);
     assert_cores_match(&mut cached, &mut uncached, &ids);
 
-    // Dark, reduce-motion, fine pointer, terminal — one at a time, then combined.
+    // Dark, reduce-motion, reduce-transparency, fine pointer, terminal — one
+    // at a time, then combined.
     for e in [
-        env(true, false, Pointer::Coarse, false),
-        env(true, true, Pointer::Coarse, false),
-        env(true, true, Pointer::Fine, false),
-        env(true, true, Pointer::Fine, true),
-        env(false, false, Pointer::Coarse, false),
+        env(true, (false, false), Pointer::Coarse, false),
+        env(true, (true, false), Pointer::Coarse, false),
+        env(true, (false, true), Pointer::Coarse, false),
+        env(true, (true, true), Pointer::Fine, false),
+        env(true, (true, true), Pointer::Fine, true),
+        env(false, (false, false), Pointer::Coarse, false),
     ] {
         cached.set_class_environment(e);
         uncached.set_class_environment(e);

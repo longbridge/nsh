@@ -247,6 +247,9 @@ pub struct TestEnvironment {
     /// Whether the user asked for less motion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reduced_motion: Option<bool>,
+    /// Whether the user asked for less transparency.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reduced_transparency: Option<bool>,
     /// The text size relative to the default (`fontScale()`).
     #[serde(
         default,

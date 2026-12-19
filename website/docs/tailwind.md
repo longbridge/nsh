@@ -117,6 +117,7 @@ Rust components (`nsh/base`'s and those of an app's own crate) accept `class` an
 | `pointer-fine:`, `pointer-coarse:` | The primary pointer is a mouse or trackpad (the desktops, a desktop browser, a terminal) / a finger | `.when(is_desktop(), \|v\| ..)` |
 | `rtl:`, `ltr:` | The [layout direction](./layout.md#right-to-left) | `.direction(LayoutDirection::..)` on a view |
 | `motion-safe:`, `motion-reduce:` | The user's reduce motion setting | `reduce_motion()` |
+| `transparency-reduce:` | The user's reduce transparency setting (NSH's; CSS's `prefers-reduced-transparency`) | `reduce_transparency()` |
 
 Variants combine: `dark:active:bg-zinc-700`, `md:landscape:flex-row`. In Rust, an `AdaptiveColor` in an `.active(..)` style is `dark:active:`.
 

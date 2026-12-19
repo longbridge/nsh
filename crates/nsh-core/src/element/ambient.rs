@@ -107,6 +107,7 @@ struct EnvSignals {
     font_scale: Memo<f32>,
     font_scaling: Memo<crate::platform::FontScaling>,
     reduce_motion: Memo<bool>,
+    reduce_transparency: Memo<bool>,
     screen_reader: Memo<bool>,
     rtl: Memo<bool>,
     pixel_ratio: Memo<f32>,
@@ -159,6 +160,7 @@ impl EnvSignals {
                     signal.with(|e| crate::platform::FontScaling::new(e.font_scale, e.font_curve))
                 }),
                 reduce_motion: part!(reduce_motion),
+                reduce_transparency: part!(reduce_transparency),
                 screen_reader: part!(screen_reader),
                 rtl: part!(rtl),
                 pixel_ratio: part!(pixel_ratio),
@@ -454,6 +456,12 @@ pub fn font_scaling() -> crate::platform::FontScaling {
 /// The user asked for less motion (TS: `reduceMotion()`).
 pub fn reduce_motion() -> bool {
     env(|e| e.reduce_motion)
+}
+
+/// The user asked for less transparency (TS: `reduceTransparency()`):
+/// draw solid surfaces in place of blurs and translucent ones.
+pub fn reduce_transparency() -> bool {
+    env(|e| e.reduce_transparency)
 }
 
 /// A screen reader runs (TS: `screenReaderEnabled()`).

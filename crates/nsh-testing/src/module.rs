@@ -310,6 +310,7 @@ impl Testing {
             locale: options.locale,
             locale_settings: options.locale_settings.unwrap_or_default(),
             reduced_motion: options.reduced_motion,
+            reduced_transparency: options.reduced_transparency,
             font_scale: options.font_scale,
             ui_scale: options.ui_scale,
             platform: options.platform,
@@ -477,6 +478,9 @@ pub struct OpenOptions {
     pub locale_settings: Option<LocaleSettingsOptions>,
     /// The user asked for less motion (false).
     pub reduced_motion: Option<bool>,
+    /// The user asked for less transparency (false):
+    /// `reduceTransparency()` and `transparency-reduce:`.
+    pub reduced_transparency: Option<bool>,
     /// The user's text size relative to the default (`fontScale()`, 1):
     /// on a desktop the system's text size setting no longer changes the
     /// test's layout or screenshots.
@@ -2168,6 +2172,7 @@ pub(crate) struct Launch {
     pub(crate) locale: Option<String>,
     pub(crate) locale_settings: LocaleSettingsOptions,
     pub(crate) reduced_motion: Option<bool>,
+    pub(crate) reduced_transparency: Option<bool>,
     pub(crate) font_scale: Option<f64>,
     pub(crate) ui_scale: Option<f64>,
     /// The platform `open` named (headless: iOS when it named none).

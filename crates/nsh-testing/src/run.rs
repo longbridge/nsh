@@ -1170,6 +1170,7 @@ impl Session {
                 // preferences) in UTC, but for what the test sets.
                 locale_settings: LocaleSettings::of(locale.unwrap_or(Locale::EN_US)),
                 reduce_motion: launch.reduced_motion.unwrap_or(false),
+                reduce_transparency: launch.reduced_transparency.unwrap_or(false),
                 font_scale: launch.font_scale.unwrap_or(1.0) as f32,
                 ui_scale: launch.ui_scale.unwrap_or(1.0) as f32,
                 os: match platform {
@@ -1283,6 +1284,7 @@ impl Session {
         environment.measurement_system = settings.measurement_system.map(|s| s.name().to_owned());
         environment.temperature_unit = settings.temperature_unit.map(|u| u.name().to_owned());
         environment.reduced_motion = launch.reduced_motion;
+        environment.reduced_transparency = launch.reduced_transparency;
         // The text size holds at 1 unless the test gives one: a desktop's
         // text size setting would change the layout from machine to machine.
         let attached = self.run.target.as_ref().is_some_and(|t| t.attached);
@@ -1531,6 +1533,7 @@ fn check_launch(entry: &str, launch: &Launch, target: Option<&HostTarget>) -> Re
                 launch.locale_settings != crate::module::LocaleSettingsOptions::default(),
             ),
             ("reducedMotion", launch.reduced_motion.is_some()),
+            ("reducedTransparency", launch.reduced_transparency.is_some()),
             ("fontScale", launch.font_scale.is_some()),
             ("uiScale", launch.ui_scale.is_some()),
             ("platform", launch.platform.is_some()),
@@ -2026,6 +2029,7 @@ mod tests {
             locale: None,
             locale_settings: Default::default(),
             reduced_motion: None,
+            reduced_transparency: None,
             font_scale: None,
             ui_scale: None,
             platform: None,

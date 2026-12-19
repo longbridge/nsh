@@ -39,6 +39,8 @@
 //!   (`WM_SETTINGCHANGE`, `WM_DWMCOLORIZATIONCOLORCHANGED`);
 //! - reduce motion: Settings > Accessibility > Visual effects > Animation
 //!   effects off (`SPI_GETCLIENTAREAANIMATION`);
+//! - reduce transparency: Settings > Accessibility > Visual effects >
+//!   Transparency effects off (`UISettings::AdvancedEffectsEnabled`);
 //! - right to left: the reading direction of the UI language (what the
 //!   shell's own layout follows);
 //! - the screen reader: `SPI_GETSCREENREADER` (Narrator, NVDA and JAWS set
@@ -226,6 +228,7 @@ struct Settings {
     dark: bool,
     font_scale: f32,
     reduce_motion: bool,
+    reduce_transparency: bool,
     rtl: bool,
     screen_reader: bool,
     keyboard_cues: Option<bool>,
@@ -364,6 +367,10 @@ fn settings() -> Settings {
         )),
         // Animation effects off is Windows' reduce motion.
         reduce_motion: spi_bool(SPI_GETCLIENTAREAANIMATION) == Some(false),
+        // Transparency effects off; WinRT unavailable reads as on.
+        reduce_transparency: windows::UI::ViewManagement::UISettings::new()
+            .and_then(|s| s.AdvancedEffectsEnabled())
+            .is_ok_and(|on| !on),
         rtl: ui_language_rtl(),
         screen_reader: spi_bool(SPI_GETSCREENREADER) == Some(true),
         // Settings > Accessibility > Keyboard > Underline access keys: on,
@@ -586,6 +593,7 @@ fn update(surface: &Surface, settings: Settings) {
     env.locale_settings.time_zone = TimeZone::windows().unwrap_or_default();
     env.font_scale = settings.font_scale;
     env.reduce_motion = settings.reduce_motion;
+    env.reduce_transparency = settings.reduce_transparency;
     env.rtl = settings.rtl;
     env.screen_reader = settings.screen_reader;
     env.keyboard_cues = settings.keyboard_cues;

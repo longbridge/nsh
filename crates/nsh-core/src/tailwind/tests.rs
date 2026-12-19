@@ -1545,6 +1545,16 @@ fn variants() {
     assert_eq!(s.layout.padding.top, taffy::LengthPercentage::length(4.0));
     let (s, _) = styled_with("pt-1 ios:pt-3 android:pt-5", dark, (390.0, 844.0), 0);
     assert_eq!(s.layout.padding.top, taffy::LengthPercentage::length(20.0));
+    let reduced = ClassEnvironment {
+        reduce_transparency: true,
+        ..ClassEnvironment::default()
+    };
+    let solid = "bg-white/50 transparency-reduce:bg-white";
+    assert_ne!(parse(&theme, solid).deps() & deps::TRANSPARENCY, 0);
+    let (s, _) = styled_with(solid, reduced, (390.0, 844.0), 0);
+    assert_eq!(s.view.background_color, Color(0xffff_ffff));
+    let (s, _) = styled_with(solid, ClassEnvironment::default(), (390.0, 844.0), 0);
+    assert_ne!(s.view.background_color, Color(0xffff_ffff));
     let web = ClassEnvironment {
         platform: Platform::Web,
         ..ClassEnvironment::default()
