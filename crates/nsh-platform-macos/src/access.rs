@@ -833,10 +833,12 @@ fn appears(old: Option<&Spec>, new: &Spec) -> bool {
     new.role == Ax::Alert && !new.hidden && old.is_none_or(|o| o.role != Ax::Alert || o.hidden)
 }
 
-/// A view was created: it is no element until its props say so.
-pub(crate) fn created(view: &NshView) {
+/// A view was created: it is no element until its props say so, which is
+/// already what an `NSView` answers (`isAccessibilityElement` is `false`).
+/// Writing it anyway stores the value in AppKit's attribute table, a cost
+/// every view of a page paid when it mounted.
+pub(crate) fn created() {
     table::invalidate();
-    view.ns().setAccessibilityElement(false);
 }
 
 /// The view's props changed.
