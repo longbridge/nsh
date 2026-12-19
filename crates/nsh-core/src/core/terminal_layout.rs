@@ -963,7 +963,11 @@ fn kind(tree: &impl Tree, node: NodeId) -> Kind {
             || role.scroll
             || role.root
             || role.fills
-            || role.sized,
+            || role.sized
+            || (style.size.height.into_raw().tag() == CompactLength::PERCENT_TAG
+                && tree
+                    .parent(node)
+                    .is_some_and(|p| tree.style(p).overflow.y == Overflow::Scroll)),
     }
 }
 
@@ -2104,17 +2108,27 @@ pub(crate) fn compute(
         // A percentage of this box's height is of its explicit height
         // when the layout does not keep it (a histogram's bars in a 36pt
         // row): the same in every pass, measured or placed.
-        let stated_h =
-            dim(tree.style(node).size.height, parent_h).map(|v| (grid.rows(v) - edges.y()).max(0));
+        let s = tree.style(node);
+        let stated_h = dim(s.size.height, parent_h).map(|v| (grid.rows(v) - edges.y()).max(0));
+        // A scroll view's content is unbounded along its axis.
+        let list = role.scroll && role.sized && !spec.grid;
+        let scroll_x = s.overflow.x == Overflow::Scroll || (list && row);
+        let scroll_y = s.overflow.y == Overflow::Scroll || (list && !row);
+        let basis_h = if spec.grid && !scroll_y {
+            room_h
+        } else {
+            content_h.or(stated_h).or(room_h)
+        };
         let area = Area {
-            known: (content_w, content_h),
-            room: (room_w, room_h),
-            stated_h,
-            // A scroll view's content is unbounded along its axis.
-            unbounded: role.scroll,
+            known: (
+                content_w.filter(|_| !scroll_x),
+                content_h.filter(|_| !scroll_y),
+            ),
+            room: (room_w.filter(|_| !scroll_x), room_h.filter(|_| !scroll_y)),
+            parent: (room_w, basis_h),
+            scroll_y,
         };
         let content = if spec.grid {
-            let s = tree.style(node);
             let tracks = tracks(s, grid, content_w);
             arrange_grid(tree, grid, &flow, &tracks, &spec, area, perform, origin)
         } else {
@@ -2303,10 +2317,8 @@ struct Spec {
 struct Area {
     known: (Option<i32>, Option<i32>),
     room: (Option<i32>, Option<i32>),
-    /// Its explicit height in rows, kept or not: what its children's
-    /// percentage heights are of before the room left.
-    stated_h: Option<i32>,
-    unbounded: bool,
+    parent: (Option<i32>, Option<i32>),
+    scroll_y: bool,
 }
 
 /// How a child is placed across.
@@ -2652,22 +2664,7 @@ fn arrange_flex(
     // explicit height before the room left (a soft bound), which a pass
     // that measures may not have: a `50%` bar would be rows tall in one
     // pass and none in another.
-    let parent = if row {
-        (
-            known_main.or(room_main),
-            known_cross.or(area.stated_h).or(room_cross),
-        )
-    } else {
-        (
-            known_main.or(area.stated_h).or(room_main),
-            known_cross.or(room_cross),
-        )
-    };
-    let (known_main, room_main) = if area.unbounded {
-        (None, None)
-    } else {
-        (known_main, room_main)
-    };
+    let parent = wh(row, area.parent.0, area.parent.1);
     let framed = tree.framed();
     let parent_main_pt = parent.0.map(|c| if row { grid.x(c) } else { grid.y(c) });
     let parent_cross_pt = parent.1.map(|c| if row { grid.y(c) } else { grid.x(c) });
@@ -2764,7 +2761,7 @@ fn arrange_flex(
                 basis: dim(style.flex_basis, parent_main_pt)
                     .or_else(|| {
                         let raw = style.size.height.into_raw();
-                        (area.unbounded && !row && raw.tag() == CompactLength::PERCENT_TAG)
+                        (area.scroll_y && !row && raw.tag() == CompactLength::PERCENT_TAG)
                             .then(|| dim(style.size.height, parent_main_pt))
                             .flatten()
                     })
@@ -3703,7 +3700,7 @@ fn arrange_grid(
     // In a grid the main axis is the row's (x).
     let (col_gap, row_gap) = if spec.row { s_gap } else { (s_gap.1, s_gap.0) };
     let cols = tracks.len();
-    let parent = (area.known.0.or(area.room.0), area.known.1.or(area.room.1));
+    let parent = area.parent;
     let places = grid_places(tree, flow, cols);
     // A track's width is its items' of one column; an item over several
     // takes theirs and the gaps between.
