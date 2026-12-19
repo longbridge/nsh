@@ -2975,6 +2975,12 @@ impl WebHost {
                     add(js, true);
                 }
             }
+            // `proxy`: the data store's, before the page loads; a web view
+            // made without one leaves its store as it is.
+            if p.proxy != old.proxy {
+                let store: Retained<AnyObject> = msg_send![&config, websiteDataStore];
+                nsh_platform_apple::web_proxy::apply(&store, p.proxy.as_ref());
+            }
             let ua = p.user_agent.as_deref().map(NSString::from_str);
             let _: () = msg_send![web, setCustomUserAgent: ua.as_deref()];
             let _: () = msg_send![

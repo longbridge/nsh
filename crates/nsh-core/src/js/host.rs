@@ -524,6 +524,46 @@ impl HostValue for EdgeInsets {
     }
 }
 
+/// `{ connect: "host:port", domains: string[] }`: a web view's proxy. One
+/// that does not read as one is refused, with a warning, and none is set.
+impl HostValue for crate::WebViewProxy {
+    fn decode<I: HostInput>(input: &I, cx: &mut HostCx) -> Option<Self> {
+        if !input.is_object() {
+            return None;
+        }
+        let connect = input
+            .field("connect")
+            .and_then(|v| v.as_string())
+            .unwrap_or_default();
+        let domains: Vec<String> = input
+            .field("domains")
+            .map(|v| v.items().iter().filter_map(|d| d.as_string()).collect())
+            .unwrap_or_default();
+        let names: Vec<&str> = domains.iter().map(String::as_str).collect();
+        match crate::WebViewProxy::parse(&connect, &names) {
+            Ok(proxy) => Some(proxy),
+            Err(why) => {
+                cx.warn(format!("proxy: {why}"));
+                None
+            }
+        }
+    }
+
+    fn ts_type(types: &mut TsTypes) -> String {
+        types.declare("WebViewProxy", |_| {
+            "/** An HTTP CONNECT proxy for a web view's requests to some domains\n \
+             * (`nsh_core::WebViewProxy`). */\n\
+             export interface WebViewProxy {\n\
+             \x20 /** The proxy, `host:port` (an IPv6 host in brackets). */\n\
+             \x20 connect: string;\n\
+             \x20 /** The domains whose requests go through it, each with its subdomains. */\n\
+             \x20 domains: string[];\n\
+             }"
+            .into()
+        })
+    }
+}
+
 /// Field `key` of `input` as `T`.
 pub fn field<T: HostValue, I: HostInput>(input: &I, key: &str, cx: &mut HostCx) -> Option<T> {
     input.field(key).and_then(|v| T::decode(&v, cx))

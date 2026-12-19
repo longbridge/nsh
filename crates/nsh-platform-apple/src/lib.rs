@@ -87,4 +87,5 @@ pub mod unified_log;
 #[doc(hidden)]
 pub mod web_download;
 pub mod web_evaluation;
+pub mod web_proxy;
 pub mod web_scheme;

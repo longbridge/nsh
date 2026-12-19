@@ -64,6 +64,7 @@ web view 接受 [view](./view.md) 的属性（它没有子元素），另外还�
 | `scrollable` | `.scrollable(..)` | `boolean` | `true` | 用户可以滚动页面。关闭时页面仍会收到触摸，它自己的拖动处理（滑块、拖拽排序）照常工作，脚本也仍可滚动它。 |
 | `incognito` | `.incognito(bool)` | `boolean` | `false` | 页面的网站数据（cookie、存储、缓存）只与网页视图同存亡，与应用的数据分开；Android 上网页视图加载时不使用 HTTP 缓存、不保存表单数据（见[网站数据](../docs/web-view-and-video.md#网站数据)）。在网页视图创建时读取。 |
 | `zoomable` | `.zoomable(bool)` | `boolean` | `false` | 用户可以双指缩放页面，也可以超出页面 viewport 的缩放限制：Android 上是内置缩放（不显示缩放按钮），iOS 上忽略 viewport 的缩放限制，macOS 上是放大。关闭时保持各平台自己的行为（Android 和 macOS 不缩放，iOS 在 viewport 允许的范围内缩放，Windows 可以缩放）。在网页视图创建时读取。 |
+| `proxy` | `.proxy(..)` | `WebViewProxy` | | 页面发往某些域名的请求所走的 HTTP CONNECT 代理：`{ connect: "host:port", domains: ["app.localhost"] }`，每个域名含其子域名；其他请求照系统的路由走。系统不解析的名称（macOS 26 之前的 `*.localhost`）上的页面，可经一个能解析它的本地代理加载。代理属于网页视图的网站数据存储：`incognito` 网页视图的只作用于它自己，否则作用于应用共享存储上的所有网页视图。改动作用于之后发出的请求。macOS 14、iOS 17 及更高版本支持；其他平台忽略。 |
 
 | `ios` 键 | Rust | 类型 | 说明 |
 |---|---|---|---|

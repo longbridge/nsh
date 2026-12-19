@@ -204,7 +204,7 @@ pub use crate::{
     mount::{
         AudioSession, HeroLink, ImageOptions, InputConfig, ModalConfig, MountBatch, MountItem,
         NO_NATIVE_HEADER, NativeProps, NavShader, ScreenConfig, ScrollBehavior, StickyCell,
-        VideoProps, ViewKind, WebProps,
+        VideoProps, ViewKind, WebProps, WebViewProxy,
     },
     ops::{
         AlertDialogRequest, AutoCapitalize, AutoFill, AuxClickButton, AuxClickEvent, BackPhase,

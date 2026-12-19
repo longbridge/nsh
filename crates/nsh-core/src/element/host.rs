@@ -1882,6 +1882,16 @@ impl WebView {
         self.set(Prop::Native(NativeProp::Zoomable(zoomable)))
     }
 
+    /// Sends the page's requests to `proxy`'s domains through its HTTP
+    /// CONNECT proxy ([`crate::WebViewProxy`]; none: as the system routes
+    /// them). It belongs to the web view's website data store (the `proxy`
+    /// prop); a change applies to the requests made from then on.
+    pub fn proxy(self, proxy: impl IntoReactive<Option<crate::WebViewProxy>>) -> Self {
+        self.bind_prop(proxy, |proxy: Option<crate::WebViewProxy>| {
+            Prop::Native(NativeProp::Proxy(proxy))
+        })
+    }
+
     /// Serves the page the URLs of `scheme` (`"app-image"` for
     /// `<img src="app-image://img/1">`, the form every platform passes on as
     /// written) from the app: `handler` answers each

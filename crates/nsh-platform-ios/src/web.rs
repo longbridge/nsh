@@ -629,6 +629,12 @@ impl WebHost {
             let _: () = msg_send![&scroll, setScrollEnabled: Bool::new(p.scrollable)];
             let _: () = msg_send![web, setAllowsBackForwardNavigationGestures: Bool::new(p.back_forward_gestures)];
             let config: Retained<AnyObject> = msg_send![web, configuration];
+            // `proxy`: the data store's, before the page loads; a web view
+            // made without one leaves its store as it is.
+            if p.proxy != self.props.proxy {
+                let store: Retained<AnyObject> = msg_send![&config, websiteDataStore];
+                nsh_platform_apple::web_proxy::apply(&store, p.proxy.as_ref());
+            }
             let prefs: Retained<AnyObject> = msg_send![&config, defaultWebpagePreferences];
             let _: () =
                 msg_send![&prefs, setAllowsContentJavaScript: Bool::new(p.javascript_enabled)];
