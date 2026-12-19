@@ -122,8 +122,7 @@ GPUI 与 GPUI Fast 合为一列：两者运行的平台相同，GPUI Fast 在 GP
 | 一次点击（JS 加 commit） | ~0.12 ms |
 | Rust 应用在 macOS 上的内存 | ~22 MB，只有一个 label 的 AppKit 窗口为 ~19 MB |
 | Rust 模块对 10 万行排序（由 TSX 调用） | ~3 ms，与纯 Rust 相当 |
-| 500 行行情表，每秒 1,000 条更新（macOS，120 Hz） | NSH 占单核 56–57%，GPUI Fast 56%；一条行情 4.3–4.4 ms 上屏，GPUI Fast 8.6 ms |
-| 基准应用启动到首帧（macOS） | 167–201 ms，GPUI Fast 225–242 ms |
+| 500 行行情表，每秒 1,000 条更新（Linux） | NSH Rust 18% 单核 CPU，GPUI Fast 20% |
 | Stocks 演示：22 条实时走势线、分时图、盘口、逐笔成交（Linux） | 117–120 FPS，25–29% CPU |
 
 ## 挑战主流 UI 框架
@@ -157,7 +156,7 @@ NSH 怎么解决：
 | 安装包约 150 MB、内存常达 1 GB 以上（典型情况） | Linux 发布包 9.7–11.7 MB（hello world、sysmon、Omasend，[应用体积](./performance-report.md#应用体积)）；macOS 上 Rust 应用约 22 MB，只放一个标签的 AppKit 窗口约 19 MB（[性能报告](./performance-report.md)） |
 | 关闭面板后仍被引用的 DOM 子树 | NSH 原生控件由 Rust 运行时驱动，无需创建 DOM 子树。纯 Rust 应用也无需 JS 垃圾回收；TSX 应用仍需清理业务代码持有的回调。 |
 | 启动慢 | 引擎启动约 75–155 µs；计数器应用首帧约 1.05–1.15 ms |
-| 实时数据下的 DOM 布局 | 细粒度 signal 只把变化的属性推给平台视图；macOS 上 500 行行情表每秒 1,000 次更新，每条约 4.4 ms 上屏 |
+| 实时数据下的 DOM 布局 | 细粒度 signal 只把变化的属性推给平台视图；Linux 上 500 行行情表每秒 1,000 次更新占单核 18% |
 | 浏览器的文本、菜单和无障碍 | AppKit、Win32 + Direct2D 和 GTK 4 的控件、输入法和无障碍（[简介](./index.md#native-的含义)） |
 | 只有桌面 | 同一个应用跑在 iOS、Android 和 Web 上（[平台](./platforms.md)） |
 | 安全由应用自管 | 下发的界面跑在沙箱虚拟机里，能力由宿主授予，包经过签名并可吊销（[沙箱与能力](./sandbox-and-capabilities.md)） |
@@ -270,7 +269,7 @@ GPUI 证明了 Rust 和 GPU 能构建 Zed 这样复杂的专业桌面应用，�
 
 NSH 怎么解决：同一套 Rust First 的引擎——应用用 TSX 编写，在值得的地方用 Rust——覆盖 iOS、Android、Web 和终端；Retained Mode 加细粒度 signal，界面变化少时不重新计算和绘制无关部分，减少 CPU 和不必要的 GPU 工作；Tab 焦点、键盘导航和无障碍尽可能交给平台；文本输入、选择和输入法是平台的；内置支持热更新的 TSX 和签名、沙箱化的下发。NSH 的 GPUI 后端可以把 NSH 应用嵌进现有的 GPUI 和 GPUI Kit 应用，界面可以一个个迁移，不必整体重写（[GPUI](./gpui.md)）。
 
-**数字如实写。** 在 [NSH 性能基准](https://github.com/longbridge/nsh-perf-bench)中（NSH 0.10.1 对 GPUI Fast 0.1.23，MacBook Pro M3 自带 120 Hz 屏，各跑 3 次），NSH 启动更快（到首帧 167–201 ms，对方 225–242 ms），更新上屏也更快：每秒 1,000 条行情时一条 4.3–4.4 ms 上屏，对方 8.6 ms；选中一行 9.4 ms，对方 12.4 ms。日常负载 CPU 相当：每秒 1,000 条行情时占单核 56–57%，对方 56%；1,000 个方块的原生动画占 50%，对方 66%。持续重负载时 GPUI Fast 领先：每秒 20,000 条行情它占 56%，NSH 为 76–91%；切换页签 19 ms 上屏，NSH 为 27–57 ms；过滤 50,000 行 16 ms，NSH 49 ms；在 TSX 里排序 100,000 行 116 ms，对方 15 ms（放到 Rust 模块里也是 15 ms）。开发中我们还观察到下面这些特定场景的 CPU 占用。它们来自不同场景和既有经验，没有统一设备、负载和统计口径，**不能当作同一负载下的逐项对照**：
+**数字如实写。** 在 [NSH 性能基准](https://github.com/longbridge/nsh-perf-bench)中（Linux，500 行行情表，NSH 用 GTK 4 后端），日常负载开销相同：每秒 1,000 条行情时 NSH Rust 占单核 18%，GPUI Fast 20%。持续高强度更新时 GPUI Fast 领先：每秒 20,000 条行情时它占 25%，NSH 为 73–78%；每帧计算 1,000 个方块的动画，它的 CPU 约为 NSH 的三分之一。开发中我们还观察到下面这些特定场景的 CPU 占用。它们来自不同场景和既有经验，没有统一设备、负载和统计口径，**不能当作同一负载下的逐项对照**：
 
 | 场景 | CPU 占用（开发观察） |
 |---|---:|
