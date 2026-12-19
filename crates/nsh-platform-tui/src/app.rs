@@ -1718,7 +1718,7 @@ impl AppView {
             return;
         }
         let mut style = crate::CursorStyle::Default;
-        if self.focused {
+        if self.focused && !self.tree.dialogs.is_shown() && !self.tree.menus.is_open() {
             if let Some(cursor) = self.minibuffer.cursor() {
                 frame.set_cursor_position(cursor);
             } else if let Some(cursor) = self.keyboard.cursor(&self.tree, &self.geometry) {
@@ -1747,7 +1747,7 @@ impl AppView {
 
     fn draw(&mut self, area: Rect, buffer: &mut Buffer) {
         let started = self.perf.as_ref().map(|_| Instant::now());
-        let drawn = area;
+        let drawn = area.intersection(buffer.area);
         // The application menu's bar is the top row; the app has the rows
         // below it (all of them while the bar hides itself).
         let reserved = self.tree.menus.reserves_row() && area.height > 1;
@@ -2031,9 +2031,9 @@ impl AppView {
         #[cfg(feature = "dev")]
         self.diagnostics.draw(area, buffer);
         if self.options.capabilities.colors == ColorDepth::Monochrome {
-            crate::palette::strip_colors(buffer, area);
+            crate::palette::strip_colors(buffer, drawn);
         } else if self.options.capabilities.colors == ColorDepth::TrueColor {
-            crate::palette::brand_accent(buffer, area, self.environment.color_scheme);
+            crate::palette::brand_accent(buffer, drawn, self.environment.color_scheme);
         }
         if let (Some(drawing), Some(perf)) = (drawing, &mut self.perf) {
             perf.pending.draw = drawing.elapsed();
