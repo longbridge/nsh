@@ -337,13 +337,7 @@ fn oklab(args: &str, polar: bool) -> Option<Color> {
             Some(p) => number(p)? / 100.0 * 0.4,
             None => number(c[1])?,
         };
-        // `none` is a missing component, which CSS Color 4 reads as 0.
-        let h = if c[2].eq_ignore_ascii_case("none") {
-            0.0
-        } else {
-            angle(c[2]).or_else(|| number(c[2]))?
-        }
-        .to_radians();
+        let h = angle(c[2]).or_else(|| number(c[2]))?.to_radians();
         (chroma * h.cos(), chroma * h.sin())
     } else {
         let axis = |s: &str| -> Option<f32> {
