@@ -161,7 +161,7 @@ pub(crate) struct Touches {
     /// Listening views around each finger, innermost first.
     paths: RefCell<FxHashMap<u32, Vec<NodeId>>>,
     responder: Cell<Option<NodeId>>,
-    last_point: Cell<Option<(TouchPoint, f64, Modifiers)>>,
+    last_point: RefCell<Option<(TouchPoint, f64, Modifiers)>>,
     /// How many grants there were: tells a responder from one granted
     /// after it (by a dispatch that a handler re-entered), even the same view.
     grants: Cell<u32>,
@@ -533,6 +533,9 @@ fn release(cx: *mut JsContext) -> Result<(), JsValue> {
 
 pub(crate) fn on_removed(cx: *mut JsContext, subtree: NodeId, notify: bool) -> Result<(), JsValue> {
     let t = touches(cx);
+    if t.responder.get().is_none() && t.paths.borrow().is_empty() {
+        return Ok(());
+    }
     let removed = |id| dom::is_ancestor_of(cx, subtree, id);
     for path in t.paths.borrow_mut().values_mut() {
         path.retain(|&id| !removed(id));
@@ -544,8 +547,11 @@ pub(crate) fn on_removed(cx: *mut JsContext, subtree: NodeId, notify: bool) -> R
         release_after_throw(cx);
         return Ok(());
     }
-    let (point, timestamp, modifiers) = t.last_point.take().expect("active responder");
+    let last = t.last_point.borrow().clone();
     release(cx)?;
+    let Some((point, timestamp, modifiers)) = last else {
+        return Ok(());
+    };
     let e = event(cx, &point, &[], &[&point], timestamp, &modifiers)?;
     let result = run(cx, id, index("onResponderTerminate"), e);
     free(cx, e);
@@ -732,7 +738,7 @@ pub(crate) fn dispatch(cx: *mut JsContext, touch: &TouchEvent) -> Result<(), JsV
     };
     // An unmount can re-enter from the grant itself. The point survives
     // dispatch, but the path and already delivered samples do not.
-    t.last_point.set(Some((
+    *t.last_point.borrow_mut() = Some((
         TouchPoint {
             path: Vec::new(),
             coalesced: Vec::new(),
@@ -740,7 +746,7 @@ pub(crate) fn dispatch(cx: *mut JsContext, touch: &TouchEvent) -> Result<(), JsV
         },
         touch.timestamp,
         touch.modifiers,
-    )));
+    ));
     let path = t.paths.borrow().get(&about.id).cloned().unwrap_or_default();
     let e = event(
         cx,
@@ -1651,6 +1657,55 @@ mod tests {
         assert!(
             host.eval_script("handoff.js", "log.join('|') === 'inner|terminate|outer'")
                 .unwrap()
+        );
+    }
+
+    #[test]
+    fn removing_a_responder_granted_after_an_earlier_removal() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { signal } from "nsh";
+            import { element, insert, spread } from "nsh:rt";
+            const showOuter = signal(true);
+            const showInner = signal(true);
+            const outer = globalThis.outer = element("view");
+            const inner = globalThis.inner = element("view");
+            const root = globalThis.root = element("view");
+            const log = globalThis.log = [];
+            spread(outer, {
+                onMoveShouldSetResponderCapture: () => { showInner.set(false); return true; },
+                onResponderGrant: () => log.push("outer"),
+                onResponderTerminate: (e) => log.push("outer-term:" + e.pageX),
+            });
+            spread(inner, {
+                onStartShouldSetResponder: () => true,
+                onResponderGrant: () => log.push("inner"),
+                onResponderTerminate: () => log.push("inner-term"),
+            });
+            insert(outer, () => showInner() ? inner : null);
+            insert(root, () => showOuter() ? outer : null);
+            globalThis.hideOuter = () => showOuter.set(false);
+        "#,
+        )
+        .unwrap();
+        host.dispatch_event(
+            4,
+            EventKind::Touch,
+            &touch(TouchPhase::Start, 5.0, 1.0, 0.0),
+        );
+        host.dispatch_event(
+            4,
+            EventKind::Touch,
+            &touch(TouchPhase::Move, 15.0, 1.0, 1.0),
+        );
+        host.eval_script("hide-outer.js", "hideOuter();").unwrap();
+        assert!(
+            host.eval_script(
+                "check.js",
+                "log.join('|') === 'inner|inner-term|outer|outer-term:15'"
+            )
+            .unwrap()
         );
     }
 
