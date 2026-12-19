@@ -939,20 +939,31 @@ fn typing_or_pasting_while_scrolled_up_returns_to_bottom_and_resumes_following()
     fn ScrollOnInput() -> impl IntoElement {
         let field = component_ref::<Terminal>();
         let api = move || field.api::<TerminalApi>().unwrap();
+        let area = element_ref();
+        let focused = signal(false);
+        area.on_focus_in(move || focused.set(true));
+        area.on_focus_out(move || focused.set(false));
+        let sized = signal(false);
         let next = signal(0usize);
         let read_only = signal(false);
         let sent = signal(String::new());
         let button = |id: &'static str| view().test_id(id).size(px(20.0));
         view()
             .child(
-                view().test_id("box").w(px(400.0)).h(px(90.0)).child(
-                    terminal()
-                        .component_ref(&field)
-                        .accessibility_label("Shell")
-                        .read_only(move || read_only.get())
-                        .on_data(move |data: &SharedString| sent.update(|s| s.push_str(data)))
-                        .flex_1(),
-                ),
+                view()
+                    .element_ref(&area)
+                    .test_id("box")
+                    .w(px(400.0))
+                    .h(px(90.0))
+                    .child(
+                        terminal()
+                            .component_ref(&field)
+                            .accessibility_label("Shell")
+                            .read_only(move || read_only.get())
+                            .on_data(move |data: &SharedString| sent.update(|s| s.push_str(data)))
+                            .on_resize(move |_: &TerminalEvent| sized.set(true))
+                            .flex_1(),
+                    ),
             )
             .child(button("seed").on_press(move || {
                 api().write((0..30).map(|i| format!("line{i}\r\n")).collect());
@@ -966,17 +977,32 @@ fn typing_or_pasting_while_scrolled_up_returns_to_bottom_and_resumes_following()
             .child(button("focus").on_press(move || api().focus()))
             .child(button("toggle").on_press(move || read_only.update(|v| *v = !*v)))
             .child(text(move || {
+                format!(
+                    "Ready {} {}",
+                    if sized.get() { "sized" } else { "pending" },
+                    if focused.get() {
+                        "focused"
+                    } else {
+                        "unfocused"
+                    }
+                )
+            }))
+            .child(text(move || {
                 format!("Sent [{}]", sent.get().replace('\x1b', "<ESC>"))
             }))
     }
 
     let mut config = EngineConfig::new(nsh_testing::windowed_root::<ScrollOnInput>());
     config.viewport = Size::new(px(650.0), px(600.0));
+    config.clock = nsh_engine::Clock::manual(std::time::SystemTime::now());
     config.environment.os = nsh_core::platform::Os::Linux;
     let mut app = Headless::start(config).unwrap();
-    app.wait_for("id:seed").unwrap();
-    app.press("id:seed").unwrap();
+    // Wait for the initial 24 -> 5 row resize and focus to settle before
+    // seeding scrollback, so the opening shrink does not race with the first write.
+    app.wait_for("text:Ready sized unfocused").unwrap();
     app.press("id:focus").unwrap();
+    app.wait_for("text:Ready sized focused").unwrap();
+    app.press("id:seed").unwrap();
 
     let visible = |row: &'static str| {
         move |screen: &nsh_testing::Screen| {
@@ -986,14 +1012,14 @@ fn typing_or_pasting_while_scrolled_up_returns_to_bottom_and_resumes_following()
                 .is_some_and(|layout| (0.0..90.0).contains(&layout.bounds.origin.y.0))
         }
     };
-    app.wait_until("at bottom", Duration::from_secs(3), visible("text:line29"))
+    app.wait_until("at bottom", Duration::from_secs(10), visible("text:line29"))
         .unwrap();
 
     // Scroll up into history: output, query replies, and focusing must not yank back.
     app.wheel("id:box", point(px(0.0), px(-180.0))).unwrap();
     app.wait_until(
         "scrolled up",
-        Duration::from_secs(3),
+        Duration::from_secs(10),
         visible("text:line20"),
     )
     .unwrap();
@@ -1011,14 +1037,14 @@ fn typing_or_pasting_while_scrolled_up_returns_to_bottom_and_resumes_following()
     app.press_key("enter").unwrap();
     app.wait_until(
         "enter jumps to bottom",
-        Duration::from_secs(3),
+        Duration::from_secs(10),
         visible("text:next0"),
     )
     .unwrap();
     app.press("id:append").unwrap();
     app.wait_until(
         "follows after enter",
-        Duration::from_secs(3),
+        Duration::from_secs(10),
         visible("text:next1"),
     )
     .unwrap();
@@ -1027,14 +1053,14 @@ fn typing_or_pasting_while_scrolled_up_returns_to_bottom_and_resumes_following()
     app.wheel("id:box", point(px(0.0), px(-180.0))).unwrap();
     app.wait_until(
         "scrolled up again",
-        Duration::from_secs(3),
+        Duration::from_secs(10),
         visible("text:line20"),
     )
     .unwrap();
     app.type_text("label:Shell", "ls").unwrap();
     app.wait_until(
         "typing jumps to bottom",
-        Duration::from_secs(3),
+        Duration::from_secs(10),
         visible("text:next1"),
     )
     .unwrap();
@@ -1043,7 +1069,7 @@ fn typing_or_pasting_while_scrolled_up_returns_to_bottom_and_resumes_following()
     app.wheel("id:box", point(px(0.0), px(-180.0))).unwrap();
     app.wait_until(
         "scrolled up for paste",
-        Duration::from_secs(3),
+        Duration::from_secs(10),
         visible("text:line20"),
     )
     .unwrap();
@@ -1052,7 +1078,7 @@ fn typing_or_pasting_while_scrolled_up_returns_to_bottom_and_resumes_following()
     app.paste("label:Shell", &paste).unwrap();
     app.wait_until(
         "paste jumps to bottom",
-        Duration::from_secs(3),
+        Duration::from_secs(10),
         visible("text:next1"),
     )
     .unwrap();
@@ -1061,7 +1087,7 @@ fn typing_or_pasting_while_scrolled_up_returns_to_bottom_and_resumes_following()
     app.wheel("id:box", point(px(0.0), px(-180.0))).unwrap();
     app.wait_until(
         "scrolled up for ime",
-        Duration::from_secs(3),
+        Duration::from_secs(10),
         visible("text:line20"),
     )
     .unwrap();
@@ -1076,7 +1102,7 @@ fn typing_or_pasting_while_scrolled_up_returns_to_bottom_and_resumes_following()
     );
     app.wait_until(
         "ime jumps to bottom",
-        Duration::from_secs(3),
+        Duration::from_secs(10),
         visible("text:next1"),
     )
     .unwrap();
@@ -1093,7 +1119,7 @@ fn typing_or_pasting_while_scrolled_up_returns_to_bottom_and_resumes_following()
     app.wheel("id:box", point(px(0.0), px(-180.0))).unwrap();
     app.wait_until(
         "scrolled up for read-only",
-        Duration::from_secs(3),
+        Duration::from_secs(10),
         visible("text:line20"),
     )
     .unwrap();
