@@ -82,6 +82,48 @@ fn strings_moving_to_another_row_are_not_prepared_again() {
 }
 
 #[test]
+fn inverted_columns_place_both_cells_after_measuring_the_whole_row() {
+    let mut c = core();
+    estimated_list(&mut c);
+    for prop in [Prop::Count(4), Prop::Columns(2), Prop::Inverted(true)] {
+        c.apply(Op::SetProp { id: 2, prop }).unwrap();
+    }
+    c.commit();
+    let mut cells = Vec::new();
+    let heights = [40.0, 70.0, 80.0, 30.0];
+    assert_eq!(
+        render_sized_binds(
+            &mut c,
+            &mut 100,
+            &mut cells,
+            &|i| heights[i as usize],
+            usize::MAX
+        ),
+        4
+    );
+    c.commit();
+    let frame = |c: &Core<FakeEngine>, i| c.measure(cell_showing(c, 2, i)).unwrap().frame;
+    assert_eq!(frame(&c, 0), rect(0.0, 330.0, 160.0, 40.0));
+    assert_eq!(frame(&c, 1), rect(160.0, 330.0, 160.0, 70.0));
+    assert_eq!(frame(&c, 2), rect(0.0, 250.0, 160.0, 80.0));
+
+    // The last cell becomes the tallest. Its peer must move this turn.
+    let last = cell_showing(&c, 2, 3);
+    c.apply(style_op(last, &[("height", StyleValue::Number(125.0))]))
+        .unwrap();
+    let batch = c.commit().unwrap();
+    assert_eq!(
+        frame_of(&batch, cell_showing(&c, 2, 2)),
+        Some(rect(0.0, 205.0, 160.0, 80.0))
+    );
+    assert_eq!(
+        frame_of(&batch, last),
+        Some(rect(160.0, 205.0, 160.0, 125.0))
+    );
+    assert!(c.commit().is_none());
+}
+
+#[test]
 fn list_renders_window_and_recycles_cells() {
     let mut c = core();
     apply(
