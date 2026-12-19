@@ -24,20 +24,48 @@ pub(crate) fn chars(text: &str) -> impl Iterator<Item = char> + '_ {
 }
 
 /// Whether `text`, folded, starts with `prefix` (folded).
+///
+/// Folds one character of `text` at a time and stops at the first
+/// mismatch, so a label pays only for the characters it is compared on.
 pub(crate) fn starts_with(text: &str, prefix: &str) -> bool {
     let n = prefix.len();
     // ASCII on both sides, the common case: no character to fold but A-Z.
     if prefix.is_ascii() && text.len() >= n && text.as_bytes()[..n].is_ascii() {
         return text.as_bytes()[..n].eq_ignore_ascii_case(prefix.as_bytes());
     }
-    // Without an `i` in the prefix, the first `i` folding produced would be
-    // a mismatch anyway: lower case alone answers the same.
-    if !prefix.contains('i') {
-        let mut text = text.chars().flat_map(char::to_lowercase);
-        return prefix.chars().all(|c| text.next() == Some(c));
+    let mut prefix = prefix.chars();
+    // Whether the last folded character was an `i`: a U+0307 after it is
+    // dropped, as `chars` does.
+    let mut after_i = false;
+    for c in text.chars() {
+        if c.is_ascii() || c == 'ı' || c == 'İ' {
+            let l = match c {
+                'ı' | 'İ' => 'i',
+                c => c.to_ascii_lowercase(),
+            };
+            match prefix.next() {
+                None => return true,
+                Some(p) if p == l => {}
+                Some(_) => return false,
+            }
+            // `İ` lowers to `i` + U+0307 and that dot is already gone.
+            after_i = l == 'i' && c != 'İ';
+            continue;
+        }
+        for l in c.to_lowercase() {
+            if l == '\u{307}' && after_i {
+                after_i = false;
+                continue;
+            }
+            match prefix.next() {
+                None => return true,
+                Some(p) if p == l => {}
+                Some(_) => return false,
+            }
+            after_i = l == 'i';
+        }
     }
-    let mut text = chars(text);
-    prefix.chars().all(|c| text.next() == Some(c))
+    prefix.next().is_none()
 }
 
 /// Pushes `text`, folded, onto `out`.
@@ -91,6 +119,31 @@ mod tests {
         assert!(!starts_with("It", "item"));
         assert!(starts_with("Şehir", "şe"));
         assert!(!starts_with("İx", "x"));
+    }
+
+    #[test]
+    fn starts_with_agrees_with_chars() {
+        let texts = [
+            "İstanbul",
+            "ılık",
+            "Isparta",
+            "I\u{307}x",
+            "İ\u{307}",
+            "ǅemal",
+            "Straße",
+            "ŞEHİR",
+            "a\u{307}",
+            "",
+        ];
+        let prefixes = [
+            "", "i", "is", "ii", "i\u{307}", "x", "ǆ", "stras", "şehir", "a\u{307}", "straße",
+        ];
+        for t in texts {
+            let folded: String = chars(t).collect();
+            for p in prefixes {
+                assert_eq!(starts_with(t, p), folded.starts_with(p), "{t:?} {p:?}");
+            }
+        }
     }
 }
 
