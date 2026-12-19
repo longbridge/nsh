@@ -923,6 +923,8 @@ pub(super) struct ListState {
     pub(super) parent: bool,
     /// The parent mode's view, once found.
     pub(super) outer: Option<Outer>,
+    /// A containing list already anchors the entire row above its viewport.
+    pub(super) outer_anchors: bool,
     /// Parent mode: where the list's content starts in its view's content
     /// (NaN until placed).
     outer_start: f32,
@@ -1005,6 +1007,7 @@ impl ListState {
             columns_anchor: None,
             parent: false,
             outer: None,
+            outer_anchors: false,
             outer_start: f32::NAN,
             limits: (0.0, 0.0),
             spacer: None,
@@ -1025,6 +1028,7 @@ impl ListState {
         }
         self.parent = parent;
         self.outer = None;
+        self.outer_anchors = false;
         self.outer_start = f32::NAN;
         self.pin = None;
         self.dirty = true;
@@ -1514,7 +1518,7 @@ impl ListState {
     }
 
     /// Whether changes before the viewport keep the visible rows in place:
-    /// always for lists that are not inverted. Inverted ones keep their
+    /// unless the view around the list already does so. Inverted lists keep their
     /// distance from the end (the bottom), unless they load at their start
     /// (`onLoadMoreAtStart`, which opts in) and are laid out and scrolled
     /// away from it: at the start they keep showing item 0 (a chat's newest
@@ -1525,12 +1529,24 @@ impl ListState {
 
     /// [`ListState::keeps_visible_rows`] with the viewport at `natural`.
     fn keeps_visible_rows_at(&self, natural: f32) -> bool {
+        if self.outer_anchors {
+            return false;
+        }
         // At rest, an inverted list's viewport starts the trailing inset
         // before item 0 (under a composer floating over it).
         !self.inverted
             || (self.loads_at_start
                 && !self.anchored_end.is_nan()
                 && natural + self.inset.1 > PIN_SLACK)
+    }
+
+    /// The inner list has already anchored a change inside a visible row.
+    /// Until its spacer reaches layout, a forward correction can put the
+    /// viewport beyond that row's old end. Measure against the earlier
+    /// edge so the row cannot also anchor its entire change in height.
+    pub(super) fn scroll_for_child(&mut self, by: f32) {
+        self.offset += by;
+        self.measured_scroll -= by.max(0.0);
     }
 
     /// Where the viewport starts in natural coordinates while a layout
