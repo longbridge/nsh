@@ -252,6 +252,7 @@ public class NshView extends FrameLayout {
         // ... and the images they download in <cacheDir>/<app id>/images: nsh
         // in the cache directory.
         handle = Native.create(this, density, trace, dataDir.getPath(), cacheDir.getPath());
+        if (Native.perfMonitorAtLaunch()) setMeasuring(true);
         String[] rustComponents = Native.componentNames(handle);
         if (rustComponents != null) {
             for (String name : rustComponents) {
@@ -822,6 +823,10 @@ public class NshView extends FrameLayout {
         synchronized (hostLock) {
             taken = handle;
             handle = 0;
+        }
+        if (measuring) {
+            measuring = false;
+            Choreographer.getInstance().removeFrameCallback(perfFrame);
         }
         // A send already in JNI finished before the handle was taken.
         // Joining the engine needs no Java lock.
@@ -1506,7 +1511,43 @@ public class NshView extends FrameLayout {
             framesParked = true;
             return;
         }
-        if (handle != 0) mounter.outputs(Native.tick(handle, nanos));
+        if (handle == 0) return;
+        long start = measuring ? System.nanoTime() : 0;
+        float[] out = Native.tick(handle, nanos);
+        mounter.outputs(out);
+        // Values moved: the bound values follow the flag (`Native.tick`).
+        if (start != 0) Native.perfWork(handle, PERF_TICK, System.nanoTime() - start, out != null && out.length > 1);
+    }
+
+    // --- Performance monitor ---------------------------------------------------
+
+    /** What {@link Native#perfWork} timed: native animations, a batch, a scroll view's move. */
+    static final int PERF_TICK = 0, PERF_DRAIN = 1, PERF_SCROLL = 2;
+
+    /**
+     * The performance monitor runs ({@code fps.rs}): the UI thread's work on the surface is timed and every display
+     * refresh closes a frame ({@link #perfFrame}). Nothing is timed while it is off.
+     */
+    boolean measuring;
+
+    private final Choreographer.FrameCallback perfFrame = new Choreographer.FrameCallback() {
+        @Override
+        public void doFrame(long nanos) {
+            if (!measuring || handle == 0) return;
+            android.view.Display display = getDisplay();
+            float rate = display != null ? display.getRefreshRate() : 0;
+            Native.perfVsync(handle, rate > 0 ? (long) (1e9 / rate) : 0);
+            Choreographer.getInstance().postFrameCallback(this);
+        }
+    };
+
+    /** Starts or stops the performance monitor: at launch ({@code NSH_FPS}) or as the app asks (`setFpsEnabled`). */
+    void setMeasuring(boolean on) {
+        if (on == measuring || handle == 0) return;
+        measuring = on;
+        Native.perfMonitor(handle, on);
+        if (on) Choreographer.getInstance().postFrameCallback(perfFrame);
+        else Choreographer.getInstance().removeFrameCallback(perfFrame);
     }
 
     /** Keeps frames coming while animated values animate. */
@@ -1643,7 +1684,12 @@ public class NshView extends FrameLayout {
 
     void submit(byte[] ops, Object[] objects, long seq) {
         toUi(() -> {
-            if (handle != 0) mounter.apply(ops, objects, seq);
+            if (handle == 0) return;
+            long start = measuring ? System.nanoTime() : 0;
+            mounter.apply(ops, objects, seq);
+            if (start != 0 && measuring && handle != 0) {
+                Native.perfWork(handle, PERF_DRAIN, System.nanoTime() - start, true);
+            }
         });
     }
 

@@ -460,6 +460,18 @@ final class Native {
 
     static native float[] tick(long handle, long frameNanos);
 
+    /** Whether {@code NSH_FPS} asks for the performance monitor at launch. */
+    static native boolean perfMonitorAtLaunch();
+
+    /** Starts or stops the performance monitor ({@link NshView#setMeasuring}). */
+    static native void perfMonitor(long handle, boolean on);
+
+    /** The UI thread spent {@code nanos} on work of {@code kind} ({@code NshView.PERF_*}) while measuring. */
+    static native void perfWork(long handle, int kind, long nanos, boolean changed);
+
+    /** The display refreshed while measuring; {@code periodNanos}: its refresh period. */
+    static native void perfVsync(long handle, long periodNanos);
+
     /** Runs the functions the app asked to run on the UI thread. */
     static native void runMainThreadTasks(long handle);
 
