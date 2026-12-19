@@ -96,6 +96,11 @@ pub(crate) fn pressed(surface: &Rc<Surface>, event: &NSEvent) -> bool {
     if cfg!(feature = "dev") && stroke.is_some_and(|k| k.reloads(Os::MacOs)) {
         return false;
     }
+    // A secure field (a password) keeps the characters typed into it:
+    // no binding takes them or hears them (nsh#6800).
+    if types_secret(&window, event, stroke) {
+        return false;
+    }
     let repeat = event.isARepeat();
     let found = match stroke {
         Some(keystroke) => table.find_with(window_root, keystroke, focus, repeat),
@@ -276,6 +281,45 @@ pub(crate) fn composing(window: &NSWindow) -> bool {
             // hasMarkedText method is called on the main thread.
             unsafe { msg_send![&*responder, hasMarkedText] }
         })
+}
+
+/// Whether key-down `event` (read as `stroke`) types into a secure text
+/// field that has the keyboard focus in `window` (an `NSSecureTextField`: a
+/// secure input's, or one a native component hosts): a character, or
+/// Backspace or Delete, with no Command or Control held. Such a key is the
+/// field's alone, whatever the bindings ask (`when: "always"`, a binding
+/// passing its key through): a password's characters never reach the app's
+/// keymap, as macOS keeps them from other apps (secure event input).
+/// Shortcuts and the keys that type nothing (Return, Escape, Tab, arrows,
+/// function keys) keep their bindings. A key no US key matches (`stroke`
+/// none) types.
+fn types_secret(window: &NSWindow, event: &NSEvent, stroke: Option<Keystroke>) -> bool {
+    let shortcut = event
+        .modifierFlags()
+        .intersects(NSEventModifierFlags::Command | NSEventModifierFlags::Control);
+    let types = stroke.is_none_or(|k| matches!(k.key, Key::Char(_) | Key::Backspace | Key::Delete));
+    !shortcut && types && secure_focus(window)
+}
+
+/// Whether the keyboard focus of `window` is in an `NSSecureTextField`: on
+/// the field itself or on the field editor it edits with (whose delegate it
+/// is).
+fn secure_focus(window: &NSWindow) -> bool {
+    let Some(responder) = crate::popup::focus_window(window).firstResponder() else {
+        return false;
+    };
+    let secure = |object: &objc2::runtime::AnyObject| {
+        object
+            .downcast_ref::<objc2_app_kit::NSSecureTextField>()
+            .is_some()
+    };
+    if secure(&responder) {
+        return true;
+    }
+    responder
+        .downcast_ref::<objc2_app_kit::NSTextView>()
+        .and_then(|text| text.delegate())
+        .is_some_and(|delegate| secure(objc2::runtime::ProtocolObject::as_ref(&*delegate)))
 }
 
 /// Where the keyboard focus is: `Some(true)` in a text input or hosted
