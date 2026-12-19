@@ -1126,6 +1126,48 @@ fn transitions_and_animations() {
 }
 
 #[test]
+fn ease_cubic_bezier_validates_x_control_points_in_unit_range() {
+    // Boundary x1/x2 values (0 and 1) and overshooting y1/y2 values are valid.
+    for (class, expected) in [
+        (
+            "transition ease-[cubic-bezier(0,0,1,1)]",
+            [0.0, 0.0, 1.0, 1.0],
+        ),
+        (
+            "transition ease-[cubic-bezier(0,-0.5,1,1.5)]",
+            [0.0, -0.5, 1.0, 1.5],
+        ),
+        (
+            "transition ease-[cubic-bezier(0.3,1.25,0.6,-0.25)]",
+            [0.3, 1.25, 0.6, -0.25],
+        ),
+        (
+            "transition ease-[cubic-bezier(1,0,0,1)]",
+            [1.0, 0.0, 0.0, 1.0],
+        ),
+    ] {
+        let t = styled(class).view.transition.unwrap();
+        assert_eq!((t.easing, t.spring), (expected, None), "{class}");
+    }
+    // Per CSS Easing Functions Level 1 §2.2.1, x1 and x2 must lie in [0, 1],
+    // and all control points must be finite numbers.
+    for unknown in [
+        "ease-[cubic-bezier(-0.1,0,0.5,1)]",
+        "ease-[cubic-bezier(1.5,0,0.5,1)]",
+        "ease-[cubic-bezier(0.5,0,-0.1,1)]",
+        "ease-[cubic-bezier(0.5,0,1.5,1)]",
+        "ease-[cubic-bezier(-0.5,0,1.5,1)]",
+        "ease-[cubic-bezier(NaN,0,0.5,1)]",
+        "ease-[cubic-bezier(0.5,0,inf,1)]",
+        "ease-[cubic-bezier(0.5,NaN,0.5,1)]",
+        "ease-[cubic-bezier(0.5,0,0.5,-inf)]",
+    ] {
+        let list = parse(&themed(), unknown);
+        assert_eq!(list.unknown(), [Box::<str>::from(unknown)], "{unknown}");
+    }
+}
+
+#[test]
 fn arbitrary_transition_properties() {
     use crate::effects::TransitionProps;
 
