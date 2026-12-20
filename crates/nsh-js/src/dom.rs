@@ -90,6 +90,8 @@ pub(crate) struct Dom {
     /// removes a dialog in `onOpenChange` or `onCancel`, and the platform reports
     /// `onDismiss` once it has gone (after its animation).
     dismissed: RefCell<Vec<(NodeId, JsValue)>>,
+    /// Transition callbacks of a JS-popped page, not the page or its children.
+    departing: RefCell<Vec<DepartingPage>>,
     /// How many dialog nodes are alive: a removal looks for their
     /// `onDismiss` handlers only when some are.
     dialogs: Cell<usize>,
@@ -127,6 +129,22 @@ struct Classes {
     shown: qjs::JSClassID,
     context: qjs::JSClassID,
     template: qjs::JSClassID,
+}
+
+struct DepartingPage {
+    id: NodeId,
+    start: JsValue,
+    end: JsValue,
+}
+
+impl DepartingPage {
+    fn free(self, cx: *mut JsContext) {
+        // SAFETY: owned duplicates, released outside the renderer borrow.
+        unsafe {
+            qjs::JS_FreeValue(cx, self.start);
+            qjs::JS_FreeValue(cx, self.end);
+        }
+    }
 }
 
 struct NodeData {
@@ -423,6 +441,7 @@ impl Dom {
             env_rtl: Cell::new(false),
             unshown_text: Cell::new(0),
             dismissed: RefCell::new(Vec::new()),
+            departing: RefCell::new(Vec::new()),
             dialogs: Cell::new(0),
             page_animations: RefCell::new(BTreeMap::new()),
             lazy_rows: Cell::new(false),
@@ -440,6 +459,9 @@ impl Dom {
         if let Some(f) = self.merge_live.take() {
             // SAFETY: as above.
             unsafe { qjs::JS_FreeValue(raw, f) };
+        }
+        for page in self.departing.take() {
+            page.free(raw);
         }
         for (_, v) in self.dismissed.take() {
             // SAFETY: values the renderer owned.
@@ -1192,14 +1214,14 @@ pub(crate) fn set_popped(cx: *mut JsContext, v: JsValue, f: JsValue, entry: JsVa
     }
 }
 
-/// Screen `v`'s callback for a native pop (owned), if set.
+/// Take the native pop callback so its route removal won't retain callbacks again.
 pub(crate) fn popped(cx: *mut JsContext, v: JsValue) -> JsValue {
     let p = node_ptr(cx, v);
     if p.is_null() {
         return UNDEFINED;
     }
-    // SAFETY: a dup of what the node owns.
-    unsafe { qjs::JS_DupValue(cx, (*p).popped) }
+    // SAFETY: transfer the live node's owned callback to the caller.
+    unsafe { std::mem::replace(&mut (*p).popped, UNDEFINED) }
 }
 
 /// [`spread`] of `props` onto `node` without the keys `skip`.
@@ -1639,6 +1661,10 @@ fn insert_before(
     }
     unsafe { link_before(p, c, before_ptr) };
     if !was_attached {
+        // SAFETY: the parent now owns the attached node.
+        if unsafe { (*c).tag } == Some(Tag::Screen) {
+            forget_transition(cx, child_id);
+        }
         forget_dismissals(cx, child);
     }
     dom(cx).push(
@@ -1736,6 +1762,13 @@ fn remove_child(cx: *mut JsContext, parent: JsValue, child: JsValue) -> Result<(
         return Ok(());
     }
     let (parent_id, child_id, owned) = unsafe { ((*p).id, (*c).id, (*c).object) };
+    // SAFETY: the parent still owns the child. Only the visible page can
+    // close, and a native dismissal has already taken its pop callback.
+    if unsafe {
+        (*c).tag == Some(Tag::Screen) && (*p).last_child == c && qjs::JS_IsFunction(cx, (*c).popped)
+    } {
+        keep_transition(cx, child_id);
+    }
     unsafe { unlink_node(c) };
     if dom(cx).dialogs.get() > 0 {
         keep_dismissals(cx, child);
@@ -1751,6 +1784,42 @@ fn remove_child(cx: *mut JsContext, parent: JsValue, child: JsValue) -> Result<(
     // Last: this may finalize the child.
     unsafe { qjs::JS_FreeValue(cx, owned) };
     pushed.and(terminated)
+}
+
+// A native animation can outlive both the JS route and a QuickJS collection.
+// Keep only its callbacks. As with dialogs, an offscreen removal may never
+// start a transition, so bound the number of outstanding pages.
+fn keep_transition(cx: *mut JsContext, id: NodeId) {
+    let start = handler(cx, id, EventKind::TransitionStart);
+    let end = handler(cx, id, EventKind::TransitionEnd);
+    if start.is_none() && end.is_none() {
+        return;
+    }
+    let evicted = {
+        let mut pages = dom(cx).departing.borrow_mut();
+        pages.push(DepartingPage {
+            id,
+            start: start.unwrap_or(UNDEFINED),
+            end: end.unwrap_or(UNDEFINED),
+        });
+        (pages.len() > MAX_DISMISSED).then(|| pages.remove(0))
+    };
+    if let Some(page) = evicted {
+        page.free(cx);
+    }
+}
+
+pub(crate) fn forget_transition(cx: *mut JsContext, id: NodeId) {
+    let page = {
+        let mut pages = dom(cx).departing.borrow_mut();
+        pages
+            .iter()
+            .position(|p| p.id == id)
+            .map(|i| pages.remove(i))
+    };
+    if let Some(page) = page {
+        page.free(cx);
+    }
 }
 
 /// Hands the `onDismiss` handlers of the dialogs in detached subtree
@@ -3432,6 +3501,9 @@ fn new_shown(cx: *mut JsContext) -> JsValue {
     // SAFETY: a registered class owning its boxed data.
     unsafe {
         let obj = qjs::JS_NewObjectClass(cx, dom(cx).classes.shown as _);
+        if qjs::JS_IsException(obj) {
+            return obj;
+        }
         qjs::JS_SetOpaque(
             obj,
             Box::into_raw(Box::new(ShownData { nodes: Vec::new() })) as *mut c_void,
@@ -4856,9 +4928,17 @@ pub(crate) unsafe extern "C" fn each(
     argv: *mut JsValue,
 ) -> JsValue {
     let version = reactive::new_signal(cx, qjs::JS_NewFloat64(0.0));
+    if unsafe { qjs::JS_IsException(version) } {
+        return version;
+    }
     // SAFETY: a new object of the each class owning its boxed data.
     let rows = unsafe {
         let obj = qjs::JS_NewObjectClass(cx, dom(cx).classes.each as _);
+        if qjs::JS_IsException(obj) {
+            // Out of memory: nothing holds the signal, so it goes now.
+            qjs::JS_FreeValue(cx, version);
+            return obj;
+        }
         let data = EachData {
             rows: Vec::new(),
             scratch_next: Vec::new(),
@@ -4894,6 +4974,16 @@ pub(crate) unsafe extern "C" fn each(
     // SAFETY: a new callable handle owning `rows` and `rows_memo`.
     let handle = unsafe {
         let obj = qjs::JS_NewObjectClass(cx, dom(cx).classes.each_handle as _);
+        if qjs::JS_IsException(obj) || qjs::JS_IsException(rows_memo) {
+            // Out of memory: nothing will own them, so they go now.
+            qjs::JS_FreeValue(cx, rows);
+            qjs::JS_FreeValue(cx, rows_memo);
+            if qjs::JS_IsException(obj) {
+                return obj;
+            }
+            qjs::JS_FreeValue(cx, obj);
+            return qjs::JS_EXCEPTION;
+        }
         let h = EachHandle { rows, rows_memo };
         qjs::JS_SetOpaque(obj, Box::into_raw(Box::new(h)) as *mut c_void);
         obj
@@ -6125,6 +6215,21 @@ unsafe extern "C" fn setup(
 pub(crate) fn handler(cx: *mut JsContext, id: NodeId, event: EventKind) -> Option<JsValue> {
     let d = dom(cx);
     let p = d.by_id(id);
+    // A detached page may still be reachable from JS after its closing end.
+    // SAFETY: a non-null lookup is a live node on the JS thread.
+    if matches!(event, EventKind::TransitionStart | EventKind::TransitionEnd)
+        && (p.is_null() || unsafe { (*p).parent_ptr.is_null() })
+    {
+        let pages = d.departing.borrow();
+        let page = pages.iter().find(|p| p.id == id)?;
+        let value = if event == EventKind::TransitionStart {
+            page.start
+        } else {
+            page.end
+        };
+        // SAFETY: the renderer owns the callback through the closing end.
+        return unsafe { qjs::JS_IsFunction(cx, value).then(|| qjs::JS_DupValue(cx, value)) };
+    }
     if p.is_null() {
         // A removed dialog's dismissal: its handler, given away (owned).
         if event != EventKind::Dismiss {
@@ -6984,6 +7089,47 @@ mod tests {
             "#,
         );
         assert!(host.fatal().is_some());
+    }
+
+    /// A VM out of memory while a native object holding JS values is being
+    /// made (an `each`, its handle, a context, a resource, a signal, an
+    /// animation node) fails the call and keeps none of those values: the
+    /// runtime is then freed without finding live objects (#6940). The
+    /// starting reserve is swept so the failing allocation lands on each
+    /// step of the calls in turn.
+    #[test]
+    fn natives_that_run_out_of_memory_leave_nothing_behind() {
+        for reserve in 0..48 {
+            let host = Host::with_options(crate::HostOptions {
+                limits: nsh_core::js::Limits {
+                    memory_bytes: 4 << 20,
+                    ..nsh_core::js::Limits::default()
+                },
+                ..crate::HostOptions::default()
+            })
+            .unwrap();
+            let r = host.eval_source(&format!(
+                r#"
+                import {{ each }} from "nsh:rt";
+                import {{ context, signal, resource, Animated, AnimatedValue }} from "nsh";
+                const pad = new Uint8Array({pad});
+                const kept = [pad];
+                const list = () => [1];
+                const render = () => null;
+                for (;;) {{
+                    kept.push(each(list, render, "index"));
+                    kept.push(context({{ a: 1 }}));
+                    kept.push(signal({{ b: 2 }}));
+                    kept.push(resource(() => 1, async () => 2));
+                    const v = new AnimatedValue(0);
+                    kept.push(v, Animated.add(v, v), Animated.timing(v, {{ toValue: 1 }}));
+                }}
+                "#,
+                pad = reserve * 8
+            ));
+            assert!(host.fatal().is_some(), "reserve {reserve}: {r:?}");
+            drop(host);
+        }
     }
 
     #[test]

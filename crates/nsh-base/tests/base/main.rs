@@ -55,6 +55,7 @@ mod rust_root;
 mod scrollbar;
 mod select;
 mod sheet;
+mod shortcut_input;
 mod slider;
 mod split_view;
 mod submenu;

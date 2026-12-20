@@ -232,6 +232,9 @@ public class NshView extends FrameLayout {
         setFocusableInTouchMode(true);
         // Not a visible focus target.
         setDefaultFocusHighlightEnabled(false);
+        // Nor a screen reader's: focusable, it would be every text's actionable ancestor, which
+        // TalkBack reads them as part of, so no text would be a stop of its own (#6959).
+        setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
         setDescendantFocusability(FOCUS_BEFORE_DESCENDANTS);
         // Apps scroll inputs clear of the keyboard themselves: when the app
         // sets no soft input mode, this makes the system resize (and report

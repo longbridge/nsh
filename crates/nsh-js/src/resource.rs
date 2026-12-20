@@ -357,6 +357,13 @@ fn make(
             qjs::JS_FreeValue(cx, v);
         }
         let obj = qjs::JS_NewObjectClass(cx, reactive::resource_class(cx) as _);
+        if qjs::JS_IsException(obj) {
+            // Out of memory: no object owns the data, so its values go now.
+            for v in data.values() {
+                qjs::JS_FreeValue(cx, v);
+            }
+            return obj;
+        }
         qjs::JS_SetOpaque(obj, Box::into_raw(data) as *mut c_void);
         // Own and bound: `onRefresh={user.refetch}` keeps its resource.
         for (name, f, length) in [
