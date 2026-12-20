@@ -1511,6 +1511,9 @@ middle of the screen, the same in both appearances or one for each:
 - `image` is a PNG relative to `nsh.json`, or an object with `light` and `dark`. It is drawn for 3x screens: the
   system shows it at a third of its size in pixels, so a 288×288 PNG is 96×96 points, centered.
 
+On iOS and Android, an object needs both `light` and `dark`. NSH warns about extra keys and ignores only those keys.
+If either value is missing or invalid, NSH names it in the warning and skips that pair.
+
 Both are compiled into the app's asset catalog with its icon and named in `UILaunchScreen`, which the app no longer
 sets in `ios.infoPlist`. A launch screen that matches the app's first frame (its background, the same image in the
 same place) makes the start look seamless. `appearance` picks which of the two the system shows.

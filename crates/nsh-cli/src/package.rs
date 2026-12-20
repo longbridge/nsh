@@ -1764,6 +1764,25 @@ pub(crate) fn parse_config(text: &str) -> anyhow::Result<(AppConfig, Vec<String>
     if !value.is_object() {
         bail!("expected an object");
     }
+    // Give a missing appearance a path of its own. Do this only on the
+    // original input: a value removed below must not be reported twice.
+    for platform in ["ios", "android"] {
+        let Some(screen) = value
+            .get_mut(platform)
+            .and_then(|v| v.get_mut("launchScreen"))
+        else {
+            continue;
+        };
+        for field in ["background", "image"] {
+            if let Some(pair) = screen
+                .get_mut(field)
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                pair.entry("light").or_insert(serde_json::Value::Null);
+                pair.entry("dark").or_insert(serde_json::Value::Null);
+            }
+        }
+    }
     let mut ignored = Vec::new();
     // Each round leaves out the value that failed, until the rest reads;
     // every value can fail once at most.
@@ -4659,6 +4678,67 @@ mod tests {
             parse_config(r#"{ "ios": { "launchScreen": { "background": "white" } } }"#).unwrap();
         assert_eq!(config.ios.launch_screen.unwrap().background, None);
         assert_eq!(ignored.len(), 1, "{ignored:?}");
+    }
+
+    #[test]
+    fn launch_screen_warnings_name_the_appearance_and_keep_valid_pairs() {
+        let (config, mut ignored) = parse_config(
+            r##"{
+                "ios": { "launchScreen": {
+                    "background": { "light": "#ffffff", "dark": "#181818", "drak": "#252525" },
+                    "image": { "light": "a.png", "dark": "b.png", "future": true }
+                } },
+                "android": { "launchScreen": {
+                    "background": { "light": "#ffffff", "drak": "#181818" },
+                    "image": "launch.png"
+                } }
+            }"##,
+        )
+        .unwrap();
+        let ios = config.ios.launch_screen.unwrap();
+        assert_eq!(
+            ios.background.unwrap().variants().1.unwrap().0,
+            [0x18, 0x18, 0x18, 255]
+        );
+        assert_eq!(ios.image.unwrap().variants().1.unwrap(), Path::new("b.png"));
+        let android = config.android.launch_screen.unwrap();
+        assert!(android.background.is_none());
+        assert!(android.image.is_some());
+        ignored.sort();
+        assert_eq!(
+            ignored,
+            [
+                "android.launchScreen.background.dark: missing value",
+                "unknown key `android.launchScreen.background.drak`",
+                "unknown key `ios.launchScreen.background.drak`",
+                "unknown key `ios.launchScreen.image.future`",
+            ]
+        );
+    }
+
+    #[test]
+    fn launch_screen_invalid_values_keep_their_own_errors() {
+        let (config, ignored) = parse_config(
+            r##"{ "ios": { "launchScreen": {
+                "background": { "light": "#ffffff", "dark": "not-a-color" },
+                "image": { "light": false, "dark": "b.png" }
+            } } }"##,
+        )
+        .unwrap();
+        assert_eq!(config.ios.launch_screen.unwrap(), Default::default());
+        assert_eq!(ignored.len(), 2, "{ignored:?}");
+        assert!(
+            ignored.iter().any(
+                |s| s.starts_with("ios.launchScreen.background.dark:") && s.contains("#rrggbb")
+            ),
+            "{ignored:?}"
+        );
+        assert!(
+            ignored
+                .iter()
+                .any(|s| s.starts_with("ios.launchScreen.image.light: invalid type")),
+            "{ignored:?}"
+        );
     }
 
     #[test]
