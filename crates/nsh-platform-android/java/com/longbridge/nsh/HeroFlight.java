@@ -39,6 +39,11 @@ final class HeroFlight {
     private final List<Hero> heroes = new ArrayList<>();
     /** How far the page's pop already was as the flight started (a pop that turns its push back), else 0. */
     private final float from;
+    /**
+     * The page's opacity as the flight started: a pop that turns back the push of a fading page starts with it part
+     * faded in, and the heroes, drawn over it, start as faded and come in as they go.
+     */
+    private final float fromAlpha;
     private float t;
     private boolean resolved, ended;
 
@@ -49,6 +54,7 @@ final class HeroFlight {
         this.lower = lower;
         this.links = page.heroLinks;
         this.from = from;
+        this.fromAlpha = from > 0 ? page.getAlpha() : 1;
     }
 
     /**
@@ -83,6 +89,11 @@ final class HeroFlight {
         return new RectF(heroes.get(i).to);
     }
 
+    /** How opaque hero {@code i} is drawn now (tests). */
+    float alpha(int i) {
+        return heroes.get(i).frame.getAlpha();
+    }
+
     /**
      * Records the heroes and hides the real views, once the pages are laid out for the frame that first shows the
      * flight: the page below was {@code GONE} until the pop began. A link flies only when both of its views show,
@@ -107,7 +118,7 @@ final class HeroFlight {
             h.source.setTransitionAlpha(0);
         }
         // Drawn now, in this frame: no other frame needs asking for.
-        for (Hero h : heroes) h.place(t);
+        for (Hero h : heroes) h.place(t, lerp(fromAlpha, 1, t));
     }
 
     /**
@@ -121,7 +132,7 @@ final class HeroFlight {
         // The stack draws the flight (and records it, the first time): it re-records only its own short list.
         stack.invalidate();
         if (!resolved) return;
-        for (Hero h : heroes) h.place(this.t);
+        for (Hero h : heroes) h.place(this.t, lerp(fromAlpha, 1, this.t));
     }
 
     /** Draws the heroes over the pages, the first link lowest. */
@@ -316,8 +327,10 @@ final class HeroFlight {
          * The bounds {@code t} of the way from the hero's to the source's, with the content in them as
          * `sharedResize` says: clip keeps it at its size from the top left; scale fits its width, centred
          * vertically. Layout (the content laid out again at each size) cannot be had from a recording: it scales.
+         * {@code alpha}: how opaque the whole hero is drawn.
          */
-        void place(float t) {
+        void place(float t, float alpha) {
+            frame.setAlpha(alpha);
             float x = lerp(from.left, to.left, t), y = lerp(from.top, to.top, t);
             float w = lerp(from.width(), to.width(), t), h = lerp(from.height(), to.height(), t);
             int width = Math.max(1, Math.round(w)), height = Math.max(1, Math.round(h));

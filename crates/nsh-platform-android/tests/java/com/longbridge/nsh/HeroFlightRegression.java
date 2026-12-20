@@ -955,17 +955,19 @@ public final class HeroFlightRegression extends Instrumentation {
                 ? (android.window.OnBackAnimationCallback) BackCallbacks.create(host.owner, host.mounter)
                 : null;
         // Each frame drawn once the pop started: the page's alpha and offset; with a flight, how far hero A is along
-        // its way and how far the page's pop has come.
+        // its way and how opaque it is drawn.
         List<float[]> drawn = new ArrayList<>();
-        float[] start = {0};
+        // How far the push got, and the page's alpha there.
+        float[] start = {0, 1};
         android.view.ViewTreeObserver.OnDrawListener record = () -> {
             HeroFlight f = host.stack.flight();
-            float along = -1;
+            float along = -1, shows = -1;
             if (f != null && f.flying() > 0) {
                 RectF from = f.from(0), to = f.to(0);
                 along = (f.bounds(0).top - from.top) / (to.top - from.top);
+                shows = f.alpha(0);
             }
-            drawn.add(new float[] {page.getAlpha(), page.getTranslationX(), along});
+            drawn.add(new float[] {page.getAlpha(), page.getTranslationX(), along, shows});
         };
         onMain(() -> {
             stacks().add(host.stack);
@@ -982,6 +984,7 @@ public final class HeroFlightRegression extends Instrumentation {
                 require(fade ? alpha > 0.2f && alpha < 0.8f : offset > 0.2f * w && offset < 0.8f * w,
                         "the push is part of the way (" + alpha + ", " + offset + ")");
                 start[0] = fade ? 1 - alpha : offset / w;
+                start[1] = alpha;
                 switch (way) {
                     case BY_BUTTON:
                         host.stack.pop();
@@ -1033,6 +1036,10 @@ public final class HeroFlightRegression extends Instrumentation {
                 float t = 1 - d[0], expected = (t - start[0]) / (1 - start[0]);
                 require(Math.abs(d[2] - expected) < 0.05f, "the hero flies from where it was, in step with the page ("
                         + d[2] + " along, the page " + t + " from " + start[0] + ")");
+                // Drawn over the page, it starts as faded as the page was and comes in as it goes, without a jump.
+                float shows = start[1] + (1 - start[1]) * d[2];
+                require(Math.abs(d[3] - shows) < 0.05f, "the hero is as opaque as the page it left, coming in as it"
+                        + " goes (" + d[3] + " at " + d[2] + " along, the page " + start[1] + " as the push stopped)");
             }
             if (way == BY_BUTTON || way == BY_GESTURE) require(flew, "the heroes flew");
             require(host.stack.indexOfChild(page) < 0, "the page is gone");
