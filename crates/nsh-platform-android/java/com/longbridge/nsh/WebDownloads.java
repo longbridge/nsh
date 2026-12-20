@@ -16,7 +16,6 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLDecoder;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
 import java.util.HashMap;
@@ -252,9 +251,10 @@ final class WebDownloads implements DownloadListener {
             String referrer = hop == 0 ? d.referrer : referrer(d.referrer, url);
             if (referrer != null) c.setRequestProperty("Referer", referrer);
             int status = c.getResponseCode();
-            List<String> set = c.getHeaderFields().get("Set-Cookie");
-            if (set != null) {
-                for (String value : set) cookies.setCookie(url, value);
+            // Any case: HTTP/2 sends header names in lower case.
+            for (Map.Entry<String, List<String>> header : c.getHeaderFields().entrySet()) {
+                if (header.getKey() == null || !header.getKey().equalsIgnoreCase("Set-Cookie")) continue;
+                for (String value : header.getValue()) cookies.setCookie(url, value);
             }
             if (status >= 300 && status < 400 && c.getHeaderField("Location") != null) {
                 String next = new URL(new URL(url), c.getHeaderField("Location")).toString();
@@ -301,7 +301,7 @@ final class WebDownloads implements DownloadListener {
                 throw new IOException("a data: URL whose base64 does not read");
             }
         }
-        return new ByteArrayInputStream(Uri.decode(body).getBytes(StandardCharsets.UTF_8));
+        return new ByteArrayInputStream(DataUrls.percentDecoded(body));
     }
 
     /**
