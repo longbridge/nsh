@@ -124,7 +124,9 @@ pub(crate) fn handle_test_calls(view: &Inner) {
             }
         });
     });
-    // One a test left held when it ended (it failed meanwhile) goes on.
+    // A hot reload (`nsh test --attach`) loads the next bundle into the
+    // same host: a transition its test left held (it failed meanwhile)
+    // goes on. Each `open()` otherwise starts a new host.
     let _ = release_transition();
     for name in [HOLD_TRANSITION, RELEASE_TRANSITION] {
         let container = Arc::new(MainThreadBound::new(view.container.clone(), mtm));
@@ -380,8 +382,10 @@ fn release_transition() -> Result<(), String> {
     }
 }
 
-/// Takes [`handle_test_calls`]'s handlers out of `view`'s channel again.
+/// Takes [`handle_test_calls`]'s handlers out of `view`'s channel again,
+/// letting a transition held go on.
 pub(crate) fn drop_test_calls(view: &Inner) {
+    let _ = release_transition();
     for name in [POP_TO_ROOT, HOLD_TRANSITION, RELEASE_TRANSITION] {
         view.host().remove_handler(name);
     }
