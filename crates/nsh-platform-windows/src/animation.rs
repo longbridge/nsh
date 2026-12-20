@@ -63,8 +63,9 @@ impl UiAnimation {
         );
     }
 
-    /// Writes every dirty bound property's current value into its view.
-    pub(crate) fn write(&mut self, mounter: &Mounter) {
+    /// Writes every dirty bound property's current value into its view;
+    /// returns true when any view's transform changed.
+    pub(crate) fn write(&mut self, mounter: &Mounter) -> bool {
         enum AnimChange {
             None,
             PureTranslation,
@@ -74,11 +75,12 @@ impl UiAnimation {
 
         self.just_translated.clear();
         let just_translated = &mut self.just_translated;
+        let mut geom_changed = false;
         self.inner.write_dirty(
             |id| mounter.views.get(id),
             |view, values, canvas| {
                 let view = &view;
-                let change = {
+                let (change, transform_changed) = {
                     let mut s = view.state_mut();
                     let transform_changed = s.anim.transform != values.transform;
                     let other_changed = s.anim.opacity != values.opacity
@@ -89,7 +91,7 @@ impl UiAnimation {
                         && transform_changed
                         && s.transform().is_none_or(|m| m.is_pure_translation());
                     s.anim = values;
-                    if !transform_changed && !other_changed {
+                    let change = if !transform_changed && !other_changed {
                         AnimChange::None
                     } else if other_changed {
                         AnimChange::Changed
@@ -97,8 +99,12 @@ impl UiAnimation {
                         AnimChange::PureTranslation
                     } else {
                         AnimChange::Moved
-                    }
+                    };
+                    (change, transform_changed)
                 };
+                if transform_changed {
+                    geom_changed = true;
+                }
                 let any_changed = match change {
                     AnimChange::PureTranslation => {
                         view.set_anim_translating(2);
@@ -166,5 +172,6 @@ impl UiAnimation {
                 self.translating.push(id);
             }
         }
+        geom_changed
     }
 }
