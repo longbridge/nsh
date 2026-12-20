@@ -4246,16 +4246,12 @@ impl<M: TextEngine + 'static> Driver<M> {
                 }
             }
         }
-        if state
+        if let Some(mut env) = state
             .window_state
-            .settles
-            .is_some_and(|due| due <= nsh_core::time::now())
-            && let Some(mut env) = state.window_state.reported
+            .settle(state.environment, nsh_core::time::now())
         {
             // Held back since before the platform may have found no GPU.
             drawn_shaders(&mut env, state.shaders_unavailable);
-            state.window_state.settles = None;
-            state.window_state.shown = env.window_state;
             apply_environment(script, state, env);
         }
         let turn_start = state.trace.then(Instant::now);
@@ -5850,8 +5846,11 @@ const WINDOW_SETTLE: Duration = Duration::from_millis(150);
 struct WindowStateReport {
     /// What the app reads.
     shown: Option<nsh_core::desktop::WindowState>,
-    /// The platform's latest environment while a move settles.
-    reported: Option<Environment>,
+    /// The platform's latest window state while a move or resize settles.
+    /// Stores only `window_state` rather than a full [`Environment`] snapshot
+    /// so settling cannot overwrite newer `Environment` fields (`window`,
+    /// `lifecycle`, `title_bar`, etc.) that arrived during [`WINDOW_SETTLE`].
+    reported: Option<Option<nsh_core::desktop::WindowState>>,
     /// When it has settled.
     settles: Option<Instant>,
 }
@@ -5868,11 +5867,11 @@ impl WindowStateReport {
         if moving {
             // The window moved again (not some other part of the
             // environment): it settles from now.
-            let moved = self.reported.map(|r| r.window_state) != Some(next);
+            let moved = self.reported != Some(next);
             if moved || self.settles.is_none() {
                 self.settles = Some(now + WINDOW_SETTLE);
             }
-            self.reported = Some(env);
+            self.reported = Some(next);
             env.window_state = self.shown;
         } else {
             self.reported = None;
@@ -5880,6 +5879,21 @@ impl WindowStateReport {
             self.shown = next;
         }
         env
+    }
+
+    /// Applies the held-back window state onto `current` once [`WINDOW_SETTLE`]
+    /// has elapsed without another move, preserving any newer fields on `current`.
+    fn settle(&mut self, mut current: Environment, now: Instant) -> Option<Environment> {
+        if self.settles.is_some_and(|due| due <= now)
+            && let Some(window_state) = self.reported.take()
+        {
+            self.settles = None;
+            self.shown = window_state;
+            current.window_state = window_state;
+            Some(current)
+        } else {
+            None
+        }
     }
 }
 
@@ -6891,6 +6905,84 @@ mod tests {
         let mut elsewhere = a;
         elsewhere.display = Some(DisplayId(2));
         assert!(!super::moved_only(&a, &elsewhere));
+    }
+
+    #[test]
+    fn window_state_settle_does_not_revert_newer_environment_window() {
+        use std::time::Duration;
+
+        use nsh_core::{
+            desktop::{DisplayId, WindowMode, WindowPlacement, WindowState},
+            geometry::{Bounds, Edges, Point},
+        };
+
+        let mut report = super::WindowStateReport::default();
+        let t0 = super::Instant::now();
+        let make_state = |w: f32, h: f32| {
+            let bounds = Bounds::new(
+                Point::new(Points(0.0), Points(0.0)),
+                Size::new(Points(w), Points(h)),
+            );
+            let mut st = WindowState::new(bounds, WindowPlacement::new(WindowMode::Normal, bounds));
+            st.mode = WindowMode::Normal;
+            st.minimized = false;
+            st.visible = true;
+            st.focused = true;
+            st.content_bounds = bounds;
+            st.display = Some(DisplayId(1));
+            st.scale_factor = 1.0;
+            st
+        };
+
+        let env0 = super::Environment {
+            window: Size::new(Points(1200.0), Points(800.0)),
+            window_state: Some(make_state(1200.0, 800.0)),
+            ..Default::default()
+        };
+        let applied0 = report.report(env0, t0);
+        assert_eq!(applied0.window_state, env0.window_state);
+        assert!(report.settles.is_none());
+
+        let env1 = super::Environment {
+            window: Size::new(Points(1000.0), Points(700.0)),
+            window_state: Some(make_state(1000.0, 700.0)),
+            ..env0
+        };
+        let t1 = t0 + Duration::from_millis(10);
+        let applied1 = report.report(env1, t1);
+        assert!(report.settles.is_some());
+        assert_eq!(applied1.window, Size::new(Points(1000.0), Points(700.0)));
+        assert_eq!(applied1.window_state, env0.window_state);
+
+        let mut current = applied1;
+        current.window = Size::new(Points(820.0), Points(560.0));
+        current.lifecycle = super::Lifecycle::Inactive;
+        current.title_bar = Edges {
+            top: Points(36.0),
+            left: Points(0.0),
+            right: Points(120.0),
+            bottom: Points(0.0),
+        };
+
+        // Before WINDOW_SETTLE elapses, nothing settles yet.
+        assert!(
+            report
+                .settle(current, t0 + Duration::from_millis(50))
+                .is_none()
+        );
+        assert!(report.settles.is_some());
+
+        // Once WINDOW_SETTLE elapses, window_state updates onto current without
+        // reverting newer fields on current.
+        let settled = report
+            .settle(current, t1 + super::WINDOW_SETTLE)
+            .expect("pending window state settles once deadline elapses");
+        assert_eq!(settled.window, Size::new(Points(820.0), Points(560.0)));
+        assert_eq!(settled.lifecycle, super::Lifecycle::Inactive);
+        assert_eq!(settled.title_bar, current.title_bar);
+        assert_eq!(settled.window_state, env1.window_state);
+        assert_eq!(report.shown, env1.window_state);
+        assert!(report.settles.is_none());
     }
 
     #[test]
