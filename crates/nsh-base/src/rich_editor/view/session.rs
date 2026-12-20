@@ -95,8 +95,9 @@ pub type EventListener = Arc<dyn Fn(&SessionEvent) + Send + Sync>;
 /// the screen: what a view registers with [`EditorSession::attach_geometry`].
 /// Coordinates are the view's own.
 pub trait ViewGeometry: Send + Sync {
-    /// The caret's box at `pos`.
-    fn coords_at_pos(&self, pos: usize) -> Option<Bounds<Points>>;
+    /// The caret's box at `pos`; at a soft line break, `side < 0` gives the
+    /// end of the line before and `side >= 0` the start of the line after.
+    fn coords_at_pos(&self, pos: usize, side: i32) -> Option<Bounds<Points>>;
     /// The document position at `point`.
     fn pos_at_coords(&self, point: Point<Points>) -> Option<usize>;
     /// The box around the selection (a node selection's: its node's).
@@ -597,9 +598,11 @@ impl EditorSession {
     }
 
     /// The caret's box at `pos` in the view showing the session, if one
-    /// is (Tiptap's `coordsAtPos`).
-    pub fn coords_at_pos(&self, pos: usize) -> Option<Bounds<Points>> {
-        self.geometry()?.coords_at_pos(pos)
+    /// is (ProseMirror's `coordsAtPos(pos, side)`): at a soft line break,
+    /// `side < 0` gives the end of the line before and `side >= 0` the
+    /// start of the line after.
+    pub fn coords_at_pos(&self, pos: usize, side: i32) -> Option<Bounds<Points>> {
+        self.geometry()?.coords_at_pos(pos, side)
     }
 
     /// The document position at `point` in the view showing the session
@@ -631,7 +634,7 @@ impl EditorSession {
         let geometry = self.geometry()?;
         self.refresh_geometry();
         let shift = geometry.page_shift()?;
-        let b = geometry.coords_at_pos(pos)?;
+        let b = geometry.coords_at_pos(pos, 1)?;
         Some(Bounds::new(
             Point::new(b.origin.x - shift.x, b.origin.y - shift.y),
             b.size,
@@ -1027,6 +1030,6 @@ mod tests {
         assert!(s.is_editable());
         s.set_editable(false);
         assert!(!s.is_editable());
-        assert!(s.coords_at_pos(0).is_none());
+        assert!(s.coords_at_pos(0, 1).is_none());
     }
 }

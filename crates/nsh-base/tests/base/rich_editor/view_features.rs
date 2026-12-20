@@ -180,7 +180,7 @@ fn Features(props: FeaturesProps) -> impl IntoElement {
     let answers = signal(String::new());
     let asked = session.clone();
     let ask = move || {
-        let caret = asked.coords_at_pos(asked.state().selection().head());
+        let caret = asked.coords_at_pos(asked.state().selection().head(), 1);
         let back = caret.and_then(|b| {
             asked.pos_at_coords(b.origin + nsh_core::geometry::point(px(0.0), b.size.height / 2.0))
         });
@@ -406,7 +406,7 @@ fn GeometryLifetime(props: GeometryLifetimeProps) -> impl IntoElement {
                 .test_id("query-geometry")
                 .h(px(24.0))
                 .on_press(move || {
-                    let caret = query.coords_at_pos(1);
+                    let caret = query.coords_at_pos(1, 1);
                     let back = caret.and_then(|rect| {
                         query.pos_at_coords(
                             rect.origin + Point::new(px(0.0), rect.size.height / 2.0),
@@ -452,7 +452,7 @@ fn fallback_rect() -> Bounds<Points> {
 struct FallbackGeometry;
 
 impl nsh_base::rich_editor::view::ViewGeometry for FallbackGeometry {
-    fn coords_at_pos(&self, _: usize) -> Option<Bounds<Points>> {
+    fn coords_at_pos(&self, _: usize, _: i32) -> Option<Bounds<Points>> {
         Some(fallback_rect())
     }
 
@@ -483,7 +483,7 @@ fn geometry_registration_follows_real_component_disposal_and_remount() {
     for _ in 0..2 {
         see(&mut app, "Geometry mounted true");
         // The component's geometry belongs to the engine, not this test thread.
-        assert_eq!(session.coords_at_pos(1), None);
+        assert_eq!(session.coords_at_pos(1, 1), None);
         assert_eq!(session.pos_at_coords(Point::default()), None);
         assert_eq!(session.selection_rect(), None);
         app.press("id:query-geometry").unwrap();
@@ -493,7 +493,7 @@ fn geometry_registration_follows_real_component_disposal_and_remount() {
         see(&mut app, "Geometry mounted false");
         // Disposing the actual component unregisters its proxy, revealing the
         // previous view; a fresh component must register its own live geometry.
-        assert_eq!(session.coords_at_pos(1), Some(fallback_rect()));
+        assert_eq!(session.coords_at_pos(1, 1), Some(fallback_rect()));
         assert_eq!(session.pos_at_coords(Point::default()), Some(99));
         assert_eq!(session.selection_rect(), Some(fallback_rect()));
         app.press("id:toggle-geometry").unwrap();
@@ -503,7 +503,7 @@ fn geometry_registration_follows_real_component_disposal_and_remount() {
     app.press("id:toggle-geometry").unwrap();
     see(&mut app, "Geometry mounted false");
     session.unsubscribe(fallback);
-    assert_eq!(session.coords_at_pos(1), None);
+    assert_eq!(session.coords_at_pos(1, 1), None);
     assert_eq!(session.selection_rect(), None);
 }
 
@@ -705,8 +705,8 @@ fn InlineImage(props: InlineImageProps) -> impl IntoElement {
                         }
                         true
                     });
-                    let x = |pos| asked.coords_at_pos(pos).map_or(-1.0, |b| b.origin.x.0);
-                    let back = asked.coords_at_pos(image + 1).and_then(|b| {
+                    let x = |pos| asked.coords_at_pos(pos, 1).map_or(-1.0, |b| b.origin.x.0);
+                    let back = asked.coords_at_pos(image + 1, 1).and_then(|b| {
                         asked.pos_at_coords(b.origin + nsh_core::geometry::point(px(1.0), px(1.0)))
                     });
                     // The image's own box: where the caret before it is,
@@ -858,7 +858,7 @@ fn WidgetLine(props: WidgetLineProps) -> impl IntoElement {
         .child(
             view()
                 .on_press(move || {
-                    let Some(after) = asked.coords_at_pos(1).map(|b| b.origin) else {
+                    let Some(after) = asked.coords_at_pos(1, 1).map(|b| b.origin) else {
                         return;
                     };
                     let past =
@@ -1157,19 +1157,23 @@ fn PaddedMarks(props: PaddedMarksProps) -> impl IntoElement {
                     // P0: "Code mark: plain text" (start = 1)
                     // P1: "Code mark: " (1..12) + code("foo", 12..15) + " bold" (15..20)
                     // Doc offset of P1: 1 + 21 + 2 = 24
-                    let p0_end_prefix = asked.coords_at_pos(1 + 10).map_or(-1.0, |b| b.origin.x.0);
+                    let p0_end_prefix = asked
+                        .coords_at_pos(1 + 10, 1)
+                        .map_or(-1.0, |b| b.origin.x.0);
                     let p1_start = 24usize;
                     let p1_end_prefix = asked
-                        .coords_at_pos(p1_start + 10)
+                        .coords_at_pos(p1_start + 10, 1)
                         .map_or(-1.0, |b| b.origin.x.0);
                     let bold_from = p1_start + 15;
                     let bold_to = p1_start + 19;
                     let bold_x0 = asked
-                        .coords_at_pos(bold_from)
+                        .coords_at_pos(bold_from, 1)
                         .map_or(-1.0, |b| b.origin.x.0);
-                    let bold_x1 = asked.coords_at_pos(bold_to).map_or(-1.0, |b| b.origin.x.0);
+                    let bold_x1 = asked
+                        .coords_at_pos(bold_to, 1)
+                        .map_or(-1.0, |b| b.origin.x.0);
                     let sel = asked.selection_rect().unwrap_or_default();
-                    let hit_after = asked.coords_at_pos(bold_from).and_then(|b| {
+                    let hit_after = asked.coords_at_pos(bold_from, 1).and_then(|b| {
                         asked.pos_at_coords(
                             b.origin + nsh_core::geometry::point(px(1.0), b.size.height * 0.5),
                         )
@@ -1178,10 +1182,10 @@ fn PaddedMarks(props: PaddedMarksProps) -> impl IntoElement {
                     let mut dup = false;
                     for i in 0..19 {
                         let a = asked
-                            .coords_at_pos(p1_start + i)
+                            .coords_at_pos(p1_start + i, 1)
                             .map_or(-1.0, |b| b.origin.x.0);
                         let b = asked
-                            .coords_at_pos(p1_start + i + 1)
+                            .coords_at_pos(p1_start + i + 1, 1)
                             .map_or(-1.0, |b| b.origin.x.0);
                         if (b - a).abs() < 0.01 {
                             dup = true;
