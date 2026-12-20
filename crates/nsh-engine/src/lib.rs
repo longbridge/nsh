@@ -912,7 +912,7 @@ pub struct LoadedPackage {
 
 /// Verifies the package `bytes` with `trust` for a host that offers `host`
 /// (its [`host_profile()`]), writes its assets under `assets_root`
-/// (`<root>/<app id>/<package hash>/`, once per package) and records its
+/// (`<root>/<app id>/<package identity>/`, once per package) and records its
 /// build (older builds of the app are refused from now on):
 /// [`verify_package`], then [`accept_package`]. A package whose
 /// requirements `host` does not meet is refused before anything is written
@@ -963,7 +963,7 @@ pub(crate) fn runs_on(
 }
 
 /// Writes the assets of `package`, already verified, under `assets_root`
-/// (`<root>/<app id>/<package hash>/`, once per package): the second half
+/// (`<root>/<app id>/<package identity>/`, once per package): the second half
 /// of [`verify_package`], for callers that check the verified header first
 /// (`updates::open`) and so verify once.
 #[cfg(feature = "js-core")]
