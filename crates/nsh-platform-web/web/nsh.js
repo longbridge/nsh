@@ -5403,6 +5403,7 @@ class Player {
       }
     }
     let src = this.asset(uri ?? "");
+    const rawSrc = src;
     // An `svg()`: its `currentColor` is `color`, its text color, written
     // into a copy of it (an SVG an `<img>` draws sees no page CSS), shown
     // once that copy is made.
@@ -5429,8 +5430,13 @@ class Player {
       this.applyTint(el);
       return;
     }
+    // Recoloring an already-loaded `svg()` keeps the previous image visible
+    // while the new `data:image/svg+xml` URL decodes, avoiding a blank flash
+    // on theme switches (including shader transition snapshots).
+    const recolor = Boolean(color && el._loaded && el._svgSrc === rawSrc && !el._ph && fade <= 0);
+    el._svgSrc = color && rawSrc ? rawSrc : null;
     el._src = src;
-    el._loaded = false;
+    el._loaded = recolor;
     if (el._ph) {
       clearTimeout(el._phTimer);
       el._ph.classList.remove("nsh-hidden");
