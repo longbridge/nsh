@@ -788,13 +788,12 @@ fn set_cursor_at(surface: &Surface, root: &NshView, x: f32, y: f32, always: bool
         else {
             return;
         };
-        // A pressed style can close the hand before the pointer moves. An
-        // explicit cursor on a child still wins over the pressed ancestor.
-        let pressed_hand = pointer
-            .pressed
-            .iter()
-            .any(|view| view.state().style().cursor == Cursor::Grabbing)
-            && cursor_at(&pointer.target) == Cursor::Grabbing;
+        // The pressed view can close the hand before the pointer moves:
+        // with a pressed style, or from its own press handler (a terminal
+        // pane dragged with a modifier held). An explicit cursor on a child
+        // still wins over the ancestor. The press keeps the pointer wherever
+        // it goes, so the pressed view's cursor counts, not the pick's.
+        let pressed_hand = cursor_at(&pointer.target) == Cursor::Grabbing;
         // A native pan can close the hand once it starts (its view switches
         // to the closed hand from `onPanStart`). The pan keeps the pointer
         // wherever it goes, so its view's cursor counts, not the pick's.
