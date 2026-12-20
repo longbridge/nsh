@@ -3910,7 +3910,7 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
             // key press; Shift+Delete cuts, which is no key press.
             let changed = process(surface, &view, &input);
             let cut = vk == VK_DELETE.0 && m.shift && !m.ctrl;
-            if (changed || empty) && !cut {
+            if (changed || (vk == VK_BACK.0 && empty)) && !cut {
                 key_press(surface, &view, "Backspace");
             }
             true
@@ -7872,6 +7872,171 @@ mod tests {
             ]
         );
         assert_eq!(focused(&surface), None);
+        destroyed(&surface);
+    }
+
+    fn delete_key_event(vk: u16, modifiers: Modifiers) -> crate::input::KeyEvent {
+        crate::input::KeyEvent {
+            vk,
+            down: true,
+            repeat: false,
+            modifiers,
+            scan: 0,
+            extended: vk == VK_DELETE.0,
+            sys: false,
+            time: None,
+            translated: false,
+        }
+    }
+
+    fn recorded_key_presses(surface: &Surface) -> Vec<String> {
+        surface
+            .take_events()
+            .into_iter()
+            .filter_map(|(_, kind, payload)| {
+                if kind != EventKind::KeyPress {
+                    return None;
+                }
+                match payload {
+                    EventPayload::Map(entries) => entries.into_iter().find_map(|(k, v)| match v {
+                        PayloadValue::Str(s) if k == "key" => Some(s),
+                        _ => None,
+                    }),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    /// Forward Delete in an empty input deletes nothing and must not emit
+    /// `KeyPress("Backspace")`, whereas Backspace in an empty editable input
+    /// still emits it (matching macOS and Linux).
+    #[test]
+    fn delete_in_empty_input_does_not_emit_backspace() {
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        let (view, input, mut cfg) = make_input_with_family(&surface, 522, "Segoe UI", "");
+        view.state_mut().frame =
+            Bounds::new(Point::default(), Size::new(Points(340.0), Points(100.0)));
+        view.insert_before(&surface.root, None);
+        view.state_mut().events.set(EventKind::KeyPress, true);
+        set_focus(&surface, Some(&view));
+        surface.take_events();
+
+        // Forward Delete in an empty editable input does not emit Backspace.
+        assert!(key(
+            &surface,
+            &delete_key_event(VK_DELETE.0, Modifiers::default())
+        ));
+        assert_eq!(input.text(), "");
+        assert!(
+            recorded_key_presses(&surface).is_empty(),
+            "VK_DELETE in an empty input must not emit KeyPress(\"Backspace\")"
+        );
+
+        // Backspace in an empty editable input still emits Backspace.
+        assert!(key(
+            &surface,
+            &delete_key_event(VK_BACK.0, Modifiers::default())
+        ));
+        assert_eq!(input.text(), "");
+        assert_eq!(recorded_key_presses(&surface), ["Backspace"]);
+
+        // Read-only empty input suppresses Backspace and Delete key presses.
+        cfg.editable = false;
+        config(&surface, &view, &cfg);
+        surface.take_events();
+        assert!(key(
+            &surface,
+            &delete_key_event(VK_BACK.0, Modifiers::default())
+        ));
+        assert!(key(
+            &surface,
+            &delete_key_event(VK_DELETE.0, Modifiers::default())
+        ));
+        assert!(recorded_key_presses(&surface).is_empty());
+
+        destroyed(&surface);
+    }
+
+    /// In a non-empty editable input, forward Delete emits
+    /// `KeyPress("Backspace")` only when it actually deletes text (not when
+    /// the caret is at the end, and not on a `Shift+Delete` cut).
+    #[test]
+    fn delete_in_non_empty_input_reports_backspace_only_when_deleting() {
+        struct OleGuard {
+            initialized: bool,
+            prev_clipboard: Option<String>,
+        }
+        impl Drop for OleGuard {
+            fn drop(&mut self) {
+                if let Some(prev) = self.prev_clipboard.as_deref() {
+                    crate::system::set_clipboard_text(HWND::default(), prev);
+                }
+                if self.initialized {
+                    // SAFETY: pairs the successful `OleInitialize` on this thread
+                    // after the test's surface and RichEdit have been dropped.
+                    unsafe { windows::Win32::System::Ole::OleUninitialize() };
+                }
+            }
+        }
+        let prev_clipboard = crate::system::clipboard_text();
+        // SAFETY: paired with `OleUninitialize` in `OleGuard::drop` on this thread.
+        let initialized = unsafe { windows::Win32::System::Ole::OleInitialize(None) }.is_ok();
+        let _ole = OleGuard {
+            initialized,
+            prev_clipboard,
+        };
+
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        let (view, input, _) = make_input_with_family(&surface, 523, "Segoe UI", "abc");
+        view.state_mut().frame =
+            Bounds::new(Point::default(), Size::new(Points(340.0), Points(100.0)));
+        view.insert_before(&surface.root, None);
+        view.state_mut().events.set(EventKind::KeyPress, true);
+        set_focus(&surface, Some(&view));
+
+        // Caret at end of text: forward Delete deletes nothing and emits no KeyPress.
+        input.send(EM_SETSEL, 3, 3);
+        process(&surface, &view, &input);
+        surface.take_events();
+        assert!(key(
+            &surface,
+            &delete_key_event(VK_DELETE.0, Modifiers::default())
+        ));
+        assert_eq!(input.text(), "abc");
+        assert!(
+            recorded_key_presses(&surface).is_empty(),
+            "VK_DELETE at end of text must not emit KeyPress(\"Backspace\")"
+        );
+
+        // Caret at start: forward Delete deletes 'a' and emits Backspace.
+        input.send(EM_SETSEL, 0, 0);
+        process(&surface, &view, &input);
+        surface.take_events();
+        assert!(key(
+            &surface,
+            &delete_key_event(VK_DELETE.0, Modifiers::default())
+        ));
+        assert_eq!(input.text(), "bc");
+        assert_eq!(recorded_key_presses(&surface), ["Backspace"]);
+
+        // Shift+Delete cuts the selected character without emitting Backspace.
+        input.send(EM_SETSEL, 0, 1);
+        process(&surface, &view, &input);
+        surface.take_events();
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        assert!(key(&surface, &delete_key_event(VK_DELETE.0, shift)));
+        assert_eq!(input.text(), "c");
+        assert!(
+            recorded_key_presses(&surface).is_empty(),
+            "Shift+Delete cut must not emit KeyPress(\"Backspace\")"
+        );
+
         destroyed(&surface);
     }
 }
