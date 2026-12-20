@@ -437,14 +437,9 @@ impl<M: TextEngine> Core<M> {
     /// Sets GPU view `key`'s renderer: sent with its `Create`, or now when
     /// it is made already, with every prop again (a new renderer starts
     /// from none).
-    pub(super) fn set_gpu_source(
-        &mut self,
-        key: Key,
-        id: NodeId,
-        source: Option<crate::gpu::GpuSource>,
-    ) {
+    pub(super) fn set_gpu_source(&mut self, key: Key, source: Option<crate::gpu::GpuSource>) {
         let node = &mut self.nodes[key as usize];
-        let created = node.created;
+        let (id, created) = (node.id, node.created);
         let Some(component) = node.rare.as_deref_mut().and_then(|r| r.component.as_mut()) else {
             return;
         };

@@ -1073,7 +1073,7 @@ impl Writer<'_> {
                     code_span(text)
                 } else {
                     let linked = marks.iter().any(|m| m.ty.name() == n.link);
-                    escape(text, line_start, !linked, !linked)
+                    escape(text, line_start, linked)
                 }
             } else if child.ty().name() == n.hard_break {
                 "\\\n".to_string()
@@ -1088,7 +1088,7 @@ impl Writer<'_> {
                 };
                 format!(
                     "![{}]({})",
-                    escape(&attr("alt"), false, false, false),
+                    escape(&attr("alt"), false, true),
                     destination(&attr("src"), &attr("title"))
                 )
             } else {
@@ -1324,12 +1324,11 @@ fn autolink_separator(before: &str, rest: &[char]) -> bool {
 /// Escapes text so it reads back as the same text: the characters that
 /// open inline syntax everywhere, and what starts a block at a line's
 /// start (`#`, `>`, list markers, setext underlines).
-fn escape(
-    text: &str,
-    mut line_start: bool,
-    allow_line_breaks: bool,
-    escape_autolinks: bool,
-) -> String {
+fn escape(text: &str, mut line_start: bool, in_label: bool) -> String {
+    // GFM reads character references and backslashes inside a bare URL
+    // literally. Keep the URL bare in a label only when it cannot swallow
+    // an encoded line ending or an escaped reference.
+    let escape_autolinks = !in_label || text.contains(['\r', '\n', '&']);
     let mut out = String::with_capacity(text.len());
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0;
@@ -1369,12 +1368,12 @@ fn escape(
             }
             _ => {}
         }
-        if !allow_line_breaks && let Some(reference) = line_ending_reference(c) {
+        if in_label && let Some(reference) = line_ending_reference(c) {
             out.push_str(reference);
         } else {
             out.push(c);
         }
-        line_start = allow_line_breaks && c == '\n';
+        line_start = !in_label && c == '\n';
         i += 1;
     }
     out
@@ -1911,6 +1910,9 @@ mod tests {
             r"![a&#10;&#10;\&#10;](/map.png)",
             r"[**a&#10;&#10;b**](/doc)",
             r"[![a&#10;&#10;b](/map.png)](/doc)",
+            r"[https\://example.org&#10;&#10;guide](/doc)",
+            r"[https\://example.org\&#10;\&#10;guide](/doc)",
+            r"![www\.example.org&#13;&#10;&#13;&#10;map](/map.png)",
         ] {
             let (_, out) = round_trip(md);
             assert_eq!(out.trim_end(), md);

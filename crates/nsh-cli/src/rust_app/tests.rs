@@ -1727,13 +1727,23 @@ fn rust_code_keeps_what_it_spells() {
             ..Default::default()
         }
     );
-    assert_eq!(
-        case("nsh_core::element::gpu_view().renderer(make)"),
-        RustCodeUse {
-            gpu_view: true,
-            ..Default::default()
-        }
-    );
+    // A shader or GPU view, made or named by any of the names that keep
+    // a Rust app's `shader` (`code_name_features`).
+    for code in [
+        "nsh_core::element::gpu_view().renderer(make)",
+        "shader().source(SOURCE)",
+        "let effect: ShaderEffect = glow();",
+        "screen_transition(Fade)",
+    ] {
+        assert_eq!(
+            case(code),
+            RustCodeUse {
+                shader: true,
+                ..Default::default()
+            },
+            "{code}"
+        );
+    }
     assert_eq!(
         case("spawn(prompt_for_update(UpdatePromptOptions::default()));"),
         RustCodeUse {

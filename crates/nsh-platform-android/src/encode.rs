@@ -888,6 +888,8 @@ pub(crate) fn encode(
                     Command::LayoutAnimation(_)
                     | Command::SetStatusBar(_)
                     | Command::CancelPress
+                    // The caret stays where the focus before it put it.
+                    | Command::SetSelectionAt(_)
                     | Command::ScrollToIndex { .. }
                     | Command::Reveal(_)
                     | Command::Measure { .. }

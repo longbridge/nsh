@@ -2912,6 +2912,52 @@ fn the_accent_color_is_the_shade_of_the_appearance_shown() {
     assert!(none.iter().any(|b| shows(b, "accent null")), "{none:?}");
 }
 
+const RUST_APPEARANCE: &str = r#"import { accentColor, colorScheme, mount, Text, View } from "nsh";
+import { ThemeToggle } from "test/ui";
+
+mount(() => (
+  <View>
+    <ThemeToggle />
+    <Text>{`js ${colorScheme()} ${accentColor()}`}</Text>
+  </View>
+));
+"#;
+
+#[test]
+fn rust_set_color_scheme_updates_js_color_scheme_and_accent() {
+    let accent = Environment {
+        color_scheme: nsh_core::platform::ColorScheme::Dark,
+        accent_color: Some(nsh_core::element::AdaptiveColor::rgb(0x005fb8, 0x60cdff)),
+        ..Environment::default()
+    };
+    let (engine, rx) = start_with(RUST_APPEARANCE, accent, None, None);
+    let first = until(&rx, |b| shows(b, "js dark #60CDFF"));
+    let toggle = first
+        .iter()
+        .flat_map(|b| &b.items)
+        .find_map(|item| match item {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("ThemeToggle button");
+    engine
+        .control()
+        .dispatch_event(toggle, EventKind::Press, EventPayload::None);
+    let after_light = until(&rx, |b| shows(b, "js light #005FB8"));
+    assert!(
+        after_light.iter().any(|b| shows(b, "js light #005FB8")),
+        "{after_light:?}"
+    );
+    engine
+        .control()
+        .dispatch_event(toggle, EventKind::Press, EventPayload::None);
+    let after_dark = until(&rx, |b| shows(b, "js dark #60CDFF"));
+    assert!(
+        after_dark.iter().any(|b| shows(b, "js dark #60CDFF")),
+        "{after_dark:?}"
+    );
+}
+
 const FONT_SCALE: &str = r#"import { colorScheme, fontScale, mount, setFontScale, signal, Text, View } from "nsh";
 
 const refused = [0, -1, NaN, Infinity, 1e300, "large", null].map((scale) => {
