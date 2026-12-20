@@ -3,6 +3,7 @@
 //! writes: escaped text, marks opened and closed around runs, whitespace
 //! moved outside delimiters, fences longer than the code's backtick runs.
 //! A URL in a link label keeps the enclosing link's destination and title.
+//! URLs in link text and image alt text keep their literal punctuation.
 //! A reference link or image uses the first matching definition in the
 //! document and is written with an inline destination and title.
 //! Both escape literal character references so they survive a second read.
@@ -1325,12 +1326,15 @@ fn autolink_separator(before: &str, rest: &[char]) -> bool {
 /// open inline syntax everywhere, and what starts a block at a line's
 /// start (`#`, `>`, list markers, setext underlines).
 fn escape(text: &str, mut line_start: bool, in_label: bool) -> String {
-    // GFM reads character references and backslashes inside a bare URL
-    // literally. Keep the URL bare in a label only when it cannot swallow
-    // an encoded line ending or an escaped reference.
-    let escape_autolinks = !in_label || text.contains(['\r', '\n', '&']);
+    let inline_special = |c| matches!(c, '\\' | '*' | '_' | '`' | '[' | ']' | '<' | '~' | '|');
     let mut out = String::with_capacity(text.len());
     let chars: Vec<char> = text.chars().collect();
+    // GFM reads escapes inside a bare URL literally. Break the autolink
+    // even in a label when it could swallow a backslash or a character reference.
+    let escape_autolinks = !in_label
+        || chars
+            .iter()
+            .any(|&c| inline_special(c) || matches!(c, '\r' | '\n' | '&'));
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
@@ -1355,7 +1359,7 @@ fn escape(text: &str, mut line_start: bool, in_label: bool) -> String {
             }
         }
         match c {
-            '\\' | '*' | '_' | '`' | '[' | ']' | '<' | '~' | '|' => out.push('\\'),
+            c if inline_special(c) => out.push('\\'),
             '&' if chars
                 .get(i + 1)
                 .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '#') =>
@@ -1804,6 +1808,30 @@ mod tests {
             out.trim_end(),
             r#"[**www.example.org**](/guide "Guide") and [www.example.org](http://www.example.org)"#
         );
+    }
+
+    #[test]
+    fn urls_in_link_text_do_not_accumulate_backslashes() {
+        for md in [
+            "https://example.org/file_name",
+            r#"[https://example.org/a*b](/guide "Guide")"#,
+            "[www.example.org/a~b][doc]\n\n[doc]: /guide",
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(round_trip(&out).1, out);
+        }
+    }
+
+    #[test]
+    fn urls_in_image_alt_text_do_not_accumulate_backslashes() {
+        for md in [
+            "![https://example.org/file_name](/map.png)",
+            r#"![http://example.org/a\b](/map.png "Map")"#,
+            "![www.example.org/a|b][map]\n\n[map]: /map.png",
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(round_trip(&out).1, out);
+        }
     }
 
     #[test]
