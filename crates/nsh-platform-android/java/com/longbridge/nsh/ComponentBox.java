@@ -154,7 +154,7 @@ final class ComponentBox extends Box {
     }
 
     /**
-     * Deleted while its page still shows leaving ({@link Mounter#dropKept}): the component hears at once that its
+     * Deleted while its page still shows leaving ({@link Mounter#delete}): the component hears at once that its
      * element is gone, and a still of what its view showed takes the view's place until the box is taken down. With no
      * still ({@link Frozen#of}), the box shows only its own look meanwhile (none for a bar out of sight): a component
      * may no longer draw once it let go of what it held.
@@ -163,7 +163,7 @@ final class ComponentBox extends Box {
         NshComponent c = component;
         if (c == null) return;
         android.view.View view = c.view();
-        Frozen still = view != null && view.getParent() == this ? Frozen.of(view) : null;
+        Frozen still = view != null && view.getParent() == this ? Frozen.of(view, mounter) : null;
         frozenUnseen = unseen();
         destroy();
         if (still == null) return;

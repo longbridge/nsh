@@ -525,6 +525,7 @@ final class Mounter {
 
     void apply(byte[] bytes, Object[] objects, long seq) {
         ByteBuffer b = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+        stillPixels = -1;
         while (b.hasRemaining()) {
             int op = b.getInt();
             switch (op) {
@@ -1383,6 +1384,11 @@ final class Mounter {
      * drawing as they were, until it is gone ({@link #dropKept}).
      */
     private final java.util.ArrayList<View> keptDeleted = new java.util.ArrayList<>();
+    /**
+     * The pixels the stills of views deleted in this mount batch may still hold ({@link Frozen#of}), or -1 before the
+     * first: they are drawn on the main thread, so a batch deleting many draws its first ones only.
+     */
+    long stillPixels = -1;
 
     /** A deleted view stops drawing what it held and leaves its parent. */
     private void takeDown(View v) {
@@ -1481,9 +1487,8 @@ final class Mounter {
             keptDeleted.add(v);
             // It still shows, but the app is done with it: media stop and nothing more reaches the app.
             if (v instanceof VideoBox) ((VideoBox) v).silence();
-            // A web view or a component stops at once, a still of it shown until the page is gone; a web view of
-            // which none can be had pauses instead.
-            if (v instanceof WebBox && !((WebBox) v).freeze()) ((WebBox) v).silence();
+            // A web view or a component stops at once, a still of what it showed in its place until the page is gone.
+            if (v instanceof WebBox) ((WebBox) v).freeze();
             if (v instanceof ComponentBox) ((ComponentBox) v).freeze();
         } else {
             takeDown(v);
