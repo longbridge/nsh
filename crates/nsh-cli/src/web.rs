@@ -1473,8 +1473,11 @@ impl GatePlan {
 /// so a runtime never lacks what an app needs.
 /// An app's own UI sets (`nsh.json` `"rust"`) keep the gate of each one it
 /// imports ([`ui_set_gate`]).
+/// These are a native runner's gates ([`native_gates_of`]): a shader view
+/// the app's own Rust code mounts, which no import tells, the caller
+/// finds by reading that code (`crate::native_features::RustCodeUse`).
 pub(crate) fn linked_gates(uses: Option<&nsh_bundler::NativeUse>) -> Vec<String> {
-    linked_gates_of(uses, &described_app_sets())
+    native_gates_of(uses, &described_app_sets())
 }
 
 /// Why [`linked_gates`] keeps every gate for code that uses `uses`, when
@@ -1711,10 +1714,36 @@ pub(crate) fn app_sets_of<'a>(
         .collect()
 }
 
-/// [`linked_gates`] for an app whose own UI sets are `app_sets`: each one
-/// it imports keeps its gate, or the gates of the parts it imports from
-/// ([`AppSet::gates_of`]), and keeping everything keeps all of them.
+/// The gates a web runtime links for an app whose own UI sets are
+/// `app_sets`: each one it imports keeps its gate, or the gates of the
+/// parts it imports from ([`AppSet::gates_of`]), and keeping everything
+/// keeps all of them. A set it imports also keeps the shader gate: its
+/// Rust components may mount a shader view of their own, which the
+/// bundle's code never spells, and without the gate its layer encodes as
+/// `null` and the view draws nothing.
 fn linked_gates_of(uses: Option<&nsh_bundler::NativeUse>, app_sets: &[AppSet]) -> Vec<String> {
+    gates_of(uses, app_sets, true)
+}
+
+/// [`linked_gates_of`] for a native runner, which keeps the shader gate
+/// only for what the bundle spells: the runner's `shader` feature is
+/// kept by the app's Rust code itself, which a package reads
+/// (`crate::native_features::RustCodeUse::shader`), so an app set that
+/// mounts no shader view does not link the GPU stack.
+pub(crate) fn native_gates_of(
+    uses: Option<&nsh_bundler::NativeUse>,
+    app_sets: &[AppSet],
+) -> Vec<String> {
+    gates_of(uses, app_sets, false)
+}
+
+/// [`linked_gates_of`], whose imported app sets keep the shader gate when
+/// `set_shaders`.
+fn gates_of(
+    uses: Option<&nsh_bundler::NativeUse>,
+    app_sets: &[AppSet],
+    set_shaders: bool,
+) -> Vec<String> {
     let all = || {
         let mut gates: Vec<String> = nsh_base::parts::ALL
             .iter()
@@ -1813,10 +1842,11 @@ fn linked_gates_of(uses: Option<&nsh_bundler::NativeUse>, app_sets: &[AppSet]) -
                     // The app's own Rust components may call `nsh_core::element`'s audio or media-session APIs.
                     add(AUDIO_GATE.into());
                     add(MEDIA_SESSION_GATE.into());
-                    // They may also mount a shader view of their own, which the
-                    // bundle's code never spells: without the gate its layer
-                    // encodes as `null` and the view draws nothing.
-                    add("nsh_feature_shader".into());
+                    // They may also mount a shader view of their own
+                    // ([`linked_gates_of`]).
+                    if set_shaders {
+                        add("nsh_feature_shader".into());
+                    }
                 }
             }
         }
@@ -3194,6 +3224,32 @@ mod tests {
         assert!(gates.iter().any(|g| g == IMAGESIZE_GATE));
     }
 
+    /// An app set's Rust components may mount a shader view the bundle
+    /// never spells: a web runtime keeps the shader gate for any set the
+    /// app imports, a native runner only for what the bundle spells (the
+    /// package reads the app's Rust code for the rest).
+    #[test]
+    fn only_a_web_runtime_keeps_the_shader_gate_for_an_app_set() {
+        let set = AppSet {
+            specifier: "app/ui".into(),
+            ..AppSet::default()
+        };
+        let sets = [set];
+        let shader = "nsh_feature_shader".to_owned();
+        let badge = uses(&[("app/ui", Some(&["Badge"]))]);
+        assert!(linked_gates_of(Some(&badge), &sets).contains(&shader));
+        let native = native_gates_of(Some(&badge), &sets);
+        assert!(!native.contains(&shader), "{native:?}");
+        // The rest of the set's gates are the same.
+        let mut web = linked_gates_of(Some(&badge), &sets);
+        web.retain(|g| *g != shader);
+        assert_eq!(native, web);
+        // A shader the bundle spells keeps it on both.
+        let drawn = uses(&[("app/ui", Some(&["Badge"])), ("nsh", Some(&["Shader"]))]);
+        assert!(native_gates_of(Some(&drawn), &sets).contains(&shader));
+        assert!(linked_gates_of(Some(&drawn), &sets).contains(&shader));
+    }
+
     #[test]
     fn names_carry_the_digest_of_the_content() {
         let a = hashed_name("assets/img/logo@2x.png", b"one");
@@ -4317,7 +4373,10 @@ mod tests {
         built.chunks.push(chunk("Unknown.js", None));
         let plan = GatePlan::of(&built);
         assert!(plan.chunks.is_empty());
-        assert_eq!(plan.main, linked_gates(built.native_use.as_ref()));
+        assert_eq!(
+            plan.main,
+            linked_gates_of(built.native_use.as_ref(), &described_app_sets())
+        );
         built.entry_native_use = None;
         assert!(GatePlan::of(&built).chunks.is_empty());
     }

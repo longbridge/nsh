@@ -39,7 +39,10 @@ reach): the build is tried before packaging, and a failure only warns.
 What is kept:
 
 - `shader`, `editor`, `rich-editor`, `plot`, `term`, `emoji-picker`: kept when a reachable import links their part;
-  `highlight` and `math` also by `TextView` (Markdown shows code and formulas);
+  `highlight` and `math` also by `TextView` (Markdown shows code and formulas); `shader` also when the app's Rust
+  code (its own UI sets' components included) spells a shader or GPU view (`Shader`, `shader`, `gpu_view`,
+  `screen_transition`), since the bundle never names one a set's component mounts. Importing one of the app's UI sets
+  alone does not keep it, as it does on the web, where that code is not read;
 - `zlib`, `crypto`, `websocket`, `updater`: kept when the bundle imports their module;
 - `webview`: kept when the app may make a `WebView` (the bundle spells its tag, `webview`, or the app's Rust code
   spells `WebView` or `web_view`);
