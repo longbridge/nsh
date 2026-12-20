@@ -4517,6 +4517,83 @@ mod tests {
         assert_same_pixels(&gfx, &back, &fresh, size, "nested backdrop readers");
     }
 
+    /// A partial frame that mutates the background behind a scaled or rotated
+    /// shader backdrop reader expands damage over the reader's transformed
+    /// bounds and captures the exact same backdrop pixels as a fresh whole frame.
+    #[test]
+    fn a_partial_frame_updates_scaled_and_rotated_shader_backdrop_readers() {
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        let size = (240, 240);
+        for (label, kind, value) in [
+            ("scale(2)", nsh_core::TransformKind::Scale, 2.0),
+            ("rotate(45deg)", nsh_core::TransformKind::Rotate, 45.0),
+        ] {
+            let surface = Surface::new(Default::default());
+            if !surface.wait_for_shader_renderer() {
+                return;
+            }
+            surface.resized(size, 1.0);
+            let root = surface.root.clone();
+            let left_bg = view(Some(&root), 2, ViewKind::View, rect(0.0, 0.0, 120.0, 240.0));
+            left_bg.state_mut().style.background_color = Color(0x224488ff);
+            let right_bg = view(
+                Some(&root),
+                3,
+                ViewKind::View,
+                rect(120.0, 0.0, 120.0, 240.0),
+            );
+            right_bg.state_mut().style.background_color = Color(0x22cc44ff);
+            // A patch on the right side behind both `scale(2)` ([60..180]) and
+            // `rotate(45deg)` ([77.6..162.4]), past the old untransformed 60pt
+            // read strip ([60..120]).
+            let patch = view(
+                Some(&root),
+                5,
+                ViewKind::View,
+                rect(135.0, 100.0, 25.0, 40.0),
+            );
+            patch.state_mut().style.background_color = Color(0x22cc44ff);
+
+            let shader = nsh_core::shader::Shader::compile(
+                "fn shade(uv: vec2f) -> vec4f { return sample_backdrop(uv); }",
+            )
+            .expect("a shader");
+            let mut layer = nsh_core::shader::ShaderLayer::new(shader, &[], &mut Vec::new());
+            layer.role = nsh_core::shader::ShaderRole::Fill;
+            let reader = view(Some(&root), 4, ViewKind::View, rect(90.0, 90.0, 60.0, 60.0));
+            {
+                let mut transform = nsh_core::Transform::IDENTITY;
+                transform.push(kind, value);
+                reader.state_mut().style.transform = transform;
+            }
+            crate::shader::set(&surface, &reader, Some(std::sync::Arc::new(layer)));
+
+            let back = target(&gfx, size);
+            draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
+            assert!(
+                surface.take_damage().is_none(),
+                "{label}: first frame is whole"
+            );
+
+            // Mutate only `patch` behind the transformed reader and run the
+            // same `backdrop_areas_in` -> `with_backdrops` expansion as `frame`.
+            patch.state_mut().style.background_color = Color(0xee3322ff);
+            let raw_damage = [rect_f(134.0, 99.0, 27.0, 42.0)];
+            let reader_areas = crate::shader::backdrop_areas_in(&surface, &root);
+            let expanded = with_backdrops(
+                pixel_rects(&raw_damage, 1.0, size),
+                &pixel_rects(&reader_areas, 1.0, size),
+            );
+            let areas = dip_rects(&expanded, 1.0);
+            let (partial, whole, fresh) = backdrop_pixels(&surface, &gfx, &back, size, &areas);
+            assert_eq!(partial.len(), 1, "{label}: reader captures once");
+            assert_eq!(partial, whole, "{label}: partial backdrop must match whole");
+            assert_same_pixels(&gfx, &back, &fresh, size, label);
+        }
+    }
+
     /// The backdrop pixels the shaders read in a partial frame over `back`,
     /// in a fresh whole frame, and that frame's bitmap.
     fn backdrop_pixels(
