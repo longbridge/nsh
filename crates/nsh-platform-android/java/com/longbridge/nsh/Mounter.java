@@ -2021,18 +2021,21 @@ final class Mounter {
         call.id = id;
         call.kind = kind;
         call.event = event;
-        // The surface, or the window of the modal the view is in.
-        View root = v.getRootView() == host.getRootView() ? host : v.getRootView();
-        int[] at = new int[2], rootAt = new int[2];
-        v.getLocationOnScreen(at);
-        root.getLocationOnScreen(rootAt);
-        float d = density;
-        call.x = e.getX() / d;
-        call.y = e.getY() / d;
-        call.pageX = (e.getX() + at[0] - rootAt[0]) / d;
-        call.pageY = (e.getY() + at[1] - rootAt[1]) / d;
-        call.modifiers = modifiers(e.getMetaState());
-        call.pointer = TouchTracker.pointerKind(e, 0);
+        // Where the pointer is only for an event: the hover: state needs none.
+        if (event) {
+            // The surface, or the window of the modal the view is in.
+            View root = v.getRootView() == host.getRootView() ? host : v.getRootView();
+            int[] at = new int[2], rootAt = new int[2];
+            v.getLocationOnScreen(at);
+            root.getLocationOnScreen(rootAt);
+            float d = density;
+            call.x = e.getX() / d;
+            call.y = e.getY() / d;
+            call.pageX = (e.getX() + at[0] - rootAt[0]) / d;
+            call.pageY = (e.getY() + at[1] - rootAt[1]) / d;
+            call.modifiers = modifiers(e.getMetaState());
+            call.pointer = TouchTracker.pointerKind(e, 0);
+        }
         if (hoverDispatch == 0) {
             send(call);
             return;
