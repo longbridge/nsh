@@ -875,7 +875,7 @@ mod tests {
         assert_eq!(root.scroll_count(), 3);
 
         // Bulk unparent decrements ancestors once.
-        outer.unparent_children(&[sibling.clone()]);
+        outer.unparent_children(std::slice::from_ref(&sibling));
         assert_eq!(outer.scroll_count(), 1);
         assert_eq!(root.scroll_count(), 2);
 

@@ -1460,6 +1460,9 @@ impl NshView {
         let mut m = Mat4::new();
         let mut view = self.clone();
         while let Some(parent) = view.parent_view() {
+            if view.state().props.beyond_root {
+                break;
+            }
             {
                 let s = view.state();
                 let local = parent.state().child_matrix(&s);

@@ -2884,7 +2884,7 @@ class Player {
     this.views.clear();
     this.mouseTracked.clear();
     this.wheelTracked.clear();
-    this.scrolls.clear();
+    this.scrolls?.clear();
     this.relating = null;
     root._id = ROOT_ID;
     root._kind = "root";
@@ -3888,7 +3888,7 @@ class Player {
       el.classList.add("nsh-clip");
     }
     if (kind === "scroll") {
-      this.scrolls.add(el);
+      (this.scrolls ??= new Set()).add(el);
       el._spacer = document.createElement("div");
       el._spacer.className = "nsh-spacer";
       el.append(el._spacer);
@@ -4088,7 +4088,7 @@ class Player {
     this.views.delete(id);
     this.mouseTracked.delete(id);
     this.wheelTracked.delete(id);
-    if (el._kind === "scroll") this.scrolls.delete(el);
+    if (el._kind === "scroll") this.scrolls?.delete(el);
     if (el._shader) this.dropShader(el);
     this.dropGpu(el, id);
     this.dropComponent(el);
