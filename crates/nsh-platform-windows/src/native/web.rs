@@ -2125,8 +2125,20 @@ impl WebItem {
         if self.webview.borrow().is_some() {
             self.paint_background();
             self.apply(p);
+        } else if !p.javascript_enabled {
+            self.fail_queued_evaluations();
         }
         self.invalidate();
+    }
+
+    /// Fails queued `Evaluate` commands when scripts are disabled before the
+    /// controller is ready; any request already followed by `CancelEvaluate`
+    /// in the queue is dropped without replying.
+    fn fail_queued_evaluations(&self) {
+        let pending = take_queued_evaluations(&mut self.queued.borrow_mut());
+        for request in pending {
+            self.evaluations.reject_scripts_disabled(request);
+        }
     }
 
     /// Whether the page is still open and allowed to keep newly registered
@@ -2172,6 +2184,9 @@ impl WebItem {
         let Some(webview) = self.webview.borrow().clone() else {
             return;
         };
+        if !p.javascript_enabled {
+            self.evaluations.scripts_disabled();
+        }
         if p.defer_downloads && !self.downloads_supported.get() {
             // A page could download behind the app's back: nothing of it
             // may run. `about:blank` is the only document allowed, and the
@@ -2414,11 +2429,21 @@ impl WebItem {
             return;
         }
         let Some(webview) = self.webview.borrow().clone() else {
-            if !self.failed.get() {
+            if self.failed.get() {
+                if let Command::Evaluate { request, .. } = command {
+                    self.evaluations
+                        .abort(*request, "the web view is not available");
+                }
+            } else if let Command::Evaluate { request, .. } = command
+                && self
+                    .props
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| !p.javascript_enabled)
+            {
+                self.evaluations.reject_scripts_disabled(*request);
+            } else {
                 self.queued.borrow_mut().push(command.clone());
-            } else if let Command::Evaluate { request, .. } = command {
-                self.evaluations
-                    .abort(*request, "the web view is not available");
             }
             return;
         };
@@ -5476,6 +5501,33 @@ mod tests {
     }
 
     #[test]
+    fn queued_evaluations_drop_cancelled_requests_and_preserve_other_commands() {
+        let mut queued = vec![
+            Command::Reload,
+            Command::Evaluate {
+                request: 1,
+                script: "1 + 1".into(),
+            },
+            Command::PostMessage("hello".into()),
+            Command::CancelEvaluate { request: 1 },
+            Command::Evaluate {
+                request: 2,
+                script: "2 + 2".into(),
+            },
+            Command::Evaluate {
+                request: 3,
+                script: "3 + 3".into(),
+            },
+        ];
+
+        let pending = take_queued_evaluations(&mut queued);
+        assert_eq!(pending, vec![2, 3]);
+        assert_eq!(queued.len(), 2);
+        assert!(matches!(queued[0], Command::Reload));
+        assert!(matches!(&queued[1], Command::PostMessage(msg) if msg == "hello"));
+    }
+
+    #[test]
     fn script_slots_accept_current_generation_and_reject_stale_ones() {
         let mut slots = ScriptSlots::default();
         let (gen1, drained) = slots.reset();
@@ -5582,6 +5634,27 @@ fn process_failed_message(kind: COREWEBVIEW2_PROCESS_FAILED_KIND) -> Option<&'st
         }
         _ => None,
     }
+}
+
+/// Removes queued `Evaluate` and `CancelEvaluate` commands and returns the
+/// request ids that were still pending (not cancelled by a later
+/// `CancelEvaluate` in the same queue), in submission order.
+fn take_queued_evaluations(queued: &mut Vec<Command>) -> Vec<u32> {
+    let mut pending = Vec::new();
+    queued.retain(|cmd| match cmd {
+        Command::Evaluate { request, .. } => {
+            if !pending.contains(request) {
+                pending.push(*request);
+            }
+            false
+        }
+        Command::CancelEvaluate { request } => {
+            pending.retain(|id| id != request);
+            false
+        }
+        _ => true,
+    });
+    pending
 }
 
 /// WebView2's default background for a view background: it takes only alpha
