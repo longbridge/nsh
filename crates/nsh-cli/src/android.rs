@@ -361,6 +361,11 @@ pub(crate) struct Apk<'a> {
     /// (`webview.media`): `RECORD_AUDIO` and `CAMERA` are declared.
     pub(crate) microphone: bool,
     pub(crate) camera: bool,
+    /// Packaged APK with app self-updates configured (`nsh.json` `"updater"`):
+    /// `REQUEST_INSTALL_PACKAGES` is declared so Android's package installer
+    /// can install downloaded APK updates. Always `false` for `.aab` (Play
+    /// Store) builds and the development host.
+    pub(crate) request_install_packages: bool,
     /// The Java libraries of the app and its crates (`android.libraries`):
     /// jar, dex and AAR files, packaged after the runtime's
     /// ([`libraries::prepare`], [`libraries::dex`]).
@@ -1232,6 +1237,7 @@ fn declared_permissions(apk: &Apk<'_>) -> Vec<String> {
         (apk.notifications, "POST_NOTIFICATIONS"),
         (apk.microphone, "RECORD_AUDIO"),
         (apk.camera, "CAMERA"),
+        (apk.request_install_packages, "REQUEST_INSTALL_PACKAGES"),
     ] {
         if declared {
             permissions.push(format!("android.permission.{name}"));
@@ -1389,6 +1395,14 @@ fn manifest_xml(
     };
     let queries = &additions.queries;
     let components = &additions.application;
+    let updater_provider = if apk.request_install_packages {
+        format!(
+            "\n        <!-- Narrow, read-only provider for digest-verified update APKs\n            (`UpdateApkProvider.uriForFile`): registered only for direct-APK\n            builds with whole-app updates. -->\n        <provider android:name=\"com.longbridge.nsh.UpdateApkProvider\"\n            android:authorities=\"{package}.nsh-updater\"\n            android:exported=\"false\"\n            android:grantUriPermissions=\"true\" />",
+            package = apk.package
+        )
+    } else {
+        String::new()
+    };
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="{package}">{permissions}
@@ -1411,7 +1425,7 @@ fn manifest_xml(
         <provider android:name="com.longbridge.nsh.FilesProvider"
             android:authorities="{package}.files"
             android:exported="false"
-            android:grantUriPermissions="true" />
+            android:grantUriPermissions="true" />{updater_provider}
         <activity android:name="{activity}" android:exported="true"{launch_mode}{screen_orientation}
             android:windowSoftInputMode="adjustResize"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection">
@@ -2405,6 +2419,85 @@ mod tests {
     }
 
     #[test]
+    fn request_install_packages_and_updater_provider_are_declared_only_when_enabled() {
+        let java = super::libraries::Contents::default();
+        let plain = super::manifest_xml(&apk(false, false), &java.manifest, false);
+        assert!(
+            !plain.contains("REQUEST_INSTALL_PACKAGES"),
+            "plain APK must not declare REQUEST_INSTALL_PACKAGES: {plain}"
+        );
+        assert!(
+            !plain.contains("UpdateApkProvider") && !plain.contains(".nsh-updater"),
+            "plain APK must not declare UpdateApkProvider: {plain}"
+        );
+
+        // Even if a merged/app permission declares REQUEST_INSTALL_PACKAGES
+        // (e.g. an AAB build whose dependency requests it), UpdateApkProvider
+        // stays omitted so direct-APK self-update remains gated off.
+        let explicit = vec!["android.permission.REQUEST_INSTALL_PACKAGES".to_owned()];
+        let merged_only = super::Apk {
+            request_install_packages: false,
+            permissions: &explicit,
+            ..apk(false, false)
+        };
+        let merged_manifest = super::manifest_xml(&merged_only, &java.manifest, false);
+        assert!(
+            merged_manifest.contains("android.permission.REQUEST_INSTALL_PACKAGES"),
+            "{merged_manifest}"
+        );
+        assert!(
+            !merged_manifest.contains("UpdateApkProvider")
+                && !merged_manifest.contains(".nsh-updater"),
+            "merged REQUEST_INSTALL_PACKAGES must not register UpdateApkProvider: {merged_manifest}"
+        );
+
+        let updater = super::Apk {
+            request_install_packages: true,
+            ..apk(false, false)
+        };
+        let manifest = super::manifest_xml(&updater, &java.manifest, false);
+        assert_eq!(
+            manifest
+                .matches("android.permission.REQUEST_INSTALL_PACKAGES")
+                .count(),
+            1,
+            "{manifest}"
+        );
+        assert_eq!(
+            manifest
+                .matches(r#"<provider android:name="com.longbridge.nsh.UpdateApkProvider""#)
+                .count(),
+            1,
+            "{manifest}"
+        );
+        assert!(
+            manifest.contains(r#"android:authorities="com.example.app.nsh-updater""#),
+            "{manifest}"
+        );
+
+        let both = super::Apk {
+            request_install_packages: true,
+            permissions: &explicit,
+            ..apk(false, false)
+        };
+        let manifest = super::manifest_xml(&both, &java.manifest, false);
+        assert_eq!(
+            manifest
+                .matches("android.permission.REQUEST_INSTALL_PACKAGES")
+                .count(),
+            1,
+            "{manifest}"
+        );
+        assert_eq!(
+            manifest
+                .matches(r#"<provider android:name="com.longbridge.nsh.UpdateApkProvider""#)
+                .count(),
+            1,
+            "{manifest}"
+        );
+    }
+
+    #[test]
     fn default_sdk_root_follows_android_studio() {
         let Some(root) = super::default_sdk_root() else {
             return;
@@ -2696,6 +2789,7 @@ mod tests {
             notifications,
             microphone: false,
             camera: false,
+            request_install_packages: false,
             libraries: &[],
             library_cache: std::path::Path::new("."),
             manifest_placeholders: Some(&NO_PLACEHOLDERS),

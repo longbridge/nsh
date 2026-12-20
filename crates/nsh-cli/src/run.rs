@@ -1435,6 +1435,7 @@ pub(crate) fn install_android_host(
                 // The host runs any app: its pages may capture media.
                 microphone: true,
                 camera: true,
+                request_install_packages: false,
                 libraries: &manifest.libraries,
                 library_cache: &work.join("android/libraries"),
                 manifest_placeholders: placeholders,
