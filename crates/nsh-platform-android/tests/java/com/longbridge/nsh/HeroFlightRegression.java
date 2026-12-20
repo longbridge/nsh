@@ -1754,7 +1754,7 @@ public final class HeroFlightRegression extends Instrumentation {
             HostActivity.frame(web, 0, 0, size, size);
             pageRoot.addView(web);
             web.configure(new Object[] {2, html, "https://nsh.test/"}, null, null, null, true, scripted, false, false,
-                    null, null);
+                    null, null, false);
         });
         String state = "(function () { var a = document.getElementById('a');"
                 + " return !a ? 'none' : (a.paused ? 'paused' : a.currentTime > 0 ? 'playing' : 'starting'); })()";
@@ -2086,7 +2086,7 @@ public final class HeroFlightRegression extends Instrumentation {
             HostActivity.frame(web, 0, 0, pageRoot.getWidth(), pageRoot.getHeight());
             pageRoot.addView(web);
             web.configure(new Object[] {2, html, "https://nsh.test/"}, null, null, null, true, false, false, false,
-                    null, null);
+                    null, null, false);
             made.set(web);
         });
         WebBox web = made.get();
@@ -2243,7 +2243,7 @@ public final class HeroFlightRegression extends Instrumentation {
                 HostActivity.frame(web, (2 + i) * s, 5 * s, s, s);
                 pageRoot.addView(web);
                 web.configure(new Object[] {2, "<body style='background: #00a000'></body>", "https://nsh.test/"}, null,
-                        null, null, true, false, false, false, null, null);
+                        null, null, true, false, false, false, null, null, false);
                 webs[i] = web;
             }
         });
@@ -2500,7 +2500,7 @@ public final class HeroFlightRegression extends Instrumentation {
             HostActivity.frame(web, w / 10, h * 6 / 10, w * 3 / 10, w * 3 / 10);
             pageRoot.addView(web);
             web.configure(new Object[] {2, "<body style='margin: 0; background: #00ffff'></body>", "https://nsh.test/"},
-                    null, null, null, true, false, false, false, null, null);
+                    null, null, null, true, false, false, false, null, null, false);
             madeWeb.set(web);
             boxes[0] = cyanComponent(pageRoot, HERO_COMPONENT, w * 6 / 10, h * 5 / 100, w / 5, w / 5, destroyed, 0);
             Box hold = new Box(host, host.mounter, HERO_HOLDER);
@@ -2755,7 +2755,7 @@ public final class HeroFlightRegression extends Instrumentation {
             HostActivity.frame(web, 0, 0, w, h);
             pageRoot.addView(web);
             web.configure(new Object[] {2, "<body style='background: #00a000'></body>", "https://nsh.test/"}, null,
-                    null, null, true, false, false, false, null, null);
+                    null, null, true, false, false, false, null, null, false);
             // Its element's `opacity: 0`.
             web.setAlpha(0);
             made.set(web);
