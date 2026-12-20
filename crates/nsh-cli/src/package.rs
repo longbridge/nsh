@@ -1408,8 +1408,9 @@ pub(crate) fn read_config(entry: &Path) -> anyhow::Result<AppConfig> {
         // the defaults'.
         Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
     };
-    let (mut config, mut ignored) =
-        parse_config(&text).with_context(|| format!("invalid {}", path.display()))?;
+    let (mut config, fields) =
+        parse_config_with_warnings(&text).with_context(|| format!("invalid {}", path.display()))?;
+    let mut ignored = Vec::new();
     crate::module_meta::keep_app_android_elements(
         &mut config.android.queries,
         &mut config.android.application,
@@ -1543,7 +1544,7 @@ pub(crate) fn read_config(entry: &Path) -> anyhow::Result<AppConfig> {
         None => None,
     };
     crate::apple::keep_privacy_manifest(&mut config.ios.privacy_manifest, &mut ignored);
-    warn_ignored(&path, &ignored);
+    warn_ignored(&path, fields, &ignored);
     config.ios.launch_screen = config
         .ios
         .launch_screen
@@ -1755,11 +1756,23 @@ pub(crate) fn bundle_languages(
     list
 }
 
+struct IgnoredField {
+    path: String,
+    kind: &'static str,
+    message: String,
+}
+
+#[cfg(test)]
+pub(crate) fn parse_config(text: &str) -> anyhow::Result<(AppConfig, Vec<String>)> {
+    let (config, fields) = parse_config_with_warnings(text)?;
+    Ok((config, fields.into_iter().map(|f| f.message).collect()))
+}
+
 /// `nsh.json`'s text as an [`AppConfig`], with what it left out: keys it
 /// does not know (`unknown key `updater.channel``) and values of a form it
 /// does not know (`build: invalid type: string "7", expected u32`), a newer
 /// NSH's or typos. Only text that is no JSON object is an error.
-pub(crate) fn parse_config(text: &str) -> anyhow::Result<(AppConfig, Vec<String>)> {
+fn parse_config_with_warnings(text: &str) -> anyhow::Result<(AppConfig, Vec<IgnoredField>)> {
     let mut value: serde_json::Value = serde_json::from_str(text)?;
     if !value.is_object() {
         bail!("expected an object");
@@ -1773,7 +1786,11 @@ pub(crate) fn parse_config(text: &str) -> anyhow::Result<(AppConfig, Vec<String>
             serde_ignored::Deserializer::new(&value, &mut |key: serde_ignored::Path<'_>| {
                 let mut name = String::new();
                 key_name(&key, &mut name);
-                unknown.push(format!("unknown key `{name}`"));
+                unknown.push(IgnoredField {
+                    message: format!("unknown key `{name}`"),
+                    path: name,
+                    kind: "unknown-key",
+                });
             }),
         );
         match read {
@@ -1786,7 +1803,12 @@ pub(crate) fn parse_config(text: &str) -> anyhow::Result<(AppConfig, Vec<String>
                 if !remove_at(&mut value, &at) {
                     return Err(e.into_inner().into());
                 }
-                ignored.push(format!("{at}: {}", e.into_inner()));
+                let path = at.to_string();
+                ignored.push(IgnoredField {
+                    message: format!("{path}: {}", e.into_inner()),
+                    path,
+                    kind: "invalid-value",
+                });
             }
         }
     }
@@ -1845,9 +1867,9 @@ fn key_name(path: &serde_ignored::Path<'_>, out: &mut String) {
 
 /// Warns of what `nsh.json` left out, once per file: a command reads it
 /// several times.
-fn warn_ignored(path: &Path, ignored: &[String]) {
+fn warn_ignored(path: &Path, fields: Vec<IgnoredField>, ignored: &[String]) {
     static WARNED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
-    if ignored.is_empty() {
+    if fields.is_empty() && ignored.is_empty() {
         return;
     }
     let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
@@ -1855,10 +1877,17 @@ fn warn_ignored(path: &Path, ignored: &[String]) {
         return;
     }
     warned.push(path.to_owned());
+    let warn = |what: &str, field| {
+        crate::check::warn_manifest(
+            format!("nsh.json: {what}, ignored (one of a newer NSH, or a typo)"),
+            field,
+        );
+    };
+    for field in fields {
+        warn(&field.message, Some((field.path, field.kind)));
+    }
     for what in ignored {
-        crate::ui::warn(format_args!(
-            "nsh.json: {what}, ignored (one of a newer NSH, or a typo)"
-        ));
+        warn(what, None);
     }
 }
 

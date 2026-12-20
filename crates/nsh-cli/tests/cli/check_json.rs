@@ -127,6 +127,70 @@ fn check_reports_json_with_codes_and_positions() {
 }
 
 #[test]
+fn check_reports_ignored_manifest_fields_without_changing_the_warnings() {
+    let dir = app("check-manifest", CLEAN);
+    fs::write(dir.0.join("tsc"), "#!/bin/sh\nexit 0\n").unwrap();
+    fs::write(
+        dir.0.join("nsh.json"),
+        r#"{
+            "web": { "a`b:c": true, "connect": ["example.com", 1] },
+            "icon": { "future": "icon.png" }
+        }"#,
+    )
+    .unwrap();
+    let check = |format: &str| {
+        nsh()
+            .args(["check", "--format", format, "--tsc"])
+            .arg(dir.0.join("tsc"))
+            .arg(&dir.0)
+            .output()
+            .unwrap()
+    };
+    let output = check("json");
+    let report = report(&output);
+    assert!(output.status.success(), "{report}");
+    assert_eq!(report["warnings"], 3, "{report}");
+    assert_eq!(report["errors"], 0, "{report}");
+    let diagnostics = report["diagnostics"].as_array().unwrap();
+    let human = check("human");
+    assert!(human.status.success());
+    assert!(human.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&human.stderr);
+    for (diagnostic, (what, field)) in diagnostics.iter().zip([
+        (
+            "web.connect[1]: invalid type: number, expected a string",
+            Some(("web.connect[1]", "invalid-value")),
+        ),
+        (
+            "unknown key `web.a`b:c`",
+            Some(("web.a`b:c", "unknown-key")),
+        ),
+        // The icon validator reports text, not a field from the parser.
+        ("unknown key `icon.future`", None),
+    ]) {
+        let message = format!("nsh.json: {what}, ignored (one of a newer NSH, or a typo)");
+        assert_eq!(diagnostic["code"], "nsh-warning");
+        assert_eq!(diagnostic["source"], "nsh");
+        assert_eq!(diagnostic["severity"], "warning");
+        assert_eq!(diagnostic["message"], message);
+        if let Some((path, kind)) = field {
+            assert_eq!(diagnostic["file"], "nsh.json");
+            assert_eq!(diagnostic["path"], path);
+            assert_eq!(diagnostic["kind"], kind);
+        } else {
+            for key in ["file", "path", "kind"] {
+                assert!(diagnostic.get(key).is_none(), "{diagnostic}");
+            }
+        }
+        assert_eq!(
+            stderr.matches(&format!("warn {message}")).count(),
+            1,
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
 fn check_reports_json_when_it_cannot_run() {
     let dir = app("check-json-missing", CLEAN);
     fs::remove_file(dir.0.join("tsconfig.json")).unwrap();

@@ -233,6 +233,8 @@ nsh check [ENTRY] [--tsc <TSC>] [--format <FORMAT>] [-- <TSC ARGS>...]
 | `nsh-warning` | `nsh` | warning | 其他警告，例如 NSH 忽略的 `nsh.json` 键。 |
 | `nsh-error` | `nsh` | error | 中止检查的错误，下面附有详情（crate 编译失败时是 Cargo 的错误）。 |
 
+解析 `nsh.json` 时，如果 NSH 忽略了某个字段，`nsh-warning` 会给出 `"file": "nsh.json"` 和字段路径 `path`，例如 `web.connect[1]`。`kind` 表示原因：`unknown-key` 表示无法识别键名，`invalid-value` 表示无法解析该值。其他警告可能不含这些字段。
+
 代码和字段在各版本间保持稳定；以后可能增加新的代码和字段。
 
 ## nsh build

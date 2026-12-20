@@ -81,8 +81,13 @@ and the integrities (`npm view @typescript/typescript-<os>-<arch>@<version> dist
 `main.rs` turns collecting on before `run` (`check::collect`) and prints the report after it (`check::finish`), so whatever
 stops the check, a manifest `read_config` refuses or a crate Cargo cannot build, still ends as one JSON document on
 stdout (`nsh-error`, with `ui::with_details`: Cargo's output). While collecting, `ui::warn` keeps its lines
-(`ui::capture_warnings`) instead of printing them: the warnings no check names itself (the manifest's) become
-`nsh-warning`. The source checks report through `check::warning`, which builds a diagnostic with its own code and
+(`ui::capture_warnings`) instead of printing them. They become `nsh-warning`.
+`package::warn_ignored` reports ignored manifest entries once per file through `check::warn_manifest`.
+They keep `nsh-warning` and the terminal message. For fields identified by `serde_ignored` (`unknown-key`) or
+`serde_path_to_error` (`invalid-value`), the report adds `file` (`nsh.json`), `path` and `kind` from the parser.
+Warnings from text alone omit these fields.
+
+The source checks report through `check::warning`, which builds a diagnostic with its own code and
 position in a report and prints the same line otherwise. `nsh_bundler::internal::check_jsx` parses each TSX/JSX file once for
 classes and shader sources. The CLI passes `Shader::compile` so WGSL validation uses the runtime compiler. Only
 modules importing shader hosts need semantic analysis. `shaders.rs` resolves literals, same-file string constants,

@@ -234,6 +234,8 @@ In TSX and JSX, `nsh check` runs the runtime WGSL compiler on static [Shader](..
 | `nsh-warning` | `nsh` | warning | Another warning, such as a key of `nsh.json` that NSH ignores. |
 | `nsh-error` | `nsh` | error | What stopped the check, with the details below it (Cargo's errors for a crate that does not compile). |
 
+When the `nsh.json` parser ignores a field, `nsh-warning` includes `"file": "nsh.json"` and the field's `path`, such as `web.connect[1]`. The `kind` is `unknown-key` for a key NSH doesn't recognize or `invalid-value` for a value it can't read. Other warnings can omit these fields.
+
 Codes and fields stay stable across releases; new codes and fields may be added.
 
 NSH-generated files stay under `.nsh/`: declarations, runner sources, and default build/package outputs in
