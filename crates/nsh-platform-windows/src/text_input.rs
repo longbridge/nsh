@@ -515,9 +515,11 @@ impl InputState {
 
     /// The text, its line breaks `\n`, in UTF-16 units.
     fn units(&self) -> Vec<u16> {
-        let Some(mut units) = self.with_editor(Editor::text_units) else {
-            return Vec::new();
-        };
+        self.with_editor(Self::editor_units).unwrap_or_default()
+    }
+
+    fn editor_units(e: &Editor) -> Vec<u16> {
+        let mut units = e.text_units();
         // RichEdit ends paragraphs with `\r`, one unit as `\n` is.
         for u in &mut units {
             if *u == u16::from(b'\r') {
@@ -1045,6 +1047,7 @@ impl InputState {
         let Some(state) = state else {
             self.use_gdi.set(use_gdi);
             self.pending_gdi.set(None);
+            self.clear_fallback_faces();
             return;
         };
         let Some((mut units, sel, scroll_pos)) = state else {
@@ -1108,6 +1111,7 @@ impl InputState {
         self.pending_gdi.set(None);
         self.applied_lcid.set(None);
         self.pending_inserted.set(None);
+        self.clear_fallback_faces();
         self.composing.set(None);
         self.record_retries.set(0);
         self.drawn.borrow_mut().take();
@@ -1115,6 +1119,11 @@ impl InputState {
         // Swap only after the replacement is fully populated so any failure
         // above keeps the previous editor, its text, and its selection intact.
         *self.editor.borrow_mut() = Some(new_editor);
+    }
+
+    fn clear_fallback_faces(&self) {
+        self.fallback_faces.borrow_mut().clear();
+        self.fallback_len.set(0);
     }
 
     fn resolve_font(&self) -> (u64, crate::text::ResolvedFamily) {
@@ -1135,9 +1144,6 @@ impl InputState {
         let (generation, resolved) = self.resolve_font();
         self.ensure_editor_mode(resolved.gdi_custom);
         self.with_editor(|e| self.apply_formats_to(e, &resolved, generation));
-        // The default format may have reset every run's face.
-        self.fallback_faces.borrow_mut().clear();
-        self.apply_fallback_faces_with(&resolved);
     }
 
     /// Gives the characters the field's font has no glyph for the font
@@ -1150,14 +1156,19 @@ impl InputState {
             return;
         }
         let (_, resolved) = self.resolve_font();
-        self.apply_fallback_faces_with(&resolved);
+        self.with_editor(|e| self.apply_fallback_faces_to(e, &resolved, false));
     }
 
-    fn apply_fallback_faces_with(&self, resolved: &crate::text::ResolvedFamily) {
-        if self.is_composing() || self.editor.borrow().is_none() {
+    fn apply_fallback_faces_to(
+        &self,
+        e: &Editor,
+        resolved: &crate::text::ResolvedFamily,
+        reset_all: bool,
+    ) {
+        if self.composing.get().is_some() || e.is_composing() {
             return;
         }
-        let text: Vec<u16> = self.text().encode_utf16().collect();
+        let text = Self::editor_units(e);
         let runs = {
             let config = self.config.borrow();
             let locale = config
@@ -1177,18 +1188,16 @@ impl InputState {
         // Same runs over a longer or shorter text still need the reset:
         // a character typed after a fallback run takes that run's face.
         let same_len = self.fallback_len.replace(len) == len;
-        if *applied == runs && same_len {
+        if *applied == runs && same_len && !reset_all {
             return;
         }
-        self.with_editor(|e| {
-            // Typed text takes the face before it: start from the field's.
-            if !applied.is_empty() {
-                e.set_range_face(0, len, &resolved.gdi_name, true);
-            }
-            for (start, n, face) in &runs {
-                e.set_range_face(*start, start + n, face, false);
-            }
-        });
+        // Typed text takes the face before it: start from the field's.
+        if reset_all || !applied.is_empty() {
+            e.set_range_face(0, len, &resolved.gdi_name, true);
+        }
+        for (start, n, face) in &runs {
+            e.set_range_face(*start, start + n, face, false);
+        }
         *applied = runs;
     }
 
@@ -1333,6 +1342,10 @@ impl InputState {
             e.send(EM_SETLANGOPTIONS, 0, want as isize);
         }
         self.update_client_on(e);
+        // The default format may have reset every run's face.
+        let had_fallback = !self.fallback_faces.borrow().is_empty();
+        self.clear_fallback_faces();
+        self.apply_fallback_faces_to(e, resolved, had_fallback);
     }
 
     /// The selection's background and text RichEdit draws with
@@ -3232,6 +3245,8 @@ fn set_value(view: &NshView, input: &InputState, text: &str, count: u32) {
     uncut(input, || {
         input.with_editor(|e| e.set_text(text));
     });
+    // `TxSetText` resets every run's face to the default format.
+    input.clear_fallback_faces();
     if !text.is_empty()
         && let Some(lcid) = input.applied_lcid.get()
     {
@@ -7688,6 +7703,244 @@ mod tests {
             (1, 22),
             "Shift+Right on a backward selection must advance its active start"
         );
+
+        destroyed(&surface);
+    }
+
+    fn selection_face_at(input: &InputState, pos: usize) -> String {
+        use windows::Win32::UI::Controls::RichEdit::{
+            CHARFORMAT2W, EM_GETCHARFORMAT, SCF_SELECTION,
+        };
+        input.send(EM_SETSEL, pos, pos as isize + 1);
+        let mut cf = CHARFORMAT2W::default();
+        cf.Base.cbSize = size_of::<CHARFORMAT2W>() as u32;
+        input.send(
+            EM_GETCHARFORMAT,
+            SCF_SELECTION as usize,
+            &mut cf as *mut _ as isize,
+        );
+        let face = &cf.Base.szFaceName;
+        let len = face.iter().position(|&u| u == 0).unwrap_or(face.len());
+        String::from_utf16_lossy(&face[..len])
+    }
+
+    /// Finds an installed CJK family distinct from `exclude` so tests can verify
+    /// that fallback application overwrites a stale run face on RichEdit.
+    fn alternate_cjk_face(exclude: &str) -> Option<&'static str> {
+        [
+            "SimSun",
+            "Microsoft JhengHei UI",
+            "Microsoft YaHei UI",
+            "NSimSun",
+            "DengXian",
+        ]
+        .into_iter()
+        .find(|&name| {
+            !name.eq_ignore_ascii_case(exclude)
+                && crate::text::resolve_family(Some(name), 400, false)
+                    .gdi_name
+                    .eq_ignore_ascii_case(name)
+        })
+    }
+
+    #[test]
+    fn ensure_editor_mode_clears_and_reapplies_fallback_faces_on_new_editor() {
+        let surface = Surface::new(Default::default());
+        surface.resized((400, 200), 1.0);
+        let (view, input, _) =
+            make_input_with_family(&surface, 522, "Consolas, 'Microsoft YaHei UI'", "a请b");
+        view.insert_before(&surface.root, None);
+
+        let expected_runs = input.fallback_faces.borrow().clone();
+        assert_eq!(
+            expected_runs.len(),
+            1,
+            "expected one fallback run for Han text in Consolas: {expected_runs:?}"
+        );
+        assert_eq!((expected_runs[0].0, expected_runs[0].1), (1, 1));
+        let expected_face = expected_runs[0].2.clone();
+        assert_eq!(input.fallback_len.get(), 3);
+        assert_eq!(selection_face_at(&input, 1), expected_face);
+
+        let alt = alternate_cjk_face(&expected_face);
+        let d2d_host = editor(&input).host_ptr();
+
+        // Switching D2D -> GDI replaces the RichEdit control and must drop stale
+        // cached fallback runs so the new editor does not short-circuit.
+        editor(&input).take_notes();
+        input.ensure_editor_mode(true);
+        assert!(input.use_gdi.get());
+        assert_ne!(editor(&input).host_ptr(), d2d_host);
+        assert!(
+            input.fallback_faces.borrow().is_empty(),
+            "editor mode switch must clear cached fallback runs"
+        );
+        assert_eq!(
+            input.fallback_len.get(),
+            0,
+            "editor mode switch must reset cached fallback length"
+        );
+        if let Some(alt_face) = alt {
+            input.with_editor(|e| e.set_range_face(1, 2, alt_face, false));
+            assert_eq!(selection_face_at(&input, 1), alt_face);
+        }
+        input.apply_fallback_faces();
+        assert_eq!(*input.fallback_faces.borrow(), expected_runs);
+        assert_eq!(input.fallback_len.get(), 3);
+        assert_eq!(selection_face_at(&input, 1), expected_face);
+
+        // Switching GDI -> D2D must likewise clear and reapply on the new editor.
+        let gdi_host = editor(&input).host_ptr();
+        editor(&input).take_notes();
+        input.ensure_editor_mode(false);
+        assert!(!input.use_gdi.get());
+        assert_ne!(editor(&input).host_ptr(), gdi_host);
+        assert!(input.fallback_faces.borrow().is_empty());
+        assert_eq!(input.fallback_len.get(), 0);
+        if let Some(alt_face) = alt {
+            input.with_editor(|e| e.set_range_face(1, 2, alt_face, false));
+            assert_eq!(selection_face_at(&input, 1), alt_face);
+        }
+        input.apply_fallback_faces();
+        assert_eq!(*input.fallback_faces.borrow(), expected_runs);
+        assert_eq!(input.fallback_len.get(), 3);
+        assert_eq!(selection_face_at(&input, 1), expected_face);
+
+        // Replacing the text programmatically with same-length fallback runs must
+        // also reapply fallback faces after `TxSetText` resets every run.
+        value(&view, "x请y", input.count.get() + 1);
+        assert_eq!(*input.fallback_faces.borrow(), expected_runs);
+        assert_eq!(input.fallback_len.get(), 3);
+        assert_eq!(selection_face_at(&input, 1), expected_face);
+
+        destroyed(&surface);
+    }
+
+    #[test]
+    fn draw_reapplies_fallback_faces_on_font_reload_mode_switch_and_scale_change() {
+        let surface = Surface::new(Default::default());
+        surface.resized((400, 200), 1.0);
+        let (view, input, _) =
+            make_input_with_family(&surface, 523, "Consolas, 'Microsoft YaHei UI'", "a请b");
+        view.insert_before(&surface.root, None);
+        view.state_mut().frame = Bounds::new(
+            Point::new(Points(10.0), Points(20.0)),
+            Size::new(Points(340.0), Points(100.0)),
+        );
+
+        let expected_runs = input.fallback_faces.borrow().clone();
+        assert_eq!(expected_runs.len(), 1, "{expected_runs:?}");
+        let expected_face = expected_runs[0].2.clone();
+        let alt = alternate_cjk_face(&expected_face);
+        let gfx = crate::gfx::get().expect("gfx");
+        let target = crate::render::target_bitmap(&gfx.dc, (400, 200), 1.0).unwrap();
+
+        // 1. `fonts_changed` in `draw()` reapplies fallback faces inside `drawing()`
+        // without double-borrowing `self.editor`.
+        if let Some(alt_face) = alt {
+            input.with_editor(|e| e.set_range_face(1, 2, alt_face, false));
+            assert_eq!(selection_face_at(&input, 1), alt_face);
+        }
+        input
+            .font_generation
+            .set(input.font_generation.get().wrapping_sub(1));
+        editor(&input).take_notes();
+        crate::render::draw_into_for_test(&surface, &gfx, &target, 1.0).unwrap();
+        assert_eq!(input.font_generation.get(), crate::text::font_generation());
+        assert_eq!(*input.fallback_faces.borrow(), expected_runs);
+        assert_eq!(input.fallback_len.get(), 3);
+        assert_eq!(selection_face_at(&input, 1), expected_face);
+
+        // 2. `mode_pending` in `draw()` switches GDI -> D2D and reapplies fallback
+        // faces onto the replacement editor in the same paint pass.
+        editor(&input).take_notes();
+        input.ensure_editor_mode(true);
+        input.apply_fallback_faces();
+        assert!(input.use_gdi.get());
+        let gdi_host = editor(&input).host_ptr();
+        input.pending_gdi.set(Some(false));
+        editor(&input).take_notes();
+        crate::render::draw_into_for_test(&surface, &gfx, &target, 1.0).unwrap();
+        assert!(!input.use_gdi.get());
+        assert_eq!(input.pending_gdi.get(), None);
+        assert_ne!(editor(&input).host_ptr(), gdi_host);
+        assert_eq!(*input.fallback_faces.borrow(), expected_runs);
+        assert_eq!(input.fallback_len.get(), 3);
+        assert_eq!(selection_face_at(&input, 1), expected_face);
+
+        // 3. `scale_changed` in `draw()` reapplies fallback faces after resetting
+        // default character formats at the new DPI scale.
+        if let Some(alt_face) = alt {
+            input.with_editor(|e| e.set_range_face(1, 2, alt_face, false));
+            assert_eq!(selection_face_at(&input, 1), alt_face);
+        }
+        editor(&input).take_notes();
+        let target_hi = crate::render::target_bitmap(&gfx.dc, (600, 300), 1.5).unwrap();
+        crate::render::draw_into_for_test(&surface, &gfx, &target_hi, 1.5).unwrap();
+        assert_eq!(input.scale.get(), 1.5);
+        assert_eq!(*input.fallback_faces.borrow(), expected_runs);
+        assert_eq!(input.fallback_len.get(), 3);
+        assert_eq!(selection_face_at(&input, 1), expected_face);
+
+        destroyed(&surface);
+    }
+
+    #[test]
+    fn format_reload_during_composition_defers_and_reapplies_fallback_faces_on_end() {
+        let surface = Surface::new(Default::default());
+        surface.resized((400, 200), 1.0);
+        let (view, input, _) =
+            make_input_with_family(&surface, 524, "Consolas, 'Microsoft YaHei UI'", "a请b");
+        view.insert_before(&surface.root, None);
+        view.state_mut().frame = Bounds::new(
+            Point::new(Points(10.0), Points(20.0)),
+            Size::new(Points(340.0), Points(100.0)),
+        );
+
+        let expected_runs = input.fallback_faces.borrow().clone();
+        assert_eq!(expected_runs.len(), 1, "{expected_runs:?}");
+        let expected_face = expected_runs[0].2.clone();
+        let alt = alternate_cjk_face(&expected_face);
+        assert_eq!(input.fallback_len.get(), 3);
+        assert_eq!(selection_face_at(&input, 1), expected_face);
+        editor(&input).take_notes();
+
+        // Enter an active IME composition.
+        input.with_editor(Editor::start_composition);
+        process(&surface, &view, &input);
+        assert!(input.is_composing());
+
+        // A `fonts_changed` reload during `draw()` resets default formats and clears
+        // the fallback cache, but defers applying per-run fallback faces while composing.
+        input
+            .font_generation
+            .set(input.font_generation.get().wrapping_sub(1));
+        let gfx = crate::gfx::get().expect("gfx");
+        let target = crate::render::target_bitmap(&gfx.dc, (400, 200), 1.0).unwrap();
+        crate::render::draw_into_for_test(&surface, &gfx, &target, 1.0).unwrap();
+        assert!(input.is_composing());
+        assert_eq!(input.font_generation.get(), crate::text::font_generation());
+        assert!(
+            input.fallback_faces.borrow().is_empty(),
+            "format reload during composition must clear cached fallback runs"
+        );
+        assert_eq!(
+            input.fallback_len.get(),
+            0,
+            "format reload during composition must reset cached fallback length"
+        );
+
+        // Ending composition must reapply fallback faces via `process()` because the
+        // cache was cleared even though `font_generation` is already current.
+        if let Some(alt_face) = alt {
+            input.with_editor(|e| e.set_range_face(1, 2, alt_face, false));
+        }
+        input.with_editor(Editor::end_composition);
+        process(&surface, &view, &input);
+        assert!(!input.is_composing());
+        assert_eq!(*input.fallback_faces.borrow(), expected_runs);
+        assert_eq!(input.fallback_len.get(), 3);
+        assert_eq!(selection_face_at(&input, 1), expected_face);
 
         destroyed(&surface);
     }
