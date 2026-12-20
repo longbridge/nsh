@@ -470,14 +470,7 @@ pub(crate) fn set_bounds(hwnd: HWND, frame: &WindowFrame) {
             return;
         }
     }
-    window::set_full_screen(hwnd, false);
-    // SAFETY: plain calls on a live window.
-    unsafe {
-        if zoomed(hwnd) || IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-        }
-    }
+    restore_normal(hwnd);
     let Some(rect) = window_rect(hwnd) else {
         return;
     };
@@ -507,6 +500,19 @@ pub(crate) fn set_bounds(hwnd: HWND, frame: &WindowFrame) {
                 moved(placement.bounds, frame),
             )),
         );
+    }
+}
+
+/// Restores a visible `hwnd` out of full screen, maximized, or minimized mode
+/// into normal mode (including a minimized window with `WPF_RESTORETOMAXIMIZED`).
+fn restore_normal(hwnd: HWND) {
+    window::set_full_screen(hwnd, false);
+    // SAFETY: plain calls on a live window.
+    unsafe {
+        if zoomed(hwnd) || IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
     }
 }
 
@@ -671,7 +677,9 @@ pub(crate) fn center(hwnd: HWND, display: Option<DisplayId>) {
     let target = with_screens(|screens| {
         let screen = display
             .and_then(|id| screens.by_id(id))
-            .or_else(|| state.display.and_then(|id| screens.by_id(id)))?;
+            .or_else(|| state.display.and_then(|id| screens.by_id(id)))
+            .cloned()
+            .or_else(|| visible_rect(hwnd).and_then(|rect| screen_of(screens, hwnd, rect)))?;
         let area = screen.display.visible_bounds;
         let centered = Bounds::new(
             point(
@@ -689,13 +697,7 @@ pub(crate) fn center(hwnd: HWND, display: Option<DisplayId>) {
         // Restoring a hidden window with ShowWindow would make it visible.
         set_placement(hwnd, WindowPlacement::new(WindowMode::Normal, centered));
     } else {
-        window::set_full_screen(hwnd, false);
-        // SAFETY: restore the live window without activating it.
-        unsafe {
-            if zoomed(hwnd) || IsIconic(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            }
-        }
+        restore_normal(hwnd);
         place_across_dpi(
             hwnd,
             native,
@@ -1082,6 +1084,59 @@ mod tests {
         let placed = state(hwnd).unwrap().placement;
         assert_eq!(placed.mode, WindowMode::Normal);
         let bounds = placed.bounds;
+        assert!((bounds.size.width.0 - 360.0).abs() < 1.0);
+        assert!((bounds.size.height.0 - 240.0).abs() < 1.0);
+        let x = area.origin.x.0 + (area.size.width.0 - 360.0) / 2.0;
+        let y = area.origin.y.0 + (area.size.height.0 - 240.0) / 2.0;
+        assert!((bounds.origin.x.0 - x).abs() < 1.0);
+        assert!((bounds.origin.y.0 - y).abs() < 1.0);
+        // SAFETY: the test's own window.
+        let _ = unsafe { DestroyWindow(hwnd) };
+    }
+
+    #[test]
+    fn centering_a_minimized_maximized_window_restores_normal_mode() {
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        let surface = Surface::new(Default::default());
+        let hwnd = window::create(
+            &surface,
+            "NSH center minimized maximized test",
+            (360, 240),
+            None,
+            false,
+        )
+        .unwrap();
+        let display = displays()
+            .into_iter()
+            .find(|display| display.primary)
+            .unwrap();
+        let area = display.visible_bounds;
+        let initial = Bounds::new(area.origin, size(px(360.0), px(240.0)));
+        set_placement(hwnd, WindowPlacement::new(WindowMode::Normal, initial));
+        // SAFETY: the test's own window.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        set_mode(hwnd, WindowMode::Maximized);
+        assert!(zoomed(hwnd));
+        // SAFETY: the test's own window.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+        }
+        let before = state(hwnd).unwrap();
+        assert!(before.minimized);
+        assert_eq!(before.mode, WindowMode::Maximized);
+
+        center(hwnd, None);
+
+        assert!(!zoomed(hwnd));
+        let after = state(hwnd).unwrap();
+        assert!(!after.minimized);
+        assert_eq!(after.mode, WindowMode::Normal);
+        assert_eq!(after.placement.mode, WindowMode::Normal);
+        let bounds = after.bounds;
         assert!((bounds.size.width.0 - 360.0).abs() < 1.0);
         assert!((bounds.size.height.0 - 240.0).abs() < 1.0);
         let x = area.origin.x.0 + (area.size.width.0 - 360.0) / 2.0;
