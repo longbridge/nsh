@@ -1804,13 +1804,23 @@ pub(crate) fn target_bitmap(
     size: (u32, u32),
     scale: f32,
 ) -> windows::core::Result<ID2D1Bitmap1> {
-    bitmap(dc, size, scale, D2D1_BITMAP_OPTIONS_TARGET)
+    bitmap(
+        dc,
+        size,
+        scale,
+        D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        D2D1_BITMAP_OPTIONS_TARGET,
+    )
 }
 
 fn bitmap(
     dc: &ID2D1DeviceContext,
     (width, height): (u32, u32),
     scale: f32,
+    pixel_format: D2D1_PIXEL_FORMAT,
     options: windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS,
 ) -> windows::core::Result<ID2D1Bitmap1> {
     // SAFETY: a COM call on the live context.
@@ -1820,10 +1830,7 @@ fn bitmap(
             None,
             0,
             &D2D1_BITMAP_PROPERTIES1 {
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
+                pixelFormat: pixel_format,
                 dpiX: 96.0 * scale,
                 dpiY: 96.0 * scale,
                 bitmapOptions: options,
@@ -1857,21 +1864,32 @@ pub(crate) fn read_back(
 }
 
 /// The bitmaps a picture is drawn into and read back through, and the
-/// pixels it is read into: kept while its size, its scale and the device
-/// stay, so a picture taken again makes no bitmap and allocates nothing.
-/// (Direct2D maps a CPU-readable bitmap only once the copy into it is
-/// done: the read waits for the GPU.)
+/// pixels it is read into: kept while its size, its scale, its pixel format
+/// and the device stay, so a picture taken again makes no bitmap and
+/// allocates nothing. (Direct2D maps a CPU-readable bitmap only once the
+/// copy into it is done: the read waits for the GPU.)
 #[derive(Default)]
 pub(crate) struct Readback {
     target: Option<(BitmapKey, ID2D1Bitmap1)>,
-    read: Option<(BitmapKey, ID2D1Bitmap1)>,
+    read: Option<(ReadKey, ID2D1Bitmap1)>,
     pixels: Pixels,
 }
 
-/// What a kept bitmap was made for: its size in pixels, its scale (an
+/// What a kept target bitmap was made for: its size in pixels, its scale (an
 /// `f32`'s bits) and the device generation ([`gfx::generation`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct BitmapKey((u32, u32), u32, u64);
+
+/// What a kept CPU-readable staging bitmap was made for: its size in pixels,
+/// its DXGI format and Direct2D alpha mode (matching `source` for
+/// `CopyFromBitmap`), and the device generation ([`gfx::generation`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ReadKey {
+    size: (u32, u32),
+    format: u32,
+    alpha: u32,
+    generation: u64,
+}
 
 impl Readback {
     /// Its target bitmap: `size` pixels at `scale` pixels per point, made
@@ -1901,8 +1919,23 @@ impl Readback {
         source: &ID2D1Bitmap1,
         rect: D2D_RECT_U,
     ) -> windows::core::Result<&Pixels> {
+        // SAFETY: a COM query on the live bitmap.
+        let pixel_format = unsafe { source.GetPixelFormat() };
+        if pixel_format.format != DXGI_FORMAT_B8G8R8A8_UNORM
+            || !matches!(
+                pixel_format.alphaMode,
+                D2D1_ALPHA_MODE_PREMULTIPLIED | D2D1_ALPHA_MODE_IGNORE
+            )
+        {
+            return Err(windows::core::Error::from_hresult(E_INVALIDARG));
+        }
         let size = (rect.right - rect.left, rect.bottom - rect.top);
-        let key = BitmapKey(size, 1.0f32.to_bits(), gfx::generation());
+        let key = ReadKey {
+            size,
+            format: pixel_format.format.0 as u32,
+            alpha: pixel_format.alphaMode.0 as u32,
+            generation: gfx::generation(),
+        };
         let read = match &self.read {
             Some((k, bitmap)) if *k == key => bitmap.clone(),
             _ => {
@@ -1910,6 +1943,7 @@ impl Readback {
                     dc,
                     size,
                     1.0,
+                    pixel_format,
                     D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
                 )?;
                 self.read = Some((key, bitmap.clone()));
@@ -1919,7 +1953,8 @@ impl Readback {
         let (width, height) = size;
         let data = &mut self.pixels.data;
         data.clear();
-        // SAFETY: COM calls on bitmaps of the live device; the mapped memory
+        // SAFETY: COM calls on bitmaps of the live device; `pixel_format` is
+        // 4-byte-per-pixel `DXGI_FORMAT_B8G8R8A8_UNORM`, and the mapped memory
         // is copied before `Unmap`.
         unsafe {
             read.CopyFromBitmap(Some(&D2D_POINT_2U { x: 0, y: 0 }), source, Some(&rect))?;
@@ -1930,6 +1965,13 @@ impl Readback {
                 data.extend_from_slice(std::slice::from_raw_parts(start, (width * 4) as usize));
             }
             read.Unmap()?;
+        }
+        if pixel_format.alphaMode == D2D1_ALPHA_MODE_IGNORE {
+            // Opaque targets leave the unused alpha channel undefined (BGRX);
+            // normalize to opaque premultiplied BGRA.
+            for px in data.as_chunks_mut::<4>().0 {
+                px[3] = 255;
+            }
         }
         self.pixels.width = width;
         self.pixels.height = height;
@@ -8243,6 +8285,187 @@ mod tests {
                 clipped_max.is_none_or(|y| y < fy1),
                 "{deco_style:?} escaped overflow: hidden: max_y={clipped_max:?}, fy1={fy1}"
             );
+        }
+    }
+
+    /// `Readback::read` and `read_back` match an opaque `D2D1_ALPHA_MODE_IGNORE`
+    /// source's pixel format so `CopyFromBitmap` succeeds, and normalize the
+    /// undefined BGRX alpha byte to `255`.
+    #[test]
+    fn readback_reads_opaque_target_and_normalizes_alpha() {
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        let size = (16, 16);
+        let surface = Surface::new(Default::default());
+        surface.resized(size, 1.0);
+        let left = view(
+            Some(&surface.root),
+            2,
+            ViewKind::View,
+            rect(0.0, 0.0, 8.0, 16.0),
+        );
+        left.state_mut().style.background_color = Color::rgba(220, 40, 20, 255);
+        let right = view(
+            Some(&surface.root),
+            3,
+            ViewKind::View,
+            rect(8.0, 0.0, 8.0, 16.0),
+        );
+        right.state_mut().style.background_color = Color::rgba(20, 80, 210, 255);
+
+        let into = opaque_target(&gfx, size);
+        draw_into(&surface, &gfx, &into, 1.0, false, None, None, None).unwrap();
+
+        let sub = D2D_RECT_U {
+            left: 4,
+            top: 2,
+            right: 12,
+            bottom: 10,
+        };
+        let px = read_back(&gfx.dc, &into, sub).expect("read_back on opaque IGNORE target");
+        assert_eq!((px.width, px.height), (8, 8));
+        assert_eq!(px.data.len(), 8 * 8 * 4);
+        for y in 0..8usize {
+            for x in 0..8usize {
+                let at = (y * 8 + x) * 4;
+                let got = &px.data[at..at + 4];
+                let want = if x < 4 {
+                    [20, 40, 220, 255]
+                } else {
+                    [210, 80, 20, 255]
+                };
+                assert_eq!(got, want, "sub-rect pixel ({x}, {y})");
+            }
+        }
+
+        // An `IGNORE` bitmap whose unused alpha byte is 0 must still read back
+        // as opaque premultiplied BGRA (`alpha == 255`).
+        let raw: Vec<u8> = [0x12u8, 0x34, 0x56, 0x00].repeat(4 * 4);
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_NONE,
+            colorContext: std::mem::ManuallyDrop::new(None),
+        };
+        // SAFETY: `raw` holds 4 rows of 4 BGRA pixels (`pitch == 16`) for the
+        // duration of `CreateBitmap`.
+        let zero_alpha = unsafe {
+            gfx.dc.CreateBitmap(
+                D2D_SIZE_U {
+                    width: 4,
+                    height: 4,
+                },
+                Some(raw.as_ptr().cast()),
+                4 * 4,
+                &props,
+            )
+        }
+        .unwrap();
+        let mut readback = Readback::default();
+        let normalized = readback
+            .read(
+                &gfx.dc,
+                &zero_alpha,
+                D2D_RECT_U {
+                    left: 1,
+                    top: 1,
+                    right: 3,
+                    bottom: 3,
+                },
+            )
+            .expect("Readback::read on zero-alpha IGNORE bitmap");
+        assert_eq!((normalized.width, normalized.height), (2, 2));
+        for p in normalized.data.as_chunks::<4>().0 {
+            assert_eq!(*p, [0x12, 0x34, 0x56, 0xff]);
+        }
+    }
+
+    /// Reusing one `Readback` across `D2D1_ALPHA_MODE_IGNORE` and
+    /// `D2D1_ALPHA_MODE_PREMULTIPLIED` sources of the same size switches the
+    /// cached staging bitmap cleanly and preserves translucency on
+    /// premultiplied sources.
+    #[test]
+    fn readback_switches_staging_format_across_opaque_and_premultiplied_targets() {
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        let size = (8, 8);
+        let full = D2D_RECT_U {
+            left: 0,
+            top: 0,
+            right: size.0,
+            bottom: size.1,
+        };
+
+        // Opaque `IGNORE` source with raw zero alpha bytes.
+        let raw: Vec<u8> = [0x30u8, 0x60, 0x90, 0x00].repeat((size.0 * size.1) as usize);
+        let ignore_props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_NONE,
+            colorContext: std::mem::ManuallyDrop::new(None),
+        };
+        // SAFETY: `raw` holds `size.1` rows of `size.0` BGRA pixels for the
+        // duration of `CreateBitmap`.
+        let ignore_bmp = unsafe {
+            gfx.dc.CreateBitmap(
+                D2D_SIZE_U {
+                    width: size.0,
+                    height: size.1,
+                },
+                Some(raw.as_ptr().cast()),
+                size.0 * 4,
+                &ignore_props,
+            )
+        }
+        .unwrap();
+
+        // Translucent `PREMULTIPLIED` target of the exact same size.
+        let premul_bmp = target(&gfx, size);
+        let translucent = color_f(Color::rgba(200, 100, 50, 128));
+        let (session, opaque) =
+            DrawSession::begin(&gfx, &premul_bmp, 1.0, HWND::default(), Some(&translucent));
+        assert!(!opaque);
+        session.finish().unwrap();
+
+        let mut readback = Readback::default();
+
+        // 1. Read `IGNORE` -> alpha forced to 255.
+        let px = readback
+            .read(&gfx.dc, &ignore_bmp, full)
+            .expect("first IGNORE read");
+        assert_eq!(&px.data[..4], &[0x30, 0x60, 0x90, 0xff]);
+
+        // 2. Reuse the same `Readback` on `PREMULTIPLIED` of the same size ->
+        //    staging bitmap switches format and keeps real translucency.
+        let px = readback
+            .read(&gfx.dc, &premul_bmp, full)
+            .expect("PREMULTIPLIED read after IGNORE at same size");
+        let want_premul = [25u8, 50, 100, 128];
+        for p in px.data.as_chunks::<4>().0 {
+            assert!(
+                p.iter()
+                    .zip(want_premul.iter())
+                    .all(|(a, b)| a.abs_diff(*b) <= 1),
+                "expected premultiplied translucent BGRA ~{want_premul:?}, got {p:?}"
+            );
+        }
+
+        // 3. Switch back to `IGNORE` at the same size -> alpha forced to 255 again.
+        let px = readback
+            .read(&gfx.dc, &ignore_bmp, full)
+            .expect("second IGNORE read after PREMULTIPLIED at same size");
+        for p in px.data.as_chunks::<4>().0 {
+            assert_eq!(*p, [0x30, 0x60, 0x90, 0xff]);
         }
     }
 }
