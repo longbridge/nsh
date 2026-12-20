@@ -348,6 +348,20 @@ impl Native for AndroidNative {
         true
     }
 
+    fn right_click(&self, at: Point<Points>) -> Result<(), String> {
+        let (x, y) = (self.px(at.x.0), self.px(at.y.0));
+        self.call(|env, class, view| {
+            env.call_static_method(
+                class,
+                "rightClick",
+                "(Lcom/longbridge/nsh/NshView;FF)V",
+                &[JValue::Object(view), JValue::Float(x), JValue::Float(y)],
+            )
+            .map(drop)
+        });
+        Ok(())
+    }
+
     fn hover(&self, at: Point<Points>) -> Result<(), String> {
         let (x, y) = (self.px(at.x.0), self.px(at.y.0));
         self.call(|env, class, view| {

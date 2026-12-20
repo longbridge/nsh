@@ -159,14 +159,40 @@ final class TestAgent {
         });
     }
 
+    /**
+     * The mouse's secondary button pressed and released at {@code x}, {@code y} in the window, as a mouse reports
+     * it: the press ends a hover (an exit), the button comes with the down, and the mouse hovers again after the
+     * up.
+     */
+    static void rightClick(NshView host, float x, float y) {
+        onMain(() -> {
+            View window = target(host);
+            if (hovered == window) hoverEvent(window, MotionEvent.ACTION_HOVER_EXIT, x, y);
+            long down = SystemClock.uptimeMillis();
+            MotionEvent e = mouseEvent(down, MotionEvent.ACTION_DOWN, x, y, MotionEvent.BUTTON_SECONDARY);
+            window.dispatchTouchEvent(e);
+            e.recycle();
+            e = mouseEvent(down, MotionEvent.ACTION_UP, x, y, 0);
+            window.dispatchTouchEvent(e);
+            e.recycle();
+            hovered = window;
+            hoverEvent(window, MotionEvent.ACTION_HOVER_ENTER, x, y);
+            hoverEvent(window, MotionEvent.ACTION_HOVER_MOVE, x, y);
+            return null;
+        });
+    }
+
     private static void hoverEvent(View window, int action, float x, float y) {
-        MotionEvent e = mouseEvent(action, x, y, 0);
+        MotionEvent e = mouseEvent(SystemClock.uptimeMillis(), action, x, y, 0);
         window.dispatchGenericMotionEvent(e);
         e.recycle();
     }
 
-    /** A mouse's {@code action} at {@code x}, {@code y} with {@code buttons} down ({@code MotionEvent.BUTTON_*}). */
-    private static MotionEvent mouseEvent(int action, float x, float y, int buttons) {
+    /**
+     * A mouse's {@code action} at {@code x}, {@code y} with {@code buttons} down ({@code MotionEvent.BUTTON_*}), of
+     * the gesture that went down at {@code down}.
+     */
+    private static MotionEvent mouseEvent(long down, int action, float x, float y, int buttons) {
         MotionEvent.PointerProperties pointer = new MotionEvent.PointerProperties();
         // The first pointer's id: the default, -1, is none, which a VelocityTracker refuses.
         pointer.id = 0;
@@ -175,8 +201,7 @@ final class TestAgent {
         at.x = x;
         at.y = y;
         at.pressure = buttons != 0 ? 1 : 0;
-        long now = SystemClock.uptimeMillis();
-        return MotionEvent.obtain(now, now, action, 1, new MotionEvent.PointerProperties[] {pointer},
+        return MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, 1, new MotionEvent.PointerProperties[] {pointer},
                 new MotionEvent.PointerCoords[] {at}, 0, buttons, 1, 1, 0, 0,
                 android.view.InputDevice.SOURCE_MOUSE, 0);
     }
