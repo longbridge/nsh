@@ -439,6 +439,43 @@ pub(super) fn rust_runner_features(
     vec!["--features".into(), list.join(",")]
 }
 
+/// The optional features of `nsh-platform-web` that a Rust app's web runtime
+/// (`rust-web`) turns on only when the app needs them.
+pub(super) const WEB_RUST_FEATURES: &[&str] = &[
+    "shader",
+    "editor",
+    "emoji-picker",
+    "highlight",
+    "math",
+    "plot",
+    "rich-editor",
+    "term",
+];
+
+/// The `nsh-platform-web/<feature>` entries a Rust app's web runtime
+/// (`rust-web`) passes to Cargo, on top of whatever features the app's own
+/// crates turn on: those `code` says the app's Rust code may need
+/// ([`rust_code_features`]) and those `nsh.json` `"features"` keeps
+/// ([`set_rust_kept_features`]).
+///
+/// Unlike the native `nsh run` runners (which turn every optional feature on in
+/// development), web builds stay trimmed in development too so a Rust web app
+/// that does not use shaders or optional `nsh-base` parts avoids compiling
+/// naga, syntect, and `math`'s C `zstd` library on wasm32.
+pub(super) fn rust_web_features(code: impl FnOnce() -> Vec<&'static str>) -> Vec<String> {
+    let used = code();
+    let kept = RUST_KEPT_FEATURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    WEB_RUST_FEATURES
+        .iter()
+        .copied()
+        .filter(|f| used.contains(f) || kept.iter().any(|k| k == f))
+        .map(|f| format!("nsh-platform-web/{f}"))
+        .collect()
+}
+
 /// The cargo arguments that turn web views on in a Rust app's runner
 /// (`rust-<platform>`) on Linux and Windows, the platform crates whose
 /// `webview` is a feature (#2706). A package keeps it when

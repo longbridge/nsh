@@ -452,7 +452,7 @@ impl<M: TextEngine> Core<M> {
         if node.list.as_ref().is_some_and(|list| list.parent) {
             return Vec::new();
         }
-        let Some(scroll) = node.scroll.as_ref() else {
+        let Some(scroll) = node.scroll.as_ref().filter(|s| !s.behavior.zooms()) else {
             return Vec::new();
         };
         let mut all: Vec<StickyRange> = node
@@ -527,7 +527,7 @@ impl<M: TextEngine> Core<M> {
     /// Where list `key` is in the view it is virtualized against, and
     /// where that view is; `None` while the list or a view between them is
     /// not laid out.
-    pub(super) fn outer_input(&self, key: Key) -> Option<OuterInput> {
+    pub(super) fn outer_input(&mut self, key: Key) -> Option<OuterInput> {
         let node = &self.nodes[key as usize];
         let list = node.list.as_ref()?;
         let outer = list.outer?;
@@ -546,12 +546,25 @@ impl<M: TextEngine> Core<M> {
         };
         let main = |x: Points, y: Points| if horizontal { x.0 } else { y.0 };
         let mut start = inset.0;
+        let mut outer_anchors = false;
         let mut k = key;
         while k != outer.view {
             let n = &self.nodes[k as usize];
             let at = main(n.frame.origin.x, n.frame.origin.y);
             if at.is_nan() || n.parent == NO_KEY {
                 return None;
+            }
+            if let Some(parent) = self.nodes[n.parent as usize].list.as_ref()
+                && parent.horizontal == horizontal
+            {
+                let extent = match n.slot? {
+                    super::CellSlot::Item(slot) => {
+                        let index = parent.slots[slot as usize].ready()?;
+                        parent.row_extent(index)
+                    }
+                    _ => main(n.frame.size.width, n.frame.size.height),
+                };
+                outer_anchors |= at < parent.offset && at + extent <= parent.offset;
             }
             start += at;
             k = n.parent;
@@ -591,6 +604,7 @@ impl<M: TextEngine> Core<M> {
                 }
             }
         };
+        self.nodes[key as usize].list.as_mut()?.outer_anchors = outer_anchors;
         Some(OuterInput {
             view: outer.view,
             start,
@@ -636,7 +650,7 @@ impl<M: TextEngine> Core<M> {
             // A list of its own moves its window as for its own commands.
             match asked.to {
                 Some((to, false)) => own.jump(own.clamped(to + asked.by)),
-                _ => own.offset += by,
+                _ => own.scroll_for_child(by),
             }
             own.dirty = true;
         }

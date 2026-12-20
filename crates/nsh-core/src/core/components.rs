@@ -2780,20 +2780,22 @@ impl<M: TextEngine> Core<M> {
                 // what is given it.
                 let base = self.base_of(id);
                 let cx = self.root_context_of(base).expect("a host");
+                let inst = &self.components.instances[&base];
                 let app = if cx.combined {
-                    cx.app
+                    cx.app.as_ref()
                 } else {
-                    self.components.instances[&base].app_style.clone()
+                    inst.app_style.as_ref()
                 };
-                let (inline, animated) = match &self.components.instances[&base].root {
-                    Some(root) => (root.attrs.inline.clone(), root.attrs.animated().to_vec()),
-                    None => (None, Vec::new()),
-                };
+                let attrs = inst
+                    .bound
+                    .get(&base)
+                    .map(|node| &node.attrs)
+                    .or_else(|| inst.root.as_ref().map(|root| &root.attrs));
                 Ok(Some(inline_style(
                     id,
-                    inline.as_deref(),
-                    &animated,
-                    app.as_ref(),
+                    attrs.and_then(|a| a.inline.as_deref()),
+                    attrs.map_or(&[], |a| a.animated()),
+                    app,
                 )))
             }
             // A render's holder joins its host: placed in its placeholder.
@@ -10455,6 +10457,11 @@ impl<M: TextEngine> Core<M> {
     fn keymap(&self) -> Arc<crate::keymap::Keymap> {
         let mut keys = self.components.executor.keys.borrow_mut();
         let overlay = self.overlay_key_bindings();
+        if keys.suspended > 0 {
+            // A shortcut recorder has the focus: every key is its own,
+            // apart from a popup's Escape.
+            return Arc::new(crate::keymap::Keymap::new(overlay));
+        }
         if keys.list.is_empty() && overlay.is_empty() {
             keys.unplaced = false;
             keys.clear_host_windows();

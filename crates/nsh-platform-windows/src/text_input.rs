@@ -179,7 +179,7 @@ const MK_SHIFT: usize = 0x0004;
 const MK_CONTROL: usize = 0x0008;
 
 /// The text input `view` holds now (`None`: it is no input).
-#[cfg(feature = "dev")]
+#[cfg(any(feature = "dev", test))]
 pub(crate) fn current_text(view: &crate::view::NshView) -> Option<String> {
     let input = view.state().input.clone()?;
     Some(input.text())
@@ -2316,6 +2316,11 @@ pub(crate) fn follow_focused_in(surface_key: u64, ancestor: &NshView) {
     }
 }
 
+/// Whether `view`'s input is multiline (false for a view with none).
+pub(crate) fn multiline(view: &NshView) -> bool {
+    input_of(view).is_some_and(|i| i.multiline())
+}
+
 /// True while `view` hosts a text input with an active IME composition.
 pub(crate) fn is_composing(view: &NshView) -> bool {
     input_of(view).is_some_and(|i| i.is_composing())
@@ -2449,6 +2454,9 @@ fn set_focus(surface: &Rc<Surface>, view: Option<&NshView>) {
     }
     let old = focused(surface);
     if old.as_ref() == view {
+        if let Some(view) = view {
+            crate::native::take_keyboard(surface, crate::app_window::window_of(surface, view));
+        }
         return;
     }
     if let Some(view) = view {
@@ -2478,10 +2486,13 @@ fn set_focus(surface: &Rc<Surface>, view: Option<&NshView>) {
     if let Some(view) = view
         && let Some(input) = input_of(view)
     {
+        let window = crate::app_window::window_of(surface, view);
+        // SetFocus sends WM_SETFOCUS synchronously. Let it update the active
+        // window before it can see the new field and activate its editor.
+        crate::native::take_keyboard(surface, window);
         FOCUS.with(|f| f.borrow_mut().entry(surface.key()).or_default().view = Some(view.clone()));
         input.focused.set(true);
         input.record_retries.set(0);
-        let window = crate::app_window::window_of(surface, view);
         input.active.set(window_active_in(surface, window));
         input.follow(view);
         update_ime(surface);
@@ -2872,6 +2883,12 @@ fn report_composition(surface: &Surface, view: &NshView, input: &InputState) {
     let now = input.composed_text();
     if *input.composed.borrow() != now {
         input.composed.replace(now.clone());
+        // The core measures what the input shows meanwhile (RichEdit's text
+        // holds the marked text), so a composition that wraps a line grows
+        // a multiline input before it commits.
+        let shown = now.is_some().then(|| input.text());
+        let id = view.id();
+        surface.control(|c| c.input_composing(id, shown));
         send(surface, view, EventKind::CompositionChange, || {
             EventPayload::Map(vec![
                 ("composing", PayloadValue::Bool(now.is_some())),
@@ -3745,9 +3762,9 @@ pub(crate) fn context_menu(
                 Some(MenuRole::Paste),
                 "",
                 editable
-                    && (crate::system::clipboard_has_text()
-                        || (view.state().events.contains(EventKind::Paste)
-                            && crate::system::clipboard_has_image())),
+                    && crate::system::clipboard_has_paste_payload(
+                        view.state().events.contains(EventKind::Paste),
+                    ),
                 paste_action,
             ),
             item(

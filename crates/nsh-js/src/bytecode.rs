@@ -262,7 +262,10 @@ mod tests {
         let bytes = compile_bytecode(source, false).unwrap();
         let host = crate::Host::new().unwrap();
         host.eval_bytecode(&bytes).unwrap();
-        assert!(host.eval_script("check", "globalThis.result === 2").unwrap());
+        assert!(
+            host.eval_script("check", "globalThis.result === 2")
+                .unwrap()
+        );
     }
 
     #[test]

@@ -1128,11 +1128,10 @@ mod tests {
 
     #[test]
     fn placeholders_take_one_cell() {
-        use unicode_width::UnicodeWidthStr as _;
         let symbol: String = [PLACEHOLDER, DIACRITICS[3], DIACRITICS[296]]
             .iter()
             .collect();
-        assert_eq!(symbol.width(), 1);
+        assert_eq!(crate::grapheme_width(&symbol), 1);
     }
 
     #[test]

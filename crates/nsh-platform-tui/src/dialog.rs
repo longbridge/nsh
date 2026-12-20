@@ -27,7 +27,6 @@ use ratatui_core::{
     style::{Color, Modifier},
 };
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
 use crate::{
     key_scheme,
@@ -492,7 +491,7 @@ pub(crate) fn put(
     let mut at = x;
     for grapheme in text.graphemes(true) {
         let text = crate::control::cell_text(grapheme);
-        let w = text.width();
+        let w = crate::grapheme_width(&text);
         if w == 0 {
             continue;
         }
@@ -519,7 +518,7 @@ pub(crate) fn put(
 }
 
 fn width(text: &str) -> u16 {
-    text.width().min(usize::from(u16::MAX)) as u16
+    crate::text_width(text).min(usize::from(u16::MAX)) as u16
 }
 
 /// `text` wrapped at words to lines of at most `room` Cells (a word wider
@@ -531,7 +530,7 @@ fn wrap(text: &str, room: u16) -> Vec<String> {
         let mut line = String::new();
         let mut used = 0;
         for word in paragraph.split_word_bounds() {
-            let w = word.width();
+            let w = crate::text_width(word);
             if used + w > room && used > 0 {
                 lines.push(std::mem::take(&mut line).trim_end().to_owned());
                 used = 0;
@@ -541,7 +540,7 @@ fn wrap(text: &str, room: u16) -> Vec<String> {
             }
             if w > room {
                 for grapheme in word.graphemes(true) {
-                    let g = grapheme.width();
+                    let g = crate::grapheme_width(grapheme);
                     if used + g > room {
                         lines.push(std::mem::take(&mut line));
                         used = 0;

@@ -3930,12 +3930,22 @@ impl Mounter {
     /// Files `uris` were dropped on listener `id` at `in_window` (the
     /// window's coordinates), then the drag is over: `onFileDrop`, then
     /// `onFileDragLeave`, as the desktop backends report them.
-    pub(crate) fn files_dropped(&mut self, id: NodeId, in_window: CGPoint, uris: Vec<String>) {
+    pub(crate) fn files_dropped(
+        &mut self,
+        id: NodeId,
+        pending: crate::native_view::FileDrop,
+        in_window: CGPoint,
+        uris: Vec<String>,
+    ) {
         let Some(slot) = self.slot(id) else { return };
-        let events = slot.events;
-        let view = slot.native.view().retain();
-        if !uris.is_empty() && events.contains(EventKind::FileDrop) {
-            let (_, page_position) = self.pointer_positions(&view, in_window);
+        let Some(current) = slot.native.nsh().and_then(NshView::current_file_drop) else {
+            return;
+        };
+        if !pending.same_listener(&current) {
+            return;
+        }
+        if !uris.is_empty() {
+            let (_, page_position) = self.pointer_positions(slot.native.view(), in_window);
             self.control.dispatch_event(
                 id,
                 EventKind::FileDrop,
@@ -3945,7 +3955,9 @@ impl Mounter {
                 },
             );
         }
-        self.file_drag(id, false);
+        if pending.same_drag(&current) {
+            self.file_drag(id, false);
+        }
     }
 
     /// Text (`text`, and `html` when the drag had some) was dropped on view
