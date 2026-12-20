@@ -2177,10 +2177,7 @@ impl WebItem {
                         }
                     }
                 };
-                if let Err(err) = result {
-                    let message = err.message();
-                    self.emitter.emit(EventKind::Error, || error(message));
-                }
+                self.emit_navigation_result(result);
             }
         }
     }
@@ -2311,6 +2308,10 @@ impl WebItem {
                 self.send_input(&webview, input);
                 return;
             }
+            Command::Load(load) => {
+                self.emit_navigation_result(self.load(&webview, load));
+                return;
+            }
             _ => {}
         }
         let none = None::<&ICoreWebView2ExecuteScriptCompletedHandler>;
@@ -2325,10 +2326,40 @@ impl WebItem {
                 Command::PostMessage(data) => {
                     webview.ExecuteScript(&HSTRING::from(post_message(data)), none)
                 }
-                Command::Load(load) => self.load(&webview, load),
                 _ => Ok(()),
             }
         };
+    }
+
+    /// Emits `EventKind::Error` with `err.message()` when a WebView2
+    /// navigation (`apply` or `Command::Load`) fails.
+    fn emit_navigation_result(&self, result: windows::core::Result<()>) {
+        if let Err(err) = result {
+            let message = err.message();
+            self.emitter.emit(EventKind::Error, || error(message));
+        }
+    }
+
+    /// Switches the active document source state to `src` while running
+    /// `navigate`, restoring the prior state if `navigate` fails before the
+    /// view starts closing.
+    fn navigate_uri(
+        &self,
+        src: &str,
+        navigate: impl FnOnce() -> windows::core::Result<()>,
+    ) -> windows::core::Result<()> {
+        let prev_html = self.html.borrow_mut().take();
+        let prev_inline_html = self.inline_html.borrow_mut().take();
+        // Only the file this load opens is the page's own: none for any other
+        // source.
+        let prev_file = self.file.replace(file_read_scope(src));
+        let result = navigate();
+        if result.is_err() && !self.closed.get() && !self.closing.get() {
+            *self.html.borrow_mut() = prev_html;
+            *self.inline_html.borrow_mut() = prev_inline_html;
+            *self.file.borrow_mut() = prev_file;
+        }
+        result
     }
 
     /// `load()`: a navigation whose own request carries the app's headers
@@ -2345,8 +2376,6 @@ impl WebItem {
             });
             return Ok(());
         };
-        self.html.borrow_mut().take();
-        self.inline_html.borrow_mut().take();
         // `Name: value` lines; `WebLoad` has no CR or LF in them.
         let headers: String = load
             .headers
@@ -2362,11 +2391,10 @@ impl WebItem {
                 &HSTRING::from(headers),
             )?
         };
-        // Only the file this load opens is the page's own: none for any other
-        // source.
-        *self.file.borrow_mut() = file_read_scope(&load.src);
-        // SAFETY: WebView2 call on the live web view, on its thread.
-        unsafe { webview2.NavigateWithWebResourceRequest(&request) }
+        self.navigate_uri(&load.src, || {
+            // SAFETY: WebView2 call on the live web view, on its thread.
+            unsafe { webview2.NavigateWithWebResourceRequest(&request) }
+        })
     }
 
     /// The view's background behind the page: an opaque one fills it, any
@@ -5337,6 +5365,119 @@ mod tests {
             // SAFETY: destroys this test's own hidden host window.
             let _ = unsafe { DestroyWindow(app.hwnd()) };
         }
+    }
+
+    #[test]
+    fn navigation_failure_emits_error_event() {
+        use windows::Win32::Foundation::E_INVALIDARG;
+
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        surface.mounter.borrow_mut().apply(
+            &surface,
+            &nsh_core::MountItem::Create {
+                id: 7,
+                kind: nsh_core::ViewKind::WebView,
+            },
+        );
+        let web = super::super::web_item(&surface, 7).expect("web item");
+
+        // Without an `onError` listener, failures emit nothing.
+        let err = windows::core::Error::new(E_INVALIDARG, "invalid load URL");
+        web.emit_navigation_result(Err(err));
+        assert!(surface.take_events().is_empty());
+
+        // With an `onError` listener, `Ok(())` stays silent while `Err` emits
+        // `EventKind::Error` with `err.message()`.
+        surface
+            .view(7)
+            .expect("web view")
+            .state_mut()
+            .events
+            .set(EventKind::Error, true);
+        web.emit_navigation_result(Ok(()));
+        assert!(surface.take_events().is_empty());
+
+        let err = windows::core::Error::new(E_INVALIDARG, "invalid load URL");
+        let expected = err.message();
+        web.emit_navigation_result(Err(err));
+        assert_eq!(
+            surface.take_events(),
+            vec![(7, EventKind::Error, error(expected))]
+        );
+    }
+
+    #[test]
+    fn load_uri_updates_source_state_and_restores_on_failure() {
+        use windows::Win32::Foundation::E_INVALIDARG;
+
+        let surface = Surface::new(Default::default());
+        surface.mounter.borrow_mut().apply(
+            &surface,
+            &nsh_core::MountItem::Create {
+                id: 8,
+                kind: nsh_core::ViewKind::WebView,
+            },
+        );
+        let web = super::super::web_item(&surface, 8).expect("web item");
+
+        *web.html.borrow_mut() = Some(("https://base.example/".into(), "<p>base</p>".into()));
+        *web.inline_html.borrow_mut() = Some("<p>inline</p>".into());
+        *web.file.borrow_mut() = file_read_scope("file:///C:/Users/me/opened/doc.html");
+
+        // Loading a web URI clears stale HTML and file scope before the
+        // navigation runs and keeps them cleared on success.
+        let result = web.navigate_uri("https://next.example/", || {
+            assert!(web.html.borrow().is_none());
+            assert!(web.inline_html.borrow().is_none());
+            assert!(web.file.borrow().is_none());
+            Ok(())
+        });
+        assert!(result.is_ok());
+        assert!(web.html.borrow().is_none());
+        assert!(web.inline_html.borrow().is_none());
+        assert!(web.file.borrow().is_none());
+
+        // Loading a local `file://` URI updates the folder scope on success.
+        let result = web.navigate_uri("file:///C:/Users/me/other/page.html", || {
+            assert_eq!(
+                web.file.borrow().as_deref(),
+                Some(b"/c:/users/me/other/".as_slice())
+            );
+            Ok(())
+        });
+        assert!(result.is_ok());
+        assert_eq!(
+            web.file.borrow().as_deref(),
+            Some(b"/c:/users/me/other/".as_slice())
+        );
+
+        // A failed navigation restores prior source state so a rejected
+        // `file://` load does not leak a folder scope to the current page.
+        *web.html.borrow_mut() = Some(("https://base.example/".into(), "<p>base</p>".into()));
+        *web.inline_html.borrow_mut() = Some("<p>inline</p>".into());
+        *web.file.borrow_mut() = None;
+        let result = web.navigate_uri("file:///C:/Users/me/secret/doc.html", || {
+            Err(windows::core::Error::new(E_INVALIDARG, "rejected"))
+        });
+        assert!(result.is_err());
+        assert_eq!(
+            web.html.borrow().as_ref(),
+            Some(&("https://base.example/".to_owned(), Arc::from("<p>base</p>")))
+        );
+        assert_eq!(web.inline_html.borrow().as_deref(), Some("<p>inline</p>"));
+        assert!(web.file.borrow().is_none());
+
+        // If the view started closing during the navigation call, failure does
+        // not restore stale state onto the closing item.
+        let result = web.navigate_uri("https://next.example/", || {
+            web.closing.set(true);
+            Err(windows::core::Error::new(E_INVALIDARG, "closing"))
+        });
+        assert!(result.is_err());
+        assert!(web.html.borrow().is_none());
+        assert!(web.inline_html.borrow().is_none());
+        assert!(web.file.borrow().is_none());
     }
 }
 
