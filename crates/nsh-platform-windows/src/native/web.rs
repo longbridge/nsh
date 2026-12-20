@@ -54,7 +54,7 @@
 //!   (`super::web_scheme`).
 //! - `scrollable={false}`: the wheel goes to the scroll views around the
 //!   web view instead of the page, and a style keeps the page's viewport
-//!   from scrolling (`overflow: hidden` on its root element) while scripts
+//!   from scrolling (`overflow: hidden` on `html` and `body`) while scripts
 //!   still may, as a `UIScrollView` with scrolling disabled.
 //! - `desktop={{ allowsBackForwardNavigationGestures }}`: WebView2's swipe navigation
 //!   (`IsSwipeNavigationEnabled`, touch swipes).
@@ -3419,14 +3419,14 @@ fn same_document(a: &str, b: &str) -> bool {
 }
 
 /// The script that lets the page's viewport scroll, or keeps it from
-/// scrolling (a style on its root element; scripts still scroll it).
+/// scrolling (a style on `html` and `body`; scripts still scroll it).
 fn scroll_style(enabled: bool) -> String {
     format!(
         "(function () {{ var on = {enabled}; var id = 'nsh-no-scroll'; \
          function apply() {{ var s = document.getElementById(id); \
          if (on) {{ if (s) s.remove(); return; }} \
          if (!s && document.documentElement) {{ s = document.createElement('style'); s.id = id; \
-         s.textContent = 'html {{ overflow: hidden !important; }}'; document.documentElement.appendChild(s); }} }} \
+         s.textContent = 'html, body {{ overflow: hidden !important; }}'; document.documentElement.appendChild(s); }} }} \
          if (document.documentElement) apply(); else document.addEventListener('readystatechange', apply, {{ once: true }}); }})();"
     )
 }
@@ -4075,6 +4075,23 @@ mod tests {
         assert!(scroll_style(false).contains("var on = false"));
         assert!(scroll_style(true).contains("var on = true"));
         assert!(scroll_style(false).contains("overflow: hidden !important"));
+    }
+
+    #[test]
+    fn scroll_style_disabled_locks_html_and_body_overflow() {
+        let script = scroll_style(false);
+        assert!(script.contains("var on = false;"));
+        assert!(script.contains("var id = 'nsh-no-scroll';"));
+        assert!(script.contains("html, body { overflow: hidden !important; }"));
+    }
+
+    #[test]
+    fn scroll_style_enabled_removes_no_scroll_style_element() {
+        let script = scroll_style(true);
+        assert!(script.contains("var on = true;"));
+        assert!(script.contains("var id = 'nsh-no-scroll';"));
+        assert!(script.contains("var s = document.getElementById(id);"));
+        assert!(script.contains("if (on) { if (s) s.remove(); return; }"));
     }
 
     #[test]

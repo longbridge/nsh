@@ -4837,8 +4837,8 @@ pub(crate) struct TextOverflow {
 /// this much (`overflow: hidden` still clips to the frame).
 pub(crate) fn paint_overflow(state: &ViewState) -> TextOverflow {
     let mut out = decoration_overflow(state);
-    // Glyphs under a tight `lineHeight` (and the font's underline) may reach
-    // above and below the frame too.
+    // Glyphs under a tight `lineHeight` may reach above and below the frame
+    // too.
     let (above, below) = vertical_overflow(state);
     out.top = out.top.max(above.ceil());
     out.bottom = out.bottom.max(below.ceil());
@@ -4988,7 +4988,8 @@ fn decoration_overflow(state: &ViewState) -> TextOverflow {
 }
 
 /// How far above and below its frame a text's glyphs (under a tight
-/// `lineHeight`) and underlines may reach (points, `(above, below)`).
+/// `lineHeight`) may reach (points, `(above, below)`); decorations are
+/// `decoration_overflow`'s.
 /// A view with visible overflow widens its content clip and painted area
 /// by this much (`overflow: hidden` still cuts them).
 pub(crate) fn vertical_overflow(state: &ViewState) -> (f32, f32) {
@@ -4998,20 +4999,10 @@ pub(crate) fn vertical_overflow(state: &ViewState) -> (f32, f32) {
     let Some(layout) = drawn.layout.downcast::<WinLayout>() else {
         return (0.0, 0.0);
     };
-    layout_vertical_overflow(
-        &drawn.text,
-        layout,
-        drawn.content.origin.y.0,
-        state.frame.size.height.0,
-    )
+    layout_vertical_overflow(layout, drawn.content.origin.y.0, state.frame.size.height.0)
 }
 
-fn layout_vertical_overflow(
-    text: &AttributedText,
-    layout: &WinLayout,
-    oy: f32,
-    h: f32,
-) -> (f32, f32) {
+fn layout_vertical_overflow(layout: &WinLayout, oy: f32, h: f32) -> (f32, f32) {
     let (mut above, mut below) = (0.0_f32, 0.0_f32);
     for run in &layout.runs {
         let baseline = oy + run.baseline;
@@ -5021,24 +5012,6 @@ fn layout_vertical_overflow(
             above = above.max((run.font.extents.0 - baseline).max(0.0));
             below = below.max((baseline + run.font.extents.1 - h).max(0.0));
         }
-    }
-    let underlined = || text.spans.iter().filter(|s| s.style.decoration.underline);
-    if underlined().next().is_some() {
-        // The font's line: its bottom below the baseline, a point more for the
-        // thickness rounded to pixels (more than it can pass the frame by).
-        let font = layout
-            .runs
-            .iter()
-            .map(|run| run.font.underline.1 - run.font.underline.0 + 1.0)
-            .fold(0.0, f32::max);
-        // An explicit `underlineOffset` or `decorationThickness` (as
-        // `Painter::decorate` draws them) may reach further.
-        let underline = underlined().fold(font, |most, s| {
-            let thickness = s.style.decoration_thickness.map_or(font, |t| t.0 + 1.0);
-            let offset = s.style.underline_offset.map_or(font, |o| o.0);
-            most.max(offset.max(0.0) + thickness)
-        });
-        below = below.max(underline);
     }
     (above.ceil(), below.ceil())
 }
@@ -6318,7 +6291,7 @@ mod tests {
         let overflow = |t: &AttributedText, width: Option<f32>, frame_height: Option<f32>| {
             let (size, layout) = layout_of(&engine, t, width);
             let win = layout.downcast::<WinLayout>().expect("WinLayout");
-            layout_vertical_overflow(t, win, 0.0, frame_height.unwrap_or(size.height.0))
+            layout_vertical_overflow(win, 0.0, frame_height.unwrap_or(size.height.0))
         };
 
         // M3 displayLarge (57 / 64) on Segoe UI (~1.33em natural height) has
