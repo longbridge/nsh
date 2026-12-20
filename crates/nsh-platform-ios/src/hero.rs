@@ -699,7 +699,8 @@ fn scaled() -> UIViewAutoresizing {
 
 /// `rect` of `view` drawn from its layers, without the layers `left_out`
 /// in it: hidden in the model for the drawing only and put back before the
-/// transaction ends, so it never shows.
+/// transaction ends, so it never shows. The model is changed, not the
+/// presentation copies: a copy is read-only while its layer animates.
 fn drawn_without(
     view: &UIView,
     left_out: &[Retained<CALayer>],
