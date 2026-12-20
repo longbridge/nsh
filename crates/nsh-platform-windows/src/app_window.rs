@@ -2453,6 +2453,30 @@ pub(crate) mod tests {
         paint(surface, &win);
     }
 
+    /// A window opened with no backdrop tells DWM so (`DWMSBT_NONE`), not
+    /// leaving it at `AUTO`, which tints a native title bar with the
+    /// wallpaper on Windows 11 22H2 and later (#7085).
+    #[test]
+    fn a_window_with_no_backdrop_opens_with_dwmsbt_none() {
+        use windows::Win32::Graphics::Dwm::{DWMWA_SYSTEMBACKDROP_TYPE, DwmGetWindowAttribute};
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let hwnd = open_test_window(app.surface(), 7, None);
+        let mut kind = -1i32;
+        // SAFETY: an i32-sized attribute of the test's own window.
+        let read = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                &mut kind as *mut i32 as *mut _,
+                std::mem::size_of::<i32>() as u32,
+            )
+        };
+        // Before Windows 11 22H2 the attribute does not exist.
+        if read.is_ok() {
+            assert_eq!(kind, 1, "DWMSBT_NONE");
+        }
+    }
+
     /// F11 toggles the window the key went to, and only it: the main
     /// window while another of the app's is open, that other window, and
     /// in a dialog nothing (the key goes on to the app), not the dialog's
