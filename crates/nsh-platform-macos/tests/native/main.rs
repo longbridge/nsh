@@ -121,6 +121,8 @@ mod navigation_unmount;
 #[cfg(target_os = "macos")]
 mod nested_bounce;
 #[cfg(target_os = "macos")]
+mod nested_indicator;
+#[cfg(target_os = "macos")]
 mod nested_run_loop;
 #[cfg(target_os = "macos")]
 mod overlay_above_dock;
@@ -490,6 +492,8 @@ fn main() {
                 window_hover::run();
             } else if std::env::var_os("NSH_NESTED_BOUNCE_CHECK_ONLY").is_some() {
                 nested_bounce::run();
+            } else if std::env::var_os("NSH_NESTED_INDICATOR_CHECK_ONLY").is_some() {
+                nested_indicator::run();
             } else if std::env::var_os("NSH_PRESS_MOMENTUM_CHECK_ONLY").is_some() {
                 press_momentum::run();
             } else if std::env::var_os("NSH_MOMENTUM_BOUNCE_CHECK_ONLY").is_some() {
@@ -618,6 +622,7 @@ fn main() {
                 selection_autoscroll::run();
                 selection_keys::run();
                 nested_bounce::run();
+                nested_indicator::run();
                 nested_run_loop::run();
                 backdrop_text::run();
                 // Last: they leave the app an accessory, never activated.

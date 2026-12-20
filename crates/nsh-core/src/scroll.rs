@@ -574,6 +574,35 @@ pub fn thumb_scroll(d: Points, range: Points, travel: Points) -> Points {
     }
 }
 
+/// The visible part's right and bottom edges in a view of `size`, or
+/// `None` when none of it is visible.
+pub fn visible_edges(size: Size<Points>, visible: Bounds<Points>) -> Option<(Points, Points)> {
+    let left = visible.origin.x.0.max(0.0);
+    let top = visible.origin.y.0.max(0.0);
+    let right = (visible.origin.x.0 + visible.size.width.0).min(size.width.0);
+    let bottom = (visible.origin.y.0 + visible.size.height.0).min(size.height.0);
+    (right > left && bottom > top).then_some((Points(right), Points(bottom)))
+}
+
+/// Additional shift that moves a pinned built-in scroll bar (laid out as
+/// large as its scroll view) so its trailing edge sits on the visible part's
+/// bottom (`horizontal`) or right edge. Zero when unclipped or completely
+/// outside the visible region.
+pub fn visible_bar_shift(
+    size: Size<Points>,
+    visible: Bounds<Points>,
+    horizontal: bool,
+) -> Point<Points> {
+    let Some((right, bottom)) = visible_edges(size, visible) else {
+        return Point::default();
+    };
+    if horizontal {
+        point(Points(0.0), bottom - size.height)
+    } else {
+        point(right - size.width, Points(0.0))
+    }
+}
+
 /// A gesture or animation in flight when the core moves the content by
 /// `d` (`ScrollBy`) moves along, so that it continues from the content it
 /// was on.
@@ -899,17 +928,6 @@ impl ScrollState {
         Some((rect, Points(travel)))
     }
 
-    /// The visible part's right and bottom edges in a view of `size`, or
-    /// `None` when none of it is visible.
-    fn visible_edges(size: Size<Points>, visible: Bounds<Points>) -> Option<(f32, f32)> {
-        let (w, h) = (size.width.0, size.height.0);
-        let left = visible.origin.x.0.max(0.0);
-        let top = visible.origin.y.0.max(0.0);
-        let right = (visible.origin.x.0 + visible.size.width.0).min(w);
-        let bottom = (visible.origin.y.0 + visible.size.height.0).min(h);
-        (right > left && bottom > top).then_some((right, bottom))
-    }
-
     fn thumb_f(
         &self,
         size: Size<Points>,
@@ -922,7 +940,8 @@ impl ScrollState {
         }
         let thick = INDICATOR_THICK.0;
         let (w, h) = (size.width.0, size.height.0);
-        let (right, bottom) = Self::visible_edges(size, visible)?;
+        let (right, bottom) = visible_edges(size, visible)?;
+        let (right, bottom) = (right.0, bottom.0);
         let inset = self.behavior.content_inset;
         let bar = self.behavior.scrollbar_inset.map(|v| v.0.max(0.0));
         // Along the axis, from where the offset counts (the right of a
@@ -1000,9 +1019,10 @@ impl ScrollState {
         let Some((rect, _)) = self.thumb_f(size, visible) else {
             return false;
         };
-        let Some((right, bottom)) = Self::visible_edges(size, visible) else {
+        let Some((right, bottom)) = visible_edges(size, visible) else {
             return false;
         };
+        let (right, bottom) = (right.0, bottom.0);
         // The edge the indicator runs along, moved in by its inset.
         let bar = self.behavior.scrollbar_inset.map(|v| v.0.max(0.0));
         let (along, across, start, len, edge) = if self.horizontal {
@@ -3405,6 +3425,32 @@ mod tests {
         // Out of sight: no bar.
         let hidden = Bounds::new(pt(0.0, 2100.0), sz(300.0, 400.0));
         assert!(s.thumb_within(size, hidden).is_none());
+    }
+
+    #[test]
+    fn visible_bar_shift_follows_visible_edge() {
+        let size = sz(300.0, 2000.0);
+        let visible = Bounds::new(pt(0.0, 600.0), sz(300.0, 400.0));
+        assert_eq!(
+            visible_edges(size, visible),
+            Some((Points(300.0), Points(1000.0)))
+        );
+        // Horizontal bar shifts up to the visible bottom (1000 - 2000 = -1000).
+        assert_eq!(visible_bar_shift(size, visible, true), pt(0.0, -1000.0));
+        // Vertical bar shifts left to the visible right when clipped sideways.
+        let side_visible = Bounds::new(pt(50.0, 0.0), sz(150.0, 2000.0));
+        assert_eq!(
+            visible_bar_shift(size, side_visible, false),
+            pt(-100.0, 0.0)
+        );
+        // Unclipped: zero shift.
+        let full = Bounds::new(pt(0.0, 0.0), size);
+        assert_eq!(visible_bar_shift(size, full, true), pt(0.0, 0.0));
+        assert_eq!(visible_bar_shift(size, full, false), pt(0.0, 0.0));
+        // Out of sight: no edges, zero shift.
+        let hidden = Bounds::new(pt(0.0, 2100.0), sz(300.0, 400.0));
+        assert_eq!(visible_edges(size, hidden), None);
+        assert_eq!(visible_bar_shift(size, hidden, true), pt(0.0, 0.0));
     }
 
     #[test]
