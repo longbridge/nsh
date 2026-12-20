@@ -1896,13 +1896,13 @@ fn hit_testing_a_list_row_follows_its_instant_scroll() {
     assert_eq!(c.measure(row).unwrap().page.y.0, 0.0);
     assert_eq!(
         c.press_target(2, point(px(10.0), px(25.0))),
-        Some((row, point(px(10.0), px(25.0))))
+        Some(PressTarget::Press(row, point(px(10.0), px(25.0))))
     );
     c.set_scroll_offset(2, point(px(0.0), px(0.0)), 0);
     c.commit();
     assert_eq!(
         c.press_target(2, point(px(10.0), px(25.0))),
-        Some((row, point(px(10.0), px(25.0))))
+        Some(PressTarget::Press(row, point(px(10.0), px(25.0))))
     );
 }
 

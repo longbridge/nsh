@@ -6227,6 +6227,35 @@ pub(crate) fn set_selection(view: &NshView, start: u32, end: u32) {
     input.cx.caret_later();
 }
 
+/// Puts `view`'s caret where a click at `at` (its coordinates) puts it
+/// (`Command::SetSelectionAt`, after the focus a press passed on to the
+/// input gave it): nothing while it is not edited.
+pub(crate) fn set_selection_at(view: &NshView, at: Point<Points>) {
+    let Some(input) = view.state().input.clone() else {
+        return;
+    };
+    let Some(editor) = input.editor.borrow().editing() else {
+        return;
+    };
+    let Some(text) = editor.downcast_ref::<NSTextView>() else {
+        return;
+    };
+    // `selectTextOnFocus`: the focus just selected all of it, as a click's
+    // does.
+    let all = text.selectedRange();
+    if input.config.borrow().select_text_on_focus
+        && all.length > 0
+        && all.location == 0
+        && all.length == text.string().length()
+    {
+        return;
+    }
+    let p = text.convertPoint_fromView(NSPoint::new(at.x.0.into(), at.y.0.into()), Some(view.ns()));
+    let index = text.characterIndexForInsertionAtPoint(p);
+    text.setSelectedRange(NSRange::new(index, 0));
+    input.cx.caret_later();
+}
+
 /// Sets the `focused` interaction state of `view`, which the core hears
 /// whatever the view tracks (`nsh_core::input::reported_states`).
 fn set_focused(surface: &Surface, view: &NshView, on: bool) {

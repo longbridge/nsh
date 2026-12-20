@@ -3938,14 +3938,15 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
                 notify_composition(surface, &view, CPS_COMPLETE);
                 return true;
             }
+            if !editable {
+                return true;
+            }
             let behavior = input.config.borrow().submit();
             match return_key(behavior, multiline, m) {
                 None => {
-                    if editable {
-                        replace_selection(&input, "\r");
-                        if process(surface, &view, &input) {
-                            key_press(surface, &view, "Enter");
-                        }
+                    replace_selection(&input, "\r");
+                    if process(surface, &view, &input) {
+                        key_press(surface, &view, "Enter");
                     }
                 }
                 Some(blur) => submit(surface, &view, &input, blur),
@@ -7918,6 +7919,212 @@ mod tests {
         assert_eq!(input.fallback_len.get(), 3);
         assert_eq!(selection_face_at(&input, 1), expected_face);
 
+        destroyed(&surface);
+    }
+
+    fn return_key_event(modifiers: Modifiers) -> KeyEvent {
+        KeyEvent {
+            vk: VK_RETURN.0,
+            down: true,
+            repeat: false,
+            modifiers,
+            scan: 0,
+            extended: false,
+            sys: false,
+            time: None,
+            translated: false,
+        }
+    }
+
+    fn setup_return_input(
+        surface: &Rc<Surface>,
+        id: NodeId,
+        editable: bool,
+        multiline: bool,
+        submit_behavior: SubmitBehavior,
+    ) -> (NshView, Rc<InputState>) {
+        let view = NshView::new(id, nsh_core::ViewKind::Input);
+        view.insert_before(&surface.root, None);
+        create(surface, &view);
+        let cfg = InputConfig {
+            editable,
+            multiline,
+            submit_behavior: Some(submit_behavior),
+            ..InputConfig::default()
+        };
+        config(surface, &view, &cfg);
+        value(&view, "hello", 0);
+        {
+            let mut state = view.state_mut();
+            state.events.set(EventKind::KeyPress, true);
+            state.events.set(EventKind::SubmitEditing, true);
+            state.events.set(EventKind::Blur, true);
+            state.events.set(EventKind::ChangeText, true);
+        }
+        let input = input_of(&view).unwrap();
+        set_focus(surface, Some(&view));
+        surface.take_events();
+        (view, input)
+    }
+
+    #[test]
+    fn readonly_single_line_return_does_not_submit_or_blur() {
+        for (idx, behavior) in [SubmitBehavior::BlurAndSubmit, SubmitBehavior::Submit]
+            .into_iter()
+            .enumerate()
+        {
+            let surface = Surface::new(Default::default());
+            surface.record_events();
+            let (view, input) =
+                setup_return_input(&surface, 7200 + idx as NodeId, false, false, behavior);
+
+            assert!(key(&surface, &return_key_event(Modifiers::default())));
+            assert!(
+                surface.take_events().is_empty(),
+                "read-only single-line input must not emit events on Return ({behavior:?})"
+            );
+            assert_eq!(
+                focused(&surface),
+                Some(view.clone()),
+                "read-only single-line input must keep focus on Return ({behavior:?})"
+            );
+            assert_eq!(input.text(), "hello");
+
+            destroyed(&surface);
+        }
+    }
+
+    #[test]
+    fn readonly_multiline_return_does_not_submit_or_blur() {
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        for (idx, behavior) in [
+            SubmitBehavior::Submit,
+            SubmitBehavior::BlurAndSubmit,
+            SubmitBehavior::Newline,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let surface = Surface::new(Default::default());
+            surface.record_events();
+            let (view, input) =
+                setup_return_input(&surface, 7210 + idx as NodeId, false, true, behavior);
+
+            for modifiers in [Modifiers::default(), ctrl, shift] {
+                assert!(key(&surface, &return_key_event(modifiers)));
+                assert!(
+                    surface.take_events().is_empty(),
+                    "read-only multiline input must not emit events on Return ({behavior:?}, {modifiers:?})"
+                );
+                assert_eq!(
+                    focused(&surface),
+                    Some(view.clone()),
+                    "read-only multiline input must keep focus on Return ({behavior:?}, {modifiers:?})"
+                );
+                assert_eq!(input.text(), "hello");
+            }
+
+            destroyed(&surface);
+        }
+    }
+
+    #[test]
+    fn editable_return_emits_key_press_and_submit_editing() {
+        let enter_payload = EventPayload::Map(vec![("key", PayloadValue::Str("Enter".into()))]);
+
+        // Single-line `Submit`: emits KeyPress("Enter") and SubmitEditing, keeps focus.
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        let (view, _) = setup_return_input(&surface, 7220, true, false, SubmitBehavior::Submit);
+        assert!(key(&surface, &return_key_event(Modifiers::default())));
+        assert_eq!(
+            surface.take_events(),
+            vec![
+                (7220, EventKind::KeyPress, enter_payload.clone()),
+                (
+                    7220,
+                    EventKind::SubmitEditing,
+                    EventPayload::Text {
+                        text: "hello".into(),
+                        count: 0,
+                    },
+                ),
+            ]
+        );
+        assert_eq!(focused(&surface), Some(view));
+        destroyed(&surface);
+
+        // Single-line `BlurAndSubmit`: emits KeyPress("Enter"), SubmitEditing, and Blur.
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        let _ = setup_return_input(&surface, 7221, true, false, SubmitBehavior::BlurAndSubmit);
+        assert!(key(&surface, &return_key_event(Modifiers::default())));
+        assert_eq!(
+            surface.take_events(),
+            vec![
+                (7221, EventKind::KeyPress, enter_payload.clone()),
+                (
+                    7221,
+                    EventKind::SubmitEditing,
+                    EventPayload::Text {
+                        text: "hello".into(),
+                        count: 0,
+                    },
+                ),
+                (7221, EventKind::Blur, EventPayload::None),
+            ]
+        );
+        assert_eq!(focused(&surface), None);
+        destroyed(&surface);
+
+        // Multiline `BlurAndSubmit`: Ctrl+Return submits and blurs; Shift+Return inserts a newline.
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        let (view, input) =
+            setup_return_input(&surface, 7222, true, true, SubmitBehavior::BlurAndSubmit);
+        assert!(key(&surface, &return_key_event(shift)));
+        assert_eq!(input.text(), "hello\n");
+        let events = surface.take_events();
+        assert!(events.contains(&(7222, EventKind::KeyPress, enter_payload.clone())));
+        assert!(
+            !events
+                .iter()
+                .any(|(_, kind, _)| *kind == EventKind::SubmitEditing)
+        );
+        assert_eq!(focused(&surface), Some(view));
+
+        assert!(key(&surface, &return_key_event(ctrl)));
+        assert_eq!(
+            surface.take_events(),
+            vec![
+                (7222, EventKind::KeyPress, enter_payload),
+                (
+                    7222,
+                    EventKind::SubmitEditing,
+                    EventPayload::Text {
+                        text: "hello\n".into(),
+                        count: 1,
+                    },
+                ),
+                (7222, EventKind::Blur, EventPayload::None),
+            ]
+        );
+        assert_eq!(focused(&surface), None);
         destroyed(&surface);
     }
 }
