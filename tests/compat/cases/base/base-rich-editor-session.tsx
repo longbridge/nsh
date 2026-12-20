@@ -75,6 +75,12 @@ function App() {
       const attrs = label?.marks?.[0].attrs;
       return `${label?.text} ${attrs?.href} ${attrs?.title}`;
     });
+    step("URL labels", () => {
+      const url = "https://example.org/file_name";
+      const md = schema.serialize(schema.parseMarkdown(`[${url}](/doc)![${url}](/map.png)`));
+      const nodes = schema.parseMarkdown(md).content?.[0].content;
+      return `${nodes?.[0]?.text === url} ${nodes?.[0]?.marks?.[0]?.attrs?.href} ${nodes?.[1]?.attrs?.alt === url} ${nodes?.[1]?.attrs?.src}`;
+    });
     step("Destinations", () => {
       const md = schema.serialize(schema.parseMarkdown(String.raw`[guide](docs\\#intro)![plan](<My Docs\\#1.png>)`));
       const nodes = schema.parseMarkdown(md).content?.[0].content;

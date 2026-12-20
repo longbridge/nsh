@@ -425,6 +425,12 @@ pub(crate) struct Surface {
     js_frame: Cell<bool>,
     /// The performance monitor, while it measures ([`crate::fps`]).
     fps: RefCell<Option<Rc<crate::fps::Fps>>>,
+    /// How the performance monitor shows (`setFpsMode`), now and whenever
+    /// it shows later.
+    fps_mode: Cell<nsh_core::FpsMode>,
+    /// The left button went down on the monitor's panel: its release is
+    /// the panel's too.
+    fps_pressed: Cell<bool>,
     /// Paces animation frames while something animates.
     ticker: RefCell<Option<crate::window::Ticker>>,
     /// Extra frame clients (transitions, glides, spinners): called on every
@@ -569,6 +575,8 @@ impl Surface {
             pixels: Cell::new((0, 0)),
             swap: RefCell::new(None),
             fps: RefCell::new(None),
+            fps_pressed: Cell::new(false),
+            fps_mode: Cell::new(nsh_engine::perf::mode_by_env().unwrap_or_default()),
             target_scale: Cell::new(0.0),
             invalid: Cell::new(false),
             painting: Cell::new(false),
@@ -918,14 +926,92 @@ impl Surface {
         let fps = Rc::new(crate::fps::Fps::new());
         self.control(|c| c.set_perf_monitor(Some(fps.monitor.clone())));
         *self.fps.borrow_mut() = Some(fps);
+        self.invalidate_fps_panel(None);
         self.uncap();
         self.ensure_ticking();
     }
 
-    /// Stops measuring ([`Surface::enable_fps`]).
+    /// Stops measuring ([`Surface::enable_fps`]), taking its panel off.
     pub(crate) fn disable_fps(&self) {
-        if self.fps.take().is_some() {
+        if let Some(fps) = self.fps.take() {
             self.control(|c| c.set_perf_monitor(None));
+            self.invalidate_fps_panel(fps.shown.get());
+        }
+    }
+
+    /// How the performance monitor's panel shows (`setFpsMode`).
+    pub(crate) fn set_fps_mode(&self, mode: nsh_core::FpsMode) {
+        if self.fps_mode.replace(mode) != mode {
+            let shown = self.fps().and_then(|f| f.shown.get());
+            self.invalidate_fps_panel(shown);
+        }
+    }
+
+    /// The window the monitor's panel shows in: the main window while it
+    /// shows, else the first window of the app's own (with the app's
+    /// `<Window>`s the main window stays hidden).
+    fn fps_panel_window(&self) -> Option<NodeId> {
+        if crate::window::is_paintable(self.hwnd()) {
+            return None;
+        }
+        crate::app_window::ids(self).first().copied()
+    }
+
+    /// The width (DIPs) of the window the panel shows in.
+    fn fps_panel_width(&self, window: Option<NodeId>) -> f32 {
+        match window.and_then(|id| crate::app_window::root_view(self, id)) {
+            Some(root) => root.state().frame.size.width.0,
+            None => self.size().0,
+        }
+    }
+
+    /// Draws the monitor's panel last in a frame of `window` (`None`: the
+    /// main window), `width` DIPs wide, when the panel shows there
+    /// ([`crate::fps::draw`]).
+    pub(crate) fn draw_fps_panel(&self, gfx: &crate::gfx::Gfx, window: Option<NodeId>, width: f32) {
+        if let Some(fps) = self.fps()
+            && self.fps_mode.get() != nsh_core::FpsMode::Hidden
+            && window == self.fps_panel_window()
+        {
+            crate::fps::draw(gfx, &fps, self.fps_mode.get(), width);
+        }
+    }
+
+    /// A press at DIP point `(x, y)` of `window` (`None`: the main
+    /// window): on the monitor's panel it collapses or expands it and is
+    /// taken (`true`).
+    pub(crate) fn press_fps_panel(&self, window: Option<NodeId>, x: f32, y: f32) -> bool {
+        let Some(rect) = self.fps().and_then(|f| f.shown.get()) else {
+            return false;
+        };
+        if window != self.fps_panel_window() || !crate::fps::contains(rect, x, y) {
+            return false;
+        }
+        self.set_fps_mode(crate::fps::toggled(self.fps_mode.get()));
+        self.fps_pressed.set(true);
+        true
+    }
+
+    /// The left button's release: `true` when its press was on the
+    /// monitor's panel ([`Surface::press_fps_panel`]), so not the app's.
+    pub(crate) fn release_fps_panel(&self) -> bool {
+        self.fps_pressed.replace(false)
+    }
+
+    /// Asks for the monitor's panel to be drawn again: where it was
+    /// (`shown`) and where it shows now.
+    fn invalidate_fps_panel(&self, shown: Option<crate::view::WindowRect>) {
+        let window = self.fps_panel_window();
+        let now = self.fps.borrow().as_ref().and_then(|_| {
+            crate::fps::panel_rect(self.fps_mode.get(), self.fps_panel_width(window))
+        });
+        for rect in [shown, now].into_iter().flatten() {
+            match window.and_then(|id| crate::app_window::hwnd_of(self, id)) {
+                Some(hwnd) => {
+                    crate::app_window::invalidate_area(self, hwnd, rect);
+                }
+                None => self.invalidate_area(rect),
+            }
         }
     }
 
@@ -2236,6 +2322,9 @@ impl Surface {
         *self.frame_clients.borrow_mut() = clients;
         if let (Some(started), Some(fps)) = (started, self.fps()) {
             fps.ticked(started.elapsed(), moved);
+            if fps.refresh_due() {
+                self.invalidate_fps_panel(fps.shown.get());
+            }
         }
     }
 }

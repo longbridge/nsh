@@ -98,11 +98,6 @@ impl AppCrate {
         &self.dir
     }
 
-    /// The Cargo features the app turns on.
-    pub(crate) fn features(&self) -> &[String] {
-        &self.features
-    }
-
     /// `cargo <subcommand>` for this crate, run in its directory: its own
     /// workspace and target directory, as `cargo` there would use.
     pub(crate) fn cargo(&self, subcommand: &str) -> Command {

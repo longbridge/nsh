@@ -800,7 +800,9 @@ pub struct PackageAsset {
     pub build: u64,
     /// Where it is, absolute or relative to the manifest.
     pub url: String,
-    /// The package's SHA-256, in hex.
+    /// The SHA-256 (hex) of the file as downloaded, which checks the
+    /// download; not the package's identity (`nsh_package::identity`), which
+    /// revocation lists name.
     pub sha256: String,
     /// The package's size in bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
