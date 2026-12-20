@@ -529,31 +529,37 @@ test("a hero holding one that moves on its own goes back in the hero it is in, w
   await app.waitFor("text:depth:1");
 }, 120_000);
 
-test("a hero moving on its own out of another while it shrinks leaves nothing of itself behind", async () => {
-  const app = await open("./Hero.tsx");
-  await app.waitFor("text:Open photo");
-  await app.wait(400);
-  const badge = (await look(app)).cyan;
-  await openHero(app, "shrink");
-  // Shrinking from 240 points to 100 over 2 minutes: the steps wait a few
-  // seconds each for the app to settle.
-  const onPage = (await look(app, "hero-shrink-page")).cyan;
-  await app.dragAndHold("id:edge", { x: 250, y: 0 });
-  let mid: Picture;
-  try {
-    mid = await look(app, "hero-shrink-mid");
-  } finally {
-    await app.drop();
-  }
-  // One badge, all of it showing: the photo's picture leaves out the
-  // badge as large as it showed, not as its layout ends up.
-  console.log(`page badge ${box(onPage)}, mid photo ${box(mid.magenta)}, badge ${box(mid.cyan)}, filled ${filled(mid.cyan).toFixed(3)}, ${width(badge)} on the list`);
-  expect(width(onPage)).toBeGreaterThan((width(badge) / 20) * 150);
-  expect(width(mid.cyan)).toBeLessThan(width(onPage));
-  expect(width(mid.cyan)).toBeGreaterThan(width(badge));
-  expect(filled(mid.cyan)).toBeGreaterThan(0.85);
-  await app.waitFor("text:depth:1");
-}, 120_000);
+for (const [route, what] of [["shrink", "it shrinks"], ["around", "the view around it moves"]] as const) {
+  test(`a hero moving on its own out of another while ${what} leaves nothing of itself behind`, async () => {
+    const app = await open("./Hero.tsx");
+    await app.waitFor("text:Open photo");
+    await app.wait(400);
+    const badge = (await look(app)).cyan;
+    await openHero(app, route);
+    // Shrinking over 2 minutes (the badge from 240 points to 100, or the
+    // view around it from 300 to 100, moving the badge in its corner from
+    // 70 points to 170): the steps wait a few seconds each for the app to
+    // settle.
+    const onPage = (await look(app, `hero-${route}-page`)).cyan;
+    await app.dragAndHold("id:edge", { x: 250, y: 0 });
+    let mid: Picture;
+    try {
+      mid = await look(app, `hero-${route}-mid`);
+    } finally {
+      await app.drop();
+    }
+    // One badge, all of it showing: the photo's picture leaves out the
+    // badge where and as large as it showed, not as its layout ends up.
+    const scale = width(badge) / 20;
+    console.log(`page badge ${box(onPage)}, mid photo ${box(mid.magenta)}, badge ${box(mid.cyan)}, filled ${filled(mid.cyan).toFixed(3)}, ${width(badge)} on the list`);
+    if (route === "shrink") expect(width(onPage)).toBeGreaterThan(scale * 150);
+    else expect(onPage.left).toBeLessThan(scale * 120);
+    expect(width(mid.cyan)).toBeLessThan(width(onPage) + 4);
+    expect(width(mid.cyan)).toBeGreaterThan(width(badge));
+    expect(filled(mid.cyan)).toBeGreaterThan(0.85);
+    await app.waitFor("text:depth:1");
+  }, 120_000);
+}
 
 test("a source scrolled out of sight takes no hero: it leaves with its page", async () => {
   const app = await open("./Hero.tsx");

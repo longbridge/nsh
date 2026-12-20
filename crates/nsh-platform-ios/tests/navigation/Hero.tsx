@@ -7,8 +7,8 @@
 import { host, LayoutAnimation, mount, Scroll, type ScrollRef, Shader, signal, type Signal, Text, View } from "nsh";
 import { createNavStack, NavPage, NavStack } from "nsh/base";
 
-type Route = "list" | "photo" | "bounds" | "pair" | "nested" | "drop" | "away" | "wide" | "tint" | "bare" | "deep" | "more" | "inner" | "aside" | "live" | "clear" | "round" | "corners" | "three" | "shrink";
-const routes: Route[] = ["photo", "bounds", "pair", "nested", "drop", "away", "wide", "tint", "bare", "deep", "inner", "aside", "live", "clear", "round", "corners", "three", "shrink"];
+type Route = "list" | "photo" | "bounds" | "pair" | "nested" | "drop" | "away" | "wide" | "tint" | "bare" | "deep" | "more" | "inner" | "aside" | "live" | "clear" | "round" | "corners" | "three" | "shrink" | "around";
+const routes: Route[] = ["photo", "bounds", "pair", "nested", "drop", "away", "wide", "tint", "bare", "deep", "inner", "aside", "live", "clear", "round", "corners", "three", "shrink", "around"];
 const magenta = "#ff00ff";
 const cyan = "#00ffff";
 const yellow = "#ffff00";
@@ -37,8 +37,8 @@ function App() {
   // The photo on the list holds a view of its own key, for the page whose
   // photo holds one too.
   const dotted = signal(false);
-  // Set once the page is in: its badge shrinks, slower than the steps
-  // before the swipe take.
+  // Set once the page is in: its badge, or the view around it, shrinks,
+  // slower than the steps before the swipe take.
   const shrunk = signal(false);
   let list: ScrollRef | undefined;
   const hear = (event: string) => log.update((l) => [...l, event]);
@@ -95,7 +95,7 @@ function App() {
               }}
               onTransitionEnd={(e) => {
                 hear(`end:${e.closing}`);
-                if (e.closing || route !== "shrink") return;
+                if (e.closing || (route !== "shrink" && route !== "around")) return;
                 LayoutAnimation.configureNext(LayoutAnimation.create(120_000, "linear"));
                 shrunk.set(true);
               }}
@@ -245,6 +245,16 @@ function Hero(props: { route: Route; shrunk: Signal<boolean> }) {
         <View sharedElement="photo" style={{ ...photo, alignItems: "center", justifyContent: "center" }}>
           <View sharedElement="badge"
             style={{ width: props.shrunk() ? 100 : 240, height: props.shrunk() ? 100 : 240, backgroundColor: cyan }} />
+        </View>
+      );
+    case "around":
+      // The same, of the view around the badge, which moves the badge
+      // with it (in its top left corner).
+      return (
+        <View sharedElement="photo" style={{ ...photo, alignItems: "center", justifyContent: "center" }}>
+          <View style={{ width: props.shrunk() ? 100 : 300, height: props.shrunk() ? 100 : 300 }}>
+            <View sharedElement="badge" style={{ width: 100, height: 100, backgroundColor: cyan }} />
+          </View>
         </View>
       );
     case "more":

@@ -697,40 +697,22 @@ fn scaled() -> UIViewAutoresizing {
         | UIViewAutoresizing::FlexibleBottomMargin
 }
 
-/// `rect` of `view` drawn from its layers as they show (mid-animation
-/// included, but for one of the layers `left_out` animating: then as their
-/// models are), without the layers `left_out` in it.
+/// `rect` of `view` drawn from its layers, without the layers `left_out`
+/// in it: hidden in the model for the drawing only and put back before the
+/// transaction ends, so it never shows.
 fn drawn_without(
     view: &UIView,
     left_out: &[Retained<CALayer>],
     rect: CGRect,
 ) -> Option<Retained<UIView>> {
-    let model = view.layer();
-    // The copy of a layer that animates is read-only (Core Animation throws
-    // on a change to it): with such a layer left out, the model is drawn.
-    let animating = left_out
-        .iter()
-        .any(|l| l.animationKeys().is_some_and(|keys| keys.count() > 0));
-    // SAFETY: the presentation copy is drawn on this thread and changed
-    // only in the hidden flags `Unhide` puts back; it is no layer that
-    // shows.
-    let shown = (!animating)
-        .then(|| unsafe { model.presentationLayer() })
-        .flatten();
     let mut hidden = Unhide(Vec::new());
-    crate::decor::quiet(|| match &shown {
-        Some(shown) => hide_copies(shown, left_out, &mut hidden.0),
-        // Not on screen yet, or a layer left out animates: the model, the
-        // layers hidden for the drawing only and put back before the
-        // transaction ends, so it never shows.
-        None => {
-            for l in left_out.iter().filter(|l| !l.isHidden()) {
-                l.setHidden(true);
-                hidden.0.push(l.clone());
-            }
+    crate::decor::quiet(|| {
+        for l in left_out.iter().filter(|l| !l.isHidden()) {
+            l.setHidden(true);
+            hidden.0.push(l.clone());
         }
     });
-    let image = image_of(shown.as_deref().unwrap_or(&model), rect);
+    let image = image_of(&view.layer(), rect);
     drop(hidden);
     image_view(&*image?)
 }
@@ -768,31 +750,6 @@ fn image_view(image: &AnyObject) -> Option<Retained<UIView>> {
     unsafe {
         let class = objc2::runtime::AnyClass::get(c"UIImageView")?;
         objc2::msg_send![objc2::msg_send![class, alloc], initWithImage: image]
-    }
-}
-
-/// Hides the copies in the presentation tree `shown` of the layers
-/// `left_out`, noting those it hid in `hidden`.
-fn hide_copies(
-    shown: &CALayer,
-    left_out: &[Retained<CALayer>],
-    hidden: &mut Vec<Retained<CALayer>>,
-) {
-    // SAFETY: the copy's own sublayers, read on the main thread.
-    for sub in unsafe { shown.sublayers() }.iter().flat_map(|s| s.to_vec()) {
-        // SAFETY: a presentation copy's model layer, only compared.
-        let model = unsafe { sub.modelLayer() };
-        if left_out
-            .iter()
-            .any(|l| std::ptr::eq::<CALayer>(&**l, &*model))
-        {
-            if !sub.isHidden() {
-                sub.setHidden(true);
-                hidden.push(sub);
-            }
-        } else {
-            hide_copies(&sub, left_out, hidden);
-        }
     }
 }
 
