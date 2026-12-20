@@ -3,7 +3,9 @@
 // back swipe, the back button) frame by frame: the test reads where they
 // are from the window's pictures, mid-swipe (the finger held down,
 // `dragAndHold`) and after. The swipe needs system-delivered touches from
-// the leading edge (`id:edge`).
+// the leading edge (`id:edge`). Nothing assumes a phone's size: swipes go a
+// share of the window's width, and points become pixels by what a view of
+// a known size measures.
 import { inflateSync } from "zlib";
 import { expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
@@ -249,12 +251,19 @@ const filled = (b: Box) => b.count / (width(b) * height(b));
 
 const box = (b: Box) => `${b.left},${b.top} ${width(b)}x${height(b)} (${b.count})`;
 
+/** The window's width in points: the app's root view spans it. */
+const across = (app: App) => app.layout("id:root")!.width;
+
+/** Holds a back swipe from the leading edge `share` of the window's width
+ * across: the page is about that far along then, on any phone. */
+const swipe = (app: App, share: number) => app.dragAndHold("id:edge", { x: share * across(app), y: 0 });
+
 test("an edge swipe moves the hero with the page, frame by frame, and it lands once", async () => {
   const app = await open("./Hero.tsx");
   const { source, hero } = await openHero(app, "photo");
   console.log(`source ${box(source)}, hero ${box(hero)}`);
   expect(width(hero)).toBeGreaterThan(width(source) * 3);
-  await app.dragAndHold("id:edge", { x: 250, y: 0 });
+  await swipe(app, 0.57);
   let mid: Picture;
   try {
     mid = await look(app, "hero-swipe-mid");
@@ -292,7 +301,7 @@ test("an edge swipe moves the hero with the page, frame by frame, and it lands o
 test("a swipe let go short of halfway brings the hero and its source back", async () => {
   const app = await open("./Hero.tsx");
   const { source, hero } = await openHero(app, "photo");
-  await app.dragAndHold("id:edge", { x: 120, y: 0 });
+  await swipe(app, 0.27);
   let mid: Picture;
   try {
     mid = await look(app, "hero-cancel-mid");
@@ -333,7 +342,7 @@ test("a sharedBounds hero fades into its source along the swipe", async () => {
   await app.wait(400);
   const card = (await look(app)).yellow;
   const { hero } = await openHero(app, "bounds");
-  await app.dragAndHold("id:edge", { x: 250, y: 0 });
+  await swipe(app, 0.57);
   let mid: Picture;
   try {
     mid = await look(app, "hero-bounds-mid");
@@ -355,7 +364,7 @@ test("heroes stack as their sources' sizes say, the bigger one on top", async ()
   const { source, hero } = await openHero(app, "pair");
   // The badge shows on its page, above the photo.
   expect((await look(app)).cyanInMagenta).toBeGreaterThan(1000);
-  await app.dragAndHold("id:edge", { x: 150, y: 0 });
+  await swipe(app, 0.34);
   let mid: Picture;
   try {
     mid = await look(app, "hero-pair-mid");
@@ -375,7 +384,7 @@ test("a hero in another whose source is not in the other's source moves on its o
   const badge = (await look(app)).cyan;
   const { source, hero } = await openHero(app, "nested");
   const onPage = (await look(app)).cyan;
-  await app.dragAndHold("id:edge", { x: 250, y: 0 });
+  await swipe(app, 0.57);
   let mid: Picture;
   try {
     mid = await look(app, "hero-nested-mid");
@@ -415,7 +424,7 @@ test("a hero moving on its own out of another leaves what only the screen shows 
   expect(onPage.greenInMagenta).toBeGreaterThan(100_000);
   expect(onPage.grayInMagenta).toBeGreaterThan(100_000);
   expect(onPage.shadeInMagenta).toBeGreaterThan(10_000);
-  await app.dragAndHold("id:edge", { x: 250, y: 0 });
+  await swipe(app, 0.57);
   let mid: Picture;
   try {
     mid = await look(app, "hero-live-mid");
@@ -446,7 +455,7 @@ test("a hero moving on its own out of another of a clear background leaves nothi
   await app.waitFor("text:depth:2");
   await app.wait(600);
   const onPage = (await look(app)).cyan;
-  await app.dragAndHold("id:edge", { x: 250, y: 0 });
+  await swipe(app, 0.57);
   let mid: Picture;
   try {
     mid = await look(app, "hero-clear-mid");
@@ -465,7 +474,7 @@ test("a hero moving on its own out of another of a clear background leaves nothi
 test("a hero in another whose source is in the other's source moves in it", async () => {
   const app = await open("./Hero.tsx");
   await openHero(app, "inner");
-  await app.dragAndHold("id:edge", { x: 150, y: 0 });
+  await swipe(app, 0.34);
   let mid: Picture;
   try {
     mid = await look(app, "hero-inner-mid");
@@ -479,7 +488,7 @@ test("a hero in another whose source is in the other's source moves in it", asyn
 test("a hero in another whose source does not show moves in it", async () => {
   const app = await open("./Hero.tsx");
   await openHero(app, "aside");
-  await app.dragAndHold("id:edge", { x: 150, y: 0 });
+  await swipe(app, 0.34);
   let mid: Picture;
   try {
     mid = await look(app, "hero-aside-mid");
@@ -488,10 +497,11 @@ test("a hero in another whose source does not show moves in it", async () => {
   }
   // Left out of the photo's picture to move on its own, but its source
   // is out of the list's sight: back in the photo, where it was, at the
-  // photo's scale (100 of its 440 points, in its center).
+  // photo's scale (100 of its points, as many as the window is wide, in its
+  // center).
   console.log(`mid photo ${box(mid.magenta)}, view in it ${box(mid.cyan)} (${mid.cyanInMagenta} in the photo)`);
   expect(mid.cyanInMagenta).toBeGreaterThan(1000);
-  const side = (width(mid.magenta) * 100) / 440;
+  const side = (width(mid.magenta) * 100) / across(app);
   expect(Math.abs(width(mid.cyan) - side)).toBeLessThan(side * 0.1);
   expect(Math.abs(height(mid.cyan) - side)).toBeLessThan(side * 0.1);
   expect(Math.abs(center(mid.cyan).x - center(mid.magenta).x)).toBeLessThan(side * 0.05);
@@ -505,7 +515,7 @@ test("a hero holding one that moves on its own goes back in the hero it is in, w
   const badge = (await look(app)).cyan;
   const { source, hero } = await openHero(app, "three");
   const onPage = (await look(app)).cyan;
-  await app.dragAndHold("id:edge", { x: 250, y: 0 });
+  await swipe(app, 0.57);
   let mid: Picture;
   try {
     mid = await look(app, "hero-three-mid");
@@ -513,7 +523,7 @@ test("a hero holding one that moves on its own goes back in the hero it is in, w
     await app.drop();
   }
   // The view whose source does not show is back in the photo's picture at
-  // its scale (its yellow band, 300 by 100 of the photo's 440 points), and
+  // its scale (its yellow band, 300 by 100 points of the photo), and
   // its own picture leaves the badge out at that scale too: only the badge
   // that moves on its own shows, no copy of it in the photo.
   const k = width(mid.magenta) / width(hero);
@@ -541,7 +551,7 @@ for (const [route, what] of [["shrink", "it shrinks"], ["around", "the view arou
     // 70 points to 170): the steps wait a few seconds each for the app to
     // settle.
     const onPage = (await look(app, `hero-${route}-page`)).cyan;
-    await app.dragAndHold("id:edge", { x: 250, y: 0 });
+    await swipe(app, 0.57);
     let mid: Picture;
     try {
       mid = await look(app, `hero-${route}-mid`);
@@ -565,7 +575,7 @@ test("a source scrolled out of sight takes no hero: it leaves with its page", as
   const app = await open("./Hero.tsx");
   const { hero } = await openHero(app, "away");
   await app.press("text:Scroll list away");
-  await app.dragAndHold("id:edge", { x: 150, y: 0 });
+  await swipe(app, 0.34);
   let mid: Picture;
   try {
     mid = await look(app, "hero-away-mid");
@@ -581,16 +591,16 @@ test("a source scrolled out of sight takes no hero: it leaves with its page", as
   expect(Math.abs(height(mid.magenta) - height(hero))).toBeLessThan(6);
 }, 120_000);
 
-for (const [how, x, end] of [["carried through", 250, "depth:1"], ["let go", 100, "depth:1"]] as const) {
+for (const [how, share, end] of [["carried through", 0.57, "depth:1"], ["let go", 0.23, "depth:1"]] as const) {
   test(`a page the app takes out mid-swipe, ${how}: the hero still lands once on its source`, async () => {
     const app = await open("./Hero.tsx");
     const { source, hero } = await openHero(app, "drop");
-    await app.dragAndHold("id:edge", { x, y: 0 });
+    await swipe(app, share);
     let mid: Picture;
     try {
       // The app's pop came meanwhile; the hero still follows the finger.
       await app.wait(300);
-      mid = await look(app, `hero-drop-${x}-mid`);
+      mid = await look(app, `hero-drop-${Math.round(share * 100)}-mid`);
     } finally {
       await app.drop();
     }
@@ -599,7 +609,7 @@ for (const [how, x, end] of [["carried through", 250, "depth:1"], ["let go", 100
     expect(mid.magenta.count).toBeGreaterThan(0.85 * width(mid.magenta) * height(mid.magenta));
     await app.waitFor(`text:${end}`);
     await app.wait(400);
-    const landed = await look(app, `hero-drop-${x}-landed`);
+    const landed = await look(app, `hero-drop-${Math.round(share * 100)}-landed`);
     console.log(`landed ${box(landed.magenta)}`);
     expect(same(landed.magenta, source)).toBe(true);
     // The app took the page out itself: it hears no dismissal.
@@ -610,7 +620,7 @@ for (const [how, x, end] of [["carried through", 250, "depth:1"], ["let go", 100
 test("a hero of another shape than its source fills its moving frame", async () => {
   const app = await open("./Hero.tsx");
   const { source, hero } = await openHero(app, "wide");
-  await app.dragAndHold("id:edge", { x: 320, y: 0 });
+  await swipe(app, 0.73);
   let mid: Picture;
   try {
     mid = await look(app, "hero-wide-mid");
@@ -641,7 +651,7 @@ test("a hero of a half-clear background shows it as light where its content is a
   await app.waitFor("text:depth:2");
   await app.wait(600);
   const hero = (await look(app)).pink;
-  await app.dragAndHold("id:edge", { x: 320, y: 0 });
+  await swipe(app, 0.73);
   let mid: Picture;
   try {
     mid = await look(app, "hero-tint-mid");
@@ -673,7 +683,7 @@ for (const [route, how] of [["round", "clipped"], ["corners", "scaled"]] as cons
     await app.waitFor("text:depth:2");
     await app.wait(600);
     const hero = (await look(app)).pink;
-    await app.dragAndHold("id:edge", { x: 250, y: 0 });
+    await swipe(app, 0.57);
     let mid: Picture;
     try {
       mid = await look(app, `hero-${route}-mid`);
@@ -702,7 +712,7 @@ for (const [route, how] of [["round", "clipped"], ["corners", "scaled"]] as cons
 test("a hero moves into its source when only one of the two pages shows a header", async () => {
   const app = await open("./Hero.tsx");
   const { source, hero } = await openHero(app, "bare");
-  await app.dragAndHold("id:edge", { x: 250, y: 0 });
+  await swipe(app, 0.57);
   let mid: Picture;
   try {
     mid = await look(app, "hero-bare-mid");
