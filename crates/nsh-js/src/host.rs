@@ -1373,6 +1373,22 @@ impl Host {
         });
     }
 
+    /// Publishes the app's appearance override (`set_color_scheme` in Rust)
+    /// to JS (`colorScheme()`, `accentColor()`).
+    pub fn set_appearance(&self, appearance: nsh_core::platform::Appearance) {
+        self.guarded(Phase::Call, || {
+            self.cx.with(|cx| {
+                let raw = cx.as_raw().as_ptr();
+                let result = match crate::env::apply_appearance(raw, appearance) {
+                    Ok(()) => Ok(()),
+                    Err(()) => Err(rquickjs::Error::Exception),
+                };
+                self.report(&cx, result);
+            });
+            self.run_jobs();
+        });
+    }
+
     /// Publishes the design tokens the app is drawn with to JS (`token()`
     /// of `nsh`). Call before evaluating the bundle, then on every change.
     pub fn set_tokens(&self, tokens: std::sync::Arc<nsh_core::element::Tokens>) {

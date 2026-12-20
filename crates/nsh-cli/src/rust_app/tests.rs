@@ -515,7 +515,16 @@ fn rust_runners_turn_on_every_feature_in_development_and_used_ones_in_packages()
         super::rust_runner_features(Platform::MacOs, true, || (vec![], false)),
         ["--features", "nsh-platform-macos/math"]
     );
+    assert_eq!(
+        super::rust_web_features(|| vec!["shader", "websocket", "updater"]),
+        ["nsh-platform-web/shader", "nsh-platform-web/math"]
+    );
     super::set_rust_kept_features(Vec::new());
+    assert!(super::rust_web_features(Vec::new).is_empty());
+    assert_eq!(
+        super::rust_web_features(|| vec!["plot", "net", "highlight"]),
+        ["nsh-platform-web/highlight", "nsh-platform-web/plot"]
+    );
     assert!(super::rust_runner_features(Platform::Tui, false, unused).is_empty());
 }
 
@@ -595,6 +604,19 @@ fn rust_app_platforms_name_only_features_they_have() {
                 "{platform} has no feature `{feature}`: {named}"
             );
         }
+    }
+    let web_manifest =
+        std::fs::read_to_string(super::nsh_crate(&checkout, "nsh-platform-web").join("Cargo.toml"))
+            .unwrap();
+    let web_features: Vec<&str> = super::toml_tables(&web_manifest)
+        .filter(|(table, line)| *table == "features" && !line.starts_with('#'))
+        .filter_map(|(_, line)| Some(line.split_once('=')?.0.trim()))
+        .collect();
+    for feature in super::WEB_RUST_FEATURES {
+        assert!(
+            web_features.contains(feature),
+            "nsh-platform-web has no feature `{feature}`"
+        );
     }
     // HTTP on ureq where `fetch` is not the system's.
     for (platform, net) in [
@@ -1705,13 +1727,23 @@ fn rust_code_keeps_what_it_spells() {
             ..Default::default()
         }
     );
-    assert_eq!(
-        case("nsh_core::element::gpu_view().renderer(make)"),
-        RustCodeUse {
-            gpu_view: true,
-            ..Default::default()
-        }
-    );
+    // A shader or GPU view, made or named by any of the names that keep
+    // a Rust app's `shader` (`code_name_features`).
+    for code in [
+        "nsh_core::element::gpu_view().renderer(make)",
+        "shader().source(SOURCE)",
+        "let effect: ShaderEffect = glow();",
+        "screen_transition(Fade)",
+    ] {
+        assert_eq!(
+            case(code),
+            RustCodeUse {
+                shader: true,
+                ..Default::default()
+            },
+            "{code}"
+        );
+    }
     assert_eq!(
         case("spawn(prompt_for_update(UpdatePromptOptions::default()));"),
         RustCodeUse {
@@ -2692,9 +2724,18 @@ fn a_rust_app_gets_runners_without_js() {
     assert!(web.contains("nsh_platform_web::rust_app!(vec![nsh_base::registry_of([]), set_app_app_native()], app_root());"), "{web}");
     assert!(!web.contains("nsh_base::registry()"), "{web}");
     assert!(!web.contains("nsh_base::parts::core"), "{web}");
-    assert!(read("rust-web/Cargo.toml").contains("default-features = false"));
+    let rust_web_cargo = read("rust-web/Cargo.toml");
+    assert_eq!(
+        rust_web_cargo.matches("default-features = false").count(),
+        2,
+        "{rust_web_cargo}"
+    );
+    assert!(
+        !rust_web_cargo.contains("\"highlight\""),
+        "{rust_web_cargo}"
+    );
     // Linkable for `nsh package`, as the TSX app's runtime.
-    assert!(read("rust-web/Cargo.toml").contains("linkable = [\"nsh-platform-web/linkable\"]"));
+    assert!(rust_web_cargo.contains("linkable = [\"nsh-platform-web/linkable\"]"));
     assert!(read("rust-web/build.rs").contains("-zstack-size=8388608"));
     // Its headless runner opens the root for the tests.
     let test = read("test/main.rs");

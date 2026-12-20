@@ -29,8 +29,16 @@ interface Picture {
   pink: Box;
   /** Cyan pixels inside the magenta box. */
   cyanInMagenta: number;
+  /** The shader's green, and gray (black and white stripes blurred), inside
+   * the magenta box. */
+  greenInMagenta: number;
+  grayInMagenta: number;
+  /** Magenta darkened by a shadow, inside the magenta box. */
+  shadeInMagenta: number;
   /** Where the orange band of the hero page starts, -1 without one. */
   page: number;
+  /** The color at a pixel. */
+  at: (x: number, y: number) => [number, number, number];
 }
 
 // Display P3 pictures: magenta is about (234, 51, 247), cyan (117, 250,
@@ -44,6 +52,10 @@ const isOrange = (r: number, g: number, b: number) => r > 200 && g > 100 && g < 
 const isYellow = (r: number, g: number, b: number) => r > 200 && g > 238 && b < 140;
 const isBlend = (r: number, g: number, b: number) => r > 200 && r - g > 25 && g > 160 && g <= 238 && b > 100 && b < 200;
 const isPink = (r: number, g: number, b: number) => r > 200 && g >= 120 && g < 190 && b > 200;
+const isGreen = (r: number, g: number, b: number) => r < 120 && g > 150 && b < 140;
+const isShade = (r: number, g: number, b: number) => r > 40 && r <= 180 && g < 60 && b > 40 && b <= 190 && r - g > 30;
+const isGray = (r: number, g: number, b: number) =>
+  r > 60 && r < 200 && Math.abs(r - g) < 16 && Math.abs(g - b) < 16;
 
 const empty = (): Box => ({ count: 0, left: Infinity, top: Infinity, right: -1, bottom: -1 });
 const add = (box: Box, x: number, y: number) => {
@@ -96,7 +108,11 @@ async function look(app: App, name?: string): Promise<Picture> {
   const blend = empty();
   const pink = empty();
   const cyanAt: [number, number][] = [];
+  const greenAt: [number, number][] = [];
+  const grayAt: [number, number][] = [];
+  const shadeAt: [number, number][] = [];
   let page = -1;
+  const lines: Uint8Array[] = [];
   for (let row = 0; row < h; row++) {
     if (row % 24 === 23) await app.wait(0);
     const filter = raw[row * (stride + 1)];
@@ -117,6 +133,7 @@ async function look(app: App, name?: string): Promise<Picture> {
       line[i] = (line[i] + plus) & 0xff;
     }
     prev = line;
+    lines.push(line);
     const blendAt: number[] = [];
     const pinkAt: number[] = [];
     let orange = -1;
@@ -128,6 +145,9 @@ async function look(app: App, name?: string): Promise<Picture> {
       else if (isYellow(r, g, b)) add(yellow, x, row);
       else if (isBlend(r, g, b)) blendAt.push(x);
       else if (isPink(r, g, b)) pinkAt.push(x);
+      else if (isGreen(r, g, b)) greenAt.push([x, row]);
+      else if (isGray(r, g, b)) grayAt.push([x, row]);
+      else if (isShade(r, g, b)) shadeAt.push([x, row]);
       else if (isCyan(r, g, b)) {
         add(cyan, x, row);
         cyanAt.push([x, row]);
@@ -141,9 +161,54 @@ async function look(app: App, name?: string): Promise<Picture> {
     if (blendAt.length >= 60) for (const x of blendAt) add(blend, x, row);
     if (pinkAt.length >= 60) for (const x of pinkAt) add(pink, x, row);
   }
-  const cyanInMagenta = cyanAt.filter(([x, y]) =>
+  const inMagenta = (at: [number, number][]) => at.filter(([x, y]) =>
     x >= magenta.left && x <= magenta.right && y >= magenta.top && y <= magenta.bottom).length;
-  return { width: w, magenta, cyan, yellow, blend, pink, cyanInMagenta, page };
+  return {
+    width: w, magenta, cyan, yellow, blend, pink, page,
+    cyanInMagenta: inMagenta(cyanAt), greenInMagenta: inMagenta(greenAt), grayInMagenta: inMagenta(grayAt),
+    shadeInMagenta: inMagenta(shadeAt),
+    at: (x, y) => {
+      const i = x * pixel;
+      return [lines[y][i], lines[y][i + depth], lines[y][i + 2 * depth]];
+    },
+  };
+}
+
+/** The pixels of `picture` the screen behind shows through, white or
+ * light gray, inside `frame` rounded at `r`, more than 4 pixels in from
+ * its edge: by corner (top left, top right, bottom right, bottom left),
+ * each a quarter of the frame. */
+async function seeThrough(app: App, picture: Picture, frame: Box, r: number) {
+  const m = 4;
+  const left = frame.left + m, top = frame.top + m, right = frame.right - m, bottom = frame.bottom - m;
+  const q = Math.max(r - m, 0);
+  const mid = { x: (left + right) / 2, y: (top + bottom) / 2 };
+  const n = [0, 0, 0, 0];
+  for (let y = top; y <= bottom; y++) {
+    if (y % 24 === 23) await app.wait(0);
+    const dy = y < top + q ? top + q - y : y > bottom - q ? y - (bottom - q) : 0;
+    for (let x = left; x <= right; x++) {
+      const dx = x < left + q ? left + q - x : x > right - q ? x - (right - q) : 0;
+      if (dx * dx + dy * dy > q * q) continue;
+      const [cr, cg, cb] = picture.at(x, y);
+      if (cr > 200 && cg > 200 && cb > 200 && Math.abs(cr - cg) < 16 && Math.abs(cg - cb) < 16) {
+        n[y < mid.y ? (x < mid.x ? 0 : 1) : x < mid.x ? 3 : 2]++;
+      }
+    }
+  }
+  return n;
+}
+
+/** The pixels of `picture` inside `box` of the color `is`. */
+async function countIn(app: App, picture: Picture, box: Box, is: (r: number, g: number, b: number) => boolean) {
+  let n = 0;
+  for (let y = box.top; y <= box.bottom; y++) {
+    if (y % 24 === 23) await app.wait(0);
+    for (let x = box.left; x <= box.right; x++) {
+      if (is(...picture.at(x, y))) n++;
+    }
+  }
+  return n;
 }
 
 /** How far `box` went from `from` to `to`, by its width. */
@@ -340,6 +405,63 @@ test("a hero in another whose source is not in the other's source moves on its o
   expect(same(landed.cyan, badge)).toBe(true);
 }, 120_000);
 
+test("a hero moving on its own out of another leaves what only the screen shows in the other's picture", async () => {
+  const app = await open("./Hero.tsx");
+  const { source, hero } = await openHero(app, "live");
+  // The shader's first frame comes from the GPU once its device opened.
+  await app.wait(600);
+  const onPage = await look(app, "hero-live-page");
+  console.log(`page photo ${box(onPage.magenta)}, shader ${onPage.greenInMagenta}, blur ${onPage.grayInMagenta}, badge's shadow ${onPage.shadeInMagenta}`);
+  expect(onPage.greenInMagenta).toBeGreaterThan(100_000);
+  expect(onPage.grayInMagenta).toBeGreaterThan(100_000);
+  expect(onPage.shadeInMagenta).toBeGreaterThan(10_000);
+  await app.dragAndHold("id:edge", { x: 250, y: 0 });
+  let mid: Picture;
+  try {
+    mid = await look(app, "hero-live-mid");
+  } finally {
+    await app.drop();
+  }
+  // The photo's picture, as large as the photo is at its progress, holds
+  // the shader's frame and the blur as the screen showed them (a drawing
+  // of the layers misses the blur, and the shader's frames where the GPU
+  // hands them over as surfaces, as on devices), while the badge moves on
+  // its own, its shadow not left behind in the photo.
+  const k = width(mid.magenta) / width(hero);
+  console.log(`mid photo ${box(mid.magenta)} at ${progress(mid.magenta, hero, source).toFixed(3)}, shader ${mid.greenInMagenta}, blur ${mid.grayInMagenta}, shadow ${mid.shadeInMagenta}, badge ${box(mid.cyan)} (${(onPage.greenInMagenta * k * k).toFixed(0)} at its scale)`);
+  expect(k).toBeLessThan(0.9);
+  expect(mid.greenInMagenta).toBeGreaterThan(onPage.greenInMagenta * k * k * 0.7);
+  expect(mid.grayInMagenta).toBeGreaterThan(onPage.grayInMagenta * k * k * 0.5);
+  expect(mid.cyan.count).toBeGreaterThan(1000);
+  expect(mid.shadeInMagenta).toBeLessThan(onPage.shadeInMagenta * k * k * 0.05);
+  await app.waitFor("text:depth:1");
+}, 120_000);
+
+test("a hero moving on its own out of another of a clear background leaves nothing of itself behind", async () => {
+  const app = await open("./Hero.tsx");
+  await app.waitFor("text:Open photo");
+  await app.wait(400);
+  const badge = (await look(app)).cyan;
+  await app.press("text:Open clear");
+  await app.waitFor("text:depth:2");
+  await app.wait(600);
+  const onPage = (await look(app)).cyan;
+  await app.dragAndHold("id:edge", { x: 250, y: 0 });
+  let mid: Picture;
+  try {
+    mid = await look(app, "hero-clear-mid");
+  } finally {
+    await app.drop();
+  }
+  // Only the badge that moves on its own: where it was in the photo, the
+  // photo's picture shows nothing (the page behind), not a second badge.
+  console.log(`mid photo ${box(mid.magenta)}, badge ${box(mid.cyan)}, filled ${filled(mid.cyan).toFixed(3)}, ${width(onPage)} wide on the page, ${width(badge)} on the list`);
+  expect(width(mid.cyan)).toBeLessThan(width(onPage));
+  expect(width(mid.cyan)).toBeGreaterThan(width(badge));
+  expect(filled(mid.cyan)).toBeGreaterThan(0.85);
+  await app.waitFor("text:depth:1");
+}, 120_000);
+
 test("a hero in another whose source is in the other's source moves in it", async () => {
   const app = await open("./Hero.tsx");
   await openHero(app, "inner");
@@ -375,6 +497,69 @@ test("a hero in another whose source does not show moves in it", async () => {
   expect(Math.abs(center(mid.cyan).x - center(mid.magenta).x)).toBeLessThan(side * 0.05);
   expect(Math.abs(center(mid.cyan).y - center(mid.magenta).y)).toBeLessThan(side * 0.05);
 }, 120_000);
+
+test("a hero holding one that moves on its own goes back in the hero it is in, without that one", async () => {
+  const app = await open("./Hero.tsx");
+  await app.waitFor("text:Open photo");
+  await app.wait(400);
+  const badge = (await look(app)).cyan;
+  const { source, hero } = await openHero(app, "three");
+  const onPage = (await look(app)).cyan;
+  await app.dragAndHold("id:edge", { x: 250, y: 0 });
+  let mid: Picture;
+  try {
+    mid = await look(app, "hero-three-mid");
+  } finally {
+    await app.drop();
+  }
+  // The view whose source does not show is back in the photo's picture at
+  // its scale (its yellow band, 300 by 100 of the photo's 440 points), and
+  // its own picture leaves the badge out at that scale too: only the badge
+  // that moves on its own shows, no copy of it in the photo.
+  const k = width(mid.magenta) / width(hero);
+  const scale = width(source) / 80;
+  const band = 300 * 100 * (k * scale) ** 2;
+  const yellow = await countIn(app, mid, mid.magenta, isYellow);
+  console.log(`mid photo ${box(mid.magenta)} at ${k.toFixed(3)} of its size, band ${yellow} (${band.toFixed(0)} at its scale), badge ${box(mid.cyan)}, filled ${filled(mid.cyan).toFixed(3)}, ${width(onPage)} wide on the page, ${width(badge)} on the list`);
+  expect(k).toBeLessThan(0.9);
+  expect(yellow).toBeGreaterThan(band * 0.7);
+  expect(width(mid.cyan)).toBeLessThan(width(onPage));
+  expect(width(mid.cyan)).toBeGreaterThan(width(badge));
+  expect(filled(mid.cyan)).toBeGreaterThan(0.85);
+  await app.waitFor("text:depth:1");
+}, 120_000);
+
+for (const [route, what] of [["shrink", "it shrinks"], ["around", "the view around it moves"]] as const) {
+  test(`a hero moving on its own out of another while ${what} leaves nothing of itself behind`, async () => {
+    const app = await open("./Hero.tsx");
+    await app.waitFor("text:Open photo");
+    await app.wait(400);
+    const badge = (await look(app)).cyan;
+    await openHero(app, route);
+    // Shrinking over 2 minutes (the badge from 240 points to 100, or the
+    // view around it from 300 to 100, moving the badge in its corner from
+    // 70 points to 170): the steps wait a few seconds each for the app to
+    // settle.
+    const onPage = (await look(app, `hero-${route}-page`)).cyan;
+    await app.dragAndHold("id:edge", { x: 250, y: 0 });
+    let mid: Picture;
+    try {
+      mid = await look(app, `hero-${route}-mid`);
+    } finally {
+      await app.drop();
+    }
+    // One badge, all of it showing: the photo's picture leaves out the
+    // badge where and as large as it showed, not as its layout ends up.
+    const scale = width(badge) / 20;
+    console.log(`page badge ${box(onPage)}, mid photo ${box(mid.magenta)}, badge ${box(mid.cyan)}, filled ${filled(mid.cyan).toFixed(3)}, ${width(badge)} on the list`);
+    if (route === "shrink") expect(width(onPage)).toBeGreaterThan(scale * 150);
+    else expect(onPage.left).toBeLessThan(scale * 120);
+    expect(width(mid.cyan)).toBeLessThan(width(onPage) + 4);
+    expect(width(mid.cyan)).toBeGreaterThan(width(badge));
+    expect(filled(mid.cyan)).toBeGreaterThan(0.85);
+    await app.waitFor("text:depth:1");
+  }, 120_000);
+}
 
 test("a source scrolled out of sight takes no hero: it leaves with its page", async () => {
   const app = await open("./Hero.tsx");
@@ -477,6 +662,42 @@ test("a hero of a half-clear background shows it as light where its content is a
   await app.waitFor("text:depth:1");
   expect(same((await look(app)).magenta, source)).toBe(true);
 }, 120_000);
+
+for (const [route, how] of [["round", "clipped"], ["corners", "scaled"]] as const) {
+  test(`a hero of a half-clear background with round corners, ${how}, fills its moving frame's corners`, async () => {
+    const app = await open("./Hero.tsx");
+    await app.waitFor("text:Open photo");
+    await app.wait(400);
+    const source = (await look(app)).magenta;
+    await app.press(`text:Open ${route}`);
+    await app.waitFor("text:depth:2");
+    await app.wait(600);
+    const hero = (await look(app)).pink;
+    await app.dragAndHold("id:edge", { x: 250, y: 0 });
+    let mid: Picture;
+    try {
+      mid = await look(app, `hero-${route}-mid`);
+    } finally {
+      await app.drop();
+    }
+    // The frame, rounded on the way from the hero's 60 points to the
+    // source's 16, holds the picture, whose corners are rounder at 60
+    // points of its size: clipped, its top left one is in the frame's;
+    // scaled to the frame's width, all four are inside the frame. Between
+    // the two, the background goes on, light as around it, with nothing of
+    // the screen behind showing through. Pixels per point from the 80
+    // points of the source.
+    const t = progress(mid.pink, hero, source);
+    const scale = width(source) / 80;
+    const r = (60 + (16 - 60) * t) * scale;
+    const clear = await seeThrough(app, mid, mid.pink, r);
+    console.log(`mid ${box(mid.pink)} at ${t.toFixed(3)}: corners ${r.toFixed(0)} px, see-through in them ${clear.join(" ")} px`);
+    expect(t).toBeGreaterThan(0.2);
+    expect(t).toBeLessThan(0.9);
+    for (const n of clear) expect(n).toBeLessThan(40);
+    await app.waitFor("text:depth:1");
+  }, 120_000);
+}
 
 test("a hero moves into its source when only one of the two pages shows a header", async () => {
   const app = await open("./Hero.tsx");
