@@ -171,6 +171,9 @@ enum Hold {
 /// How long `nsh.ios.holdTransition` waits for a transition to start.
 const TRANSITION_STARTS: Duration = Duration::from_secs(10);
 
+/// `UIViewAnimatingStateActive`.
+const ANIMATING_ACTIVE: isize = 1;
+
 /// Holds the transition of a stack in `window` once one runs, looking for
 /// it every half frame: the first frame of it shows before it is held.
 fn watch(window: MainThreadBound<Retained<UIWindow>>, since: Instant) {
@@ -186,13 +189,26 @@ fn watch(window: MainThreadBound<Retained<UIWindow>>, since: Instant) {
             Ok(animator) => animator,
             Err(e) => return fail(e),
         };
-        // SAFETY: the animator answers to both (checked).
-        unsafe {
-            let _: () = msg_send![&*animator, pauseAnimation];
-            let _: () = msg_send![&*animator, setFractionComplete: fraction as CGFloat];
+        // SAFETY: UIViewAnimating properties the animator answers to
+        // (checked).
+        let (state, running): (isize, bool) = unsafe {
+            (
+                msg_send![&*animator, state],
+                msg_send![&*animator, isRunning],
+            )
+        };
+        if state == ANIMATING_ACTIVE && running {
+            // SAFETY: the animator answers to both (checked), and runs:
+            // one that stopped throws on `pauseAnimation`, and one not
+            // started yet would start for it.
+            unsafe {
+                let _: () = msg_send![&*animator, pauseAnimation];
+                let _: () = msg_send![&*animator, setFractionComplete: fraction as CGFloat];
+            }
+            HOLD.with(|h| *h.borrow_mut() = Some(Hold::Held(animator)));
+            return;
         }
-        HOLD.with(|h| *h.borrow_mut() = Some(Hold::Held(animator)));
-        return;
+        // Not running yet, or done: the next look tells.
     }
     if since.elapsed() > TRANSITION_STARTS {
         return fail(format!(
@@ -294,6 +310,7 @@ fn transition_animator(
     // A UIViewImplicitlyAnimating (not always a UIViewPropertyAnimator).
     for asks in [
         objc2::sel!(state),
+        objc2::sel!(isRunning),
         objc2::sel!(pauseAnimation),
         objc2::sel!(setFractionComplete:),
         objc2::sel!(continueAnimationWithTimingParameters:durationFactor:),
@@ -313,12 +330,20 @@ fn transition_animator(
 fn release_transition() -> Result<(), String> {
     match HOLD.with(|h| h.borrow_mut().take()) {
         Some(Hold::Held(animator)) => {
-            // `UIViewAnimatingStateActive`: one that stopped or ended takes
-            // no `continueAnimation…` (it throws).
-            // SAFETY: a UIViewAnimating property (checked).
-            let state: isize = unsafe { msg_send![&*animator, state] };
-            if state != 1 {
+            // SAFETY: UIViewAnimating properties (checked).
+            let (state, running): (isize, bool) = unsafe {
+                (
+                    msg_send![&*animator, state],
+                    msg_send![&*animator, isRunning],
+                )
+            };
+            // One that stopped or ended takes no `continueAnimation…` (it
+            // throws), and one that runs again was not held to the end.
+            if state != ANIMATING_ACTIVE {
                 return Err("the transition held ended meanwhile".into());
+            }
+            if running {
+                return Err("the transition held runs again meanwhile".into());
             }
             let curve: Option<&AnyObject> = None;
             // SAFETY: a paused animator that answers to it (checked); no
