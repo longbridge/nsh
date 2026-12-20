@@ -1804,10 +1804,13 @@ fn a_source_made_again_pairs_with_no_hero_that_moves_nothing_back() {
 /// The update that takes out a hero page that moves nothing back (covered
 /// by page 9, or popped by the platform) pushes hero page 30 too: its photo
 /// 31 grows out of the source the user sees under it (view 10 on page 9,
-/// or the thumbnail), never stays put for the hero taken out.
+/// or the thumbnail), never stays put for the hero taken out. With
+/// `dialog`, a view of the key also leaves a dialog on page 9, another
+/// root, which pairs with nothing on the page either.
 #[test]
 fn a_pushed_hero_grows_from_its_source_past_a_hero_that_moves_nothing_back() {
-    for marked in [false, true] {
+    use StyleValue::Number;
+    for (marked, dialog) in [(false, false), (true, false), (false, true)] {
         let mut c = core();
         hero_scene(&mut c);
         push_hero(&mut c, ScreenAnimation::Shared);
@@ -1818,20 +1821,48 @@ fn a_pushed_hero_grows_from_its_source_past_a_hero_that_moves_nothing_back() {
             push_page_over_the_hero(&mut c, Some("photo"));
             rect(0.0, 44.0, 100.0, 100.0)
         };
-        let mut ops = vec![
+        let mut ops = Vec::new();
+        if dialog {
+            let mut made = vec![Op::Create {
+                id: 50,
+                tag: Tag::Modal,
+            }];
+            made.extend(view(
+                51,
+                50,
+                &[("width", Number(30.0)), ("height", Number(30.0))],
+            ));
+            made.extend([
+                set(51, Prop::SharedElement(Some("photo".into()))),
+                Op::Insert {
+                    parent: 9,
+                    child: 50,
+                    before: None,
+                },
+            ]);
+            commit(&mut c, made);
+            ops.extend([
+                Op::Remove {
+                    parent: 50,
+                    child: 51,
+                },
+                Op::Release { id: 51 },
+            ]);
+        }
+        ops.extend([
             Op::Remove {
                 parent: 2,
                 child: 5,
             },
             Op::Release { id: 6 },
             Op::Release { id: 5 },
-        ];
+        ]);
         ops.extend(hero_page_ops(2, 30, 31, 50.0));
         let batch = commit(&mut c, ops);
         assert_eq!(
             frames_of(&batch, 31).first(),
             Some(&from),
-            "{marked}: {:?}",
+            "{marked} {dialog}: {:?}",
             batch.items
         );
     }
@@ -1950,21 +1981,40 @@ fn a_hero_page_in_a_page_the_platform_popped_moves_no_source_back() {
     }
 }
 
-/// A dialog on page 3 holds stack 41, with page 42 and its thumbnail 43
-/// (40×40), and hero page 44 pushed over it: popping the hero page moves
-/// the thumbnail back even with page 3 covered, as the dialog shows over
-/// every page.
+/// A dialog, or a `position: fixed` panel, on page 3 holds stack 41, with
+/// page 42 and its thumbnail 43 (40×40), and hero page 44 pushed over it:
+/// popping the hero page moves the thumbnail back even with page 3
+/// covered, as either shows over every page.
 #[test]
-fn a_hero_page_in_a_dialog_shows_with_the_page_under_it_covered() {
-    use StyleValue::Number;
-    for covered in [false, true] {
+fn a_hero_page_in_a_dialog_or_a_fixed_panel_shows_with_the_page_under_it_covered() {
+    use StyleValue::{Number, Str};
+    for (fixed, covered) in [(false, false), (false, true), (true, false), (true, true)] {
         let mut c = core();
         hero_scene(&mut c);
-        let mut ops = vec![
-            Op::Create {
+        let mut ops = if fixed {
+            vec![
+                Op::Create {
+                    id: 40,
+                    tag: Tag::View,
+                },
+                style_op(
+                    40,
+                    &[
+                        ("position", Str("fixed")),
+                        ("top", Number(0.0)),
+                        ("left", Number(0.0)),
+                        ("width", Number(320.0)),
+                        ("height", Number(480.0)),
+                    ],
+                ),
+            ]
+        } else {
+            vec![Op::Create {
                 id: 40,
                 tag: Tag::Modal,
-            },
+            }]
+        };
+        ops.extend([
             Op::Create {
                 id: 41,
                 tag: Tag::Stack,
@@ -1979,7 +2029,7 @@ fn a_hero_page_in_a_dialog_shows_with_the_page_under_it_covered() {
                 id: 42,
                 tag: Tag::Screen,
             },
-        ];
+        ]);
         ops.extend(view(
             43,
             42,
@@ -2017,7 +2067,7 @@ fn a_hero_page_in_a_dialog_shows_with_the_page_under_it_covered() {
         assert_eq!(
             frames_of(&batch, 43),
             vec![rect(0.0, 44.0, 200.0, 200.0), rect(0.0, 44.0, 40.0, 40.0)],
-            "{covered}: {:?}",
+            "{fixed} {covered}: {:?}",
             batch.items
         );
     }

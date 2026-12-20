@@ -1217,21 +1217,14 @@ impl<M: TextEngine> Core<M> {
             // dialog, or another scope, leaves the hero to its source. A
             // hero that moves nothing back pairs with nothing, so it
             // leaves the pushed hero to its source too.
+            let root = self.shared_root(key);
             if self
                 .shared
                 .leaving
                 .iter()
-                .any(|l| l.name == name && !l.stays)
+                .any(|l| l.name == name && l.root == root && l.scope == scope && !l.stays)
             {
-                let root = self.shared_root(key);
-                if self
-                    .shared
-                    .leaving
-                    .iter()
-                    .any(|l| l.name == name && l.root == root && l.scope == scope && !l.stays)
-                {
-                    continue;
-                }
+                continue;
             }
             let Some(source) = self.shared_source(&name, scope.as_deref(), page) else {
                 continue;
@@ -2117,16 +2110,18 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// The page `view` shows with: `NO_KEY` when there is none, or when a
-    /// dialog or an overlay holds `view` in it first. The platform presents
-    /// those over every page, so what is in one shows while it does, even
-    /// with the page it is in covered.
+    /// dialog or an overlay (`position: fixed` too) holds `view` in it
+    /// first. Those show over every page, so what is in one shows while it
+    /// does, even with the page it is in covered.
     fn page_presenting(&self, view: Key) -> Key {
         let mut k = view;
         while k != NO_KEY {
-            match self.nodes[k as usize].kind {
+            let n = &self.nodes[k as usize];
+            match n.kind {
                 super::Kind::Screen => return k,
-                super::Kind::Modal | super::Kind::Overlay => return NO_KEY,
-                _ => k = self.nodes[k as usize].parent,
+                super::Kind::Modal => return NO_KEY,
+                _ if n.is_overlay() => return NO_KEY,
+                _ => k = n.parent,
             }
         }
         NO_KEY
