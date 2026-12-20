@@ -986,6 +986,14 @@ next `reload()`, `load()` or new source shows a page again. Android's `WebBox` h
 `onRenderProcessGone` and makes a new WebView for it; the WebKit backends reload the
 same web view.
 
+`injectedJavaScriptBeforeContentLoaded` runs as each document starts: WebKit's user scripts and WebView2's
+document-created scripts do this themselves. Android's WebView has no such script, so `WebBox` writes it into the
+`html` source as its first `<script>` (after a doctype, which must stay first; `WebBox.withBefore`), as the web
+backend writes it into `srcdoc`, and does not run it again when that document starts, is reloaded or comes back from
+the history (the URL Android reports for it: `about:blank` or its base URL; a link to that URL is a page of its own).
+Every other document gets it from `evaluateJavascript` in `onPageStarted`, which runs after the document's first
+scripts; run there for the `html` document, it landed in the blank document before it and never ran.
+
 `scrollable={false}` stops only the user scrolling the page's viewport: the page still
 gets every touch (its own drag handlers, sliders and sortable lists work) and its scripts
 still scroll it, as a `UIScrollView` with `scrollEnabled` off on iOS. Android and Windows
