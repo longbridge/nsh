@@ -76,6 +76,8 @@ public final class HeroFlightRegression extends Instrumentation {
     private static final int WALL = 120, WALL_SIDE = 3, WALL_SMALL = 121;
     /** What {@link #transparentInDeletedPage} deletes: a page-sized web view it shows transparent, and a component. */
     private static final int CLEAR_WEB = 122, CLEAR_SHOWN = 123;
+    /** The component {@link #takenDownWithItsBatch} deletes. */
+    private static final int DROPPED = 124;
     /** How a pop comes while its page's push still runs ({@link #poppedDuringPush}). */
     private static final int BY_BUTTON = 0, BY_APP_BACK = 1, BY_APP_ROUTES = 2, BY_GESTURE = 3;
     private static final int BLUE = 0xff1e88e5, YELLOW = 0xfffdd835, MAGENTA = 0xffd81b60, GREEN = 0xff43a047,
@@ -224,6 +226,8 @@ public final class HeroFlightRegression extends Instrumentation {
             passed.add("a page-sized component with nine texture views deleted in a page that leaves");
             transparentInDeletedPage();
             passed.add("a transparent page-sized web view and a component deleted in a page that leaves");
+            takenDownWithItsBatch();
+            passed.add("a component deleted with its page taken down in the same batch");
             unseenInDeletedPage();
             passed.add("components out of sight deleted in a page that leaves");
             innerFlightInDeletedPage();
@@ -2809,6 +2813,74 @@ public final class HeroFlightRegression extends Instrumentation {
     }
 
     /**
+     * The app took the page the finger drags back out; then, in one batch, it deletes a component in that page and
+     * pushes another page. The push ends the gesture: the dragged page leaves at once, the views deleted in it with
+     * it. The component is told once and taken down, and no still of it is drawn: a batch draws its stills once its
+     * stacks changed. Before, it drew them first, for a page about to go.
+     */
+    private void takenDownWithItsBatch() throws Exception {
+        routes(LIST, PAGE);
+        settled(PAGE);
+        Box pageRoot = host.screens[PAGE].root;
+        int[] destroyed = new int[1], drawnInStill = new int[1];
+        ComponentBox[] box = {null};
+        onMain(() -> {
+            // Counts what it draws on a software canvas, which a still is drawn on.
+            View counting = new View(host) {
+                @Override public void draw(android.graphics.Canvas canvas) {
+                    if (!canvas.isHardwareAccelerated()) drawnInStill[0]++;
+                    super.draw(canvas);
+                }
+            };
+            counting.setBackgroundColor(0xffff0000);
+            int w = pageRoot.getWidth();
+            ComponentBox b = new ComponentBox(host, host.mounter, DROPPED);
+            host.mounter.views.put(DROPPED, b);
+            HostActivity.frame(b, w / 4, w / 4, w / 2, w / 2);
+            pageRoot.addView(b);
+            b.attach(counted(counting, destroyed, 0));
+            box[0] = b;
+        });
+        try {
+            await(() -> box[0].getChildAt(0).getWidth() > 0);
+            sent();
+            onMain(() -> {
+                stacks().add(host.stack);
+                host.stack.backStarted();
+                host.stack.backProgressed(0.3f);
+            });
+            await(() -> host.stack.flight() != null && host.stack.flight().flying() > 0);
+            onMain(() -> {
+                setRoutes(LIST);
+                require(host.stack.indexOfChild(host.screens[PAGE]) >= 0, "the page the app took out still shows");
+                // `DELETE` of the component, then `INSERT` of a page into the stack (`encode.rs`).
+                java.nio.ByteBuffer words = java.nio.ByteBuffer.allocate(24).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                words.putInt(3).putInt(DROPPED);
+                words.putInt(1).putInt(STACK).putInt(DETAIL).putInt(-1);
+                host.mounter.apply(words.array(), new Object[0], 0);
+                require(host.stack.indexOfChild(host.screens[PAGE]) < 0, "the dragged page leaves with the push");
+                require(box[0].getParent() == null, "the deleted component goes with it");
+                require(destroyed[0] == 1, "the component is told once (" + destroyed[0] + ")");
+                require(drawnInStill[0] == 0, "no still of it is drawn (" + drawnInStill[0] + ")");
+                require(host.stack.backInvoked(), "letting go pops nothing more");
+            });
+            settled(DETAIL);
+        } finally {
+            onMain(() -> {
+                stacks().remove(host.stack);
+                // The page the batch inserted: the next scenario sets the routes itself.
+                hosts().delete(DETAIL);
+                host.mounter.views.remove(DROPPED);
+                if (box[0] != null) {
+                    if (box[0].getParent() != null) pageRoot.removeView(box[0]);
+                    box[0].destroy();
+                }
+            });
+        }
+        nothingSent("the app's changes during the gesture");
+    }
+
+    /**
      * The app deletes native components no part of which shows in the page the finger drags back: one below the
      * window, one outside the box with `overflow: hidden` holding it, one in the first row of a list scrolled past
      * it. None has a still (before, each was drawn whole), and each is told at once. One half out of the window has a
@@ -3099,6 +3171,17 @@ public final class HeroFlightRegression extends Instrumentation {
         CountDownLatch frame = new CountDownLatch(1);
         onMain(() -> android.view.Choreographer.getInstance().postFrameCallback(time -> frame.countDown()));
         require(frame.await(5, TimeUnit.SECONDS), "a frame comes");
+    }
+
+    /** The node hosting each screen, header item or modal, by id (the mounter's). */
+    private android.util.SparseIntArray hosts() {
+        try {
+            java.lang.reflect.Field field = Mounter.class.getDeclaredField("hosts");
+            field.setAccessible(true);
+            return (android.util.SparseIntArray) field.get(host.mounter);
+        } catch (ReflectiveOperationException error) {
+            throw new AssertionError(error);
+        }
     }
 
     /** The mounter's stacks: the back button and gesture go to them. */

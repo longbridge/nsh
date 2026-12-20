@@ -928,7 +928,6 @@ final class Mounter {
                     throw new IllegalStateException("nsh: unknown mount opcode " + op);
             }
         }
-        if (!freezing.isEmpty()) freezeDeleted();
         if (!dirtySticky.isEmpty()) {
             for (int i = 0; i < dirtySticky.size(); i++) {
                 ScrollBox box = dirtySticky.get(i);
@@ -946,6 +945,9 @@ final class Mounter {
         staleValues.clear();
         if (!unsizedImages.isEmpty()) loadUnsizedImages();
         finishNavigation();
+        // After the stacks changed: a page this batch takes out of one at once takes its views down with it, and
+        // they need no still.
+        if (!freezing.isEmpty()) freezeDeleted();
         // Commands run before the navigation: a page's `focus()` in the
         // batch that pushes it finds the page placed only now, so it is
         // focused before the frame draws.
