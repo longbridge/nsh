@@ -1762,7 +1762,7 @@ mod tests {
                 insert(root, () => shown() ? branch : null);
             "#).unwrap();
             let mut ops = Vec::new();
-            host.take_ops(&mut ops);
+            ops.extend(host.take_ops().ops);
             let id = ops
                 .iter()
                 .find_map(|op| match op {
@@ -1805,7 +1805,7 @@ mod tests {
                     .unwrap()
             );
             ops.clear();
-            host.take_ops(&mut ops);
+            ops.extend(host.take_ops().ops);
             assert_eq!(
                 ops.iter()
                     .filter(|op| matches!(
