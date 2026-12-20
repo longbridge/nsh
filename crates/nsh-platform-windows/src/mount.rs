@@ -376,6 +376,7 @@ impl Mounter {
                     crate::input::events_changed(surface, view);
                     crate::file_drop::events_changed(surface, view);
                     crate::access::events_changed(view);
+                    crate::native::events_changed(surface, view);
                 }
             }
             MountItem::Image {

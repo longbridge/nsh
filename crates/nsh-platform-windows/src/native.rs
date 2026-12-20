@@ -761,6 +761,19 @@ pub(crate) fn resized(view: &NshView) {
     }
 }
 
+/// `Events`: notifies a web view when its event mask changes so its
+/// download-unavailable guard follows `onDownload` / `onDownloadPending`.
+pub(crate) fn events_changed(surface: &Surface, view: &NshView) {
+    #[cfg(feature = "webview")]
+    if view.kind() == nsh_core::ViewKind::WebView
+        && let Some(web) = web_item(surface, view.id())
+    {
+        web.events_changed();
+    }
+    #[cfg(not(feature = "webview"))]
+    let _ = (surface, view);
+}
+
 /// `NativeProps`.
 pub(crate) fn props(surface: &Rc<Surface>, view: &NshView, props: &NativeProps) {
     let host = surface
