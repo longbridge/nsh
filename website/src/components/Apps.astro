@@ -343,9 +343,7 @@ const data = JSON.stringify({
 </script>
 
 <style is:global>
-  /* Wider than the docs shell so three screenshots a row stay large; the nav and footer
-     take the same width on this page, so the grid lines up with them. */
-  :root:has(.apps-page) { --layout-max-width: 1440px; }
+  /* The nav's width, as every page: a wider page here moved the nav when it opened. */
   .apps-page {
     width: min(100% - 3rem, var(--layout-max-width));
     margin: 0 auto;

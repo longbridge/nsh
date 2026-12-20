@@ -86,10 +86,11 @@ const t = upgrade
 </div>
 
 <style>
+  /* The nav's width, so the page's edge lines up with the logo. */
   .releases-page {
-    max-width: 1200px;
+    width: min(100% - 3rem, var(--layout-max-width));
     margin: 0 auto;
-    padding: 3rem clamp(1rem, 3vw, 2.5rem) 4rem;
+    padding: 3rem 0 4rem;
     color: var(--foreground);
   }
 
@@ -173,6 +174,7 @@ const t = upgrade
   .release__body :global(.doc-body > p:first-child) { color: inherit; font-size: inherit; line-height: 1.75; }
   .release__body :global(img) { max-width: 100%; height: auto; border-radius: var(--radius-card); }
 
+  @media (max-width: 640px) { .releases-page { width: calc(100% - 2rem); } }
   @media (min-width: 960px) {
     .release { grid-template-columns: 13rem minmax(0, 1fr); padding-block: 2.5rem 3rem; }
     .release__header { align-self: start; position: sticky; top: calc(var(--nav-height) + 1.5rem); }
