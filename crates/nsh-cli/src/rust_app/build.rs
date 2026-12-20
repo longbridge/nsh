@@ -215,8 +215,10 @@ impl RustApp {
                 .and_then(|identity| identity.id.clone());
             self.prepare_ios_link_in(&dir, kind, triple, package_id.as_deref(), &meta)?;
         }
-        cmd.arg("build")
-            .arg("--manifest-path")
+        cmd.arg("build");
+        // Cargo finds `.cargo/` from its working directory, not the manifest.
+        super::kit::config_arg(&mut cmd, workspace);
+        cmd.arg("--manifest-path")
             .arg(workspace.join("Cargo.toml"))
             .args(["-p", package])
             .args(extra)
