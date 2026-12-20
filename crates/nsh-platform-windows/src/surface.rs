@@ -471,6 +471,8 @@ pub(crate) struct Surface {
     pub(crate) gpu: RefCell<crate::gpu_view::SurfaceGpu>,
     /// A one-shot retry of a published open that found a busy view.
     shader_retry: Cell<bool>,
+    /// A one-shot retry of [`crate::gpu_view::ready`] when `gpu` was borrowed.
+    pub(crate) gpu_ready_retry: Cell<bool>,
     /// The views whose shader or backdrop filter reads what is behind them
     /// (`sample_backdrop` / `backdropFilter`), stored as weak view handles so
     /// per-root queries prune dead readers without depending on `NodeId` reuse
@@ -604,6 +606,7 @@ impl Surface {
             shader_device: RefCell::default(),
             gpu: RefCell::default(),
             shader_retry: Cell::new(false),
+            gpu_ready_retry: Cell::new(false),
             backdrop_readers: RefCell::default(),
             backdrop_places: RefCell::default(),
             asset_base: RefCell::new(None),
