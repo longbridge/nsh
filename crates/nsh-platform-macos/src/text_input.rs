@@ -5151,20 +5151,22 @@ fn placeholder(
     }
 }
 
-/// Focuses the input once it is in a window (`autoFocus`): the view is
-/// configured before it is inserted.
+/// A new window can contain the input before its first frame is ready
+/// and the window is ordered front (`autoFocus`).
 fn auto_focus(surface: &Rc<Surface>, input: &Rc<InputState>) {
     let weak = Rc::downgrade(input);
     let mut frames = 0;
-    surface.add_draw_callback(move |_, _| {
+    surface.add_draw_callback(move |surface, _| {
         frames += 1;
         let Some(input) = weak.upgrade() else {
             return false;
         };
-        let editor = input.editor.borrow().clone();
-        if editor.responder().window().is_none() {
+        let Some(window) = input.editor.borrow().responder().window() else {
             // Not on screen yet; an input never shown stops trying.
             return frames < 120;
+        };
+        if crate::window::awaiting_first_frame(surface, &window) {
+            return true;
         }
         input.focus_editor(false);
         false
@@ -6059,12 +6061,14 @@ pub(crate) fn commit_composition(view: &NshView) {
     input.cx.composition_changed();
 }
 
-/// Ends editing and gives the keyboard focus to the root `window` shows.
-/// The window takes it first: the root refuses it while a field edits
-/// during a click (`input::down` decides where a click leaves it).
+/// Ends editing and gives the keyboard focus to the root `window` shows,
+/// or leaves it in the overlay panel the field edits in
+/// ([`crate::input::release_focus`]). The window takes it first: the root
+/// refuses it while a field edits during a click (`input::down` decides
+/// where a click leaves it).
 fn to_root(window: &objc2_app_kit::NSWindow, surface: &Surface) {
     crate::popup::make_first_responder(window, None);
-    crate::popup::make_first_responder(window, Some(crate::input::root_in(surface, window).ns()));
+    crate::input::release_focus(surface, window);
 }
 
 /// Whether one of the surface's inputs has the keyboard focus in the window
@@ -6189,7 +6193,10 @@ pub(crate) fn insert_text(view: &NshView, text: &str) {
     // separate from typing on either side in the undo manager.
     editor.breakUndoCoalescing();
     input.clipping.set(true);
-    unsafe { editor.insertText_replacementRange(&replacement, range) };
+    if editor.shouldChangeTextInRange_replacementString(range, Some(&replacement)) {
+        editor.replaceCharactersInRange_withString(range, &replacement);
+        editor.didChangeText();
+    }
     input.clipping.set(false);
     editor.breakUndoCoalescing();
 }

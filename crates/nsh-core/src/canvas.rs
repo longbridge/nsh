@@ -559,7 +559,7 @@ fn advance(engine: &impl crate::text::TextEngine, font: &CanvasFont, text: &str)
         };
         attributed.push(text, font.text_style());
         let prepared = engine.prepare(&attributed);
-        engine.measure(&prepared, None).width
+        engine.measure_advance(&prepared)
     };
     // A line break ends the line: what follows it is not on it.
     let hangs =
@@ -1817,6 +1817,39 @@ mod tests {
                 "{text:?}"
             );
         }
+    }
+
+    #[test]
+    fn canvas_keeps_fractional_advances_through_rc() {
+        struct Rounded;
+        impl TextEngine for Rounded {
+            type Prepared = Points;
+            fn prepare(&self, text: &AttributedText) -> Points {
+                Points(7.25 * text.text.chars().count() as f32)
+            }
+            fn prepare_aligned(
+                &self,
+                text: &AttributedText,
+                _: &crate::text::AttachmentAlignments,
+            ) -> Points {
+                self.prepare(text)
+            }
+            fn measure(&self, width: &Points, _: Option<Points>) -> Size<Points> {
+                Size::new(Points(width.0.ceil()), Points(13.0))
+            }
+            fn measure_advance(&self, width: &Points) -> Points {
+                *width
+            }
+            fn layout(&self, _: &Points, _: Size<Points>) -> TextLayout {
+                TextLayout(std::sync::Arc::new(()))
+            }
+        }
+
+        let font = CanvasFont::default();
+        let rc = std::rc::Rc::new(Rounded);
+        assert_eq!(measure_line(&Rounded, &font, "a"), Points(7.25));
+        assert_eq!(measure_line(&rc, &font, "a"), Points(7.25));
+        assert_eq!(measure_line(&rc, &font, "a "), Points(14.5));
     }
 
     fn consts(op: &PathOp) -> Vec<f32> {

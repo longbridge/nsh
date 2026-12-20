@@ -827,6 +827,7 @@ fn run_rust_app(
             let activity = format!("{id}/com.longbridge.nsh.AppActivity");
             let mut start = android::dev_start(&activity);
             start.extend(env.iter().map(String::as_str));
+            android::wake_for_run(&sdk, &serial)?;
             android::adb(&sdk, &serial, &start)?;
             step.done(format!("launched {id} on {serial}"));
             let _stoppable = ui::Stoppable::new();
@@ -1180,6 +1181,7 @@ fn run_android(
         start.extend(ANDROID_FPS_EXTRA);
     }
     let step = ui::Step::start("launching the development host");
+    android::wake_for_run(sdk, serial)?;
     android::adb(sdk, serial, &start)?;
     step.finish();
     let result = session.watch(|| Ok(false));
@@ -1433,6 +1435,7 @@ pub(crate) fn install_android_host(
                 // The host runs any app: its pages may capture media.
                 microphone: true,
                 camera: true,
+                request_install_packages: false,
                 libraries: &manifest.libraries,
                 library_cache: &work.join("android/libraries"),
                 manifest_placeholders: placeholders,
