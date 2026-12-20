@@ -1214,14 +1214,21 @@ impl<M: TextEngine> Core<M> {
             let scope = self.shared_scope(key).cloned();
             // A view of its key leaving in this commit pairs with it
             // instead, only within its root and scope: one leaving a
-            // dialog, or another scope, leaves the hero to its source.
-            if self.shared.leaving.iter().any(|l| l.name == name) {
+            // dialog, or another scope, leaves the hero to its source. A
+            // hero that moves nothing back pairs with nothing, so it
+            // leaves the pushed hero to its source too.
+            if self
+                .shared
+                .leaving
+                .iter()
+                .any(|l| l.name == name && !l.stays)
+            {
                 let root = self.shared_root(key);
                 if self
                     .shared
                     .leaving
                     .iter()
-                    .any(|l| l.name == name && l.root == root && l.scope == scope)
+                    .any(|l| l.name == name && l.root == root && l.scope == scope && !l.stays)
                 {
                     continue;
                 }
@@ -2078,7 +2085,8 @@ impl<M: TextEngine> Core<M> {
     /// The stack hero page `page` is in, and whether it showed: whether it
     /// was the page showing in its stack ([`Core::shown_page`], as the stack
     /// was before this commit took pages out of it), and so was each page
-    /// holding that stack in its own.
+    /// holding that stack in its own, up to a dialog or an overlay holding
+    /// it ([`Core::page_presenting`]).
     fn page_place(&self, page: Key) -> Option<(Key, bool)> {
         let stack = self.nodes[page as usize].parent;
         if stack == NO_KEY {
@@ -2097,7 +2105,7 @@ impl<M: TextEngine> Core<M> {
             if shown != Some(p) {
                 return Some((stack, false));
             }
-            p = self.page_of(self.nodes[s as usize].parent);
+            p = self.page_presenting(self.nodes[s as usize].parent);
             if p == NO_KEY {
                 return Some((stack, true));
             }
@@ -2106,6 +2114,22 @@ impl<M: TextEngine> Core<M> {
                 return Some((stack, false));
             }
         }
+    }
+
+    /// The page `view` shows with: `NO_KEY` when there is none, or when a
+    /// dialog or an overlay holds `view` in it first. The platform presents
+    /// those over every page, so what is in one shows while it does, even
+    /// with the page it is in covered.
+    fn page_presenting(&self, view: Key) -> Key {
+        let mut k = view;
+        while k != NO_KEY {
+            match self.nodes[k as usize].kind {
+                super::Kind::Screen => return k,
+                super::Kind::Modal | super::Kind::Overlay => return NO_KEY,
+                _ => k = self.nodes[k as usize].parent,
+            }
+        }
+        NO_KEY
     }
 
     /// The page showing in `stack` now: the one on top, aside from pages

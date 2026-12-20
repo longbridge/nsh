@@ -531,6 +531,11 @@ fn push_second_hero(c: &mut Core<FakeEngine>) {
 /// Pushes hero page `page` onto stack `stack`, holding the photo `photo`
 /// (`side` square), keyed `photo`.
 fn push_hero_page(c: &mut Core<FakeEngine>, stack: NodeId, page: NodeId, photo: NodeId, side: f32) {
+    commit(c, hero_page_ops(stack, page, photo, side));
+}
+
+/// The ops [`push_hero_page`] commits.
+fn hero_page_ops(stack: NodeId, page: NodeId, photo: NodeId, side: f32) -> Vec<Op> {
     use StyleValue::Number;
     let mut ops = vec![
         Op::Create {
@@ -555,7 +560,7 @@ fn push_hero_page(c: &mut Core<FakeEngine>, stack: NodeId, page: NodeId, photo: 
             before: None,
         },
     ]);
-    commit(c, ops);
+    ops
 }
 
 /// Pops pages 9 and 5 together, keeping the source: the top one first, or
@@ -1791,6 +1796,228 @@ fn a_source_made_again_pairs_with_no_hero_that_moves_nothing_back() {
         assert!(
             !frames_of(&batch, 7).contains(&rect(0.0, 44.0, 200.0, 200.0)),
             "{marked}: {:?}",
+            batch.items
+        );
+    }
+}
+
+/// The update that takes out a hero page that moves nothing back (covered
+/// by page 9, or popped by the platform) pushes hero page 30 too: its photo
+/// 31 grows out of the source the user sees under it (view 10 on page 9,
+/// or the thumbnail), never stays put for the hero taken out.
+#[test]
+fn a_pushed_hero_grows_from_its_source_past_a_hero_that_moves_nothing_back() {
+    for marked in [false, true] {
+        let mut c = core();
+        hero_scene(&mut c);
+        push_hero(&mut c, ScreenAnimation::Shared);
+        let from = if marked {
+            c.heroes_returned(5);
+            rect(10.0, 64.0, 40.0, 40.0)
+        } else {
+            push_page_over_the_hero(&mut c, Some("photo"));
+            rect(0.0, 44.0, 100.0, 100.0)
+        };
+        let mut ops = vec![
+            Op::Remove {
+                parent: 2,
+                child: 5,
+            },
+            Op::Release { id: 6 },
+            Op::Release { id: 5 },
+        ];
+        ops.extend(hero_page_ops(2, 30, 31, 50.0));
+        let batch = commit(&mut c, ops);
+        assert_eq!(
+            frames_of(&batch, 31).first(),
+            Some(&from),
+            "{marked}: {:?}",
+            batch.items
+        );
+    }
+}
+
+/// Three pages deep: page 20 on stack 2 holds stack 21, whose page 22
+/// holds stack 25 with hero page 26 and its photo 27 (200×200). `cover`
+/// puts a plain page over page 20 (on stack 2) or over page 22 (on stack
+/// 21).
+fn hero_page_two_pages_in(c: &mut Core<FakeEngine>, cover: Option<NodeId>) {
+    use StyleValue::Number;
+    let mut ops = Vec::new();
+    for (stack, page, inner) in [(2, 20, 21), (21, 22, 25)] {
+        ops.extend([
+            Op::Create {
+                id: page,
+                tag: Tag::Screen,
+            },
+            Op::Create {
+                id: inner,
+                tag: Tag::Stack,
+            },
+            style_op(inner, &[("flex", Number(1.0))]),
+            Op::Insert {
+                parent: page,
+                child: inner,
+                before: None,
+            },
+            Op::Insert {
+                parent: stack,
+                child: page,
+                before: None,
+            },
+        ]);
+    }
+    if let Some(stack) = cover {
+        ops.extend([
+            Op::Create {
+                id: 24,
+                tag: Tag::Screen,
+            },
+            Op::Insert {
+                parent: stack,
+                child: 24,
+                before: None,
+            },
+        ]);
+    }
+    commit(c, ops);
+    push_hero_page(c, 25, 26, 27, 200.0);
+}
+
+/// A hero page shows only while every page holding its stack does, however
+/// deep: covering the outermost page alone, or the middle one, keeps the
+/// thumbnail where it is when the app pops the hero page.
+#[test]
+fn a_hero_page_two_pages_in_shows_only_while_both_do() {
+    for cover in [None, Some(2), Some(21)] {
+        let mut c = core();
+        hero_scene(&mut c);
+        hero_page_two_pages_in(&mut c, cover);
+        let batch = commit(
+            &mut c,
+            vec![
+                Op::Remove {
+                    parent: 25,
+                    child: 26,
+                },
+                Op::Release { id: 27 },
+                Op::Release { id: 26 },
+            ],
+        );
+        assert_eq!(
+            flies_back(&batch),
+            cover.is_none(),
+            "{cover:?}: {:?}",
+            batch.items
+        );
+    }
+}
+
+/// Outer page 20, a hero page itself, is popped by the platform; the app
+/// then takes it out with the hero page in it: that one never showed
+/// after the pop, and the thumbnail stays.
+#[test]
+fn a_hero_page_in_a_page_the_platform_popped_moves_no_source_back() {
+    for marked in [false, true] {
+        let mut c = core();
+        hero_scene(&mut c);
+        hero_page_in_a_page(&mut c, false);
+        commit(
+            &mut c,
+            vec![set(
+                20,
+                Prop::Screen(ScreenProp::Animation(ScreenAnimation::Shared)),
+            )],
+        );
+        if marked {
+            c.heroes_returned(20);
+            assert_eq!(c.shared.returned, vec![20]);
+        }
+        let batch = commit(
+            &mut c,
+            vec![
+                Op::Remove {
+                    parent: 2,
+                    child: 20,
+                },
+                Op::Release { id: 23 },
+                Op::Release { id: 22 },
+                Op::Release { id: 21 },
+                Op::Release { id: 20 },
+            ],
+        );
+        assert_eq!(flies_back(&batch), !marked, "{marked}: {:?}", batch.items);
+    }
+}
+
+/// A dialog on page 3 holds stack 41, with page 42 and its thumbnail 43
+/// (40×40), and hero page 44 pushed over it: popping the hero page moves
+/// the thumbnail back even with page 3 covered, as the dialog shows over
+/// every page.
+#[test]
+fn a_hero_page_in_a_dialog_shows_with_the_page_under_it_covered() {
+    use StyleValue::Number;
+    for covered in [false, true] {
+        let mut c = core();
+        hero_scene(&mut c);
+        let mut ops = vec![
+            Op::Create {
+                id: 40,
+                tag: Tag::Modal,
+            },
+            Op::Create {
+                id: 41,
+                tag: Tag::Stack,
+            },
+            style_op(41, &[("flex", Number(1.0))]),
+            Op::Insert {
+                parent: 40,
+                child: 41,
+                before: None,
+            },
+            Op::Create {
+                id: 42,
+                tag: Tag::Screen,
+            },
+        ];
+        ops.extend(view(
+            43,
+            42,
+            &[("width", Number(40.0)), ("height", Number(40.0))],
+        ));
+        ops.extend([
+            set(43, Prop::SharedElement(Some("photo".into()))),
+            Op::Insert {
+                parent: 41,
+                child: 42,
+                before: None,
+            },
+            Op::Insert {
+                parent: 3,
+                child: 40,
+                before: None,
+            },
+        ]);
+        commit(&mut c, ops);
+        push_hero_page(&mut c, 41, 44, 45, 200.0);
+        if covered {
+            push_page_over_the_hero(&mut c, None);
+        }
+        let batch = commit(
+            &mut c,
+            vec![
+                Op::Remove {
+                    parent: 41,
+                    child: 44,
+                },
+                Op::Release { id: 45 },
+                Op::Release { id: 44 },
+            ],
+        );
+        assert_eq!(
+            frames_of(&batch, 43),
+            vec![rect(0.0, 44.0, 200.0, 200.0), rect(0.0, 44.0, 40.0, 40.0)],
+            "{covered}: {:?}",
             batch.items
         );
     }
