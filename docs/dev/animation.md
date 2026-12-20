@@ -204,9 +204,10 @@
 
 A page comes and goes with its `animation`. `"shared"` is a fade around the page's shared elements (heroes):
 `core/shared.rs` pairs each one keyed in the commit that pushes the page on top with `shared_source` on the page
-below, noted as leaving without leaving, and on the pop that source with the leaving hero of the page that showed, as same-commit pairs
-(`pair_heroes`). Every pairing, and the iOS zoom source (`screen_config`), matches the key within one layout root
-and one `sharedScope`: the nearest one around the view, or for a zoom, the page's. The backends only fade the page.
+below, noted as leaving without leaving, and on the pop that source with the leaving hero of the page that showed,
+as same-commit pairs (`pair_heroes`). Every pairing, and the iOS zoom source (`screen_config`), matches the key
+within one layout root and one `sharedScope`: the nearest one around the view, or for a zoom, the page's. The
+backends only fade the page.
 A pop the platform makes itself (a back gesture or back button) cannot wait for JS, so the core sends each hero page's
 pairs ahead, as `ScreenConfig::hero_links` (by the same rule as its own pop, sent again only when keys, scopes or the
 stack change); the platform moves the heroes along its own transition and tells the engine before the page's
@@ -239,9 +240,9 @@ halfway. The backends only run the removal fade and style transitions the batch 
 
 A move lifts the element and the views it is in above their siblings (`zIndex`) until it settles. Moves that start
 in one commit are ranked so that two crossing ones never leave one under the other's lifted container: the one
-ending larger goes in front (equal ones in tree order), and one that starts inside another's view and moves on its own goes in front of that one.
-A shared element moving inside another one that moves is carried by it and keeps its place among its siblings. The
-hero links a page sends (`ScreenConfig::hero_links`) are listed in the same order.
+ending larger goes in front (equal ones in tree order), and one that starts inside another's view and moves on its
+own goes in front of that one. A shared element moving inside another one that moves is carried by it and keeps its
+place among its siblings. The hero links a page sends (`ScreenConfig::hero_links`) are listed in the same order.
 
 Rust components end a pair as JS does: while a view on the page carries a shared element key, a released view
 leaves the tree before what is in it is released (`release_expanded`), so the old end is noted with all it holds;

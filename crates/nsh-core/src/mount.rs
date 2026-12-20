@@ -515,11 +515,12 @@ pub struct ScreenConfig {
     /// back into when the page is popped, as the core pairs them for a pop
     /// it makes, in the order they stack, the lowest first: a hero inside
     /// another listed one above it, the others by the size their sources
-    /// end at, equal ones in their sources' tree order. The order is the one when the links were last sent: sizes
-    /// changing alone do not send them again. A platform that pops the page
-    /// itself, following the user's back gesture or a back button, can move
-    /// each hero into its source along its own transition, and then tells
-    /// the engine so before the page's [`crate::EventKind::Dismiss`]
+    /// end at, equal ones in their sources' tree order. The order is the
+    /// one when the links were last sent: sizes changing alone do not send
+    /// them again. A platform that pops the page itself, following the
+    /// user's back gesture or a back button, can move each hero into its
+    /// source along its own transition, and then tells the engine so before
+    /// the page's [`crate::EventKind::Dismiss`]
     /// (`EngineControl::heroes_returned`):
     /// the core does not move them again when the app takes the page out.
     /// Empty on other pages, with reduced motion, and while no hero has a
