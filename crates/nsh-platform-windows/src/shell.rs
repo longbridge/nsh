@@ -1437,7 +1437,7 @@ mod tests {
         assert_eq!(attrs.backdrop, Backdrop::None);
         assert!(material_changed(None, &attrs), "#7085: DWMSBT_NONE at open");
         assert!(!material_changed(Some(&attrs), &attrs));
-        let mut mica = attrs.clone();
+        let mut mica = attrs;
         mica.backdrop = Backdrop::Window;
         assert_eq!(
             material_changed(Some(&attrs), &mica),
