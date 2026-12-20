@@ -703,8 +703,13 @@ measured and are not used: they bring back that latency (48 ms) for the same fra
   logical key and the scan code's DOM `code`; a dead key's composition is not in the event (the
   committed text goes to the field/IME), and a key the system sends to a hosted web view or a native component's
   window never reaches these events.
-- **Accessibility** (UI Automation): items NSH draws itself (alerts) are not in the
-  tree; there is no Text pattern; live regions raise UIA notifications.
+- **Accessibility** (UI Automation): an input's Text pattern uses RichEdit's
+  displayed rows for point queries, visible ranges and bounding rectangles.
+  Logical line navigation still follows paragraph breaks. Rectangles respect
+  the input and its clipping ancestors, without testing other windows for
+  occlusion. A secure field exposes no text. An editor's keyboard sink exposes
+  the editor document and selection, without geometry for the document.
+  Alerts drawn by NSH are outside the tree. Live regions raise UIA notifications.
 - **No desktop equivalent**: the status bar, input accessory views, `keyboardShouldPersistTaps` (there is no software
   keyboard); the safe area and the keyboard height are 0.
 - **Window chrome**: the menu bar is not shown while the title bar is hidden (its shortcuts work; apps open its menus
