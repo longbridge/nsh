@@ -1259,12 +1259,12 @@ impl<M: TextEngine> Core<M> {
                 if source.is_none() {
                     log::warn!(target: "js", "no GPU renderer is registered as `{name}`; the view draws nothing");
                 }
-                self.set_gpu_source(key, id, source);
+                self.set_gpu_source(key, source);
                 return Ok(());
             }
             Prop::GpuRenderer(source) => {
                 if self.nodes[key as usize].kind == Kind::GpuView {
-                    self.set_gpu_source(key, id, source);
+                    self.set_gpu_source(key, source);
                 } else {
                     log::warn!("a GPU renderer on node {id}, which is no GPU view");
                 }
@@ -2478,6 +2478,9 @@ impl<M: TextEngine> Core<M> {
                 }
             }
             Prop::Component(name) => {
+                // `id` may be another name of the node (a nested
+                // component's host): the platform knows it by its own.
+                let id = node.id;
                 let created = node.created;
                 if let Some(component) = node.rare.as_deref_mut().and_then(|r| r.component.as_mut())
                 {
