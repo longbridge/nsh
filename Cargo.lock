@@ -4070,7 +4070,6 @@ dependencies = [
  "ratatui-widgets",
  "serde_json",
  "unicode-segmentation",
- "unicode-width",
  "ureq",
 ]
 

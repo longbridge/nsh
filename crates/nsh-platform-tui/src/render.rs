@@ -1233,8 +1233,7 @@ impl Painter<'_> {
                 let (x, y) = (inner_visible.x, inner_visible.y);
                 let room = inner_visible.right() - x;
                 let drawn = dialog::put(self.buffer, x, y, text, room, Color::Reset, Modifier::DIM);
-                if drawn > 0 && unicode_width::UnicodeWidthStr::width(text.as_str()) > room as usize
-                {
+                if drawn > 0 && crate::text_width(text) > room as usize {
                     self.buffer[(x + drawn - 1, y)].set_symbol("…");
                 }
             }
@@ -1267,11 +1266,7 @@ impl Painter<'_> {
                 // A label of a name and its detail (`Photo 1: Front`) too
                 // wide for its box (a thumbnail) shows its name.
                 let label = match label.split_once(": ") {
-                    Some((name, _))
-                        if unicode_width::UnicodeWidthStr::width(label) > name_room as usize =>
-                    {
-                        name
-                    }
+                    Some((name, _)) if crate::text_width(label) > name_room as usize => name,
                     _ => label,
                 };
                 if i32::from(x) == inner.left && i32::from(y) == inner.top {
@@ -1279,7 +1274,7 @@ impl Painter<'_> {
                     // padded each side (a split button's) keeps it off
                     // the edge beside the main action.
                     let x = if arrow.is_some() && !named {
-                        let width = unicode_width::UnicodeWidthStr::width(label) as i32;
+                        let width = crate::text_width(label) as i32;
                         let shift = ((room - width) / 2).max(0);
                         x + shift.min(i32::from(inner_visible.width) - 1).max(0) as u16
                     } else {
@@ -1798,14 +1793,13 @@ enum Focus {
 /// character's edge with `…` in the column after the last one that fits.
 fn cut_label(label: &str, room: usize) -> std::borrow::Cow<'_, str> {
     use unicode_segmentation::UnicodeSegmentation;
-    use unicode_width::UnicodeWidthStr;
-    if label.width() <= room {
+    if crate::text_width(label) <= room {
         return label.into();
     }
     // A cut inside the first word would leave a stub (`Sc…` of `Scan
     // folder`): the first word whole reads better, when it fits.
     let first = label.split_whitespace().next().unwrap_or("");
-    let first_width = first.width();
+    let first_width = crate::text_width(first);
     if first != label && first_width <= room && room <= first_width + 1 {
         let mut cut = first.to_string();
         if first_width < room {
@@ -1816,7 +1810,7 @@ fn cut_label(label: &str, room: usize) -> std::borrow::Cow<'_, str> {
     let mut cut = String::new();
     let mut width = 0;
     for grapheme in label.graphemes(true) {
-        let w = grapheme.width();
+        let w = crate::grapheme_width(grapheme);
         if width + w + 1 > room {
             break;
         }
@@ -3910,14 +3904,14 @@ pub(crate) fn blank_wide_glyph_before(buffer: &mut Buffer, x: u16, y: u16) {
 /// How many Cells the symbol of Cell (`x`, `y`) covers; a Cell a graphics
 /// protocol draws over (skipped in the diff) counts as one.
 fn glyph_width(buffer: &Buffer, x: u16, y: u16) -> u16 {
-    use unicode_width::UnicodeWidthStr;
+    use ratatui_core::buffer::CellWidth;
     let cell = &buffer[(x, y)];
     let symbol = cell.symbol();
     // ASCII, most Cells, is one Cell wide.
     if cell.diff_option == ratatui_core::buffer::CellDiffOption::Skip || symbol.len() == 1 {
         return 1;
     }
-    u16::try_from(symbol.width()).unwrap_or(u16::MAX)
+    symbol.cell_width()
 }
 
 /// Blanks the symbols in `rect`, keeping each Cell's background.

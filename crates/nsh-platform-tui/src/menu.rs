@@ -53,7 +53,6 @@ use ratatui_core::{
     layout::{Position, Rect},
     style::{Color, Modifier},
 };
-use unicode_width::UnicodeWidthStr;
 
 use crate::{
     CellSize,
@@ -61,6 +60,7 @@ use crate::{
     key_scheme::{self, Action},
     palette::{RAISED, Ramp, SELECT},
     render::ACCENT,
+    text_width,
 };
 
 /// Where a menu's top left corner goes.
@@ -764,10 +764,10 @@ impl Menus {
             let labels = level
                 .items
                 .iter()
-                .map(|i| label(i).width())
+                .map(|i| text_width(label(i)))
                 .max()
                 .unwrap_or(0);
-            let widest_right = rights.iter().map(|r| r.width()).max().unwrap_or(0);
+            let widest_right = rights.iter().map(|r| text_width(r)).max().unwrap_or(0);
             let tail = widest_right + mark + usize::from(widest_right > 0 && checks);
             let gap = if tail > 0 { 3 } else { 0 };
             let inner = (labels + gap + tail).max(8);
@@ -1056,7 +1056,7 @@ fn border(buffer: &mut Buffer, rect: Rect, line: Color, dim: bool) {
 }
 
 fn width(text: &str) -> u16 {
-    text.width().min(usize::from(u16::MAX)) as u16
+    text_width(text).min(usize::from(u16::MAX)) as u16
 }
 
 #[cfg(test)]

@@ -411,6 +411,7 @@ fn extends(c: char) -> bool {
         | 0x3099..=0x309A
         | 0xFE00..=0xFE0F
         | 0xFE20..=0xFE2F
+        | 0xFF9E..=0xFF9F
         | 0x1F3FB..=0x1F3FF
         | 0xE0020..=0xE007F
         | 0xE0100..=0xE01EF)
@@ -426,6 +427,9 @@ pub fn next_cluster(s: &str, at: usize) -> usize {
     let Some((_, first)) = chars.next() else {
         return s.len();
     };
+    if first.is_control() {
+        return at + first.len_utf8();
+    }
     let mut prev = first;
     // Two regional indicators make one flag.
     let mut flag = regional(first);
@@ -825,6 +829,12 @@ mod tests {
         let s = "e\u{301}x";
         assert_eq!(next_cluster(s, 0), 3);
         assert_eq!(prev_cluster(s, 3), 0);
+        let kana = "ｶﾞ";
+        assert_eq!(next_cluster(kana, 0), kana.len());
+        assert_eq!(prev_cluster(kana, kana.len()), 0);
+        let line = "a\nﾞ";
+        assert_eq!(next_cluster(line, 1), 2);
+        assert_eq!(prev_cluster(line, line.len()), 2);
         let family = "a👨\u{200D}👩\u{200D}👧b";
         let end = family.len() - 1;
         assert_eq!(next_cluster(family, 1), end);
