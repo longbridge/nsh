@@ -530,7 +530,7 @@ inspected, so a signed-in page's cookies, storage and scripts, and its bridge to
 A web view's page runs in a process of its own, which can end while the app runs: it crashed, or the system took
 its memory back. The app keeps running and the web view shows no page; its `onError` comes with `code`
 `"ERR_NSH_WEBVIEW_TERMINATED"` (Rust: `.on_process_terminated`, the message). The ref's `reload()`, `load()` or a new
-`src` / `html` shows a page again (Android makes a new WebView for it). iOS, macOS, Linux and Android report it.
+`src` / `html` shows a page again (Android makes a new WebView for it). iOS, macOS, Linux, Windows and Android report it.
 
 ```tsx
 import { WebView, type WebViewRef } from "nsh";
