@@ -218,6 +218,9 @@ RichEditor 会将链接文字、图片替代文字、地址和标题中的回车
 取消链接后，将文档导出为 Markdown 再导入，原来的网址或邮箱仍是普通文本。
 例如，RichEditor 会将纯文本 `https://example.org` 写成 `https\://example.org`，也会转义 `www.example.org` 中的第一个点和邮箱地址中的 `@`。
 
+多行标题导出为 Markdown 后再导入，各行仍属于同一个标题。RichEditor 可以在一级、二级标题下方分别加上 `===` 和 `---`，保留行间的硬换行。
+如果直接换行会拆开标题或丢失空格，RichEditor 会用 `&#13;` 或 `&#10;` 保留换行。标题末尾的硬换行，以及三至六级标题中的硬换行，导入后会变成文本中的换行符。
+
 ## 命令
 
 命令是一个值：`toggleMark("bold")` 创建一个对象，应用可以保存它、绑定到按键、传给编辑器。`editor.run(command)` 运行它并返回是否生效；`editor.can(command)` 只询问而不做任何修改，工具栏用它决定按钮是否可用。`editor.isActive(name, attrs?)` 判断某个标记或节点在选区处是否生效（`isActive("heading", { level: 2 })`）。

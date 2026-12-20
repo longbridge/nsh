@@ -322,6 +322,11 @@ When you remove a link, its text stays unlinked across Markdown export and impor
 For example, RichEditor writes a plain `https://example.org` as `https\://example.org`.
 It also escapes the first dot in `www.example.org` and the `@` in plain email addresses.
 
+Multiline headings stay together when you export and reimport Markdown.
+RichEditor can underline level-one and level-two headings with `===` or `---` to keep hard breaks between lines.
+It uses `&#13;` and `&#10;` where a literal line ending would split the heading or trim spaces.
+A hard break at the end of a heading or anywhere in levels three to six reads back as a newline in the text.
+
 ## Commands
 
 A command is a value: `toggleMark("bold")` makes an object the app keeps, binds to keys and passes to the editor.
