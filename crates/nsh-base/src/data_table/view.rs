@@ -1605,7 +1605,7 @@ fn cell(
         let text_dt = dt;
         let line_dt = text_dt.clone();
         let label = text(move || match (row.get(), def.get()) {
-            (Some(row), Some(def)) => text_dt.cell_text(row, def),
+            (Some(row), Some(def)) => text_dt.display_cell_text(row, def),
             _ => SharedString::default(),
         })
         .number_of_lines(1)
