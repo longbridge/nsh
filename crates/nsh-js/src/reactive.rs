@@ -2408,7 +2408,7 @@ mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let btn_id = ops
             .iter()
             .rev()

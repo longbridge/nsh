@@ -16,6 +16,17 @@ pub struct PropRuns {
     open: Vec<usize>,
 }
 
+/// What a host hands over when its queue is drained: the ops, and where in
+/// `ops` each run of one component's props begins and ends (what one element
+/// update wrote).
+#[derive(Default)]
+pub struct TakenOps {
+    /// The ops, in the order they were queued.
+    pub ops: Vec<Op>,
+    /// Ranges of `ops`, sorted and never overlapping, two ops or more each.
+    pub runs: Vec<std::ops::Range<usize>>,
+}
+
 impl PropRuns {
     /// An update starts with `queued` ops in the queue.
     pub fn begin(&mut self, queued: usize) {
@@ -64,28 +75,27 @@ impl<M: TextEngine> Core<M> {
         self.apply_js(op)
     }
 
-    /// Applies `op`, and with it up to `run` of the ops that follow in `ops`
-    /// and set a Rust prop of the same node, in one reactive batch: the
-    /// effects the run queues run in one pass at its end, each once, with all
-    /// the props of the run set, as they do after a Rust handler. `run` is
-    /// how many of the ops after `op` the sender wrote as one: JS's props
-    /// one element update changes. Only the sender knows where one update
-    /// ends, so the ops of two updates are never one run. A call of the
-    /// component's methods is not a prop and ends the run, so it still acts
-    /// on what the props before it wrote.
-    ///
-    /// What changes for a component that reads each prop in its own effect:
-    /// no effect runs between two props of the run, so an effect that writes
-    /// a signal (`x`) which a third effect reads no longer runs that third
-    /// effect before the next prop's effect: it runs in the round after the
-    /// effects the run queued. Each effect still runs once; a component event
-    /// emitted from them can come in the other order.
+    /// Applies `op` and up to `run` following ops of the same Rust-prop node
+    /// in one reactive batch.
+    #[doc(hidden)]
     pub fn apply_run<I: Iterator<Item = Op>>(
         &mut self,
         op: Op,
         ops: &mut std::iter::Peekable<I>,
         run: usize,
     ) -> Result<(), ApplyError> {
+        // `run` is how many of the ops after `op` the sender wrote as one:
+        // JS's props one element update changes. Only the sender knows where
+        // one update ends, so the ops of two updates are never one run. A call
+        // of the component's methods is not a prop and ends the run, so it
+        // still acts on what the props before it wrote.
+        //
+        // What changes for a component that reads each prop in its own effect:
+        // no effect runs between two props of the run, so an effect that writes
+        // a signal (`x`) which a third effect reads no longer runs that third
+        // effect before the next prop's effect: it runs in the round after the
+        // effects the run queued. Each effect still runs once; a component
+        // event emitted from them can come in the other order.
         let Some(id) = rust_prop_node(&op) else {
             return self.apply(op);
         };

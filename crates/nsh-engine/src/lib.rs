@@ -177,6 +177,23 @@ const IDLE_GC_ANIMATING_CEILING: Duration = Duration::from_secs(300);
 /// frames at 60 Hz, so a frame skipped under load does not end it.
 const ANIMATING_GAP: Duration = Duration::from_millis(100);
 
+/// Appends what a host handed over to the engine's op queue and its runs,
+/// which move to where the ops now are.
+#[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
+pub(crate) fn append_taken(
+    out: &mut Vec<Op>,
+    runs: &mut Vec<std::ops::Range<usize>>,
+    taken: nsh_core::TakenOps,
+) {
+    let base = out.len();
+    runs.extend(taken.runs.into_iter().map(|r| base + r.start..base + r.end));
+    if out.is_empty() {
+        *out = taken.ops;
+    } else {
+        out.extend(taken.ops);
+    }
+}
+
 /// How long the loop goes on taking messages already queued before it turns
 /// ([`drive`]): what arrived together is coalesced into one turn, but a
 /// stream of messages each handled more slowly than the next arrives, so

@@ -184,7 +184,7 @@ pub use text::woff;
 pub use text::{ApproxPrepared, TextLineBoundary, TextLineBreak};
 
 #[doc(hidden)]
-pub use crate::core::PropRuns;
+pub use crate::core::{PropRuns, TakenOps};
 pub use crate::{
     app_dirs::{cache_dir, data_dir},
     color::{Hsla, Rgba},

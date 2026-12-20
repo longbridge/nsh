@@ -836,19 +836,13 @@ impl Host {
         });
     }
 
-    /// Moves the ops committed by JS since the last call into `out`.
-    pub fn take_ops(&self, out: &mut Vec<Op>) {
-        self.shared.prop_runs.borrow_mut().forget();
-        self.move_ops(out);
-    }
-
-    /// As [`Host::take_ops`], and appends to `runs` where in `out` each run
-    /// of one component's props that the ops hold begins and ends: what one
-    /// element update wrote ([`nsh_core::Core::apply_run`] applies it in one
-    /// batch).
-    pub fn take_ops_and_runs(&self, out: &mut Vec<Op>, runs: &mut Vec<std::ops::Range<usize>>) {
-        self.shared.prop_runs.borrow_mut().take(out.len(), runs);
-        self.move_ops(out);
+    /// Takes the ops committed by JS since the last call, with the runs of
+    /// props that one element update wrote.
+    pub fn take_ops(&self) -> nsh_core::TakenOps {
+        let mut taken = nsh_core::TakenOps::default();
+        self.shared.prop_runs.borrow_mut().take(0, &mut taken.runs);
+        self.move_ops(&mut taken.ops);
+        taken
     }
 
     fn move_ops(&self, out: &mut Vec<Op>) {
@@ -1191,7 +1185,7 @@ impl Host {
     #[cfg(test)]
     pub(crate) fn run_posted_without_core(&self) {
         let mut ops = Vec::new();
-        self.take_ops(&mut ops);
+        ops.extend(self.take_ops().ops);
         self.apply_posts(&mut ops);
         self.run_posted();
     }
@@ -2372,7 +2366,7 @@ mod tests {
         .unwrap();
         assert!(host.has_pending_ops());
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         assert!(!host.has_pending_ops());
         let mut children = Vec::new();
         let mut texts = std::collections::HashMap::new();
@@ -2679,7 +2673,7 @@ insert(root, cond(() => shown(), () => component(Ticker, {{}})));"#
 
     fn ops(host: &Host) -> Vec<Op> {
         let mut out = Vec::new();
-        host.take_ops(&mut out);
+        out.extend(host.take_ops().ops);
         out
     }
 
@@ -2971,8 +2965,10 @@ const report = (v) => text(String(v));
         let taken = Rc::new(RefCell::new((Vec::new(), Vec::new())));
         let (watching, into) = (Rc::downgrade(&host), taken.clone());
         host.set_exit_handler(Rc::new(move |_| {
+            let taken = watching.upgrade().unwrap().take_ops();
             let (ops, runs) = &mut *into.borrow_mut();
-            watching.upgrade().unwrap().take_ops_and_runs(ops, runs);
+            ops.extend(taken.ops);
+            runs.extend(taken.runs);
         }));
         host.eval_source(
             r#"
@@ -2987,8 +2983,7 @@ const report = (v) => text(String(v));
             !taken.borrow().0.is_empty(),
             "the handler took the ops queued so far"
         );
-        let (mut ops, mut runs) = (Vec::new(), Vec::new());
-        host.take_ops_and_runs(&mut ops, &mut runs);
+        let nsh_core::TakenOps { ops, runs } = host.take_ops();
         assert_eq!(
             runs.iter().map(|r| (r.start, r.end)).collect::<Vec<_>>(),
             [(0, 2)],
@@ -5322,7 +5317,7 @@ source.set(2);"#,
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let id = ops
             .iter()
             .find_map(|o| match *o {
@@ -5437,7 +5432,7 @@ source.set(2);"#,
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let id = ops
             .iter()
             .find_map(|o| match *o {
@@ -5485,7 +5480,7 @@ source.set(2);"#,
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let id = ops
             .iter()
             .find_map(|o| match *o {
@@ -5547,7 +5542,7 @@ source.set(2);"#,
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let id = ops
             .iter()
             .find_map(|o| match *o {

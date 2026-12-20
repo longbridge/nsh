@@ -58,15 +58,15 @@ impl Host for Runtime {
         self.set_environment(&services.environment);
         Ok(())
     }
-    fn take_ops(&self, out: &mut Vec<Op>) {
+    fn take_ops(&self) -> nsh_core::TakenOps {
         self.dom.flush_releases();
-        self.bindings.prop_runs.borrow_mut().forget();
-        out.append(&mut self.bindings.ops.borrow_mut());
-    }
-    fn take_ops_and_runs(&self, out: &mut Vec<Op>, runs: &mut Vec<std::ops::Range<usize>>) {
-        self.dom.flush_releases();
-        self.bindings.prop_runs.borrow_mut().take(out.len(), runs);
-        out.append(&mut self.bindings.ops.borrow_mut());
+        let mut taken = nsh_core::TakenOps::default();
+        self.bindings
+            .prop_runs
+            .borrow_mut()
+            .take(0, &mut taken.runs);
+        taken.ops = std::mem::take(&mut *self.bindings.ops.borrow_mut());
+        taken
     }
     fn dispatch_event(&self, id: NodeId, event: EventKind, payload: &EventPayload) {
         self.event(

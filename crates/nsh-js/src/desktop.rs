@@ -2012,7 +2012,7 @@ mod tests {
             });"#,
         ).unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let mut actions = ops.into_iter().filter_map(|op| {
             let Op::SetProp {
                 prop: Prop::Screen(ScreenProp::HeaderLeftItems(items)),

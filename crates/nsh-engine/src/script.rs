@@ -449,7 +449,7 @@ mod imp {
         }
 
         pub(crate) fn take_ops(&self, out: &mut Vec<Op>, runs: &mut Vec<std::ops::Range<usize>>) {
-            self.host.take_ops_and_runs(out, runs);
+            crate::append_taken(out, runs, self.host.take_ops());
             if self.exit_requested.replace(false) {
                 out.push(Op::Command {
                     id: nsh_core::ROOT_ID,
