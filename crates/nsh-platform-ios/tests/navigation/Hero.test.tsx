@@ -2,8 +2,9 @@
 // The heroes of an `animation="shared"` page follow UIKit's own pops (the
 // back swipe, the back button) frame by frame: the test reads where they
 // are from the window's pictures, mid-swipe (the finger held down,
-// `dragAndHold`) and after. The swipe needs system-delivered touches from
-// the leading edge (`id:edge`).
+// `dragAndHold`), halfway through the back button's pop (held there,
+// `nsh.ios.holdTransition`) and after. The swipe needs system-delivered
+// touches from the leading edge (`id:edge`).
 import { inflateSync } from "zlib";
 import { expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
@@ -35,8 +36,10 @@ interface Picture {
   grayInMagenta: number;
   /** Magenta darkened by a shadow, inside the magenta box. */
   shadeInMagenta: number;
-  /** Where the orange band of the hero page starts, -1 without one. */
+  /** Where the orange band of the hero page starts, -1 without one, and
+   * its first row. */
   page: number;
+  band: number;
   /** The color at a pixel. */
   at: (x: number, y: number) => [number, number, number];
 }
@@ -112,6 +115,7 @@ async function look(app: App, name?: string): Promise<Picture> {
   const grayAt: [number, number][] = [];
   const shadeAt: [number, number][] = [];
   let page = -1;
+  let band = -1;
   const lines: Uint8Array[] = [];
   for (let row = 0; row < h; row++) {
     if (row % 24 === 23) await app.wait(0);
@@ -157,14 +161,17 @@ async function look(app: App, name?: string): Promise<Picture> {
       }
     }
     // The band, a row of it: not the edge where two colors meet.
-    if (oranges >= 60) page = orange;
+    if (oranges >= 60) {
+      page = orange;
+      band = row;
+    }
     if (blendAt.length >= 60) for (const x of blendAt) add(blend, x, row);
     if (pinkAt.length >= 60) for (const x of pinkAt) add(pink, x, row);
   }
   const inMagenta = (at: [number, number][]) => at.filter(([x, y]) =>
     x >= magenta.left && x <= magenta.right && y >= magenta.top && y <= magenta.bottom).length;
   return {
-    width: w, magenta, cyan, yellow, blend, pink, page,
+    width: w, magenta, cyan, yellow, blend, pink, page, band,
     cyanInMagenta: inMagenta(cyanAt), greenInMagenta: inMagenta(greenAt), grayInMagenta: inMagenta(grayAt),
     shadeInMagenta: inMagenta(shadeAt),
     at: (x, y) => {
@@ -325,6 +332,59 @@ test("the back button moves the hero too, and it lands once", async () => {
   console.log(`landed ${box(landed.magenta)}`);
   expect(same(landed.magenta, source)).toBe(true);
   expect(app.shows("text:dismissed:1")).toBe(true);
+}, 120_000);
+
+/** How much of row `y` of `picture` from `x0` to `x1` is light: white, or
+ * gray as the page below shows under UIKit's shade. */
+function light(picture: Picture, y: number, x0: number, x1: number) {
+  let n = 0;
+  for (let x = x0; x <= x1; x++) {
+    const [r, g, b] = picture.at(x, y);
+    if (r > 170 && Math.abs(r - g) < 16 && Math.abs(g - b) < 16) n++;
+  }
+  return n / (x1 - x0 + 1);
+}
+
+test("halfway through the back button's pop, the hero is halfway to its source", async () => {
+  const app = await open("./Hero.tsx");
+  const { source, hero } = await openHero(app, "photo");
+  // The pop runs by itself, with no point a finger holds it at: UIKit
+  // holds it halfway from its first frame on, for the picture.
+  await app.press("text:Hold the pop");
+  await app.waitFor("text:held:true");
+  let mid: Picture;
+  try {
+    await app.back();
+    mid = await look(app, "hero-back-mid");
+  } finally {
+    await app.press("text:Let it go");
+  }
+  // One picture of the photo, between its two ends, as far along as the
+  // page is: the source stays hidden.
+  const done = progress(mid.magenta, hero, source);
+  const page = mid.page / mid.width;
+  console.log(`mid ${box(mid.magenta)}: hero at ${done.toFixed(3)}, page at ${page.toFixed(3)}, band at row ${mid.band}`);
+  expect(done).toBeGreaterThan(0.2);
+  expect(done).toBeLessThan(0.95);
+  expect(Math.abs(done - page)).toBeLessThan(0.06);
+  expect(along(mid.magenta, hero, source, page)).toBe(true);
+  expect(mid.magenta.count).toBeGreaterThan(0.85 * width(mid.magenta) * height(mid.magenta));
+  // Both pages show their backgrounds above the band: the list on the
+  // left, under UIKit's shade, the page that leaves on the right.
+  const row = mid.band - 60;
+  const below = light(mid, row, 8, mid.page - 8);
+  const leaving = light(mid, row, mid.page + 8, mid.width - 8);
+  console.log(`row ${row}: list ${below.toFixed(3)} light, page ${leaving.toFixed(3)} light`);
+  expect(below).toBeGreaterThan(0.9);
+  expect(leaving).toBeGreaterThan(0.8);
+  // Landed where the source is, once, and the page hears its end.
+  await app.waitFor("text:depth:1");
+  await app.wait(400);
+  const landed = await look(app, "hero-back-held-landed");
+  console.log(`landed ${box(landed.magenta)}`);
+  expect(same(landed.magenta, source)).toBe(true);
+  await app.waitFor("text:log:start:false,end:false,start:true,end:true");
+  await app.waitFor("text:dismissed:1");
 }, 120_000);
 
 test("a sharedBounds hero fades into its source along the swipe", async () => {

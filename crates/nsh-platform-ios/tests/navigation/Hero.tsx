@@ -40,13 +40,28 @@ function App() {
   // Set once the page is in: its badge, or the view around it, shrinks,
   // slower than the steps before the swipe take.
   const shrunk = signal(false);
+  // Whether UIKit's next pop is held halfway, for a look at the heroes
+  // moving along a pop the back button makes (`host.call`): it runs by
+  // itself, with no point a finger holds it at.
+  const held = signal(false);
   let list: ScrollRef | undefined;
   const hear = (event: string) => log.update((l) => [...l, event]);
   return (
     <View style={{ flex: 1, paddingTop: 64, backgroundColor: "#ffffff" }}>
       <Text>{`depth:${nav.routes().length}`}</Text>
       <Text>{`log:${log().join(",")}`}</Text>
-      <Text>{`dismissed:${dismissed()}`}</Text>
+      <View style={{ flexDirection: "row", gap: 16 }}>
+        <Text>{`dismissed:${dismissed()}`}</Text>
+        <Text>{`held:${held()}`}</Text>
+        <View role="button"
+          onPress={() => void host.call("nsh.ios.holdTransition", 0.5).then(() => held.set(true))}>
+          <Text>Hold the pop</Text>
+        </View>
+        <View role="button"
+          onPress={() => void host.call("nsh.ios.releaseTransition").then(() => held.set(false))}>
+          <Text>Let it go</Text>
+        </View>
+      </View>
       <NavStack state={nav} style={{ flex: 1 }}>
         {(route) =>
           route === "list" ? (
