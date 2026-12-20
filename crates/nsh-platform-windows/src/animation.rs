@@ -17,6 +17,14 @@ pub(crate) struct UiAnimation {
     translating: Vec<u32>,
     /// Views that received `PureTranslation` during the current `write`.
     just_translated: Vec<u32>,
+    /// True after a running driver changed any view's transform, so
+    /// `Surface::write_animations` schedules one coalesced hover/cursor repick
+    /// once a driver finishes.
+    moved: bool,
+    /// True after a non-driver write changed any view's transform (e.g. an
+    /// immediate `AnimatedValue::set`), so `Surface::write_animations`
+    /// schedules one coalesced hover/cursor repick.
+    instant_moved: bool,
 }
 
 impl Deref for UiAnimation {
@@ -61,6 +69,18 @@ impl UiAnimation {
             |id| has(id).then_some(id),
             |id, name, value| set(id, name, value),
         );
+    }
+
+    /// Consumes whether any running driver moved a view's transform since the
+    /// last settled repick.
+    pub(crate) fn take_moved(&mut self) -> bool {
+        std::mem::replace(&mut self.moved, false)
+    }
+
+    /// Consumes whether an instantaneous (non-driver) write moved a view's
+    /// transform.
+    pub(crate) fn take_instant_moved(&mut self) -> bool {
+        std::mem::replace(&mut self.instant_moved, false)
     }
 
     /// Writes every dirty bound property's current value into its view;
@@ -170,6 +190,13 @@ impl UiAnimation {
         for &id in &self.just_translated {
             if !self.translating.contains(&id) {
                 self.translating.push(id);
+            }
+        }
+        if geom_changed {
+            if self.inner.animating() || !self.inner.finished.is_empty() {
+                self.moved = true;
+            } else {
+                self.instant_moved = true;
             }
         }
         geom_changed

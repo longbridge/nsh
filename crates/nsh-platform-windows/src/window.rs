@@ -1064,6 +1064,17 @@ pub(crate) fn is_paintable(hwnd: HWND) -> bool {
     }
 }
 
+/// True when `hwnd` is a layered window currently passing pointer input
+/// through to windows beneath it (`WS_EX_LAYERED | WS_EX_TRANSPARENT`).
+pub(crate) fn is_transparent_to_mouse(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
+    // SAFETY: plain style query on a window handle.
+    let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 };
+    ex & (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) == (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0)
+}
+
 /// A UI thread that runs closures posted from other threads: its
 /// message-only dispatcher window. Capture it on the UI thread where the
 /// work starts and carry it to wherever the work finishes.
@@ -2068,13 +2079,18 @@ fn handle(
                 crate::window_state::displays_changed(surface);
             }
         }
-        WM_ACTIVATEAPP => crate::system::app_activated(surface, wparam.0 != 0),
+        WM_ACTIVATEAPP => {
+            crate::system::app_activated(surface, wparam.0 != 0);
+        }
         // Shown, hidden, minimized or restored (after `WS_VISIBLE` / `WS_MINIMIZE`
         // have been committed, before default handling sends `WM_SIZE`). Only
         // defer reporting to `WM_SIZE` when the live non-empty client size
         // actually changed so same-size `SetWindowPos` show/hide calls still
         // report `window_state`.
         WM_WINDOWPOSCHANGED => {
+            if !surface.testing() && !is_paintable(hwnd) {
+                crate::input::window_hidden(surface, data.window.unwrap_or(ROOT_ID));
+            }
             if data.top_level && !client_size_differs(surface, hwnd) {
                 crate::window_state::report_main(surface);
             }
@@ -2265,6 +2281,9 @@ fn window_api(
         }
         WM_WINDOWPOSCHANGED => {
             if let Some(id) = data.window {
+                if !surface.testing() && !is_paintable(hwnd) {
+                    crate::input::window_hidden(surface, id);
+                }
                 crate::app_window::state_changed(surface, id);
                 // Shown, hidden, minimized or restored: the app's state
                 // follows its own windows (the host never shows).
@@ -3363,6 +3382,25 @@ fn update_cursor(surface: &Rc<Surface>, hwnd: HWND, scale: f32) {
         p.x as f32 / scale,
         p.y as f32 / scale,
     ));
+}
+
+/// True when the system cursor currently lies over `hwnd` (or one of its
+/// overlay popup windows). Used before content-driven hover repicks so an
+/// inactive or occluded window skips repicking stale coordinates without
+/// firing a spurious `MouseLeave`.
+pub(crate) fn cursor_over(surface: &Surface, hwnd: HWND) -> bool {
+    let mut p = POINT::default();
+    // SAFETY: plain calls with a local out value.
+    let over = unsafe {
+        if GetCursorPos(&mut p).is_err() {
+            return false;
+        }
+        // `WindowFromPoint` returns the deepest child HWND, so over a WebView2
+        // or native-component child window this skips NSH repick because those
+        // children own their own hover.
+        WindowFromPoint(p)
+    };
+    over == hwnd || crate::popup::is_popup_of_host(surface, hwnd, over)
 }
 
 /// A style batch does not trigger `WM_SETCURSOR`: apply its cursor at the
