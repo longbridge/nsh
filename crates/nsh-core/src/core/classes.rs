@@ -379,6 +379,12 @@ impl<M: TextEngine> Core<M> {
         self.appearance.resolve(system) == ColorScheme::Dark
     }
 
+    /// The appearance the app asked for (`nsh.json` `"appearance"`, TS
+    /// `setColorScheme`, [`crate::element::set_color_scheme`]).
+    pub fn appearance(&self) -> Appearance {
+        self.appearance
+    }
+
     /// The appearance the app asks for (`nsh.json` `"appearance"`, TS
     /// `setColorScheme`, [`crate::element::set_color_scheme`]): what
     /// `dark:` variants and the components' theme follow in place of the

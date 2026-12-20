@@ -300,3 +300,44 @@ test("size classes follow the engine, with no write for a resize inside one clas
   assert.equal(env.api.horizontalSizeClass(), "regular");
   assert.equal(env.api.verticalSizeClass(), "compact");
 });
+
+test("setAppearance syncs Rust's color scheme override to colorScheme and accentColor", () => {
+  const rootProps = [];
+  const writes = [];
+  const reactive = {
+    signal(value) {
+      const read = () => value;
+      read.set = next => { writes.push(next); value = next; };
+      read.update = update => read.set(update(value));
+      return read;
+    },
+    untracked: fn => fn(),
+    batch: fn => fn(),
+    context: fn => fn,
+  };
+  const env = createEnvironment(reactive, () => undefined, { rootProp: (name, value) => rootProps.push([name, value]) });
+  env.update(engine({ colorScheme: "dark", accentColor: { light: "#005FB8", dark: "#60CDFF" } }));
+  assert.equal(env.api.colorScheme(), "dark");
+  assert.equal(env.api.accentColor(), "#60CDFF");
+  rootProps.length = 0;
+  writes.length = 0;
+
+  // Switching to light from Rust updates JS without writing the root prop back.
+  env.setAppearance("light");
+  assert.equal(env.api.colorScheme(), "light");
+  assert.equal(env.api.accentColor(), "#005FB8");
+  assert.deepEqual(rootProps, []);
+  assert.deepEqual(writes, ["light"]);
+
+  // A repeat report or a system environment update keeps the override.
+  env.setAppearance("light");
+  env.update(engine({ colorScheme: "dark", accentColor: { light: "#005FB8", dark: "#60CDFF" } }));
+  assert.equal(env.api.colorScheme(), "light");
+  assert.deepEqual(writes, ["light"]);
+
+  // Returning to "system" follows the system scheme again.
+  env.setAppearance("system");
+  assert.equal(env.api.colorScheme(), "dark");
+  assert.equal(env.api.accentColor(), "#60CDFF");
+  assert.deepEqual(writes, ["light", "dark"]);
+});

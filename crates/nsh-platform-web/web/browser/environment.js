@@ -136,6 +136,12 @@ export function createEnvironment(reactive, invoke, dom) {
     },
     changedTokens() { tokens.update(value => value + 1); },
     setInputModality(modality) { if (reactive.untracked(inputModality) !== modality) inputModality.set(modality); },
+    setAppearance(scheme) {
+      if (!["light", "dark", "system"].includes(scheme) || appearance === scheme) return;
+      appearance = scheme;
+      const next = scheme === "system" ? systemScheme : scheme;
+      if (reactive.untracked(fields.colorScheme) !== next) fields.colorScheme.set(next);
+    },
     // `setLocale`'s language, shown at once; the engine's next environment
     // carries it too.
     showLocale(tag) {
