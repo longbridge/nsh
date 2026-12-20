@@ -2883,6 +2883,12 @@ fn report_composition(surface: &Surface, view: &NshView, input: &InputState) {
     let now = input.composed_text();
     if *input.composed.borrow() != now {
         input.composed.replace(now.clone());
+        // The core measures what the input shows meanwhile (RichEdit's text
+        // holds the marked text), so a composition that wraps a line grows
+        // a multiline input before it commits.
+        let shown = now.is_some().then(|| input.text());
+        let id = view.id();
+        surface.control(|c| c.input_composing(id, shown));
         send(surface, view, EventKind::CompositionChange, || {
             EventPayload::Map(vec![
                 ("composing", PayloadValue::Bool(now.is_some())),
