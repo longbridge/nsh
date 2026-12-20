@@ -1475,6 +1475,8 @@ final class Mounter {
 
     /** The app stopped: the views it deleted while their page still showed leaving go now, with the others'. */
     private void dropAllKept() {
+        // A batch the app's stop cut short leaves them unfrozen: they go with the others.
+        freezing.clear();
         if (keptDeleted.isEmpty()) return;
         java.util.ArrayList<View> going = new java.util.ArrayList<>(keptDeleted);
         keptDeleted.clear();
