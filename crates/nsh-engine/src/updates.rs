@@ -18,7 +18,7 @@
 //! - `packages/`: the running package's extracted assets;
 //! - `extensions/<id>/`: an extension's own `next`, `trying` and `current`
 //!   (`docs/dev/extensions.md`), chosen as the app's package is, and its
-//!   extracted assets (`assets/<package hash>/ext/<id>/…`). Extensions
+//!   extracted assets (`assets/<package identity>/ext/<id>/…`). Extensions
 //!   share `trust/`, keyed by their own ids, which never are the app's.
 //!
 //! [`launch`] picks what a packaged app's launcher runs; any failure there
@@ -294,10 +294,23 @@ fn choose(dir: &Path, shipped: &Shipped, host: &HostProfile) -> Option<Chosen> {
         );
         remove(&trying);
     }
+    remove_parts(dir);
     let mut chosen = None;
     if next.exists() {
         match open(&trust, &next, &packages, shipped, host) {
-            Ok(loaded) => match std::fs::rename(&next, &trying) {
+            // Accepted already and installed (`next.nshpkg` could not be
+            // removed when it was installed): there is nothing to try.
+            Ok((loaded, _))
+                if trust.accepted_build(&loaded.app.id) == Some(loaded.app.build)
+                    && build_of(&current) == Some(loaded.app.build) =>
+            {
+                log::warn!(
+                    "updates: the downloaded build {} is the one installed",
+                    loaded.app.build
+                );
+                remove(&next);
+            }
+            Ok((loaded, raw)) => match install(&raw, &next, &trying) {
                 Ok(()) => {
                     let trial = PackageTrial {
                         dir: dir.to_owned(),
@@ -324,7 +337,7 @@ fn choose(dir: &Path, shipped: &Shipped, host: &HostProfile) -> Option<Chosen> {
     }
     if chosen.is_none() && current.exists() {
         match open(&trust, &current, &packages, shipped, host) {
-            Ok(loaded) => {
+            Ok((loaded, _)) => {
                 chosen = Some(Chosen {
                     loaded,
                     trial: None,
@@ -355,18 +368,19 @@ fn choose(dir: &Path, shipped: &Shipped, host: &HostProfile) -> Option<Chosen> {
 /// assets: refused unless it is the app's, newer than the shipped build
 /// and runs here (`TrustStore::verify`, and `host` meets what it needs).
 /// Only a package this build does not meet the needs of is
-/// [`Refused::Incompatible`]: a later build may run it.
+/// [`Refused::Incompatible`]: a later build may run it. Also returns the
+/// bytes verified in their raw encoding, which [`install`] writes.
 fn open(
     trust: &TrustStore,
     path: &Path,
     packages: &Path,
     shipped: &Shipped,
     host: &HostProfile,
-) -> Result<LoadedPackage, Refused<String>> {
+) -> Result<(LoadedPackage, Vec<u8>), Refused<String>> {
     let bytes =
         std::fs::read(path).map_err(|e| Refused::Invalid(format!("{}: {e}", path.display())))?;
     // The header's claims are checked before anything is extracted.
-    let package = match trust.verify(&bytes, crate::BYTECODE_VERSION) {
+    let mut package = match trust.verify(&bytes, crate::BYTECODE_VERSION) {
         Ok(package) => package,
         Err(err @ nsh_package::Error::RuntimeTooOld { .. }) => {
             // `TrustStore::verify` already verified the root certificate,
@@ -396,7 +410,9 @@ fn open(
     check_app(&package.app, shipped).map_err(Refused::Invalid)?;
     check_not_extension(&package.app, package.extension.as_ref()).map_err(Refused::Invalid)?;
     crate::runs_on(&package, host).map_err(|e| Refused::Incompatible(e.to_string()))?;
-    crate::unpack_verified_package(package, packages).map_err(Refused::Invalid)
+    let raw = package.take_raw_encoding().unwrap_or(bytes);
+    let loaded = crate::unpack_verified_package(package, packages).map_err(Refused::Invalid)?;
+    Ok((loaded, raw))
 }
 
 fn check_app(app: &nsh_package::App, shipped: &Shipped) -> Result<(), String> {
@@ -423,6 +439,75 @@ fn check_not_extension(
         ));
     }
     Ok(())
+}
+
+/// Installs `raw`, the package at `from` (a download) as it verified, in
+/// its raw encoding, as `to` (its trial), and removes `from`. Every launch
+/// verifies the installed package again, and a raw one costs that a single
+/// hash, with nothing to decompress; its identity, so its assets
+/// directory, is the same. The bytes verified are the ones installed, not
+/// whatever `from` holds by now.
+fn install(raw: &[u8], from: &Path, to: &Path) -> Result<(), String> {
+    write_atomically(to, raw).map_err(|e| format!("{}: {e}", to.display()))?;
+    remove(from);
+    Ok(())
+}
+
+/// Writes `bytes` to `path` through a part file of this process's own,
+/// flushed to disk before it replaces `path`: a crash or a power cut leaves
+/// `path` as it was or complete, never cut short.
+fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let part = part_of(path);
+    let written = std::fs::File::create(&part).and_then(|mut file| {
+        file.write_all(bytes)?;
+        file.sync_all()
+    });
+    let result = written.and_then(|()| std::fs::rename(&part, path));
+    if result.is_err() {
+        remove(&part);
+    }
+    result
+}
+
+/// The part file [`write_atomically`] writes `path` through:
+/// `<stem>-<process id>-<count>.nshpkg.part`, so launches at once, in two
+/// processes or two engines of one, do not write the same one.
+fn part_of(path: &Path) -> PathBuf {
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or_default();
+    let count = COUNT.fetch_add(1, Ordering::Relaxed);
+    path.with_file_name(format!("{stem}-{}-{count}.nshpkg.part", std::process::id()))
+}
+
+/// Removes the part files of installs a crash or power cut interrupted in
+/// `dir` ([`write_atomically`]), each as large as a package. Downloads'
+/// part files (`next…`) are the downloader's.
+fn remove_parts(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if (name.starts_with("trying-") || name.starts_with("current-"))
+            && name.ends_with(".nshpkg.part")
+        {
+            remove(&entry.path());
+        }
+    }
+}
+
+/// The build of the package at `path`, from its header (its signature
+/// checked against its own key only).
+fn build_of(path: &Path) -> Option<u64> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| nsh_package::verify_signature(&bytes).ok())
+        .map(|header| header.app().build)
 }
 
 fn remove(path: &Path) {
@@ -856,7 +941,7 @@ fn install_shipped(root: &Path, dir: &Path, trust: &TrustStore, host: &Host) {
         let Ok(bytes) = std::fs::read(&file) else {
             continue;
         };
-        let package = match verify_extension(trust, &bytes, None, host) {
+        let mut package = match verify_extension(trust, &bytes, None, host) {
             Ok(package) => package,
             Err(err) => {
                 log::warn!(
@@ -867,18 +952,14 @@ fn install_shipped(root: &Path, dir: &Path, trust: &TrustStore, host: &Host) {
             }
         };
         let ext = root.join(&package.app.id);
-        let installed = |name: &str| {
-            std::fs::read(ext.join(name))
-                .ok()
-                .and_then(|bytes| nsh_package::verify_signature(&bytes).ok())
-                .map(|header| header.app().build)
-        };
+        let installed = |name: &str| build_of(&ext.join(name));
         if installed(CURRENT).is_some_and(|build| build >= package.app.build) {
             continue;
         }
+        // Installed in its raw encoding, as downloads are ([`install`]).
+        let raw = package.take_raw_encoding();
         let write = std::fs::create_dir_all(&ext)
-            .and_then(|()| std::fs::write(ext.join("current.nshpkg.part"), &bytes))
-            .and_then(|()| std::fs::rename(ext.join("current.nshpkg.part"), ext.join(CURRENT)));
+            .and_then(|()| write_atomically(&ext.join(CURRENT), raw.as_deref().unwrap_or(&bytes)));
         match write {
             Ok(()) => {
                 log::info!(
@@ -915,14 +996,17 @@ fn choose_extension(
         );
         remove(&trying);
     }
+    remove_parts(dir);
     let open = |path: &Path| {
-        std::fs::read(path)
-            .map_err(|e| Refused::Invalid(format!("{}: {e}", path.display())))
-            .and_then(|bytes| verify_extension(trust, &bytes, Some(id), host))
+        let bytes = std::fs::read(path)
+            .map_err(|e| Refused::Invalid(format!("{}: {e}", path.display())))?;
+        let mut package = verify_extension(trust, &bytes, Some(id), host)?;
+        let raw = package.take_raw_encoding().unwrap_or(bytes);
+        Ok((package, raw))
     };
     let installed = if current.exists() {
         match open(&current) {
-            Ok(package) => Some(Ok(package)),
+            Ok((package, _)) => Some(Ok(package)),
             Err(Refused::Incompatible(unloaded)) => {
                 log::warn!("extensions: {id} does not run: {}", unloaded.reason);
                 Some(Err(unloaded))
@@ -939,7 +1023,7 @@ fn choose_extension(
     let mut chosen = None;
     if next.exists() {
         match open(&next) {
-            Ok(package) if matches!(&installed, Some(Ok(current)) if current.app.build >= package.app.build) =>
+            Ok((package, _)) if matches!(&installed, Some(Ok(current)) if current.app.build >= package.app.build) =>
             {
                 log::warn!(
                     "extensions: downloaded {id} build {} is not newer than the installed one",
@@ -947,7 +1031,7 @@ fn choose_extension(
                 );
                 remove(&next);
             }
-            Ok(package) => match std::fs::rename(&next, &trying) {
+            Ok((package, raw)) => match install(&raw, &next, &trying) {
                 Ok(()) => chosen = Some((package, true)),
                 Err(err) => log::error!("extensions: cannot start {id}'s trial: {err}"),
             },
@@ -1014,7 +1098,7 @@ fn choose_extension(
 }
 
 /// Writes the assets of the verified extension `package` under
-/// `dir/assets/<package hash>/ext/<id>/` (once per package): that
+/// `dir/assets/<package identity>/ext/<id>/` (once per package): that
 /// directory, or `None` when it has no assets.
 fn unpack_extension(package: &VerifiedPackage, dir: &Path) -> Result<Option<PathBuf>, String> {
     if package.assets.is_empty() {
@@ -1203,6 +1287,24 @@ mod tests {
             build(&contents, &self.release, &cert).unwrap()
         }
 
+        /// Build `build_number` of [`ID`] in format 2, compressed, as
+        /// `build` writes it once this runtime's version reads format 2:
+        /// with an asset that compresses.
+        fn compressed(&self, build_number: u64) -> Vec<u8> {
+            let contents = Contents::new(
+                nsh_package::App {
+                    id: ID.into(),
+                    name: "App".into(),
+                    version: format!("1.0.{build_number}"),
+                    build: build_number,
+                },
+                format!("globalThis.build = {build_number};"),
+            )
+            .asset("a.txt", build_number.to_string().into_bytes())
+            .asset("text.txt", b"compresses ".repeat(512));
+            nsh_package::build_format_2(&contents, &self.release, &self.cert).unwrap()
+        }
+
         fn shipped(&self, build: u64) -> Shipped {
             Shipped {
                 app_id: ID.into(),
@@ -1271,6 +1373,18 @@ mod tests {
 
     fn put(dir: &Path, name: &str, bytes: &[u8]) {
         std::fs::write(dir.join(name), bytes).unwrap();
+    }
+
+    /// The part files in `dir`.
+    fn parts(dir: &Path) -> Vec<String> {
+        let mut parts: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| name.ends_with(".part"))
+            .collect();
+        parts.sort();
+        parts
     }
 
     fn chosen_build(chosen: &Option<Chosen>) -> Option<u64> {
@@ -1552,6 +1666,113 @@ mod tests {
         assert_eq!(trust.accepted_build(ID), Some(2));
     }
 
+    /// A compressed download is installed in its raw encoding, so launches
+    /// verify it without decompressing; it keeps its identity, its receipt
+    /// and its assets directory, which the compressed file shares.
+    #[test]
+    fn a_compressed_download_is_installed_raw() {
+        let (keys, dir) = (Keys::new(), temp("compressed"));
+        let compressed = keys.compressed(2);
+        let identity = nsh_package::identity(&compressed).unwrap();
+        let raw = nsh_package::decompress(&compressed).unwrap();
+        assert!(raw.len() > compressed.len());
+        put(&dir, NEXT, &compressed);
+        let chosen = choose(&dir, &keys.shipped(1), &any_host()).unwrap();
+        assert_eq!(chosen.loaded.receipt.sha256, identity);
+        assert_eq!(std::fs::read(dir.join(TRYING)).unwrap(), raw);
+        assert!(!dir.join(NEXT).exists() && parts(&dir).is_empty());
+        let assets = chosen.loaded.assets.clone();
+        assert!(
+            assets
+                .components()
+                .any(|c| c.as_os_str() == identity.as_str())
+        );
+        assert_eq!(std::fs::read(assets.join("a.txt")).unwrap(), b"2");
+        chosen.trial.expect("on trial").healthy();
+        assert_eq!(std::fs::read(dir.join(CURRENT)).unwrap(), raw);
+        let trust = keys.shipped(1).trust(&dir).unwrap();
+        assert_eq!(trust.accepted_build(ID), Some(2));
+        // The next launch runs it off trial, from the same assets, which
+        // the clean-up keeps.
+        let again = choose(&dir, &keys.shipped(1), &any_host()).unwrap();
+        assert!(again.trial.is_none());
+        assert_eq!(again.loaded.receipt, chosen.loaded.receipt);
+        assert_eq!(again.loaded.assets, assets);
+        assert_eq!(std::fs::read(assets.join("a.txt")).unwrap(), b"2");
+        // Its compressed encoding is the same package.
+        put(&dir, CURRENT, &compressed);
+        let same = choose(&dir, &keys.shipped(1), &any_host()).unwrap();
+        assert_eq!(same.loaded.receipt, chosen.loaded.receipt);
+        assert_eq!(same.loaded.assets, assets);
+        assert_eq!(
+            std::fs::read_dir(dir.join(PACKAGES).join(ID))
+                .unwrap()
+                .count(),
+            1
+        );
+    }
+
+    /// What is installed is the package as it verified, whatever the
+    /// download's file holds by then.
+    #[test]
+    fn the_bytes_verified_are_installed() {
+        let (keys, dir) = (Keys::new(), temp("install-verified"));
+        let verified = keys.package(ID, 2);
+        put(&dir, NEXT, &keys.package(ID, 3));
+        install(&verified, &dir.join(NEXT), &dir.join(TRYING)).unwrap();
+        assert_eq!(std::fs::read(dir.join(TRYING)).unwrap(), verified);
+        assert!(!dir.join(NEXT).exists() && parts(&dir).is_empty());
+    }
+
+    /// Part files a crash left behind are removed at the next launch, the
+    /// app's and an extension's; the downloader's are left to it.
+    #[test]
+    fn interrupted_installs_are_cleaned_up() {
+        let (keys, dir) = (Keys::new(), temp("stale-parts"));
+        put(&dir, CURRENT, &keys.package(ID, 2));
+        for name in [
+            "trying-1-0.nshpkg.part",
+            "current-7-3.nshpkg.part",
+            "next-a.nshpkg.part",
+        ] {
+            put(&dir, name, b"cut short");
+        }
+        assert_eq!(
+            chosen_build(&choose(&dir, &keys.shipped(1), &any_host())),
+            Some(2)
+        );
+        assert_eq!(parts(&dir), ["next-a.nshpkg.part"]);
+
+        let keys = extension_keys(&["com.example.app.*"]);
+        let updates = temp("stale-parts-ext");
+        let ext = updates.join(EXTENSIONS).join(EXT);
+        std::fs::create_dir_all(&ext).unwrap();
+        put(&ext, CURRENT, &keys.extension(Ext::default()));
+        put(&ext, "current-1-0.nshpkg.part", b"cut short");
+        put(&ext, "trying-1-1.nshpkg.part", b"cut short");
+        assert!(choose_ext(&keys, &updates).unwrap().is_ok());
+        assert!(parts(&ext).is_empty());
+    }
+
+    /// A download of the build installed and accepted (its file could not
+    /// be removed when it was installed) is not tried again.
+    #[test]
+    fn a_download_of_the_installed_build_is_dropped() {
+        let (keys, dir) = (Keys::new(), temp("same-build"));
+        let package = keys.package(ID, 2);
+        put(&dir, NEXT, &package);
+        choose(&dir, &keys.shipped(1), &any_host())
+            .unwrap()
+            .trial
+            .expect("on trial")
+            .healthy();
+        put(&dir, NEXT, &package);
+        let chosen = choose(&dir, &keys.shipped(1), &any_host()).unwrap();
+        assert_eq!(chosen.loaded.app.build, 2);
+        assert!(chosen.trial.is_none());
+        assert!(!dir.join(NEXT).exists() && dir.join(CURRENT).exists());
+    }
+
     #[test]
     fn a_package_that_crashed_is_rolled_back_to_the_installed_one() {
         let (keys, dir) = (Keys::new(), temp("crash"));
@@ -1772,6 +1993,8 @@ mod tests {
         capabilities: Option<serde_json::Value>,
         /// The Rust nshm it needs (crate, lowest version).
         needs: &'a [(&'a str, &'a str)],
+        /// In format 2, compressed (with an asset that compresses).
+        compressed: bool,
     }
 
     impl Default for Ext<'_> {
@@ -1783,6 +2006,7 @@ mod tests {
                 api: (1, 2),
                 capabilities: None,
                 needs: &[],
+                compressed: false,
             }
         }
     }
@@ -1807,6 +2031,10 @@ mod tests {
                 contents = contents.capabilities(capabilities);
             }
             contents = requiring(contents, ext.needs);
+            if ext.compressed {
+                let contents = contents.asset("text.txt", b"compresses ".repeat(512));
+                return nsh_package::build_format_2(&contents, &self.release, &self.cert).unwrap();
+            }
             build(&contents, &self.release, &self.cert).unwrap()
         }
 
@@ -2079,6 +2307,54 @@ mod tests {
                 .is_none()
         );
         assert!(!dir.join(NEXT).exists());
+    }
+
+    /// Extensions, downloaded or shipped, are installed in their raw
+    /// encoding too, with the identity and assets of the compressed file.
+    #[test]
+    fn compressed_extensions_are_installed_raw() {
+        let keys = extension_keys(&["com.example.app.*"]);
+        let updates = temp("ext-compressed");
+        let dir = updates.join(EXTENSIONS).join(EXT);
+        std::fs::create_dir_all(&dir).unwrap();
+        let compressed = keys.extension(Ext {
+            compressed: true,
+            ..Ext::default()
+        });
+        let identity = nsh_package::identity(&compressed).unwrap();
+        let raw = nsh_package::decompress(&compressed).unwrap();
+        assert!(raw.len() > compressed.len());
+        put(&dir, NEXT, &compressed);
+        let launched = choose_ext(&keys, &updates).unwrap().unwrap();
+        assert_eq!(std::fs::read(dir.join(TRYING)).unwrap(), raw);
+        let assets = launched.assets.clone().unwrap();
+        assert!(
+            assets
+                .components()
+                .any(|c| c.as_os_str() == identity.as_str())
+        );
+        launched.trial.unwrap().healthy();
+        assert_eq!(std::fs::read(dir.join(CURRENT)).unwrap(), raw);
+        let again = choose_ext(&keys, &updates).unwrap().unwrap();
+        assert_eq!(again.assets.as_deref(), Some(assets.as_path()));
+        assert_eq!(std::fs::read_dir(dir.join(ASSETS)).unwrap().count(), 1);
+
+        // Shipped with the app, compressed: installed raw.
+        let shipped = temp("ext-compressed-shipped");
+        let newer = keys.extension(Ext {
+            build: 3,
+            compressed: true,
+            ..Ext::default()
+        });
+        put(&shipped, "tools.nshpkg", &newer);
+        let host = keys.host((1, 4), None);
+        let trust = host.trust(&updates).unwrap();
+        install_shipped(&updates.join(EXTENSIONS), &shipped, &trust, &host);
+        assert_eq!(
+            std::fs::read(dir.join(CURRENT)).unwrap(),
+            nsh_package::decompress(&newer).unwrap()
+        );
+        assert_eq!(choose_ext(&keys, &updates).unwrap().unwrap().build, 3);
     }
 
     #[test]

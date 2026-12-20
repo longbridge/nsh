@@ -28,3 +28,37 @@ test("TSX event handlers mark the component as listened and clear it on cleanup"
   Slider({});
   assert.deepEqual(listened(), []);
 });
+
+// The props one update of a component's props effect sends are one run: ops
+// 210 and 211 mark where it begins and ends, as the native JS host marks it,
+// so the core applies them in one batch (`nsh_core::PropRuns`), a text with
+// the folds and the scroll that came with it.
+test("one run of a component's props effect is marked from its first prop to its last", () => {
+  const calls = [];
+  const reactive = {
+    getOwner: () => null, signal: () => () => false, cleanup() {},
+    renderEffect: fn => fn(), computed: fn => fn, untracked: fn => fn(),
+  };
+  const dom = { rt: { element: () => ({ id: 1 }), prop() {} } };
+  const components = createComponents((op, args) => { calls.push(op === 206 ? [op, args[2]] : [op]); }, {}, reactive, dom);
+  const spec = {
+    name: "Editor", id: 0, events: [], methods: [], hostProps: [],
+    props: [{ name: "value", kind: "value" }, { name: "folds", kind: "value" }, { name: "scrollPosition", kind: "value" }],
+  };
+  components.make(spec, () => {})({ value: "text", folds: [], scrollPosition: 3 });
+  assert.deepEqual(calls, [[210], [206, "value"], [206, "folds"], [206, "scrollPosition"], [211]]);
+});
+
+test("a run of a component's props effect ends when a prop throws", () => {
+  const calls = [];
+  const reactive = {
+    getOwner: () => null, signal: () => () => false, cleanup() {},
+    renderEffect: fn => fn(), computed: fn => fn, untracked: fn => fn(),
+  };
+  const dom = { rt: { element: () => ({ id: 1 }), prop() {} } };
+  const invoke = op => { calls.push(op); if (op === 206) throw new Error("refused"); };
+  const components = createComponents(invoke, {}, reactive, dom);
+  const spec = { name: "Editor", id: 0, events: [], methods: [], hostProps: [], props: [{ name: "value", kind: "value" }] };
+  assert.throws(() => components.make(spec, () => {})({ value: "text" }), /refused/);
+  assert.deepEqual(calls, [210, 206, 211]);
+});

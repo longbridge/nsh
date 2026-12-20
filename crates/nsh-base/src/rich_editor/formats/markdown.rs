@@ -3,6 +3,7 @@
 //! writes: escaped text, marks opened and closed around runs, whitespace
 //! moved outside delimiters, fences longer than the code's backtick runs.
 //! A URL in a link label keeps the enclosing link's destination and title.
+//! URLs in link text and image alt text keep their literal punctuation.
 //! A reference link or image uses the first matching definition in the
 //! document and is written with an inline destination and title.
 //! Both escape literal character references so they survive a second read.
@@ -10,6 +11,8 @@
 //! character references and encloses destinations with spaces or other ASCII
 //! controls in angle brackets.
 //! The writer escapes plain URLs and email addresses so they stay unlinked.
+//! Multiline headings use setext underlines where possible. A hard break
+//! at the end or in levels three to six reads back as a text newline.
 //!
 //! Tables (the schema's types with table roles, `tables::table_role`)
 //! read from GFM pipe tables, the first row as header cells, and from
@@ -871,7 +874,7 @@ impl Writer<'_> {
     /// Blocks separated by blank lines, or inline content as one line.
     fn fragment(&self, fragment: &Fragment) -> String {
         if fragment.child_count() > 0 && fragment.child(0).is_inline() {
-            return self.inline(fragment);
+            return self.inline(fragment, None);
         }
         let mut parts = Vec::new();
         for i in 0..fragment.child_count() {
@@ -890,9 +893,15 @@ impl Writer<'_> {
                 .and_then(Value::as_u64)
                 .unwrap_or(1)
                 .clamp(1, 6);
+            let mut title = self.inline(node.content(), Some(level));
+            // ATX headings end at the first line break. Setext headings
+            // can span lines and express the first two levels.
+            if level <= 2 && title.contains('\n') {
+                title.push_str(if level == 1 { "\n===" } else { "\n---" });
+                return title;
+            }
             // A final run of hashes after a space or tab closes an ATX
             // heading. Escaping the first hash keeps the whole run as text.
-            let mut title = self.inline(node.content());
             let end = title.trim_end_matches([' ', '\t']);
             let before = end.trim_end_matches('#');
             if before.len() < end.len() && before.ends_with([' ', '\t']) {
@@ -917,7 +926,7 @@ impl Writer<'_> {
         } else if table_role(node.ty()) == Some(TableRole::Table) {
             self.table(node)
         } else if node.is_textblock() {
-            self.inline(node.content())
+            self.inline(node.content(), None)
         } else if node.is_leaf() {
             String::new()
         } else {
@@ -957,7 +966,7 @@ impl Writer<'_> {
                 {
                     return None;
                 }
-                let text = self.inline(paragraph.content());
+                let text = self.inline(paragraph.content(), None);
                 if text.contains('\n') {
                     return None;
                 }
@@ -1033,7 +1042,7 @@ impl Writer<'_> {
     }
 
     /// A textblock's inline content with its marks.
-    fn inline(&self, block: &Fragment) -> String {
+    fn inline(&self, block: &Fragment, heading_level: Option<u64>) -> String {
         let n = self.names;
         let mut out = String::new();
         let mut open: Vec<Mark> = Vec::new();
@@ -1073,10 +1082,19 @@ impl Writer<'_> {
                     code_span(text)
                 } else {
                     let linked = marks.iter().any(|m| m.ty.name() == n.link);
-                    escape(text, line_start, linked)
+                    // A heading run that must stay on one line needs the
+                    // same line ending references as a link label.
+                    let single_line =
+                        heading_level.is_some_and(|level| heading_needs_references(text, level));
+                    escape(text, line_start, linked || single_line)
                 }
             } else if child.ty().name() == n.hard_break {
-                "\\\n".to_string()
+                // A hard break needs a following line in the same block.
+                if heading_level.is_some_and(|level| level > 2 || i + 1 == block.child_count()) {
+                    LINE_FEED_REFERENCE.to_string()
+                } else {
+                    "\\\n".to_string()
+                }
             } else if child.ty().name() == n.image {
                 let attr = |k: &str| {
                     child
@@ -1182,6 +1200,19 @@ fn longest_run(text: &str, c: char) -> usize {
     best
 }
 
+/// Setext headings can span lines, but a blank line ends the heading
+/// and whitespace at a line boundary can be lost or become a hard break.
+fn heading_needs_references(text: &str, level: u64) -> bool {
+    if !text.contains(['\r', '\n']) {
+        return false;
+    }
+    level > 2
+        || text.contains('\r')
+        || text
+            .split('\n')
+            .any(|line| line.is_empty() || line.trim_ascii().len() != line.len())
+}
+
 /// A code span whose fence is longer than the backtick runs inside.
 fn code_span(text: &str) -> String {
     let fence = "`".repeat(longest_run(text, '`') + 1);
@@ -1216,12 +1247,14 @@ fn starts_character_reference(rest: &str) -> bool {
     }
 }
 
+const LINE_FEED_REFERENCE: &str = "&#10;";
+
 /// Literal line endings can split a label or title into blocks and are
 /// forbidden in destinations.
 fn line_ending_reference(c: char) -> Option<&'static str> {
     match c {
         '\r' => Some("&#13;"),
-        '\n' => Some("&#10;"),
+        '\n' => Some(LINE_FEED_REFERENCE),
         _ => None,
     }
 }
@@ -1325,12 +1358,15 @@ fn autolink_separator(before: &str, rest: &[char]) -> bool {
 /// open inline syntax everywhere, and what starts a block at a line's
 /// start (`#`, `>`, list markers, setext underlines).
 fn escape(text: &str, mut line_start: bool, in_label: bool) -> String {
-    // GFM reads character references and backslashes inside a bare URL
-    // literally. Keep the URL bare in a label only when it cannot swallow
-    // an encoded line ending or an escaped reference.
-    let escape_autolinks = !in_label || text.contains(['\r', '\n', '&']);
+    let inline_special = |c| matches!(c, '\\' | '*' | '_' | '`' | '[' | ']' | '<' | '~' | '|');
     let mut out = String::with_capacity(text.len());
     let chars: Vec<char> = text.chars().collect();
+    // GFM reads escapes inside a bare URL literally. Break the autolink
+    // even in a label when it could swallow a backslash or a character reference.
+    let escape_autolinks = !in_label
+        || chars
+            .iter()
+            .any(|&c| inline_special(c) || matches!(c, '\r' | '\n' | '&'));
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
@@ -1355,7 +1391,7 @@ fn escape(text: &str, mut line_start: bool, in_label: bool) -> String {
             }
         }
         match c {
-            '\\' | '*' | '_' | '`' | '[' | ']' | '<' | '~' | '|' => out.push('\\'),
+            c if inline_special(c) => out.push('\\'),
             '&' if chars
                 .get(i + 1)
                 .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '#') =>
@@ -1456,6 +1492,58 @@ mod tests {
             Some(&Value::from("rust"))
         );
         assert_eq!(doc.child(4).ty().name(), "horizontalRule");
+    }
+
+    #[test]
+    fn multiline_headings_keep_their_level_and_content() {
+        for md in [
+            "First\nsecond\nthird\n===\n",
+            "Release notes\nSecond line ###\n---\n\nBody\n",
+            "> First\n> second\n> ---\n",
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out, md);
+        }
+        round_trip("Release notes\n[Guide](/doc) ###\n---\n\nBody\n");
+        round_trip("> First\n> **second**\n> ---\n");
+    }
+
+    #[test]
+    fn multiline_headings_preserve_line_endings_that_would_split_or_trim_text() {
+        for md in [
+            "First\rsecond\n---",
+            "# First&#10;&#10;second",
+            "## First&#10; second",
+            "## &#10;First&#10;",
+            "First&#13;&#10;&#13;&#10;second\n---",
+            "### First&#10;second",
+            r"### https\://example.org&#10;second",
+        ] {
+            round_trip(md);
+        }
+    }
+
+    #[test]
+    fn multiline_headings_keep_hard_breaks() {
+        for md in ["One\\\ntwo\n===\n", "One  \ntwo\n---\n"] {
+            let (doc, _) = round_trip(md);
+            assert_eq!(doc.child(0).child(1).ty().name(), "hardBreak");
+        }
+    }
+
+    #[test]
+    fn heading_breaks_without_markdown_syntax_read_as_newlines() {
+        let schema = starter::schema();
+        let doc = DomParser::from_schema(&schema).parse(
+            "<h3>One<br>two</h3><h2>End<br></h2>",
+            &ParseOptions::default(),
+        );
+        let md = MarkdownFormat::default().serialize(&doc).unwrap();
+        assert_eq!(md, "### One&#10;two\n\n## End&#10;\n");
+        let (back, out) = round_trip(&md);
+        assert_eq!(back.child(0).text_content(), "One\ntwo");
+        assert_eq!(back.child(1).text_content(), "End\n");
+        assert_eq!(out, md);
     }
 
     #[test]
@@ -1804,6 +1892,30 @@ mod tests {
             out.trim_end(),
             r#"[**www.example.org**](/guide "Guide") and [www.example.org](http://www.example.org)"#
         );
+    }
+
+    #[test]
+    fn urls_in_link_text_do_not_accumulate_backslashes() {
+        for md in [
+            "https://example.org/file_name",
+            r#"[https://example.org/a*b](/guide "Guide")"#,
+            "[www.example.org/a~b][doc]\n\n[doc]: /guide",
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(round_trip(&out).1, out);
+        }
+    }
+
+    #[test]
+    fn urls_in_image_alt_text_do_not_accumulate_backslashes() {
+        for md in [
+            "![https://example.org/file_name](/map.png)",
+            r#"![http://example.org/a\b](/map.png "Map")"#,
+            "![www.example.org/a|b][map]\n\n[map]: /map.png",
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(round_trip(&out).1, out);
+        }
     }
 
     #[test]

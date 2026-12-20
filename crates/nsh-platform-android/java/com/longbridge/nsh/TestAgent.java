@@ -138,6 +138,49 @@ final class TestAgent {
         });
     }
 
+    /** The window the mouse hovers ({@link #hover}), null before it moved. */
+    private static View hovered;
+
+    /**
+     * The mouse moved to {@code x}, {@code y} in the window, with no button down: a mouse's hover
+     * events, as a tablet's or a Chromebook's mouse sends them. Into a window it was not over: an
+     * exit from the one it left, then an enter; within one: a move.
+     */
+    static void hover(NshView host, float x, float y) {
+        onMain(() -> {
+            View window = target(host);
+            if (window != hovered) {
+                if (hovered != null) hoverEvent(hovered, MotionEvent.ACTION_HOVER_EXIT, x, y);
+                hovered = window;
+                hoverEvent(window, MotionEvent.ACTION_HOVER_ENTER, x, y);
+            }
+            hoverEvent(window, MotionEvent.ACTION_HOVER_MOVE, x, y);
+            return null;
+        });
+    }
+
+    private static void hoverEvent(View window, int action, float x, float y) {
+        MotionEvent e = mouseEvent(action, x, y, 0);
+        window.dispatchGenericMotionEvent(e);
+        e.recycle();
+    }
+
+    /** A mouse's {@code action} at {@code x}, {@code y} with {@code buttons} down ({@code MotionEvent.BUTTON_*}). */
+    private static MotionEvent mouseEvent(int action, float x, float y, int buttons) {
+        MotionEvent.PointerProperties pointer = new MotionEvent.PointerProperties();
+        // The first pointer's id: the default, -1, is none, which a VelocityTracker refuses.
+        pointer.id = 0;
+        pointer.toolType = MotionEvent.TOOL_TYPE_MOUSE;
+        MotionEvent.PointerCoords at = new MotionEvent.PointerCoords();
+        at.x = x;
+        at.y = y;
+        at.pressure = buttons != 0 ? 1 : 0;
+        long now = SystemClock.uptimeMillis();
+        return MotionEvent.obtain(now, now, action, 1, new MotionEvent.PointerProperties[] {pointer},
+                new MotionEvent.PointerCoords[] {at}, 0, buttons, 1, 1, 0, 0,
+                android.view.InputDevice.SOURCE_MOUSE, 0);
+    }
+
     /**
      * A finger's drag along ({@code xs}, {@code ys}): down at the first
      * point, a move to each next one a frame ({@code frameMs}) apart, up at
