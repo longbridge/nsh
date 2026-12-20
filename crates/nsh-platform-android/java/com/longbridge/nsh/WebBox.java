@@ -75,6 +75,8 @@ final class WebBox extends WidgetBox {
     // The last props, to set up a WebView made after a renderer ended.
     private boolean javaScriptEnabled, incognito, zoomable;
     private boolean disposed, processGone;
+    /** Deleted while its page still shows leaving ({@link #freeze}): the still shown in place of the web view. */
+    private Frozen frozen;
     /** The page's full screen: what covers the window, and how the page hears it end. Null outside it. */
     private android.widget.FrameLayout fullScreen;
     private WebChromeClient.CustomViewCallback fullScreenExit;
@@ -740,7 +742,39 @@ final class WebBox extends WidgetBox {
         }
     }
 
+    /** The web view a still of the box is taken of ({@link Mounter#freezeDeleted}), or null when it has none. */
+    View stillOf() {
+        return disposed || processGone ? null : web;
+    }
+
+    /**
+     * Deleted while its page still shows leaving ({@link Mounter#delete}), as the batch ends: the web view stops and
+     * goes at once, its media, scripts and frames included, and tells the app nothing more. {@code still}, a still of
+     * what it showed, takes its place until the box is taken down; with none, the box shows only its own look
+     * meanwhile.
+     */
+    void freeze(Frozen still) {
+        if (disposed) return;
+        leaveFullScreen();
+        if (still != null) {
+            frozen = still;
+            web.onPause();
+            replaceWidget(still);
+        }
+        dispose();
+    }
+
     void destroy() {
+        // Taken down after it froze: its still goes now, the web view went then.
+        if (frozen != null) {
+            frozen.release();
+            frozen = null;
+        }
+        dispose();
+    }
+
+    /** Stops the web view and lets it go. */
+    private void dispose() {
         if (disposed) return;
         leaveFullScreen();
         cancelEvaluations("ERR_NSH_WEBVIEW_ABORTED", "The web view was disposed");
