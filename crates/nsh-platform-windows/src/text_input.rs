@@ -3966,7 +3966,10 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
         {
             forward(&input)
         }
-        _ if (vk == VK_BACK.0 || vk == VK_DELETE.0) && !m.alt => {
+        _ if vk == VK_BACK.0 || vk == VK_DELETE.0 => {
+            if vk == VK_DELETE.0 && m.shift && !m.ctrl && m.alt {
+                return false;
+            }
             if !editable {
                 return true;
             }
@@ -4113,42 +4116,12 @@ fn selected_text(input: &InputState) -> Option<String> {
     (start < end).then(|| String::from_utf16_lossy(&units[start..end]))
 }
 
-#[cfg(test)]
-#[derive(Default)]
-struct TestClipboardState {
-    writable: bool,
-    last_owner: Option<HWND>,
-    text: Option<String>,
-    writes: usize,
-}
-
-#[cfg(test)]
-thread_local! {
-    static TEST_CLIPBOARD: RefCell<Option<Rc<RefCell<TestClipboardState>>>> =
-        const { RefCell::new(None) };
-}
-
-#[cfg(not(test))]
 fn write_clipboard_text(owner: HWND, text: &str) -> bool {
-    crate::system::set_clipboard_text(owner, text)
-}
-
-#[cfg(test)]
-fn write_clipboard_text(owner: HWND, text: &str) -> bool {
-    let sink = TEST_CLIPBOARD.with(|slot| slot.borrow().clone());
-    if let Some(state) = sink {
-        let mut s = state.borrow_mut();
-        s.last_owner = Some(owner);
-        s.writes += 1;
-        if s.writable {
-            s.text = Some(text.to_owned());
-            true
-        } else {
-            false
-        }
-    } else {
-        crate::system::set_clipboard_text(owner, text)
+    #[cfg(test)]
+    if let Some(written) = tests::try_write_test_clipboard(owner, text) {
+        return written;
     }
+    crate::system::set_clipboard_text(owner, text)
 }
 
 /// Copies the field's selection onto the system clipboard directly via Win32
@@ -8535,6 +8508,32 @@ mod tests {
         destroyed(&surface);
     }
 
+    #[derive(Default)]
+    struct TestClipboardState {
+        writable: bool,
+        last_owner: Option<HWND>,
+        text: Option<String>,
+        writes: usize,
+    }
+
+    thread_local! {
+        static TEST_CLIPBOARD: RefCell<Option<Rc<RefCell<TestClipboardState>>>> =
+            const { RefCell::new(None) };
+    }
+
+    pub(super) fn try_write_test_clipboard(owner: HWND, text: &str) -> Option<bool> {
+        let sink = TEST_CLIPBOARD.with(|slot| slot.borrow().clone())?;
+        let mut s = sink.borrow_mut();
+        s.last_owner = Some(owner);
+        s.writes += 1;
+        if s.writable {
+            s.text = Some(text.to_owned());
+            Some(true)
+        } else {
+            Some(false)
+        }
+    }
+
     struct TestClipboard {
         state: Rc<RefCell<TestClipboardState>>,
     }
@@ -8622,6 +8621,10 @@ mod tests {
             shift: true,
             ..Default::default()
         };
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
         let alt_shift = Modifiers {
             alt: true,
             shift: true,
@@ -8682,6 +8685,22 @@ mod tests {
         );
         assert_eq!(input.text(), formula);
         assert_eq!(clip.writes(), 0);
+
+        // Plain Alt+Backspace (classic Edit undo) and Alt+Delete remain handled
+        // by RichEdit without touching the clipboard.
+        assert!(
+            key(&surface, &key_event(VK_BACK.0, alt)),
+            "Alt+Backspace must remain handled"
+        );
+        assert!(
+            key(&surface, &key_event(VK_DELETE.0, alt)),
+            "Alt+Delete must remain handled"
+        );
+        assert_eq!(clip.writes(), 0);
+        input.with_editor(|e| e.set_text(formula));
+        input.select_all();
+        process(&surface, &view, &input);
+        surface.take_events();
 
         // Ctrl+C, Ctrl+Insert, and context menu Copy write selected plain text with hwnd owner.
         assert!(
