@@ -168,6 +168,8 @@ final class TestAgent {
     /** A mouse's {@code action} at {@code x}, {@code y} with {@code buttons} down ({@code MotionEvent.BUTTON_*}). */
     private static MotionEvent mouseEvent(int action, float x, float y, int buttons) {
         MotionEvent.PointerProperties pointer = new MotionEvent.PointerProperties();
+        // The first pointer's id: the default, -1, is none, which a VelocityTracker refuses.
+        pointer.id = 0;
         pointer.toolType = MotionEvent.TOOL_TYPE_MOUSE;
         MotionEvent.PointerCoords at = new MotionEvent.PointerCoords();
         at.x = x;
