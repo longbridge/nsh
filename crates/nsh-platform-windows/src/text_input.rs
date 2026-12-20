@@ -178,6 +178,22 @@ const MK_LBUTTON: usize = 0x0001;
 const MK_SHIFT: usize = 0x0004;
 const MK_CONTROL: usize = 0x0008;
 
+/// Maximum window-pixel origin magnitude (and single-line client extent /
+/// `Editor::line_metrics` probe size) handed to RichEdit (`|px| <= 32_000`).
+/// Keeps origins within signed 16-bit Win32 coordinates, stays safely below
+/// `msftedit.dll`'s single-line (`CDisplaySL`) coordinate ceiling (~220k px at
+/// 96 DPI), and keeps `line_metrics`'s HIMETRIC-to-twips conversion
+/// (`px * 2540 / dpi * 1440`) well below `i32::MAX`.
+const RICHEDIT_SAFE_ORIGIN: i32 = 32_000;
+
+/// Maximum multiline client extent in pixels handed to RichEdit:
+/// `(RICHEDIT_SAFE_ORIGIN + RICHEDIT_MULTILINE_MAX_EXTENT) * 1440 =
+/// 1_111_680_000 < i32::MAX` (and `* 2540 = 1_960_880_000 < i32::MAX`), so tall
+/// scrolled multiline inputs (hundreds of thousands of pixels) keep their full
+/// visible band inside the client rectangle without overflowing `msftedit.dll`'s
+/// 32-bit `SafeInt<LONG>` twips arithmetic.
+const RICHEDIT_MULTILINE_MAX_EXTENT: i32 = 740_000;
+
 /// The text input `view` holds now (`None`: it is no input).
 #[cfg(any(feature = "dev", test))]
 pub(crate) fn current_text(view: &crate::view::NshView) -> Option<String> {
@@ -849,65 +865,64 @@ impl InputState {
         })
     }
 
-    /// Maximum window-pixel coordinate or dimension handed to RichEdit
-    /// (`|px| * 1440 << i32::MAX` and within signed 16-bit Win32 `LPARAM`
-    /// bounds). Covers any physical display viewport while keeping far
-    /// off-screen scrolled inputs safely outside the viewport without risking
-    /// `msftedit.dll` `SafeIntException` or TSF coordinate overflow.
-    const RICHEDIT_SAFE_COORD: i32 = 32_000;
-
     /// RichEdit's client rectangle: the content box in the window's client
     /// pixels (one line centered), clamped to RichEdit's 32-bit twips-safe
     /// coordinate envelope so extreme off-screen scroll offsets can never
     /// trigger `SafeIntException` inside `msftedit.dll`.
     fn client(&self) -> RECT {
-        const MAX_DIM: i32 = InputState::RICHEDIT_SAFE_COORD;
+        let origin_limit = RICHEDIT_SAFE_ORIGIN;
+        let multiline = self.multiline();
+        let extent_limit = if multiline {
+            RICHEDIT_MULTILINE_MAX_EXTENT
+        } else {
+            RICHEDIT_SAFE_ORIGIN
+        };
+        let extent_limit_f32 = extent_limit as f32;
+        let origin_limit_i64 = i64::from(origin_limit);
         let (ox, oy) = self.origin.get();
-        let ox = ox.clamp(-MAX_DIM, MAX_DIM);
-        let oy = oy.clamp(-MAX_DIM, MAX_DIM);
+        let ox = ox.clamp(-origin_limit, origin_limit);
+        let oy = oy.clamp(-origin_limit, origin_limit);
         let s = self.scale.get();
         let s = if s.is_finite() { s.max(0.01) } else { 1.0 };
         let (w, h) = self.size.get();
         let rw = if w.is_finite() {
-            (w * s).round().clamp(0.0, MAX_DIM as f32) as i32
+            (w * s).round().clamp(0.0, extent_limit_f32) as i32
         } else {
             0
         };
         let height = if h.is_finite() {
-            (h * s).round().clamp(0.0, MAX_DIM as f32) as i32
+            (h * s).round().clamp(0.0, extent_limit_f32) as i32
         } else {
             0
         };
-        let (top, extent) = if self.multiline() {
+        let (top, extent) = if multiline {
             (oy, height)
         } else {
             let font = self.font_line();
             let center = (h - font.height) / 2.0;
-            let center_px = if center.is_finite() {
-                (center * s)
-                    .round()
-                    .clamp(-(MAX_DIM as f32), MAX_DIM as f32) as i32
+            let center_px = if (center * s).is_finite() {
+                (center * s).round() as i64
             } else {
                 0
             };
-            let top = oy.saturating_add(center_px);
-            if let Some(native) = self.native_line.get().last() {
+            let mut top = i64::from(oy).saturating_add(center_px);
+            let extent = if let Some(native) = self.native_line.get().last() {
                 // RichEdit may enlarge the line ascent after a password mode change.
                 // Align the actual baseline to the same centered font box as the placeholder.
-                let baseline = if font.baseline.is_finite() {
-                    (font.baseline * s)
-                        .round()
-                        .clamp(-(MAX_DIM as f32), MAX_DIM as f32) as i32
+                let baseline = if (font.baseline * s).is_finite() {
+                    (font.baseline * s).round() as i64
                 } else {
                     0
                 };
-                (
-                    top.saturating_add(baseline).saturating_sub(native.ascent),
-                    height.max(native.height.clamp(0, MAX_DIM)),
-                )
+                top = top
+                    .saturating_add(baseline)
+                    .saturating_sub(i64::from(native.ascent));
+                height.max(native.height.clamp(0, extent_limit))
             } else {
-                (top, height)
-            }
+                height
+            };
+            let top = top.clamp(-origin_limit_i64, origin_limit_i64) as i32;
+            (top, extent.clamp(0, extent_limit))
         };
         RECT {
             left: ox,
@@ -952,7 +967,7 @@ impl InputState {
                 .translate(content.origin.x.0, content.origin.y.0)
                 .then(&m)
         });
-        let limit = Self::RICHEDIT_SAFE_COORD as f32;
+        let limit = RICHEDIT_SAFE_ORIGIN as f32;
         let origin = content_to_window
             .and_then(|m| m.map(0.0, 0.0))
             .filter(|(x, y)| x.is_finite() && y.is_finite())
@@ -1019,7 +1034,7 @@ impl InputState {
         {
             let s = self.scale.get();
             let s = if s.is_finite() { s.max(0.01) } else { 1.0 };
-            let limit = Self::RICHEDIT_SAFE_COORD as f32;
+            let limit = RICHEDIT_SAFE_ORIGIN as f32;
             let width = if w.is_finite() {
                 (w * s).round().clamp(0.0, limit) as i32
             } else {
@@ -1280,6 +1295,35 @@ impl InputState {
         };
         let highlight = self.highlight(color);
         self.invalidate_native_line();
+        // If a tall multiline field is switching to single-line, shrink an
+        // oversized client rectangle before notifying RichEdit of the bit/format
+        // change so single-line layout (`CDisplaySL`) never observes a huge
+        // multiline extent.
+        let shrink_client = if !config.multiline {
+            let old = e.props().client;
+            let oversized = old.right.saturating_sub(old.left) > RICHEDIT_SAFE_ORIGIN
+                || old.bottom.saturating_sub(old.top) > RICHEDIT_SAFE_ORIGIN
+                || old.left.abs() > RICHEDIT_SAFE_ORIGIN
+                || old.top.abs() > RICHEDIT_SAFE_ORIGIN;
+            if oversized {
+                let next = self.client();
+                if old != RECT::default() {
+                    e.shift_caret(next.left - old.left, next.top - old.top);
+                }
+                Some(next)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut notify = TXTBIT_CHARFORMATCHANGE
+            | TXTBIT_PARAFORMATCHANGE
+            | TXTBIT_MAXLENGTHCHANGE
+            | TXTBIT_SCROLLBARCHANGE;
+        if shrink_client.is_some() {
+            notify |= TXTBIT_CLIENTRECTCHANGE | TXTBIT_EXTENTCHANGE;
+        }
         e.update(
             |p| {
                 let cf = &mut p.char_format;
@@ -1344,14 +1388,14 @@ impl InputState {
                 pf.bLineSpacingRule = 4;
                 pf.dyLineSpacing = (line * s * twips).round() as i32;
                 p.bits = bits;
+                if let Some(client) = shrink_client {
+                    p.client = client;
+                }
                 p.max_length = limit;
                 p.scroll = scroll_flags(&config);
                 p.highlight = highlight;
             },
-            TXTBIT_CHARFORMATCHANGE
-                | TXTBIT_PARAFORMATCHANGE
-                | TXTBIT_MAXLENGTHCHANGE
-                | TXTBIT_SCROLLBARCHANGE,
+            notify,
         );
         if self.use_gdi.get() == resolved.gdi_custom {
             self.font_generation.set(generation);
@@ -3584,9 +3628,16 @@ pub(crate) fn pointer(surface: &Rc<Surface>, view: &NshView, event: &ItemPointer
     input.follow(view);
     let content = content_rect(view, &input);
     let (ox, oy) = input.origin.get();
-    let s = input.scale.get().max(0.01);
-    let x = ox + ((event.x - content.origin.x.0) * s).round() as i32;
-    let y = oy + ((event.y - content.origin.y.0) * s).round() as i32;
+    let s = input.scale.get();
+    let s = if s.is_finite() { s.max(0.01) } else { 1.0 };
+    let dx = (event.x - content.origin.x.0) * s;
+    let dy = (event.y - content.origin.y.0) * s;
+    let x = i64::from(ox)
+        .saturating_add(if dx.is_finite() { dx.round() as i64 } else { 0 })
+        .clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i32;
+    let y = i64::from(oy)
+        .saturating_add(if dy.is_finite() { dy.round() as i64 } else { 0 })
+        .clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i32;
     let mut keys = 0;
     if event.modifiers.shift {
         keys |= MK_SHIFT;
@@ -8624,6 +8675,21 @@ mod tests {
 
     #[test]
     fn extreme_scroll_offset_clamps_richedit_client_rect_and_survives_focus_and_blur() {
+        let twips_safe = |px: i32| i64::from(px).abs() * 1440 < i64::from(i32::MAX);
+        let assert_rect_twips_safe = |rc: RECT, ctx: &str| {
+            assert!(
+                twips_safe(rc.left)
+                    && twips_safe(rc.top)
+                    && twips_safe(rc.right)
+                    && twips_safe(rc.bottom)
+                    && rc.right >= rc.left
+                    && rc.bottom >= rc.top
+                    && twips_safe(rc.right - rc.left)
+                    && twips_safe(rc.bottom - rc.top),
+                "{ctx}: client rect {rc:?} violates 32-bit twips-safety invariant"
+            );
+        };
+
         let surface = Surface::new(Default::default());
         surface.resized((1280, 801), 1.0);
         let (view, input, mut cfg) = make_input_with_family(&surface, 510, "Segoe UI", "");
@@ -8640,12 +8706,8 @@ mod tests {
                 let content = content_rect(&view, &input);
                 let ((ox, oy), _) = InputState::geometry_of_scales(&view, content, scale, scale);
                 assert!(
-                    ox.abs() <= 32_000 && oy.abs() <= 32_000,
-                    "origin ({ox}, {oy}) at offset {offset_y} scale {scale} must stay within RichEdit twips-safe bounds"
-                );
-                assert!(
-                    (i64::from(oy.abs()) * 1440) < i64::from(i32::MAX),
-                    "twips conversion for oy={oy} must not overflow i32"
+                    twips_safe(ox) && twips_safe(oy),
+                    "origin ({ox}, {oy}) at offset {offset_y} scale {scale} must stay twips-safe"
                 );
             }
             // Real Win32 RichEdit focus -> follow -> client -> blur cycle must
@@ -8653,13 +8715,7 @@ mod tests {
             focus(&view);
             input.follow(&view);
             let rc = input.client();
-            assert!(
-                rc.left.abs() <= 32_000
-                    && rc.top.abs() <= 32_000
-                    && rc.right.abs() <= 64_000
-                    && rc.bottom.abs() <= 64_000,
-                "clamped client rect {rc:?} at offset {offset_y} exceeded expected bounds"
-            );
+            assert_rect_twips_safe(rc, "extreme scroll offset");
             blur(&view);
         }
 
@@ -8682,35 +8738,161 @@ mod tests {
             focus(&view);
             input.follow(&view);
             let rc_huge = input.client();
-            assert_eq!(rc_huge.right - rc_huge.left, 32_000);
+            assert_rect_twips_safe(rc_huge, "huge finite dimensions");
             assert!(
-                (rc_huge.bottom - rc_huge.top) <= 32_000,
-                "huge height must clamp to 32_000: {rc_huge:?}"
-            );
-            assert!(
-                (i64::from(rc_huge.bottom.abs()) * 1440) < i64::from(i32::MAX),
-                "clamped huge client rect {rc_huge:?} must stay twips-safe"
+                rc_huge.right > rc_huge.left && rc_huge.bottom > rc_huge.top,
+                "clamped huge client rect {rc_huge:?} should retain positive extent"
             );
             blur(&view);
 
             input.origin.set((i32::MAX, i32::MIN));
             input.set_size((f32::INFINITY, f32::NAN));
             let rc_nonfinite = input.client();
-            assert_eq!(rc_nonfinite.left, 32_000);
-            assert_eq!(rc_nonfinite.right, 32_000);
+            assert_rect_twips_safe(rc_nonfinite, "non-finite dimensions");
+            assert_eq!(rc_nonfinite.right, rc_nonfinite.left);
             if multiline {
-                assert_eq!(rc_nonfinite.top, -32_000);
-                assert_eq!(rc_nonfinite.bottom, -32_000);
+                assert_eq!(rc_nonfinite.bottom, rc_nonfinite.top);
             } else {
-                assert!(
-                    rc_nonfinite.top.abs() <= 64_000
-                        && rc_nonfinite.bottom.abs() <= 64_000
-                        && (rc_nonfinite.bottom - rc_nonfinite.top) <= 32_000,
-                    "single-line non-finite client rect {rc_nonfinite:?} must stay clamped"
-                );
+                // Single-line inputs with huge height and `NativeLine` metrics
+                // (including pathological ascent/height values) must keep `top`
+                // and `bottom` within 32-bit twips-safe bounds.
+                for (origin, size, native) in [
+                    (
+                        (71, RICHEDIT_SAFE_ORIGIN),
+                        (200.0_f32, 1_000_000.0_f32),
+                        richedit::LineMetrics {
+                            height: 24,
+                            ascent: 18,
+                        },
+                    ),
+                    (
+                        (71, RICHEDIT_SAFE_ORIGIN),
+                        (200.0_f32, 1_000_000.0_f32),
+                        richedit::LineMetrics {
+                            height: i32::MAX,
+                            ascent: i32::MIN,
+                        },
+                    ),
+                    (
+                        (71, -RICHEDIT_SAFE_ORIGIN),
+                        (200.0_f32, 1_000_000.0_f32),
+                        richedit::LineMetrics {
+                            height: -100,
+                            ascent: i32::MAX,
+                        },
+                    ),
+                ] {
+                    input.origin.set(origin);
+                    input.set_size(size);
+                    input.native_line.set(NativeLine::Fresh(native));
+                    let rc_single = input.client();
+                    assert_rect_twips_safe(rc_single, "single-line huge height with NativeLine");
+                }
             }
         }
 
+        destroyed(&surface);
+    }
+
+    #[test]
+    fn tall_scrolled_multiline_input_keeps_visible_band_inside_client() {
+        let twips_safe = |px: i32| i64::from(px).abs() * 1440 < i64::from(i32::MAX);
+        let surface = Surface::new(Default::default());
+        surface.resized((1280, 800), 1.0);
+
+        let parent = NshView::new(511, nsh_core::ViewKind::View);
+        parent.state_mut().frame = Bounds::new(
+            Point::new(Points(0.0), Points(-40_000.0)),
+            Size::new(Points(1280.0), Points(50_000.0)),
+        );
+        parent.insert_before(&surface.root, None);
+
+        let (view, input, mut cfg) = make_input_with_family(&surface, 512, "Segoe UI", "hello");
+        cfg.multiline = true;
+        config(&surface, &view, &cfg);
+        view.state_mut().frame = Bounds::new(
+            Point::new(Points(40.0), Points(0.0)),
+            Size::new(Points(600.0), Points(50_000.0)),
+        );
+        content(
+            &view,
+            Bounds::new(Point::default(), Size::new(Points(600.0), Points(50_000.0))),
+        );
+        view.insert_before(&parent, None);
+
+        focus(&view);
+        input.follow(&view);
+
+        assert_eq!(input.origin.get(), (40, -RICHEDIT_SAFE_ORIGIN));
+        let rc = input.client();
+        assert_eq!(rc.left, 40);
+        assert_eq!(rc.top, -RICHEDIT_SAFE_ORIGIN);
+        assert_eq!(rc.right, 640);
+        assert_eq!(rc.bottom - rc.top, 50_000);
+        assert!(
+            rc.top <= 0 && rc.bottom >= 800,
+            "visible window band [0..800] must stay inside client rect: {rc:?}"
+        );
+        assert!(
+            rc.top + 40_000 >= rc.top && rc.top + 40_800 <= rc.bottom,
+            "scrolled content band must stay strictly inside client rect: {rc:?}"
+        );
+        assert!(
+            twips_safe(rc.left)
+                && twips_safe(rc.top)
+                && twips_safe(rc.right)
+                && twips_safe(rc.bottom)
+                && twips_safe(rc.right - rc.left)
+                && twips_safe(rc.bottom - rc.top),
+            "tall scrolled client rect {rc:?} must satisfy twips-safety invariant"
+        );
+
+        // Pointer clicks in the visible band (view-local y = 40_200 -> client
+        // y = -32_000 + 40_200 = 8_200) and synthetic off-screen coordinates
+        // clamp cleanly for 16-bit LPARAM packing without wrapping.
+        for click_y in [40_200.0_f32, -100_000.0, 100_000.0] {
+            let down = ItemPointer {
+                kind: PointerKind::Down,
+                x: 20.0,
+                y: click_y,
+                clicks: 1,
+                modifiers: Modifiers::default(),
+                button: 0,
+                pointer: 1,
+                touch: false,
+                pen: false,
+            };
+            let up = ItemPointer {
+                kind: PointerKind::Up,
+                ..down
+            };
+            assert!(pointer(&surface, &view, &down));
+            assert!(pointer(&surface, &view, &up));
+        }
+
+        // Even much taller multiline inputs (100,000 px and 740,000 px) stay
+        // unclamped in extent and survive real RichEdit focus/follow/blur.
+        for height in [100_000.0_f32, 740_000.0_f32] {
+            view.state_mut().frame.size.height = Points(height);
+            content(
+                &view,
+                Bounds::new(Point::default(), Size::new(Points(600.0), Points(height))),
+            );
+            input.follow(&view);
+            let rc = input.client();
+            assert_eq!(rc.bottom - rc.top, height as i32);
+            assert!(
+                twips_safe(rc.left)
+                    && twips_safe(rc.top)
+                    && twips_safe(rc.right)
+                    && twips_safe(rc.bottom)
+                    && twips_safe(rc.right - rc.left)
+                    && twips_safe(rc.bottom - rc.top),
+                "tall multiline client rect ({height}) {rc:?} must stay twips-safe"
+            );
+        }
+
+        blur(&view);
         destroyed(&surface);
     }
 }
