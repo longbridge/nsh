@@ -344,7 +344,7 @@ impl Native for AndroidNative {
         self.tap(at.x.0, at.y.0, hold);
     }
 
-    fn hovers(&self) -> bool {
+    fn plugs_mouse(&self) -> bool {
         true
     }
 
