@@ -4360,9 +4360,9 @@ final class Mounter {
      * At a root (the surface, a modal), before it dispatches {@code e}: a mouse's secondary button pressed over a
      * view that listens to {@code onContextMenu}, or over a view inside one, tells it, and nothing else hears that
      * gesture (no press, no touch), as Android's own views open their context menu
-     * ({@code View.performButtonActionOnTouchDown}) and the desktops and iPadOS do. A text field on the way keeps
-     * the click for its own menu, and where no view listens the gesture goes on as before. Returns whether
-     * {@code e} is that gesture's.
+     * ({@code View.performButtonActionOnTouchDown}) and the desktops and iPadOS do. A text field or a web view on
+     * the way keeps the click for its own menu, and where no view listens the gesture goes on as before. Returns
+     * whether {@code e} is that gesture's.
      */
     boolean contextClick(View root, android.view.MotionEvent e) {
         int action = e.getActionMasked();
@@ -4375,7 +4375,7 @@ final class Mounter {
                 return false;
             }
             for (View v = TouchTracker.deepest(root, e.getX(), e.getY()); v != null; ) {
-                if (v instanceof InputBox || v instanceof android.widget.EditText) return false;
+                if (v instanceof InputBox || v instanceof android.widget.EditText || v instanceof WebBox) return false;
                 if (v instanceof Node) {
                     int id = ((Node) v).nodeId();
                     if (wants(id, Native.CONTEXT_MENU) && keyEnabled(id)) {

@@ -4,7 +4,8 @@ import { expect, open, test } from "nsh/test";
 test("a right click tells the view listening to onContextMenu where, with a mouse, and presses nothing", async () => {
   const app = await open("./ContextClick.tsx");
   const box = app.layout("id:listener")!;
-  await app.rightClick("id:listener");
+  // A spot of the listener's own, across its width: its middle is the listener's.
+  await app.rightClick("id:spot");
   await app.waitFor(`text:listener menu mouse ${Math.round(box.width / 2)}`);
   expect(app.texts().some((t) => t.includes("pressed"))).toBe(false);
 });
@@ -25,6 +26,13 @@ test("a right click where no view listens presses as before", async () => {
 test("a right click in a text field is the field's", async () => {
   const app = await open("./ContextClick.tsx");
   await app.rightClick("id:field");
+  await app.wait(500);
+  expect(app.texts().some((t) => t.includes("listener"))).toBe(false);
+});
+
+test("a right click in a web view is the page's", async () => {
+  const app = await open("./ContextClick.tsx");
+  await app.rightClick("id:page");
   await app.wait(500);
   expect(app.texts().some((t) => t.includes("listener"))).toBe(false);
 });

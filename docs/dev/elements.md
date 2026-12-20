@@ -286,7 +286,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   mounted. iOS: a `UITapGestureRecognizer` for the secondary button per listening view (iPad pointers, Mac
   Catalyst's mouse). Android: a mouse's secondary button down (`Mounter.contextClick`, at the surface's and each
   modal's root before the touch is dispatched), as Android's own views open their context menu; nothing else hears
-  that gesture, a text field (`InputBox`) on the way keeps it, and where no view listens it is a touch as before.
+  that gesture, a text field (`InputBox`) or a web view (`WebBox`) on the way keeps it for its own menu, and where
+  no view listens it is a touch as before.
   On touchscreens a menu belongs on `onLongPress`.
   Without a pointer: the keyboard's Menu key and Shift+F10 on the focused view (the web, Linux, `key_focus.rs`, Windows,
   `keyboard.rs`, where a focused text field without a listener shows its edit menu, and the headless driver's `keyboard.press("shift+f10")` there) and a screen reader's "show menu" action (macOS `AXShowMenu` on a view that
