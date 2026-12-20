@@ -142,6 +142,10 @@ layout and whenever the offset, scrollable content size, or viewport size change
 `scrollToPosition` animates by default. Set `animated: false` in its options to move immediately. A position in a
 long document can be revealed before its block has been laid out.
 
+When the editor's box gets shorter — the software keyboard lifted over the page, a window resized — with the caret
+in view, the editor scrolls to keep the caret in view, as a multiline `Input` does. A caret out of view (the reader
+scrolled elsewhere) is not brought back by a resize.
+
 ### Touch selection
 
 On iOS and Android the editor selects as the platform's own text views do. A long press selects the word under the
@@ -321,6 +325,11 @@ It also preserves literal text in link and image URLs and titles. For example, i
 When you remove a link, its text stays unlinked across Markdown export and import.
 For example, RichEditor writes a plain `https://example.org` as `https\://example.org`.
 It also escapes the first dot in `www.example.org` and the `@` in plain email addresses.
+
+Multiline headings stay together when you export and reimport Markdown.
+RichEditor can underline level-one and level-two headings with `===` or `---` to keep hard breaks between lines.
+It uses `&#13;` and `&#10;` where a literal line ending would split the heading or trim spaces.
+A hard break at the end of a heading or anywhere in levels three to six reads back as a newline in the text.
 
 ## Commands
 

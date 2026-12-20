@@ -119,6 +119,12 @@ function App() {
       const md = schema.serialize(schema.parseMarkdown("Issue ###\n---"));
       return schema.parseMarkdown(md).content?.[0].content?.[0].text ?? "";
     });
+    step("Multiline heading", () => {
+      const md = schema.serialize(schema.parseMarkdown("First\nsecond\n---"));
+      const blocks = schema.parseMarkdown(md).content;
+      const title = blocks?.[0];
+      return `${blocks?.length} ${title?.type} ${title?.attrs?.level} ${title?.content?.[0]?.text === "First\nsecond"}`;
+    });
     step("Serialize", () => tiny.serialize(tiny.parse("a\nb"), "text").replace("\n", "|"));
     step("Check", () => schema.check({ type: "doc", content: [{ type: "heading", content: [{ type: "text", text: "x" }] }] }).content?.[0].attrs?.level as unknown as string);
 

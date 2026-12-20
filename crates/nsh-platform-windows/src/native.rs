@@ -730,6 +730,28 @@ pub(crate) fn window_moved(surface: &Surface, hwnd: HWND) {
     let _ = (surface, hwnd);
 }
 
+/// The node of `view` changed its background color: a web view updates its
+/// default background (`WebItem::set_background`).
+pub(crate) fn style_changed(surface: &Surface, view: &NshView) {
+    #[cfg(feature = "webview")]
+    {
+        if view.kind() != nsh_core::ViewKind::WebView {
+            return;
+        }
+        let Ok(hosts) = surface.native.hosts.try_borrow() else {
+            return;
+        };
+        let Some(Host::Web(web)) = hosts.get(&view.id()) else {
+            return;
+        };
+        let web = web.clone();
+        drop(hosts);
+        web.set_background(view.state().style.background_color);
+    }
+    #[cfg(not(feature = "webview"))]
+    let _ = (surface, view);
+}
+
 /// The view's frame changed: its item fills it again.
 pub(crate) fn resized(view: &NshView) {
     let mut s = view.state_mut();
