@@ -4156,6 +4156,151 @@ fn a_native_component_from_rust_is_named() {
     assert!(props, "its props reach it");
 }
 
+/// A Rust component whose root is [`NativeHost`]: it makes that one on its
+/// own host, under a second id of that node.
+#[derive(Default)]
+struct NativeHostWrapper;
+
+impl Component for NativeHostWrapper {
+    type Props = NativeHostProps;
+    type Event = NoEvent;
+
+    fn view(_: NativeHostProps, _: Scope<NoEvent>) -> impl IntoElement {
+        NativeHost::element(NativeHostProps {})
+    }
+}
+
+/// A Rust component whose root is a GPU view naming a registered renderer.
+#[derive(Default)]
+struct GpuViewHost;
+
+impl Component for GpuViewHost {
+    type Props = NativeHostProps;
+    type Event = NoEvent;
+
+    fn view(_: NativeHostProps, _: Scope<NoEvent>) -> impl IntoElement {
+        crate::element::gpu_view()
+            .renderer_named("test/scene")
+            .prop("exposure", serde_json::json!(1.5))
+            .flex_1()
+    }
+}
+
+/// A Rust component whose root is [`GpuViewHost`].
+#[derive(Default)]
+struct GpuViewHostWrapper;
+
+impl Component for GpuViewHostWrapper {
+    type Props = NativeHostProps;
+    type Event = NoEvent;
+
+    fn view(_: NativeHostProps, _: Scope<NoEvent>) -> impl IntoElement {
+        GpuViewHost::element(NativeHostProps {})
+    }
+}
+
+/// A view holding [`NativeHostWrapper`].
+#[derive(Default)]
+struct NativeHostParent;
+
+impl Component for NativeHostParent {
+    type Props = NativeHostProps;
+    type Event = NoEvent;
+
+    fn view(_: NativeHostProps, _: Scope<NoEvent>) -> impl IntoElement {
+        view()
+            .flex_1()
+            .child(NativeHostWrapper::element(NativeHostProps {}))
+    }
+}
+
+/// A view holding [`GpuViewHostWrapper`].
+#[derive(Default)]
+struct GpuViewHostParent;
+
+impl Component for GpuViewHostParent {
+    type Props = NativeHostProps;
+    type Event = NoEvent;
+
+    fn view(_: NativeHostProps, _: Scope<NoEvent>) -> impl IntoElement {
+        view()
+            .flex_1()
+            .child(GpuViewHostWrapper::element(NativeHostProps {}))
+    }
+}
+
+/// The id of the view `pred` picks out of `items`, once.
+fn the_view(items: &[MountItem], what: &str, pred: impl Fn(&MountItem) -> bool) -> NodeId {
+    let ids: Vec<NodeId> = items
+        .iter()
+        .filter(|i| pred(i))
+        .filter_map(MountItem::view)
+        .collect();
+    let [id] = ids[..] else {
+        panic!("one {what}: {items:#?}");
+    };
+    id
+}
+
+/// A native component made by a component whose root is another component
+/// is named to the platform under the id its view was made with, not the
+/// nested component's other id for that node.
+#[test]
+fn a_native_component_under_a_component_root_is_named_by_its_view_id() {
+    let mut c = core();
+    c.mount_root(&Root::new::<NativeHostParent>(|| NativeHostProps {}));
+    let items = c.commit().unwrap().items;
+    let made = the_view(&items, "native view", |i| {
+        matches!(
+            i,
+            MountItem::Create {
+                kind: ViewKind::Native,
+                ..
+            }
+        )
+    });
+    let named = the_view(
+        &items,
+        "component name",
+        |i| matches!(i, MountItem::Component { name, .. } if &**name == "test.native"),
+    );
+    let props = the_view(&items, "component props", |i| {
+        matches!(i, MountItem::ComponentProps { props, .. }
+            if props.iter().any(|(k, _)| &**k == "items"))
+    });
+    assert_eq!(named, made, "{items:#?}");
+    assert_eq!(props, made, "{items:#?}");
+}
+
+/// A GPU view made by a component whose root is another component gets
+/// its renderer under the id its view was made with.
+#[test]
+fn a_gpu_view_under_a_component_root_gets_its_renderer_by_its_view_id() {
+    let mut c = core();
+    let source = crate::gpu::GpuSource::new(1_u8);
+    let mut registry = crate::element::Registry::new();
+    registry.gpu_renderer_source("test/scene", source.clone());
+    c.set_components(registry);
+    c.mount_root(&Root::new::<GpuViewHostParent>(|| NativeHostProps {}));
+    let items = c.commit().unwrap().items;
+    let gpu = the_view(
+        &items,
+        "renderer",
+        |i| matches!(i, MountItem::GpuView { source: Some(s), .. } if *s == source),
+    );
+    let props = the_view(&items, "GPU view props", |i| {
+        matches!(i, MountItem::ComponentProps { props, .. }
+            if props.iter().any(|(k, _)| &**k == "exposure"))
+    });
+    assert_eq!(gpu, props, "{items:#?}");
+    assert!(
+        items
+            .iter()
+            .any(|i| matches!(i, MountItem::Create { id, .. } if *id == gpu)),
+        "the renderer names a view that was made: {items:#?}"
+    );
+}
+
 /// A Rust component that binds a native component's prop.
 #[derive(Default)]
 struct AnimatedNativeHost;
