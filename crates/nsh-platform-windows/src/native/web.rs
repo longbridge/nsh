@@ -138,7 +138,9 @@ use webview2_com::{
         COREWEBVIEW2_PERMISSION_KIND_MICROPHONE, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
         COREWEBVIEW2_PERMISSION_STATE_DENY, COREWEBVIEW2_POINTER_EVENT_KIND,
         COREWEBVIEW2_PREFERRED_COLOR_SCHEME, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
-        COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT, COREWEBVIEW2_WEB_ERROR_STATUS,
+        COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT, COREWEBVIEW2_PROCESS_FAILED_KIND,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED, COREWEBVIEW2_WEB_ERROR_STATUS,
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT, ICoreWebView2, ICoreWebView2_2,
         ICoreWebView2_4, ICoreWebView2_13, ICoreWebView2CompositionController,
         ICoreWebView2Controller, ICoreWebView2Controller2, ICoreWebView2Controller3,
@@ -1276,10 +1278,18 @@ impl WebItem {
             unsafe { args.SetState(state) }
         }));
         let weak = Rc::downgrade(self);
-        let failed = ProcessFailedEventHandler::create(Box::new(move |_, _| {
-            if let Some(item) = weak.upgrade() {
-                item.evaluations.process_terminated();
-            }
+        let failed = ProcessFailedEventHandler::create(Box::new(move |_, args| {
+            let Some(item) = weak.upgrade() else {
+                return Ok(());
+            };
+            let kind = args
+                .and_then(|args| {
+                    let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND(0);
+                    // SAFETY: a WebView2 call on the live event.
+                    unsafe { args.ProcessFailedKind(&mut kind).ok().map(|()| kind) }
+                })
+                .unwrap_or(COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED);
+            item.on_process_failed(kind);
             Ok(())
         }));
         let weak = Rc::downgrade(self);
@@ -1342,6 +1352,29 @@ impl WebItem {
         }
         self.emitter.emit(EventKind::Message, || {
             EventPayload::Map(vec![("data", PayloadValue::Str(data))])
+        });
+    }
+
+    /// Aborts pending evaluations and notifies an active view when the
+    /// page's own WebView2 process exits (`ERR_NSH_WEBVIEW_TERMINATED`).
+    fn on_process_failed(&self, kind: COREWEBVIEW2_PROCESS_FAILED_KIND) {
+        let Some(message) = process_failed_message(kind) else {
+            return;
+        };
+        self.evaluations.process_terminated();
+        if !self.is_active() {
+            return;
+        }
+        log::warn!(target: "js", "web view: {message}");
+        // The app keeps running; the page comes back on its next reload.
+        self.emitter.emit(EventKind::Error, || {
+            EventPayload::Map(vec![
+                ("message", PayloadValue::Str(message.into())),
+                (
+                    "code",
+                    PayloadValue::Str(nsh_core::element::codes::WEBVIEW_TERMINATED.into()),
+                ),
+            ])
         });
     }
 
@@ -5109,6 +5142,200 @@ mod tests {
         // SAFETY: destroys this test's own windows.
         let _ = unsafe { DestroyWindow(child) };
         let _ = unsafe { DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn process_failed_emits_webview_terminated_for_fatal_process_exits() {
+        use nsh_core::{MountItem, ViewKind};
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        for (kind, expected_message) in [
+            (
+                COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
+                "The web content process terminated",
+            ),
+            (
+                COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+                "The browser process terminated",
+            ),
+        ] {
+            let app = crate::app::AppView::new(None, Default::default()).expect("app view");
+            let surface = app.surface().clone();
+            surface.record_events();
+            surface.mounter.borrow_mut().apply(
+                &surface,
+                &MountItem::Create {
+                    id: 2,
+                    kind: ViewKind::WebView,
+                },
+            );
+            surface
+                .view(2)
+                .expect("web view")
+                .state_mut()
+                .events
+                .set(EventKind::Error, true);
+            let web = crate::native::web_item(&surface, 2).expect("web item");
+            let _ = surface.take_events();
+
+            web.on_process_failed(kind);
+            assert!(
+                web.evaluations.is_process_gone(),
+                "fatal ProcessFailed ({}) must abort pending evaluations",
+                kind.0
+            );
+            let events = surface.take_events();
+            assert_eq!(
+                events.len(),
+                1,
+                "expected one Error event for kind {}",
+                kind.0
+            );
+            let (node_id, event_kind, payload) = &events[0];
+            assert_eq!(*node_id, 2);
+            assert_eq!(*event_kind, EventKind::Error);
+            assert_eq!(
+                *payload,
+                EventPayload::Map(vec![
+                    ("message", PayloadValue::Str(expected_message.into())),
+                    (
+                        "code",
+                        PayloadValue::Str(nsh_core::element::codes::WEBVIEW_TERMINATED.into()),
+                    ),
+                ])
+            );
+
+            // SAFETY: destroys this test's own hidden host window.
+            let _ = unsafe { DestroyWindow(app.hwnd()) };
+        }
+    }
+
+    #[test]
+    fn process_failed_ignores_non_fatal_and_auxiliary_process_failures() {
+        use nsh_core::{MountItem, ViewKind};
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_PPAPI_BROKER_PROCESS_EXITED,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_PPAPI_PLUGIN_PROCESS_EXITED,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_SANDBOX_HELPER_PROCESS_EXITED,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_UNKNOWN_PROCESS_EXITED,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_UTILITY_PROCESS_EXITED,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let app = crate::app::AppView::new(None, Default::default()).expect("app view");
+        let surface = app.surface().clone();
+        surface.record_events();
+        surface.mounter.borrow_mut().apply(
+            &surface,
+            &MountItem::Create {
+                id: 2,
+                kind: ViewKind::WebView,
+            },
+        );
+        surface
+            .view(2)
+            .expect("web view")
+            .state_mut()
+            .events
+            .set(EventKind::Error, true);
+        let web = crate::native::web_item(&surface, 2).expect("web item");
+        let _ = surface.take_events();
+
+        for kind in [
+            COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_UTILITY_PROCESS_EXITED,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_SANDBOX_HELPER_PROCESS_EXITED,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_PPAPI_PLUGIN_PROCESS_EXITED,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_PPAPI_BROKER_PROCESS_EXITED,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_UNKNOWN_PROCESS_EXITED,
+        ] {
+            web.on_process_failed(kind);
+            assert!(
+                !web.evaluations.is_process_gone(),
+                "non-fatal/auxiliary ProcessFailed ({}) must not mark process gone",
+                kind.0
+            );
+            assert!(
+                surface.take_events().is_empty(),
+                "non-fatal/auxiliary ProcessFailed ({}) must not emit ERR_NSH_WEBVIEW_TERMINATED",
+                kind.0
+            );
+        }
+
+        // SAFETY: destroys this test's own hidden host window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn process_failed_aborts_evaluations_without_emitting_when_inactive() {
+        use nsh_core::{MountItem, ViewKind};
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        for (label, deactivate) in [
+            ("closed", (|w: &WebItem| w.closed.set(true)) as fn(&WebItem)),
+            (
+                "closing",
+                (|w: &WebItem| w.closing.set(true)) as fn(&WebItem),
+            ),
+            (
+                "retired",
+                (|w: &WebItem| w.retired.set(true)) as fn(&WebItem),
+            ),
+        ] {
+            let app = crate::app::AppView::new(None, Default::default()).expect("app view");
+            let surface = app.surface().clone();
+            surface.record_events();
+            surface.mounter.borrow_mut().apply(
+                &surface,
+                &MountItem::Create {
+                    id: 2,
+                    kind: ViewKind::WebView,
+                },
+            );
+            surface
+                .view(2)
+                .expect("web view")
+                .state_mut()
+                .events
+                .set(EventKind::Error, true);
+            let web = crate::native::web_item(&surface, 2).expect("web item");
+            let _ = surface.take_events();
+
+            deactivate(&web);
+            web.on_process_failed(COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED);
+            assert!(
+                web.evaluations.is_process_gone(),
+                "{label}: ProcessFailed must still abort pending evaluations"
+            );
+            assert!(
+                surface.take_events().is_empty(),
+                "{label}: inactive controller must not emit ERR_NSH_WEBVIEW_TERMINATED"
+            );
+
+            // SAFETY: destroys this test's own hidden host window.
+            let _ = unsafe { DestroyWindow(app.hwnd()) };
+        }
+    }
+}
+
+/// The termination message when a WebView2 `ProcessFailed` event ended the
+/// page's own process; `None` for non-fatal or auxiliary process failures
+/// (unresponsive scripts, subframes, GPU or utility processes) where the
+/// top-level document keeps running.
+fn process_failed_message(kind: COREWEBVIEW2_PROCESS_FAILED_KIND) -> Option<&'static str> {
+    match kind {
+        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED => {
+            Some("The web content process terminated")
+        }
+        COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED => {
+            Some("The browser process terminated")
+        }
+        _ => None,
     }
 }
 
