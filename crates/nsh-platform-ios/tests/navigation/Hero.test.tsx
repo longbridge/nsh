@@ -407,13 +407,14 @@ test("halfway through the back button's pop, the hero is halfway to its source",
   // the swipe.
   const cut = width(mid.magenta) * height(mid.magenta) - mid.magenta.count;
   console.log(`mid corners cut ${cut} px`);
-  expect(cut).toBeGreaterThan(400);
-  expect(cut).toBeLessThan(900);
+  expect(cut).toBeGreaterThan(px2(400, mid.scale));
+  expect(cut).toBeLessThan(px2(900, mid.scale));
   // Both pages show their backgrounds above the band: the list on the
   // left, under UIKit's shade, the page that leaves on the right.
-  const row = mid.band - 60;
-  const below = light(mid, row, 8, mid.page - 8);
-  const leaving = light(mid, row, mid.page + 8, mid.width - 8);
+  const row = mid.band - Math.round(px(60, mid.scale));
+  const m = Math.round(px(8, mid.scale));
+  const below = light(mid, row, m, mid.page - m);
+  const leaving = light(mid, row, mid.page + m, mid.width - m);
   console.log(`row ${row}: list ${below.toFixed(3)} light, page ${leaving.toFixed(3)} light`);
   expect(below).toBeGreaterThan(0.9);
   expect(leaving).toBeGreaterThan(0.8);
