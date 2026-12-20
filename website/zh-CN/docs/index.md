@@ -40,7 +40,7 @@ Native Shell（简称 NSH）是一个 Rust First 的全平台原生 UI 框架，
 
 导航栈、返回手势、对话框与快捷键同样遵循各平台约定（[导航](./navigation.md)）。
 
-## 保留模式
+## Retained Mode
 
 NSH 跨帧保留原生视图，每次更新只改动真正变化的属性：
 

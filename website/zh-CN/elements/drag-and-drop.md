@@ -1,12 +1,12 @@
 ---
-title: 拖放
+title: Drag and drop
 description: "任何视图都可使用的应用内拖放属性：拖动源上的拖动值和预览，放置目标上的 canDrop 与拖动事件，拖入状态和指针位置以绘制插入线，按 Escape 取消。"
 order: 135
 group: primitives
 demo: el-drag-and-drop
 ---
 
-# 拖放
+# Drag and drop
 
 在应用内，任何视图都可以拖到另一个视图上：把一行拖进一个分组、把一个分类拖到另一个之上、把卡片拖到另一列。带有 `dragValue` 的视图是携带该值的拖动源；带有 `onDrop` 的视图是放置目标。放置目标决定是否接受该值（`canDrop`），用 `data-drag-over:` 类显示有拖动经过，通过 `onDragOver` 得知指针在其中的位置（用来在前或后绘制插入线），并在松开时收到该值（`onDrop`）。这些属性与 `onFileDrop` 并列，后者接收从其他应用拖入的文件和链接。
 
