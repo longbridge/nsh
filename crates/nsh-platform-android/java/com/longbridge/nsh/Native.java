@@ -431,6 +431,9 @@ final class Native {
      * An event with an object payload ({@code Double}, {@code Boolean} or
      * {@code String} values), or a single value when {@code keys} is null.
      */
+    /** {@code text} (and {@code html}, empty when none) dropped on view {@code id} at ({@code x}, {@code y}) of the surface (dp). */
+    static native void textDrop(long handle, int id, String text, String html, float x, float y);
+
     static native void eventMap(long handle, int id, int kind, String[] keys, Object[] values);
 
     /**

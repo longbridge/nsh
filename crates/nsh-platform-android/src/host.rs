@@ -2080,6 +2080,38 @@ extern "system" fn Java_com_longbridge_nsh_Native_paste(
     }
 }
 
+/// Text dropped on view `id` (see `Native.textDrop`).
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_textDrop(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    id: jint,
+    text: JString<'_>,
+    html: JString<'_>,
+    x: jfloat,
+    y: jfloat,
+) {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let text: String = env.get_string(&text).map(Into::into).unwrap_or_default();
+    let html: String = env.get_string(&html).map(Into::into).unwrap_or_default();
+    if text.is_empty() && html.is_empty() {
+        return;
+    }
+    if let Some(control) = host.control() {
+        control.dispatch_event(
+            id as NodeId,
+            EventKind::TextDrop,
+            EventPayload::TextDrop(Box::new(nsh_core::TextDrop::new(
+                text,
+                html,
+                point(px(x), px(y)),
+            ))),
+        );
+    }
+}
+
 /// A file drag's enter or drop (`FileDrops.java`): `kind` is
 /// `onFileDragEnter` or `onFileDrop`, `uris` the files' `file:` URLs; a
 /// drop's point (`x`, `y`) is in the surface's points, as `pageX` / `pageY`.

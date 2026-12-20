@@ -4379,6 +4379,11 @@ final class Mounter {
     }
 
     /** Whether {@code id} is a file drop destination: it listens to `onFileDrop` and is enabled. */
+    /** Whether {@code id} takes a drop of text ({@code TextDrop}): it listens and is enabled. */
+    boolean takesTextDrops(int id) {
+        return wants(id, Native.TEXT_DROP) && keyEnabled(id);
+    }
+
     boolean takesFileDrops(int id) {
         return wants(id, Native.FILE_DROP) && keyEnabled(id);
     }
@@ -5144,6 +5149,13 @@ final class Mounter {
         long handle = handle();
         if (handle == 0) return;
         Native.fileDrop(handle, id, kind, uris, x / density, y / density);
+    }
+
+    /** A drop of {@code text} (and {@code html}) on {@code id} ({@link FileDrops}); its point in the surface's pixels. */
+    void textDrop(int id, String text, String html, float x, float y) {
+        long handle = handle();
+        if (handle == 0) return;
+        Native.textDrop(handle, id, text, html, x / density, y / density);
     }
 
     /**
