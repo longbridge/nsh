@@ -7,7 +7,7 @@
 //! queue (`exec_sync`) and returns once the input is handed over.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     ffi::CStr,
     rc::Weak,
     sync::{Arc, Mutex},
@@ -96,8 +96,8 @@ const RELEASE_TRANSITION: &str = "nsh.ios.releaseTransition";
 ///   `nsh.ios.releaseTransition` lets it run on to its end: a transition
 ///   UIKit runs by itself (the back button's pop) has no point a finger
 ///   can hold it at, as it holds a back swipe, for a look at what moves
-///   along with it. When none could be held, the release rejects with
-///   why.
+///   along with it. One hold at a time; when none could be held, the
+///   release rejects with why.
 ///
 /// Not part of `nsh test`'s steps: only for a test session of an app that
 /// declares these calls (`capabilities.host`), as the platform's own tests
@@ -145,8 +145,25 @@ pub(crate) fn handle_test_calls(view: &Inner) {
                 else {
                     return call.reject("the fraction is a number from 0 to 1");
                 };
-                HOLD.with(|h| *h.borrow_mut() = Some(Hold::Waiting(fraction)));
-                watch(MainThreadBound::new(window, mtm), Instant::now());
+                // One hold at a time: a second one is the test's mistake,
+                // and releasing the first for it would let that transition
+                // run on unseen.
+                let pending = HOLD.with(|h| match &*h.borrow() {
+                    None => None,
+                    Some(Hold::Failed(why)) => Some(why.clone()),
+                    Some(Hold::Waiting { .. } | Hold::Held(_)) => {
+                        Some("a transition is held or waited for already".into())
+                    }
+                });
+                if let Some(why) = pending {
+                    return call.reject(why);
+                }
+                let id = HOLDS.with(|n| {
+                    n.set(n.get() + 1);
+                    n.get()
+                });
+                HOLD.with(|h| *h.borrow_mut() = Some(Hold::Waiting { fraction, id }));
+                watch(MainThreadBound::new(window, mtm), id, Instant::now());
                 call.resolve(nsh_core::JsonValue::Null);
             });
         });
@@ -157,11 +174,14 @@ thread_local! {
     /// The transition `nsh.ios.holdTransition` waits for or holds (main
     /// thread).
     static HOLD: RefCell<Option<Hold>> = const { RefCell::new(None) };
+    /// How many holds started: the one a look for a transition is for.
+    static HOLDS: Cell<u64> = const { Cell::new(0) };
 }
 
 enum Hold {
-    /// None runs yet: the next one is held at this fraction.
-    Waiting(f64),
+    /// None runs yet: the next one is held at `fraction`, by the looks of
+    /// hold `id`.
+    Waiting { fraction: f64, id: u64 },
     /// The animator of the one held, paused.
     Held(Retained<AnyObject>),
     /// Why none could be held: `nsh.ios.releaseTransition` rejects with it.
@@ -175,11 +195,12 @@ const TRANSITION_STARTS: Duration = Duration::from_secs(10);
 const ANIMATING_ACTIVE: isize = 1;
 
 /// Holds the transition of a stack in `window` once one runs, looking for
-/// it every half frame: the first frame of it shows before it is held.
-fn watch(window: MainThreadBound<Retained<UIWindow>>, since: Instant) {
+/// it every half frame, for hold `id`: its first frame shows before it is
+/// held.
+fn watch(window: MainThreadBound<Retained<UIWindow>>, id: u64, since: Instant) {
     let mtm = MainThreadMarker::new().expect("main queue");
     let Some(fraction) = HOLD.with(|h| match &*h.borrow() {
-        Some(Hold::Waiting(f)) => Some(*f),
+        Some(Hold::Waiting { fraction, id: of }) if *of == id => Some(*fraction),
         _ => None,
     }) else {
         return;
@@ -218,7 +239,7 @@ fn watch(window: MainThreadBound<Retained<UIWindow>>, since: Instant) {
     }
     let when = DispatchTime::NOW.time(FRAME.as_nanos() as i64 / 2);
     if DispatchQueue::main()
-        .after(when, move || watch(window, since))
+        .after(when, move || watch(window, id, since))
         .is_err()
     {
         fail("the main queue takes no later look".into());
@@ -353,7 +374,7 @@ fn release_transition() -> Result<(), String> {
             };
             Ok(())
         }
-        Some(Hold::Waiting(_)) => Err("no transition started to hold".into()),
+        Some(Hold::Waiting { .. }) => Err("no transition started to hold".into()),
         Some(Hold::Failed(why)) => Err(why),
         None => Err("no transition is held".into()),
     }
