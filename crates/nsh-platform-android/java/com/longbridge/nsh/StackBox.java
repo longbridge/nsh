@@ -796,7 +796,8 @@ final class StackBox extends FrameLayout implements Node {
         boolean turning = !gesture && turnsBack(lower, upper);
         // From where the gesture or the push left the pages: a fade's alpha, a slide's offset.
         float progress = gesture || turning ? placed : 0;
-        if (transition != null) {
+        // One that ended or was cancelled is left alone: `end()` on an animator not running starts and ends it again.
+        if (transition != null && transition.isRunning()) {
             // The push stops where it got; another transition settles where it was going (a page it took off goes).
             if (turning) transition.cancel();
             else transition.end();
