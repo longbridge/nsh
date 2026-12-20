@@ -5360,6 +5360,23 @@ key enter
 expect Activated: 1
 covers [events] DataTable.onRowActivate
 
+# base-data-table-scroll
+# Both axes exceed the native scroll limit. The ref and the event use
+# logical points even when the native scroll views use scaled offsets.
+tap id:case-base-data-table-scroll
+expect Body 0,0 4000000x4000000 in 300x160
+tap id:partial
+expect Body 17,9 4000000x4000000 in 300x160
+tap id:read
+expect Read 17,9
+tap id:resize
+expect Body 17,9 3500000x4000000 in 300x160
+tap id:edge
+expect Body 0,3999840 3500000x4000000 in 300x160
+tap id:read
+expect Read 0,3999840
+covers [events] onScroll
+
 # base-data-table-fit-grow
 tap id:case-base-data-table-fit-grow
 # The name column fits its text once the rows come; the qty column grows
