@@ -14,12 +14,6 @@ workspace = true
 
 [features]
 default = ["webview"]
-# The official nshm a TSX app runs without building Rust (`nsh-cli`
-# `runtime_nshm.rs`): `nsh-extra` with every module and `nsh-icon`'s
-# `<Icon>`. Off by default: an app's generated workspace builds this host
-# with its own nshm, at the features the app turns on; the distribution's
-# host (`cargo xtask dist`) turns it on.
-nshm = ["dep:nsh-core", "dep:nsh-extra", "dep:nsh-icon"]
 # Web views (WebKitGTK 6.0): `libwebkitgtk-6.0-dev` to build; off, a web
 # view shows a placeholder.
 webview = ["nsh-platform-linux/webview"]
@@ -32,6 +26,3 @@ nsh-base.workspace = true
 nsh-platform-linux = { workspace = true, features = ["dev"] }
 nsh-dev.workspace = true
 nsh-engine = { workspace = true, features = ["js"] }
-nsh-core = { workspace = true, optional = true }
-nsh-extra = { workspace = true, optional = true, features = ["camera", "location", "photos", "push", "share", "speech"] }
-nsh-icon = { workspace = true, optional = true }
