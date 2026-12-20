@@ -129,7 +129,9 @@ pub(crate) fn dist() -> anyhow::Result<()> {
             );
         }
         let package = "nsh-linux-host";
-        let mut args = vec!["build", "--release", "-p", package];
+        // With the official nshm a TSX app runs without building Rust
+        // (`nsh-cli` `runtime_nshm.rs`).
+        let mut args = vec!["build", "--release", "-p", package, "--features", "nshm"];
         if !webkit {
             args.push("--no-default-features");
         }
@@ -143,7 +145,7 @@ pub(crate) fn dist() -> anyhow::Result<()> {
     if cfg!(windows) {
         let package = "nsh-windows-host";
         cargo(
-            &["build", "--release", "-p", package],
+            &["build", "--release", "-p", package, "--features", "nshm"],
             "the development host for Windows",
         )?;
         copy_executable(

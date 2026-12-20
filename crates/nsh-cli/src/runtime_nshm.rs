@@ -2,7 +2,8 @@
 //! that uses only those runs without building Rust (nsh-docs
 //! `dev/nshm.md`, "Dev-loop budget").
 //!
-//! The distribution's macOS host is built with its `nshm` feature: it links
+//! The distribution's development hosts for macOS, Linux and Windows are
+//! built with their `nshm` feature: it links
 //! `nsh-extra` with every module and `nsh-icon`'s `<Icon>` next to
 //! `nsh/base`, and describes their sets when run with [`DESCRIBE`]. An app
 //! with no crate of its own whose Rust nshm are all served ([`serves`]: `nsh-extra`, an
@@ -12,7 +13,7 @@
 //! features still decide what it may import: the description leaves out
 //! the modules of `nsh-extra` whose feature the app did not turn on.
 //!
-//! `nsh run` and `nsh dev` for macOS take this path, and so does `nsh
+//! `nsh run` and `nsh dev` for this machine's desktop take this path, and so does `nsh
 //! package --target macos` on Apple silicon when the prebuilt release
 //! runner has them as parts ([`runner_serves`]): its link kit relinks it
 //! with the modules of `nsh-extra` the app turns on and `nsh-icon` when the
@@ -230,7 +231,7 @@ fn described() -> anyhow::Result<&'static Description> {
     if let Some(d) = DESCRIBED.get() {
         return Ok(d);
     }
-    let host = crate::runtime::file(crate::runtime::Platform::MacOs, false)?;
+    let host = crate::runtime::file(crate::run::Target::native().platform(), false)?;
     // A host without the `nshm` feature (an older runtime) does not know
     // the argument and starts as a host: it gets [`DESCRIBE_TIMEOUT`].
     let mut child = Command::new(&host)
@@ -272,7 +273,7 @@ fn described() -> anyhow::Result<&'static Description> {
 /// Whether a host built for this command serves the nshm: the
 /// distribution's (or `NSH_RUNTIME`'s) host, not one a checkout builds.
 pub(crate) fn available() -> bool {
-    cfg!(target_os = "macos")
+    cfg!(any(target_os = "macos", target_os = "linux", windows))
         && (std::env::var_os("NSH_RUNTIME").is_some() || crate::runtime::cli_checkout().is_none())
 }
 

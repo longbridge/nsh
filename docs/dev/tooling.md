@@ -1379,9 +1379,9 @@ fetched through `nshm::fetch::Fetch`, compared by `nsh_js::surface`); its tests 
 
 Builds that link nothing of the app's own (`rust_app.rs`):
 
-- An app with no `"rust"` whose Rust nshm are all ones the prebuilt macOS development host serves (`runtime_nshm.rs`:
+- An app with no `"rust"` whose Rust nshm are all ones the prebuilt development host serves (macOS, Linux and Windows) (`runtime_nshm.rs`:
   nsh's own `nsh-extra`, and `nsh-icon` from crates.io at the major version the host links) builds nothing for
-  `nsh run` / `nsh dev --target macos`: the distribution's host is built with its `nshm` feature (`nsh-extra` with
+  `nsh run` / `nsh dev` for this machine's desktop: the distribution's macOS, Linux and Windows hosts are built with its `nshm` feature (`nsh-extra` with
   every module, `nsh-icon`'s `<Icon>`), and `nsh` asks it for their sets (`nsh-macos-host --describe-nshm`), keeping
   only the `nsh-extra` modules of the features the app turns on. `nsh package --target macos` on Apple silicon takes
   the same path when the prebuilt release runner has them as parts: `nsh-macos-app`'s `nshm` feature reaches each

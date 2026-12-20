@@ -1481,14 +1481,17 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
         Command::Package(args) => args.target.asset_target(),
         _ => None,
     };
-    // A TSX app whose Rust nshm the development host serves runs on it
-    // as is, with no Rust to build, and packages for macOS on Apple
-    // silicon by relinking the prebuilt runner that has them as parts
+    // A TSX app whose Rust nshm this machine's development host (macOS,
+    // Linux, Windows) serves runs on it as is, with no Rust to build, and
+    // packages for macOS on Apple silicon by relinking the prebuilt runner that has them as parts
     // (`runtime_nshm`).
     let on_host = match &command {
-        Command::Run { .. } | Command::Dev { .. } => {
-            target == Some(nsh_core::platform::Os::MacOs) && runtime_nshm::available()
-        }
+        Command::Run { target: host, .. }
+        | Command::Dev {
+            target: host,
+            server_only: false,
+            ..
+        } => *host == run::Target::native() && runtime_nshm::available(),
         Command::Package(args) => {
             args.target == package::PackageTarget::Macos
                 && args.arch.is_none_or(|a| a == package::Arch::Arm64)
