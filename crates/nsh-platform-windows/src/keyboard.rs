@@ -1370,6 +1370,14 @@ fn core_event(event: &KeyEvent, down: bool, default_prevented: bool) -> nsh_core
     key
 }
 
+/// Whether the focused view (or an enabled keyboard ancestor) captures
+/// `event` (`captureKeys`): a shortcut recorder takes F11 and the dev
+/// host's reload too, so the window's own shortcuts leave it alone.
+pub(crate) fn captured(surface: &Surface, event: &KeyEvent) -> bool {
+    event_target(surface, surface.input_root().id(), event)
+        .is_some_and(|view| captures_event(surface, &view, event))
+}
+
 /// A key down on the focused custom view (or a focused `Input` whose key
 /// passes to its ancestors): reports it and says whether a capture consumed
 /// it (no native default follows).

@@ -1952,8 +1952,10 @@ pub(crate) fn key(surface: &Rc<Surface>, event: KeyEvent) -> bool {
         input.context_key.set(false);
     }
     // The window's shortcuts (full screen, the dev host's reload) work
-    // wherever the focus is.
-    let shortcut = surface.shortcuts.borrow().iter().any(|f| f(&event));
+    // wherever the focus is, except on a view that captures the key (a
+    // shortcut recorder records F11 rather than going full screen).
+    let shortcut = !crate::keyboard::captured(surface, &event)
+        && surface.shortcuts.borrow().iter().any(|f| f(&event));
     let handled = shortcut
         || crate::system::key(surface, &event)
         // The app's bindings come first (a focused view's raw path runs
