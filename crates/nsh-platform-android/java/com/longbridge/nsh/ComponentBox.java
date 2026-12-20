@@ -153,17 +153,21 @@ final class ComponentBox extends Box {
         handed.clear();
     }
 
-    /**
-     * Deleted while its page still shows leaving ({@link Mounter#delete}): the component hears at once that its
-     * element is gone, and a still of what its view showed takes the view's place until the box is taken down. With no
-     * still ({@link Frozen#of}), the box shows only its own look meanwhile (none for a bar out of sight): a component
-     * may no longer draw once it let go of what it held.
-     */
-    void freeze() {
+    /** The view a still of the box is taken of ({@link Mounter#freezeDeleted}), or null when it has none. */
+    android.view.View stillOf() {
         NshComponent c = component;
-        if (c == null) return;
-        android.view.View view = c.view();
-        Frozen still = view != null && view.getParent() == this ? Frozen.of(view, mounter) : null;
+        android.view.View view = c != null ? c.view() : null;
+        return view != null && view.getParent() == this ? view : null;
+    }
+
+    /**
+     * Deleted while its page still shows leaving ({@link Mounter#delete}), as the batch ends: the component hears its
+     * element is gone, and {@code still}, a still of what its view showed, takes the view's place until the box is
+     * taken down. With none, the box shows only its own look meanwhile (none for a bar out of sight): a component may
+     * no longer draw once it let go of what it held.
+     */
+    void freeze(Frozen still) {
+        if (component == null) return;
         frozenUnseen = unseen();
         destroy();
         if (still == null) return;

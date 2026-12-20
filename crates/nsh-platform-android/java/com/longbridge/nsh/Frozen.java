@@ -15,23 +15,28 @@ import android.view.TextureView;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewParent;
+import android.webkit.WebView;
 import java.util.ArrayList;
 import java.util.List;
 
 /**
- * A still of a view deleted while its page still shows leaving ({@link Mounter#delete}): taken as the view is
- * deleted, it shows in its place until the page is gone, so the live view (a web view, a native component) can stop
- * at once instead of playing on, heard, under the leaving page.
+ * A still of a view deleted while its page still shows leaving ({@link Mounter#delete}): taken as the mount batch
+ * deleting the view ends, it shows in its place until the page is gone, so the live view (a web view, a native
+ * component) can stop at once instead of playing on, heard, under the leaving page.
  *
- * <p>Stills are drawn on the main thread as the views are deleted, their page's transition running, so what one mount
- * batch draws stays within a frame: only the part of a view the window shows is drawn, and the stills of a batch
- * share a budget of pixels ({@link #budget}), smaller on a faster display. A view drawn smaller than it shows is
- * stretched back over its place; the page is moving and fading out meanwhile.
+ * <p>Stills are drawn on the main thread, their page's transition running, so what one frame draws is bounded: only
+ * the part of a view the window shows is drawn, and the stills of a frame share a budget ({@link Budget}), smaller on a
+ * faster display, the views that show most served first. A view drawn smaller than it shows is stretched back over
+ * its place; the page is moving and fading out meanwhile.
  */
 @SuppressLint("ViewConstructor")
 final class Frozen extends View {
     /** The smallest scale a still is drawn at: a view the budget leaves less for has none. */
     private static final double MIN_SCALE = 0.25;
+    /** The stills of one frame that hold a web view, whose software drawing takes a while however small. */
+    private static final int MAX_WEB = 1;
+    /** The stills of one frame that read back texture views, each a wait for the GPU. */
+    private static final int MAX_TEXTURED = 2;
     /** The display's refresh rate (Hz) tests set; 0 reads the display's. */
     static float refreshRate;
 
@@ -52,24 +57,110 @@ final class Frozen extends View {
     }
 
     /**
-     * A still of what {@code view} shows now, to lay out over its bounds, or null when none can be had: no part of
-     * it shows (hidden, out of the window, clipped away by what holds it), the mount batch's budget is spent
-     * ({@link Mounter#stillPixels}), it holds a surface the app's window does not draw ({@link SurfaceView}), its
-     * software drawing fails (a hardware bitmap in it), or the memory for it is short.
+     * What the stills drawn in one frame may still take ({@link Mounter#stills}): pixels, each still counting at
+     * least {@link #floor} and the texture frames it reads back on top, and how many hold a web view or read back a
+     * texture view.
      */
-    static Frozen of(View view, Mounter mounter) {
-        int w = view.getWidth(), h = view.getHeight();
-        // A view draws itself even when hidden: what its parents would not draw has no still.
-        if (w <= 0 || h <= 0 || !view.isShown()) return null;
-        Rect area = new Rect();
-        if (!shown(view, area)) return null;
+    static final class Budget {
+        long pixels;
+        int web, textured;
+        final long floor;
+
+        Budget(View view) {
+            pixels = budget(view);
+            floor = floor(view);
+        }
+    }
+
+    /**
+     * Stills of what each of {@code views} shows now (null entries have none), to lay out over their bounds, drawn
+     * within what the frame's budget has left: the views that show most first, so a page-sized view deleted after
+     * small ones still has its still. A view has none (null) when no part of it shows (hidden, out of the window,
+     * clipped away by what holds it), the budget has too little left for it, the frame already drew its web view or
+     * texture views, it holds a surface the app's window does not draw ({@link SurfaceView}), its software drawing
+     * fails (a hardware bitmap in it), or the memory for it is short.
+     */
+    static Frozen[] of(View[] views, Mounter mounter) {
+        Frozen[] stills = new Frozen[views.length];
+        List<Candidate> shown = new ArrayList<>();
+        for (int i = 0; i < views.length; i++) {
+            View view = views[i];
+            // A view draws itself even when hidden: what its parents would not draw has no still.
+            if (view == null || view.getWidth() <= 0 || view.getHeight() <= 0 || !view.isShown()) continue;
+            Rect area = new Rect();
+            if (shown(view, area)) shown.add(new Candidate(i, view, area));
+        }
+        if (shown.isEmpty()) return stills;
+        // Stable: views that show as much keep the order they were deleted in.
+        shown.sort((a, b) -> Long.compare(b.pixels, a.pixels));
+        Budget budget = mounter.stills(shown.get(0).view);
         List<TextureView> textures = new ArrayList<>();
-        if (!drawable(view, textures)) return null;
-        if (mounter.stillPixels < 0) mounter.stillPixels = budget(view);
-        long left = mounter.stillPixels;
-        double scale = Math.min(1, Math.sqrt((double) left / ((double) area.width() * area.height())));
+        for (Candidate c : shown) {
+            // What the smallest still it may have would take, before its subtree is walked.
+            if (budget.pixels < Math.max(budget.floor, (long) (c.pixels * MIN_SCALE * MIN_SCALE))) continue;
+            if (c.view instanceof WebView && budget.web >= MAX_WEB) continue;
+            textures.clear();
+            boolean[] web = {c.view instanceof WebView};
+            if (!drawable(c.view, textures, web)) continue;
+            if (web[0] && budget.web >= MAX_WEB) continue;
+            stills[c.index] = draw(c.view, c.area, textures, web[0], budget);
+        }
+        return stills;
+    }
+
+    /** A view some of which shows, the part that does and its pixels. */
+    private static final class Candidate {
+        final int index;
+        final View view;
+        final Rect area;
+        final long pixels;
+
+        Candidate(int index, View view, Rect area) {
+            this.index = index;
+            this.view = view;
+            this.area = area;
+            pixels = (long) area.width() * area.height();
+        }
+    }
+
+    /**
+     * A still of {@code area} of {@code view}, at the largest scale up to 1 whose pixels, at least the budget's floor,
+     * and the texture frames it reads back fit in what the budget has left; null when that scale is below
+     * {@link #MIN_SCALE} or the drawing fails.
+     */
+    private static Frozen draw(View view, Rect area, List<TextureView> textures, boolean web, Budget budget) {
+        int w = view.getWidth(), h = view.getHeight();
+        // Where each texture view lies in the view, and those the area shows.
+        List<Matrix> places = new ArrayList<>();
+        List<TextureView> read = new ArrayList<>();
+        RectF placed = new RectF();
+        long areaPixels = (long) area.width() * area.height();
+        // A frame is read back at the still's scale and at most as many pixels as the still holds.
+        long frames = 0;
+        for (TextureView t : textures) {
+            int tw = t.getWidth(), th = t.getHeight();
+            if (tw <= 0 || th <= 0) continue;
+            Matrix m = new Matrix();
+            for (View v = t; v != view; v = (View) v.getParent()) {
+                m.postConcat(v.getMatrix());
+                View parent = (View) v.getParent();
+                m.postTranslate(v.getLeft() - parent.getScrollX(), v.getTop() - parent.getScrollY());
+            }
+            placed.set(0, 0, tw, th);
+            m.mapRect(placed);
+            if (!placed.intersects(area.left, area.top, area.right, area.bottom)) continue;
+            if (read.isEmpty() && budget.textured >= MAX_TEXTURED) return null;
+            read.add(t);
+            places.add(m);
+            frames += Math.min(areaPixels, (long) tw * th);
+        }
+        // The pixels at scale s are s² times these; the still counts at least the floor.
+        double all = areaPixels + frames, left = budget.pixels;
+        double squared = areaPixels * left / all >= budget.floor ? left / all
+                : (left - budget.floor) / Math.max(1, frames);
+        double scale = Math.min(1, Math.sqrt(squared));
         if (scale < MIN_SCALE) return null;
-        // Rounded down, so the batch's stills never hold more than its budget.
+        // Rounded down, so the frame's stills never hold more than its budget.
         int stillWidth = (int) (area.width() * scale), stillHeight = (int) (area.height() * scale);
         if (stillWidth <= 0 || stillHeight <= 0) return null;
         Bitmap still;
@@ -80,10 +171,22 @@ final class Frozen extends View {
         }
         // Spent whether the drawing then succeeds or not: the budget bounds the time drawing takes.
         long pixels = (long) stillWidth * stillHeight;
-        mounter.stillPixels = left - pixels;
+        float sx = stillWidth / (float) area.width(), sy = stillHeight / (float) area.height();
+        int[] sizes = new int[read.size() * 2];
+        long spent = Math.max(budget.floor, pixels);
+        for (int i = 0; i < read.size(); i++) {
+            TextureView t = read.get(i);
+            int tw = t.getWidth(), th = t.getHeight();
+            double fit = Math.min(1, Math.sqrt(pixels / ((double) tw * sx * th * sy)));
+            sizes[i * 2] = Math.max(1, (int) (tw * sx * fit));
+            sizes[i * 2 + 1] = Math.max(1, (int) (th * sy * fit));
+            spent += (long) sizes[i * 2] * sizes[i * 2 + 1];
+        }
+        budget.pixels -= spent;
+        if (web) budget.web++;
+        if (!read.isEmpty()) budget.textured++;
         try {
             Canvas c = new Canvas(still);
-            float sx = stillWidth / (float) area.width(), sy = stillHeight / (float) area.height();
             c.scale(sx, sy);
             c.translate(-area.left, -area.top);
             int at = c.save();
@@ -91,28 +194,15 @@ final class Frozen extends View {
             c.translate(-view.getScrollX(), -view.getScrollY());
             view.draw(c);
             c.restoreToCount(at);
-            // A texture view draws only on the GPU: its last frame goes over the drawing where it shows, read back
-            // at the still's scale, and at most as many pixels as the still holds.
-            Matrix m = new Matrix();
-            RectF placed = new RectF();
-            for (TextureView t : textures) {
-                int tw = t.getWidth(), th = t.getHeight();
-                if (tw <= 0 || th <= 0) continue;
-                m.reset();
-                for (View v = t; v != view; v = (View) v.getParent()) {
-                    m.postConcat(v.getMatrix());
-                    View parent = (View) v.getParent();
-                    m.postTranslate(v.getLeft() - parent.getScrollX(), v.getTop() - parent.getScrollY());
-                }
-                placed.set(0, 0, tw, th);
-                m.mapRect(placed);
-                if (!placed.intersects(area.left, area.top, area.right, area.bottom)) continue;
-                double fit = Math.min(1, Math.sqrt(pixels / ((double) tw * sx * th * sy)));
-                Bitmap frame = t.getBitmap(Math.max(1, (int) (tw * sx * fit)), Math.max(1, (int) (th * sy * fit)));
+            // A texture view draws only on the GPU: its whole last frame is read back, scaled down, and goes over
+            // the drawing where it shows.
+            for (int i = 0; i < read.size(); i++) {
+                TextureView t = read.get(i);
+                Bitmap frame = t.getBitmap(sizes[i * 2], sizes[i * 2 + 1]);
                 if (frame == null) continue;
                 c.save();
-                c.concat(m);
-                c.drawBitmap(frame, null, new Rect(0, 0, tw, th), null);
+                c.concat(places.get(i));
+                c.drawBitmap(frame, null, new Rect(0, 0, t.getWidth(), t.getHeight()), null);
                 c.restore();
                 frame.recycle();
             }
@@ -127,8 +217,8 @@ final class Frozen extends View {
     }
 
     /**
-     * The pixels the stills of one mount batch hold together: a quarter of the screen's at 60 Hz, less on a faster
-     * display, whose frames are shorter.
+     * The pixels the stills of one frame hold together: a quarter of the screen's at 60 Hz, less on a faster display,
+     * whose frames are shorter.
      */
     static long budget(View view) {
         android.util.DisplayMetrics screen = view.getResources().getDisplayMetrics();
@@ -140,6 +230,15 @@ final class Frozen extends View {
         // A 60 Hz display reports a little over 60 (60.000004 on an emulator): rates count in whole hertz.
         double share = Math.min(1, 60.0 / Math.max(1, Math.round(rate)));
         return Math.max(1, (long) ((double) screen.widthPixels * screen.heightPixels / 4 * share));
+    }
+
+    /**
+     * The least one still takes of the budget, however small: a thirty-second of the screen's pixels, for what drawing
+     * any view costs beyond its pixels.
+     */
+    static long floor(View view) {
+        android.util.DisplayMetrics screen = view.getResources().getDisplayMetrics();
+        return Math.max(1, (long) screen.widthPixels * screen.heightPixels / 32);
     }
 
     /**
@@ -184,19 +283,24 @@ final class Frozen extends View {
 
     /**
      * Whether a software canvas draws what {@code view} shows, but for the texture views it collects into
-     * {@code textures}: a visible {@link SurfaceView} in it shows a surface no canvas holds.
+     * {@code textures}: a visible {@link SurfaceView} in it shows a surface no canvas holds. {@code web[0]} is set
+     * when it shows a web view.
      */
-    private static boolean drawable(View view, List<TextureView> textures) {
+    private static boolean drawable(View view, List<TextureView> textures, boolean[] web) {
         if (view.getVisibility() != VISIBLE) return true;
         if (view instanceof SurfaceView) return false;
         if (view instanceof TextureView) {
             textures.add((TextureView) view);
             return true;
         }
+        if (view instanceof WebView) {
+            web[0] = true;
+            return true;
+        }
         if (view instanceof ViewGroup) {
             ViewGroup group = (ViewGroup) view;
             for (int i = 0; i < group.getChildCount(); i++) {
-                if (!drawable(group.getChildAt(i), textures)) return false;
+                if (!drawable(group.getChildAt(i), textures, web)) return false;
             }
         }
         return true;

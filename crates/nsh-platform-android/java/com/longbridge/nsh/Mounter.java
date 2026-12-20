@@ -525,7 +525,6 @@ final class Mounter {
 
     void apply(byte[] bytes, Object[] objects, long seq) {
         ByteBuffer b = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
-        stillPixels = -1;
         while (b.hasRemaining()) {
             int op = b.getInt();
             switch (op) {
@@ -929,6 +928,7 @@ final class Mounter {
                     throw new IllegalStateException("nsh: unknown mount opcode " + op);
             }
         }
+        if (!freezing.isEmpty()) freezeDeleted();
         if (!dirtySticky.isEmpty()) {
             for (int i = 0; i < dirtySticky.size(); i++) {
                 ScrollBox box = dirtySticky.get(i);
@@ -1385,10 +1385,42 @@ final class Mounter {
      */
     private final java.util.ArrayList<View> keptDeleted = new java.util.ArrayList<>();
     /**
-     * The pixels the stills of views deleted in this mount batch may still hold ({@link Frozen#of}), or -1 before the
-     * first: they are drawn on the main thread, so a batch deleting many draws its first ones only.
+     * The web views and components this batch deleted in a page that still shows leaving: they stop as it ends
+     * ({@link #freezeDeleted}), the stills of the batch shared out at once.
      */
-    long stillPixels = -1;
+    private final java.util.ArrayList<Box> freezing = new java.util.ArrayList<>();
+    /**
+     * What the stills drawn in this frame may still take ({@link Frozen#of}), or null before the first: they are
+     * drawn on the main thread, so a frame deleting many draws a few only. The next frame starts afresh.
+     */
+    private Frozen.Budget stills;
+
+    /** The budget of this frame's stills, starting it with the first. */
+    Frozen.Budget stills(View view) {
+        if (stills == null) {
+            stills = new Frozen.Budget(view);
+            android.view.Choreographer.getInstance().postFrameCallback(frame -> stills = null);
+        }
+        return stills;
+    }
+
+    /**
+     * Stops the web views and components the batch deleted in a page that still shows leaving, each with a still of
+     * what it showed in its place, as the frame's budget allows, or none. Still within the batch: none plays on.
+     */
+    private void freezeDeleted() {
+        Box[] going = freezing.toArray(new Box[0]);
+        freezing.clear();
+        View[] shown = new View[going.length];
+        for (int i = 0; i < going.length; i++) {
+            shown[i] = going[i] instanceof WebBox ? ((WebBox) going[i]).stillOf() : ((ComponentBox) going[i]).stillOf();
+        }
+        Frozen[] still = Frozen.of(shown, this);
+        for (int i = 0; i < going.length; i++) {
+            if (going[i] instanceof WebBox) ((WebBox) going[i]).freeze(still[i]);
+            else ((ComponentBox) going[i]).freeze(still[i]);
+        }
+    }
 
     /** A deleted view stops drawing what it held and leaves its parent. */
     private void takeDown(View v) {
@@ -1487,9 +1519,9 @@ final class Mounter {
             keptDeleted.add(v);
             // It still shows, but the app is done with it: media stop and nothing more reaches the app.
             if (v instanceof VideoBox) ((VideoBox) v).silence();
-            // A web view or a component stops at once, a still of what it showed in its place until the page is gone.
-            if (v instanceof WebBox) ((WebBox) v).freeze();
-            if (v instanceof ComponentBox) ((ComponentBox) v).freeze();
+            // A web view or a component stops as the batch ends, a still of what it showed in its place until the
+            // page is gone.
+            if (v instanceof WebBox || v instanceof ComponentBox) freezing.add((Box) v);
         } else {
             takeDown(v);
         }

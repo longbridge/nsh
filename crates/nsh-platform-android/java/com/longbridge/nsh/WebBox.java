@@ -742,15 +742,20 @@ final class WebBox extends WidgetBox {
         }
     }
 
+    /** The web view a still of the box is taken of ({@link Mounter#freezeDeleted}), or null when it has none. */
+    View stillOf() {
+        return disposed || processGone ? null : web;
+    }
+
     /**
-     * Deleted while its page still shows leaving ({@link Mounter#delete}): the web view stops and goes at once, its
-     * media, scripts and frames included, and tells the app nothing more. A still of what it showed takes its place
-     * until the box is taken down; with none ({@link Frozen#of}), the box shows only its own look meanwhile.
+     * Deleted while its page still shows leaving ({@link Mounter#delete}), as the batch ends: the web view stops and
+     * goes at once, its media, scripts and frames included, and tells the app nothing more. {@code still}, a still of
+     * what it showed, takes its place until the box is taken down; with none, the box shows only its own look
+     * meanwhile.
      */
-    void freeze() {
+    void freeze(Frozen still) {
         if (disposed) return;
         leaveFullScreen();
-        Frozen still = processGone ? null : Frozen.of(web, mounter);
         if (still != null) {
             frozen = still;
             web.onPause();

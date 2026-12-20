@@ -59,6 +59,14 @@ public final class HeroFlightRegression extends Instrumentation {
      */
     private static final int MANY = 40, MANY_COUNT = 20, MANY_WEB = 60, CLIPPER = 61, SCROLLER = 62,
             OUT_OF_WINDOW = 63, CLIPPED = 64, SCROLLED = 65, HALF_SHOWN = 66;
+    /**
+     * The views {@link #texturedInDeletedPage} deletes: {@link #TEXTURED_COUNT} components from {@link #TEXTURED} on,
+     * one more in the next frame, two web views from {@link #TEXTURED_WEB} on, and {@link #PLAIN_COUNT} components
+     * without texture views from {@link #PLAIN} on.
+     */
+    private static final int TEXTURED = 70, TEXTURED_COUNT = 25, TEXTURED_WEB = 96, PLAIN = 110, PLAIN_COUNT = 10;
+    /** The components {@link #transformedInDeletedPage} deletes, and the boxes moving, scaling and turning them. */
+    private static final int MOVED = 98, SCALED = 99, TURNED = 100, MOVER = 101, SCALER = 102, TURNER = 103;
     /** How a pop comes while its page's push still runs ({@link #poppedDuringPush}). */
     private static final int BY_BUTTON = 0, BY_APP_BACK = 1, BY_APP_ROUTES = 2, BY_GESTURE = 3;
     private static final int BLUE = 0xff1e88e5, YELLOW = 0xfffdd835, MAGENTA = 0xffd81b60, GREEN = 0xff43a047,
@@ -196,7 +204,11 @@ public final class HeroFlightRegression extends Instrumentation {
             componentInDeletedPage(COMPONENT_HIDDEN);
             passed.add("a tab bar out of sight deleted in a page that leaves");
             manyInDeletedPage();
-            passed.add("twenty components and a web view deleted at once in a page that leaves");
+            passed.add("twenty components and a page-sized web view deleted at once in a page that leaves");
+            texturedInDeletedPage();
+            passed.add("twenty-five components with texture views and two web views deleted in one frame");
+            transformedInDeletedPage();
+            passed.add("components moved, scaled and turned by what holds them deleted in a page that leaves");
             unseenInDeletedPage();
             passed.add("components out of sight deleted in a page that leaves");
             innerFlightInDeletedPage();
@@ -1752,8 +1764,7 @@ public final class HeroFlightRegression extends Instrumentation {
                 host.stack.screens.remove((Integer) PAGE);
                 host.stack.popped.remove((Integer) PAGE);
                 host.stack.reconcile();
-                host.mounter.stillPixels = -1;
-                host.mounter.delete(WEB);
+                deleteBatch(WEB);
                 require(web.getParent() == pageRoot, "the deleted web view's box stays while its page leaves");
             });
             long deleted = SystemClock.uptimeMillis();
@@ -1817,8 +1828,9 @@ public final class HeroFlightRegression extends Instrumentation {
      * The app deletes a native component in a page the finger drags back: the component hears at once that its
      * element is gone (it has no pause: a camera or a player it ran would otherwise go on until the page was gone)
      * and is told once. Its view goes with it, and a still of what it showed, its texture view's frame included,
-     * shows in the box until the page left: one as large as the page is drawn smaller, at most a quarter of the
-     * screen's pixels at 60 Hz and half that at 120 Hz, and stretched over the box. With a surface view in it no still
+     * shows in the box until the page left: one as large as the page is drawn smaller, it and its texture view's
+     * frame read back at most a quarter of the screen's pixels at 60 Hz and half that at 120 Hz, and stretched over
+     * the box. With a surface view in it no still
      * can be had: the box shows nothing of the component meanwhile. A tab bar out of sight has no still, and its box
      * goes on drawing nothing of its own.
      */
@@ -1829,6 +1841,7 @@ public final class HeroFlightRegression extends Instrumentation {
         Box pageRoot = host.screens[PAGE].root;
         int[] destroyed = {0};
         FrameLayout own = new FrameLayout(host);
+        View[] textureView = {null};
         CountDownLatch drawn = new CountDownLatch(1);
         AtomicReference<NshComponent> made = new AtomicReference<>();
         // A shown component fills the page; the others are small.
@@ -1873,6 +1886,7 @@ public final class HeroFlightRegression extends Instrumentation {
                     @Override public void onSurfaceTextureUpdated(android.graphics.SurfaceTexture st) {}
                 });
                 own.addView(texture, new FrameLayout.LayoutParams(size[0] / 2, -1, android.view.Gravity.RIGHT));
+                textureView[0] = texture;
                 // Its parent fades it: the still shows as faded.
                 own.setAlpha(0.8f);
             }
@@ -1913,17 +1927,20 @@ public final class HeroFlightRegression extends Instrumentation {
                 host.stack.screens.remove((Integer) PAGE);
                 host.stack.popped.remove((Integer) PAGE);
                 host.stack.reconcile();
-                Frozen.refreshRate = 60;
-                long budget = Frozen.budget(box);
-                Frozen.refreshRate = kind == COMPONENT_FAST ? 120 : 60;
-                long fast = Frozen.budget(box);
-                if (kind == COMPONENT_FAST) {
-                    require(Math.abs(fast * 2 - budget) <= 2,
-                            "a 120 Hz display halves the budget (" + fast + " of " + budget + ")");
+                long fast;
+                try {
+                    Frozen.refreshRate = 60;
+                    long budget = Frozen.budget(box);
+                    Frozen.refreshRate = kind == COMPONENT_FAST ? 120 : 60;
+                    fast = Frozen.budget(box);
+                    if (kind == COMPONENT_FAST) {
+                        require(Math.abs(fast * 2 - budget) <= 2,
+                                "a 120 Hz display halves the budget (" + fast + " of " + budget + ")");
+                    }
+                    deleteBatch(COMPONENT);
+                } finally {
+                    Frozen.refreshRate = 0;
                 }
-                host.mounter.stillPixels = -1;
-                host.mounter.delete(COMPONENT);
-                Frozen.refreshRate = 0;
                 require(box.getParent() == pageRoot, "the deleted component's box stays while its page leaves");
                 if (kind != COMPONENT_HIDDEN) {
                     require(destroyed[0] == 1,
@@ -1937,10 +1954,15 @@ public final class HeroFlightRegression extends Instrumentation {
                     require(shown.getAlpha() == 0.8f, "its still is as faded as the view (" + shown.getAlpha() + ")");
                     still[0] = ((Frozen) shown).still();
                     long pixels = (long) still[0].getWidth() * still[0].getHeight();
-                    require(pixels <= fast && pixels < (long) size[0] * size[1] && pixels > fast * 9 / 10,
-                            "a still of a page-sized view holds the budget, at most a quarter of the screen's pixels"
-                                    + " at 60 Hz (" + still[0].getWidth() + "x" + still[0].getHeight() + " of "
-                                    + size[0] + "x" + size[1] + ", budget " + fast + ")");
+                    // The texture view's frame is read back too, at most as many pixels as it shows of the still.
+                    long area = (long) size[0] * size[1];
+                    long frame = (long) textureView[0].getWidth() * textureView[0].getHeight();
+                    double share = fast * (double) area / (area + Math.min(area, frame));
+                    require(pixels <= share + 1 && pixels < area && pixels > share * 9 / 10,
+                            "a still of a page-sized view holds the budget but for its texture view's frame, at most a"
+                                    + " quarter of the screen's pixels at 60 Hz (" + still[0].getWidth() + "x"
+                                    + still[0].getHeight() + " of " + size[0] + "x" + size[1] + ", budget " + fast
+                                    + ", share " + (long) share + ")");
                     require(shown.getWidth() == box.getWidth() && shown.getHeight() == box.getHeight(),
                             "it still covers the box (" + shown.getWidth() + "x" + shown.getHeight() + ")");
                 } else {
@@ -2019,10 +2041,11 @@ public final class HeroFlightRegression extends Instrumentation {
     }
 
     /**
-     * The app deletes twenty native components, then a web view playing sound, in the page the finger drags back, in
-     * one batch. Their stills hold at most the batch's budget together, drawn in the order the views are deleted;
-     * the views past it have none and stop at once all the same, each component told once (before, each view drew a
-     * still of its own, on the main thread, the page's twenty more than twice the screen's pixels).
+     * The app deletes twenty native components, each an eighth of the page, then a page-sized web view playing sound
+     * over them, in the page the finger drags back, in one batch. The view that shows most is served first: the web
+     * view, deleted last, has the still, within the frame's budget, and the components past it have none and stop at
+     * once all the same, each told once (before, each view drew a still of its own, on the main thread, the page's
+     * twenty more than twice the screen's pixels; then the views deleted first took the budget, the web view none).
      */
     private void manyInDeletedPage() throws Exception {
         routes(LIST, PAGE);
@@ -2045,7 +2068,7 @@ public final class HeroFlightRegression extends Instrumentation {
             }
             WebBox web = (WebBox) WebBox.make(host, host.mounter, MANY_WEB);
             host.mounter.views.put(MANY_WEB, web);
-            HostActivity.frame(web, 0, 0, w, h);
+            HostActivity.frame(web, 0, 0, pageRoot.getWidth(), pageRoot.getHeight());
             pageRoot.addView(web);
             web.configure(new Object[] {2, html, "https://nsh.test/"}, null, null, null, true, false, false, false,
                     null, null);
@@ -2067,37 +2090,34 @@ public final class HeroFlightRegression extends Instrumentation {
                 host.stack.screens.remove((Integer) PAGE);
                 host.stack.popped.remove((Integer) PAGE);
                 host.stack.reconcile();
-                Frozen.refreshRate = 60;
-                long budget = Frozen.budget(pageRoot);
-                host.mounter.stillPixels = -1;
-                for (int i = 0; i < MANY_COUNT; i++) host.mounter.delete(MANY + i);
-                host.mounter.delete(MANY_WEB);
-                Frozen.refreshRate = 0;
-                long pixels = 0;
-                int frozen = 0;
+                long budget;
+                int[] ids = new int[MANY_COUNT + 1];
+                for (int i = 0; i < MANY_COUNT; i++) ids[i] = MANY + i;
+                ids[MANY_COUNT] = MANY_WEB;
+                try {
+                    Frozen.refreshRate = 60;
+                    budget = Frozen.budget(pageRoot);
+                    deleteBatch(ids);
+                } finally {
+                    Frozen.refreshRate = 0;
+                }
+                View webShown = web.getChildAt(0);
+                require(web.getChildCount() == 1 && webShown instanceof Frozen,
+                        "the page-sized web view, deleted last, has a still (" + webShown + ")");
+                Bitmap webStill = ((Frozen) webShown).still();
+                stills.add(webStill);
+                long pixels = (long) webStill.getWidth() * webStill.getHeight();
+                require(pixels <= budget && pixels > budget * 9 / 10, "its still holds the frame's budget (" + pixels
+                        + " of " + budget + ")");
                 for (int i = 0; i < MANY_COUNT; i++) {
                     ComponentBox box = boxes[i];
                     require(box.getParent() == pageRoot, "a deleted component's box stays while its page leaves");
                     require(destroyed[i] == 1, "component " + i + " hears at once that its element is gone ("
                             + destroyed[i] + ")");
                     View shown = box.getChildAt(0);
-                    if (shown instanceof Frozen) {
-                        require(frozen == i, "the stills go to the views deleted first (" + i + " after " + frozen
-                                + ")");
-                        frozen++;
-                        Bitmap still = ((Frozen) shown).still();
-                        stills.add(still);
-                        pixels += (long) still.getWidth() * still.getHeight();
-                    } else {
-                        require(box.getChildCount() == 0, "with no still, the box shows nothing of it (" + shown + ")");
-                    }
+                    require(box.getChildCount() == 0, "component " + i + ", past the budget, has no still and shows"
+                            + " nothing of it (" + shown + ")");
                 }
-                require(frozen >= 2 && frozen <= MANY_COUNT / 2, "the first views have stills, the rest none ("
-                        + frozen + " of " + MANY_COUNT + ")");
-                require(pixels <= budget, "the batch's stills hold at most its budget (" + pixels + " of " + budget
-                        + ")");
-                require(web.getChildCount() == 0, "the web view past the budget has no still and goes ("
-                        + web.getChildAt(0) + ")");
             });
             long deleted = SystemClock.uptimeMillis();
             while (speaker.isMusicActive()) {
@@ -2128,6 +2148,311 @@ public final class HeroFlightRegression extends Instrumentation {
                 host.mounter.views.remove(MANY_WEB);
                 if (web.getParent() != null) pageRoot.removeView(web);
                 web.destroy();
+                host.mounter.views.put(PAGE, host.screens[PAGE]);
+            });
+        }
+        nothingSent("a page the app took out during the gesture");
+    }
+
+    /** A listener filling a texture view's surface blue once it has one, counting {@code drawn} down. */
+    private static android.view.TextureView.SurfaceTextureListener blue(CountDownLatch drawn) {
+        return new android.view.TextureView.SurfaceTextureListener() {
+            @Override public void onSurfaceTextureAvailable(android.graphics.SurfaceTexture st, int w, int h) {
+                android.view.Surface s = new android.view.Surface(st);
+                android.graphics.Canvas c = s.lockCanvas(null);
+                c.drawColor(0xff0000ff);
+                s.unlockCanvasAndPost(c);
+                s.release();
+                drawn.countDown();
+            }
+
+            @Override public void onSurfaceTextureSizeChanged(android.graphics.SurfaceTexture st, int w, int h) {}
+
+            @Override public boolean onSurfaceTextureDestroyed(android.graphics.SurfaceTexture st) {
+                return true;
+            }
+
+            @Override public void onSurfaceTextureUpdated(android.graphics.SurfaceTexture st) {}
+        };
+    }
+
+    /**
+     * The app deletes two small web views and twenty-five small components, each showing a texture view, then ten
+     * small components without one, in the page the finger drags back, in two mount batches of one frame. However
+     * small, a web view's still takes a while to draw and a still reading a texture view back waits for the GPU: the
+     * frame draws one still of a web view and two that read texture views back, and every still counts at least a
+     * thirty-second of the screen's pixels, its read-backs on top, so the plain components have a few of what is
+     * left. The views past that have none and stop at once all the same, each component told once. Before, each batch
+     * had a budget of its own, in pixels only: twenty-five read-backs and a still for each view. A component deleted
+     * in the next frame has a still again.
+     */
+    private void texturedInDeletedPage() throws Exception {
+        routes(LIST, PAGE);
+        settled(PAGE);
+        Box pageRoot = host.screens[PAGE].root;
+        int count = TEXTURED_COUNT + 1;
+        int[] destroyed = new int[count + PLAIN_COUNT];
+        ComponentBox[] boxes = new ComponentBox[count + PLAIN_COUNT];
+        WebBox[] webs = new WebBox[2];
+        // The size each texture view was read back at.
+        List<int[]> readBacks = new ArrayList<>();
+        CountDownLatch drawn = new CountDownLatch(count);
+        onMain(() -> {
+            // Five columns of a sixth of the page's width; the next frame's component and the web views in a sixth row.
+            int s = pageRoot.getWidth() / 6;
+            for (int i = 0; i < count; i++) {
+                android.view.TextureView texture = new android.view.TextureView(host) {
+                    @Override public Bitmap getBitmap(int width, int height) {
+                        readBacks.add(new int[] {width, height});
+                        return super.getBitmap(width, height);
+                    }
+                };
+                texture.setSurfaceTextureListener(blue(drawn));
+                FrameLayout own = new FrameLayout(host);
+                own.addView(texture, new FrameLayout.LayoutParams(-1, -1));
+                ComponentBox box = new ComponentBox(host, host.mounter, TEXTURED + i);
+                host.mounter.views.put(TEXTURED + i, box);
+                HostActivity.frame(box, (i % 5) * s, (i / 5) * s, s, s);
+                pageRoot.addView(box);
+                box.attach(counted(own, destroyed, i));
+                boxes[i] = box;
+            }
+            // In the seventh and eighth rows.
+            for (int i = 0; i < PLAIN_COUNT; i++) {
+                boxes[count + i] = redComponent(pageRoot, PLAIN + i, (i % 5) * s, (6 + i / 5) * s, s, s, destroyed,
+                        count + i);
+            }
+            for (int i = 0; i < webs.length; i++) {
+                WebBox web = (WebBox) WebBox.make(host, host.mounter, TEXTURED_WEB + i);
+                host.mounter.views.put(TEXTURED_WEB + i, web);
+                HostActivity.frame(web, (2 + i) * s, 5 * s, s, s);
+                pageRoot.addView(web);
+                web.configure(new Object[] {2, "<body style='background: #00a000'></body>", "https://nsh.test/"}, null,
+                        null, null, true, false, false, false, null, null);
+                webs[i] = web;
+            }
+        });
+        List<Bitmap> stills = new ArrayList<>();
+        try {
+            require(drawn.await(10, TimeUnit.SECONDS), "the texture views draw");
+            sent();
+            onMain(() -> {
+                stacks().add(host.stack);
+                host.stack.backStarted();
+                host.stack.backProgressed(0.3f);
+            });
+            await(() -> host.stack.flight() != null && host.stack.flight().flying() > 0);
+            onMain(() -> {
+                host.stack.screens.remove((Integer) PAGE);
+                host.stack.popped.remove((Integer) PAGE);
+                host.stack.reconcile();
+                long budget, floor = Frozen.floor(pageRoot);
+                // A web view first in each batch, then about half the components with texture views; the plain ones
+                // last.
+                int half = TEXTURED_COUNT / 2 + 1;
+                int[] first = new int[half + 1], second = new int[TEXTURED_COUNT - half + 1 + PLAIN_COUNT];
+                first[0] = TEXTURED_WEB;
+                second[0] = TEXTURED_WEB + 1;
+                for (int i = 0; i < TEXTURED_COUNT; i++) {
+                    if (i < half) first[i + 1] = TEXTURED + i;
+                    else second[i - half + 1] = TEXTURED + i;
+                }
+                for (int i = 0; i < PLAIN_COUNT; i++) second[TEXTURED_COUNT - half + 1 + i] = PLAIN + i;
+                try {
+                    Frozen.refreshRate = 60;
+                    budget = Frozen.budget(pageRoot);
+                    // Two batches in one message: one frame, one budget.
+                    deleteBatch(first);
+                    deleteBatch(second);
+                } finally {
+                    Frozen.refreshRate = 0;
+                }
+                long spent = 0;
+                int textured = 0, web = 0, plain = 0;
+                for (int i = 0; i < count + PLAIN_COUNT; i++) {
+                    if (i == TEXTURED_COUNT) continue;
+                    require(boxes[i].getParent() == pageRoot, "a deleted component's box stays while its page leaves");
+                    require(destroyed[i] == 1, "component " + i + " hears at once that its element is gone ("
+                            + destroyed[i] + ")");
+                    View shown = boxes[i].getChildAt(0);
+                    if (shown instanceof Frozen) {
+                        if (i < TEXTURED_COUNT) textured++;
+                        else plain++;
+                        Bitmap still = ((Frozen) shown).still();
+                        stills.add(still);
+                        spent += Math.max(floor, (long) still.getWidth() * still.getHeight());
+                    } else {
+                        require(boxes[i].getChildCount() == 0, "with no still, the box shows nothing of it (" + shown
+                                + ")");
+                    }
+                }
+                for (WebBox box : webs) {
+                    View shown = box.getChildAt(0);
+                    if (shown instanceof Frozen) {
+                        web++;
+                        Bitmap still = ((Frozen) shown).still();
+                        stills.add(still);
+                        spent += Math.max(floor, (long) still.getWidth() * still.getHeight());
+                    } else {
+                        require(box.getChildCount() == 0, "with no still, the web view's box shows nothing of it ("
+                                + shown + ")");
+                    }
+                }
+                for (int[] size : readBacks) spent += (long) size[0] * size[1];
+                require(web == 1, "the frame draws one web view's still (" + web + " of 2)");
+                require(textured == 2, "the frame draws two stills that read a texture view back (" + textured
+                        + " of " + TEXTURED_COUNT + ")");
+                require(readBacks.size() == 2, "two texture views are read back (" + readBacks.size() + ")");
+                require(plain > 0 && plain < PLAIN_COUNT, "some of the plain components have stills (" + plain
+                        + " of " + PLAIN_COUNT + ")");
+                require(spent <= budget, "the frame's stills, each at least " + floor + " pixels, and what they read"
+                        + " back hold at most its budget (" + spent + " of " + budget + ")");
+            });
+            nextFrame();
+            onMain(() -> {
+                deleteBatch(TEXTURED + TEXTURED_COUNT);
+                View shown = boxes[TEXTURED_COUNT].getChildAt(0);
+                require(shown instanceof Frozen, "a component deleted in the next frame has a still again (" + shown
+                        + ")");
+                stills.add(((Frozen) shown).still());
+                require(readBacks.size() == 3, "its texture view is read back (" + readBacks.size() + ")");
+            });
+            onMain(() -> require(host.stack.backInvoked(), "letting go ends the app's pop"));
+            settled(LIST);
+            await(() -> host.stack.flight() == null);
+            onMain(() -> {
+                for (int i = 0; i < count + PLAIN_COUNT; i++) {
+                    require(boxes[i].getParent() == null, "box " + i + " is let go once its page left");
+                    require(destroyed[i] == 1, "component " + i + " is told once (" + destroyed[i] + ")");
+                }
+                for (WebBox box : webs) {
+                    require(box.getParent() == null, "a web view's box is let go once its page left");
+                }
+            });
+            for (Bitmap still : stills) await(still::isRecycled);
+        } finally {
+            onMain(() -> {
+                stacks().remove(host.stack);
+                for (int i = 0; i < count + PLAIN_COUNT; i++) {
+                    host.mounter.views.remove(i < count ? TEXTURED + i : PLAIN + i - count);
+                    if (boxes[i] == null) continue;
+                    if (boxes[i].getParent() != null) pageRoot.removeView(boxes[i]);
+                    boxes[i].destroy();
+                }
+                for (int i = 0; i < webs.length; i++) {
+                    host.mounter.views.remove(TEXTURED_WEB + i);
+                    if (webs[i] == null) continue;
+                    if (webs[i].getParent() != null) pageRoot.removeView(webs[i]);
+                    webs[i].destroy();
+                }
+                host.mounter.views.put(PAGE, host.screens[PAGE]);
+            });
+        }
+        nothingSent("a page the app took out during the gesture");
+    }
+
+    /**
+     * The app deletes native components in the page the finger drags back, each held by a box that moves, scales or
+     * turns it about its centre: moved half out of the window on its left, its right half shows; scaled to twice its
+     * size at the window's right edge, its left three quarters; turned half a turn half out of the window on its left,
+     * its left half, now on the right. Each still holds the part that shows, through the transforms of what holds the
+     * view.
+     */
+    private void transformedInDeletedPage() throws Exception {
+        routes(LIST, PAGE);
+        settled(PAGE);
+        Box pageRoot = host.screens[PAGE].root;
+        int[] ids = {MOVED, SCALED, TURNED}, holders = {MOVER, SCALER, TURNER};
+        int[] destroyed = new int[ids.length];
+        ComponentBox[] boxes = new ComponentBox[ids.length];
+        Box[] holding = new Box[ids.length];
+        int[] side = {0};
+        onMain(() -> {
+            int w = pageRoot.getWidth(), h = pageRoot.getHeight(), s = w / 4;
+            side[0] = s;
+            int[][] at = {{0, h / 20}, {w - s, h * 3 / 10}, {-s / 2, h * 7 / 10}};
+            for (int i = 0; i < ids.length; i++) {
+                Box holder = new Box(host, host.mounter, holders[i]);
+                host.mounter.views.put(holders[i], holder);
+                HostActivity.frame(holder, at[i][0], at[i][1], s, s);
+                pageRoot.addView(holder);
+                holding[i] = holder;
+                boxes[i] = redComponent(holder, ids[i], 0, 0, s, s, destroyed, i);
+            }
+            holding[0].setTranslationX(-s / 2f);
+            holding[1].setScaleX(2);
+            holding[1].setScaleY(2);
+            holding[2].setRotation(180);
+        });
+        List<Bitmap> stills = new ArrayList<>();
+        try {
+            await(() -> {
+                for (ComponentBox box : boxes) if (box.getChildAt(0).getWidth() <= 0) return false;
+                return true;
+            });
+            onMain(() -> {
+                int[] at = new int[2];
+                pageRoot.getLocationInWindow(at);
+                require(at[0] == 0 && pageRoot.getWidth() == host.getWindow().getDecorView().getWidth(),
+                        "the page spans the window's width (" + at[0] + ", " + pageRoot.getWidth() + ")");
+            });
+            sent();
+            onMain(() -> {
+                stacks().add(host.stack);
+                host.stack.backStarted();
+                host.stack.backProgressed(0.3f);
+            });
+            await(() -> host.stack.flight() != null && host.stack.flight().flying() > 0);
+            onMain(() -> {
+                host.stack.screens.remove((Integer) PAGE);
+                host.stack.popped.remove((Integer) PAGE);
+                host.stack.reconcile();
+                deleteBatch(ids);
+                int s = side[0];
+                android.graphics.Rect[] expected = {
+                    new android.graphics.Rect(s / 2, 0, s, s),
+                    new android.graphics.Rect(0, 0, s * 3 / 4, s),
+                    new android.graphics.Rect(0, 0, s / 2, s),
+                };
+                String[] what = {"moved half out", "scaled past the edge", "turned half a turn half out"};
+                for (int i = 0; i < ids.length; i++) {
+                    require(destroyed[i] == 1, "the component " + what[i] + " hears at once that its element is gone ("
+                            + destroyed[i] + ")");
+                    View shown = boxes[i].getChildAt(0);
+                    require(shown instanceof Frozen, "the component " + what[i] + " has a still (" + shown + ")");
+                    android.graphics.Rect area = ((Frozen) shown).area();
+                    android.graphics.Rect e = expected[i];
+                    require(Math.abs(area.left - e.left) <= 1 && Math.abs(area.top - e.top) <= 1
+                                    && Math.abs(area.right - e.right) <= 1 && Math.abs(area.bottom - e.bottom) <= 1,
+                            "the still of the component " + what[i] + " holds the part that shows (" + area + ", not "
+                                    + e + ")");
+                    stills.add(((Frozen) shown).still());
+                }
+            });
+            onMain(() -> require(host.stack.backInvoked(), "letting go ends the app's pop"));
+            settled(LIST);
+            await(() -> host.stack.flight() == null);
+            onMain(() -> {
+                for (int i = 0; i < ids.length; i++) {
+                    require(boxes[i].getParent() == null, "box " + i + " is let go once its page left");
+                    require(destroyed[i] == 1, "component " + i + " is told once (" + destroyed[i] + ")");
+                }
+            });
+            for (Bitmap still : stills) await(still::isRecycled);
+        } finally {
+            onMain(() -> {
+                stacks().remove(host.stack);
+                for (int i = 0; i < ids.length; i++) {
+                    host.mounter.views.remove(ids[i]);
+                    host.mounter.views.remove(holders[i]);
+                    if (boxes[i] != null) {
+                        if (boxes[i].getParent() instanceof android.view.ViewGroup) {
+                            ((android.view.ViewGroup) boxes[i].getParent()).removeView(boxes[i]);
+                        }
+                        boxes[i].destroy();
+                    }
+                    if (holding[i] != null) pageRoot.removeView(holding[i]);
+                }
                 host.mounter.views.put(PAGE, host.screens[PAGE]);
             });
         }
@@ -2195,8 +2520,7 @@ public final class HeroFlightRegression extends Instrumentation {
                 host.stack.screens.remove((Integer) PAGE);
                 host.stack.popped.remove((Integer) PAGE);
                 host.stack.reconcile();
-                host.mounter.stillPixels = -1;
-                for (int id : ids) host.mounter.delete(id);
+                deleteBatch(ids);
                 String[] where = {"below the window", "outside the box clipping it", "scrolled away"};
                 for (int i = 0; i < ids.length; i++) {
                     require(destroyed[i] == 1, "the component " + (i < 3 ? where[i] : "half out of the window")
@@ -2410,6 +2734,22 @@ public final class HeroFlightRegression extends Instrumentation {
         } catch (ReflectiveOperationException error) {
             throw new AssertionError(error);
         }
+    }
+
+    /** Deletes {@code ids} in one mount batch, as the core sends it (main thread). */
+    private void deleteBatch(int... ids) {
+        java.nio.ByteBuffer words = java.nio.ByteBuffer.allocate(8 * ids.length)
+                .order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        // `DELETE` (`encode.rs`).
+        for (int id : ids) words.putInt(3).putInt(id);
+        host.mounter.apply(words.array(), new Object[0], 0);
+    }
+
+    /** Waits for the next frame: what the main thread does then is in another frame than before. */
+    private void nextFrame() throws Exception {
+        CountDownLatch frame = new CountDownLatch(1);
+        onMain(() -> android.view.Choreographer.getInstance().postFrameCallback(time -> frame.countDown()));
+        require(frame.await(5, TimeUnit.SECONDS), "a frame comes");
     }
 
     /** The mounter's stacks: the back button and gesture go to them. */
