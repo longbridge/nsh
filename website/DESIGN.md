@@ -170,7 +170,8 @@ without nested `em` shrinkage. The home page's headings are in Figtree
   display headings and short leads break only between words and after
   punctuation (`keep-all`), article section headings break normally;
   Chinese paragraphs avoid a one-character last line (`text-wrap-style:
-  pretty`). These rules live in `global.css`; components do not repeat them.
+  pretty`). These rules live in `global.css`, except the home page's section headings,
+  which `Home.astro` adds to `keep-all`.
   Punctuation touching inline code is set by `src/lib/rehype-cjk-punctuation.js`.
 - Chinese headings, titles and kickers never end with "。" (body sentences
   keep it); English headlines keep their full stop where the component's

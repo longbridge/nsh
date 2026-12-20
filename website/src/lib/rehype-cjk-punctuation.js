@@ -12,8 +12,9 @@ import { visit } from 'unist-util-visit';
 // A line may also break after a mark before code: code starting with "." or
 // ")" otherwise allows no break there (Unicode line breaking), so a narrow
 // screen split the code itself (".bg(colo" / "r)").
-const FULL_WIDTH = /[、，。．；：！？（）［］【】〔〕「」『』《》〈〉“”‘’]/;
-const OPENING = /[（［【〔「『《〈“‘]/;
+// Curly quotes are left out: the Latin font draws them, with no blank.
+const FULL_WIDTH = /[、，。．；：！？（）［］【】〔〕「」『』《》〈〉]/;
+const OPENING = /[（［【〔「『《〈]/;
 const STOP = /[。．！？]/;
 const WRAPPERS = new Set(['a', 'strong', 'em', 'b', 'i']);
 

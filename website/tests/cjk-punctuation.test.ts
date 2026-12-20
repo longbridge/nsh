@@ -40,6 +40,10 @@ test('headings keep their text', async () => {
   expect(await render('## 状态，`useState`')).toBe(`<h2>状态${halt('，')}<wbr><code>useState</code></h2>`);
 });
 
+test('curly quotes are not full-width marks', async () => {
+  expect(await render('`a`，“b”')).toBe('<p><code>a</code>，“b”</p>');
+});
+
 test('marks away from code, English text and code blocks are left alone', async () => {
   expect(await render('一次构建，全平台。English `code`, text.')).toBe('<p>一次构建，全平台。English <code>code</code>, text.</p>');
   expect(await render('```\n（`x`、\n```')).toBe('<pre><code>（`x`、\n</code></pre>');
