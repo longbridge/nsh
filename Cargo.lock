@@ -4093,6 +4093,7 @@ dependencies = [
 name = "nsh-platform-windows"
 version = "0.10.0"
 dependencies = [
+ "cc",
  "crossbeam-channel",
  "image",
  "log",
