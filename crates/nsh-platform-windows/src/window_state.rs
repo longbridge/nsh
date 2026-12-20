@@ -1164,12 +1164,18 @@ mod tests {
         assert_eq!(after.mode, WindowMode::Normal);
         assert_eq!(after.placement.mode, WindowMode::Normal);
         let bounds = after.bounds;
-        assert!((bounds.size.width.0 - 360.0).abs() < 1.0);
-        assert!((bounds.size.height.0 - 240.0).abs() < 1.0);
         let x = area.origin.x.0 + (area.size.width.0 - 360.0) / 2.0;
         let y = area.origin.y.0 + (area.size.height.0 - 240.0) / 2.0;
-        assert!((bounds.origin.x.0 - x).abs() < 1.0);
-        assert!((bounds.origin.y.0 - y).abs() < 1.0);
+        let near = |a: f32, b: f32| (a - b).abs() < 1.0;
+        assert!(
+            near(bounds.size.width.0, 360.0)
+                && near(bounds.size.height.0, 240.0)
+                && near(bounds.origin.x.0, x)
+                && near(bounds.origin.y.0, y),
+            "centered at {bounds:?}, not 360x240 at ({x}, {y}); before: {:?}, after: {:?}",
+            before.placement.bounds,
+            after.placement.bounds,
+        );
         // SAFETY: the test's own window.
         let _ = unsafe { DestroyWindow(hwnd) };
     }
