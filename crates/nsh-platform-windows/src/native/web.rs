@@ -2376,39 +2376,60 @@ impl WebItem {
         }
     }
 
+    /// Tells WebView2 that its host window `hwnd` moved on screen so pop-ups
+    /// (select menus, tooltips) and IME candidates follow the window.
+    pub(crate) fn notify_parent_window_position_changed(&self, hwnd: HWND) {
+        if self.closed.get() || self.closing.get() || self.hwnd() != Some(hwnd) {
+            return;
+        }
+        let Some(controller) = self.controller.borrow().clone() else {
+            return;
+        };
+        // SAFETY: WebView2 call on the live controller, on its thread, with no
+        // borrows held across the COM boundary.
+        let _ = unsafe { controller.NotifyParentWindowPositionChanged() };
+    }
+
     /// Gives the controller the bounds, visibility and scale of where the
     /// last frame put the page.
     fn place(&self) {
         let Some(controller) = self.controller.borrow().clone() else {
             return;
         };
-        let at = self.at.get();
-        let bounds = at.map(|p| p.bounds());
+        let bounds = self.at.get().map(|p| p.bounds());
         let before = self.bounds.replace(bounds);
-        if before == bounds {
+        let prev_raster = self.raster.get();
+        let scale = if bounds.is_some() {
+            self.scale()
+        } else {
+            prev_raster
+        };
+        let update = plan_place(before, bounds, prev_raster, scale);
+        if update.is_noop() {
             return;
+        }
+        if let Some(scale) = update.set_scale {
+            self.raster.set(scale);
         }
         // SAFETY: WebView2 calls on the live controller, on its thread.
         unsafe {
-            if let Some(b) = bounds {
-                let scale = self.scale();
-                if self.raster.replace(scale) != scale
-                    && let Ok(c) = controller.cast::<ICoreWebView2Controller3>()
-                {
-                    let _ = c.SetRasterizationScale(scale as f64);
-                }
+            if let Some(scale) = update.set_scale
+                && let Ok(c) = controller.cast::<ICoreWebView2Controller3>()
+            {
+                let _ = c.SetRasterizationScale(scale as f64);
+            }
+            if let Some(b) = update.set_bounds {
                 let _ = controller.SetBounds(b);
-                if before.is_none() {
-                    let _ = controller.SetIsVisible(true);
-                } else {
-                    // Pop-ups (select menus, tooltips) follow the page.
-                    let _ = controller.NotifyParentWindowPositionChanged();
-                }
-            } else {
-                let _ = controller.SetIsVisible(false);
+            }
+            if let Some(visible) = update.set_visible {
+                let _ = controller.SetIsVisible(visible);
+            }
+            if update.notify_position {
+                // Pop-ups (select menus, tooltips) follow the page.
+                let _ = controller.NotifyParentWindowPositionChanged();
             }
         }
-        if bounds.is_none() && self.focused.get() {
+        if update.release_focus && self.focused.get() {
             // A hidden page keeps no keyboard focus.
             self.focus_window();
         }
@@ -2817,6 +2838,77 @@ impl WebItem {
 impl Drop for WebItem {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+/// WebView2 controller updates needed to reconcile cached bounds and
+/// rasterization scale with the latest placement.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PlaceUpdate {
+    /// New rasterization scale for `SetRasterizationScale`, if changed.
+    set_scale: Option<f32>,
+    /// New bounds for `SetBounds`, if bounds changed while visible.
+    set_bounds: Option<RECT>,
+    /// New visibility for `SetIsVisible`, if shown/hidden state changed.
+    set_visible: Option<bool>,
+    /// Whether to call `NotifyParentWindowPositionChanged` after updating bounds.
+    notify_position: bool,
+    /// Whether the page just hid and should return keyboard focus to its window.
+    release_focus: bool,
+}
+
+impl PlaceUpdate {
+    fn is_noop(&self) -> bool {
+        self.set_scale.is_none()
+            && self.set_bounds.is_none()
+            && self.set_visible.is_none()
+            && !self.notify_position
+            && !self.release_focus
+    }
+}
+
+/// Computes which controller updates [`WebItem::place`] must apply.
+///
+/// When `bounds` is `Some` and equals `before`, a DPI change that leaves the
+/// device-pixel rectangle unchanged still updates `RasterizationScale` without
+/// re-applying bounds or visibility.
+fn plan_place(
+    before: Option<RECT>,
+    bounds: Option<RECT>,
+    prev_raster: f32,
+    scale: f32,
+) -> PlaceUpdate {
+    match bounds {
+        Some(b) => {
+            let set_scale = (prev_raster != scale).then_some(scale);
+            if before == Some(b) {
+                PlaceUpdate {
+                    set_scale,
+                    set_bounds: None,
+                    set_visible: None,
+                    notify_position: false,
+                    release_focus: false,
+                }
+            } else {
+                PlaceUpdate {
+                    set_scale,
+                    set_bounds: Some(b),
+                    set_visible: before.is_none().then_some(true),
+                    notify_position: before.is_some(),
+                    release_focus: false,
+                }
+            }
+        }
+        None => {
+            let hiding = before.is_some();
+            PlaceUpdate {
+                set_scale: None,
+                set_bounds: None,
+                set_visible: hiding.then_some(false),
+                notify_position: false,
+                release_focus: hiding,
+            }
+        }
     }
 }
 
@@ -5109,6 +5201,147 @@ mod tests {
         // SAFETY: destroys this test's own windows.
         let _ = unsafe { DestroyWindow(child) };
         let _ = unsafe { DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn place_updates_rasterization_scale_when_bounds_stay_equal() {
+        let rect = RECT {
+            left: 0,
+            top: 0,
+            right: 400,
+            bottom: 300,
+        };
+        let same = plan_place(Some(rect), Some(rect), 1.0, 1.0);
+        assert!(same.is_noop());
+
+        // DPI changed from 100% to 200% while the device-pixel bounds stayed
+        // identical: update only `RasterizationScale`, not bounds/visibility.
+        let dpi_changed = plan_place(Some(rect), Some(rect), 1.0, 2.0);
+        assert!(!dpi_changed.is_noop());
+        assert_eq!(
+            dpi_changed,
+            PlaceUpdate {
+                set_scale: Some(2.0),
+                set_bounds: None,
+                set_visible: None,
+                notify_position: false,
+                release_focus: false,
+            }
+        );
+    }
+
+    #[test]
+    fn place_handles_visibility_and_bounds_transitions() {
+        let r1 = RECT {
+            left: 0,
+            top: 0,
+            right: 400,
+            bottom: 300,
+        };
+        let r2 = RECT {
+            left: 20,
+            top: 40,
+            right: 420,
+            bottom: 340,
+        };
+
+        // Hidden before and still hidden: no-op even if scale differs.
+        assert!(plan_place(None, None, 1.0, 2.0).is_noop());
+
+        // Hidden -> visible: set scale (when changed), bounds and visible, without move notify.
+        assert_eq!(
+            plan_place(None, Some(r1), 0.0, 1.5),
+            PlaceUpdate {
+                set_scale: Some(1.5),
+                set_bounds: Some(r1),
+                set_visible: Some(true),
+                notify_position: false,
+                release_focus: false,
+            }
+        );
+        assert_eq!(
+            plan_place(None, Some(r1), 1.5, 1.5),
+            PlaceUpdate {
+                set_scale: None,
+                set_bounds: Some(r1),
+                set_visible: Some(true),
+                notify_position: false,
+                release_focus: false,
+            }
+        );
+
+        // Visible -> moved/resized at same scale: update bounds and notify position.
+        assert_eq!(
+            plan_place(Some(r1), Some(r2), 1.5, 1.5),
+            PlaceUpdate {
+                set_scale: None,
+                set_bounds: Some(r2),
+                set_visible: None,
+                notify_position: true,
+                release_focus: false,
+            }
+        );
+
+        // Visible -> moved/resized at new scale: update scale, bounds and notify position.
+        assert_eq!(
+            plan_place(Some(r1), Some(r2), 1.5, 2.0),
+            PlaceUpdate {
+                set_scale: Some(2.0),
+                set_bounds: Some(r2),
+                set_visible: None,
+                notify_position: true,
+                release_focus: false,
+            }
+        );
+
+        // Visible -> hidden: hide and release focus without updating scale.
+        assert_eq!(
+            plan_place(Some(r1), None, 1.5, 2.0),
+            PlaceUpdate {
+                set_scale: None,
+                set_bounds: None,
+                set_visible: Some(false),
+                notify_position: false,
+                release_focus: true,
+            }
+        );
+    }
+
+    #[test]
+    fn window_pos_moved_checks_swp_nomove_flag() {
+        use windows::Win32::{
+            Foundation::LPARAM,
+            UI::WindowsAndMessaging::{
+                SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+                WINDOWPOS,
+            },
+        };
+
+        assert!(crate::window::window_pos_moved(SET_WINDOW_POS_FLAGS(0)));
+        assert!(crate::window::window_pos_moved(SWP_NOSIZE | SWP_NOZORDER));
+        assert!(!crate::window::window_pos_moved(SWP_NOMOVE));
+        assert!(!crate::window::window_pos_moved(
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+        ));
+
+        // Null `lparam` is safely ignored.
+        assert!(!crate::window::lparam_window_moved(LPARAM(0)));
+
+        let moved = WINDOWPOS {
+            flags: SWP_NOSIZE | SWP_NOZORDER,
+            ..Default::default()
+        };
+        assert!(crate::window::lparam_window_moved(LPARAM(
+            std::ptr::from_ref(&moved) as isize
+        )));
+
+        let unmoved = WINDOWPOS {
+            flags: SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            ..Default::default()
+        };
+        assert!(!crate::window::lparam_window_moved(LPARAM(
+            std::ptr::from_ref(&unmoved) as isize
+        )));
     }
 }
 

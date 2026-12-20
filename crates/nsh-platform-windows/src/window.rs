@@ -75,8 +75,9 @@ pub(crate) const WM_NSH_TICK: u32 = WM_APP + 2;
 const WM_NSH_CALL: u32 = WM_APP + 3;
 /// A context menu to show ([`crate::chrome::show_popup`]).
 pub(crate) const WM_NSH_MENU: u32 = WM_APP + 4;
-/// The embedding app's root window was shown, hidden, minimized or
-/// restored ([`observe_root`]).
+/// The embedding app's root window was moved, shown, hidden, minimized or
+/// restored ([`observe_root`]); `wparam` is non-zero when its position
+/// changed (`SWP_NOMOVE` unset).
 const WM_NSH_ROOT: u32 = WM_APP + 5;
 /// The system tray's notifications ([`crate::tray`]).
 pub(crate) const WM_NSH_TRAY: u32 = WM_APP + 6;
@@ -1266,6 +1267,21 @@ fn hi(l: isize) -> i32 {
     ((l >> 16) & 0xFFFF) as i16 as i32
 }
 
+/// Whether a `WM_WINDOWPOSCHANGED`'s `WINDOWPOS` flags indicate the window's
+/// position changed (`SWP_NOMOVE` unset).
+pub(crate) fn window_pos_moved(flags: SET_WINDOW_POS_FLAGS) -> bool {
+    !flags.contains(SWP_NOMOVE)
+}
+
+/// Whether `lparam` of a `WM_WINDOWPOSCHANGED` message carries a `WINDOWPOS`
+/// whose position changed (`SWP_NOMOVE` unset).
+pub(crate) fn lparam_window_moved(lparam: LPARAM) -> bool {
+    // SAFETY: `WM_WINDOWPOSCHANGED`'s `lparam` is either null or points to a
+    // valid `WINDOWPOS` for the duration of this message.
+    unsafe { (lparam.0 as *const WINDOWPOS).as_ref() }
+        .is_some_and(|pos| window_pos_moved(pos.flags))
+}
+
 /// Has the embedding app's root window tell `child`, an embedded surface's
 /// window, what the app's state follows: `WM_ACTIVATEAPP`,
 /// `WM_POWERBROADCAST` (the system woke) and the session's end
@@ -1317,7 +1333,8 @@ unsafe extern "system" fn root_proc(
                 SendMessageW(child, msg, Some(wparam), Some(lparam));
             }
             WM_WINDOWPOSCHANGED => {
-                SendMessageW(child, WM_NSH_ROOT, None, None);
+                let moved = lparam_window_moved(lparam);
+                SendMessageW(child, WM_NSH_ROOT, Some(WPARAM(usize::from(moved))), None);
             }
             WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN | WM_NCLBUTTONDBLCLK => {
                 SendMessageW(child, WM_NSH_ROOT_PRESS, None, None);
@@ -2007,9 +2024,17 @@ fn handle(
             }
             crate::system::lifecycle_changed(surface);
             crate::box_none::shown_or_hidden(hwnd);
+            if lparam_window_moved(lparam) {
+                crate::native::window_moved(surface, hwnd);
+            }
         }
         // An embedded surface's: its root window's ([`observe_root`]).
-        WM_NSH_ROOT => crate::system::lifecycle_changed(surface),
+        WM_NSH_ROOT => {
+            crate::system::lifecycle_changed(surface);
+            if wparam.0 != 0 {
+                crate::native::window_moved(surface, hwnd);
+            }
+        }
         // The system woke from sleep (`wakeCount()`): top-level windows
         // hear it, an embedded surface's from its root ([`observe_root`]);
         // the app's other windows ([`crate::app_window`]) show the same
