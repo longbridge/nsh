@@ -91,7 +91,7 @@ GPUI 与 GPUI Fast 合为一列：两者运行的平台相同，GPUI Fast 在 GP
 - **两层意义上的 Native，在每个平台上。** 每个后端都建立在平台自己的视图、文本和输入法之上——UIKit、Android 视图、AppKit、用 Direct2D 绘制的 Win32、GTK 4、HTML——平台的交互方式也随之而来。文本选择、输入法和无障碍都是系统的，系统新版本对它们的改进，应用直接获得（[简介](./index.md#native-的含义)）。
 - **一套应用覆盖手机、桌面和 Web。** 六个平台都是同一个框架的后端，共享同一套响应式图、渲染器、Taffy 布局和模块；布局随窗口重组，输入方式随设备变化；在 Web 上，应用是 HTML，发布为静态网站。
 - **Rust First，应用用 TSX 编写。** 引擎是 Rust，编译成 Native 代码。应用用 TSX 编写，支持热更新，只有应用自己的代码是 JavaScript。Rust [nshm](./nshm.md)——应用自己的或已发布的——在需要速度、平台能力或 crates.io 的地方为 TSX 提供 Native 组件和模块；整个应用也可以从头到尾都是 Rust，不带 JavaScript runtime（[用 Rust 开发](./rust.md)）。
-- **面向日常应用的 Retained Mode。** 组件只运行一次，细粒度的 signal 只把变化的属性发给视图，因此聊天、表单、列表和文档在静止时几乎不占 CPU（[简介](./index.md#retained-mode)、[响应式](./reactivity.md)）。
+- **面向日常应用的保留模式。** 组件只运行一次，细粒度的 signal 只把变化的属性发给视图，因此聊天、表单、列表和文档在静止时几乎不占 CPU（[简介](./index.md#retained-views)、[响应式](./reactivity.md)）。
 - **发布之后下发界面，经过签名、运行在沙箱里。** 用 NSH 构建的应用——以及用各平台自己的工具编写的原生应用——都能在运行时接收 TSX 模块，由团队编写或 AI 生成（[动态界面](./index.md#动态界面与-ai-生成的界面)）。
 - **一个工具链，人和 AI agent 都能用。** 一个 `nsh` 可执行文件负责创建、运行、热更新、在真实平台上测试、打包和签名，覆盖每个目标平台；TSX 不需要 Node 或 npm（[CLI](./cli.md)、[安装](./installation.md)）。
 
