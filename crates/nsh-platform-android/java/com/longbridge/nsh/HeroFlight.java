@@ -135,6 +135,20 @@ final class HeroFlight {
         for (Hero h : heroes) h.place(this.t, lerp(fromAlpha, 1, this.t));
     }
 
+    /**
+     * Heroes among {@code views} hold another view now (deleted, a still took their view's place): the flight draws
+     * them as they are. What a hero holds is recorded as nodes of their own, updated with the window; a hero's own
+     * drawing, recorded once, still holds the view that went.
+     */
+    void redraw(View[] views) {
+        if (!resolved || ended) return;
+        for (Hero h : heroes) {
+            for (View v : views) {
+                if (h.hero == v) h.redrawHero();
+            }
+        }
+    }
+
     /** Draws the heroes over the pages, the first link lowest. */
     void draw(Canvas canvas) {
         if (ended || !canvas.isHardwareAccelerated()) return;
@@ -297,6 +311,11 @@ final class HeroFlight {
             return node;
         }
 
+        /** Records the hero's drawing again, as it is now. */
+        void redrawHero() {
+            record(heroContent, hero);
+        }
+
         void discard() {
             frame.discardDisplayList();
             heroContent.discardDisplayList();
@@ -307,6 +326,12 @@ final class HeroFlight {
 
         private static RenderNode content(View view, String name) {
             RenderNode node = new RenderNode(name);
+            record(node, view);
+            return node;
+        }
+
+        /** Records what {@code view} draws into {@code node}. */
+        private static void record(RenderNode node, View view) {
             int w = view.getWidth(), h = view.getHeight();
             node.setPosition(0, 0, w, h);
             node.setPivotX(0);
@@ -320,7 +345,6 @@ final class HeroFlight {
             } finally {
                 node.endRecording();
             }
-            return node;
         }
 
         /**

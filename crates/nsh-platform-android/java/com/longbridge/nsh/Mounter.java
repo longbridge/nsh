@@ -1420,6 +1420,11 @@ final class Mounter {
             if (going[i] instanceof WebBox) ((WebBox) going[i]).freeze(still[i]);
             else ((ComponentBox) going[i]).freeze(still[i]);
         }
+        // One flying as a hero was recorded holding the view that went: the flight shows it as it is now.
+        for (int i = stacks.size() - 1; i >= 0; i--) {
+            HeroFlight flight = stacks.get(i).flight();
+            if (flight != null) flight.redraw(going);
+        }
     }
 
     /** A deleted view stops drawing what it held and leaves its parent. */

@@ -67,6 +67,8 @@ public final class HeroFlightRegression extends Instrumentation {
     private static final int TEXTURED = 70, TEXTURED_COUNT = 25, TEXTURED_WEB = 96, PLAIN = 110, PLAIN_COUNT = 10;
     /** The components {@link #transformedInDeletedPage} deletes, and the boxes moving, scaling and turning them. */
     private static final int MOVED = 98, SCALED = 99, TURNED = 100, MOVER = 101, SCALER = 102, TURNER = 103;
+    /** The heroes {@link #heroesFrozenInFlight} deletes: a web view, a component, and a box holding a component. */
+    private static final int HERO_WEB = 104, HERO_COMPONENT = 105, HERO_HOLDER = 106, HERO_NESTED = 107;
     /** How a pop comes while its page's push still runs ({@link #poppedDuringPush}). */
     private static final int BY_BUTTON = 0, BY_APP_BACK = 1, BY_APP_ROUTES = 2, BY_GESTURE = 3;
     private static final int BLUE = 0xff1e88e5, YELLOW = 0xfffdd835, MAGENTA = 0xffd81b60, GREEN = 0xff43a047,
@@ -209,6 +211,8 @@ public final class HeroFlightRegression extends Instrumentation {
             passed.add("twenty-five components with texture views and two web views deleted in one frame");
             transformedInDeletedPage();
             passed.add("components moved, scaled and turned by what holds them deleted in a page that leaves");
+            heroesFrozenInFlight();
+            passed.add("a web view, a component and a component in a hero deleted while they fly");
             unseenInDeletedPage();
             passed.add("components out of sight deleted in a page that leaves");
             innerFlightInDeletedPage();
@@ -2457,6 +2461,149 @@ public final class HeroFlightRegression extends Instrumentation {
             });
         }
         nothingSent("a page the app took out during the gesture");
+    }
+
+    /**
+     * The app deletes, in the page the finger drags back, a web view and a component that fly as heroes and a
+     * component in a box that flies: each stops at once, and the flight goes on showing its still where it showed the
+     * view, not an empty box.
+     */
+    private void heroesFrozenInFlight() throws Exception {
+        routes(LIST, PAGE);
+        settled(PAGE);
+        Box pageRoot = host.screens[PAGE].root;
+        int[] destroyed = new int[2];
+        AtomicReference<WebBox> madeWeb = new AtomicReference<>();
+        ComponentBox[] boxes = new ComponentBox[2];
+        Box[] holder = {null};
+        onMain(() -> {
+            int w = pageRoot.getWidth(), h = pageRoot.getHeight();
+            // Each where its source lies on the list, apart from the others.
+            WebBox web = (WebBox) WebBox.make(host, host.mounter, HERO_WEB);
+            host.mounter.views.put(HERO_WEB, web);
+            HostActivity.frame(web, w / 10, h * 6 / 10, w * 3 / 10, w * 3 / 10);
+            pageRoot.addView(web);
+            web.configure(new Object[] {2, "<body style='margin: 0; background: #00ffff'></body>", "https://nsh.test/"},
+                    null, null, null, true, false, false, false, null, null);
+            madeWeb.set(web);
+            boxes[0] = cyanComponent(pageRoot, HERO_COMPONENT, w * 6 / 10, h * 5 / 100, w / 5, w / 5, destroyed, 0);
+            Box hold = new Box(host, host.mounter, HERO_HOLDER);
+            host.mounter.views.put(HERO_HOLDER, hold);
+            HostActivity.frame(hold, w * 55 / 100, h * 15 / 100, w * 4 / 10, w * 4 / 10);
+            pageRoot.addView(hold);
+            holder[0] = hold;
+            boxes[1] = cyanComponent(hold, HERO_NESTED, 0, 0, w * 4 / 10, w * 4 / 10, destroyed, 1);
+        });
+        WebBox web = madeWeb.get();
+        links(new int[] {
+            HERO_WEB, SOURCE_A, 0, 0, 0,
+            HERO_COMPONENT, SOURCE_D, 0, 0, 0,
+            HERO_HOLDER, SOURCE_G, 0, 0, 0,
+        });
+        String[] what = {"the web view", "the component", "the component in a hero"};
+        List<Bitmap> stills = new ArrayList<>();
+        try {
+            // The web view's page drawn before the flight records it.
+            long deadline = SystemClock.uptimeMillis() + 10000;
+            while (true) {
+                Bitmap shot = shot("heroes-frozen-ready");
+                int[] at = {0};
+                onMain(() -> at[0] = pixel(shot, origin(), web.getLeft() + web.getWidth() / 2f,
+                        web.getTop() + web.getHeight() / 2f));
+                if (isCyan(at[0])) break;
+                require(SystemClock.uptimeMillis() < deadline, "the web view draws its page (" + hex(at[0]) + ")");
+            }
+            sent();
+            onMain(() -> {
+                stacks().add(host.stack);
+                host.stack.backStarted();
+                host.stack.backProgressed(0.3f);
+            });
+            await(() -> host.stack.flight() != null && host.stack.flight().flying() > 0);
+            onMain(() -> require(host.stack.flight().flying() == 3, "the three heroes fly ("
+                    + host.stack.flight().flying() + ")"));
+            Bitmap before = shot("heroes-frozen-before");
+            onMain(() -> {
+                for (int i = 0; i < 3; i++) {
+                    RectF b = host.stack.flight().bounds(i);
+                    int shown = pixel(before, origin(), b.centerX(), b.centerY());
+                    require(isCyan(shown), what[i] + " flies, showing what it draws (" + hex(shown) + ")");
+                }
+                host.stack.screens.remove((Integer) PAGE);
+                host.stack.popped.remove((Integer) PAGE);
+                host.stack.reconcile();
+                deleteBatch(HERO_HOLDER, HERO_NESTED, HERO_WEB, HERO_COMPONENT);
+                require(host.stack.flight() != null && host.stack.flight().flying() == 3, "the flight goes on");
+                View shown = web.getChildAt(0);
+                require(web.getChildCount() == 1 && shown instanceof Frozen, "a still takes the web view's place ("
+                        + shown + ")");
+                stills.add(((Frozen) shown).still());
+                for (int i = 0; i < 2; i++) {
+                    require(destroyed[i] == 1, what[i + 1] + " hears at once that its element is gone ("
+                            + destroyed[i] + ")");
+                    shown = boxes[i].getChildAt(0);
+                    require(boxes[i].getChildCount() == 1 && shown instanceof Frozen, "a still takes the place of "
+                            + what[i + 1] + " (" + shown + ")");
+                    stills.add(((Frozen) shown).still());
+                }
+            });
+            Bitmap after = shot("heroes-frozen-after");
+            onMain(() -> {
+                for (int i = 0; i < 3; i++) {
+                    RectF b = host.stack.flight().bounds(i);
+                    int shown = pixel(after, origin(), b.centerX(), b.centerY());
+                    require(isCyan(shown), "the flight shows the still of " + what[i] + " (" + hex(shown) + ")");
+                }
+            });
+            onMain(() -> require(host.stack.backInvoked(), "letting go ends the app's pop"));
+            settled(LIST);
+            await(() -> host.stack.flight() == null);
+            onMain(() -> {
+                require(web.getParent() == null, "the web view's box is let go once its page left");
+                for (int i = 0; i < 2; i++) {
+                    require(boxes[i].getParent() == null, "the box of " + what[i + 1]
+                            + " is let go once its page left");
+                    require(destroyed[i] == 1, what[i + 1] + " is told once (" + destroyed[i] + ")");
+                }
+            });
+            for (Bitmap still : stills) await(still::isRecycled);
+        } finally {
+            links(LINKS);
+            onMain(() -> {
+                stacks().remove(host.stack);
+                for (int id : new int[] {HERO_WEB, HERO_COMPONENT, HERO_HOLDER, HERO_NESTED}) {
+                    host.mounter.views.remove(id);
+                }
+                if (web.getParent() != null) pageRoot.removeView(web);
+                web.destroy();
+                for (ComponentBox box : boxes) {
+                    if (box == null) continue;
+                    if (box.getParent() instanceof android.view.ViewGroup) {
+                        ((android.view.ViewGroup) box.getParent()).removeView(box);
+                    }
+                    box.destroy();
+                }
+                if (holder[0] != null && holder[0].getParent() != null) pageRoot.removeView(holder[0]);
+                host.mounter.views.put(PAGE, host.screens[PAGE]);
+            });
+        }
+        nothingSent("a page the app took out during the gesture");
+    }
+
+    /** A box holding a component whose view is a cyan fill, framed in {@code parent} (main thread). */
+    private ComponentBox cyanComponent(Box parent, int id, int x, int y, int w, int h, int[] destroyed, int at) {
+        View cyan = new View(host);
+        cyan.setBackgroundColor(0xff00ffff);
+        ComponentBox box = new ComponentBox(host, host.mounter, id);
+        host.mounter.views.put(id, box);
+        HostActivity.frame(box, x, y, w, h);
+        parent.addView(box);
+        box.attach(counted(cyan, destroyed, at));
+        return box;
+    }
+
+    private static boolean isCyan(int c) {
+        return Color.red(c) < 60 && Color.green(c) > 200 && Color.blue(c) > 200;
     }
 
     /**
