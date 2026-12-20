@@ -1202,6 +1202,89 @@ impl Editor {
         (min, max, pos, page)
     }
 
+    /// Nearest insertion position in the displayed text. The RichEdit
+    /// form of EM_CHARFROMPOS takes a POINTL, not packed 16-bit coordinates.
+    pub(crate) fn character_at(&self, x: i32, y: i32) -> Option<u32> {
+        let point = POINTL { x, y };
+        let (at, handled) = self.send(
+            windows::Win32::UI::Controls::EM_CHARFROMPOS,
+            0,
+            (&raw const point) as isize,
+        );
+        handled.then_some(())?;
+        u32::try_from(at.0).ok()
+    }
+
+    /// Display line containing a character, counting soft wraps. The EX
+    /// message accepts offsets beyond the first 64K of the document.
+    pub(crate) fn line_at(&self, at: u32) -> Option<u32> {
+        let (line, handled) = self.send(
+            windows::Win32::UI::Controls::RichEdit::EM_EXLINEFROMCHAR,
+            0,
+            at as isize,
+        );
+        handled.then_some(())?;
+        u32::try_from(line.0).ok()
+    }
+
+    pub(crate) fn line_start(&self, line: u32) -> Option<u32> {
+        let (at, handled) = self.send(windows::Win32::UI::Controls::EM_LINEINDEX, line as usize, 0);
+        handled.then_some(())?;
+        u32::try_from(at.0).ok()
+    }
+
+    /// A range within one display line, in RichEdit client pixels. Measuring
+    /// the range itself keeps the trailing edge on this line even when the
+    /// insertion point at `end` belongs to the next line.
+    pub(crate) fn range_rect(&self, start: u32, end: u32, whole_row: bool) -> Option<RECT> {
+        use windows::Win32::UI::Controls::RichEdit::{
+            ITextDocument, ITextRange2, tomAllowOffClient, tomClientCoord, tomConstants, tomStart,
+        };
+        let doc = self.services.cast::<ITextDocument>().ok()?;
+        let mut rect = RECT::default();
+        let mut hit = 0;
+        // SAFETY: a temporary range on this thread's live document, with
+        // distinct out parameters. This never changes the selection.
+        unsafe {
+            let span = doc
+                .Range(start.try_into().ok()?, end.try_into().ok()?)
+                .ok()?;
+            span.cast::<ITextRange2>()
+                .ok()?
+                .GetRect(
+                    tomClientCoord.0 | tomAllowOffClient.0,
+                    &mut rect.left,
+                    &mut rect.top,
+                    &mut rect.right,
+                    &mut rect.bottom,
+                    &mut hit,
+                )
+                .ok()?;
+            if rect.left > rect.right {
+                std::mem::swap(&mut rect.left, &mut rect.right);
+            }
+            // In a bidi paragraph the logical ends of a line can be on
+            // the same side. GetRect then misses the opposite edge. Include
+            // the first glyph's right edge and the final insertion point
+            // when it is on this row (never the next wrapped row).
+            if whole_row {
+                use windows::Win32::Graphics::Gdi::TA_RIGHT;
+                for edge in [tomStart.0 | TA_RIGHT.0 as i32, 0] {
+                    let flags = tomConstants(tomClientCoord.0 | tomAllowOffClient.0 | edge);
+                    let (mut x, mut y) = (0, 0);
+                    if span.GetPoint(flags, &mut x, &mut y).is_ok()
+                        && y >= rect.top
+                        && y < rect.bottom
+                    {
+                        rect.left = rect.left.min(x);
+                        rect.right = rect.right.max(x);
+                    }
+                }
+            }
+        }
+        Some(rect)
+    }
+
     /// The top left of the character at `at` (UTF-16; the text's length:
     /// its end), in client pixels.
     pub(crate) fn position(&self, at: u32) -> POINT {

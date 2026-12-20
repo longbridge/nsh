@@ -111,9 +111,10 @@ app and for the page's own content, `data:` and `blob:`, which reaches no host) 
 nothing is staged or offered, the transfer is cancelled and the app hears `Failed` with `ERR_ACCESS_DENIED`. Backends
 therefore report the URL of the response actually downloaded, after redirects: the Apple transport (`response.URL`)
 and Linux (`offer_of`, the response's URI) do, and the Apple transport also refuses such a redirect before WebKit
-requests it. Windows reports `ICoreWebView2DownloadOperation::Uri`, not checked to be the URL after redirects, and a
-web view with neither download listener nor `defer_downloads` leaves its downloads to WebView2's own download UI, which
-the core never sees.
+requests it. Windows reports `ICoreWebView2DownloadOperation::Uri`, not checked to be the URL after redirects; a web view with
+neither download listener nor `defer_downloads` still checks that URL against `webview` capabilities, `allowOrigin`,
+`allowNavigation`, and its loaded `file://` folder scope (`allows_default_download`, allowing page-owned `data:` and
+`blob:` content while web views are granted) and cancels and hides WebView2's own download UI when refused.
 
 `DownloadDestination` is an absolute file path with an existing parent; overwrite is opt-in. The core allocates an
 owned private sibling staging directory with a nonexistent leaf, accommodating engines that create their output
@@ -208,7 +209,11 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   scrolling pick hover again without making up mouse moves; touches never hover, and touch and pen moves use the touch
   APIs. The web uses the browser's `pointerenter` / `pointerleave` of mice (`nsh.js` `installMouse`) and the root's
   `pointermove` (`mouseMoved`); iOS a `UIHoverGestureRecognizer` per view (iPad pointers, Mac Catalyst's mouse), Android
-  the view's hover listener (mice, styluses): there each view is tracked by the system, not along a chain. The engine
+  the view's hover listener (mice, styluses): there each view is tracked by the system, not along a chain. Android tells a
+  view the mouse enters before its parents (`ViewGroup.dispatchHoverEvent` sends a group's children the enter first),
+  and the views it enters before those it leaves, so `Mounter` gathers the calls of one dispatch (`hoverBegin` /
+  `hoverEnd`, around the outermost `Box`'s `dispatchHoverEvent`) and sends them as the desktops and the DOM order
+  them: the leaves, innermost first, then the enters, outermost first, then the moves. The engine
   merges moves (`State::mouse_moves`): the latest per view, delivered at most once per `MOUSE_MOVE_INTERVAL` (8 ms) and
   always before the next other event, so a view hears where the mouse went before it hears it leave; mice report up to
   1000 moves a second, and a crosshair needs one per frame.
@@ -980,6 +985,14 @@ sends `onError` with `ERR_NSH_WEBVIEW_TERMINATED` (Rust `on_process_terminated`)
 next `reload()`, `load()` or new source shows a page again. Android's `WebBox` handles
 `onRenderProcessGone` and makes a new WebView for it; the WebKit backends reload the
 same web view.
+
+`injectedJavaScriptBeforeContentLoaded` runs as each document starts: WebKit's user scripts and WebView2's
+document-created scripts do this themselves. Android's WebView has no such script, so `WebBox` writes it into the
+`html` source as its first `<script>` (after a doctype, which must stay first; `WebBox.withBefore`), as the web
+backend writes it into `srcdoc`, and does not run it again when that document starts, is reloaded or comes back from
+the history (the URL Android reports for it: `about:blank` or its base URL; a link to that URL is a page of its own).
+Every other document gets it from `evaluateJavascript` in `onPageStarted`, which runs after the document's first
+scripts; run there for the `html` document, it landed in the blank document before it and never ran.
 
 `scrollable={false}` stops only the user scrolling the page's viewport: the page still
 gets every touch (its own drag handlers, sliders and sortable lists work) and its scripts

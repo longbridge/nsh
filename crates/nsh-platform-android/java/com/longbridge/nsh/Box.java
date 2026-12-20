@@ -1646,9 +1646,15 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
 
     @Override
     protected boolean dispatchHoverEvent(MotionEvent e) {
-        boolean handled = dispatchHoverRouted(e);
-        sendHeldHoverEnter();
-        return handled;
+        // The views' calls go to the engine in the desktops' order once the outermost box is done.
+        mounter.hoverBegin();
+        try {
+            boolean handled = dispatchHoverRouted(e);
+            sendHeldHoverEnter();
+            return handled;
+        } finally {
+            mounter.hoverEnd();
+        }
     }
 
     private boolean dispatchHoverRouted(MotionEvent e) {

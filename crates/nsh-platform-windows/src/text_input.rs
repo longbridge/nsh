@@ -2128,6 +2128,28 @@ pub(crate) fn accessible_value(view: &NshView) -> Option<crate::access::FieldVal
     })
 }
 
+/// Layout of a plain input for UI Automation. Keep the editor borrowed
+/// only while querying it: a change of font can replace it between calls.
+/// An editor's keyboard sink lays out an unrelated slice of the document.
+pub(crate) fn with_accessible_layout<R>(
+    view: &NshView,
+    read: impl FnOnce(&Editor, Bounds<Points>, (i32, i32), f32) -> R,
+) -> Option<R> {
+    let input = input_of(view)?;
+    if input.config.try_borrow().ok()?.secure || crate::access::is_editor_sink(&*view.try_state()?)
+    {
+        return None;
+    }
+    let editor = input.editor.try_borrow().ok()?;
+    let content = content_rect(view, &input);
+    Some(read(
+        editor.as_ref()?,
+        content,
+        input.origin.get(),
+        input.scale.get(),
+    ))
+}
+
 /// Cached UTF-16 text and clamped selection for UI Automation's Text and
 /// Value patterns (`crate::access::uia`), avoiding a full document clone
 /// and UTF-8 → UTF-16 re-encode on every `ITextRangeProvider` call.
