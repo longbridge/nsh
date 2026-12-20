@@ -1258,6 +1258,8 @@ iOS 开发宿主会打包编译后的资源目录，整套测试共用项目的�
 - `background` 是 `#rrggbb` 或 `#rrggbbaa`，或带 `light` 和 `dark` 的对象。
 - `image` 是相对 `nsh.json` 的 PNG，或带 `light` 和 `dark` 的对象。它按 3 倍屏绘制：系统按像素尺寸的三分之一显示，所以 288×288 的 PNG 是 96×96 点，居中。
 
+iOS 和 Android 都要求对象同时提供 `light` 和 `dark`。如果有多余的键，NSH 会发出警告，只忽略多余的键。若任一值缺失或无效，NSH 会在警告中指出具体字段，并跳过这一对值。
+
 两者和图标一起编译进应用的资源目录，并写进 `UILaunchScreen`，应用就不再在 `ios.infoPlist` 里设置它。启动画面与应用第一帧一致（同样的背景、同一张图在同一位置）时，启动看起来没有跳变。系统显示哪一套由 `appearance` 决定。
 
 Android 上 `android.launchScreen` 用同样的键。打包时给应用生成一个主题，窗口背景是 `background`：从点下图标起窗口就和应用第一帧一致，之后也留在应用下面。Android 12 及以上，系统启动屏同样用 `background`（图标后面也是），`image` 在中央，大小与 iOS 相同（288×288 的 PNG 是 96×96 dp）；不给 `image` 时启动屏显示启动器图标。目标 API 级别低于 31 的应用没有系统启动屏，`image` 不显示，但文件仍会检查。深色的值在系统深色模式下生效；`appearance` 固定为 `light` 或 `dark` 时只用那一套。
