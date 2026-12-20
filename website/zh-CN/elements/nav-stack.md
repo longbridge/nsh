@@ -268,7 +268,7 @@ nav_page()
     .child(image(photo).shared_element(Some(format!("photo-{id}").into())))
 ```
 
-在 Android 10 及以上，用户自己弹出页面时（返回手势、返回键或工具栏的返回箭头），这些视图同样缩回。预测性返回手势（Android 14 及以上）进行中，它们跟随手指移向下层的视图，页面同时随手指淡出；用户取消手势时它们回到页面上；用户松手或按下返回后，它们随页面自身的转场落地，使用该转场的时长和曲线，而不是 `sharedTransition`。它们落地时页面才收到 `onDismiss`，紧随 `onTransitionEnd` 之后，所以页面在它们移动期间保持挂载。由代码弹出（`pop()` 或移除路由）时，它们按 `sharedTransition` 缩回；设了 `transitionShader` 的页面无论怎样弹出，它们也都按 `sharedTransition` 缩回。
+在 Android 10 及以上，用户自己弹出页面时（返回手势、返回键或工具栏的返回箭头），这些视图同样缩回。预测性返回手势（Android 14 及以上）进行中，它们跟随手指移向下层的视图，页面同时随手指淡出；用户取消手势时它们回到页面上；用户松手或按下返回后，它们随页面自身的转场落地，使用该转场的时长和曲线，而不是 `sharedTransition`。它们落地时页面才收到 `onDismiss`，紧随 `onTransitionEnd` 之后，所以页面在它们移动期间保持挂载。页面还在进入时就返回，页面从当前位置原路退回，这些视图也从当前位置缩回。由代码弹出（`pop()` 或移除路由）时，它们按 `sharedTransition` 缩回；设了 `transitionShader` 的页面无论怎样弹出，它们也都按 `sharedTransition` 缩回。
 
 在 iOS 上，用户自己弹出页面时（侧滑返回或返回按钮），这些视图同样缩回。侧滑进行中，它们在两个页面之上跟随手指移向下层的视图；用户取消侧滑时它们回到页面上；用户松手或按下返回按钮后，它们随 UIKit 自带的转场落地，使用该转场的时长和曲线，而不是 `sharedTransition`，其间 `sharedResize` 为 `"layout"` 的内容按比例缩放。下层对应的视图被滚出可见范围时，这个视图随页面一起离开；若它在另一个缩回的视图里，就随那个视图一起移动。转场完成、它们落地时页面收到 `onDismiss`。由代码弹出（`pop()` 或移除路由）时，它们按 `sharedTransition` 缩回。
 

@@ -384,6 +384,19 @@ impl Runtime {
                 let key = args.index(2)?.as_string().unwrap_or_default();
                 self.modules.prop(index, node, &key, args.index(3)?)
             }
+            // A component's props effect starts (210) and ends (211): the ops
+            // queued between are the props one update wrote, which the core
+            // applies in one batch (`nsh_core::PropRuns`).
+            210 => {
+                let queued = self.bindings.ops.borrow().len();
+                self.bindings.prop_runs.borrow_mut().begin(queued);
+                Ok(Value(0))
+            }
+            211 => {
+                let queued = self.bindings.ops.borrow().len();
+                self.bindings.prop_runs.borrow_mut().end(queued);
+                Ok(Value(0))
+            }
             207 => {
                 let index = args.index(0)?.as_number().unwrap_or(f64::NAN) as usize;
                 let node = args.index(1)?.node().ok_or_else(|| {

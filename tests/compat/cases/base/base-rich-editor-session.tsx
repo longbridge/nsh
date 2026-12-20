@@ -75,6 +75,12 @@ function App() {
       const attrs = label?.marks?.[0].attrs;
       return `${label?.text} ${attrs?.href} ${attrs?.title}`;
     });
+    step("URL labels", () => {
+      const url = "https://example.org/file_name";
+      const md = schema.serialize(schema.parseMarkdown(`[${url}](/doc)![${url}](/map.png)`));
+      const nodes = schema.parseMarkdown(md).content?.[0].content;
+      return `${nodes?.[0]?.text === url} ${nodes?.[0]?.marks?.[0]?.attrs?.href} ${nodes?.[1]?.attrs?.alt === url} ${nodes?.[1]?.attrs?.src}`;
+    });
     step("Destinations", () => {
       const md = schema.serialize(schema.parseMarkdown(String.raw`[guide](docs\\#intro)![plan](<My Docs\\#1.png>)`));
       const nodes = schema.parseMarkdown(md).content?.[0].content;
@@ -112,6 +118,12 @@ function App() {
     step("Heading hashes", () => {
       const md = schema.serialize(schema.parseMarkdown("Issue ###\n---"));
       return schema.parseMarkdown(md).content?.[0].content?.[0].text ?? "";
+    });
+    step("Multiline heading", () => {
+      const md = schema.serialize(schema.parseMarkdown("First\nsecond\n---"));
+      const blocks = schema.parseMarkdown(md).content;
+      const title = blocks?.[0];
+      return `${blocks?.length} ${title?.type} ${title?.attrs?.level} ${title?.content?.[0]?.text === "First\nsecond"}`;
     });
     step("Serialize", () => tiny.serialize(tiny.parse("a\nb"), "text").replace("\n", "|"));
     step("Check", () => schema.check({ type: "doc", content: [{ type: "heading", content: [{ type: "text", text: "x" }] }] }).content?.[0].attrs?.level as unknown as string);

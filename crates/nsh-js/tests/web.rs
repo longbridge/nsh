@@ -40,7 +40,7 @@ const REPORT: &str =
 /// The text the last `report` call made.
 fn output(host: &Host) -> String {
     let mut ops = Vec::new();
-    host.take_ops(&mut ops);
+    ops.extend(host.take_ops().ops);
     ops.into_iter()
         .rev()
         .find_map(|op| match op {
@@ -2228,5 +2228,74 @@ fn multipart_form_data_validates_rfc_2046_delimiter_boundaries() {
     assert_eq!(
         out,
         r#"["a\r\n--abc-extra\r\n--abc--extra\r\nb","a\r\n--abc-extra\r\n--abc--extra\r\nb","ok",true,true]"#
+    );
+}
+
+#[test]
+fn date_to_locale_methods_follow_ecma402_required_defaults_and_styles() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const d = new Date(Date.UTC(2026, 0, 15, 17, 5, 9));
+        const fmt = (options) =>
+            new Intl.DateTimeFormat("en-US", { timeZone: "UTC", ...options }).format(d);
+        const err = (f) => {
+            try {
+                f();
+                return "ok";
+            } catch (e) {
+                return e.name;
+            }
+        };
+
+        globalThis.out = [
+            // toLocaleDateString requires date fields: time-only options get default date fields.
+            d.toLocaleDateString("en-US", { timeZone: "UTC", hour: "2-digit", hour12: false }),
+            d.toLocaleDateString("en-US", { timeZone: "UTC", hour: "2-digit", hour12: false })
+                === fmt({ year: "numeric", month: "numeric", day: "numeric", hour: "2-digit", hour12: false }),
+            // Explicit date field satisfies required="date" without adding defaults.
+            d.toLocaleDateString("en-US", { timeZone: "UTC", year: "numeric" }),
+
+            // toLocaleTimeString requires time fields: date-only options get default time fields.
+            d.toLocaleTimeString("en-US", { timeZone: "UTC", year: "numeric", hour12: false }),
+            d.toLocaleTimeString("en-US", { timeZone: "UTC", year: "numeric", hour12: false })
+                === fmt({ year: "numeric", hour: "numeric", minute: "numeric", second: "numeric", hour12: false }),
+            d.toLocaleTimeString("en-US", { timeZone: "UTC", weekday: "short", hour12: false })
+                === fmt({ weekday: "short", hour: "numeric", minute: "numeric", second: "numeric", hour12: false }),
+            // Explicit time field satisfies required="time" without adding defaults.
+            d.toLocaleTimeString("en-US", { timeZone: "UTC", hour: "2-digit", hour12: false }),
+
+            // toLocaleString uses required="any", defaults="all": one side alone does not add the other.
+            d.toLocaleString("en-US", { timeZone: "UTC", year: "numeric" }),
+            d.toLocaleString("en-US", { timeZone: "UTC", hour: "2-digit", hour12: false }),
+            d.toLocaleString("en-US", { timeZone: "UTC", hour12: false })
+                === fmt({ year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric", hour12: false }),
+
+            // Disallowed style combinations throw TypeError per ECMA-402.
+            err(() => d.toLocaleDateString("en-US", { timeZone: "UTC", timeStyle: "short" })),
+            err(() => d.toLocaleDateString("en-US", { timeZone: "UTC", timeStyle: "bogus" })),
+            err(() => d.toLocaleDateString("en-US", { timeZone: "UTC", dateStyle: "short", timeStyle: "short" })),
+            err(() => d.toLocaleTimeString("en-US", { timeZone: "UTC", dateStyle: "short" })),
+            err(() => d.toLocaleTimeString("en-US", { timeZone: "UTC", dateStyle: "bogus" })),
+            err(() => d.toLocaleTimeString("en-US", { timeZone: "UTC", dateStyle: "short", timeStyle: "short" })),
+            err(() => new Intl.DateTimeFormat("en-US", { dateStyle: "short", era: "short" })),
+            err(() => new Intl.DateTimeFormat("en-US", { timeStyle: "short", dayPeriod: "short" })),
+
+            // Allowed style usages keep working.
+            d.toLocaleDateString("en-US", { timeZone: "UTC", dateStyle: "short" }),
+            d.toLocaleTimeString("en-US", { timeZone: "UTC", timeStyle: "short" }),
+            d.toLocaleString("en-US", { timeZone: "UTC", dateStyle: "short" }),
+            d.toLocaleString("en-US", { timeZone: "UTC", timeStyle: "short" }),
+
+            // Invalid Date returns "Invalid Date" before option validation.
+            new Date(NaN).toLocaleDateString("en-US", { timeStyle: "short" }),
+            new Date(NaN).toLocaleTimeString("en-US", { dateStyle: "short" }),
+        ];
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"["1/15/2026, 17",true,"2026","2026, 17:05:09",true,true,"17","2026","17",true,"TypeError","TypeError","TypeError","TypeError","TypeError","TypeError","TypeError","TypeError","1/15/26","5:05 PM","1/15/26","5:05 PM","Invalid Date","Invalid Date"]"#
     );
 }

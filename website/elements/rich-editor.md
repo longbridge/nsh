@@ -307,8 +307,11 @@ maps to the starter schema's names (`paragraph`, `heading`, `blockquote`, `codeB
 `orderedList`, `listItem`, `bold`, `italic`, `code`, `link`, `strike`).
 
 RichEditor displays `[https://example.org](/guide "Guide")` as `https://example.org`.
-The link points to `/guide` and has the title `Guide`. Reference links and images can use a
-definition anywhere in the document. Export writes their destinations and optional titles inline.
+The link points to `/guide` and has the title `Guide`.
+URLs such as `https://example.org/file_name` stay intact in link text and image alt text
+across Markdown export and import.
+Reference links and images can use a definition anywhere in the document.
+Export writes their destinations and optional titles inline.
 RichEditor writes carriage returns and line feeds in link text, image alt text, URLs and titles
 as `&#13;` and `&#10;`. This keeps blank lines from splitting a link or image into separate paragraphs on import.
 It wraps URLs containing spaces, tabs or other ASCII control characters in angle brackets.
@@ -318,6 +321,11 @@ It also preserves literal text in link and image URLs and titles. For example, i
 When you remove a link, its text stays unlinked across Markdown export and import.
 For example, RichEditor writes a plain `https://example.org` as `https\://example.org`.
 It also escapes the first dot in `www.example.org` and the `@` in plain email addresses.
+
+Multiline headings stay together when you export and reimport Markdown.
+RichEditor can underline level-one and level-two headings with `===` or `---` to keep hard breaks between lines.
+It uses `&#13;` and `&#10;` where a literal line ending would split the heading or trim spaces.
+A hard break at the end of a heading or anywhere in levels three to six reads back as a newline in the text.
 
 ## Commands
 
