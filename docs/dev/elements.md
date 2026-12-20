@@ -208,7 +208,11 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   scrolling pick hover again without making up mouse moves; touches never hover, and touch and pen moves use the touch
   APIs. The web uses the browser's `pointerenter` / `pointerleave` of mice (`nsh.js` `installMouse`) and the root's
   `pointermove` (`mouseMoved`); iOS a `UIHoverGestureRecognizer` per view (iPad pointers, Mac Catalyst's mouse), Android
-  the view's hover listener (mice, styluses): there each view is tracked by the system, not along a chain. The engine
+  the view's hover listener (mice, styluses): there each view is tracked by the system, not along a chain. Android tells a
+  view the mouse enters before its parents (`ViewGroup.dispatchHoverEvent` sends a group's children the enter first),
+  and the views it enters before those it leaves, so `Mounter` gathers the calls of one dispatch (`hoverBegin` /
+  `hoverEnd`, around the outermost `Box`'s `dispatchHoverEvent`) and sends them as the desktops and the DOM order
+  them: the leaves, innermost first, then the enters, outermost first, then the moves. The engine
   merges moves (`State::mouse_moves`): the latest per view, delivered at most once per `MOUSE_MOVE_INTERVAL` (8 ms) and
   always before the next other event, so a view hears where the mouse went before it hears it leave; mice report up to
   1000 moves a second, and a crosshair needs one per frame.

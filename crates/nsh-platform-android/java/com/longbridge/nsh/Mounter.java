@@ -1993,37 +1993,100 @@ final class Mounter {
             int action = e.getActionMasked();
             int kind;
             if (action == android.view.MotionEvent.ACTION_HOVER_ENTER) {
-                reportState(id, STATE_HOVERED, true);
                 kind = Native.MOUSE_ENTER;
             } else if (action == android.view.MotionEvent.ACTION_HOVER_EXIT) {
-                reportState(id, STATE_HOVERED, false);
                 kind = Native.MOUSE_LEAVE;
             } else if (action == android.view.MotionEvent.ACTION_HOVER_MOVE) {
                 kind = Native.MOUSE_MOVE;
             } else {
                 return false;
             }
-            if (wants(id, kind)) mouse(id, kind, view, e);
+            hovered(id, kind, view, e);
             // The movement that brings the pointer in is a move too, as on
             // the desktops and in the DOM.
-            if (kind == Native.MOUSE_ENTER && wants(id, Native.MOUSE_MOVE)) mouse(id, Native.MOUSE_MOVE, view, e);
+            if (kind == Native.MOUSE_ENTER) hovered(id, Native.MOUSE_MOVE, view, e);
             return false;
         });
     }
 
-    /** Mouse event `kind`: where the pointer is in `v` and in its root view (dp). */
-    private void mouse(int id, int kind, View v, android.view.MotionEvent e) {
-        long handle = handle();
-        if (handle == 0) return;
+    /**
+     * A mouse's enter, move or leave of view {@code id} ({@code Native.MOUSE_*}): its {@code hover:} state and its
+     * event, in the order the desktops and the DOM tell them once the box dispatching them is done
+     * ({@link #hoverBegin}), else now.
+     */
+    private void hovered(int id, int kind, View v, android.view.MotionEvent e) {
+        boolean event = wants(id, kind);
+        if (kind == Native.MOUSE_MOVE && !event) return;
+        Hover call = new Hover();
+        call.id = id;
+        call.kind = kind;
+        call.event = event;
         // The surface, or the window of the modal the view is in.
         View root = v.getRootView() == host.getRootView() ? host : v.getRootView();
         int[] at = new int[2], rootAt = new int[2];
         v.getLocationOnScreen(at);
         root.getLocationOnScreen(rootAt);
         float d = density;
-        Native.mouse(handle, id, kind, e.getX() / d, e.getY() / d,
-                (e.getX() + at[0] - rootAt[0]) / d, (e.getY() + at[1] - rootAt[1]) / d,
-                modifiers(e.getMetaState()), TouchTracker.pointerKind(e, 0));
+        call.x = e.getX() / d;
+        call.y = e.getY() / d;
+        call.pageX = (e.getX() + at[0] - rootAt[0]) / d;
+        call.pageY = (e.getY() + at[1] - rootAt[1]) / d;
+        call.modifiers = modifiers(e.getMetaState());
+        call.pointer = TouchTracker.pointerKind(e, 0);
+        if (hoverDispatch == 0) {
+            send(call);
+            return;
+        }
+        for (ViewParent p = v.getParent(); p != null; p = p.getParent()) call.depth++;
+        hovers.add(call);
+    }
+
+    /** A mouse's enter, move or leave of a view ({@link #hovered}). */
+    private static final class Hover {
+        int id, kind, depth, modifiers, pointer;
+        boolean event;
+        float x, y, pageX, pageY;
+    }
+
+    /**
+     * The hover calls of the dispatch under way, {@code hoverDispatch} boxes deep. Android tells a view the mouse
+     * enters before its parents ({@code ViewGroup.dispatchHoverEvent} sends a group's children the enter first),
+     * and the views it enters before those it leaves; the desktops and the DOM tell the leaves first, innermost
+     * first, then the enters, outermost first, then the moves.
+     */
+    private int hoverDispatch;
+    private final java.util.ArrayList<Hover> hovers = new java.util.ArrayList<>();
+
+    /** A box starts dispatching a hover event: its views' calls wait for {@link #hoverEnd}. */
+    void hoverBegin() {
+        hoverDispatch++;
+    }
+
+    /** A box's hover dispatch ended: the outermost one's sends what it gathered, in order. */
+    void hoverEnd() {
+        if (--hoverDispatch > 0 || hovers.isEmpty()) return;
+        java.util.ArrayList<Hover> calls = new java.util.ArrayList<>(hovers);
+        hovers.clear();
+        // Stable: calls of one view keep their order.
+        java.util.Collections.sort(calls, (a, b) -> {
+            int byKind = Integer.compare(rank(a.kind), rank(b.kind));
+            if (byKind != 0) return byKind;
+            return a.kind == Native.MOUSE_ENTER ? Integer.compare(a.depth, b.depth) : Integer.compare(b.depth, a.depth);
+        });
+        for (Hover call : calls) send(call);
+    }
+
+    /** Leaves, then enters, then moves. */
+    private static int rank(int kind) {
+        return kind == Native.MOUSE_LEAVE ? 0 : kind == Native.MOUSE_ENTER ? 1 : 2;
+    }
+
+    private void send(Hover call) {
+        if (call.kind == Native.MOUSE_ENTER) reportState(call.id, STATE_HOVERED, true);
+        if (call.kind == Native.MOUSE_LEAVE) reportState(call.id, STATE_HOVERED, false);
+        long handle = handle();
+        if (!call.event || handle == 0) return;
+        Native.mouse(handle, call.id, call.kind, call.x, call.y, call.pageX, call.pageY, call.modifiers, call.pointer);
     }
 
     /**
