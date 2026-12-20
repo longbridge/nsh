@@ -111,6 +111,13 @@ fn hosts_focus(state: &crate::view::ViewState) -> bool {
         || (state.kind == ViewKind::WebView && state.props.focusable != Some(false))
 }
 
+/// Whether `state` is a view whose hosted native item participates in
+/// keyboard focus (a web view or focusable native component with a hosted
+/// item).
+fn is_hosted(state: &crate::view::ViewState) -> bool {
+    hosts_focus(state) && !state.natives.is_empty()
+}
+
 /// Whether `view` has an area. `display: none` lays out each view it holds
 /// at no size and hides none of them, so without this Tab would stop at
 /// them and a focused one that hides would keep taking keys (as on macOS,
@@ -353,6 +360,20 @@ pub(crate) fn focused_in(surface: &Surface, window: NodeId) -> Option<NshView> {
         return None;
     }
     Some(view)
+}
+
+/// Whether the focused view of `window` hosts a native view (such as a web
+/// view or a focusable native component).
+pub(crate) fn focused_is_hosted(surface: &Surface, window: NodeId) -> bool {
+    focused_in(surface, window).is_some_and(|view| is_hosted(&view.state()))
+}
+
+/// Whether the keyboard focus in `window` is on a view covered by the
+/// newest modal over that window.
+pub(crate) fn focus_covered(surface: &Surface, window: NodeId) -> bool {
+    let focused =
+        crate::text_input::focused_in(surface, window).or_else(|| focused_in(surface, window));
+    focused.is_some_and(|view| !crate::navigation::in_focus_scope(surface, &view))
 }
 
 /// The focused custom view of the input window (or of any window when that
@@ -1436,15 +1457,18 @@ pub(crate) fn press(surface: &std::rc::Rc<Surface>, event: &KeyEvent) -> bool {
     captured || typed_into
 }
 
-/// The focused custom view of the input window when it takes presses: a
-/// control Return and Space press ([`activate`]).
+/// The focused custom view of the input window when it takes presses and is
+/// inside the window's active modal scope: a control Return and Space press
+/// ([`activate`]). Hosted native views keep Return and Space for themselves.
 pub(crate) fn focused_control(surface: &Surface) -> Option<NshView> {
     let view = focused_in(surface, surface.input_root().id())?;
     let takes_presses = {
         let state = view.state();
-        state.events.contains(EventKind::Press) && !state.props.accessibility.state.disabled
+        state.events.contains(EventKind::Press)
+            && !state.props.accessibility.state.disabled
+            && !is_hosted(&state)
     };
-    takes_presses.then_some(view)
+    (takes_presses && crate::navigation::in_focus_scope(surface, &view)).then_some(view)
 }
 
 /// Return or Space press the focused control
