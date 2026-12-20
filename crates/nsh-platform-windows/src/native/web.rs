@@ -2054,15 +2054,11 @@ impl WebItem {
         self.invalidate();
     }
 
-    /// Applies `p` to the web view (it is ready).
-    fn apply(&self, p: &WebProps) {
-        if self.closed.get() || self.closing.get() {
-            return;
-        }
-        let Some(webview) = self.webview.borrow().clone() else {
-            return;
-        };
-        if p.defer_downloads && !self.downloads_supported.get() {
+    /// Guards a live page when the app wants downloads held on a runtime that
+    /// cannot report them. Returns `true` when blocked so the caller does not
+    /// load or run page content.
+    fn guard_unavailable_downloads(&self, webview: Option<&ICoreWebView2>) -> bool {
+        if self.wants_downloads() && !self.downloads_supported.get() {
             // A page could download behind the app's back: nothing of it
             // may run. `about:blank` is the only document allowed, and the
             // app's document scripts are removed so the blank page cannot
@@ -2071,21 +2067,72 @@ impl WebItem {
                 self.html.borrow_mut().take();
                 self.inline_html.borrow_mut().take();
                 self.file.borrow_mut().take();
-                // SAFETY: WebView2 calls on the live web view.
-                unsafe {
-                    for id in self.scripts.borrow_mut().drain(..) {
-                        let _ = webview.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(id));
-                    }
-                    if let Some(id) = self.scroll_script.borrow_mut().take() {
-                        let _ = webview.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(id));
-                    }
-                    let _ = webview.Navigate(w!("about:blank"));
-                }
+                let scripts = std::mem::take(&mut *self.scripts.borrow_mut());
+                let scroll_script = self.scroll_script.borrow_mut().take();
                 // Removing them is not what the props say: a later apply
                 // that can run must put them back.
                 *self.applied.borrow_mut() = None;
+                if let Some(webview) = webview {
+                    // SAFETY: WebView2 calls on the live web view.
+                    unsafe {
+                        for id in scripts {
+                            let _ =
+                                webview.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(id));
+                        }
+                        if let Some(id) = scroll_script {
+                            let _ =
+                                webview.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(id));
+                        }
+                        let _ = webview.Navigate(w!("about:blank"));
+                    }
+                }
             }
             self.downloads_unavailable_error();
+            return true;
+        }
+        false
+    }
+
+    /// Re-evaluates the download-unavailable guard when this view's event
+    /// listeners change on a live web view.
+    pub(crate) fn events_changed(&self) {
+        if self.closed.get() || self.closing.get() {
+            return;
+        }
+        let Some(webview) = self.webview.borrow().clone() else {
+            return;
+        };
+        self.apply_download_listener_change(Some(&webview));
+    }
+
+    /// Applies a transition in download-listener state on a live web view:
+    /// blanks the page when downloads become wanted on an unsupported runtime,
+    /// and restores the applied props once downloads are no longer held.
+    fn apply_download_listener_change(&self, webview: Option<&ICoreWebView2>) {
+        let unavailable = self.wants_downloads() && !self.downloads_supported.get();
+        if unavailable == self.downloads_blank.get() {
+            return;
+        }
+        if unavailable {
+            self.guard_unavailable_downloads(webview);
+        } else if let Some(props) = self.props.borrow().clone()
+            && webview.is_some()
+        {
+            self.apply(&props);
+        } else {
+            self.downloads_blank.set(false);
+        }
+    }
+
+    /// Applies `p` to the web view (it is ready).
+    fn apply(&self, p: &WebProps) {
+        if self.closed.get() || self.closing.get() {
+            return;
+        }
+        let Some(webview) = self.webview.borrow().clone() else {
+            return;
+        };
+        if self.guard_unavailable_downloads(Some(&webview)) {
             return;
         }
         self.downloads_blank.set(false);
@@ -5337,6 +5384,197 @@ mod tests {
             // SAFETY: destroys this test's own hidden host window.
             let _ = unsafe { DestroyWindow(app.hwnd()) };
         }
+    }
+
+    fn test_web_item() -> (Rc<Surface>, Rc<WebItem>) {
+        use nsh_core::{MountItem, ViewKind};
+
+        let surface = Surface::new(nsh_core::platform::Environment::default());
+        surface.record_events();
+        surface.mounter.borrow_mut().apply(
+            &surface,
+            &MountItem::Create {
+                id: 2,
+                kind: ViewKind::WebView,
+            },
+        );
+        let item = crate::native::web_item(&surface, 2).expect("mounted web view");
+        (surface, item)
+    }
+
+    fn set_events(surface: &Rc<Surface>, kinds: &[EventKind]) {
+        use nsh_core::{EventMask, MountItem};
+
+        let mut events = EventMask::default();
+        for &kind in kinds {
+            events.set(kind, true);
+        }
+        surface
+            .mounter
+            .borrow_mut()
+            .apply(surface, &MountItem::Events { id: 2, events });
+    }
+
+    fn seed_loaded_state(item: &WebItem, props: WebProps) {
+        *item.props.borrow_mut() = Some(props.clone());
+        *item.applied.borrow_mut() = Some(props);
+        *item.html.borrow_mut() = Some(("https://example.com/".to_owned(), Arc::from("<p>hi</p>")));
+        *item.inline_html.borrow_mut() = Some(Arc::from("<p>inline</p>"));
+        *item.file.borrow_mut() = Some(b"/c:/users/me/opened/".to_vec());
+        item.scripts.borrow_mut().push("script-1".to_owned());
+        *item.scroll_script.borrow_mut() = Some("scroll-1".to_owned());
+    }
+
+    fn assert_blanked_state(item: &WebItem) {
+        assert!(item.downloads_blank.get());
+        assert!(item.applied.borrow().is_none());
+        assert!(item.html.borrow().is_none());
+        assert!(item.inline_html.borrow().is_none());
+        assert!(item.file.borrow().is_none());
+        assert!(item.scripts.borrow().is_empty());
+        assert!(item.scroll_script.borrow().is_none());
+    }
+
+    fn assert_unavailable_error(surface: &Surface) {
+        let events = surface.take_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, 2);
+        assert_eq!(events[0].1, EventKind::Error);
+        assert_eq!(
+            events[0].2,
+            EventPayload::Map(vec![
+                (
+                    "message",
+                    PayloadValue::Str(
+                        "this WebView2 runtime cannot hold downloads for the app".to_owned(),
+                    ),
+                ),
+                (
+                    "code",
+                    PayloadValue::Str(nsh_core::element::codes::UNAVAILABLE.into()),
+                ),
+            ])
+        );
+    }
+
+    #[test]
+    fn downloads_guard_triggers_for_defer_downloads_and_download_listeners() {
+        // 1. `defer_downloads == true` without listeners trips the guard when
+        //    WebView2 cannot report downloads.
+        let (surface, item) = test_web_item();
+        set_events(&surface, &[EventKind::Error]);
+        let defer_props = WebProps {
+            defer_downloads: true,
+            ..WebProps::default()
+        };
+        seed_loaded_state(&item, defer_props);
+        assert!(item.wants_downloads());
+        assert!(item.guard_unavailable_downloads(None));
+        assert_blanked_state(&item);
+        assert_unavailable_error(&surface);
+
+        // 2. `EventKind::Download` with `defer_downloads == false` also trips
+        //    the guard.
+        let (surface, item) = test_web_item();
+        set_events(&surface, &[EventKind::Error, EventKind::Download]);
+        seed_loaded_state(&item, WebProps::default());
+        assert!(item.wants_downloads());
+        assert!(item.guard_unavailable_downloads(None));
+        assert_blanked_state(&item);
+        assert_unavailable_error(&surface);
+
+        // 3. `EventKind::DownloadPending` with `defer_downloads == false` also
+        //    trips the guard.
+        let (surface, item) = test_web_item();
+        set_events(&surface, &[EventKind::Error, EventKind::DownloadPending]);
+        seed_loaded_state(&item, WebProps::default());
+        assert!(item.wants_downloads());
+        assert!(item.guard_unavailable_downloads(None));
+        assert_blanked_state(&item);
+        assert_unavailable_error(&surface);
+
+        // 4. Without `defer_downloads` or download listeners, the guard does
+        //    not trip even when `downloads_supported` is false.
+        let (surface, item) = test_web_item();
+        set_events(&surface, &[EventKind::Error]);
+        seed_loaded_state(&item, WebProps::default());
+        assert!(!item.wants_downloads());
+        assert!(!item.guard_unavailable_downloads(None));
+        assert!(!item.downloads_blank.get());
+        assert!(item.applied.borrow().is_some());
+        assert!(item.html.borrow().is_some());
+        assert!(item.inline_html.borrow().is_some());
+        assert!(item.file.borrow().is_some());
+        assert_eq!(item.scripts.borrow().len(), 1);
+        assert!(item.scroll_script.borrow().is_some());
+        assert!(surface.take_events().is_empty());
+
+        // 5. When the runtime supports downloads, the guard never trips even
+        //    with both `defer_downloads` and download listeners enabled.
+        let (surface, item) = test_web_item();
+        item.downloads_supported.set(true);
+        set_events(
+            &surface,
+            &[
+                EventKind::Error,
+                EventKind::Download,
+                EventKind::DownloadPending,
+            ],
+        );
+        let defer_props = WebProps {
+            defer_downloads: true,
+            ..WebProps::default()
+        };
+        seed_loaded_state(&item, defer_props);
+        assert!(item.wants_downloads());
+        assert!(!item.guard_unavailable_downloads(None));
+        assert!(!item.downloads_blank.get());
+        assert!(item.applied.borrow().is_some());
+        assert!(surface.take_events().is_empty());
+    }
+
+    #[test]
+    fn download_listener_changes_blank_and_unblank_when_unsupported() {
+        let (surface, item) = test_web_item();
+        set_events(&surface, &[EventKind::Error]);
+        seed_loaded_state(&item, WebProps::default());
+
+        // Unrelated event changes leave a non-downloading page untouched.
+        set_events(&surface, &[EventKind::Error, EventKind::Load]);
+        item.apply_download_listener_change(None);
+        assert!(!item.downloads_blank.get());
+        assert!(item.applied.borrow().is_some());
+        assert!(surface.take_events().is_empty());
+
+        // Attaching `Download` on an unsupported runtime blanks the page and
+        // reports the error once.
+        set_events(&surface, &[EventKind::Error, EventKind::Download]);
+        item.apply_download_listener_change(None);
+        assert_blanked_state(&item);
+        assert_unavailable_error(&surface);
+
+        // Changing unrelated listeners while still holding downloads does not
+        // emit a duplicate error.
+        set_events(
+            &surface,
+            &[EventKind::Error, EventKind::Download, EventKind::Load],
+        );
+        item.apply_download_listener_change(None);
+        assert!(item.downloads_blank.get());
+        assert!(surface.take_events().is_empty());
+
+        // Switching to `DownloadPending` keeps the page blanked without
+        // emitting a duplicate error.
+        set_events(&surface, &[EventKind::Error, EventKind::DownloadPending]);
+        item.apply_download_listener_change(None);
+        assert!(item.downloads_blank.get());
+        assert!(surface.take_events().is_empty());
+
+        // Removing all download listeners clears the blank state.
+        set_events(&surface, &[EventKind::Error]);
+        item.apply_download_listener_change(None);
+        assert!(!item.downloads_blank.get());
+        assert!(surface.take_events().is_empty());
     }
 }
 
