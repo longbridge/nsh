@@ -40,6 +40,12 @@ function App() {
   // Set once the page is in: its badge, or the view around it, shrinks,
   // slower than the steps before the swipe take.
   const shrunk = signal(false);
+  // Whether UIKit's next pop is held halfway, for a look at the heroes
+  // moving along a pop the back button makes (`host.call`): it runs by
+  // itself, with no point a finger holds it at. A call that fails shows
+  // why, for the test to tell.
+  const held = signal("false");
+  const failed = (e: Error) => held.set(`failed: ${e.message}`);
   let list: ScrollRef | undefined;
   const hear = (event: string) => log.update((l) => [...l, event]);
   return (
@@ -48,7 +54,18 @@ function App() {
       {/* One line however long the log grows, on any phone: the list and
           its sources stay where they are. */}
       <Text style={{ numberOfLines: 1 }}>{`log:${log().join(",")}`}</Text>
-      <Text>{`dismissed:${dismissed()}`}</Text>
+      <View style={{ flexDirection: "row", gap: 16 }}>
+        <Text>{`dismissed:${dismissed()}`}</Text>
+        <Text>{`held:${held()}`}</Text>
+        <View role="button"
+          onPress={() => void host.call("nsh.ios.holdTransition", 0.5).then(() => held.set("true"), failed)}>
+          <Text>Hold the pop</Text>
+        </View>
+        <View role="button"
+          onPress={() => void host.call("nsh.ios.releaseTransition").then(() => held.set("false"), failed)}>
+          <Text>Let it go</Text>
+        </View>
+      </View>
       <NavStack state={nav} style={{ flex: 1 }}>
         {(route) =>
           route === "list" ? (

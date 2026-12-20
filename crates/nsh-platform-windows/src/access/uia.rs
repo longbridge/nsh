@@ -437,9 +437,15 @@ fn intersect(a: Area, b: Area) -> Area {
     (x, y, (r - x).max(0.0), (bottom - y).max(0.0))
 }
 
-/// The view's bounds in root points, and whether any of it shows (inside
-/// the window and the views that clip it).
-fn placement(view: &NshView) -> Option<(Area, bool)> {
+/// View coordinates to root points, with the clip applied by the window
+/// and ancestors. Text providers also need the actual visible portion.
+struct Placement {
+    to_root: Mat4,
+    bounds: Area,
+    visible: Option<Area>,
+}
+
+fn placement(view: &NshView) -> Option<Placement> {
     let mut chain = vec![view.clone()];
     while let Some(p) = chain.last().and_then(NshView::parent_view) {
         chain.push(p);
@@ -473,7 +479,11 @@ fn placement(view: &NshView) -> Option<(Area, bool)> {
     let s = view.try_state()?;
     let bounds = m.bounds(0.0, 0.0, s.frame.size.width.0, s.frame.size.height.0)?;
     let shown = intersect(bounds, clip);
-    Some((bounds, shown.2 > 0.0 && shown.3 > 0.0 && s.opacity() > 0.0))
+    Some(Placement {
+        to_root: m,
+        bounds,
+        visible: (shown.2 > 0.0 && shown.3 > 0.0 && s.opacity() > 0.0).then_some(shown),
+    })
 }
 
 /// The client area's origin on the screen (pixels).
@@ -1194,7 +1204,7 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
                 Var::bool(focused.is_some_and(|f| f == *view))
             }
             UIA_IsOffscreenPropertyId => {
-                Var::bool(!placement(view).is_some_and(|(_, shown)| shown))
+                Var::bool(placement(view).and_then(|p| p.visible).is_none())
             }
             UIA_IsPasswordPropertyId => Var::bool(
                 crate::text_input::accessible_flags(view).is_some_and(|(_, password)| password),
@@ -1345,7 +1355,11 @@ impl IRawElementProviderFragment_Impl for Element_Impl {
         } else {
             t.view.clone()
         };
-        let Some(((x, y, w, h), _)) = placement(&framed) else {
+        let Some(Placement {
+            bounds: (x, y, w, h),
+            ..
+        }) = placement(&framed)
+        else {
             return Ok(UiaRect::default());
         };
         let id = window_of(&t.surface, &t.view);

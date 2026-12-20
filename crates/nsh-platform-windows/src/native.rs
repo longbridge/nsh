@@ -704,6 +704,54 @@ pub(crate) fn appearance_changed(surface: &Surface) {
     let _ = surface;
 }
 
+/// The native window `hwnd` moved on screen (`WM_WINDOWPOSCHANGED` without
+/// `SWP_NOMOVE`, or an embedded surface's host root window moved): every live
+/// web view hosted in `hwnd` notifies its WebView2 controller so pop-ups
+/// (select menus, tooltips) and IME candidates follow the window.
+pub(crate) fn window_moved(surface: &Surface, hwnd: HWND) {
+    #[cfg(feature = "webview")]
+    {
+        let Ok(hosts) = surface.native.hosts.try_borrow() else {
+            return;
+        };
+        let webs: Vec<_> = hosts
+            .values()
+            .filter_map(|host| match host {
+                Host::Web(w) if w.hwnd() == Some(hwnd) => Some(w.clone()),
+                _ => None,
+            })
+            .collect();
+        drop(hosts);
+        for web in webs {
+            web.notify_parent_window_position_changed(hwnd);
+        }
+    }
+    #[cfg(not(feature = "webview"))]
+    let _ = (surface, hwnd);
+}
+
+/// The node of `view` changed its background color: a web view updates its
+/// default background (`WebItem::set_background`).
+pub(crate) fn style_changed(surface: &Surface, view: &NshView) {
+    #[cfg(feature = "webview")]
+    {
+        if view.kind() != nsh_core::ViewKind::WebView {
+            return;
+        }
+        let Ok(hosts) = surface.native.hosts.try_borrow() else {
+            return;
+        };
+        let Some(Host::Web(web)) = hosts.get(&view.id()) else {
+            return;
+        };
+        let web = web.clone();
+        drop(hosts);
+        web.set_background(view.state().style.background_color);
+    }
+    #[cfg(not(feature = "webview"))]
+    let _ = (surface, view);
+}
+
 /// The view's frame changed: its item fills it again.
 pub(crate) fn resized(view: &NshView) {
     let mut s = view.state_mut();
@@ -711,6 +759,19 @@ pub(crate) fn resized(view: &NshView) {
     for native in &mut s.natives {
         native.rect = rect;
     }
+}
+
+/// `Events`: notifies a web view when its event mask changes so its
+/// download-unavailable guard follows `onDownload` / `onDownloadPending`.
+pub(crate) fn events_changed(surface: &Surface, view: &NshView) {
+    #[cfg(feature = "webview")]
+    if view.kind() == nsh_core::ViewKind::WebView
+        && let Some(web) = web_item(surface, view.id())
+    {
+        web.events_changed();
+    }
+    #[cfg(not(feature = "webview"))]
+    let _ = (surface, view);
 }
 
 /// `NativeProps`.
