@@ -2116,6 +2116,10 @@ impl Hosted for DialogItem {
         !self.closing.get()
     }
 
+    fn bypasses_box_only(&self) -> bool {
+        true
+    }
+
     fn pointer(&self, event: &ItemPointer) -> bool {
         if self.closing.get() {
             return true;

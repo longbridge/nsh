@@ -1003,6 +1003,10 @@ impl Hosted for StatusLine {
     fn hit(&self, _x: f32, _y: f32, _size: (f32, f32)) -> bool {
         false
     }
+
+    fn bypasses_box_only(&self) -> bool {
+        true
+    }
 }
 
 /// What the update prompt says.
@@ -1217,6 +1221,10 @@ impl Hosted for ReloadPrompt {
     fn placed(&self, rect: Option<RECT>) {
         self.placed.set(rect);
     }
+
+    fn bypasses_box_only(&self) -> bool {
+        true
+    }
 }
 
 /// The error overlay's layouts for one size.
@@ -1426,6 +1434,10 @@ impl Hosted for ErrorOverlay {
 
     fn cursor(&self, _x: f32, _y: f32) -> Option<Cursor> {
         Some(Cursor::Arrow)
+    }
+
+    fn bypasses_box_only(&self) -> bool {
+        true
     }
 }
 
