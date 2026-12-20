@@ -3,9 +3,11 @@
 // back swipe, the back button) frame by frame: the test reads where they
 // are from the window's pictures, mid-swipe (the finger held down,
 // `dragAndHold`) and after. The swipe needs system-delivered touches from
-// the leading edge (`id:edge`). Nothing assumes a phone's size: swipes go a
-// share of the window's width, and points become pixels by what a view of
-// a known size measures.
+// the leading edge (`id:edge`). Nothing assumes the window's width or the
+// screen's scale: swipes go a share of the window's width, points become
+// pixels by the picture's width against the window's or by what a view of
+// a known size measures, and pixel counts set on 3x screens follow the
+// screen's scale.
 import { inflateSync } from "zlib";
 import { expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
@@ -20,6 +22,8 @@ interface Box {
 
 interface Picture {
   width: number;
+  /** Its pixels per point. */
+  scale: number;
   magenta: Box;
   cyan: Box;
   yellow: Box;
@@ -58,6 +62,11 @@ const isGreen = (r: number, g: number, b: number) => r < 120 && g > 150 && b < 1
 const isShade = (r: number, g: number, b: number) => r > 40 && r <= 180 && g < 60 && b > 40 && b <= 190 && r - g > 30;
 const isGray = (r: number, g: number, b: number) =>
   r > 60 && r < 200 && Math.abs(r - g) < 16 && Math.abs(g - b) < 16;
+
+// The pixel thresholds were set on 3x screens: `px` takes a length there to
+// a picture of `scale` pixels per point, `px2` an area.
+const px = (n: number, scale: number) => (n * scale) / 3;
+const px2 = (n: number, scale: number) => n * (scale / 3) ** 2;
 
 const empty = (): Box => ({ count: 0, left: Infinity, top: Infinity, right: -1, bottom: -1 });
 const add = (box: Box, x: number, y: number) => {
@@ -101,6 +110,7 @@ async function look(app: App, name?: string): Promise<Picture> {
     at += b.length;
   }
   const raw = new Uint8Array(inflateSync(joined));
+  const scale = w / across(app);
   const pixel = channels * depth;
   const stride = w * pixel;
   let prev = new Uint8Array(stride);
@@ -159,14 +169,15 @@ async function look(app: App, name?: string): Promise<Picture> {
       }
     }
     // The band, a row of it: not the edge where two colors meet.
-    if (oranges >= 60) page = orange;
-    if (blendAt.length >= 60) for (const x of blendAt) add(blend, x, row);
-    if (pinkAt.length >= 60) for (const x of pinkAt) add(pink, x, row);
+    const run = px(60, scale);
+    if (oranges >= run) page = orange;
+    if (blendAt.length >= run) for (const x of blendAt) add(blend, x, row);
+    if (pinkAt.length >= run) for (const x of pinkAt) add(pink, x, row);
   }
   const inMagenta = (at: [number, number][]) => at.filter(([x, y]) =>
     x >= magenta.left && x <= magenta.right && y >= magenta.top && y <= magenta.bottom).length;
   return {
-    width: w, magenta, cyan, yellow, blend, pink, page,
+    width: w, scale, magenta, cyan, yellow, blend, pink, page,
     cyanInMagenta: inMagenta(cyanAt), greenInMagenta: inMagenta(greenAt), grayInMagenta: inMagenta(grayAt),
     shadeInMagenta: inMagenta(shadeAt),
     at: (x, y) => {
@@ -177,11 +188,11 @@ async function look(app: App, name?: string): Promise<Picture> {
 }
 
 /** The pixels of `picture` the screen behind shows through, white or
- * light gray, inside `frame` rounded at `r`, more than 4 pixels in from
- * its edge: by corner (top left, top right, bottom right, bottom left),
- * each a quarter of the frame. */
+ * light gray, inside `frame` rounded at `r`, more than 4 pixels (of a 3x
+ * screen) in from its edge: by corner (top left, top right, bottom right,
+ * bottom left), each a quarter of the frame. */
 async function seeThrough(app: App, picture: Picture, frame: Box, r: number) {
-  const m = 4;
+  const m = Math.round(px(4, picture.scale));
   const left = frame.left + m, top = frame.top + m, right = frame.right - m, bottom = frame.bottom - m;
   const q = Math.max(r - m, 0);
   const mid = { x: (left + right) / 2, y: (top + bottom) / 2 };
@@ -216,8 +227,10 @@ async function countIn(app: App, picture: Picture, box: Box, is: (r: number, g: 
 /** How far `box` went from `from` to `to`, by its width. */
 const progress = (box: Box, from: Box, to: Box) => (width(from) - width(box)) / (width(from) - width(to));
 
-/** Whether `a` and `b` are the same box, within `slack` pixels. */
-function same(a: Box, b: Box, slack = 4) {
+/** Whether `a` and `b` are the same box in pictures at `scale`, within 4
+ * pixels of a 3x screen. */
+function same(a: Box, b: Box, scale: number) {
+  const slack = px(4, scale);
   return Math.abs(a.left - b.left) <= slack && Math.abs(a.top - b.top) <= slack
     && Math.abs(a.right - b.right) <= slack && Math.abs(a.bottom - b.bottom) <= slack;
 }
@@ -237,8 +250,10 @@ async function openHero(app: App, route: string) {
 }
 
 /** Whether `mid` is where a move from `from` to `to` is at `t`, by its
- * top left corner, within `slack` pixels. */
-function along(mid: Box, from: Box, to: Box, t: number, slack = 15) {
+ * top left corner, in pictures at `scale`, within 15 pixels of a 3x
+ * screen. */
+function along(mid: Box, from: Box, to: Box, t: number, scale: number) {
+  const slack = px(15, scale);
   const at = (a: number, b: number) => a + (b - a) * t;
   return Math.abs(mid.left - at(from.left, to.left)) <= slack && Math.abs(mid.top - at(from.top, to.top)) <= slack;
 }
@@ -278,21 +293,22 @@ test("an edge swipe moves the hero with the page, frame by frame, and it lands o
   expect(done).toBeGreaterThan(0.2);
   expect(done).toBeLessThan(0.95);
   expect(Math.abs(done - page)).toBeLessThan(0.06);
-  expect(along(mid.magenta, hero, source, page)).toBe(true);
+  expect(along(mid.magenta, hero, source, page, mid.scale)).toBe(true);
   expect(mid.magenta.count).toBeGreaterThan(0.85 * width(mid.magenta) * height(mid.magenta));
   // Its corners on the way from the hero's (square) to the source's (16
-  // points): four corners of about 8.7 points (26 pixels) leave about
-  // 4·(1 - π/4)·26² ≈ 590 pixels of the box out; square ones none.
+  // points): four corners of about 8.7 points leave about
+  // 4·(1 - π/4)·8.7² ≈ 65 square points of the box out (590 pixels on a 3x
+  // screen); square ones none.
   const cut = width(mid.magenta) * height(mid.magenta) - mid.magenta.count;
   console.log(`mid corners cut ${cut} px`);
-  expect(cut).toBeGreaterThan(400);
-  expect(cut).toBeLessThan(900);
+  expect(cut).toBeGreaterThan(px2(400, mid.scale));
+  expect(cut).toBeLessThan(px2(900, mid.scale));
   // Landed where the source is, and no move of the core's comes after
   // (it would last 3 s).
   await app.waitFor("text:depth:1");
   const landed = await look(app, "hero-swipe-landed");
   console.log(`landed ${box(landed.magenta)}`);
-  expect(same(landed.magenta, source)).toBe(true);
+  expect(same(landed.magenta, source, landed.scale)).toBe(true);
   // The page hears its transition end, then goes.
   await app.waitFor("text:log:start:false,end:false,start:true,end:true");
   await app.waitFor("text:dismissed:1");
@@ -314,7 +330,7 @@ test("a swipe let go short of halfway brings the hero and its source back", asyn
   await app.waitFor("text:log:start:false,end:false,start:true,cancel:true");
   await app.wait(400);
   const back = await look(app, "hero-cancel-back");
-  expect(same(back.magenta, hero)).toBe(true);
+  expect(same(back.magenta, hero, back.scale)).toBe(true);
   expect(app.shows("text:depth:2")).toBe(true);
   expect(app.shows("text:dismissed:0")).toBe(true);
   // The source shows again: the app's own pop moves it back from the hero.
@@ -322,7 +338,7 @@ test("a swipe let go short of halfway brings the hero and its source back", asyn
   await app.waitFor("text:depth:1");
   await app.wait(3200);
   const after = await look(app, "hero-cancel-source");
-  expect(same(after.magenta, source)).toBe(true);
+  expect(same(after.magenta, source, after.scale)).toBe(true);
 }, 120_000);
 
 test("the back button moves the hero too, and it lands once", async () => {
@@ -332,7 +348,7 @@ test("the back button moves the hero too, and it lands once", async () => {
   await app.waitFor("text:depth:1");
   const landed = await look(app, "hero-back-landed");
   console.log(`landed ${box(landed.magenta)}`);
-  expect(same(landed.magenta, source)).toBe(true);
+  expect(same(landed.magenta, source, landed.scale)).toBe(true);
   expect(app.shows("text:dismissed:1")).toBe(true);
 }, 120_000);
 
@@ -356,14 +372,15 @@ test("a sharedBounds hero fades into its source along the swipe", async () => {
   expect(Math.abs(along - mid.page / mid.width)).toBeLessThan(0.06);
   await app.waitFor("text:depth:1");
   const landed = await look(app, "hero-bounds-landed");
-  expect(same(landed.yellow, card)).toBe(true);
+  expect(same(landed.yellow, card, landed.scale)).toBe(true);
 }, 120_000);
 
 test("heroes stack as their sources' sizes say, the bigger one on top", async () => {
   const app = await open("./Hero.tsx");
   const { source, hero } = await openHero(app, "pair");
   // The badge shows on its page, above the photo.
-  expect((await look(app)).cyanInMagenta).toBeGreaterThan(1000);
+  const onPage = await look(app);
+  expect(onPage.cyanInMagenta).toBeGreaterThan(px2(1000, onPage.scale));
   await swipe(app, 0.34);
   let mid: Picture;
   try {
@@ -374,7 +391,7 @@ test("heroes stack as their sources' sizes say, the bigger one on top", async ()
   console.log(`mid photo ${box(mid.magenta)}, badge ${box(mid.cyan)}`);
   // The badge moves under the photo, and its source on the list hides.
   expect(progress(mid.magenta, hero, source)).toBeGreaterThan(0.1);
-  expect(mid.cyan.count).toBeLessThan(50);
+  expect(mid.cyan.count).toBeLessThan(px2(50, mid.scale));
 }, 120_000);
 
 test("a hero in another whose source is not in the other's source moves on its own", async () => {
@@ -411,7 +428,7 @@ test("a hero in another whose source is not in the other's source moves on its o
   await app.waitFor("text:depth:1");
   const landed = await look(app, "hero-nested-landed");
   console.log(`landed badge ${box(landed.cyan)}, source ${box(badge)}`);
-  expect(same(landed.cyan, badge)).toBe(true);
+  expect(same(landed.cyan, badge, landed.scale)).toBe(true);
 }, 120_000);
 
 test("a hero moving on its own out of another leaves what only the screen shows in the other's picture", async () => {
@@ -421,9 +438,9 @@ test("a hero moving on its own out of another leaves what only the screen shows 
   await app.wait(600);
   const onPage = await look(app, "hero-live-page");
   console.log(`page photo ${box(onPage.magenta)}, shader ${onPage.greenInMagenta}, blur ${onPage.grayInMagenta}, badge's shadow ${onPage.shadeInMagenta}`);
-  expect(onPage.greenInMagenta).toBeGreaterThan(100_000);
-  expect(onPage.grayInMagenta).toBeGreaterThan(100_000);
-  expect(onPage.shadeInMagenta).toBeGreaterThan(10_000);
+  expect(onPage.greenInMagenta).toBeGreaterThan(px2(100_000, onPage.scale));
+  expect(onPage.grayInMagenta).toBeGreaterThan(px2(100_000, onPage.scale));
+  expect(onPage.shadeInMagenta).toBeGreaterThan(px2(10_000, onPage.scale));
   await swipe(app, 0.57);
   let mid: Picture;
   try {
@@ -441,7 +458,7 @@ test("a hero moving on its own out of another leaves what only the screen shows 
   expect(k).toBeLessThan(0.9);
   expect(mid.greenInMagenta).toBeGreaterThan(onPage.greenInMagenta * k * k * 0.7);
   expect(mid.grayInMagenta).toBeGreaterThan(onPage.grayInMagenta * k * k * 0.5);
-  expect(mid.cyan.count).toBeGreaterThan(1000);
+  expect(mid.cyan.count).toBeGreaterThan(px2(1000, mid.scale));
   expect(mid.shadeInMagenta).toBeLessThan(onPage.shadeInMagenta * k * k * 0.05);
   await app.waitFor("text:depth:1");
 }, 120_000);
@@ -482,7 +499,7 @@ test("a hero in another whose source is in the other's source moves in it", asyn
     await app.drop();
   }
   console.log(`mid photo ${box(mid.magenta)}, dot in it ${mid.cyanInMagenta}`);
-  expect(mid.cyanInMagenta).toBeGreaterThan(1000);
+  expect(mid.cyanInMagenta).toBeGreaterThan(px2(1000, mid.scale));
 }, 120_000);
 
 test("a hero in another whose source does not show moves in it", async () => {
@@ -500,7 +517,7 @@ test("a hero in another whose source does not show moves in it", async () => {
   // photo's scale (100 of its points, as many as the window is wide, in its
   // center).
   console.log(`mid photo ${box(mid.magenta)}, view in it ${box(mid.cyan)} (${mid.cyanInMagenta} in the photo)`);
-  expect(mid.cyanInMagenta).toBeGreaterThan(1000);
+  expect(mid.cyanInMagenta).toBeGreaterThan(px2(1000, mid.scale));
   const side = (width(mid.magenta) * 100) / across(app);
   expect(Math.abs(width(mid.cyan) - side)).toBeLessThan(side * 0.1);
   expect(Math.abs(height(mid.cyan) - side)).toBeLessThan(side * 0.1);
@@ -547,9 +564,9 @@ for (const [route, what] of [["shrink", "it shrinks"], ["around", "the view arou
     const badge = (await look(app)).cyan;
     await openHero(app, route);
     // Shrinking over 2 minutes (the badge from 240 points to 100, or the
-    // view around it from 300 to 100, moving the badge in its corner from
-    // 70 points to 170): the steps wait a few seconds each for the app to
-    // settle.
+    // view around it from 300 to 100, moving the badge in its corner 100
+    // points right and down): the steps wait a few seconds each for the app
+    // to settle.
     const onPage = (await look(app, `hero-${route}-page`)).cyan;
     await swipe(app, 0.57);
     let mid: Picture;
@@ -564,7 +581,7 @@ for (const [route, what] of [["shrink", "it shrinks"], ["around", "the view arou
     console.log(`page badge ${box(onPage)}, mid photo ${box(mid.magenta)}, badge ${box(mid.cyan)}, filled ${filled(mid.cyan).toFixed(3)}, ${width(badge)} on the list`);
     if (route === "shrink") expect(width(onPage)).toBeGreaterThan(scale * 150);
     else expect(onPage.left).toBeLessThan(scale * 120);
-    expect(width(mid.cyan)).toBeLessThan(width(onPage) + 4);
+    expect(width(mid.cyan)).toBeLessThan(width(onPage) + px(4, mid.scale));
     expect(width(mid.cyan)).toBeGreaterThan(width(badge));
     expect(filled(mid.cyan)).toBeGreaterThan(0.85);
     await app.waitFor("text:depth:1");
@@ -586,9 +603,9 @@ test("a source scrolled out of sight takes no hero: it leaves with its page", as
   // The photo slides with its page, at its size: it starts where the page
   // does and runs off the screen's edge.
   expect(mid.page).toBeGreaterThan(0);
-  expect(Math.abs(mid.magenta.left - mid.page)).toBeLessThan(6);
+  expect(Math.abs(mid.magenta.left - mid.page)).toBeLessThan(px(6, mid.scale));
   expect(mid.magenta.right).toBe(mid.width - 1);
-  expect(Math.abs(height(mid.magenta) - height(hero))).toBeLessThan(6);
+  expect(Math.abs(height(mid.magenta) - height(hero))).toBeLessThan(px(6, mid.scale));
 }, 120_000);
 
 for (const [how, share, end] of [["carried through", 0.57, "depth:1"], ["let go", 0.23, "depth:1"]] as const) {
@@ -611,7 +628,7 @@ for (const [how, share, end] of [["carried through", 0.57, "depth:1"], ["let go"
     await app.wait(400);
     const landed = await look(app, `hero-drop-${Math.round(share * 100)}-landed`);
     console.log(`landed ${box(landed.magenta)}`);
-    expect(same(landed.magenta, source)).toBe(true);
+    expect(same(landed.magenta, source, landed.scale)).toBe(true);
     // The app took the page out itself: it hears no dismissal.
     expect(app.shows("text:dismissed:0")).toBe(true);
   }, 120_000);
@@ -635,11 +652,12 @@ test("a hero of another shape than its source fills its moving frame", async () 
   const t = progress(mid.magenta, hero, source);
   const tall = height(hero) + (height(source) - height(hero)) * t;
   console.log(`mid ${box(mid.magenta)}: frame ${tall.toFixed(0)} tall, filled ${filled(mid.magenta).toFixed(3)}, at ${t.toFixed(3)}, page at ${page.toFixed(3)}`);
-  expect(Math.abs(height(mid.magenta) - tall)).toBeLessThan(10);
+  expect(Math.abs(height(mid.magenta) - tall)).toBeLessThan(px(10, mid.scale));
   expect(filled(mid.magenta)).toBeGreaterThan(0.96);
   expect(Math.abs(t - page)).toBeLessThan(0.06);
   await app.waitFor("text:depth:1");
-  expect(same((await look(app)).magenta, source)).toBe(true);
+  const landed = await look(app);
+  expect(same(landed.magenta, source, landed.scale)).toBe(true);
 }, 120_000);
 
 test("a hero of a half-clear background shows it as light where its content is as around it", async () => {
@@ -666,11 +684,12 @@ test("a hero of a half-clear background shows it as light where its content is a
   const tall = height(hero) + (height(source) - height(hero)) * t;
   console.log(`mid ${box(mid.pink)}: frame ${tall.toFixed(0)} tall, filled ${filled(mid.pink).toFixed(3)}, magenta ${box(mid.magenta)}, at ${t.toFixed(3)}`);
   expect(t).toBeGreaterThan(0.2);
-  expect(Math.abs(height(mid.pink) - tall)).toBeLessThan(10);
+  expect(Math.abs(height(mid.pink) - tall)).toBeLessThan(px(10, mid.scale));
   expect(filled(mid.pink)).toBeGreaterThan(0.75);
   expect(mid.magenta.count).toBeLessThan(0.02 * width(mid.pink) * height(mid.pink));
   await app.waitFor("text:depth:1");
-  expect(same((await look(app)).magenta, source)).toBe(true);
+  const landed = await look(app);
+  expect(same(landed.magenta, source, landed.scale)).toBe(true);
 }, 120_000);
 
 for (const [route, how] of [["round", "clipped"], ["corners", "scaled"]] as const) {
@@ -704,7 +723,7 @@ for (const [route, how] of [["round", "clipped"], ["corners", "scaled"]] as cons
     console.log(`mid ${box(mid.pink)} at ${t.toFixed(3)}: corners ${r.toFixed(0)} px, see-through in them ${clear.join(" ")} px`);
     expect(t).toBeGreaterThan(0.2);
     expect(t).toBeLessThan(0.9);
-    for (const n of clear) expect(n).toBeLessThan(40);
+    for (const n of clear) expect(n).toBeLessThan(px2(40, mid.scale));
     await app.waitFor("text:depth:1");
   }, 120_000);
 }
@@ -722,9 +741,10 @@ test("a hero moves into its source when only one of the two pages shows a header
   const page = mid.page / mid.width;
   console.log(`mid ${box(mid.magenta)}: hero ${box(hero)}, source ${box(source)}, page at ${page.toFixed(3)}`);
   // On the way to where the source is once the list's header is back.
-  expect(along(mid.magenta, hero, source, page)).toBe(true);
+  expect(along(mid.magenta, hero, source, page, mid.scale)).toBe(true);
   await app.waitFor("text:depth:1");
-  expect(same((await look(app)).magenta, source)).toBe(true);
+  const landed = await look(app);
+  expect(same(landed.magenta, source, landed.scale)).toBe(true);
 }, 120_000);
 
 test("a pop of several pages at once moves none of their heroes back afterwards", async () => {
@@ -742,6 +762,6 @@ test("a pop of several pages at once moves none of their heroes back afterwards"
   // (8 s on this page: longer than the steps since the pop waited).
   const landed = await look(app, "hero-several-landed");
   console.log(`landed ${box(landed.magenta)}, source ${box(source)}`);
-  expect(same(landed.magenta, source)).toBe(true);
+  expect(same(landed.magenta, source, landed.scale)).toBe(true);
   await app.waitFor("text:dismissed:2");
 }, 120_000);
