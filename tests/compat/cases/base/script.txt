@@ -5383,6 +5383,7 @@ expect Label blank lines: /doc true /map.png true
 expect Literal entities: /&copy; /&#35;.png &amp;
 expect Code span: [ a ]
 expect Heading hashes: Issue ###
+expect Multiline heading: 1 heading 2 true
 expect Serialize: a|b
 expect Check: 1
 expect Plugin: watch true
