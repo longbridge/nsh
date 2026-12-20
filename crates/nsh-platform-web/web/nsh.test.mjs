@@ -5574,6 +5574,70 @@ test("a picture taken again reads the styles of what changed only", () => {
   }
 });
 
+test("paintTree draws CSS outlines and non-uniform per-side borders", () => {
+  const { player } = fakePlayer();
+  const node = (name, rect) => ({
+    name,
+    children: [],
+    classList: { contains: () => false },
+    contains: () => false,
+    getBoundingClientRect: () => rect,
+  });
+  const outlined = node("outlined", { left: 10, top: 20, width: 100, height: 40 });
+  const chevron = node("chevron", { left: 200, top: 30, width: 8, height: 8 });
+  const host = { children: [outlined, chevron] };
+  const ops = [];
+  const cx = {
+    strokeStyle: "",
+    lineWidth: 0,
+    globalAlpha: 1,
+    save() {},
+    restore() {},
+    beginPath() {},
+    roundRect(x, y, w, h, radii) { ops.push(["roundRect", x, y, w, h, radii]); },
+    moveTo(x, y) { ops.push(["moveTo", x, y]); },
+    lineTo(x, y) { ops.push(["lineTo", x, y]); },
+    stroke() { ops.push(["stroke", this.strokeStyle, this.lineWidth]); },
+    fill() {},
+    clip() {},
+  };
+  const saved = globalThis.getComputedStyle;
+  globalThis.getComputedStyle = (el) => {
+    if (el === outlined) {
+      return {
+        display: "block", opacity: "1", visibility: "visible", backgroundColor: "transparent",
+        overflowX: "visible", overflowY: "visible",
+        borderTopLeftRadius: "20px", borderTopRightRadius: "20px", borderBottomRightRadius: "20px", borderBottomLeftRadius: "20px",
+        borderTopWidth: "0px", borderRightWidth: "0px", borderBottomWidth: "0px", borderLeftWidth: "0px",
+        outlineWidth: "1px", outlineStyle: "solid", outlineColor: "rgb(122, 117, 127)", outlineOffset: "-1px",
+      };
+    }
+    return {
+      display: "block", opacity: "1", visibility: "visible", backgroundColor: "transparent",
+      overflowX: "visible", overflowY: "visible",
+      borderTopWidth: "0px", borderRightWidth: "2px", borderRightStyle: "solid", borderRightColor: "rgb(73, 69, 78)",
+      borderBottomWidth: "2px", borderBottomStyle: "solid", borderBottomColor: "rgb(73, 69, 78)", borderLeftWidth: "0px",
+      outlineWidth: "0px", outlineStyle: "none",
+    };
+  };
+  player.paintGen = player.paintReset = 0;
+  try {
+    player.paintTree(cx, host, { left: 0, top: 0 }, 1, null, null, 0);
+  } finally {
+    globalThis.getComputedStyle = saved;
+  }
+  assert.deepEqual(ops, [
+    ["roundRect", 10.5, 20.5, 99, 39, [19.5, 19.5, 19.5, 19.5]],
+    ["stroke", "rgb(122, 117, 127)", 1],
+    ["moveTo", 207, 30],
+    ["lineTo", 207, 38],
+    ["stroke", "rgb(73, 69, 78)", 2],
+    ["moveTo", 200, 37],
+    ["lineTo", 208, 37],
+    ["stroke", "rgb(73, 69, 78)", 2],
+  ]);
+});
+
 test("a canvas that drew a cross-origin image is left out of shaders' pictures", () => {
   const { player } = fakePlayer();
   const image = (src, crossOrigin = null) => [src, { img: { src, currentSrc: src, crossOrigin }, ready: true, waiting: new Set() }];
