@@ -2450,7 +2450,7 @@ impl HotBundler {
                 .lock()
                 .expect("deps lock")
                 .prune_and_collect(&live_set);
-            let bundle = assemble_hot_bundle(
+            let mut bundle = assemble_hot_bundle(
                 output,
                 &state.bundler,
                 HotAssembly {
@@ -2523,6 +2523,19 @@ impl HotBundler {
             }
             state.module_stamps = next_modules;
             state.asset_stamps = next_assets;
+            // Rolldown's `watch_files()` only lists the modules scanned by
+            // this partial pass. The dev watcher filters edits against
+            // `watch_files`, so keep every live module and asset from the
+            // refreshed graph; otherwise edits to untouched modules are
+            // ignored until a full rebuild.
+            bundle
+                .watch_files
+                .extend(state.module_stamps.keys().cloned());
+            bundle
+                .watch_files
+                .extend(state.asset_stamps.values().map(|entry| entry.canon.clone()));
+            bundle.watch_files.sort();
+            bundle.watch_files.dedup();
             state.last_bundle = Some(bundle.clone());
             state.last_build = Instant::now();
             return Ok(bundle);
@@ -4962,6 +4975,59 @@ mod tests {
         .unwrap();
         let b5 = hb.rebuild_changed(&[dir.join("leaf.tsx")]).unwrap();
         assert_matches_fresh(&b5, "recover-error");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hot_bundler_partial_rebuild_keeps_every_live_module_watched() {
+        let dir = config_dir("hot-bundler-partial-watch-files");
+        std::fs::write(
+            dir.join("leaf.tsx"),
+            "import { Text } from \"nsh\";\nexport function Leaf() { return <Text>v1</Text>; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("App.tsx"),
+            "import { mount, View } from \"nsh\";\nimport { Leaf } from \"./leaf\";\n\
+             function App() { return <View><Leaf /></View>; }\nmount(App);\n",
+        )
+        .unwrap();
+        let entry = dunce::canonicalize(dir.join("App.tsx")).unwrap();
+        let leaf = dunce::canonicalize(dir.join("leaf.tsx")).unwrap();
+        let mut hb = HotBundler::new(&entry, &[]).unwrap();
+        let initial = hb.rebuild().unwrap();
+        assert!(initial.watch_files.contains(&entry));
+        assert!(initial.watch_files.contains(&leaf));
+
+        std::fs::write(
+            &leaf,
+            "import { Text } from \"nsh\";\nexport function Leaf() { return <Text>v2</Text>; }\n",
+        )
+        .unwrap();
+        let partial = hb.rebuild_changed(std::slice::from_ref(&leaf)).unwrap();
+        assert!(
+            partial.watch_files.contains(&entry),
+            "partial rebuild dropped the entry from watch_files: {:?}",
+            partial.watch_files
+        );
+        assert!(partial.watch_files.contains(&leaf));
+
+        // An edit to the previously untouched entry is picked up by the next
+        // incremental rebuild without an explicit hint.
+        std::fs::write(
+            &entry,
+            "import { mount, View, Text } from \"nsh\";\nimport { Leaf } from \"./leaf\";\n\
+             function App() { return <View><Leaf /><Text>entry-v3</Text></View>; }\nmount(App);\n",
+        )
+        .unwrap();
+        let next = hb.rebuild().unwrap();
+        assert!(
+            next.modules
+                .iter()
+                .any(|module| module.code.contains("entry-v3")),
+            "entry edit was not rebuilt"
+        );
 
         let _ = std::fs::remove_dir_all(dir);
     }
