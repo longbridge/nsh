@@ -776,12 +776,26 @@ impl Surface {
 
     /// The surface with `key`, if it is alive.
     pub(crate) fn by_key(key: u64) -> Option<Rc<Surface>> {
-        SURFACES.with(|s| s.borrow().get(&key).and_then(Weak::upgrade))
+        SURFACES
+            .try_with(|s| s.try_borrow().ok()?.get(&key).and_then(Weak::upgrade))
+            .ok()
+            .flatten()
     }
 
     /// The live surfaces of this thread.
     pub(crate) fn all() -> Vec<Rc<Surface>> {
-        SURFACES.with(|s| s.borrow().values().filter_map(Weak::upgrade).collect())
+        // `try_with` / `try_borrow`: a system event hook (`presence::cloak_event`)
+        // or late callback may call in while the thread is ending (after its
+        // surfaces thread-local was destroyed) or while `SURFACES` is mutably
+        // borrowed; a panic across an `extern "system"` callback aborts the
+        // process.
+        SURFACES
+            .try_with(|s| {
+                s.try_borrow()
+                    .map(|map| map.values().filter_map(Weak::upgrade).collect())
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default()
     }
 
     /// The UI thread it lives on ([`crate::window::UiThread::invoke`] runs closures there).
@@ -5323,5 +5337,89 @@ mod tests {
         })
         .join()
         .expect("isolated surface image trim thread panicked");
+    }
+
+    #[test]
+    fn surface_lookup_returns_empty_during_tls_teardown_and_reentrant_borrow() {
+        // 1. Real TLS teardown order: register one probe before `SURFACES` is
+        //    initialized and one after so that regardless of LIFO/FIFO TLS
+        //    destructor order, at least one probe drops after `SURFACES` has
+        //    already been destroyed.
+        struct TlsExitProbe {
+            key: u64,
+            saw_destroyed_tls: Arc<AtomicBool>,
+        }
+
+        impl Drop for TlsExitProbe {
+            fn drop(&mut self) {
+                if SURFACES.try_with(|_| ()).is_err() {
+                    assert!(Surface::all().is_empty());
+                    assert!(Surface::by_key(self.key).is_none());
+                    self.saw_destroyed_tls.store(true, Ordering::Release);
+                }
+            }
+        }
+
+        thread_local! {
+            static BEFORE_PROBE: RefCell<Option<TlsExitProbe>> = const { RefCell::new(None) };
+            static AFTER_PROBE: RefCell<Option<TlsExitProbe>> = const { RefCell::new(None) };
+        }
+
+        let saw_destroyed_tls = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&saw_destroyed_tls);
+        std::thread::spawn(move || {
+            BEFORE_PROBE.with(|slot| {
+                *slot.borrow_mut() = Some(TlsExitProbe {
+                    key: 0,
+                    saw_destroyed_tls: Arc::clone(&flag),
+                });
+            });
+
+            let surface = Surface::new(Environment::default());
+            let key = surface.key();
+            assert_eq!(Surface::all().len(), 1);
+            assert!(Surface::by_key(key).is_some());
+
+            BEFORE_PROBE.with(|slot| {
+                if let Some(probe) = slot.borrow_mut().as_mut() {
+                    probe.key = key;
+                }
+            });
+            AFTER_PROBE.with(|slot| {
+                *slot.borrow_mut() = Some(TlsExitProbe {
+                    key,
+                    saw_destroyed_tls: flag,
+                });
+            });
+
+            drop(surface);
+        })
+        .join()
+        .expect("TLS teardown thread panicked");
+
+        assert!(
+            saw_destroyed_tls.load(Ordering::Acquire),
+            "at least one TLS exit probe must run after SURFACES is destroyed"
+        );
+
+        // 2. Re-entrant mutable borrow of `SURFACES` while a surface is live.
+        std::thread::spawn(|| {
+            let surface = Surface::new(Environment::default());
+            let key = surface.key();
+            assert_eq!(Surface::all().len(), 1);
+            assert!(Surface::by_key(key).is_some());
+
+            SURFACES.with(|s| {
+                let _guard = s.borrow_mut();
+                assert!(Surface::all().is_empty());
+                assert!(Surface::by_key(key).is_none());
+            });
+
+            assert_eq!(Surface::all().len(), 1);
+            assert!(Surface::by_key(key).is_some());
+            drop(surface);
+        })
+        .join()
+        .expect("re-entrant borrow thread panicked");
     }
 }
