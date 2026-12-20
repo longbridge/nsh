@@ -256,7 +256,7 @@ pub(super) struct OverlayState {
 
 impl OverlayState {
     /// A hint the pointer or the focus the keyboard moved shows.
-    fn hint_shown(&self) -> bool {
+    pub(super) fn hint_shown(&self) -> bool {
         self.hinted || self.focus_shown
     }
 
@@ -302,6 +302,11 @@ pub(super) struct Overlays {
     pub(super) grace_from: Option<crate::time::Instant>,
     /// The elements with a `tooltip`, by id: the nodes made for it.
     pub(super) tooltips: FxHashMap<NodeId, CoreTooltip>,
+    /// The anchors of hints the pointer is on now: only an anchor with no
+    /// hovered descendant anchor of its own shows its hint (a container's
+    /// tooltip gives way to its child's, and comes back when the pointer
+    /// leaves the child).
+    pub(super) hovered_anchors: Vec<Key>,
     /// Elements whose tooltip content has not yet been checked for hint
     /// overlay adoption ([`Core::adopt_hint_tooltips`]).
     pub(super) unadopted_tooltips: Vec<NodeId>,
@@ -1760,31 +1765,113 @@ impl<M: TextEngine> Core<M> {
         let mut hints = Vec::new();
         self.hints_for_anchor(anchor, true, &mut hints);
         let span = self.is_link_span(anchor);
-        for key in hints {
-            match kind {
-                EventKind::MouseEnter => {
-                    if span && let Some(state) = self.overlay_mut(key) {
-                        // Where it goes, unless it shows already.
-                        if !state.hint_shown() {
-                            state.pointer = at;
-                        }
-                    }
-                    self.hint_wait(key)
+        match kind {
+            EventKind::MouseEnter => {
+                // Keys are reused: an anchor no longer showing hints is no longer one.
+                let still: Vec<Key> = self
+                    .overlay_state
+                    .hovered_anchors
+                    .iter()
+                    .copied()
+                    .filter(|&a| !self.hints_of(a).is_empty())
+                    .collect();
+                self.overlay_state.hovered_anchors = still;
+                if !self.overlay_state.hovered_anchors.contains(&anchor) {
+                    self.overlay_state.hovered_anchors.push(anchor);
                 }
-                _ => {
-                    // Moving on from a hint it showed: the next anchor the
-                    // pointer comes to within its grace period shows its
-                    // hint at once.
-                    if self
-                        .overlay(key)
-                        .is_some_and(|s| s.hinted && s.host.is_some())
-                    {
-                        self.overlay_state.grace_from = Some(crate::time::now());
+                // Only the innermost: the hints of the anchors around this one give way.
+                let around: Vec<Key> = self
+                    .overlay_state
+                    .hovered_anchors
+                    .iter()
+                    .copied()
+                    .filter(|&a| a != anchor && self.is_ancestor(a, anchor))
+                    .collect();
+                for a in around {
+                    for key in self.hints_of(a) {
+                        self.unhint_moving_on(key);
                     }
-                    self.unhint(key)
+                }
+                // A child of this anchor with its own hint is already under the pointer: it keeps the word.
+                let inner = self.overlay_state.hovered_anchors.iter().any(|&a| {
+                    a != anchor && self.is_ancestor(anchor, a) && !self.hints_of(a).is_empty()
+                });
+                if !inner {
+                    for key in hints {
+                        if span && let Some(state) = self.overlay_mut(key) {
+                            // Where it goes, unless it shows already.
+                            if !state.hint_shown() {
+                                state.pointer = at;
+                            }
+                        }
+                        self.hint_wait(key)
+                    }
+                }
+            }
+            _ => {
+                // Drop `anchor` and any stale keys before walking ancestry.
+                let still: Vec<Key> = self
+                    .overlay_state
+                    .hovered_anchors
+                    .iter()
+                    .copied()
+                    .filter(|&a| a != anchor && !self.hints_of(a).is_empty())
+                    .collect();
+                self.overlay_state.hovered_anchors = still;
+                for key in hints {
+                    self.unhint_moving_on(key);
+                }
+                // Back on the innermost remaining hovered ancestor around it
+                // (with no other hovered descendant anchor of its own): its
+                // hint waits again.
+                let back = self
+                    .overlay_state
+                    .hovered_anchors
+                    .iter()
+                    .copied()
+                    .find(|&a| {
+                        self.is_ancestor(a, anchor)
+                            && !self
+                                .overlay_state
+                                .hovered_anchors
+                                .iter()
+                                .any(|&d| d != a && self.is_ancestor(a, d))
+                    });
+                if let Some(a) = back {
+                    for key in self.hints_of(a) {
+                        self.hint_wait(key);
+                    }
                 }
             }
         }
+    }
+
+    /// The pointer moved on from hint `key`'s anchor (it left it, or came
+    /// to an anchor inside it): the hint hides, and when it showed, the
+    /// next anchor the pointer comes to within its grace period shows its
+    /// hint at once.
+    fn unhint_moving_on(&mut self, key: Key) {
+        if self
+            .overlay(key)
+            .is_some_and(|s| s.hinted && s.host.is_some())
+        {
+            self.overlay_state.grace_from = Some(crate::time::now());
+        }
+        self.unhint(key);
+    }
+
+    /// The hint overlays shown against anchor `anchor`.
+    fn hints_of(&self, anchor: Key) -> Vec<Key> {
+        let mut out = Vec::new();
+        if self
+            .nodes
+            .get(anchor as usize)
+            .and_then(|n| self.key(n.id).ok())
+            == Some(anchor)
+        {
+            self.hints_for_anchor(anchor, false, &mut out);
+        }
+        out
     }
 
     /// The pointer is on hint `key`'s anchor: it shows once the pointer
