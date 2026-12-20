@@ -523,6 +523,81 @@ impl DownloadWatch {
     }
 }
 
+/// Tracks asynchronously registered document script ids across replacements.
+///
+/// Each replacement or clear advances `generation` and drains every registered
+/// id so a completion handler from an earlier generation knows its script is
+/// obsolete and must be removed from WebView2 instead of kept.
+#[derive(Default)]
+struct ScriptSlots {
+    generation: u64,
+    ids: Vec<String>,
+}
+
+impl ScriptSlots {
+    /// Current registration generation.
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Clears stored ids and advances the generation, returning the new
+    /// generation and every previously registered id to remove from WebView2.
+    fn reset(&mut self) -> (u64, Vec<String>) {
+        self.generation = self.generation.wrapping_add(1);
+        (self.generation, std::mem::take(&mut self.ids))
+    }
+
+    /// Records `id` when it belongs to the current generation and the page is
+    /// still accepting document scripts; otherwise returns `Some(id)` so the
+    /// caller removes the superseded script from WebView2 immediately.
+    fn finish(&mut self, generation: u64, active: bool, id: String) -> Option<String> {
+        if active && generation == self.generation {
+            self.ids.push(id);
+            None
+        } else {
+            Some(id)
+        }
+    }
+}
+
+/// Tracks a single asynchronously registered document script id (such as the
+/// non-scrollable viewport style) across toggles and clears.
+#[derive(Default)]
+struct ScriptSlot {
+    generation: u64,
+    id: Option<String>,
+}
+
+impl ScriptSlot {
+    /// Current registration generation.
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Clears any stored id and advances the generation, returning the new
+    /// generation and any previously registered id to remove from WebView2.
+    fn reset(&mut self) -> (u64, Option<String>) {
+        self.generation = self.generation.wrapping_add(1);
+        (self.generation, self.id.take())
+    }
+
+    /// Records `id` when it belongs to the current generation and the page is
+    /// still accepting document scripts; otherwise returns `Some(id)` so the
+    /// caller removes the superseded script from WebView2 immediately.
+    fn finish(&mut self, generation: u64, active: bool, id: String) -> Option<String> {
+        if active && generation == self.generation {
+            self.id.replace(id)
+        } else {
+            Some(id)
+        }
+    }
+}
+
+fn remove_script(webview: &ICoreWebView2, id: &str) {
+    // SAFETY: WebView2 call on the live web view, on its thread.
+    let _ = unsafe { webview.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(id)) };
+}
+
 /// A web view: its visuals and, once made, its controller.
 pub(crate) struct WebItem {
     emitter: Emitter,
@@ -571,9 +646,9 @@ pub(crate) struct WebItem {
     /// Commands that came before the controller.
     queued: RefCell<Vec<Command>>,
     /// The ids of the app's document scripts (removed when they change).
-    scripts: Rc<RefCell<Vec<String>>>,
+    scripts: RefCell<ScriptSlots>,
     /// The id of the document script that keeps the page from scrolling.
-    scroll_script: Rc<RefCell<Option<String>>>,
+    scroll_script: RefCell<ScriptSlot>,
     /// The engine's own user agent (restored when the app's is removed).
     default_agent: RefCell<Option<String>>,
     /// The HTML served at its base URL (`baseUrl`).
@@ -642,8 +717,8 @@ impl WebItem {
             props: RefCell::new(None),
             applied: RefCell::new(None),
             queued: RefCell::new(Vec::new()),
-            scripts: Rc::default(),
-            scroll_script: Rc::default(),
+            scripts: RefCell::default(),
+            scroll_script: RefCell::default(),
             default_agent: RefCell::new(None),
             html: RefCell::new(None),
             inline_html: RefCell::new(None),
@@ -2054,6 +2129,41 @@ impl WebItem {
         self.invalidate();
     }
 
+    /// Whether the page is still open and allowed to keep newly registered
+    /// document scripts.
+    fn scripts_active(&self) -> bool {
+        !self.closed.get() && !self.closing.get() && !self.downloads_blank.get()
+    }
+
+    /// Removes a superseded document script id from the live web view, if it
+    /// is still open.
+    fn remove_stale_script(&self, id: Option<String>) {
+        let Some(id) = id else {
+            return;
+        };
+        // Bind outside `if let` so the `Ref` drops before the COM call.
+        let webview = self.webview.borrow().clone();
+        if let Some(webview) = webview {
+            remove_script(&webview, &id);
+        }
+    }
+
+    /// Clears tracked document scripts, advances their generations so any
+    /// in-flight registrations are discarded on completion, and removes already
+    /// registered scripts from `webview` when one is live.
+    fn clear_scripts(&self, webview: Option<&ICoreWebView2>) {
+        let (_, stale_scripts) = self.scripts.borrow_mut().reset();
+        let (_, stale_scroll) = self.scroll_script.borrow_mut().reset();
+        if let Some(webview) = webview {
+            for id in stale_scripts {
+                remove_script(webview, &id);
+            }
+            if let Some(id) = stale_scroll {
+                remove_script(webview, &id);
+            }
+        }
+    }
+
     /// Applies `p` to the web view (it is ready).
     fn apply(&self, p: &WebProps) {
         if self.closed.get() || self.closing.get() {
@@ -2071,14 +2181,9 @@ impl WebItem {
                 self.html.borrow_mut().take();
                 self.inline_html.borrow_mut().take();
                 self.file.borrow_mut().take();
-                // SAFETY: WebView2 calls on the live web view.
+                self.clear_scripts(Some(&webview));
+                // SAFETY: WebView2 call on the live web view.
                 unsafe {
-                    for id in self.scripts.borrow_mut().drain(..) {
-                        let _ = webview.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(id));
-                    }
-                    if let Some(id) = self.scroll_script.borrow_mut().take() {
-                        let _ = webview.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(id));
-                    }
                     let _ = webview.Navigate(w!("about:blank"));
                 }
                 // Removing them is not what the props say: a later apply
@@ -2112,25 +2217,35 @@ impl WebItem {
                 }
             }
             if scripts_changed {
-                for id in self.scripts.borrow_mut().drain(..) {
-                    let _ = webview.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(id));
+                let (generation, stale) = self.scripts.borrow_mut().reset();
+                for id in stale {
+                    remove_script(&webview, &id);
                 }
-                let scripts = [
-                    p.injected_js_before.as_deref().map(before_content),
-                    p.injected_js.as_deref().map(after_content),
-                ];
-                for script in scripts.into_iter().flatten() {
-                    let ids = Rc::downgrade(&self.scripts);
-                    let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(
-                        Box::new(move |result, id| {
-                            if let (Ok(()), Some(ids)) = (result, ids.upgrade()) {
-                                ids.borrow_mut().push(id);
-                            }
-                            Ok(())
-                        }),
-                    );
-                    let _ = webview
-                        .AddScriptToExecuteOnDocumentCreated(&HSTRING::from(script), &handler);
+                if self.scripts_active() && self.scripts.borrow().generation() == generation {
+                    let scripts = [
+                        p.injected_js_before.as_deref().map(before_content),
+                        p.injected_js.as_deref().map(after_content),
+                    ];
+                    for script in scripts.into_iter().flatten() {
+                        let me = self.me.borrow().clone();
+                        let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(
+                            Box::new(move |result, id| {
+                                if result.is_ok()
+                                    && let Some(item) = me.upgrade()
+                                {
+                                    let stale = item.scripts.borrow_mut().finish(
+                                        generation,
+                                        item.scripts_active(),
+                                        id,
+                                    );
+                                    item.remove_stale_script(stale);
+                                }
+                                Ok(())
+                            }),
+                        );
+                        let _ = webview
+                            .AddScriptToExecuteOnDocumentCreated(&HSTRING::from(script), &handler);
+                    }
                 }
             }
             if old.as_ref().is_none_or(|o| o.scrollable) != p.scrollable {
@@ -2189,27 +2304,41 @@ impl WebItem {
     /// put in the page now and in every page loaded later).
     fn set_scrolls(&self, webview: &ICoreWebView2, enabled: bool) {
         let none = None::<&ICoreWebView2ExecuteScriptCompletedHandler>;
-        // SAFETY: WebView2 calls on the live web view, on its thread.
-        unsafe {
-            if let Some(id) = self.scroll_script.borrow_mut().take() {
-                let _ = webview.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(id));
-            }
-            if !enabled {
-                let slot = Rc::downgrade(&self.scroll_script);
-                let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(
-                    Box::new(move |result, id| {
-                        if let (Ok(()), Some(slot)) = (result, slot.upgrade()) {
-                            *slot.borrow_mut() = Some(id);
-                        }
-                        Ok(())
-                    }),
-                );
-                let _ = webview.AddScriptToExecuteOnDocumentCreated(
+        let (generation, stale) = self.scroll_script.borrow_mut().reset();
+        if let Some(id) = stale {
+            remove_script(webview, &id);
+        }
+        if !enabled
+            && self.scripts_active()
+            && self.scroll_script.borrow().generation() == generation
+        {
+            let me = self.me.borrow().clone();
+            let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
+                move |result, id| {
+                    if result.is_ok()
+                        && let Some(item) = me.upgrade()
+                    {
+                        let stale = item.scroll_script.borrow_mut().finish(
+                            generation,
+                            item.scripts_active(),
+                            id,
+                        );
+                        item.remove_stale_script(stale);
+                    }
+                    Ok(())
+                },
+            ));
+            // SAFETY: WebView2 call on the live web view, on its thread.
+            let _ = unsafe {
+                webview.AddScriptToExecuteOnDocumentCreated(
                     &HSTRING::from(scroll_style(false)),
                     &handler,
-                );
-            }
-            let _ = webview.ExecuteScript(&HSTRING::from(scroll_style(enabled)), none);
+                )
+            };
+        }
+        if self.scripts_active() {
+            // SAFETY: WebView2 call on the live web view, on its thread.
+            let _ = unsafe { webview.ExecuteScript(&HSTRING::from(scroll_style(enabled)), none) };
         }
     }
 
@@ -2468,6 +2597,8 @@ impl WebItem {
             return;
         }
         self.rebind_retry.set((HWND::default(), 0));
+        let webview = self.webview.borrow().clone();
+        self.clear_scripts(webview.as_ref());
         let pending = std::mem::take(&mut *self.downloads.borrow_mut());
         for held in pending.values() {
             if let Err(error) = held.cancel() {
@@ -2499,6 +2630,8 @@ impl WebItem {
             return;
         }
         self.rebind_retry.set((HWND::default(), 0));
+        let webview = self.webview.borrow().clone();
+        self.clear_scripts(webview.as_ref());
         let pending = std::mem::take(&mut *self.downloads.borrow_mut());
         for held in pending.values() {
             if let Err(error) = held.cancel() {
@@ -2598,7 +2731,10 @@ impl WebItem {
         self.inline_html.borrow_mut().take();
         self.schemes.borrow_mut().take();
         self.file.borrow_mut().take();
-        self.webview.borrow_mut().take();
+        {
+            let webview = self.webview.borrow_mut().take();
+            self.clear_scripts(webview.as_ref());
+        }
         self.queued.borrow_mut().clear();
         self.composition.borrow_mut().take();
         let controller = self.controller.borrow_mut().take();
@@ -5337,6 +5473,98 @@ mod tests {
             // SAFETY: destroys this test's own hidden host window.
             let _ = unsafe { DestroyWindow(app.hwnd()) };
         }
+    }
+
+    #[test]
+    fn script_slots_accept_current_generation_and_reject_stale_ones() {
+        let mut slots = ScriptSlots::default();
+        let (gen1, drained) = slots.reset();
+        assert!(drained.is_empty());
+        assert_eq!(slots.finish(gen1, true, "s1-before".into()), None);
+        assert_eq!(slots.finish(gen1, true, "s1-after".into()), None);
+
+        let (gen2, drained) = slots.reset();
+        assert_ne!(gen1, gen2);
+        assert_eq!(drained, vec!["s1-before", "s1-after"]);
+
+        // Superseded registrations from `gen1` are signaled for immediate removal.
+        assert_eq!(
+            slots.finish(gen1, true, "s1-late".into()),
+            Some("s1-late".into())
+        );
+
+        // Current generation registrations are stored and unaffected by older completions.
+        assert_eq!(slots.finish(gen2, true, "s2".into()), None);
+        assert_eq!(
+            slots.finish(gen1, true, "s1-straggler".into()),
+            Some("s1-straggler".into())
+        );
+
+        let (_, drained) = slots.reset();
+        assert_eq!(drained, vec!["s2"]);
+    }
+
+    #[test]
+    fn scroll_script_slot_rejects_stale_registration_after_rapid_toggle() {
+        let mut slot = ScriptSlot::default();
+        // Rapid `scrollable: false -> true` before the first async registration finishes.
+        let (gen_off, drained) = slot.reset();
+        assert_eq!(drained, None);
+        let (gen_on, drained) = slot.reset();
+        assert_ne!(gen_off, gen_on);
+        assert_eq!(drained, None);
+        assert_eq!(
+            slot.finish(gen_off, true, "scroll-1".into()),
+            Some("scroll-1".into())
+        );
+        assert_eq!(slot.reset().1, None);
+
+        // Rapid `scrollable: false -> true -> false` with out-of-order completion.
+        let (gen_a, _) = slot.reset();
+        let _ = slot.reset();
+        let (gen_b, _) = slot.reset();
+        assert_eq!(slot.finish(gen_b, true, "scroll-b".into()), None);
+        assert_eq!(
+            slot.finish(gen_a, true, "scroll-a".into()),
+            Some("scroll-a".into())
+        );
+        assert_eq!(slot.reset().1.as_deref(), Some("scroll-b"));
+    }
+
+    #[test]
+    fn script_registrations_are_rejected_after_blank_or_close() {
+        let mut scripts = ScriptSlots::default();
+        let mut scroll = ScriptSlot::default();
+        let (scripts_gen, _) = scripts.reset();
+        let (scroll_gen, _) = scroll.reset();
+
+        // Clearing on `downloads_blank` or `close` invalidates in-flight callbacks.
+        assert!(scripts.reset().1.is_empty());
+        assert_eq!(scroll.reset().1, None);
+        assert_eq!(
+            scripts.finish(scripts_gen, false, "doc-1".into()),
+            Some("doc-1".into())
+        );
+        assert_eq!(
+            scroll.finish(scroll_gen, false, "scroll-1".into()),
+            Some("scroll-1".into())
+        );
+        assert!(scripts.reset().1.is_empty());
+        assert_eq!(scroll.reset().1, None);
+
+        // Even a matching generation is rejected once the page is closing or blank.
+        let (scripts_gen, _) = scripts.reset();
+        let (scroll_gen, _) = scroll.reset();
+        assert_eq!(
+            scripts.finish(scripts_gen, false, "doc-2".into()),
+            Some("doc-2".into())
+        );
+        assert_eq!(
+            scroll.finish(scroll_gen, false, "scroll-2".into()),
+            Some("scroll-2".into())
+        );
+        assert!(scripts.reset().1.is_empty());
+        assert_eq!(scroll.reset().1, None);
     }
 }
 
