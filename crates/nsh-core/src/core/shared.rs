@@ -75,7 +75,7 @@
 //! While no view sets a scope, a keyed view's scope costs one look at an
 //! empty table.
 
-use std::sync::Arc;
+use std::{cmp::Ordering, sync::Arc};
 
 use rustc_hash::FxHashMap;
 
@@ -163,28 +163,32 @@ struct Leaving {
     /// It leaves with a hero page being popped: the shared element of its
     /// key on the page below, which it goes back into.
     reverse: Option<NodeId>,
-    /// It leaves with a hero page the platform popped itself and moved its
-    /// heroes back from ([`Core::heroes_returned`]).
-    returned: bool,
+    /// It leaves with a hero page that moves nothing back: one the platform
+    /// popped itself and moved its heroes back from
+    /// ([`Core::heroes_returned`]), or one that did not show (under another
+    /// page of its stack).
+    stays: bool,
     /// Of such a hero, the view it would have gone back into: a hero popped
     /// above it in this commit, going back into it, goes on to that view.
     through: Option<NodeId>,
-    /// The stack the page it leaves with was in, and where, before this
-    /// commit took pages out of it: of the heroes popped together with a
-    /// key, the source goes back from the one on the highest page (the page
-    /// that showed, when it has one).
-    height: Option<(Key, usize)>,
+    /// The stack the hero page it leaves with was in: a source goes back
+    /// from the hero of its own stack's page before one of another stack.
+    stack: Option<Key>,
 }
 
 /// The order moves ending with `areas` stack in, the lowest first: the one
-/// ending larger higher (equal ones in their given order), and one showing
-/// inside another as they start (`inside(i, j)`, a nesting: one inside a
-/// view inside another is inside that one too) above that one, as it
-/// showed. Those inside one view keep their order among themselves, as do
-/// the others.
-pub(super) fn stacking(areas: &[f32], inside: impl Fn(usize, usize) -> bool) -> Vec<usize> {
+/// ending larger higher (equal ones by `tie`, the tree's order), and one
+/// showing inside another as they start (`inside(i, j)`, a nesting: one
+/// inside a view inside another is inside that one too) above that one, as
+/// it showed. Those inside one view keep their order among themselves, as
+/// do the others.
+pub(super) fn stacking(
+    areas: &[f32],
+    tie: impl Fn(usize, usize) -> Ordering,
+    inside: impl Fn(usize, usize) -> bool,
+) -> Vec<usize> {
     let mut order: Vec<usize> = (0..areas.len()).collect();
-    order.sort_by(|&a, &b| areas[a].total_cmp(&areas[b]));
+    order.sort_by(|&a, &b| areas[a].total_cmp(&areas[b]).then_with(|| tie(a, b)));
     // From the top down, each one goes just above the highest of those it
     // shows inside: it lands among the ones already placed, under those of
     // them that come after it.
@@ -196,6 +200,35 @@ pub(super) fn stacking(areas: &[f32], inside: impl Fn(usize, usize) -> bool) -> 
         }
     }
     order
+}
+
+/// The `zIndex` each of the moves stacking in `order` ([`stacking`], with
+/// `areas` and `inside`) lifts its views to, by move: from [`LIFTED`] down,
+/// one value for those next to each other ending the same size, none of
+/// them above another as it showed. Natively, views of one value stack in
+/// tree order, the order `order` gives them; one that must go above
+/// another of its size, or that comes between two such, takes a value of
+/// its own.
+pub(super) fn lift_ranks(
+    order: &[usize],
+    areas: &[f32],
+    inside: impl Fn(usize, usize) -> bool,
+) -> Vec<i32> {
+    let mut ranks = vec![LIFTED; order.len()];
+    let mut z = LIFTED;
+    let mut rank: Vec<usize> = Vec::new();
+    for &i in order.iter().rev() {
+        if rank
+            .first()
+            .is_some_and(|&r| areas[r] != areas[i] || rank.iter().any(|&r| inside(r, i)))
+        {
+            z = (z - 1).max(LIFTED - LIFTED_RANKS + 1);
+            rank.clear();
+        }
+        rank.push(i);
+        ranks[i] = z;
+    }
+    ranks
 }
 
 /// Which of `n` moves start inside which (`inside(i, j)`, for
@@ -263,7 +296,7 @@ pub(super) struct SharedElements {
     /// out moves none of them again.
     pub(super) returned: Vec<NodeId>,
     /// The stacks pages left in this commit, as they were before the first
-    /// one left ([`Leaving::height`]).
+    /// one left: the page on top showed ([`Leaving::stays`]).
     popped_from: Vec<(Key, Vec<Key>)>,
     /// How many keyed views were noted leaving: a view is noted once
     /// however it is taken out (tests).
@@ -515,7 +548,7 @@ impl<M: TextEngine> Core<M> {
         if self.nodes[key as usize].kind == super::Kind::Screen && !self.shared.heroes.is_empty() {
             self.stack_changed(parent, key);
             if !self.shared.popped_from.iter().any(|(s, _)| *s == parent) {
-                let pages = self.nodes[parent as usize].children.clone();
+                let pages = self.pages_of(parent);
                 self.shared.popped_from.push((parent, pages));
             }
         }
@@ -574,18 +607,23 @@ impl<M: TextEngine> Core<M> {
                 } else {
                     self.hero_page(k, Some(key))
                 };
-                let returned = page.is_some_and(|page| {
-                    !self.shared.returned.is_empty()
-                        && self.shared.returned.contains(&self.nodes[page as usize].id)
+                // Only the page that showed moves a source back: one the
+                // platform popped did already, and one under another page
+                // of its stack never showed its heroes.
+                let place = page.and_then(|page| self.page_place(page));
+                let stays = page.is_some_and(|page| {
+                    place.is_some_and(|(_, showed)| !showed)
+                        || (!self.shared.returned.is_empty()
+                            && self.shared.returned.contains(&self.nodes[page as usize].id))
                 });
                 let back_to =
                     page.and_then(|page| self.hero_return(k, &name, scope.as_deref(), page));
-                let (reverse, through) = if returned {
+                let (reverse, through) = if stays {
                     (None, back_to)
                 } else {
                     (back_to, None)
                 };
-                let height = page.and_then(|page| self.page_height(page));
+                let stack = place.map(|(stack, _)| stack);
                 let root = self.shared_root(k);
                 // Its layout goes with it before its pair is known: copied
                 // now, to lay out at the size it fades into.
@@ -613,18 +651,22 @@ impl<M: TextEngine> Core<M> {
                     root,
                     scope,
                     reverse,
-                    returned,
+                    stays,
                     through,
-                    height,
+                    stack,
                 });
             }
         }
-        // The pages taken out with it are popped: their marks are spent.
-        if !self.shared.returned.is_empty() {
-            let mut returned = std::mem::take(&mut self.shared.returned);
-            returned.retain(|&id| self.key(id).is_ok_and(|page| !self.is_within(page, key)));
-            self.shared.returned = returned;
-        }
+    }
+
+    /// View `key` is taken out of its parent: the hero pages taken out with
+    /// it are popped, and their marks ([`Core::heroes_returned`]) spent,
+    /// whether or not a view still carries a key then (after
+    /// [`Core::shared_leaving`], which reads them).
+    pub(super) fn hero_marks_spent(&mut self, key: Key) {
+        let mut returned = std::mem::take(&mut self.shared.returned);
+        returned.retain(|&id| self.key(id).is_ok_and(|page| !self.is_within(page, key)));
+        self.shared.returned = returned;
     }
 
     /// Page `id` was popped by the platform itself
@@ -735,30 +777,30 @@ impl<M: TextEngine> Core<M> {
             let root = self.shared_root(key);
             let scope = self.shared_scope(key).map(|s| &**s);
             // A source a popped hero goes back into never pairs with a hero
-            // of a page the platform popped itself (popped with it): the
-            // platform moved that one already. Of pages popped together, it
-            // goes back from the hero of the highest one with its key (the
-            // page that showed, when it has one), whichever the app took out
-            // first; pages of two stacks do not compare.
+            // of a page that moves nothing back (popped with it): one the
+            // platform popped itself moved it already, and one under
+            // another page of its stack never showed it. Of pages popped
+            // together, only the one that showed is left, whichever the app
+            // took out first; of pages of two stacks, the source's own goes
+            // first.
             let back = returning.contains(&id);
             let fits = |l: &Leaving| {
                 &l.name == name
                     && l.root == root
                     && l.scope.as_deref() == scope
-                    && !(back && l.returned)
+                    && !(back && l.stays)
             };
             let at = if back {
+                let page = self.page_of(key);
+                let home = (page != NO_KEY).then(|| self.nodes[page as usize].parent);
+                let rank = |l: &Leaving| match l.stack {
+                    None => 0,
+                    Some(s) if Some(s) == home => 2,
+                    Some(_) => 1,
+                };
                 let mut at: Option<usize> = None;
                 for (i, l) in leaving.iter().enumerate() {
-                    if !fits(l) {
-                        continue;
-                    }
-                    let higher = at.is_none_or(|b| match (leaving[b].height, l.height) {
-                        (None, Some(_)) => true,
-                        (Some((bs, bh)), Some((s, h))) => s == bs && h > bh,
-                        _ => false,
-                    });
-                    if higher {
+                    if fits(l) && at.is_none_or(|b| rank(l) > rank(&leaving[b])) {
                         at = Some(i);
                     }
                 }
@@ -793,10 +835,8 @@ impl<M: TextEngine> Core<M> {
             // showed inside another's pair and moves on its own stays in
             // front of it. One that both showed and ends inside another's
             // pair is carried by it and keeps the size rule, as the hero
-            // links leave it out. Equal sizes keep the tree's order, in one
-            // value, unless one of them must go above the other, or one
-            // that must go above one of them comes between them: then each
-            // takes its own.
+            // links leave it out. Equal sizes stack in the tree's order of
+            // the new views, as the links do (`lift_ranks`).
             let areas: Vec<f32> = pairs.iter().map(|&(k, ..)| self.end_area(k)).collect();
             let inside = starting_inside(
                 pairs.len(),
@@ -806,21 +846,17 @@ impl<M: TextEngine> Core<M> {
                 },
                 |i, j| self.is_within(pairs[i].0, pairs[j].0),
             );
-            let order = stacking(&areas, &inside);
-            let mut z = LIFTED;
-            let mut rank: Vec<usize> = Vec::new();
-            let mut lifts = Vec::with_capacity(order.len());
-            for &i in order.iter().rev() {
-                if rank
-                    .first()
-                    .is_some_and(|&r| areas[r] != areas[i] || rank.iter().any(|&r| inside(r, i)))
-                {
-                    z = (z - 1).max(LIFTED - LIFTED_RANKS + 1);
-                    rank.clear();
-                }
-                rank.push(i);
-                lifts.push((pairs[i].0, z));
-            }
+            let order = stacking(
+                &areas,
+                |a, b| self.tree_order(pairs[a].0, pairs[b].0),
+                &inside,
+            );
+            let ranks = lift_ranks(&order, &areas, &inside);
+            let mut lifts: Vec<(Key, i32)> = pairs
+                .iter()
+                .zip(ranks)
+                .map(|(&(k, ..), z)| (k, z))
+                .collect();
             lifts.sort_unstable_by_key(|&(k, _)| k);
             moving.lifts = lifts;
         }
@@ -830,8 +866,14 @@ impl<M: TextEngine> Core<M> {
         let mut fades = std::mem::take(&mut moving.fades);
         if !moving.lifts.is_empty() {
             // The old views of the moves lifted higher go above the others,
-            // as their new views do.
-            fades.sort_by_key(|f| moving.z(f.key));
+            // as their new views do, those lifted as high in the new views'
+            // tree order.
+            fades.sort_by(|a, b| {
+                moving
+                    .z(a.key)
+                    .cmp(&moving.z(b.key))
+                    .then_with(|| self.tree_order(a.key, b.key))
+            });
         }
         self.crossfades(fades, &moving);
     }
@@ -845,6 +887,35 @@ impl<M: TextEngine> Core<M> {
             k = self.nodes[k as usize].parent;
         }
         depth
+    }
+
+    /// The order `a` and `b` draw in when lifted as high: in the view
+    /// holding both, the one first among its children lower; a view holding
+    /// the other lower than it.
+    fn tree_order(&self, a: Key, b: Key) -> Ordering {
+        let (da, db) = (self.root_depth_of(a), self.root_depth_of(b));
+        let (mut x, mut y) = (a, b);
+        for _ in db..da {
+            x = self.nodes[x as usize].parent;
+        }
+        for _ in da..db {
+            y = self.nodes[y as usize].parent;
+        }
+        if x == y {
+            return da.cmp(&db);
+        }
+        loop {
+            let (px, py) = (self.nodes[x as usize].parent, self.nodes[y as usize].parent);
+            if px == py {
+                if px == NO_KEY {
+                    return Ordering::Equal;
+                }
+                let children = &self.nodes[px as usize].children;
+                let at = |k: Key| children.iter().position(|&c| c == k);
+                return at(x).cmp(&at(y));
+            }
+            (x, y) = (px, py);
+        }
     }
 
     /// Frees what `old` kept for a fade it does not make.
@@ -985,8 +1056,7 @@ impl<M: TextEngine> Core<M> {
     /// lifted its views: no lift puts a view back over an old one.
     fn crossfades(&mut self, fades: Vec<Fade>, moving: &Moving) {
         for f in fades {
-            let z = moving.z(f.key);
-            let fading = self.crossfade(f.key, f.id, &f.old, f.bounds, f.transition, z);
+            let fading = self.crossfade(f.key, f.id, &f.old, f.bounds, f.transition, moving);
             self.forget_leaving(f.old);
             if fading.is_empty() {
                 continue;
@@ -1086,7 +1156,7 @@ impl<M: TextEngine> Core<M> {
     /// showing on the page below, which stays where it is (it is noted as
     /// leaving without leaving: nothing of it moves, fades or goes); a
     /// popped page's hero pairs with that view again, which then comes
-    /// back from the hero's frame to its own. Before the pairing of the
+    /// back from the hero's frame to its own, when that page showed. Before the pairing of the
     /// commit's own views, which then moves them.
     fn pair_heroes(&mut self, pushed: &[Key]) -> Vec<NodeId> {
         // Popped: the source comes back from where the hero showed. One
@@ -1191,9 +1261,9 @@ impl<M: TextEngine> Core<M> {
                 // The source's: it was found in the hero's scope.
                 scope,
                 reverse: None,
-                returned: false,
+                stays: false,
                 through: None,
-                height: None,
+                stack: None,
             });
         }
         self.shared.leaving.extend(virtual_leaving);
@@ -1334,9 +1404,9 @@ impl<M: TextEngine> Core<M> {
     /// cover their bounds and the old one can be drawn over the new one
     /// ([`Core::holder_over`]), the new one shows at once under the old one
     /// fading out, so that the two never let through what is behind them;
-    /// otherwise the new one fades in as the old one fades out. `z`: the
-    /// `zIndex` its move lifts its views to. Returns the old views whose
-    /// deletion waits for the fade.
+    /// otherwise the new one fades in as the old one fades out. `moving`:
+    /// the commit's moves. Returns the old views whose deletion waits for
+    /// the fade.
     fn crossfade(
         &mut self,
         key: Key,
@@ -1344,13 +1414,13 @@ impl<M: TextEngine> Core<M> {
         old: &Leaving,
         bounds: Bounds<Points>,
         transition: LayoutTransition,
-        z: i32,
+        moving: &Moving,
     ) -> Vec<NodeId> {
         let to = self.mounted_view_style(key);
         let over = (old.opaque && self.covers_its_bounds(key, &to))
-            .then(|| self.holder_over(key, old, z))
+            .then(|| self.holder_over(key, old, moving))
             .flatten();
-        let Some((fading, over)) = self.fade_out(old, over, bounds, transition) else {
+        let Some((fading, over)) = self.fade_out(old, over, key, moving, bounds, transition) else {
             self.fade_in(id, old, to, transition);
             return Vec::new();
         };
@@ -1387,7 +1457,7 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Where the old view of a `sharedBounds` pair goes to be drawn over
-    /// its pair `key`, whose move lifts its views to `z`: in the nearest
+    /// its pair `key`, one of the commit's `moving`: in the nearest
     /// view holding both, natively too, below the views lifted higher by
     /// the other moves of the commit (`before`). `None` when the old view
     /// cannot be drawn there as it showed: a view between it, or its
@@ -1395,8 +1465,9 @@ impl<M: TextEngine> Core<M> {
     /// (a scroll view, a list, `overflow: hidden`, a page), that one is
     /// a list, a stack or a top-level view (the window's root, a page, a
     /// modal: overlays show in those, above their content), or another
-    /// move lifts the view in it on either end's side above `z`.
-    fn holder_over(&self, key: Key, old: &Leaving, z: i32) -> Option<Holder> {
+    /// move lifts the view in it on either end's side above this one
+    /// ([`Core::lifted_above`]).
+    fn holder_over(&self, key: Key, old: &Leaving, moving: &Moving) -> Option<Holder> {
         let n = &self.nodes[key as usize];
         if !n.created || n.layout.is_none() || n.inline || n.is_overlay() || n.kind.is_root() {
             return None;
@@ -1443,12 +1514,9 @@ impl<M: TextEngine> Core<M> {
             return None;
         }
         // The views in it that hold the new one and held the old one:
-        // either lifted above `z` by another move, the old view would go
+        // either lifted above this move by another, the old view would go
         // under its own pair, or start under the view it showed in.
-        let above = |k: Key| {
-            let n = &self.nodes[k as usize];
-            is_lifted(n.z_index) && n.z_index > z
-        };
+        let above = |k: Key| self.lifted_above(k, key, moving);
         let new_side = match around.iter().position(|&k| k == holder) {
             Some(i) if i > 0 => around[i - 1],
             _ => key,
@@ -1460,22 +1528,45 @@ impl<M: TextEngine> Core<M> {
         if above(new_side) || old_side.is_some_and(|(k, _)| above(k)) {
             return None;
         }
-        // Below the views another move of the commit lifts higher.
-        let before = h
+        Some(Holder {
+            key: holder,
+            id: holder_id,
+            before: self.under_lifted(holder, key, moving),
+        })
+    }
+
+    /// Whether `k` is lifted above the move of the pair whose new view is
+    /// `key`, one of the commit's `moving`, by another move: to a higher
+    /// value, or to the same one holding the new view of a pair after it in
+    /// the tree (moves lifted as high stack in tree order).
+    fn lifted_above(&self, k: Key, key: Key, moving: &Moving) -> bool {
+        let z = moving.z(key);
+        let n = &self.nodes[k as usize];
+        is_lifted(n.z_index)
+            && (n.z_index > z
+                || n.z_index == z
+                    && !self.is_within(key, k)
+                    && moving
+                        .paired
+                        .iter()
+                        .any(|&p| p != key && self.is_within(p, k))
+                    && self.tree_order(key, k) == Ordering::Less)
+    }
+
+    /// The lowest view in `holder`, natively, that another move lifts above
+    /// the move of the pair whose new view is `key` ([`Core::lifted_above`]):
+    /// the pair's old view goes before it, so that the pairs stack whole.
+    fn under_lifted(&self, holder: Key, key: Key, moving: &Moving) -> Option<NodeId> {
+        self.nodes[holder as usize]
             .children
             .iter()
             .filter_map(|&c| {
                 let n = &self.nodes[c as usize];
-                (n.parent == holder && n.created && is_lifted(n.z_index) && n.z_index > z)
+                (n.parent == holder && n.created && self.lifted_above(c, key, moving))
                     .then_some((n.z_index, n.id))
             })
             .min_by_key(|&(z, _)| z)
-            .map(|(_, id)| id);
-        Some(Holder {
-            key: holder,
-            id: holder_id,
-            before,
-        })
+            .map(|(_, id)| id)
     }
 
     /// Whether `key` clips its children or places them on its own, apart
@@ -1536,7 +1627,9 @@ impl<M: TextEngine> Core<M> {
     /// the element would show: it is kept natively whether it was the view
     /// taken out or went with a view it was in. It goes in `over` when
     /// given ([`Core::holder_over`]), else in the nearest view it was in
-    /// that stays in the window, and the deletion of its views
+    /// that stays in the window, below the views other moves of the commit
+    /// (`moving`) lift above its pair's (`key`), and the deletion of its
+    /// views
     /// waits until the move settles, since a platform deleting a view ends
     /// its removal animation at once. Returns those views, and whether it
     /// went in `over`; `None` when it does not show.
@@ -1544,6 +1637,8 @@ impl<M: TextEngine> Core<M> {
         &mut self,
         old: &Leaving,
         over: Option<Holder>,
+        key: Key,
+        moving: &Moving,
         bounds: Bounds<Points>,
         transition: LayoutTransition,
     ) -> Option<(Vec<NodeId>, bool)> {
@@ -1564,11 +1659,11 @@ impl<M: TextEngine> Core<M> {
             old.ancestors
                 .iter()
                 .copied()
-                .find(|&(k, a)| self.key(a).is_ok_and(|key| key == k) && self.in_tree(k))
-                .map(|(key, id)| Holder {
-                    key,
+                .find(|&(k, a)| self.key(a).is_ok_and(|live| live == k) && self.in_tree(k))
+                .map(|(holder, id)| Holder {
+                    key: holder,
                     id,
-                    before: None,
+                    before: self.under_lifted(holder, key, moving),
                 })
         })?;
         let transform = self.parent_transform(host.key)?;
@@ -1885,14 +1980,15 @@ impl<M: TextEngine> Core<M> {
             });
         }
         // They stack as the core's own pop lifts them: the one ending
-        // larger above, equal ones in the order of their sources' keys, and
-        // one inside another above it (it shows in it, and moves on its own
-        // out of that one's picture).
-        links.sort_by_key(|&(_, sk, _)| sk);
+        // larger above, equal ones in their sources' tree order, and one
+        // inside another above it (it shows in it, and moves on its own out
+        // of that one's picture).
         let areas: Vec<f32> = links.iter().map(|&(_, sk, _)| self.end_area(sk)).collect();
-        let order = stacking(&areas, |i, j| {
-            i != j && self.is_within(links[i].0, links[j].0)
-        });
+        let order = stacking(
+            &areas,
+            |i, j| self.tree_order(links[i].1, links[j].1),
+            |i, j| i != j && self.is_within(links[i].0, links[j].0),
+        );
         let links = order.into_iter().map(|i| links[i].2).collect();
         (links, names)
     }
@@ -1979,20 +2075,41 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// The stack hero page `page` is in, and where: as the stack was before
-    /// this commit took pages out of it, when it did.
-    fn page_height(&self, page: Key) -> Option<(Key, usize)> {
+    /// The stack hero page `page` is in, and whether it showed: whether it
+    /// was on top of it, a page pushed in this commit aside, before this
+    /// commit took pages out of it.
+    fn page_place(&self, page: Key) -> Option<(Key, bool)> {
         let stack = self.nodes[page as usize].parent;
         if stack == NO_KEY {
             return None;
         }
-        let pages = self
-            .shared
-            .popped_from
+        let now;
+        let pages = match self.shared.popped_from.iter().find(|(s, _)| *s == stack) {
+            Some((_, pages)) => pages,
+            None => {
+                now = self.pages_of(stack);
+                &now
+            }
+        };
+        let top = pages
             .iter()
-            .find(|(s, _)| *s == stack)
-            .map_or(&self.nodes[stack as usize].children, |(_, pages)| pages);
-        Some((stack, pages.iter().position(|&p| p == page)?))
+            .rev()
+            .find(|p| !self.shared.pushed.contains(p))?;
+        Some((stack, *top == page))
+    }
+
+    /// The views in `stack` (its pages).
+    fn pages_of(&self, stack: Key) -> Vec<Key> {
+        let children = &self.nodes[stack as usize].children;
+        children
+            .iter()
+            .copied()
+            .filter(|&c| {
+                self.nodes
+                    .get(c as usize)
+                    .is_some_and(|n| n.parent == stack)
+            })
+            .collect()
     }
 
     /// Views were inserted: the hero pages that were out of the window

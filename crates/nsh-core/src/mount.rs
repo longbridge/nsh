@@ -515,7 +515,7 @@ pub struct ScreenConfig {
     /// back into when the page is popped, as the core pairs them for a pop
     /// it makes, in the order they stack, the lowest first: a hero inside
     /// another listed one above it, the others by the size their sources
-    /// end at. The order is the one when the links were last sent: sizes
+    /// end at, equal ones in their sources' tree order. The order is the one when the links were last sent: sizes
     /// changing alone do not send them again. A platform that pops the page
     /// itself, following the user's back gesture or a back button, can move
     /// each hero into its source along its own transition, and then tells
