@@ -275,6 +275,12 @@ reports every step. Pressing the edge twice in a row fits the column to its wide
 the ones fixed at their side. `resizableColumns` and `movableColumns` turn both off for the table, and a column's `resizable` and
 `movable` win over them.
 
+Pass `columnOrder` (an array of column `key`s) to control the column order from the app — for a column chooser, saved
+preferences, or a reset — without remounting the table or losing scroll offsets and resized widths. Fixed columns stay
+within their side, hidden columns keep their place in the order, unknown or repeated keys are ignored, and columns not
+listed follow in their `columns` order. The ref's `columnOrder()` reads the full order (hidden columns included) and
+`setColumnOrder(order)` updates it imperatively without `onColumnMove`.
+
 ## Filling the width
 
 Columns whose content the app does not know in advance (a query's results, a file's fields) take their width from it
@@ -369,6 +375,8 @@ and logs a warning naming the method and the value; `fitColumn` rejects with a `
 | `visibleRows()`, `visibleColumns()` | The rows and the scrolling columns in view, as `{ start, end }` (`end` excluded). |
 | `columnWidths()` | The widths now, in the order of `columns`. |
 | `setColumnWidth(key, width)` | Sets a column's width, within its limits. |
+| `columnOrder()` | The `key`s of every column, hidden ones included, in their order now. |
+| `setColumnOrder(order)` | Sets the columns' order by `key` within each fixed zone, without `onColumnMove`. |
 | `fitColumn(key)` | Sets a column as wide as its widest text and its title need, among the rows in view and up to a thousand more around them. It returns the width. |
 | `dump(start?, end?)` | The texts of the rows given (default all those held) and of the titles, as shown: `{ headers, rows }`, for export. |
 | `copy()` | Puts the selection's text on the clipboard. Tabs separate columns and line breaks separate rows. |
@@ -437,6 +445,7 @@ parts provide the table's structure and alignment; their classes supply the appe
 | Prop | Rust | Type | Default | Description |
 |---|---|---|---|---|
 | `columns` | `.columns(..)` | `DataTableColumn[]` | `[]` | The columns, left to right. Those fixed at the left lead, those fixed at the right close. |
+| `columnOrder` | `.column_order(..)` | `string[]` | | The `key`s of the columns in the order to show them (fixed columns stay in their zones; unlisted columns follow in `columns` order). |
 | `data` | `.data(..)` | `Row[]` | `[]` | The rows: objects by column `key`, or arrays by position. |
 | `rowCount` | `.row_count(..)` | `number` | the rows held | How many rows there are in all. |
 | `dataStart` | `.data_start(..)` | `number` | `0` | The row of the first row of `data`. |

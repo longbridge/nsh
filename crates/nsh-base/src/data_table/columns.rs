@@ -218,6 +218,11 @@ impl Columns {
         &self.order
     }
 
+    /// Every definition index in model order, hidden ones included.
+    pub(crate) fn all(&self) -> &[usize] {
+        &self.all
+    }
+
     /// The width of definition `def`.
     pub(crate) fn width(&self, def: usize) -> f32 {
         self.widths[def]
@@ -463,6 +468,24 @@ impl Columns {
         self.all.insert(insert, def);
         self.reindex();
         self.rebuild(from.min(to));
+        true
+    }
+
+    /// Reorders every column (hidden ones included) by `rank` (smaller first,
+    /// within each column's fixed zone; ties keep definition order); whether
+    /// the model order changed.
+    pub(crate) fn set_order(&mut self, rank: &[usize]) -> bool {
+        let mut next = self.all.clone();
+        crate::sort::sort_by_key(&mut next, |&def| {
+            let r = rank.get(def).copied().unwrap_or(usize::MAX);
+            (zone(self.specs[def].fixed), r, def)
+        });
+        if next == self.all {
+            return false;
+        }
+        self.all = next;
+        self.reindex();
+        self.rebuild(0);
         true
     }
 }
@@ -814,5 +837,28 @@ mod tests {
         assert_eq!(c.total(), 100_000_000.0);
         assert_eq!(c.visible(55_000_050.0, 55_000_350.0), 550_000..550_004);
         assert_eq!(c.display_at(10.0, 55_000_000.0, 1000.0), Some(550_000));
+    }
+
+    #[test]
+    fn set_order_reorders_within_zones_and_keeps_hidden_places() {
+        let mut hidden_mid = spec(20.0, false);
+        hidden_mid.hidden = true;
+        let mut c = Columns::new(vec![
+            spec(20.0, true),               // 0: Left
+            spec(25.0, true),               // 1: Left
+            spec(30.0, false),              // 2: Scroll
+            hidden_mid,                     // 3: Scroll (hidden)
+            spec(40.0, false),              // 4: Scroll
+            spec(50.0, ColumnFixed::Right), // 5: Right
+        ]);
+        // Rank reverses Left (1 before 0) and places Scroll as 4, 3 (hidden), 2.
+        // Even though Right (5) has rank 0, it stays in the Right zone.
+        let rank = [2, 1, 5, 4, 3, 0];
+        assert!(c.set_order(&rank));
+        assert_eq!(c.all(), [1, 0, 4, 3, 2, 5]);
+        assert_eq!(c.order(), [1, 0, 4, 2, 5]);
+        assert_eq!(c.start(2), 45.0);
+        assert_eq!(c.start(3), 85.0);
+        assert!(!c.set_order(&rank), "an unchanged order is a no-op");
     }
 }

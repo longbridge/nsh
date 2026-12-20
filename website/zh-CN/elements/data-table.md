@@ -228,6 +228,8 @@ const page = signal({ start: 0, rows: load(0) });
 
 拖动列的尾部边缘会在 `minWidth` 和 `maxWidth` 之内调整宽度，`onColumnResize({ key, width })` 报告每一步。连续按两次边缘会把该列适配到最宽的文本和标题。拖动标题会移动列，并用一条线显示将放下的位置；`onColumnMove` 报告 `{ key, from, to, order }`，其中 `order` 是所有列当前顺序的 `key`。固定列只能在同一侧的固定列之间移动。`resizableColumns` 和 `movableColumns` 对整个表格开关这两项，列自己的 `resizable` 和 `movable` 优先。
 
+传入 `columnOrder`（由列 `key` 组成的数组）即可由应用控制列顺序——适用于列选择弹窗、保存用户偏好或一键恢复默认——无需重新挂载表格，也不会丢失滚动位置与用户调整后的列宽。固定列保持在各自一侧的分区内，隐藏列保留在该顺序中的位置，未知或重复的键会被忽略，未列出的列按 `columns` 中的定义顺序接在后面。通过 ref 的 `columnOrder()` 可以读取完整列顺序（含隐藏列），`setColumnOrder(order)` 则以命令式更新列顺序且不触发 `onColumnMove`。
+
 <a id="filling-the-width"></a>
 
 ## 铺满宽度
@@ -309,6 +311,8 @@ const columns: DataTableColumn[] = [
 | `visibleRows()`、`visibleColumns()` | 视野中的行和滚动列，形如 `{ start, end }`（不含 `end`）。 |
 | `columnWidths()` | 当前的宽度，按 `columns` 的顺序。 |
 | `setColumnWidth(key, width)` | 在限制范围内设置列宽。 |
+| `columnOrder()` | 所有列当前的顺序（由 `key` 组成，包含隐藏列）。 |
+| `setColumnOrder(order)` | 按 `key` 在各自固定分区内设置列顺序，不触发 `onColumnMove`。 |
 | `fitColumn(key)` | 把列设为其最宽文字和标题所需的宽度，范围是视野中的行及其周围最多一千行。返回宽度。 |
 | `dump(start?, end?)` | 给定行（默认全部已持有的行）和标题的文字，与显示一致：`{ headers, rows }`，用于导出。 |
 | `copy()` | 把选中内容的文字放到剪贴板，列以制表符分隔，行以换行分隔。 |
@@ -380,6 +384,7 @@ const columns: DataTableColumn[] = [
 | 属性 | Rust | 类型 | 默认值 | 说明 |
 |---|---|---|---|---|
 | `columns` | `.columns(..)` | `DataTableColumn[]` | `[]` | 从左到右的列。左侧固定列排在最前，右侧固定列排在最后。 |
+| `columnOrder` | `.column_order(..)` | `string[]` | | 要显示的列顺序（由列 `key` 组成；固定列保持在各自一侧，未列出的列按 `columns` 顺序排在后面）。 |
 | `data` | `.data(..)` | `Row[]` | `[]` | 行：按列 `key` 取字段的对象，或按位置索引的数组。 |
 | `rowCount` | `.row_count(..)` | `number` | 已持有的行数 | 行的总数。 |
 | `dataStart` | `.data_start(..)` | `number` | `0` | `data` 第一行对应的行号。 |

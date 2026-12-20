@@ -117,7 +117,9 @@ and the fitted columns over by key, as it does the widths the user dragged.
 selected, resized or moved, and dumps and copies leave it out. `Columns` keeps every definition in a model order
 (`all`, `columns.rs`) and shows the visible ones in display order, so a hidden column keeps its base width, settled
 state and place and comes back where it was when shown again; `columnWidths` still reports its width, by definition
-index. Hidden columns are not counted in the table's width or the room that `grow` shares, so hiding one widens
+index, and `columnOrder()` reports the full model order, hidden columns included. Controlled `columnOrder` and
+`setColumnOrder(order)` reorder `all` within each fixed zone without remounting the table or losing widths and scroll
+offsets. Hidden columns are not counted in the table's width or the room that `grow` shares, so hiding one widens
 those that grow. A selection whose column hides is cleared, and the table rejects a ref `select` that names a
 hidden column, logged as a `DataTable.select` warning. Group spans count the columns shown, so an app that hides a
 column inside a group adjusts that group's `span`.
@@ -201,4 +203,3 @@ methods the ref's. Deliberate differences:
   no column visibility.
 - A fit measures the cells' texts natively; `fitPadding` adds what the app's drawing adds to them (gpui-component
   asks its delegate to measure).
-
