@@ -143,8 +143,8 @@ final class FileDrops implements View.OnDragListener {
 
     /**
      * A drop of text no input took: whether a view there takes it. Its plain text is each item's text, or what
-     * its HTML reads as, joined by line breaks; its HTML the items' HTML. Only text the drag carries is read: an
-     * item that is a URI is no text here.
+     * its HTML reads as, joined by line breaks; its HTML the items' HTML, joined by {@code <br>}. Only text the drag
+     * carries is read: an item that is a URI is no text here.
      */
     private boolean dropText(DragEvent e) {
         float x = e.getX(), y = e.getY();
@@ -160,7 +160,10 @@ final class FileDrops implements View.OnDragListener {
             if (itemText == null) continue;
             if (plain.length() > 0) plain.append('\n');
             plain.append(itemText);
-            if (itemHtml != null) html.append(itemHtml);
+            if (itemHtml != null) {
+                if (html.length() > 0) html.append("<br>");
+                html.append(itemHtml);
+            }
         }
         if (plain.length() == 0 && html.length() == 0) return false;
         mounter.textDrop(id, plain.toString(), html.toString(), x, y);
