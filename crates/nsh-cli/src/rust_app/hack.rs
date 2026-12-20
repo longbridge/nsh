@@ -24,7 +24,9 @@ pub(super) fn describe_packages(
     describe: &str,
     triple: &str,
 ) -> Option<HashSet<(String, String)>> {
-    let output = Command::new(cargo())
+    let mut cmd = Command::new(cargo());
+    super::kit::config_arg(&mut cmd, ws);
+    let output = cmd
         .args([
             "tree",
             "-p",
@@ -432,7 +434,9 @@ impl RustApp {
         let Some(own) = describe_packages(ws, &self.bin("describe"), &triple) else {
             return;
         };
-        let metadata = Command::new(cargo())
+        let mut cmd = Command::new(cargo());
+        super::kit::config_arg(&mut cmd, ws);
+        let metadata = cmd
             .args(["metadata", "--format-version", "1", "--filter-platform"])
             .arg(&triple)
             .arg("--manifest-path")

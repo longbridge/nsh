@@ -49,6 +49,7 @@ quick-xml.workspace = true
 zip.workspace = true
 brotli.workspace = true
 flate2.workspace = true
+zstd.workspace = true
 tar.workspace = true
 sha2.workspace = true
 md-5.workspace = true

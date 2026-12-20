@@ -2,10 +2,11 @@
 //! shared workspaces ([`shared_workspace`]) for one nsh and one host, so an
 //! app's first build of its nshm compiles only what the kit does not hold.
 //!
-//! A kit (`nsh-kit-<triple>.tar.gz`, beside the release's archives) holds
+//! A kit (`nsh-kit-<triple>.tar.zst`, beside the release's archives) holds
 //! `vendor/` (every crates.io package the shared workspace's `Cargo.lock`
 //! names, as `cargo vendor` writes them), that `Cargo.lock`, `kit.json` and
-//! `target/` (the dev-profile units of `$NSH_HOME/target`). It is installed
+//! `target/` (the dev-profile units of `$NSH_HOME/target` built from
+//! those packages; not the app's own, nor its programs). It is installed
 //! once into `$NSH_HOME/kits/<id>`, and its `target/` unpacked into
 //! `$NSH_HOME/target`.
 //!
@@ -64,7 +65,7 @@ fn kit_url() -> Option<String> {
         format!("v{version}")
     };
     Some(format!(
-        "https://github.com/longbridge/nsh/releases/download/{tag}/nsh-kit-{triple}.tar.gz"
+        "https://github.com/longbridge/nsh/releases/download/{tag}/nsh-kit-{triple}.tar.zst"
     ))
 }
 
@@ -115,7 +116,7 @@ fn install(home: &Path, dir: &Path, url: &str) -> anyhow::Result<()> {
     let archive = if Path::new(url).is_file() {
         PathBuf::from(url)
     } else {
-        let archive = work.join("kit.tar.gz");
+        let archive = work.join("kit.tar.zst");
         let step = ui::Step::start("downloading the warm-build kit for this nsh");
         crate::self_update::download(&crate::self_update::agent(), url, &archive, &step)?;
         step.finish();
@@ -123,7 +124,15 @@ fn install(home: &Path, dir: &Path, url: &str) -> anyhow::Result<()> {
     };
     let step = ui::Step::start("unpacking the warm-build kit");
     let file = fs::File::open(&archive).with_context(|| format!("open {}", archive.display()))?;
-    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(std::io::BufReader::new(file)));
+    let mut file = std::io::BufReader::new(file);
+    // zstd (what `write_kit` writes), or gzip.
+    let zstd = std::io::BufRead::fill_buf(&mut file)?.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]);
+    let reader: Box<dyn std::io::Read> = if zstd {
+        Box::new(zstd::stream::read::Decoder::with_buffer(file)?)
+    } else {
+        Box::new(flate2::read::GzDecoder::new(file))
+    };
+    let mut tar = tar::Archive::new(reader);
     let target = home.join("target");
     fs::create_dir_all(&target)?;
     // Directories' times, set once their files are in: a build script's
@@ -160,7 +169,7 @@ fn install(home: &Path, dir: &Path, url: &str) -> anyhow::Result<()> {
     if !work.join(KIT_JSON).is_file() || !work.join("vendor").is_dir() {
         bail!("not a warm-build kit: no {KIT_JSON} or vendor/");
     }
-    let _ = fs::remove_file(work.join("kit.tar.gz"));
+    let _ = fs::remove_file(work.join("kit.tar.zst"));
     let _ = fs::remove_dir_all(dir);
     fs::rename(&work, dir)?;
     step.done(format!(
@@ -390,9 +399,10 @@ pub(super) fn write_kit(ws: &Path, out: &Path) -> anyhow::Result<()> {
     let id = kit_id().context("no host triple")?;
     let step = ui::Step::start("writing the warm-build kit");
     let file = fs::File::create(out).with_context(|| format!("create {}", out.display()))?;
-    let gz =
-        flate2::write::GzEncoder::new(std::io::BufWriter::new(file), flate2::Compression::fast());
-    let mut tar = tar::Builder::new(gz);
+    // zstd's level 3: a third of gzip's size here, unpacked several times
+    // faster.
+    let zst = zstd::stream::write::Encoder::new(std::io::BufWriter::new(file), 3)?;
+    let mut tar = tar::Builder::new(zst);
     tar.follow_symlinks(false);
     tar.append_dir_all("vendor", ws.join("vendor"))?;
     tar.append_path_with_name(ws.join("Cargo.lock"), "Cargo.lock")?;
@@ -404,22 +414,63 @@ pub(super) fn write_kit(ws: &Path, out: &Path) -> anyhow::Result<()> {
     header.set_cksum();
     tar.append_data(&mut header, KIT_JSON, json.as_slice())?;
     // The dev profile's units; the release profiles build at packaging.
+    // Only the units of the vendored packages: the app's crates and its
+    // nshm (path sources) rebuild on every machine anyway, and the
+    // programs at `target/debug`'s top level are the app's.
+    let vendored = vendored_packages(&ws.join("vendor"))?;
     let target = home.join("target");
-    // Not `incremental/`: only the workspace's own crates, rebuilt anyway.
     for entry in fs::read_dir(target.join("debug"))? {
         let entry = entry?;
         let name = entry.file_name();
-        if name == "incremental" {
+        // Not `incremental/`: only the workspace's own crates use it.
+        if name == "incremental" || !entry.file_type()?.is_dir() {
             continue;
         }
         let into = Path::new("target/debug").join(&name);
-        if entry.file_type()?.is_dir() {
+        if name != "build" {
             tar.append_dir_all(&into, entry.path())?;
-        } else {
-            tar.append_path_with_name(entry.path(), &into)?;
+            continue;
+        }
+        // `build/<package>/<unit hash>/`.
+        tar.append_dir(&into, entry.path())?;
+        for package in fs::read_dir(entry.path())? {
+            let package = package?;
+            let name = package.file_name();
+            if vendored.contains(name.to_string_lossy().as_ref()) {
+                tar.append_dir_all(into.join(&name), package.path())?;
+            }
         }
     }
-    tar.into_inner()?.finish()?;
+    tar.into_inner()?
+        .finish()?
+        .into_inner()
+        .map_err(|e| e.into_error())?;
     step.done(format!("wrote the warm-build kit {}", ui::path(out)));
     Ok(())
+}
+
+/// The names of the packages in `vendor` (`cargo vendor`'s output), as
+/// `build/` names their units.
+fn vendored_packages(vendor: &Path) -> anyhow::Result<std::collections::HashSet<String>> {
+    let mut names = std::collections::HashSet::new();
+    for entry in fs::read_dir(vendor)? {
+        let manifest = entry?.path().join("Cargo.toml");
+        let Ok(text) = fs::read_to_string(&manifest) else {
+            continue;
+        };
+        // `cargo vendor` keeps the published manifest: `[package]` first,
+        // its `name` a plain string.
+        let name = text
+            .lines()
+            .skip_while(|l| l.trim() != "[package]")
+            .take_while(|l| !l.starts_with('[') || l.trim() == "[package]")
+            .find_map(|l| {
+                let (key, value) = l.split_once('=')?;
+                (key.trim() == "name").then(|| value.trim().trim_matches('"').to_owned())
+            });
+        if let Some(name) = name {
+            names.insert(name);
+        }
+    }
+    Ok(names)
 }

@@ -953,7 +953,9 @@ pub(super) fn put_back(aside: &[(PathBuf, PathBuf)]) {
 
 /// The target directory Cargo reports for the workspace at `workspace`.
 pub(crate) fn cargo_target_directory(workspace: &Path) -> Option<PathBuf> {
-    let out = Command::new(cargo())
+    let mut cmd = Command::new(cargo());
+    super::kit::config_arg(&mut cmd, workspace);
+    let out = cmd
         .args([
             "metadata",
             "--format-version",

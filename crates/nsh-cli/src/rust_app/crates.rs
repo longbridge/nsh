@@ -1232,7 +1232,9 @@ pub(super) fn workspace_stale_nsh_core(workspace: &Path, triple: Option<&str>) -
         Some(triple) => triple.to_owned(),
         None => host_triple()?,
     };
-    let output = Command::new(cargo())
+    let mut cmd = Command::new(cargo());
+    super::kit::config_arg(&mut cmd, workspace);
+    let output = cmd
         .args([
             "metadata",
             "--format-version",
