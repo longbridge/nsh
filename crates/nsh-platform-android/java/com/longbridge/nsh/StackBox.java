@@ -740,7 +740,8 @@ final class StackBox extends FrameLayout implements Node {
     protected void onDetachedFromWindow() {
         if (backProgress >= 0) backCancelled();
         if (backCancel != null) backCancel.end();
-        if (flight != null && transition != null) transition.end();
+        // As in `pop()`: `end()` on an animator not running starts and ends it again.
+        if (flight != null && transition != null && transition.isRunning()) transition.end();
         if (flight != null) flightEnded(flight.page);
         mounter.dropKept();
         super.onDetachedFromWindow();
