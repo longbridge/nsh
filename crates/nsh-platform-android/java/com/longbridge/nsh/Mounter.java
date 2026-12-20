@@ -119,7 +119,11 @@ final class Mounter {
         if (fullScreenWeb != null) return;
         int style = Math.max(barStyle, 0);
         boolean night = night();
-        if (ownsSystemBars) DevActivity.systemBars(SystemUi.activity(context), night);
+        if (ownsSystemBars) {
+            android.app.Activity activity = SystemUi.activity(context);
+            DevActivity.windowBackground(activity, night);
+            DevActivity.systemBars(activity, night);
+        }
         if (barStyle >= 0 || ownsSystemBars) SystemUi.statusBar(context, style, barHidden, night);
         for (ModalHost m : shownModals) m.systemBars(style, barHidden, night);
     }
