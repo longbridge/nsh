@@ -307,8 +307,11 @@ maps to the starter schema's names (`paragraph`, `heading`, `blockquote`, `codeB
 `orderedList`, `listItem`, `bold`, `italic`, `code`, `link`, `strike`).
 
 RichEditor displays `[https://example.org](/guide "Guide")` as `https://example.org`.
-The link points to `/guide` and has the title `Guide`. Reference links and images can use a
-definition anywhere in the document. Export writes their destinations and optional titles inline.
+The link points to `/guide` and has the title `Guide`.
+URLs such as `https://example.org/file_name` stay intact in link text and image alt text
+across Markdown export and import.
+Reference links and images can use a definition anywhere in the document.
+Export writes their destinations and optional titles inline.
 RichEditor writes carriage returns and line feeds in link text, image alt text, URLs and titles
 as `&#13;` and `&#10;`. This keeps blank lines from splitting a link or image into separate paragraphs on import.
 It wraps URLs containing spaces, tabs or other ASCII control characters in angle brackets.

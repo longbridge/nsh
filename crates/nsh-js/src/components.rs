@@ -1348,7 +1348,8 @@ impl Drop for Owned {
     }
 }
 
-/// A run of a component's props effect: sends the props that changed.
+/// A run of a component's props effect: sends the props that changed. The
+/// ops it queues are one run, which the core applies in one batch.
 unsafe extern "C" fn props_run(
     cx: *mut JsContext,
     _this: JsValue,
@@ -1357,6 +1358,18 @@ unsafe extern "C" fn props_run(
     _magic: c_int,
     data: *mut JsValue,
 ) -> JsValue {
+    dom::begin_prop_run(cx);
+    // SAFETY: the same data values.
+    let result = unsafe { send_props(cx, data) };
+    dom::end_prop_run(cx);
+    result
+}
+
+/// The body of [`props_run`].
+///
+/// # Safety
+/// `data` holds the four data values of `render_component`.
+unsafe fn send_props(cx: *mut JsContext, data: *mut JsValue) -> JsValue {
     // SAFETY: four data values (`render_component`).
     let (node, props, prev, index) = unsafe { (*data, *data.add(1), *data.add(2), data.add(3)) };
     let index = spec_index(cx, index);

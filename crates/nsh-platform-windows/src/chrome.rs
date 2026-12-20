@@ -2403,6 +2403,19 @@ fn theme_menus(dark: bool) {
     });
 }
 
+/// Escapes `&` so Win32 renders it literally instead of as a mnemonic prefix.
+fn escape_menu_label(label: &str) -> String {
+    label.replace('&', "&&")
+}
+
+/// A submenu's NUL-terminated UTF-16 title with `&` escaped.
+fn submenu_text(label: &str) -> Vec<u16> {
+    escape_menu_label(label)
+        .encode_utf16()
+        .chain(Some(0))
+        .collect()
+}
+
 /// A menu item's text: `&` shows as itself, the shortcut after a tab; a
 /// role's label from `labels` when it has none of its own.
 fn item_text(action: &MenuAction, labels: &MenuLabels) -> Vec<u16> {
@@ -2410,7 +2423,7 @@ fn item_text(action: &MenuAction, labels: &MenuLabels) -> Vec<u16> {
         Some(role) if action.label.is_empty() => labels.label(role),
         _ => &action.label,
     };
-    let mut text = label.replace('&', "&&");
+    let mut text = escape_menu_label(label);
     if let Some(shortcut) = &action.shortcut {
         text.push('\t');
         text.push_str(&shortcut.label());
@@ -2666,7 +2679,7 @@ fn append(
                     if !enabled {
                         flags |= MF_GRAYED;
                     }
-                    let text: Vec<u16> = label.encode_utf16().chain(Some(0)).collect();
+                    let text = submenu_text(label);
                     let _ = AppendMenuW(menu, flags, sub.0 as usize, PCWSTR(text.as_ptr()));
                     if let Some(source) = icon.clone().filter(|_| with_icons) {
                         icons.push(PendingIcon {
@@ -3603,6 +3616,139 @@ mod tests {
             },
         ];
         assert_ne!(menu_shape(&old), menu_shape(&nested));
+    }
+
+    #[test]
+    fn submenu_and_action_labels_escape_ampersands() {
+        let decode = |utf16: Vec<u16>| String::from_utf16(&utf16).unwrap();
+        assert_eq!(decode(submenu_text("Find & Replace")), "Find && Replace\0");
+        assert_eq!(decode(submenu_text("A & B & C")), "A && B && C\0");
+        assert_eq!(decode(submenu_text("&File")), "&&File\0");
+        assert_eq!(decode(submenu_text("&&")), "&&&&\0");
+        assert_eq!(decode(submenu_text("Plain")), "Plain\0");
+        assert_eq!(decode(submenu_text("")), "\0");
+        assert_eq!(decode(submenu_text("検索 & 置換")), "検索 && 置換\0");
+
+        let action = MenuAction {
+            id: 1,
+            label: "Copy & Paste".into(),
+            shortcut: MenuRole::Copy.shortcut(false),
+            enabled: true,
+            checked: None,
+            role: None,
+            when: nsh_core::keymap::When::Always,
+            icon: None,
+            symbol: None,
+            destructive: false,
+            subtitle: None,
+        };
+        assert_eq!(
+            decode(item_text(&action, &MenuLabels::default())),
+            "Copy && Paste\tCtrl+C\0"
+        );
+    }
+
+    /// Reads the stored Win32 string and child submenu handle at `position`.
+    fn menu_item_info(menu: HMENU, position: u32) -> (String, HMENU) {
+        let mut buf = [0u16; 256];
+        let mut info = MENUITEMINFOW {
+            cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_STRING | MIIM_SUBMENU,
+            dwTypeData: windows::core::PWSTR(buf.as_mut_ptr()),
+            cch: buf.len() as u32 - 1,
+            ..Default::default()
+        };
+        // SAFETY: queries a live menu created by this test with a local buffer.
+        unsafe { GetMenuItemInfoW(menu, position, true, &mut info) }.unwrap();
+        let text = String::from_utf16(&buf[..info.cch as usize]).unwrap();
+        (text, info.hSubMenu)
+    }
+
+    #[test]
+    fn appended_submenu_and_action_labels_escape_ampersands_in_win32_menus() {
+        let items = vec![
+            MenuItem::Submenu {
+                label: "Find & Replace".into(),
+                enabled: true,
+                items: vec![
+                    MenuItem::Submenu {
+                        label: "Search & Filter".into(),
+                        enabled: true,
+                        items: vec![tray_action(1, "Save & Close", None)],
+                        icon: None,
+                        symbol: None,
+                        inline: false,
+                    },
+                    tray_action(2, "Cut & Paste", None),
+                ],
+                icon: None,
+                symbol: None,
+                inline: false,
+            },
+            tray_action(3, "Undo & Redo", None),
+        ];
+
+        let mut entries = Vec::new();
+        let mut icons = Vec::new();
+        // SAFETY: creates, populates, queries, and destroys a Win32 popup menu on this thread.
+        let popup = unsafe { CreatePopupMenu() }.unwrap();
+        append(
+            popup,
+            &items,
+            &MenuLabels::default(),
+            &mut entries,
+            &mut icons,
+            true,
+        );
+        let (sub_label, sub_menu) = menu_item_info(popup, 0);
+        let (nested_label, nested_menu) = menu_item_info(sub_menu, 0);
+        let (nested_action_label, nested_action_sub) = menu_item_info(nested_menu, 0);
+        let (child_action_label, child_action_sub) = menu_item_info(sub_menu, 1);
+        let (top_action_label, top_action_sub) = menu_item_info(popup, 1);
+        // SAFETY: destroys the popup menu and its attached submenus created above.
+        unsafe { DestroyMenu(popup) }.unwrap();
+
+        assert_eq!(sub_label, "Find && Replace");
+        assert!(!sub_menu.is_invalid());
+        assert_eq!(nested_label, "Search && Filter");
+        assert!(!nested_menu.is_invalid());
+        assert_eq!(nested_action_label, "Save && Close");
+        assert!(nested_action_sub.is_invalid());
+        assert_eq!(child_action_label, "Cut && Paste");
+        assert!(child_action_sub.is_invalid());
+        assert_eq!(top_action_label, "Undo && Redo");
+        assert!(top_action_sub.is_invalid());
+
+        // Menu bar top-level submenus also escape `&` (used by both the system
+        // bar and dark-theme `WM_UAHDRAWMENUITEM` `DrawTextW`).
+        let bar_items = vec![MenuItem::Submenu {
+            label: "File & Export".into(),
+            enabled: true,
+            items: vec![tray_action(4, "Open & Edit", None)],
+            icon: None,
+            symbol: None,
+            inline: false,
+        }];
+        let mut bar_entries = Vec::new();
+        let mut bar_icons = Vec::new();
+        // SAFETY: creates, populates, queries, and destroys a Win32 menu bar on this thread.
+        let bar = unsafe { CreateMenu() }.unwrap();
+        append(
+            bar,
+            &bar_items,
+            &MenuLabels::default(),
+            &mut bar_entries,
+            &mut bar_icons,
+            false,
+        );
+        let (bar_title, bar_sub) = menu_item_info(bar, 0);
+        let (bar_item_label, _) = menu_item_info(bar_sub, 0);
+        // SAFETY: destroys the menu bar and its attached submenu created above.
+        unsafe { DestroyMenu(bar) }.unwrap();
+
+        assert_eq!(bar_title, "File && Export");
+        assert!(!bar_sub.is_invalid());
+        assert_eq!(bar_item_label, "Open && Edit");
     }
 
     fn selectable_text(surface: &Surface) -> (NshView, NshView) {
