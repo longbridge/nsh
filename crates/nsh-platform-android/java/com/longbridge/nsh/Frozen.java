@@ -5,6 +5,7 @@ import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Matrix;
+import android.graphics.Paint;
 import android.graphics.Rect;
 import android.view.Choreographer;
 import android.view.SurfaceView;
@@ -18,11 +19,17 @@ import java.util.List;
  * A still of a view deleted while its page still shows leaving ({@link Mounter#delete}): taken as the view is
  * deleted, it shows in its place until the page is gone, so the live view (a web view, a native component) can stop
  * at once instead of playing on, heard, under the leaving page.
+ *
+ * <p>A still holds at most a quarter of the screen's pixels ({@link #maxPixels}): a larger view is drawn scaled down
+ * and shown stretched to its bounds. The page it shows in is moving and fading out, and the view is drawn on the main
+ * thread as it is deleted, its page's transition running: a smaller drawing takes less of that frame and less memory.
  */
 @SuppressLint("ViewConstructor")
 final class Frozen extends View {
     private Bitmap still;
     private final Rect bounds = new Rect();
+    /** A still smaller than the view is stretched to it: filtered, not blocky. */
+    private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
 
     private Frozen(Context context, Bitmap still) {
         super(context);
@@ -40,23 +47,29 @@ final class Frozen extends View {
         if (w <= 0 || h <= 0 || view.getVisibility() != VISIBLE || !view.isAttachedToWindow()) return null;
         List<TextureView> textures = new ArrayList<>();
         if (!drawable(view, textures)) return null;
+        // Scaled to hold at most the cap; rounded down, so it never holds more.
+        double scale = Math.min(1, Math.sqrt((double) maxPixels(view) / ((double) w * h)));
+        int stillWidth = Math.max(1, (int) (w * scale)), stillHeight = Math.max(1, (int) (h * scale));
         Bitmap still;
         try {
-            still = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+            still = Bitmap.createBitmap(stillWidth, stillHeight, Bitmap.Config.ARGB_8888);
         } catch (OutOfMemoryError | IllegalArgumentException e) {
             return null;
         }
         try {
             Canvas c = new Canvas(still);
+            float sx = stillWidth / (float) w, sy = stillHeight / (float) h;
+            c.scale(sx, sy);
             int at = c.save();
             // As the view draws into its own node: what it draws assumes its scroll offset is already applied.
             c.translate(-view.getScrollX(), -view.getScrollY());
             view.draw(c);
             c.restoreToCount(at);
-            // A texture view draws only on the GPU: its last frame goes over the drawing, where it shows.
+            // A texture view draws only on the GPU: its last frame, at the still's scale, goes over the drawing.
             Matrix m = new Matrix();
             for (TextureView t : textures) {
-                Bitmap frame = t.getBitmap();
+                Bitmap frame = t.getBitmap(Math.max(1, Math.round(t.getWidth() * sx)),
+                        Math.max(1, Math.round(t.getHeight() * sy)));
                 if (frame == null) continue;
                 m.reset();
                 for (View v = t; v != view; v = (View) v.getParent()) {
@@ -78,6 +91,12 @@ final class Frozen extends View {
         // Its parent applies its transparency: the still shows as it did.
         frozen.setAlpha(view.getAlpha());
         return frozen;
+    }
+
+    /** The most pixels a still of {@code view} holds: a quarter of its screen's. */
+    static long maxPixels(View view) {
+        android.util.DisplayMetrics screen = view.getResources().getDisplayMetrics();
+        return Math.max(1, (long) screen.widthPixels * screen.heightPixels / 4);
     }
 
     /**
@@ -110,7 +129,7 @@ final class Frozen extends View {
         Bitmap b = still;
         if (b == null) return;
         bounds.set(0, 0, getWidth(), getHeight());
-        canvas.drawBitmap(b, null, bounds, null);
+        canvas.drawBitmap(b, null, bounds, paint);
     }
 
     /**

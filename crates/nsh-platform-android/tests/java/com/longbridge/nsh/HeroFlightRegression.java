@@ -1798,8 +1798,10 @@ public final class HeroFlightRegression extends Instrumentation {
      * The app deletes a native component in a page the finger drags back: the component hears at once that its
      * element is gone (it has no pause: a camera or a player it ran would otherwise go on until the page was gone)
      * and is told once. Its view goes with it, and a still of what it showed, its texture view's frame included,
-     * shows in the box until the page left. With a surface view in it no still can be had: the box shows nothing of
-     * the component meanwhile. A tab bar out of sight has no still, and its box goes on drawing nothing of its own.
+     * shows in the box until the page left: one as large as the page is drawn smaller, at most a quarter of the
+     * screen's pixels, and stretched over the box. With a surface view in it no still can be had: the box shows
+     * nothing of the component meanwhile. A tab bar out of sight has no still, and its box goes on drawing nothing of
+     * its own.
      */
     private void componentInDeletedPage(int kind) throws Exception {
         routes(LIST, PAGE);
@@ -1809,7 +1811,13 @@ public final class HeroFlightRegression extends Instrumentation {
         FrameLayout own = new FrameLayout(host);
         CountDownLatch drawn = new CountDownLatch(1);
         AtomicReference<NshComponent> made = new AtomicReference<>();
+        // A shown component fills the page; the others are small.
+        int[] size = {80, 80};
         onMain(() -> {
+            if (kind == COMPONENT_SHOWN) {
+                size[0] = pageRoot.getWidth();
+                size[1] = pageRoot.getHeight();
+            }
             if (kind == COMPONENT_HIDDEN) {
                 made.set(new TabBarComponent(host, new NshComponentContext(host.owner, COMPONENT), () -> false,
                         host.mounter.images));
@@ -1823,7 +1831,7 @@ public final class HeroFlightRegression extends Instrumentation {
             } else {
                 View red = new View(host);
                 red.setBackgroundColor(0xffff0000);
-                own.addView(red, new FrameLayout.LayoutParams(40, -1, android.view.Gravity.LEFT));
+                own.addView(red, new FrameLayout.LayoutParams(size[0] / 2, -1, android.view.Gravity.LEFT));
                 android.view.TextureView texture = new android.view.TextureView(host);
                 texture.setSurfaceTextureListener(new android.view.TextureView.SurfaceTextureListener() {
                     @Override public void onSurfaceTextureAvailable(android.graphics.SurfaceTexture st, int w, int h) {
@@ -1844,7 +1852,7 @@ public final class HeroFlightRegression extends Instrumentation {
 
                     @Override public void onSurfaceTextureUpdated(android.graphics.SurfaceTexture st) {}
                 });
-                own.addView(texture, new FrameLayout.LayoutParams(40, -1, android.view.Gravity.RIGHT));
+                own.addView(texture, new FrameLayout.LayoutParams(size[0] / 2, -1, android.view.Gravity.RIGHT));
                 // Its parent fades it: the still shows as faded.
                 own.setAlpha(0.8f);
             }
@@ -1865,7 +1873,7 @@ public final class HeroFlightRegression extends Instrumentation {
         ComponentBox box = new ComponentBox(host, host.mounter, COMPONENT);
         onMain(() -> {
             host.mounter.views.put(COMPONENT, box);
-            HostActivity.frame(box, 0, 0, 80, 80);
+            HostActivity.frame(box, 0, 0, size[0], size[1]);
             pageRoot.addView(box);
             box.attach(component);
             // The element's look, which a bar out of sight leaves undrawn.
@@ -1898,6 +1906,13 @@ public final class HeroFlightRegression extends Instrumentation {
                             "a still of its view takes its place (" + shown + ")");
                     require(shown.getAlpha() == 0.8f, "its still is as faded as the view (" + shown.getAlpha() + ")");
                     still[0] = ((Frozen) shown).still();
+                    long pixels = (long) still[0].getWidth() * still[0].getHeight();
+                    require(pixels <= Frozen.maxPixels(box) && pixels < (long) size[0] * size[1],
+                            "a still of a page-sized view holds at most a quarter of the screen's pixels ("
+                                    + still[0].getWidth() + "x" + still[0].getHeight() + " of " + size[0] + "x"
+                                    + size[1] + ")");
+                    require(shown.getWidth() == box.getWidth() && shown.getHeight() == box.getHeight(),
+                            "it still covers the box (" + shown.getWidth() + "x" + shown.getHeight() + ")");
                 } else {
                     require(box.getChildCount() == 0, "with no still, the box shows nothing of it (" + shown + ")");
                 }
@@ -1905,7 +1920,15 @@ public final class HeroFlightRegression extends Instrumentation {
             if (kind != COMPONENT_SURFACE) {
                 Bitmap shot = shot(kind == COMPONENT_SHOWN ? "component-frozen" : "component-hidden-deleted");
                 onMain(() -> {
-                    int left = pixel(shot, origin(), 20, 40), right = pixel(shot, origin(), 60, 40);
+                    // Across the box, low on the page, under no hero in flight: a still drawn smaller still reaches
+                    // its far side.
+                    float y = size[1] * 0.9f, leftX = size[0] / 4f, rightX = size[0] * 3 / 4f;
+                    HeroFlight flight = host.stack.flight();
+                    for (int i = 0; flight != null && i < flight.flying(); i++) {
+                        RectF hero = flight.bounds(i);
+                        require(!hero.contains(leftX, y) && !hero.contains(rightX, y), "no hero covers the box's samples");
+                    }
+                    int left = pixel(shot, origin(), leftX, y), right = pixel(shot, origin(), rightX, y);
                     if (kind == COMPONENT_SHOWN) {
                         require(Color.red(left) - Color.blue(left) > 60,
                                 "its still shows what its view drew (" + hex(left) + ")");
