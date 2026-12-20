@@ -20,6 +20,9 @@ export interface Props {
 }
 const { lang = 'en', locale = lang } = Astro.props;
 const zh = lang === 'zh-CN';
+// A note's link follows its text after a space, except after a full-width
+// mark (Chinese, Japanese), which carries its own room.
+const before = (text: string) => (/[\u3000-\u303f\uff00-\uffef]$/.test(text) ? text : `${text} `);
 const machine = locale !== lang;
 const { copy } = homeCopy(locale);
 // Machine locales have the documentation's sections; every other page is English.
@@ -245,7 +248,7 @@ const langs = [
           </tbody>
         </table>
       </div>
-      <p class="note">{copy.numbersNote} <a href={link('docs/performance-report')}>{copy.numbersCta}</a></p>
+      <p class="note">{before(copy.numbersNote)}<a href={link('docs/performance-report')}>{copy.numbersCta}</a></p>
     </div>
   </section>
 
@@ -294,7 +297,7 @@ my-app/
           </tbody>
         </table>
       </div>
-      <p class="note">{copy.embedNote} <a href={link('docs/platforms')}>{copy.embedCta}</a></p>
+      <p class="note">{before(copy.embedNote)}<a href={link('docs/platforms')}>{copy.embedCta}</a></p>
     </div>
   </section>
 
@@ -745,7 +748,8 @@ perf commit: <b>10 ops, 7 mount items</b>, 18 nodes</code></pre>
   .hero h1 { margin: 0; font-size: clamp(3.4rem, 8.1vw, 7.25rem); font-weight: 500; line-height: 0.98; letter-spacing: -0.035em; }
   .hero__title { width: max-content; max-width: 100%; }
   .hero__slogan { white-space: nowrap; margin: 1rem 0 0; color: var(--citrus); font-family: var(--font-display); font-size: clamp(1.5rem, 3.4vw, 3rem); font-weight: 400; line-height: 1.12; letter-spacing: -0.02em; }
-  html[lang^="zh"] .hero__slogan { letter-spacing: 0; }
+  html[lang^="zh"] .hero__slogan { letter-spacing: 0; font-feature-settings: "halt"; }
+  html[lang^="zh"] .hero__lead { word-break: keep-all; overflow-wrap: anywhere; }
   .hero__platforms { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; margin: 1.5rem -0.45rem 0; padding: 0; list-style: none; }
   /* Spread across the title's width, each slash centred in its gap. */
   .hero__platforms li + li { display: flex; flex: 1 1 auto; align-items: center; }

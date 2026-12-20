@@ -282,6 +282,20 @@ h1, h2, h3 { font-family: var(--font-display); }
 
 html[lang^="zh"] body { letter-spacing: normal; }
 html[lang^="zh"] :is(h1, h2, h3, h4) { letter-spacing: -0.01em; }
+/* Chinese typesetting.
+   - A full-width mark fills a whole em, half of it blank, which in a large
+     title opens a hole after the comma. Titles set their marks at half width
+     (`halt`; Chrome's `text-spacing-trim` does not reach the fallback CJK font).
+   - Chinese breaks between any two characters, so a title or a short lead
+     could split a word ("运/行"). They break only at the spaces around Latin
+     words and after punctuation (`keep-all`), and anywhere if a run is wider
+     than the line.
+   - Paragraphs avoid a last line of one character ("文。"). */
+html[lang^="zh"] :is(h1, h2, h3, h4, h5, h6) { font-feature-settings: "halt"; word-break: keep-all; overflow-wrap: anywhere; }
+html[lang^="zh"] :is(.page-head p, .page-head__lead) { word-break: keep-all; overflow-wrap: anywhere; }
+html[lang^="zh"] :is(p, li, dd, td, th, figcaption, blockquote) { text-wrap: pretty; }
+/* Set by `rehype-cjk-punctuation.js` on a mark touching inline code. */
+.cjk-halt { font-feature-settings: "halt"; }
 /* Joined scripts (Arabic) and Devanagari's headline break apart when tracked. */
 html:is([lang^="ar"], [lang^="hi"]) :is(body, h1, h2, h3, h4, .doc-content h2, .doc-content h3, .doc-header h1) { letter-spacing: normal; }
 
