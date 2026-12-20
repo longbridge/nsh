@@ -3750,6 +3750,19 @@ final class Mounter {
                 if (v instanceof WebBox) ((WebBox) v).command(kind, text);
                 break;
             }
+            case 74: {
+                // `Command::WebViewRequest`: the request's id, the operation (0 start, 1 cancel), the download, the
+                // staging file.
+                String request = (String) objects[b.getInt()];
+                int operation = b.getInt();
+                String download = (String) objects[b.getInt()], staging = (String) objects[b.getInt()];
+                if (v instanceof WebBox) {
+                    ((WebBox) v).downloadRequest(request, operation, download, staging);
+                } else if (handle() != 0) {
+                    Native.webViewReply(handle(), id, request, "the web view is gone");
+                }
+                break;
+            }
             case 46: {
                 String url = (String) objects[b.getInt()];
                 int count = b.getInt();
@@ -4158,9 +4171,10 @@ final class Mounter {
                 boolean scroll = b.getInt() != 0, js = b.getInt() != 0, incognito = b.getInt() != 0;
                 boolean zoomable = b.getInt() != 0;
                 String allowOrigin = optString(b, objects), allowNavigation = optString(b, objects);
+                boolean deferDownloads = b.getInt() != 0;
                 if (v instanceof WebBox) {
                     ((WebBox) v).configure(source, injected, before, ua, scroll, js, incognito, zoomable, allowOrigin,
-                            allowNavigation);
+                            allowNavigation, deferDownloads);
                 }
                 break;
             }

@@ -82,6 +82,10 @@ final class WebBox extends WidgetBox {
     // The last props, to set up a WebView made after a renderer ended.
     private boolean javaScriptEnabled, incognito, zoomable;
     private boolean disposed, processGone;
+    /** Rust's {@code defer_downloads}: the app takes downloads without a listener of its own. */
+    private boolean deferDownloads;
+    /** The downloads of this view's pages ({@code onDownload}). */
+    private final WebDownloads downloads;
     /** Deleted while its page still shows leaving ({@link #freeze}): the still shown in place of the web view. */
     private Frozen frozen;
     /** The page's full screen: what covers the window, and how the page hears it end. Null outside it. */
@@ -111,7 +115,30 @@ final class WebBox extends WidgetBox {
     private WebBox(Context context, Mounter mounter, int id, WebView web) {
         super(context, mounter, id, web);
         this.web = web;
+        downloads = new WebDownloads(mounter, id, new WebDownloads.Delegate() {
+            @Override
+            public boolean offersDownloads() {
+                return deferDownloads || mounter.wants(id, Native.DOWNLOAD) || mounter.wants(id, Native.DOWNLOAD_PENDING);
+            }
+
+            @Override
+            public String pageUrl() {
+                return disposed || processGone ? null : WebBox.this.web.getUrl();
+            }
+
+            @Override
+            public boolean allows(String url) {
+                return mounter.allowsWebview(url, allowOrigin, allowNavigation);
+            }
+        });
         attach(web);
+    }
+
+    /** The core's request {@code request} for download {@code download}: 0 start into {@code staging}, 1 cancel. */
+    void downloadRequest(String request, int operation, String download, String staging) {
+        if (operation == 0) downloads.start(request, download, staging);
+        else if (operation == 1) downloads.cancel(request, download);
+        else Native.webViewReply(mounter.handle(), id, request, "unsupported web view operation");
     }
 
     private void attach(WebView web) {
@@ -124,6 +151,7 @@ final class WebBox extends WidgetBox {
         web.addJavascriptInterface(new Drags(), "nshDrags");
         web.setWebViewClient(new Client());
         web.setWebChromeClient(new Chrome());
+        web.setDownloadListener(downloads);
         web.setOnTouchListener((v, e) -> {
             int action = e.getActionMasked();
             if (action == MotionEvent.ACTION_DOWN) {
@@ -520,8 +548,9 @@ final class WebBox extends WidgetBox {
     @SuppressWarnings("deprecation") // setSaveFormData: still honored before Android 8.
     void configure(Object[] source, String injected, String injectedBefore, String userAgent,
             boolean scrollable, boolean javaScriptEnabled, boolean incognito, boolean zoomable,
-            String allowOrigin, String allowNavigation) {
+            String allowOrigin, String allowNavigation, boolean deferDownloads) {
         if (disposed) return;
+        this.deferDownloads = deferDownloads;
         boolean revived = processGone;
         if (processGone && !revive()) return;
         if (!javaScriptEnabled) cancelEvaluations("ERR_NSH_WEBVIEW_SCRIPT", "JavaScript is disabled");
@@ -827,6 +856,7 @@ final class WebBox extends WidgetBox {
         leaveFullScreen();
         cancelEvaluations("ERR_NSH_WEBVIEW_ABORTED", "The web view was disposed");
         disposed = true;
+        downloads.dispose();
         evaluationHandler.removeCallbacksAndMessages(null);
         if (!processGone) {
             web.stopLoading();
