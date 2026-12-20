@@ -937,6 +937,36 @@ pub(crate) fn dpi(hwnd: HWND) -> u32 {
 }
 
 /// Tells the surface the window's client size and scale.
+pub(crate) fn sync_size_now(surface: &Rc<Surface>, hwnd: HWND) {
+    sync_size(surface, hwnd);
+}
+
+/// Syncs the surface's client size and scale when the live HWND reports a
+/// different non-empty client rect or DPI scale (guards frame 1 and
+/// maximize/restore transitions against stale 1.0x scale or bounds).
+pub(crate) fn sync_size_if_stale(surface: &Rc<Surface>, hwnd: HWND) {
+    if hwnd.is_invalid() {
+        return;
+    }
+    let mut rect = RECT::default();
+    // SAFETY: plain call with a local out value.
+    if unsafe { GetClientRect(hwnd, &mut rect) }.is_err() {
+        return;
+    }
+    let pixels = (
+        (rect.right - rect.left).max(0) as u32,
+        (rect.bottom - rect.top).max(0) as u32,
+    );
+    if pixels.0 == 0 || pixels.1 == 0 {
+        return;
+    }
+    let live_scale = dpi(hwnd) as f32 / 96.0;
+    if pixels != surface.pixel_size() || (live_scale - surface.scale()).abs() > f32::EPSILON {
+        surface.resized(pixels, live_scale);
+    }
+}
+
+/// Tells the surface the window's client size and scale.
 fn sync_size(surface: &Rc<Surface>, hwnd: HWND) {
     let mut rect = RECT::default();
     // SAFETY: plain call with a local out value.
@@ -1664,9 +1694,15 @@ fn handle(
         },
         None => None,
     };
+    let live_scale = dpi(hwnd) as f32 / 96.0;
     let scale = match data.window {
-        Some(_) => dpi(hwnd) as f32 / 96.0,
-        None => surface.scale(),
+        Some(_) => live_scale,
+        None => {
+            if (surface.scale() - live_scale).abs() > f32::EPSILON {
+                sync_size(surface, hwnd);
+            }
+            live_scale
+        }
     };
     let point = |l: LPARAM| (lo(l.0) as f32 / scale, hi(l.0) as f32 / scale);
     // Registered, so not a constant to match on.
@@ -1766,6 +1802,9 @@ fn handle(
                 fill_background(surface, hwnd);
             }
             sync_size(surface, hwnd);
+            if data.top_level && data.window.is_none() {
+                crate::window_state::report_main(surface);
+            }
             // The frame's material follows the zoom state.
             crate::shell::zoom_changed(hwnd);
             if minimized {
@@ -2027,9 +2066,17 @@ fn handle(
         }
         WM_ACTIVATEAPP => crate::system::app_activated(surface, wparam.0 != 0),
         // Shown, hidden, minimized or restored (after `WS_VISIBLE` / `WS_MINIMIZE`
-        // have been committed, before default handling sends `WM_SIZE`).
+        // have been committed, before default handling sends `WM_SIZE`). When
+        // the window is resizing (`SWP_NOSIZE` unset), `WM_SIZE` immediately
+        // follows and reports `window_state` after `sync_size` updates
+        // `environment.window` so both stay in sync.
         WM_WINDOWPOSCHANGED => {
-            if data.top_level {
+            // SAFETY: `lparam` points to the message's `WINDOWPOS`.
+            let sizing = unsafe {
+                let wp = lparam.0 as *const WINDOWPOS;
+                !wp.is_null() && ((*wp).flags & SWP_NOSIZE) == SET_WINDOW_POS_FLAGS(0)
+            };
+            if data.top_level && !sizing {
                 crate::window_state::report_main(surface);
             }
             crate::system::lifecycle_changed(surface);
@@ -2184,6 +2231,9 @@ fn window_api(
         WM_EXITSIZEMOVE => {
             shell.sizing.set(false);
             crate::chrome::hold_ended(hwnd);
+            if data.window.is_none() {
+                sync_size(surface, hwnd);
+            }
             match data.window {
                 Some(id) => crate::app_window::state_changed(surface, id),
                 None => crate::window_state::report_main(surface),
@@ -4416,5 +4466,38 @@ mod tests {
         app.stop();
         // SAFETY: destroys the test's own host window synchronously.
         unsafe { DestroyWindow(app.hwnd()).unwrap() };
+    }
+
+    #[test]
+    fn sync_size_if_stale_repairs_mismatched_scale_and_pixels() {
+        struct DestroyOnDrop(HWND);
+        impl Drop for DestroyOnDrop {
+            fn drop(&mut self) {
+                // SAFETY: destroys the test's own window even on panic.
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        let surface = Surface::new(Default::default());
+        let hwnd = create(
+            &surface,
+            "NSH DPI sync regression test",
+            (400, 300),
+            None,
+            false,
+        )
+        .unwrap();
+        let _guard = DestroyOnDrop(hwnd);
+        let expected_pixels = surface.pixel_size();
+        let expected_scale = dpi(hwnd) as f32 / 96.0;
+        assert!(expected_pixels.0 > 0 && expected_pixels.1 > 0);
+
+        // Simulate a stale 1.0x startup surface inside a high-DPI or resized HWND.
+        surface.resized((100, 80), 0.5);
+        assert_ne!(surface.pixel_size(), expected_pixels);
+
+        sync_size_if_stale(&surface, hwnd);
+        assert_eq!(surface.pixel_size(), expected_pixels);
+        assert!((surface.scale() - expected_scale).abs() <= f32::EPSILON);
     }
 }

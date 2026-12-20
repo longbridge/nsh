@@ -1613,6 +1613,10 @@ impl Surface {
             self.repaint.set(true);
             return;
         }
+        let hwnd = self.hwnd();
+        if !hwnd.is_invalid() {
+            crate::window::sync_size_if_stale(self, hwnd);
+        }
         struct PaintingGuard<'a>(&'a Cell<bool>);
         impl Drop for PaintingGuard<'_> {
             fn drop(&mut self) {
@@ -1842,7 +1846,19 @@ impl Surface {
                     f();
                 }
             }
-            Message::Resized(..) => self.resize_late.set(false),
+            Message::Resized(id, size) => {
+                if id == ROOT_ID {
+                    let cur = self.size();
+                    if (cur.0 - size.width.0).abs() <= 0.5 && (cur.1 - size.height.0).abs() <= 0.5 {
+                        self.resize_late.set(false);
+                    }
+                    // Always force a full repaint when the engine finishes laying out a resize
+                    // so no stale pre-resize region or partial blank area remains on screen.
+                    self.invalidate();
+                } else if self.resize_late.replace(false) {
+                    self.invalidate();
+                }
+            }
             // A module's main-thread function: this surface is current
             // while it runs (`crate::element_bounds`, `crate::presenting_window`).
             Message::Run(task) => crate::presenting::run_for(Rc::downgrade(self), || task.run()),

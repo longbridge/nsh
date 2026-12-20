@@ -2059,7 +2059,8 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> FrameResult {
     if !ready {
         return FrameResult::Deferred;
     }
-    if (surface.target_scale.get() - scale).abs() > f32::EPSILON {
+    let scale_changed = (surface.target_scale.get() - scale).abs() > f32::EPSILON;
+    if scale_changed {
         chain.drop_target();
         surface.target_scale.set(scale);
     }
@@ -2085,8 +2086,14 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> FrameResult {
     // always.
     let composition = surface.composition();
     // What changed, in pixels (`None`: everything). A window with a
-    // composition draws its layers whole.
+    // composition, or one whose swap chain / DPI scale just changed, draws
+    // whole so stale pre-resize damage rects never clip the frame.
     let damage = surface.take_damage();
+    let damage = if resized || scale_changed {
+        None
+    } else {
+        damage
+    };
     // So does one that shows backdrops: a frame finds where they go by
     // drawing their views.
     let backdrops = surface
