@@ -37,6 +37,8 @@ interface Picture {
   shadeInMagenta: number;
   /** Where the orange band of the hero page starts, -1 without one. */
   page: number;
+  /** The color at a pixel. */
+  at: (x: number, y: number) => [number, number, number];
 }
 
 // Display P3 pictures: magenta is about (234, 51, 247), cyan (117, 250,
@@ -110,6 +112,7 @@ async function look(app: App, name?: string): Promise<Picture> {
   const grayAt: [number, number][] = [];
   const shadeAt: [number, number][] = [];
   let page = -1;
+  const lines: Uint8Array[] = [];
   for (let row = 0; row < h; row++) {
     if (row % 24 === 23) await app.wait(0);
     const filter = raw[row * (stride + 1)];
@@ -130,6 +133,7 @@ async function look(app: App, name?: string): Promise<Picture> {
       line[i] = (line[i] + plus) & 0xff;
     }
     prev = line;
+    lines.push(line);
     const blendAt: number[] = [];
     const pinkAt: number[] = [];
     let orange = -1;
@@ -163,7 +167,27 @@ async function look(app: App, name?: string): Promise<Picture> {
     width: w, magenta, cyan, yellow, blend, pink, page,
     cyanInMagenta: inMagenta(cyanAt), greenInMagenta: inMagenta(greenAt), grayInMagenta: inMagenta(grayAt),
     shadeInMagenta: inMagenta(shadeAt),
+    at: (x, y) => {
+      const i = x * pixel;
+      return [lines[y][i], lines[y][i + depth], lines[y][i + 2 * depth]];
+    },
   };
+}
+
+/** The pixels of `picture` the screen behind shows through, white or
+ * light gray, in the top left corner of radius `r` of a box at `left`,
+ * `top` (a pixel inside its edge). */
+function seeThrough(picture: Picture, left: number, top: number, r: number) {
+  let n = 0;
+  for (let y = top; y < top + r; y++) {
+    for (let x = left; x < left + r; x++) {
+      const dx = left + r - x, dy = top + r - y;
+      if (dx * dx + dy * dy > (r - 3) * (r - 3)) continue;
+      const [cr, cg, cb] = picture.at(x, y);
+      if (cr > 200 && cg > 200 && cb > 200 && Math.abs(cr - cg) < 16 && Math.abs(cg - cb) < 16) n++;
+    }
+  }
+  return n;
 }
 
 /** How far `box` went from `from` to `to`, by its width. */
@@ -553,6 +577,37 @@ test("a hero of a half-clear background shows it as light where its content is a
   expect(mid.magenta.count).toBeLessThan(0.02 * width(mid.pink) * height(mid.pink));
   await app.waitFor("text:depth:1");
   expect(same((await look(app)).magenta, source)).toBe(true);
+}, 120_000);
+
+test("a hero of a half-clear background with round corners fills its moving frame's corners", async () => {
+  const app = await open("./Hero.tsx");
+  await app.waitFor("text:Open photo");
+  await app.wait(400);
+  const source = (await look(app)).magenta;
+  await app.press("text:Open round");
+  await app.waitFor("text:depth:2");
+  await app.wait(600);
+  const hero = (await look(app)).pink;
+  await app.dragAndHold("id:edge", { x: 250, y: 0 });
+  let mid: Picture;
+  try {
+    mid = await look(app, "hero-round-mid");
+  } finally {
+    await app.drop();
+  }
+  // The frame's top left corner, rounded on the way from the hero's 60
+  // points to the source's 16, holds the picture's corner, rounder at 60
+  // points: between the two, the background goes on, light as around it,
+  // with nothing of the screen behind showing through.
+  const t = progress(mid.pink, hero, source);
+  const scale = width(hero) / 440;
+  const r = (60 + (16 - 60) * t) * scale;
+  const clear = seeThrough(mid, mid.pink.left, mid.pink.top, r);
+  console.log(`mid ${box(mid.pink)} at ${t.toFixed(3)}: corner ${r.toFixed(0)} px, ${clear} px see-through in it`);
+  expect(t).toBeGreaterThan(0.2);
+  expect(t).toBeLessThan(0.9);
+  expect(clear).toBeLessThan(40);
+  await app.waitFor("text:depth:1");
 }, 120_000);
 
 test("a hero moves into its source when only one of the two pages shows a header", async () => {

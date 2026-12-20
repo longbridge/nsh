@@ -7,8 +7,8 @@
 import { host, mount, Scroll, type ScrollRef, Shader, signal, Text, View } from "nsh";
 import { createNavStack, NavPage, NavStack } from "nsh/base";
 
-type Route = "list" | "photo" | "bounds" | "pair" | "nested" | "drop" | "away" | "wide" | "tint" | "bare" | "deep" | "more" | "inner" | "aside" | "live" | "clear";
-const routes: Route[] = ["photo", "bounds", "pair", "nested", "drop", "away", "wide", "tint", "bare", "deep", "inner", "aside", "live", "clear"];
+type Route = "list" | "photo" | "bounds" | "pair" | "nested" | "drop" | "away" | "wide" | "tint" | "bare" | "deep" | "more" | "inner" | "aside" | "live" | "clear" | "round";
+const routes: Route[] = ["photo", "bounds", "pair", "nested", "drop", "away", "wide", "tint", "bare", "deep", "inner", "aside", "live", "clear", "round"];
 const magenta = "#ff00ff";
 const cyan = "#00ffff";
 const yellow = "#ffff00";
@@ -202,6 +202,13 @@ function Hero(props: { route: Route }) {
           <View sharedElement="badge"
             style={{ position: "absolute", left: 170, top: 290, width: 100, height: 100, backgroundColor: cyan }} />
         </View>
+      );
+    case "round":
+      // Half-clear with round corners, clipped: its picture keeps its
+      // corners, rounder than the moving frame's on the way.
+      return (
+        <View sharedElement="photo" sharedResize="clip"
+          style={{ ...photo, height: 300, borderRadius: 60, backgroundColor: "rgba(255, 0, 255, 0.5)" }} />
       );
     case "more":
       // No hero: only the page under it has one.

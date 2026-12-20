@@ -17,16 +17,19 @@ use std::{
 };
 
 use block2::RcBlock;
-use nsh_core::{HeroLink, SharedResize};
+use nsh_core::{CornerRadii, HeroLink, SharedResize, geometry::px};
 use objc2::{
     ClassType, MainThreadMarker, Message,
     rc::Retained,
     runtime::{AnyObject, ProtocolObject},
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
-use objc2_core_graphics::{CGColor, CGContext, CGPath};
+use objc2_core_graphics::{CGBlendMode, CGColor, CGContext, CGImage, CGPath};
 use objc2_foundation::{NSNumber, NSObjectProtocol, NSString, ns_string};
-use objc2_quartz_core::{CAAnimation, CABasicAnimation, CALayer, CAMediaTiming, kCAFillModeBoth};
+use objc2_quartz_core::{
+    CAAnimation, CABasicAnimation, CACornerMask, CALayer, CAMediaTiming, kCACornerCurveContinuous,
+    kCAFillModeBoth,
+};
 use objc2_ui_kit::{
     UIColor, UIScrollView, UITransitionContextToViewControllerKey, UITransitionContextToViewKey,
     UIView, UIViewAnimationOptions, UIViewAutoresizing, UIViewControllerTransitionCoordinator,
@@ -268,11 +271,25 @@ struct Fill {
     /// below, left, right). Their frames follow from the frame's and the
     /// picture's, so they move with the picture in the same animation.
     views: Vec<Retained<UIView>>,
+    /// Around a picture that keeps the view's round corners (a snapshot),
+    /// a translucent color also fills the picture's corners outside them:
+    /// a view in each corner (top left, top right, bottom right, bottom
+    /// left), showing that corner of one drawing of the color outside the
+    /// view's rounding, `corner` points square in a picture at the view's
+    /// `size`, and scaled with it.
+    corners: Corners,
+    corner: CGFloat,
+    size: CGSize,
 }
+
+/// The views in a picture's corners, by corner (clockwise from the top
+/// left).
+type Corners = Vec<(usize, Retained<UIView>)>;
 
 impl Fill {
     /// `view`'s background color as it shows; none when it is clear.
-    fn of(view: &UIView, mtm: MainThreadMarker) -> Option<Fill> {
+    /// `rounded`: the picture keeps the view's corners.
+    fn of(view: &UIView, rounded: bool, mtm: MainThreadMarker) -> Option<Fill> {
         let layer = view.layer();
         // SAFETY: the presentation copy is only read.
         let shown = unsafe { layer.presentationLayer() };
@@ -289,7 +306,28 @@ impl Fill {
                 v
             })
             .collect();
-        Some(Fill { views })
+        let size = view.bounds().size;
+        let (corners, corner) = match (alpha < 1.0 && rounded)
+            .then(|| outside_corners(shown.as_deref().unwrap_or(&layer), &color, size, mtm))
+            .flatten()
+        {
+            Some((corners, corner)) => (corners, corner),
+            None => (Vec::new(), 0.0),
+        };
+        Some(Fill {
+            views,
+            corners,
+            corner,
+            size,
+        })
+    }
+
+    /// All its views, bottom to top.
+    fn all(&self) -> impl Iterator<Item = &UIView> {
+        self.views
+            .iter()
+            .chain(self.corners.iter().map(|(_, v)| v))
+            .map(|v| &**v)
     }
 
     /// Fills `all` (the moving frame's bounds) but `picture`, the
@@ -319,7 +357,112 @@ impl Fill {
         bottom.setFrame(rect(0.0, y1, w, h - y1));
         left.setFrame(rect(0.0, y0, x0, y1 - y0));
         right.setFrame(rect(x1, y0, w - x1, y1 - y0));
+        if self.size.width > 0.0 {
+            let side = self.corner * p.size.width / self.size.width;
+            for (i, v) in &self.corners {
+                let x = if matches!(i, 1 | 2) {
+                    p.origin.x + p.size.width - side
+                } else {
+                    p.origin.x
+                };
+                let y = if *i >= 2 {
+                    p.origin.y + p.size.height - side
+                } else {
+                    p.origin.y
+                };
+                v.setFrame(rect(x, y, side, side));
+            }
+        }
     }
+}
+
+/// Views for [`Fill::corners`]: `color` outside the corners `layer`
+/// rounds, for a picture of `size`. None without round corners.
+fn outside_corners(
+    layer: &CALayer,
+    color: &CGColor,
+    size: CGSize,
+    mtm: MainThreadMarker,
+) -> Option<(Corners, CGFloat)> {
+    let radius = layer
+        .cornerRadius()
+        .min(size.width / 2.0)
+        .min(size.height / 2.0);
+    // A continuous corner reaches further along the edges than its radius.
+    let corner = (2.0 * radius).min(size.width / 2.0).min(size.height / 2.0);
+    if radius <= 0.0 || corner <= 0.0 {
+        return None;
+    }
+    let masked = layer.maskedCorners();
+    let order = [
+        CACornerMask::LayerMinXMinYCorner,
+        CACornerMask::LayerMaxXMinYCorner,
+        CACornerMask::LayerMaxXMaxYCorner,
+        CACornerMask::LayerMinXMaxYCorner,
+    ];
+    let r = |c: CACornerMask| {
+        px(if masked.contains(c) {
+            radius as f32
+        } else {
+            0.0
+        })
+    };
+    let radii = CornerRadii {
+        top_left: r(order[0]),
+        top_right: r(order[1]),
+        bottom_right: r(order[2]),
+        bottom_left: r(order[3]),
+        // SAFETY: an immutable Core Animation constant.
+        continuous: *layer.cornerCurve() == *unsafe { kCACornerCurveContinuous },
+    };
+    // The four corners of a box twice their size, as the view rounds them.
+    let all = rect(0.0, 0.0, 2.0 * corner, 2.0 * corner);
+    let path = crate::decor::rounded(all, radii);
+    // SAFETY: as in `drawn`; the block fills the color in the renderer's
+    // live context and clears the rounded box out of it.
+    let image: Retained<AnyObject> = unsafe {
+        let class = objc2::runtime::AnyClass::get(c"UIGraphicsImageRenderer")?;
+        let renderer: Retained<AnyObject> =
+            objc2::msg_send![objc2::msg_send![class, alloc], initWithBounds: all];
+        let draw = RcBlock::new(|context: *mut AnyObject| {
+            let cg: *mut CGContext = objc2::msg_send![context, CGContext];
+            let Some(cg) = cg.as_ref() else { return };
+            CGContext::set_fill_color_with_color(Some(cg), Some(color));
+            CGContext::fill_rect(Some(cg), all);
+            CGContext::set_blend_mode(Some(cg), CGBlendMode::Clear);
+            CGContext::add_path(Some(cg), Some(&path));
+            CGContext::fill_path(Some(cg));
+        });
+        objc2::msg_send![&*renderer, imageWithActions: &*draw]
+    };
+    // SAFETY: a UIImage's own CGImage and scale.
+    let (cg_image, scale): (*mut CGImage, CGFloat) = unsafe {
+        (
+            objc2::msg_send![&*image, CGImage],
+            objc2::msg_send![&*image, scale],
+        )
+    };
+    // SAFETY: the image the UIImage keeps, retained for the layers below.
+    let cg_image = unsafe { cg_image.as_ref() }?;
+    let views = (0..4)
+        .filter(|&i| masked.contains(order[i]))
+        .map(|i| {
+            let v = UIView::new(mtm);
+            v.setUserInteractionEnabled(false);
+            let layer = v.layer();
+            // SAFETY: a CGImage is an Objective-C object (toll-free
+            // bridged), a valid `contents` object.
+            unsafe { layer.setContents(Some(&*(cg_image as *const CGImage as *const AnyObject))) };
+            layer.setContentsScale(scale);
+            let (x, y) = (
+                if matches!(i, 1 | 2) { 0.5 } else { 0.0 },
+                if i >= 2 { 0.5 } else { 0.0 },
+            );
+            layer.setContentsRect(rect(x, y, 0.5, 0.5));
+            (i, v)
+        })
+        .collect();
+    Some((views, corner))
 }
 
 /// A picture of `view` drawn from its layers (the page below has not been
@@ -660,7 +803,7 @@ pub(crate) fn fly(
             let (picture, mask) = picture(&h.hero, &going, mtm)?;
             Some(Flight {
                 radius: radius(&h.hero),
-                fill: Fill::of(&h.hero, mtm),
+                fill: Fill::of(&h.hero, true, mtm),
                 hidden: hidden.clone(),
                 hero: h.hero.clone(),
                 source: h.source.clone(),
@@ -768,7 +911,7 @@ fn take_off(
             let side = |fill: &Option<Fill>, picture: Option<&UIView>| {
                 let side = UIView::new(mtm);
                 side.setUserInteractionEnabled(false);
-                let fills = fill.iter().flat_map(|f| f.views.iter().map(|v| &**v));
+                let fills = fill.iter().flat_map(Fill::all);
                 for v in fills.chain(picture) {
                     side.addSubview(v);
                 }
@@ -778,7 +921,7 @@ fn take_off(
             f.hero_side = Some(side(&f.fill, Some(&f.picture)));
             if f.link.bounds {
                 // The source's content fades in as the hero's fades out.
-                f.source_fill = Fill::of(&f.source, mtm);
+                f.source_fill = Fill::of(&f.source, false, mtm);
                 f.source_picture = drawn(&f.source);
                 f.source_side = Some(side(&f.source_fill, f.source_picture.as_deref()));
             }
