@@ -2203,8 +2203,146 @@ pub(crate) fn adb(sdk: &Sdk, serial: &str, args: &[&str]) -> anyhow::Result<Stri
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// What a device's screen shows an app: views draw, and a test's steps
+/// reach them, only on a screen that is on and unlocked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Screen {
+    /// On: `dumpsys power` says `mWakefulness=Awake`.
+    pub(crate) awake: bool,
+    /// The lock screen shows: `dumpsys window policy`'s
+    /// `KeyguardServiceDelegate` says `showing=true`.
+    pub(crate) locked: bool,
+}
+
+impl Screen {
+    /// From `dumpsys power` and `dumpsys window policy`; what they do not
+    /// say counts as on and unlocked (a device that reports neither).
+    fn parse(power: &str, policy: &str) -> Screen {
+        let awake = power
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("mWakefulness="))
+            .is_none_or(|state| state.trim() == "Awake");
+        let locked = policy
+            .split_once("KeyguardServiceDelegate")
+            .and_then(|(_, delegate)| {
+                delegate
+                    .lines()
+                    .find_map(|line| line.trim().strip_prefix("showing="))
+            })
+            .is_some_and(|showing| showing.trim() == "true");
+        Screen { awake, locked }
+    }
+
+    fn of(sdk: &Sdk, serial: &str) -> anyhow::Result<Screen> {
+        Ok(Screen::parse(
+            &adb(sdk, serial, &["shell", "dumpsys", "power"])?,
+            &adb(sdk, serial, &["shell", "dumpsys", "window", "policy"])?,
+        ))
+    }
+}
+
+/// Turns `serial`'s screen on and dismisses its lock screen where that
+/// takes no credential (a swipe), before an app is started there. Returns
+/// whether the screen is still locked: a PIN, pattern or password only the
+/// user can enter.
+pub(crate) fn wake(sdk: &Sdk, serial: &str) -> anyhow::Result<bool> {
+    let screen = Screen::of(sdk, serial)?;
+    if screen.awake && !screen.locked {
+        return Ok(false);
+    }
+    if !screen.awake {
+        adb(
+            sdk,
+            serial,
+            &["shell", "input", "keyevent", "KEYCODE_WAKEUP"],
+        )?;
+    }
+    // A screen turned on may show the lock screen it did not report asleep.
+    adb(sdk, serial, &["shell", "wm", "dismiss-keyguard"])?;
+    // The lock screen leaves in an animation.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let screen = Screen::of(sdk, serial)?;
+        if !screen.locked || std::time::Instant::now() >= deadline {
+            return Ok(screen.locked);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// [`wake`] before `nsh run` or `nsh package --run` starts an app: a
+/// screen still locked is the user's to unlock, and the app waits behind
+/// it.
+pub(crate) fn wake_for_run(sdk: &Sdk, serial: &str) -> anyhow::Result<()> {
+    if wake(sdk, serial)? {
+        crate::ui::warn(locked_message(serial));
+    }
+    Ok(())
+}
+
+/// [`wake`]'s message for a screen still locked.
+pub(crate) fn locked_message(serial: &str) -> String {
+    format!(
+        "{serial}'s screen is locked: unlock it, the app's views draw only on an unlocked screen \
+         (Settings › Developer options › Stay awake keeps a charging device's screen on)"
+    )
+}
+
 #[cfg(test)]
 mod tests {
+
+    /// A dozing or asleep screen and a showing lock screen, as Android 8
+    /// to 17 print them; a device that prints neither counts as ready.
+    #[test]
+    fn a_screen_is_ready_when_awake_and_unlocked() {
+        use super::Screen;
+        let power = |state: &str| {
+            format!(
+                "POWER MANAGER (dumpsys power)\n  mWakefulness={state}\n  mWakefulnessChanging=false\n"
+            )
+        };
+        let policy = |showing: bool| {
+            format!(
+                "WINDOW MANAGER POLICY STATE (dumpsys window policy)\n    mKeyguardOccluded=false\n    KeyguardServiceDelegate\n      showing={showing}\n      inputRestricted={showing}\n      occluded=false\n"
+            )
+        };
+        assert_eq!(
+            Screen::parse(&power("Awake"), &policy(false)),
+            Screen {
+                awake: true,
+                locked: false
+            }
+        );
+        assert_eq!(
+            Screen::parse(&power("Dozing"), &policy(true)),
+            Screen {
+                awake: false,
+                locked: true
+            }
+        );
+        assert_eq!(
+            Screen::parse(&power("Asleep"), &policy(false)),
+            Screen {
+                awake: false,
+                locked: false
+            }
+        );
+        assert_eq!(
+            Screen::parse("", ""),
+            Screen {
+                awake: true,
+                locked: false
+            }
+        );
+        // Another `showing=` before the delegate's is not the lock screen's.
+        assert!(
+            !Screen::parse(
+                &power("Awake"),
+                &format!("    showing=true\n{}", policy(false))
+            )
+            .locked
+        );
+    }
 
     /// `nsh.json` `localizedNames`: the label becomes a string resource,
     /// with the name in each language's `values-` directory.

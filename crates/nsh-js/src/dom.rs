@@ -325,7 +325,7 @@ fn with_atom_str<R>(cx: *mut JsContext, atom: qjs::JSAtom, f: impl FnOnce(&str) 
 }
 
 impl Dom {
-    pub(crate) fn new(raw: *mut JsContext, shared: Rc<Shared>) -> Dom {
+    pub(crate) fn new(raw: *mut JsContext, shared: Rc<Shared>) -> rquickjs::Result<Dom> {
         // SAFETY: registering classes on the context's runtime.
         let classes = unsafe {
             let rt = qjs::JS_GetRuntime(raw);
@@ -342,43 +342,52 @@ impl Dom {
                     call,
                     exotic: ptr::null_mut(),
                 };
-                qjs::JS_NewClass(rt, id, &def);
-                id
+                if qjs::JS_NewClass(rt, id, &def) < 0 {
+                    return Err(rquickjs::Error::Allocation);
+                }
+                Ok(id)
             };
             let classes = Classes {
-                node: class(c"Node", Some(node_finalize), Some(node_mark), None),
-                each: class(c"EachRows", Some(each_finalize), Some(each_mark), None),
+                node: class(c"Node", Some(node_finalize), Some(node_mark), None)?,
+                each: class(c"EachRows", Some(each_finalize), Some(each_mark), None)?,
                 each_handle: class(
                     c"Each",
                     Some(each_handle_finalize),
                     Some(each_handle_mark),
                     Some(each_call),
-                ),
-                shown: class(c"Shown", Some(shown_finalize), Some(shown_mark), None),
+                )?,
+                shown: class(c"Shown", Some(shown_finalize), Some(shown_mark), None)?,
                 template: class(
                     c"Template",
                     Some(template_finalize),
                     Some(template_mark),
                     None,
-                ),
+                )?,
                 context: class(
                     c"Context",
                     Some(context_finalize),
                     Some(context_mark),
                     Some(context_call),
-                ),
+                )?,
             };
             // Calls of a context or `<Each>` handle are function calls.
             qjs::JS_SetClassProto(raw, classes.context, qjs::JS_GetFunctionProto(raw));
             qjs::JS_SetClassProto(raw, classes.each_handle, qjs::JS_GetFunctionProto(raw));
             // A node's methods send commands to its view.
             let proto = qjs::JS_NewObject(raw);
+            if qjs::JS_IsException(proto) {
+                return Err(rquickjs::Error::Exception);
+            }
             for (name, length, ..) in NODE_METHODS {
                 let mut data = [qjs::JS_NewStringLen(
                     raw,
                     name.as_ptr().cast(),
                     name.len() as _,
                 )];
+                if qjs::JS_IsException(data[0]) {
+                    qjs::JS_FreeValue(raw, proto);
+                    return Err(rquickjs::Error::Exception);
+                }
                 let f = qjs::JS_NewCFunctionData(
                     raw,
                     Some(node_method),
@@ -388,13 +397,20 @@ impl Dom {
                     data.as_mut_ptr(),
                 );
                 qjs::JS_FreeValue(raw, data[0]);
+                if qjs::JS_IsException(f) {
+                    qjs::JS_FreeValue(raw, proto);
+                    return Err(rquickjs::Error::Exception);
+                }
                 let cname = std::ffi::CString::new(*name).unwrap_or_default();
-                qjs::JS_SetPropertyStr(raw, proto, cname.as_ptr(), f);
+                if qjs::JS_SetPropertyStr(raw, proto, cname.as_ptr(), f) < 0 {
+                    qjs::JS_FreeValue(raw, proto);
+                    return Err(rquickjs::Error::Exception);
+                }
             }
             qjs::JS_SetClassProto(raw, classes.node, proto);
             classes
         };
-        Dom {
+        Ok(Dom {
             shared,
             classes,
             next_id: Cell::new(2),
@@ -414,7 +430,7 @@ impl Dom {
             declared_windows: Cell::new(0),
             template_nodes: Cell::new(Vec::new()),
             merge_live: Cell::new(None),
-        }
+        })
     }
 
     /// Frees the values the renderer holds (the state is unregistered).
@@ -850,9 +866,14 @@ unsafe extern "C" fn node_method(
 }
 
 /// Makes the root view's object (after the state is installed).
-pub(crate) fn init(raw: *mut JsContext) {
+pub(crate) fn init(raw: *mut JsContext) -> rquickjs::Result<()> {
     let root = new_node(raw, ROOT, false, None);
+    // SAFETY: inline tag check.
+    if unsafe { qjs::JS_IsException(root) } {
+        return Err(rquickjs::Error::Exception);
+    }
     dom(raw).root.set(root);
+    Ok(())
 }
 
 /// A new node object for id `id` (owned).
@@ -5766,7 +5787,12 @@ pub(crate) unsafe extern "C" fn context(
         qjs::JS_SetOpaque(obj, Box::into_raw(data) as *mut c_void);
         let mut fdata = [obj];
         let provider = qjs::JS_NewCFunctionData(cx, Some(provider), 1, 0, 1, fdata.as_mut_ptr());
-        qjs::JS_SetPropertyStr(cx, obj, c"Provider".as_ptr(), provider);
+        if qjs::JS_IsException(provider)
+            || qjs::JS_SetPropertyStr(cx, obj, c"Provider".as_ptr(), provider) < 0
+        {
+            qjs::JS_FreeValue(cx, obj);
+            return qjs::JS_EXCEPTION;
+        }
         obj
     }
 }
@@ -6562,15 +6588,26 @@ unsafe extern "C" fn loading_run(
 
 /// The globals of the renderer: `If` and `Each`, the control flow tags no
 /// app imports.
-pub(crate) fn install_globals(cx: *mut JsContext) {
+pub(crate) fn install_globals(cx: *mut JsContext) -> rquickjs::Result<()> {
     // SAFETY: the global object is ours to free; it takes the functions.
     unsafe {
         let global = qjs::JS_GetGlobalObject(cx);
-        let f = reactive::new_function(cx, c"If", if_component, 1);
-        qjs::JS_SetPropertyStr(cx, global, c"If".as_ptr(), f);
-        let f = reactive::new_function(cx, c"Each", each_component, 1);
-        qjs::JS_SetPropertyStr(cx, global, c"Each".as_ptr(), f);
+        let result = (|| {
+            for (name, func) in [
+                (c"If", if_component as reactive::Native),
+                (c"Each", each_component as reactive::Native),
+            ] {
+                let f = reactive::new_function(cx, name, func, 1);
+                if qjs::JS_IsException(f)
+                    || qjs::JS_SetPropertyStr(cx, global, name.as_ptr(), f) < 0
+                {
+                    return Err(rquickjs::Error::Exception);
+                }
+            }
+            Ok(())
+        })();
         qjs::JS_FreeValue(cx, global);
+        result
     }
 }
 

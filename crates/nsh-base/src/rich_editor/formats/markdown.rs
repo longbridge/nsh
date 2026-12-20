@@ -2,6 +2,7 @@
 //! the `markdown` crate's syntax tree and written as prosemirror-markdown
 //! writes: escaped text, marks opened and closed around runs, whitespace
 //! moved outside delimiters, fences longer than the code's backtick runs.
+//! A URL in a link label keeps the enclosing link's destination and title.
 //! A reference link or image uses the first matching definition in the
 //! document and is written with an inline destination and title.
 //! Both escape literal character references so they survive a second read.
@@ -758,7 +759,9 @@ impl Reader<'_> {
                 let marks = self.with_mark(marks, &n.strike, Attrs::new());
                 out.extend(self.inlines(&d.children, &marks));
             }
-            mdast::Node::Link(l) => {
+            // GFM can nest an autolink inside a link label. Let its
+            // children inherit the enclosing link's marks below.
+            mdast::Node::Link(l) if !marks.iter().any(|m| m.ty.name() == n.link) => {
                 let marks = self.link_marks(marks, &l.url, l.title.as_deref());
                 out.extend(self.inlines(&l.children, &marks));
             }
@@ -1704,6 +1707,27 @@ mod tests {
             let (_, out) = round_trip(md);
             assert_eq!(out, md);
         }
+    }
+
+    #[test]
+    fn urls_in_link_labels_keep_the_explicit_destination_and_title() {
+        for md in [
+            r#"[https://example.org](/guide "Guide")"#,
+            r#"[See https://example.org here](/guide "Guide")"#,
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out.trim_end(), md);
+        }
+    }
+
+    #[test]
+    fn urls_in_reference_link_labels_keep_the_definition() {
+        let (_, out) =
+            round_trip("[**www.example.org**][doc] and www.example.org\n\n[doc]: /guide \"Guide\"");
+        assert_eq!(
+            out.trim_end(),
+            r#"[**www.example.org**](/guide "Guide") and [www.example.org](http://www.example.org)"#
+        );
     }
 
     #[test]

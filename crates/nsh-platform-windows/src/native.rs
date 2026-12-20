@@ -858,30 +858,23 @@ pub(crate) fn component_at(surface: &Surface, owner: HWND, at: POINT) -> Option<
     })
 }
 
-/// The window that receives keyboard focus back from a hosted child when a
-/// dialog or modal is presented over `window` (`ROOT_ID` for the main window,
-/// or an app window's root id), given the thread's currently focused `focus`.
-fn keyboard_target(surface: &Surface, window: NodeId, focus: HWND) -> Option<HWND> {
+/// Return the keyboard to a windowless field, dialog or modal only when
+/// a hosted child of its own window has it.
+pub(crate) fn take_keyboard(surface: &Surface, window: NodeId) {
     let hwnd = if window == nsh_core::ROOT_ID {
         surface.hwnd()
+    } else if let Some(hwnd) = crate::app_window::hwnd_of(surface, window) {
+        hwnd
     } else {
-        crate::app_window::hwnd_of(surface, window).unwrap_or_default()
+        return;
     };
-    if hwnd.is_invalid() || focus.is_invalid() || focus == hwnd {
-        return None;
-    }
-    // SAFETY: plain window-hierarchy query on live windows of this thread.
-    unsafe { IsChild(hwnd, focus).as_bool() }.then_some(hwnd)
-}
-
-/// Content that takes the keyboard (a dialog, a modal) comes over the
-/// views of `window`: a hosted page or native component inside that window
-/// that had the focus gives it back to `window`'s HWND, as a web view
-/// resigns first responder when something is presented over it.
-pub(crate) fn take_keyboard(surface: &Surface, window: NodeId) {
     // SAFETY: plain calls on windows of this thread.
     unsafe {
-        if let Some(hwnd) = keyboard_target(surface, window, GetFocus()) {
+        let focus = GetFocus();
+        if hwnd.is_invalid() || focus.is_invalid() || focus == hwnd {
+            return;
+        }
+        if IsChild(hwnd, focus).as_bool() {
             let _ = SetFocus(Some(hwnd));
         }
     }
@@ -2508,59 +2501,38 @@ mod tests {
 
     #[test]
     fn take_keyboard_targets_the_owning_app_window() {
-        use windows::{
-            Win32::UI::WindowsAndMessaging::{
-                CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_CHILD,
-            },
-            core::w,
-        };
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
 
-        let make_child = |parent: HWND| {
-            // SAFETY: creating a temporary child window owned by `parent` on this thread.
-            unsafe {
-                CreateWindowExW(
-                    WINDOW_EX_STYLE(0),
-                    w!("STATIC"),
-                    w!(""),
-                    WS_CHILD,
-                    0,
-                    0,
-                    10,
-                    10,
-                    Some(parent),
-                    None,
-                    None,
-                    None,
-                )
-                .unwrap()
-            }
-        };
+        use crate::window::test_child;
 
         let app = crate::app::AppView::new(None, Default::default()).unwrap();
         let surface = app.surface();
         let hwnd7 = crate::app_window::tests::open_test_window(surface, 7, None);
         let hwnd8 = crate::app_window::tests::open_test_window(surface, 8, None);
-        let host_child = make_child(surface.hwnd());
-        let child7 = make_child(hwnd7);
-        let grandchild7 = make_child(child7);
-        let child8 = make_child(hwnd8);
+        let host_child = test_child(surface.hwnd());
+        let child7 = test_child(hwnd7);
+        let grandchild7 = test_child(child7);
+        let child8 = test_child(hwnd8);
 
-        // App window 7 pulls focus back from both direct children and deeper
-        // descendants (such as a WebView2 host window), not from the hidden host.
-        assert_eq!(keyboard_target(surface, 7, child7), Some(hwnd7));
-        assert_eq!(keyboard_target(surface, 7, grandchild7), Some(hwnd7));
-        // Already focused on hwnd7 itself, or focused inside another window: no-op.
-        assert_eq!(keyboard_target(surface, 7, hwnd7), None);
-        assert_eq!(keyboard_target(surface, 7, child8), None);
-        assert_eq!(keyboard_target(surface, 7, host_child), None);
-        // Main window (ROOT_ID) targets surface.hwnd() only for its own children.
-        assert_eq!(
-            keyboard_target(surface, nsh_core::ROOT_ID, host_child),
-            Some(surface.hwnd())
-        );
-        assert_eq!(keyboard_target(surface, nsh_core::ROOT_ID, child7), None);
-        // Unknown or not-yet-opened window id: no-op.
-        assert_eq!(keyboard_target(surface, 999, child7), None);
+        for (window, focus, expected) in [
+            (7, child7, hwnd7),
+            (7, grandchild7, hwnd7),
+            (7, hwnd7, hwnd7),
+            (7, child8, child8),
+            (7, host_child, host_child),
+            (nsh_core::ROOT_ID, host_child, surface.hwnd()),
+            (nsh_core::ROOT_ID, child7, child7),
+            (999, child7, child7),
+            (999, host_child, host_child),
+        ] {
+            // SAFETY: all windows belong to this test thread.
+            unsafe {
+                let _ = SetFocus(Some(focus));
+                assert_eq!(GetFocus(), focus);
+                take_keyboard(surface, window);
+                assert_eq!(GetFocus(), expected, "window {window}, focus {focus:?}");
+            }
+        }
 
         // SAFETY: destroying the test's temporary child windows.
         unsafe {
