@@ -1311,6 +1311,29 @@ fn a_scroll_view_lays_its_content_out_unbounded() {
     assert_eq!(content, Some(size_pt(320.0, 160.0)));
 }
 
+#[test]
+fn a_vertical_scroll_view_wraps_rows_within_its_width() {
+    let mut ops = node(
+        2,
+        Tag::Scroll,
+        ROOT_ID,
+        &[
+            ("width", V::Number(96.0)),
+            ("height", V::Number(32.0)),
+            ("flexDirection", V::Str("row")),
+            ("flexWrap", V::Str("wrap")),
+        ],
+    );
+    for id in [3, 5, 7, 9, 11, 13, 15] {
+        ops.extend(text(id, 2, "chip"));
+    }
+    let batch = laid_out(ops);
+    assert_eq!(frame_of(&batch, 2), Some(rect(0.0, 0.0, 96.0, 32.0)));
+    assert_eq!(frame_of(&batch, 7), Some(rect(0.0, 16.0, 32.0, 16.0)));
+    assert_eq!(frame_of(&batch, 15), Some(rect(0.0, 48.0, 32.0, 16.0)));
+    assert_eq!(scroll_content_size(&batch, 2), Some(size_pt(96.0, 64.0)));
+}
+
 /// A padded scroll view's content holds its padding once on each
 /// side, as with Taffy's layout: a horizontal one's column of padding
 /// each side (from 16pt) around a text that fits is as wide as the

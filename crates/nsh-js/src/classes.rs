@@ -2537,6 +2537,39 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn retained_rows_refresh_non_column_fields() {
+        use nsh_core::element::{Ret, Runtime, signal};
+
+        let host = host();
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        host.eval_source(
+            "globalThis.retainedRows = [{n: 1, label: 'same', meta: {id: 2}, enabled: false}];",
+        )
+        .unwrap();
+        let rows = signal(retained_test_rows(&host));
+
+        host.eval_source(
+            "globalThis.retainedRows = [{n: 1, label: 'same', meta: {id: 3}, enabled: true}];",
+        )
+        .unwrap();
+        rows.set(retained_test_rows(&host));
+        host.eval_source("delete globalThis.retainedRows;").unwrap();
+        host.collect_garbage();
+        let row = rows.get().row(0).unwrap();
+        host.with_raw(|cx| {
+            let call = super::host_outside_calls(cx);
+            let value = row.into_js(&call).unwrap();
+            let meta = value.get().field("meta").unwrap();
+            assert_eq!(meta.get().field("id").unwrap().get().as_number(), Some(3.0));
+            assert_eq!(
+                value.get().field("enabled").unwrap().get().as_bool(),
+                Some(true)
+            );
+        });
+    }
+
+    #[test]
     fn retained_rows_reject_other_hosts_and_outlive_their_vm_harmlessly() {
         use nsh_core::element::{JsKind, Ret};
 

@@ -32,16 +32,17 @@ impl KeyBytes {
     }
 }
 
-const CTRL: [&str; 26] = [
+const CTRL: [&str; 29] = [
     "\x01", "\x02", "\x03", "\x04", "\x05", "\x06", "\x07", "\x08", "\x09", "\x0a", "\x0b", "\x0c",
     "\x0d", "\x0e", "\x0f", "\x10", "\x11", "\x12", "\x13", "\x14", "\x15", "\x16", "\x17", "\x18",
-    "\x19", "\x1a",
+    "\x19", "\x1a", "\x1b", "\x1c", "\x1d",
 ];
 
-const CTRL_KEYS: [&str; 26] = [
+const CTRL_KEYS: [&str; 29] = [
     "ctrl+a", "ctrl+b", "ctrl+c", "ctrl+d", "ctrl+e", "ctrl+f", "ctrl+g", "ctrl+h", "ctrl+i",
     "ctrl+j", "ctrl+k", "ctrl+l", "ctrl+m", "ctrl+n", "ctrl+o", "ctrl+p", "ctrl+q", "ctrl+r",
-    "ctrl+s", "ctrl+t", "ctrl+u", "ctrl+v", "ctrl+w", "ctrl+x", "ctrl+y", "ctrl+z",
+    "ctrl+s", "ctrl+t", "ctrl+u", "ctrl+v", "ctrl+w", "ctrl+x", "ctrl+y", "ctrl+z", "ctrl+[",
+    "ctrl+\\", "ctrl+]",
 ];
 
 /// The function keys as xterm sends them: F1–F4 as `ESC O P`–`S`, the

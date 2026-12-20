@@ -481,7 +481,7 @@ fn draw_until_text(
     rx: &crossbeam_channel::Receiver<()>,
     expected: &str,
 ) {
-    use unicode_width::UnicodeWidthStr;
+    use ratatui_core::buffer::CellWidth;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         terminal
@@ -494,7 +494,7 @@ fn draw_until_text(
             while x < buffer.area.right() {
                 let symbol = buffer[(x, y)].symbol();
                 text.push_str(symbol);
-                x += symbol.width().max(1) as u16;
+                x += symbol.cell_width().max(1);
             }
             text.push('\n');
         }
@@ -506,6 +506,29 @@ fn draw_until_text(
             "expected {expected:?}, got {text:?}"
         );
     }
+}
+
+#[test]
+fn halfwidth_voiced_kana_keep_the_following_text_and_caret_aligned() {
+    let (mut view, mut terminal, rx) = field("");
+    view.handle(Input::Paste("ｶﾞﾊﾟtail".into()));
+    draw_until_text(&mut view, &mut terminal, &rx, "\"ｶﾞﾊﾟtail\"");
+    let buffer = terminal.backend().buffer();
+    assert_eq!(buffer[(0, 0)].symbol(), "ｶﾞ");
+    assert_eq!(buffer[(2, 0)].symbol(), "ﾊﾟ");
+    assert_eq!(buffer[(4, 0)].symbol(), "t");
+    terminal.backend_mut().assert_cursor_position((8, 0));
+
+    view.handle(key("Home"));
+    view.handle(key("Right"));
+    view.handle(key("X"));
+    draw_until_text(&mut view, &mut terminal, &rx, "\"ｶﾞXﾊﾟtail\"");
+    terminal.backend_mut().assert_cursor_position((3, 0));
+
+    view.handle(key("Left"));
+    view.handle(key("Left"));
+    draw_until(&mut view, &mut terminal, &rx, "sel:0-0");
+    terminal.backend_mut().assert_cursor_position((0, 0));
 }
 
 #[test]

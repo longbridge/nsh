@@ -15,7 +15,6 @@ use ratatui_core::{
 };
 use ratatui_widgets::paragraph::Paragraph;
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
 use crate::{geometry::CellBounds, key_scheme::EditAction};
 
@@ -370,7 +369,7 @@ impl Field {
             } else {
                 grapheme
             };
-            let width = text.width();
+            let width = crate::grapheme_width(text);
             if config.multiline && row.width + width > self.columns.max(1) && !row.glyphs.is_empty()
             {
                 row.end = start;

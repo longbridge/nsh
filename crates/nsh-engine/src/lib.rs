@@ -3090,7 +3090,8 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
     /// pump ends with work its bound left. The host then calls `pump` soon,
     /// instead of only at the deadline it returned or at the next input.
     /// What a pump wakes itself (a task waking another, a reply it hands
-    /// over) it runs without calling `wake`.
+    /// over) it runs without calling `wake`. If work is already queued,
+    /// this calls `wake` synchronously before returning.
     pub fn set_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
         let tx = self.control.tx.clone();
         let pumping = self.pumping.clone();
@@ -3106,7 +3107,10 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
         self.driver.state.core.set_task_notify(notify.clone());
         self.driver.state.net.notify.set(notify.clone());
         self.driver.posts.set_notify(notify);
-        self.wake = Some(wake);
+        self.wake = Some(wake.clone());
+        if !self.rx.is_empty() {
+            wake();
+        }
     }
 
     /// Serves `ui_sets` (a superset of the config's, after a UI set or

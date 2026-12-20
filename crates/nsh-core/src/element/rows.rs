@@ -106,12 +106,17 @@ impl Rows {
     }
 }
 
-/// Equal rows hold the same numbers (gaps included, which `NaN`'s own
-/// comparison would tell apart) and texts: a prop set to equal rows
-/// changes nothing.
+/// Accessors can read fields outside the columns. Distinct retained
+/// arrays must reach them even when all numbers and texts match.
 impl PartialEq for Rows {
     fn eq(&self, other: &Self) -> bool {
-        self.len == other.len
+        let same_rows = match (&self.js, &other.js) {
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        same_rows
+            && self.len == other.len
             && self.columns.len() == other.columns.len()
             && self.columns.iter().zip(&other.columns).all(|(a, b)| {
                 a.0 == b.0
