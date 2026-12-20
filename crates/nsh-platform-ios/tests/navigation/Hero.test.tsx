@@ -29,6 +29,12 @@ interface Picture {
   pink: Box;
   /** Cyan pixels inside the magenta box. */
   cyanInMagenta: number;
+  /** The shader's green, and gray (black and white stripes blurred), inside
+   * the magenta box. */
+  greenInMagenta: number;
+  grayInMagenta: number;
+  /** Magenta darkened by a shadow, inside the magenta box. */
+  shadeInMagenta: number;
   /** Where the orange band of the hero page starts, -1 without one. */
   page: number;
 }
@@ -44,6 +50,10 @@ const isOrange = (r: number, g: number, b: number) => r > 200 && g > 100 && g < 
 const isYellow = (r: number, g: number, b: number) => r > 200 && g > 238 && b < 140;
 const isBlend = (r: number, g: number, b: number) => r > 200 && r - g > 25 && g > 160 && g <= 238 && b > 100 && b < 200;
 const isPink = (r: number, g: number, b: number) => r > 200 && g >= 120 && g < 190 && b > 200;
+const isGreen = (r: number, g: number, b: number) => r < 120 && g > 150 && b < 140;
+const isShade = (r: number, g: number, b: number) => r > 40 && r <= 180 && g < 60 && b > 40 && b <= 190 && r - g > 30;
+const isGray = (r: number, g: number, b: number) =>
+  r > 60 && r < 200 && Math.abs(r - g) < 16 && Math.abs(g - b) < 16;
 
 const empty = (): Box => ({ count: 0, left: Infinity, top: Infinity, right: -1, bottom: -1 });
 const add = (box: Box, x: number, y: number) => {
@@ -96,6 +106,9 @@ async function look(app: App, name?: string): Promise<Picture> {
   const blend = empty();
   const pink = empty();
   const cyanAt: [number, number][] = [];
+  const greenAt: [number, number][] = [];
+  const grayAt: [number, number][] = [];
+  const shadeAt: [number, number][] = [];
   let page = -1;
   for (let row = 0; row < h; row++) {
     if (row % 24 === 23) await app.wait(0);
@@ -128,6 +141,9 @@ async function look(app: App, name?: string): Promise<Picture> {
       else if (isYellow(r, g, b)) add(yellow, x, row);
       else if (isBlend(r, g, b)) blendAt.push(x);
       else if (isPink(r, g, b)) pinkAt.push(x);
+      else if (isGreen(r, g, b)) greenAt.push([x, row]);
+      else if (isGray(r, g, b)) grayAt.push([x, row]);
+      else if (isShade(r, g, b)) shadeAt.push([x, row]);
       else if (isCyan(r, g, b)) {
         add(cyan, x, row);
         cyanAt.push([x, row]);
@@ -141,9 +157,13 @@ async function look(app: App, name?: string): Promise<Picture> {
     if (blendAt.length >= 60) for (const x of blendAt) add(blend, x, row);
     if (pinkAt.length >= 60) for (const x of pinkAt) add(pink, x, row);
   }
-  const cyanInMagenta = cyanAt.filter(([x, y]) =>
+  const inMagenta = (at: [number, number][]) => at.filter(([x, y]) =>
     x >= magenta.left && x <= magenta.right && y >= magenta.top && y <= magenta.bottom).length;
-  return { width: w, magenta, cyan, yellow, blend, pink, cyanInMagenta, page };
+  return {
+    width: w, magenta, cyan, yellow, blend, pink, page,
+    cyanInMagenta: inMagenta(cyanAt), greenInMagenta: inMagenta(greenAt), grayInMagenta: inMagenta(grayAt),
+    shadeInMagenta: inMagenta(shadeAt),
+  };
 }
 
 /** How far `box` went from `from` to `to`, by its width. */
@@ -338,6 +358,63 @@ test("a hero in another whose source is not in the other's source moves on its o
   const landed = await look(app, "hero-nested-landed");
   console.log(`landed badge ${box(landed.cyan)}, source ${box(badge)}`);
   expect(same(landed.cyan, badge)).toBe(true);
+}, 120_000);
+
+test("a hero moving on its own out of another leaves what only the screen shows in the other's picture", async () => {
+  const app = await open("./Hero.tsx");
+  const { source, hero } = await openHero(app, "live");
+  // The shader's first frame comes from the GPU once its device opened.
+  await app.wait(600);
+  const onPage = await look(app, "hero-live-page");
+  console.log(`page photo ${box(onPage.magenta)}, shader ${onPage.greenInMagenta}, blur ${onPage.grayInMagenta}, badge's shadow ${onPage.shadeInMagenta}`);
+  expect(onPage.greenInMagenta).toBeGreaterThan(100_000);
+  expect(onPage.grayInMagenta).toBeGreaterThan(100_000);
+  expect(onPage.shadeInMagenta).toBeGreaterThan(10_000);
+  await app.dragAndHold("id:edge", { x: 250, y: 0 });
+  let mid: Picture;
+  try {
+    mid = await look(app, "hero-live-mid");
+  } finally {
+    await app.drop();
+  }
+  // The photo's picture, as large as the photo is at its progress, holds
+  // the shader's frame and the blur as the screen showed them (a drawing
+  // of the layers misses the blur, and the shader's frames where the GPU
+  // hands them over as surfaces, as on devices), while the badge moves on
+  // its own, its shadow not left behind in the photo.
+  const k = width(mid.magenta) / width(hero);
+  console.log(`mid photo ${box(mid.magenta)} at ${progress(mid.magenta, hero, source).toFixed(3)}, shader ${mid.greenInMagenta}, blur ${mid.grayInMagenta}, shadow ${mid.shadeInMagenta}, badge ${box(mid.cyan)} (${(onPage.greenInMagenta * k * k).toFixed(0)} at its scale)`);
+  expect(k).toBeLessThan(0.9);
+  expect(mid.greenInMagenta).toBeGreaterThan(onPage.greenInMagenta * k * k * 0.7);
+  expect(mid.grayInMagenta).toBeGreaterThan(onPage.grayInMagenta * k * k * 0.5);
+  expect(mid.cyan.count).toBeGreaterThan(1000);
+  expect(mid.shadeInMagenta).toBeLessThan(onPage.shadeInMagenta * k * k * 0.05);
+  await app.waitFor("text:depth:1");
+}, 120_000);
+
+test("a hero moving on its own out of another of a clear background leaves nothing of itself behind", async () => {
+  const app = await open("./Hero.tsx");
+  await app.waitFor("text:Open photo");
+  await app.wait(400);
+  const badge = (await look(app)).cyan;
+  await app.press("text:Open clear");
+  await app.waitFor("text:depth:2");
+  await app.wait(600);
+  const onPage = (await look(app)).cyan;
+  await app.dragAndHold("id:edge", { x: 250, y: 0 });
+  let mid: Picture;
+  try {
+    mid = await look(app, "hero-clear-mid");
+  } finally {
+    await app.drop();
+  }
+  // Only the badge that moves on its own: where it was in the photo, the
+  // photo's picture shows nothing (the page behind), not a second badge.
+  console.log(`mid photo ${box(mid.magenta)}, badge ${box(mid.cyan)}, filled ${filled(mid.cyan).toFixed(3)}, ${width(onPage)} wide on the page, ${width(badge)} on the list`);
+  expect(width(mid.cyan)).toBeLessThan(width(onPage));
+  expect(width(mid.cyan)).toBeGreaterThan(width(badge));
+  expect(filled(mid.cyan)).toBeGreaterThan(0.85);
+  await app.waitFor("text:depth:1");
 }, 120_000);
 
 test("a hero in another whose source is in the other's source moves in it", async () => {

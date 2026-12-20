@@ -24,12 +24,12 @@ use objc2::{
     runtime::{AnyObject, ProtocolObject},
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
-use objc2_core_graphics::CGColor;
+use objc2_core_graphics::{CGColor, CGContext, CGPath};
 use objc2_foundation::{NSNumber, NSObjectProtocol, NSString, ns_string};
 use objc2_quartz_core::{CAAnimation, CABasicAnimation, CALayer, CAMediaTiming, kCAFillModeBoth};
 use objc2_ui_kit::{
-    UIScrollView, UITransitionContextToViewControllerKey, UITransitionContextToViewKey, UIView,
-    UIViewAnimationOptions, UIViewAutoresizing, UIViewControllerTransitionCoordinator,
+    UIColor, UIScrollView, UITransitionContextToViewControllerKey, UITransitionContextToViewKey,
+    UIView, UIViewAnimationOptions, UIViewAutoresizing, UIViewControllerTransitionCoordinator,
     UIViewControllerTransitionCoordinatorContext,
 };
 
@@ -64,6 +64,9 @@ struct Flight {
     /// A picture of the hero, and its background color filling the moving
     /// frame around it.
     picture: Retained<UIView>,
+    /// What leaves the heroes moving on their own out of the screen's
+    /// picture in `picture`, to keep at its size.
+    mask: Option<Retained<UIView>>,
     fill: Option<Fill>,
     /// Set up by the transition's animation: the moving frame, the hero's
     /// fill and picture together in it, for `sharedBounds` the source's
@@ -353,25 +356,253 @@ fn drawn(view: &UIView) -> Option<Retained<UIView>> {
 /// A picture of `hero` as it shows, without the heroes of `going` in it:
 /// those move on their own (a hero in another whose source is not in the
 /// other's source), or, when theirs does not show, go back in it
-/// ([`put_back`]).
-fn picture(hero: &UIView, going: &[(Hero, CGRect)]) -> Option<Retained<UIView>> {
+/// ([`put_back`]). With such heroes, also the mask that leaves them out
+/// of the screen's picture, to keep at the picture's size ([`lay_out`]).
+fn picture(
+    hero: &UIView,
+    going: &[(Hero, CGRect)],
+    mtm: MainThreadMarker,
+) -> Option<(Retained<UIView>, Option<Retained<UIView>>)> {
     let inner: Vec<Retained<CALayer>> = going
         .iter()
         .filter(|(h, _)| !std::ptr::eq::<UIView>(&*h.hero, hero) && h.hero.isDescendantOfView(hero))
         .map(|(h, _)| h.hero.layer())
         .collect();
+    let shown = hero.snapshotViewAfterScreenUpdates(false)?;
     if inner.is_empty() {
-        return hero.snapshotViewAfterScreenUpdates(false);
+        return Some((shown, None));
     }
-    // A snapshot is of what the screen shows, which the hidden heroes are
-    // still in until a commit; a drawing of the layers is of their model:
-    // hidden in it for the drawing only, put back before the transaction
-    // ends, so it never shows.
-    let was: Vec<bool> = inner.iter().map(|l| l.isHidden()).collect();
-    crate::decor::quiet(|| inner.iter().for_each(|l| l.setHidden(true)));
-    let picture = drawn(hero);
-    crate::decor::quiet(|| inner.iter().zip(&was).for_each(|(l, &h)| l.setHidden(h)));
+    // A snapshot is of what the screen shows, the heroes in it included
+    // until a commit hides them; a drawing of the layers misses what only
+    // the screen has (GPU frames, video, blur). So the screen's picture
+    // without the places of those heroes, and those places drawn without
+    // them.
+    let bounds = hero.bounds();
+    let scale = hero
+        .window()
+        .map_or(hero.contentScaleFactor(), |w| w.screen().scale());
+    let holes: Vec<CGRect> = inner
+        .iter()
+        .filter_map(|l| place(l, &hero.layer(), bounds, scale))
+        .collect();
+    let all = CGRect::new(CGPoint::ZERO, bounds.size);
+    let picture = UIView::new(mtm);
+    picture.setUserInteractionEnabled(false);
+    picture.setFrame(all);
+    shown.setFrame(all);
+    shown.setAutoresizingMask(scaled());
+    picture.addSubview(&shown);
+    let mask = UIView::new(mtm);
+    mask.setFrame(all);
+    for (rect, hole) in pieces(bounds, &holes) {
+        let at = CGRect::new(
+            CGPoint::new(
+                rect.origin.x - bounds.origin.x,
+                rect.origin.y - bounds.origin.y,
+            ),
+            rect.size,
+        );
+        let piece = if hole {
+            drawn_without(hero, &inner, rect)
+        } else {
+            let opaque = UIView::new(mtm);
+            opaque.setBackgroundColor(Some(&UIColor::blackColor()));
+            Some(opaque)
+        };
+        let Some(piece) = piece else { continue };
+        piece.setFrame(at);
+        piece.setAutoresizingMask(scaled());
+        if hole { &picture } else { &mask }.addSubview(&piece);
+    }
+    shown.setMaskView(Some(&mask));
+    Some((picture, Some(mask)))
+}
+
+/// Where the layer `inner` shows in `hero`'s bounds as the screen shows
+/// it, with what it draws around itself (outer shadows), out to whole
+/// pixels at `scale`.
+fn place(inner: &CALayer, hero: &CALayer, bounds: CGRect, scale: CGFloat) -> Option<CGRect> {
+    let mut reach = inner.bounds();
+    let shadowed = |l: &CALayer, r: CGRect| {
+        let offset = l.shadowOffset();
+        let blur = 3.0 * l.shadowRadius() + offset.width.abs().max(offset.height.abs());
+        let shape = l
+            .shadowPath()
+            .map_or(l.bounds(), |p| CGPath::bounding_box(Some(&p)));
+        union(r, l.convertRect_toLayer(grow(shape, blur), Some(inner)))
+    };
+    if inner.shadowOpacity() > 0.0 {
+        reach = shadowed(inner, reach);
+    }
+    if !inner.masksToBounds() {
+        // SAFETY: the layer's own sublayers, read on the main thread.
+        for sub in unsafe { inner.sublayers() }.iter().flat_map(|s| s.to_vec()) {
+            if sub.shadowOpacity() > 0.0 && !sub.isHidden() {
+                reach = shadowed(&sub, reach);
+            }
+        }
+    }
+    // And a little more: scaled down on the way, the picture's pixels at
+    // the edge of the place blend into the pixel beyond it.
+    let reach = grow(reach, 4.0);
+    // SAFETY: the presentation copies are only read.
+    let r = match unsafe { (inner.presentationLayer(), hero.presentationLayer()) } {
+        (Some(shown), Some(into)) => shown.convertRect_toLayer(reach, Some(&into)),
+        _ => inner.convertRect_toLayer(reach, Some(hero)),
+    };
+    let (x0, y0) = (
+        (r.origin.x * scale).floor() / scale,
+        (r.origin.y * scale).floor() / scale,
+    );
+    let x1 = ((r.origin.x + r.size.width) * scale).ceil() / scale;
+    let y1 = ((r.origin.y + r.size.height) * scale).ceil() / scale;
+    intersection(
+        CGRect::new(CGPoint::new(x0, y0), CGSize::new(x1 - x0, y1 - y0)),
+        bounds,
+    )
+}
+
+fn grow(r: CGRect, by: CGFloat) -> CGRect {
+    CGRect::new(
+        CGPoint::new(r.origin.x - by, r.origin.y - by),
+        CGSize::new(r.size.width + 2.0 * by, r.size.height + 2.0 * by),
+    )
+}
+
+fn union(a: CGRect, b: CGRect) -> CGRect {
+    let x0 = a.origin.x.min(b.origin.x);
+    let y0 = a.origin.y.min(b.origin.y);
+    let x1 = (a.origin.x + a.size.width).max(b.origin.x + b.size.width);
+    let y1 = (a.origin.y + a.size.height).max(b.origin.y + b.size.height);
+    CGRect::new(CGPoint::new(x0, y0), CGSize::new(x1 - x0, y1 - y0))
+}
+
+/// `bounds` cut into rectangles, each in `holes` (true) or clear of them:
+/// rows between the holes' top and bottom edges, each cut where the holes
+/// across it start and end.
+fn pieces(bounds: CGRect, holes: &[CGRect]) -> Vec<(CGRect, bool)> {
+    let edges = |a: fn(&CGRect) -> CGFloat, b: fn(&CGRect) -> CGFloat, lo: CGFloat, hi: CGFloat| {
+        let mut v: Vec<CGFloat> = holes.iter().flat_map(|h| [a(h), b(h)]).collect();
+        v.extend([lo, hi]);
+        v.sort_by(CGFloat::total_cmp);
+        v.dedup();
+        v
+    };
+    let (left, top) = (bounds.origin.x, bounds.origin.y);
+    let (right, bottom) = (left + bounds.size.width, top + bounds.size.height);
+    let ys = edges(|h| h.origin.y, |h| h.origin.y + h.size.height, top, bottom);
+    let mut out = Vec::new();
+    for row in ys.windows(2) {
+        let (y0, y1) = (row[0], row[1]);
+        let across: Vec<&CGRect> = holes
+            .iter()
+            .filter(|h| h.origin.y <= y0 && h.origin.y + h.size.height >= y1)
+            .collect();
+        let mut xs: Vec<CGFloat> = across
+            .iter()
+            .flat_map(|h| [h.origin.x, h.origin.x + h.size.width])
+            .chain([left, right])
+            .collect();
+        xs.sort_by(CGFloat::total_cmp);
+        xs.dedup();
+        // Neighbors of the same kind join.
+        let mut run: Option<(CGFloat, CGFloat, bool)> = None;
+        for col in xs.windows(2) {
+            let (x0, x1) = (col[0], col[1]);
+            let held = across
+                .iter()
+                .any(|h| h.origin.x <= x0 && h.origin.x + h.size.width >= x1);
+            run = match run {
+                Some((a, _, kind)) if kind == held => Some((a, x1, kind)),
+                Some((a, b, kind)) => {
+                    out.push((rect(a, y0, b - a, y1 - y0), kind));
+                    Some((x0, x1, held))
+                }
+                None => Some((x0, x1, held)),
+            };
+        }
+        if let Some((a, b, kind)) = run {
+            out.push((rect(a, y0, b - a, y1 - y0), kind));
+        }
+    }
+    out
+}
+
+fn rect(x: CGFloat, y: CGFloat, width: CGFloat, height: CGFloat) -> CGRect {
+    CGRect::new(CGPoint::new(x, y), CGSize::new(width, height))
+}
+
+/// A view that keeps its place and size in its superview's bounds as they
+/// change (it scales with a picture it is in).
+fn scaled() -> UIViewAutoresizing {
+    UIViewAutoresizing::FlexibleLeftMargin
+        | UIViewAutoresizing::FlexibleWidth
+        | UIViewAutoresizing::FlexibleRightMargin
+        | UIViewAutoresizing::FlexibleTopMargin
+        | UIViewAutoresizing::FlexibleHeight
+        | UIViewAutoresizing::FlexibleBottomMargin
+}
+
+/// `rect` of `view` drawn from its layers as they show (mid-animation
+/// included), without the layers `left_out` in it.
+fn drawn_without(
+    view: &UIView,
+    left_out: &[Retained<CALayer>],
+    rect: CGRect,
+) -> Option<Retained<UIView>> {
+    // SAFETY: the presentation copy is drawn on this thread and changed
+    // only in the hidden flags put back below; it is no layer that shows.
+    let shown = unsafe { view.layer().presentationLayer() }?;
+    let mut hidden = Vec::new();
+    hide_copies(&shown, left_out, &mut hidden);
+    // SAFETY: as in `drawn`; `initWithBounds:` draws `rect` of the
+    // layer's coordinates.
+    let picture = unsafe {
+        let class = objc2::runtime::AnyClass::get(c"UIGraphicsImageRenderer")?;
+        let renderer: Retained<AnyObject> =
+            objc2::msg_send![objc2::msg_send![class, alloc], initWithBounds: rect];
+        let draw = RcBlock::new(|context: *mut AnyObject| {
+            let cg: *mut CGContext = objc2::msg_send![context, CGContext];
+            if let Some(cg) = cg.as_ref() {
+                shown.renderInContext(cg);
+            }
+        });
+        let image: Option<Retained<AnyObject>> =
+            objc2::msg_send![&*renderer, imageWithActions: &*draw];
+        let class = objc2::runtime::AnyClass::get(c"UIImageView")?;
+        let picture: Option<Retained<UIView>> =
+            objc2::msg_send![objc2::msg_send![class, alloc], initWithImage: &*image?];
+        picture
+    };
+    for layer in hidden {
+        layer.setHidden(false);
+    }
     picture
+}
+
+/// Hides the copies in the presentation tree `shown` of the layers
+/// `left_out`, noting those it hid in `hidden`.
+fn hide_copies(
+    shown: &CALayer,
+    left_out: &[Retained<CALayer>],
+    hidden: &mut Vec<Retained<CALayer>>,
+) {
+    // SAFETY: the copy's own sublayers, read on the main thread.
+    for sub in unsafe { shown.sublayers() }.iter().flat_map(|s| s.to_vec()) {
+        // SAFETY: a presentation copy's model layer, only compared.
+        let model = unsafe { sub.modelLayer() };
+        if left_out
+            .iter()
+            .any(|l| std::ptr::eq::<CALayer>(&**l, &*model))
+        {
+            if !sub.isHidden() {
+                sub.setHidden(true);
+                hidden.push(sub);
+            }
+        } else {
+            hide_copies(&sub, left_out, hidden);
+        }
+    }
 }
 
 /// Where content of size `content` goes in bounds of size `bounds`:
@@ -426,7 +657,7 @@ pub(crate) fn fly(
     let flights: Vec<Flight> = going
         .iter()
         .filter_map(|(h, from)| {
-            let picture = picture(&h.hero, &going)?;
+            let (picture, mask) = picture(&h.hero, &going, mtm)?;
             Some(Flight {
                 radius: radius(&h.hero),
                 fill: Fill::of(&h.hero, mtm),
@@ -437,6 +668,7 @@ pub(crate) fn fly(
                 from: *from,
                 size: from.size,
                 picture,
+                mask,
                 frame: None,
                 source_picture: None,
                 source_fill: None,
@@ -618,14 +850,7 @@ fn put_back(f: &Flight, outer: &Flight) {
         ),
         CGSize::new(r.size.width * kx, r.size.height * ky),
     ));
-    f.picture.setAutoresizingMask(
-        UIViewAutoresizing::FlexibleLeftMargin
-            | UIViewAutoresizing::FlexibleWidth
-            | UIViewAutoresizing::FlexibleRightMargin
-            | UIViewAutoresizing::FlexibleTopMargin
-            | UIViewAutoresizing::FlexibleHeight
-            | UIViewAutoresizing::FlexibleBottomMargin,
-    );
+    f.picture.setAutoresizingMask(scaled());
     outer.picture.addSubview(&f.picture);
 }
 
@@ -639,6 +864,9 @@ fn lay_out(f: &Flight, size: CGSize, at_source: bool) {
     }
     let picture = content_frame(f.link.hero_resize, f.size, size);
     f.picture.setFrame(picture);
+    if let Some(mask) = &f.mask {
+        mask.setFrame(CGRect::new(CGPoint::ZERO, picture.size));
+    }
     if let Some(fill) = &f.fill {
         fill.lay_out(all, Some(picture));
     }

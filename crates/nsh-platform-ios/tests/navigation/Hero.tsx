@@ -1,16 +1,23 @@
 // Heroes on UIKit's own pops (`Hero.test.tsx`): a list page with the
 // sources, and `animation="shared"` pages with their heroes. Colors are
 // what the test finds in its pictures: the photo is magenta, the badge cyan,
-// the card (`sharedBounds`) yellow on the list and magenta on its page, and
-// an orange band on the hero page shows where that page is.
-import { host, mount, Scroll, type ScrollRef, signal, Text, View } from "nsh";
+// the card (`sharedBounds`) yellow on the list and magenta on its page, a
+// shader's square green, and an orange band on the hero page shows where
+// that page is.
+import { host, mount, Scroll, type ScrollRef, Shader, signal, Text, View } from "nsh";
 import { createNavStack, NavPage, NavStack } from "nsh/base";
 
-type Route = "list" | "photo" | "bounds" | "pair" | "nested" | "drop" | "away" | "wide" | "tint" | "bare" | "deep" | "more" | "inner" | "aside";
-const routes: Route[] = ["photo", "bounds", "pair", "nested", "drop", "away", "wide", "tint", "bare", "deep", "inner", "aside"];
+type Route = "list" | "photo" | "bounds" | "pair" | "nested" | "drop" | "away" | "wide" | "tint" | "bare" | "deep" | "more" | "inner" | "aside" | "live" | "clear";
+const routes: Route[] = ["photo", "bounds", "pair", "nested", "drop", "away", "wide", "tint", "bare", "deep", "inner", "aside", "live", "clear"];
 const magenta = "#ff00ff";
 const cyan = "#00ffff";
 const yellow = "#ffff00";
+// A plain green the GPU draws: only the screen shows it, not a drawing of
+// the view's layers.
+const GREEN = /* wgsl */ `
+fn shade(uv: vec2f) -> vec4f {
+  return vec4f(0.0, 0.8, 0.2, 1.0);
+}`;
 // A source moving back from its hero (the core's pop) takes longer than a
 // test step waits for the app to settle: a second move would still show.
 const slow = { type: "easeInEaseOut", duration: 3000 } as const;
@@ -57,7 +64,7 @@ function App() {
                 </View>
                 <Each of={routes}>
                   {(r) => (
-                    <View role="button" style={{ height: 52, justifyContent: "center", paddingLeft: 24 }}
+                    <View role="button" style={{ height: 36, justifyContent: "center", paddingLeft: 24 }}
                       onPress={() => {
                         log.set([]);
                         restyled.set(false);
@@ -167,6 +174,33 @@ function Hero(props: { route: Route }) {
       return (
         <View sharedElement="photo" style={{ ...photo, alignItems: "center", justifyContent: "center" }}>
           <View sharedElement="aside" style={{ width: 100, height: 100, backgroundColor: cyan }} />
+        </View>
+      );
+    case "live":
+      // The badge moving on its own out of a photo that holds what only
+      // the screen shows: a shader and a backdrop blur over stripes.
+      return (
+        <View sharedElement="photo" style={photo}>
+          <Shader source={GREEN} paused style={{ position: "absolute", left: 20, top: 20, width: 180, height: 180 }} />
+          <View style={{ position: "absolute", left: 240, top: 20, width: 180, height: 180 }}>
+            {[0, 1, 2, 3, 4, 5].map((i) => (
+              <View style={{ height: 30, backgroundColor: i % 2 ? "#ffffff" : "#000000" }} />
+            ))}
+          </View>
+          <View style={{ position: "absolute", left: 240, top: 20, width: 180, height: 180, backdropFilter: "blur(16px)" }} />
+          {/* Its shadow goes with it, not left in the photo. */}
+          <View sharedElement="badge"
+            style={{ position: "absolute", left: 170, top: 270, width: 100, height: 100, backgroundColor: cyan, boxShadow: "0 12px 24px rgba(0, 0, 0, 0.6)" }} />
+        </View>
+      );
+    case "clear":
+      // The same, of a photo of a clear background: nothing of it is
+      // behind the badge.
+      return (
+        <View sharedElement="photo" style={{ width: "100%", height: 440 }}>
+          <View style={{ height: 220, backgroundColor: magenta }} />
+          <View sharedElement="badge"
+            style={{ position: "absolute", left: 170, top: 290, width: 100, height: 100, backgroundColor: cyan }} />
         </View>
       );
     case "more":
