@@ -239,8 +239,9 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   layer moves, so shadows and inset shadows avoid masks where their background allows.
 - **Out-of-sight content is not drawn** (`Mounter::draw_when_shown`): text and canvases whose content changes (a
   canvas's animated values on every frame while they run) are drawn only if some of the view can be seen, else when it
-  shows (after scrolls, batches and the frames in which a view moved, was hidden or shown, or a scroll offset changed:
-  `sight.rs`; a view out of the tree waits until it is inserted and shows). Seen is `NshView::shown`'s walk up the
+  shows (after scrolls, batches, a resize of the root, even one whose layout changes nothing, and the frames in which a
+  view moved, was hidden or shown, or a scroll offset changed: `sight.rs`; a view out of the tree waits until it is
+  inserted and shows). Seen is `NshView::shown`'s walk up the
   tree (`sight.rs`; a pass over many views shares what it found of their ancestors), not AppKit's `visibleRect`: only ancestors that clip their children (`overflow:
   hidden`, scroll views, stacks, images, inputs) and the root cut a view off, and what overflows any other ancestor
   shows, as in CSS (a label centered on a zero-width anchor: cut at every ancestor, as `visibleRect` cuts, its text was
