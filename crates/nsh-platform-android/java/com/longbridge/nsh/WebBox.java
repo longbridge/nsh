@@ -75,6 +75,8 @@ final class WebBox extends WidgetBox {
     // The last props, to set up a WebView made after a renderer ended.
     private boolean javaScriptEnabled, incognito, zoomable;
     private boolean disposed, processGone;
+    /** Deleted while its page still shows leaving ({@link #silence}): paused, and it tells and asks nothing more. */
+    private boolean silenced;
     /** The page's full screen: what covers the window, and how the page hears it end. Null outside it. */
     private android.widget.FrameLayout fullScreen;
     private WebChromeClient.CustomViewCallback fullScreenExit;
@@ -236,7 +238,7 @@ final class WebBox extends WidgetBox {
         @JavascriptInterface
         public void postMessage(String data) {
             post(() -> {
-                if (!disposed && !processGone) {
+                if (!disposed && !processGone && !silenced) {
                     mounter.eventMap(id, Native.MESSAGE, new String[] {"data"}, new Object[] {data});
                 }
             });
@@ -250,7 +252,7 @@ final class WebBox extends WidgetBox {
          */
         @Override
         public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-            if (disposed || processGone) return true;
+            if (disposed || processGone || silenced) return true;
             if (!request.isForMainFrame()) return false;
             String url = request.getUrl().toString();
             if (mounter.allowsWebview(url, allowOrigin, allowNavigation)) return false;
@@ -285,7 +287,7 @@ final class WebBox extends WidgetBox {
 
         @Override
         public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
-            if (disposed || processGone) return;
+            if (disposed || processGone || silenced) return;
             if (!request.isForMainFrame()) return;
             mounter.eventMap(id, Native.ERROR, new String[] {"message", "url"},
                     new Object[] {String.valueOf(error.getDescription()), request.getUrl().toString()});
@@ -334,7 +336,7 @@ final class WebBox extends WidgetBox {
          */
         @Override
         public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
-            if (disposed || processGone) return false;
+            if (disposed || processGone || silenced) return false;
             boolean multiple = params.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE;
             Intent intent = new Intent(Intent.ACTION_GET_CONTENT).addCategory(Intent.CATEGORY_OPENABLE)
                     .setType("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE, multiple);
@@ -349,6 +351,10 @@ final class WebBox extends WidgetBox {
 
         @Override
         public void onPermissionRequest(PermissionRequest request) {
+            if (silenced) {
+                request.deny();
+                return;
+            }
             List<String> granted = new ArrayList<>();
             List<String> system = new ArrayList<>();
             for (String resource : request.getResources()) {
@@ -455,7 +461,7 @@ final class WebBox extends WidgetBox {
      */
     private void enterFullScreen(View view, WebChromeClient.CustomViewCallback callback) {
         View root = getRootView();
-        if (disposed || processGone || mounter.hasFullScreenWeb() || !isAttachedToWindow()
+        if (disposed || processGone || silenced || mounter.hasFullScreenWeb() || !isAttachedToWindow()
                 || !(root instanceof ViewGroup)) {
             callback.onCustomViewHidden();
             return;
@@ -738,6 +744,26 @@ final class WebBox extends WidgetBox {
             cancelEvaluation(evaluation.request);
             evaluationError(evaluation.request, evaluation.generation, code, message);
         }
+    }
+
+    /** Pauses and mutes the media elements of the page's document. */
+    private static final String PAUSE_MEDIA = "document.querySelectorAll('audio, video').forEach(function (m) {"
+            + " m.muted = true; m.pause(); });";
+
+    /**
+     * Deleted while its page still shows leaving ({@link Mounter#dropKept}): it stays drawn until it is taken down,
+     * paused and silent, as the app is done with it. Loading stops, the page's media pause, the web view pauses what
+     * it can (animations, geolocation), a full screen it shows ends, and it tells the app nothing more, nor opens a
+     * picker, a full screen or a permission request.
+     */
+    void silence() {
+        if (disposed || silenced) return;
+        silenced = true;
+        leaveFullScreen();
+        if (processGone) return;
+        web.stopLoading();
+        web.evaluateJavascript(PAUSE_MEDIA, null);
+        web.onPause();
     }
 
     void destroy() {

@@ -1074,8 +1074,8 @@ final class Mounter {
      * The app stopped (the view was destroyed, or another app replaced it):
      * its native components hear {@link NshComponent#destroy} now, since no
      * {@code DELETE} follows for them. Those already deleted are not told
-     * again, except the ones still shown in a page that leaves, which hear
-     * it now ({@link #dropKept}).
+     * again: one still shown in a page that leaves heard it as it was
+     * deleted ({@link #delete}).
      */
     void destroyComponents() {
         Notifications.forget(this);
@@ -1479,7 +1479,12 @@ final class Mounter {
         if (v instanceof ScrollBox) ((ScrollBox) v).forgetSticky();
         if (v != null && v.getParent() != null && inKeptPage(v)) {
             keptDeleted.add(v);
+            // It still shows, but the app is done with it: media stop and nothing more reaches the app.
             if (v instanceof VideoBox) ((VideoBox) v).silence();
+            if (v instanceof WebBox) ((WebBox) v).silence();
+            // A component has no pause: it hears now that its element is gone, and its view, which may no longer
+            // draw once the component let go of what it held, goes with it. The box stays until the page is gone.
+            if (v instanceof ComponentBox) ((ComponentBox) v).destroy();
         } else {
             takeDown(v);
         }
