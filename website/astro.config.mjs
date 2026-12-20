@@ -9,6 +9,7 @@ import { remarkDocLinks } from './src/lib/remark-doc-links.js';
 import { remarkLocaleHeadingIds } from './src/lib/remark-locale-heading-ids.js';
 import { remarkStripTitle } from './src/lib/remark-strip-title.js';
 import { rehypeHeadingAnchors } from './src/lib/rehype-heading-anchors.js';
+import { rehypeCjkPunctuation } from './src/lib/rehype-cjk-punctuation.js';
 import { demoState } from './src/lib/demo.js';
 import { shikiConfig } from './src/lib/markdown.js';
 import { playDev } from './src/lib/play-dev.js';
@@ -49,7 +50,7 @@ export default defineConfig({
         [remarkDocLinks, { base: BASE }],
         [remarkDemo, { base: BASE, state: demoState() }],
       ],
-      rehypePlugins: [rehypeHeadingIds, rehypeHeadingAnchors],
+      rehypePlugins: [rehypeHeadingIds, rehypeHeadingAnchors, rehypeCjkPunctuation],
     }),
     shikiConfig,
     defaultHighlightLang: 'sh',
