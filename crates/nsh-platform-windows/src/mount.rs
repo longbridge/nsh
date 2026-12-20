@@ -343,6 +343,9 @@ impl Mounter {
                 }
                 crate::transition::style_changed(surface, view, &old);
                 crate::access::style_changed(view, &old);
+                if old.background_color != style.background_color {
+                    crate::native::style_changed(surface, view);
+                }
                 let pure_translation_only = only_pure_translation_style_changed(&old, style)
                     && only_pure_translation_style_changed(&old, &view.state().style);
                 if pure_translation_only {
