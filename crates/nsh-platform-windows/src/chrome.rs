@@ -1865,7 +1865,13 @@ pub(crate) fn nc_mouse(
                         // SAFETY: a plain call.
                         let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
                     }
-                    HTMAXBUTTON if attrs.can_maximize() => toggle_maximize(hwnd),
+                    HTMAXBUTTON if attrs.can_maximize() => {
+                        // Maximizing or restoring moves the caption buttons
+                        // out from under the cursor without delivering a
+                        // non-client leave first; drop hover immediately.
+                        set_hover(surface, hwnd, 0);
+                        toggle_maximize(hwnd);
+                    }
                     HTCLOSE if attrs.closable => {
                         shell.close_caption.set(true);
                         // SAFETY: posting to a live window.

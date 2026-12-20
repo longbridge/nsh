@@ -1756,6 +1756,11 @@ fn handle(
         }
         WM_ERASEBKGND => return Some(LRESULT(1)),
         WM_SIZE => {
+            // Any held title-bar drag press or uncaptured mouse button cannot
+            // survive a maximize/restore or external resize; clear them so
+            // subsequent clicks never stall behind stale state.
+            crate::chrome::press_lost(surface, hwnd);
+            clear_uncaptured_buttons(surface, hwnd, data);
             let minimized = wparam.0 == SIZE_MINIMIZED as usize;
             let paintable = !minimized && is_paintable(hwnd);
             // Filled first: the frame below waits for the layout, and DWM
@@ -1865,6 +1870,11 @@ fn handle(
             }
             let button = button_of(msg, wparam);
             if data.buttons.get() == 0 {
+                // Receiving a client button press proves no modal size/move
+                // loop or title-bar drag press is active; clear any stale
+                // state so the release is never swallowed.
+                data.shell.sizing.set(false);
+                crate::chrome::press_lost(surface, hwnd);
                 // SAFETY: plain call on this window.
                 unsafe { SetCapture(hwnd) };
             }
@@ -2183,6 +2193,8 @@ fn window_api(
         }
         WM_EXITSIZEMOVE => {
             shell.sizing.set(false);
+            crate::chrome::press_lost(surface, hwnd);
+            clear_uncaptured_buttons(surface, hwnd, data);
             crate::chrome::hold_ended(hwnd);
             match data.window {
                 Some(id) => crate::app_window::state_changed(surface, id),
@@ -2608,6 +2620,24 @@ fn mouse_event(
         time: surface.clock(),
         modifiers: modifiers(),
         clicks,
+    }
+}
+
+/// Clears any held mouse-button mask when `hwnd` no longer owns Win32
+/// mouse capture (for example after a modal resize/move loop or a
+/// maximize/restore transition swallowed the button release), sending a
+/// `PointerKind::Cancel` so the surface's pointer state recovers cleanly.
+fn clear_uncaptured_buttons(surface: &Rc<Surface>, hwnd: HWND, data: &WindowData) {
+    if data.buttons.get() != 0 {
+        // SAFETY: plain query on this thread.
+        let captured = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() };
+        if captured != hwnd {
+            data.buttons.set(0);
+            crate::input::pointer(
+                surface,
+                mouse_event(PointerKind::Cancel, -1.0, -1.0, 0, 0, 0, surface),
+            );
+        }
     }
 }
 
@@ -4160,6 +4190,64 @@ mod tests {
             region_pointer(None, 0b1),
             (PointerKind::Leave, -1.0, -1.0, 0, 0)
         );
+    }
+
+    #[test]
+    fn shrink_and_client_click_clear_stale_buttons_and_sizing() {
+        struct DestroyOnDrop(HWND);
+        impl Drop for DestroyOnDrop {
+            fn drop(&mut self) {
+                // SAFETY: destroys the test's own window even on panic.
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        let surface = Surface::new(Default::default());
+        let hwnd = create(
+            &surface,
+            "NSH shrink mouse recovery test",
+            (500, 400),
+            None,
+            false,
+        )
+        .unwrap();
+        let _guard = DestroyOnDrop(hwnd);
+        let d = data(hwnd).expect("window data");
+
+        // WM_EXITSIZEMOVE clears stale sizing and uncaptured held buttons.
+        d.shell.sizing.set(true);
+        d.buttons.set(0b1);
+        // SAFETY: sending messages to the test's own live window.
+        unsafe {
+            SendMessageW(hwnd, WM_EXITSIZEMOVE, None, None);
+        }
+        assert!(!d.shell.sizing.get());
+        assert_eq!(d.buttons.get(), 0);
+
+        // WM_SIZE clears stale uncaptured held buttons (e.g. maximize/restore).
+        d.buttons.set(0b1);
+        let size_lparam = LPARAM((400isize << 16) | 500isize);
+        // SAFETY: sending messages to the test's own live window.
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_SIZE,
+                Some(WPARAM(SIZE_RESTORED as usize)),
+                Some(size_lparam),
+            );
+        }
+        assert_eq!(d.buttons.get(), 0);
+
+        // Even if sizing got stuck again, a client press clears it so clicks succeed.
+        d.shell.sizing.set(true);
+        let click_lparam = LPARAM((50isize << 16) | 50isize);
+        // SAFETY: sending messages to the test's own live window.
+        unsafe {
+            SendMessageW(hwnd, WM_LBUTTONDOWN, Some(WPARAM(0x1)), Some(click_lparam));
+            SendMessageW(hwnd, WM_LBUTTONUP, Some(WPARAM(0)), Some(click_lparam));
+        }
+        assert!(!d.shell.sizing.get());
+        assert_eq!(d.buttons.get(), 0);
     }
 
     #[test]
