@@ -4130,12 +4130,23 @@ pub(crate) fn report_hosted(surface: &Rc<Surface>, root: Option<NshView>, event:
 }
 
 fn window_root_for(surface: &Surface, window: &NSWindow) -> Option<Option<NshView>> {
-    if surface.root.ns().window().as_deref() == Some(window) {
+    // The panel of an anchored overlay ([`crate::popup`]) is its root
+    // view's, as for [`root_in`]: a press on a hosted input there (a field
+    // in a popover) is that root's, or the field would get the focus
+    // without its views hearing the press.
+    let owner = crate::popup::root_of_window(window);
+    if owner.as_ref().map_or_else(
+        || surface.root.ns().window().as_deref() == Some(window),
+        |owner| *owner == surface.root,
+    ) {
         return Some(None);
     }
     crate::window::roots(surface)
         .into_iter()
-        .find(|r| r.ns().window().as_deref() == Some(window))
+        .find(|r| match &owner {
+            Some(owner) => r == owner,
+            None => r.ns().window().as_deref() == Some(window),
+        })
         .map(Some)
 }
 
