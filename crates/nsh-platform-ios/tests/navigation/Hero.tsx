@@ -49,9 +49,11 @@ function App() {
   let list: ScrollRef | undefined;
   const hear = (event: string) => log.update((l) => [...l, event]);
   return (
-    <View style={{ flex: 1, paddingTop: 64, backgroundColor: "#ffffff" }}>
+    <View testID="root" style={{ flex: 1, paddingTop: 64, backgroundColor: "#ffffff" }}>
       <Text>{`depth:${nav.routes().length}`}</Text>
-      <Text>{`log:${log().join(",")}`}</Text>
+      {/* One line however long the log grows, on any phone: the list and
+          its sources stay where they are. */}
+      <Text style={{ numberOfLines: 1 }}>{`log:${log().join(",")}`}</Text>
       <View style={{ flexDirection: "row", gap: 16 }}>
         <Text>{`dismissed:${dismissed()}`}</Text>
         <Text>{`held:${held()}`}</Text>
@@ -76,27 +78,34 @@ function App() {
                   </View>
                   <View sharedBounds="card" sharedTransition={slow}
                     style={{ position: "absolute", left: 180, top: 20, width: 80, height: 80, borderRadius: 16, backgroundColor: yellow }} />
+                  {/* As far across on any phone: the heroes moving on their
+                      own into it cross the photo's way alike. */}
                   <View sharedElement="badge" sharedTransition={slow}
-                    style={{ position: "absolute", left: 300, top: 50, width: 20, height: 20, backgroundColor: cyan }} />
+                    style={{ position: "absolute", left: "68%", top: 50, width: 20, height: 20, backgroundColor: cyan }} />
                   {/* Past the list's right edge: out of sight. */}
                   <View sharedElement="aside"
-                    style={{ position: "absolute", left: 500, top: 50, width: 20, height: 20, backgroundColor: cyan }} />
+                    style={{ position: "absolute", left: "110%", top: 50, width: 20, height: 20, backgroundColor: cyan }} />
                 </View>
-                <Each of={routes}>
-                  {(r) => (
-                    <View role="button" style={{ height: 32, justifyContent: "center", paddingLeft: 24 }}
-                      onPress={() => {
-                        log.set([]);
-                        restyled.set(false);
-                        deep.set(r() === "deep");
-                        dotted.set(r() === "inner");
-                        shrunk.set(false);
-                        nav.push(r());
-                      }}>
-                      <Text>{`Open ${r()}`}</Text>
-                    </View>
-                  )}
-                </Each>
+                {/* Three to a row: all of them show with the sources above
+                    them on any phone, so pressing one never scrolls the
+                    sources out of sight. */}
+                <View style={{ flexDirection: "row", flexWrap: "wrap", paddingLeft: 16 }}>
+                  <Each of={routes}>
+                    {(r) => (
+                      <View role="button" style={{ width: "33%", height: 32, justifyContent: "center", paddingLeft: 8 }}
+                        onPress={() => {
+                          log.set([]);
+                          restyled.set(false);
+                          deep.set(r() === "deep");
+                          dotted.set(r() === "inner");
+                          shrunk.set(false);
+                          nav.push(r());
+                        }}>
+                        <Text>{`Open ${r()}`}</Text>
+                      </View>
+                    )}
+                  </Each>
+                </View>
                 <View style={{ height: 1600 }} />
               </Scroll>
             </NavPage>
@@ -152,11 +161,13 @@ function App() {
   );
 }
 
-/** The heroes of each page, at the top: square on the 440-point-wide test
- * phone, as their sources are, so a hero's content fills its moving frame
- * up to the corners. */
+/** The heroes of each page, at the top, as wide as the window: square on
+ * any phone, as their sources are, so a hero's content fills its moving
+ * frame up to the corners. */
 function Hero(props: { route: Route; shrunk: Signal<boolean> }) {
-  const photo = { width: "100%", height: 440, backgroundColor: magenta } as const;
+  const photo = { width: "100%", aspectRatio: 1, backgroundColor: magenta } as const;
+  // Wider than tall on any phone.
+  const banner = { width: "100%", height: 300, backgroundColor: magenta } as const;
   switch (props.route) {
     case "bounds":
       // Its content fades into the yellow card's.
@@ -165,7 +176,7 @@ function Hero(props: { route: Route; shrunk: Signal<boolean> }) {
       // Two heroes, the badge drawn above the photo on this page: they
       // stack as their sources' sizes say (the bigger one on top).
       return (
-        <View style={{ height: 440 }}>
+        <View>
           <View sharedElement="photo" style={photo} />
           <View sharedElement="badge"
             style={{ position: "absolute", left: 145, top: 100, width: 100, height: 100, backgroundColor: cyan }} />
@@ -174,11 +185,11 @@ function Hero(props: { route: Route; shrunk: Signal<boolean> }) {
     case "wide":
       // Wider than its square source: its content does not fill the
       // moving frame on the way.
-      return <View sharedElement="photo" style={{ ...photo, height: 300 }} />;
+      return <View sharedElement="photo" style={banner} />;
     case "tint":
       // The same, of a half-clear background: as light where its content
       // is as around it.
-      return <View sharedElement="photo" style={{ ...photo, height: 300, backgroundColor: "rgba(255, 0, 255, 0.5)" }} />;
+      return <View sharedElement="photo" style={{ ...banner, backgroundColor: "rgba(255, 0, 255, 0.5)" }} />;
     case "nested":
       // The badge in the photo, whose source is not in the photo's:
       // it moves on its own.
@@ -207,26 +218,26 @@ function Hero(props: { route: Route; shrunk: Signal<boolean> }) {
       // the screen shows: a shader and a backdrop blur over stripes.
       return (
         <View sharedElement="photo" style={photo}>
-          <Shader source={GREEN} paused style={{ position: "absolute", left: 20, top: 20, width: 180, height: 180 }} />
-          <View style={{ position: "absolute", left: 240, top: 20, width: 180, height: 180 }}>
+          <Shader source={GREEN} paused style={{ position: "absolute", left: "5%", top: "5%", width: "40%", aspectRatio: 1 }} />
+          <View style={{ position: "absolute", left: "55%", top: "5%", width: "40%", aspectRatio: 1 }}>
             {[0, 1, 2, 3, 4, 5].map((i) => (
-              <View style={{ height: 30, backgroundColor: i % 2 ? "#ffffff" : "#000000" }} />
+              <View style={{ flex: 1, backgroundColor: i % 2 ? "#ffffff" : "#000000" }} />
             ))}
           </View>
-          <View style={{ position: "absolute", left: 240, top: 20, width: 180, height: 180, backdropFilter: "blur(16px)" }} />
+          <View style={{ position: "absolute", left: "55%", top: "5%", width: "40%", aspectRatio: 1, backdropFilter: "blur(16px)" }} />
           {/* Its shadow goes with it, not left in the photo. */}
           <View sharedElement="badge"
-            style={{ position: "absolute", left: 170, top: 270, width: 100, height: 100, backgroundColor: cyan, boxShadow: "0 12px 24px rgba(0, 0, 0, 0.6)" }} />
+            style={{ position: "absolute", left: 170, bottom: 70, width: 100, height: 100, backgroundColor: cyan, boxShadow: "0 12px 24px rgba(0, 0, 0, 0.6)" }} />
         </View>
       );
     case "clear":
       // The same, of a photo of a clear background: nothing of it is
       // behind the badge.
       return (
-        <View sharedElement="photo" style={{ width: "100%", height: 440 }}>
-          <View style={{ height: 220, backgroundColor: magenta }} />
+        <View sharedElement="photo" style={{ width: "100%", aspectRatio: 1 }}>
+          <View style={{ height: "50%", backgroundColor: magenta }} />
           <View sharedElement="badge"
-            style={{ position: "absolute", left: 170, top: 290, width: 100, height: 100, backgroundColor: cyan }} />
+            style={{ position: "absolute", left: 170, bottom: 50, width: 100, height: 100, backgroundColor: cyan }} />
         </View>
       );
     case "round":
@@ -234,13 +245,13 @@ function Hero(props: { route: Route; shrunk: Signal<boolean> }) {
       // corners, rounder than the moving frame's on the way.
       return (
         <View sharedElement="photo" sharedResize="clip"
-          style={{ ...photo, height: 300, borderRadius: 60, backgroundColor: "rgba(255, 0, 255, 0.5)" }} />
+          style={{ ...banner, borderRadius: 60, backgroundColor: "rgba(255, 0, 255, 0.5)" }} />
       );
     case "corners":
       // The same, scaled: the picture's four corners are inside the frame.
       return (
         <View sharedElement="photo"
-          style={{ ...photo, height: 300, borderRadius: 60, backgroundColor: "rgba(255, 0, 255, 0.5)" }} />
+          style={{ ...banner, borderRadius: 60, backgroundColor: "rgba(255, 0, 255, 0.5)" }} />
       );
     case "three":
       // A view whose source does not show (it goes back in the photo),
@@ -276,7 +287,7 @@ function Hero(props: { route: Route; shrunk: Signal<boolean> }) {
       );
     case "more":
       // No hero: only the page under it has one.
-      return <View style={{ height: 440 }} />;
+      return <View style={{ width: "100%", aspectRatio: 1 }} />;
     default:
       return <View sharedElement="photo" style={photo} />;
   }
