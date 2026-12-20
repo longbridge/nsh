@@ -110,7 +110,11 @@ fn installed(home: &Path) -> Option<PathBuf> {
 /// sources into `dir`, its built units into `home/target`.
 fn install(home: &Path, dir: &Path, url: &str) -> anyhow::Result<()> {
     let started = std::time::Instant::now();
-    let work = dir.with_extension("partial");
+    // Not `with_extension`: the id has dots.
+    let work = dir.with_file_name(format!(
+        "{}.partial",
+        dir.file_name().unwrap_or_default().to_string_lossy()
+    ));
     let _ = fs::remove_dir_all(&work);
     fs::create_dir_all(&work)?;
     let archive = if Path::new(url).is_file() {
@@ -145,15 +149,18 @@ fn install(home: &Path, dir: &Path, url: &str) -> anyhow::Result<()> {
             Ok(rest) => target.join(rest),
             Err(_) => work.join(&path),
         };
+        // `unpack` does not keep a path in its directory, as `unpack_in`
+        // does; these are joined, so only relative paths without `..`.
+        if !path.components().all(|c| {
+            matches!(
+                c,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        }) {
+            bail!("the kit holds a path outside it: {}", path.display());
+        }
         if let Some(parent) = to.parent() {
             fs::create_dir_all(parent)?;
-        }
-        // `unpack` refuses a path leaving its directory; these are joined.
-        if path
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-        {
-            bail!("the kit holds a path outside it: {}", path.display());
         }
         if entry.header().entry_type().is_dir()
             && let Ok(mtime) = entry.header().mtime()
@@ -455,7 +462,20 @@ pub(super) fn write_kit(ws: &Path, out: &Path) -> anyhow::Result<()> {
         for package in fs::read_dir(entry.path())? {
             let package = package?;
             let name = package.file_name();
-            if vendored.contains(name.to_string_lossy().as_ref()) {
+            // `build/<package>/<hash>/`, or `build/<package>-<hash>/` in
+            // Cargo's older layout.
+            let name_str = name.to_string_lossy();
+            let package_name = match name_str.rsplit_once('-') {
+                Some((package, hash))
+                    if !vendored.contains(name_str.as_ref())
+                        && hash.len() == 16
+                        && hash.bytes().all(|b| b.is_ascii_hexdigit()) =>
+                {
+                    package
+                }
+                _ => name_str.as_ref(),
+            };
+            if vendored.contains(package_name) {
                 tar.append_dir_all(into.join(&name), package.path())?;
             }
         }
