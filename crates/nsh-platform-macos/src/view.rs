@@ -1081,9 +1081,9 @@ define_class!(
                 if !self.is_window_root() {
                     surface.event(view.id(), nsh_core::EventKind::Focus, nsh_core::EventPayload::None);
                     // A stop the keyboard or the app focuses scrolls into
-                    // view, as a field does; one a click focuses is
-                    // where the pointer is already, and stays.
-                    if !pressing(self.mtm()) {
+                    // view, as a field does; one a click or the pointer
+                    // focuses is where the pointer is already, and stays.
+                    if !pressing(self.mtm()) && !crate::input::focusing_in_place() {
                         crate::scroll::reveal(&surface, &view);
                     }
                 }
@@ -3728,6 +3728,21 @@ impl NshView {
                 .map(|(l, _)| l.clone());
         }
         self.ns().layer()
+    }
+
+    /// Its content layer, made but never drawn, does not draw in the next
+    /// commit: it is out of sight, and draws when it shows
+    /// ([`crate::mount::Mounter::revisit`]).
+    pub(crate) fn skip_first_draw(&self) {
+        if let Some((layer, _)) = self.ivars().content.borrow().as_deref()
+            && layer.needsDisplay()
+            // SAFETY: only whether it has contents is read.
+            && unsafe { layer.contents() }.is_none()
+        {
+            // Setting `contents` takes back `setNeedsDisplay`.
+            // SAFETY: no contents is a valid `contents`.
+            unsafe { layer.setContents(None) };
+        }
     }
 
     /// Its content layer, made (empty, at its size) if it has none: what

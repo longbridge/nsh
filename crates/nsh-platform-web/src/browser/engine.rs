@@ -279,6 +279,14 @@ impl Host for Runtime {
         };
         self.event("inputModality", Value::string(name).map(|v| vec![v]));
     }
+    fn set_appearance(&self, appearance: nsh_core::platform::Appearance) {
+        let name = match appearance {
+            nsh_core::platform::Appearance::System => "system",
+            nsh_core::platform::Appearance::Light => "light",
+            nsh_core::platform::Appearance::Dark => "dark",
+        };
+        self.event("appearance", Value::string(name).map(|v| vec![v]));
+    }
     fn set_tokens(&self, tokens: Arc<Tokens>) {
         *self.tokens.borrow_mut() = Some(tokens);
         self.notify("tokens", []);

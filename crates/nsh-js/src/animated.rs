@@ -412,6 +412,13 @@ fn new_node(cx: *mut JsContext, value: bool, inputs: Vec<JsValue>) -> (JsValue, 
     // the prop decoder reads.
     unsafe {
         let obj = qjs::JS_NewObjectProtoClass(cx, proto, c.node);
+        if qjs::JS_IsException(obj) {
+            // Out of memory: no object owns the inputs, so they go now.
+            for v in Box::from_raw(data).inputs {
+                qjs::JS_FreeValue(cx, v);
+            }
+            return (obj, id);
+        }
         qjs::JS_SetOpaque(obj, data as *mut c_void);
         qjs::JS_SetPropertyStr(cx, obj, c"__av".as_ptr(), int(id));
         (obj, id)
@@ -444,6 +451,10 @@ pub(crate) fn wrap_value(cx: *mut JsContext, id: u32, rust_node: Rc<dyn Any>) ->
     // the prop decoder reads.
     unsafe {
         let obj = qjs::JS_NewObjectProtoClass(cx, proto, c.node);
+        if qjs::JS_IsException(obj) {
+            drop(Box::from_raw(data));
+            return obj;
+        }
         qjs::JS_SetOpaque(obj, data as *mut c_void);
         qjs::JS_SetPropertyStr(cx, obj, c"__av".as_ptr(), int(id));
         obj
@@ -1062,6 +1073,16 @@ fn composite(cx: *mut JsContext, spec: JsValue, values: Vec<JsValue>) -> JsValue
     let a = animations(cx);
     let key = a.next_composite.get();
     a.next_composite.set(key + 2);
+    // SAFETY: an object of the composite class owning its data.
+    let obj = unsafe { qjs::JS_NewObjectClass(cx, c.composite) };
+    if unsafe { qjs::JS_IsException(obj) } {
+        // Out of memory: no object owns `spec` and `values`, so they go now.
+        unsafe { qjs::JS_FreeValue(cx, spec) };
+        for v in values {
+            unsafe { qjs::JS_FreeValue(cx, v) };
+        }
+        return obj;
+    }
     let data = Box::into_raw(Box::new(CompositeData {
         key,
         running: 0,
@@ -1069,12 +1090,8 @@ fn composite(cx: *mut JsContext, spec: JsValue, values: Vec<JsValue>) -> JsValue
         values,
     }));
     a.composites.borrow_mut().insert(key, data);
-    // SAFETY: an object of the composite class owning its data.
-    unsafe {
-        let obj = qjs::JS_NewObjectClass(cx, c.composite);
-        qjs::JS_SetOpaque(obj, data as *mut c_void);
-        obj
-    }
+    unsafe { qjs::JS_SetOpaque(obj, data as *mut c_void) };
+    obj
 }
 
 fn composite_data(cx: *mut JsContext, v: JsValue) -> *mut CompositeData {

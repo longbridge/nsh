@@ -762,8 +762,10 @@ impl<M: TextEngine> Core<M> {
                 let old_style = std::mem::replace(&mut node.style, style.clone());
                 let old_classes = node.classes.clone();
                 let class = node.attrs.class.clone();
+                self.restyling_bound = true;
                 let classes =
                     self.apply_el_styles(id, &style, &old_style, old_classes, class.as_ref(), user);
+                self.restyling_bound = false;
                 if let Some(node) = self
                     .components
                     .instances

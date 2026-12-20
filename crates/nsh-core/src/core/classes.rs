@@ -379,6 +379,12 @@ impl<M: TextEngine> Core<M> {
         self.appearance.resolve(system) == ColorScheme::Dark
     }
 
+    /// The appearance the app asked for (`nsh.json` `"appearance"`, TS
+    /// `setColorScheme`, [`crate::element::set_color_scheme`]).
+    pub fn appearance(&self) -> Appearance {
+        self.appearance
+    }
+
     /// The appearance the app asks for (`nsh.json` `"appearance"`, TS
     /// `setColorScheme`, [`crate::element::set_color_scheme`]): what
     /// `dark:` variants and the components' theme follow in place of the
@@ -416,9 +422,14 @@ impl<M: TextEngine> Core<M> {
         if env.platform != self.class_env.platform {
             self.resolved_styles.clear();
         }
+        let motion = env.reduce_motion != self.class_env.reduce_motion;
         self.class_env = env;
         if env.reduce_motion {
             self.clear_pressed_impulses();
+        }
+        // Heroes link with nothing with reduced motion.
+        if motion && !self.shared.heroes.is_empty() {
+            self.all_hero_links_changed();
         }
         self.restyle_where(changed);
         self.parts_restyled();
@@ -2709,10 +2720,12 @@ impl<M: TextEngine> Core<M> {
                 rtl,
                 has_logical,
             });
-            if self.resolved_styles.len() >= RESOLVED_STYLE_CACHE {
-                self.resolved_styles.clear();
+            if !self.restyling_bound {
+                if self.resolved_styles.len() >= RESOLVED_STYLE_CACHE {
+                    self.resolved_styles.clear();
+                }
+                self.resolved_styles.insert(cache_key, entry.clone());
             }
-            self.resolved_styles.insert(cache_key, entry.clone());
             entry
         };
         self.finish_restyle_metadata(key, pos, positional);

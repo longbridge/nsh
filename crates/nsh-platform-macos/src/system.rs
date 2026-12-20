@@ -693,6 +693,8 @@ fn update(surface: &Surface) -> Lifecycle {
     env.lifecycle = lifecycle(surface.mtm, surface.testing());
     env.window_state = crate::window_state::read(surface);
     env.network = nsh_platform_apple::network::network(surface.mtm);
+    // Chinese and Japanese words for double clicks (once per process).
+    nsh_platform_apple::words::install();
     surface.set_environment(env);
     if env.lifecycle != Lifecycle::Background {
         TRIMMED.with(|t| t.set(false));

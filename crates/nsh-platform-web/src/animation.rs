@@ -877,8 +877,9 @@ fn emit_view(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use nsh_core::animation::{Driver, Easing};
+
+    use super::*;
 
     fn fade(ms: f32) -> UiAnimation {
         let mut a = UiAnimation::default();

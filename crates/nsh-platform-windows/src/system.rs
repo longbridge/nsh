@@ -941,6 +941,8 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
         | Command::SetStatusBar(_)
         | Command::LayoutAnimation(_)
         | Command::CancelPress
+        // The caret stays where the focus before it put it.
+        | Command::SetSelectionAt(_)
         // The app's address: this platform keeps none.
         | Command::SetAppUrl(_)
         | Command::PushAppUrl(_) => {}
@@ -2792,6 +2794,19 @@ pub(crate) fn clipboard_has_text() -> bool {
     unsafe { IsClipboardFormatAvailable(u32::from(CF_UNICODETEXT.0)) }.is_ok()
 }
 
+/// Whether the input can insert text or report a non-text paste to its listener.
+pub(crate) fn clipboard_has_paste_payload(listens: bool) -> bool {
+    use windows::Win32::System::{DataExchange::IsClipboardFormatAvailable, Ole::CF_HDROP};
+
+    // SAFETY: plain format queries without opening the clipboard.
+    let available = |format| format != 0 && unsafe { IsClipboardFormatAvailable(format) }.is_ok();
+    clipboard_has_text()
+        || (listens
+            && (available(u32::from(CF_HDROP.0))
+                || available(html_format())
+                || clipboard_has_image()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2990,7 +3005,7 @@ mod tests {
         (hwnd, owner, text)
     }
 
-    /// The three writes share the one system clipboard, so one test makes
+    /// The writes share the one system clipboard, so one test makes
     /// them in turn.
     #[test]
     fn what_a_window_puts_on_the_clipboard_is_owned_by_it() {
@@ -3006,6 +3021,28 @@ mod tests {
         let (hwnd, owner, _) =
             owner_after(|hwnd| set_clipboard_bytes(hwnd, png_format(), b"\x89PNG"));
         assert_eq!(owner, hwnd, "image");
+
+        owner_after(|hwnd| {
+            let html = clipboard::cf_html("<b>hello</b>");
+            assert!(set_clipboard_bytes(hwnd, html_format(), html.as_bytes()));
+            assert!(!clipboard_has_paste_payload(false));
+            assert!(clipboard_has_paste_payload(true));
+            assert_eq!(clipboard_html().as_deref(), Some("<b>hello</b>"));
+
+            // DROPFILES with a wide, double-NUL-terminated path list.
+            let mut drop = vec![0u8; 20];
+            drop[0] = 20;
+            drop[16] = 1;
+            drop.extend("C:\\test.txt\0\0".encode_utf16().flat_map(u16::to_le_bytes));
+            let files = u32::from(windows::Win32::System::Ole::CF_HDROP.0);
+            assert!(set_clipboard_bytes(hwnd, files, &drop));
+            assert!(!clipboard_has_paste_payload(false));
+            assert!(clipboard_has_paste_payload(true));
+            assert_eq!(clipboard_paste_files().0, ["file:///C:/test.txt"]);
+
+            assert!(set_clipboard_text(hwnd, "hello"));
+            clipboard_has_paste_payload(false)
+        });
     }
 
     /// Text 8 points per character, 20 points per line.

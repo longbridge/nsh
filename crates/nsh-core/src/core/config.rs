@@ -220,6 +220,7 @@ impl<M: TextEngine> Core<M> {
             needs_layout: true,
             tailwind: Tailwind::new(),
             resolved_styles: rustc_hash::FxHashMap::default(),
+            restyling_bound: false,
             #[cfg(test)]
             resolve_uncached: false,
             class_env: ClassEnvironment::default(),

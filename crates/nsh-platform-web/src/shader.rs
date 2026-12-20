@@ -5,12 +5,17 @@
 //! [`MountItem::Shader`]: nsh_core::MountItem::Shader
 //! [`Shader::glsl_es`]: nsh_core::shader::Shader::glsl_es
 
-use nsh_core::shader::{ShaderLayer, ShaderRole, SlotKind};
+use nsh_core::shader::ShaderLayer;
+#[cfg(feature = "shader")]
+use nsh_core::shader::{ShaderRole, SlotKind};
+#[cfg(feature = "shader")]
 use serde_json::{Value, json};
 
 /// What encodes a shader view's layer ([`encode`]).
+#[cfg(feature = "shader")]
 type Encode = fn(Option<&ShaderLayer>) -> String;
 
+#[cfg(feature = "shader")]
 thread_local! {
     /// [`encode`], once the page asked for shaders (`nsh_feature_shader`):
     /// the GLSL ES translation is naga's, which a runtime linked for an app
@@ -21,6 +26,7 @@ thread_local! {
 /// Links shaders: the core's compiler of their sources and their
 /// translation to GLSL ES. The page calls it, as every gate the module
 /// exports.
+#[cfg(feature = "shader")]
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn nsh_feature_shader() {
     // `black_box`: each slot only ever holds these functions, so without it
@@ -31,6 +37,7 @@ pub(crate) extern "C" fn nsh_feature_shader() {
 }
 
 /// Reports a fill's WebGL program refusal for the source that was mounted.
+#[cfg(feature = "shader")]
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn nsh_shader_pipeline_refused(id: u32, source_revision: u64) -> f64 {
     super::send(|app| app.control.shader_pipeline_refused(id, source_revision))
@@ -38,6 +45,7 @@ pub(crate) extern "C" fn nsh_shader_pipeline_refused(id: u32, source_revision: u
 
 /// Reports a fill's or an effect's first frame drawn for the source that
 /// was mounted (`onReady`).
+#[cfg(feature = "shader")]
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn nsh_shader_first_frame(id: u32, source_revision: u64) -> f64 {
     super::send(|app| app.control.shader_first_frame(id, source_revision))
@@ -45,19 +53,41 @@ pub(crate) extern "C" fn nsh_shader_first_frame(id: u32, source_revision: u64) -
 
 /// Whether a shader layer can be sent to the page yet.
 pub(crate) fn available() -> bool {
-    ENCODE.with(|e| e.get().is_some())
+    #[cfg(feature = "shader")]
+    {
+        ENCODE.with(|e| e.get().is_some())
+    }
+    #[cfg(not(feature = "shader"))]
+    {
+        false
+    }
 }
 
 /// [`encode`] when the runtime has shaders; `null` (no layer) otherwise,
 /// which is all a runtime without a compiler can have.
 pub(crate) fn encode_layer(layer: Option<&ShaderLayer>) -> String {
-    match ENCODE.with(|e| e.get()) {
-        Some(encode) => encode(layer),
-        None => "null".into(),
+    #[cfg(feature = "shader")]
+    {
+        match ENCODE.with(|e| e.get()) {
+            Some(encode) => encode(layer),
+            None => "null".into(),
+        }
+    }
+    #[cfg(not(feature = "shader"))]
+    {
+        if layer.is_some() {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                log::warn!(
+                    "shaders draw nothing: nsh-platform-web was built without the feature `shader`"
+                );
+            });
+        }
+        "null".into()
     }
 }
 
-#[cfg(feature = "rust-parts")]
+#[cfg(all(feature = "rust-parts", feature = "shader"))]
 thread_local! {
     /// A Rust app's shader layers that came before the page loaded the
     /// shader gate, by view: the latest item of each, encoded again once
@@ -75,7 +105,7 @@ thread_local! {
 /// (`nsh_feature_shader`), which the page loads the first time the app
 /// shows a shader. The item shows nothing until then ([`gate_ran`]
 /// encodes it again); an item without a layer drops what waited.
-#[cfg(feature = "rust-parts")]
+#[cfg(all(feature = "rust-parts", feature = "shader"))]
 pub(crate) fn note(item: &nsh_core::MountItem) {
     use nsh_core::MountItem;
     if available() {
@@ -99,10 +129,13 @@ pub(crate) fn note(item: &nsh_core::MountItem) {
     }
 }
 
+#[cfg(all(feature = "rust-parts", not(feature = "shader")))]
+pub(crate) fn note(_item: &nsh_core::MountItem) {}
+
 /// The page answered the request for the shader gate ([`note`]): the
 /// items that waited for it, if it ran (none if it did not load, and the
 /// next shader asks again).
-#[cfg(feature = "rust-parts")]
+#[cfg(all(feature = "rust-parts", feature = "shader"))]
 pub(crate) fn gate_ran() -> Vec<nsh_core::MountItem> {
     REQUESTED.with(|r| r.set(false));
     if !available() {
@@ -120,6 +153,7 @@ pub(crate) fn gate_ran() -> Vec<nsh_core::MountItem> {
 /// and whether it is paused, its role (0 a fill, 1 an effect, 2 a
 /// transition, 3 a screen effect, 4 a screen transition), its overflow in
 /// points and its progress.
+#[cfg(feature = "shader")]
 fn encode(layer: Option<&ShaderLayer>) -> String {
     let Some(layer) = layer else {
         return "null".into();
@@ -178,6 +212,9 @@ fn encode(layer: Option<&ShaderLayer>) -> String {
     });
     if matches!(layer.role, ShaderRole::Fill | ShaderRole::Effect) && layer.source_revision != 0 {
         encoded["sourceRevision"] = layer.source_revision.to_string().into();
+    }
+    if let Some(hz) = layer.frame_rate {
+        encoded["frameRate"] = hz.into();
     }
     encoded.to_string()
 }

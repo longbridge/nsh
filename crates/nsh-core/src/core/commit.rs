@@ -120,6 +120,9 @@ impl<M: TextEngine> Core<M> {
         if self.measure_cache.resizing.is_none() {
             self.measure_cache.shared.clear();
         }
+        if !self.shared.hero_changed.is_empty() {
+            self.send_hero_links();
+        }
         if !self.shared.zoom_changed.is_empty() {
             self.send_zoom_sources();
         }
@@ -418,14 +421,24 @@ impl<M: TextEngine> Core<M> {
             }
         }
         // Presses a component passes on, onto this commit's layout.
+        // An input there takes the focus and the caret instead, as under a
+        // pointer: its native view edits the press, not `onPress`.
         for (id, press, answer) in std::mem::take(&mut self.components.presses) {
             let target = self.press_target(id, press.page_position);
-            if let Some((node, position)) = target {
-                self.events.push(crate::element::JsEvent::Event(
-                    node,
-                    EventKind::Press,
-                    EventPayload::Press(crate::PressEvent { position, ..press }),
-                ));
+            match target {
+                Some(PressTarget::Press(node, position)) => {
+                    self.events.push(crate::element::JsEvent::Event(
+                        node,
+                        EventKind::Press,
+                        EventPayload::Press(crate::PressEvent { position, ..press }),
+                    ));
+                }
+                Some(PressTarget::Input(node, position)) => {
+                    self.commands.push((node, Command::FocusInPlace));
+                    self.commands
+                        .push((node, Command::SetSelectionAt(position)));
+                }
+                None => {}
             }
             answer.borrow_mut().deliver(target.is_some());
         }
@@ -450,19 +463,17 @@ impl<M: TextEngine> Core<M> {
                 self.key(to)
                     .is_ok_and(|key| from.is_none_or(|from| !self.is_ancestor(from, key)))
             };
-            let moved = self
-                .commands
-                .iter()
-                .any(|(to, c)| matches!(c, Command::Focus) && moved_out(*to))
-                || self.mount.iter().any(|m| {
-                    matches!(
-                        m,
-                        MountItem::Command {
-                            id: to,
-                            command: Command::Focus,
-                        } if moved_out(*to)
-                    )
-                });
+            let moved = self.commands.iter().any(|(to, c)| {
+                matches!(c, Command::Focus | Command::FocusInPlace) && moved_out(*to)
+            }) || self.mount.iter().any(|m| {
+                matches!(
+                    m,
+                    MountItem::Command {
+                        id: to,
+                        command: Command::Focus | Command::FocusInPlace,
+                    } if moved_out(*to)
+                )
+            });
             // A Tab that closed the popup (or left a view unhandled) moves on
             // from `id`, however it opened: the key says where the focus goes.
             if let Some(forward) = past {

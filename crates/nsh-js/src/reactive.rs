@@ -81,7 +81,15 @@ pub(crate) struct JsData {
     listener_call: Option<(JsValue, JsValue)>,
     /// The batches of the listeners running now, innermost last.
     listener_batches: Vec<(bool, bool)>,
+    /// Maps a script location to the app's sources (`bundle.js:3:5` →
+    /// `App.tsx:12:5`), for the write sites of debug warnings.
+    #[cfg(debug_assertions)]
+    pub(crate) source_mapper: Option<SourceMapper>,
 }
+
+#[cfg(debug_assertions)]
+/// Maps a script location to the app's sources.
+pub(crate) type SourceMapper = std::rc::Rc<dyn Fn(&str) -> String>;
 
 /// A context value set by a provider.
 pub(crate) struct JsFrame {
@@ -234,6 +242,41 @@ unsafe impl r::Host for Js {
             }
         }
     }
+
+    #[cfg(debug_assertions)]
+    fn write_site(self) -> Option<String> {
+        // SAFETY: a new error object, read and freed here.
+        let stack = unsafe {
+            let error = qjs::JS_NewError(self.cx);
+            let stack = qjs::JS_GetPropertyStr(self.cx, error, c"stack".as_ptr());
+            qjs::JS_FreeValue(self.cx, error);
+            let text = crate::web::js::opt_string(self.cx, stack).ok().flatten();
+            qjs::JS_FreeValue(self.cx, stack);
+            text
+        }?;
+        let site = first_frame(&stack)?;
+        // SAFETY: a short borrow of the graph; the mapper runs no JS.
+        let mapper = unsafe { self.graph() }.data.source_mapper.clone();
+        Some(match mapper {
+            Some(map) => map(&site),
+            None => site,
+        })
+    }
+}
+
+#[cfg(debug_assertions)]
+/// The first frame of a JS `stack` (`at f (App.tsx:3:5)` → `f (App.tsx:3:5)`).
+fn first_frame(stack: &str) -> Option<String> {
+    stack
+        .lines()
+        .map(str::trim)
+        .find(|line| {
+            !line.is_empty()
+                && !line.contains("<native>")
+                && !line.ends_with("(native)")
+                && !line.contains("(<nsh:")
+        })
+        .map(|line| line.strip_prefix("at ").unwrap_or(line).to_owned())
 }
 
 /// The class ids of the graph's JS objects.
@@ -595,6 +638,14 @@ fn object(cx: *mut JsContext, class: qjs::JSClassID, id: u32) -> JsValue {
     unsafe {
         let generation = graph(cx).generation(id);
         let obj = qjs::JS_NewObjectClass(cx, class);
+        if qjs::JS_IsException(obj) {
+            // Out of memory: no handle will ever finalize, so what the
+            // handle would own goes now (as `finalize` does).
+            if let Some(held) = graph(cx).drop_handle(id) {
+                held.free(Js::new(cx));
+            }
+            return obj;
+        }
         qjs::JS_SetOpaque(obj, pack(id, generation));
         obj
     }
@@ -927,7 +978,7 @@ unsafe extern "C" fn use_context(
 }
 
 /// A graph for context `raw`, with its classes registered.
-pub(crate) fn new_graph(raw: *mut JsContext) -> Graph {
+pub(crate) fn new_graph(raw: *mut JsContext) -> rquickjs::Result<Graph> {
     // SAFETY: registering classes on the context's runtime.
     unsafe {
         let rt = qjs::JS_GetRuntime(raw);
@@ -942,23 +993,41 @@ pub(crate) fn new_graph(raw: *mut JsContext) -> Graph {
                 call,
                 exotic: ptr::null_mut(),
             };
-            qjs::JS_NewClass(rt, id, &def);
+            if qjs::JS_NewClass(rt, id, &def) < 0 {
+                qjs::JS_FreeValue(raw, proto);
+                return Err(rquickjs::Error::Allocation);
+            }
             // Calls of their objects are function calls (`typeof` is
             // "function"); `proto` is taken.
             qjs::JS_SetClassProto(raw, id, proto);
-            id
+            Ok(id)
         };
         // A signal's methods: `count.set(1)`, `count.update(n => n + 1)`.
         // Getters, so that each signal has its own, bound to it: passed on
         // their own (`onChange={count.set}`) they still write `count`.
         let signal_proto = qjs::JS_NewObjectProto(raw, function_proto);
+        if qjs::JS_IsException(signal_proto) {
+            qjs::JS_FreeValue(raw, function_proto);
+            return Err(rquickjs::Error::Exception);
+        }
         for (name, getter) in [
             (c"set", signal_set_getter as Native),
             (c"update", signal_update_getter as Native),
         ] {
             let get = new_function(raw, name, getter, 0);
+            if qjs::JS_IsException(get) {
+                qjs::JS_FreeValue(raw, signal_proto);
+                qjs::JS_FreeValue(raw, function_proto);
+                return Err(rquickjs::Error::Exception);
+            }
             let atom = qjs::JS_NewAtom(raw, name.as_ptr());
-            qjs::JS_DefinePropertyGetSet(
+            if atom == qjs::JS_ATOM_NULL {
+                qjs::JS_FreeValue(raw, get);
+                qjs::JS_FreeValue(raw, signal_proto);
+                qjs::JS_FreeValue(raw, function_proto);
+                return Err(rquickjs::Error::Exception);
+            }
+            let r = qjs::JS_DefinePropertyGetSet(
                 raw,
                 signal_proto,
                 atom,
@@ -967,35 +1036,54 @@ pub(crate) fn new_graph(raw: *mut JsContext) -> Graph {
                 qjs::JS_PROP_CONFIGURABLE as c_int,
             );
             qjs::JS_FreeAtom(raw, atom);
+            if r < 0 {
+                qjs::JS_FreeValue(raw, signal_proto);
+                qjs::JS_FreeValue(raw, function_proto);
+                return Err(rquickjs::Error::Exception);
+            }
         }
-        let classes = Classes {
-            signal: class(c"Signal", Some(signal_call), true, signal_proto),
-            setter: class(
-                c"SignalSetter",
-                Some(setter_call),
-                false,
-                qjs::JS_DupValue(raw, function_proto),
-            ),
-            memo: class(
-                c"Memo",
-                Some(signal_call),
-                true,
-                qjs::JS_DupValue(raw, function_proto),
-            ),
-            resource: crate::resource::register(raw),
-        };
+        let classes = (|| -> rquickjs::Result<Classes> {
+            Ok(Classes {
+                signal: class(c"Signal", Some(signal_call), true, signal_proto)?,
+                setter: class(
+                    c"SignalSetter",
+                    Some(setter_call),
+                    false,
+                    qjs::JS_DupValue(raw, function_proto),
+                )?,
+                memo: class(
+                    c"Memo",
+                    Some(signal_call),
+                    true,
+                    qjs::JS_DupValue(raw, function_proto),
+                )?,
+                resource: crate::resource::register(raw)?,
+            })
+        })();
         qjs::JS_FreeValue(raw, function_proto);
-        Graph::new(JsData {
+        let classes = classes?;
+        let boundary_key = qjs::JS_NewObject(raw);
+        if qjs::JS_IsException(boundary_key) {
+            return Err(rquickjs::Error::Exception);
+        }
+        let loading_key = qjs::JS_NewObject(raw);
+        if qjs::JS_IsException(loading_key) {
+            qjs::JS_FreeValue(raw, boundary_key);
+            return Err(rquickjs::Error::Exception);
+        }
+        Ok(Graph::new(JsData {
             cx: raw,
             classes,
             error: None,
-            boundary_key: qjs::JS_NewObject(raw),
-            loading_key: qjs::JS_NewObject(raw),
+            boundary_key,
+            loading_key,
             caught: Vec::new(),
             running: 0,
             listener_call: None,
             listener_batches: Vec::new(),
-        })
+            #[cfg(debug_assertions)]
+            source_mapper: None,
+        }))
     }
 }
 
@@ -1764,7 +1852,7 @@ mod tests {
         let rt = Runtime::new().unwrap();
         let cx = Context::full(&rt).unwrap();
         cx.with(|cx| {
-            crate::state::install(&cx, std::rc::Rc::default(), &[], Default::default());
+            crate::state::install(&cx, std::rc::Rc::default(), &[], Default::default()).unwrap();
             super::install_globals(&cx);
             let out: String = cx
                 .eval(format!(
@@ -2248,7 +2336,7 @@ mod tests {
             g.slots()
         };
         let before = cx.with(|cx| {
-            crate::state::install(&cx, std::rc::Rc::default(), &[], Default::default());
+            crate::state::install(&cx, std::rc::Rc::default(), &[], Default::default()).unwrap();
             super::install_globals(&cx);
             let before = live(cx.as_raw().as_ptr()).0;
             let _: () = cx
@@ -2275,7 +2363,7 @@ mod tests {
         let rt = rquickjs::Runtime::new().unwrap();
         let cx = rquickjs::Context::full(&rt).unwrap();
         cx.with(|cx| {
-            crate::state::install(&cx, std::rc::Rc::default(), &[], Default::default());
+            crate::state::install(&cx, std::rc::Rc::default(), &[], Default::default()).unwrap();
             super::install_globals(&cx);
             let _: () = cx
                 .eval(
@@ -2454,7 +2542,7 @@ mod tests {
         let rt = Runtime::new().unwrap();
         let cx = Context::full(&rt).unwrap();
         cx.with(|cx| {
-            crate::state::install(&cx, std::rc::Rc::default(), &[], Default::default());
+            crate::state::install(&cx, std::rc::Rc::default(), &[], Default::default()).unwrap();
             super::install_globals(&cx);
             let raw = cx.as_raw().as_ptr();
 

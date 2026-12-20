@@ -61,8 +61,12 @@
 //!
 //! The signature covers every byte before it, so nothing in a package can
 //! change without invalidating it; its identity (for revocation) is the
-//! SHA-256 of the whole file. A package always carries the bundle's source;
-//! bytecode is an extra that only loads when the runtime's
+//! SHA-256 of the whole file. Each file's bytes may be compressed with
+//! `zstd` (`files[].compression = "zstd"`, with `size` and `sha256` over the
+//! stored bytes); when any file is compressed, the header sets
+//! `compression: "zstd"` and lists `compression` in `critical` so older
+//! runtimes refuse the package cleanly. A package always carries the
+//! bundle's source; bytecode is an extra that only loads when the runtime's
 //! `BYTECODE_VERSION` matches (QuickJS bytecode is trusted input: loading
 //! crafted bytecode is memory corruption, so it is only ever loaded from a
 //! verified package or the app's own signed resources).

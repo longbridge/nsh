@@ -140,7 +140,16 @@ final class Mounter {
         /** `headerTitleAlign` "center". */
         boolean centerTitle;
         boolean hidesBottomBar;
+        /**
+         * The heroes of an `animation="shared"` page and the views they go back into when it is popped
+         * (`ScreenConfig::hero_links`), five ints each, in the order they stack (the lowest first): the hero's
+         * id, the source's id, 1 when the source is keyed with `sharedBounds`, and the hero's and the source's
+         * `sharedResize` (0 layout, 1 clip, 2 scale).
+         */
+        int[] heroLinks = NO_HERO_LINKS;
     }
+
+    static final int[] NO_HERO_LINKS = new int[0];
 
     /** Properties that animations can override, as last set by a style. */
     private static final class Dynamic {
@@ -870,7 +879,8 @@ final class Mounter {
                 case SHADER_TRANSITION: {
                     View v = views.get(b.getInt());
                     float ms = b.getFloat();
-                    if (v instanceof Box) ((Box) v).startTransition(ms);
+                    boolean reverse = b.getInt() != 0;
+                    if (v instanceof Box) ((Box) v).startTransition(ms, reverse);
                     break;
                 }
                 case SHADER_INPUT: {
@@ -1064,7 +1074,8 @@ final class Mounter {
      * The app stopped (the view was destroyed, or another app replaced it):
      * its native components hear {@link NshComponent#destroy} now, since no
      * {@code DELETE} follows for them. Those already deleted are not told
-     * again.
+     * again, except the ones still shown in a page that leaves, which hear
+     * it now ({@link #dropKept}).
      */
     void destroyComponents() {
         Notifications.forget(this);
@@ -1077,6 +1088,7 @@ final class Mounter {
             audio = null;
         }
         clearMediaSession();
+        dropAllKept();
         for (int i = 0; i < views.size(); i++) {
             View v = views.valueAt(i);
             releaseImages(v);
@@ -1366,6 +1378,64 @@ final class Mounter {
         }
     }
 
+    /**
+     * Views deleted while the page holding them still shows leaving ({@link StackBox#keeps}): they stay in place,
+     * drawing as they were, until it is gone ({@link #dropKept}).
+     */
+    private final java.util.ArrayList<View> keptDeleted = new java.util.ArrayList<>();
+
+    /** A deleted view stops drawing what it held and leaves its parent. */
+    private void takeDown(View v) {
+        if (v instanceof Box) {
+            ((Box) v).dropShader();
+            ((Box) v).dropGpuView();
+        }
+        detach(v);
+        releaseImages(v);
+        if (v instanceof WebBox) ((WebBox) v).destroy();
+        if (v instanceof VideoBox) ((VideoBox) v).destroy();
+        if (v instanceof ComponentBox) ((ComponentBox) v).destroy();
+    }
+
+    /** Whether {@code v} is in a page a stack still shows leaving ({@link StackBox#keeps}). */
+    private boolean inKeptPage(View v) {
+        // Every delete of a view still in the tree asks: without a page leaving, it costs a look at each stack.
+        boolean any = false;
+        for (int i = stacks.size() - 1; i >= 0 && !any; i--) any = stacks.get(i).keepsAny();
+        if (!any) return false;
+        for (View p = v; p.getParent() instanceof View; p = (View) p.getParent()) {
+            if (p instanceof StackBox.ScreenBox && p.getParent() instanceof StackBox
+                    && ((StackBox) p.getParent()).keeps((StackBox.ScreenBox) p)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Takes down the views deleted while their page still showed leaving, once it no longer does. */
+    void dropKept() {
+        if (keptDeleted.isEmpty()) return;
+        // Taking one down can take a stack out of the window, which calls this again: the views going leave the
+        // list before any is taken down.
+        java.util.ArrayList<View> going = null;
+        for (int i = keptDeleted.size() - 1; i >= 0; i--) {
+            View v = keptDeleted.get(i);
+            if (v.getParent() != null && inKeptPage(v)) continue;
+            keptDeleted.remove(i);
+            if (going == null) going = new java.util.ArrayList<>();
+            going.add(v);
+        }
+        if (going != null) for (int i = 0; i < going.size(); i++) takeDown(going.get(i));
+    }
+
+    /** The app stopped: the views it deleted while their page still showed leaving go now, with the others'. */
+    private void dropAllKept() {
+        if (keptDeleted.isEmpty()) return;
+        java.util.ArrayList<View> going = new java.util.ArrayList<>(keptDeleted);
+        keptDeleted.clear();
+        for (int i = going.size() - 1; i >= 0; i--) takeDown(going.get(i));
+    }
+
     void delete(int id) {
         View v = views.get(id);
         // Still in the tree: a subtree released at once comes as deletes
@@ -1399,10 +1469,6 @@ final class Mounter {
         scrollFollowScreens.remove(id);
         if (v instanceof StackBox.ScreenBox) ((StackBox.ScreenBox) v).detachScroll();
         navShaders.delete(id);
-        if (v instanceof Box) {
-            ((Box) v).dropShader();
-            ((Box) v).dropGpuView();
-        }
         Animator running = layoutAnimators.get(id);
         if (running != null) running.cancel();
         stopEffects(id);
@@ -1411,11 +1477,12 @@ final class Mounter {
         stickyHosts.remove(id);
         forgetStickyOffset(id);
         if (v instanceof ScrollBox) ((ScrollBox) v).forgetSticky();
-        detach(v);
-        releaseImages(v);
-        if (v instanceof WebBox) ((WebBox) v).destroy();
-        if (v instanceof VideoBox) ((VideoBox) v).destroy();
-        if (v instanceof ComponentBox) ((ComponentBox) v).destroy();
+        if (v != null && v.getParent() != null && inKeptPage(v)) {
+            keptDeleted.add(v);
+            if (v instanceof VideoBox) ((VideoBox) v).silence();
+        } else {
+            takeDown(v);
+        }
         if (v instanceof ScrollBox) {
             ((ScrollBox) v).unmounted = true;
             ((ScrollBox) v).headerScrollListener = null;
@@ -1767,6 +1834,24 @@ final class Mounter {
         }
         if (clip) decor.clipPath = clipNow;
         a.start();
+    }
+
+    /**
+     * Ends the layout and style animations running on {@code view} and the views in it, at their ends: what the core
+     * set them to. A hero flight that kept them hidden drops the moves the core sent meanwhile ({@link HeroFlight}).
+     */
+    void finishMotion(View view) {
+        if (view instanceof Node) {
+            int id = ((Node) view).nodeId();
+            Animator move = layoutAnimators.get(id);
+            if (move != null) move.end();
+            ValueAnimator style = transitions.get(id);
+            if (style != null) style.end();
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = group.getChildCount() - 1; i >= 0; i--) finishMotion(group.getChildAt(i));
+        }
     }
 
     /**
@@ -2715,6 +2800,11 @@ final class Mounter {
         o.backTitle = string(objects, b.getInt());
         o.centerTitle = b.getInt() == 1;
         o.hidesBottomBar = b.getInt() != 0;
+        int links = b.getInt();
+        if (links > 0) {
+            o.heroLinks = new int[links * 5];
+            for (int i = 0; i < o.heroLinks.length; i++) o.heroLinks[i] = b.getInt();
+        }
         screenOptions.put(id, o);
         dirtyScreens.add(id);
         int stack = hosts.get(id, -1);
@@ -2743,6 +2833,7 @@ final class Mounter {
                     if (sv instanceof StackBox.ScreenBox && so != null) {
                         ((StackBox.ScreenBox) sv).animation = so.animation;
                         ((StackBox.ScreenBox) sv).hidesBottomBar = so.hidesBottomBar;
+                        ((StackBox.ScreenBox) sv).heroLinks = so.heroLinks;
                     }
                 }
                 stack.reconcile();
@@ -2759,6 +2850,7 @@ final class Mounter {
             boolean canGoBack = index > 0;
             // The up arrow is named after the screen it leads back to.
             ScreenOptions below = canGoBack ? screenOptions.get(((StackBox) stack).screens.get(index - 1)) : null;
+            ((StackBox.ScreenBox) v).heroLinks = o.heroLinks;
             ((StackBox.ScreenBox) v).configure(this, o.title, o.shown, o.transparent, o.backgroundOnScroll,
                     o.tint, o.background, o.titleColor, o.backVisible, o.gesture, o.preventBack, o.animation,
                     o.left, o.right, o.titleView, o.headerHeight, o.centerTitle, o.hidesBottomBar, canGoBack,
@@ -3464,6 +3556,14 @@ final class Mounter {
         switch (kind) {
             case 0:
                 focus(id, v);
+                break;
+            case 72:
+                // `Command::FocusInPlace`: the pointer's focus.
+                focusInPlace(id, v);
+                break;
+            case 73:
+                // `Command::PerfMonitor`: the app turns the performance monitor on or off (`setFpsEnabled`).
+                host.setMeasuring(b.getInt() != 0);
                 break;
             case 1:
                 blurPending(id, v);
@@ -4307,6 +4407,23 @@ final class Mounter {
     }
 
     /**
+     * {@link #focus} without the scroll views around `v` bringing it into
+     * view (`Command::FocusInPlace`): the pointer gave it the focus, so it
+     * is where the pointer is, and scrolling would put another view under
+     * the still pointer. A `ScrollView` reveals a newly focused view only
+     * when its reveal-on-focus hint is set (`requestChildFocus`).
+     */
+    private void focusInPlace(int id, View v) {
+        boolean reveal = v != null && v.getRevealOnFocusHint();
+        if (reveal) v.setRevealOnFocusHint(false);
+        try {
+            focus(id, v);
+        } finally {
+            if (reveal) v.setRevealOnFocusHint(true);
+        }
+    }
+
+    /**
      * `ref.focus()` on a managed stop: makes it focusable and focuses it,
      * at once when it is shown, else once it is (`PendingFocus`). The
      * request is explicit, so it opts into touch-mode focus as an
@@ -4685,6 +4802,10 @@ final class Mounter {
         if (view instanceof WidgetBox) return;
         if (view instanceof Node) {
             int id = ((Node) view).nodeId();
+            // A `disabled` view takes its whole subtree out of Tab (#4612), as
+            // the core's walk and the other backends do: the stops and inputs
+            // inside it are not disabled themselves.
+            if (id != 1 && views.get(id) == view && !keyEnabled(id)) return;
             // A split's content wrapper shares its outer box's id; only the
             // mapped view is the stop.
             if (id != 1 && views.get(id) == view && managed(view) && focusStop(id)) {
@@ -4768,6 +4889,24 @@ final class Mounter {
             }
         }
         if (v.getParent() != null) v.getParent().requestDisallowInterceptTouchEvent(true);
+        // And the scroll views inside it that the touch went through: the pan has the drag now, as on the other
+        // platforms. In the move that activates it, the finger can pass their touch slop too (a mostly sideways
+        // diagonal on a sideways pan around a vertical list): unblocked, the list scrolled along with the pan.
+        blockInside(v);
+    }
+
+    /** {@link #gateBlock}'s scroll views under the touch inside {@code v}. */
+    private void blockInside(View v) {
+        if (!(v instanceof ViewGroup)) return;
+        ViewGroup group = (ViewGroup) v;
+        for (int i = 0; i < group.getChildCount(); i++) {
+            View child = group.getChildAt(i);
+            if (child instanceof ScrollBox && ((ScrollBox) child).touching) {
+                ((ScrollBox) child).gateBlocked = true;
+                gatedScrolls.add((ScrollBox) child);
+            }
+            blockInside(child);
+        }
     }
 
     /** The touches of an activated pan gate ended. */
@@ -4790,10 +4929,22 @@ final class Mounter {
     static final class PressAt {
         float x, y, rawX, rawY;
         int meta;
+        /** When the finger went down and lifted (event times, uptime ms; 0: not yet), and where it went down (raw px). */
+        long downTime, upTime;
+        float downRawX, downRawY;
 
         /** Follows the touch's events (the pressed view's own). */
         void track(android.view.MotionEvent e) {
-            if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN) meta = e.getMetaState();
+            int action = e.getActionMasked();
+            if (action == android.view.MotionEvent.ACTION_DOWN) {
+                meta = e.getMetaState();
+                downTime = e.getEventTime();
+                upTime = 0;
+                downRawX = e.getRawX();
+                downRawY = e.getRawY();
+            } else if (action == android.view.MotionEvent.ACTION_UP) {
+                upTime = e.getEventTime();
+            }
             x = e.getX();
             y = e.getY();
             rawX = e.getRawX();
@@ -4818,7 +4969,34 @@ final class Mounter {
         root.getLocationOnScreen(rootAt);
         float d = density;
         Native.press(handle, id, kind, at.x / d, at.y / d,
-                (at.rawX - rootAt[0]) / d, (at.rawY - rootAt[1]) / d, modifiers(at.meta), 1);
+                (at.rawX - rootAt[0]) / d, (at.rawY - rootAt[1]) / d, modifiers(at.meta), clicks(id, kind, v, at));
+    }
+
+    /** The last tap (a {@code PRESS}): its node, when and where its finger went down and lifted, and its count. */
+    private int lastTapNode = -1, lastTapCount;
+    private long lastTapUp;
+    private float lastTapX, lastTapY;
+
+    /**
+     * The consecutive taps a press of {@code id} is (`PressEvent.clickCount`, as UIKit's `tapCount`): one more than
+     * the tap before when the finger went down on the same view within Android's double-tap timeout of that tap's
+     * lift and slop of where it went down, else one. A {@code PRESS} becomes the tap the next one counts from.
+     */
+    private int clicks(int id, int kind, View v, PressAt at) {
+        int clicks = 1;
+        if (id == lastTapNode && at.downTime >= lastTapUp
+                && at.downTime - lastTapUp <= android.view.ViewConfiguration.getDoubleTapTimeout()) {
+            float slop = android.view.ViewConfiguration.get(v.getContext()).getScaledDoubleTapSlop();
+            if (Math.hypot(at.downRawX - lastTapX, at.downRawY - lastTapY) <= slop) clicks = lastTapCount + 1;
+        }
+        if (kind == Native.PRESS && at.downTime > 0) {
+            lastTapNode = id;
+            lastTapCount = clicks;
+            lastTapUp = at.upTime > 0 ? at.upTime : android.os.SystemClock.uptimeMillis();
+            lastTapX = at.downRawX;
+            lastTapY = at.downRawY;
+        }
+        return clicks;
     }
 
     /** Modifier keys of a meta state: 1 Ctrl, 2 Alt, 4 Shift, 8 Meta. */
@@ -4863,6 +5041,7 @@ final class Mounter {
     }
 
     void eventMap(int id, int kind, String[] keys, Object[] values) {
+        if (sends != null) sends.accept("event " + id + " " + kind);
         long handle = handle();
         if (handle == 0) return;
         Native.eventMap(handle, id, kind, keys, values);
@@ -4874,10 +5053,29 @@ final class Mounter {
      * no app to tell, and the native side takes a live handle only.
      */
     void event(int id, int kind, String text, int count, float x, float y) {
+        if (sends != null) sends.accept("event " + id + " " + kind);
         long handle = handle();
         if (handle == 0) return;
         Native.event(handle, id, kind, text, count, x, y);
     }
+
+    /**
+     * The stack popped page {@code id} itself and flew its heroes back ({@link HeroFlight}), however many showed at
+     * both ends: the core moves none of them again when the app takes the page out, and one that did not fly leaves
+     * with the page. Sent before the page's {@code DISMISS}.
+     */
+    void heroesReturned(int id) {
+        if (sends != null) sends.accept("heroesReturned " + id);
+        long handle = handle();
+        if (handle == 0) return;
+        Native.heroesReturned(handle, id);
+    }
+
+    /**
+     * Tests: hears what goes to the engine through {@link #event}, {@link #eventMap} and {@link #heroesReturned},
+     * in order, whether an engine runs or not. Null otherwise.
+     */
+    java.util.function.Consumer<String> sends;
 
     void zoom(int id, float scale) {
         long handle = handle();
@@ -4888,7 +5086,9 @@ final class Mounter {
     void scroll(int id, float x, float y, int applied) {
         long handle = handle();
         if (handle == 0) return;
+        long start = host.measuring ? System.nanoTime() : 0;
         outputs(Native.scroll(handle, id, x, y, applied));
+        if (start != 0) Native.perfWork(handle, NshView.PERF_SCROLL, System.nanoTime() - start, true);
     }
 
     void inputScroll(int id, float y, float contentWidth, float contentHeight, float width, float height) {

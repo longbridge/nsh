@@ -3,7 +3,7 @@
 use nsh_core::{
     EventKind, EventPayload, NodeId, PayloadValue, Point, ROOT_ID, ViewKind,
     input::{has_press, next_states},
-    keymap::{KeyMatch, Keystroke},
+    keymap::{KeyFocus, KeyMatch, Keystroke},
     tailwind::state::{FOCUS_WITHIN, FOCUSED},
 };
 use nsh_engine::EngineControl;
@@ -881,6 +881,21 @@ impl Keyboard {
         tree.get(self.focused?)?.field.as_ref()?.cursor()
     }
 
+    pub(crate) fn key_focus(&self, tree: &Mounter) -> KeyFocus {
+        let mut focus = KeyFocus::default();
+        if let Some(id) = self.focused {
+            if let Some(span) = tree.spans.get(&id) {
+                focus.control = has_press(span.events);
+            } else if let Some(view) = tree.get(id) {
+                focus.editing = view.kind == ViewKind::Input;
+                focus.control = !focus.editing
+                    && !view.props.accessibility.state.disabled
+                    && has_press(view.events);
+            }
+        }
+        focus
+    }
+
     pub(crate) fn shortcut(
         &self,
         tree: &Mounter,
@@ -908,11 +923,8 @@ impl Keyboard {
     }
 
     fn find(&self, tree: &Mounter, stroke: Keystroke, repeat: bool, command_key: bool) -> KeyMatch {
-        let editing = self
-            .focused
-            .and_then(|id| tree.get(id))
-            .is_some_and(|v| v.kind == ViewKind::Input);
-        let mut found = tree.keymap.find(stroke, editing, repeat);
+        let focus = self.key_focus(tree);
+        let mut found = tree.keymap.find_with(ROOT_ID, stroke, focus, repeat);
         // A terminal that cannot report Cmd sends Ctrl for it on macOS: the
         // app's `mod-` / `cmd+` bindings take Ctrl there.
         if matches!(found, KeyMatch::None)
@@ -924,7 +936,7 @@ impl Keyboard {
             let mut command = stroke;
             command.modifiers.ctrl = false;
             command.modifiers.cmd = true;
-            found = tree.keymap.find(command, editing, repeat);
+            found = tree.keymap.find_with(ROOT_ID, command, focus, repeat);
         }
         found
     }
@@ -950,17 +962,13 @@ impl Keyboard {
         let Some(text) = typed_text(key) else {
             return false;
         };
-        let editing = self
-            .focused
-            .and_then(|id| tree.get(id))
-            .is_some_and(|v| v.kind == ViewKind::Input);
+        let focus = self.key_focus(tree);
         // A binding passing the key through took it.
-        if stroke.is_some_and(|stroke| tree.keymap.find(stroke, editing, repeat) != KeyMatch::None)
-        {
+        if stroke.is_some_and(|stroke| {
+            tree.keymap.find_with(ROOT_ID, stroke, focus, repeat) != KeyMatch::None
+        }) {
             return false;
         }
-        let mut focus = nsh_core::keymap::KeyFocus::default();
-        focus.editing = editing;
         match tree
             .keymap
             .find_typed(ROOT_ID, text, modifiers, focus, repeat, false)

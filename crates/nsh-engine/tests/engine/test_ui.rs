@@ -29,7 +29,8 @@ pub(crate) fn registry() -> Registry {
         .register::<Sheet>()
         .register::<Shortcut>()
         .register::<WindowArea>()
-        .register::<HidesTitleBar>();
+        .register::<HidesTitleBar>()
+        .register::<ThemeToggle>();
     registry
 }
 
@@ -638,4 +639,18 @@ pub(crate) fn WindowArea() -> impl IntoElement {
             area.right.0
         )
     })
+}
+
+/// Switches the app's appearance from Rust (`set_color_scheme`) when pressed.
+#[component]
+pub(crate) fn ThemeToggle() -> impl IntoElement {
+    nsh_base::button()
+        .on_press(|| {
+            set_color_scheme(if dark() {
+                Appearance::Light
+            } else {
+                Appearance::Dark
+            });
+        })
+        .child(text(move || if dark() { "to-light" } else { "to-dark" }))
 }

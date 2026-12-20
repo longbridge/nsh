@@ -245,8 +245,8 @@ enum Command {
         trace: bool,
         /// Log the performance monitor's readings of the apps the tests
         /// open, once a second: frame rate, frame and commit costs, CPU,
-        /// memory (`--target linux`, `macos`, `windows` or `ios`; shown with
-        /// `-v`).
+        /// memory (`--target linux`, `macos`, `windows`, `ios` or `android`;
+        /// shown with `-v`).
         #[arg(long)]
         fps: bool,
         /// Output format for test results: `default` (terminal on stderr) or
@@ -446,8 +446,8 @@ enum Command {
         trace: bool,
         /// Show the performance monitor over the app: frame rate, frame and
         /// commit costs, CPU, GPU, memory (`--target macos` and `linux`; on
-        /// `macos`, `linux`, `windows` and `ios` the host also logs its
-        /// readings once a second, shown with `-v`). On `tui`, show FPS/idle,
+        /// `macos`, `linux`, `windows`, `ios` and `android` the host also logs
+        /// its readings once a second, shown with `-v`). On `tui`, show FPS/idle,
         /// frame p95, apply/draw/flush times, bytes and changed Cells; C-h p
         /// toggles the line.
         #[arg(long)]
@@ -597,7 +597,8 @@ enum Command {
     /// nshm (such as nsh-extra) that this nsh has outgrown is first raised
     /// to this nsh's version, as that is the only one to take; so are the
     /// app's own crates' requirements on nsh's crates (`nsh-core = "0.8"`
-    /// becomes `"0.9"` with nsh 0.9) when no nshm are named.
+    /// becomes `"0.9"` with nsh 0.9) when no nshm are named, and their Git
+    /// dependencies on nsh are moved to the revision this nsh was built from.
     Update {
         /// The nshm to update, by package name (default: all).
         names: Vec<String>,
@@ -2689,24 +2690,24 @@ mod command_tests {
     }
 
     #[test]
-    fn the_tests_own_binary_sits_in_the_checkouts_target() {
-        // A path in the checkout's `target`, as the executable's is when
-        // cargo built it there (`CARGO_TARGET_DIR` elsewhere included, the
-        // walk is over the path given, not where this test runs from).
-        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let exe = manifest
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("target/debug/nsh-under-test.exe");
-        let dir = checkout_of(&exe).expect("the checkout is the manifest's grandparent");
-        assert!(
-            dir.join("Cargo.toml").is_file(),
-            "{} is the checkout",
-            dir.display()
-        );
-        assert!(dir.join("crates/nsh-cli").is_dir());
+    fn checkout_discovery_distinguishes_vendored_sources_from_a_git_checkout() {
+        use std::fs;
+
+        let root = std::env::temp_dir().join(format!("nsh-checkout-{}", std::process::id()));
+        let tree = root.join("vendor/nsh");
+        let exe = tree.join("target/debug/nsh-under-test.exe");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::create_dir_all(tree.join("crates/nsh-cli")).unwrap();
+        assert_eq!(checkout_of(&exe), None);
+
+        let git = tree.join(".git");
+        fs::write(&git, "gitdir: ../../.git/worktrees/nsh").unwrap();
+        assert_eq!(checkout_of(&exe), Some(tree.as_path()));
+        fs::remove_file(&git).unwrap();
+        fs::create_dir(git).unwrap();
+        assert_eq!(checkout_of(&exe), Some(tree.as_path()));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

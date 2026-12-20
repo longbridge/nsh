@@ -256,6 +256,10 @@ mod imp {
                 }
                 errors.report(&error);
             }));
+            #[cfg(debug_assertions)]
+            let map = symbolicator.clone();
+            #[cfg(debug_assertions)]
+            host.set_source_mapper(Rc::new(move |site| map.borrow_mut().rewrite(site)));
             // Unhandled rejections are logged only, as browsers do: the
             // app's error handler and the overlay get exceptions.
             let (map, stopping) = (symbolicator.clone(), stop.clone());
@@ -510,6 +514,10 @@ mod imp {
             self.host.set_input_modality(modality);
         }
 
+        pub(crate) fn set_appearance(&self, appearance: nsh_core::platform::Appearance) {
+            self.host.set_appearance(appearance);
+        }
+
         pub(crate) fn set_tokens(&self, tokens: Arc<nsh_core::element::Tokens>) {
             self.host.set_tokens(tokens);
         }
@@ -708,6 +716,10 @@ mod stub {
         }
 
         pub(crate) fn set_input_modality(&self, _: nsh_core::platform::InputModality) {
+            match *self {}
+        }
+
+        pub(crate) fn set_appearance(&self, _: nsh_core::platform::Appearance) {
             match *self {}
         }
 

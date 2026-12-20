@@ -81,6 +81,8 @@ pub mod svg;
 #[cfg(not(feature = "svg"))]
 #[path = "svg_off.rs"]
 pub mod svg;
+#[doc(hidden)]
+pub mod words;
 
 /// Expanded by `asset!`/`assets!` for an SVG file: fails the build when the
 /// native runtime has no SVG renderer, instead of an image that never shows.
@@ -204,7 +206,7 @@ pub use crate::{
     input::FocusDirection,
     keyboard::{KeyCapture, KeyEvent},
     mount::{
-        AudioSession, ImageOptions, InputConfig, ModalConfig, MountBatch, MountItem,
+        AudioSession, HeroLink, ImageOptions, InputConfig, ModalConfig, MountBatch, MountItem,
         NO_NATIVE_HEADER, NativeProps, NavShader, ScreenConfig, ScrollBehavior, StickyCell,
         VideoProps, ViewKind, WebProps,
     },

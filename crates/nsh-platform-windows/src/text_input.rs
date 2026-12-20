@@ -124,7 +124,7 @@ use windows::{
                 IMF_SPELLCHECKING, IMF_TKBPREDICTION, PFA_CENTER, PFA_JUSTIFY, PFA_LEFT, PFA_RIGHT,
                 PFM_ALIGNMENT, PFM_LINESPACING, PFM_RTLPARA, SCF_ALL, SCF_DEFAULT,
                 SES_EX_NOACETATESELECTION, SES_USECTF, TM_MULTICODEPAGE, TM_MULTILEVELUNDO,
-                TM_RICHTEXT, TO_ADVANCEDTYPOGRAPHY, TXTBIT_AUTOWORDSEL, TXTBIT_CHARFORMATCHANGE,
+                TM_RICHTEXT, TO_ADVANCEDTYPOGRAPHY, TXTBIT_CHARFORMATCHANGE,
                 TXTBIT_CLIENTRECTCHANGE, TXTBIT_D2DDWRITE, TXTBIT_DISABLEDRAG, TXTBIT_EXTENTCHANGE,
                 TXTBIT_HIDESELECTION, TXTBIT_MAXLENGTHCHANGE, TXTBIT_MULTILINE,
                 TXTBIT_PARAFORMATCHANGE, TXTBIT_READONLY, TXTBIT_RICHTEXT, TXTBIT_SCROLLBARCHANGE,
@@ -179,7 +179,7 @@ const MK_SHIFT: usize = 0x0004;
 const MK_CONTROL: usize = 0x0008;
 
 /// The text input `view` holds now (`None`: it is no input).
-#[cfg(feature = "dev")]
+#[cfg(any(feature = "dev", test))]
 pub(crate) fn current_text(view: &crate::view::NshView) -> Option<String> {
     let input = view.state().input.clone()?;
     Some(input.text())
@@ -1797,12 +1797,11 @@ const TEXT_MODE: i32 = TM_RICHTEXT.0 | TM_MULTILEVELUNDO.0 | TM_MULTICODEPAGE.0;
 /// drop stays off (the window is the drop target of files).
 fn base_bits(config: &InputConfig) -> u32 {
     // The selection shows only while the field has the keys, as on the
-    // other platforms.
-    let mut bits = TXTBIT_D2DDWRITE
-        | TXTBIT_RICHTEXT
-        | TXTBIT_AUTOWORDSEL
-        | TXTBIT_DISABLEDRAG
-        | TXTBIT_HIDESELECTION;
+    // other platforms. No `TXTBIT_AUTOWORDSEL`: a drag selects by
+    // characters as in Windows' plain text boxes and the other platforms;
+    // with it a drag snapped to whole words, so one CJK character could not
+    // be selected (a segmented word is often two).
+    let mut bits = TXTBIT_D2DDWRITE | TXTBIT_RICHTEXT | TXTBIT_DISABLEDRAG | TXTBIT_HIDESELECTION;
     if config.multiline {
         bits |= TXTBIT_MULTILINE | TXTBIT_WORDWRAP;
     }
@@ -2191,7 +2190,7 @@ pub(crate) fn accessible_flags(view: &NshView) -> Option<(bool, bool)> {
 
 /// Replaces the field's text as typing it would (UI Automation's
 /// `SetValue`): `maxLength` applies, undo takes it back and the change is
-/// reported. False when it cannot (read-only).
+/// reported. False when it cannot (read-only or during an IME composition).
 #[allow(dead_code)] // For `crate::access`'s Value pattern.
 pub(crate) fn set_accessible_value(surface: &Rc<Surface>, view: &NshView, text: &str) -> bool {
     let Some(input) = input_of(view) else {
@@ -2199,7 +2198,10 @@ pub(crate) fn set_accessible_value(surface: &Rc<Surface>, view: &NshView, text: 
     };
     // An editor's sink holds the keyboard's context, not the document:
     // replacing it would not set the document.
-    if !input.config.borrow().editable || crate::access::is_editor_sink(&view.state()) {
+    if !input.config.borrow().editable
+        || input.is_composing()
+        || crate::access::is_editor_sink(&view.state())
+    {
         return false;
     }
     let text = pasted(text, input.multiline());
@@ -2258,6 +2260,14 @@ pub(crate) fn composing_focused_in(surface: &Surface, window: NodeId) -> bool {
         .is_some_and(|input| input.is_composing())
 }
 
+/// Whether the focused field in `window` is a secure text field
+/// (`secureTextEntry`).
+pub(crate) fn secure_focused_in(surface: &Surface, window: NodeId) -> bool {
+    focused_in(surface, window)
+        .and_then(|view| input_of(&view))
+        .is_some_and(|input| input.config.borrow().secure)
+}
+
 /// Flushes pending RichEdit notifications (`NOTES_LATER`) on the focused field
 /// in `window` so deferred text, selection, or composition updates are emitted
 /// before a subsequent `KeyCommand`.
@@ -2288,6 +2298,11 @@ pub(crate) fn blinks_caret_for_test(view: &NshView) -> bool {
     blink::carets().iter().any(|v| v == view)
 }
 
+#[cfg(test)]
+pub(crate) fn text_for_test(view: &NshView) -> String {
+    input_of(view).map(|input| input.text()).unwrap_or_default()
+}
+
 /// Updates RichEdit's client origin and IME placement when the surface's
 /// focused field lies inside `ancestor` (used on motion-cache hits where
 /// descendant `draw` calls are skipped).
@@ -2302,6 +2317,11 @@ pub(crate) fn follow_focused_in(surface_key: u64, ancestor: &NshView) {
     {
         input.follow(&field);
     }
+}
+
+/// Whether `view`'s input is multiline (false for a view with none).
+pub(crate) fn multiline(view: &NshView) -> bool {
+    input_of(view).is_some_and(|i| i.multiline())
 }
 
 /// True while `view` hosts a text input with an active IME composition.
@@ -2437,6 +2457,9 @@ fn set_focus(surface: &Rc<Surface>, view: Option<&NshView>) {
     }
     let old = focused(surface);
     if old.as_ref() == view {
+        if let Some(view) = view {
+            crate::native::take_keyboard(surface, crate::app_window::window_of(surface, view));
+        }
         return;
     }
     if let Some(view) = view {
@@ -2466,10 +2489,13 @@ fn set_focus(surface: &Rc<Surface>, view: Option<&NshView>) {
     if let Some(view) = view
         && let Some(input) = input_of(view)
     {
+        let window = crate::app_window::window_of(surface, view);
+        // SetFocus sends WM_SETFOCUS synchronously. Let it update the active
+        // window before it can see the new field and activate its editor.
+        crate::native::take_keyboard(surface, window);
         FOCUS.with(|f| f.borrow_mut().entry(surface.key()).or_default().view = Some(view.clone()));
         input.focused.set(true);
         input.record_retries.set(0);
-        let window = crate::app_window::window_of(surface, view);
         input.active.set(window_active_in(surface, window));
         input.follow(view);
         update_ime(surface);
@@ -2860,6 +2886,12 @@ fn report_composition(surface: &Surface, view: &NshView, input: &InputState) {
     let now = input.composed_text();
     if *input.composed.borrow() != now {
         input.composed.replace(now.clone());
+        // The core measures what the input shows meanwhile (RichEdit's text
+        // holds the marked text), so a composition that wraps a line grows
+        // a multiline input before it commits.
+        let shown = now.is_some().then(|| input.text());
+        let id = view.id();
+        surface.control(|c| c.input_composing(id, shown));
         send(surface, view, EventKind::CompositionChange, || {
             EventPayload::Map(vec![
                 ("composing", PayloadValue::Bool(now.is_some())),
@@ -3601,22 +3633,15 @@ pub(crate) fn scroll_to(view: &NshView, y: Points) {
     }
 }
 
-/// Opens the edit menu of input `view` (`Command::OpenEditMenu`: a
-/// component drawing its own selection, `RichEditor`'s) at the origin of
-/// `bounds` (in the root view), offering `actions` with Windows' own
-/// labels. Paste is the input's own paste (`onPaste`, as Ctrl+V's); the
-/// others are reported as [`EventKind::EditAction`].
-pub(crate) fn open_edit_menu(
-    surface: &Rc<Surface>,
+fn edit_menu_items(
     view: &NshView,
-    bounds: nsh_core::Bounds<Points>,
     actions: &[nsh_core::EditAction],
-) {
+) -> Vec<crate::chrome::LocalItem> {
     use nsh_core::{EditAction as A, desktop::MenuRole, element::PropEnum};
 
     use crate::chrome::{Action, LocalItem};
-    crate::chrome::close_edit_menu(surface);
-    let items: Vec<LocalItem> = [A::Cut, A::Copy, A::Paste, A::SelectAll]
+    let paste_enabled = input_of(view).is_none_or(|input| can_paste(&input));
+    [A::Cut, A::Copy, A::Paste, A::SelectAll]
         .into_iter()
         .filter(|a| actions.contains(a))
         .map(|a| {
@@ -3643,11 +3668,26 @@ pub(crate) fn open_edit_menu(
             LocalItem::Item {
                 role: Some(role),
                 label: String::new(),
-                enabled: true,
+                enabled: a != A::Paste || paste_enabled,
                 action,
             }
         })
-        .collect();
+        .collect()
+}
+
+/// Opens the edit menu of input `view` (`Command::OpenEditMenu`: a
+/// component drawing its own selection, `RichEditor`'s) at the origin of
+/// `bounds` (in the root view), offering `actions` with Windows' own
+/// labels. Paste is the input's own paste (`onPaste`, as Ctrl+V's); the
+/// others are reported as [`EventKind::EditAction`].
+pub(crate) fn open_edit_menu(
+    surface: &Rc<Surface>,
+    view: &NshView,
+    bounds: nsh_core::Bounds<Points>,
+    actions: &[nsh_core::EditAction],
+) {
+    crate::chrome::close_edit_menu(surface);
+    let items = edit_menu_items(view, actions);
     if items.is_empty() {
         return;
     }
@@ -3732,10 +3772,10 @@ pub(crate) fn context_menu(
             item(
                 Some(MenuRole::Paste),
                 "",
-                editable
-                    && (crate::system::clipboard_has_text()
-                        || (view.state().events.contains(EventKind::Paste)
-                            && crate::system::clipboard_has_image())),
+                can_paste(&input)
+                    && crate::system::clipboard_has_paste_payload(
+                        view.state().events.contains(EventKind::Paste),
+                    ),
                 paste_action,
             ),
             item(
@@ -3881,7 +3921,7 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
             // key press; Shift+Delete cuts, which is no key press.
             let changed = process(surface, &view, &input);
             let cut = vk == VK_DELETE.0 && m.shift && !m.ctrl;
-            if (changed || empty) && !cut {
+            if (changed || (vk == VK_BACK.0 && empty)) && !cut {
                 key_press(surface, &view, "Backspace");
             }
             true
@@ -3894,14 +3934,15 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
                 notify_composition(surface, &view, CPS_COMPLETE);
                 return true;
             }
+            if !editable {
+                return true;
+            }
             let behavior = input.config.borrow().submit();
             match return_key(behavior, multiline, m) {
                 None => {
-                    if editable {
-                        replace_selection(&input, "\r");
-                        if process(surface, &view, &input) {
-                            key_press(surface, &view, "Enter");
-                        }
+                    replace_selection(&input, "\r");
+                    if process(surface, &view, &input) {
+                        key_press(surface, &view, "Enter");
                     }
                 }
                 Some(blur) => submit(surface, &view, &input, blur),
@@ -3938,7 +3979,7 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
             0x41 | 0x43 | 0x58 => forward(&input),
             _ if vk == VK_INSERT.0 && !m.shift => forward(&input),
             0x56 => {
-                if editable {
+                if can_paste(&input) {
                     paste(surface, &view, &input);
                 }
                 true
@@ -3960,7 +4001,7 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
             _ => false,
         },
         _ if vk == VK_INSERT.0 && m.shift && !m.ctrl => {
-            if editable {
+            if can_paste(&input) {
                 paste(surface, &view, &input);
             }
             true
@@ -3969,11 +4010,19 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     }
 }
 
+/// Whether a paste may run in `input`: editable and outside an IME composition.
+fn can_paste(input: &InputState) -> bool {
+    input.config.borrow().editable && !input.is_composing()
+}
+
 /// A paste (Ctrl+V, Shift+Insert, the menu): reports what the clipboard
 /// holds (`onPaste`) if the app listens, then inserts its text as
 /// `pasteBehavior` says. The clipboard is read only here, on the user's
-/// paste.
+/// paste. Nothing happens in a read-only field or during an IME composition.
 fn paste(surface: &Surface, view: &NshView, input: &InputState) {
+    if !can_paste(input) {
+        return;
+    }
     let text = crate::system::clipboard_text();
     let mut paste = nsh_core::PasteEvent::new(text.unwrap_or_default());
     if view.state().events.contains(EventKind::Paste) {
@@ -3989,13 +4038,17 @@ fn paste(surface: &Surface, view: &NshView, input: &InputState) {
 
 /// Pastes `paste` into `view` as the user's paste of it does: reports it
 /// (`onPaste`) if the app listens, then inserts its text as
-/// `pasteBehavior` says.
+/// `pasteBehavior` says. Nothing happens in a read-only field or during an
+/// IME composition.
 fn paste_content(
     surface: &Surface,
     view: &NshView,
     input: &InputState,
     paste: nsh_core::PasteEvent,
 ) {
+    if !can_paste(input) {
+        return;
+    }
     let text = paste.text.clone();
     if view.state().events.contains(EventKind::Paste) {
         surface.event(
@@ -7634,6 +7687,611 @@ mod tests {
             editor(&input).raw_selection(),
             (1, 22),
             "Shift+Right on a backward selection must advance its active start"
+        );
+
+        destroyed(&surface);
+    }
+
+    #[test]
+    fn paste_is_blocked_while_composing_and_resumes_after_end() {
+        use nsh_core::{EditAction, PasteBehavior, PasteEvent, desktop::MenuRole};
+
+        use crate::chrome::LocalItem;
+
+        let key_event = |vk: u16, modifiers: Modifiers| crate::input::KeyEvent {
+            vk,
+            down: true,
+            repeat: false,
+            modifiers,
+            scan: 0,
+            extended: false,
+            sys: false,
+            translated: false,
+            time: None,
+        };
+        let ctrl_v = key_event(
+            0x56,
+            Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        );
+        let shift_insert = key_event(
+            VK_INSERT.0,
+            Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        );
+
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        let view = NshView::new(522, nsh_core::ViewKind::Input);
+        view.insert_before(&surface.root, None);
+        {
+            let mut state = view.state_mut();
+            state.events.set(EventKind::Paste, true);
+            state.events.set(EventKind::CompositionChange, true);
+        }
+        create(&surface, &view);
+        config(&surface, &view, &InputConfig::default());
+        set_focus(&surface, Some(&view));
+        let input = input_of(&view).expect("input");
+        let id = view.id();
+
+        value(&view, "abc", 1);
+        input.send(EM_SETSEL, 1, 2);
+        input.with_editor(Editor::take_notes);
+        surface.take_events();
+
+        // Even before `process()` records `input.composing`, the host's
+        // synchronous composition flag must block paste.
+        input.with_editor(Editor::start_composition);
+        assert!(input.is_composing());
+        assert!(key(&surface, &ctrl_v));
+        assert!(key(&surface, &shift_insert));
+        paste(&surface, &view, &input);
+        paste_content(&surface, &view, &input, PasteEvent::new("CLIP"));
+        assert!(surface.take_events().is_empty());
+        assert_eq!(input.text(), "abc");
+
+        // With active preedit text in RichEdit, every paste entry point is a
+        // no-op and preserves the composition span without emitting `onPaste`.
+        replace_selection(&input, "ni");
+        process(&surface, &view, &input);
+        assert!(input.is_composing());
+        assert_eq!(input.text(), "anic");
+        assert_eq!(input.composed_text().as_deref(), Some("ni"));
+        assert_eq!(input.committed_text(), "ac");
+        surface.take_events();
+
+        assert!(key(&surface, &ctrl_v));
+        assert!(key(&surface, &shift_insert));
+        paste(&surface, &view, &input);
+        paste_content(&surface, &view, &input, PasteEvent::new("CLIP"));
+
+        let items = edit_menu_items(&view, &[EditAction::Copy, EditAction::Paste]);
+        let paste_item = items.iter().find_map(|item| match item {
+            LocalItem::Item {
+                role: Some(MenuRole::Paste),
+                enabled,
+                action,
+                ..
+            } => Some((*enabled, action.clone())),
+            _ => None,
+        });
+        let (paste_enabled, paste_action) = paste_item.expect("paste item");
+        assert!(!paste_enabled);
+        paste_action(&surface);
+
+        assert!(surface.take_events().is_empty());
+        assert!(input.is_composing());
+        assert_eq!(input.text(), "anic");
+        assert_eq!(input.composed_text().as_deref(), Some("ni"));
+        assert_eq!(input.committed_text(), "ac");
+
+        // Commit composition; pasting resumes normally.
+        input.send(EM_SETSEL, 1, 3);
+        replace_selection(&input, "X");
+        input.with_editor(Editor::end_composition);
+        process(&surface, &view, &input);
+        assert!(!input.is_composing());
+        assert_eq!(input.text(), "aXc");
+        surface.take_events();
+
+        paste_content(&surface, &view, &input, PasteEvent::new("CLIP"));
+        assert_eq!(input.text(), "aXCLIPc");
+        let events = surface.take_events();
+        assert!(events.iter().any(|(ev_id, kind, payload)| {
+            *ev_id == id
+                && *kind == EventKind::Paste
+                && matches!(payload, EventPayload::Paste(p) if p.text == "CLIP")
+        }));
+        assert!(events.iter().any(|(ev_id, kind, payload)| {
+            *ev_id == id
+                && *kind == EventKind::ChangeText
+                && matches!(payload, EventPayload::Text { text, .. } if text == "aXCLIPc")
+        }));
+
+        // Switch to `Report` so shortcut and menu paste paths are verified
+        // without depending on the system clipboard contents.
+        config(
+            &surface,
+            &view,
+            &InputConfig {
+                paste_behavior: PasteBehavior::Report,
+                ..InputConfig::default()
+            },
+        );
+        surface.take_events();
+
+        assert!(key(&surface, &ctrl_v));
+        assert!(
+            surface
+                .take_events()
+                .iter()
+                .any(|(ev_id, kind, _)| *ev_id == id && *kind == EventKind::Paste)
+        );
+        assert!(key(&surface, &shift_insert));
+        assert!(
+            surface
+                .take_events()
+                .iter()
+                .any(|(ev_id, kind, _)| *ev_id == id && *kind == EventKind::Paste)
+        );
+
+        let items = edit_menu_items(&view, &[EditAction::Paste]);
+        let (paste_enabled, paste_action) = items
+            .iter()
+            .find_map(|item| match item {
+                LocalItem::Item {
+                    role: Some(MenuRole::Paste),
+                    enabled,
+                    action,
+                    ..
+                } => Some((*enabled, action.clone())),
+                _ => None,
+            })
+            .expect("paste item");
+        assert!(paste_enabled);
+        paste_action(&surface);
+        assert!(
+            surface
+                .take_events()
+                .iter()
+                .any(|(ev_id, kind, _)| *ev_id == id && *kind == EventKind::Paste)
+        );
+
+        destroyed(&surface);
+    }
+
+    #[test]
+    fn set_accessible_value_is_blocked_while_composing_and_resumes_after_end() {
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        let view = NshView::new(523, nsh_core::ViewKind::Input);
+        view.insert_before(&surface.root, None);
+        view.state_mut()
+            .events
+            .set(EventKind::CompositionChange, true);
+        create(&surface, &view);
+        config(&surface, &view, &InputConfig::default());
+        let input = input_of(&view).expect("input");
+        let id = view.id();
+
+        value(&view, "abc", 1);
+        input.send(EM_SETSEL, 1, 2);
+        input.with_editor(Editor::take_notes);
+        surface.take_events();
+
+        // Synchronous composition start (before `process()`) rejects `SetValue`.
+        input.with_editor(Editor::start_composition);
+        assert!(!set_accessible_value(&surface, &view, "replaced"));
+        assert!(surface.take_events().is_empty());
+        assert_eq!(input.text(), "abc");
+
+        // Active composition rejects `SetValue` and leaves preedit intact.
+        replace_selection(&input, "ni");
+        process(&surface, &view, &input);
+        assert!(input.is_composing());
+        assert_eq!(input.text(), "anic");
+        assert_eq!(input.composed_text().as_deref(), Some("ni"));
+        assert_eq!(input.committed_text(), "ac");
+        surface.take_events();
+
+        assert!(!set_accessible_value(&surface, &view, "replaced"));
+        assert!(surface.take_events().is_empty());
+        assert!(input.is_composing());
+        assert_eq!(input.text(), "anic");
+        assert_eq!(input.composed_text().as_deref(), Some("ni"));
+        assert_eq!(input.committed_text(), "ac");
+
+        // Once composition ends, `SetValue` succeeds and reports the new text.
+        input.send(EM_SETSEL, 1, 3);
+        replace_selection(&input, "X");
+        input.with_editor(Editor::end_composition);
+        process(&surface, &view, &input);
+        assert!(!input.is_composing());
+        assert_eq!(input.text(), "aXc");
+        surface.take_events();
+
+        assert!(set_accessible_value(&surface, &view, "replaced"));
+        assert_eq!(input.text(), "replaced");
+        assert!(surface.take_events().iter().any(|(ev_id, kind, payload)| {
+            *ev_id == id
+                && *kind == EventKind::ChangeText
+                && matches!(payload, EventPayload::Text { text, .. } if text == "replaced")
+        }));
+
+        destroyed(&surface);
+    }
+
+    fn return_key_event(modifiers: Modifiers) -> KeyEvent {
+        KeyEvent {
+            vk: VK_RETURN.0,
+            down: true,
+            repeat: false,
+            modifiers,
+            scan: 0,
+            extended: false,
+            sys: false,
+            time: None,
+            translated: false,
+        }
+    }
+
+    fn setup_return_input(
+        surface: &Rc<Surface>,
+        id: NodeId,
+        editable: bool,
+        multiline: bool,
+        submit_behavior: SubmitBehavior,
+    ) -> (NshView, Rc<InputState>) {
+        let view = NshView::new(id, nsh_core::ViewKind::Input);
+        view.insert_before(&surface.root, None);
+        create(surface, &view);
+        let cfg = InputConfig {
+            editable,
+            multiline,
+            submit_behavior: Some(submit_behavior),
+            ..InputConfig::default()
+        };
+        config(surface, &view, &cfg);
+        value(&view, "hello", 0);
+        {
+            let mut state = view.state_mut();
+            state.events.set(EventKind::KeyPress, true);
+            state.events.set(EventKind::SubmitEditing, true);
+            state.events.set(EventKind::Blur, true);
+            state.events.set(EventKind::ChangeText, true);
+        }
+        let input = input_of(&view).unwrap();
+        set_focus(surface, Some(&view));
+        surface.take_events();
+        (view, input)
+    }
+
+    #[test]
+    fn readonly_single_line_return_does_not_submit_or_blur() {
+        for (idx, behavior) in [SubmitBehavior::BlurAndSubmit, SubmitBehavior::Submit]
+            .into_iter()
+            .enumerate()
+        {
+            let surface = Surface::new(Default::default());
+            surface.record_events();
+            let (view, input) =
+                setup_return_input(&surface, 7200 + idx as NodeId, false, false, behavior);
+
+            assert!(key(&surface, &return_key_event(Modifiers::default())));
+            assert!(
+                surface.take_events().is_empty(),
+                "read-only single-line input must not emit events on Return ({behavior:?})"
+            );
+            assert_eq!(
+                focused(&surface),
+                Some(view.clone()),
+                "read-only single-line input must keep focus on Return ({behavior:?})"
+            );
+            assert_eq!(input.text(), "hello");
+
+            destroyed(&surface);
+        }
+    }
+
+    #[test]
+    fn readonly_multiline_return_does_not_submit_or_blur() {
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        for (idx, behavior) in [
+            SubmitBehavior::Submit,
+            SubmitBehavior::BlurAndSubmit,
+            SubmitBehavior::Newline,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let surface = Surface::new(Default::default());
+            surface.record_events();
+            let (view, input) =
+                setup_return_input(&surface, 7210 + idx as NodeId, false, true, behavior);
+
+            for modifiers in [Modifiers::default(), ctrl, shift] {
+                assert!(key(&surface, &return_key_event(modifiers)));
+                assert!(
+                    surface.take_events().is_empty(),
+                    "read-only multiline input must not emit events on Return ({behavior:?}, {modifiers:?})"
+                );
+                assert_eq!(
+                    focused(&surface),
+                    Some(view.clone()),
+                    "read-only multiline input must keep focus on Return ({behavior:?}, {modifiers:?})"
+                );
+                assert_eq!(input.text(), "hello");
+            }
+
+            destroyed(&surface);
+        }
+    }
+
+    #[test]
+    fn editable_return_emits_key_press_and_submit_editing() {
+        let enter_payload = EventPayload::Map(vec![("key", PayloadValue::Str("Enter".into()))]);
+
+        // Single-line `Submit`: emits KeyPress("Enter") and SubmitEditing, keeps focus.
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        let (view, _) = setup_return_input(&surface, 7220, true, false, SubmitBehavior::Submit);
+        assert!(key(&surface, &return_key_event(Modifiers::default())));
+        assert_eq!(
+            surface.take_events(),
+            vec![
+                (7220, EventKind::KeyPress, enter_payload.clone()),
+                (
+                    7220,
+                    EventKind::SubmitEditing,
+                    EventPayload::Text {
+                        text: "hello".into(),
+                        count: 0,
+                    },
+                ),
+            ]
+        );
+        assert_eq!(focused(&surface), Some(view));
+        destroyed(&surface);
+
+        // Single-line `BlurAndSubmit`: emits KeyPress("Enter"), SubmitEditing, and Blur.
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        let _ = setup_return_input(&surface, 7221, true, false, SubmitBehavior::BlurAndSubmit);
+        assert!(key(&surface, &return_key_event(Modifiers::default())));
+        assert_eq!(
+            surface.take_events(),
+            vec![
+                (7221, EventKind::KeyPress, enter_payload.clone()),
+                (
+                    7221,
+                    EventKind::SubmitEditing,
+                    EventPayload::Text {
+                        text: "hello".into(),
+                        count: 0,
+                    },
+                ),
+                (7221, EventKind::Blur, EventPayload::None),
+            ]
+        );
+        assert_eq!(focused(&surface), None);
+        destroyed(&surface);
+
+        // Multiline `BlurAndSubmit`: Ctrl+Return submits and blurs; Shift+Return inserts a newline.
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        let (view, input) =
+            setup_return_input(&surface, 7222, true, true, SubmitBehavior::BlurAndSubmit);
+        assert!(key(&surface, &return_key_event(shift)));
+        assert_eq!(input.text(), "hello\n");
+        let events = surface.take_events();
+        assert!(events.contains(&(7222, EventKind::KeyPress, enter_payload.clone())));
+        assert!(
+            !events
+                .iter()
+                .any(|(_, kind, _)| *kind == EventKind::SubmitEditing)
+        );
+        assert_eq!(focused(&surface), Some(view));
+
+        assert!(key(&surface, &return_key_event(ctrl)));
+        assert_eq!(
+            surface.take_events(),
+            vec![
+                (7222, EventKind::KeyPress, enter_payload),
+                (
+                    7222,
+                    EventKind::SubmitEditing,
+                    EventPayload::Text {
+                        text: "hello\n".into(),
+                        count: 1,
+                    },
+                ),
+                (7222, EventKind::Blur, EventPayload::None),
+            ]
+        );
+        assert_eq!(focused(&surface), None);
+        destroyed(&surface);
+    }
+
+    fn delete_key_event(vk: u16, modifiers: Modifiers) -> crate::input::KeyEvent {
+        crate::input::KeyEvent {
+            vk,
+            down: true,
+            repeat: false,
+            modifiers,
+            scan: 0,
+            extended: vk == VK_DELETE.0,
+            sys: false,
+            time: None,
+            translated: false,
+        }
+    }
+
+    fn recorded_key_presses(surface: &Surface) -> Vec<String> {
+        surface
+            .take_events()
+            .into_iter()
+            .filter_map(|(_, kind, payload)| {
+                if kind != EventKind::KeyPress {
+                    return None;
+                }
+                match payload {
+                    EventPayload::Map(entries) => entries.into_iter().find_map(|(k, v)| match v {
+                        PayloadValue::Str(s) if k == "key" => Some(s),
+                        _ => None,
+                    }),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    /// Forward Delete in an empty input deletes nothing and must not emit
+    /// `KeyPress("Backspace")`, whereas Backspace in an empty editable input
+    /// still emits it (matching macOS and Linux).
+    #[test]
+    fn delete_in_empty_input_does_not_emit_backspace() {
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        let (view, input, mut cfg) = make_input_with_family(&surface, 522, "Segoe UI", "");
+        view.state_mut().frame =
+            Bounds::new(Point::default(), Size::new(Points(340.0), Points(100.0)));
+        view.insert_before(&surface.root, None);
+        view.state_mut().events.set(EventKind::KeyPress, true);
+        set_focus(&surface, Some(&view));
+        surface.take_events();
+
+        // Forward Delete in an empty editable input does not emit Backspace.
+        assert!(key(
+            &surface,
+            &delete_key_event(VK_DELETE.0, Modifiers::default())
+        ));
+        assert_eq!(input.text(), "");
+        assert!(
+            recorded_key_presses(&surface).is_empty(),
+            "VK_DELETE in an empty input must not emit KeyPress(\"Backspace\")"
+        );
+
+        // Backspace in an empty editable input still emits Backspace.
+        assert!(key(
+            &surface,
+            &delete_key_event(VK_BACK.0, Modifiers::default())
+        ));
+        assert_eq!(input.text(), "");
+        assert_eq!(recorded_key_presses(&surface), ["Backspace"]);
+
+        // Read-only empty input suppresses Backspace and Delete key presses.
+        cfg.editable = false;
+        config(&surface, &view, &cfg);
+        surface.take_events();
+        assert!(key(
+            &surface,
+            &delete_key_event(VK_BACK.0, Modifiers::default())
+        ));
+        assert!(key(
+            &surface,
+            &delete_key_event(VK_DELETE.0, Modifiers::default())
+        ));
+        assert!(recorded_key_presses(&surface).is_empty());
+
+        destroyed(&surface);
+    }
+
+    /// In a non-empty editable input, forward Delete emits
+    /// `KeyPress("Backspace")` only when it actually deletes text (not when
+    /// the caret is at the end, and not on a `Shift+Delete` cut).
+    #[test]
+    fn delete_in_non_empty_input_reports_backspace_only_when_deleting() {
+        struct OleGuard {
+            initialized: bool,
+            prev_clipboard: Option<String>,
+        }
+        impl Drop for OleGuard {
+            fn drop(&mut self) {
+                if let Some(prev) = self.prev_clipboard.as_deref() {
+                    crate::system::set_clipboard_text(HWND::default(), prev);
+                }
+                if self.initialized {
+                    // SAFETY: pairs the successful `OleInitialize` on this thread
+                    // after the test's surface and RichEdit have been dropped.
+                    unsafe { windows::Win32::System::Ole::OleUninitialize() };
+                }
+            }
+        }
+        let prev_clipboard = crate::system::clipboard_text();
+        // SAFETY: paired with `OleUninitialize` in `OleGuard::drop` on this thread.
+        let initialized = unsafe { windows::Win32::System::Ole::OleInitialize(None) }.is_ok();
+        let _ole = OleGuard {
+            initialized,
+            prev_clipboard,
+        };
+
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        let (view, input, _) = make_input_with_family(&surface, 523, "Segoe UI", "abc");
+        view.state_mut().frame =
+            Bounds::new(Point::default(), Size::new(Points(340.0), Points(100.0)));
+        view.insert_before(&surface.root, None);
+        view.state_mut().events.set(EventKind::KeyPress, true);
+        set_focus(&surface, Some(&view));
+
+        // Caret at end of text: forward Delete deletes nothing and emits no KeyPress.
+        input.send(EM_SETSEL, 3, 3);
+        process(&surface, &view, &input);
+        surface.take_events();
+        assert!(key(
+            &surface,
+            &delete_key_event(VK_DELETE.0, Modifiers::default())
+        ));
+        assert_eq!(input.text(), "abc");
+        assert!(
+            recorded_key_presses(&surface).is_empty(),
+            "VK_DELETE at end of text must not emit KeyPress(\"Backspace\")"
+        );
+
+        // Caret at start: forward Delete deletes 'a' and emits Backspace.
+        input.send(EM_SETSEL, 0, 0);
+        process(&surface, &view, &input);
+        surface.take_events();
+        assert!(key(
+            &surface,
+            &delete_key_event(VK_DELETE.0, Modifiers::default())
+        ));
+        assert_eq!(input.text(), "bc");
+        assert_eq!(recorded_key_presses(&surface), ["Backspace"]);
+
+        // Shift+Delete cuts the selected character without emitting Backspace.
+        input.send(EM_SETSEL, 0, 1);
+        process(&surface, &view, &input);
+        surface.take_events();
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        assert!(key(&surface, &delete_key_event(VK_DELETE.0, shift)));
+        assert_eq!(input.text(), "c");
+        assert!(
+            recorded_key_presses(&surface).is_empty(),
+            "Shift+Delete cut must not emit KeyPress(\"Backspace\")"
         );
 
         destroyed(&surface);

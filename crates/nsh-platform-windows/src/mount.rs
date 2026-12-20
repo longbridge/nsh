@@ -463,9 +463,13 @@ impl Mounter {
             }
             // A shader's pictures are taken as the window draws.
             MountItem::ShaderInput { .. } => {}
-            MountItem::ShaderTransition { id, duration } => {
+            MountItem::ShaderTransition {
+                id,
+                duration,
+                reverse,
+            } => {
                 if let Some(view) = &self.get(*id) {
-                    crate::shader::start_transition(surface, view, *duration);
+                    crate::shader::start_transition(surface, view, *duration, *reverse);
                 }
             }
             MountItem::NavShader { id, shader } => {
@@ -616,6 +620,13 @@ impl Mounter {
                 Some(view) if view.kind() == ViewKind::Input => crate::text_input::focus(view),
                 Some(view) if view.id() != ROOT_ID => {
                     crate::keyboard::focus_control(surface, view);
+                }
+                _ => {}
+            },
+            Command::FocusInPlace => match view {
+                Some(view) if view.kind() == ViewKind::Input => crate::text_input::focus(view),
+                Some(view) if view.id() != ROOT_ID => {
+                    crate::keyboard::focus_pointer(surface, view);
                 }
                 _ => {}
             },

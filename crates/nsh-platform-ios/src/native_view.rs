@@ -3,7 +3,7 @@
 //! UIViews cannot: `pointerEvents`, `hitSlop` and accessibility computed
 //! from the app's properties.
 
-use std::cell::RefCell;
+use std::{cell::RefCell, sync::Arc};
 
 use block2::RcBlock;
 use nsh_core::{
@@ -507,6 +507,37 @@ pub(crate) fn owns_scroll_mask(view: &UIView, layer: &CALayer) -> bool {
         .is_some_and(|scroll| scroll.owns_mask(layer))
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct FileDrop {
+    listener: Arc<()>,
+    drag: u64,
+}
+
+impl FileDrop {
+    pub(crate) fn same_listener(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.listener, &other.listener)
+    }
+
+    pub(crate) fn same_drag(&self, other: &Self) -> bool {
+        self.drag == other.drag
+    }
+}
+
+#[derive(Default)]
+struct FileDrag {
+    session: Option<Weak<AnyObject>>,
+    current: FileDrop,
+}
+
+impl FileDrag {
+    fn over(&self, session: &AnyObject) -> bool {
+        self.session
+            .as_ref()
+            .and_then(Weak::load)
+            .is_some_and(|s| std::ptr::eq(&*s, session))
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct NshViewIvars {
     props: RefCell<ViewProps>,
@@ -518,6 +549,7 @@ pub(crate) struct NshViewIvars {
     /// The events the app listens to, which key handling reads without the
     /// mounter (`key_capture` and `on_key_down` / `on_key_up`).
     events: std::cell::Cell<EventMask>,
+    file_drag: RefCell<Option<Box<FileDrag>>>,
     /// A tap that focuses this view when it is `focusable` without taking
     /// presses (it neither claims nor cancels touches).
     focus_tap: RefCell<Option<Retained<FocusTap>>>,
@@ -1096,6 +1128,46 @@ impl NshView {
     /// The events the app listens to (`MountItem::Events`).
     pub(crate) fn set_events(&self, events: EventMask) {
         self.ivars().events.set(events);
+        if !events.contains(EventKind::FileDrop) {
+            self.ivars().file_drag.borrow_mut().take();
+        }
+    }
+
+    pub(crate) fn file_drag_entered(&self, session: &AnyObject) -> bool {
+        let mut state = self.ivars().file_drag.borrow_mut();
+        let drag = state.get_or_insert_default();
+        if drag.over(session) {
+            return false;
+        }
+        drag.current.drag += 1;
+        drag.session = Some(Weak::from(session));
+        true
+    }
+
+    pub(crate) fn take_file_drag(&self, session: &AnyObject) -> Option<FileDrop> {
+        let mut state = self.ivars().file_drag.borrow_mut();
+        let drag = state.as_mut().filter(|d| d.over(session))?;
+        drag.session = None;
+        Some(drag.current.clone())
+    }
+
+    pub(crate) fn commit_file_drop(&self, session: &AnyObject) -> FileDrop {
+        let mut state = self.ivars().file_drag.borrow_mut();
+        let drag = state.get_or_insert_default();
+        if drag.over(session) {
+            drag.session = None;
+        } else {
+            drag.current.drag += 1;
+        }
+        drag.current.clone()
+    }
+
+    pub(crate) fn current_file_drop(&self) -> Option<FileDrop> {
+        self.ivars()
+            .file_drag
+            .borrow()
+            .as_ref()
+            .map(|d| d.current.clone())
     }
 
     /// A `focusable` view that takes no presses (one that takes keys) gets

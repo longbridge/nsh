@@ -410,10 +410,15 @@ pub(crate) fn encode(
                 }));
                 e.animation.push(MountItem::Shader { id, layer });
             }
-            MountItem::ShaderTransition { id, duration } => {
+            MountItem::ShaderTransition {
+                id,
+                duration,
+                reverse,
+            } => {
                 e.int(SHADER_TRANSITION);
                 e.int(id as i32);
                 e.float(duration.as_secs_f32() * 1000.0);
+                e.int(i32::from(reverse));
             }
             MountItem::ShaderInput { id } => {
                 e.int(SHADER_INPUT);
@@ -622,6 +627,7 @@ pub(crate) fn encode(
                 e.int(id as i32);
                 match command {
                     Command::Focus => e.int(0),
+                    Command::FocusInPlace => e.int(72),
                     Command::Blur => e.int(1),
                     Command::ClearSelection => e.int(62),
                     Command::SelectAll => e.int(69),
@@ -882,6 +888,8 @@ pub(crate) fn encode(
                     Command::LayoutAnimation(_)
                     | Command::SetStatusBar(_)
                     | Command::CancelPress
+                    // The caret stays where the focus before it put it.
+                    | Command::SetSelectionAt(_)
                     | Command::ScrollToIndex { .. }
                     | Command::Reveal(_)
                     | Command::Measure { .. }
@@ -963,10 +971,14 @@ pub(crate) fn encode(
                         });
                         canvas(&mut e, &drawing);
                     }
+                    // `NshView.setMeasuring` (`Mounter`'s kind 73): on or off.
+                    Command::PerfMonitor(on) => {
+                        e.int(73);
+                        e.int(on as i32);
+                    }
                     // Trusted web view input is macOS's for now.
                     | Command::SendInput(_)
-                    // No performance monitor on Android yet.
-                    | Command::PerfMonitor(_)
+                    // The monitor shows no panel here, only its log lines.
                     | Command::PerfMonitorMode(_) => e.int(-1),
                     // `Audio.java`: the sub-opcode, then the command's
                     // fields (see `audio_command`).
@@ -1595,6 +1607,25 @@ fn screen_config(e: &mut Encoded, c: &ScreenConfig) {
         HeaderTitleAlign::Center => 1,
     });
     e.bool(c.hides_bottom_bar_when_pushed);
+    // The heroes and the views they go back into, five words each
+    // (`Mounter.ScreenOptions.heroLinks`).
+    e.int(c.hero_links.len() as i32);
+    for link in &c.hero_links {
+        e.int(link.hero as i32);
+        e.int(link.source as i32);
+        e.bool(link.bounds);
+        e.int(shared_resize(link.hero_resize));
+        e.int(shared_resize(link.source_resize));
+    }
+}
+
+/// A `sharedResize` mode: 0 layout, 1 clip, 2 scale.
+fn shared_resize(resize: nsh_core::SharedResize) -> i32 {
+    match resize {
+        nsh_core::SharedResize::Clip => 1,
+        nsh_core::SharedResize::Scale => 2,
+        _ => 0,
+    }
 }
 
 fn view_props(e: &mut Encoded, p: &ViewProps) {
@@ -2528,6 +2559,27 @@ mod tests {
             assert_eq!(ints(request), vec![COMMAND, 3, 30, 7]);
         }
     }
+
+    #[test]
+    fn the_pointers_focus_has_an_op_of_its_own() {
+        // `Mounter.command`: op 0 focuses as `focus()` does, op 72 without
+        // the scroll views bringing the view into view.
+        let ints = |command: Command| -> Vec<i32> {
+            let batch = MountBatch {
+                items: vec![MountItem::Command { id: 3, command }],
+            };
+            encode(batch, 0, &mut Default::default())
+                .bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| i32::from_le_bytes(*chunk))
+                .collect()
+        };
+        assert_eq!(ints(Command::Focus), vec![COMMAND, 3, 0]);
+        assert_eq!(ints(Command::FocusInPlace), vec![COMMAND, 3, 72]);
+    }
+
     #[test]
     fn a_canvas_render_carries_its_size_scale_and_drawing() {
         use nsh_core::canvas::{CanvasOp, Drawing, Num, render::ImageFormat};

@@ -1122,6 +1122,7 @@ impl<M: TextEngine> Core<M> {
             Prop::ShaderProgress(progress) => state.progress = progress,
             Prop::MaxSampleOffset(overflow) => state.overflow = overflow.max(Points::ZERO),
             Prop::ShaderRenderScale(scale) => state.render_scale = Some(scale),
+            Prop::ShaderFrameRate(hz) => state.frame_rate = hz,
             Prop::TransitionValue(value) => state.value = value,
             Prop::TransitionDuration(duration) => state.duration = duration,
             Prop::TransitionFallback(fallback) => state.fallback = fallback,
@@ -1164,11 +1165,13 @@ impl<M: TextEngine> Core<M> {
                 };
             }
             // Effects and transitions picture their children at full
-            // resolution: only a fill renders at a lower one.
-            let layer = match state.render_scale {
-                Some(scale) if state.role == R::Fill => layer.with_render_scale(scale),
-                _ => layer,
-            };
+            // resolution and follow their display clock.
+            if state.role == R::Fill {
+                layer = layer.with_frame_rate(state.frame_rate);
+                if let Some(scale) = state.render_scale {
+                    layer = layer.with_render_scale(scale);
+                }
+            }
             for warning in warnings {
                 log::warn!(target: "js", "the shader of node {id}: {warning}");
             }
@@ -1177,13 +1180,35 @@ impl<M: TextEngine> Core<M> {
         if transition && state.value != state.shown {
             let before = std::mem::replace(&mut state.shown, state.value.clone());
             let ms = state.duration.unwrap_or(DEFAULT_TRANSITION_MS).max(0.0);
-            if before.is_some() && layer.is_some() && ms > 0.0 {
-                self.transition_starts.push(MountItem::ShaderTransition {
-                    id,
-                    duration: std::time::Duration::from_micros(
-                        (f64::from(ms) * 1000.0).round() as u64
-                    ),
-                });
+            let now = std::time::Instant::now();
+            let running = state
+                .run
+                .take()
+                .filter(|(_, since, d)| now.saturating_duration_since(*since) < *d);
+            if let (Some(before), true, true) = (before, layer.is_some(), ms > 0.0) {
+                let duration =
+                    std::time::Duration::from_micros((f64::from(ms) * 1000.0).round() as u64);
+                match running {
+                    // Back to the value the run left: it turns around from
+                    // where it is, over the time it has run so far.
+                    Some((left, since, d)) if state.value.as_ref() == Some(&left) => {
+                        let elapsed = now.saturating_duration_since(since);
+                        state.run = Some((before, now - (d - elapsed), d));
+                        self.transition_starts.push(MountItem::ShaderTransition {
+                            id,
+                            duration,
+                            reverse: true,
+                        });
+                    }
+                    _ => {
+                        state.run = Some((before, now, duration));
+                        self.transition_starts.push(MountItem::ShaderTransition {
+                            id,
+                            duration,
+                            reverse: false,
+                        });
+                    }
+                }
             }
         }
         let state = self.nodes[key as usize]
@@ -1234,12 +1259,12 @@ impl<M: TextEngine> Core<M> {
                 if source.is_none() {
                     log::warn!(target: "js", "no GPU renderer is registered as `{name}`; the view draws nothing");
                 }
-                self.set_gpu_source(key, id, source);
+                self.set_gpu_source(key, source);
                 return Ok(());
             }
             Prop::GpuRenderer(source) => {
                 if self.nodes[key as usize].kind == Kind::GpuView {
-                    self.set_gpu_source(key, id, source);
+                    self.set_gpu_source(key, source);
                 } else {
                     log::warn!("a GPU renderer on node {id}, which is no GPU view");
                 }
@@ -1342,6 +1367,7 @@ impl<M: TextEngine> Core<M> {
         | Prop::ShaderProgress(_)
         | Prop::MaxSampleOffset(_)
         | Prop::ShaderRenderScale(_)
+        | Prop::ShaderFrameRate(_)
         | Prop::TransitionValue(_)
         | Prop::TransitionDuration(_)
         | Prop::TransitionFallback(_) = prop
@@ -1549,6 +1575,10 @@ impl<M: TextEngine> Core<M> {
                     }
                     if scroll.behavior.zooms() != zoomed {
                         self.scrollbars_pending.push(key);
+                        self.sticky_changed = true;
+                        if node.list.is_some() || !scroll.dependents.is_empty() {
+                            self.sticky_views.push(key);
+                        }
                     }
                     // Its content extent is measured another way
                     // (`scroll_extent`): laid out again to report it.
@@ -2153,7 +2183,17 @@ impl<M: TextEngine> Core<M> {
                     AccessibilityProp::Label(v) => a.label = v,
                     AccessibilityProp::Hint(v) => a.hint = v,
                     AccessibilityProp::Description(v) => a.description = v,
-                    AccessibilityProp::Role(v) => a.role = v,
+                    AccessibilityProp::Role(v) => {
+                        let summary = crate::AccessibilityRole::Summary;
+                        if (a.role == summary) != (v == summary)
+                            && self.layout.grid().is_some()
+                            && let Some(layout) = node.layout
+                        {
+                            self.layout.mark_dirty(layout);
+                            self.needs_layout = true;
+                        }
+                        a.role = v;
+                    }
                     AccessibilityProp::State(v) => a.state = v,
                     AccessibilityProp::Value(v) => a.value = v,
                     AccessibilityProp::Hidden(v) => a.hidden = v,
@@ -2240,6 +2280,13 @@ impl<M: TextEngine> Core<M> {
                             heroes.retain(|&k| k != key);
                             if v == ScreenAnimation::Shared {
                                 heroes.push(key);
+                                // Its links are looked for once the commit is laid out.
+                                if !self.shared.hero_changed.contains(&key) {
+                                    self.shared.hero_changed.push(key);
+                                }
+                            } else {
+                                c.hero_links.clear();
+                                root.hero_names.clear();
                             }
                             // The transition leaves the header's measured height intact,
                             // even when the page goes away before the next layout.
@@ -2431,6 +2478,9 @@ impl<M: TextEngine> Core<M> {
                 }
             }
             Prop::Component(name) => {
+                // `id` may be another name of the node (a nested
+                // component's host): the platform knows it by its own.
+                let id = node.id;
                 let created = node.created;
                 if let Some(component) = node.rare.as_deref_mut().and_then(|r| r.component.as_mut())
                 {
@@ -2513,12 +2563,30 @@ impl<M: TextEngine> Core<M> {
                     // `disabled:` classes, on any element.
                     self.set_disabled(key, d);
                 }
-                let node = &mut self.nodes[key as usize];
                 // The platforms make a web view with its website data store
-                // and the URL schemes it serves, from its first props.
-                if node.created
-                    && let Some(NativeProps::WebView(p)) = node.rare().control.as_deref()
-                {
+                // and the URL schemes it serves, from its first props: once
+                // they have, those cannot change. A view whose `Create` is
+                // still in this batch (a component's root, its host made
+                // before its view's props are applied: #6734) still takes
+                // them, in the props the platform makes it from.
+                let node = &self.nodes[key as usize];
+                let id = node.id;
+                let read_at_make = node.created
+                    && node.kind == Kind::WebView
+                    && matches!(
+                        prop,
+                        NativeProp::Incognito(_)
+                            | NativeProp::Zoomable(_)
+                            | NativeProp::UrlSchemes(_)
+                    );
+                // Sent: the platform made it in an earlier batch.
+                let sent = read_at_make
+                    && !self
+                        .mount
+                        .iter()
+                        .any(|m| matches!(m, MountItem::Create { id: n, .. } if *n == id));
+                let node = &mut self.nodes[key as usize];
+                if sent && let Some(NativeProps::WebView(p)) = node.rare().control.as_deref() {
                     let changed = match &prop {
                         NativeProp::Incognito(on) => Some(("`incognito` is", *on != p.incognito)),
                         NativeProp::Zoomable(on) => Some(("`zoomable` is", *on != p.zoomable)),
@@ -2546,6 +2614,24 @@ impl<M: TextEngine> Core<M> {
                 if let Some(control) = node.rare.as_deref_mut().and_then(|r| r.control.as_mut()) {
                     apply_native(control, prop);
                     flags |= dirty::NATIVE;
+                    // Props already queued for the view in this batch are the
+                    // first it is made from: they take these too (only these:
+                    // their URLs were checked as they were queued; in place,
+                    // as `Core::drop_retagged` counts the items by position).
+                    if read_at_make && let NativeProps::WebView(now) = &**control {
+                        for item in &mut self.mount {
+                            if let MountItem::NativeProps {
+                                id: n,
+                                props: NativeProps::WebView(queued),
+                            } = item
+                                && *n == id
+                            {
+                                queued.incognito = now.incognito;
+                                queued.zoomable = now.zoomable;
+                                queued.url_schemes = now.url_schemes.clone();
+                            }
+                        }
+                    }
                 }
             }
             Prop::Value(value) => {

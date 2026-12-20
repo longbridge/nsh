@@ -90,6 +90,8 @@ pub(crate) struct Dom {
     /// removes a dialog in `onOpenChange` or `onCancel`, and the platform reports
     /// `onDismiss` once it has gone (after its animation).
     dismissed: RefCell<Vec<(NodeId, JsValue)>>,
+    /// Transition callbacks of a JS-popped page, not the page or its children.
+    departing: RefCell<Vec<DepartingPage>>,
     /// How many dialog nodes are alive: a removal looks for their
     /// `onDismiss` handlers only when some are.
     dialogs: Cell<usize>,
@@ -127,6 +129,22 @@ struct Classes {
     shown: qjs::JSClassID,
     context: qjs::JSClassID,
     template: qjs::JSClassID,
+}
+
+struct DepartingPage {
+    id: NodeId,
+    start: JsValue,
+    end: JsValue,
+}
+
+impl DepartingPage {
+    fn free(self, cx: *mut JsContext) {
+        // SAFETY: owned duplicates, released outside the renderer borrow.
+        unsafe {
+            qjs::JS_FreeValue(cx, self.start);
+            qjs::JS_FreeValue(cx, self.end);
+        }
+    }
 }
 
 struct NodeData {
@@ -325,7 +343,7 @@ fn with_atom_str<R>(cx: *mut JsContext, atom: qjs::JSAtom, f: impl FnOnce(&str) 
 }
 
 impl Dom {
-    pub(crate) fn new(raw: *mut JsContext, shared: Rc<Shared>) -> Dom {
+    pub(crate) fn new(raw: *mut JsContext, shared: Rc<Shared>) -> rquickjs::Result<Dom> {
         // SAFETY: registering classes on the context's runtime.
         let classes = unsafe {
             let rt = qjs::JS_GetRuntime(raw);
@@ -342,43 +360,52 @@ impl Dom {
                     call,
                     exotic: ptr::null_mut(),
                 };
-                qjs::JS_NewClass(rt, id, &def);
-                id
+                if qjs::JS_NewClass(rt, id, &def) < 0 {
+                    return Err(rquickjs::Error::Allocation);
+                }
+                Ok(id)
             };
             let classes = Classes {
-                node: class(c"Node", Some(node_finalize), Some(node_mark), None),
-                each: class(c"EachRows", Some(each_finalize), Some(each_mark), None),
+                node: class(c"Node", Some(node_finalize), Some(node_mark), None)?,
+                each: class(c"EachRows", Some(each_finalize), Some(each_mark), None)?,
                 each_handle: class(
                     c"Each",
                     Some(each_handle_finalize),
                     Some(each_handle_mark),
                     Some(each_call),
-                ),
-                shown: class(c"Shown", Some(shown_finalize), Some(shown_mark), None),
+                )?,
+                shown: class(c"Shown", Some(shown_finalize), Some(shown_mark), None)?,
                 template: class(
                     c"Template",
                     Some(template_finalize),
                     Some(template_mark),
                     None,
-                ),
+                )?,
                 context: class(
                     c"Context",
                     Some(context_finalize),
                     Some(context_mark),
                     Some(context_call),
-                ),
+                )?,
             };
             // Calls of a context or `<Each>` handle are function calls.
             qjs::JS_SetClassProto(raw, classes.context, qjs::JS_GetFunctionProto(raw));
             qjs::JS_SetClassProto(raw, classes.each_handle, qjs::JS_GetFunctionProto(raw));
             // A node's methods send commands to its view.
             let proto = qjs::JS_NewObject(raw);
+            if qjs::JS_IsException(proto) {
+                return Err(rquickjs::Error::Exception);
+            }
             for (name, length, ..) in NODE_METHODS {
                 let mut data = [qjs::JS_NewStringLen(
                     raw,
                     name.as_ptr().cast(),
                     name.len() as _,
                 )];
+                if qjs::JS_IsException(data[0]) {
+                    qjs::JS_FreeValue(raw, proto);
+                    return Err(rquickjs::Error::Exception);
+                }
                 let f = qjs::JS_NewCFunctionData(
                     raw,
                     Some(node_method),
@@ -388,13 +415,20 @@ impl Dom {
                     data.as_mut_ptr(),
                 );
                 qjs::JS_FreeValue(raw, data[0]);
+                if qjs::JS_IsException(f) {
+                    qjs::JS_FreeValue(raw, proto);
+                    return Err(rquickjs::Error::Exception);
+                }
                 let cname = std::ffi::CString::new(*name).unwrap_or_default();
-                qjs::JS_SetPropertyStr(raw, proto, cname.as_ptr(), f);
+                if qjs::JS_SetPropertyStr(raw, proto, cname.as_ptr(), f) < 0 {
+                    qjs::JS_FreeValue(raw, proto);
+                    return Err(rquickjs::Error::Exception);
+                }
             }
             qjs::JS_SetClassProto(raw, classes.node, proto);
             classes
         };
-        Dom {
+        Ok(Dom {
             shared,
             classes,
             next_id: Cell::new(2),
@@ -407,6 +441,7 @@ impl Dom {
             env_rtl: Cell::new(false),
             unshown_text: Cell::new(0),
             dismissed: RefCell::new(Vec::new()),
+            departing: RefCell::new(Vec::new()),
             dialogs: Cell::new(0),
             page_animations: RefCell::new(BTreeMap::new()),
             lazy_rows: Cell::new(false),
@@ -414,7 +449,7 @@ impl Dom {
             declared_windows: Cell::new(0),
             template_nodes: Cell::new(Vec::new()),
             merge_live: Cell::new(None),
-        }
+        })
     }
 
     /// Frees the values the renderer holds (the state is unregistered).
@@ -424,6 +459,9 @@ impl Dom {
         if let Some(f) = self.merge_live.take() {
             // SAFETY: as above.
             unsafe { qjs::JS_FreeValue(raw, f) };
+        }
+        for page in self.departing.take() {
+            page.free(raw);
         }
         for (_, v) in self.dismissed.take() {
             // SAFETY: values the renderer owned.
@@ -864,9 +902,14 @@ unsafe extern "C" fn node_method(
 }
 
 /// Makes the root view's object (after the state is installed).
-pub(crate) fn init(raw: *mut JsContext) {
+pub(crate) fn init(raw: *mut JsContext) -> rquickjs::Result<()> {
     let root = new_node(raw, ROOT, false, None);
+    // SAFETY: inline tag check.
+    if unsafe { qjs::JS_IsException(root) } {
+        return Err(rquickjs::Error::Exception);
+    }
     dom(raw).root.set(root);
+    Ok(())
 }
 
 /// A new node object for id `id` (owned).
@@ -939,6 +982,21 @@ unsafe extern "C" fn screen_gone(
     unsafe { qjs::JS_ToFloat64(cx, &mut id, *data) };
     dom(cx).page_animations.borrow_mut().remove(&(id as NodeId));
     crate::desktop::clear_screen(cx, id as NodeId);
+    UNDEFINED
+}
+
+unsafe extern "C" fn selection_menu_gone(
+    cx: *mut JsContext,
+    _this: JsValue,
+    _argc: c_int,
+    _argv: *mut JsValue,
+    _magic: c_int,
+    data: *mut JsValue,
+) -> JsValue {
+    let mut id = 0f64;
+    // SAFETY: set_prop supplied the view id as the sole data value.
+    unsafe { qjs::JS_ToFloat64(cx, &mut id, *data) };
+    crate::desktop::clear_header(cx, id as NodeId, crate::desktop::Handlers::SelectionMenu);
     UNDEFINED
 }
 
@@ -1180,14 +1238,14 @@ pub(crate) fn set_popped(cx: *mut JsContext, v: JsValue, f: JsValue, entry: JsVa
     }
 }
 
-/// Screen `v`'s callback for a native pop (owned), if set.
+/// Take the native pop callback so its route removal won't retain callbacks again.
 pub(crate) fn popped(cx: *mut JsContext, v: JsValue) -> JsValue {
     let p = node_ptr(cx, v);
     if p.is_null() {
         return UNDEFINED;
     }
-    // SAFETY: a dup of what the node owns.
-    unsafe { qjs::JS_DupValue(cx, (*p).popped) }
+    // SAFETY: transfer the live node's owned callback to the caller.
+    unsafe { std::mem::replace(&mut (*p).popped, UNDEFINED) }
 }
 
 /// [`spread`] of `props` onto `node` without the keys `skip`.
@@ -1412,6 +1470,9 @@ unsafe extern "C" fn node_mark(rt: *mut qjs::JSRuntime, obj: JsValue, mark: qjs:
             cur = (*cur).next_sibling;
         }
     }
+    if data.tag == Some(Tag::Screen) || data.selection_menu {
+        crate::desktop::mark_header_rt(rt, data.id, mark);
+    }
     for &(_, v) in &data.handlers {
         unsafe { qjs::JS_MarkValue(rt, v, mark) };
     }
@@ -1624,6 +1685,10 @@ fn insert_before(
     }
     unsafe { link_before(p, c, before_ptr) };
     if !was_attached {
+        // SAFETY: the parent now owns the attached node.
+        if unsafe { (*c).tag } == Some(Tag::Screen) {
+            forget_transition(cx, child_id);
+        }
         forget_dismissals(cx, child);
     }
     dom(cx).push(
@@ -1721,6 +1786,13 @@ fn remove_child(cx: *mut JsContext, parent: JsValue, child: JsValue) -> Result<(
         return Ok(());
     }
     let (parent_id, child_id, owned) = unsafe { ((*p).id, (*c).id, (*c).object) };
+    // SAFETY: the parent still owns the child. Only the visible page can
+    // close, and a native dismissal has already taken its pop callback.
+    if unsafe {
+        (*c).tag == Some(Tag::Screen) && (*p).last_child == c && qjs::JS_IsFunction(cx, (*c).popped)
+    } {
+        keep_transition(cx, child_id);
+    }
     unsafe { unlink_node(c) };
     if dom(cx).dialogs.get() > 0 {
         keep_dismissals(cx, child);
@@ -1732,9 +1804,46 @@ fn remove_child(cx: *mut JsContext, parent: JsValue, child: JsValue) -> Result<(
             child: child_id,
         },
     );
+    let terminated = crate::touch::on_removed(cx, child_id, pushed.is_ok());
     // Last: this may finalize the child.
     unsafe { qjs::JS_FreeValue(cx, owned) };
-    pushed
+    pushed.and(terminated)
+}
+
+// A native animation can outlive both the JS route and a QuickJS collection.
+// Keep only its callbacks. As with dialogs, an offscreen removal may never
+// start a transition, so bound the number of outstanding pages.
+fn keep_transition(cx: *mut JsContext, id: NodeId) {
+    let start = handler(cx, id, EventKind::TransitionStart);
+    let end = handler(cx, id, EventKind::TransitionEnd);
+    if start.is_none() && end.is_none() {
+        return;
+    }
+    let evicted = {
+        let mut pages = dom(cx).departing.borrow_mut();
+        pages.push(DepartingPage {
+            id,
+            start: start.unwrap_or(UNDEFINED),
+            end: end.unwrap_or(UNDEFINED),
+        });
+        (pages.len() > MAX_DISMISSED).then(|| pages.remove(0))
+    };
+    if let Some(page) = evicted {
+        page.free(cx);
+    }
+}
+
+pub(crate) fn forget_transition(cx: *mut JsContext, id: NodeId) {
+    let page = {
+        let mut pages = dom(cx).departing.borrow_mut();
+        pages
+            .iter()
+            .position(|p| p.id == id)
+            .map(|i| pages.remove(i))
+    };
+    if let Some(page) = page {
+        page.free(cx);
+    }
 }
 
 /// Hands the `onDismiss` handlers of the dialogs in detached subtree
@@ -2375,8 +2484,21 @@ fn set_prop(
         _ => {}
     }
     if name == "selectionMenu" {
+        // A bound prop's effect can run again without replacing the menu.
+        // Register once with the owner that made the view instead.
         // SAFETY: live node data.
-        unsafe { (*p).selection_menu = true };
+        let had_menu = unsafe { std::mem::replace(&mut (*p).selection_menu, true) };
+        if !had_menu {
+            let owner = owner_of_node(cx, id);
+            if owner != reactive::NONE_OWNER {
+                let mut id = qjs::JS_NewFloat64(id as f64);
+                // SAFETY: only the numeric id, never the view, goes into the cleanup.
+                let cleanup = unsafe {
+                    qjs::JS_NewCFunctionData(cx, Some(selection_menu_gone), 0, 0, 1, &mut id)
+                };
+                reactive::with_owner(cx, owner, || reactive::add_cleanup(cx, cleanup));
+            }
+        }
         return crate::desktop::set_selection_menu(cx, id, value);
     }
     if name == "headerLeftItems" || name == "headerRightItems" {
@@ -3403,6 +3525,9 @@ fn new_shown(cx: *mut JsContext) -> JsValue {
     // SAFETY: a registered class owning its boxed data.
     unsafe {
         let obj = qjs::JS_NewObjectClass(cx, dom(cx).classes.shown as _);
+        if qjs::JS_IsException(obj) {
+            return obj;
+        }
         qjs::JS_SetOpaque(
             obj,
             Box::into_raw(Box::new(ShownData { nodes: Vec::new() })) as *mut c_void,
@@ -4827,9 +4952,17 @@ pub(crate) unsafe extern "C" fn each(
     argv: *mut JsValue,
 ) -> JsValue {
     let version = reactive::new_signal(cx, qjs::JS_NewFloat64(0.0));
+    if unsafe { qjs::JS_IsException(version) } {
+        return version;
+    }
     // SAFETY: a new object of the each class owning its boxed data.
     let rows = unsafe {
         let obj = qjs::JS_NewObjectClass(cx, dom(cx).classes.each as _);
+        if qjs::JS_IsException(obj) {
+            // Out of memory: nothing holds the signal, so it goes now.
+            qjs::JS_FreeValue(cx, version);
+            return obj;
+        }
         let data = EachData {
             rows: Vec::new(),
             scratch_next: Vec::new(),
@@ -4865,6 +4998,16 @@ pub(crate) unsafe extern "C" fn each(
     // SAFETY: a new callable handle owning `rows` and `rows_memo`.
     let handle = unsafe {
         let obj = qjs::JS_NewObjectClass(cx, dom(cx).classes.each_handle as _);
+        if qjs::JS_IsException(obj) || qjs::JS_IsException(rows_memo) {
+            // Out of memory: nothing will own them, so they go now.
+            qjs::JS_FreeValue(cx, rows);
+            qjs::JS_FreeValue(cx, rows_memo);
+            if qjs::JS_IsException(obj) {
+                return obj;
+            }
+            qjs::JS_FreeValue(cx, obj);
+            return qjs::JS_EXCEPTION;
+        }
         let h = EachHandle { rows, rows_memo };
         qjs::JS_SetOpaque(obj, Box::into_raw(Box::new(h)) as *mut c_void);
         obj
@@ -5760,13 +5903,21 @@ pub(crate) unsafe extern "C" fn context(
     // provider function keeps a dup of it.
     unsafe {
         let obj = qjs::JS_NewObjectClass(cx, dom(cx).classes.context as _);
+        if qjs::JS_IsException(obj) {
+            return obj;
+        }
         let data = Box::new(ContextData {
             default: qjs::JS_DupValue(cx, arg(argc, argv, 0)),
         });
         qjs::JS_SetOpaque(obj, Box::into_raw(data) as *mut c_void);
         let mut fdata = [obj];
         let provider = qjs::JS_NewCFunctionData(cx, Some(provider), 1, 0, 1, fdata.as_mut_ptr());
-        qjs::JS_SetPropertyStr(cx, obj, c"Provider".as_ptr(), provider);
+        if qjs::JS_IsException(provider)
+            || qjs::JS_SetPropertyStr(cx, obj, c"Provider".as_ptr(), provider) < 0
+        {
+            qjs::JS_FreeValue(cx, obj);
+            return qjs::JS_EXCEPTION;
+        }
         obj
     }
 }
@@ -6088,6 +6239,21 @@ unsafe extern "C" fn setup(
 pub(crate) fn handler(cx: *mut JsContext, id: NodeId, event: EventKind) -> Option<JsValue> {
     let d = dom(cx);
     let p = d.by_id(id);
+    // A detached page may still be reachable from JS after its closing end.
+    // SAFETY: a non-null lookup is a live node on the JS thread.
+    if matches!(event, EventKind::TransitionStart | EventKind::TransitionEnd)
+        && (p.is_null() || unsafe { (*p).parent_ptr.is_null() })
+    {
+        let pages = d.departing.borrow();
+        let page = pages.iter().find(|p| p.id == id)?;
+        let value = if event == EventKind::TransitionStart {
+            page.start
+        } else {
+            page.end
+        };
+        // SAFETY: the renderer owns the callback through the closing end.
+        return unsafe { qjs::JS_IsFunction(cx, value).then(|| qjs::JS_DupValue(cx, value)) };
+    }
     if p.is_null() {
         // A removed dialog's dismissal: its handler, given away (owned).
         if event != EventKind::Dismiss {
@@ -6562,15 +6728,26 @@ unsafe extern "C" fn loading_run(
 
 /// The globals of the renderer: `If` and `Each`, the control flow tags no
 /// app imports.
-pub(crate) fn install_globals(cx: *mut JsContext) {
+pub(crate) fn install_globals(cx: *mut JsContext) -> rquickjs::Result<()> {
     // SAFETY: the global object is ours to free; it takes the functions.
     unsafe {
         let global = qjs::JS_GetGlobalObject(cx);
-        let f = reactive::new_function(cx, c"If", if_component, 1);
-        qjs::JS_SetPropertyStr(cx, global, c"If".as_ptr(), f);
-        let f = reactive::new_function(cx, c"Each", each_component, 1);
-        qjs::JS_SetPropertyStr(cx, global, c"Each".as_ptr(), f);
+        let result = (|| {
+            for (name, func) in [
+                (c"If", if_component as reactive::Native),
+                (c"Each", each_component as reactive::Native),
+            ] {
+                let f = reactive::new_function(cx, name, func, 1);
+                if qjs::JS_IsException(f)
+                    || qjs::JS_SetPropertyStr(cx, global, name.as_ptr(), f) < 0
+                {
+                    return Err(rquickjs::Error::Exception);
+                }
+            }
+            Ok(())
+        })();
         qjs::JS_FreeValue(cx, global);
+        result
     }
 }
 
@@ -6936,6 +7113,47 @@ mod tests {
             "#,
         );
         assert!(host.fatal().is_some());
+    }
+
+    /// A VM out of memory while a native object holding JS values is being
+    /// made (an `each`, its handle, a context, a resource, a signal, an
+    /// animation node) fails the call and keeps none of those values: the
+    /// runtime is then freed without finding live objects (#6940). The
+    /// starting reserve is swept so the failing allocation lands on each
+    /// step of the calls in turn.
+    #[test]
+    fn natives_that_run_out_of_memory_leave_nothing_behind() {
+        for reserve in 0..48 {
+            let host = Host::with_options(crate::HostOptions {
+                limits: nsh_core::js::Limits {
+                    memory_bytes: 4 << 20,
+                    ..nsh_core::js::Limits::default()
+                },
+                ..crate::HostOptions::default()
+            })
+            .unwrap();
+            let r = host.eval_source(&format!(
+                r#"
+                import {{ each }} from "nsh:rt";
+                import {{ context, signal, resource, Animated, AnimatedValue }} from "nsh";
+                const pad = new Uint8Array({pad});
+                const kept = [pad];
+                const list = () => [1];
+                const render = () => null;
+                for (;;) {{
+                    kept.push(each(list, render, "index"));
+                    kept.push(context({{ a: 1 }}));
+                    kept.push(signal({{ b: 2 }}));
+                    kept.push(resource(() => 1, async () => 2));
+                    const v = new AnimatedValue(0);
+                    kept.push(v, Animated.add(v, v), Animated.timing(v, {{ toValue: 1 }}));
+                }}
+                "#,
+                pad = reserve * 8
+            ));
+            assert!(host.fatal().is_some(), "reserve {reserve}: {r:?}");
+            drop(host);
+        }
     }
 
     #[test]
@@ -8964,6 +9182,90 @@ mod tests {
         assert_eq!(&first[first.len() - 2..], ["release 2", "release 4"]);
         host.collect_garbage();
         assert!(ops(&host, true).is_empty(), "the kept view stays");
+    }
+
+    #[test]
+    fn selection_menu_capturing_a_parent_collects_after_unmount() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { mount } from "nsh";
+            import { append, element, prop } from "nsh:rt";
+            // Make the tree outside the mount owner so only GC can break the cycle.
+            (() => {
+                const ref = { current: element("view") };
+                const child = element("view");
+                append(ref.current, child);
+                prop(child, "selectionMenu", [{ label: "Copy", onSelect: () => ref.current }]);
+                globalThis.dispose = mount(() => ref.current);
+            })();
+            "#,
+        )
+        .unwrap();
+        ops(&host, true);
+        host.eval_script("unmount.js", "dispose()").unwrap();
+        host.collect_garbage();
+        let mut released = ops(&host, true);
+        released.retain(|op| op.starts_with("release "));
+        released.sort();
+        assert_eq!(released, ["release 2", "release 4"]);
+    }
+
+    #[test]
+    fn selection_menu_follows_the_view_owner_not_the_updating_effect() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { effect, mount, signal } from "nsh";
+            import { element, prop } from "nsh:rt";
+            const tick = signal(0);
+            const dispose = mount(() => {
+                const view = globalThis.kept = element("view");
+                const bind = () => {
+                    const onSelect = () => view;
+                    prop(view, "selectionMenu", [{ label: "Copy", onSelect }]);
+                    return new WeakRef(onSelect);
+                };
+                effect(() => {
+                    if (tick()) return;
+                    for (const clear of [undefined, []]) {
+                        const old = bind();
+                        prop(view, "selectionMenu", clear);
+                        if (old.deref()) throw Error("kept cleared menu");
+                    }
+                    const old = bind();
+                    globalThis.current = bind();
+                    if (old.deref()) throw Error("kept replaced menu");
+                });
+                return view;
+            });
+            tick.set(1);
+            if (!current.deref()) throw Error("lost active menu");
+            dispose();
+            if (current.deref()) throw Error("kept disposed menu");
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn header_items_capturing_their_screen_collect() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { element, prop } from "nsh:rt";
+            (() => {
+                const page = element("screen");
+                const items = [{ label: "Done", onPress: () => page }];
+                prop(page, "headerLeftItems", items);
+                prop(page, "headerRightItems", items);
+            })();
+            "#,
+        )
+        .unwrap();
+        ops(&host, true);
+        host.collect_garbage();
+        assert_eq!(ops(&host, true), ["release 2"]);
     }
 
     #[test]

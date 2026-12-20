@@ -905,8 +905,11 @@ pub(crate) struct Presence {
     /// focus elsewhere: [`ElementRef::focus_back`]).
     pub(crate) back: Rc<dyn Fn(ElementRef)>,
     /// As a popup: the popup was placed (`Overlay::on_position`).
-    pub(crate) position: Option<Rc<dyn Fn(&OverlayPosition)>>,
+    pub(crate) position: Option<OnPosition>,
 }
+
+/// What a popup is told when it is placed (`Overlay::on_position`).
+pub(crate) type OnPosition = Rc<dyn Fn(&OverlayPosition)>;
 
 /// Whether a dropdown is a sheet at the bottom of the screen for
 /// `presentation`: by default on every touch screen (phones and tablets

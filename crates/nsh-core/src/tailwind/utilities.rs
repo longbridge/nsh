@@ -997,15 +997,24 @@ fn class_length(theme: &Theme, value: &str) -> Option<f32> {
     class_length_literal(theme, value)
 }
 
+/// A CSS length in points, honoring `theme.rem` for `rem` values (in any
+/// ASCII case) and accepting bare numbers as [`css::length`] does.
+fn theme_length(theme: &Theme, value: &str) -> Option<f32> {
+    let value = value.trim();
+    if let Some(n) = css::strip_unit(value, "rem") {
+        return css::number(n)
+            .map(|n| n * theme.rem)
+            .filter(|n| n.is_finite());
+    }
+    css::length(value)
+}
+
 fn class_length_literal(theme: &Theme, value: &str) -> Option<f32> {
     let value = value.trim();
     if css::number(value).is_some_and(|n| n != 0.0) {
         return None;
     }
-    if let Some(n) = value.strip_suffix("rem") {
-        return css::number(n).map(|n| n * theme.rem);
-    }
-    css::length(value)
+    theme_length(theme, value)
 }
 
 /// A typed operand in a length `calc()` expression.
@@ -1440,9 +1449,9 @@ fn millis(v: &str) -> Option<f32> {
     match arbitrary(v) {
         Some(a) => {
             let a = a.trim();
-            if let Some(n) = a.strip_suffix("ms") {
+            if let Some(n) = crate::css::strip_unit(a, "ms") {
                 arbitrary_num(n)
-            } else if let Some(n) = a.strip_suffix('s') {
+            } else if let Some(n) = crate::css::strip_unit(a, "s") {
                 arbitrary_num(n).map(|s| s * 1000.0)
             } else {
                 arbitrary_num(a)
@@ -2665,7 +2674,10 @@ static PREFIXES: &[(&str, Handler)] = &[
         let a = arbitrary_hinted(&a, "length")
             .or_else(|| arbitrary_hinted(&a, "number"))
             .unwrap_or(&a);
-        one(setn(K::StrokeWidth, css::length(a).filter(|n| *n >= 0.0)?))
+        one(setn(
+            K::StrokeWidth,
+            theme_length(t, a).filter(|n| *n >= 0.0)?,
+        ))
     }),
     ("caret", |t, v, _| {
         if let Some(a) = current(v) {
@@ -3080,15 +3092,7 @@ static PREFIXES: &[(&str, Handler)] = &[
                 };
                 return part(Part::Spring(crate::style::spring_of(physics)?));
             }
-            None => {
-                let a = arbitrary(v)?;
-                let args = a.strip_prefix("cubic-bezier(")?.strip_suffix(')')?;
-                let n: Vec<f32> = args.split(',').map(css::number).collect::<Option<_>>()?;
-                let [a, b, c, d] = n.as_slice() else {
-                    return None;
-                };
-                [*a, *b, *c, *d]
-            }
+            None => crate::style::cubic_bezier_function(&arbitrary(v)?)?,
         };
         part(Part::Ease(e))
     }),
@@ -3553,6 +3557,21 @@ fn preset(keyframes: Keyframes) -> KeyframeAnimation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arbitrary_rem_lengths_use_the_theme_rem_in_any_case() {
+        let mut theme = Theme::default();
+        theme.rem = 10.0;
+        assert_eq!(class_length_literal(&theme, "1.5rem"), Some(15.0));
+        assert_eq!(class_length_literal(&theme, "1.5REM"), Some(15.0));
+    }
+
+    #[test]
+    fn arbitrary_durations_read_their_unit_in_any_case() {
+        assert_eq!(millis("[300ms]"), Some(300.0));
+        assert_eq!(millis("[300MS]"), Some(300.0));
+        assert_eq!(millis("[0.3S]"), Some(300.0));
+    }
 
     /// The linear prefix scan the bucketed dispatch replaces.
     fn reference(theme: &Theme, utility: &str) -> Option<Vec<Decl>> {

@@ -5403,6 +5403,7 @@ class Player {
       }
     }
     let src = this.asset(uri ?? "");
+    const rawSrc = src;
     // An `svg()`: its `currentColor` is `color`, its text color, written
     // into a copy of it (an SVG an `<img>` draws sees no page CSS), shown
     // once that copy is made.
@@ -5429,8 +5430,13 @@ class Player {
       this.applyTint(el);
       return;
     }
+    // Recoloring an already-loaded `svg()` keeps the previous image visible
+    // while the new `data:image/svg+xml` URL decodes, avoiding a blank flash
+    // on theme switches (including shader transition snapshots).
+    const recolor = Boolean(color && el._loaded && el._svgSrc === rawSrc && !el._ph && fade <= 0);
+    el._svgSrc = color && rawSrc ? rawSrc : null;
     el._src = src;
-    el._loaded = false;
+    el._loaded = recolor;
     if (el._ph) {
       clearTimeout(el._phTimer);
       el._ph.classList.remove("nsh-hidden");
@@ -5561,7 +5567,8 @@ class Player {
   // dialog's `transitionShader` runs over the stack or the root
   // (`shaderNav`). A view renders when what it reads changed (size,
   // uniforms, animated slots, pictures) or, reading the time or running a
-  // transition, on every animation frame while it is in sight.
+  // transition, on animation frames while it is in sight. A fill can
+  // limit the frames driven only by time.
 
   op_sh(item) {
     const [, id, layer] = item;
@@ -5773,10 +5780,21 @@ class Player {
    * `sample_from`, its children painted after the batch its `sample_to`,
    * and `nsh.progress` goes from 0 to 1 over `ms` on animation frames.
    */
-  op_sht([, id, ms]) {
+  op_sht([, id, ms, reverse]) {
     const el = this.view(id);
     const s = el?._shader;
     if (!s || (s.layer.role !== 2 && s.layer.role !== 4) || s.failed || !this.shaderDraws(s.layer)) return;
+    const now = performance.now();
+    const r = s.running;
+    if (reverse && r && now - r.start < r.ms && s.pictures[3]) {
+      // Back to the value the run left: it turns around from where it is,
+      // its `sample_to` held while it goes back toward `sample_from`.
+      s.running = { start: now - (r.ms - (now - r.start)), ms: r.ms, reverse: !r.reverse, held: !r.held };
+      if (!s.running.held) s.stale |= 8;
+      if (this.renderShader(el, now)) this.shaderDirty(el);
+      else this.shaderFailed(el);
+      return;
+    }
     const host = this.shaderHost(el);
     const box = this.shaderBox(el);
     if (!box) return;
@@ -5952,8 +5970,25 @@ class Player {
     const kept = el._paintStyle;
     if (kept && kept.stamp >= touched && kept.stamp >= this.paintReset) return kept;
     const cs = getComputedStyle(el);
+    const visibleColor = (c) => c && c !== "transparent" && !/rgba\([^)]*,\s*0\)$/.test(c);
+    const side = (w, st, col) => {
+      const n = parseFloat(w) || 0;
+      return n > 0 && st !== "none" && st !== "hidden" && visibleColor(col) ? [n, col] : null;
+    };
     const bg = cs.backgroundColor;
-    const bw = parseFloat(cs.borderTopWidth) || 0;
+    const borders = [
+      side(cs.borderTopWidth, cs.borderTopStyle, cs.borderTopColor),
+      side(cs.borderRightWidth, cs.borderRightStyle, cs.borderRightColor),
+      side(cs.borderBottomWidth, cs.borderBottomStyle, cs.borderBottomColor),
+      side(cs.borderLeftWidth, cs.borderLeftStyle, cs.borderLeftColor),
+    ];
+    const border = borders[0] && borders.every((b) => b && b[0] === borders[0][0] && b[1] === borders[0][1])
+      ? borders[0]
+      : null;
+    const ow = parseFloat(cs.outlineWidth) || 0;
+    const outline = ow > 0 && cs.outlineStyle !== "none" && cs.outlineStyle !== "hidden" && visibleColor(cs.outlineColor)
+      ? [ow, cs.outlineColor, parseFloat(cs.outlineOffset) || 0]
+      : null;
     const style = {
       stamp: this.paintGen,
       shown: cs.display !== "none",
@@ -5961,8 +5996,10 @@ class Player {
       hidden: cs.visibility === "hidden",
       radii: [cs.borderTopLeftRadius, cs.borderTopRightRadius, cs.borderBottomRightRadius, cs.borderBottomLeftRadius]
         .map((v) => parseFloat(v) || 0),
-      background: bg && bg !== "transparent" && !/rgba\([^)]*,\s*0\)$/.test(bg) ? bg : null,
-      border: bw > 0 && cs.borderTopStyle !== "none" && cs.borderTopStyle !== "hidden" ? [bw, cs.borderTopColor] : null,
+      background: visibleColor(bg) ? bg : null,
+      border,
+      borders: border ? null : borders.some(Boolean) ? borders : null,
+      outline,
       clips: cs.overflowX !== "visible" || cs.overflowY !== "visible",
       font: cs.font,
       color: cs.color,
@@ -6201,7 +6238,7 @@ class Player {
     const transition = role === 2 || role === 4;
     const host = this.shaderHost(el);
     const base = host.getBoundingClientRect();
-    const children = transition ? (s.running ? stale & 8 : 0) : role !== 0 ? stale & 1 : 0;
+    const children = transition ? (s.running && !s.running.held ? stale & 8 : 0) : role !== 0 ? stale & 1 : 0;
     if (children) {
       const { cx } = this.pictureCanvas(el, transition ? 3 : 0, box);
       this.paintHost(cx, host, base, null, host);
@@ -6216,7 +6253,7 @@ class Player {
 
   /**
    * Paints `node`'s children into `cx`, in points from `base`'s top-left:
-   * backgrounds, rounded corners, uniform borders, images, canvases (other
+   * backgrounds, rounded corners, borders, outlines, images, canvases (other
    * shaders' pictures among them), text runs and their clipping, with
    * their opacities. Stops at `stop` (returns true); skips `owner`'s own
    * shader canvas. Rotations, gradients and shadows are left out. `stop`
@@ -6275,6 +6312,35 @@ class Player {
         cx.lineWidth = bw;
         cx.beginPath();
         cx.roundRect(x + bw / 2, y + bw / 2, Math.max(0, w - bw), Math.max(0, h - bw), radii.map((v) => Math.max(0, v - bw / 2)));
+        cx.stroke();
+      } else if (cs.borders) {
+        const [top, right, bottom, left] = cs.borders;
+        const strokeSide = (entry, x1, y1, x2, y2) => {
+          cx.strokeStyle = entry[1];
+          cx.lineWidth = entry[0];
+          cx.beginPath();
+          cx.moveTo(x1, y1);
+          cx.lineTo(x2, y2);
+          cx.stroke();
+        };
+        if (top) strokeSide(top, x, y + top[0] / 2, x + w, y + top[0] / 2);
+        if (right) strokeSide(right, x + w - right[0] / 2, y, x + w - right[0] / 2, y + h);
+        if (bottom) strokeSide(bottom, x, y + h - bottom[0] / 2, x + w, y + h - bottom[0] / 2);
+        if (left) strokeSide(left, x + left[0] / 2, y, x + left[0] / 2, y + h);
+      }
+      if (cs.outline) {
+        const [ow, color, offset] = cs.outline;
+        const delta = offset + ow / 2;
+        cx.strokeStyle = color;
+        cx.lineWidth = ow;
+        cx.beginPath();
+        cx.roundRect(
+          x - delta,
+          y - delta,
+          Math.max(0, w + 2 * delta),
+          Math.max(0, h + 2 * delta),
+          radii.map((v) => (v > 0 ? Math.max(0, v + delta) : 0)),
+        );
         cx.stroke();
       }
       if (child.tagName === "IMG") {
@@ -6406,6 +6472,12 @@ class Player {
       }
       const runs = (s.layer.animated && s.since != null) || Boolean(s.running);
       if (!el._shaderVisible || !(s.dirty || runs || s.stale)) continue;
+      const hz = s.layer.frameRate;
+      const changed = s.dirty || s.stale;
+      if (hz && !changed && !s.running && t + 1e-6 < s.nextFrame) {
+        again = true;
+        continue;
+      }
       if (!shared) {
         shared = true;
         this.shareBackdrops();
@@ -6417,6 +6489,13 @@ class Player {
       if (!this.renderShader(el, now)) {
         this.shaderFailed(el);
         continue;
+      }
+      if (hz) {
+        // As in the native shader clock, keep fractional display ticks,
+        // and start afresh after a change or a missed interval.
+        const step = 1000 / hz;
+        if (changed || s.nextFrame == null || t >= s.nextFrame + step) s.nextFrame = t;
+        s.nextFrame += step;
       }
       again ||= runs;
     }

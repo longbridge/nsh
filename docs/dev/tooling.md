@@ -385,6 +385,14 @@ over the window wherever it is in the tree, header items and input accessories w
 `<Text onPress>`, a `TextView`'s links) are views of the model too (`Screen::set_spans`), inside their text view (or
 the span around them), found by their characters (`text:`, a bare string) and pressed as the platform presses them:
 the events go to the span's node; they are not texts of their own (`texts()` lists the text view's).
+`Screen::match_texts` reads the text each view a selector matches shows, in `Screen::resolve`'s order: what `texts()`
+lists of the view and of the views inside it (those of `Screen::shown`), joined in its order with nothing between, a
+text's characters as `AttributedText::visible_text` gives them (no hidden run, nor the empty attachments and glue
+that pad a span), a span node's from its text view, and what each inline view shows in place of its attachment's
+placeholder (the text view's views in order; `texts()` keeps the placeholder, U+FFFC, and lists the inline view's
+text after its text). Nothing is trimmed and no label read; an input's text is `input_text`'s, not part of it.
+`app.texts(selector)` returns it (`app.texts()` without one); on a real host the agent's model answers it
+(`TestStep::Texts` with its `selector`), on the web the page's model through `agent::answer`.
 `Screen::span_style` reads the resolved style of characters a selector names (`id:<testID>` a nested text's test id,
 `text:<text>` where the text reads it), the first character's, including a nested text's background, its resolved line height and letter spacing (points) and the `fontFamily` it was given. `app.spanStyle`
 returns that style; on a real host the agent's model answers it (`TestStep::SpanStyle`, a `protocol::SpanStyle`). `Screen::view_style` reads a view's last `ViewStyle` mount item: `backgroundColor` (absent when transparent), its own `opacity`, `effectiveOpacity` (multiplied through its ancestors), `cornerRadii`, and `borderWidths` with `borderColors` (each absent when the view has none). The protocol response to `app.viewStyle` also reads the resolved `boxShadow` layers from the same mount item, or returns null when nothing matches (`TestStep::ViewStyle`).
@@ -650,7 +658,7 @@ Headless runs play the platform's part NSH's protocol defines, and refuse what o
 
 Rust tests use the driver directly: `nsh_testing::start` (the engine with its frames, the batches to the caller),
 `Screen` (texts in tree order, the commands sent since the last `clear_commands`, `press_target`, `matches`,
-`input_text`) and `Headless`.
+`input_text`, `match_texts`) and `Headless`.
 `EngineConfig::new(app)` is the phone-sized config the tests start from. The features add the rest in layers, so a
 Rust app's tests link neither the bundler nor QuickJS: `js` is `nsh test`'s side (below), `bundle` builds a TSX entry
 against given sets in process (`compile_tsx`, `tsx`, `compiler`).
@@ -1191,11 +1199,13 @@ program that describes them, builds the hosts and runners with them, and does ev
   generates calls their API, and the description and the trace protocol must be the ones it reads), which the app's
   requirements must accept, or by path from the checkout the app's crates depend on (nsh's own examples, as
   `examples/gallery-rs`, through the workspace's path dependencies), which must be of that version, with the app's
-  crates.io dependencies on nsh patched to it. A direct Git dependency Cargo resolves to a checkout uses it, and its
-  locked revision must be this `nsh`’s revision: another revision stops the command, naming both by version and
-  short revision with the `Cargo.toml` change that points the app at this `nsh` (its revision, or its
-  release tag when the revision is unknown), instead of rewriting the app’s manifests. When either revision is unknown, the checkout’s workspace
-  version is compared instead.
+  crates.io dependencies on nsh patched to it. A direct Git dependency Cargo resolves to a checkout uses it, whatever its
+  revision: another revision than this `nsh`’s is a warning, naming both by version and short revision with
+  `nsh update` and the `Cargo.toml` change that point the app at this `nsh` (its revision, or its release tag when the
+  revision is unknown), and the app builds with its pin, as nsh's crates work across nearby versions; a pin that cannot
+  fails in its build or, when this `nsh`’s bundle needs a runtime the pin lacks, when the app starts. The app’s manifests are never rewritten by `nsh run`. When either revision is unknown, the
+  checkout’s workspace version is compared instead. `nsh update` moves the pin to this `nsh`: a `rev` or release `tag`
+  in `Cargo.toml` is rewritten, and a moving one (`tag = "nightly"`) has its `Cargo.lock` commit moved.
   The generated workspaces patch both crates.io and the Git repository to that checkout, so the app and its
   hosts share the same core and native module types. The checkout keeps the spelling the app's crates give it,
   symlinks unresolved: Cargo identifies a path dependency by its path, and builds two copies of nsh's crates for two
@@ -1207,7 +1217,7 @@ program that describes them, builds the hosts and runners with them, and does ev
   NSH tries to start a new generated workspace with a copy of the app's `Cargo.lock`. Cargo can reuse compatible
   versions and resolve additional host dependencies. Later changes to the app lock do not replace the generated lock.
   Every crate those workspaces depend on
-  is published by `release-crate.yml`, the hosts and runners included; the binaries are named after the app
+  is published to crates.io by the release (publisher `nsh.yml`), the hosts and runners included; the binaries are named after the app
   (`nsh-app-<package>-describe`; with several crates the first one's package and the first 8 hex digits of the SHA-256
   of all their packages, sorted, `nsh-app-charts-ef5aa537-test`, so the names stay short for Windows' 260-character
   paths), and so are the libraries (the web runtime's, the Android `cdylib`s: `libnsh_app_charts_android.so`,
@@ -1405,8 +1415,10 @@ Builds that link nothing of the app's own (`rust_app.rs`):
   so build scripts see `PROFILE=release`.
 - `BuiltOnce` skips Cargo for a build whose manifests name only generated or installed paths: it records a fingerprint
   (this nsh's binary, the manifests and lock, the package's generated files, the command line and Cargo's environment)
-  with the binary's size and time in `<workspace>/.built/`, and returns the binary while both hold. Even a no-op Cargo
-  takes a moment, and a Cargo that copies its binaries anew each time makes macOS check the signature again on launch.
+  with the binary's size and time in `<workspace>/.built/`, and returns the binary while both hold. The record also
+  keeps the variables the last build's units read (a build script's `rerun-if-env-changed`, a crate's `env!`), so a
+  change to one runs Cargo as it would rebuild those units. Even a no-op Cargo takes a moment, and a Cargo that copies
+  its binaries anew each time makes macOS check the signature again on launch.
 
 `nsh check` does not `cargo check` nshm (only `nsh.json`'s crates outside `~/.nsh/nshms`). Not yet: a registry of TSX nshm, prebuilt
 binaries, cleaning old versions, per-target support checks and an OTA check of the shell's linked modules.

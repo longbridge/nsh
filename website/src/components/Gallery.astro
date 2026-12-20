@@ -127,11 +127,13 @@ const t = zh
 </script>
 
 <style is:global>
+  /* The nav's width, so the page's edge lines up with the logo. */
   .gallery {
-    max-width: 1440px;
+    width: min(100% - 3rem, var(--layout-max-width));
     margin: 0 auto;
-    padding: 2.25rem clamp(1rem, 3vw, 2.5rem) 2.5rem;
+    padding: 2.25rem 0 2.5rem;
   }
+  @media (max-width: 640px) { .gallery { width: calc(100% - 2rem); } }
   .gallery__head {
     display: flex;
     flex-wrap: wrap;

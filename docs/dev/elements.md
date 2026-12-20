@@ -25,9 +25,10 @@ Every tag is a component in scope (`native-pipeline.md`): the primitives `View`,
 | `<Video>` | AVPlayerLayer / AVPlayerViewController (AVFoundation loaded on first use) | `src` (a URL), `paused`, `muted`, `volume`, `rate`, `repeat`, the `objectFit` style (`object-*`), `controls`, `onLoad` / `onProgress` / `onEnd` / `onBuffer` / `onError`; ref: `seek(seconds)` |
 
 On Android the same elements map to `Box` (ViewGroup), `TextBox`, `ImageBox`, `ScrollBox` (ScrollView), `InputBox` (EditText),
-`StackBox` (pages with a Toolbar, predictive back), `ModalHost` (a Dialog), `WebBox` (android.webkit.WebView) and `VideoBox`
-(MediaPlayer on a TextureView, MediaController); both are `WidgetBox`es. Every host element and `nsh/base` component is typed in
-`.nsh/types/nsh/types.d.ts` and the declarations of the runtime's modules and `nsh/base` (made from the Rust tables: `tooling.md`).
+`StackBox` (pages with a Toolbar, predictive back, a flight layer for a `shared` page's heroes), `ModalHost` (a Dialog),
+`WebBox` (android.webkit.WebView) and `VideoBox` (MediaPlayer on a TextureView, MediaController); both are `WidgetBox`es.
+Every host element and `nsh/base` component is typed in `.nsh/types/nsh/types.d.ts` and the declarations of the runtime's
+modules and `nsh/base` (made from the Rust tables: `tooling.md`).
 
 **Host props are one definition.** A host prop is a variant of `nsh_core::Prop` (or of the enum it nests: `ScrollProp`,
 `NativeProp`, `AccessibilityProp`, ...) with `#[prop(js = "name", ...)]`: `#[derive(HostProps)]` (`nsh_core::js::host`)
@@ -326,7 +327,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   A stop the keyboard or `focus()` reaches scrolls into view in the scroll views around it, as a focused field does
   (macOS `scroll::reveal` unless a click focused it, Linux on any focus widget, the browser's own `focus()`, the
   headless driver's Tab at once); a list keeps the rows beside the focused one rendered, so Tab walks all its rows
-  ("Kept rows" in `scrolling-and-lists.md`).
+  ("Kept rows" in `scrolling-and-lists.md`). A focus the pointer gives (`ElementRef::focus_in_place`,
+  `Command::FocusInPlace`: a menu item the pointer moves onto) leaves the scroll views where they are, as a click's
+  does: the view is where the pointer is, and scrolling it would put another one under a still pointer.
   (`focusable={true}` on a view that takes no presses made nothing focusable before 2026-10-26; with no release
   recorded, it now means what React Native's `focusable` and the web's `tabIndex={0}` mean.) Windows and GPUI
   move the focus between fields and native components only so far; iOS moves it between inputs; Android moves it
@@ -985,6 +988,14 @@ put `html { overflow: hidden !important; }` in each document (Android from `WebB
 as the document starts and when the prop changes, never by keeping moves from the
 WebView), Linux a user style sheet hiding the top document's overflow; macOS keeps wheel
 and trackpad scrolls from the page.
+
+Inside an app scroll view, a drag the page does not claim is that scroll view's, as WebKit
+leaves it to an enclosing `UIScrollView` on iOS. Android's `WebBox` keeps enclosing scroll
+views from a drag over a page that scrolls; over one with `scrollable={false}` it keeps them
+out only until the page's word: passive window listeners (`KEPT_DRAGS`) call
+`nshDrags.left()` when neither the `touchstart` nor the first `touchmove` was cancelled
+and the touch did not start in `touch-action: none`, and `WebBox` then lets the enclosing
+scroll view intercept, which cancels the page's touch.
 
 A page's own full-screen request (`element.requestFullscreen()`, a video's full-screen
 button) needs no prop or capability. iOS and macOS turn on `WKPreferences`'

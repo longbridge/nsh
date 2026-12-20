@@ -1455,10 +1455,12 @@ impl Cx {
         if item.checked.is_some() {
             self.task.set(self.task.get() + 1);
         }
-        let pressable = move |marker: View| match press.clone() {
-            Some((label, press)) => marker.label(label).on_press(press),
-            None => marker,
-        };
+        fn pressable<E: Accessible + Interactive>(
+            marker: E,
+            press: Option<(String, impl Fn() + 'static)>,
+        ) -> E {
+            marker.when_some(press, |m, (label, press)| m.label(label).on_press(press))
+        }
         let marker = match item.checked {
             // A ballot box and a space before the content.
             Some(checked) if terminal => {
@@ -1484,7 +1486,7 @@ impl Cx {
                         }),
                         ..AccessibilityState::default()
                     });
-                self.parts(marker, &parts).into_element()
+                self.parts(pressable(marker, press), &parts).into_element()
             }
             None if terminal => {
                 let marker = if ordered {
@@ -1536,7 +1538,7 @@ impl Cx {
                 } else {
                     marker.border_color(move || theme().muted_foreground)
                 };
-                self.parts(pressable(marker), &parts).into_element()
+                self.parts(pressable(marker, press), &parts).into_element()
             }
             None => {
                 let marker = if ordered {

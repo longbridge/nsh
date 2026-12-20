@@ -37,7 +37,9 @@
 //! Pages talk to the app through `window.nsh`: the bridge script
 //! defines `window.nsh.postMessage(data)` (`onMessage`), and
 //! `postMessage()` dispatches a `message` event on the page's `window`.
-//! Top-level navigations stay within the app's `webview` capability.
+//! Top-level navigations stay within the app's `webview` capability; a
+//! `file://` source confines local file navigations to the loaded file's
+//! folder (`file_read_scope`).
 //! Events and their payloads are the iOS ones: `onLoadStart` and
 //! `onNavigationStateChange` when a navigation starts, `onLoad` and
 //! `onNavigationStateChange` when it completes, `onError` when it fails.
@@ -99,7 +101,7 @@ use std::{
 use nsh_core::{
     Color, Command, EventKind, EventPayload, JsonValue, NodeId, PayloadValue, ROOT_ID, WebProps,
     WebSource,
-    access::WebMedia,
+    access::{WebHosts, WebMedia, WebOrigin},
     webview::{
         self, DownloadEnd, DownloadOffer, DownloadOutcome, WebDownloadSource, WebViewOperation,
         WebViewRequest,
@@ -574,6 +576,14 @@ pub(crate) struct WebItem {
     default_agent: RefCell<Option<String>>,
     /// The HTML served at its base URL (`baseUrl`).
     html: RefCell<Option<(String, Arc<str>)>>,
+    /// The HTML loaded without a base URL (`NavigateToString`): WebView2
+    /// reports that load in `NavigationStarting` as a `data:text/html` URI
+    /// carrying this exact document.
+    inline_html: RefCell<Option<Arc<str>>>,
+    /// The normalized folder path (`/c:/a/b/`) of the `file://` page the app
+    /// last loaded here: the only files this web view may open (its pages can
+    /// link to each other, never to a file outside it).
+    file: RefCell<Option<Vec<u8>>>,
     /// The document requests are watched (for `html`).
     serving: Cell<bool>,
     /// Serves the URL schemes of its first props (`url_scheme`).
@@ -634,6 +644,8 @@ impl WebItem {
             scroll_script: Rc::default(),
             default_agent: RefCell::new(None),
             html: RefCell::new(None),
+            inline_html: RefCell::new(None),
+            file: RefCell::new(None),
             serving: Cell::new(false),
             schemes: RefCell::new(None),
             at: Cell::new(None),
@@ -674,6 +686,13 @@ impl WebItem {
         self.view.upgrade().or_else(|| surface.view(self.id))
     }
 
+    /// Whether this web view still owns an active page (neither closed,
+    /// closing, nor retired while an exit animation or retained download
+    /// finishes).
+    fn is_active(&self) -> bool {
+        !self.closed.get() && !self.closing.get() && !self.retired.get()
+    }
+
     /// Rebinds a moved web view away from a closing window so closing the old
     /// window before the destination window paints does not destroy the page.
     pub(crate) fn rebind_for_closing(&self, surface: &Surface, target_owner: HWND) -> bool {
@@ -700,7 +719,7 @@ impl WebItem {
             // SAFETY: WebView2 call on the live controller on its UI thread.
             let _ = unsafe { controller.SetIsVisible(false) };
         }
-        if self.closed.get() {
+        if self.closed.get() || self.closing.get() {
             return false;
         }
         if self.focused.get() {
@@ -721,7 +740,7 @@ impl WebItem {
             1
         };
         self.rebind_retry.set((owner, next));
-        if next < 3 && !self.closed.get() {
+        if next < 3 && !self.closed.get() && !self.closing.get() {
             view.changed();
         }
     }
@@ -765,7 +784,7 @@ impl WebItem {
                 self.record_rebind_failure(&view, owner);
                 return false;
             }
-            if self.closed.get() {
+            if self.closed.get() || self.closing.get() {
                 return false;
             }
         }
@@ -791,7 +810,7 @@ impl WebItem {
                 self.record_rebind_failure(&view, owner);
                 return false;
             }
-            if self.closed.get() {
+            if self.closed.get() || self.closing.get() {
                 return false;
             }
         }
@@ -850,12 +869,7 @@ impl WebItem {
     /// Asks for the environment, once the first props say how to make the
     /// controller (`incognito`) and its view is in a window.
     fn start(self: &Rc<Self>, surface: &Surface) {
-        if self.started.get()
-            || self.failed.get()
-            || self.closed.get()
-            || self.closing.get()
-            || !self.bind(surface)
-        {
+        if self.started.get() || self.failed.get() || !self.is_active() || !self.bind(surface) {
             return;
         }
         self.started.set(true);
@@ -897,7 +911,7 @@ impl WebItem {
     }
 
     fn environment_ready(self: &Rc<Self>, env: Option<ICoreWebView2Environment>) {
-        if self.closed.get() || self.closing.get() {
+        if !self.is_active() {
             return;
         }
         let Some(env) = env else {
@@ -923,7 +937,7 @@ impl WebItem {
         let weak = Rc::downgrade(self);
         let handler = CreateCoreWebView2CompositionControllerCompletedHandler::create(Box::new(
             move |result, controller| {
-                let Some(item) = weak.upgrade().filter(|i| !i.closed.get()) else {
+                let Some(item) = weak.upgrade().filter(|i| i.is_active()) else {
                     // The view went away meanwhile.
                     if let Some(c) =
                         controller.and_then(|c| c.cast::<ICoreWebView2Controller>().ok())
@@ -990,7 +1004,7 @@ impl WebItem {
         mut current_parent: HWND,
     ) -> Result<(HWND, IDCompositionVisual2), Option<&'static str>> {
         for _ in 0..3 {
-            if self.closed.get() || self.closing.get() {
+            if !self.is_active() {
                 return Err(None);
             }
             let Some((_, desired_hwnd)) = self.host.get() else {
@@ -1016,7 +1030,7 @@ impl WebItem {
                 log::warn!("web view: cannot compose it: {err}");
                 return Err(Some("cannot compose a WebView2 controller"));
             }
-            if self.closed.get() || self.closing.get() {
+            if !self.is_active() {
                 return Err(None);
             }
             if self.host.get().map(|(_, h)| h) == Some(current_parent)
@@ -1099,9 +1113,9 @@ impl WebItem {
                 super::web_scheme::serve(&webview, env, &props.url_schemes);
         }
         self.listen_input(&composition, &controller);
-        // Re-verify `closed`, `host`, and `portal` before publishing: any of
+        // Re-verify active state, `host`, and `portal` before publishing: any of
         // the COM calls above could have pumped teardown or a window move.
-        if self.closed.get() || self.closing.get() {
+        if !self.is_active() {
             self.schemes.borrow_mut().take();
             // SAFETY: closes the controller just made; it is not used.
             let _ = unsafe { controller.Close() };
@@ -1139,7 +1153,7 @@ impl WebItem {
         self.apply_color_scheme();
         self.bounds.set(None);
         self.place();
-        if self.closed.get() || self.closing.get() {
+        if !self.is_active() {
             return;
         }
         let props = self.props.borrow().clone();
@@ -1148,7 +1162,7 @@ impl WebItem {
         }
         let queued = std::mem::take(&mut *self.queued.borrow_mut());
         for command in &queued {
-            if self.closed.get() || self.closing.get() {
+            if !self.is_active() {
                 break;
             }
             self.command(command);
@@ -1161,10 +1175,7 @@ impl WebItem {
         let weak = Rc::downgrade(self);
         let starting = NavigationStartingEventHandler::create(Box::new(move |sender, args| {
             let Some(args) = args else { return Ok(()) };
-            let Some(item) = weak
-                .upgrade()
-                .filter(|item| !item.closed.get() && !item.closing.get() && !item.retired.get())
-            else {
+            let Some(item) = weak.upgrade().filter(|item| item.is_active()) else {
                 // SAFETY: the retained controller has no active page owner.
                 return unsafe { args.SetCancel(true) };
             };
@@ -1181,8 +1192,7 @@ impl WebItem {
                     item.downloads_unavailable_error();
                     return Ok(());
                 }
-            }
-            if !item.allows(&url) {
+            } else if !item.allows(&url, true) {
                 // SAFETY: as above.
                 let _ = unsafe { args.SetCancel(true) };
                 item.navigation_refused(&url);
@@ -1198,7 +1208,9 @@ impl WebItem {
         }));
         let weak = Rc::downgrade(self);
         let completed = NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
-            let (Some(item), Some(sender), Some(args)) = (weak.upgrade(), sender, args) else {
+            let (Some(item), Some(sender), Some(args)) =
+                (weak.upgrade().filter(|item| item.is_active()), sender, args)
+            else {
                 return Ok(());
             };
             let mut success = BOOL(0);
@@ -1209,19 +1221,16 @@ impl WebItem {
                 let _ = args.WebErrorStatus(&mut status);
             }
             if success.as_bool() {
-                let state = navigation(&sender, false);
-                item.emitter.emit(EventKind::Load, || state.payload());
-                item.emitter
-                    .emit(EventKind::NavigationStateChange, || state.payload());
-            } else if let Some(message) = web_error(status.0) {
-                item.emitter
-                    .emit(EventKind::Error, || error(message.to_owned()));
+                item.on_navigation_completed(Ok(navigation(&sender, false)));
+            } else {
+                item.on_navigation_completed(Err(status.0));
             }
             Ok(())
         }));
         let weak = Rc::downgrade(self);
         let message = WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
-            let (Some(item), Some(args)) = (weak.upgrade(), args) else {
+            let (Some(item), Some(args)) = (weak.upgrade().filter(|item| item.is_active()), args)
+            else {
                 return Ok(());
             };
             let mut text = PWSTR::null();
@@ -1238,18 +1247,13 @@ impl WebItem {
                     }
                 }
             };
-            item.emitter.emit(EventKind::Message, || {
-                EventPayload::Map(vec![("data", PayloadValue::Str(data))])
-            });
+            item.on_web_message(data);
             Ok(())
         }));
         let weak = Rc::downgrade(self);
         let permission = PermissionRequestedEventHandler::create(Box::new(move |_, args| {
             let Some(args) = args else { return Ok(()) };
-            let Some(item) = weak
-                .upgrade()
-                .filter(|item| !item.closed.get() && !item.closing.get() && !item.retired.get())
-            else {
+            let Some(item) = weak.upgrade().filter(|item| item.is_active()) else {
                 // SAFETY: a retained controller may only finish existing downloads.
                 return unsafe { args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY) };
             };
@@ -1288,16 +1292,13 @@ impl WebItem {
             // nor the downloads the app holds).
             // SAFETY: a WebView2 call on the live event.
             unsafe { args.SetHandled(true)? };
-            let Some(item) = weak
-                .upgrade()
-                .filter(|item| !item.closed.get() && !item.closing.get() && !item.retired.get())
-            else {
+            let Some(item) = weak.upgrade().filter(|item| item.is_active()) else {
                 return Ok(());
             };
             let mut uri = PWSTR::null();
             // SAFETY: as above; the string is taken over.
             let url = unsafe { args.Uri(&mut uri).map(|()| take_pwstr(uri)) }.unwrap_or_default();
-            if !item.allows(&url) {
+            if !item.allows(&url, false) {
                 item.navigation_refused(&url);
             }
             Ok(())
@@ -1312,6 +1313,36 @@ impl WebItem {
             let _ = webview.add_WebMessageReceived(&message, &mut token);
             let _ = webview.add_ProcessFailed(&failed, &mut token);
         }
+    }
+
+    /// Emits navigation completion or error events for an active page.
+    fn on_navigation_completed(&self, result: Result<Navigation, i32>) {
+        if !self.is_active() {
+            return;
+        }
+        match result {
+            Ok(state) => {
+                self.emitter.emit(EventKind::Load, || state.payload());
+                self.emitter
+                    .emit(EventKind::NavigationStateChange, || state.payload());
+            }
+            Err(status) => {
+                if let Some(message) = web_error(status) {
+                    self.emitter
+                        .emit(EventKind::Error, || error(message.to_owned()));
+                }
+            }
+        }
+    }
+
+    /// Emits a `window.nsh.postMessage` event for an active page.
+    fn on_web_message(&self, data: String) {
+        if !self.is_active() {
+            return;
+        }
+        self.emitter.emit(EventKind::Message, || {
+            EventPayload::Map(vec![("data", PayloadValue::Str(data))])
+        });
     }
 
     /// A navigation to `url`, which the app's `webview` capability does not
@@ -1418,7 +1449,7 @@ impl WebItem {
     /// was told to, reporting its offer; otherwise leaves WebView2's own
     /// download UI alone.
     fn download_started(self: &Rc<Self>, args: ICoreWebView2DownloadStartingEventArgs) {
-        if self.closed.get() || self.retired.get() || self.closing.get() {
+        if !self.is_active() {
             // The view is going: nothing may be written, and the core has
             // no session for it anymore.
             // SAFETY: WebView2 calls on the live event.
@@ -1795,51 +1826,36 @@ impl WebItem {
         let mut token = 0i64;
         let weak = Rc::downgrade(self);
         let cursor = CursorChangedEventHandler::create(Box::new(move |sender, _| {
-            let (Some(item), Some(sender)) = (weak.upgrade(), sender) else {
+            let (Some(item), Some(sender)) =
+                (weak.upgrade().filter(|item| item.is_active()), sender)
+            else {
                 return Ok(());
             };
             let mut handle = HCURSOR::default();
             // SAFETY: a WebView2 getter on the event's live sender.
             if unsafe { sender.Cursor(&mut handle) }.is_ok() {
-                item.cursor.set(handle.0 as isize);
-                if item.hovered.get() && !handle.is_invalid() {
-                    // The window asks for the cursor only when the mouse
-                    // moves: show the page's now.
-                    // SAFETY: a cursor handle WebView2 just gave.
-                    unsafe { SetCursor(Some(handle)) };
-                }
+                item.on_cursor_changed(handle);
             }
             Ok(())
         }));
         let weak = Rc::downgrade(self);
         let got = FocusChangedEventHandler::create(Box::new(move |_, _| {
             if let Some(item) = weak.upgrade() {
-                item.focused.set(true);
-                // The page has the keyboard: nsh's fields give it up, as a
-                // text field resigns when a web view becomes first
-                // responder.
-                if let Some(surface) = item.surface.upgrade() {
-                    crate::text_input::blur_all(&surface);
-                    // A custom view of the page's window gives it its keys
-                    // too.
-                    if let Some((window, _)) = item.host.get() {
-                        crate::keyboard::blur_window(&surface, window);
-                    }
-                }
+                item.on_got_focus();
             }
             Ok(())
         }));
         let weak = Rc::downgrade(self);
         let lost = FocusChangedEventHandler::create(Box::new(move |_, _| {
             if let Some(item) = weak.upgrade() {
-                item.focused.set(false);
+                item.on_lost_focus();
             }
             Ok(())
         }));
         let weak = Rc::downgrade(self);
         let tab_out = MoveFocusRequestedEventHandler::create(Box::new(move |_, args| {
             if let (Some(item), Some(args)) = (weak.upgrade(), args) {
-                item.focus_window();
+                item.on_move_focus_requested();
                 // SAFETY: a WebView2 call on the event's live object.
                 let _ = unsafe { args.SetHandled(true) };
             }
@@ -1853,6 +1869,57 @@ impl WebItem {
             let _ = controller.add_LostFocus(&lost, &mut token);
             let _ = controller.add_MoveFocusRequested(&tab_out, &mut token);
         }
+    }
+
+    /// Updates the page's cursor for an active web view.
+    fn on_cursor_changed(&self, handle: HCURSOR) {
+        if !self.is_active() {
+            return;
+        }
+        self.cursor.set(handle.0 as isize);
+        if self.hovered.get() && !handle.is_invalid() {
+            // The window asks for the cursor only when the mouse
+            // moves: show the page's now.
+            // SAFETY: a cursor handle WebView2 just gave.
+            unsafe { SetCursor(Some(handle)) };
+        }
+    }
+
+    /// Handles WebView2 taking keyboard focus for an active page.
+    fn on_got_focus(&self) {
+        if !self.is_active() {
+            return;
+        }
+        self.focused.set(true);
+        // The page has the keyboard: nsh's fields give it up, as a
+        // text field resigns when a web view becomes first
+        // responder.
+        if let Some(surface) = self.surface.upgrade() {
+            crate::text_input::blur_all(&surface);
+            // A custom view of the page's window gives it its keys
+            // too.
+            if let Some((window, _)) = self.host.get() {
+                crate::keyboard::blur_window(&surface, window);
+            }
+        }
+    }
+
+    /// Handles WebView2 losing keyboard focus.
+    ///
+    /// Always clears `focused`, even on a retired or closing page: during an
+    /// exit animation the controller can still lose focus to another control,
+    /// and keeping a stale `focused == true` would make `finish_close()` call
+    /// `focus_window()` and steal keyboard focus back.
+    fn on_lost_focus(&self) {
+        self.focused.set(false);
+    }
+
+    /// Returns keyboard focus to the host window when Tab leaves an active page.
+    fn on_move_focus_requested(&self) {
+        if !self.is_active() {
+            return;
+        }
+        self.focus_window();
     }
 
     /// Gives the keyboard back to the window it is in.
@@ -1870,20 +1937,24 @@ impl WebItem {
         self.focused.set(false);
     }
 
+    /// Whether the app is granted web views at all (`None` when unknown).
+    fn allows_webviews(&self) -> bool {
+        let Some(surface) = self.surface.upgrade() else {
+            return false;
+        };
+        surface
+            .native
+            .access
+            .borrow()
+            .as_ref()
+            .is_none_or(|a| a.allows_webviews())
+    }
+
     /// True when the app may show `url` at the top level (with the web
-    /// view's `allowOrigin`).
-    fn allows(&self, url: &str) -> bool {
-        // Pages the app gave as HTML, and the empty document.
-        if url.starts_with("data:")
-            || url == "about:blank"
-            || self
-                .html
-                .borrow()
-                .as_ref()
-                .is_some_and(|(base, _)| same_document(url, base))
-        {
-            return true;
-        }
+    /// view's `allowOrigin` and `allowNavigation`). `allow_inline_html` is
+    /// true only for `NavigationStarting`, where WebView2's `NavigateToString`
+    /// arrives as a `data:text/html` URI carrying the app's own HTML.
+    fn allows(&self, url: &str, allow_inline_html: bool) -> bool {
         let Some(surface) = self.surface.upgrade() else {
             return false;
         };
@@ -1894,10 +1965,18 @@ impl WebItem {
             .as_ref()
             .map(|p| (p.allow_origin.clone(), p.allow_navigation.clone()))
             .unwrap_or_default();
-        if hosts.as_ref().is_some_and(|h| !h.allows(url)) {
-            return false;
-        }
-        access.is_none_or(|a: Arc<nsh_engine::Access>| a.allows_webview_with(url, origin.as_ref()))
+        let file = self.file.borrow();
+        let inline_html = allow_inline_html
+            .then(|| self.inline_html.borrow().clone())
+            .flatten();
+        navigation_allowed(
+            access.as_deref(),
+            origin.as_ref(),
+            hosts.as_ref(),
+            file.as_deref(),
+            inline_html.as_deref(),
+            url,
+        )
     }
 
     /// Whether the page may capture `media` (`webview.media`): never
@@ -1956,6 +2035,9 @@ impl WebItem {
             // app's document scripts are removed so the blank page cannot
             // start anything either.
             if !self.downloads_blank.replace(true) {
+                self.html.borrow_mut().take();
+                self.inline_html.borrow_mut().take();
+                self.file.borrow_mut().take();
                 // SAFETY: WebView2 calls on the live web view.
                 unsafe {
                     for id in self.scripts.borrow_mut().drain(..) {
@@ -2023,9 +2105,13 @@ impl WebItem {
             }
             let navigate = scripts_changed || old.as_ref().is_none_or(|o| o.source != p.source);
             if navigate {
+                // Only the file this load opens is the page's own: none for
+                // any other source.
+                *self.file.borrow_mut() = source_file_scope(&p.source);
                 let result = match &p.source {
                     WebSource::Uri(uri) => {
                         self.html.borrow_mut().take();
+                        self.inline_html.borrow_mut().take();
                         webview.Navigate(&HSTRING::from(&**uri))
                     }
                     WebSource::Html {
@@ -2033,16 +2119,29 @@ impl WebItem {
                         base_url: Some(base),
                     } if !base.is_empty() => {
                         *self.html.borrow_mut() = Some((base.to_string(), html.clone()));
+                        self.inline_html.borrow_mut().take();
                         self.serve_html(&webview);
                         webview.Navigate(&HSTRING::from(&**base))
                     }
                     WebSource::Html { html, .. } => {
                         self.html.borrow_mut().take();
-                        webview.NavigateToString(&HSTRING::from(&**html))
+                        if self.allows_webviews() {
+                            *self.inline_html.borrow_mut() = Some(html.clone());
+                            webview.NavigateToString(&HSTRING::from(&**html))
+                        } else {
+                            self.inline_html.borrow_mut().take();
+                            self.navigation_refused("about:blank");
+                            Ok(())
+                        }
                     }
                     WebSource::None => {
                         self.html.borrow_mut().take();
-                        webview.Navigate(w!("about:blank"))
+                        self.inline_html.borrow_mut().take();
+                        if self.allows_webviews() {
+                            webview.Navigate(w!("about:blank"))
+                        } else {
+                            Ok(())
+                        }
                     }
                 };
                 if let Err(err) = result {
@@ -2091,7 +2190,11 @@ impl WebItem {
         let surface = self.surface.clone();
         let handler = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
             let Some(args) = args else { return Ok(()) };
-            let Some(web) = surface.upgrade().and_then(|s| super::web_item(&s, item.id)) else {
+            let Some(web) = surface
+                .upgrade()
+                .and_then(|s| super::web_item(&s, item.id))
+                .filter(|web| web.is_active())
+            else {
                 return Ok(());
             };
             let Some((base, html)) = web.html.borrow().clone() else {
@@ -2209,23 +2312,28 @@ impl WebItem {
             });
             return Ok(());
         };
+        self.html.borrow_mut().take();
+        self.inline_html.borrow_mut().take();
         // `Name: value` lines; `WebLoad` has no CR or LF in them.
         let headers: String = load
             .headers
             .iter()
             .map(|(name, value)| format!("{name}: {value}\r\n"))
             .collect();
-        // SAFETY: WebView2 calls on the live environment and web view, on
-        // their thread.
-        unsafe {
-            let request = env2.CreateWebResourceRequest(
+        // SAFETY: WebView2 call on the live environment, on its thread.
+        let request = unsafe {
+            env2.CreateWebResourceRequest(
                 &HSTRING::from(load.src.as_str()),
                 w!("GET"),
                 None::<&windows::Win32::System::Com::IStream>,
                 &HSTRING::from(headers),
-            )?;
-            webview2.NavigateWithWebResourceRequest(&request)
-        }
+            )?
+        };
+        // Only the file this load opens is the page's own: none for any other
+        // source.
+        *self.file.borrow_mut() = file_read_scope(&load.src);
+        // SAFETY: WebView2 call on the live web view, on its thread.
+        unsafe { webview2.NavigateWithWebResourceRequest(&request) }
     }
 
     /// The view's background behind the page: an opaque one fills it, any
@@ -2354,9 +2462,10 @@ impl WebItem {
     /// answers a download, and a watch still running keeps its own terminal
     /// report alive through the engine control after this page is gone.
     pub(crate) fn shutdown(&self) {
-        if self.closed.get() {
+        if self.closed.get() || self.closing.replace(true) {
             return;
         }
+        self.rebind_retry.set((HWND::default(), 0));
         let pending = std::mem::take(&mut *self.downloads.borrow_mut());
         for held in pending.values() {
             if let Err(error) = held.cancel() {
@@ -2448,8 +2557,14 @@ impl WebItem {
         if self.focused.get() {
             self.focus_window();
         }
+        self.focused.set(false);
+        self.hovered.set(false);
+        self.cursor.set(0);
         // Its requests under way are cancelled with the page.
+        self.html.borrow_mut().take();
+        self.inline_html.borrow_mut().take();
         self.schemes.borrow_mut().take();
+        self.file.borrow_mut().take();
         self.webview.borrow_mut().take();
         self.queued.borrow_mut().clear();
         self.composition.borrow_mut().take();
@@ -2771,7 +2886,7 @@ impl Hosted for WebItem {
     fn composed(&self) -> bool {
         // Before it is bound too: the first frame that reaches it binds it
         // ([`Hosted::compose_at`]).
-        !self.failed.get() && !self.closed.get()
+        !self.failed.get() && !self.closed.get() && !self.closing.get()
     }
 
     fn visual(&self) -> Option<IDCompositionVisual2> {
@@ -2962,12 +3077,288 @@ impl Hosted for WebItem {
 impl WebItem {
     /// Gives the page the keyboard focus (a click on it).
     fn take_focus(&self) {
+        if !self.is_active() {
+            return;
+        }
         let controller = self.controller.borrow().clone();
         if let Some(controller) = controller {
             // SAFETY: a WebView2 call on the live controller.
             let _ = unsafe { controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) };
         }
     }
+}
+
+/// Whether a top-level navigation to `url` is allowed: a local file in the
+/// folder of the `file://` page the app itself loaded there (`folder`, which
+/// the `webview` grant, made of web hosts, can't name), the app's own
+/// `NavigateToString` document (`inline_html`), or what the app's `webview`
+/// capability (`access`, `None` when unknown), `allowOrigin` (`origin`), and
+/// `allowNavigation` (`hosts`, which only narrows `http(s)` URLs) allow.
+/// Never a file outside `folder`.
+fn navigation_allowed(
+    access: Option<&nsh_engine::Access>,
+    origin: Option<&WebOrigin>,
+    hosts: Option<&WebHosts>,
+    folder: Option<&[u8]>,
+    inline_html: Option<&str>,
+    url: &str,
+) -> bool {
+    if is_file_url(url) {
+        return access.is_none_or(nsh_engine::Access::allows_webviews)
+            && folder
+                .is_some_and(|dir| local_file_path(url).is_some_and(|path| path.starts_with(dir)));
+    }
+    if hosts.is_some_and(|h| !h.allows(url)) {
+        return false;
+    }
+    let Some(access) = access else {
+        return true;
+    };
+    if let Some(html) = inline_html
+        && access.allows_webviews()
+        && matches_inline_html(url, html)
+    {
+        return true;
+    }
+    access.allows_webview_with(url, origin)
+}
+
+/// Whether `url` is the `data:` document WebView2 emits in `NavigationStarting`
+/// for `NavigateToString(html)`: `data:text/html` (with optional
+/// `charset=utf-8`) whose payload matches `html` verbatim (either base64 or
+/// percent-encoded, ignoring any in-page `#fragment`).
+fn matches_inline_html(url: &str, html: &str) -> bool {
+    let Some(rest) = url
+        .get(..5)
+        .filter(|s| s.eq_ignore_ascii_case("data:"))
+        .map(|_| &url[5..])
+    else {
+        return false;
+    };
+    let Some((meta, payload)) = rest.split_once(',') else {
+        return false;
+    };
+    let mut parts = meta.split(';').map(str::trim);
+    let Some(mime) = parts.next() else {
+        return false;
+    };
+    if !mime.eq_ignore_ascii_case("text/html") {
+        return false;
+    }
+    let mut base64 = false;
+    let mut has_charset = false;
+    for part in parts {
+        if !base64 && part.eq_ignore_ascii_case("base64") {
+            base64 = true;
+        } else if !base64 && !has_charset && part.eq_ignore_ascii_case("charset=utf-8") {
+            has_charset = true;
+        } else {
+            return false;
+        }
+    }
+    let payload = payload.split('#').next().unwrap_or(payload);
+    if base64 {
+        matches_base64(payload, html.as_bytes())
+    } else {
+        matches_percent_encoded(payload, html.as_bytes())
+    }
+}
+
+/// Whether `encoded` is the standard Base64 encoding (with `=` padding) of
+/// `raw`, without allocating.
+fn matches_base64(encoded: &str, raw: &[u8]) -> bool {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    if raw.len().div_ceil(3).checked_mul(4) != Some(encoded.len()) {
+        return false;
+    }
+    let encoded = encoded.as_bytes();
+    let (chunks, remainder) = raw.as_chunks::<3>();
+    let (out, out_rem) = encoded.as_chunks::<4>();
+    if !out_rem.is_empty() {
+        return false;
+    }
+    let mut out = out.iter();
+    for (&[b0, b1, b2], dst) in chunks.iter().zip(&mut out) {
+        let want = [
+            TABLE[(b0 >> 2) as usize],
+            TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize],
+            TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize],
+            TABLE[(b2 & 0x3f) as usize],
+        ];
+        if dst != &want {
+            return false;
+        }
+    }
+    match (remainder, out.next()) {
+        (&[], None) => true,
+        (&[b0], Some(dst)) => {
+            dst == &[
+                TABLE[(b0 >> 2) as usize],
+                TABLE[((b0 & 0x03) << 4) as usize],
+                b'=',
+                b'=',
+            ]
+        }
+        (&[b0, b1], Some(dst)) => {
+            dst == &[
+                TABLE[(b0 >> 2) as usize],
+                TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize],
+                TABLE[((b1 & 0x0f) << 2) as usize],
+                b'=',
+            ]
+        }
+        _ => false,
+    }
+}
+
+/// Whether `encoded` percent-decodes to `raw`, without allocating.
+fn matches_percent_encoded(encoded: &str, raw: &[u8]) -> bool {
+    let hex = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    };
+    let mut enc = encoded.bytes();
+    let mut raw = raw.iter().copied();
+    while let Some(b) = enc.next() {
+        let decoded = if b == b'%' {
+            let (Some(hi), Some(lo)) = (enc.next().and_then(hex), enc.next().and_then(hex)) else {
+                return false;
+            };
+            (hi << 4) | lo
+        } else {
+            b
+        };
+        if raw.next() != Some(decoded) {
+            return false;
+        }
+    }
+    raw.next().is_none()
+}
+
+fn is_file_url(url: &str) -> bool {
+    url.trim_start_matches(|c: char| c <= ' ')
+        .get(..5)
+        .is_some_and(|s| s.eq_ignore_ascii_case("file:"))
+}
+
+/// Normalized path of a local Windows `file://` URL (`/c:/dir/file`), without
+/// query or fragment, with `\` turned into `/`, repeated slashes after the
+/// drive root collapsed, and ASCII bytes lower-cased.
+///
+/// `None` for any non-`file://` URL, for a file on another host (anything other
+/// than empty or `localhost`), for paths without a Windows drive root
+/// (`/<letter>:/`), for paths with ASCII control characters (including NUL),
+/// and for paths with a `.` or `..` segment (written out or percent-encoded,
+/// separated by `/` or `\`).
+fn local_file_path(url: &str) -> Option<Vec<u8>> {
+    const SCHEME: &str = "file://";
+    if !url
+        .get(..SCHEME.len())
+        .is_some_and(|s| s.eq_ignore_ascii_case(SCHEME))
+    {
+        return None;
+    }
+    let rest = &url[SCHEME.len()..];
+    let sep = rest.find(['/', '\\'])?;
+    let host = &rest[..sep];
+    if !(host.is_empty() || host.eq_ignore_ascii_case("localhost")) {
+        return None;
+    }
+    let raw_path = &rest[sep..];
+    let raw_path = raw_path.split(['?', '#']).next().unwrap_or(raw_path);
+    let mut decoded = percent_decoded(raw_path);
+    if decoded.iter().any(|&b| b < 0x20) || has_dot_segment(&decoded) {
+        return None;
+    }
+    for b in &mut decoded {
+        if *b == b'\\' {
+            *b = b'/';
+        } else {
+            b.make_ascii_lowercase();
+        }
+    }
+    // Require a local Windows drive root (`/<drive>:/`), refusing UNC paths
+    // (`file:////server/share`, `file:///\\server\share`), device paths
+    // (`file:///\\?\C:\...`), bare `/` or `/C:`, and drive-relative paths.
+    if decoded.len() < 4
+        || decoded[0] != b'/'
+        || !decoded[1].is_ascii_alphabetic()
+        || decoded[2] != b':'
+        || decoded[3] != b'/'
+    {
+        return None;
+    }
+    // Collapse repeated slashes past `/<drive>:/` so `file:///C://a.pdf`
+    // cannot pass the drive-root check as a subfolder.
+    let mut write = 4;
+    for read in 4..decoded.len() {
+        let b = decoded[read];
+        if b == b'/' && decoded[write - 1] == b'/' {
+            continue;
+        }
+        decoded[write] = b;
+        write += 1;
+    }
+    decoded.truncate(write);
+    Some(decoded)
+}
+
+/// Whether a percent-decoded `path` has a dot/space-only segment (`.`, `..`,
+/// `%2e%2e`, `..%2f`, `..%5c`, `%5c..%5c`, `.. `, `.. .`, `. .`, etc., split on
+/// `/` and `\`), which Win32 path normalization strips or resolves to a parent
+/// or current directory.
+fn has_dot_segment(decoded: &[u8]) -> bool {
+    decoded
+        .split(|&b| b == b'/' || b == b'\\')
+        .any(|segment| !segment.is_empty() && segment.iter().all(|&b| b == b'.' || b == b' '))
+}
+
+/// The normalized folder path (`/c:/a/b/`) a `file://` page may read: the
+/// file's own folder and what is under it, nothing above. `None` for any other
+/// URL, for a file on another host, for a file directly at a drive root (whose
+/// folder is the whole drive, `file:///C:/a.pdf` and `file://localhost/C:/a.pdf`
+/// included), and for a path with a `.` or `..` segment.
+fn file_read_scope(uri: &str) -> Option<Vec<u8>> {
+    let path = local_file_path(uri)?;
+    let end = path.iter().rposition(|&b| b == b'/')? + 1;
+    // `/<drive>:/` is 4 bytes (the whole drive): require at least one folder
+    // segment under the drive root.
+    (end > 4).then(|| path[..end].to_vec())
+}
+
+/// The file folder scope for `source`: the folder of a local `file://` URI, and
+/// `None` for any other source (web URLs, inline HTML, empty).
+fn source_file_scope(source: &WebSource) -> Option<Vec<u8>> {
+    match source {
+        WebSource::Uri(uri) => file_read_scope(uri),
+        WebSource::Html { .. } | WebSource::None => None,
+    }
+}
+
+/// `s` with each `%XX` turned into its byte; a `%` not followed by two hex
+/// digits stays as it is.
+fn percent_decoded(s: &str) -> Vec<u8> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if bytes[i] == b'%'
+            && let (Some(h), Some(l)) = (
+                bytes.get(i + 1).copied().and_then(hex),
+                bytes.get(i + 2).copied().and_then(hex),
+            )
+        {
+            out.push((h * 16 + l) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
 }
 
 /// True when `a` and `b` name the same document (fragments aside; a URL
@@ -3802,6 +4193,922 @@ mod tests {
             preferred_color_scheme(false),
             COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT
         );
+    }
+
+    #[test]
+    fn decides_navigations() {
+        let access = |json: &str| nsh_engine::Access {
+            declared: nsh_engine::Capabilities::from_json(&serde_json::from_str(json).unwrap())
+                .unwrap(),
+            granted: None,
+        };
+        let app = access(r#"{ "webview": { "hosts": ["example.com"] } }"#);
+        let native = nsh_engine::Policy::default().access();
+        let none = access("{}");
+        let hosts = WebHosts::parse(&["127.0.0.1"]).unwrap();
+        let empty_hosts = WebHosts::default();
+
+        // Unknown capabilities: allowed unless narrowed by `allowNavigation`.
+        assert!(navigation_allowed(
+            None,
+            None,
+            None,
+            None,
+            None,
+            "https://anything.test/"
+        ));
+        assert!(navigation_allowed(
+            None,
+            None,
+            None,
+            None,
+            None,
+            "about:blank"
+        ));
+        assert!(navigation_allowed(
+            None,
+            None,
+            Some(&hosts),
+            None,
+            None,
+            "http://127.0.0.1:8001/"
+        ));
+        assert!(!navigation_allowed(
+            None,
+            None,
+            Some(&hosts),
+            None,
+            None,
+            "http://127.0.0.1.evil.test/"
+        ));
+
+        // Granted hosts and `about:blank`, narrowed by `allowNavigation`.
+        assert!(navigation_allowed(
+            Some(&app),
+            None,
+            None,
+            None,
+            None,
+            "https://example.com/a"
+        ));
+        assert!(!navigation_allowed(
+            Some(&app),
+            None,
+            None,
+            None,
+            None,
+            "https://other.test/"
+        ));
+        assert!(navigation_allowed(
+            Some(&app),
+            None,
+            None,
+            None,
+            None,
+            "about:blank"
+        ));
+        assert!(!navigation_allowed(
+            Some(&app),
+            None,
+            Some(&hosts),
+            None,
+            None,
+            "https://example.com/a"
+        ));
+        assert!(!navigation_allowed(
+            Some(&app),
+            None,
+            Some(&empty_hosts),
+            None,
+            None,
+            "https://example.com/a"
+        ));
+        assert!(navigation_allowed(
+            Some(&app),
+            None,
+            Some(&hosts),
+            None,
+            None,
+            "about:blank"
+        ));
+
+        // `allowOrigin` works with `runtimeOrigin` and is still narrowed by `allowNavigation`.
+        let with_runtime = access(r#"{ "webview": { "runtimeOrigin": true } }"#);
+        let origin = WebOrigin::parse("http://127.0.0.1:8001").unwrap();
+        assert!(navigation_allowed(
+            Some(&with_runtime),
+            Some(&origin),
+            None,
+            None,
+            None,
+            "http://127.0.0.1:8001/page"
+        ));
+        assert!(!navigation_allowed(
+            Some(&with_runtime),
+            Some(&origin),
+            Some(&empty_hosts),
+            None,
+            None,
+            "http://127.0.0.1:8001/page"
+        ));
+
+        // Arbitrary `data:` and non-web schemes are refused, even under an
+        // unrestricted native policy or when hosts are granted.
+        for url in [
+            "data:text/html,<p>x</p>",
+            "data:text/html;charset=utf-8;base64,PHA+eDwvcD4=",
+            "DATA:text/html,<p>x</p>",
+            "data:image/svg+xml,<svg/>",
+            "javascript:alert(1)",
+            "custom://host/path",
+        ] {
+            assert!(
+                !navigation_allowed(Some(&app), None, None, None, None, url),
+                "app grant must refuse {url}"
+            );
+            assert!(
+                !navigation_allowed(Some(&native), None, None, None, None, url),
+                "native policy must refuse {url}"
+            );
+        }
+
+        // `blob:` URLs follow their embedded origin and `allowNavigation`.
+        assert!(navigation_allowed(
+            Some(&app),
+            None,
+            None,
+            None,
+            None,
+            "blob:https://example.com/uuid"
+        ));
+        assert!(!navigation_allowed(
+            Some(&app),
+            None,
+            Some(&hosts),
+            None,
+            None,
+            "blob:https://example.com/uuid"
+        ));
+        assert!(!navigation_allowed(
+            Some(&app),
+            None,
+            None,
+            None,
+            None,
+            "blob:https://other.test/uuid"
+        ));
+        assert!(!navigation_allowed(
+            Some(&app),
+            None,
+            None,
+            None,
+            None,
+            "blob:null/uuid"
+        ));
+
+        // Without `capabilities.webview`, even `about:blank` and `data:` are refused.
+        assert!(!navigation_allowed(
+            Some(&none),
+            None,
+            None,
+            None,
+            None,
+            "about:blank"
+        ));
+        assert!(!navigation_allowed(
+            Some(&none),
+            None,
+            None,
+            None,
+            None,
+            "https://example.com/a"
+        ));
+        assert!(!navigation_allowed(
+            Some(&none),
+            None,
+            None,
+            None,
+            None,
+            "data:text/html,<p>x</p>"
+        ));
+    }
+
+    #[test]
+    fn allows_only_matching_inline_html_data_uris() {
+        let access = |json: &str| nsh_engine::Access {
+            declared: nsh_engine::Capabilities::from_json(&serde_json::from_str(json).unwrap())
+                .unwrap(),
+            granted: None,
+        };
+        let inline_only = access(r#"{ "webview": {} }"#);
+        let none = access("{}");
+        let empty_hosts = WebHosts::default();
+        let html = "<p>hi</p>";
+
+        // Matching `NavigateToString` data URIs pass when web views are granted.
+        for url in [
+            "data:text/html;charset=utf-8;base64,PHA+aGk8L3A+",
+            "data:text/html;charset=utf-8;base64,PHA+aGk8L3A+#top",
+            "DATA:TEXT/HTML;CHARSET=UTF-8;BASE64,PHA+aGk8L3A+",
+            "data:text/html;base64,PHA+aGk8L3A+",
+            "data:text/html;charset=utf-8,%3Cp%3Ehi%3C%2Fp%3E",
+            "data:text/html,<p>hi</p>",
+            "about:blank",
+        ] {
+            assert!(
+                navigation_allowed(
+                    Some(&inline_only),
+                    None,
+                    Some(&empty_hosts),
+                    None,
+                    Some(html),
+                    url
+                ),
+                "expected inline HTML load allowed: {url}"
+            );
+        }
+
+        // Without `capabilities.webview`, even a matching inline HTML URI is refused.
+        assert!(!navigation_allowed(
+            Some(&none),
+            None,
+            None,
+            None,
+            Some(html),
+            "data:text/html;charset=utf-8;base64,PHA+aGk8L3A+"
+        ));
+
+        // Without an active `NavigateToString` source (e.g. `NewWindowRequested`
+        // or a URL source), the exact same URI is refused.
+        assert!(!navigation_allowed(
+            Some(&inline_only),
+            None,
+            None,
+            None,
+            None,
+            "data:text/html;charset=utf-8;base64,PHA+aGk8L3A+"
+        ));
+
+        // Attacker-controlled `data:` URIs and malformed headers are refused
+        // even while an inline HTML document is loaded.
+        for url in [
+            "data:text/html,<script>alert(1)</script>",
+            "data:text/html;charset=utf-8;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==",
+            "data:text/plain;charset=utf-8;base64,PHA+aGk8L3A+",
+            "data:image/svg+xml;base64,PHA+aGk8L3A+",
+            "data:text/html;charset=latin1,<p>hi</p>",
+            "data:text/html;base64;charset=utf-8,PHA+aGk8L3A+",
+            "data:text/html;charset=utf-8,%3",
+            "data:text/html;charset=utf-8,%ZZ",
+            "你好",
+        ] {
+            assert!(
+                !navigation_allowed(Some(&inline_only), None, None, None, Some(html), url),
+                "expected refusal: {url}"
+            );
+        }
+
+        // Base64 remainder lengths (0, 1, 2, 3) and multibyte UTF-8.
+        assert!(matches_inline_html(
+            "data:text/html;charset=utf-8;base64,",
+            ""
+        ));
+        assert!(matches_inline_html(
+            "data:text/html;charset=utf-8;base64,YQ==",
+            "a"
+        ));
+        assert!(matches_inline_html(
+            "data:text/html;charset=utf-8;base64,YWI=",
+            "ab"
+        ));
+        assert!(matches_inline_html(
+            "data:text/html;charset=utf-8;base64,YWJj",
+            "abc"
+        ));
+        assert!(matches_inline_html(
+            "data:text/html;charset=utf-8;base64,PHA+5L2g5aW9PC9wPg==",
+            "<p>你好</p>"
+        ));
+        assert!(matches_inline_html(
+            "data:text/html;charset=utf-8,%3Cp%3E%E4%BD%A0%E5%A5%BD%3C%2Fp%3E",
+            "<p>你好</p>"
+        ));
+    }
+
+    #[test]
+    fn a_file_url_reads_its_own_folder_and_nothing_wider() {
+        assert_eq!(
+            file_read_scope("file:///C:/Users/me/opened/Invoice%20May.pdf").as_deref(),
+            Some(b"/c:/users/me/opened/".as_slice())
+        );
+        assert_eq!(
+            file_read_scope("FILE:///C:/tmp/x/a.pdf#page=2").as_deref(),
+            Some(b"/c:/tmp/x/".as_slice())
+        );
+        assert_eq!(
+            file_read_scope("file://localhost/C:/tmp/x/a.pdf").as_deref(),
+            Some(b"/c:/tmp/x/".as_slice())
+        );
+        assert_eq!(
+            file_read_scope("file://LOCALHOST/c:/tmp/x/a.pdf").as_deref(),
+            Some(b"/c:/tmp/x/".as_slice())
+        );
+        assert_eq!(
+            file_read_scope("file:///C%3A/Users/me/opened/doc.html").as_deref(),
+            Some(b"/c:/users/me/opened/".as_slice()),
+            "percent-encoded drive colon normalizes to the same folder"
+        );
+        assert_eq!(
+            file_read_scope("file:///c%3a/Users/me/opened/doc.html").as_deref(),
+            Some(b"/c:/users/me/opened/".as_slice())
+        );
+        assert_eq!(
+            file_read_scope("file:///C:/tmp/x/a.pdf?/b/c").as_deref(),
+            Some(b"/c:/tmp/x/".as_slice()),
+            "a slash after the path is no folder"
+        );
+        assert_eq!(
+            file_read_scope("file:///C:/tmp/x/..a/b..pdf").as_deref(),
+            Some(b"/c:/tmp/x/..a/".as_slice()),
+            "dots in a name are a name"
+        );
+        assert_eq!(
+            file_read_scope("file:///C:/tmp/x/a%20.pdf").as_deref(),
+            Some(b"/c:/tmp/x/".as_slice())
+        );
+        assert_eq!(
+            file_read_scope(r"file:///C:\Users\me\opened\doc.html").as_deref(),
+            Some(b"/c:/users/me/opened/".as_slice())
+        );
+        assert_eq!(
+            file_read_scope("file:///C:/Users/me/报告/doc.html"),
+            file_read_scope("file:///C:/Users/me/%E6%8A%A5%E5%91%8A/doc.html"),
+            "raw and percent-encoded UTF-8 normalize to the same scope"
+        );
+        for uri in [
+            // Drive roots and bare roots.
+            "file:///C:/a.pdf",
+            "file:///c:/a.pdf",
+            "file://localhost/C:/a.pdf",
+            "file:///C:/",
+            "file:///C:",
+            "file:///C://a.pdf",
+            "file:///C:/%2f/a.pdf",
+            "file:///C:/%5c/a.pdf",
+            "file:///",
+            "file:///a.pdf",
+            "file:///tmp/x/a.pdf",
+            "file://localhost/a.pdf",
+            "file://localhost/",
+            "file://localhost",
+            // Remote / UNC / device paths.
+            "file://server/share/a.html",
+            "file://127.0.0.1/c$/a.html",
+            "file:////server/share/a.html",
+            r"file:///\\server\share\a.html",
+            "file:///%5c%5cserver%5cshare/a.html",
+            r"file:///\\?\C:\Users\me\opened\doc.html",
+            r"file:///\\.\C:\Users\me\opened\doc.html",
+            // Dot/space segments (raw, percent-encoded, forward and backslash).
+            "file:///C:/tmp/x/../../a.pdf",
+            "file:///C:/tmp/x/./a.pdf",
+            "file:///C:/tmp/x/%2e%2e/%2E%2E/a.pdf",
+            "file:///C:/tmp/x/.%2e/a.pdf",
+            "file:///C:/tmp/x/..%2f..%2fWindows/a.pdf",
+            "file:///C:/tmp/x/..%2F/a.pdf",
+            "file:///C:/tmp/x/..%5csecret.txt",
+            "file:///C:/tmp/x/..%5Csecret.txt",
+            "file:///C:/tmp/x/%5c..%5csecret.txt",
+            r"file:///C:/tmp/x\..\secret.txt",
+            "file:///C:/tmp/x/..",
+            "file:///C:/tmp/x/.",
+            "file:///C:/tmp/x/..%20/secret.txt",
+            "file:///C:/tmp/x/..%20./secret.txt",
+            "file:///C:/tmp/x/.%20./secret.txt",
+            "file://localhost/C:/tmp/../a.pdf",
+            "file:///C:/tmp/../a.pdf#page=2",
+            // Control characters and malformed / non-file URLs.
+            "file:///C:/tmp/x/a%00.pdf",
+            "file:C:/tmp/x/a.pdf",
+            "file:/C:/tmp/x/a.pdf",
+            "http://127.0.0.1:8790/file/raw/m1/a.pdf",
+            "https://example.com/a.pdf",
+            "about:blank",
+            r"C:\tmp\b.pdf",
+            "/tmp/b.pdf",
+            "",
+        ] {
+            assert_eq!(file_read_scope(uri), None, "{uri}");
+        }
+    }
+
+    #[test]
+    fn a_web_view_opens_only_files_in_the_folder_it_was_given() {
+        let dir = file_read_scope("file:///C:/Users/me/opened/doc.html").unwrap();
+        let native = nsh_engine::Access::all();
+        let go = |loaded: Option<&[u8]>, url: &str| {
+            navigation_allowed(Some(&native), None, None, loaded, None, url)
+        };
+        for url in [
+            "file:///C:/Users/me/opened/doc.html",
+            "file:///c:/Users/me/opened/doc.html",
+            "file:///C:/USERS/ME/OPENED/other.html",
+            "file:///C:/Users/me/opened/doc.html#page=2",
+            "FILE:///C:/Users/me/opened/doc.html",
+            "file://localhost/C:/Users/me/opened/doc.html",
+            "file:///C%3A/Users/me/opened/other.html",
+            "file:///C:/Users/me/opened/sub/c.html?x=1",
+            r"file:///C:/Users/me/opened\sub\c.html",
+            "file:///C:/Users/me/opened/",
+        ] {
+            assert!(go(Some(&dir), url), "same folder: {url}");
+        }
+        for url in [
+            "file:///C:/Users/me/secret.txt",
+            "file:///C:/Windows/win.ini",
+            "file://localhost/C:/Windows/win.ini",
+            "file:///D:/Users/me/opened/doc.html",
+            "file://server/C:/Users/me/opened/doc.html",
+            "file://127.0.0.1/c$/Users/me/opened/doc.html",
+            "file:////server/share/doc.html",
+            "file:///C:/Users/me/opened/../secret.txt",
+            "file:///C:/Users/me/opened/%2e%2e/secret.txt",
+            "file:///C:/Users/me/opened/..%5csecret.txt",
+            "file:///C:/Users/me/opened/%5c..%5csecret.txt",
+            r"file:///C:/Users/me/opened\..\secret.txt",
+            "file:///C:/Users/me/opened/..%20./secret.txt",
+            "file:///C:/Users/me/opened/.%20./secret.txt",
+            "file:///C:/Users/me/opened/sub/../../secret.txt",
+            "file:///C:/Users/me/opened2/doc.html",
+            "file:///C:/Users/me/opened",
+            "file:C:/Users/me/opened/doc.html",
+            " file:///C:/Users/me/opened/doc.html",
+        ] {
+            assert!(!go(Some(&dir), url), "outside the folder: {url}");
+        }
+        // A web view that loaded no file refuses every `file://` navigation,
+        // even when `access` is unrestricted or unknown.
+        assert!(!go(None, "file:///C:/Users/me/opened/doc.html"));
+        assert!(!navigation_allowed(
+            None,
+            None,
+            None,
+            None,
+            None,
+            "file:///C:/Users/me/opened/doc.html"
+        ));
+        assert!(
+            navigation_allowed(
+                None,
+                None,
+                None,
+                Some(&dir),
+                None,
+                "file:///C:/Users/me/opened/doc.html"
+            ),
+            "unknown access still honors its loaded folder"
+        );
+        assert!(
+            !navigation_allowed(
+                None,
+                None,
+                None,
+                Some(&dir),
+                None,
+                "file:///C:/Windows/win.ini"
+            ),
+            "unknown access still blocks files outside the folder"
+        );
+
+        // Non-file URLs follow the grant and `allowNavigation` as before.
+        assert!(go(Some(&dir), "https://example.com/a"));
+        assert!(go(None, "about:blank"));
+        let granted = nsh_core::access::Capabilities::from_json(
+            &serde_json::json!({ "webview": { "hosts": ["example.com"] } }),
+        )
+        .unwrap();
+        let app = nsh_engine::Access {
+            declared: granted,
+            granted: None,
+        };
+        assert!(!navigation_allowed(
+            Some(&app),
+            None,
+            None,
+            Some(&dir),
+            None,
+            "https://evil.example/a"
+        ));
+        assert!(
+            navigation_allowed(
+                Some(&app),
+                None,
+                None,
+                Some(&dir),
+                None,
+                "file:///C:/Users/me/opened/doc.html"
+            ),
+            "an app with webviews enabled may open files in the loaded folder"
+        );
+        assert!(!navigation_allowed(
+            Some(&app),
+            None,
+            None,
+            None,
+            None,
+            "file:///C:/Users/me/opened/doc.html"
+        ));
+        assert!(navigation_allowed(
+            Some(&app),
+            None,
+            None,
+            None,
+            None,
+            "https://example.com/a"
+        ));
+        // When `capabilities.webview` is not granted at all, `file://` is also
+        // refused even if a folder were present.
+        let denied = nsh_engine::Access {
+            declared: nsh_core::access::Capabilities::default(),
+            granted: None,
+        };
+        assert!(!navigation_allowed(
+            Some(&denied),
+            None,
+            None,
+            Some(&dir),
+            None,
+            "file:///C:/Users/me/opened/doc.html"
+        ));
+    }
+
+    #[test]
+    fn switching_source_clears_the_file_folder_scope() {
+        let mut scope = source_file_scope(&WebSource::Uri(
+            "file:///C:/Users/me/opened/doc.html".into(),
+        ));
+        assert_eq!(scope.as_deref(), Some(b"/c:/users/me/opened/".as_slice()));
+        let native = nsh_engine::Access::all();
+        assert!(navigation_allowed(
+            Some(&native),
+            None,
+            None,
+            scope.as_deref(),
+            None,
+            "file:///C:/Users/me/opened/other.html"
+        ));
+
+        // Loading an https URL clears the folder scope.
+        scope = source_file_scope(&WebSource::Uri("https://example.com/".into()));
+        assert_eq!(scope, None);
+        assert!(!navigation_allowed(
+            Some(&native),
+            None,
+            None,
+            scope.as_deref(),
+            None,
+            "file:///C:/Users/me/opened/other.html"
+        ));
+
+        // Inline HTML (with or without a `file://` base URL) and `None` grant
+        // no folder scope.
+        assert_eq!(
+            source_file_scope(&WebSource::Html {
+                html: "<p>hi</p>".into(),
+                base_url: None,
+            }),
+            None
+        );
+        assert_eq!(
+            source_file_scope(&WebSource::Html {
+                html: "<p>hi</p>".into(),
+                base_url: Some("file:///C:/Users/me/opened/doc.html".into()),
+            }),
+            None
+        );
+        assert_eq!(source_file_scope(&WebSource::None), None);
+    }
+
+    #[test]
+    fn shutdown_marks_closing_clears_rebind_retry_and_blocks_reentrancy() {
+        use nsh_core::{MountItem, ViewKind};
+
+        let surface = Surface::new(Default::default());
+        surface.mounter.borrow_mut().apply(
+            &surface,
+            &MountItem::Create {
+                id: 10,
+                kind: ViewKind::WebView,
+            },
+        );
+        let item = crate::native::web_item(&surface, 10).expect("web item");
+        assert!(item.is_active());
+        assert!(item.composed());
+
+        // While teardown is already in progress (`closing == true`), a
+        // re-entrant `shutdown()` must return early instead of racing
+        // `finish_close()` mid-teardown.
+        let retry_hwnd = HWND(0x1000 as *mut _);
+        item.rebind_retry.set((retry_hwnd, 2));
+        item.closing.set(true);
+        assert!(!item.is_active());
+        assert!(!item.composed());
+        item.shutdown();
+        assert!(!item.closed.get());
+        assert_eq!(item.rebind_retry.get(), (retry_hwnd, 2));
+
+        // Normal `shutdown()` marks `closing`, clears `rebind_retry`, and
+        // completes `finish_close()`.
+        item.closing.set(false);
+        item.hovered.set(true);
+        item.cursor.set(42);
+        item.focused.set(true);
+        item.shutdown();
+        assert!(item.closing.get());
+        assert!(item.closed.get());
+        assert!(!item.is_active());
+        assert!(!item.composed());
+        assert_eq!(item.rebind_retry.get(), (HWND::default(), 0));
+        assert!(!item.hovered.get());
+        assert_eq!(item.cursor.get(), 0);
+        assert!(!item.focused.get());
+
+        // Subsequent teardown calls stay no-ops.
+        item.shutdown();
+        item.close();
+    }
+
+    #[test]
+    fn page_and_input_handlers_ignore_closed_closing_and_retired_controllers() {
+        use nsh_core::{MountItem, ViewKind};
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let setup = |label: &str| {
+            let app = crate::app::AppView::new(None, Default::default()).expect(label);
+            let surface = app.surface().clone();
+            surface.record_events();
+            surface.root.state_mut().frame = crate::geom::rect(0.0, 0.0, 200.0, 100.0);
+            for item in [
+                MountItem::Create {
+                    id: 2,
+                    kind: ViewKind::WebView,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                MountItem::Create {
+                    id: 3,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 3,
+                    before: None,
+                },
+            ] {
+                surface.mounter.borrow_mut().apply(&surface, &item);
+            }
+            let web_view = surface.view(2).expect("web view");
+            {
+                let mut state = web_view.state_mut();
+                for kind in [
+                    EventKind::Load,
+                    EventKind::NavigationStateChange,
+                    EventKind::Error,
+                    EventKind::Message,
+                ] {
+                    state.events.set(kind, true);
+                }
+            }
+            let custom = surface.view(3).expect("custom view");
+            {
+                let mut state = custom.state_mut();
+                state.frame = crate::geom::rect(0.0, 0.0, 40.0, 20.0);
+                state.events.set(EventKind::Press, true);
+            }
+            let web = crate::native::web_item(&surface, 2).expect("web item");
+            web.host.set(Some((ROOT_ID, app.hwnd())));
+            (app, surface, custom, web)
+        };
+
+        // Baseline: an active controller delivers page, input, cursor, and
+        // focus callbacks.
+        {
+            let (app, surface, custom, web) = setup("active");
+            assert!(web.is_active());
+            assert!(crate::keyboard::focus_control(&surface, &custom));
+            assert_eq!(
+                crate::keyboard::focused_in(&surface, ROOT_ID).map(|v| v.id()),
+                Some(3)
+            );
+            let _ = surface.take_events();
+
+            web.on_navigation_completed(Ok(Navigation {
+                url: "https://example.test/".into(),
+                title: "Example".into(),
+                loading: false,
+                can_go_back: false,
+                can_go_forward: false,
+            }));
+            web.on_navigation_completed(Err(13));
+            web.on_web_message("hello".into());
+            let kinds: Vec<_> = surface
+                .take_events()
+                .into_iter()
+                .map(|(_, kind, _)| kind)
+                .collect();
+            assert_eq!(
+                kinds,
+                [
+                    EventKind::Load,
+                    EventKind::NavigationStateChange,
+                    EventKind::Error,
+                    EventKind::Message,
+                ]
+            );
+
+            web.on_cursor_changed(HCURSOR(0x1234 as *mut _));
+            assert_eq!(web.cursor.get(), 0x1234);
+
+            web.on_got_focus();
+            assert!(web.focused.get());
+            assert!(crate::keyboard::focused_in(&surface, ROOT_ID).is_none());
+
+            web.on_lost_focus();
+            assert!(!web.focused.get());
+
+            web.focused.set(true);
+            web.on_move_focus_requested();
+            assert!(!web.focused.get());
+
+            // SAFETY: destroys this test's own hidden host window.
+            let _ = unsafe { DestroyWindow(app.hwnd()) };
+        }
+
+        // Inactive states (closed, closing, retired): callbacks that emit page
+        // events or acquire/change cursor or focus must be ignored, while
+        // `LostFocus` still clears stale `focused` state.
+        for (label, deactivate) in [
+            ("closed", (|w: &WebItem| w.closed.set(true)) as fn(&WebItem)),
+            (
+                "closing",
+                (|w: &WebItem| w.closing.set(true)) as fn(&WebItem),
+            ),
+            (
+                "retired",
+                (|w: &WebItem| w.retired.set(true)) as fn(&WebItem),
+            ),
+        ] {
+            let (app, surface, custom, web) = setup(label);
+            assert!(crate::keyboard::focus_control(&surface, &custom));
+            let _ = surface.take_events();
+
+            // Pre-seed hover and cursor so any unguarded callback would mutate
+            // `cursor` or invoke `SetCursor`.
+            web.hovered.set(true);
+            web.cursor.set(0x1111);
+            deactivate(&web);
+            assert!(!web.is_active(), "{label}: expected inactive");
+
+            web.on_navigation_completed(Ok(Navigation {
+                url: "https://example.test/".into(),
+                title: "Example".into(),
+                loading: false,
+                can_go_back: false,
+                can_go_forward: false,
+            }));
+            web.on_navigation_completed(Err(13));
+            web.on_web_message("stale".into());
+            assert!(
+                surface.take_events().is_empty(),
+                "{label}: inactive controller must emit no page events"
+            );
+
+            web.on_cursor_changed(HCURSOR(0x2222 as *mut _));
+            assert_eq!(
+                web.cursor.get(),
+                0x1111,
+                "{label}: inactive controller must not update cursor"
+            );
+
+            web.on_got_focus();
+            assert!(
+                !web.focused.get(),
+                "{label}: inactive controller must not mark focused"
+            );
+            assert_eq!(
+                crate::keyboard::focused_in(&surface, ROOT_ID).map(|v| v.id()),
+                Some(3),
+                "{label}: inactive controller must not blur active NSH focus"
+            );
+
+            web.focused.set(true);
+            web.on_lost_focus();
+            assert!(
+                !web.focused.get(),
+                "{label}: LostFocus must still clear stale focus state"
+            );
+
+            web.focused.set(true);
+            web.on_move_focus_requested();
+            assert!(
+                web.focused.get(),
+                "{label}: inactive controller must not call focus_window"
+            );
+
+            // SAFETY: destroys this test's own hidden host window.
+            let _ = unsafe { DestroyWindow(app.hwnd()) };
+        }
+    }
+
+    #[test]
+    fn retired_page_lost_focus_before_close_does_not_steal_window_focus() {
+        use nsh_core::{MountItem, ViewKind};
+        use windows::{
+            Win32::{
+                Graphics::Direct2D::Common::D2D_RECT_F,
+                UI::WindowsAndMessaging::{
+                    CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_CHILD,
+                },
+            },
+            core::w,
+        };
+        use windows_numerics::Matrix3x2;
+
+        let app = crate::app::AppView::new(None, Default::default()).expect("app view");
+        let surface = app.surface().clone();
+        surface.mounter.borrow_mut().apply(
+            &surface,
+            &MountItem::Create {
+                id: 2,
+                kind: ViewKind::WebView,
+            },
+        );
+        let web = crate::native::web_item(&surface, 2).expect("web item");
+        web.host.set(Some((ROOT_ID, app.hwnd())));
+        web.at.set(Some(crate::compose::Placement {
+            matrix: Matrix3x2::translation(0.0, 0.0),
+            size: (100, 50),
+            clip: D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: 100.0,
+                bottom: 50.0,
+            },
+            radii: [0.0; 4],
+            continuous: false,
+            alpha: 1.0,
+        }));
+        web.focused.set(true);
+
+        // Retiring while an exit animation still places the view keeps the
+        // controller open until the animation finishes.
+        web.retire();
+        assert!(web.retired.get());
+        assert!(!web.closed.get());
+
+        // Focus moves to another control in the window while the retired page
+        // finishes animating out, and WebView2 reports `LostFocus`.
+        // SAFETY: temporary child window owned by this test's hidden host window.
+        let child = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("EDIT"),
+                w!(""),
+                WS_CHILD,
+                0,
+                0,
+                40,
+                20,
+                Some(app.hwnd()),
+                None,
+                None,
+                None,
+            )
+            .expect("child edit")
+        };
+        // SAFETY: focusing this test thread's own child window.
+        unsafe {
+            let _ = SetFocus(Some(child));
+            assert_eq!(GetFocus(), child);
+        }
+
+        web.on_lost_focus();
+        assert!(!web.focused.get());
+
+        // When the exit animation ends and closes the page, `finish_close()`
+        // must not call `focus_window()` and steal Win32 focus from `child`.
+        web.at.set(None);
+        web.close();
+        assert!(web.closed.get());
+        // SAFETY: plain focus query on this thread.
+        assert_eq!(unsafe { GetFocus() }, child);
+
+        // SAFETY: destroys this test's own windows.
+        let _ = unsafe { DestroyWindow(child) };
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
     }
 }
 

@@ -582,9 +582,10 @@ fn a_click_on_a_codes_cells_gives_it_the_keys() {
 
 #[test]
 fn bare_ctrl_c_copies_active_selection_before_app_interrupt_binding() {
+    use std::sync::Arc;
+
     use nsh_core::clipboard::{ClipboardBackend, MemoryClipboard};
     use nsh_platform_tui::{AppOptions, Bundle, MouseButton::Left, MouseKind};
-    use std::sync::Arc;
 
     let code = nsh_bundler::compile_module(
         "App.tsx",

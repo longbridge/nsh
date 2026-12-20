@@ -1801,10 +1801,15 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 .raw(&crate::canvas::encode(drawing))
                 .end();
         }
-        MountItem::ShaderTransition { id, duration } => {
+        MountItem::ShaderTransition {
+            id,
+            duration,
+            reverse,
+        } => {
             out.item("sht")
                 .num(*id)
                 .num(duration.as_secs_f64() * 1000.0)
+                .num(u8::from(*reverse))
                 .end();
         }
         MountItem::ShaderInput { id } => {
@@ -1987,7 +1992,9 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
 
 fn encode_command(out: &mut Out, id: u32, command: &Command) {
     match command {
-        Command::Focus => out.item("cmd").num(id).str("focus").end(),
+        // The page's `focus()` never scrolls a view into view
+        // (`preventScroll`): in place, as the pointer's focus asks.
+        Command::Focus | Command::FocusInPlace => out.item("cmd").num(id).str("focus").end(),
         Command::Blur => out.item("cmd").num(id).str("blur").end(),
         Command::ClearSelection => out.item("cmd").num(id).str("clearSelection").end(),
         Command::SelectAll => out.item("cmd").num(id).str("selectAll").end(),
@@ -2515,6 +2522,7 @@ mod tests {
 
     use super::*;
 
+    #[cfg(feature = "shader")]
     #[test]
     fn shader_uniform_updates_send_one_patch_until_the_layer_changes() {
         use nsh_core::shader::{

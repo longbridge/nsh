@@ -1188,7 +1188,7 @@ impl Surface {
             self.anim.borrow_mut().apply(item);
             if let MountItem::Command {
                 id,
-                command: Command::Focus,
+                command: Command::Focus | Command::FocusInPlace,
             } = item
             {
                 deferred = None;

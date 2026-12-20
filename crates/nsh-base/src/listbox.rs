@@ -133,10 +133,10 @@ impl Index {
         let folded = items
             .iter()
             .map(|item| {
-                let mut text = item.title.to_lowercase();
+                let mut text = crate::fold::fold(&item.title);
                 for keyword in &item.keywords {
                     text.push('\n');
-                    text.push_str(&keyword.to_lowercase());
+                    crate::fold::push(&mut text, keyword);
                 }
                 text.into_boxed_str()
             })
@@ -247,7 +247,7 @@ impl Shown {
         Self::new(
             items,
             &index,
-            &matching(&index, &query.to_lowercase(), None),
+            &matching(&index, &crate::fold::fold(query), None),
         )
     }
 
@@ -402,7 +402,8 @@ impl Typeahead {
             return &self.typed;
         }
         self.at = Some(at);
-        self.typed.extend(c.to_lowercase());
+        self.typed
+            .extend(crate::fold::chars(c.encode_utf8(&mut [0; 4])));
         &self.typed
     }
 
@@ -548,7 +549,7 @@ impl Listbox {
             // Without a search field or with filtering off, nothing filters:
             // neither what the field held nor the app's query (as `Command`'s).
             let query = match searchable.get() && filterable.get() {
-                true => query_of(query, own_query).to_lowercase(),
+                true => crate::fold::fold(&query_of(query, own_query)),
                 false => String::new(),
             };
             items.with(|items| {
@@ -1898,6 +1899,34 @@ mod tests {
         let some = &Shown::of(&items, "blue").keys;
         assert_eq!(some, &[all[0], all[3]]);
         assert_eq!(all.len(), shown.rows.len());
+    }
+
+    #[test]
+    fn search_matches_the_turkish_i_letters_as_case_pairs() {
+        let items = vec![
+            item("izmir", "İzmir"),
+            item("isparta", "Isparta"),
+            item("ilik", "ılık"),
+            item("istanbul", "İstanbul"),
+        ];
+        let titles = |query: &str| {
+            Shown::of(&items, query)
+                .rows
+                .iter()
+                .filter_map(|row| match row {
+                    Row::Item(i) => Some(items[*i].title.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let all = vec!["İzmir", "Isparta", "ılık", "İstanbul"];
+        assert_eq!(titles("i"), all);
+        assert_eq!(titles("ı"), all);
+        assert_eq!(titles("is"), ["Isparta", "İstanbul"]);
+        assert_eq!(titles("İs"), ["Isparta", "İstanbul"]);
+        // Typeahead folds what is typed the same way.
+        let mut t = Typeahead::default();
+        assert_eq!(t.push('İ', Instant::now()), "i");
     }
 
     /// `cargo test --release -p nsh-base --lib bench_select_search --

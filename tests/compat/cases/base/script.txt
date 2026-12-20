@@ -2144,6 +2144,35 @@ covers [events] onChange
 covers [events] OtpInput.onComplete
 covers [events] onFocus
 covers [events] onBlur
+# base-shortcut-input
+tap id:case-base-shortcut-input
+# A button for screen readers, named for the command; the placeholder
+# while it holds no shortcut (`data-empty:`).
+expect Shortcut []
+expect Record
+prop label:"New Tab" role button
+prop label:"New Tab" accessibilityLabel New Tab
+style id:shortcut opacity 0.5
+frame id:shortcut 0 20 390 30
+# Its own shortcut, disabled, shown as menus show it.
+expect F5
+prop label:Reload accessibilityState disabled=true
+# Focused, it records; blurred, it stops. (Recording itself is a key
+# down with modifiers, which this script's `key` step does not send:
+# `crates/nsh-base/tests/base/shortcut_input.rs` covers it.)
+event id:shortcut onFocus
+expect Focused yes
+event id:shortcut onBlur
+expect Focused no
+expect Shortcut []
+covers [nsh/base] ShortcutInput
+covers [props] value
+covers [props] defaultValue
+covers [props] placeholder
+covers [props] disabled
+covers [props] accessibilityLabel
+covers [events] onFocus
+covers [events] onBlur
 # base-pagination
 tap id:case-base-pagination
 # A navigation landmark named by `accessibilityLabel`; page 5 of 20 with
@@ -5345,6 +5374,13 @@ tap text:RunSession
 expect Schema: doc,paragraph,text 0 doc
 expect Parse: 2 heading
 expect References: [Guide](/guide)
+expect Link label: https://example.org /guide Guide
+expect Destinations: docs\#intro My Docs\#1.png
+expect Destination tabs: true true
+expect Destination controls: true true
+expect Title blank lines: true true
+expect Label blank lines: /doc true /map.png true
+expect Literal entities: /&copy; /&#35;.png &amp;
 expect Code span: [ a ]
 expect Heading hashes: Issue ###
 expect Serialize: a|b
@@ -5496,6 +5532,7 @@ expect Autolink: true https://nsh.dev
 expect SetLink: false true true
 expect UnsetLink: true false
 expect ToggleLink: true true
+expect Unlink Markdown: true https://example.org false
 expect Count: 11 2 12 15
 expect Limit: true Hello world!
 expect SetLimit: null Hello world!?

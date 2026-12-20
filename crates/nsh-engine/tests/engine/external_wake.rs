@@ -172,6 +172,29 @@ fn external_wake_asks_for_one_pump_and_the_pump_runs_the_task() {
 }
 
 #[test]
+fn set_wake_announces_work_already_queued() {
+    let (send, message) = oneshot::channel();
+    MESSAGE.with(|m| *m.borrow_mut() = Some(message));
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let config = EngineConfig::new(App::Rust(Root::of::<Echo>()));
+    let mut engine = LocalEngine::start(config, ApproxTextEngine, ChannelSink(tx)).unwrap();
+    engine.pump();
+    assert_eq!(texts(&rx).last().map(String::as_str), Some("waiting"));
+    send.send("queued".into()).unwrap();
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let counted = wakes.clone();
+    engine.set_wake(Arc::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+    }));
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    assert!(texts(&rx).is_empty());
+    engine.pump();
+    assert_eq!(texts(&rx).last().map(String::as_str), Some("queued"));
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn external_wake_is_optional() {
     // Without a wake the engine behaves as before: the host pumps at the
     // deadline or on input, and the woken task runs then.
@@ -197,6 +220,11 @@ fn external_wake_is_not_called_for_what_a_pump_wakes() {
     engine.set_wake(Arc::new(move || {
         counted.fetch_add(1, Ordering::SeqCst);
     }));
+    assert_eq!(
+        wakes.swap(0, Ordering::SeqCst),
+        1,
+        "the initial tasks are queued"
+    );
     // The first pump polls the tasks: one wakes the other and spawns a
     // third, and the same pump runs both.
     engine.pump();

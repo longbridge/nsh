@@ -116,6 +116,10 @@ pub trait Host {
     fn set_input_modality(&self, modality: nsh_core::platform::InputModality) {
         let _ = modality;
     }
+    /// Update the appearance the app asked for (`set_color_scheme` in Rust).
+    fn set_appearance(&self, appearance: nsh_core::platform::Appearance) {
+        let _ = appearance;
+    }
     /// Update design tokens.
     fn set_tokens(&self, tokens: Arc<Tokens>);
     /// Update the theme.
@@ -359,6 +363,9 @@ impl Script {
     pub(crate) fn set_perf_stats(&self, _: Option<&nsh_core::platform::PerfStats>) {}
     pub(crate) fn set_input_modality(&self, modality: nsh_core::platform::InputModality) {
         self.0.set_input_modality(modality);
+    }
+    pub(crate) fn set_appearance(&self, appearance: nsh_core::platform::Appearance) {
+        self.0.set_appearance(appearance);
     }
     pub(crate) fn set_tokens(&self, value: Arc<Tokens>) {
         self.0.set_tokens(value);

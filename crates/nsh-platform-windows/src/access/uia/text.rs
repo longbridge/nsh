@@ -334,9 +334,17 @@ impl ITextRangeProvider_Impl for Range_Impl {
 
     fn GetText(&self, max: i32) -> Result<BSTR> {
         let (_, w) = self.text()?;
-        let (s, mut e) = (self.start.get() as usize, self.end.get() as usize);
+        let (mut s, mut e) = (self.start.get() as usize, self.end.get() as usize);
         if max >= 0 {
-            e = e.min(s + max as usize);
+            e = e.min(s.saturating_add(max as usize));
+        }
+        // The limit can split a surrogate pair, and an edit can leave either
+        // endpoint inside one. Trim only the returned slice, never the range.
+        if s < e && !is_start(TextUnit_Character, &w, s) {
+            s += 1;
+        }
+        if s < e && !is_start(TextUnit_Character, &w, e) {
+            e -= 1;
         }
         Ok(BSTR::from_wide(&w[s..e]))
     }
@@ -489,8 +497,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn move_at_document_boundaries() {
+    fn mounted_input(text: &str) -> (std::rc::Rc<crate::surface::Surface>, nsh_core::NodeId) {
         use nsh_core::{MountItem, ROOT_ID, ViewKind};
 
         use crate::surface::Surface;
@@ -510,8 +517,32 @@ mod tests {
         ] {
             surface.mounter.borrow_mut().apply(&surface, &item);
         }
-        crate::text_input::value(&surface.view(id).unwrap(), "first last", 0);
+        crate::text_input::value(&surface.view(id).unwrap(), text, 0);
+        (surface, id)
+    }
 
+    #[test]
+    fn get_text_keeps_surrogate_pairs_intact() {
+        let (surface, id) = mounted_input("xa😀b");
+        let span = range(surface.key(), id, 1, 5);
+        let emoji = range(surface.key(), id, 2, 4);
+        // SAFETY: calls on live ranges of this thread's mounted input.
+        unsafe {
+            for (limit, expected) in [(0, ""), (1, "a"), (2, "a"), (3, "a😀"), (-1, "a😀b")] {
+                assert_eq!(&span.GetText(limit).unwrap()[..], w(expected));
+            }
+            assert!(emoji.GetText(1).unwrap().is_empty());
+            assert_eq!(&emoji.GetText(2).unwrap()[..], w("😀"));
+
+            // An edit can leave both old endpoints inside surrogate pairs.
+            crate::text_input::value(&surface.view(id).unwrap(), "x😀😀b", 0);
+            assert!(emoji.GetText(-1).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn move_at_document_boundaries() {
+        let (surface, id) = mounted_input("first last");
         let selection = range(surface.key(), id, 1, 3);
         let caret = range(surface.key(), id, 3, 3);
         // SAFETY: calls on live ranges of this thread's mounted input.

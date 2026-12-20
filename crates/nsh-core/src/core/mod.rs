@@ -22,6 +22,7 @@ mod list;
 mod list_motion;
 mod lists;
 mod measure;
+use measure::PressTarget;
 mod mount;
 mod nodes;
 mod order;
@@ -228,6 +229,10 @@ struct RootState {
     /// `ios={{ zoomTransition }}` (screens): the shared element key the
     /// page zooms from; [`ScreenConfig::zoom_source`] is resolved from it.
     zoom_transition: Option<std::sync::Arc<str>>,
+    /// The keys of the heroes on the page when its links were last looked
+    /// for (`animation="shared"` screens): a view of one of them changing
+    /// makes it look again ([`Core::hero_keys_changed`]).
+    hero_names: Vec<std::sync::Arc<str>>,
     /// Modal options (modals).
     modal: ModalConfig,
     /// `autoFocus={false}` (modals): opening it focuses no control in it
@@ -665,10 +670,20 @@ struct ShaderNode {
     overflow: Points,
     /// `renderScale` (`<Shader>`; `None`: 1).
     render_scale: Option<f32>,
+    /// `frameRate` for a fill's time-driven redraws, in Hz.
+    frame_rate: f32,
     /// `value` (transitions), and the one the transition last showed
     /// (`None` before the first: it starts no transition).
     value: Option<crate::shader::TransitionKey>,
     shown: Option<crate::shader::TransitionKey>,
+    /// The run the platform shows, if it may still go: the value it left,
+    /// when it started and for how long. A change back to that value turns
+    /// the run around (`MountItem::ShaderTransition::reverse`).
+    run: Option<(
+        crate::shader::TransitionKey,
+        std::time::Instant,
+        std::time::Duration,
+    )>,
     /// `duration` in milliseconds (transitions).
     duration: Option<f32>,
     /// `fallback` (transitions).
@@ -2286,8 +2301,8 @@ pub struct Core<M: TextEngine> {
     /// Lists whose laid-out content size changed and need an
     /// `onContentSizeChange` check at the end of the commit (reused buffer).
     list_content_changed: Vec<NodeId>,
-    /// Reused buffer of `(item index, cell)` for list updates.
-    cells_scratch: Vec<(u32, Key)>,
+    /// Cell geometry by recycling slot, reused within one list update.
+    cells_scratch: Vec<Option<lists::CellGeometry>>,
     /// The list cells whose content waits for the app's render functions
     /// this round (sorted; [`Core::cells_awaiting_renders`]): not measured.
     awaiting_renders: Vec<Key>,
@@ -2521,6 +2536,11 @@ pub struct Core<M: TextEngine> {
     /// `classes::ResolvedKey`).
     resolved_styles:
         rustc_hash::FxHashMap<classes::ResolvedKey, std::rc::Rc<classes::ResolvedClassStyle>>,
+    /// Set while a binding's new style is applied (`Patch::Style`): its
+    /// values change with every write (a position each frame), so they are
+    /// resolved without entering [`Self::resolved_styles`] or the lowered
+    /// style cache, which they would only churn.
+    restyling_bound: bool,
     /// Tests resolve every class style afresh, to compare with the cache.
     #[cfg(test)]
     resolve_uncached: bool,

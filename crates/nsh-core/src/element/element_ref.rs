@@ -454,6 +454,15 @@ impl ElementRef {
         self.send(Command::Focus);
     }
 
+    /// [`Self::focus`] for a view the pointer moved onto, without
+    /// scrolling it into view: it is where the pointer is, and a list
+    /// scrolled under a still pointer would otherwise go on scrolling as
+    /// the pointer meets the next row (a menu's items).
+    #[doc(hidden)]
+    pub fn focus_in_place(&self) {
+        self.send(Command::FocusInPlace);
+    }
+
     /// [`Self::focus`] as `from` closes, given way to any other move of the
     /// focus out of `from` in the same commit (a `focus()` from Rust or
     /// JS): a popup closing gives the keyboard focus back to its trigger,
@@ -798,10 +807,12 @@ impl ElementRef {
     /// Passes a press on into the element: the innermost, topmost view in
     /// it under `press.page_position` (in its root view, as a pointer's)
     /// that hears presses gets `onPress`, its `position` in that view, with
-    /// the layout of the commit this call goes out with. Answers whether a
-    /// view took it. For a component whose own hit layer lies over content
-    /// the app renders (a table's cells): that content's pressable views
-    /// get the presses on them. The element's own `pointerEvents` do not
+    /// the layout of the commit this call goes out with; an input there
+    /// takes the focus with its caret at the press instead, as under a
+    /// pointer (where the platform can place it). Answers whether a view
+    /// took it. For a component whose own hit layer lies over content the
+    /// app renders (a table's cells): that content's pressable views and
+    /// inputs get the presses on them. The element's own `pointerEvents` do not
     /// count; press states stay the hit layer's, hovers are passed on with
     /// [`Self::hover_at`]. Await it in a task.
     pub fn press_at(&self, press: crate::PressEvent) -> Answer<bool> {

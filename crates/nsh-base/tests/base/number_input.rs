@@ -219,7 +219,22 @@ fn other_keyboards_digits_signs_and_decimal_comma_read_as_ascii() {
     app.clear("label:Quantity").unwrap();
     app.type_text("label:Quantity", "3,25").unwrap();
     app.wait_for("text:Value 3.25").unwrap();
-    assert_eq!(field(&app), "3.25");
+    // The field keeps the comma the user typed (#6777).
+    assert_eq!(field(&app), "3,25");
+}
+
+#[test]
+fn a_typed_decimal_comma_stays_through_steps() {
+    let mut app = start(controlled(None));
+    app.type_text("label:Quantity", "2,5").unwrap();
+    app.wait_for("text:Value 2.5").unwrap();
+    assert_eq!(field(&app), "2,5");
+    app.press_key("up").unwrap();
+    app.wait_for("text:Value 3.5").unwrap();
+    assert_eq!(field(&app), "3,5");
+    app.press_key("tab").unwrap();
+    app.idle(std::time::Duration::from_millis(50)).unwrap();
+    assert_eq!(field(&app), "3,5");
 }
 
 #[test]

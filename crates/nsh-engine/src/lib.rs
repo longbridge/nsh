@@ -2116,6 +2116,9 @@ enum Message {
     /// A press on a view's native content ([`EngineControl::press_on_native`]).
     PressOnNative(NodeId, nsh_core::Point<Points>),
     ScreenHeader(NodeId, Option<Points>),
+    /// The platform moved the heroes of page `id` back into their sources
+    /// itself ([`EngineControl::heroes_returned`]).
+    HeroesReturned(NodeId),
     /// A display frame, stamped with when it began ([`EngineControl::frame`]).
     Frame(Instant),
     States(NodeId, u16),
@@ -2518,6 +2521,24 @@ impl EngineControl {
     /// its header (`None`: let the core estimate it).
     pub fn set_screen_header(&self, id: NodeId, height: Option<Points>) {
         let _ = self.tx.send(Message::ScreenHeader(id, height));
+    }
+
+    /// The platform popped page `id` itself (the user's back gesture or a
+    /// back button): when the app takes the page out, the core moves none of
+    /// its heroes back into their sources (`ScreenConfig::hero_links`); a
+    /// hero the platform did not move leaves with the page, and its source
+    /// stays. For the page the pop shows leaving (the one popped, or the top
+    /// one of several), called when the platform ran its hero transition for
+    /// it, however many heroes that moved; not when it ran none (no support,
+    /// no links, refused), so the core moves the sources back from that page
+    /// itself. A pop taking several pages also calls it, always, for each
+    /// page with links under the top one: those pages never showed. Called
+    /// only once the platform's pop has completed, before each page's
+    /// `Dismiss` event and on the same queue, so it arrives first; never when
+    /// a back gesture starts or is cancelled.
+    #[doc(hidden)]
+    pub fn heroes_returned(&self, id: NodeId) {
+        let _ = self.tx.send(Message::HeroesReturned(id));
     }
 
     /// Applies a development update in place. When it cannot be applied,
@@ -3086,7 +3107,8 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
     /// pump ends with work its bound left. The host then calls `pump` soon,
     /// instead of only at the deadline it returned or at the next input.
     /// What a pump wakes itself (a task waking another, a reply it hands
-    /// over) it runs without calling `wake`.
+    /// over) it runs without calling `wake`. If work is already queued,
+    /// this calls `wake` synchronously before returning.
     pub fn set_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
         let tx = self.control.tx.clone();
         let pumping = self.pumping.clone();
@@ -3102,7 +3124,10 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
         self.driver.state.core.set_task_notify(notify.clone());
         self.driver.state.net.notify.set(notify.clone());
         self.driver.posts.set_notify(notify);
-        self.wake = Some(wake);
+        self.wake = Some(wake.clone());
+        if !self.rx.is_empty() {
+            wake();
+        }
     }
 
     /// Serves `ui_sets` (a superset of the config's, after a UI set or
@@ -3614,11 +3639,13 @@ impl<M: TextEngine + 'static> Driver<M> {
             }
         }
         let js_tokens = core.tokens().clone();
+        let js_appearance = core.appearance();
         let state = State {
             core,
             late_fonts,
             published_content_height: None,
             js_tokens,
+            js_appearance,
             frame_requested: false,
             leftover_turns: 0,
             frame_turn: false,
@@ -4570,6 +4597,9 @@ struct State<M: TextEngine> {
     /// The design tokens JS has (`token()`): the core's when they were
     /// last sent.
     js_tokens: Arc<nsh_core::element::Tokens>,
+    /// The appearance override JS has (`colorScheme()`): the core's when it
+    /// was last sent.
+    js_appearance: nsh_core::platform::Appearance,
     /// What the environment keeps whatever the platform reports
     /// ([`EngineConfig::pinned`]).
     pinned: EnvironmentPins,
@@ -4790,6 +4820,14 @@ struct Inflight {
     reading: bool,
 }
 
+impl Drop for Net {
+    fn drop(&mut self) {
+        for (_, inflight) in self.inflight.drain() {
+            inflight.task.cancel();
+        }
+    }
+}
+
 impl Net {
     /// Whether no request waits for the network.
     fn idle(&self) -> bool {
@@ -4859,6 +4897,12 @@ impl Net {
         }
     }
 
+    fn track(&mut self, who: Requester, inflight: Inflight) {
+        if let Some(previous) = self.inflight.insert(who, inflight) {
+            previous.task.cancel();
+        }
+    }
+
     /// Makes `who`'s request, if the app may (else why not). Bundled files
     /// are the app's own: their requests need no capability.
     fn request(&mut self, who: Requester, mut request: HttpRequest) -> Result<(), access::Refused> {
@@ -4902,7 +4946,7 @@ impl Net {
             notify.wake();
         });
         let task = network.fetch(request, events);
-        self.inflight.insert(
+        self.track(
             id,
             Inflight {
                 task,
@@ -4923,7 +4967,7 @@ impl Net {
         let file = asset_file(&request.url).to_owned();
         self.hops += 1;
         let hop = self.hops;
-        self.inflight.insert(
+        self.track(
             who,
             Inflight {
                 task: Box::new(AssetTask),
@@ -5594,6 +5638,17 @@ impl<M: TextEngine> State<M> {
                 }
                 _ => false,
             };
+            // An appearance set from Rust (`set_color_scheme`) reaches what
+            // reads `colorScheme()` or `accentColor()` in JS, whose ops come
+            // in another round.
+            let reappearance = match script {
+                Some(script) if self.core.appearance() != self.js_appearance => {
+                    self.js_appearance = self.core.appearance();
+                    script.set_appearance(self.js_appearance);
+                    true
+                }
+                _ => false,
+            };
             // A language or a text size the app asked for reaches the core
             // and JS, whose views follow it in another round.
             let reapplied = self
@@ -5614,6 +5669,7 @@ impl<M: TextEngine> State<M> {
                 && self.events.is_empty()
                 && !posted
                 && !retheme
+                && !reappearance
                 && !reapplied
                 && !more_paced
                 && !urls
@@ -6355,6 +6411,7 @@ fn handle<M: TextEngine>(
             press_outside(script, &mut state.core, pressed);
         }
         Message::ScreenHeader(id, height) => state.core.set_screen_header(id, height),
+        Message::HeroesReturned(id) => state.core.heroes_returned(id),
         Message::Frame(at) => {
             state.frame_requested = false;
             state.frame_turn = true;

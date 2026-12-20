@@ -3189,6 +3189,11 @@ impl RevealOptions {
 pub enum Command {
     /// Focus an input (show the keyboard).
     Focus,
+    /// [`Command::Focus`], leaving the scroll views around the view where
+    /// they are: the pointer gave it the focus, so it is where the pointer
+    /// is (`ElementRef::focus_in_place`). Where a focus never scrolls, the
+    /// same as [`Command::Focus`].
+    FocusInPlace,
     /// Unfocus an input; on the root view, unfocus whatever is focused.
     Blur,
     /// Clear the selection of a selectable view (`ViewProps::selectable_view`)
@@ -3341,6 +3346,12 @@ pub enum Command {
         /// End.
         end: u32,
     },
+    /// Put an input's caret where a press at this point (the input's
+    /// coordinates) would: a press a component passes on to the input
+    /// (`ElementRef::press_at`), sent after [`Command::FocusInPlace`].
+    /// Platforms that cannot place it leave the caret where the focus put
+    /// it.
+    SetSelectionAt(Point<Points>),
     /// Insert text into an input in place of its selection, as the user's
     /// edit: the input's `maxLength` and line rules apply, `onChangeText`
     /// reports it, no key is reported, and where the platform keeps an
@@ -4013,6 +4024,10 @@ pub enum Prop {
     /// they are.
     #[prop(js = "renderScale", default = 1.0, min = 0, max = 1, on = FILL)]
     ShaderRenderScale(f32),
+    /// `frameRate` (`<Shader>`): caps how often a time-driven shader
+    /// redraws, in frames per second. By default it follows the display.
+    #[prop(js = "frameRate", on = FILL)]
+    ShaderFrameRate(f32),
     /// `value` (shader transitions): a string, number or boolean; when it
     /// changes, the transition runs (not for the first one).
     #[prop(js = "value", on = TRANSITION, shared)]

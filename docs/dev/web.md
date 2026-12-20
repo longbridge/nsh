@@ -331,11 +331,14 @@ older shells lack without failing to link) counts those names: the runtime links
 A namespace used any other way, including as a method call's receiver (`base.method()`), keeps every gate
 and the full catalog (`web::whole_because` says why).
 
-Each part of `nsh/base` (`nsh_base::parts::ALL`) reaches the runtime through its gate, `nsh_part_<name>`, which
-`base_parts!` in `crates/nsh-platform-web/src/lib.rs` exports and `nsh.js` calls at instantiation; a part without
-one is never registered, so an app importing its exports fails to link in the browser ("does not provide an export
-named …"). The macro checks at compile time that it lists every part, so a new part of `nsh/base` adds its line
-there.
+Each part of `nsh/base` (`nsh_base::parts::ALL`) and each core control family (`nsh_base::parts::CONTROL_PART_NAMES`)
+reaches the runtime through its gate, `nsh_part_<name>`, which `base_parts!` and `base_control_parts!` in
+`crates/nsh-platform-web/src/lib.rs` export and `nsh.js` calls at instantiation; a part without one is never
+registered, so an app importing its exports fails to link in the browser ("does not provide an export named …"). The
+macros check at compile time that they list every part and control family, so a new one adds its line there. On TSX
+web runtimes, `nsh_part_core` registers only `core_base` (the `Scrollbar` and `AlertDialog` modules and the built-in
+scroll bar factory), while each core control family (`nsh_part_button`, `nsh_part_accordion`, etc.) links only when a
+chunk imports one of its components (or takes `nsh/base` whole).
 
 An app's own UI set reaches its runtime the same way: one gate for a set made of a function (`ui_set!`), one per part
 for a set `#[native_module]` split (a part per component its function registers through a chain of the registry's own
@@ -470,15 +473,26 @@ reloads (one that finds none, a session still starting, connects again). Neither
 
 A Rust app (`nsh.json` `"root"`: `rust_app::RootConfig`, its entry the `nsh.json`, `rust_app::is_root`) has no JS
 at all: its member `rust-web` is `nsh-platform-web` **without the feature `browser-core`** (no browser host, the
-engine without `js`) and `nsh_platform_web::rust_app!(sets, app_root())`, whose `nsh_app_init` also registers the
-root (`set_root`); `app_root()` is generated from `"root"`, `"theme"` (compiled in with `include_str!`) and
-`"appearance"` (`Root::appearance`). Its `sets` take `nsh/base`'s core part only
-(`nsh_base::registry_of([parts::core])`, `RustApp::write_rust_web_lib`), not `nsh_base::registry()`: with no JS, the root
-makes each component by type (`nsh_base::select()`), which links that component where it is used, or by name for
-what loads on demand (above), and the set gives the theme's tokens and the built-in scroll bars. Registering every
-part would link every component of `nsh/base` into the module, and for the same reason the runtime (feature
-`rust-parts`) has no `nsh/base` default of its own: it serves the sets `rust_app!` gave, plus the parts, of
-`nsh/base` and of the app's own sets, whose gates ran. The page calls `player.runRust()` (`nsh_start_rust`) instead of `runModule`:
+engine without `js`), `nsh-base` with `default-features = false`, and `nsh_platform_web::rust_app!(sets, app_root())`,
+whose `nsh_app_init` also registers the root (`set_root`); `app_root()` is generated from `"root"`, `"theme"` (compiled
+in with `include_str!`) and `"appearance"` (`Root::appearance`). Optional `nsh-platform-web` features (`shader`,
+`editor`, `emoji-picker`, `highlight`, `math`, `plot`, `rich-editor`, `term`) are off on `rust-parts` and forwarded at
+build time only when the app's crates, `rust_code_features`, or `nsh.json` `"features"` need them (`rust_web_features`),
+so an app that does not use shaders or optional `nsh-base` parts does not compile naga, syntect, or `math`'s C `zstd`
+library on wasm32. Its `sets` start with `nsh_base::registry_of([])`
+(`RustApp::write_rust_web_lib`), which supplies theme tokens. Rust scroll bar themes carry their maker
+(`ScrollbarSetting::ThemeValue` and `set_scrollbar_theme`). Registering `parts::core` here would make every
+control's factory reachable from `nsh_app_init`, even in a text-only app.
+
+A control made by type links where the app uses it. For `ComponentElement::by_name`, the Rust runtime
+(`rust-parts`) splits the controls of `parts::core` into families, such as `nsh_part_button` and
+`nsh_part_accordion`. The same list in `nsh-base` generates the registrations, the gates and the lookup
+by name. The lookup has no function pointers, so `prune::unused_gates` can drop unused families.
+The TSX runtime exports the same per-family `nsh_part_<control>` gates (`base_control_parts!`) and keeps
+`nsh_part_core` for `core_base` (the `Scrollbar` and `AlertDialog` modules and the source for JSON
+scroll bar themes), linking only the families and infrastructure each chunk imports.
+
+The page calls `player.runRust()` (`nsh_start_rust`) instead of `runModule`:
 the packaged page when `app.rust` is set (no `app.js`), the dev page (`{{rust}}`) once the dev server greets it; the
 dev session publishes no bundles (`DevSession::rust_root`). The browser host's exports (`nsh_browser_*`) are
 `cfg(feature = "browser-core")`. The runtime builds to

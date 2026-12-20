@@ -1682,6 +1682,14 @@ pub trait TextEngine {
     /// Size of the prepared text with an optional maximum width.
     fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points>;
 
+    /// Unrounded advance width of the prepared text laid out on one line.
+    /// Engines that round the layout box in [`Self::measure`] can return the
+    /// fractional width here so callers such as canvas `measureText` do not
+    /// accumulate rounding across successive runs.
+    fn measure_advance(&self, prepared: &Self::Prepared) -> Points {
+        self.measure(prepared, None).width
+    }
+
     /// How far below the text's top its first line's baseline is, laid out
     /// `width` wide: a flex container aligning by baseline
     /// (`align-items: baseline`) lines its items up by it, as CSS does. An
@@ -1845,6 +1853,10 @@ impl<T: TextEngine> TextEngine for std::rc::Rc<T> {
 
     fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points> {
         (**self).measure(prepared, max_width)
+    }
+
+    fn measure_advance(&self, prepared: &Self::Prepared) -> Points {
+        (**self).measure_advance(prepared)
     }
 
     fn first_baseline(&self, prepared: &Self::Prepared, width: Points) -> Option<Points> {
@@ -2730,13 +2742,20 @@ impl<P> Default for MeasureCache<P> {
 }
 
 impl<P> MeasureCache<P> {
-    const GENERATION: usize = 512;
+    /// The most sizes per generation. A page holds about as many texts as
+    /// one generation: a table of 150 rows by 6 columns (900 texts) swapped
+    /// out and back in finds all of them, where 512 measured most of them
+    /// again. A size is a few bytes.
+    const GENERATION: usize = 2048;
     /// The most line heights [`MeasureCache::learn_line`] keeps; a text in
     /// another style is estimated as before.
     const LINES: usize = 32;
     /// The most final layouts per generation ([`MeasureCache::laid_out`]):
-    /// both generations hold as many as the sizes' ones.
-    const LAYOUTS: usize = 512;
+    /// both generations hold as many as the sizes' ones, so a page shown
+    /// again (a tab switched back) takes its texts' layouts instead of
+    /// typesetting each again. Only texts that left the screen cost memory
+    /// here: the shown ones hold their layouts anyway.
+    const LAYOUTS: usize = 2048;
     /// Retained capacity ceiling for [`Self::prepared_layouts`] between
     /// commits so a large initial mount does not keep a large scratch buffer.
     pub(crate) const PREPARED_SCRATCH_CAP: usize = 256;
@@ -3092,22 +3111,29 @@ mod tests {
         let boxed = Size::new(Points(10.0), Points(10.0));
         let layout = || TextLayout(Arc::new(()));
         let key = |hash| MeasureCache::<()>::laid_key(hash, boxed);
-        // 0..512 fill a generation; 1000..1512 push them to the older one.
-        for hash in (0..512).chain(1000..1512) {
+        // One generation of keys fills it; another pushes it to the older one.
+        let n = MeasureCache::<()>::LAYOUTS as u64;
+        for hash in (0..n).chain(10_000..10_000 + n) {
             cache.insert_laid(hash, boxed, &text, &options, layout());
         }
-        assert!(cache.laid.contains_key(&key(1511)));
+        assert!(cache.laid.contains_key(&key(10_000 + n - 1)));
         assert!(cache.laid_previous.contains_key(&key(0)));
         // Overwriting a layout of the full current generation takes no new place.
-        cache.insert_laid(1000, boxed, &text, &options, layout());
-        assert_eq!((cache.laid.len(), cache.laid_previous.len()), (512, 512));
+        cache.insert_laid(10_000, boxed, &text, &options, layout());
+        assert_eq!(
+            (cache.laid.len(), cache.laid_previous.len()),
+            (n as usize, n as usize)
+        );
         assert!(
             cache.laid_previous.contains_key(&key(0)),
             "the older generation stands"
         );
         // A new key does push it out, from both generations.
-        cache.insert_laid(2000, boxed, &text, &options, layout());
-        assert_eq!((cache.laid.len(), cache.laid_previous.len()), (1, 512));
+        cache.insert_laid(20_000, boxed, &text, &options, layout());
+        assert_eq!(
+            (cache.laid.len(), cache.laid_previous.len()),
+            (1, n as usize)
+        );
         assert!(!cache.laid_previous.contains_key(&key(0)));
         assert!(!cache.laid.contains_key(&key(0)));
     }
@@ -3116,14 +3142,21 @@ mod tests {
     fn a_size_overwritten_in_a_full_generation_keeps_the_older_ones() {
         let mut cache = MeasureCache::<()>::default();
         let size = Size::new(Points(1.0), Points(1.0));
-        // 0..512 fill a generation; 1000..1512 push them to the older one.
-        for hash in (0..512).chain(1000..1512) {
+        // One generation of keys fills it; another pushes it to the older one.
+        let n = MeasureCache::<()>::GENERATION as u64;
+        for hash in (0..n).chain(10_000..10_000 + n) {
             cache.insert(hash, None, size);
         }
-        assert_eq!((cache.current.len(), cache.previous.len()), (512, 512));
+        assert_eq!(
+            (cache.current.len(), cache.previous.len()),
+            (n as usize, n as usize)
+        );
         // Overwriting a size of the full current generation takes no new place.
-        cache.insert(1000, None, Size::new(Points(2.0), Points(2.0)));
-        assert_eq!((cache.current.len(), cache.previous.len()), (512, 512));
+        cache.insert(10_000, None, Size::new(Points(2.0), Points(2.0)));
+        assert_eq!(
+            (cache.current.len(), cache.previous.len()),
+            (n as usize, n as usize)
+        );
         assert!(
             cache
                 .previous
@@ -3132,8 +3165,8 @@ mod tests {
         );
         // A new key does push it out. Checked without `get`: a hit there
         // promotes its key and pushes the generation out by itself.
-        cache.insert(2000, None, size);
-        assert_eq!((cache.current.len(), cache.previous.len()), (1, 512));
+        cache.insert(20_000, None, size);
+        assert_eq!((cache.current.len(), cache.previous.len()), (1, n as usize));
         assert!(
             !cache
                 .previous

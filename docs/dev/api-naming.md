@@ -865,6 +865,7 @@ and `Input`'s React Native names follow the rules as well.
 | `Plot::appear_generation` (`None`: no appear; a `u64`), `PlotAppear::progress`; `gpui-component`'s charts' `appear_key(impl Hash)` | `appearGeneration: number \| string` (`AppearKey`); the marks clip to the appear's progress from the leading edge | `plot/mod.rs:167`, `appear.rs`; `gpui-component`'s `reveal_mask` (`line_chart.rs:465`), `chart/mod.rs:80` `set_key` | Lines and areas clip; bars grow (below). In TSX the plot is the chart too, so its generation takes what `appear_key` hashes: a string (a symbol, a period, a list row's key) as well as a number |
 | `PlotAppearScope::new(id, child)`: the plots under it that finished appearing, by global element id with the generation that finished, while the scope is painted; a new generation replays, one taken away mid-appear draws in again, the innermost scope wins | `PlotAppearScope`, a component around the list: `id?: number \| string` (a new one forgets, its plots drawing in afresh) and its children; a plot under it whose `appearGeneration` finished there shows whole at once and starts no animation; a plot that finishes a new generation drops its last one, as the kit keeps one per id | `appear.rs:8-11`, `:84`, `:92-135`, `:217-257` | NSH's elements have no global ids, and a list makes a row's plot anew each time the row comes back, so the plot is remembered by its generation, which the app makes its row's (the row's key, with the period); the memory lives with the scope (its owner), a context its plots read when made. `id` is optional (a scope without one remembers for as long as it lives): GPUI needs an id for element state, NSH's component holds its own. The scope is a view, as every component's host is, laid out by the app's `class` / `style`, where the kit's hands on its child's layout |
 | The keyboard moving the hover (none in `gpui-base`'s plot) | an interactive plot is a stop of the keyboard focus (`focusable`, taking no presses); while it has it, Left / Right move the hover to the row before / after (with none hovered, from the last / first; on a reversed x scale the other way round, so each moves toward its side of the screen), Home / End to the first / last, Escape clears it; over a pie, its slices in the rows' order; screen readers' `increment` / `decrement` step to the next / previous row; `onHoverChange` and the hover's parts as for the pointer | `plot/keys.rs`; `Slider`'s keys (`keys.rs` `bind_while`) | `gpui-base`'s plot has no keyboard (`plot/` reads no keys) and WAI-ARIA has no chart pattern, so the keys are a slider's (Left / Right / Home / End) and a listbox's Escape, nothing more. The surface's bindings are window-wide, so the plot binds its keys only while it has the focus, and Escape only while a row is hovered, so it goes on to a dialog or a page otherwise. No prop: `interactive` says whether it takes the focus, and the app's `focus:` classes / `focusStyle` draw the ring |
+| A finger scrubbing the plot (none in `gpui-base`'s plot, which has no touch input) | off the desktops (`is_desktop()` false), a drag along the x axis that starts on an interactive plot takes the touches (`TouchClaim::on_pan(PanActivation::horizontal(10, 10))`) and moves the hover as the pointer does, `onHoverChange` and the hover's parts included; lifting it (or a scroll view taking it) clears the hover. A vertical swipe fails the pan and still scrolls. Decided when the plot is made: a non-interactive plot (a sparkline) gates no pan, and on the desktops nothing changes, the mouse's drags leaving the hover where it was and staying the outer views'. The marks' layers let touches through (`PointerEvents::BoxNone`), so a finger lands on the plot and its location is the plot's, as the pointer's is | `plot/mod.rs` (`hover_at`, `hover_end`, `layer`); `Slider`'s track | A finger never hovers, so the pointer's hover alone left phones with no way to read a point (#6980). Phone charts (iOS Stocks, Apple Health) follow the finger and end the readout on lift; the horizontal pan gate is the one `TouchClaim::on_pan` documents for a chart in a vertical scroll view. No prop: `interactive` covers it |
 | `shape::Pie` and `shape::Arc`, generators a chart implementing `Plot` paints with (`Pie::arcs(data)` → `ArcData`, `Arc::paint_cached`; `gpui-component`'s `PieChart`) | `Pie`, a mark of a `Plot` (the plot's rows, hover and motion), drawing a slice per row; `Arc`, a mark drawing one sector between two angles | `shape/pie.rs:8`, `shape/arc.rs:15`, `:49`; `gpui-component` `chart/pie_chart.rs:45`, `:309` | As for `Line`: in TSX the chart is a tree, and `PieChart` is a `Plot` (its `id`, `interactive`, `appear_generation`, `tooltip_state`), so a pie is a mark inside one; `Arc` is the arc a slice is drawn with, for a gauge's track and value |
 | `Pie::value(Fn(&T) -> Option<f32>)` (none by default: no slices) | `value`: a key of the rows or the app's function; the plot's `y` without | `shape/pie.rs:18`, `:32` | As `Line`'s `y` (`RowAccessor`) |
 | `Pie::start_angle` / `end_angle` / `pad_angle`, `ArcData::start_angle` / `end_angle` (radians, 0 at 12 o'clock, clockwise) | `startAngle`, `endAngle` (default `2 * Math.PI`), `padAngle`: `Radians`, numbers in TS | `shape/pie.rs:19-21`, `:41-56`; `shape/arc.rs:19-21` | The same angles, typed |
@@ -1129,6 +1130,13 @@ Center)`, Compose's default scale, and the web's View Transitions, which scale s
 value: the content keeps the layout of its end and the moving frame clips it. Compose's other `ContentScale` and
 `Alignment` choices are left out until an app needs them; the enum is non-exhaustive so they can come as new values.
 
+## Shader frame rate
+
+`Shader.frameRate` (Rust `ShaderView::frame_rate`) caps how often a time-driven shader redraws, in frames per second.
+It uses the same name and unit as animation timing options and the same upper limit as `animationFrameRate`.
+Like MetalKit's `preferredFramesPerSecond` and Android's `Surface.setFrameRate`, it takes one rate in Hz.
+The shader skips submissions locally so other views keep their own timing.
+
 ## Test drag timing
 
 `nsh/test` uses `DragOptions.hold` for the total rest before movement, matching the existing native agent's
@@ -1167,6 +1175,22 @@ the touches' `identifier`, so a test matches `e.touches[i].identifier` without a
 view's top left corner, as `PressOptions.position`, where WebDriver's element origin is its center. A `move` jumps
 in its tick (no `duration`): a test that wants a path gives one move per tick. Rust's `Headless::touch` takes
 `nsh_testing::TouchPointer` / `TouchAction`. A test-driver extension without a corresponding GPUI control API.
+
+## Test text content
+
+`app.texts(selector?)` reads the text on screen, and with a selector the text of each view that matches, one string
+per match as `count` counts them: Playwright's `locator.allInnerTexts()` without a locator object, which NSH's tests do
+not have. The selector is an optional argument of the existing noun, as in `app.accessibility(selector?)`, not a new
+name: the per-selector queries are nouns (`value`, `count`), and no sibling has an `…Of` suffix. Without a selector
+it reads what it always did. With one, each string keeps `texts()`'s sense, the visible text (`innerText`, not
+`textContent`): what `texts()` lists of the view and the views inside it, joined with nothing between, hidden views
+and runs and what is clipped away left out, untrimmed, labels aside, an input's value aside (that is `value`'s).
+Unlike `innerText` it puts no line breaks between views and collapses no spaces: each piece is as `texts()` reads it,
+so a test compares what it would find in `texts()`.
+`TestStep::Texts` takes the optional `selector` (left out of the wire without one, `{"step":"texts"}` as before).
+Rust's `Screen::texts` keeps its released signature; `Screen::match_texts(selector)` is the crate's path for a
+selector, as `Headless::press_with` is `press`'s for a point. A test-driver extension without a corresponding GPUI
+control API.
 
 ## Test press position
 

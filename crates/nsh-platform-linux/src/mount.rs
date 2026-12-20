@@ -423,9 +423,13 @@ impl Mounter {
                     crate::shader::input_changed(view);
                 }
             }
-            MountItem::ShaderTransition { id, duration } => {
+            MountItem::ShaderTransition {
+                id,
+                duration,
+                reverse,
+            } => {
                 if let Some(view) = self.get(*id) {
-                    crate::shader::start_transition(view, *duration);
+                    crate::shader::start_transition(view, *duration, *reverse);
                 }
             }
             MountItem::NavShader { id, shader } => {
@@ -537,6 +541,11 @@ impl Mounter {
             Command::Focus => match view {
                 Some(view) if view.kind() == ViewKind::Input => crate::text_input::focus(view),
                 Some(view) => crate::key_focus::focus(view),
+                None => {}
+            },
+            Command::FocusInPlace => match view {
+                Some(view) if view.kind() == ViewKind::Input => crate::text_input::focus(view),
+                Some(view) => crate::scroll::in_place(|| crate::key_focus::focus(view)),
                 None => {}
             },
             // A view that is not an input lets go of its own focus only: an

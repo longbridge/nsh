@@ -197,6 +197,7 @@ impl Mounter {
         } else {
             // Drawn when it shows, if ever: no picture waits for it.
             crate::text::drop_raster(view);
+            view.skip_first_draw();
             if view.set_stale(true) {
                 self.stale.borrow_mut().push(view.clone());
             }
@@ -511,7 +512,7 @@ impl Mounter {
                 // here eagerly allocates AppKit's ~448-byte `_NSViewLayoutAux`
                 // on every leaf `View` and `Text` even though leaves live only
                 // as `CALayer` sublayers and never enter an `NSView` tree.
-                crate::access::created(&view);
+                crate::access::created();
                 match kind {
                     ViewKind::Input => crate::text_input::create(surface, &view),
                     ViewKind::Canvas => crate::canvas::create(&view),
@@ -858,9 +859,13 @@ impl Mounter {
                     self.draw_when_shown(view, Damage::All);
                 }
             }
-            MountItem::ShaderTransition { id, duration } => {
+            MountItem::ShaderTransition {
+                id,
+                duration,
+                reverse,
+            } => {
                 if let Some(view) = self.get(*id) {
-                    crate::shader::start_transition(surface, view, *duration);
+                    crate::shader::start_transition(surface, view, *duration, *reverse);
                 }
             }
             MountItem::ShaderInput { id } => {
@@ -993,6 +998,11 @@ impl Mounter {
                 Some(view) if id != ROOT_ID => crate::input::focus_control(surface, view),
                 _ => {}
             },
+            Command::FocusInPlace => match view {
+                Some(view) if view.kind() == ViewKind::Input => crate::text_input::focus(view),
+                Some(view) if id != ROOT_ID => crate::input::focus_control_in_place(surface, view),
+                _ => {}
+            },
             // A view that is not an input lets go of its own focus only: an
             // input editing elsewhere (a dialog's field that just took the
             // focus) keeps it. The root (`dismiss_keyboard`) ends any
@@ -1008,6 +1018,11 @@ impl Mounter {
                     && !self.stale_values.contains(&id)
                 {
                     crate::text_input::set_selection(view, *start, *end);
+                }
+            }
+            Command::SetSelectionAt(at) => {
+                if let Some(view) = view {
+                    crate::text_input::set_selection_at(view, *at);
                 }
             }
             Command::InsertText(text) => {

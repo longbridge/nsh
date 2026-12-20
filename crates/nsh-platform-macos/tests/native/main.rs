@@ -91,6 +91,8 @@ mod input_tab_stops;
 #[cfg(target_os = "macos")]
 mod input_wheel_chain;
 #[cfg(target_os = "macos")]
+mod inserted_text;
+#[cfg(target_os = "macos")]
 mod keyboard;
 #[cfg(target_os = "macos")]
 mod keymap_ime;
@@ -167,6 +169,8 @@ mod scrollbar_pinning;
 #[cfg(target_os = "macos")]
 mod scrollbar_selection;
 #[cfg(target_os = "macos")]
+mod secure_keymap;
+#[cfg(target_os = "macos")]
 mod selection_autoscroll;
 #[cfg(target_os = "macos")]
 mod selection_keys;
@@ -202,6 +206,8 @@ mod web_background;
 mod web_file_input;
 #[cfg(target_os = "macos")]
 mod web_load_wait;
+#[cfg(target_os = "macos")]
+mod web_url_scheme_component;
 #[cfg(target_os = "macos")]
 mod window_alert;
 #[cfg(target_os = "macos")]
@@ -350,6 +356,8 @@ fn main() {
                 image_placeholder::run();
             } else if std::env::var_os("NSH_INPUT_CLIP_CHECK_ONLY").is_some() {
                 input_clip::run();
+            } else if std::env::var_os("NSH_INSERTED_TEXT_CHECK_ONLY").is_some() {
+                inserted_text::run();
             } else if std::env::var_os("NSH_INPUT_PRESS_CHECK_ONLY").is_some() {
                 input_press::run();
             } else if std::env::var_os("NSH_SCROLL_THUMB_PRESS_CHECK_ONLY").is_some() {
@@ -410,6 +418,8 @@ fn main() {
                 editor_selection_copy::run();
             } else if std::env::var_os("NSH_IME_KEYMAP_CHECK_ONLY").is_some() {
                 keymap_ime::run();
+            } else if std::env::var_os("NSH_SECURE_KEYMAP_CHECK_ONLY").is_some() {
+                secure_keymap::run();
             } else if std::env::var_os("NSH_KEYBOARD_CHECK_ONLY").is_some() {
                 window_press::run();
                 keyboard::run();
@@ -438,6 +448,8 @@ fn main() {
                 download_redirect::run();
             } else if std::env::var_os("NSH_WEB_LOAD_WAIT_CHECK_ONLY").is_some() {
                 web_load_wait::run();
+            } else if std::env::var_os("NSH_WEB_URL_SCHEME_COMPONENT_CHECK_ONLY").is_some() {
+                web_url_scheme_component::run();
             } else if std::env::var_os("NSH_WEB_BACKGROUND_CHECK_ONLY").is_some() {
                 web_background::run();
             } else if std::env::var_os("NSH_INPUT_LAYER_SCROLL_CHECK_ONLY").is_some() {
@@ -551,6 +563,7 @@ fn main() {
                 disabled_region_tab::run();
                 raised_input_tab::run();
                 input_clip::run();
+                inserted_text::run();
                 image_filter_transition::run();
                 image_natural_size::run();
                 image_placeholder::run();
@@ -595,6 +608,7 @@ fn main() {
                 scroll_indicator_layout::run();
                 download_redirect::run();
                 web_load_wait::run();
+                web_url_scheme_component::run();
                 web_background::run();
                 mount::run();
                 multi_view::run();

@@ -4,6 +4,26 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+List cell geometry during rebinding (`nsh-core` `core/lists.rs`, 2026-12-19, AMD Ryzen AI 9 H 365, Linux under WSL,
+release against `eb7429f7a`). `Core::update_list` rounds a cell's size once per update and uses the same content
+coordinate for the overscan bounds and placement. No geometry is reused across updates.
+
+`cargo test --release -p nsh-engine --test engine bench_gallery_scroll -- --ignored --nocapture` and
+`nsh test --trace`: medians of eight alternating pairs of saved release binaries pinned to the same logical CPU.
+The benchmark times 196 rebinding frames per mode. Trace times are commit time, summed over the 48 scroll commits
+for the last row, not elapsed time including the gesture.
+
+| Workload | Before | After | Mount items before / after |
+|---|---:|---:|---:|
+| Gallery back to back | 49.75 µs/frame | 24.31 µs/frame | — |
+| Gallery with caches flushed | 195.73 µs/frame | 175.52 µs/frame | — |
+| Counter open (control) | 208.5 µs | 156 µs | 50 / 50 |
+| Gallery open | 4794.5 µs | 4510 µs | 1633 / 1633 |
+| Gallery `app.scroll("id:photos", 3000)` | 10352 µs | 8530 µs | 269 / 269 |
+
+The scroll's lists phase fell from 3110.5 to 1772 µs. The trace printed the same mount items in the same order.
+The counter does not exercise the changed path; its single-commit timings illustrate the noise in startup numbers.
+
 Local culling `Column` cache invalidation (`nsh-core`
 `core/{cull,frames,tree,mount,nodes,overlay,sticky,follow,style,props,mod,config}.rs`, 2026-12-18, Apple M3, release,
 against `d47f1f3c5`):
@@ -31,6 +51,31 @@ medians):
 
 `column_cache_survives_unrelated_updates_and_invalidates_locally` pins cache retention across unrelated ops/relayouts
 and local invalidation on direct-child transform and frame changes.
+
+Keep layout clean when mounting a culled view with its frame (`nsh-core` `core/mount.rs`, 2026-12-18, Apple M3,
+release, against `b10e27b00`):
+
+- `Core::ensure_created` previously called `Core::mount_state` unconditionally, which reset `node.frame = Bounds::UNSET`,
+  cleared `node.emitted = None`, and called `self.layout.mark_stale(layout)` (bubbling `stale = true` up to the scroll
+  container and root) — even when `ensure_created` immediately emitted the already-computed `culled_frame`. As a result,
+  every unrelated relayout after scrolling a new culled row into view bypassed `frames_stand` on the scroll container
+  and walked all `N` children in `emit_frames_in`.
+- `mount_state_inner` now preserves `node.frame`, `node.emitted`, and clean layout staleness when `culled_frame` and
+  `node.emitted` are both present on plain views (excluding `Kind::Input`, `Kind::Scroll`, `follow`, and terminal grid),
+  eliminating the redundant `mark_stale` propagation and `O(N)` `emit_frames_in` walk.
+
+`cargo test --release -p nsh-core --lib bench_culled_mount_relayout -- --ignored --nocapture` (20,000-row culled
+`<Scroll>` with a sibling header; three alternating rounds of saved baseline and optimized binaries, min–max of round
+medians):
+
+| Workload (20,000 rows) | Before | After | Speedup (median) |
+|---|---:|---:|---:|
+| `unrelated_relayout_after_culled_mount_20k` (scroll mount + unrelated header relayout) | 481.43–495.98 µs | 94.40–113.14 µs | 5.19× |
+| `scroll_mount_and_unrelated_relayout_20k` (scroll mount and header relayout in one commit) | 478.75–524.18 µs | 94.46–128.70 µs | 3.93× |
+| `unrelated_relayout_control_20k` (control: header relayout without new culled mount) | 93.96–122.88 µs | 94.00–111.65 µs | 0.98× |
+
+`culled_mount_keeps_layout_clean_and_emits_frame_and_input_content` pins clean ancestor staleness across culled mounts
+and unrelated relayouts while verifying `MountItem::Frame` and `MountItem::InputContent` emission.
 
 Backdrop shader invalidation (`mark_shader_inputs`) and hit-testing (`find_hit_child`) (`nsh-core`
 `core/{mod,config,props,style,order,tree,measure,overlay}.rs`, 2026-12-16, Linux x86_64, release, against `2a2d83bb3`):
@@ -2389,7 +2434,7 @@ costs grows with what the app holds.
 A text whose colors the platform draws from its [`AttributedText`] (`TextEngine::draws_colors_from_text`) keeps its
 final layout by content: a box that a text equal to it (colors aside, decorations included, as `SharedPrepared`
 matches texts) laid out before, in a box of the same size, shows the same layout, so the text is neither prepared nor
-laid out again (`MeasureCache::laid_out`, two generations of 512). A text new to the tree is still prepared in the
+laid out again (`MeasureCache::laid_out`, two generations of 2048 (`MeasureCache::LAYOUTS`)). A text new to the tree is still prepared in the
 parallel batch; only a text whose exact box already has a kept layout takes it at layout, without a new layout. A text
 that gives up its layout (its string moved to another row) puts it back. Texts with attachments, spacers or
 `text-pretty` are laid out per text. During a live resize nothing is looked up or kept for a new layout, but a text
@@ -2461,6 +2506,15 @@ frames / commits (mean, p95, max, the share over one refresh), the engine's busy
 first frames and commits are cold and not counted. Without a monitor nothing is timed (one `Option` per wake-up and
 per frame). Other platforms need only call `record_work` / `vsync` / `record_latency` where the macOS surface does and
 draw a panel.
+
+Android (`nsh-platform-android`'s `fps.rs`) logs the `nsh::fps` line iOS does, with no panel. The UI thread's work is
+Java's, so `NshView` times it while `measuring`: a batch applied (`Mounter.apply`, `drain`), the native animations of a
+`Choreographer` frame with their bound values (`tick`) and a scroll view's move with what follows it (`scroll`),
+each reported with `Native.perfWork`; a frame callback of its own closes a frame at every display refresh
+(`Native.perfVsync`, the period from `Display.getRefreshRate`). Off, the cost is one field read per batch, frame and
+scroll event. `NSH_FPS` (an `nsh.env.NSH_FPS` extra from `nsh run --fps` / `nsh test --fps`) turns it on when the
+view is made; the app's `setFpsEnabled` arrives as `Mounter` command kind 73; an engine started while it runs gets it
+in its setup.
 
 Commit phases and cache counters (`core/phases.rs`, `WorkCounts`, `perf.rs`, 2026-12-09, macOS arm64, against
 `340f32387`): `CommitTiming::layout` is split by phase (`CommitTiming::phases`, `nsh_core::CommitPhases`: `apply`,

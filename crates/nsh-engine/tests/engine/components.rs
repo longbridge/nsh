@@ -81,11 +81,16 @@ pub(crate) fn app_config(
     let bytecode = nsh_js::compile_bytecode_with(&bundle.code, false, &described).unwrap();
     EngineConfig {
         // SAFETY: compiled just now by this runtime.
-        app: nsh_engine::App::Js(
-            unsafe { Bundle::bytecode(bytecode) }
+        app: nsh_engine::App::Js({
+            let app = unsafe { Bundle::bytecode(bytecode) }
                 .with_capabilities_json(capabilities)
-                .unwrap(),
-        ),
+                .unwrap();
+            // Stacks and warnings name the app's lines, as in `nsh dev`.
+            match bundle.source_map {
+                Some(map) => app.with_source_map(map),
+                None => app,
+            }
+        }),
         viewport: Size::new(px(390.0), px(844.0)),
         trace: false,
         content_culling: false,
@@ -3045,6 +3050,52 @@ fn the_accent_color_is_the_shade_of_the_appearance_shown() {
     let (_engine, rx) = start_with(ACCENT, Environment::default(), None, None);
     let none = until(&rx, |b| shows(b, "accent null"));
     assert!(none.iter().any(|b| shows(b, "accent null")), "{none:?}");
+}
+
+const RUST_APPEARANCE: &str = r#"import { accentColor, colorScheme, mount, Text, View } from "nsh";
+import { ThemeToggle } from "test/ui";
+
+mount(() => (
+  <View>
+    <ThemeToggle />
+    <Text>{`js ${colorScheme()} ${accentColor()}`}</Text>
+  </View>
+));
+"#;
+
+#[test]
+fn rust_set_color_scheme_updates_js_color_scheme_and_accent() {
+    let accent = Environment {
+        color_scheme: nsh_core::platform::ColorScheme::Dark,
+        accent_color: Some(nsh_core::element::AdaptiveColor::rgb(0x005fb8, 0x60cdff)),
+        ..Environment::default()
+    };
+    let (engine, rx) = start_with(RUST_APPEARANCE, accent, None, None);
+    let first = until(&rx, |b| shows(b, "js dark #60CDFF"));
+    let toggle = first
+        .iter()
+        .flat_map(|b| &b.items)
+        .find_map(|item| match item {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("ThemeToggle button");
+    engine
+        .control()
+        .dispatch_event(toggle, EventKind::Press, EventPayload::None);
+    let after_light = until(&rx, |b| shows(b, "js light #005FB8"));
+    assert!(
+        after_light.iter().any(|b| shows(b, "js light #005FB8")),
+        "{after_light:?}"
+    );
+    engine
+        .control()
+        .dispatch_event(toggle, EventKind::Press, EventPayload::None);
+    let after_dark = until(&rx, |b| shows(b, "js dark #60CDFF"));
+    assert!(
+        after_dark.iter().any(|b| shows(b, "js dark #60CDFF")),
+        "{after_dark:?}"
+    );
 }
 
 const FONT_SCALE: &str = r#"import { colorScheme, fontScale, mount, setFontScale, signal, Text, View } from "nsh";
@@ -14472,4 +14523,28 @@ fn base_popups_take_platform_view_props_from_tsx() {
         (None, None),
         "none given, none taken"
     );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn signal_writes_in_effects_name_the_app_source_line() {
+    crate::logs::capture();
+    let (_engine, rx) = start(
+        r#"import { effect, mount, signal, Text } from "nsh";
+console.log("effect write site app starts");
+const source = signal("one");
+const copy = signal("");
+effect(() => copy.set(source()));
+mount(() => <Text>{() => copy() === "two" ? "Copied" : "Ready"}</Text>);
+setTimeout(() => source.set("two"), 0);
+"#,
+    );
+    until(&rx, |b| shows(b, "Copied"));
+    let warned = crate::logs::lines_containing_on_thread_of(
+        "effect write site app starts",
+        "a signal was written in",
+    );
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    // The bundle's location is mapped back to the app's file and line.
+    assert!(warned[0].contains(".tsx:5:"), "{warned:?}");
 }
