@@ -1131,7 +1131,17 @@ export function BlockEditorDemo() {
                 <BarRule />
               </If>
               <Each of={MARKS}>
-                {(mark) => <BarButton icon={mark().icon} label={mark().label} active={editor.isActive(mark().name)} onPress={() => editor.run(command(mark().toggle))} />}
+                {(mark) => (
+                  <BarButton
+                    icon={mark().icon}
+                    label={mark().label}
+                    active={editor.isActive(mark().name)}
+                    onPress={() => {
+                      editor.run(command(mark().toggle));
+                      editor.focus();
+                    }}
+                  />
+                )}
               </Each>
               <BarButton icon="link" label="Link" onPress={link.edit} />
               <BarButton icon="type" label="Text color" onPress={() => coloring.set(true)} />
@@ -1148,6 +1158,7 @@ export function BlockEditorDemo() {
                 onPress={() => {
                   editor.run(command("setTextStyle", { color: color().name }));
                   coloring.set(false);
+                  editor.focus();
                 }}
                 {...feedback()}
                 style={{ width: 30, height: 30, borderRadius: 6, alignItems: "center", justifyContent: "center" }}
@@ -1161,6 +1172,7 @@ export function BlockEditorDemo() {
             onPress={() => {
               editor.run(command("unsetTextStyle"));
               coloring.set(false);
+              editor.focus();
             }}
             {...feedback()}
             style={{ height: 30, paddingHorizontal: 8, borderRadius: 6, justifyContent: "center" }}
