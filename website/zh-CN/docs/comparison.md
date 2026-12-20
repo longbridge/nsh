@@ -73,7 +73,7 @@ GPUI 与 GPUI Fast 合为一列：两者运行的平台相同，GPUI Fast 在 GP
 ### 各行的含义
 
 - **Electron。** 每个应用都带 Chromium 和 Node：桌面上覆盖最广的 Web 内容路线，不支持手机。最低版本参照 [Electron 支持的平台](https://www.electronjs.org/docs/latest/tutorial/support#supported-platforms)；它的 Web 版本是把同一份代码另行部署成网站。
-- **由什么绘制、更新模型。** NSH 挂载每个平台自己的视图并保留它们（Retained Mode）：一次变化只更新它改到的视图。React Native 在 iOS 和 Android 上同样挂载平台视图。Flutter、Qt Quick、GPUI 和 Slint 用自己的渲染器绘制；GPUI 每一帧重新构建元素树（Immediate Mode），[GPUI Fast](https://github.com/longbridge/gpui-fast) 复用没有变化的部分。
+- **由什么绘制、更新模型。** NSH 挂载每个平台自己的视图并保留它们（保留模式，Retained Mode）：一次变化只更新它改到的视图。React Native 在 iOS 和 Android 上同样挂载平台视图。Flutter、Qt Quick、GPUI 和 Slint 用自己的渲染器绘制；GPUI 每一帧重新构建元素树（即时模式，Immediate Mode），[GPUI Fast](https://github.com/longbridge/gpui-fast) 复用没有变化的部分。
 - **平台。** NSH 的最低版本见[平台](./platforms.md)。其他框架的数据来自 [React Native 0.76](https://reactnative.dev/blog/2024/10/23/release-0.76-new-architecture)（iOS 15.1，Android 7 / API 24；macOS 和 Windows 由独立的 react-native-macos、react-native-windows 项目支持，Web 由社区的 react-native-web 支持）、[Flutter 3.47](https://docs.flutter.dev/reference/supported-platforms)、[Qt 6.10](https://doc.qt.io/qt-6.10/supported-platforms.html)、GPUI 参照 [Zed 的系统要求](https://zed.dev/docs/installation)，以及 [Slint 的平台指南](https://docs.slint.dev/latest/docs/slint/guide/platforms/mobile/general/)（iOS 仅支持 Rust）。“Canvas”表示框架在页面的画布上自己绘制；NSH 的 Web 应用是用 CSS 设置样式的 HTML 元素，由浏览器滚动、选择和编辑（[Web](./web.md)）。布局由 Rust 中的 Taffy 计算，并不等于完整的浏览器 CSS 排版。
 - **系统文本输入。** NSH 的文本框就是平台的编辑器——`UITextField` 和 `UITextView`、`EditText`、`NSTextField` 和 `NSTextView`、GTK 的 `Text` 和 `TextView`、浏览器的输入框——带着系统的输入法、选区手柄和编辑菜单；Windows 上是系统自己的无窗口 RichEdit 文本框，用 Direct2D 和 DirectWrite 绘制，配合系统输入法（IMM32 和 Text Services Framework）。React Native 也使用平台的文本输入框。自绘框架自己实现文本编辑，再接入系统输入法。
 - **按设备适配。** NSH 的基础组件随设备而变：同一个 `Menu` 在有指针的设备上贴着触发点弹出，在手机上从底部升起；`ContextMenu` 用右键或长按打开。在其他框架中，按设备适配交互主要是应用自己的工作。
@@ -267,7 +267,7 @@ GPUI 证明了 Rust 和 GPU 能构建 Zed 这样复杂的专业桌面应用，�
 - **高帧率不等于低开销。** 每帧重建元素树，意味着内容没变时也可能重复构建和绘制。这不只消耗 CPU，GPU 的绘制、合成和唤醒同样耗电。对日常应用来说，性能还包括静止时的开销、功耗和电池续航。
 - **没有终端。** 自绘架构理论上可以扩展到更多平台，但目前没有 NSH 这样的 iOS、Android、HTML Web 和 TUI 后端。
 
-NSH 怎么解决：同一套 Rust First 的引擎——应用用 TSX 编写，在值得的地方用 Rust——覆盖 iOS、Android、Web 和终端；Retained Mode 加细粒度 signal，界面变化少时不重新计算和绘制无关部分，减少 CPU 和不必要的 GPU 工作；Tab 焦点、键盘导航和无障碍尽可能交给平台；文本输入、选择和输入法是平台的；内置支持热更新的 TSX 和签名、沙箱化的下发。NSH 的 GPUI 后端可以把 NSH 应用嵌进现有的 GPUI 和 GPUI Kit 应用，界面可以一个个迁移，不必整体重写（[GPUI](./gpui.md)）。
+NSH 怎么解决：同一套 Rust First 的引擎——应用用 TSX 编写，在值得的地方用 Rust——覆盖 iOS、Android、Web 和终端；保留模式加细粒度 signal，界面变化少时不重新计算和绘制无关部分，减少 CPU 和不必要的 GPU 工作；Tab 焦点、键盘导航和无障碍尽可能交给平台；文本输入、选择和输入法是平台的；内置支持热更新的 TSX 和签名、沙箱化的下发。NSH 的 GPUI 后端可以把 NSH 应用嵌进现有的 GPUI 和 GPUI Kit 应用，界面可以一个个迁移，不必整体重写（[GPUI](./gpui.md)）。
 
 **数字如实写。** 在 [NSH 性能基准](https://github.com/longbridge/nsh-perf-bench)中（Linux，500 行行情表，NSH 用 GTK 4 后端），日常负载开销相同：每秒 1,000 条行情时 NSH Rust 占单核 18%，GPUI Fast 20%。持续高强度更新时 GPUI Fast 领先：每秒 20,000 条行情时它占 25%，NSH 为 73–78%；每帧计算 1,000 个方块的动画，它的 CPU 约为 NSH 的三分之一。开发中我们还观察到下面这些特定场景的 CPU 占用。它们来自不同场景和既有经验，没有统一设备、负载和统计口径，**不能当作同一负载下的逐项对照**：
 
@@ -360,7 +360,7 @@ Slint 的专用 DSL 不是缺陷，而是为了得到可分析、可优化的界
 - 要用 Rust 扩展文件索引、音视频处理、复杂计算和系统 API。
 - 要能嵌入现有应用，也要可签名、可授权、可吊销的受控动态界面。
 
-NSH 的目标，是让这些需求不再迫使团队同时维护几套互不兼容的 UI 框架。它不是把现有框架拼在一起，而是在同一个 Rust 核心上，把原生界面、Web 风格的开发体验、细粒度的 Retained Mode、专业组件、跨平台后端和模块扩展组织成一个完整的应用体系：
+NSH 的目标，是让这些需求不再迫使团队同时维护几套互不兼容的 UI 框架。它不是把现有框架拼在一起，而是在同一个 Rust 核心上，把原生界面、Web 风格的开发体验、细粒度的保留模式、专业组件、跨平台后端和模块扩展组织成一个完整的应用体系：
 
 | 你想要 | NSH 的做法 |
 |---|---|
@@ -371,7 +371,7 @@ NSH 的目标，是让这些需求不再迫使团队同时维护几套互不兼�
 | 一份代码 | 共享组件、布局、响应式模型和业务逻辑 |
 | Web 风格的开发体验 | TSX、Flexbox、Grid、[Tailwind](./tailwind.md) 风格样式 |
 | Rust 的性能 | Rust 核心、纯 Rust 应用、[nshm](./nshm.md) 扩展 |
-| 低资源开销 | Retained Mode、细粒度更新、原生界面不带 Chromium |
+| 低资源开销 | 保留模式、细粒度更新、原生界面不带 Chromium |
 | 完整的原生交互 | 尽可能复用系统视图、输入、焦点和无障碍 |
 | 简单的工程体系 | 一个 `nsh` CLI，Apache-2.0 核心许可 |
 | 发布后下发界面 | 签名包、能力授权、沙箱与吊销（受平台和应用商店规则约束） |
