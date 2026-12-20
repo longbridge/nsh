@@ -1,5 +1,5 @@
 import { type AnimatedValue, cleanup, computed, createAnimatedValue, createMotion, effect, type JSX, LayoutAnimation, Scroll, signal, Text, token, View } from "nsh";
-import { Button as BaseButton, Checkbox, Collapsible, Combobox, type DateMatcher, DatePicker, type DateRangePreset, NumberInput, OtpInput, type OtpInputRef, Progress, Radio, RadioGroup, Select, Slider, Switch, Tab, Tabs } from "nsh/base";
+import { Button as BaseButton, Checkbox, Collapsible, Combobox, type DateMatcher, DatePicker, type DateRangePreset, NumberInput, OtpInput, type OtpInputRef, Progress, Radio, RadioGroup, Select, ShortcutInput, Slider, Switch, Tab, Tabs } from "nsh/base";
 import { reduceMotion } from "nsh";
 import { keymap, platform, windowSize } from "nsh";
 import { Icon, type IconName } from "../icons";
@@ -594,7 +594,8 @@ export type Control =
   | "Progress"
   | "Slider"
   | "NumberInput"
-  | "OtpInput";
+  | "OtpInput"
+  | "ShortcutInput";
 
 /**
  * One of `nsh/base`'s controls (`Switch`, `Checkbox`, `Radio` and
@@ -3504,6 +3505,59 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
     );
   }
 
+  function Shortcuts() {
+    // The keystroke text `ShortcutInput` records: Command on Apple's systems, Control elsewhere.
+    const mod = platform.os === "macos" || platform.os === "ios" ? "cmd" : "ctrl";
+    const DEFAULTS: [string, string, string][] = [
+      ["New Tab", "Opens an empty tab", `${mod}+t`],
+      ["Close Tab", "Closes the tab in front", `${mod}+w`],
+      ["Command Palette", "Searches every command", `${mod}+shift+p`],
+      ["Toggle Full Screen", "Fills the screen with the window", "f11"],
+    ];
+    const keys = signal(DEFAULTS.map(([, , key]) => key));
+    const changed = () => keys().some((key, i) => key !== DEFAULTS[i][2]);
+    const shortcutClass = [
+      pointer ? "h-8 min-w-28 rounded-[7px] px-2.5" : "h-11 min-w-32 rounded-lg px-3",
+      "items-center justify-center border border-input bg-background dark:bg-input/30 text-[13px] text-foreground",
+      "focus:border-ring focus:bg-accent data-empty:text-muted-foreground disabled:opacity-50",
+    ].join(" ");
+    return (
+      <Card icon="system" title="Keyboard shortcuts" subtitle={pointer ? "Click a shortcut and press new keys; Backspace clears it, Escape keeps it" : "With a hardware keyboard: tap a shortcut and press new keys"}>
+        <View>
+          {DEFAULTS.map(([label, detail], i) => (
+            <View style={{ flexDirection: "row", alignItems: "center", gap: size.gap, paddingVertical: 8 }}>
+              <RowDivider show={i > 0} />
+              <RowLabel label={label} detail={detail} />
+              <ShortcutInput
+                value={keys()[i]}
+                onChange={({ value }) => {
+                  keys.set(keys().map((key, j) => (j === i ? value : key)));
+                  last.set(`${label}: ${value || "none"}`);
+                }}
+                onFocus={() => last.set(`${label}: recording`)}
+                placeholder="Record"
+                accessibilityLabel={label}
+                class={shortcutClass}
+              />
+            </View>
+          ))}
+          <View style={{ flexDirection: "row", paddingTop: size.gap }}>
+            <Button
+              label="Restore defaults"
+              variant="secondary"
+              size={size.switch}
+              disabled={!changed()}
+              onPress={() => {
+                keys.set(DEFAULTS.map(([, , key]) => key));
+                last.set("Shortcuts: defaults");
+              }}
+            />
+          </View>
+        </View>
+      </Card>
+    );
+  }
+
   function Last() {
     return (
       <Card icon="system" title="Last event">
@@ -3525,6 +3579,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
     Slider: [Levels, Equalizer],
     NumberInput: [Quantities, Cart, Units],
     OtpInput: [Verify, SignIn, Pin, EmailCode],
+    ShortcutInput: [Shortcuts],
   };
   // `firsts`: the first card of each named control on one page, above one last event (the TUI host's acceptance tests).
   const shown = props.firsts ? props.firsts.map((control) => cards[control][0]) : cards[props.show];
@@ -3543,3 +3598,4 @@ export const ProgressDemo = () => <Controls show="Progress" />;
 export const SliderDemo = () => <Controls show="Slider" />;
 export const NumberInputDemo = () => <Controls show="NumberInput" />;
 export const OtpInputDemo = () => <Controls show="OtpInput" />;
+export const ShortcutInputDemo = () => <Controls show="ShortcutInput" />;
