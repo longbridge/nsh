@@ -934,6 +934,51 @@ pub(crate) fn full_screen_changed(surface: &Surface, hwnd: HWND) {
 
 // --- The app's title bar ----------------------------------------------------------------
 
+// Explorer needs a physical pixel at an auto-hide edge to reveal the taskbar.
+fn inset_auto_hide_bars(rect: &mut RECT) {
+    use windows::Win32::UI::Shell::{ABM_GETAUTOHIDEBAREX, APPBARDATA, SHAppBarMessage};
+
+    let mut monitor = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // The proposed rect can already be on the next monitor.
+    // SAFETY: plain calls with a valid rect and a sized output struct.
+    unsafe {
+        let target = MonitorFromRect(rect, MONITOR_DEFAULTTONEAREST);
+        if !GetMonitorInfoW(target, &mut monitor).as_bool() {
+            return;
+        }
+    }
+    inset_edges(rect, monitor.rcMonitor, |edge| {
+        let mut data = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            uEdge: edge,
+            rc: monitor.rcMonitor,
+            ..Default::default()
+        };
+        // SAFETY: the query takes a sized APPBARDATA with the edge and monitor rect.
+        unsafe { SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &mut data) != 0 }
+    });
+}
+
+fn inset_edges(rect: &mut RECT, monitor: RECT, has_bar: impl Fn(u32) -> bool) {
+    use windows::Win32::UI::Shell::{ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP};
+
+    if rect.left <= monitor.left && has_bar(ABE_LEFT) {
+        rect.left = monitor.left + 1;
+    }
+    if rect.top <= monitor.top && has_bar(ABE_TOP) {
+        rect.top = monitor.top + 1;
+    }
+    if rect.right >= monitor.right && has_bar(ABE_RIGHT) {
+        rect.right = monitor.right - 1;
+    }
+    if rect.bottom >= monitor.bottom && has_bar(ABE_BOTTOM) {
+        rect.bottom = monitor.bottom - 1;
+    }
+}
+
 /// `WM_NCCALCSIZE`: with the title bar hidden, the client area reaches the
 /// window's top; without a frame, it is the whole window.
 pub(crate) fn nc_calc_size(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
@@ -954,6 +999,7 @@ pub(crate) fn nc_calc_size(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> Option
                 r.top += inset;
                 r.right -= inset;
                 r.bottom -= inset;
+                inset_auto_hide_bars(r);
             }
         }
         return Some(LRESULT(0));
@@ -970,12 +1016,16 @@ pub(crate) fn nc_calc_size(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> Option
         // otherwise Windows 11 draws its border along the window's top edge,
         // over whatever is there: the app starts below it, so that its
         // title bar is all visible (and centered as laid out).
+        let maximized = zoomed(hwnd);
         params.rgrc[0].top = top
-            + if zoomed(hwnd) {
+            + if maximized {
                 frame_thickness(hwnd)
             } else {
                 top_border(hwnd)
             };
+        if maximized {
+            inset_auto_hide_bars(&mut params.rgrc[0]);
+        }
     }
     Some(LRESULT(0))
 }
@@ -3059,7 +3109,7 @@ pub(crate) fn shortcut(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
             .map(|a| (a.id, a.role))
     };
     match found {
-        Some((id, role)) => {
+        Some((id, role)) if !crate::keyboard::alt_graph(event) => {
             let hwnd = crate::app_window::hwnd_showing(surface, &surface.input_root());
             if role == Some(MenuRole::ToggleFullScreen)
                 && !crate::app_window::full_screen_eligible(hwnd)
@@ -3069,7 +3119,7 @@ pub(crate) fn shortcut(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
             choose(surface, hwnd, id, role, None);
             true
         }
-        None => false,
+        _ => false,
     }
 }
 
@@ -3258,6 +3308,46 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn only_auto_hide_edges_reached_by_the_client_are_inset() {
+        use windows::Win32::UI::Shell::ABE_BOTTOM;
+
+        let monitor = RECT {
+            left: -1920,
+            top: 40,
+            right: 0,
+            bottom: 1120,
+        };
+        let mut rect = monitor;
+        inset_edges(&mut rect, monitor, |edge| edge == ABE_BOTTOM);
+        assert_eq!(
+            rect,
+            RECT {
+                bottom: 1119,
+                ..monitor
+            }
+        );
+
+        let mut work = RECT {
+            bottom: 1080,
+            ..monitor
+        };
+        inset_edges(&mut work, monitor, |_| true);
+        assert_eq!(
+            work,
+            RECT {
+                left: -1919,
+                top: 41,
+                right: -1,
+                bottom: 1080
+            }
+        );
+
+        let mut ordinary = monitor;
+        inset_edges(&mut ordinary, monitor, |_| false);
+        assert_eq!(ordinary, monitor);
+    }
 
     #[test]
     fn caption_buttons_area_is_the_right_of_the_title_bar() {

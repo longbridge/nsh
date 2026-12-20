@@ -59,6 +59,16 @@ pub(crate) struct Java {
     pub(crate) receiver: GlobalRef,
     pub(crate) receiver_register: JStaticMethodID,
     pub(crate) receiver_unregister: JStaticMethodID,
+    /// `com.longbridge.nsh.Updater`: Android APK self-update bridge
+    /// ([`crate::updater`]; any thread).
+    #[cfg(feature = "updater")]
+    pub(crate) updater: GlobalRef,
+    #[cfg(feature = "updater")]
+    pub(crate) updater_can_install: JStaticMethodID,
+    #[cfg(feature = "updater")]
+    pub(crate) updater_staging_dir: JStaticMethodID,
+    #[cfg(feature = "updater")]
+    pub(crate) updater_install_apk: JStaticMethodID,
     /// `com.longbridge.nsh.NshView` instance methods.
     pub(crate) view_submit: JMethodID,
     pub(crate) view_report_error: JMethodID,
@@ -129,6 +139,10 @@ pub(crate) fn init(vm: JavaVM) -> jni::errors::Result<()> {
     let proxy_class: &JClass<'_> = proxy.as_obj().into();
     let receiver = class(&mut env, "com/longbridge/nsh/NativeReceiver")?;
     let receiver_class: &JClass<'_> = receiver.as_obj().into();
+    #[cfg(feature = "updater")]
+    let updater = class(&mut env, "com/longbridge/nsh/Updater")?;
+    #[cfg(feature = "updater")]
+    let updater_class: &JClass<'_> = updater.as_obj().into();
     let view_class: &JClass<'_> = view.as_obj().into();
     let java = Java {
         text_prepare: env.get_static_method_id(
@@ -229,6 +243,20 @@ pub(crate) fn init(vm: JavaVM) -> jni::errors::Result<()> {
             "unregister",
             "(Ljava/lang/Object;)V",
         )?,
+        #[cfg(feature = "updater")]
+        updater_can_install: env.get_static_method_id(updater_class, "canInstall", "([B)Z")?,
+        #[cfg(feature = "updater")]
+        updater_staging_dir: env.get_static_method_id(
+            updater_class,
+            "stagingDir",
+            "()Ljava/lang/String;",
+        )?,
+        #[cfg(feature = "updater")]
+        updater_install_apk: env.get_static_method_id(
+            updater_class,
+            "installApk",
+            "(Ljava/lang/String;J)V",
+        )?,
         view_submit: env.get_method_id(view_class, "submit", "([B[Ljava/lang/Object;J)V")?,
         view_report_error: env.get_method_id(view_class, "reportError", "(Ljava/lang/String;)V")?,
         view_read_asset: env.get_method_id(view_class, "readAsset", "(Ljava/lang/String;)[B")?,
@@ -274,6 +302,8 @@ pub(crate) fn init(vm: JavaVM) -> jni::errors::Result<()> {
         picker,
         proxy,
         receiver,
+        #[cfg(feature = "updater")]
+        updater,
         vm,
     };
     let _ = JAVA.set(java);

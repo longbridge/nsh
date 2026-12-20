@@ -13,7 +13,9 @@ mod screens;
 use std::cell::{Cell, RefCell};
 
 use nsh_core::{
-    desktop::{Display, DisplayId, WindowFrame, WindowMode, WindowPlacement, WindowState},
+    desktop::{
+        Display, DisplayId, WindowFrame, WindowLevel, WindowMode, WindowPlacement, WindowState,
+    },
     geometry::{Bounds, Points, point},
 };
 pub(crate) use screens::{Screen, Screens};
@@ -699,6 +701,17 @@ pub(crate) fn center(hwnd: HWND, display: Option<DisplayId>) {
     }
 }
 
+fn opening_level(hwnd: HWND) -> WindowLevel {
+    window::shell(hwnd).map_or(WindowLevel::Normal, |shell| shell.attrs().level)
+}
+
+fn opening_area(display: &Display, level: WindowLevel) -> Bounds<Points> {
+    match level {
+        WindowLevel::AboveDock | WindowLevel::ScreenSaver => display.bounds,
+        _ => display.visible_bounds,
+    }
+}
+
 /// The outer rectangle (pixels) that a window with content `content`
 /// (points) gets with its visible top left corner at `origin` (screen
 /// points; what shows of it centered on `center_on`'s work area, a
@@ -711,6 +724,7 @@ pub(crate) fn opening_rect(
     origin: Option<nsh_core::geometry::Point<Points>>,
     center_on: Option<Bounds<Points>>,
     display: Option<DisplayId>,
+    level: WindowLevel,
     frame: impl Fn(f32) -> (Margins, Margins),
 ) -> Option<RECT> {
     with_screens(|screens| {
@@ -727,12 +741,12 @@ pub(crate) fn opening_rect(
         let shown = |a: i32, b: i32| Points((a - b).max(0) as f32 / screen.scale);
         let (l, t) = (shown(extents.0, hidden.0), shown(extents.1, hidden.1));
         let (r, b) = (shown(extents.2, hidden.2), shown(extents.3, hidden.3));
-        // An opening window stays inside its display's work area: one
+        // An opening window stays inside its available area: one
         // larger than it is shrunk ([`fit_size`]) and an origin that would
         // put an edge off it moved in (the first window comes at the hidden
         // host's size and origin, which a small or scaled display has no
         // room for).
-        let work = screen.display.visible_bounds;
+        let work = opening_area(&screen.display, level);
         let content = fit_size(content, work.size, (l, t, r, b));
         let (outer_w, outer_h) = (l + content.width + r, t + content.height + b);
         let area = center_on.unwrap_or(work);
@@ -781,7 +795,7 @@ pub(crate) fn open_in_work_area(hwnd: HWND, content: nsh_core::geometry::Size<Po
     let fits = with_screens(|screens| {
         let screen = screen_of(screens, hwnd, rect)?;
         let shown = screen.bounds(rect);
-        let area = screen.display.visible_bounds;
+        let area = opening_area(&screen.display, opening_level(hwnd));
         let inside = shown.origin.x >= area.origin.x
             && shown.origin.y >= area.origin.y
             && shown.origin.x + shown.size.width <= area.origin.x + area.size.width
@@ -804,6 +818,7 @@ pub(crate) fn open_at(
     center_on: Option<Bounds<Points>>,
     display: Option<DisplayId>,
 ) {
+    let level = opening_level(hwnd);
     // Twice: moved to a monitor of another scale, the window is scaled
     // with it (`WM_DPICHANGED`); the second time it is at the scale its
     // size is reckoned in.
@@ -819,7 +834,7 @@ pub(crate) fn open_at(
             };
             (e(extents), e(hidden))
         };
-        let Some(rect) = opening_rect(content, origin, center_on, display, frame) else {
+        let Some(rect) = opening_rect(content, origin, center_on, display, level, frame) else {
             return;
         };
         // SAFETY: a plain call on a live window.
@@ -867,6 +882,18 @@ mod tests {
     use nsh_core::geometry::{point, px, size};
 
     use super::*;
+
+    #[test]
+    fn windows_above_the_taskbar_can_open_across_the_whole_display() {
+        let origin = point(px(0.0), px(0.0));
+        let full = Bounds::new(origin, size(px(1920.0), px(1080.0)));
+        let work = Bounds::new(origin, size(px(1920.0), px(1040.0)));
+        let display = Display::new(DisplayId(1), full, work, true);
+
+        assert_eq!(opening_area(&display, WindowLevel::Normal), work);
+        assert_eq!(opening_area(&display, WindowLevel::AboveDock), full);
+        assert_eq!(opening_area(&display, WindowLevel::ScreenSaver), full);
+    }
 
     #[test]
     fn a_window_larger_than_the_work_area_is_fitted_to_it() {

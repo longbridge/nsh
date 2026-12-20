@@ -410,10 +410,15 @@ pub(crate) fn encode(
                 }));
                 e.animation.push(MountItem::Shader { id, layer });
             }
-            MountItem::ShaderTransition { id, duration } => {
+            MountItem::ShaderTransition {
+                id,
+                duration,
+                reverse,
+            } => {
                 e.int(SHADER_TRANSITION);
                 e.int(id as i32);
                 e.float(duration.as_secs_f32() * 1000.0);
+                e.int(i32::from(reverse));
             }
             MountItem::ShaderInput { id } => {
                 e.int(SHADER_INPUT);
