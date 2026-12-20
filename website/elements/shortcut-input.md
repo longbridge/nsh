@@ -2,6 +2,7 @@
 title: ShortcutInput
 description: "The ShortcutInput component: records a keyboard shortcut (a settings page's \"press the keys for New Tab\") as the keystroke text keymap takes, with no look of its own."
 group: base
+demo: el-shortcut-input
 ---
 
 # ShortcutInput

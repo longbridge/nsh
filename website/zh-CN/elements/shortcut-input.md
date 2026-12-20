@@ -2,6 +2,7 @@
 title: ShortcutInput
 description: ShortcutInput 组件：录制一个键盘快捷键（设置页里“按下新建标签页的按键”），值是 keymap 接受的按键文本，本身没有外观。
 group: base
+demo: el-shortcut-input
 ---
 
 # ShortcutInput
