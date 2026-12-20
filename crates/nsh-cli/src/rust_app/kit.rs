@@ -159,6 +159,12 @@ fn install(home: &Path, dir: &Path, url: &str) -> anyhow::Result<()> {
         }) {
             bail!("the kit holds a path outside it: {}", path.display());
         }
+        // `cargo vendor` and built units hold no links; a link entry could
+        // lead a later entry outside the kit.
+        let kind = entry.header().entry_type();
+        if kind.is_symlink() || kind.is_hard_link() {
+            bail!("the kit holds a link: {}", path.display());
+        }
         if let Some(parent) = to.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -175,6 +181,13 @@ fn install(home: &Path, dir: &Path, url: &str) -> anyhow::Result<()> {
     }
     if !work.join(KIT_JSON).is_file() || !work.join("vendor").is_dir() {
         bail!("not a warm-build kit: no {KIT_JSON} or vendor/");
+    }
+    // A kit built by another nsh (a moving nightly tag) has its units
+    // fingerprinted at another fixed path: all of them would rebuild.
+    let want = dir.file_name().unwrap_or_default().to_string_lossy();
+    let json = fs::read_to_string(work.join(KIT_JSON))?;
+    if !json.contains(&format!("\"{want}\"")) {
+        bail!("the kit is not for this nsh ({want})");
     }
     let _ = fs::remove_file(work.join("kit.tar.zst"));
     let _ = fs::remove_dir_all(dir);
@@ -227,8 +240,9 @@ pub(super) fn config_arg(cmd: &mut Command, ws: &Path) {
 /// path, so the kit's built units are fresh only where the sources sit at
 /// the path they were built at. That path is a link (Cargo does not
 /// resolve it) to wherever the kit is installed: `/tmp/nsh-kit/<id>`, or
-/// `<system drive>\nsh-kit\<id>` on Windows. Kits with one id are
-/// identical, so another user's link for it serves as well.
+/// `<system drive>\nsh-kit\<id>` on Windows. Only a link this user made to
+/// its own installed kit is trusted there: the path is predictable and the
+/// root is shared, so anything else may hold another user's sources.
 fn fixed_path(id: &str) -> PathBuf {
     #[cfg(windows)]
     let root = PathBuf::from(format!(
@@ -241,26 +255,40 @@ fn fixed_path(id: &str) -> PathBuf {
 }
 
 /// Makes [`fixed_path`]`(id)` lead to `dir` (a directory holding `vendor/`)
-/// and returns it; leaves a link that already serves the same kit.
+/// and returns it; leaves a link of this user's that already leads there.
+/// Fails, so the build reads crates.io, when the shared root or the path is
+/// held by another user.
 fn link_fixed(id: &str, dir: &Path) -> std::io::Result<PathBuf> {
     let at = fixed_path(id);
-    if fs::canonicalize(&at).ok() == fs::canonicalize(dir).ok() {
-        return Ok(at);
-    }
-    let serves = at.join(KIT_JSON).is_file() && at.join("vendor").is_dir();
-    if serves && !env::var_os("NSH_KIT_OUT").is_some_and(|v| !v.is_empty()) {
-        return Ok(at);
-    }
-    if let Some(parent) = at.parent() {
-        fs::create_dir_all(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
+    let parent = at.parent().unwrap_or(&at).to_path_buf();
+    fs::create_dir_all(&parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let uid = unsafe { libc::geteuid() };
+        let meta = fs::symlink_metadata(&parent)?;
+        if meta.uid() == uid {
             // Shared by the machine's users, as /tmp is.
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o1777));
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o1777))?;
+        } else if meta.uid() != 0 || meta.mode() & 0o1000 == 0 || !meta.is_dir() {
+            return Err(std::io::Error::other(format!(
+                "{} is not ours nor a sticky root directory",
+                parent.display()
+            )));
         }
     }
-    let _ = remove_link(&at);
+    if let Ok(meta) = fs::symlink_metadata(&at) {
+        if !owned_by_me(&meta) {
+            return Err(std::io::Error::other(format!(
+                "{} belongs to another user",
+                at.display()
+            )));
+        }
+        if fs::canonicalize(&at).ok() == fs::canonicalize(dir).ok() {
+            return Ok(at);
+        }
+        remove_link(&at)?;
+    }
     #[cfg(unix)]
     std::os::unix::fs::symlink(dir, &at)?;
     #[cfg(windows)]
@@ -276,7 +304,33 @@ fn link_fixed(id: &str, dir: &Path) -> std::io::Result<PathBuf> {
             return Err(std::io::Error::other("mklink /J failed"));
         }
     }
+    // Re-check what was made: another user may have raced us to the name.
+    if fs::canonicalize(&at)? != fs::canonicalize(dir)? {
+        return Err(std::io::Error::other(format!(
+            "{} does not lead to this kit",
+            at.display()
+        )));
+    }
     Ok(at)
+}
+
+/// Whether `meta` (of a link) is this user's.
+#[cfg(unix)]
+fn owned_by_me(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.uid() == unsafe { libc::geteuid() }
+}
+
+/// Whether `meta` (of a link) is this user's. Windows: a link under the
+/// system drive root that leads into this user's `$NSH_HOME` is checked by
+/// the canonical target instead; only links (not directories) are reused.
+#[cfg(windows)]
+fn owned_by_me(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink() || {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_REPARSE_POINT: a junction.
+        meta.file_attributes() & 0x400 != 0
+    }
 }
 
 /// A Cargo configuration reading crates.io packages from this nsh's kit,
