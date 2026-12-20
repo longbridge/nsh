@@ -937,6 +937,26 @@ pub(crate) fn dpi(hwnd: HWND) -> u32 {
 }
 
 /// Tells the surface the window's client size and scale.
+pub(crate) fn sync_size_now(surface: &Rc<Surface>, hwnd: HWND) {
+    sync_size(surface, hwnd);
+}
+
+/// Whether `hwnd`'s live non-empty client pixel size differs from
+/// `surface.pixel_size()`, meaning `WM_SIZE` will immediately follow
+/// `WM_WINDOWPOSCHANGED` and report `window_state` after `sync_size`.
+fn client_size_differs(surface: &Surface, hwnd: HWND) -> bool {
+    let mut rect = RECT::default();
+    // SAFETY: plain query with a local out value.
+    unsafe { GetClientRect(hwnd, &mut rect) }.is_ok() && {
+        let px = (
+            (rect.right - rect.left).max(0) as u32,
+            (rect.bottom - rect.top).max(0) as u32,
+        );
+        px != (0, 0) && px != surface.pixel_size()
+    }
+}
+
+/// Tells the surface the window's client size and scale.
 fn sync_size(surface: &Rc<Surface>, hwnd: HWND) {
     let mut rect = RECT::default();
     // SAFETY: plain call with a local out value.
@@ -1771,6 +1791,9 @@ fn handle(
                 fill_background(surface, hwnd);
             }
             sync_size(surface, hwnd);
+            if data.top_level && data.window.is_none() {
+                crate::window_state::report_main(surface);
+            }
             // The frame's material follows the zoom state.
             crate::shell::zoom_changed(hwnd);
             if minimized {
@@ -2037,9 +2060,12 @@ fn handle(
         }
         WM_ACTIVATEAPP => crate::system::app_activated(surface, wparam.0 != 0),
         // Shown, hidden, minimized or restored (after `WS_VISIBLE` / `WS_MINIMIZE`
-        // have been committed, before default handling sends `WM_SIZE`).
+        // have been committed, before default handling sends `WM_SIZE`). Only
+        // defer reporting to `WM_SIZE` when the live non-empty client size
+        // actually changed so same-size `SetWindowPos` show/hide calls still
+        // report `window_state`.
         WM_WINDOWPOSCHANGED => {
-            if data.top_level {
+            if data.top_level && !client_size_differs(surface, hwnd) {
                 crate::window_state::report_main(surface);
             }
             crate::system::lifecycle_changed(surface);
@@ -2196,6 +2222,9 @@ fn window_api(
             crate::chrome::press_lost(surface, hwnd);
             clear_uncaptured_buttons(surface, hwnd, data);
             crate::chrome::hold_ended(hwnd);
+            if data.window.is_none() {
+                sync_size(surface, hwnd);
+            }
             match data.window {
                 Some(id) => crate::app_window::state_changed(surface, id),
                 None => crate::window_state::report_main(surface),
@@ -4504,5 +4533,42 @@ mod tests {
         app.stop();
         // SAFETY: destroys the test's own host window synchronously.
         unsafe { DestroyWindow(app.hwnd()).unwrap() };
+    }
+
+    #[test]
+    fn client_size_differs_tracks_real_client_resizes() {
+        struct DestroyOnDrop(HWND);
+        impl Drop for DestroyOnDrop {
+            fn drop(&mut self) {
+                // SAFETY: destroys the test's own window even on panic.
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        let surface = Surface::new(Default::default());
+        let hwnd = create(
+            &surface,
+            "NSH WM_WINDOWPOSCHANGED client size check",
+            (400, 300),
+            None,
+            false,
+        )
+        .unwrap();
+        let _guard = DestroyOnDrop(hwnd);
+        let expected_pixels = surface.pixel_size();
+        let expected_scale = dpi(hwnd) as f32 / 96.0;
+        assert!(expected_pixels.0 > 0 && expected_pixels.1 > 0);
+        // Same client size: `WM_WINDOWPOSCHANGED` still reports `window_state`.
+        assert!(!client_size_differs(&surface, hwnd));
+
+        // Mismatched client size: `WM_WINDOWPOSCHANGED` defers to `WM_SIZE`.
+        surface.resized((100, 80), 0.5);
+        assert!(client_size_differs(&surface, hwnd));
+
+        // After syncing, pixel size and scale match again.
+        sync_size_now(&surface, hwnd);
+        assert!(!client_size_differs(&surface, hwnd));
+        assert_eq!(surface.pixel_size(), expected_pixels);
+        assert!((surface.scale() - expected_scale).abs() <= f32::EPSILON);
     }
 }

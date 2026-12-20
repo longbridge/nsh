@@ -378,12 +378,13 @@ fn frame_thickness(hwnd: HWND) -> i32 {
     }
 }
 
-/// Pixels per point of window `hwnd`: the surface's for its own window, the
-/// monitor's for one of the app's own.
+/// Pixels per point of window `hwnd`: live HWND DPI when valid, else the
+/// surface's scale (unit tests without an HWND).
 pub(crate) fn scale_of(surface: &Surface, hwnd: HWND) -> f32 {
-    match crate::window::app_window_root(hwnd) {
-        Some(_) => crate::window::dpi(hwnd) as f32 / 96.0,
-        None => surface.scale(),
+    if !hwnd.is_invalid() {
+        crate::window::dpi(hwnd) as f32 / 96.0
+    } else {
+        surface.scale()
     }
 }
 
