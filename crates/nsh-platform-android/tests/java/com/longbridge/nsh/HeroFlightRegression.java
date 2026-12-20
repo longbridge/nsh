@@ -1426,8 +1426,7 @@ public final class HeroFlightRegression extends Instrumentation {
                 host.stack.screens.remove((Integer) PAGE);
                 host.stack.popped.remove((Integer) PAGE);
                 host.stack.reconcile();
-                host.mounter.delete(HERO_A);
-                host.mounter.delete(PAGE);
+                deleteBatch(HERO_A, PAGE);
                 require(host.stack.indexOfChild(page) >= 0, "the page stays while it leaves");
                 require(hero.getParent() == heroParent && hero.isAttachedToWindow(), "the hero stays in it");
                 if (gesture) {
@@ -1476,7 +1475,7 @@ public final class HeroFlightRegression extends Instrumentation {
         try {
             onMain(() -> {
                 setRoutes(LIST);
-                host.mounter.delete(DETAIL_BOX);
+                deleteBatch(DETAIL_BOX);
                 require(box.getParent() == at.parent && box.isAttachedToWindow(), "the deleted view stays while its page leaves");
                 host.stack.backProgressed(0.6f);
                 require(box.getParent() == at.parent, "it stays while the page follows the finger");
@@ -1518,7 +1517,7 @@ public final class HeroFlightRegression extends Instrumentation {
         try {
             onMain(() -> {
                 setRoutes(PAGE, LIST);
-                host.mounter.delete(DETAIL_BOX);
+                deleteBatch(DETAIL_BOX);
                 require(box.getParent() == at.parent, "the deleted view stays while its page leaves");
                 host.stack.back();
                 require(host.stack.indexOfChild(host.screens[DETAIL]) < 0, "the dragged page leaves");
@@ -1569,10 +1568,7 @@ public final class HeroFlightRegression extends Instrumentation {
                 host.stack.popped.remove((Integer) PAGE);
                 host.stack.reconcile();
                 // A subtree released at once: parents first.
-                host.mounter.delete(PAGE);
-                host.mounter.delete(HERO_A);
-                host.mounter.delete(INNER_STACK);
-                host.mounter.delete(HERO_B);
+                deleteBatch(PAGE, HERO_A, INNER_STACK, HERO_B);
                 require(inner.getParent() == pageRoot && a.getParent() == atA.parent && b.getParent() == atB.parent,
                         "the page's views stay while it leaves");
                 // The app pushes a page: the pop is cut short, its page still in the stack.
@@ -1615,7 +1611,7 @@ public final class HeroFlightRegression extends Instrumentation {
                 host.stack.screens.remove((Integer) PAGE);
                 host.stack.popped.remove((Integer) PAGE);
                 host.stack.reconcile();
-                host.mounter.delete(HERO_A);
+                deleteBatch(HERO_A);
                 require(hero.getParent() == at.parent, "the deleted hero stays while its page leaves");
                 host.mounter.destroyComponents();
                 require(hero.getParent() == null, "the deleted hero goes with the app");
@@ -1657,7 +1653,7 @@ public final class HeroFlightRegression extends Instrumentation {
                 host.stack.screens.remove((Integer) PAGE);
                 host.stack.popped.remove((Integer) PAGE);
                 host.stack.reconcile();
-                host.mounter.delete(VIDEO);
+                deleteBatch(VIDEO);
                 require(video.getParent() == pageRoot, "the deleted video stays while its page leaves");
                 require(!video.isPlaying(), "it stops");
                 require(video.getAudioSessionId() != 0, "it keeps its player (and frame) until it is taken down");
@@ -1704,7 +1700,7 @@ public final class HeroFlightRegression extends Instrumentation {
                 host.stack.screens.remove((Integer) PAGE);
                 host.stack.popped.remove((Integer) PAGE);
                 host.stack.reconcile();
-                host.mounter.delete(VIDEO);
+                deleteBatch(VIDEO);
                 require(video.getParent() == pageRoot, "the deleted video stays while its page leaves");
             });
             Thread.sleep(1500);
@@ -2426,7 +2422,12 @@ public final class HeroFlightRegression extends Instrumentation {
                 host.stack.screens.remove((Integer) PAGE);
                 host.stack.popped.remove((Integer) PAGE);
                 host.stack.reconcile();
-                deleteBatch(ids);
+                try {
+                    Frozen.refreshRate = 60;
+                    deleteBatch(ids);
+                } finally {
+                    Frozen.refreshRate = 0;
+                }
                 int s = side[0];
                 android.graphics.Rect[] expected = {
                     new android.graphics.Rect(s / 2, 0, s, s),
@@ -2547,7 +2548,12 @@ public final class HeroFlightRegression extends Instrumentation {
                 host.stack.screens.remove((Integer) PAGE);
                 host.stack.popped.remove((Integer) PAGE);
                 host.stack.reconcile();
-                deleteBatch(HERO_HOLDER, HERO_NESTED, HERO_WEB, HERO_COMPONENT);
+                try {
+                    Frozen.refreshRate = 60;
+                    deleteBatch(HERO_HOLDER, HERO_NESTED, HERO_WEB, HERO_COMPONENT);
+                } finally {
+                    Frozen.refreshRate = 0;
+                }
                 require(host.stack.flight() != null && host.stack.flight().flying() == 3, "the flight goes on");
                 View shown = web.getChildAt(0);
                 require(web.getChildCount() == 1 && shown instanceof Frozen, "a still takes the web view's place ("
@@ -3050,7 +3056,7 @@ public final class HeroFlightRegression extends Instrumentation {
                 inner.screens.remove((Integer) INNER_UPPER);
                 inner.popped.remove((Integer) INNER_UPPER);
                 inner.reconcile();
-                host.mounter.delete(INNER_HERO);
+                deleteBatch(INNER_HERO);
                 require(inner.flight() != null && hero.getParent() != null, "the inner flight goes on with the hero");
                 // The outer pop lands: its page, and the inner stack with it, leave the window.
                 require(outer[0].isRunning(), "the outer pop still runs");
@@ -3157,7 +3163,11 @@ public final class HeroFlightRegression extends Instrumentation {
         }
     }
 
-    /** Deletes {@code ids} in one mount batch, as the core sends it (main thread). */
+    /**
+     * Deletes {@code ids} in one mount batch, as the core sends it (main thread). Scenarios delete through it rather
+     * than {@link Mounter#delete}: the batch's end does part of the work, such as stopping the web views and
+     * components deleted in a page that still shows leaving.
+     */
     private void deleteBatch(int... ids) {
         java.nio.ByteBuffer words = java.nio.ByteBuffer.allocate(8 * ids.length)
                 .order(java.nio.ByteOrder.LITTLE_ENDIAN);
