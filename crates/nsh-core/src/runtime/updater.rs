@@ -4374,7 +4374,17 @@ mod native {
             verified: std::sync::Mutex<Vec<Vec<u8>>>,
             /// Every URL asked for and from which byte.
             gets: std::sync::Mutex<Vec<(String, u64)>>,
+            /// Once set, the patch's request says it started and waits for
+            /// a go before it sends anything.
+            hold_patch: std::sync::Mutex<Option<HoldPatch>>,
         }
+
+        /// [`PatchHost::hold_patch`]: where to say the patch's request
+        /// started, where to wait for the go.
+        type HoldPatch = (
+            tokio::sync::oneshot::Sender<()>,
+            std::sync::mpsc::Receiver<()>,
+        );
 
         impl PatchHost {
             fn asked(&self, end: &str) -> Vec<u64> {
@@ -4414,6 +4424,12 @@ mod native {
                     return sink(0, &self.manifest, Some(self.manifest.len() as u64));
                 };
                 let total = Some(bytes.len() as u64);
+                if url.ends_with(".nshpatch")
+                    && let Some((started, go)) = self.hold_patch.lock().unwrap().take()
+                {
+                    let _ = started.send(());
+                    go.recv().unwrap();
+                }
                 if url.ends_with(".nshpatch")
                     && let Some(after) = self.drop_patch_after.lock().unwrap().take()
                 {
@@ -4468,7 +4484,8 @@ mod native {
         /// compressed as `nsh publish` writes it for current runtimes.
         fn signed_package(id: &str, build: u64, source: &str) -> Vec<u8> {
             let root = nsh_package::SecretKey::generate().unwrap();
-            let release = nsh_package::SecretKey::generate().unwrap();
+            // The seed `[1; 32]`: [`with_newer_kind`] signs again with it.
+            let release = nsh_package::SecretKey::from_base64(SECRET).unwrap();
             let cert = nsh_package::certify(&root, &release.public(), &["*".into()], 0, u64::MAX);
             let app = nsh_package::App {
                 id: id.into(),
@@ -4478,6 +4495,32 @@ mod native {
             };
             let contents = nsh_package::Contents::new(app, source).min_runtime("0.1.0");
             nsh_package::build_format_2(&contents, &release, &cert).unwrap()
+        }
+
+        /// `package` (format 2, from [`signed_package`]) as an `nsh` newer
+        /// than this runtime writes it: its last file of a kind this runtime
+        /// does not know, which it leaves unused; compressed.
+        fn with_newer_kind(package: &[u8]) -> Vec<u8> {
+            use ed25519_dalek::Signer as _;
+            use sha2::Digest as _;
+            let raw = nsh_package::decompress(package).unwrap();
+            // Magic, format, flags, then the header's length and the header.
+            let len = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+            let mut header: serde_json::Value = serde_json::from_slice(&raw[12..12 + len]).unwrap();
+            let files = header["files"].as_array_mut().unwrap();
+            files.last_mut().unwrap()["kind"] = "newerKind".into();
+            let header = serde_json::to_vec(&header).unwrap();
+            let mut out = raw[..8].to_vec();
+            out.extend_from_slice(&(header.len() as u32).to_le_bytes());
+            out.extend_from_slice(&header);
+            out.extend_from_slice(&raw[12 + len..raw.len() - 64]);
+            // Format 2's signature: over its context and the SHA-256 of the
+            // raw encoding before the signature.
+            let mut message = b"nsh-package-v2\0".to_vec();
+            message.extend_from_slice(&sha2::Sha256::digest(&out));
+            let key = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
+            out.extend_from_slice(&key.sign(&message).to_bytes());
+            nsh_package::compress(&out).unwrap()
         }
 
         fn bundle(edit: &str) -> String {
@@ -4507,10 +4550,14 @@ mod native {
 
         impl PatchFeed {
             fn new(id: &str) -> PatchFeed {
+                PatchFeed::from_installed(id, signed_package(id, 2, &bundle("")))
+            }
+
+            /// [`PatchFeed::new`] with build 2 published as `installed_file`.
+            fn from_installed(id: &str, installed_file: Vec<u8>) -> PatchFeed {
                 let raw = |package: &Vec<u8>| {
                     nsh_updater::delta::package_base(package.clone(), u64::MAX).unwrap()
                 };
-                let installed_file = signed_package(id, 2, &bundle(""));
                 let new = signed_package(id, 3, &bundle("export const added = 1;\n"));
                 let installed = raw(&installed_file);
                 let new_raw = raw(&new);
@@ -4557,6 +4604,7 @@ mod native {
                     refusals: Default::default(),
                     verified: Default::default(),
                     gets: Default::default(),
+                    hold_patch: Default::default(),
                 })
             }
         }
@@ -4642,6 +4690,22 @@ mod native {
                 assert_eq!(host.asked(".nshpatch"), [0]);
                 assert!(host.asked(".nshpkg").is_empty());
             }
+            // A package a newer `nsh` wrote, with a file kind this runtime
+            // does not know, downloaded (compressed) and not run yet: a base
+            // as any other.
+            let newer = PatchFeed::from_installed(
+                "dev.noop.app",
+                with_newer_kind(&signed_package("dev.noop.app", 2, &bundle(""))),
+            );
+            let host = newer.host(
+                config.clone(),
+                newer.manifest("dev.noop.app", |_| {}),
+                newer.patch.clone(),
+            );
+            let (next, ..) = run(&host, &[(NEXT, &newer.installed_file[..])]);
+            assert_eq!(next, newer.new_raw);
+            assert_eq!(host.asked(".nshpatch"), [0]);
+            assert!(host.asked(".nshpkg").is_empty());
 
             // Every other case downloads the whole package.
             let whole = |host: Arc<PatchHost>, files: &[(&str, &[u8])]| {
@@ -4740,7 +4804,7 @@ mod native {
             assert_eq!(staged, Ok(false));
             assert!(host.asked(".nshpatch").is_empty());
             // Nor a compressed one whose file is within the limit but whose
-            // raw encoding is not: refused before it is decompressed.
+            // raw encoding is not.
             let limit = feed.installed_file.len() as u64;
             assert!(limit < feed.installed.len() as u64);
             let downloaded: &[(&str, &[u8])] = &[(NEXT, &feed.installed_file[..])];
@@ -4773,6 +4837,50 @@ mod native {
             assert_eq!(staged, Ok(false));
             assert!(!dir.path().join(NEXT).exists());
             assert!(host.asked(".nshpatch").is_empty());
+        }
+
+        /// A download its caller drops while the patch arrives stops there:
+        /// the whole package is not downloaded instead.
+        #[test]
+        fn a_dropped_patch_download_downloads_nothing_more() {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let feed = PatchFeed::new("dev.noop.app");
+            let config = format!(
+                r#"{{"id":"dev.noop.app","version":"1.0.0","build":1,"url":"{STABLE}","publicKey":"{PUBLIC}","packages":{{"roots":["{PUBLIC}"]}}}}"#
+            );
+            let host = feed.host(
+                config,
+                feed.manifest("dev.noop.app", |_| {}),
+                feed.patch.clone(),
+            );
+            let (started, patch_started) = tokio::sync::oneshot::channel();
+            let (go, wait) = std::sync::mpsc::channel();
+            *host.hold_patch.lock().unwrap() = Some((started, wait));
+            let dir = TempDir::new("patch-dropped");
+            let updates = dir.path().join(UPDATES);
+            std::fs::create_dir_all(&updates).unwrap();
+            std::fs::write(updates.join(CURRENT), &feed.installed).unwrap();
+            let mut sys = System::default().with_updater(Some(host.clone()));
+            sys.data_dir = Some(dir.path().to_path_buf());
+            rt.block_on(check_package(sys.clone(), None, None))
+                .unwrap()
+                .unwrap();
+            // The download is dropped once the patch's request started: its
+            // progress has nowhere to go from then on.
+            rt.block_on(async {
+                tokio::select! {
+                    _ = download_package(sys.clone(), None) => panic!("the download finished"),
+                    _ = patch_started => {}
+                }
+            });
+            go.send(()).unwrap();
+            // Dropping the runtime waits for the blocking work to return.
+            drop(rt);
+            assert_eq!(host.asked(".nshpatch"), [0]);
+            assert!(host.asked(".nshpkg").is_empty());
+            assert!(!updates.join(NEXT).exists());
         }
 
         #[test]

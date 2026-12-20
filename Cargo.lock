@@ -3597,6 +3597,7 @@ dependencies = [
  "clap",
  "crossbeam-channel",
  "dunce",
+ "ed25519-dalek",
  "flate2",
  "ignore",
  "image",
@@ -3639,6 +3640,7 @@ version = "0.10.0"
 dependencies = [
  "cap-std",
  "crc32fast",
+ "ed25519-dalek",
  "flate2",
  "futures-util",
  "gif",

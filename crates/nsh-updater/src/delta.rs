@@ -84,37 +84,21 @@ pub fn package_identity(package: &[u8]) -> Result<String, Error> {
 /// The reference of a package patch: `package`, a `.nshpkg` in either
 /// encoding, in its raw encoding, whose SHA-256 is its
 /// [`package_identity`]. Refused when that is larger than `limit` bytes,
-/// checked from the signed header before anything is decompressed. The
-/// package's own signature is checked, not its certificate: call it on
-/// packages the app's trust store accepted, or the publisher's own.
+/// read from the package's header ([`nsh_package::raw_size`]) before
+/// anything is decompressed. The package's own signature is checked, not
+/// its certificate: call it on packages the app's trust store accepted, or
+/// the publisher's own.
 pub fn package_base(package: Vec<u8>, limit: u64) -> Result<Vec<u8>, Error> {
-    let too_large = |size: u64| {
-        Error::Download(format!(
-            "the package is {size} bytes uncompressed, over the {limit} a patch applies to"
-        ))
-    };
-    let identity = package_identity(&package)?;
-    if crate::sha256(&package) == identity {
-        // Not compressed: the raw encoding is the file.
-        return match package.len() as u64 {
-            size if size > limit => Err(too_large(size)),
-            _ => Ok(package),
-        };
-    }
-    // The files' sizes, from the header the signature covers, bound what
-    // decompressing allocates.
-    let header = nsh_package::verify_signature(&package).map_err(not_a_base)?;
-    let header = serde_json::to_value(&header)
-        .map_err(|e| Error::Download(format!("not a package a patch applies to: {e}")))?;
-    let mut size = 0u64;
-    for file in header["files"].as_array().into_iter().flatten() {
-        size = file["size"]
-            .as_u64()
-            .and_then(|file| size.checked_add(file))
-            .ok_or_else(|| Error::Download("a package without file sizes".into()))?;
-    }
+    let size = nsh_package::raw_size(&package).map_err(not_a_base)?;
     if size > limit {
-        return Err(too_large(size));
+        return Err(Error::Download(format!(
+            "the package is {size} bytes uncompressed, over the {limit} a patch applies to"
+        )));
+    }
+    // Not compressed: the raw encoding is the file, once its signature
+    // checks out. (A compressed file of the same length has another hash.)
+    if size == package.len() as u64 && crate::sha256(&package) == package_identity(&package)? {
+        return Ok(package);
     }
     nsh_package::decompress(&package).map_err(not_a_base)
 }
@@ -312,7 +296,7 @@ mod tests {
     /// for older runtimes are.
     fn package(build: u64, source: &str, format_1: bool) -> Vec<u8> {
         let root = nsh_package::SecretKey::generate().unwrap();
-        let release = nsh_package::SecretKey::generate().unwrap();
+        let release = nsh_package::SecretKey::from_base64(RELEASE).unwrap();
         let cert = nsh_package::certify(&root, &release.public(), &["*".into()], 0, u64::MAX);
         let app = nsh_package::App {
             id: "com.example.app".into(),
@@ -326,6 +310,36 @@ mod tests {
         } else {
             nsh_package::build_format_2(&contents, &release, &cert).unwrap()
         }
+    }
+
+    /// The release key of [`package`]: the seed `[1; 32]`, so a test can
+    /// sign a package again as a newer `nsh` would ([`with_newer_kind`]).
+    const RELEASE: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+
+    /// `package` (format 2, signed with [`RELEASE`]) as an `nsh` newer than
+    /// this runtime writes it: its last file of a kind this runtime does not
+    /// know, which it leaves unused; compressed.
+    fn with_newer_kind(package: &[u8]) -> Vec<u8> {
+        use ed25519_dalek::Signer as _;
+        use sha2::Digest as _;
+        let raw = nsh_package::decompress(package).unwrap();
+        // Magic, format, flags, then the header's length and the header.
+        let len = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+        let mut header: serde_json::Value = serde_json::from_slice(&raw[12..12 + len]).unwrap();
+        let files = header["files"].as_array_mut().unwrap();
+        files.last_mut().unwrap()["kind"] = "newerKind".into();
+        let header = serde_json::to_vec(&header).unwrap();
+        let mut out = raw[..8].to_vec();
+        out.extend_from_slice(&(header.len() as u32).to_le_bytes());
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&raw[12 + len..raw.len() - 64]);
+        // Format 2's signature: over its context and the SHA-256 of the raw
+        // encoding before the signature.
+        let mut message = b"nsh-package-v2\0".to_vec();
+        message.extend_from_slice(&sha2::Sha256::digest(&out));
+        let key = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
+        out.extend_from_slice(&key.sign(&message).to_bytes());
+        nsh_package::compress(&out).unwrap()
     }
 
     fn bundle(lines: u32, edit: &str) -> String {
@@ -381,6 +395,25 @@ mod tests {
         }
         assert!(package_base(b"NSHP not a package".to_vec(), PACKAGE_PATCH_LIMIT).is_err());
         assert!(package_identity(b"NSHP not a package").is_err());
+    }
+
+    /// A package a newer `nsh` wrote, with a file kind this runtime does not
+    /// know, is a base as any other: its size is read, not its files.
+    #[test]
+    fn a_package_of_a_newer_nsh_is_a_base() {
+        let old = with_newer_kind(&package(4, &bundle(20_000, ""), false));
+        let new = package(5, &bundle(20_000, "export const added = 1;\n"), false);
+        let base = package_base(old.clone(), PACKAGE_PATCH_LIMIT).unwrap();
+        assert!(old.len() < base.len());
+        assert_eq!(base.len() as u64, nsh_package::raw_size(&old).unwrap());
+        assert_eq!(crate::sha256(&base), package_identity(&old).unwrap());
+        assert!(package_base(old.clone(), base.len() as u64 - 1).is_err());
+        let result = package_base(new, PACKAGE_PATCH_LIMIT).unwrap();
+        let mut patch = Vec::new();
+        make(&base, &result, &mut patch).unwrap();
+        let mut out = Vec::new();
+        apply(&base, &patch[..], &mut out, &crate::sha256(&result)).unwrap();
+        assert_eq!(out, result);
     }
 
     #[cfg(any(

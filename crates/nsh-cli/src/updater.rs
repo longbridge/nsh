@@ -511,16 +511,17 @@ fn write_package_delta_within(
     options: &ManifestOptions<'_>,
     limit: u64,
 ) -> anyhow::Result<Option<nsh_updater::Delta>> {
-    let read = |path: &Path| -> anyhow::Result<(nsh_package::App, Vec<u8>, u64)> {
+    // The package, its app, its size as a file and uncompressed.
+    let read = |path: &Path| -> anyhow::Result<(Vec<u8>, nsh_package::App, u64, u64)> {
         let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
         let header = nsh_package::verify_signature(&bytes)
             .with_context(|| format!("{} is not a signed package", path.display()))?;
-        let size = bytes.len() as u64;
-        let raw = nsh_updater::delta::package_base(bytes, u64::MAX)?;
-        Ok((header.app().clone(), raw, size))
+        let raw = nsh_package::raw_size(&bytes)?;
+        let (app, size) = (header.app().clone(), bytes.len() as u64);
+        Ok((bytes, app, size, raw))
     };
-    let (old, base, _) = read(previous)?;
-    let (new, result, size) = read(package)?;
+    let (old_bytes, old, _, old_raw) = read(previous)?;
+    let (new_bytes, new, size, new_raw) = read(package)?;
     let file = package
         .file_name()
         .and_then(|f| f.to_str())
@@ -541,16 +542,16 @@ fn write_package_delta_within(
             new.build
         );
     }
-    if base.len() as u64 > limit || result.len() as u64 > limit {
+    if old_raw > limit || new_raw > limit {
         ui::warn(format!(
             "no patch from build {} for {file}: devices patch packages of at most {limit} bytes \
-             uncompressed, these are {} and {}",
-            old.build,
-            base.len(),
-            result.len()
+             uncompressed, these are {old_raw} and {new_raw}",
+            old.build
         ));
         return Ok(None);
     }
+    let base = nsh_updater::delta::package_base(old_bytes, limit)?;
+    let result = nsh_updater::delta::package_base(new_bytes, limit)?;
     let mut patch = Vec::new();
     nsh_updater::delta::make(&base, &result, &mut patch)
         .with_context(|| format!("a patch from {}", previous.display()))?;
@@ -1248,13 +1249,43 @@ mod tests {
         );
     }
 
+    /// A release key whose seed is `[1; 32]`, so a test can sign a package
+    /// again as a newer `nsh` would ([`with_newer_kind`]).
+    const RELEASE: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+
+    /// `package` (format 2, signed with [`RELEASE`]) as an `nsh` newer than
+    /// this one writes it: its last file of a kind this one does not know;
+    /// compressed.
+    fn with_newer_kind(package: &[u8]) -> Vec<u8> {
+        use ed25519_dalek::Signer as _;
+        use sha2::Digest as _;
+        let raw = nsh_package::decompress(package).unwrap();
+        // Magic, format, flags, then the header's length and the header.
+        let len = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+        let mut header: serde_json::Value = serde_json::from_slice(&raw[12..12 + len]).unwrap();
+        let files = header["files"].as_array_mut().unwrap();
+        files.last_mut().unwrap()["kind"] = "newerKind".into();
+        let header = serde_json::to_vec(&header).unwrap();
+        let mut out = raw[..8].to_vec();
+        out.extend_from_slice(&(header.len() as u32).to_le_bytes());
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&raw[12 + len..raw.len() - 64]);
+        // Format 2's signature: over its context and the SHA-256 of the raw
+        // encoding before the signature.
+        let mut message = b"nsh-package-v2\0".to_vec();
+        message.extend_from_slice(&sha2::Sha256::digest(&out));
+        let key = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
+        out.extend_from_slice(&key.sign(&message).to_bytes());
+        nsh_package::compress(&out).unwrap()
+    }
+
     #[test]
     fn a_patch_from_an_earlier_package_rebuilds_the_new_one() {
         let dir = std::env::temp_dir().join(format!("nsh-package-delta-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let root = nsh_package::SecretKey::generate().unwrap();
-        let release = nsh_package::SecretKey::generate().unwrap();
+        let release = nsh_package::SecretKey::from_base64(RELEASE).unwrap();
         let cert = nsh_package::certify(&root, &release.public(), &["*".into()], 0, u64::MAX);
         let bundle = |edit: &str| {
             (0..20_000)
@@ -1356,6 +1387,21 @@ mod tests {
             write_package_delta_within(&rebuilt, &new, &options, old_raw.max(new_raw))
                 .unwrap()
                 .is_some()
+        );
+        // A package of a newer `nsh`, with a file kind this one does not
+        // know, is patched from as any other, and skipped over the limit.
+        let newer = dir.join("newer-4.nshpkg");
+        fs::write(&newer, with_newer_kind(&fs::read(&rebuilt).unwrap())).unwrap();
+        let delta = write_package_delta(&newer, &new, &options)
+            .unwrap()
+            .expect("a patch");
+        let newer_bytes = fs::read(&newer).unwrap();
+        assert_eq!(delta.base, nsh_package::identity(&newer_bytes).unwrap());
+        assert_eq!(delta.result, nsh_package::identity(&new_bytes).unwrap());
+        assert!(
+            write_package_delta_within(&newer, &new, &options, raw(&newer) as u64 - 1)
+                .unwrap()
+                .is_none()
         );
         // A patch that saves little is not written.
         let unrelated: String = (0..60_000u64)
