@@ -13,9 +13,9 @@
 //! - Backspace or Delete without modifiers clears it (`onChange("")`);
 //! - Tab and Shift+Tab without other modifiers move the focus as usual.
 //!
-//! Keys are read from their physical position where the platform reports
-//! one (`KeyEvent::code`), so Shift+1 is `shift+1`, not `!`, and a letter
-//! is the same key on any layout's level. Keys the operating system keeps
+//! A letter is the one the layout types on the key; digits and punctuation
+//! are read from their physical position where the platform reports one
+//! (`KeyEvent::code`), so Shift+1 is `shift+1`, not `!`. Keys the operating system keeps
 //! for itself (Command+Tab, the Windows key's menus) never reach an app
 //! and cannot be recorded.
 
@@ -146,7 +146,20 @@ pub(crate) enum Recorded {
 }
 
 pub(crate) fn recorded(e: &KeyEvent) -> Recorded {
-    let Some(key) = key_of(&e.code).or_else(|| key_of_logical(&e.key)) else {
+    // A letter is the one the layout puts on the key, as the keymap
+    // matches it (Ctrl+A on AZERTY is `ctrl+a`); digits and punctuation
+    // by position, so Shift+1 is `shift+1`, not `!`.
+    let letter = {
+        let mut chars = e.key.chars();
+        match (chars.next(), chars.next()) {
+            (Some(c), None) if c.is_ascii_alphabetic() => Some(Key::Char(c.to_ascii_lowercase())),
+            _ => None,
+        }
+    };
+    let Some(key) = letter
+        .or_else(|| key_of(&e.code))
+        .or_else(|| key_of_logical(&e.key))
+    else {
         return Recorded::Nothing;
     };
     let m = e.modifiers;
