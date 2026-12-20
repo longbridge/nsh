@@ -77,6 +77,8 @@ final class WebBox extends WidgetBox {
     private boolean disposed, processGone;
     /** Deleted while its page still shows leaving ({@link #silence}): paused, and it tells and asks nothing more. */
     private boolean silenced;
+    /** Deleted while its page still shows leaving ({@link #freeze}): the still shown in place of the web view. */
+    private Frozen frozen;
     /** The page's full screen: what covers the window, and how the page hears it end. Null outside it. */
     private android.widget.FrameLayout fullScreen;
     private WebChromeClient.CustomViewCallback fullScreenExit;
@@ -751,10 +753,27 @@ final class WebBox extends WidgetBox {
             + " m.muted = true; m.pause(); });";
 
     /**
-     * Deleted while its page still shows leaving ({@link Mounter#dropKept}): it stays drawn until it is taken down,
-     * paused and silent, as the app is done with it. Loading stops, the page's media pause, the web view pauses what
-     * it can (animations, geolocation), a full screen it shows ends, and it tells the app nothing more, nor opens a
-     * picker, a full screen or a permission request.
+     * Deleted while its page still shows leaving ({@link Mounter#dropKept}): a still of the page takes the web view's
+     * place until the box is taken down, and the web view stops and goes at once, its media, scripts and frames
+     * included. False when no still can be had ({@link Frozen#of}), or the renderer is gone: it is silenced instead.
+     */
+    boolean freeze() {
+        if (disposed || processGone) return false;
+        leaveFullScreen();
+        Frozen still = Frozen.of(web);
+        if (still == null) return false;
+        frozen = still;
+        web.onPause();
+        replaceWidget(still);
+        dispose();
+        return true;
+    }
+
+    /**
+     * Deleted while its page still shows leaving, with no still of it ({@link #freeze}): it stays drawn until it is
+     * taken down, paused and silent, as the app is done with it. Loading stops, the page's media pause, the web view
+     * pauses what it can (animations, geolocation), a full screen it shows ends, and it tells the app nothing more,
+     * nor opens a picker, a full screen or a permission request.
      */
     void silence() {
         if (disposed || silenced) return;
@@ -767,6 +786,16 @@ final class WebBox extends WidgetBox {
     }
 
     void destroy() {
+        // Taken down after it froze: its still goes now, the web view went then.
+        if (frozen != null) {
+            frozen.release();
+            frozen = null;
+        }
+        dispose();
+    }
+
+    /** Stops the web view and lets it go. */
+    private void dispose() {
         if (disposed) return;
         leaveFullScreen();
         cancelEvaluations("ERR_NSH_WEBVIEW_ABORTED", "The web view was disposed");

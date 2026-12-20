@@ -1481,10 +1481,10 @@ final class Mounter {
             keptDeleted.add(v);
             // It still shows, but the app is done with it: media stop and nothing more reaches the app.
             if (v instanceof VideoBox) ((VideoBox) v).silence();
-            if (v instanceof WebBox) ((WebBox) v).silence();
-            // A component has no pause: it hears now that its element is gone, and its view, which may no longer
-            // draw once the component let go of what it held, goes with it. The box stays until the page is gone.
-            if (v instanceof ComponentBox) ((ComponentBox) v).destroy();
+            // A web view or a component stops at once, a still of it shown until the page is gone; a web view of
+            // which none can be had pauses instead.
+            if (v instanceof WebBox && !((WebBox) v).freeze()) ((WebBox) v).silence();
+            if (v instanceof ComponentBox) ((ComponentBox) v).freeze();
         } else {
             takeDown(v);
         }

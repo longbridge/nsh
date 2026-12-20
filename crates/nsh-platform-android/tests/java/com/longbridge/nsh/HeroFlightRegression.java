@@ -175,10 +175,18 @@ public final class HeroFlightRegression extends Instrumentation {
             passed.add("a video deleted in a page that leaves");
             loadingVideoInDeletedPage();
             passed.add("a video deleted while it loads in a page that leaves");
-            webInDeletedPage();
+            webInDeletedPage(WEB_SCRIPTED);
             passed.add("a web view deleted in a page that leaves");
-            componentInDeletedPage();
+            webInDeletedPage(WEB_UNSCRIPTED);
+            passed.add("a web view without scripts deleted in a page that leaves");
+            webInDeletedPage(WEB_SIZELESS);
+            passed.add("a web view of no size deleted in a page that leaves");
+            componentInDeletedPage(COMPONENT_SHOWN);
             passed.add("a native component deleted in a page that leaves");
+            componentInDeletedPage(COMPONENT_SURFACE);
+            passed.add("a native component with a surface view deleted in a page that leaves");
+            componentInDeletedPage(COMPONENT_HIDDEN);
+            passed.add("a tab bar out of sight deleted in a page that leaves");
             innerFlightInDeletedPage();
             passed.add("a stack in a deleted page ends its own flight as it leaves the window");
             // Last: the app stops.
@@ -1667,12 +1675,16 @@ public final class HeroFlightRegression extends Instrumentation {
         nothingSent("a page the app took out during its flight");
     }
 
+    /** What a web view deleted in a page that leaves has ({@link #webInDeletedPage}). */
+    private static final int WEB_SCRIPTED = 0, WEB_UNSCRIPTED = 1, WEB_SIZELESS = 2;
+
     /**
-     * The app takes out the page the finger drags back and deletes a web view playing sound in it: the web view stays
-     * drawn while the page follows the finger, its media paused (before, it played on, heard, until the page was
-     * gone), and is let go once the page left.
+     * The app takes out the page the finger drags back and deletes a web view playing sound in it. One that shows,
+     * with scripts or without, stops at once, and a still of its page shows in its place until the page left
+     * (before, it played on, heard, until the page was gone; without scripts nothing could pause it). Of one with no
+     * size no still can be had: it stays, its media paused. Either is let go once the page left.
      */
-    private void webInDeletedPage() throws Exception {
+    private void webInDeletedPage(int kind) throws Exception {
         routes(LIST, PAGE);
         settled(PAGE);
         Box pageRoot = host.screens[PAGE].root;
@@ -1681,25 +1693,32 @@ public final class HeroFlightRegression extends Instrumentation {
                 android.util.Base64.NO_WRAP);
         String html = "<body style='margin: 0; background: #00a000'>"
                 + "<audio id=a loop autoplay src='data:audio/wav;base64," + audio + "'></audio></body>";
+        boolean scripted = kind != WEB_UNSCRIPTED, frozen = kind != WEB_SIZELESS;
+        int size = frozen ? 80 : 0;
+        android.media.AudioManager speaker = host.getSystemService(android.media.AudioManager.class);
         AtomicReference<WebBox> made = new AtomicReference<>();
         // A web view is made on the main thread.
         onMain(() -> made.set((WebBox) WebBox.make(host, host.mounter, WEB)));
         WebBox web = made.get();
         onMain(() -> {
             host.mounter.views.put(WEB, web);
-            HostActivity.frame(web, 0, 0, 80, 80);
+            HostActivity.frame(web, 0, 0, size, size);
             pageRoot.addView(web);
-            web.configure(new Object[] {2, html, "https://nsh.test/"}, null, null, null, true, true, false, false,
+            web.configure(new Object[] {2, html, "https://nsh.test/"}, null, null, null, true, scripted, false, false,
                     null, null);
         });
         String state = "(function () { var a = document.getElementById('a');"
                 + " return !a ? 'none' : (a.paused ? 'paused' : a.currentTime > 0 ? 'playing' : 'starting'); })()";
+        Bitmap[] still = {null};
         try {
-            long deadline = SystemClock.uptimeMillis() + 10000;
-            while (!"\"playing\"".equals(script(web, state))) {
-                require(SystemClock.uptimeMillis() < deadline, "the page plays (" + script(web, state) + ")");
-                Thread.sleep(100);
+            if (scripted) {
+                long deadline = SystemClock.uptimeMillis() + 10000;
+                while (!"\"playing\"".equals(script(web, state))) {
+                    require(SystemClock.uptimeMillis() < deadline, "the page plays (" + script(web, state) + ")");
+                    Thread.sleep(100);
+                }
             }
+            await(speaker::isMusicActive);
             sent();
             onMain(() -> {
                 stacks().add(host.stack);
@@ -1712,19 +1731,39 @@ public final class HeroFlightRegression extends Instrumentation {
                 host.stack.popped.remove((Integer) PAGE);
                 host.stack.reconcile();
                 host.mounter.delete(WEB);
-                require(web.getParent() == pageRoot, "the deleted web view stays while its page leaves");
+                require(web.getParent() == pageRoot, "the deleted web view's box stays while its page leaves");
             });
-            String now = script(web, state);
-            require("\"paused\"".equals(now), "its media stop (" + now + ")");
-            Bitmap shot = shot("web-deleted-while-leaving");
-            onMain(() -> {
-                int shown = pixel(shot, origin(), 40, 40);
-                require(Color.green(shown) - Color.red(shown) > 60, "it still shows its page (" + hex(shown) + ")");
-                require(host.stack.backInvoked(), "letting go ends the app's pop");
-            });
+            if (frozen) {
+                long deleted = SystemClock.uptimeMillis();
+                while (speaker.isMusicActive()) {
+                    long playing = SystemClock.uptimeMillis() - deleted;
+                    require(playing < 1000, "its sound stops at once (still heard " + playing + " ms on)");
+                    Thread.sleep(20);
+                }
+                onMain(() -> {
+                    View shown = web.getChildAt(0);
+                    require(web.getChildCount() == 1 && shown instanceof Frozen,
+                            "a still of its page takes the web view's place (" + shown + ")");
+                    still[0] = ((Frozen) shown).still();
+                });
+                Bitmap shot = shot(scripted ? "web-frozen" : "web-frozen-unscripted");
+                onMain(() -> {
+                    int shown = pixel(shot, origin(), 40, 40);
+                    require(Color.green(shown) - Color.red(shown) > 60, "its still shows its page (" + hex(shown) + ")");
+                });
+            } else {
+                onMain(() -> {
+                    View shown = web.getChildAt(0);
+                    require(shown instanceof android.webkit.WebView, "with no still, the web view stays (" + shown + ")");
+                });
+                String now = script(web, state);
+                require("\"paused\"".equals(now), "its media stop (" + now + ")");
+            }
+            onMain(() -> require(host.stack.backInvoked(), "letting go ends the app's pop"));
             settled(LIST);
             await(() -> host.stack.flight() == null);
             onMain(() -> require(web.getParent() == null, "it is let go once its page left"));
+            if (frozen) await(still[0]::isRecycled);
         } finally {
             onMain(() -> {
                 stacks().remove(host.stack);
@@ -1752,64 +1791,150 @@ public final class HeroFlightRegression extends Instrumentation {
         return out.get();
     }
 
+    /** What a native component deleted in a page that leaves shows ({@link #componentInDeletedPage}). */
+    private static final int COMPONENT_SHOWN = 0, COMPONENT_SURFACE = 1, COMPONENT_HIDDEN = 2;
+
     /**
-     * The app deletes a native component in a page that still shows leaving: the component hears at once that its
-     * element is gone (it has no pause; before, a camera or a player it ran went on until the page was gone), its view
-     * going with it as it no longer draws; the box stays until the page left, and the component is told once.
+     * The app deletes a native component in a page the finger drags back: the component hears at once that its
+     * element is gone (it has no pause: a camera or a player it ran would otherwise go on until the page was gone)
+     * and is told once. Its view goes with it, and a still of what it showed, its texture view's frame included,
+     * shows in the box until the page left. With a surface view in it no still can be had: the box shows nothing of
+     * the component meanwhile. A tab bar out of sight has no still, and its box goes on drawing nothing of its own.
      */
-    private void componentInDeletedPage() throws Exception {
+    private void componentInDeletedPage(int kind) throws Exception {
         routes(LIST, PAGE);
         settled(PAGE);
         Box pageRoot = host.screens[PAGE].root;
         int[] destroyed = {0};
-        View own = new View(host);
-        NshComponent component = new NshComponent() {
-            @Override public View view() {
-                return own;
+        FrameLayout own = new FrameLayout(host);
+        CountDownLatch drawn = new CountDownLatch(1);
+        AtomicReference<NshComponent> made = new AtomicReference<>();
+        onMain(() -> {
+            if (kind == COMPONENT_HIDDEN) {
+                made.set(new TabBarComponent(host, new NshComponentContext(host.owner, COMPONENT), () -> false,
+                        host.mounter.images));
+                made.get().view().setVisibility(View.GONE);
+                drawn.countDown();
+                return;
             }
+            if (kind == COMPONENT_SURFACE) {
+                own.addView(new android.view.SurfaceView(host), new FrameLayout.LayoutParams(-1, -1));
+                drawn.countDown();
+            } else {
+                View red = new View(host);
+                red.setBackgroundColor(0xffff0000);
+                own.addView(red, new FrameLayout.LayoutParams(40, -1, android.view.Gravity.LEFT));
+                android.view.TextureView texture = new android.view.TextureView(host);
+                texture.setSurfaceTextureListener(new android.view.TextureView.SurfaceTextureListener() {
+                    @Override public void onSurfaceTextureAvailable(android.graphics.SurfaceTexture st, int w, int h) {
+                        android.view.Surface s = new android.view.Surface(st);
+                        android.graphics.Canvas c = s.lockCanvas(null);
+                        c.drawColor(0xff0000ff);
+                        s.unlockCanvasAndPost(c);
+                        s.release();
+                        drawn.countDown();
+                    }
 
-            @Override public void setProp(String name, Object value) {}
+                    @Override public void onSurfaceTextureSizeChanged(android.graphics.SurfaceTexture st, int w,
+                                                                       int h) {}
 
-            @Override public void destroy() {
-                destroyed[0]++;
+                    @Override public boolean onSurfaceTextureDestroyed(android.graphics.SurfaceTexture st) {
+                        return true;
+                    }
+
+                    @Override public void onSurfaceTextureUpdated(android.graphics.SurfaceTexture st) {}
+                });
+                own.addView(texture, new FrameLayout.LayoutParams(40, -1, android.view.Gravity.RIGHT));
+                // Its parent fades it: the still shows as faded.
+                own.setAlpha(0.8f);
             }
-        };
+            made.set(new NshComponent() {
+                @Override public View view() {
+                    return own;
+                }
+
+                @Override public void setProp(String name, Object value) {}
+
+                @Override public void destroy() {
+                    destroyed[0]++;
+                }
+            });
+        });
+        NshComponent component = made.get();
+        View view = component.view();
         ComponentBox box = new ComponentBox(host, host.mounter, COMPONENT);
         onMain(() -> {
             host.mounter.views.put(COMPONENT, box);
-            HostActivity.frame(box, 0, 0, 40, 40);
+            HostActivity.frame(box, 0, 0, 80, 80);
             pageRoot.addView(box);
             box.attach(component);
+            // The element's look, which a bar out of sight leaves undrawn.
+            if (kind == COMPONENT_HIDDEN) box.setBackgroundColor(0xffff0000);
         });
+        Bitmap[] still = {null};
         try {
+            require(drawn.await(5, TimeUnit.SECONDS), "the component draws");
             sent();
-            onMain(host.stack::pop);
+            onMain(() -> {
+                stacks().add(host.stack);
+                host.stack.backStarted();
+                host.stack.backProgressed(0.3f);
+            });
             await(() -> host.stack.flight() != null && host.stack.flight().flying() > 0);
-            onMain(() -> stacks().add(host.stack));
             onMain(() -> {
                 host.stack.screens.remove((Integer) PAGE);
                 host.stack.popped.remove((Integer) PAGE);
                 host.stack.reconcile();
                 host.mounter.delete(COMPONENT);
                 require(box.getParent() == pageRoot, "the deleted component's box stays while its page leaves");
-                require(destroyed[0] == 1, "the component hears at once that its element is gone (" + destroyed[0] + ")");
-                require(own.getParent() == null, "its view goes with it");
+                if (kind != COMPONENT_HIDDEN) {
+                    require(destroyed[0] == 1,
+                            "the component hears at once that its element is gone (" + destroyed[0] + ")");
+                }
+                require(view.getParent() == null, "its view goes with it");
+                View shown = box.getChildAt(0);
+                if (kind == COMPONENT_SHOWN) {
+                    require(box.getChildCount() == 1 && shown instanceof Frozen,
+                            "a still of its view takes its place (" + shown + ")");
+                    require(shown.getAlpha() == 0.8f, "its still is as faded as the view (" + shown.getAlpha() + ")");
+                    still[0] = ((Frozen) shown).still();
+                } else {
+                    require(box.getChildCount() == 0, "with no still, the box shows nothing of it (" + shown + ")");
+                }
             });
+            if (kind != COMPONENT_SURFACE) {
+                Bitmap shot = shot(kind == COMPONENT_SHOWN ? "component-frozen" : "component-hidden-deleted");
+                onMain(() -> {
+                    int left = pixel(shot, origin(), 20, 40), right = pixel(shot, origin(), 60, 40);
+                    if (kind == COMPONENT_SHOWN) {
+                        require(Color.red(left) - Color.blue(left) > 60,
+                                "its still shows what its view drew (" + hex(left) + ")");
+                        require(Color.blue(right) - Color.red(right) > 60,
+                                "its still shows its texture view's frame (" + hex(right) + ")");
+                    } else {
+                        require(Color.red(left) - Color.blue(left) < 60,
+                                "the box of a bar out of sight still draws nothing (" + hex(left) + ")");
+                    }
+                });
+            }
+            onMain(() -> require(host.stack.backInvoked(), "letting go ends the app's pop"));
             settled(LIST);
             await(() -> host.stack.flight() == null);
             onMain(() -> {
                 require(box.getParent() == null, "the box is let go once its page left");
-                require(destroyed[0] == 1, "the component is told once (" + destroyed[0] + ")");
+                require(kind == COMPONENT_HIDDEN || destroyed[0] == 1, "the component is told once (" + destroyed[0] + ")");
             });
+            if (kind == COMPONENT_SHOWN) await(still[0]::isRecycled);
         } finally {
             onMain(() -> {
                 stacks().remove(host.stack);
                 host.mounter.views.remove(COMPONENT);
                 if (box.getParent() != null) pageRoot.removeView(box);
+                box.destroy();
                 host.mounter.views.put(PAGE, host.screens[PAGE]);
             });
         }
-        nothingSent("a page the app took out during its flight");
+        nothingSent("a page the app took out during the gesture");
     }
 
     /**
