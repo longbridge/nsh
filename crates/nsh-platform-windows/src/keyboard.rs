@@ -377,7 +377,7 @@ pub(crate) fn key_target(surface: &Surface, window: NodeId) -> Option<NshView> {
 /// stays the field's.
 fn passing_field(surface: &Surface, window: NodeId, event: &KeyEvent) -> Option<NshView> {
     let field = crate::text_input::focused_in(surface, window)?;
-    let stroke = capture_keystroke(event);
+    let stroke = crate::keymap::keystroke(event);
     let composing =
         crate::text_input::is_composing(&field) || event.vk == crate::keymap::VK_PROCESSKEY;
     nsh_core::keyboard::input_passes_key(
@@ -1368,6 +1368,14 @@ fn core_event(event: &KeyEvent, down: bool, default_prevented: bool) -> nsh_core
     key.default_prevented = default_prevented;
     key.is_composing = event.vk == crate::keymap::VK_PROCESSKEY;
     key
+}
+
+/// Whether the focused view (or an enabled keyboard ancestor) captures
+/// `event` (`captureKeys`): a shortcut recorder takes F11 and the dev
+/// host's reload too, so the window's own shortcuts leave it alone.
+pub(crate) fn captured(surface: &Surface, event: &KeyEvent) -> bool {
+    event_target(surface, surface.input_root().id(), event)
+        .is_some_and(|view| captures_event(surface, &view, event))
 }
 
 /// A key down on the focused custom view (or a focused `Input` whose key
