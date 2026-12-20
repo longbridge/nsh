@@ -861,14 +861,9 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
             }
             clipboard_written(surface, written);
         }
-        Command::SetClipboardImage(uri) => match clipboard::decode_data_uri(uri) {
-            Some(("image/png", bytes)) => {
-                if !set_clipboard_png(surface.hwnd(), &bytes) {
-                    log::debug!("windows: cannot set the clipboard");
-                }
-            }
-            _ => log::warn!("Clipboard.writeImage: Windows takes a base64 PNG data: URI"),
-        },
+        Command::SetClipboardImage(uri) => {
+            set_clipboard_image(surface.hwnd(), uri);
+        }
         Command::ReadClipboardImage { id, has_only } => {
             let has = clipboard_has_image();
             let bytes = (has && !*has_only).then(clipboard_image).flatten();
@@ -2460,8 +2455,30 @@ pub(crate) fn clipboard_html() -> Option<String> {
 const MAX_CLIPBOARD_DIB_BYTES: usize = 256 * 1024 * 1024;
 
 /// Puts `bytes` on the clipboard as `format`, replacing what it holds.
+#[cfg(test)]
 fn set_clipboard_bytes(owner: HWND, format: u32, bytes: &[u8]) -> bool {
     set_clipboard_formats(owner, &[(format, bytes)])
+}
+
+/// Encoded PNG and 32-bit bottom-up `CF_DIB` ready to place on the clipboard.
+struct ClipboardImage {
+    png: Vec<u8>,
+    dib: Vec<u8>,
+}
+
+/// Extracts the trimmed base media type before any `;param` parameters.
+fn base_mime(mime: &str) -> &str {
+    mime.split(';').next().unwrap_or(mime).trim()
+}
+
+/// True when `mime` is an `image/<subtype>` media type.
+fn is_image_mime(mime: &str) -> bool {
+    let base = base_mime(mime);
+    matches!(
+        base.split_once('/'),
+        Some((kind, subtype))
+            if kind.eq_ignore_ascii_case("image") && !subtype.is_empty() && !subtype.contains('/')
+    )
 }
 
 fn write_dib_header(dib: &mut Vec<u8>, width: i32, height: i32, image_size: u32) {
@@ -2473,6 +2490,16 @@ fn write_dib_header(dib: &mut Vec<u8>, width: i32, height: i32, image_size: u32)
     dib.extend_from_slice(&0u32.to_le_bytes()); // biCompression (BI_RGB)
     dib.extend_from_slice(&image_size.to_le_bytes()); // biSizeImage
     dib.extend_from_slice(&[0u8; 16]); // pels/meter, clrUsed, clrImportant
+}
+
+fn flip_rows_in_place(pixels: &mut [u8], row_bytes: usize) {
+    let height = pixels.len() / row_bytes;
+    for y in 0..height / 2 {
+        let top = y * row_bytes;
+        let bottom = (height - 1 - y) * row_bytes;
+        let (head, tail) = pixels.split_at_mut(bottom);
+        head[top..top + row_bytes].swap_with_slice(&mut tail[..row_bytes]);
+    }
 }
 
 /// Composites premultiplied top-down BGRA pixels over white (since 32-bit
@@ -2489,29 +2516,46 @@ fn finalize_pbgra_dib_pixels(pixels: &mut [u8], row_bytes: usize) {
             px[3] = 255;
         }
     }
-    let height = pixels.len() / row_bytes;
-    for y in 0..height / 2 {
-        let top = y * row_bytes;
-        let bottom = (height - 1 - y) * row_bytes;
-        let (head, tail) = pixels.split_at_mut(bottom);
-        head[top..top + row_bytes].swap_with_slice(&mut tail[..row_bytes]);
+    flip_rows_in_place(pixels, row_bytes);
+}
+
+/// Composites straight top-down BGRA pixels over white and flips rows in place
+/// to bottom-up order for `CF_DIB`.
+fn finalize_straight_bgra_dib_pixels(pixels: &mut [u8], row_bytes: usize) {
+    for px in pixels.as_chunks_mut::<4>().0 {
+        let a = u32::from(px[3]);
+        if a < 255 {
+            let inv = 255 - a;
+            for c in &mut px[..3] {
+                *c = ((u32::from(*c) * a + 255 * inv + 127) / 255) as u8;
+            }
+            px[3] = 255;
+        }
     }
+    flip_rows_in_place(pixels, row_bytes);
+}
+
+/// Runs `f` with COM initialized on this thread when needed, balancing
+/// `CoUninitialize` after `f` returns (and its local COM objects drop) so
+/// caller threads never retain TLS COM objects or alter their COM apartment.
+fn with_com_mta<T>(f: impl FnOnce() -> T) -> T {
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+    // SAFETY: initializes COM on this thread when needed; balanced below if
+    // it succeeded (`S_OK` or `S_FALSE`), after all local COM objects drop.
+    let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+    let result = f();
+    if com {
+        // SAFETY: every COM object created in `f` has been dropped.
+        unsafe { CoUninitialize() };
+    }
+    result
 }
 
 /// Decodes PNG bytes into a packed bottom-up 32-bit `CF_DIB` payload using a
 /// local WIC factory so UI/caller threads never retain TLS COM objects across
 /// `OleUninitialize` or alter their COM apartment.
 fn png_to_dib(png: &[u8]) -> Option<Vec<u8>> {
-    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
-    // SAFETY: initializes COM on this thread when needed; balanced below if
-    // it succeeded (`S_OK` or `S_FALSE`), after all local COM objects drop.
-    let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-    let dib = decode_png_to_dib(png);
-    if com {
-        // SAFETY: every COM object created in `decode_png_to_dib` is dropped.
-        unsafe { CoUninitialize() };
-    }
-    dib
+    with_com_mta(|| decode_png_to_dib(png))
 }
 
 fn dib_buffer_layout(w: u32, h: u32) -> Option<(i32, i32, u32, u32, usize)> {
@@ -2567,15 +2611,273 @@ fn decode_png_to_dib(png: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// Puts a PNG image on the clipboard in both `"PNG"` and `CF_DIB` formats so
-/// legacy Win32/GDI paste targets receive the bitmap alongside lossless PNG.
-fn set_clipboard_png(owner: HWND, bytes: &[u8]) -> bool {
-    use windows::Win32::System::Ole::CF_DIB;
-    let png = png_format();
-    match png_to_dib(bytes) {
-        Some(dib) => set_clipboard_formats(owner, &[(png, bytes), (u32::from(CF_DIB.0), &dib)]),
-        None => set_clipboard_bytes(owner, png, bytes),
+/// Reads EXIF orientation (tag 274) from `frame` and maps orientations `2..=8`
+/// to the WIC flip/rotate transform that orients pixels upright.
+fn exif_transform(
+    frame: &windows::Win32::Graphics::Imaging::IWICBitmapFrameDecode,
+) -> Option<windows::Win32::Graphics::Imaging::WICBitmapTransformOptions> {
+    use windows::Win32::{
+        Graphics::Imaging::{
+            WICBitmapTransformFlipHorizontal, WICBitmapTransformFlipVertical,
+            WICBitmapTransformOptions, WICBitmapTransformRotate90, WICBitmapTransformRotate180,
+            WICBitmapTransformRotate270,
+        },
+        System::{
+            Com::StructuredStorage::{PROPVARIANT, PropVariantClear},
+            Variant::VT_UI2,
+        },
+    };
+    // SAFETY: `frame` is a live COM object; `prop` is zero-initialized and
+    // cleared with `PropVariantClear` whenever `GetMetadataByName` succeeds.
+    let orientation = unsafe {
+        let reader = frame.GetMetadataQueryReader().ok()?;
+        let mut found = None;
+        for query in [w!("/app1/ifd/{ushort=274}"), w!("/ifd/{ushort=274}")] {
+            let mut prop = PROPVARIANT::default();
+            if reader.GetMetadataByName(query, &mut prop).is_ok() {
+                let inner = &*prop.Anonymous.Anonymous;
+                let value = (inner.vt == VT_UI2).then_some(inner.Anonymous.uiVal);
+                let _ = PropVariantClear(&mut prop);
+                if value.is_some() {
+                    found = value;
+                    break;
+                }
+            }
+        }
+        found
+    }?;
+    match orientation {
+        2 => Some(WICBitmapTransformFlipHorizontal),
+        3 => Some(WICBitmapTransformRotate180),
+        4 => Some(WICBitmapTransformFlipVertical),
+        // WIC applies flip before rotation (`IWICBitmapFlipRotator::Initialize`).
+        5 => Some(WICBitmapTransformOptions(
+            WICBitmapTransformFlipHorizontal.0 | WICBitmapTransformRotate270.0,
+        )),
+        6 => Some(WICBitmapTransformRotate90),
+        7 => Some(WICBitmapTransformOptions(
+            WICBitmapTransformFlipHorizontal.0 | WICBitmapTransformRotate90.0,
+        )),
+        8 => Some(WICBitmapTransformRotate270),
+        _ => None,
     }
+}
+
+/// Decodes an encoded image via WIC into a DIB-prefixed top-down straight BGRA
+/// buffer (header in `0..40`, straight BGRA pixels in `40..`), applying EXIF
+/// orientation and enforcing `MAX_CLIPBOARD_DIB_BYTES`.
+fn decode_straight_bgra_wic(
+    wic: &windows::Win32::Graphics::Imaging::IWICImagingFactory,
+    bytes: &[u8],
+) -> Option<(u32, u32, usize, Vec<u8>)> {
+    use windows::{
+        Win32::Graphics::Imaging::{
+            GUID_WICPixelFormat32bppBGRA, IWICBitmapSource, WICConvertBitmapSource,
+            WICDecodeMetadataCacheOnDemand,
+        },
+        core::Interface,
+    };
+    // SAFETY: COM is initialized on this thread; `bytes` outlives the WIC
+    // stream and decoder, and all COM objects drop before returning.
+    unsafe {
+        let stream = wic.CreateStream().ok()?;
+        stream.InitializeFromMemory(bytes).ok()?;
+        let decoder = wic
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let (mut raw_w, mut raw_h) = (0, 0);
+        frame.GetSize(&mut raw_w, &mut raw_h).ok()?;
+        dib_buffer_layout(raw_w, raw_h)?;
+        let mut source: IWICBitmapSource =
+            WICConvertBitmapSource(&GUID_WICPixelFormat32bppBGRA, &frame).ok()?;
+        if let Some(transform) = exif_transform(&frame) {
+            let rotator = wic.CreateBitmapFlipRotator().ok()?;
+            rotator.Initialize(&source, transform).ok()?;
+            source = rotator.cast().ok()?;
+        }
+        let (mut w, mut h) = (0, 0);
+        source.GetSize(&mut w, &mut h).ok()?;
+        let (width_i32, height_i32, stride, image_size, total) = dib_buffer_layout(w, h)?;
+        let mut dib = Vec::new();
+        dib.try_reserve_exact(total).ok()?;
+        write_dib_header(&mut dib, width_i32, height_i32, image_size);
+        dib.resize(total, 0);
+        source
+            .CopyPixels(std::ptr::null(), stride, &mut dib[40..])
+            .ok()?;
+        Some((w, h, stride as usize, dib))
+    }
+}
+
+/// Fallback decoder using the `image` crate (for formats such as WebP when
+/// Windows has no system WIC codec installed), producing the same DIB-prefixed
+/// top-down straight BGRA buffer as [`decode_straight_bgra_wic`].
+fn decode_straight_bgra_fallback(bytes: &[u8]) -> Option<(u32, u32, usize, Vec<u8>)> {
+    use image::ImageDecoder;
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut decoder = reader.into_decoder().ok()?;
+    let (raw_w, raw_h) = decoder.dimensions();
+    dib_buffer_layout(raw_w, raw_h)?;
+    let orientation = decoder.orientation().ok();
+    let mut decoded = image::DynamicImage::from_decoder(decoder).ok()?;
+    if let Some(orientation) = orientation {
+        decoded.apply_orientation(orientation);
+    }
+    let rgba = decoded.into_rgba8();
+    let (w, h) = rgba.dimensions();
+    let (width_i32, height_i32, stride, image_size, total) = dib_buffer_layout(w, h)?;
+    let raw = rgba.into_raw();
+    if raw.len() != image_size as usize {
+        return None;
+    }
+    let mut dib = Vec::new();
+    dib.try_reserve_exact(total).ok()?;
+    write_dib_header(&mut dib, width_i32, height_i32, image_size);
+    dib.extend_from_slice(&raw);
+    for px in dib[40..].as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    Some((w, h, stride as usize, dib))
+}
+
+/// Encodes packed top-down straight BGRA `pixels` as PNG with WIC.
+fn encode_bgra_to_png_wic(
+    wic: &windows::Win32::Graphics::Imaging::IWICImagingFactory,
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+) -> Option<Vec<u8>> {
+    use windows::Win32::{
+        Graphics::Imaging::{
+            GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA, WICBitmapEncoderNoCache,
+        },
+        System::Com::{STREAM_SEEK_END, STREAM_SEEK_SET, StructuredStorage::IPropertyBag2},
+        UI::Shell::SHCreateMemStream,
+    };
+    let stride = width.checked_mul(4)?;
+    let expected = (stride as usize).checked_mul(height as usize)?;
+    if pixels.len() < expected {
+        return None;
+    }
+    // SAFETY: COM is initialized on this thread; `pixels` holds at least
+    // `height` rows of `stride` bytes, and all COM objects drop before returning.
+    unsafe {
+        let stream = SHCreateMemStream(None)?;
+        let encoder = wic
+            .CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())
+            .ok()?;
+        encoder.Initialize(&stream, WICBitmapEncoderNoCache).ok()?;
+        let mut frame = None;
+        encoder
+            .CreateNewFrame(&mut frame, std::ptr::null_mut())
+            .ok()?;
+        let frame = frame?;
+        frame.Initialize(None::<&IPropertyBag2>).ok()?;
+        frame.SetSize(width, height).ok()?;
+        let mut pixel_format = GUID_WICPixelFormat32bppBGRA;
+        frame.SetPixelFormat(&mut pixel_format).ok()?;
+        if pixel_format != GUID_WICPixelFormat32bppBGRA {
+            return None;
+        }
+        frame
+            .WritePixels(height, stride, &pixels[..expected])
+            .ok()?;
+        frame.Commit().ok()?;
+        encoder.Commit().ok()?;
+        let mut size = 0u64;
+        stream.Seek(0, STREAM_SEEK_END, Some(&raw mut size)).ok()?;
+        stream.Seek(0, STREAM_SEEK_SET, None).ok()?;
+        let len = u32::try_from(size).ok()?;
+        if len == 0 {
+            return None;
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(len as usize).ok()?;
+        out.resize(len as usize, 0);
+        let mut read = 0u32;
+        stream
+            .Read(out.as_mut_ptr().cast(), len, Some(&raw mut read))
+            .ok()
+            .ok()?;
+        out.truncate(read as usize);
+        (!out.is_empty()).then_some(out)
+    }
+}
+
+/// Decodes a non-PNG image via WIC (with an `image` crate fallback), encodes it
+/// to lossless PNG preserving straight alpha, and produces a bottom-up 32-bit
+/// `CF_DIB` composited over white.
+fn transcode_image_to_png_and_dib(bytes: &[u8]) -> Option<ClipboardImage> {
+    use windows::Win32::{
+        Graphics::Imaging::{CLSID_WICImagingFactory, IWICImagingFactory},
+        System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
+    };
+    with_com_mta(|| {
+        // SAFETY: COM is initialized on this thread; `wic` drops before
+        // `with_com_mta` calls `CoUninitialize`.
+        let wic: IWICImagingFactory =
+            unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+                .ok()?;
+        let (w, h, row_bytes, mut dib) = decode_straight_bgra_wic(&wic, bytes)
+            .or_else(|| decode_straight_bgra_fallback(bytes))?;
+        let png = encode_bgra_to_png_wic(&wic, &dib[40..], w, h)?;
+        finalize_straight_bgra_dib_pixels(&mut dib[40..], row_bytes);
+        Some(ClipboardImage { png, dib })
+    })
+}
+
+/// Prepares `"PNG"` and `CF_DIB` payloads for `Clipboard.writeImage`. PNG
+/// inputs keep their original bytes without re-encoding; other `image/*`
+/// formats are decoded and transcoded to PNG alongside `CF_DIB`.
+fn prepare_clipboard_image(mime: &str, bytes: Vec<u8>) -> Option<ClipboardImage> {
+    if !is_image_mime(mime) {
+        return None;
+    }
+    if base_mime(mime).eq_ignore_ascii_case("image/png")
+        && clipboard::image_mime(&bytes) == Some("image/png")
+    {
+        let dib = png_to_dib(&bytes)?;
+        return Some(ClipboardImage { png: bytes, dib });
+    }
+    transcode_image_to_png_and_dib(&bytes)
+}
+
+/// Puts `image` on the clipboard in both `"PNG"` and `CF_DIB` formats so
+/// modern and legacy Win32/GDI paste targets both read it.
+fn write_clipboard_image(owner: HWND, image: &ClipboardImage) -> bool {
+    use windows::Win32::System::Ole::CF_DIB;
+    set_clipboard_formats(
+        owner,
+        &[
+            (png_format(), &image.png),
+            (u32::from(CF_DIB.0), &image.dib),
+        ],
+    )
+}
+
+/// `Clipboard.writeImage`: decodes a base64 image `data:` URI and writes it to
+/// the clipboard as `"PNG"` and `CF_DIB`.
+fn set_clipboard_image(owner: HWND, uri: &str) -> bool {
+    let Some((mime, bytes)) = clipboard::decode_data_uri(uri) else {
+        log::warn!("Clipboard.writeImage: not a base64 data: URI");
+        return false;
+    };
+    if !is_image_mime(mime) {
+        log::warn!("Clipboard.writeImage: unsupported image type {mime}");
+        return false;
+    }
+    let Some(prepared) = prepare_clipboard_image(mime, bytes) else {
+        log::warn!("Clipboard.writeImage: failed to decode {mime} image");
+        return false;
+    };
+    let written = write_clipboard_image(owner, &prepared);
+    if !written {
+        log::debug!("windows: cannot set the clipboard");
+    }
+    written
 }
 
 /// Puts each of `formats`' bytes on the clipboard as its format, together,
@@ -3022,6 +3324,35 @@ mod tests {
             owner_after(|hwnd| set_clipboard_bytes(hwnd, png_format(), b"\x89PNG"));
         assert_eq!(owner, hwnd, "image");
 
+        let mut bmp_dib = Vec::with_capacity(40 + 4);
+        write_dib_header(&mut bmp_dib, 1, 1, 4);
+        bmp_dib.extend_from_slice(&[0, 255, 0, 255]);
+        let bmp_uri = clipboard::data_uri("image/bmp", &bmp_file(&bmp_dib).unwrap());
+        let (hwnd, owner, _) = owner_after(|hwnd| {
+            assert!(set_clipboard_image(hwnd, &bmp_uri));
+            let png = clipboard_bytes(png_format()).expect("PNG on clipboard");
+            let sniffed = clipboard::Image::sniff(&png).expect("valid PNG");
+            assert_eq!(
+                (sniffed.mime, sniffed.width, sniffed.height),
+                ("image/png", 1, 1)
+            );
+            let dib = clipboard_bytes(u32::from(windows::Win32::System::Ole::CF_DIB.0))
+                .expect("CF_DIB on clipboard");
+            assert_eq!(&dib[40..44], &[0, 255, 0, 255]);
+            // Invalid inputs must not clobber the existing clipboard contents.
+            assert!(!set_clipboard_image(hwnd, "data:text/plain;base64,aGk="));
+            assert!(!set_clipboard_image(
+                hwnd,
+                "data:image/jpeg;base64,bm90IGpwZWc="
+            ));
+            assert_eq!(
+                clipboard_bytes(png_format()).as_deref(),
+                Some(png.as_slice())
+            );
+            true
+        });
+        assert_eq!(owner, hwnd, "transcoded non-PNG image");
+
         owner_after(|hwnd| {
             let html = clipboard::cf_html("<b>hello</b>");
             assert!(set_clipboard_bytes(hwnd, html_format(), html.as_bytes()));
@@ -3372,6 +3703,359 @@ mod tests {
         })
         .join()
         .expect("worker thread completed");
+    }
+
+    /// Encodes a test image with WIC into the requested container format.
+    fn encode_test_wic(
+        container: &windows::core::GUID,
+        pixel_format: &windows::core::GUID,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+        stride: u32,
+    ) -> Vec<u8> {
+        use windows::Win32::{
+            Graphics::Imaging::{
+                CLSID_WICImagingFactory, IWICImagingFactory, WICBitmapEncoderNoCache,
+            },
+            System::Com::{
+                CLSCTX_INPROC_SERVER, CoCreateInstance, STREAM_SEEK_END, STREAM_SEEK_SET,
+                StructuredStorage::IPropertyBag2,
+            },
+            UI::Shell::SHCreateMemStream,
+        };
+        with_com_mta(|| {
+            // SAFETY: COM is initialized on this thread; `pixels` holds `height`
+            // rows of `stride` bytes, and all COM objects drop before returning.
+            unsafe {
+                let wic: IWICImagingFactory =
+                    CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap();
+                let stream = SHCreateMemStream(None).unwrap();
+                let encoder = wic.CreateEncoder(container, std::ptr::null()).unwrap();
+                encoder
+                    .Initialize(&stream, WICBitmapEncoderNoCache)
+                    .unwrap();
+                let mut frame = None;
+                encoder
+                    .CreateNewFrame(&mut frame, std::ptr::null_mut())
+                    .unwrap();
+                let frame = frame.unwrap();
+                frame.Initialize(None::<&IPropertyBag2>).unwrap();
+                frame.SetSize(width, height).unwrap();
+                let mut fmt = *pixel_format;
+                frame.SetPixelFormat(&mut fmt).unwrap();
+                assert_eq!(fmt, *pixel_format);
+                frame.WritePixels(height, stride, pixels).unwrap();
+                frame.Commit().unwrap();
+                encoder.Commit().unwrap();
+                let mut size = 0u64;
+                stream
+                    .Seek(0, STREAM_SEEK_END, Some(&raw mut size))
+                    .unwrap();
+                stream.Seek(0, STREAM_SEEK_SET, None).unwrap();
+                let mut out = vec![0u8; size as usize];
+                let mut read = 0u32;
+                stream
+                    .Read(out.as_mut_ptr().cast(), size as u32, Some(&raw mut read))
+                    .ok()
+                    .unwrap();
+                out.truncate(read as usize);
+                out
+            }
+        })
+    }
+
+    /// Inserts an APP1 EXIF Orientation tag (274) right after JPEG's SOI marker.
+    fn inject_jpeg_exif_orientation(jpeg: &[u8], orientation: u16) -> Vec<u8> {
+        assert_eq!(&jpeg[..2], &[0xFF, 0xD8]);
+        let mut exif = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
+        exif.extend_from_slice(&orientation.to_le_bytes());
+        exif.extend_from_slice(&[0; 6]);
+        let seg_len = (2 + 6 + exif.len()) as u16;
+        let mut out = Vec::with_capacity(jpeg.len() + 2 + seg_len as usize);
+        out.extend_from_slice(&jpeg[..2]);
+        out.extend_from_slice(&[0xFF, 0xE1]);
+        out.extend_from_slice(&seg_len.to_be_bytes());
+        out.extend_from_slice(b"Exif\0\0");
+        out.extend_from_slice(&exif);
+        out.extend_from_slice(&jpeg[2..]);
+        out
+    }
+
+    #[test]
+    fn prepare_clipboard_image_keeps_png_fast_path_and_preserves_original_bytes() {
+        const RED_1X1_PNG: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        for mime in ["image/png", "IMAGE/PNG", "image/png;charset=binary"] {
+            let prepared = prepare_clipboard_image(mime, RED_1X1_PNG.to_vec())
+                .expect("PNG fast path succeeds");
+            assert_eq!(
+                prepared.png, RED_1X1_PNG,
+                "original PNG bytes preserved without re-encoding for {mime}"
+            );
+            assert_eq!(prepared.dib.len(), 44);
+            assert_eq!(&prepared.dib[40..44], &[0, 0, 255, 255]);
+        }
+
+        // Mismatched MIME (BMP payload labelled image/png) transcodes to real PNG.
+        let mut raw_dib = Vec::with_capacity(40 + 4);
+        write_dib_header(&mut raw_dib, 1, 1, 4);
+        raw_dib.extend_from_slice(&[255, 0, 0, 255]); // blue
+        let bmp = bmp_file(&raw_dib).unwrap();
+        let prepared = prepare_clipboard_image("image/png", bmp.clone())
+            .expect("mismatched MIME still transcodes to PNG");
+        assert_ne!(prepared.png, bmp);
+        let sniffed = clipboard::Image::sniff(&prepared.png).expect("valid PNG");
+        assert_eq!(
+            (sniffed.mime, sniffed.width, sniffed.height),
+            ("image/png", 1, 1)
+        );
+        assert_eq!(&prepared.dib[40..44], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn prepare_clipboard_image_transcodes_jpeg_bmp_tiff_and_gif_to_png_and_dib() {
+        use windows::Win32::Graphics::Imaging::{
+            GUID_ContainerFormatJpeg, GUID_ContainerFormatTiff, GUID_WICPixelFormat24bppBGR,
+            GUID_WICPixelFormat32bppBGRA,
+        };
+
+        // 1. BMP (2x2 with distinct pixels per corner, bottom-up).
+        let mut src_dib = Vec::with_capacity(40 + 16);
+        write_dib_header(&mut src_dib, 2, 2, 16);
+        src_dib.extend_from_slice(&[255, 0, 0, 255]); // bottom-left: blue
+        src_dib.extend_from_slice(&[255, 255, 255, 255]); // bottom-right: white
+        src_dib.extend_from_slice(&[0, 0, 255, 255]); // top-left: red
+        src_dib.extend_from_slice(&[0, 255, 0, 255]); // top-right: green
+        let bmp = bmp_file(&src_dib).unwrap();
+        let from_bmp = prepare_clipboard_image("image/bmp", bmp).expect("BMP transcodes");
+        let sniffed = clipboard::Image::sniff(&from_bmp.png).expect("PNG sniff");
+        assert_eq!(
+            (sniffed.mime, sniffed.width, sniffed.height),
+            ("image/png", 2, 2)
+        );
+        let decoded_bmp_png = image::load_from_memory(&from_bmp.png).unwrap().into_rgba8();
+        assert_eq!(decoded_bmp_png.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        assert_eq!(decoded_bmp_png.get_pixel(1, 0).0, [0, 255, 0, 255]);
+        assert_eq!(decoded_bmp_png.get_pixel(0, 1).0, [0, 0, 255, 255]);
+        assert_eq!(decoded_bmp_png.get_pixel(1, 1).0, [255, 255, 255, 255]);
+        assert_eq!(from_bmp.dib, src_dib);
+
+        // 2. JPEG (16x8: left half red, right half blue) + EXIF Orientation 6 (90 CW -> 8x16).
+        let mut bgr = Vec::with_capacity(16 * 8 * 3);
+        for _y in 0..8 {
+            for x in 0..16 {
+                if x < 8 {
+                    bgr.extend_from_slice(&[0, 0, 255]); // red
+                } else {
+                    bgr.extend_from_slice(&[255, 0, 0]); // blue
+                }
+            }
+        }
+        let jpeg = encode_test_wic(
+            &GUID_ContainerFormatJpeg,
+            &GUID_WICPixelFormat24bppBGR,
+            &bgr,
+            16,
+            8,
+            16 * 3,
+        );
+        let from_jpeg =
+            prepare_clipboard_image("image/jpeg", jpeg.clone()).expect("JPEG transcodes");
+        let sniffed = clipboard::Image::sniff(&from_jpeg.png).expect("JPEG -> PNG");
+        assert_eq!(
+            (sniffed.mime, sniffed.width, sniffed.height),
+            ("image/png", 16, 8)
+        );
+        assert_eq!(
+            i32::from_le_bytes(from_jpeg.dib[4..8].try_into().unwrap()),
+            16
+        );
+        assert_eq!(
+            i32::from_le_bytes(from_jpeg.dib[8..12].try_into().unwrap()),
+            8
+        );
+        // Bottom-left pixel (x=2, y=0 in bottom-up DIB) is red; bottom-right (x=13) is blue.
+        let left_px = &from_jpeg.dib[40 + 2 * 4..40 + 3 * 4];
+        let right_px = &from_jpeg.dib[40 + 13 * 4..40 + 14 * 4];
+        assert!(
+            left_px[2] > 200 && left_px[0] < 50,
+            "expected red: {left_px:?}"
+        );
+        assert!(
+            right_px[0] > 200 && right_px[2] < 50,
+            "expected blue: {right_px:?}"
+        );
+
+        let rotated_jpeg = inject_jpeg_exif_orientation(&jpeg, 6);
+        let from_rot = prepare_clipboard_image("image/jpeg", rotated_jpeg)
+            .expect("EXIF-rotated JPEG transcodes");
+        let sniffed = clipboard::Image::sniff(&from_rot.png).expect("rotated JPEG -> PNG");
+        assert_eq!(
+            (sniffed.mime, sniffed.width, sniffed.height),
+            ("image/png", 8, 16)
+        );
+        assert_eq!(
+            i32::from_le_bytes(from_rot.dib[4..8].try_into().unwrap()),
+            8
+        );
+        assert_eq!(
+            i32::from_le_bytes(from_rot.dib[8..12].try_into().unwrap()),
+            16
+        );
+        // After 90 CW: left (red) becomes top (row 15 in bottom-up DIB), right (blue) becomes bottom (row 0).
+        let bottom_row_px = &from_rot.dib[40 + 4 * 4..40 + 5 * 4];
+        let top_row_px = &from_rot.dib[40 + (14 * 8 + 4) * 4..40 + (14 * 8 + 5) * 4];
+        assert!(
+            bottom_row_px[0] > 200 && bottom_row_px[2] < 50,
+            "expected blue at bottom: {bottom_row_px:?}"
+        );
+        assert!(
+            top_row_px[2] > 200 && top_row_px[0] < 50,
+            "expected red at top: {top_row_px:?}"
+        );
+
+        // 3. TIFF (2x1 with straight semi-transparent red + fully transparent pixel).
+        let tiff_bgra = [0u8, 0, 255, 128, 0, 0, 0, 0];
+        let tiff = encode_test_wic(
+            &GUID_ContainerFormatTiff,
+            &GUID_WICPixelFormat32bppBGRA,
+            &tiff_bgra,
+            2,
+            1,
+            8,
+        );
+        let from_tiff = prepare_clipboard_image("image/tiff", tiff).expect("TIFF transcodes");
+        let decoded_tiff_png = image::load_from_memory(&from_tiff.png)
+            .unwrap()
+            .into_rgba8();
+        assert_eq!(decoded_tiff_png.get_pixel(0, 0).0, [255, 0, 0, 128]);
+        assert_eq!(decoded_tiff_png.get_pixel(1, 0).0, [0, 0, 0, 0]);
+        // CF_DIB composites 50% red over white and transparent over white.
+        assert_eq!(&from_tiff.dib[40..44], &[127, 127, 255, 255]);
+        assert_eq!(&from_tiff.dib[44..48], &[255, 255, 255, 255]);
+
+        // 4. GIF (2x1: exact opaque red + fully transparent) — tests both full path and `image` fallback.
+        const RED_AND_TRANSPARENT_2X1_GIF: &[u8] = &[
+            b'G', b'I', b'F', b'8', b'9', b'a', // header
+            0x02, 0x00, 0x01, 0x00, 0x80, 0x01, 0x00, // 2x1, 2-entry GCT
+            0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, // GCT: [0]=red, [1]=black
+            0x21, 0xF9, 0x04, 0x01, 0x00, 0x00, 0x01, 0x00, // GCE: index 1 transparent
+            0x2C, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00, // 2x1 image
+            0x02, 0x02, 0x44, 0x0A, 0x00, // LZW min=2: Clear(4), 0, 1, EOI(5)
+            0x3B, // trailer
+        ];
+        let from_gif = prepare_clipboard_image("image/gif", RED_AND_TRANSPARENT_2X1_GIF.to_vec())
+            .expect("GIF transcodes");
+        let sniffed = clipboard::Image::sniff(&from_gif.png).expect("GIF -> PNG");
+        assert_eq!(
+            (sniffed.mime, sniffed.width, sniffed.height),
+            ("image/png", 2, 1)
+        );
+        let decoded_gif_png = image::load_from_memory(&from_gif.png).unwrap().into_rgba8();
+        assert_eq!(decoded_gif_png.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        assert_eq!(decoded_gif_png.get_pixel(1, 0).0[3], 0);
+        assert_eq!(&from_gif.dib[40..44], &[0, 0, 255, 255]);
+        assert_eq!(&from_gif.dib[44..48], &[255, 255, 255, 255]);
+
+        // Direct fallback check ensures `decode_straight_bgra_fallback` is exercised regardless of WIC codecs.
+        let (fw, fh, fstride, fdib) = decode_straight_bgra_fallback(RED_AND_TRANSPARENT_2X1_GIF)
+            .expect("GIF fallback decodes");
+        assert_eq!((fw, fh, fstride), (2, 1, 8));
+        assert_eq!(&fdib[40..44], &[0, 0, 255, 255]);
+        assert_eq!(fdib[47], 0);
+    }
+
+    #[cfg(feature = "webp")]
+    #[test]
+    fn prepare_clipboard_image_transcodes_webp_with_alpha_and_fallback() {
+        let mut webp = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut webp)
+            .encode(
+                &[0, 255, 0, 128, 0, 0, 255, 255],
+                2,
+                1,
+                image::ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+
+        // Run on a fresh thread to verify COM apartment safety on transcode too.
+        std::thread::spawn(move || {
+            let prepared =
+                prepare_clipboard_image("image/webp", webp.clone()).expect("WebP transcodes");
+            let sniffed = clipboard::Image::sniff(&prepared.png).expect("WebP -> PNG");
+            assert_eq!(
+                (sniffed.mime, sniffed.width, sniffed.height),
+                ("image/png", 2, 1)
+            );
+            let decoded_png = image::load_from_memory(&prepared.png).unwrap().into_rgba8();
+            assert_eq!(decoded_png.get_pixel(0, 0).0, [0, 255, 0, 128]);
+            assert_eq!(decoded_png.get_pixel(1, 0).0, [0, 0, 255, 255]);
+            assert_eq!(&prepared.dib[40..44], &[127, 255, 127, 255]);
+            assert_eq!(&prepared.dib[44..48], &[255, 0, 0, 255]);
+
+            let (fw, fh, fstride, fdib) =
+                decode_straight_bgra_fallback(&webp).expect("WebP fallback decodes");
+            assert_eq!((fw, fh, fstride), (2, 1, 8));
+            assert_eq!(&fdib[40..44], &[0, 255, 0, 128]);
+            assert_eq!(&fdib[44..48], &[255, 0, 0, 255]);
+
+            // SAFETY: fresh thread with balanced uninitialization.
+            let ole = unsafe { windows::Win32::System::Ole::OleInitialize(None) };
+            assert!(
+                ole.is_ok(),
+                "transcode must not poison thread COM apartment: {ole:?}"
+            );
+            // SAFETY: matches successful `OleInitialize` above.
+            unsafe { windows::Win32::System::Ole::OleUninitialize() };
+        })
+        .join()
+        .expect("worker thread completed");
+    }
+
+    #[test]
+    fn prepare_clipboard_image_rejects_non_image_corrupt_and_oversized_inputs() {
+        assert!(!is_image_mime("text/plain"));
+        assert!(!is_image_mime(""));
+        assert!(!is_image_mime("image/"));
+        assert!(!is_image_mime("image/png/extra"));
+        assert!(is_image_mime("image/jpeg"));
+        assert!(is_image_mime("IMAGE/WEBP;charset=utf-8"));
+
+        // Non-image MIME types are rejected even if bytes are valid PNG.
+        const RED_1X1_PNG: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        assert!(prepare_clipboard_image("text/plain", RED_1X1_PNG.to_vec()).is_none());
+        assert!(prepare_clipboard_image("", RED_1X1_PNG.to_vec()).is_none());
+        assert!(prepare_clipboard_image("image/", RED_1X1_PNG.to_vec()).is_none());
+
+        // Corrupt and empty inputs return None cleanly.
+        assert!(prepare_clipboard_image("image/png", Vec::new()).is_none());
+        assert!(
+            prepare_clipboard_image("image/png", b"\x89PNG\r\n\x1a\ncorrupt".to_vec()).is_none()
+        );
+        assert!(prepare_clipboard_image("image/jpeg", b"not a jpeg".to_vec()).is_none());
+        assert!(prepare_clipboard_image("image/gif", b"GIF89a".to_vec()).is_none());
+        assert!(prepare_clipboard_image("image/svg+xml", b"<svg/>".to_vec()).is_none());
+
+        // Oversized crafted headers (> MAX_CLIPBOARD_DIB_BYTES) return None without OOM.
+        let mut huge_dib = Vec::with_capacity(40);
+        write_dib_header(&mut huge_dib, 65_535, 65_535, 0);
+        let huge_bmp = bmp_file(&huge_dib).unwrap();
+        assert!(prepare_clipboard_image("image/bmp", huge_bmp).is_none());
+
+        let huge_gif = b"GIF89a\xFF\xFF\xFF\xFF\x00\x00\x00\x3B".to_vec();
+        assert!(prepare_clipboard_image("image/gif", huge_gif).is_none());
     }
 
     #[test]
