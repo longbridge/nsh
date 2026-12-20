@@ -1914,7 +1914,8 @@ pub trait Native: Send + Sync {
         ))
     }
     /// The mouse's secondary button pressed and released at `at` (a
-    /// context menu). Only asked when the platform has a mouse.
+    /// context menu). Only asked when a mouse can be here
+    /// ([`Native::plugs_mouse`]).
     fn right_click(&self, at: Point<Points>) -> Result<(), String> {
         let _ = at;
         Err("this platform has no mouse".into())
@@ -3516,10 +3517,10 @@ impl Agent {
     }
 
     fn right_click(&self, selector: &str) -> Result<(), String> {
-        if !self.native.mouse() {
+        if !self.native.plugs_mouse() {
             return Err(
                 "this platform has no mouse to right-click with: run the test headless \
-                        as a desktop (`platform`), or on a desktop or the web"
+                        as a desktop (`platform`), or on a desktop, Android or the web"
                     .into(),
             );
         }

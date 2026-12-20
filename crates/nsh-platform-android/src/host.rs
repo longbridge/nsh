@@ -1798,7 +1798,8 @@ fn pointer_type(kind: jint) -> nsh_core::PointerType {
 }
 
 /// A mouse event of view `id` (see `Native.mouse`): `onMouseEnter`,
-/// `onMouseMove` or `onMouseLeave`.
+/// `onMouseMove` or `onMouseLeave`, or the `onContextMenu` of its secondary
+/// button.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 extern "system" fn Java_com_longbridge_nsh_Native_mouse(
@@ -1819,7 +1820,10 @@ extern "system" fn Java_com_longbridge_nsh_Native_mouse(
     let Some(kind) = encode::kind_from(kind).filter(|k| {
         matches!(
             k,
-            EventKind::MouseEnter | EventKind::MouseMove | EventKind::MouseLeave
+            EventKind::MouseEnter
+                | EventKind::MouseMove
+                | EventKind::MouseLeave
+                | EventKind::ContextMenu
         )
     }) else {
         return;
@@ -1831,16 +1835,27 @@ extern "system" fn Java_com_longbridge_nsh_Native_mouse(
         cmd: modifiers & 8 != 0,
         alt_graph: false,
     };
-    // Android's hover events only come with no button down.
-    let event = nsh_core::MouseEvent::new(
-        point(px(x), px(y)),
-        point(px(page_x), px(page_y)),
-        modifiers,
-        None,
-    )
-    .with_pointer(pointer_type(pointer), 0.0, 0.0, 0.0);
+    let (position, page) = (point(px(x), px(y)), point(px(page_x), px(page_y)));
+    let payload = if kind == EventKind::ContextMenu {
+        EventPayload::ContextMenu(nsh_core::ContextMenuEvent::new(
+            position,
+            page,
+            modifiers,
+            Some(pointer_type(pointer)),
+        ))
+    } else {
+        // Android's hover events only come with no button down.
+        EventPayload::Mouse(
+            nsh_core::MouseEvent::new(position, page, modifiers, None).with_pointer(
+                pointer_type(pointer),
+                0.0,
+                0.0,
+                0.0,
+            ),
+        )
+    };
     if let Some(control) = host.control() {
-        control.dispatch_event(id as NodeId, kind, EventPayload::Mouse(event));
+        control.dispatch_event(id as NodeId, kind, payload);
     }
 }
 
