@@ -622,8 +622,9 @@ impl EditorApi {
         self.ed.replace_current(&text);
     }
 
-    /// Replaces every match with `text`, as one edit: `{ count }`, how
-    /// many.
+    /// Replaces the matches the editor found with `text` as one edit and
+    /// returns `{ count }`, the number replaced. Search stops after 10,000
+    /// matches, so more matches may remain.
     pub fn replace_all(&self, text: String) -> EditorReplaceAll {
         EditorReplaceAll {
             count: self.ed.replace_all(&text),

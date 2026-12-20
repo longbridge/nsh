@@ -236,8 +236,11 @@ app bound to it. To take such a key, as a query editor running its text with Mod
 selection is on more strongly, and `onSearchChange` reports `{ result }`, a `{ count, current, error }`: how many matches, which one
 the selection is on (from 0), and why a regular expression is not valid. `findNext` and `findPrevious` select the next
 and previous match, wrapping around; `replace(text)` replaces the current match and selects the next one, and
-`replaceAll(text)` replaces every match as one edit and returns `{ count }`, how many. A regular expression's replacement refers to
-its groups as `$1` and `${name}`.
+`replaceAll(text)` replaces the matches the editor found as one edit and returns the number it replaced as `{ count }`.
+A regular expression's replacement refers to its groups as `$1` and `${name}`.
+
+Search stops after 10,000 matches. Neither `onSearchChange` nor `replaceAll` tells you whether more matches remain.
+A replacement in a large document can therefore leave additional matches unchanged.
 
 `inSelection` finds only inside what was selected when it turned on (the carets' lines when nothing was): the scope
 stays while it stays on, through edits, as the selection moves from match to match. `findWithSelection` (`cmd+e` on
@@ -790,7 +793,7 @@ last one called wins, and `setScrollOffset` drops a waiting one.
 | `setSelections(selections)` | Sets the selections (the last one primary) and scrolls the primary one into view. |
 | `run(command)` | Runs a command, as its keys would ([Commands](#commands)). |
 | `replace(text)` | Replaces the current match and selects the next. |
-| `replaceAll(text)` | `Promise<EditorReplaceAll>`: replaces every match as one edit; `{ count }`, how many. |
+| `replaceAll(text)` | `Promise<EditorReplaceAll>`: replaces the matches the editor found (up to 10,000) as one edit and returns `{ count }`, the number replaced. |
 | `fold(line)`, `unfold(line)` | Folds the lines under line `line` (from 0), or unfolds it. |
 | `foldRecursive(line)`, `unfoldRecursive(line)` | Folds the fold on line `line` and every fold inside it, or unfolds them all. |
 | `foldLevel(level)` | Folds every fold at nesting level `level` (1: the outermost). |
