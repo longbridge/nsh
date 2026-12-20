@@ -74,6 +74,8 @@ public final class HeroFlightRegression extends Instrumentation {
      * views, and a small one showing one.
      */
     private static final int WALL = 120, WALL_SIDE = 3, WALL_SMALL = 121;
+    /** What {@link #transparentInDeletedPage} deletes: a page-sized web view it shows transparent, and a component. */
+    private static final int CLEAR_WEB = 122, CLEAR_SHOWN = 123;
     /** How a pop comes while its page's push still runs ({@link #poppedDuringPush}). */
     private static final int BY_BUTTON = 0, BY_APP_BACK = 1, BY_APP_ROUTES = 2, BY_GESTURE = 3;
     private static final int BLUE = 0xff1e88e5, YELLOW = 0xfffdd835, MAGENTA = 0xffd81b60, GREEN = 0xff43a047,
@@ -220,6 +222,8 @@ public final class HeroFlightRegression extends Instrumentation {
             passed.add("a web view, a component and a component in a hero deleted while they fly");
             wallInDeletedPage();
             passed.add("a page-sized component with nine texture views deleted in a page that leaves");
+            transparentInDeletedPage();
+            passed.add("a transparent page-sized web view and a component deleted in a page that leaves");
             unseenInDeletedPage();
             passed.add("components out of sight deleted in a page that leaves");
             innerFlightInDeletedPage();
@@ -2714,6 +2718,89 @@ public final class HeroFlightRegression extends Instrumentation {
                     if (boxes[i] == null) continue;
                     if (boxes[i].getParent() != null) pageRoot.removeView(boxes[i]);
                     boxes[i].destroy();
+                }
+                host.mounter.views.put(PAGE, host.screens[PAGE]);
+            });
+        }
+        nothingSent("a page the app took out during the gesture");
+    }
+
+    /**
+     * The app deletes, in the page the finger drags back, a page-sized web view it shows fully transparent (a player
+     * kept for its sound) and a component a sixth of the page wide. The web view shows nothing: it has no still and
+     * stops at once, leaving the frame's web view and pixels to what shows, and the component has its still. Before,
+     * the web view, showing most by its bounds, came first and took the frame's budget.
+     */
+    private void transparentInDeletedPage() throws Exception {
+        routes(LIST, PAGE);
+        settled(PAGE);
+        Box pageRoot = host.screens[PAGE].root;
+        int[] destroyed = new int[1];
+        ComponentBox[] box = {null};
+        AtomicReference<WebBox> made = new AtomicReference<>();
+        onMain(() -> {
+            int w = pageRoot.getWidth(), h = pageRoot.getHeight();
+            WebBox web = (WebBox) WebBox.make(host, host.mounter, CLEAR_WEB);
+            host.mounter.views.put(CLEAR_WEB, web);
+            HostActivity.frame(web, 0, 0, w, h);
+            pageRoot.addView(web);
+            web.configure(new Object[] {2, "<body style='background: #00a000'></body>", "https://nsh.test/"}, null,
+                    null, null, true, false, false, false, null, null);
+            // Its element's `opacity: 0`.
+            web.setAlpha(0);
+            made.set(web);
+            box[0] = redComponent(pageRoot, CLEAR_SHOWN, w / 6, h / 6, w / 6, w / 6, destroyed, 0);
+        });
+        WebBox web = made.get();
+        List<Bitmap> stills = new ArrayList<>();
+        try {
+            await(() -> web.stillOf() != null && web.stillOf().getWidth() > 0 && box[0].getChildAt(0).getWidth() > 0);
+            sent();
+            onMain(() -> {
+                stacks().add(host.stack);
+                host.stack.backStarted();
+                host.stack.backProgressed(0.3f);
+            });
+            await(() -> host.stack.flight() != null && host.stack.flight().flying() > 0);
+            onMain(() -> {
+                host.stack.screens.remove((Integer) PAGE);
+                host.stack.popped.remove((Integer) PAGE);
+                host.stack.reconcile();
+                try {
+                    Frozen.refreshRate = 60;
+                    deleteBatch(CLEAR_WEB, CLEAR_SHOWN);
+                    require(host.mounter.stills(pageRoot).web == 0, "the transparent web view takes no web view's"
+                            + " still of the frame");
+                } finally {
+                    Frozen.refreshRate = 0;
+                }
+                require(web.getChildCount() == 0 && web.stillOf() == null, "the transparent web view stops and"
+                        + " goes, with no still (" + web.getChildAt(0) + ")");
+                require(destroyed[0] == 1, "the component hears at once that its element is gone (" + destroyed[0]
+                        + ")");
+                View shown = box[0].getChildAt(0);
+                require(shown instanceof Frozen, "the component that shows has a still (" + shown + ")");
+                stills.add(((Frozen) shown).still());
+            });
+            onMain(() -> require(host.stack.backInvoked(), "letting go ends the app's pop"));
+            settled(LIST);
+            await(() -> host.stack.flight() == null);
+            onMain(() -> {
+                require(web.getParent() == null, "the web view's box is let go once its page left");
+                require(box[0].getParent() == null, "the component's box is let go once its page left");
+                require(destroyed[0] == 1, "the component is told once (" + destroyed[0] + ")");
+            });
+            for (Bitmap still : stills) await(still::isRecycled);
+        } finally {
+            onMain(() -> {
+                stacks().remove(host.stack);
+                host.mounter.views.remove(CLEAR_WEB);
+                host.mounter.views.remove(CLEAR_SHOWN);
+                if (web.getParent() != null) pageRoot.removeView(web);
+                web.destroy();
+                if (box[0] != null) {
+                    if (box[0].getParent() != null) pageRoot.removeView(box[0]);
+                    box[0].destroy();
                 }
                 host.mounter.views.put(PAGE, host.screens[PAGE]);
             });

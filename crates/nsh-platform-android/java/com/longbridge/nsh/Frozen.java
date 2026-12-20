@@ -75,10 +75,11 @@ final class Frozen extends View {
     /**
      * Stills of what each of {@code views} shows now (null entries have none), to lay out over their bounds, drawn
      * within what the frame's budget has left: the views that show most first, so a page-sized view deleted after
-     * small ones still has its still. A view has none (null) when no part of it shows (hidden, out of the window,
-     * clipped away by what holds it), the budget has too little left for it, the frame already drew its web view or
-     * has fewer read-backs left than the texture views it shows, it holds a surface the app's window does not draw
-     * ({@link SurfaceView}), its software drawing fails (a hardware bitmap in it), or the memory for it is short.
+     * small ones still has its still. A view has none (null) when no part of it shows (hidden, fully transparent, out
+     * of the window, clipped away by what holds it), the budget has too little left for it, the frame already drew its
+     * web view or has fewer read-backs left than the texture views it shows, it holds a surface the app's window does
+     * not draw ({@link SurfaceView}), its software drawing fails (a hardware bitmap in it), or the memory for it is
+     * short.
      */
     static Frozen[] of(View[] views, Mounter mounter) {
         Frozen[] stills = new Frozen[views.length];
@@ -86,7 +87,10 @@ final class Frozen extends View {
         for (int i = 0; i < views.length; i++) {
             View view = views[i];
             // A view draws itself even when hidden: what its parents would not draw has no still.
-            if (view == null || view.getWidth() <= 0 || view.getHeight() <= 0 || !view.isShown()) continue;
+            if (view == null || view.getWidth() <= 0 || view.getHeight() <= 0 || !view.isShown()
+                    || transparent(view)) {
+                continue;
+            }
             Rect area = new Rect();
             if (shown(view, area)) shown.add(new Candidate(i, view, area));
         }
@@ -240,6 +244,20 @@ final class Frozen extends View {
     static long floor(View view) {
         android.util.DisplayMetrics screen = view.getResources().getDisplayMetrics();
         return Math.max(1, (long) screen.widthPixels * screen.heightPixels / 32);
+    }
+
+    /**
+     * Whether {@code view}, or what holds it in its page, is fully transparent: it draws, but shows nothing. The page
+     * itself and what holds it are left out: their opacity is the transition's, the page leaving. So is a transition
+     * alpha: a flight hides its heroes through it while they show in it.
+     */
+    private static boolean transparent(View view) {
+        for (View v = view; v != null && !(v instanceof StackBox.ScreenBox); ) {
+            if (v.getAlpha() == 0) return true;
+            ViewParent p = v.getParent();
+            v = p instanceof View ? (View) p : null;
+        }
+        return false;
     }
 
     /**
