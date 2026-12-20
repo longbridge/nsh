@@ -65,6 +65,7 @@ mod roving;
 mod scrollbar;
 mod select;
 mod sheet;
+mod shortcut_input;
 #[cfg(any(feature = "editor", feature = "rich-editor"))]
 mod sink_text;
 mod slider;
@@ -237,6 +238,9 @@ pub use crate::{
         SelectValue, select,
     },
     sheet::{Sheet, SheetDetent, SheetElement, SheetEvent, SheetProps, sheet},
+    shortcut_input::{
+        ShortcutInput, ShortcutInputElement, ShortcutInputEvent, ShortcutInputProps, shortcut_input,
+    },
     slider::{
         Slider, SliderApi, SliderElement, SliderEvent, SliderProps, SliderScale, SliderThumb,
         SliderThumbContext, SliderValue, slider,
@@ -357,10 +361,11 @@ pub mod parts {
         Collapsible, ColorArea, ColorEyeDropper, ColorField, ColorPicker, ColorSlider, ColorSwatch,
         Combobox, Command, ContextMenu, DataTable, DatePicker, DockArea, HoverCard, Link, Menu,
         MenuButton, MenuItem, MenuSeparator, NumberInput, OtpInput, Pagination, Popover, Progress,
-        Radio, RadioGroup, ResizablePanel, ResizablePanelGroup, Scrollbar, Select, Sheet, Slider,
-        SplitView, Submenu, Switch, Tab, Table, TableBody, TableCaption, TableCell, TableFooter,
-        TableHead, TableHeader, TableRow, Tabs, TextView, TimeField, TitleBar, Toast, ToastStack,
-        Toggle, ToggleGroup, Toolbar, ToolbarGroup, ToolbarSeparator, Tooltip, Tree,
+        Radio, RadioGroup, ResizablePanel, ResizablePanelGroup, Scrollbar, Select, Sheet,
+        ShortcutInput, Slider, SplitView, Submenu, Switch, Tab, Table, TableBody, TableCaption,
+        TableCell, TableFooter, TableHead, TableHeader, TableRow, Tabs, TextView, TimeField,
+        TitleBar, Toast, ToastStack, Toggle, ToggleGroup, Toolbar, ToolbarGroup, ToolbarSeparator,
+        Tooltip, Tree,
     };
     #[cfg(feature = "editor")]
     use crate::{DiffView, Editor};
@@ -565,9 +570,12 @@ pub mod parts {
         registry.register::<Tree>();
     }
 
-    /// `NumberInput` and `OtpInput`.
+    /// `NumberInput`, `OtpInput` and `ShortcutInput`.
     pub fn fields(registry: &mut Registry) {
-        registry.register::<NumberInput>().register::<OtpInput>();
+        registry
+            .register::<NumberInput>()
+            .register::<OtpInput>()
+            .register::<ShortcutInput>();
     }
 
     /// `TextView`: Markdown and HTML documents.
@@ -766,6 +774,7 @@ mod tests {
                 "MenuSeparator",
                 "NumberInput",
                 "OtpInput",
+                "ShortcutInput",
                 "Pagination",
                 "Popover",
                 "Progress",
@@ -943,6 +952,7 @@ pub const COMPONENT_PARTS: &[(&str, &str)] = &[
     ("Tree", "tree"),
     ("NumberInput", "fields"),
     ("OtpInput", "fields"),
+    ("ShortcutInput", "fields"),
     ("TextView", "text_view"),
     #[cfg(feature = "editor")]
     ("Editor", "editor"),
