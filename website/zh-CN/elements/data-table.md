@@ -434,7 +434,7 @@ const columns: DataTableColumn[] = [
 | `onSortChange` | `.on_sort_change(\|sort: &Option<DataTableSort>\| ..)` | 按下了排序按钮：`{ sort }`，下一个排序 `{ key, direction }` 或 `null`。 |
 | `onColumnResize` | `.on_column_resize(\|key: &SharedString, width: &Points\| ..)` | 列被调整宽度（`{ key, width }`），拖动的每一步都会触发，适配设置宽度时再触发一次。 |
 | `onColumnMove` | `.on_column_move(\|event: &DataTableColumnMove\| ..)` | 列被移动：`{ key, from, to, order }`。 |
-| `onScroll` | `.on_scroll(\|e: &DataTableEvent\| ..)` | 布局完成时，以及偏移量或尺寸变化时，报告 `{ offset, contentSize, size }`。即使只滚动了半行也会触发。内容和视口尺寸均以点为单位，不含表头、行号和固定列。 |
+| `onScroll` | `.on_scroll(\|e: &DataTableScrollEvent\| ..)` | 布局完成时，以及偏移量或尺寸变化时，报告 `{ offset, contentSize, size }`。即使只滚动了半行也会触发。内容和视口尺寸均以点为单位，不含表头、行号和固定列。 |
 | `onVisibleRowsChange` | `.on_visible_rows_change(\|range: &DataTableRange\| ..)` | 视野中的行变了：`{ range }`，一个 `{ start, end }`。在这里获取行。 |
 | `onVisibleColumnsChange` | `.on_visible_columns_change(\|range: &DataTableRange\| ..)` | 视野中的滚动列变了：`{ range }`。 |
 | `onLoadMore` | `.on_load_more(\|\| ..)` | 在 `hasMore` 且未 `loading` 时，视野中的行进入了最后一行的 `loadMoreThreshold` 范围内。 |
