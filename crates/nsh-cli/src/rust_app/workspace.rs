@@ -243,6 +243,9 @@ incremental = false
         )?;
         self.follow_nsh_patches(ws);
         self.unify_features(ws);
+        if self.shared {
+            kit::apply(ws);
+        }
         Ok(())
     }
 

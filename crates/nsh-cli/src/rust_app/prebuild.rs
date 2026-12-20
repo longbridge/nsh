@@ -212,8 +212,17 @@ pub(crate) fn prebuild_shared(dir: &Path) -> anyhow::Result<()> {
     }
     set_current(app.clone());
     let started = std::time::Instant::now();
+    let kit_out = env::var_os("NSH_KIT_OUT").filter(|v| !v.is_empty());
+    if kit_out.is_some() {
+        // Built from vendored sources only: what a kit's user finds fresh.
+        app.write_workspace()?;
+        kit::vendor_for_kit(&app.workspace)?;
+    }
     app.describe()?;
     crate::runtime::file(target.platform(), false)?;
+    if let Some(out) = kit_out {
+        kit::write_kit(&app.workspace, Path::new(&out))?;
+    }
     ui::done(format!(
         "built the app's nshm for `nsh run` in {}",
         ui::duration(started.elapsed())

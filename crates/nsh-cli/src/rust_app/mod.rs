@@ -78,6 +78,7 @@ mod build;
 mod crates;
 mod features;
 mod hack;
+mod kit;
 mod patches;
 mod prebuild;
 mod workspace;
