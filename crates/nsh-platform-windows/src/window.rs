@@ -2262,7 +2262,12 @@ fn window_api(
             if !active {
                 // The press on a drag region it held will see no release.
                 crate::chrome::press_lost(surface, hwnd);
-                crate::input::window_deactivated(surface, data.window.unwrap_or(ROOT_ID));
+                crate::input::window_deactivated(
+                    surface,
+                    data.window.unwrap_or(ROOT_ID),
+                    hwnd,
+                    HWND(lparam.0 as _),
+                );
             }
             match data.window {
                 Some(id) => {
