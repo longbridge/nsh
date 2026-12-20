@@ -1234,6 +1234,16 @@ impl AppView {
             }
         }
         let handled = if let Some(stroke) = stroke
+            && nsh_core::input::presses_focused_control(stroke.key, stroke.modifiers)
+            && self.keyboard.key_focus(&self.tree).control
+        {
+            self.keyboard.action(
+                crate::key_scheme::Action::Activate,
+                &mut self.tree,
+                &self.geometry,
+                &control,
+            )
+        } else if let Some(stroke) = stroke
             && ((!field_selected
                 && self.selection.copy_key(
                     key,
@@ -1253,7 +1263,8 @@ impl AppView {
                 || crate::key_scheme::arrow(stroke).is_some_and(|arrow| {
                     self.keyboard
                         .shortcut(&self.tree, arrow, repeat, command_key, &control)
-                })) {
+                }))
+        {
             Handled::Yes
         } else if let Some(stroke) = stroke
             && let Some(crate::key_scheme::Action::Search(forward)) =
