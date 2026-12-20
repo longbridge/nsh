@@ -355,8 +355,8 @@ function light(picture: Picture, y: number, x0: number, x1: number) {
 test("halfway through the back button's pop, the hero is halfway to its source", async () => {
   const app = await open("./Hero.tsx");
   const { source, hero } = await openHero(app, "photo");
-  // The pop runs by itself, with no point a finger holds it at: UIKit
-  // holds it halfway from its first frame on, for the picture.
+  // The pop runs by itself, with no point a finger holds it at: the test
+  // agent holds it halfway once its first frame showed, for the picture.
   await app.press("text:Hold the pop");
   expect(await held(app, "false")).toBe("held:true");
   let mid: Picture;
@@ -378,6 +378,12 @@ test("halfway through the back button's pop, the hero is halfway to its source",
   expect(Math.abs(done - page)).toBeLessThan(0.06);
   expect(along(mid.magenta, hero, source, page)).toBe(true);
   expect(mid.magenta.count).toBeGreaterThan(0.85 * width(mid.magenta) * height(mid.magenta));
+  // Its corners halfway from the hero's (square) to the source's, as along
+  // the swipe.
+  const cut = width(mid.magenta) * height(mid.magenta) - mid.magenta.count;
+  console.log(`mid corners cut ${cut} px`);
+  expect(cut).toBeGreaterThan(400);
+  expect(cut).toBeLessThan(900);
   // Both pages show their backgrounds above the band: the list on the
   // left, under UIKit's shade, the page that leaves on the right.
   const row = mid.band - 60;
