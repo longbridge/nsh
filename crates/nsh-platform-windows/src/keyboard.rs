@@ -377,7 +377,7 @@ pub(crate) fn key_target(surface: &Surface, window: NodeId) -> Option<NshView> {
 /// stays the field's.
 fn passing_field(surface: &Surface, window: NodeId, event: &KeyEvent) -> Option<NshView> {
     let field = crate::text_input::focused_in(surface, window)?;
-    let stroke = capture_keystroke(event);
+    let stroke = crate::keymap::keystroke(event);
     let composing =
         crate::text_input::is_composing(&field) || event.vk == crate::keymap::VK_PROCESSKEY;
     nsh_core::keyboard::input_passes_key(
