@@ -1601,13 +1601,15 @@ impl Editor {
     /// Scrolls the text sideways so the character at `at` is at the client
     /// rectangle's left edge, as near as the text lets it.
     pub(crate) fn scroll_to_left_edge(&self, at: u32) {
-        let dx = self.position(at).x - self.props().client.left;
+        // Saturating: a client rectangle far off the window (a field laid out
+        // at an extreme position) must not overflow.
+        let dx = self.position(at).x.saturating_sub(self.props().client.left);
         if dx == 0 {
             return;
         }
         let mut scroll = POINT::default();
         self.send(EM_GETSCROLLPOS, 0, &mut scroll as *mut _ as isize);
-        scroll.x = (scroll.x + dx).max(0);
+        scroll.x = scroll.x.saturating_add(dx).max(0);
         self.send(EM_SETSCROLLPOS, 0, &mut scroll as *mut _ as isize);
     }
 
@@ -1621,9 +1623,9 @@ impl Editor {
             page
         } else {
             let c = self.props().client;
-            c.bottom - c.top
+            c.bottom.saturating_sub(c.top)
         };
-        (max - page).max(min).max(0)
+        max.saturating_sub(page).max(min).max(0)
     }
 
     /// Draws the text into `target` (an `ID2D1RenderTarget` whose
@@ -3071,6 +3073,80 @@ mod tests {
         drop(e);
         // SAFETY: destroys the test window we created above.
         let _ = unsafe { DestroyWindow(hwnd) };
+    }
+
+    /// Clamped off-screen and inverted client rectangles never overflow
+    /// `scroll_to_left_edge` or `scroll_limit`, and extreme `i32` bounds in
+    /// `props().client` saturate cleanly instead of panicking.
+    #[test]
+    fn clamped_and_inverted_client_rectangles_saturate_scroll_arithmetic() {
+        use windows::Win32::UI::Controls::RichEdit::{
+            TXTBIT_CLIENTRECTCHANGE, TXTBIT_EXTENTCHANGE, TXTBIT_SCROLLBARCHANGE,
+        };
+        let bound = 32_000;
+        for rect in [
+            RECT {
+                left: bound,
+                top: bound,
+                right: bound + 200,
+                bottom: bound + 30,
+            },
+            RECT {
+                left: -bound,
+                top: -bound,
+                right: -bound + 200,
+                bottom: -bound + 30,
+            },
+            RECT {
+                left: 0,
+                top: 0,
+                right: bound,
+                bottom: 30,
+            },
+            RECT {
+                left: 300,
+                top: 40,
+                right: 10,
+                bottom: 10,
+            },
+        ] {
+            let (e, _) = editor();
+            type_in(&e, "clamped client scroll arithmetic check");
+            e.set_focus(true);
+            e.update(
+                |p| p.client = rect,
+                TXTBIT_CLIENTRECTCHANGE | TXTBIT_EXTENTCHANGE | TXTBIT_SCROLLBARCHANGE,
+            );
+            let end = e.text_units().len() as u32;
+            let _ = e.position(end);
+            e.scroll_to_left_edge(3);
+            assert!(e.scroll_limit() >= 0, "{rect:?}");
+            assert_eq!(e.text_units().len() as u32, end, "{rect:?}");
+            e.set_focus(false);
+        }
+
+        // Verify direct `i32` saturation in `scroll_limit` and
+        // `scroll_to_left_edge` without passing unguarded `i32::MAX` bounds
+        // into `OnTxPropertyBitsChange`.
+        let (e, _) = editor();
+        type_in(&e, "direct saturation check");
+        e.host().props.borrow_mut().client = RECT {
+            left: i32::MAX,
+            top: i32::MAX,
+            right: i32::MIN,
+            bottom: i32::MIN,
+        };
+        assert!(e.scroll_limit() >= 0);
+        e.scroll_to_left_edge(3);
+
+        e.host().props.borrow_mut().client = RECT {
+            left: 0,
+            top: i32::MIN,
+            right: 200,
+            bottom: i32::MAX,
+        };
+        assert_eq!(e.scroll_limit(), 0);
+        e.host().props.borrow_mut().client = RECT::default();
     }
 
     #[test]
