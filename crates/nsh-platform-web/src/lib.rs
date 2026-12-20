@@ -1367,7 +1367,7 @@ pub unsafe extern "C" fn nsh_after_gate(ptr: *const u8, len: usize) -> f64 {
         return pump();
     }
     // A Rust app's shaders that waited for their gate (`shader::note`).
-    #[cfg(feature = "rust-parts")]
+    #[cfg(all(feature = "rust-parts", feature = "shader"))]
     if gate == "nsh_feature_shader" {
         let waiting = shader::gate_ran();
         if !waiting.is_empty() {
