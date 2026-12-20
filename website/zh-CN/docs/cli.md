@@ -138,7 +138,7 @@ nsh dev [ENTRY] [--target macos|linux|windows|ios|android|gpui|tui|web|catalyst]
 ## nsh test
 
 ```sh
-nsh test [PATH] [--filter <NAME>] [--release] [--coverage] [--trace] [--fps] [--junit <FILE>] [--jobs <N>] [--target <TARGET>] [--browser <PATH>] [--web-host <JS>] [--device <DEVICE>] [--display <N>] [--foreground] [--headless] [--attach[=<PORT>]]
+nsh test [PATH] [--filter <NAME>] [--only-failed] [--bail[=<N>]] [--retry <N>] [--changed[=<BASE>]] [--release] [--coverage] [--trace] [--fps] [--reporter <REPORTER>] [--junit <FILE>] [--jobs <N>] [--target <TARGET>] [--browser <PATH>] [--web-host <JS>] [--device <DEVICE>] [--display <N>] [--foreground] [--headless] [--attach[=<PORT>]]
 ```
 
 以无界面方式运行应用的测试（[测试](./testing-and-trace.md)）：运行目录 `PATH`（默认为当前目录；跳过隐藏目录、`node_modules`、`target` 和 Git 忽略的内容，除非 `PATH` 就是这个目录）中的测试文件（`*.test.tsx`、`*.test.ts`，导入 `nsh/test`），或者测试文件 `PATH` 本身。如果传入的是带有自己 Rust crate 的应用（`nsh.json` `"rust"`：Rust 应用，或带 crate 的 TSX 应用）的目录，它会先在目录中每个 crate 自己的目录下运行 `cargo test`，并把每个 Rust 测试与 TypeScript 测试一起显示和计数，归在其测试目标的文件下（`src/lib.rs › tests::adds`）；只有 Rust 测试的 Rust 应用也这样测试。每个测试文件在各自的引擎上运行，测试打开的每个应用又在另一个全新的引擎上运行。它为每个测试打印一行；失败时还会打印抛出的内容、它在测试文件中的位置和屏幕上的文字。只要有失败，就以非零退出码结束。如果传入的是应用入口（`nsh test App.tsx`；Rust 应用为 `nsh test nsh.json`），它会在真实网络下打开应用，让它运行 1.2 s，然后执行标准输入给出的步骤（`await app.press("Add")`，其中 `app` 就是这个应用）。TSX 应用在 CLI 自己的进程里运行；带有自己 Rust crate 的应用在用这些 crate 构建的无界面运行器中运行，由 CLI 为它构建入口。除非测试以 Android 打开应用（`open` 的 `platform`），无界面运行按 iOS 处理：`platform.os` 为 `"ios"`，`ios:` 类和 `ios={{…}}` 属性都会生效。
@@ -151,10 +151,15 @@ nsh test [PATH] [--filter <NAME>] [--release] [--coverage] [--trace] [--fps] [--
 | 参数 | 说明 |
 |---|---|
 | `--filter <NAME>` | 只运行名称（前面带上所在 `describe` 块的名称）包含 `NAME` 的测试；对 crate 则是 `cargo test <NAME>`。 |
+| `--only-failed` | 只重新运行上一次运行中失败的测试文件和测试用例（记录在 `.nsh/test/last-failed.json`）。 |
+| `--bail[=<N>]` | 出现 `N` 次失败后，停止运行剩余的测试和文件（不带值时为 1）。省略 `N` 时，请把 `PATH` 写在 `--bail` 前面，或写成 `--bail=N` 或 `--`。 |
+| `--retry <N>` | 失败的测试最多再重试 `N` 次（默认 0），每次都会干净地重新运行 `beforeEach` 和 `afterEach`，并重新打开全新的应用。 |
+| `--changed[=<BASE>]` | 只运行受 Git 变更影响的测试文件，变更包括自 `BASE` 以来暂存的、未暂存的、已提交的和未跟踪的文件。`BASE` 默认为 `HEAD`；工作区干净时，回退到与 `origin/main` 的合并基点（依次再试 `main`、`origin/master`、`master`）。共享配置、清单、Rust 源码或被删除的非测试文件发生变化时，改为运行全部测试。省略 `BASE` 时，请把 `PATH` 写在 `--changed` 前面，或写成 `--changed=BASE`。 |
 | `--release` | 对被测应用 bundle 压缩代码并去掉调试信息。对带有 Rust crate（`nsh.json` `"rust"` 或 Rust nshm）的应用，还会以 `cargo test --release` 运行其 crate 测试，并以优化模式（`--release`）构建其无界面运行器和开发宿主，与打包时一致。 |
 | `--coverage` | 在无界面测试中收集行覆盖率和函数覆盖率。 |
 | `--trace` | 打印测试所打开应用的每个挂载批次，标注它所属的步骤（`── press(Add): 7 items`），以及每次 commit 的耗时：首帧、一个步骤或一帧滚动的开销。加上 `--target` 时，是 host 的批次和耗时。 |
 | `--fps` | 配合 `--target linux`、`macos`、`windows`、`ios` 或 `android`：host 每秒输出一行性能监视器读数（帧率、帧各阶段、commit、CPU、内存），用 `-v` 显示。 |
+| `--reporter <REPORTER>` | 结果的格式：`default` 是 stderr 上的终端输出；`json` 在 stdout 上输出一份带版本号的 JSON 文档，供智能体和工具使用。`json` 与 `--trace` 冲突。 |
 | `--junit <FILE>` | 同时把结果以 JUnit XML 报告写入 `FILE`，CI 服务按这种格式展示测试结果：每个测试文件一个 `testsuite`，每个测试一个 `testcase`。 |
 | `-j, --jobs <N>` | 同时运行的测试文件数，每个文件用自己的引擎（默认等于 CPU 核数）。结果仍按文件顺序逐个显示。仅限无界面运行：带 `--target` 或 `--trace` 时逐个运行。 |
 | `--target <TARGET>` | 在该平台的开发 host 上运行测试打开的应用，而不是 headless（`macos`、`linux`、`windows`、`gpui`、`tui`、`web`、`ios` 和 `android`；`tui` 在内存终端里运行，`web` 在 headless 的 Chrome、Edge 或 Chromium 里运行）：步骤用平台自己的输入执行（[测试](./testing-and-trace.md#在真实平台上运行)），`open` 会按该平台检查它的选项，平台无法满足的选项会被拒绝（`ERR_NSH_TEST_UNSUPPORTED`：iOS 和 Android 上的 `width` 与 `height`、属于另一类设备的 `platform`）。crate 的 Rust 测试在本机运行，属于不带 `--target` 的运行。 |
