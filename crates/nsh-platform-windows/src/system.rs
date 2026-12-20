@@ -926,6 +926,7 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
         Command::Announce(text) => crate::access::announce(surface, text),
         Command::PerfMonitor(true) => surface.enable_fps(),
         Command::PerfMonitor(false) => surface.disable_fps(),
+        Command::PerfMonitorMode(mode) => surface.set_fps_mode(*mode),
         Command::Notification(command) => crate::notifications::command(surface, command),
         Command::MediaSession(command) => crate::media_session::command(surface, command),
         Command::Audio(command) => {
