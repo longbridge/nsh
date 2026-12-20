@@ -1347,7 +1347,7 @@ mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let listens: Vec<_> = ops
             .iter()
             .filter(|o| {
@@ -1380,7 +1380,7 @@ mod tests {
         host.eval_source(r#"import { text } from "nsh:rt"; text(globalThis.log.join("|"));"#)
             .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let log = ops
             .iter()
             .find_map(|o| match o {
@@ -1434,7 +1434,7 @@ mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         host.dispatch_event(
             4,
             EventKind::Touch,
@@ -1453,7 +1453,7 @@ mod tests {
         host.eval_source(r#"import { text } from "nsh:rt"; text(globalThis.log.join("|"));"#)
             .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let log = ops
             .iter()
             .find_map(|o| match o {
@@ -1512,7 +1512,7 @@ mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let send = |phase, fingers: &[(u32, f32, f32, bool)], t| {
             host.dispatch_event(4, EventKind::Touch, &positioned(phase, fingers, t));
         };
@@ -1537,7 +1537,7 @@ mod tests {
         host.eval_source(r#"import { text } from "nsh:rt"; text(globalThis.log.join("|"));"#)
             .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let log = ops
             .iter()
             .find_map(|o| match o {
@@ -1591,7 +1591,7 @@ mod tests {
         host.eval_source(r#"import { text } from "nsh:rt"; text(globalThis.log.join("|"));"#)
             .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let log = ops
             .iter()
             .rev()
@@ -1762,7 +1762,7 @@ mod tests {
                 insert(root, () => shown() ? branch : null);
             "#).unwrap();
             let mut ops = Vec::new();
-            host.take_ops(&mut ops);
+            ops.extend(host.take_ops().ops);
             let id = ops
                 .iter()
                 .find_map(|op| match op {
@@ -1805,7 +1805,7 @@ mod tests {
                     .unwrap()
             );
             ops.clear();
-            host.take_ops(&mut ops);
+            ops.extend(host.take_ops().ops);
             assert_eq!(
                 ops.iter()
                     .filter(|op| matches!(
@@ -1848,10 +1848,10 @@ mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let clears = |host: &Host| {
             let mut ops = Vec::new();
-            host.take_ops(&mut ops);
+            ops.extend(host.take_ops().ops);
             ops.iter()
                 .filter(|o| {
                     matches!(
@@ -1898,7 +1898,7 @@ mod tests {
         host.eval_source(r#"import { text } from "nsh:rt"; text(globalThis.log.join("|"));"#)
             .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let log = ops
             .iter()
             .rev()
@@ -1952,7 +1952,7 @@ mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
 
         // `e.stopPropagation()` and `e.nativeEvent.stopPropagation()` both stop bubbling.
         host.dispatch_event(
@@ -2005,7 +2005,7 @@ mod tests {
             r#"import { text } from "nsh:rt"; text(`${globalThis.log.join("|")}:${globalThis.moves}`);"#,
         )
         .unwrap();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let summary = ops
             .iter()
             .rev()
