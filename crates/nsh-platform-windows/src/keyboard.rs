@@ -1315,6 +1315,19 @@ fn dom_code(event: &KeyEvent) -> &'static str {
     }
 }
 
+/// Whether `event` on `view` is captured by a mounted rule. Keys an input
+/// method is translating (`VK_PROCESSKEY`) are never captured, not even by
+/// [`nsh_core::KeyCapture::All`], so `TranslateMessage` and the IME still
+/// receive them while the view hears the event with `is_composing: true`
+/// and `default_prevented: false`.
+fn captures_event(surface: &Surface, view: &NshView, event: &KeyEvent) -> bool {
+    if event.vk == crate::keymap::VK_PROCESSKEY {
+        return false;
+    }
+    let stroke = crate::keymap::keystroke(event);
+    captures(surface, view, stroke.as_ref())
+}
+
 /// The core event of `event`, with the transition's capture decision.
 #[allow(
     clippy::field_reassign_with_default,
@@ -1342,8 +1355,7 @@ pub(crate) fn press(surface: &std::rc::Rc<Surface>, event: &KeyEvent) -> bool {
     if !listens(surface, &view) {
         return false;
     }
-    let stroke = crate::keymap::keystroke(event);
-    let captured = captures(surface, &view, stroke.as_ref());
+    let captured = captures_event(surface, &view, event);
     // A typing key under a `captureKeys="text"` rule moves into its input
     // before any default: `TranslateMessage` already queued its `WM_CHAR`
     // (or updated the thread's dead-key state), which now delivers there.
@@ -1493,8 +1505,7 @@ pub(crate) fn release(surface: &std::rc::Rc<Surface>, event: &KeyEvent) {
     if crate::system::dialog_shown(surface) {
         return;
     }
-    let stroke = crate::keymap::keystroke(event);
-    let captured = captures(surface, &view, stroke.as_ref());
+    let captured = captures_event(surface, &view, event);
     let mut key = core_event(event, false, captured);
     key.is_composing |= crate::text_input::is_composing(&view);
     key.timestamp = surface.event_time(event.time);
@@ -1549,14 +1560,18 @@ pub(crate) fn suppress_translation(msg: &mut MSG) -> bool {
 /// consumed by a mounted capture rule: the decision [`press`] makes when
 /// the message is dispatched.
 fn captured_now(surface: &Surface, window: NodeId, event: &KeyEvent) -> bool {
+    // A modal alert dialog over this window owns its keyboard: leave its
+    // key downs to `TranslateMessage` and `system::key`.
+    if crate::system::dialog_shown_in(surface, window) {
+        return false;
+    }
     let Some(view) = key_target(surface, window) else {
         return false;
     };
     if !listens(surface, &view) {
         return false;
     }
-    let stroke = crate::keymap::keystroke(event);
-    captures(surface, &view, stroke.as_ref())
+    captures_event(surface, &view, event)
 }
 
 #[cfg(test)]
@@ -3019,5 +3034,503 @@ mod tests {
         assert!(press(&surface, &key(0x41)));
         assert_eq!(focused_in(&surface, ROOT_ID).as_ref(), Some(&portal_stop));
         assert!(crate::text_input::focused_in(&surface, ROOT_ID).is_none());
+    }
+
+    fn alert_dialog(id: u32) -> nsh_core::AlertDialogRequest {
+        nsh_core::AlertDialogRequest {
+            id,
+            title: Some("Confirm?".into()),
+            message: None,
+            buttons: vec![
+                nsh_core::DialogButton {
+                    text: "Cancel".into(),
+                    style: nsh_core::DialogButtonStyle::Cancel,
+                },
+                nsh_core::DialogButton {
+                    text: "OK".into(),
+                    style: nsh_core::DialogButtonStyle::Default,
+                },
+            ],
+            cancelable: true,
+            sheet: false,
+            input: None,
+        }
+    }
+
+    /// Windows' close shortcut (`Alt+F4`) is never captured, not even under
+    /// `KeyCapture::All` or an explicit `KeyCapture::keys` rule: the focused
+    /// view still receives `KeyDown`/`KeyUp` with `default_prevented: false`.
+    /// `Ctrl+Q`, `F11`, non-close `F4` variants, and modifier keys remain
+    /// capturable for terminal and editor views.
+    #[test]
+    fn alt_f4_is_never_captured_while_ctrl_q_and_f11_stay_capturable() {
+        let surface = surface();
+        let view = focusable(&surface, 2);
+        let mut mask = EventMask::default();
+        mask.set(EventKind::KeyDown, true);
+        mask.set(EventKind::KeyUp, true);
+        apply(
+            &surface,
+            &[MountItem::Events {
+                id: 2,
+                events: mask,
+            }],
+        );
+        let set_capture = |capture: nsh_core::KeyCapture| {
+            let mut props = view.state().props.clone();
+            props.key_capture = capture;
+            apply(&surface, &[MountItem::ViewProps { id: 2, props }]);
+        };
+        set_capture(nsh_core::KeyCapture::All);
+        assert!(focus_control(&surface, &view));
+
+        let with = |vk: u16, modifiers: Modifiers, sys: bool| KeyEvent {
+            modifiers,
+            sys,
+            ..key(vk)
+        };
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        };
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+
+        let alt_f4_stroke = stroke("alt+f4");
+        let alt_f4_down = with(0x73, alt, true);
+        assert!(
+            !captures(&surface, &view, Some(&alt_f4_stroke)),
+            "alt+f4 must not be captured under KeyCapture::All"
+        );
+        assert!(
+            !captured_now(&surface, ROOT_ID, &alt_f4_down),
+            "alt+f4 must not suppress translation"
+        );
+        surface.record_events();
+        assert!(
+            !press(&surface, &alt_f4_down),
+            "alt+f4 must not be consumed by press()"
+        );
+        let events = surface.take_events();
+        assert_eq!(events.len(), 1, "alt+f4 still delivers KeyDown");
+        match &events[0] {
+            (id, EventKind::KeyDown, EventPayload::Key(reported)) => {
+                assert_eq!(*id, view.id());
+                assert!(
+                    !reported.default_prevented,
+                    "alt+f4 KeyDown must report default_prevented = false"
+                );
+            }
+            other => panic!("unexpected event for alt+f4: {other:?}"),
+        }
+
+        let alt_f4_up = KeyEvent {
+            down: false,
+            ..alt_f4_down
+        };
+        surface.record_events();
+        release(&surface, &alt_f4_up);
+        let events = surface.take_events();
+        assert_eq!(events.len(), 1, "alt+f4 still delivers KeyUp");
+        match &events[0] {
+            (id, EventKind::KeyUp, EventPayload::Key(reported)) => {
+                assert_eq!(*id, view.id());
+                assert!(
+                    !reported.default_prevented,
+                    "alt+f4 KeyUp must report default_prevented = false"
+                );
+            }
+            other => panic!("unexpected release event for alt+f4: {other:?}"),
+        }
+
+        // An explicit `KeyCapture::keys` rule naming `alt+f4` cannot take it either.
+        set_capture(nsh_core::KeyCapture::keys([alt_f4_stroke]));
+        assert!(
+            !captures(&surface, &view, Some(&alt_f4_stroke)),
+            "alt+f4 must not be captured by explicit KeyCapture::keys"
+        );
+        assert!(!captured_now(&surface, ROOT_ID, &alt_f4_down));
+        assert!(!press(&surface, &alt_f4_down));
+
+        // `Ctrl+Q`, `F11`, non-close `F4` variants, and modifier keys stay
+        // captured under `KeyCapture::All`.
+        set_capture(nsh_core::KeyCapture::All);
+        let ctrl_alt = Modifiers { ctrl: true, ..alt };
+        let shift_alt = Modifiers { shift: true, ..alt };
+        let meta_alt = Modifiers { meta: true, ..alt };
+        for (name, event) in [
+            ("ctrl+q", with(0x51, ctrl, false)),
+            ("f11", with(0x7A, Modifiers::default(), false)),
+            ("f4", with(0x73, Modifiers::default(), false)),
+            ("ctrl+alt+f4", with(0x73, ctrl_alt, true)),
+            ("shift+alt+f4", with(0x73, shift_alt, true)),
+            ("meta+alt+f4", with(0x73, meta_alt, true)),
+            ("ctrl+s", with(0x53, ctrl, false)),
+            ("shift modifier", with(0x10, shift, false)),
+        ] {
+            assert!(
+                captured_now(&surface, ROOT_ID, &event),
+                "{name} should remain captured under KeyCapture::All"
+            );
+            assert!(
+                press(&surface, &event),
+                "{name} should remain consumed by press()"
+            );
+        }
+    }
+
+    /// An IME-processed key (`VK_PROCESSKEY`) is never captured, not even under
+    /// `KeyCapture::All`: `TranslateMessage` must still see it, and `KeyDown` /
+    /// `KeyUp` report `is_composing: true` and `default_prevented: false`.
+    #[test]
+    fn ime_processkey_is_never_captured() {
+        let surface = surface();
+        let view = focusable(&surface, 2);
+        let mut mask = EventMask::default();
+        mask.set(EventKind::KeyDown, true);
+        mask.set(EventKind::KeyUp, true);
+        apply(
+            &surface,
+            &[MountItem::Events {
+                id: 2,
+                events: mask,
+            }],
+        );
+        let mut props = view.state().props.clone();
+        props.key_capture = nsh_core::KeyCapture::All;
+        apply(&surface, &[MountItem::ViewProps { id: 2, props }]);
+        assert!(focus_control(&surface, &view));
+
+        let ime_down = key(crate::keymap::VK_PROCESSKEY);
+        assert!(crate::keymap::keystroke(&ime_down).is_none());
+        assert!(!captures_event(&surface, &view, &ime_down));
+        assert!(!captured_now(&surface, ROOT_ID, &ime_down));
+        // Contrast with a non-IME unmapped key (modifier): still captured by `All`.
+        assert!(captures_event(&surface, &view, &key(0x10)));
+
+        surface.record_events();
+        assert!(!press(&surface, &ime_down));
+        let events = surface.take_events();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            (id, EventKind::KeyDown, EventPayload::Key(reported)) => {
+                assert_eq!(*id, view.id());
+                assert_eq!(reported.key.as_str(), "Unidentified");
+                assert!(reported.is_composing);
+                assert!(!reported.default_prevented);
+            }
+            other => panic!("unexpected IME KeyDown event: {other:?}"),
+        }
+
+        let ime_up = KeyEvent {
+            down: false,
+            ..ime_down
+        };
+        surface.record_events();
+        release(&surface, &ime_up);
+        let events = surface.take_events();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            (id, EventKind::KeyUp, EventPayload::Key(reported)) => {
+                assert_eq!(*id, view.id());
+                assert!(reported.is_composing);
+                assert!(!reported.default_prevented);
+            }
+            other => panic!("unexpected IME KeyUp event: {other:?}"),
+        }
+    }
+
+    /// A modal alert dialog shown in one window stops `suppress_translation` /
+    /// `captured_now` only in that window, leaving capture active in other
+    /// windows and resuming once the dialog closes.
+    #[test]
+    fn modal_alert_stops_capture_in_its_window_only() {
+        use windows::Win32::{
+            Foundation::{HWND, LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{
+                DestroyWindow, DispatchMessageW, PM_REMOVE, PeekMessageW, PostMessageW,
+                TranslateMessage,
+            },
+        };
+
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        let mut env = surface.environment.get();
+        env.reduce_motion = true;
+        surface.environment.set(env);
+
+        let hwnd_a = crate::app_window::tests::open_test_window(&surface, 7, None);
+        let hwnd_b = crate::app_window::tests::open_test_window(&surface, 8, None);
+        let view_a = under(&surface, 7, 20, true);
+        let view_b = under(&surface, 8, 21, true);
+        for (id, view) in [(20, &view_a), (21, &view_b)] {
+            let mut props = view.state().props.clone();
+            props.key_capture = nsh_core::KeyCapture::All;
+            apply(&surface, &[MountItem::ViewProps { id, props }]);
+            assert!(focus_control(&surface, view));
+        }
+
+        let drain = |hwnd: HWND| {
+            let mut msg = MSG::default();
+            // SAFETY: draining queued messages on this thread's own test window.
+            unsafe {
+                while PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        };
+        let post_and_peek = |hwnd: HWND| -> MSG {
+            drain(hwnd);
+            // SAFETY: posting and peeking a key down on this thread's own test window.
+            unsafe {
+                PostMessageW(
+                    Some(hwnd),
+                    WM_KEYDOWN,
+                    WPARAM(0x41),
+                    LPARAM(1 | (0x1E << 16)),
+                )
+                .unwrap();
+            }
+            let mut msg = MSG::default();
+            // SAFETY: removing the posted message; the WH_GETMESSAGE hook runs on it.
+            assert!(unsafe { PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE).as_bool() });
+            msg
+        };
+
+        assert!(captured_now(&surface, 7, &key(0x41)));
+        assert!(captured_now(&surface, 8, &key(0x41)));
+
+        crate::system::show_dialog(&surface, 7, &alert_dialog(1));
+        assert!(
+            !captured_now(&surface, 7, &key(0x41)),
+            "alert dialog stops capture in its own window"
+        );
+        assert!(
+            captured_now(&surface, 8, &key(0x41)),
+            "alert dialog in window 7 does not affect window 8"
+        );
+        assert_eq!(
+            post_and_peek(hwnd_a).message,
+            WM_KEYDOWN,
+            "WM_KEYDOWN in the alerted window must not be rewritten"
+        );
+        assert_eq!(
+            post_and_peek(hwnd_b).message,
+            crate::window::WM_NSH_KEYDOWN,
+            "WM_KEYDOWN in the other window is still captured"
+        );
+
+        crate::system::clear(&surface);
+        assert!(
+            captured_now(&surface, 7, &key(0x41)),
+            "capture resumes after the alert dialog closes"
+        );
+        assert_eq!(post_and_peek(hwnd_a).message, crate::window::WM_NSH_KEYDOWN);
+
+        crate::app_window::close_all(&surface);
+        // SAFETY: destroying this test's own host window.
+        unsafe { DestroyWindow(app.hwnd()).unwrap() };
+    }
+
+    /// End-to-end Win32 message-loop test (via the real `WH_GETMESSAGE` hook,
+    /// `TranslateMessage`, and `DispatchMessageW`): under `KeyCapture::All`,
+    /// `VK_PROCESSKEY`, keys while a modal alert dialog is open, and `Alt+F4`
+    /// are not rewritten to `WM_NSH_*`, `F11` stays captured, and `Alt+F4`
+    /// still falls through to `DefWindowProcW` to close the window.
+    #[test]
+    fn suppress_translation_leaves_ime_alert_and_alt_f4_unmodified() {
+        use windows::Win32::{
+            Foundation::{HWND, LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{
+                DestroyWindow, DispatchMessageW, IsWindow, PM_NOREMOVE, PM_REMOVE, PeekMessageW,
+                PostMessageW, TranslateMessage, WM_CHAR,
+            },
+        };
+
+        struct RestoreKeyboardState([u8; 256]);
+        impl Drop for RestoreKeyboardState {
+            fn drop(&mut self) {
+                // SAFETY: restoring the thread keyboard state captured before the test.
+                let _ = unsafe { SetKeyboardState(&self.0) };
+            }
+        }
+
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        let hwnd = app.hwnd();
+        surface.root.state_mut().frame = rect(0.0, 0.0, 200.0, 150.0);
+        let mut env = surface.environment.get();
+        env.reduce_motion = true;
+        surface.environment.set(env);
+
+        let view = focusable(&surface, 2);
+        let mut mask = EventMask::default();
+        mask.set(EventKind::KeyDown, true);
+        apply(
+            &surface,
+            &[MountItem::Events {
+                id: 2,
+                events: mask,
+            }],
+        );
+        let mut props = view.state().props.clone();
+        props.key_capture = nsh_core::KeyCapture::All;
+        apply(&surface, &[MountItem::ViewProps { id: 2, props }]);
+        assert!(focus_control(&surface, &view));
+
+        let next_message = |hwnd: HWND| -> Option<MSG> {
+            let mut msg = MSG::default();
+            // SAFETY: removing the next queued message on this thread's own test window.
+            unsafe { PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE) }
+                .as_bool()
+                .then_some(msg)
+        };
+        let char_queued = |hwnd: HWND| -> bool {
+            let mut msg = MSG::default();
+            // SAFETY: inspecting this thread's queue without removing messages.
+            unsafe { PeekMessageW(&mut msg, Some(hwnd), WM_CHAR, WM_CHAR, PM_NOREMOVE).as_bool() }
+        };
+        let translate_and_dispatch = |msg: &MSG| -> bool {
+            // SAFETY: translating and dispatching a message for this thread's own test window.
+            let translated = unsafe { TranslateMessage(msg).as_bool() };
+            // SAFETY: dispatching the message to this thread's own test window.
+            unsafe { DispatchMessageW(msg) };
+            translated
+        };
+        let drain_messages = |hwnd: HWND| {
+            while let Some(msg) = next_message(hwnd) {
+                let _ = translate_and_dispatch(&msg);
+            }
+        };
+        let post = |hwnd: HWND, message: u32, vk: u16, scan: usize, flags: usize| {
+            // SAFETY: posting a synthetic key message to this thread's own test window.
+            unsafe {
+                PostMessageW(
+                    Some(hwnd),
+                    message,
+                    WPARAM(vk as usize),
+                    LPARAM((1 | (scan << 16) | flags) as isize),
+                )
+                .unwrap();
+            }
+        };
+
+        // 0. Baseline: a normal key under `KeyCapture::All` is rewritten to `WM_NSH_KEYDOWN`.
+        drain_messages(hwnd);
+        post(hwnd, WM_KEYDOWN, 0x41, 0x1E, 0);
+        let down = next_message(hwnd).expect("normal key down");
+        assert_eq!(down.message, crate::window::WM_NSH_KEYDOWN);
+        assert!(!translate_and_dispatch(&down));
+        assert!(!char_queued(hwnd));
+
+        // 1. IME `VK_PROCESSKEY` must stay `WM_KEYDOWN` so `TranslateMessage` sees it.
+        drain_messages(hwnd);
+        post(hwnd, WM_KEYDOWN, crate::keymap::VK_PROCESSKEY, 0x1E, 0);
+        let down = next_message(hwnd).expect("IME processkey");
+        assert_eq!(
+            down.message, WM_KEYDOWN,
+            "VK_PROCESSKEY must not be rewritten to WM_NSH_KEYDOWN"
+        );
+        surface.record_events();
+        let _ = translate_and_dispatch(&down);
+        let events = surface.take_events();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            (id, EventKind::KeyDown, EventPayload::Key(reported)) => {
+                assert_eq!(*id, view.id());
+                assert!(reported.is_composing);
+                assert!(!reported.default_prevented);
+            }
+            other => panic!("unexpected IME event: {other:?}"),
+        }
+
+        // 2. While a modal alert dialog is open, keys stay `WM_KEYDOWN` and translate normally.
+        crate::system::show_dialog(&surface, ROOT_ID, &alert_dialog(1));
+        drain_messages(hwnd);
+        post(hwnd, WM_KEYDOWN, 0x41, 0x1E, 0);
+        let down = next_message(hwnd).expect("key while alert open");
+        assert_eq!(
+            down.message, WM_KEYDOWN,
+            "WM_KEYDOWN must not be rewritten while a modal alert dialog is open"
+        );
+        assert!(translate_and_dispatch(&down));
+        assert!(char_queued(hwnd));
+        drain_messages(hwnd);
+        crate::system::clear(&surface);
+
+        // 3. `F11` remains capturable under `KeyCapture::All`.
+        drain_messages(hwnd);
+        post(hwnd, WM_KEYDOWN, 0x7A, 0x57, 0);
+        let down = next_message(hwnd).expect("F11 key down");
+        assert_eq!(
+            down.message,
+            crate::window::WM_NSH_KEYDOWN,
+            "F11 must remain capturable under KeyCapture::All"
+        );
+        let _ = translate_and_dispatch(&down);
+
+        // 4. `Alt+F4` is not rewritten to `WM_NSH_SYSKEYDOWN`, reports
+        // `KeyDown` with `default_prevented: false`, and falls through to
+        // `DefWindowProcW` to close the window.
+        let mut saved = [0u8; 256];
+        // SAFETY: reading this thread's current keyboard state.
+        let saved_ok = unsafe { GetKeyboardState(&mut saved) }.is_ok();
+        let mut alt_down = [0u8; 256];
+        alt_down[0x12] = 0x80; // VK_MENU
+        // SAFETY: setting Alt held in this thread's keyboard state.
+        if saved_ok && unsafe { SetKeyboardState(&alt_down) }.is_ok() {
+            let _restore = RestoreKeyboardState(saved);
+            drain_messages(hwnd);
+            // Bit 29 (`KF_ALTDOWN`) matches Windows' `WM_SYSKEYDOWN` for Alt+F4.
+            post(hwnd, WM_SYSKEYDOWN, 0x73, 0x3E, 1 << 29);
+            let down = next_message(hwnd).expect("Alt+F4 syskeydown");
+            assert_eq!(
+                down.message, WM_SYSKEYDOWN,
+                "Alt+F4 must not be rewritten to WM_NSH_SYSKEYDOWN"
+            );
+            surface.record_events();
+            let _ = translate_and_dispatch(&down);
+            let events = surface.take_events();
+            assert!(
+                events.iter().any(|(id, kind, payload)| {
+                    *id == view.id()
+                        && *kind == EventKind::KeyDown
+                        && matches!(
+                            payload,
+                            EventPayload::Key(k)
+                                if k.key.as_str() == "F4"
+                                    && k.modifiers.alt
+                                    && !k.default_prevented
+                        )
+                }),
+                "Alt+F4 must still deliver KeyDown with default_prevented = false: {events:?}"
+            );
+            // Drain any queued `WM_SYSCOMMAND` / `WM_CLOSE` produced by `DefWindowProcW`.
+            // SAFETY: querying whether this thread's own test window is still alive.
+            while unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+                let Some(msg) = next_message(hwnd) else {
+                    break;
+                };
+                let _ = translate_and_dispatch(&msg);
+            }
+            // SAFETY: querying whether `DefWindowProcW` closed this test's window.
+            assert!(
+                !unsafe { IsWindow(Some(hwnd)) }.as_bool(),
+                "Alt+F4 must fall through to DefWindowProcW and close the window"
+            );
+        }
+
+        // SAFETY: destroying the test window if it was not already closed above.
+        if unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+            // SAFETY: destroying this test's own window.
+            unsafe { DestroyWindow(hwnd).unwrap() };
+        }
     }
 }
