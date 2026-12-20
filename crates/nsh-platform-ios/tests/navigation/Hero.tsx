@@ -4,11 +4,11 @@
 // the card (`sharedBounds`) yellow on the list and magenta on its page, a
 // shader's square green, and an orange band on the hero page shows where
 // that page is.
-import { host, mount, Scroll, type ScrollRef, Shader, signal, Text, View } from "nsh";
+import { host, LayoutAnimation, mount, Scroll, type ScrollRef, Shader, signal, type Signal, Text, View } from "nsh";
 import { createNavStack, NavPage, NavStack } from "nsh/base";
 
-type Route = "list" | "photo" | "bounds" | "pair" | "nested" | "drop" | "away" | "wide" | "tint" | "bare" | "deep" | "more" | "inner" | "aside" | "live" | "clear" | "round";
-const routes: Route[] = ["photo", "bounds", "pair", "nested", "drop", "away", "wide", "tint", "bare", "deep", "inner", "aside", "live", "clear", "round"];
+type Route = "list" | "photo" | "bounds" | "pair" | "nested" | "drop" | "away" | "wide" | "tint" | "bare" | "deep" | "more" | "inner" | "aside" | "live" | "clear" | "round" | "corners" | "three" | "shrink";
+const routes: Route[] = ["photo", "bounds", "pair", "nested", "drop", "away", "wide", "tint", "bare", "deep", "inner", "aside", "live", "clear", "round", "corners", "three", "shrink"];
 const magenta = "#ff00ff";
 const cyan = "#00ffff";
 const yellow = "#ffff00";
@@ -37,6 +37,9 @@ function App() {
   // The photo on the list holds a view of its own key, for the page whose
   // photo holds one too.
   const dotted = signal(false);
+  // Set once the page is in: its badge shrinks, slower than the steps
+  // before the swipe take.
+  const shrunk = signal(false);
   let list: ScrollRef | undefined;
   const hear = (event: string) => log.update((l) => [...l, event]);
   return (
@@ -64,12 +67,13 @@ function App() {
                 </View>
                 <Each of={routes}>
                   {(r) => (
-                    <View role="button" style={{ height: 36, justifyContent: "center", paddingLeft: 24 }}
+                    <View role="button" style={{ height: 32, justifyContent: "center", paddingLeft: 24 }}
                       onPress={() => {
                         log.set([]);
                         restyled.set(false);
                         deep.set(r() === "deep");
                         dotted.set(r() === "inner");
+                        shrunk.set(false);
                         nav.push(r());
                       }}>
                       <Text>{`Open ${r()}`}</Text>
@@ -89,10 +93,15 @@ function App() {
                 // The app takes the page out while the finger still moves.
                 if (route === "drop") setTimeout(() => nav.pop(), 50);
               }}
-              onTransitionEnd={(e) => hear(`end:${e.closing}`)}
+              onTransitionEnd={(e) => {
+                hear(`end:${e.closing}`);
+                if (e.closing || route !== "shrink") return;
+                LayoutAnimation.configureNext(LayoutAnimation.create(120_000, "linear"));
+                shrunk.set(true);
+              }}
               onGestureCancel={(e) => hear(`cancel:${e.closing}`)}>
               <View style={{ flex: 1, backgroundColor: "#ffffff" }}>
-                <Hero route={route} />
+                <Hero route={route} shrunk={shrunk} />
                 <View style={{ height: 24, backgroundColor: "#ff9500", marginTop: 40 }} />
                 <View role="button" style={{ height: 52, justifyContent: "center" }}
                   onPress={() => list?.scrollTo({ y: 1200, animated: false })}>
@@ -129,7 +138,7 @@ function App() {
 /** The heroes of each page, at the top: square on the 440-point-wide test
  * phone, as their sources are, so a hero's content fills its moving frame
  * up to the corners. */
-function Hero(props: { route: Route }) {
+function Hero(props: { route: Route; shrunk: Signal<boolean> }) {
   const photo = { width: "100%", height: 440, backgroundColor: magenta } as const;
   switch (props.route) {
     case "bounds":
@@ -209,6 +218,34 @@ function Hero(props: { route: Route }) {
       return (
         <View sharedElement="photo" sharedResize="clip"
           style={{ ...photo, height: 300, borderRadius: 60, backgroundColor: "rgba(255, 0, 255, 0.5)" }} />
+      );
+    case "corners":
+      // The same, scaled: the picture's four corners are inside the frame.
+      return (
+        <View sharedElement="photo"
+          style={{ ...photo, height: 300, borderRadius: 60, backgroundColor: "rgba(255, 0, 255, 0.5)" }} />
+      );
+    case "three":
+      // A view whose source does not show (it goes back in the photo),
+      // clear but for a yellow band, holding the badge, which moves on its
+      // own: nothing of the view is behind the badge.
+      return (
+        <View sharedElement="photo" style={{ ...photo, alignItems: "center", justifyContent: "center" }}>
+          <View sharedElement="aside" style={{ width: 300, height: 300 }}>
+            <View style={{ height: 100, backgroundColor: yellow }} />
+            <View sharedElement="badge"
+              style={{ position: "absolute", left: 180, top: 180, width: 100, height: 100, backgroundColor: cyan }} />
+          </View>
+        </View>
+      );
+    case "shrink":
+      // The badge moving on its own out of the photo while it still
+      // shrinks: larger on the screen than its layout says.
+      return (
+        <View sharedElement="photo" style={{ ...photo, alignItems: "center", justifyContent: "center" }}>
+          <View sharedElement="badge"
+            style={{ width: props.shrunk() ? 100 : 240, height: props.shrunk() ? 100 : 240, backgroundColor: cyan }} />
+        </View>
       );
     case "more":
       // No hero: only the page under it has one.

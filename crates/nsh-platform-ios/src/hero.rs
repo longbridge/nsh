@@ -67,9 +67,6 @@ struct Flight {
     /// A picture of the hero, and its background color filling the moving
     /// frame around it.
     picture: Retained<UIView>,
-    /// What leaves the heroes moving on their own out of the screen's
-    /// picture in `picture`, to keep at its size.
-    mask: Option<Retained<UIView>>,
     fill: Option<Fill>,
     /// Set up by the transition's animation: the moving frame, the hero's
     /// fill and picture together in it, for `sharedBounds` the source's
@@ -499,13 +496,13 @@ fn drawn(view: &UIView) -> Option<Retained<UIView>> {
 /// A picture of `hero` as it shows, without the heroes of `going` in it:
 /// those move on their own (a hero in another whose source is not in the
 /// other's source), or, when theirs does not show, go back in it
-/// ([`put_back`]). With such heroes, also the mask that leaves them out
-/// of the screen's picture, to keep at the picture's size ([`lay_out`]).
+/// ([`put_back`]). The mask that leaves them out of the screen's picture
+/// is kept at its size as it moves ([`fit_masks`]).
 fn picture(
     hero: &UIView,
     going: &[(Hero, CGRect)],
     mtm: MainThreadMarker,
-) -> Option<(Retained<UIView>, Option<Retained<UIView>>)> {
+) -> Option<Retained<UIView>> {
     let inner: Vec<Retained<CALayer>> = going
         .iter()
         .filter(|(h, _)| !std::ptr::eq::<UIView>(&*h.hero, hero) && h.hero.isDescendantOfView(hero))
@@ -513,7 +510,7 @@ fn picture(
         .collect();
     let shown = hero.snapshotViewAfterScreenUpdates(false)?;
     if inner.is_empty() {
-        return Some((shown, None));
+        return Some(shown);
     }
     // A snapshot is of what the screen shows, the heroes in it included
     // until a commit hides them; a drawing of the layers misses what only
@@ -545,26 +542,45 @@ fn picture(
             ),
             rect.size,
         );
+        // A place the mask leaves out is always drawn in: without a drawing
+        // (never seen), no picture, as without a snapshot.
         let piece = if hole {
-            drawn_without(hero, &inner, rect)
+            drawn_without(hero, &inner, rect)?
         } else {
             let opaque = UIView::new(mtm);
             opaque.setBackgroundColor(Some(&UIColor::blackColor()));
-            Some(opaque)
+            opaque
         };
-        let Some(piece) = piece else { continue };
         piece.setFrame(at);
         piece.setAutoresizingMask(scaled());
         if hole { &picture } else { &mask }.addSubview(&piece);
     }
     shown.setMaskView(Some(&mask));
-    Some((picture, Some(mask)))
+    Some(picture)
+}
+
+/// Keeps the masks in `view` at the size of the views they mask: its
+/// picture's own, and those of the pictures put back in it. A mask is not
+/// in the view tree, so it does not scale with them by itself.
+fn fit_masks(view: &UIView) {
+    if let Some(mask) = view.maskView() {
+        mask.setFrame(CGRect::new(CGPoint::ZERO, view.bounds().size));
+    }
+    for sub in view.subviews().iter() {
+        fit_masks(&sub);
+    }
 }
 
 /// Where the layer `inner` shows in `hero`'s bounds as the screen shows
-/// it, with what it draws around itself (outer shadows), out to whole
-/// pixels at `scale`.
+/// it (mid-animation included), with what it draws around itself (outer
+/// shadows), out to whole pixels at `scale`.
 fn place(inner: &CALayer, hero: &CALayer, bounds: CGRect, scale: CGFloat) -> Option<CGRect> {
+    // SAFETY: the presentation copies are only read.
+    let (inner, hero) = match unsafe { (inner.presentationLayer(), hero.presentationLayer()) } {
+        (Some(inner), Some(hero)) => (inner, hero),
+        _ => (inner.retain(), hero.retain()),
+    };
+    let inner = &*inner;
     let mut reach = inner.bounds();
     let shadowed = |l: &CALayer, r: CGRect| {
         let offset = l.shadowOffset();
@@ -587,12 +603,7 @@ fn place(inner: &CALayer, hero: &CALayer, bounds: CGRect, scale: CGFloat) -> Opt
     }
     // And a little more: scaled down on the way, the picture's pixels at
     // the edge of the place blend into the pixel beyond it.
-    let reach = grow(reach, 4.0);
-    // SAFETY: the presentation copies are only read.
-    let r = match unsafe { (inner.presentationLayer(), hero.presentationLayer()) } {
-        (Some(shown), Some(into)) => shown.convertRect_toLayer(reach, Some(&into)),
-        _ => inner.convertRect_toLayer(reach, Some(hero)),
-    };
+    let r = inner.convertRect_toLayer(grow(reach, 4.0), Some(&hero));
     let (x0, y0) = (
         (r.origin.x * scale).floor() / scale,
         (r.origin.y * scale).floor() / scale,
@@ -687,40 +698,77 @@ fn scaled() -> UIViewAutoresizing {
 }
 
 /// `rect` of `view` drawn from its layers as they show (mid-animation
-/// included), without the layers `left_out` in it.
+/// included, but for one of the layers `left_out` animating: then as their
+/// models are), without the layers `left_out` in it.
 fn drawn_without(
     view: &UIView,
     left_out: &[Retained<CALayer>],
     rect: CGRect,
 ) -> Option<Retained<UIView>> {
+    let model = view.layer();
+    // The copy of a layer that animates is read-only (Core Animation throws
+    // on a change to it): with such a layer left out, the model is drawn.
+    let animating = left_out
+        .iter()
+        .any(|l| l.animationKeys().is_some_and(|keys| keys.count() > 0));
     // SAFETY: the presentation copy is drawn on this thread and changed
-    // only in the hidden flags put back below; it is no layer that shows.
-    let shown = unsafe { view.layer().presentationLayer() }?;
-    let mut hidden = Vec::new();
-    hide_copies(&shown, left_out, &mut hidden);
-    // SAFETY: as in `drawn`; `initWithBounds:` draws `rect` of the
-    // layer's coordinates.
-    let picture = unsafe {
+    // only in the hidden flags `Unhide` puts back; it is no layer that
+    // shows.
+    let shown = (!animating)
+        .then(|| unsafe { model.presentationLayer() })
+        .flatten();
+    let mut hidden = Unhide(Vec::new());
+    crate::decor::quiet(|| match &shown {
+        Some(shown) => hide_copies(shown, left_out, &mut hidden.0),
+        // Not on screen yet, or a layer left out animates: the model, the
+        // layers hidden for the drawing only and put back before the
+        // transaction ends, so it never shows.
+        None => {
+            for l in left_out.iter().filter(|l| !l.isHidden()) {
+                l.setHidden(true);
+                hidden.0.push(l.clone());
+            }
+        }
+    });
+    let image = image_of(shown.as_deref().unwrap_or(&model), rect);
+    drop(hidden);
+    image_view(&*image?)
+}
+
+/// Layers hidden for a drawing, shown again however the drawing ends.
+struct Unhide(Vec<Retained<CALayer>>);
+
+impl Drop for Unhide {
+    fn drop(&mut self) {
+        crate::decor::quiet(|| self.0.iter().for_each(|l| l.setHidden(false)));
+    }
+}
+
+/// `rect` of `layer`'s coordinates drawn into a UIImage.
+fn image_of(layer: &CALayer, rect: CGRect) -> Option<Retained<AnyObject>> {
+    // SAFETY: as in `drawn`; `initWithBounds:` draws `rect` of the layer's
+    // coordinates.
+    unsafe {
         let class = objc2::runtime::AnyClass::get(c"UIGraphicsImageRenderer")?;
         let renderer: Retained<AnyObject> =
             objc2::msg_send![objc2::msg_send![class, alloc], initWithBounds: rect];
         let draw = RcBlock::new(|context: *mut AnyObject| {
             let cg: *mut CGContext = objc2::msg_send![context, CGContext];
             if let Some(cg) = cg.as_ref() {
-                shown.renderInContext(cg);
+                layer.renderInContext(cg);
             }
         });
-        let image: Option<Retained<AnyObject>> =
-            objc2::msg_send![&*renderer, imageWithActions: &*draw];
-        let class = objc2::runtime::AnyClass::get(c"UIImageView")?;
-        let picture: Option<Retained<UIView>> =
-            objc2::msg_send![objc2::msg_send![class, alloc], initWithImage: &*image?];
-        picture
-    };
-    for layer in hidden {
-        layer.setHidden(false);
+        objc2::msg_send![&*renderer, imageWithActions: &*draw]
     }
-    picture
+}
+
+/// A view showing the UIImage `image`.
+fn image_view(image: &AnyObject) -> Option<Retained<UIView>> {
+    // SAFETY: UIKit's UIImageView, made with a UIImage.
+    unsafe {
+        let class = objc2::runtime::AnyClass::get(c"UIImageView")?;
+        objc2::msg_send![objc2::msg_send![class, alloc], initWithImage: image]
+    }
 }
 
 /// Hides the copies in the presentation tree `shown` of the layers
@@ -800,7 +848,7 @@ pub(crate) fn fly(
     let flights: Vec<Flight> = going
         .iter()
         .filter_map(|(h, from)| {
-            let (picture, mask) = picture(&h.hero, &going, mtm)?;
+            let picture = picture(&h.hero, &going, mtm)?;
             Some(Flight {
                 radius: radius(&h.hero),
                 fill: Fill::of(&h.hero, true, mtm),
@@ -811,7 +859,6 @@ pub(crate) fn fly(
                 from: *from,
                 size: from.size,
                 picture,
-                mask,
                 frame: None,
                 source_picture: None,
                 source_fill: None,
@@ -994,6 +1041,7 @@ fn put_back(f: &Flight, outer: &Flight) {
         CGSize::new(r.size.width * kx, r.size.height * ky),
     ));
     f.picture.setAutoresizingMask(scaled());
+    fit_masks(&f.picture);
     outer.picture.addSubview(&f.picture);
 }
 
@@ -1007,9 +1055,7 @@ fn lay_out(f: &Flight, size: CGSize, at_source: bool) {
     }
     let picture = content_frame(f.link.hero_resize, f.size, size);
     f.picture.setFrame(picture);
-    if let Some(mask) = &f.mask {
-        mask.setFrame(CGRect::new(CGPoint::ZERO, picture.size));
-    }
+    fit_masks(&f.picture);
     if let Some(fill) = &f.fill {
         fill.lay_out(all, Some(picture));
     }
