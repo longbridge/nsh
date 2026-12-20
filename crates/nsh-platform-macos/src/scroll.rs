@@ -9,10 +9,11 @@
 //! (`x` / `y`, 0 showing the start of the content inset; UIKit's zoomed
 //! `contentOffset`) and is shown by its container's layer's
 //! `sublayerTransform` while it moves; the container's bounds origin (as
-//! `NSClipView` scrolls) takes it once the view and the display link rest
-//! ([`commit_due`]), as `setBoundsOrigin:` walks the whole subtree. Inputs
-//! at rest ride the transform too (fields draw whole, and a text area lays
-//! out what its own scroll view shows, not only what the window does).
+//! `NSClipView` scrolls) takes it once the view rests ([`commit_due`]).
+//! As `setBoundsOrigin:` walks the whole subtree, the commit normally
+//! waits for the display link to rest too. Unedited inputs ride the same
+//! transform but need the bounds at rest even if an animation continues:
+//! AppKit can otherwise leave a newly visible field's text blank.
 //! Scroll views around an input being edited (or a pad hosted above
 //! transforms), and zoomable ones, instead update the bounds each frame:
 //! the caret and the input method's window follow AppKit's geometry, and a
@@ -406,8 +407,8 @@ pub(crate) struct Live {
     /// their layers moved, their `NSView` frames wait for the bounds
     /// commit ([`pin_sticky`], [`place_shifted`]).
     shifted: Shifted,
-    /// Since when the armed commit found the view at rest (ms): it waits
-    /// for the display link to rest at most [`REST_WAIT`] from then.
+    /// Since when the armed commit found the view at rest (ms). Without
+    /// inputs it waits at most [`REST_WAIT`] from then for the display link.
     rested_at: Option<f64>,
     /// The zoom a pinch began at (a Control + wheel one's moves on at the
     /// limits, [`pinch`]).
@@ -1306,8 +1307,8 @@ const COMMIT_MS: u64 = 140;
 /// views' geometry, which the layer transform does not move; so does an
 /// input whose pad is hosted above transforms outside this view (it does
 /// not ride this view's layer), and a zoomable view, whose zoom is the
-/// bounds' size. Inputs at rest ride the transform like any other view:
-/// they are drawn whole, so revealing one draws nothing new.
+/// bounds' size. Unedited inputs ride the transform like any other view
+/// until the scroll settles (see [`commit_due`]).
 fn apply_offset(surface: &Rc<Surface>, view: &NshView) {
     let origin = bounds_origin(view);
     // Every offset, inset, zoom and mirroring change comes through here:
@@ -1377,22 +1378,22 @@ pub(crate) fn place_shifted(view: &NshView) {
     }
 }
 
-/// The longest a bounds commit waits for the display link to rest once the
-/// view is at rest (ms): past the indicator's fade, so a scroll alone
-/// commits when nothing draws, while an animation that keeps the link
-/// running (a spinner) does not hold AppKit's model back for long.
+/// The longest a scroll view without inputs waits for the display link
+/// after coming to rest (ms): past the indicator's fade, but bounded even
+/// when an animation (a spinner) keeps the link running.
 const REST_WAIT: f64 = 1000.0;
 
 /// Whether the armed bounds commit lands at `t` (ms): the offset has not
 /// moved for [`COMMIT_MS`] (`commit_at`) and no scroll phase runs (`idle`;
 /// input and glides go on as long as they last, each frame moving only the
-/// layer transform), then once the display link rests (`link_busy` false)
-/// or [`REST_WAIT`] after the view came to rest (`rested_at`, kept here).
+/// layer transform). Only views without inputs wait further for the display
+/// link to rest (`link_busy` false) or [`REST_WAIT`] to pass (`rested_at`).
 fn commit_due(
     t: f64,
     commit_at: f64,
     idle: bool,
     link_busy: bool,
+    holds_inputs: bool,
     rested_at: &mut Option<f64>,
 ) -> bool {
     if commit_at - t > 1.0 || !idle {
@@ -1400,7 +1401,7 @@ fn commit_due(
         return false;
     }
     let since = *rested_at.get_or_insert(t);
-    !link_busy || t - since >= REST_WAIT
+    holds_inputs || !link_busy || t - since >= REST_WAIT
 }
 
 /// Commits every pending scroll offset of `surface` to its container's
@@ -1476,17 +1477,25 @@ fn commit(key: u64, id: nsh_core::NodeId) {
     drop(mounter);
     // `setBoundsOrigin` walks the whole subtree (descendants' window
     // geometry, tracking areas, cursor rects, hosted views' remote
-    // state): on a live frame that walk drops it, so the commit waits
-    // for the display link to rest — the input ended and nothing draws.
+    // state). Prefer a quiet frame unless that would leave newly visible
+    // fields waiting for an unrelated animation to end.
     let idle = phase(&view) == Phase::Idle;
     let link_busy = surface.wants_frames();
     let delay = {
         let mut state = view.state_mut();
+        let holds_inputs = state.input_count != 0;
         let Some(s) = state.scroll.as_mut() else {
             return;
         };
         let t = real_now();
-        let due = commit_due(t, s.live.commit_at, idle, link_busy, &mut s.live.rested_at);
+        let due = commit_due(
+            t,
+            s.live.commit_at,
+            idle,
+            link_busy,
+            holds_inputs,
+            &mut s.live.rested_at,
+        );
         if due {
             s.live.commit_armed = false;
             s.live.rested_at = None;
@@ -4589,26 +4598,38 @@ mod tests {
     #[test]
     fn a_long_scroll_commits_only_when_it_ends() {
         let mut rested = None;
+        let mut due = |t, at, idle, busy| commit_due(t, at, idle, busy, false, &mut rested);
         // Ten seconds of input or glide: never mid-scroll.
         for t in (0..10_000).step_by(16) {
             let t = t as f64;
-            assert!(!commit_due(t, t + 140.0, false, true, &mut rested));
+            assert!(!due(t, t + 140.0, false, true));
         }
         // The offset still moved recently: not yet.
-        assert!(!commit_due(10_000.0, 10_100.0, true, false, &mut rested));
+        assert!(!due(10_000.0, 10_100.0, true, false));
         // At rest, with the display link resting too.
-        assert!(commit_due(10_200.0, 10_100.0, true, false, &mut rested));
+        assert!(due(10_200.0, 10_100.0, true, false));
+    }
+
+    #[test]
+    fn a_running_animation_does_not_delay_inputs_at_rest() {
+        let deadline = COMMIT_MS as f64;
+        let mut rested = None;
+        let mut due = |t, idle| commit_due(t, deadline, idle, true, true, &mut rested);
+        assert!(!due(deadline - 2.0, true));
+        assert!(!due(deadline, false));
+        assert!(due(deadline, true));
     }
 
     #[test]
     fn a_running_animation_holds_a_commit_only_briefly() {
         let mut rested = None;
-        assert!(!commit_due(1000.0, 900.0, true, true, &mut rested));
+        assert!(!commit_due(1000.0, 900.0, true, true, false, &mut rested));
         assert!(!commit_due(
             1000.0 + REST_WAIT - 32.0,
             900.0,
             true,
             true,
+            false,
             &mut rested
         ));
         assert!(commit_due(
@@ -4616,11 +4637,12 @@ mod tests {
             900.0,
             true,
             true,
+            false,
             &mut rested
         ));
         // Input again starts the wait over.
         let mut rested = Some(0.0);
-        assert!(!commit_due(5000.0, 4900.0, false, true, &mut rested));
+        assert!(!commit_due(5000.0, 4900.0, false, true, false, &mut rested));
         assert_eq!(rested, None);
     }
 
