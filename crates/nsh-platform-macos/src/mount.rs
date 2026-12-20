@@ -1020,6 +1020,11 @@ impl Mounter {
                     crate::text_input::set_selection(view, *start, *end);
                 }
             }
+            Command::SetSelectionAt(at) => {
+                if let Some(view) = view {
+                    crate::text_input::set_selection_at(view, *at);
+                }
+            }
             Command::InsertText(text) => {
                 if let Some(view) = view {
                     crate::text_input::insert_text(view, text);

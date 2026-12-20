@@ -447,7 +447,12 @@ incremental = false
                 self.bin("rust-web"),
                 self.rust_web_lib(),
                 self.nsh.dep("nsh-core", ""),
-                self.nsh.dep("nsh-base", HIGHLIGHT),
+                // `rust-web/lib.rs` calls only `nsh_base::registry_of([])` for
+                // theme tokens, so it enables no optional `nsh-base` features
+                // of its own: whatever the app's crates turn on, plus what
+                // `rust_web_features` forwards from code use and `nsh.json`,
+                // stays on.
+                self.nsh.dep("nsh-base", ", default-features = false"),
                 self.nsh.dep(
                     "nsh-platform-web",
                     ", default-features = false, features = [\"rust-parts\"]"
@@ -965,15 +970,18 @@ opt-level = \"s\"
         // A Rust app's runtime is one: it has no JS, so no hot updates.
         // The published one is linkable, as nsh's own (`runtime::WebKind`):
         // `nsh package` drops the parts and sets the app does not use.
-        let mut features: Vec<&str> = match kind {
-            crate::runtime::WebKind::Browser if rust => vec!["linkable"],
-            _ if rust => vec![],
-            crate::runtime::WebKind::Browser => vec!["browser", "linkable"],
-            crate::runtime::WebKind::Dev => vec!["dev"],
+        let mut features: Vec<String> = match kind {
+            crate::runtime::WebKind::Browser if rust => vec!["linkable".into()],
+            _ if rust => Vec::new(),
+            crate::runtime::WebKind::Browser => vec!["browser".into(), "linkable".into()],
+            crate::runtime::WebKind::Dev => vec!["dev".into()],
         };
+        if rust {
+            features.extend(rust_web_features(|| rust_code_features(self)));
+        }
         // A Rust app with parts of its own sets to load on demand.
         if app_parts {
-            features.push("app-parts");
+            features.push("app-parts".into());
         }
         let features = features.join(",");
         let features: &[&str] = if features.is_empty() {
