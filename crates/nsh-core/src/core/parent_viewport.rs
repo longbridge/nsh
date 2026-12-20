@@ -452,7 +452,7 @@ impl<M: TextEngine> Core<M> {
         if node.list.as_ref().is_some_and(|list| list.parent) {
             return Vec::new();
         }
-        let Some(scroll) = node.scroll.as_ref() else {
+        let Some(scroll) = node.scroll.as_ref().filter(|s| !s.behavior.zooms()) else {
             return Vec::new();
         };
         let mut all: Vec<StickyRange> = node

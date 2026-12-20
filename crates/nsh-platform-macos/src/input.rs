@@ -1683,6 +1683,9 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &NSEvent, down: bool) -> bool {
                 }
                 view
             }
+            // The window itself (an overlay's panel a view was blurred
+            // in): nothing has the focus.
+            None if r.downcast_ref::<objc2_app_kit::NSView>().is_none() => None,
             // A field or a hosted view keeps its keys.
             None => return false,
         },
@@ -1778,13 +1781,30 @@ fn focus_control_with(surface: &Surface, view: &NshView, reveal: bool) {
 }
 
 /// `blur()` on a view that is not an input and has the keyboard focus
-/// (a native component's: or one of its component's views has it): the
-/// surface's root takes it, as when an input is blurred.
+/// (a native component's: or one of its component's views has it): it
+/// goes where an input's goes as it is blurred ([`release_focus`]).
 pub(crate) fn blur_control(surface: &Surface, view: &NshView) {
     if let Some(window) = view.key_window()
         && (has_key_focus(view) || crate::native::holds_focus(view))
     {
-        crate::popup::make_first_responder(&window, Some(root_in(surface, &window).ns()));
+        release_focus(surface, &window);
+    }
+}
+
+/// The keyboard focus of `window` leaves the view that had it (`blur()`):
+/// the root of the window takes it. A view of an overlay shown in a panel
+/// leaves it to the panel itself instead, which stays the key window, and
+/// the panel hands its keys to the root view. Handing the focus to the
+/// root would make the window key again, and AppKit draws the panel's
+/// glass as an inactive window's while it is not key: a menu greyed and
+/// brightened as the pointer crossed its items, each of which takes the
+/// focus and gives it back (#6943). The focus leaves the panel when a view
+/// outside it takes the focus, or as the overlay closes.
+pub(crate) fn release_focus(surface: &Surface, window: &objc2_app_kit::NSWindow) {
+    if crate::popup::focus_in_panel(window) {
+        crate::popup::make_first_responder(window, None);
+    } else {
+        crate::popup::make_first_responder(window, Some(root_in(surface, window).ns()));
     }
 }
 

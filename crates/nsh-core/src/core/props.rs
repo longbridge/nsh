@@ -1575,6 +1575,10 @@ impl<M: TextEngine> Core<M> {
                     }
                     if scroll.behavior.zooms() != zoomed {
                         self.scrollbars_pending.push(key);
+                        self.sticky_changed = true;
+                        if node.list.is_some() || !scroll.dependents.is_empty() {
+                            self.sticky_views.push(key);
+                        }
                     }
                     // Its content extent is measured another way
                     // (`scroll_extent`): laid out again to report it.
