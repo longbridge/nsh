@@ -84,7 +84,7 @@ pub trait Host {
     /// Attach the core before the browser imports the entry module.
     fn initialize(&self, services: Services) -> Result<(), String>;
     /// Take operations queued by completed JavaScript calls.
-    fn take_ops(&self, out: &mut Vec<Op>);
+    fn take_ops(&self) -> nsh_core::TakenOps;
     /// Deliver a native input event.
     fn dispatch_event(&self, id: NodeId, event: EventKind, payload: &EventPayload);
     /// Deliver typed Rust results, component events and render requests.
@@ -323,8 +323,8 @@ impl Script {
     pub(crate) fn animations_finished(&self, finished: &[nsh_core::animation::Finished]) {
         self.0.animations_finished(finished);
     }
-    pub(crate) fn take_ops(&self, out: &mut Vec<Op>) {
-        self.0.take_ops(out);
+    pub(crate) fn take_ops(&self, out: &mut Vec<Op>, runs: &mut Vec<std::ops::Range<usize>>) {
+        crate::append_taken(out, runs, self.0.take_ops());
     }
     pub(crate) fn run_posted(&self) {
         self.0.run_posted();

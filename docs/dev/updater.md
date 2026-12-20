@@ -75,7 +75,8 @@ update" means the dev server's reload on save (`nsh run`) and is not used for it
 1. `nsh.json` `"updater": { "packages": { "roots": [<root.pub>] } }`: `nsh package` writes the roots and the shipped
    bundle's `build` into `nsh-updater.json` (`Config::packages`, `Config::build`).
 2. `nsh update-manifest --package <file.nshpkg>` checks the package (its signature, the app's id, the roots) and
-   writes `latest.json`'s `"package"`: `version`, `build`, `url`, `sha256`, `size`, `minRuntime`, and the
+   writes `latest.json`'s `"package"`: `version`, `build`, `url`, `sha256` (of the file as downloaded, which may be
+   compressed: not the package's identity, which `TrustStore` revokes by), `size`, `minRuntime`, and the
    header's `requires` / `parts` when the package has any (`PackageAsset`, the same shape as
    `nsh_package::Requirements`; absent means none, so older manifests read as before). `platforms` may be empty: a
    release can be a package alone.
@@ -95,8 +96,9 @@ update" means the dev server's reload on save (`nsh run`) and is not used for it
 5. The launchers (`nsh-{macos,linux,windows,ios}-app`, Android's `AppActivity` through `Native.load`) call
    `nsh_engine::updates::launch` / `package_to_run` with the platform's host profile (`host_profile()`, from the UI
    sets it serves). A `trying.nshpkg` left by the last launch crashed: it is
-   deleted. A `next.nshpkg` that verifies, is the app's and newer than the shipped build is renamed to
-   `trying.nshpkg` and runs on trial ([`Bundle::trial`]); else `current.nshpkg` runs if it still verifies and is
+   deleted. A `next.nshpkg` that verifies, is the app's and newer than the shipped build is installed as
+   `trying.nshpkg` (the bytes verified, in their raw encoding, so launches never decompress; on disk in full before
+   they replace anything) and runs on trial ([`Bundle::trial`]); else `current.nshpkg` runs if it still verifies and is
    newer than the shipped build (a newer app removes it); else the shipped bundle. Every failure there is logged and
    runs the shipped bundle. A package whose nshm or parts this build does not offer is skipped but kept (a later
    app build may run it), as an incompatible extension is. Such a kept `next.nshpkg` is verified again, and its
@@ -118,7 +120,8 @@ update" means the dev server's reload on save (`nsh run`) and is not used for it
 A package runs as the installed app: the shipped app's id (a package of another id is refused), URL schemes,
 trusted paths and update configuration (`Bundle::updater_config`: `nsh/updater` reads the shipped
 `nsh-updater.json`, never the package's), and its own declared capabilities granted at most what the shipped app
-declares (`Policy::granted`). Its assets are its own (extracted to `updates/packages/<id>/<sha256>/assets`; the other
+declares (`Policy::granted`). Its assets are its own (extracted to `updates/packages/<id>/<identity>/assets`, by the
+package's identity, so a package compressed or not shares them; the other
 packages' are removed at launch). `runningPackage()` is `Bundle::package`. `shellInfo()` is the installed app
 (its shell): the shipped `nsh-updater.json`'s `version` and `build` (what `nsh package` also wrote as the iOS
 `CFBundleShortVersionString` / `CFBundleVersion`), the runtime's crate version, and `UpdaterHost::runs_packages`.

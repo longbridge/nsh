@@ -39,7 +39,6 @@ mod requires;
 mod run;
 mod runner_link;
 mod runtime;
-mod runtime_nshm;
 mod rust_app;
 mod self_update;
 mod sign;
@@ -1481,25 +1480,6 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
         Command::Package(args) => args.target.asset_target(),
         _ => None,
     };
-    // A TSX app whose Rust nshm the development host serves runs on it
-    // as is, with no Rust to build, and packages for macOS on Apple
-    // silicon by relinking the prebuilt runner that has them as parts
-    // (`runtime_nshm`).
-    let on_host = match &command {
-        Command::Run { .. } | Command::Dev { .. } => {
-            target == Some(nsh_core::platform::Os::MacOs) && runtime_nshm::available()
-        }
-        Command::Package(args) => {
-            args.target == package::PackageTarget::Macos
-                && args.arch.is_none_or(|a| a == package::Arch::Arm64)
-                && runtime_nshm::runner_serves().is_some()
-        }
-        _ => false,
-    };
-    let served = match command.entry_mut() {
-        Some(entry) if on_host => runtime_nshm::app_nshm(entry, target)?,
-        _ => None,
-    };
     // An extension's native modules are its host's: the crates of the app
     // `--app` names describe them.
     let host = match &command {
@@ -1510,13 +1490,9 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
         } => Some(entry::resolve(dir).with_context(|| format!("--app {}", dir.display()))?),
         _ => None,
     };
-    let app = match (served, command.entry_mut()) {
-        (Some(sets), _) => {
-            set_app_sets(sets, Vec::new());
-            None
-        }
-        (None, Some(entry)) => rust_app::of(host.as_deref().unwrap_or(entry), unify, target)?,
-        (None, None) => None,
+    let app = match command.entry_mut() {
+        Some(entry) => rust_app::of(host.as_deref().unwrap_or(entry), unify, target)?,
+        None => None,
     };
     // `.nsh/types` declare the app's modules as every target has them: a
     // command that leaves some out keeps the ones written before.
