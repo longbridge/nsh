@@ -285,6 +285,9 @@ impl<M: TextEngine> Core<M> {
         if !self.shared.views.is_empty() {
             self.shared_leaving(old_key);
         }
+        if !self.shared.returned.is_empty() {
+            self.hero_marks_spent(old_key);
+        }
         if !self.pictured.is_empty() {
             self.unlinked_from.push(parent_id);
         }
@@ -827,6 +830,9 @@ impl<M: TextEngine> Core<M> {
         // Where the shared elements it takes away show, while it does.
         if !self.shared.views.is_empty() {
             self.shared_leaving(key);
+        }
+        if !self.shared.returned.is_empty() {
+            self.hero_marks_spent(key);
         }
         if self.nodes[key as usize].kind == Kind::Modal && self.nodes[key as usize].created {
             self.restoring_modal_focus = true;
