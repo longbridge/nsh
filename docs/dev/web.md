@@ -331,11 +331,14 @@ older shells lack without failing to link) counts those names: the runtime links
 A namespace used any other way, including as a method call's receiver (`base.method()`), keeps every gate
 and the full catalog (`web::whole_because` says why).
 
-Each part of `nsh/base` (`nsh_base::parts::ALL`) reaches the runtime through its gate, `nsh_part_<name>`, which
-`base_parts!` in `crates/nsh-platform-web/src/lib.rs` exports and `nsh.js` calls at instantiation; a part without
-one is never registered, so an app importing its exports fails to link in the browser ("does not provide an export
-named …"). The macro checks at compile time that it lists every part, so a new part of `nsh/base` adds its line
-there.
+Each part of `nsh/base` (`nsh_base::parts::ALL`) and each core control family (`nsh_base::parts::CONTROL_PART_NAMES`)
+reaches the runtime through its gate, `nsh_part_<name>`, which `base_parts!` and `base_control_parts!` in
+`crates/nsh-platform-web/src/lib.rs` export and `nsh.js` calls at instantiation; a part without one is never
+registered, so an app importing its exports fails to link in the browser ("does not provide an export named …"). The
+macros check at compile time that they list every part and control family, so a new one adds its line there. On TSX
+web runtimes, `nsh_part_core` registers only `core_base` (the `Scrollbar` and `AlertDialog` modules and the built-in
+scroll bar factory), while each core control family (`nsh_part_button`, `nsh_part_accordion`, etc.) links only when a
+chunk imports one of its components (or takes `nsh/base` whole).
 
 An app's own UI set reaches its runtime the same way: one gate for a set made of a function (`ui_set!`), one per part
 for a set `#[native_module]` split (a part per component its function registers through a chain of the registry's own
@@ -485,8 +488,9 @@ A control made by type links where the app uses it. For `ComponentElement::by_na
 (`rust-parts`) splits the controls of `parts::core` into families, such as `nsh_part_button` and
 `nsh_part_accordion`. The same list in `nsh-base` generates the registrations, the gates and the lookup
 by name. The lookup has no function pointers, so `prune::unused_gates` can drop unused families.
-The TSX runtime keeps its existing `nsh_part_core`, including the JS modules and the source for JSON
-scroll bar themes.
+The TSX runtime exports the same per-family `nsh_part_<control>` gates (`base_control_parts!`) and keeps
+`nsh_part_core` for `core_base` (the `Scrollbar` and `AlertDialog` modules and the source for JSON
+scroll bar themes), linking only the families and infrastructure each chunk imports.
 
 The page calls `player.runRust()` (`nsh_start_rust`) instead of `runModule`:
 the packaged page when `app.rust` is set (no `app.js`), the dev page (`{{rust}}`) once the dev server greets it; the
