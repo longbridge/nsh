@@ -1854,7 +1854,7 @@ impl Surface {
         false
     }
 
-    fn apply(self: &Rc<Self>, batch: &MountBatch) {
+    pub(crate) fn apply(self: &Rc<Self>, batch: &MountBatch) {
         let now = self.clock();
         let was_suppressed = self.anim.borrow().animating() && !self.anim_wants_frames();
         let has_anim_ops = batch

@@ -1389,8 +1389,8 @@ pub(crate) fn overlap(a: &RECT, b: &RECT) -> bool {
 /// The area `view` and its subtree draw in, in its coordinates: its
 /// bounds, out by its shadows and outline, with what its children draw
 /// unless it clips them. `None` when that is not known: an item it hosts
-/// unclipped (they may draw outside their rectangle), a 3D transform
-/// below it.
+/// that may draw outside its rectangle
+/// ([`crate::view::Hosted::clips_to_bounds`]), a 3D transform below it.
 pub(crate) fn drawn_area(view: &NshView) -> Option<D2D_RECT_F> {
     if view.has_motion_cache()
         && let Some(area) = motion_cache::cached_drawn_area(view)
@@ -5468,6 +5468,82 @@ mod tests {
         let a = own_area(&v.state());
         assert_eq!((a.left, a.top, a.right, a.bottom), (-9.0, -9.0, 25.0, 25.0));
         assert_eq!(area(&v), (-9.0, -9.0, 25.0, 25.0));
+    }
+
+    /// An item drawn only inside its rectangle (a native component).
+    struct Bounded;
+
+    impl crate::view::Hosted for Bounded {
+        fn draw(&self, _cx: &mut DrawCx<'_>, _size: (f32, f32)) {}
+
+        fn clips_to_bounds(&self) -> bool {
+            true
+        }
+    }
+
+    /// A native component drawing in its view: what its view draws is
+    /// known, so its redraw draws only there, not the whole window, and a
+    /// late redraw after unmount leaves the window untouched.
+    #[test]
+    fn a_view_hosting_a_bounded_item_redraws_only_its_area() {
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        let size = (400, 300);
+        let surface = Surface::new(Default::default());
+        surface.resized(size, 1.0);
+        surface.apply(&nsh_core::MountBatch {
+            items: vec![
+                nsh_core::MountItem::Create {
+                    id: 2,
+                    kind: ViewKind::View,
+                },
+                nsh_core::MountItem::Insert {
+                    parent: nsh_core::ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                nsh_core::MountItem::Frame {
+                    id: 2,
+                    frame: rect(10.0, 10.0, 100.0, 60.0),
+                },
+            ],
+        });
+        let monitor = surface.view(2).expect("the view");
+        let item: Rc<dyn crate::view::Hosted> = Rc::new(Bounded);
+        monitor.set_native(&item, rect(0.0, 0.0, 100.0, 60.0));
+        assert_eq!(area(&monitor), (-1.0, -1.0, 101.0, 61.0));
+        let back = target(&gfx, size);
+        draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
+        let _ = surface.take_damage();
+
+        crate::native::redraw_view(&surface, 2);
+        let damage = surface.take_damage().expect("the view's area alone");
+        assert!(!damage.is_empty());
+        for d in &damage {
+            assert!(
+                d.left >= 8.0 && d.top >= 8.0 && d.right <= 112.0 && d.bottom <= 72.0,
+                "{damage:?}"
+            );
+        }
+
+        // A redraw for an unmounted node is a no-op: it neither triggers a
+        // whole-window invalidation nor adds damage.
+        let whole_before = surface.whole_change();
+        let sentinel = crate::view::WindowRect {
+            left: 1.0,
+            top: 2.0,
+            right: 3.0,
+            bottom: 4.0,
+        };
+        surface.invalidate_area(sentinel);
+        crate::native::redraw_view(&surface, 999);
+        assert_eq!(surface.whole_change(), whole_before);
+        assert_eq!(
+            surface.take_damage(),
+            Some(vec![sentinel]),
+            "unmounted redraw must not invalidate the whole window or add damage"
+        );
     }
 
     #[test]
