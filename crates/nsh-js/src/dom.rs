@@ -1747,9 +1747,10 @@ fn remove_child(cx: *mut JsContext, parent: JsValue, child: JsValue) -> Result<(
             child: child_id,
         },
     );
+    let terminated = crate::touch::on_removed(cx, child_id, pushed.is_ok());
     // Last: this may finalize the child.
     unsafe { qjs::JS_FreeValue(cx, owned) };
-    pushed
+    pushed.and(terminated)
 }
 
 /// Hands the `onDismiss` handlers of the dialogs in detached subtree
