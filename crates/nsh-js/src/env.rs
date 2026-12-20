@@ -258,14 +258,19 @@ impl Env {
 }
 
 /// Makes the signals and accessors (after the graph and the renderer).
-pub(crate) fn init(cx: *mut JsContext) {
+pub(crate) fn init(cx: *mut JsContext) -> rquickjs::Result<()> {
     let e = env(cx);
     for i in 0..PARTS {
         // The displays and the reserved regions are empty lists until the
         // platform reports any (displays off desktops, for good).
         let initial = if i == Part::Displays as usize || i == Part::ReservedRegions as usize {
             // SAFETY: a new array, borrowed by the signal and freed after.
-            unsafe { qjs::JS_NewArray(cx) }
+            let array = unsafe { qjs::JS_NewArray(cx) };
+            // SAFETY: inline tag check.
+            if unsafe { qjs::JS_IsException(array) } {
+                return Err(rquickjs::Error::Exception);
+            }
+            array
         } else if i == Part::Fps as usize {
             // No performance monitor until the platform installs one.
             boolean(false)
@@ -279,11 +284,24 @@ pub(crate) fn init(cx: *mut JsContext) {
         let signal = reactive::new_signal(cx, initial);
         // SAFETY: the signal holds its own reference.
         unsafe { qjs::JS_FreeValue(cx, initial) };
+        // SAFETY: inline tag check.
+        if unsafe { qjs::JS_IsException(signal) } {
+            return Err(rquickjs::Error::Exception);
+        }
+        e.signals[i].set(signal);
         let mut data = [signal];
         // SAFETY: the function keeps a dup of the signal.
         let func = unsafe { qjs::JS_NewCFunctionData(cx, Some(read), 0, 0, 1, data.as_mut_ptr()) };
-        e.signals[i].set(signal);
-        e.accessors[i].set(reactive::memo(cx, func, false));
+        // SAFETY: inline tag check.
+        if unsafe { qjs::JS_IsException(func) } {
+            return Err(rquickjs::Error::Exception);
+        }
+        let accessor = reactive::memo(cx, func, false);
+        // SAFETY: inline tag check.
+        if unsafe { qjs::JS_IsException(accessor) } {
+            return Err(rquickjs::Error::Exception);
+        }
+        e.accessors[i].set(accessor);
     }
     // The insets of the nearest screen or modal: the surface's safe area
     // outside of them.
@@ -291,8 +309,18 @@ pub(crate) fn init(cx: *mut JsContext) {
     let mut args = [safe_area];
     // SAFETY: a context whose default is the accessor (borrowed).
     let insets = unsafe { crate::dom::context(cx, UNDEFINED, 1, args.as_mut_ptr()) };
+    // SAFETY: inline tag check.
+    if unsafe { qjs::JS_IsException(insets) } {
+        return Err(rquickjs::Error::Exception);
+    }
     e.insets.set(insets);
-    e.tokens_signal.set(reactive::new_signal(cx, number(0.0)));
+    let tokens_signal = reactive::new_signal(cx, number(0.0));
+    // SAFETY: inline tag check.
+    if unsafe { qjs::JS_IsException(tokens_signal) } {
+        return Err(rquickjs::Error::Exception);
+    }
+    e.tokens_signal.set(tokens_signal);
+    Ok(())
 }
 
 /// Takes in the design tokens the app is drawn with: what read a token
@@ -587,6 +615,38 @@ pub(crate) fn set_appearance(cx: *mut JsContext, appearance: Appearance) -> JsVa
     let value = accent(cx, e, &env);
     reactive::set_signal(cx, e.signals[Part::AccentColor as usize].get(), value);
     reactive::finish_value(cx, UNDEFINED)
+}
+
+/// Takes in an appearance set on the core (from Rust's `set_color_scheme`):
+/// `colorScheme()` and `accentColor()` follow it without sending the root
+/// prop back.
+pub(crate) fn apply_appearance(cx: *mut JsContext, appearance: Appearance) -> Result<(), ()> {
+    let e = env(cx);
+    if e.appearance.replace(appearance) == appearance {
+        return Ok(());
+    }
+    let env = current(cx);
+    let color_scheme = string(cx, scheme(e, &env));
+    let accent_color = accent(cx, e, &env);
+    reactive::batch_with(cx, || {
+        reactive::set_signal(
+            cx,
+            e.signals[Part::ColorScheme as usize].get(),
+            color_scheme,
+        );
+        reactive::set_signal(
+            cx,
+            e.signals[Part::AccentColor as usize].get(),
+            accent_color,
+        );
+    });
+    let failed = reactive::finish_value(cx, UNDEFINED);
+    // SAFETY: an inline tag check.
+    if unsafe { qjs::JS_IsException(failed) } {
+        Err(())
+    } else {
+        Ok(())
+    }
 }
 
 /// The system's accent in the shade of the appearance shown, as `#RRGGBB`;

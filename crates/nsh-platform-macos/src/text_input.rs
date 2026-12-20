@@ -2116,20 +2116,6 @@ define_text_view!(
             }
         }
 
-        /// The wheel scrolls the text while it can move that way, as a web
-        /// textarea; a scroll of the surface under way, or one the text
-        /// cannot take, goes on around the input.
-        #[unsafe(method(scrollWheel:))]
-        fn scroll_wheel(&self, event: &NSEvent) {
-            match area_surface(self) {
-                Some(surface) if wheel_to_host(self, &surface, event, |dy| text_scrolls(self, dy)) => {
-                    crate::input::forward_scroll(&surface, event)
-                }
-                // SAFETY: NSTextView's own method.
-                _ => unsafe { msg_send![super(self), scrollWheel: event] },
-            }
-        }
-
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
             let input = self.ivars().get().and_then(|cx| cx.input.upgrade());
@@ -3441,23 +3427,56 @@ define_class!(
         #[unsafe(method(scrollWheel:))]
         fn scroll_wheel(&self, event: &NSEvent) {
             // The editor is the topmost subview (the placeholder is below it).
-            // Multiline hosts an NSScrollView: send to its document TextArea
-            // so `wheel_to_host` runs (the scroll view would swallow the wheel).
             match self.subviews().lastObject() {
                 Some(editor) if !self.ivars().forwarding.replace(true) => {
-                    if let Some(doc) = editor
-                        .downcast_ref::<NSScrollView>()
-                        .and_then(|s| s.documentView())
-                    {
-                        doc.scrollWheel(event);
-                    } else {
-                        editor.scrollWheel(event);
-                    }
+                    editor.scrollWheel(event);
                     self.ivars().forwarding.set(false);
                 }
                 // SAFETY: NSResponder's own handling (passes it up).
                 _ => unsafe { msg_send![super(self), scrollWheel: event] },
             }
+        }
+    }
+);
+
+struct AreaScrollState {
+    surface: Weak<Surface>,
+    owner: Cell<Option<crate::input::WheelTarget>>,
+}
+
+define_class!(
+    #[unsafe(super(NSScrollView, NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = AreaScrollState]
+    #[name = "NshTextScrollView"]
+    struct AreaScrollView;
+
+    unsafe impl NSObjectProtocol for AreaScrollView {}
+
+    impl AreaScrollView {
+        #[unsafe(method(scrollWheel:))]
+        fn scroll_wheel(&self, event: &NSEvent) {
+            use crate::input::{self, WheelTarget};
+            if let Some(surface) = self.ivars().surface.upgrade()
+                && let Some(window) = self.window()
+                && let Some(root) = crate::window::root_in(&surface, &window)
+                && let Some(text) = self.documentView().and_then(|v| v.downcast::<NSTextView>().ok())
+            {
+                input::enter(&surface, (root != surface.root).then_some(root));
+                let (target, start) = route_wheel(&self.ivars().owner, &text, &surface, event);
+                match target {
+                    WheelTarget::Surface => {
+                        if start && event.phase().contains(NSEventPhase::Changed) {
+                            input::begin_gesture(&surface, event);
+                        }
+                        return input::forward_scroll(&surface, event);
+                    }
+                    WheelTarget::Host => return input::forward_to_host(&surface, event, start),
+                    WheelTarget::Text => {}
+                }
+            }
+            // SAFETY: NSScrollView's own method.
+            unsafe { msg_send![super(self), scrollWheel: event] }
         }
     }
 );
@@ -4130,89 +4149,64 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
     view.state_mut().input = Some(input);
 }
 
-thread_local! {
-    /// The text view the last wheel event reached, where its gesture goes
-    /// (`Some(true)`: around the input, `Some(false)`: the text, `None`:
-    /// not decided yet, the gesture has not moved), and the event's time
-    /// (seconds).
-    static WHEEL_GESTURE: Cell<Option<(usize, Option<bool>, f64)>> = const { Cell::new(None) };
-}
-
-/// Events of one wheel gesture come closer together than this (seconds).
-const WHEEL_GAP: f64 = 0.15;
-
-/// Whether `event`, reaching `text`, scrolls `surface` rather than the
-/// text: while the surface scrolls (the pointer came over the input
-/// mid-scroll), for a gesture that began elsewhere, and for one beginning
-/// here that the text cannot take (`scrolls`).
-///
-/// A gesture is decided by its first move, as on the web: a trackpad's
-/// `MayBegin` / `Began` often carries no delta, and deciding there by
-/// overflow alone would keep every gesture on text already at its end.
-/// Until it moves, the gesture stays on the text; one the text cannot
-/// take then begins on the surface ([`crate::input::begin_gesture`]).
-fn wheel_to_host(
+// A zero-delta begin has no direction. The first move owns the gesture
+// through pauses and the momentum following Ended.
+fn route_wheel(
+    owner: &Cell<Option<crate::input::WheelTarget>>,
     text: &NSTextView,
-    surface: &Rc<Surface>,
+    surface: &Surface,
     event: &NSEvent,
-    scrolls: impl Fn(CGFloat) -> bool,
-) -> bool {
-    let id = text as *const NSTextView as usize;
-    let time = event.timestamp();
+) -> (crate::input::WheelTarget, bool) {
+    use crate::input::{self, WheelTarget};
     let phase = event.phase();
-    let starts = event.momentumPhase().is_empty()
-        && (phase.is_empty() || phase.intersects(NSEventPhase::MayBegin | NSEventPhase::Began));
-    let owned = WHEEL_GESTURE.get().and_then(|(owner, to_host, last)| {
-        (owner == id && time - last < WHEEL_GAP).then_some(to_host)
-    });
+    let momentum = event.momentumPhase();
+    let discrete = phase.is_empty() && momentum.is_empty();
+    if discrete || phase.intersects(NSEventPhase::MayBegin | NSEventPhase::Began) {
+        owner.set(None);
+    }
+    if momentum.intersects(NSEventPhase::Ended | NSEventPhase::Cancelled)
+        || phase.contains(NSEventPhase::Cancelled)
+    {
+        return (owner.take().unwrap_or(WheelTarget::Text), false);
+    }
+    if let Some(target) = owner.get() {
+        return (target, false);
+    }
+    let dx = event.scrollingDeltaX();
     let dy = event.scrollingDeltaY();
-    let moves = dy.abs() >= 0.01;
-    let to_host = if crate::input::scrolling(surface, event) {
-        Some(true)
-    } else if starts || owned == Some(None) {
-        if !moves {
-            // Nothing to decide by yet: only text that overflows waits.
-            if text_overflows(text) {
-                None
-            } else {
-                Some(true)
-            }
-        } else if scrolls(dy) {
-            Some(false)
-        } else {
-            // The surface gets this gesture from here: an undecided one
-            // began on the text, so the surface's begins now.
-            if owned == Some(None) && phase.contains(NSEventPhase::Changed) {
-                crate::input::begin_gesture(surface, event);
-            }
-            Some(true)
-        }
+    if dx.abs() < 0.01 && dy.abs() < 0.01 {
+        return (WheelTarget::Text, false);
+    }
+    let target = if input::scrolling(surface, &input::event_root(surface), event) {
+        WheelTarget::Surface
     } else {
-        owned.unwrap_or(Some(true))
+        let can_scroll = text_scrolls(text, dy);
+        if can_scroll && dy.abs() >= dx.abs() {
+            WheelTarget::Text
+        } else {
+            input::text_wheel_target(surface, event, can_scroll)
+        }
     };
-    WHEEL_GESTURE.set(Some((id, to_host, time)));
-    to_host.unwrap_or(false)
+    if !discrete {
+        owner.set(Some(target));
+    }
+    (target, true)
 }
 
-/// Whether a wheel `event` over the hosted view `native` scrolls the
-/// surface rather than an input's text: always over a single-line input,
-/// and over a multiline one unless its text takes the gesture
-/// ([`wheel_to_host`]). `false` for anything that is not an input.
+/// AppKit can hit-test repeatedly without delivering the event.
 pub(crate) fn passes_wheel(surface: &Rc<Surface>, native: &NSView, event: &NSEvent) -> bool {
     if native.downcast_ref::<InputPad>().is_none() {
         return false;
     }
-    // The editor is the topmost subview (the placeholder is below it).
-    let text = native
+    let multiline = native
         .subviews()
         .lastObject()
-        .and_then(|editor| editor.downcast::<NSScrollView>().ok())
-        .and_then(|scroller| scroller.documentView())
-        .and_then(|doc| doc.downcast::<NSTextView>().ok());
-    match text {
-        Some(text) => wheel_to_host(&text, surface, event, |dy| text_scrolls(&text, dy)),
-        None => true,
-    }
+        .is_some_and(|v| v.downcast_ref::<AreaScrollView>().is_some());
+    !multiline
+        || native
+            .window()
+            .and_then(|w| crate::window::root_in(surface, &w))
+            .is_some_and(|root| crate::input::scrolling(surface, &root, event))
 }
 
 /// How far `text` can still move inside its scroll view: `(above, below)`
@@ -4263,24 +4257,12 @@ fn text_layout_height(text: &NSTextView) -> CGFloat {
     text.frame().size.height
 }
 
-/// Whether `text`'s document is taller than its clip (either direction).
-fn text_overflows(text: &NSTextView) -> bool {
-    text_scroll_room(text).is_some_and(|(above, below)| above > 0.5 || below > 0.5)
-}
-
-/// Whether `text` can scroll by `dy` (positive towards its start; zero:
-/// either way).
 fn text_scrolls(text: &NSTextView, dy: CGFloat) -> bool {
-    let Some((above, below)) = text_scroll_room(text) else {
+    if dy.abs() < 0.01 {
         return false;
-    };
-    if dy > 0.0 {
-        above > 0.5
-    } else if dy < 0.0 {
-        below > 0.5
-    } else {
-        above > 0.5 || below > 0.5
     }
+    text_scroll_room(text)
+        .is_some_and(|(above, below)| if dy > 0.0 { above > 0.5 } else { below > 0.5 })
 }
 
 /// A new editor, hooked to `delegate`.
@@ -4292,8 +4274,14 @@ fn new_editor(
     secure: bool,
 ) -> Editor {
     if multiline {
-        let scroller =
-            NSScrollView::initWithFrame(NSScrollView::alloc(mtm), ns_rect(0.0, 0.0, 100.0, 40.0));
+        let this = AreaScrollView::alloc(mtm).set_ivars(AreaScrollState {
+            surface: cx.surface.clone(),
+            owner: Cell::new(None),
+        });
+        // SAFETY: NSScrollView's designated initializer on the main thread.
+        let scroller: Retained<AreaScrollView> =
+            unsafe { msg_send![super(this), initWithFrame: ns_rect(0.0, 0.0, 100.0, 40.0)] };
+        let scroller = scroller.into_super();
         scroller.setBorderType(NSBorderType::NoBorder);
         scroller.setDrawsBackground(false);
         scroller.setHasVerticalScroller(true);
@@ -5163,20 +5151,22 @@ fn placeholder(
     }
 }
 
-/// Focuses the input once it is in a window (`autoFocus`): the view is
-/// configured before it is inserted.
+/// A new window can contain the input before its first frame is ready
+/// and the window is ordered front (`autoFocus`).
 fn auto_focus(surface: &Rc<Surface>, input: &Rc<InputState>) {
     let weak = Rc::downgrade(input);
     let mut frames = 0;
-    surface.add_draw_callback(move |_, _| {
+    surface.add_draw_callback(move |surface, _| {
         frames += 1;
         let Some(input) = weak.upgrade() else {
             return false;
         };
-        let editor = input.editor.borrow().clone();
-        if editor.responder().window().is_none() {
+        let Some(window) = input.editor.borrow().responder().window() else {
             // Not on screen yet; an input never shown stops trying.
             return frames < 120;
+        };
+        if crate::window::awaiting_first_frame(surface, &window) {
+            return true;
         }
         input.focus_editor(false);
         false
@@ -6071,12 +6061,14 @@ pub(crate) fn commit_composition(view: &NshView) {
     input.cx.composition_changed();
 }
 
-/// Ends editing and gives the keyboard focus to the root `window` shows.
-/// The window takes it first: the root refuses it while a field edits
-/// during a click (`input::down` decides where a click leaves it).
+/// Ends editing and gives the keyboard focus to the root `window` shows,
+/// or leaves it in the overlay panel the field edits in
+/// ([`crate::input::release_focus`]). The window takes it first: the root
+/// refuses it while a field edits during a click (`input::down` decides
+/// where a click leaves it).
 fn to_root(window: &objc2_app_kit::NSWindow, surface: &Surface) {
     crate::popup::make_first_responder(window, None);
-    crate::popup::make_first_responder(window, Some(crate::input::root_in(surface, window).ns()));
+    crate::input::release_focus(surface, window);
 }
 
 /// Whether one of the surface's inputs has the keyboard focus in the window
@@ -6201,7 +6193,10 @@ pub(crate) fn insert_text(view: &NshView, text: &str) {
     // separate from typing on either side in the undo manager.
     editor.breakUndoCoalescing();
     input.clipping.set(true);
-    unsafe { editor.insertText_replacementRange(&replacement, range) };
+    if editor.shouldChangeTextInRange_replacementString(range, Some(&replacement)) {
+        editor.replaceCharactersInRange_withString(range, &replacement);
+        editor.didChangeText();
+    }
     input.clipping.set(false);
     editor.breakUndoCoalescing();
 }

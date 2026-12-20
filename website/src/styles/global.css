@@ -282,6 +282,23 @@ h1, h2, h3 { font-family: var(--font-display); }
 
 html[lang^="zh"] body { letter-spacing: normal; }
 html[lang^="zh"] :is(h1, h2, h3, h4) { letter-spacing: -0.01em; }
+/* Chinese typesetting.
+   - A full-width mark fills a whole em, half of it blank, which in a large
+     title opens a hole after the comma. Titles set their marks at half width
+     (`halt`; Chrome's `text-spacing-trim` does not reach the fallback CJK font).
+   - Chinese breaks between any two characters, so a page title or a short
+     lead could split a word ("运/行"). They break only at the spaces around
+     Latin words and after punctuation (`keep-all`), and anywhere if a run is
+     wider than the line. Section headings in articles keep normal breaking:
+     a long one would leave a single word on its first line ("用 / SharedString").
+   - Paragraphs avoid a last line of one character ("文。"). */
+html[lang^="zh"] :is(h1, h2, h3, h4, h5, h6) { font-feature-settings: "halt"; }
+html[lang^="zh"] :is(h1, .page-head p, .page-head__lead) { word-break: keep-all; overflow-wrap: anywhere; }
+/* The style longhand: the `text-wrap` shorthand would also reset the wrap mode a
+   `nowrap` table header sets. */
+html[lang^="zh"] :is(p, li, dd, td, th, figcaption, blockquote) { text-wrap-style: pretty; }
+/* Set by `rehype-cjk-punctuation.js` on a mark touching inline code. */
+.cjk-halt { font-feature-settings: "halt"; }
 /* Joined scripts (Arabic) and Devanagari's headline break apart when tracked. */
 html:is([lang^="ar"], [lang^="hi"]) :is(body, h1, h2, h3, h4, .doc-content h2, .doc-content h3, .doc-header h1) { letter-spacing: normal; }
 
@@ -365,8 +382,9 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
   border-bottom: 1px solid var(--nav-line);
   background: var(--nav-bg);
   box-shadow: inset 0 1px 0 var(--highlight), var(--nav-shadow);
+  /* The standard property alone: the build writes Safari's prefix (`cssTarget`
+     in astro.config.mjs). */
   backdrop-filter: blur(18px) saturate(1.4);
-  -webkit-backdrop-filter: blur(18px) saturate(1.4);
 }
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
   .site-nav { background: var(--background); }
@@ -467,6 +485,8 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
 .site-nav__actions { display: flex; align-items: center; gap: 0.25rem; margin-inline-start: auto; }
 
 .site-nav__burger { display: none; }
+.site-nav__social { display: none; }
+.site-nav__languages-icon { display: none; }
 .site-nav__burger-close { display: none; }
 .site-nav__burger[aria-expanded="true"] .site-nav__burger-open { display: none; }
 .site-nav__burger[aria-expanded="true"] .site-nav__burger-close { display: block; }
@@ -532,7 +552,9 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
   .site-nav__inner { width: calc(100% - 2rem); }
   .site-nav__links { left: -1rem; right: -1rem; padding-inline: 1rem; }
   .site-nav__actions { gap: 0; }
-  .site-nav__actions > a:is([aria-label="GitHub"], [aria-label="X"]) { display: none; }
+  .site-nav__actions > a:is([aria-label="GitHub"], [aria-label="X"], [aria-label="Discord"]) { display: none; }
+  .site-nav__social { display: flex; flex-wrap: wrap; gap: 0.1rem; margin-top: 0.4rem; padding-top: 0.5rem; border-top: 1px solid var(--line); }
+  .site-nav__social .site-nav__link { color: var(--muted-foreground); font-size: 0.875rem; }
 }
 
 /* The name goes before the actions stop fitting, with room for a longer
@@ -543,6 +565,8 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
   .site-nav__projects-menu { position: fixed; top: 3.5rem; left: 1rem; right: 1rem; width: auto; }
   .site-nav__projects-menu a span { white-space: normal; }
   .site-nav__brand > span { display: none; }
+  .site-nav__languages summary .site-nav__languages-icon { display: block; width: 1rem; height: 1rem; }
+  .site-nav__languages-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 }
 
 @media (max-width: 380px) {
@@ -550,7 +574,7 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
 }
 
 @media (max-width: 340px) {
-  .site-nav__versions { display: none; }
+  .site-nav__versions:not(.site-nav__languages) { display: none; }
 }
 
 /* ====================================================================
@@ -572,7 +596,6 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
   color: var(--foreground);
   box-shadow: var(--glass-edge), var(--shadow-dialog);
   backdrop-filter: blur(24px) saturate(1.4);
-  -webkit-backdrop-filter: blur(24px) saturate(1.4);
 }
 #search-modal::backdrop { background: rgb(6 7 8 / 60%); backdrop-filter: blur(6px); }
 #search-ui { flex: 1; min-height: 0; overflow-y: auto; padding: 0.5rem; }
@@ -734,7 +757,6 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
     border-bottom: 1px solid var(--line);
     background: color-mix(in srgb, var(--background) 88%, transparent);
     backdrop-filter: blur(18px);
-    -webkit-backdrop-filter: blur(18px);
   }
   .docs-sidebar[data-nav-ready] .docs-sidebar__toggle {
     display: flex;

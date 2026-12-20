@@ -2,12 +2,14 @@
 //! the `markdown` crate's syntax tree and written as prosemirror-markdown
 //! writes: escaped text, marks opened and closed around runs, whitespace
 //! moved outside delimiters, fences longer than the code's backtick runs.
+//! A URL in a link label keeps the enclosing link's destination and title.
 //! A reference link or image uses the first matching definition in the
 //! document and is written with an inline destination and title.
 //! Both escape literal character references so they survive a second read.
 //! The writer encodes CR and LF in labels, destinations and titles as
 //! character references and encloses destinations with spaces or other ASCII
 //! controls in angle brackets.
+//! The writer escapes plain URLs and email addresses so they stay unlinked.
 //!
 //! Tables (the schema's types with table roles, `tables::table_role`)
 //! read from GFM pipe tables, the first row as header cells, and from
@@ -758,7 +760,9 @@ impl Reader<'_> {
                 let marks = self.with_mark(marks, &n.strike, Attrs::new());
                 out.extend(self.inlines(&d.children, &marks));
             }
-            mdast::Node::Link(l) => {
+            // GFM can nest an autolink inside a link label. Let its
+            // children inherit the enclosing link's marks below.
+            mdast::Node::Link(l) if !marks.iter().any(|m| m.ty.name() == n.link) => {
                 let marks = self.link_marks(marks, &l.url, l.title.as_deref());
                 out.extend(self.inlines(&l.children, &marks));
             }
@@ -1069,7 +1073,7 @@ impl Writer<'_> {
                     code_span(text)
                 } else {
                     let linked = marks.iter().any(|m| m.ty.name() == n.link);
-                    escape(text, line_start, !linked)
+                    escape(text, line_start, linked)
                 }
             } else if child.ty().name() == n.hard_break {
                 "\\\n".to_string()
@@ -1084,7 +1088,7 @@ impl Writer<'_> {
                 };
                 format!(
                     "![{}]({})",
-                    escape(&attr("alt"), false, false),
+                    escape(&attr("alt"), false, true),
                     destination(&attr("src"), &attr("title"))
                 )
             } else {
@@ -1262,10 +1266,69 @@ fn destination(url: &str, title: &str) -> String {
     out
 }
 
+/// GFM recognizes bare URLs and email addresses even after the user
+/// removes a link. Escape a separator so the address stays plain text.
+fn autolink_separator(before: &str, rest: &[char]) -> bool {
+    match rest {
+        [':', '/', '/', domain @ ..] => {
+            let scheme = before
+                .rsplit(|c: char| !c.is_ascii_alphabetic())
+                .next()
+                .unwrap();
+            (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+                && domain
+                    .iter()
+                    .find(|&&c| !matches!(c, '.' | '-'))
+                    .is_some_and(|c| !c.is_whitespace() && !c.is_ascii_punctuation())
+        }
+        // A closing mark after `www.` is enough for GFM to link `www`.
+        ['.', ..] => before
+            .as_bytes()
+            .split_last_chunk::<3>()
+            .is_some_and(|(prefix, www)| {
+                www.eq_ignore_ascii_case(b"www")
+                    && matches!(
+                        prefix.last(),
+                        None | Some(b' ' | b'\t' | b'\n' | b'(' | b'*' | b'_' | b'[' | b']' | b'~')
+                    )
+            }),
+        ['@', domain @ ..] => {
+            // An underscore is already escaped, so it splits the email token.
+            let prefix = before.trim_end_matches(|c: char| {
+                c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')
+            });
+            if prefix.len() == before.len() || prefix.ends_with('/') {
+                return false;
+            }
+            // GFM needs a dot in the domain and a letter at its end.
+            let mut dot = false;
+            let mut letter = false;
+            for (i, &c) in domain.iter().enumerate() {
+                match c {
+                    '.' if domain.get(i + 1).is_some_and(char::is_ascii_alphanumeric) => dot = true,
+                    '/' if prefix
+                        .as_bytes()
+                        .last_chunk::<5>()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(b"xmpp:")) => {}
+                    '-' | 'a'..='z' | 'A'..='Z' | '0'..='9' => {}
+                    _ => break,
+                }
+                letter = c.is_ascii_alphabetic();
+            }
+            dot && letter
+        }
+        _ => false,
+    }
+}
+
 /// Escapes text so it reads back as the same text: the characters that
 /// open inline syntax everywhere, and what starts a block at a line's
 /// start (`#`, `>`, list markers, setext underlines).
-fn escape(text: &str, mut line_start: bool, allow_line_breaks: bool) -> String {
+fn escape(text: &str, mut line_start: bool, in_label: bool) -> String {
+    // GFM reads character references and backslashes inside a bare URL
+    // literally. Keep the URL bare in a label only when it cannot swallow
+    // an encoded line ending or an escaped reference.
+    let escape_autolinks = !in_label || text.contains(['\r', '\n', '&']);
     let mut out = String::with_capacity(text.len());
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0;
@@ -1300,14 +1363,17 @@ fn escape(text: &str, mut line_start: bool, allow_line_breaks: bool) -> String {
                 out.push('\\')
             }
             '!' if chars.get(i + 1) == Some(&'[') => out.push('\\'),
+            ':' | '.' | '@' if escape_autolinks && autolink_separator(&out, &chars[i..]) => {
+                out.push('\\')
+            }
             _ => {}
         }
-        if !allow_line_breaks && let Some(reference) = line_ending_reference(c) {
+        if in_label && let Some(reference) = line_ending_reference(c) {
             out.push_str(reference);
         } else {
             out.push(c);
         }
-        line_start = allow_line_breaks && c == '\n';
+        line_start = !in_label && c == '\n';
         i += 1;
     }
     out
@@ -1720,6 +1786,27 @@ mod tests {
     }
 
     #[test]
+    fn urls_in_link_labels_keep_the_explicit_destination_and_title() {
+        for md in [
+            r#"[https://example.org](/guide "Guide")"#,
+            r#"[See https://example.org here](/guide "Guide")"#,
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out.trim_end(), md);
+        }
+    }
+
+    #[test]
+    fn urls_in_reference_link_labels_keep_the_definition() {
+        let (_, out) =
+            round_trip("[**www.example.org**][doc] and www.example.org\n\n[doc]: /guide \"Guide\"");
+        assert_eq!(
+            out.trim_end(),
+            r#"[**www.example.org**](/guide "Guide") and [www.example.org](http://www.example.org)"#
+        );
+    }
+
+    #[test]
     fn link_destinations_preserve_backslashes() {
         for md in [r"[folder](C:\\docs\\)", r"[guide](guides\\#intro)"] {
             let (_, out) = round_trip(md);
@@ -1823,6 +1910,9 @@ mod tests {
             r"![a&#10;&#10;\&#10;](/map.png)",
             r"[**a&#10;&#10;b**](/doc)",
             r"[![a&#10;&#10;b](/map.png)](/doc)",
+            r"[https\://example.org&#10;&#10;guide](/doc)",
+            r"[https\://example.org\&#10;\&#10;guide](/doc)",
+            r"![www\.example.org&#13;&#10;&#13;&#10;map](/map.png)",
         ] {
             let (_, out) = round_trip(md);
             assert_eq!(out.trim_end(), md);
@@ -2183,6 +2273,38 @@ mod tests {
                 .unwrap();
             let back = f.parse(&schema, &f.serialize(&doc).unwrap()).unwrap();
             assert!(doc.eq(&back), "{start:?}");
+        }
+    }
+
+    #[test]
+    fn unlinked_urls_and_email_stay_text() {
+        for md in [
+            r"https\://example.org",
+            r"See (HTTP\://localhost:8080/a) and WWW\.example.org",
+            r"**www\.**",
+            r"Email **first.last+tag\@example.org** or visit www\.example.org.",
+            r"Contact dev\@host.1alpha or xmpp:user\@host/path.example",
+            r"See /user\_name\@domain.example",
+            r"联系 user\@example.org，或看 https\://example.org/a",
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out.trim_end(), md);
+        }
+    }
+
+    #[test]
+    fn autolink_escapes_leave_links_code_and_ordinary_punctuation_alone() {
+        for md in [
+            "[https://example.org](https://example.org)",
+            "[www.example.org](http://www.example.org)",
+            "[user@example.org](mailto:user@example.org)",
+            "`https://example.org www.example.org user@example.org`",
+            "![www.example.org](https://images.example.org/p.png)",
+            "Ask @alice.smith at 12:30 about v1.2, name@1.0 and name@localhost.",
+            r"Use a scheme (http://) or a local name like abc\_@example.org.",
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out.trim_end(), md);
         }
     }
 

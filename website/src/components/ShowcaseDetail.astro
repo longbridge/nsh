@@ -37,7 +37,7 @@ const previews = app.previews.filter((name) => !html.includes(`${media}/${name}`
       {zh ? '全部应用' : 'All apps'}
     </Button>
     <header>
-      {app.featured && <Badge variant="secondary">Featured</Badge>}
+      {app.featured && <Badge variant="secondary">{zh ? '精选' : 'Featured'}</Badge>}
       <h1>{app.name}</h1>
       <p class="showcase-detail__author">{app.author}</p>
       <p class="showcase-detail__description">{app.description}</p>

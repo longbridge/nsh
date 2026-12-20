@@ -54,6 +54,9 @@ pub(crate) struct ViewKeys {
     /// Distinct component hosts that own active view keys and their last
     /// resolved window (`None` when detached from the live tree).
     host_windows: Vec<(crate::NodeId, Option<crate::NodeId>)>,
+    /// How many [`super::suspend_shortcuts`] hold the app's shortcuts off:
+    /// while any does, the table keeps only the overlays' Escape.
+    pub(crate) suspended: u32,
 }
 
 impl ViewKeys {

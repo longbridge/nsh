@@ -3258,6 +3258,28 @@ pub(crate) fn keep<T: 'static>(value: T) {
 }
 
 #[cfg(test)]
+pub(crate) fn test_child(parent: HWND) -> HWND {
+    // SAFETY: the parent belongs to this test thread and owns the child.
+    unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("STATIC"),
+            w!(""),
+            WS_CHILD,
+            0,
+            0,
+            10,
+            10,
+            Some(parent),
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

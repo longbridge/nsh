@@ -123,6 +123,46 @@ fn an_empty_popup_takes_keys_and_the_next_popup_fits_at_a_distant_point() {
 }
 
 #[test]
+fn dismissing_a_dialog_or_menu_restores_hover_without_releasing_on_the_view_below() {
+    let code = nsh_bundler::compile_module(
+        "App.tsx",
+        r#"
+        import { mount, signal, View, Text } from "nsh";
+        import { AlertDialog } from "nsh/base";
+        import { Menu } from "nsh/desktop";
+        const log = signal("");
+        const record = name => log.set(log() + " " + name);
+        const show = () => AlertDialog.show({ title: "Save?", closeOnBackdropPress: true,
+            actions: [{ label: "Save", id: "save" }] });
+        mount(() => <View>
+            <View onMouseEnter={() => record("A")} onPress={show}
+                onContextMenu={() => Menu.popup([{ label: "Copy" }])}><Text>Open</Text></View>
+            <View onMouseEnter={() => record("B")} onMouseUp={() => record("up")}
+                onPress={() => record("press")}><Text>Target</Text></View>
+            <Text>events{log()}</Text>
+        </View>);
+    "#,
+        &[],
+    )
+    .unwrap();
+    for (button, title) in [(MouseButton::Left, "Save?"), (MouseButton::Right, "Copy")] {
+        let (mut view, rx) = surface();
+        let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+        view.load(Bundle::source(code.clone())).unwrap();
+        draw_until(&mut view, &mut terminal, &rx, "Open");
+        view.handle(mouse(MouseKind::Down(button), 1, 0));
+        view.handle(mouse(MouseKind::Up(button), 1, 0));
+        draw_until(&mut view, &mut terminal, &rx, title);
+        view.handle(mouse(MouseKind::Down(button), 30, 1));
+        draw_until(&mut view, &mut terminal, &rx, "events A B");
+        view.handle(mouse(MouseKind::Up(button), 30, 1));
+        click(&mut view, 30, 1);
+        draw_until(&mut view, &mut terminal, &rx, "press");
+        assert_eq!(row(&terminal, 2).trim(), "events A B up press");
+    }
+}
+
+#[test]
 fn an_application_menu_is_a_bar_on_the_top_row_above_the_app() {
     let (mut view, rx) = surface();
     let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();

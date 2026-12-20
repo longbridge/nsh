@@ -179,10 +179,10 @@ pub(crate) fn package(
         for warning in plan.warnings() {
             ui::warn(warning);
         }
-        // `EmojiPicker`'s emoji, fetched by the first picker, wherever it is.
-        let has_emoji =
-            plan.main.iter().any(|g| g == EMOJI_GATE) || plan.lazy().contains(&EMOJI_GATE);
         let exports = prune::exports(&linkable)?;
+        // `EmojiPicker`'s emoji, fetched by the first picker, wherever it is.
+        let has_emoji = exports.iter().any(|e| e == EMOJI_GATE)
+            && (plan.main.iter().any(|g| g == EMOJI_GATE) || plan.lazy().contains(&EMOJI_GATE));
         let (keep, lazy) = if shared {
             shared_split(&exports)
         } else {
@@ -1473,8 +1473,11 @@ impl GatePlan {
 /// so a runtime never lacks what an app needs.
 /// An app's own UI sets (`nsh.json` `"rust"`) keep the gate of each one it
 /// imports ([`ui_set_gate`]).
+/// These are a native runner's gates ([`native_gates_of`]): a shader view
+/// the app's own Rust code mounts, which no import tells, the caller
+/// finds by reading that code (`crate::native_features::RustCodeUse`).
 pub(crate) fn linked_gates(uses: Option<&nsh_bundler::NativeUse>) -> Vec<String> {
-    linked_gates_of(uses, &described_app_sets())
+    native_gates_of(uses, &described_app_sets())
 }
 
 /// Why [`linked_gates`] keeps every gate for code that uses `uses`, when
@@ -1711,15 +1714,46 @@ pub(crate) fn app_sets_of<'a>(
         .collect()
 }
 
-/// [`linked_gates`] for an app whose own UI sets are `app_sets`: each one
-/// it imports keeps its gate, or the gates of the parts it imports from
-/// ([`AppSet::gates_of`]), and keeping everything keeps all of them.
+/// The gates a web runtime links for an app whose own UI sets are
+/// `app_sets`: each one it imports keeps its gate, or the gates of the
+/// parts it imports from ([`AppSet::gates_of`]), and keeping everything
+/// keeps all of them. A set it imports also keeps the shader gate: its
+/// Rust components may mount a shader view of their own, which the
+/// bundle's code never spells, and without the gate its layer encodes as
+/// `null` and the view draws nothing.
 fn linked_gates_of(uses: Option<&nsh_bundler::NativeUse>, app_sets: &[AppSet]) -> Vec<String> {
+    gates_of(uses, app_sets, true)
+}
+
+/// [`linked_gates_of`] for a native runner, which keeps the shader gate
+/// only for what the bundle spells: the runner's `shader` feature is
+/// kept by the app's Rust code itself, which a package reads
+/// (`crate::native_features::RustCodeUse::shader`), so an app set that
+/// mounts no shader view does not link the GPU stack.
+pub(crate) fn native_gates_of(
+    uses: Option<&nsh_bundler::NativeUse>,
+    app_sets: &[AppSet],
+) -> Vec<String> {
+    gates_of(uses, app_sets, false)
+}
+
+/// [`linked_gates_of`], whose imported app sets keep the shader gate when
+/// `set_shaders`.
+fn gates_of(
+    uses: Option<&nsh_bundler::NativeUse>,
+    app_sets: &[AppSet],
+    set_shaders: bool,
+) -> Vec<String> {
     let all = || {
         let mut gates: Vec<String> = nsh_base::parts::ALL
             .iter()
             .map(|(name, _)| format!("nsh_part_{name}"))
             .collect();
+        gates.extend(
+            nsh_base::parts::CONTROL_PART_NAMES
+                .iter()
+                .map(|name| format!("nsh_part_{name}")),
+        );
         gates.push("nsh_std_zlib".into());
         gates.push("nsh_std_crypto".into());
         gates.push("nsh_std_url".into());
@@ -1795,7 +1829,12 @@ fn linked_gates_of(uses: Option<&nsh_bundler::NativeUse>, app_sets: &[AppSet]) -
                         if name == "Avatar" {
                             add(IMAGESIZE_GATE.into());
                         }
-                        if let Some(part) = part_of(name) {
+                        if matches!(name.as_str(), "AlertDialog" | "Scrollbar") {
+                            add("nsh_part_core".into());
+                        }
+                        if let Some(part) = nsh_base::parts::web_control_part(name) {
+                            add(format!("nsh_part_{part}"));
+                        } else if let Some(part) = part_of(name) {
                             add(format!("nsh_part_{part}"));
                             if matches!(part, "rich_editor" | "text_view") {
                                 add(IMAGESIZE_GATE.into());
@@ -1813,10 +1852,11 @@ fn linked_gates_of(uses: Option<&nsh_bundler::NativeUse>, app_sets: &[AppSet]) -
                     // The app's own Rust components may call `nsh_core::element`'s audio or media-session APIs.
                     add(AUDIO_GATE.into());
                     add(MEDIA_SESSION_GATE.into());
-                    // They may also mount a shader view of their own, which the
-                    // bundle's code never spells: without the gate its layer
-                    // encodes as `null` and the view draws nothing.
-                    add("nsh_feature_shader".into());
+                    // They may also mount a shader view of their own
+                    // ([`linked_gates_of`]).
+                    if set_shaders {
+                        add("nsh_feature_shader".into());
+                    }
                 }
             }
         }
@@ -1824,19 +1864,19 @@ fn linked_gates_of(uses: Option<&nsh_bundler::NativeUse>, app_sets: &[AppSet]) -
     gates
 }
 
-/// Whether an app that uses `uses` needs `nsh/base`'s core part: it
-/// imports `nsh/base` or one of its parts, one of its own UI sets (whose
-/// Rust components may build on the core's controls), or may give a view
-/// a scroll bar theme of its own (the core draws built-in bars). An app
-/// that only imports `nsh` gets the platform's scroll indicators either
-/// way, and `AlertDialog` and `Toast` are `nsh/base`'s.
+/// Whether an app that uses `uses` needs `nsh/base`'s core infrastructure
+/// gate (`nsh_part_core`: `AlertDialog`, `Scrollbar`'s module and built-in
+/// scroll bars) outside of importing `AlertDialog` or `Scrollbar` by name:
+/// it gives a view a scroll bar theme of its own, or imports one of its own
+/// UI sets (whose Rust code may rely on built-in scroll bars). Named
+/// imports from `nsh/base` link only their own control family or part gate,
+/// and `NavStack` / `Input` / theme tokens come from `registry_of([])`.
 fn needs_base_core(uses: &nsh_bundler::NativeUse, app_sets: &[AppSet]) -> bool {
     uses.scrollbar_theme
-        || uses.imports.keys().any(|module| {
-            module == nsh_base::SPECIFIER
-                || module.starts_with(&format!("{}/", nsh_base::SPECIFIER))
-                || app_sets.iter().any(|s| s.serves(module))
-        })
+        || uses
+            .imports
+            .keys()
+            .any(|module| app_sets.iter().any(|s| s.serves(module)))
 }
 
 /// `nsh`'s exports whose views the GPU draws, on the shader feature: an
@@ -2780,6 +2820,29 @@ mod tests {
         );
     }
 
+    // Core control gates are split on demand for Rust apps too, and
+    // dropped unless the app makes a control of that family by name.
+    #[test]
+    fn a_rust_web_control_is_split_only_when_made_by_name() {
+        let gate = "nsh_part_button";
+        let marker = nsh_core::element::__private::TYPE_ID_MARKER;
+        let ty = format!("nsh_core::element::component::{marker}::<nsh_base::button::Button>");
+        let built = crate::build::rust_root();
+        let plan = GatePlan::of(&built);
+        assert!(plan.main.iter().any(|g| g == gate));
+        assert!(
+            plan.entry_sides(&BTreeSet::from([gate.to_owned()]), true)
+                .is_empty()
+        );
+        for used in [false, true] {
+            let wasm = prune::tests::module_linking(gate, "a", &ty, true, used);
+            let exports = prune::exports(&wasm).unwrap();
+            let (keep, lazy) = app_split(&built, &plan, &wasm, &exports).unwrap();
+            assert_eq!(keep, ["a"]);
+            assert_eq!(lazy, if used { vec![gate] } else { vec![] });
+        }
+    }
+
     /// A Rust app's own set `app/ui` in parts: `__set`, then `Editor`.
     fn rust_app_set() -> AppSet {
         AppSet {
@@ -3175,6 +3238,32 @@ mod tests {
         assert!(gates.iter().any(|g| g == IMAGESIZE_GATE));
     }
 
+    /// An app set's Rust components may mount a shader view the bundle
+    /// never spells: a web runtime keeps the shader gate for any set the
+    /// app imports, a native runner only for what the bundle spells (the
+    /// package reads the app's Rust code for the rest).
+    #[test]
+    fn only_a_web_runtime_keeps_the_shader_gate_for_an_app_set() {
+        let set = AppSet {
+            specifier: "app/ui".into(),
+            ..AppSet::default()
+        };
+        let sets = [set];
+        let shader = "nsh_feature_shader".to_owned();
+        let badge = uses(&[("app/ui", Some(&["Badge"]))]);
+        assert!(linked_gates_of(Some(&badge), &sets).contains(&shader));
+        let native = native_gates_of(Some(&badge), &sets);
+        assert!(!native.contains(&shader), "{native:?}");
+        // The rest of the set's gates are the same.
+        let mut web = linked_gates_of(Some(&badge), &sets);
+        web.retain(|g| *g != shader);
+        assert_eq!(native, web);
+        // A shader the bundle spells keeps it on both.
+        let drawn = uses(&[("app/ui", Some(&["Badge"])), ("nsh", Some(&["Shader"]))]);
+        assert!(native_gates_of(Some(&drawn), &sets).contains(&shader));
+        assert!(linked_gates_of(Some(&drawn), &sets).contains(&shader));
+    }
+
     #[test]
     fn names_carry_the_digest_of_the_content() {
         let a = hashed_name("assets/img/logo@2x.png", b"one");
@@ -3466,10 +3555,7 @@ mod tests {
             serde_json::json!({ "nsh": ["View"], "nsh/base": ["EmojiPicker"] })
         );
         assert_eq!(whole_because(&read), None);
-        assert_eq!(
-            linked_gates_of(Some(&read), &[]),
-            ["nsh_part_core", EMOJI_GATE]
-        );
+        assert_eq!(linked_gates_of(Some(&read), &[]), [EMOJI_GATE]);
         // Passed on, it may be read for anything: every export, every gate.
         let mut passed = nsh_bundler::NativeUse::default();
         passed.add(
@@ -3856,8 +3942,23 @@ mod tests {
             gates
         };
         let core: &[&str] = &["Button", "Switch", "Tabs", "Tab", "NavStack", "AlertDialog"];
-        // Only `nsh`: no core part, no standard modules.
+        // Only `nsh`, or `nsh/base`'s built-in navigation/Input values: no gates.
         assert!(gates(&[("nsh", Some(&["mount", "View"]))]).is_empty());
+        assert!(gates(&[("nsh/base", Some(&["NavStack", "Input"]))]).is_empty());
+        // Core controls link only their own family gate; `AlertDialog` and
+        // `Scrollbar` link `nsh_part_core`.
+        assert_eq!(
+            gates(&[("nsh/base", Some(&["Button"]))]),
+            ["nsh_part_button"]
+        );
+        assert_eq!(
+            gates(&[("nsh/base", Some(&["Scrollbar"]))]),
+            ["nsh_part_core", "nsh_part_scrollbar"]
+        );
+        assert_eq!(
+            gates(&[("nsh/base", Some(&["Avatar"]))]),
+            ["nsh_feature_imagesize", "nsh_part_avatar"]
+        );
         assert_eq!(
             gates(&[
                 ("nsh", Some(&["mount"])),
@@ -3866,7 +3967,14 @@ mod tests {
                 ("crypto", Some(&["createHash"])),
                 ("url", Some(&["domainToASCII"])),
             ]),
-            ["nsh_part_core", "nsh_std_crypto", "nsh_std_url"]
+            [
+                "nsh_part_button",
+                "nsh_part_core",
+                "nsh_part_switch",
+                "nsh_part_tabs",
+                "nsh_std_crypto",
+                "nsh_std_url"
+            ]
         );
         // A scroll bar theme of a view's own is drawn by the core part.
         let mut themed = uses(&[("nsh", Some(&["ScrollView"]))]);
@@ -3878,17 +3986,17 @@ mod tests {
         assert_eq!(linked_gates(Some(&global)), ["nsh_std_crypto"]);
         assert_eq!(
             gates(&[("nsh/base", Some(&["Button", "Editor"]))]),
-            ["nsh_part_core", "nsh_part_editor"]
+            ["nsh_part_button", "nsh_part_editor"]
         );
         // Menus, popups, pickers, the command palette and toasts are
-        // parts apart from the core.
+        // parts apart from the core controls.
         assert_eq!(
             gates(&[(
                 "nsh/base",
                 Some(&["Button", "Select", "Menu", "Tooltip", "Toast", "toast"])
             )]),
             [
-                "nsh_part_core",
+                "nsh_part_button",
                 "nsh_part_menu",
                 "nsh_part_overlays",
                 "nsh_part_select",
@@ -3897,7 +4005,7 @@ mod tests {
         );
         assert_eq!(
             gates(&[("nsh/base", Some(&["Combobox", "Command"]))]),
-            ["nsh_part_combobox", "nsh_part_command", "nsh_part_core"]
+            ["nsh_part_combobox", "nsh_part_command"]
         );
         assert_eq!(
             gates(&[
@@ -3906,14 +4014,13 @@ mod tests {
             ]),
             [
                 "nsh_feature_imagesize",
-                "nsh_part_core",
                 "nsh_part_text_view",
                 "nsh_std_zlib"
             ]
         );
         assert_eq!(
             gates(&[("nsh/base/plot", Some(&["Plot"]))]),
-            ["nsh_part_core", "nsh_part_plot"]
+            ["nsh_part_plot"]
         );
         assert_eq!(
             gates(&[("nsh", Some(&["mount", "Shader"]))]),
@@ -3924,9 +4031,10 @@ mod tests {
             gates(&[("nsh", Some(&["mount", "gpuView"]))]),
             ["nsh_feature_shader"]
         );
-        // The parts, the four standard modules, shaders, the WOFF decoder,
-        // image header inspection (`imagesize`), audio, and media session.
-        let every = nsh_base::parts::ALL.len() + 9;
+        // The parts (including the 16 core control families), the four
+        // standard modules, shaders, the WOFF decoder, image header
+        // inspection (`imagesize`), audio, and media session.
+        let every = nsh_base::parts::ALL.len() + nsh_base::parts::CONTROL_PART_NAMES.len() + 9;
         assert_eq!(gates(&[("nsh/base", None)]).len(), every);
         let mut computed = uses(&[]);
         computed.computed_import = true;
@@ -4241,7 +4349,7 @@ mod tests {
             chunk("shared.js", Some(uses(&[("zlib", Some(&["gzipSync"]))]))),
             chunk(
                 "Editor.js",
-                Some(uses(&[("nsh/base", Some(&["Editor", "Button"]))])),
+                Some(uses(&[("nsh/base", Some(&["Editor", "Button", "Switch"]))])),
             ),
             chunk(
                 "Docs.js",
@@ -4258,11 +4366,14 @@ mod tests {
         }
         built.native_use = Some(all);
         let plan = GatePlan::of(&built);
-        assert_eq!(plan.main, ["nsh_part_core", "nsh_std_zlib"]);
+        assert_eq!(plan.main, ["nsh_part_button", "nsh_std_zlib"]);
         assert_eq!(
             plan.chunks,
             BTreeMap::from([
-                ("Editor.js".to_owned(), vec!["nsh_part_editor".to_owned()]),
+                (
+                    "Editor.js".to_owned(),
+                    vec!["nsh_part_editor".to_owned(), "nsh_part_switch".to_owned()],
+                ),
                 (
                     "Docs.js".to_owned(),
                     vec![
@@ -4279,6 +4390,7 @@ mod tests {
                 "nsh_feature_imagesize",
                 "nsh_feature_math",
                 "nsh_part_editor",
+                "nsh_part_switch",
                 "nsh_part_text_view",
             ]
         );
@@ -4298,7 +4410,10 @@ mod tests {
         built.chunks.push(chunk("Unknown.js", None));
         let plan = GatePlan::of(&built);
         assert!(plan.chunks.is_empty());
-        assert_eq!(plan.main, linked_gates(built.native_use.as_ref()));
+        assert_eq!(
+            plan.main,
+            linked_gates_of(built.native_use.as_ref(), &described_app_sets())
+        );
         built.entry_native_use = None;
         assert!(GatePlan::of(&built).chunks.is_empty());
     }

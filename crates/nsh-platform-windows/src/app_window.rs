@@ -1510,6 +1510,8 @@ pub(crate) fn handle(
             Some(Some(LRESULT(0)))
         }
         WM_DPICHANGED => {
+            // SetWindowPos can synchronously report bounds through WM_WINDOWPOSCHANGED.
+            crate::window_state::displays_changed(surface);
             // In full screen it keeps covering its monitor.
             if !crate::window::is_full_screen(hwnd) && !crate::window_state::placing(hwnd) {
                 // SAFETY: `lparam` is the suggested window rectangle.
@@ -1531,6 +1533,7 @@ pub(crate) fn handle(
                 resized(surface, window);
             }
             crate::chrome::dpi_changed(surface, hwnd);
+            state_changed(surface, id);
             Some(Some(LRESULT(0)))
         }
         crate::window::WM_NSH_SHOW => {
@@ -1584,6 +1587,7 @@ pub(crate) fn handle(
         m if m >= WM_APP => {
             if m == crate::notifications::taskbar_button_created() {
                 crate::notifications::reapply_badge(surface, hwnd);
+                crate::shell::button_created(hwnd);
             }
             Some(None)
         }
@@ -3968,6 +3972,37 @@ pub(crate) mod tests {
             let _ = DestroyWindow(hwnd);
         }
         surface.windows.borrow_mut().clear();
+    }
+
+    #[test]
+    fn programmatic_input_focus_reclaims_a_child_but_leaves_a_sibling_alone() {
+        use nsh_core::InputConfig;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+
+        let host = crate::AppView::new(None, Default::default()).unwrap();
+        let app = crate::AppView::new(Some(host.hwnd()), Default::default()).unwrap();
+        let surface = app.surface();
+        let sibling = crate::window::test_child(host.hwnd());
+        let child = crate::window::test_child(app.hwnd());
+        let input = NshView::new(60, ViewKind::Input);
+        input.insert_before(&surface.root, None);
+        crate::text_input::create(surface, &input);
+        crate::text_input::config(surface, &input, &InputConfig::default());
+
+        for (from, expected) in [(child, app.hwnd()), (child, app.hwnd()), (sibling, sibling)] {
+            // SAFETY: these windows are owned by this test thread.
+            unsafe {
+                let _ = SetFocus(Some(from));
+                assert_eq!(GetFocus(), from);
+                crate::text_input::focus(&input);
+                assert_eq!(GetFocus(), expected);
+            }
+            assert_eq!(crate::text_input::focused(surface).as_ref(), Some(&input));
+        }
+
+        crate::text_input::stopped(surface);
+        // SAFETY: destroying the host also destroys its child windows.
+        unsafe { DestroyWindow(host.hwnd()).unwrap() };
     }
 
     #[test]

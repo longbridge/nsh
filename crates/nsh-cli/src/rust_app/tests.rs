@@ -515,7 +515,16 @@ fn rust_runners_turn_on_every_feature_in_development_and_used_ones_in_packages()
         super::rust_runner_features(Platform::MacOs, true, || (vec![], false)),
         ["--features", "nsh-platform-macos/math"]
     );
+    assert_eq!(
+        super::rust_web_features(|| vec!["shader", "websocket", "updater"]),
+        ["nsh-platform-web/shader", "nsh-platform-web/math"]
+    );
     super::set_rust_kept_features(Vec::new());
+    assert!(super::rust_web_features(Vec::new).is_empty());
+    assert_eq!(
+        super::rust_web_features(|| vec!["plot", "net", "highlight"]),
+        ["nsh-platform-web/highlight", "nsh-platform-web/plot"]
+    );
     assert!(super::rust_runner_features(Platform::Tui, false, unused).is_empty());
 }
 
@@ -595,6 +604,19 @@ fn rust_app_platforms_name_only_features_they_have() {
                 "{platform} has no feature `{feature}`: {named}"
             );
         }
+    }
+    let web_manifest =
+        std::fs::read_to_string(super::nsh_crate(&checkout, "nsh-platform-web").join("Cargo.toml"))
+            .unwrap();
+    let web_features: Vec<&str> = super::toml_tables(&web_manifest)
+        .filter(|(table, line)| *table == "features" && !line.starts_with('#'))
+        .filter_map(|(_, line)| Some(line.split_once('=')?.0.trim()))
+        .collect();
+    for feature in super::WEB_RUST_FEATURES {
+        assert!(
+            web_features.contains(feature),
+            "nsh-platform-web has no feature `{feature}`"
+        );
     }
     // HTTP on ureq where `fetch` is not the system's.
     for (platform, net) in [
@@ -1705,13 +1727,23 @@ fn rust_code_keeps_what_it_spells() {
             ..Default::default()
         }
     );
-    assert_eq!(
-        case("nsh_core::element::gpu_view().renderer(make)"),
-        RustCodeUse {
-            gpu_view: true,
-            ..Default::default()
-        }
-    );
+    // A shader or GPU view, made or named by any of the names that keep
+    // a Rust app's `shader` (`code_name_features`).
+    for code in [
+        "nsh_core::element::gpu_view().renderer(make)",
+        "shader().source(SOURCE)",
+        "let effect: ShaderEffect = glow();",
+        "screen_transition(Fade)",
+    ] {
+        assert_eq!(
+            case(code),
+            RustCodeUse {
+                shader: true,
+                ..Default::default()
+            },
+            "{code}"
+        );
+    }
     assert_eq!(
         case("spawn(prompt_for_update(UpdatePromptOptions::default()));"),
         RustCodeUse {
@@ -2687,13 +2719,23 @@ fn a_rust_app_gets_runners_without_js() {
     );
     assert!(lib.contains("default = [\"js\", \"shader\""), "{lib}");
     let web = read("rust-web/lib.rs");
-    // Only `nsh/base`'s core part: the root makes the components it uses
-    // by type, so the module links those and no others.
-    assert!(web.contains("nsh_platform_web::rust_app!(vec![nsh_base::registry_of([nsh_base::parts::core as nsh_base::parts::Part]), set_app_app_native()], app_root());"), "{web}");
+    // The theme stays in the main module. Even the core controls must
+    // be reachable only by type or through their own gates.
+    assert!(web.contains("nsh_platform_web::rust_app!(vec![nsh_base::registry_of([]), set_app_app_native()], app_root());"), "{web}");
     assert!(!web.contains("nsh_base::registry()"), "{web}");
-    assert!(read("rust-web/Cargo.toml").contains("default-features = false"));
+    assert!(!web.contains("nsh_base::parts::core"), "{web}");
+    let rust_web_cargo = read("rust-web/Cargo.toml");
+    assert_eq!(
+        rust_web_cargo.matches("default-features = false").count(),
+        2,
+        "{rust_web_cargo}"
+    );
+    assert!(
+        !rust_web_cargo.contains("\"highlight\""),
+        "{rust_web_cargo}"
+    );
     // Linkable for `nsh package`, as the TSX app's runtime.
-    assert!(read("rust-web/Cargo.toml").contains("linkable = [\"nsh-platform-web/linkable\"]"));
+    assert!(rust_web_cargo.contains("linkable = [\"nsh-platform-web/linkable\"]"));
     assert!(read("rust-web/build.rs").contains("-zstack-size=8388608"));
     // Its headless runner opens the root for the tests.
     let test = read("test/main.rs");
@@ -2975,8 +3017,8 @@ fn a_rust_app_s_web_runtime_gates_a_set_made_of_parts() {
     let wasm = "#[cfg(target_arch = \"wasm32\")]\n";
     for line in [
         format!("{wasm}nsh_platform_web::rust_app!(rust_web_sets(), app_root());\n"),
-        // The core part and the set of one function; not `app_ui`.
-        "    vec![nsh_base::registry_of([nsh_base::parts::core as nsh_base::parts::Part]), set_app_app_storage()]\n".to_owned(),
+        // The theme and the set of one function, without `app_ui`.
+        "    vec![nsh_base::registry_of([]), set_app_app_storage()]\n".to_owned(),
         // Not the root (`App`): the app makes it by type.
         "    nsh_platform_web::ui_set_parts_on_demand(&[\n        (\"Editor\", \"nsh_ui_set_app_ui__Editor\"),\n    ]);\n".to_owned(),
         format!(
@@ -3004,7 +3046,7 @@ fn a_rust_app_s_web_runtime_gates_a_set_made_of_parts() {
     for described in [&[][..], &root_only] {
         assert!(!app.write_rust_web_lib(&app.workspace, described).unwrap());
         let lib = std::fs::read_to_string(app.workspace.join("rust-web/lib.rs")).unwrap();
-        assert!(lib.contains("nsh_platform_web::rust_app!(vec![nsh_base::registry_of([nsh_base::parts::core as nsh_base::parts::Part]), set_app_ui(), set_app_app_storage()], app_root());"), "{lib}");
+        assert!(lib.contains("nsh_platform_web::rust_app!(vec![nsh_base::registry_of([]), set_app_ui(), set_app_app_storage()], app_root());"), "{lib}");
         assert!(!lib.contains("ui_set_parts_on_demand"), "{lib}");
         assert!(!lib.contains("ui_set_part!"), "{lib}");
     }
@@ -4840,11 +4882,11 @@ fn the_generated_code_calls_the_entry_of_each_crate() {
             "main.rs"
         };
         let code = read(&format!("{dir}/{file}"));
-        // A Rust app's runners and web runtime run no JS: they take
-        // `nsh/base`'s core part only.
-        let sets = if matches!(
+        let sets = if dir == "rust-web" {
+            "vec![nsh_base::registry_of([]), set_app_charts(), set_app_app_storage()]"
+        } else if matches!(
             dir,
-            "rust-web" | "rust-android" | "rust-linux" | "rust-macos" | "rust-windows" | "rust-ios"
+            "rust-android" | "rust-linux" | "rust-macos" | "rust-windows" | "rust-ios"
         ) {
             "vec![nsh_base::registry_of([nsh_base::parts::core as nsh_base::parts::Part]), set_app_charts(), set_app_app_storage()]"
         } else {

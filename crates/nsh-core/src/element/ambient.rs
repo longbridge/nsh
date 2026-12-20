@@ -2173,6 +2173,30 @@ pub fn on_key_with_handle(
     handle
 }
 
+/// Turns the app's shortcuts off while the current owner lives: the
+/// bindings of [`on_key`] and JS's keymap do not fire, so the keys reach
+/// the focused view. `nsh-base`'s `ShortcutInput` holds it while it
+/// records. The platform's own keys (quitting, full screen) and the
+/// application menu's shortcuts are not part of the keymap and are not
+/// affected.
+#[doc(hidden)]
+pub fn suspend_shortcuts() {
+    let keys = executor().keys.clone();
+    {
+        let mut keys = keys.borrow_mut();
+        keys.suspended += 1;
+        keys.changed = true;
+    }
+    let weak = Rc::downgrade(&keys);
+    cleanup(move || {
+        if let Some(keys) = weak.upgrade() {
+            let mut keys = keys.borrow_mut();
+            keys.suspended -= 1;
+            keys.changed = true;
+        }
+    });
+}
+
 /// Runs `handler` with the characters a key types while no text input
 /// edits and the current owner lives: what the key types on the layout in
 /// use, in its case (Shift+A is `"A"`, a French layout's key `"é"`, a

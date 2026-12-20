@@ -3090,7 +3090,8 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
     /// pump ends with work its bound left. The host then calls `pump` soon,
     /// instead of only at the deadline it returned or at the next input.
     /// What a pump wakes itself (a task waking another, a reply it hands
-    /// over) it runs without calling `wake`.
+    /// over) it runs without calling `wake`. If work is already queued,
+    /// this calls `wake` synchronously before returning.
     pub fn set_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
         let tx = self.control.tx.clone();
         let pumping = self.pumping.clone();
@@ -3106,7 +3107,10 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
         self.driver.state.core.set_task_notify(notify.clone());
         self.driver.state.net.notify.set(notify.clone());
         self.driver.posts.set_notify(notify);
-        self.wake = Some(wake);
+        self.wake = Some(wake.clone());
+        if !self.rx.is_empty() {
+            wake();
+        }
     }
 
     /// Serves `ui_sets` (a superset of the config's, after a UI set or
@@ -3618,11 +3622,13 @@ impl<M: TextEngine + 'static> Driver<M> {
             }
         }
         let js_tokens = core.tokens().clone();
+        let js_appearance = core.appearance();
         let state = State {
             core,
             late_fonts,
             published_content_height: None,
             js_tokens,
+            js_appearance,
             frame_requested: false,
             leftover_turns: 0,
             frame_turn: false,
@@ -4573,6 +4579,9 @@ struct State<M: TextEngine> {
     /// The design tokens JS has (`token()`): the core's when they were
     /// last sent.
     js_tokens: Arc<nsh_core::element::Tokens>,
+    /// The appearance override JS has (`colorScheme()`): the core's when it
+    /// was last sent.
+    js_appearance: nsh_core::platform::Appearance,
     /// What the environment keeps whatever the platform reports
     /// ([`EngineConfig::pinned`]).
     pinned: EnvironmentPins,
@@ -5598,6 +5607,17 @@ impl<M: TextEngine> State<M> {
                 }
                 _ => false,
             };
+            // An appearance set from Rust (`set_color_scheme`) reaches what
+            // reads `colorScheme()` or `accentColor()` in JS, whose ops come
+            // in another round.
+            let reappearance = match script {
+                Some(script) if self.core.appearance() != self.js_appearance => {
+                    self.js_appearance = self.core.appearance();
+                    script.set_appearance(self.js_appearance);
+                    true
+                }
+                _ => false,
+            };
             // A language or a text size the app asked for reaches the core
             // and JS, whose views follow it in another round.
             let reapplied = self
@@ -5618,6 +5638,7 @@ impl<M: TextEngine> State<M> {
                 && self.events.is_empty()
                 && !posted
                 && !retheme
+                && !reappearance
                 && !reapplied
                 && !more_paced
                 && !urls

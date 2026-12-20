@@ -302,7 +302,7 @@ fn drop_char(surface: &Surface, window: NodeId) {
 
 /// `TranslateMessage` posts to the key's window. Focus can already be
 /// elsewhere by dispatch. A null HWND would search the whole thread.
-fn keyboard_window(surface: &Surface, window: NodeId) -> Option<HWND> {
+pub(crate) fn keyboard_window(surface: &Surface, window: NodeId) -> Option<HWND> {
     let hwnd = if window == ROOT_ID {
         surface.hwnd()
     } else {
@@ -311,16 +311,10 @@ fn keyboard_window(surface: &Surface, window: NodeId) -> Option<HWND> {
     (!hwnd.is_invalid()).then_some(hwnd)
 }
 
-/// The keystroke of a key down.
-fn keystroke(event: &KeyEvent) -> Option<Keystroke> {
-    let m = event.modifiers;
-    let modifiers = Modifiers {
-        ctrl: m.ctrl,
-        alt: m.alt,
-        shift: m.shift,
-        cmd: m.meta,
-        alt_graph: false,
-    };
+/// The shortcut stroke shared by bindings and key captures.
+pub(crate) fn keystroke(event: &KeyEvent) -> Option<Keystroke> {
+    let mut modifiers = event.modifiers.core();
+    modifiers.alt_graph = crate::keyboard::alt_graph(event);
     virtual_keystroke(event.vk, modifiers)
 }
 
@@ -329,7 +323,7 @@ fn keystroke(event: &KeyEvent) -> Option<Keystroke> {
 /// a character typed with Shift there is `shift+` its key: the keypad's
 /// `+` and `*` are `shift+=` and `shift+8`, as on the main keyboard
 /// (`"+"` is no valid binding).
-pub(crate) fn virtual_keystroke(vk: u16, mut modifiers: Modifiers) -> Option<Keystroke> {
+fn virtual_keystroke(vk: u16, mut modifiers: Modifiers) -> Option<Keystroke> {
     let key = match key_of(vk)? {
         Key::Char('+') => {
             modifiers.shift = true;

@@ -555,6 +555,13 @@ pub(crate) fn focus_window(window: &NSWindow) -> Retained<NSWindow> {
     .unwrap_or_else(|| window.retain())
 }
 
+/// Whether the panel of one of the overlays of `window` (or of the window
+/// `window`, a panel, belongs to) holds its keyboard focus.
+pub(crate) fn focus_in_panel(window: &NSWindow) -> bool {
+    let owner = key_window(window.retain());
+    OPEN.with_borrow(|o| o.iter().any(|p| p.owner == owner && p.focused.get()))
+}
+
 /// Whether the panel of one of `window`'s overlays is the key window: the
 /// window has the keyboard.
 pub(crate) fn panel_is_key(window: &NSWindow) -> bool {
@@ -585,6 +592,9 @@ fn key_changed(panel: &NSWindow) {
     if let Some((key, root)) = found
         && let Some(surface) = Surface::with_key(key)
     {
+        if !panel.isKeyWindow() {
+            crate::input::cancel_press_on_blur(&surface, root);
+        }
         let target = if root == nsh_core::ROOT_ID {
             crate::window_state::Target::Main
         } else {
@@ -883,6 +893,60 @@ define_class!(
             true
         }
 
+        // While the panel is its own first responder, no view of the
+        // overlay has the focus (one was blurred,
+        // [`crate::input::release_focus`]): its keys and the menus' actions
+        // (Copy, Select All) are the root view's, as they are while the
+        // root is its window's first responder. Keys that come up from a
+        // view of the overlay go on as AppKit's.
+        #[unsafe(method_id(supplementalTargetForAction:sender:))]
+        fn supplemental_target(
+            &self,
+            action: Sel,
+            sender: Option<&AnyObject>,
+        ) -> Option<Retained<AnyObject>> {
+            match self
+                .focus_root()
+                .filter(|root| root.ns().respondsToSelector(action))
+            {
+                Some(root) => {
+                    let root: Retained<NSView> = root.ns().retain();
+                    Some(Retained::into_super(Retained::into_super(
+                        Retained::into_super(root),
+                    )))
+                }
+                // SAFETY: NSResponder's own lookup, which returns an object
+                // or nil.
+                None => unsafe {
+                    msg_send![super(self), supplementalTargetForAction: action, sender: sender]
+                },
+            }
+        }
+
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &NSEvent) {
+            if !self.forward_key(sel!(keyDown:), event) {
+                // SAFETY: NSWindow's own handling.
+                let () = unsafe { msg_send![super(self), keyDown: event] };
+            }
+        }
+
+        #[unsafe(method(keyUp:))]
+        fn key_up(&self, event: &NSEvent) {
+            if !self.forward_key(sel!(keyUp:), event) {
+                // SAFETY: NSWindow's own handling.
+                let () = unsafe { msg_send![super(self), keyUp: event] };
+            }
+        }
+
+        #[unsafe(method(flagsChanged:))]
+        fn flags_changed(&self, event: &NSEvent) {
+            if !self.forward_key(sel!(flagsChanged:), event) {
+                // SAFETY: NSWindow's own handling.
+                let () = unsafe { msg_send![super(self), flagsChanged: event] };
+            }
+        }
+
         #[unsafe(method(becomeKeyWindow))]
         fn become_key_window(&self) {
             // SAFETY: NSWindow's own transition.
@@ -898,6 +962,36 @@ define_class!(
         }
     }
 );
+
+impl PopupPanel {
+    /// The root view whose overlay the panel shows, while the panel is its
+    /// own first responder: no view of the overlay has the focus.
+    fn focus_root(&self) -> Option<NshView> {
+        let window: &NSWindow = self;
+        let own = window.firstResponder().is_some_and(|r| {
+            std::ptr::eq(
+                Retained::as_ptr(&r).cast::<u8>(),
+                std::ptr::from_ref(window).cast(),
+            )
+        });
+        own.then(|| root_of_window(window)).flatten()
+    }
+
+    /// Hands key event `event` to the root view's handler `sel` while the
+    /// panel is its own first responder ([`Self::focus_root`]); whether it
+    /// did.
+    fn forward_key(&self, sel: Sel, event: &NSEvent) -> bool {
+        let Some(root) = self.focus_root() else {
+            return false;
+        };
+        // SAFETY: `sel` is one of NSResponder's key event handlers, which
+        // take the event and return nothing; the root view (an `NshView`,
+        // an NSResponder) answers each. The result is no object.
+        let _: *mut AnyObject =
+            unsafe { msg_send![root.ns(), performSelector: sel, withObject: event] };
+        true
+    }
+}
 
 /// [`PopupHost`]'s ivars: its surface's key and the root view whose
 /// overlay it holds.
