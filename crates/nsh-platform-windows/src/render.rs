@@ -3976,6 +3976,150 @@ mod tests {
         assert_eq!(px(50, 99), [255, 0, 0], "the pinned bar is not faded");
     }
 
+    /// A mirrored (RTL) horizontal scroll view starts at its right edge and
+    /// overflows past its left edge, so its fading edges mirror accordingly at
+    /// start, middle, and end scroll offsets while leaving a pinned bar whole.
+    #[test]
+    fn mirrored_horizontal_fading_edges_fade_the_overflowing_side() {
+        let Ok(gfx) = gfx::get() else {
+            // No Direct3D device, not even WARP.
+            return;
+        };
+        let size = (100, 40);
+        let surface = Surface::new(Default::default());
+        surface.resized(size, 1.0);
+        surface.root.state_mut().style.background_color = Color::rgba(255, 255, 255, 255);
+        let scroller = view(
+            Some(&surface.root),
+            2,
+            ViewKind::Scroll,
+            rect(0.0, 0.0, 100.0, 40.0),
+        );
+        crate::scroll::config(&surface, &scroller, true, false, false, true);
+        crate::scroll::content(
+            &surface,
+            &scroller,
+            nsh_core::Size::new(Points(300.0), Points(40.0)),
+        );
+        let content = view(
+            Some(&scroller),
+            4,
+            ViewKind::View,
+            rect(0.0, 0.0, 300.0, 40.0),
+        );
+        content.state_mut().style.background_color = Color::rgba(255, 0, 0, 255);
+        let bar = view(
+            Some(&scroller),
+            6,
+            ViewKind::View,
+            rect(0.0, 32.0, 100.0, 8.0),
+        );
+        bar.state_mut().style.background_color = Color::rgba(0, 0, 255, 255);
+        let behavior = nsh_core::ScrollBehavior {
+            fading_edge: nsh_core::FadingEdge {
+                start: Points(20.0),
+                end: Points(40.0),
+            },
+            ..Default::default()
+        };
+        crate::scroll::behavior(&surface, &scroller, &behavior);
+        let mut pinned = nsh_core::StickyCell::default();
+        pinned.cell = 6;
+        pinned.pinned = true;
+        crate::scroll::sticky(&surface, &scroller, vec![pinned]);
+
+        let into = target(&gfx, size);
+        let render_at = |x: f32| {
+            scroller.state_mut().scroll.as_mut().unwrap().x = Points(x);
+            bar.state_mut().shift = (x, 0.0);
+            draw_into(&surface, &gfx, &into, 1.0, false, None, None, None).unwrap();
+            read(&gfx, &into, size)
+        };
+        let px = |pixels: &[u8], x: u32, y: u32| {
+            let i = ((y * size.0 + x) * 4) as usize;
+            [pixels[i], pixels[i + 1], pixels[i + 2]]
+        };
+
+        // Start (x = 0): content overflows past the physical left edge only.
+        let pixels = render_at(0.0);
+        assert!(
+            px(&pixels, 1, 16)[1] > 200,
+            "start: left edge fades: {:?}",
+            px(&pixels, 1, 16)
+        );
+        assert!(
+            (64..192).contains(&px(&pixels, 10, 16)[1]),
+            "start: halfway into 20 pt left fade: {:?}",
+            px(&pixels, 10, 16)
+        );
+        assert!(
+            px(&pixels, 50, 16)[1] < 16,
+            "start: middle is not faded: {:?}",
+            px(&pixels, 50, 16)
+        );
+        assert!(
+            px(&pixels, 98, 16)[1] < 16,
+            "start: right edge is not faded: {:?}",
+            px(&pixels, 98, 16)
+        );
+        assert_eq!(
+            px(&pixels, 1, 36),
+            [255, 0, 0],
+            "start: pinned bar at left edge is not faded"
+        );
+
+        // Middle (x = 100): content overflows past both physical edges.
+        let pixels = render_at(100.0);
+        assert!(
+            px(&pixels, 1, 16)[1] > 200,
+            "middle: left edge fades: {:?}",
+            px(&pixels, 1, 16)
+        );
+        assert!(
+            px(&pixels, 50, 16)[1] < 16,
+            "middle: center is not faded: {:?}",
+            px(&pixels, 50, 16)
+        );
+        assert!(
+            (64..192).contains(&px(&pixels, 80, 16)[1]),
+            "middle: halfway into 40 pt right fade: {:?}",
+            px(&pixels, 80, 16)
+        );
+        assert!(
+            px(&pixels, 98, 16)[1] > 200,
+            "middle: right edge fades: {:?}",
+            px(&pixels, 98, 16)
+        );
+
+        // End (x = 200): content overflows past the physical right edge only.
+        let pixels = render_at(200.0);
+        assert!(
+            px(&pixels, 1, 16)[1] < 16,
+            "end: left edge is not faded: {:?}",
+            px(&pixels, 1, 16)
+        );
+        assert!(
+            px(&pixels, 50, 16)[1] < 16,
+            "end: middle is not faded: {:?}",
+            px(&pixels, 50, 16)
+        );
+        assert!(
+            (64..192).contains(&px(&pixels, 80, 16)[1]),
+            "end: halfway into 40 pt right fade: {:?}",
+            px(&pixels, 80, 16)
+        );
+        assert!(
+            px(&pixels, 98, 16)[1] > 200,
+            "end: right edge fades: {:?}",
+            px(&pixels, 98, 16)
+        );
+        assert_eq!(
+            px(&pixels, 98, 36),
+            [255, 0, 0],
+            "end: pinned bar at right edge is not faded"
+        );
+    }
+
     /// Damage that meets a parent's own decoration repaints it and the
     /// child in it, while a child outside the damage stays as it was: the
     /// partial frame is the whole frame byte for byte.
