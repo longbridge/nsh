@@ -38,9 +38,7 @@ fn Page() -> impl IntoElement {
     set_interval(Duration::from_millis(2), move || {
         show.set(SHOW.load(Ordering::SeqCst))
     });
-    view()
-        .flex_1()
-        .child(when(move || show.get(), scheme_web))
+    view().flex_1().child(when(move || show.get(), scheme_web))
 }
 
 /// A JS app mounting [`SchemeWeb`] from its UI set after `delay` ms.
@@ -121,7 +119,10 @@ fn made_with_scheme(mtm: MainThreadMarker, js: bool) -> bool {
         if let Some(served) = serves_scheme(&app.view()) {
             break served;
         }
-        assert!(Instant::now() < end, "the component's web view was never made");
+        assert!(
+            Instant::now() < end,
+            "the component's web view was never made"
+        );
         pump(0.01);
     };
     app.stop();

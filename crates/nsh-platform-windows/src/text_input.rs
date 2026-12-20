@@ -515,9 +515,11 @@ impl InputState {
 
     /// The text, its line breaks `\n`, in UTF-16 units.
     fn units(&self) -> Vec<u16> {
-        let Some(mut units) = self.with_editor(Editor::text_units) else {
-            return Vec::new();
-        };
+        self.with_editor(Self::editor_units).unwrap_or_default()
+    }
+
+    fn editor_units(e: &Editor) -> Vec<u16> {
+        let mut units = e.text_units();
         // RichEdit ends paragraphs with `\r`, one unit as `\n` is.
         for u in &mut units {
             if *u == u16::from(b'\r') {
@@ -1045,6 +1047,7 @@ impl InputState {
         let Some(state) = state else {
             self.use_gdi.set(use_gdi);
             self.pending_gdi.set(None);
+            self.clear_fallback_faces();
             return;
         };
         let Some((mut units, sel, scroll_pos)) = state else {
@@ -1108,6 +1111,7 @@ impl InputState {
         self.pending_gdi.set(None);
         self.applied_lcid.set(None);
         self.pending_inserted.set(None);
+        self.clear_fallback_faces();
         self.composing.set(None);
         self.record_retries.set(0);
         self.drawn.borrow_mut().take();
@@ -1115,6 +1119,11 @@ impl InputState {
         // Swap only after the replacement is fully populated so any failure
         // above keeps the previous editor, its text, and its selection intact.
         *self.editor.borrow_mut() = Some(new_editor);
+    }
+
+    fn clear_fallback_faces(&self) {
+        self.fallback_faces.borrow_mut().clear();
+        self.fallback_len.set(0);
     }
 
     fn resolve_font(&self) -> (u64, crate::text::ResolvedFamily) {
@@ -1135,9 +1144,6 @@ impl InputState {
         let (generation, resolved) = self.resolve_font();
         self.ensure_editor_mode(resolved.gdi_custom);
         self.with_editor(|e| self.apply_formats_to(e, &resolved, generation));
-        // The default format may have reset every run's face.
-        self.fallback_faces.borrow_mut().clear();
-        self.apply_fallback_faces_with(&resolved);
     }
 
     /// Gives the characters the field's font has no glyph for the font
@@ -1150,14 +1156,19 @@ impl InputState {
             return;
         }
         let (_, resolved) = self.resolve_font();
-        self.apply_fallback_faces_with(&resolved);
+        self.with_editor(|e| self.apply_fallback_faces_to(e, &resolved, false));
     }
 
-    fn apply_fallback_faces_with(&self, resolved: &crate::text::ResolvedFamily) {
-        if self.is_composing() || self.editor.borrow().is_none() {
+    fn apply_fallback_faces_to(
+        &self,
+        e: &Editor,
+        resolved: &crate::text::ResolvedFamily,
+        reset_all: bool,
+    ) {
+        if self.composing.get().is_some() || e.is_composing() {
             return;
         }
-        let text: Vec<u16> = self.text().encode_utf16().collect();
+        let text = Self::editor_units(e);
         let runs = {
             let config = self.config.borrow();
             let locale = config
@@ -1177,18 +1188,16 @@ impl InputState {
         // Same runs over a longer or shorter text still need the reset:
         // a character typed after a fallback run takes that run's face.
         let same_len = self.fallback_len.replace(len) == len;
-        if *applied == runs && same_len {
+        if *applied == runs && same_len && !reset_all {
             return;
         }
-        self.with_editor(|e| {
-            // Typed text takes the face before it: start from the field's.
-            if !applied.is_empty() {
-                e.set_range_face(0, len, &resolved.gdi_name, true);
-            }
-            for (start, n, face) in &runs {
-                e.set_range_face(*start, start + n, face, false);
-            }
-        });
+        // Typed text takes the face before it: start from the field's.
+        if reset_all || !applied.is_empty() {
+            e.set_range_face(0, len, &resolved.gdi_name, true);
+        }
+        for (start, n, face) in &runs {
+            e.set_range_face(*start, start + n, face, false);
+        }
         *applied = runs;
     }
 
@@ -1333,6 +1342,10 @@ impl InputState {
             e.send(EM_SETLANGOPTIONS, 0, want as isize);
         }
         self.update_client_on(e);
+        // The default format may have reset every run's face.
+        let had_fallback = !self.fallback_faces.borrow().is_empty();
+        self.clear_fallback_faces();
+        self.apply_fallback_faces_to(e, resolved, had_fallback);
     }
 
     /// The selection's background and text RichEdit draws with
@@ -2190,7 +2203,7 @@ pub(crate) fn accessible_flags(view: &NshView) -> Option<(bool, bool)> {
 
 /// Replaces the field's text as typing it would (UI Automation's
 /// `SetValue`): `maxLength` applies, undo takes it back and the change is
-/// reported. False when it cannot (read-only).
+/// reported. False when it cannot (read-only or during an IME composition).
 #[allow(dead_code)] // For `crate::access`'s Value pattern.
 pub(crate) fn set_accessible_value(surface: &Rc<Surface>, view: &NshView, text: &str) -> bool {
     let Some(input) = input_of(view) else {
@@ -2198,7 +2211,10 @@ pub(crate) fn set_accessible_value(surface: &Rc<Surface>, view: &NshView, text: 
     };
     // An editor's sink holds the keyboard's context, not the document:
     // replacing it would not set the document.
-    if !input.config.borrow().editable || crate::access::is_editor_sink(&view.state()) {
+    if !input.config.borrow().editable
+        || input.is_composing()
+        || crate::access::is_editor_sink(&view.state())
+    {
         return false;
     }
     let text = pasted(text, input.multiline());
@@ -3229,6 +3245,8 @@ fn set_value(view: &NshView, input: &InputState, text: &str, count: u32) {
     uncut(input, || {
         input.with_editor(|e| e.set_text(text));
     });
+    // `TxSetText` resets every run's face to the default format.
+    input.clear_fallback_faces();
     if !text.is_empty()
         && let Some(lcid) = input.applied_lcid.get()
     {
@@ -3630,22 +3648,15 @@ pub(crate) fn scroll_to(view: &NshView, y: Points) {
     }
 }
 
-/// Opens the edit menu of input `view` (`Command::OpenEditMenu`: a
-/// component drawing its own selection, `RichEditor`'s) at the origin of
-/// `bounds` (in the root view), offering `actions` with Windows' own
-/// labels. Paste is the input's own paste (`onPaste`, as Ctrl+V's); the
-/// others are reported as [`EventKind::EditAction`].
-pub(crate) fn open_edit_menu(
-    surface: &Rc<Surface>,
+fn edit_menu_items(
     view: &NshView,
-    bounds: nsh_core::Bounds<Points>,
     actions: &[nsh_core::EditAction],
-) {
+) -> Vec<crate::chrome::LocalItem> {
     use nsh_core::{EditAction as A, desktop::MenuRole, element::PropEnum};
 
     use crate::chrome::{Action, LocalItem};
-    crate::chrome::close_edit_menu(surface);
-    let items: Vec<LocalItem> = [A::Cut, A::Copy, A::Paste, A::SelectAll]
+    let paste_enabled = input_of(view).is_none_or(|input| can_paste(&input));
+    [A::Cut, A::Copy, A::Paste, A::SelectAll]
         .into_iter()
         .filter(|a| actions.contains(a))
         .map(|a| {
@@ -3672,11 +3683,26 @@ pub(crate) fn open_edit_menu(
             LocalItem::Item {
                 role: Some(role),
                 label: String::new(),
-                enabled: true,
+                enabled: a != A::Paste || paste_enabled,
                 action,
             }
         })
-        .collect();
+        .collect()
+}
+
+/// Opens the edit menu of input `view` (`Command::OpenEditMenu`: a
+/// component drawing its own selection, `RichEditor`'s) at the origin of
+/// `bounds` (in the root view), offering `actions` with Windows' own
+/// labels. Paste is the input's own paste (`onPaste`, as Ctrl+V's); the
+/// others are reported as [`EventKind::EditAction`].
+pub(crate) fn open_edit_menu(
+    surface: &Rc<Surface>,
+    view: &NshView,
+    bounds: nsh_core::Bounds<Points>,
+    actions: &[nsh_core::EditAction],
+) {
+    crate::chrome::close_edit_menu(surface);
+    let items = edit_menu_items(view, actions);
     if items.is_empty() {
         return;
     }
@@ -3761,7 +3787,7 @@ pub(crate) fn context_menu(
             item(
                 Some(MenuRole::Paste),
                 "",
-                editable
+                can_paste(&input)
                     && crate::system::clipboard_has_paste_payload(
                         view.state().events.contains(EventKind::Paste),
                     ),
@@ -3910,7 +3936,7 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
             // key press; Shift+Delete cuts, which is no key press.
             let changed = process(surface, &view, &input);
             let cut = vk == VK_DELETE.0 && m.shift && !m.ctrl;
-            if (changed || empty) && !cut {
+            if (changed || (vk == VK_BACK.0 && empty)) && !cut {
                 key_press(surface, &view, "Backspace");
             }
             true
@@ -3968,7 +3994,7 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
             0x41 | 0x43 | 0x58 => forward(&input),
             _ if vk == VK_INSERT.0 && !m.shift => forward(&input),
             0x56 => {
-                if editable {
+                if can_paste(&input) {
                     paste(surface, &view, &input);
                 }
                 true
@@ -3990,7 +4016,7 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
             _ => false,
         },
         _ if vk == VK_INSERT.0 && m.shift && !m.ctrl => {
-            if editable {
+            if can_paste(&input) {
                 paste(surface, &view, &input);
             }
             true
@@ -3999,11 +4025,19 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     }
 }
 
+/// Whether a paste may run in `input`: editable and outside an IME composition.
+fn can_paste(input: &InputState) -> bool {
+    input.config.borrow().editable && !input.is_composing()
+}
+
 /// A paste (Ctrl+V, Shift+Insert, the menu): reports what the clipboard
 /// holds (`onPaste`) if the app listens, then inserts its text as
 /// `pasteBehavior` says. The clipboard is read only here, on the user's
-/// paste.
+/// paste. Nothing happens in a read-only field or during an IME composition.
 fn paste(surface: &Surface, view: &NshView, input: &InputState) {
+    if !can_paste(input) {
+        return;
+    }
     let text = crate::system::clipboard_text();
     let mut paste = nsh_core::PasteEvent::new(text.unwrap_or_default());
     if view.state().events.contains(EventKind::Paste) {
@@ -4019,13 +4053,17 @@ fn paste(surface: &Surface, view: &NshView, input: &InputState) {
 
 /// Pastes `paste` into `view` as the user's paste of it does: reports it
 /// (`onPaste`) if the app listens, then inserts its text as
-/// `pasteBehavior` says.
+/// `pasteBehavior` says. Nothing happens in a read-only field or during an
+/// IME composition.
 fn paste_content(
     surface: &Surface,
     view: &NshView,
     input: &InputState,
     paste: nsh_core::PasteEvent,
 ) {
+    if !can_paste(input) {
+        return;
+    }
     let text = paste.text.clone();
     if view.state().events.contains(EventKind::Paste) {
         surface.event(
@@ -7669,6 +7707,478 @@ mod tests {
         destroyed(&surface);
     }
 
+    fn selection_face_at(input: &InputState, pos: usize) -> String {
+        use windows::Win32::UI::Controls::RichEdit::{
+            CHARFORMAT2W, EM_GETCHARFORMAT, SCF_SELECTION,
+        };
+        input.send(EM_SETSEL, pos, pos as isize + 1);
+        let mut cf = CHARFORMAT2W::default();
+        cf.Base.cbSize = size_of::<CHARFORMAT2W>() as u32;
+        input.send(
+            EM_GETCHARFORMAT,
+            SCF_SELECTION as usize,
+            &mut cf as *mut _ as isize,
+        );
+        let face = &cf.Base.szFaceName;
+        let len = face.iter().position(|&u| u == 0).unwrap_or(face.len());
+        String::from_utf16_lossy(&face[..len])
+    }
+
+    /// Finds an installed CJK family distinct from `exclude` so tests can verify
+    /// that fallback application overwrites a stale run face on RichEdit.
+    fn alternate_cjk_face(exclude: &str) -> Option<&'static str> {
+        [
+            "SimSun",
+            "Microsoft JhengHei UI",
+            "Microsoft YaHei UI",
+            "NSimSun",
+            "DengXian",
+        ]
+        .into_iter()
+        .find(|&name| {
+            !name.eq_ignore_ascii_case(exclude)
+                && crate::text::resolve_family(Some(name), 400, false)
+                    .gdi_name
+                    .eq_ignore_ascii_case(name)
+        })
+    }
+
+    #[test]
+    fn ensure_editor_mode_clears_and_reapplies_fallback_faces_on_new_editor() {
+        let surface = Surface::new(Default::default());
+        surface.resized((400, 200), 1.0);
+        let (view, input, _) =
+            make_input_with_family(&surface, 522, "Consolas, 'Microsoft YaHei UI'", "a请b");
+        view.insert_before(&surface.root, None);
+
+        let expected_runs = input.fallback_faces.borrow().clone();
+        assert_eq!(
+            expected_runs.len(),
+            1,
+            "expected one fallback run for Han text in Consolas: {expected_runs:?}"
+        );
+        assert_eq!((expected_runs[0].0, expected_runs[0].1), (1, 1));
+        let expected_face = expected_runs[0].2.clone();
+        assert_eq!(input.fallback_len.get(), 3);
+        assert_eq!(selection_face_at(&input, 1), expected_face);
+
+        let alt = alternate_cjk_face(&expected_face);
+        let d2d_host = editor(&input).host_ptr();
+
+        // Switching D2D -> GDI replaces the RichEdit control and must drop stale
+        // cached fallback runs so the new editor does not short-circuit.
+        editor(&input).take_notes();
+        input.ensure_editor_mode(true);
+        assert!(input.use_gdi.get());
+        assert_ne!(editor(&input).host_ptr(), d2d_host);
+        assert!(
+            input.fallback_faces.borrow().is_empty(),
+            "editor mode switch must clear cached fallback runs"
+        );
+        assert_eq!(
+            input.fallback_len.get(),
+            0,
+            "editor mode switch must reset cached fallback length"
+        );
+        if let Some(alt_face) = alt {
+            input.with_editor(|e| e.set_range_face(1, 2, alt_face, false));
+            assert_eq!(selection_face_at(&input, 1), alt_face);
+        }
+        input.apply_fallback_faces();
+        assert_eq!(*input.fallback_faces.borrow(), expected_runs);
+        assert_eq!(input.fallback_len.get(), 3);
+        assert_eq!(selection_face_at(&input, 1), expected_face);
+
+        // Switching GDI -> D2D must likewise clear and reapply on the new editor.
+        let gdi_host = editor(&input).host_ptr();
+        editor(&input).take_notes();
+        input.ensure_editor_mode(false);
+        assert!(!input.use_gdi.get());
+        assert_ne!(editor(&input).host_ptr(), gdi_host);
+        assert!(input.fallback_faces.borrow().is_empty());
+        assert_eq!(input.fallback_len.get(), 0);
+        if let Some(alt_face) = alt {
+            input.with_editor(|e| e.set_range_face(1, 2, alt_face, false));
+            assert_eq!(selection_face_at(&input, 1), alt_face);
+        }
+        input.apply_fallback_faces();
+        assert_eq!(*input.fallback_faces.borrow(), expected_runs);
+        assert_eq!(input.fallback_len.get(), 3);
+        assert_eq!(selection_face_at(&input, 1), expected_face);
+
+        // Replacing the text programmatically with same-length fallback runs must
+        // also reapply fallback faces after `TxSetText` resets every run.
+        value(&view, "x请y", input.count.get() + 1);
+        assert_eq!(*input.fallback_faces.borrow(), expected_runs);
+        assert_eq!(input.fallback_len.get(), 3);
+        assert_eq!(selection_face_at(&input, 1), expected_face);
+
+        destroyed(&surface);
+    }
+
+    #[test]
+    fn draw_reapplies_fallback_faces_on_font_reload_mode_switch_and_scale_change() {
+        let surface = Surface::new(Default::default());
+        surface.resized((400, 200), 1.0);
+        let (view, input, _) =
+            make_input_with_family(&surface, 523, "Consolas, 'Microsoft YaHei UI'", "a请b");
+        view.insert_before(&surface.root, None);
+        view.state_mut().frame = Bounds::new(
+            Point::new(Points(10.0), Points(20.0)),
+            Size::new(Points(340.0), Points(100.0)),
+        );
+
+        let expected_runs = input.fallback_faces.borrow().clone();
+        assert_eq!(expected_runs.len(), 1, "{expected_runs:?}");
+        let expected_face = expected_runs[0].2.clone();
+        let alt = alternate_cjk_face(&expected_face);
+        let gfx = crate::gfx::get().expect("gfx");
+        let target = crate::render::target_bitmap(&gfx.dc, (400, 200), 1.0).unwrap();
+
+        // 1. `fonts_changed` in `draw()` reapplies fallback faces inside `drawing()`
+        // without double-borrowing `self.editor`.
+        if let Some(alt_face) = alt {
+            input.with_editor(|e| e.set_range_face(1, 2, alt_face, false));
+            assert_eq!(selection_face_at(&input, 1), alt_face);
+        }
+        input
+            .font_generation
+            .set(input.font_generation.get().wrapping_sub(1));
+        editor(&input).take_notes();
+        crate::render::draw_into_for_test(&surface, &gfx, &target, 1.0).unwrap();
+        assert_eq!(input.font_generation.get(), crate::text::font_generation());
+        assert_eq!(*input.fallback_faces.borrow(), expected_runs);
+        assert_eq!(input.fallback_len.get(), 3);
+        assert_eq!(selection_face_at(&input, 1), expected_face);
+
+        // 2. `mode_pending` in `draw()` switches GDI -> D2D and reapplies fallback
+        // faces onto the replacement editor in the same paint pass.
+        editor(&input).take_notes();
+        input.ensure_editor_mode(true);
+        input.apply_fallback_faces();
+        assert!(input.use_gdi.get());
+        let gdi_host = editor(&input).host_ptr();
+        input.pending_gdi.set(Some(false));
+        editor(&input).take_notes();
+        crate::render::draw_into_for_test(&surface, &gfx, &target, 1.0).unwrap();
+        assert!(!input.use_gdi.get());
+        assert_eq!(input.pending_gdi.get(), None);
+        assert_ne!(editor(&input).host_ptr(), gdi_host);
+        assert_eq!(*input.fallback_faces.borrow(), expected_runs);
+        assert_eq!(input.fallback_len.get(), 3);
+        assert_eq!(selection_face_at(&input, 1), expected_face);
+
+        // 3. `scale_changed` in `draw()` reapplies fallback faces after resetting
+        // default character formats at the new DPI scale.
+        if let Some(alt_face) = alt {
+            input.with_editor(|e| e.set_range_face(1, 2, alt_face, false));
+            assert_eq!(selection_face_at(&input, 1), alt_face);
+        }
+        editor(&input).take_notes();
+        let target_hi = crate::render::target_bitmap(&gfx.dc, (600, 300), 1.5).unwrap();
+        crate::render::draw_into_for_test(&surface, &gfx, &target_hi, 1.5).unwrap();
+        assert_eq!(input.scale.get(), 1.5);
+        assert_eq!(*input.fallback_faces.borrow(), expected_runs);
+        assert_eq!(input.fallback_len.get(), 3);
+        assert_eq!(selection_face_at(&input, 1), expected_face);
+
+        destroyed(&surface);
+    }
+
+    #[test]
+    fn format_reload_during_composition_defers_and_reapplies_fallback_faces_on_end() {
+        let surface = Surface::new(Default::default());
+        surface.resized((400, 200), 1.0);
+        let (view, input, _) =
+            make_input_with_family(&surface, 524, "Consolas, 'Microsoft YaHei UI'", "a请b");
+        view.insert_before(&surface.root, None);
+        view.state_mut().frame = Bounds::new(
+            Point::new(Points(10.0), Points(20.0)),
+            Size::new(Points(340.0), Points(100.0)),
+        );
+
+        let expected_runs = input.fallback_faces.borrow().clone();
+        assert_eq!(expected_runs.len(), 1, "{expected_runs:?}");
+        let expected_face = expected_runs[0].2.clone();
+        let alt = alternate_cjk_face(&expected_face);
+        assert_eq!(input.fallback_len.get(), 3);
+        assert_eq!(selection_face_at(&input, 1), expected_face);
+        editor(&input).take_notes();
+
+        // Enter an active IME composition.
+        input.with_editor(Editor::start_composition);
+        process(&surface, &view, &input);
+        assert!(input.is_composing());
+
+        // A `fonts_changed` reload during `draw()` resets default formats and clears
+        // the fallback cache, but defers applying per-run fallback faces while composing.
+        input
+            .font_generation
+            .set(input.font_generation.get().wrapping_sub(1));
+        let gfx = crate::gfx::get().expect("gfx");
+        let target = crate::render::target_bitmap(&gfx.dc, (400, 200), 1.0).unwrap();
+        crate::render::draw_into_for_test(&surface, &gfx, &target, 1.0).unwrap();
+        assert!(input.is_composing());
+        assert_eq!(input.font_generation.get(), crate::text::font_generation());
+        assert!(
+            input.fallback_faces.borrow().is_empty(),
+            "format reload during composition must clear cached fallback runs"
+        );
+        assert_eq!(
+            input.fallback_len.get(),
+            0,
+            "format reload during composition must reset cached fallback length"
+        );
+
+        // Ending composition must reapply fallback faces via `process()` because the
+        // cache was cleared even though `font_generation` is already current.
+        if let Some(alt_face) = alt {
+            input.with_editor(|e| e.set_range_face(1, 2, alt_face, false));
+        }
+        input.with_editor(Editor::end_composition);
+        process(&surface, &view, &input);
+        assert!(!input.is_composing());
+        assert_eq!(*input.fallback_faces.borrow(), expected_runs);
+        assert_eq!(input.fallback_len.get(), 3);
+        assert_eq!(selection_face_at(&input, 1), expected_face);
+
+        destroyed(&surface);
+    }
+
+    #[test]
+    fn paste_is_blocked_while_composing_and_resumes_after_end() {
+        use nsh_core::{EditAction, PasteBehavior, PasteEvent, desktop::MenuRole};
+
+        use crate::chrome::LocalItem;
+
+        let key_event = |vk: u16, modifiers: Modifiers| crate::input::KeyEvent {
+            vk,
+            down: true,
+            repeat: false,
+            modifiers,
+            scan: 0,
+            extended: false,
+            sys: false,
+            translated: false,
+            time: None,
+        };
+        let ctrl_v = key_event(
+            0x56,
+            Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        );
+        let shift_insert = key_event(
+            VK_INSERT.0,
+            Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        );
+
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        let view = NshView::new(522, nsh_core::ViewKind::Input);
+        view.insert_before(&surface.root, None);
+        {
+            let mut state = view.state_mut();
+            state.events.set(EventKind::Paste, true);
+            state.events.set(EventKind::CompositionChange, true);
+        }
+        create(&surface, &view);
+        config(&surface, &view, &InputConfig::default());
+        set_focus(&surface, Some(&view));
+        let input = input_of(&view).expect("input");
+        let id = view.id();
+
+        value(&view, "abc", 1);
+        input.send(EM_SETSEL, 1, 2);
+        input.with_editor(Editor::take_notes);
+        surface.take_events();
+
+        // Even before `process()` records `input.composing`, the host's
+        // synchronous composition flag must block paste.
+        input.with_editor(Editor::start_composition);
+        assert!(input.is_composing());
+        assert!(key(&surface, &ctrl_v));
+        assert!(key(&surface, &shift_insert));
+        paste(&surface, &view, &input);
+        paste_content(&surface, &view, &input, PasteEvent::new("CLIP"));
+        assert!(surface.take_events().is_empty());
+        assert_eq!(input.text(), "abc");
+
+        // With active preedit text in RichEdit, every paste entry point is a
+        // no-op and preserves the composition span without emitting `onPaste`.
+        replace_selection(&input, "ni");
+        process(&surface, &view, &input);
+        assert!(input.is_composing());
+        assert_eq!(input.text(), "anic");
+        assert_eq!(input.composed_text().as_deref(), Some("ni"));
+        assert_eq!(input.committed_text(), "ac");
+        surface.take_events();
+
+        assert!(key(&surface, &ctrl_v));
+        assert!(key(&surface, &shift_insert));
+        paste(&surface, &view, &input);
+        paste_content(&surface, &view, &input, PasteEvent::new("CLIP"));
+
+        let items = edit_menu_items(&view, &[EditAction::Copy, EditAction::Paste]);
+        let paste_item = items.iter().find_map(|item| match item {
+            LocalItem::Item {
+                role: Some(MenuRole::Paste),
+                enabled,
+                action,
+                ..
+            } => Some((*enabled, action.clone())),
+            _ => None,
+        });
+        let (paste_enabled, paste_action) = paste_item.expect("paste item");
+        assert!(!paste_enabled);
+        paste_action(&surface);
+
+        assert!(surface.take_events().is_empty());
+        assert!(input.is_composing());
+        assert_eq!(input.text(), "anic");
+        assert_eq!(input.composed_text().as_deref(), Some("ni"));
+        assert_eq!(input.committed_text(), "ac");
+
+        // Commit composition; pasting resumes normally.
+        input.send(EM_SETSEL, 1, 3);
+        replace_selection(&input, "X");
+        input.with_editor(Editor::end_composition);
+        process(&surface, &view, &input);
+        assert!(!input.is_composing());
+        assert_eq!(input.text(), "aXc");
+        surface.take_events();
+
+        paste_content(&surface, &view, &input, PasteEvent::new("CLIP"));
+        assert_eq!(input.text(), "aXCLIPc");
+        let events = surface.take_events();
+        assert!(events.iter().any(|(ev_id, kind, payload)| {
+            *ev_id == id
+                && *kind == EventKind::Paste
+                && matches!(payload, EventPayload::Paste(p) if p.text == "CLIP")
+        }));
+        assert!(events.iter().any(|(ev_id, kind, payload)| {
+            *ev_id == id
+                && *kind == EventKind::ChangeText
+                && matches!(payload, EventPayload::Text { text, .. } if text == "aXCLIPc")
+        }));
+
+        // Switch to `Report` so shortcut and menu paste paths are verified
+        // without depending on the system clipboard contents.
+        config(
+            &surface,
+            &view,
+            &InputConfig {
+                paste_behavior: PasteBehavior::Report,
+                ..InputConfig::default()
+            },
+        );
+        surface.take_events();
+
+        assert!(key(&surface, &ctrl_v));
+        assert!(
+            surface
+                .take_events()
+                .iter()
+                .any(|(ev_id, kind, _)| *ev_id == id && *kind == EventKind::Paste)
+        );
+        assert!(key(&surface, &shift_insert));
+        assert!(
+            surface
+                .take_events()
+                .iter()
+                .any(|(ev_id, kind, _)| *ev_id == id && *kind == EventKind::Paste)
+        );
+
+        let items = edit_menu_items(&view, &[EditAction::Paste]);
+        let (paste_enabled, paste_action) = items
+            .iter()
+            .find_map(|item| match item {
+                LocalItem::Item {
+                    role: Some(MenuRole::Paste),
+                    enabled,
+                    action,
+                    ..
+                } => Some((*enabled, action.clone())),
+                _ => None,
+            })
+            .expect("paste item");
+        assert!(paste_enabled);
+        paste_action(&surface);
+        assert!(
+            surface
+                .take_events()
+                .iter()
+                .any(|(ev_id, kind, _)| *ev_id == id && *kind == EventKind::Paste)
+        );
+
+        destroyed(&surface);
+    }
+
+    #[test]
+    fn set_accessible_value_is_blocked_while_composing_and_resumes_after_end() {
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        let view = NshView::new(523, nsh_core::ViewKind::Input);
+        view.insert_before(&surface.root, None);
+        view.state_mut()
+            .events
+            .set(EventKind::CompositionChange, true);
+        create(&surface, &view);
+        config(&surface, &view, &InputConfig::default());
+        let input = input_of(&view).expect("input");
+        let id = view.id();
+
+        value(&view, "abc", 1);
+        input.send(EM_SETSEL, 1, 2);
+        input.with_editor(Editor::take_notes);
+        surface.take_events();
+
+        // Synchronous composition start (before `process()`) rejects `SetValue`.
+        input.with_editor(Editor::start_composition);
+        assert!(!set_accessible_value(&surface, &view, "replaced"));
+        assert!(surface.take_events().is_empty());
+        assert_eq!(input.text(), "abc");
+
+        // Active composition rejects `SetValue` and leaves preedit intact.
+        replace_selection(&input, "ni");
+        process(&surface, &view, &input);
+        assert!(input.is_composing());
+        assert_eq!(input.text(), "anic");
+        assert_eq!(input.composed_text().as_deref(), Some("ni"));
+        assert_eq!(input.committed_text(), "ac");
+        surface.take_events();
+
+        assert!(!set_accessible_value(&surface, &view, "replaced"));
+        assert!(surface.take_events().is_empty());
+        assert!(input.is_composing());
+        assert_eq!(input.text(), "anic");
+        assert_eq!(input.composed_text().as_deref(), Some("ni"));
+        assert_eq!(input.committed_text(), "ac");
+
+        // Once composition ends, `SetValue` succeeds and reports the new text.
+        input.send(EM_SETSEL, 1, 3);
+        replace_selection(&input, "X");
+        input.with_editor(Editor::end_composition);
+        process(&surface, &view, &input);
+        assert!(!input.is_composing());
+        assert_eq!(input.text(), "aXc");
+        surface.take_events();
+
+        assert!(set_accessible_value(&surface, &view, "replaced"));
+        assert_eq!(input.text(), "replaced");
+        assert!(surface.take_events().iter().any(|(ev_id, kind, payload)| {
+            *ev_id == id
+                && *kind == EventKind::ChangeText
+                && matches!(payload, EventPayload::Text { text, .. } if text == "replaced")
+        }));
+
+        destroyed(&surface);
+    }
+
     fn return_key_event(modifiers: Modifiers) -> KeyEvent {
         KeyEvent {
             vk: VK_RETURN.0,
@@ -7872,6 +8382,171 @@ mod tests {
             ]
         );
         assert_eq!(focused(&surface), None);
+        destroyed(&surface);
+    }
+
+    fn delete_key_event(vk: u16, modifiers: Modifiers) -> crate::input::KeyEvent {
+        crate::input::KeyEvent {
+            vk,
+            down: true,
+            repeat: false,
+            modifiers,
+            scan: 0,
+            extended: vk == VK_DELETE.0,
+            sys: false,
+            time: None,
+            translated: false,
+        }
+    }
+
+    fn recorded_key_presses(surface: &Surface) -> Vec<String> {
+        surface
+            .take_events()
+            .into_iter()
+            .filter_map(|(_, kind, payload)| {
+                if kind != EventKind::KeyPress {
+                    return None;
+                }
+                match payload {
+                    EventPayload::Map(entries) => entries.into_iter().find_map(|(k, v)| match v {
+                        PayloadValue::Str(s) if k == "key" => Some(s),
+                        _ => None,
+                    }),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    /// Forward Delete in an empty input deletes nothing and must not emit
+    /// `KeyPress("Backspace")`, whereas Backspace in an empty editable input
+    /// still emits it (matching macOS and Linux).
+    #[test]
+    fn delete_in_empty_input_does_not_emit_backspace() {
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        let (view, input, mut cfg) = make_input_with_family(&surface, 522, "Segoe UI", "");
+        view.state_mut().frame =
+            Bounds::new(Point::default(), Size::new(Points(340.0), Points(100.0)));
+        view.insert_before(&surface.root, None);
+        view.state_mut().events.set(EventKind::KeyPress, true);
+        set_focus(&surface, Some(&view));
+        surface.take_events();
+
+        // Forward Delete in an empty editable input does not emit Backspace.
+        assert!(key(
+            &surface,
+            &delete_key_event(VK_DELETE.0, Modifiers::default())
+        ));
+        assert_eq!(input.text(), "");
+        assert!(
+            recorded_key_presses(&surface).is_empty(),
+            "VK_DELETE in an empty input must not emit KeyPress(\"Backspace\")"
+        );
+
+        // Backspace in an empty editable input still emits Backspace.
+        assert!(key(
+            &surface,
+            &delete_key_event(VK_BACK.0, Modifiers::default())
+        ));
+        assert_eq!(input.text(), "");
+        assert_eq!(recorded_key_presses(&surface), ["Backspace"]);
+
+        // Read-only empty input suppresses Backspace and Delete key presses.
+        cfg.editable = false;
+        config(&surface, &view, &cfg);
+        surface.take_events();
+        assert!(key(
+            &surface,
+            &delete_key_event(VK_BACK.0, Modifiers::default())
+        ));
+        assert!(key(
+            &surface,
+            &delete_key_event(VK_DELETE.0, Modifiers::default())
+        ));
+        assert!(recorded_key_presses(&surface).is_empty());
+
+        destroyed(&surface);
+    }
+
+    /// In a non-empty editable input, forward Delete emits
+    /// `KeyPress("Backspace")` only when it actually deletes text (not when
+    /// the caret is at the end, and not on a `Shift+Delete` cut).
+    #[test]
+    fn delete_in_non_empty_input_reports_backspace_only_when_deleting() {
+        struct OleGuard {
+            initialized: bool,
+            prev_clipboard: Option<String>,
+        }
+        impl Drop for OleGuard {
+            fn drop(&mut self) {
+                if let Some(prev) = self.prev_clipboard.as_deref() {
+                    crate::system::set_clipboard_text(HWND::default(), prev);
+                }
+                if self.initialized {
+                    // SAFETY: pairs the successful `OleInitialize` on this thread
+                    // after the test's surface and RichEdit have been dropped.
+                    unsafe { windows::Win32::System::Ole::OleUninitialize() };
+                }
+            }
+        }
+        let prev_clipboard = crate::system::clipboard_text();
+        // SAFETY: paired with `OleUninitialize` in `OleGuard::drop` on this thread.
+        let initialized = unsafe { windows::Win32::System::Ole::OleInitialize(None) }.is_ok();
+        let _ole = OleGuard {
+            initialized,
+            prev_clipboard,
+        };
+
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        let (view, input, _) = make_input_with_family(&surface, 523, "Segoe UI", "abc");
+        view.state_mut().frame =
+            Bounds::new(Point::default(), Size::new(Points(340.0), Points(100.0)));
+        view.insert_before(&surface.root, None);
+        view.state_mut().events.set(EventKind::KeyPress, true);
+        set_focus(&surface, Some(&view));
+
+        // Caret at end of text: forward Delete deletes nothing and emits no KeyPress.
+        input.send(EM_SETSEL, 3, 3);
+        process(&surface, &view, &input);
+        surface.take_events();
+        assert!(key(
+            &surface,
+            &delete_key_event(VK_DELETE.0, Modifiers::default())
+        ));
+        assert_eq!(input.text(), "abc");
+        assert!(
+            recorded_key_presses(&surface).is_empty(),
+            "VK_DELETE at end of text must not emit KeyPress(\"Backspace\")"
+        );
+
+        // Caret at start: forward Delete deletes 'a' and emits Backspace.
+        input.send(EM_SETSEL, 0, 0);
+        process(&surface, &view, &input);
+        surface.take_events();
+        assert!(key(
+            &surface,
+            &delete_key_event(VK_DELETE.0, Modifiers::default())
+        ));
+        assert_eq!(input.text(), "bc");
+        assert_eq!(recorded_key_presses(&surface), ["Backspace"]);
+
+        // Shift+Delete cuts the selected character without emitting Backspace.
+        input.send(EM_SETSEL, 0, 1);
+        process(&surface, &view, &input);
+        surface.take_events();
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        assert!(key(&surface, &delete_key_event(VK_DELETE.0, shift)));
+        assert_eq!(input.text(), "c");
+        assert!(
+            recorded_key_presses(&surface).is_empty(),
+            "Shift+Delete cut must not emit KeyPress(\"Backspace\")"
+        );
+
         destroyed(&surface);
     }
 }

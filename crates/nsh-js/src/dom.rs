@@ -504,6 +504,20 @@ impl Dom {
         });
     }
 
+    /// An element update starts: the ops it queues until [`Dom::end_prop_run`]
+    /// are the props it wrote, which [`nsh_core::Core::apply_run`] applies as
+    /// one.
+    pub(crate) fn begin_prop_run(&self) {
+        let queued = self.shared.ops.borrow().len();
+        self.shared.prop_runs.borrow_mut().begin(queued);
+    }
+
+    /// The innermost element update ends.
+    pub(crate) fn end_prop_run(&self) {
+        let queued = self.shared.ops.borrow().len();
+        self.shared.prop_runs.borrow_mut().end(queued);
+    }
+
     /// Queues `op`; `Err` (with a thrown error) over the VM's limit.
     fn push(&self, cx: *mut JsContext, op: Op) -> Result<(), JsValue> {
         let mut ops = self.shared.ops.borrow_mut();
@@ -1127,6 +1141,16 @@ pub(crate) fn root_value(cx: *mut JsContext) -> JsValue {
 /// Queues `op` (for the components' glue).
 pub(crate) fn push_op(cx: *mut JsContext, op: Op) -> Result<(), JsValue> {
     dom(cx).push(cx, op)
+}
+
+/// An element update starts ([`end_prop_run`] ends it).
+pub(crate) fn begin_prop_run(cx: *mut JsContext) {
+    dom(cx).begin_prop_run();
+}
+
+/// The innermost element update ends: its ops are one run of props.
+pub(crate) fn end_prop_run(cx: *mut JsContext) {
+    dom(cx).end_prop_run();
 }
 
 /// A new host element (owned).
@@ -7175,7 +7199,7 @@ mod tests {
         .unwrap();
 
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let settings: Vec<_> = ops
             .into_iter()
             .filter_map(|op| match op {
@@ -7281,7 +7305,7 @@ mod tests {
     /// layout direction left out unless `all`).
     fn ops(host: &Host, all: bool) -> Vec<String> {
         let mut out = Vec::new();
-        host.take_ops(&mut out);
+        out.extend(host.take_ops().ops);
         format_ops(out, all)
     }
 
@@ -7322,7 +7346,7 @@ mod tests {
     /// The text JS reported with `report(value)` (a text node).
     fn reported(host: &Host) -> Vec<String> {
         let mut out = Vec::new();
-        host.take_ops(&mut out);
+        out.extend(host.take_ops().ops);
         out.into_iter()
             .filter_map(|op| match op {
                 Op::CreateText { text, .. } => Some(text),
@@ -7534,7 +7558,7 @@ mod tests {
     /// The texts made since the last call, and the last text element made.
     fn texts_and_element(host: &Host) -> (Vec<String>, Option<nsh_core::NodeId>) {
         let mut out = Vec::new();
-        host.take_ops(&mut out);
+        out.extend(host.take_ops().ops);
         let element = out.iter().rev().find_map(|op| match op {
             Op::Create {
                 id,
@@ -7986,7 +8010,7 @@ mod tests {
         let mut texts: HashMap<u32, String> = HashMap::new();
         let apply = |children: &mut HashMap<u32, Vec<u32>>, texts: &mut HashMap<u32, String>| {
             let mut out = Vec::new();
-            host.take_ops(&mut out);
+            out.extend(host.take_ops().ops);
             for op in out {
                 match op {
                     Op::CreateText { id, text } | Op::SetText { id, text } => {
@@ -8357,7 +8381,7 @@ mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let props: Vec<_> = ops
             .iter()
             .filter_map(|o| match o {
@@ -8402,7 +8426,7 @@ mod tests {
         )
         .unwrap();
         let mut first = Vec::new();
-        host.take_ops(&mut first);
+        first.extend(host.take_ops().ops);
         assert!(
             first.iter().any(|o| matches!(
                 o,
@@ -8414,7 +8438,7 @@ mod tests {
         // Only the element holds the derived node (and, through it, its value).
         host.collect_garbage();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         assert!(
             !ops.iter()
                 .any(|o| matches!(o, Op::Animation(AnimationOp::Release { .. }))),
@@ -8424,7 +8448,7 @@ mod tests {
         host.eval_script("drop.js", "keep = undefined").unwrap();
         host.collect_garbage();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         assert!(
             ops.iter()
                 .any(|o| matches!(o, Op::Animation(AnimationOp::Release { .. }))),
@@ -8518,7 +8542,7 @@ mod tests {
     /// The tooltips the ops since the last call set.
     fn tooltips(host: &Host) -> Vec<String> {
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         ops.into_iter()
             .filter_map(|o| match o {
                 Op::SetProp {
@@ -8659,7 +8683,7 @@ mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let ids: Vec<String> = ops
             .into_iter()
             .filter_map(|o| match o {
@@ -8737,7 +8761,7 @@ mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let ids: Vec<String> = ops
             .into_iter()
             .filter_map(|o| match o {
@@ -8776,7 +8800,7 @@ mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let last = ops.into_iter().rev().find_map(|o| match o {
             Op::SetProp {
                 prop: nsh_core::Prop::TestId(id),
@@ -8825,7 +8849,7 @@ mod tests {
 
         let ids = |host: &Host| -> Vec<String> {
             let mut ops = Vec::new();
-            host.take_ops(&mut ops);
+            ops.extend(host.take_ops().ops);
             ops.into_iter()
                 .filter_map(|o| match o {
                     Op::SetProp {
@@ -8895,7 +8919,7 @@ mod tests {
     /// the same ones in another order (inserts as it goes).
     fn expanded(host: &Host) -> Vec<String> {
         let mut out = Vec::new();
-        host.take_ops(&mut out);
+        out.extend(host.take_ops().ops);
         expand(out)
     }
 
@@ -8938,7 +8962,7 @@ mod tests {
         ))
         .unwrap();
         let mut sent = Vec::new();
-        host.take_ops(&mut sent);
+        sent.extend(host.take_ops().ops);
         let templates: Vec<_> = sent
             .iter()
             .filter_map(|op| match op {
@@ -9048,7 +9072,7 @@ mod tests {
 
         let styles = |host: &Host| {
             let mut ops = Vec::new();
-            host.take_ops(&mut ops);
+            ops.extend(host.take_ops().ops);
             ops.iter()
                 .filter(|o| matches!(o, Op::SetStyle { .. }))
                 .count()
@@ -9109,7 +9133,7 @@ mod tests {
         .unwrap();
         let last = |host: &Host| {
             let mut ops = Vec::new();
-            host.take_ops(&mut ops);
+            ops.extend(host.take_ops().ops);
             ops.iter().rev().find_map(|o| match o {
                 Op::SetStyle { style, .. } => Some(style.view.opacity),
                 _ => None,
@@ -9317,7 +9341,7 @@ mod tests {
         texts: &mut std::collections::HashMap<NodeId, String>,
     ) -> Vec<NodeId> {
         let mut out = Vec::new();
-        host.take_ops(&mut out);
+        out.extend(host.take_ops().ops);
         let mut placeholders = Vec::new();
         for op in out {
             match op {
@@ -9880,44 +9904,44 @@ mod tests {
             .unwrap();
             let mount_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let mut drain = Vec::new();
-            host.take_ops(&mut drain);
+            drain.extend(host.take_ops().ops);
 
             let t1 = Instant::now();
             for _ in 0..10 {
                 host.eval_script("u.js", "updateOne()").unwrap();
-                host.take_ops(&mut drain);
+                drain.extend(host.take_ops().ops);
             }
             let update_one_ms = t1.elapsed().as_secs_f64() * 1000.0 / 10.0;
 
             let t2 = Instant::now();
             for _ in 0..10 {
                 host.eval_script("a.js", "appendOne()").unwrap();
-                host.take_ops(&mut drain);
+                drain.extend(host.take_ops().ops);
             }
             let append_one_ms = t2.elapsed().as_secs_f64() * 1000.0 / 10.0;
 
             let t3 = Instant::now();
             for _ in 0..5 {
                 host.eval_script("p.js", "prependOne()").unwrap();
-                host.take_ops(&mut drain);
+                drain.extend(host.take_ops().ops);
             }
             let prepend_one_ms = t3.elapsed().as_secs_f64() * 1000.0 / 5.0;
 
             let t4 = Instant::now();
             for _ in 0..10 {
                 host.eval_script("s.js", "swapMid()").unwrap();
-                host.take_ops(&mut drain);
+                drain.extend(host.take_ops().ops);
             }
             let swap_mid_ms = t4.elapsed().as_secs_f64() * 1000.0 / 10.0;
 
             let t5 = Instant::now();
             host.eval_script("r.js", "reverseAll()").unwrap();
-            host.take_ops(&mut drain);
+            drain.extend(host.take_ops().ops);
             let reverse_ms = t5.elapsed().as_secs_f64() * 1000.0;
 
             let t6 = Instant::now();
             host.eval_script("c.js", "clearAll()").unwrap();
-            host.take_ops(&mut drain);
+            drain.extend(host.take_ops().ops);
             let clear_ms = t6.elapsed().as_secs_f64() * 1000.0;
 
             println!(
@@ -9958,17 +9982,17 @@ mod tests {
             ))
             .unwrap();
             let mut drain = Vec::new();
-            host.take_ops(&mut drain);
+            drain.extend(host.take_ops().ops);
             let t1 = Instant::now();
             for _ in 0..10 {
                 host.eval_script("u.js", "updateOne()").unwrap();
-                host.take_ops(&mut drain);
+                drain.extend(host.take_ops().ops);
             }
             let update_one_ms = t1.elapsed().as_secs_f64() * 1000.0 / 10.0;
             let t2 = Instant::now();
             for _ in 0..10 {
                 host.eval_script("a.js", "appendOne()").unwrap();
-                host.take_ops(&mut drain);
+                drain.extend(host.take_ops().ops);
             }
             let append_one_ms = t2.elapsed().as_secs_f64() * 1000.0 / 10.0;
             println!(
@@ -10004,7 +10028,7 @@ mod tests {
             .unwrap();
             let mount_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let mut ops_buf = Vec::new();
-            host.take_ops(&mut ops_buf);
+            ops_buf.extend(host.take_ops().ops);
             let placeholders: Vec<NodeId> = ops_buf
                 .iter()
                 .filter_map(|op| match *op {
@@ -10022,13 +10046,13 @@ mod tests {
                 let start = base + b * batch_size;
                 let slice = placeholders[start..start + batch_size].to_vec();
                 host.deliver(nsh_core::element::JsEvent::Rows(slice));
-                host.take_ops(&mut ops_buf);
+                ops_buf.extend(host.take_ops().ops);
             }
             let scroll_total_ms = t1.elapsed().as_secs_f64() * 1000.0;
             let per_batch_ms = scroll_total_ms / batches as f64;
             let t2 = Instant::now();
             host.eval_script("c.js", "clearAll()").unwrap();
-            host.take_ops(&mut ops_buf);
+            ops_buf.extend(host.take_ops().ops);
             let clear_ms = t2.elapsed().as_secs_f64() * 1000.0;
             println!(
                 "lazy n={n}: mount={mount_ms:.2}ms scroll_25x20={scroll_total_ms:.2}ms ({per_batch_ms:.3}ms/batch) clear={clear_ms:.2}ms"
@@ -10055,7 +10079,7 @@ mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let id = ops
             .iter()
             .find_map(|o| match *o {
@@ -10086,10 +10110,10 @@ mod tests {
             "#,
         )
         .unwrap();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let before = host.object_count();
         host.eval_script("churn.js", "churnStyles(1000);").unwrap();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let after = host.object_count();
         assert!(
             after <= before + 10,
@@ -10142,7 +10166,7 @@ mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let ids: Vec<_> = ops
             .iter()
             .filter_map(|o| match *o {
@@ -10163,7 +10187,7 @@ mod tests {
         // animated handles on `n` and 1 on `b` stay alive.
         host.collect_garbage();
         ops.clear();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         assert_eq!(
             initial_releases + releases(&ops),
             1,
@@ -10183,11 +10207,11 @@ mod tests {
         host.eval_script("plain.js", r#"showExtra.set("plain");"#)
             .unwrap();
         ops.clear();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let plain_releases = releases(&ops);
         host.collect_garbage();
         ops.clear();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         assert!(
             plain_releases + releases(&ops) >= 1,
             "switching to plain style must release the bound animated handle: {ops:?}"
@@ -10215,11 +10239,11 @@ mod tests {
         )
         .unwrap();
         ops.clear();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let unmount_releases = releases(&ops);
         host.collect_garbage();
         ops.clear();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         assert!(
             unmount_releases + releases(&ops) >= 1,
             "collecting a node must release its retained animated style handles: {ops:?}"
@@ -10267,7 +10291,7 @@ mod tests {
             .unwrap();
             let mount_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let mut ops = Vec::new();
-            host.take_ops(&mut ops);
+            ops.extend(host.take_ops().ops);
             let (bytes_before_gc, objs_before_gc) = host.heap_usage();
             host.collect_garbage();
             let (bytes_after_gc, objs_after_gc) = host.heap_usage();
@@ -10287,7 +10311,7 @@ mod tests {
             )
             .unwrap();
             let mut ops = Vec::new();
-            host.take_ops(&mut ops);
+            ops.extend(host.take_ops().ops);
             let id = ops
                 .iter()
                 .find_map(|o| match *o {
@@ -10333,7 +10357,7 @@ mod tests {
             )
             .unwrap();
             let mut ops = Vec::new();
-            host.take_ops(&mut ops);
+            ops.extend(host.take_ops().ops);
             let id = ops
                 .iter()
                 .find_map(|o| match *o {
@@ -10499,12 +10523,12 @@ mod tests {
             });
             host.eval_source(&[PRELUDE, setup].concat()).unwrap();
             let mut ops = Vec::new();
-            host.take_ops(&mut ops);
+            ops.extend(host.take_ops().ops);
             let t0 = Instant::now();
             host.eval_source("globalThis.run();").unwrap();
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             ops.clear();
-            host.take_ops(&mut ops);
+            ops.extend(host.take_ops().ops);
             println!("{label}: {ms:.2}ms ({} ops)", ops.len());
         }
     }

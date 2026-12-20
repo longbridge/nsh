@@ -2122,10 +2122,9 @@ mod tests {
 
     #[test]
     fn components_can_take_middle_drags_and_distinguish_cancel() {
-        use crate::input::PointerKind as K;
         use crate::{
             geom::rect,
-            input::{Modifiers, PointerEvent, pointer},
+            input::{Modifiers, PointerEvent, PointerKind as K, pointer},
         };
         struct Viewport(Rc<RefCell<Vec<Pointer>>>);
         impl NativeComponent for Viewport {

@@ -70,6 +70,8 @@ use std::{cmp::Reverse, collections::BinaryHeap, rc::Rc, sync::Arc};
 use taffy::{AvailableSpace, NodeId as LayoutId, Overflow, Position};
 
 #[doc(hidden)]
+pub use self::apply::{PropRuns, TakenOps};
+#[doc(hidden)]
 pub use self::components::set_part_requester;
 use self::{
     layout_tree::LayoutTree,

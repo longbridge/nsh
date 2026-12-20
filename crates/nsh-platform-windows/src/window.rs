@@ -1839,6 +1839,13 @@ fn handle(
             if from_touch() {
                 return Some(LRESULT(0));
             }
+            // A click on the performance monitor's panel is the monitor's.
+            if msg == WM_LBUTTONDOWN && data.buttons.get() == 0 {
+                let (x, y) = point(lparam);
+                if surface.press_fps_panel(data.window, x, y) {
+                    return Some(LRESULT(0));
+                }
+            }
             let button = button_of(msg, wparam);
             if data.buttons.get() == 0 {
                 // SAFETY: plain call on this window.
@@ -1869,6 +1876,9 @@ fn handle(
         }
         WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP => {
             if from_touch() {
+                return Some(LRESULT(0));
+            }
+            if msg == WM_LBUTTONUP && surface.release_fps_panel() {
                 return Some(LRESULT(0));
             }
             let button = button_of(msg, wparam);
