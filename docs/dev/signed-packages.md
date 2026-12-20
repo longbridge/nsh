@@ -15,7 +15,13 @@ For code an app downloads (first-party updates, third-party mini apps): `nsh_pac
   (package, certificate, revocation list), so one can never pass for another.
 - **Package** (`.nshpkg`, format in `nsh-package/src/lib.rs`): a JSON header (app id / name / version / build,
   declared capabilities, bytecode version, minimum runtime, signing time, the certificate, a file table with SHA-256s)
-  then the files (source, bytecode, source map, assets), then the release key's signature over everything before it.
+  then the files (source, bytecode, source map, assets), then the release key's signature. The signature and the
+  package's identity (`VerifiedPackage::sha256`, receipts, revocation; `nsh_package::identity`) cover its content,
+  not how it is stored: format 2 may store the files' bytes compressed (zstd) as a transport encoding, and the
+  signature and identity are those of the raw encoding, so a compressed package and its raw form verify alike, are
+  revoked alike and share their extracted assets. `nsh_package::compress` / `decompress` convert a package either way
+  without signing it again. `build` writes format 2, compressed, unless the minimum runtime predates format 2: then
+  format 1 (raw), which every runtime reads; runtimes read both.
   The source is always included; the bytecode is only used when its version is the runtime's `BYTECODE_VERSION`.
   `nsh publish` compiles it with `nsh_js::Strip::Source`: the line tables stay (about +20% bytecode), so stacks read
   `bundle.js:L:C` and the package's map (or `nsh symbolicate` with the map kept out of it, `--source-map file`) maps
@@ -87,7 +93,8 @@ For code an app downloads (first-party updates, third-party mini apps): `nsh_pac
   their root), a platform signs the package again with the key production apps trust. Only the header's
   `certificate` and `createdAt` and the signature change: the header is rewritten as JSON, not through `Header`,
   which drops the fields this runtime does not know (dropping one `critical` names would lift its restriction on
-  runtimes that know it), the files' bytes are copied, and the minimum runtime stays the building CLI's (it may be
+  runtimes that know it), the files' bytes are copied as stored (a compressed package stays compressed), and the
+  minimum runtime stays the building CLI's (it may be
   newer than the re-signing one), as do `requires` and `parts`. The input must be intact (its own certificate's key
   signed it, the file table tiles the data, every hash matches); its certificate is not checked against a root. The new certificate must cover the
   app and the time, as for `build`. Signing again vouches for the package's bytecode, which is trusted input: a

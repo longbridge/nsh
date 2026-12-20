@@ -4331,13 +4331,18 @@
 						failed ??= error;
 					}
 				};
-				for (const prop of spec.props) if (prop.kind === "value" || prop.kind === "renderer") update(prop.name, (value) => invoke(206, [
-					spec.id,
-					node,
-					prop.name,
-					value
-				]));
-				for (const name of spec.hostProps) update(name, (value) => rt.prop(node, name, value));
+				invoke(210, []);
+				try {
+					for (const prop of spec.props) if (prop.kind === "value" || prop.kind === "renderer") update(prop.name, (value) => invoke(206, [
+						spec.id,
+						node,
+						prop.name,
+						value
+					]));
+					for (const name of spec.hostProps) update(name, (value) => rt.prop(node, name, value));
+				} finally {
+					invoke(211, []);
+				}
 				if (failed) throw failed;
 			});
 			if (typeof props.ref === "function") {

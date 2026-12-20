@@ -36,7 +36,8 @@ pub struct PackageInfo {
     pub version: String,
     /// Its build number.
     pub build: u64,
-    /// The package's SHA-256 (hex), its identity for revocation.
+    /// The package's identity for revocation (hex,
+    /// [`nsh_package::identity`]).
     pub sha256: String,
 }
 

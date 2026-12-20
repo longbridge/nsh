@@ -536,7 +536,7 @@ nsh publish doctor windows [--entry <DIR>] [--product-id <ID>]
 nsh verify <PACKAGE> [--root <ROOT.pub>]... [--revocations <LIST>]
 ```
 
-按信任给定根密钥的应用的方式校验一个包。不带 `--root` 时只检查包自身的签名。它会打印包的 SHA-256，`nsh revoke --package` 接受的就是这个值。对扩展包，还会打印宿主应用和扩展针对的 API。
+按信任给定根密钥的应用的方式校验一个包。不带 `--root` 时只检查包自身的签名。它会打印包的 SHA-256，`nsh revoke --package` 接受的就是这个值：这是包的标识，无论文件是否压缩存储都相同，因此不是压缩文件的校验和。对扩展包，还会打印宿主应用和扩展针对的 API。
 
 ### nsh symbolicate
 

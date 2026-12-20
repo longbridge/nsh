@@ -1402,7 +1402,7 @@ declare const text: "export default ignored";
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let on_host = ops
             .into_iter()
             .find_map(|op| match op {
@@ -1542,7 +1542,7 @@ declare const text: "export default ignored";
             ))
             .unwrap_or_else(|e| panic!("{specifier}: {e}"));
             let mut ops = Vec::new();
-            host.take_ops(&mut ops);
+            ops.extend(host.take_ops().ops);
             let actual = ops
                 .into_iter()
                 .find_map(|op| match op {
