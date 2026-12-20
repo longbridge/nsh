@@ -2522,6 +2522,7 @@ mod tests {
 
     use super::*;
 
+    #[cfg(feature = "shader")]
     #[test]
     fn shader_uniform_updates_send_one_patch_until_the_layer_changes() {
         use nsh_core::shader::{

@@ -179,10 +179,10 @@ pub(crate) fn package(
         for warning in plan.warnings() {
             ui::warn(warning);
         }
-        // `EmojiPicker`'s emoji, fetched by the first picker, wherever it is.
-        let has_emoji =
-            plan.main.iter().any(|g| g == EMOJI_GATE) || plan.lazy().contains(&EMOJI_GATE);
         let exports = prune::exports(&linkable)?;
+        // `EmojiPicker`'s emoji, fetched by the first picker, wherever it is.
+        let has_emoji = exports.iter().any(|e| e == EMOJI_GATE)
+            && (plan.main.iter().any(|g| g == EMOJI_GATE) || plan.lazy().contains(&EMOJI_GATE));
         let (keep, lazy) = if shared {
             shared_split(&exports)
         } else {
