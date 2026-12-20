@@ -321,12 +321,16 @@ pub(crate) fn with_env<R: Default>(f: impl FnOnce(&mut JNIEnv<'_>) -> jni::error
 }
 
 /// Runs `f` with the current thread's JNI env (attaching the thread to the
-/// VM for good), inside a local frame: its result, or why it failed. A
-/// Java exception is described to the log and cleared, so later calls work.
+/// VM for good), inside a local frame: its result, or why it failed
+/// (`Err(jni::errors::Error::NullPtr(_))` before `JNI_OnLoad` succeeds or if
+/// JNI setup failed). A Java exception is described to the log and cleared,
+/// so later calls work.
 pub(crate) fn try_with_env<R>(
     f: impl FnOnce(&mut JNIEnv<'_>) -> jni::errors::Result<R>,
 ) -> jni::errors::Result<R> {
-    let java = java();
+    let Some(java) = JAVA.get() else {
+        return Err(jni::errors::Error::NullPtr("nsh JNI state not initialized"));
+    };
     let mut env = java.vm.attach_current_thread_permanently()?;
     let result = env.with_local_frame(32, |env| f(env));
     // Whatever `f` returned: a call that failed and was mapped to `Ok` by
@@ -336,4 +340,17 @@ pub(crate) fn try_with_env<R>(
         let _ = env.exception_clear();
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn try_with_env_returns_error_before_init() {
+        let err = try_with_env(|_| Ok(())).unwrap_err();
+        assert!(matches!(err, jni::errors::Error::NullPtr(_)));
+        let err = crate::with_env(|_| Ok(())).unwrap_err();
+        assert!(matches!(err, jni::errors::Error::NullPtr(_)));
+    }
 }
