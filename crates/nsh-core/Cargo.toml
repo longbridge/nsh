@@ -175,6 +175,8 @@ slab.workspace = true
 nsh-core = { path = ".", features = ["shader"] }
 # The tests use `futures_util` directly.
 futures-util.workspace = true
+# The updater's tests patch real signed packages.
+nsh-package.workspace = true
 # The `unit_types` check reads the crate's public API.
 syn = { workspace = true, features = ["visit"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time"] }

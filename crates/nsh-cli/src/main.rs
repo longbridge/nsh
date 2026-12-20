@@ -648,6 +648,11 @@ enum Command {
         /// that version download instead of the whole archive.
         #[arg(long)]
         previous: Vec<PathBuf>,
+        /// An earlier signed package of the app (repeatable, with
+        /// `--package`): writes a patch from it beside the manifest, which
+        /// apps that have that package download instead of the whole one.
+        #[arg(long, requires = "package")]
+        previous_package: Vec<PathBuf>,
         /// Prefix of the archives' URLs (default: next to the manifest).
         /// On GitHub, the release's own `releases/download/<tag>`, so a
         /// newer release cannot move them.
@@ -1838,6 +1843,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             notes,
             links,
             previous,
+            previous_package,
             base_url,
             out,
         } => updater::manifest(updater::ManifestOptions {
@@ -1848,6 +1854,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             notes: &notes,
             links: &links,
             previous: &previous,
+            previous_packages: &previous_package,
             base_url: base_url.as_deref(),
             out: &out,
         }),

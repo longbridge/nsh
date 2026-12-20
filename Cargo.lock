@@ -3650,6 +3650,7 @@ dependencies = [
  "naga",
  "nsh-core",
  "nsh-macros",
+ "nsh-package",
  "nsh-updater",
  "ordered-float",
  "percent-encoding",

@@ -414,7 +414,7 @@ Creates an Ed25519 key pair: `<NAME>.secret` and `<NAME>.pub` (e.g. `nsh keygen 
 ### nsh update-manifest
 
 ```sh
-nsh update-manifest [<ARCHIVE>...] [--package <FILE.nshpkg>] [--entry <DIR>] [--key <FILE>] [--notes <FILE>] [--notes <TAG>=<FILE>]... [--link ios=<URL>] [--link android=<URL>] [--previous <ARCHIVE>]... [--base-url <URL>] [-o <DIR>]
+nsh update-manifest [<ARCHIVE>...] [--package <FILE.nshpkg>] [--entry <DIR>] [--key <FILE>] [--notes <FILE>] [--notes <TAG>=<FILE>]... [--link ios=<URL>] [--link android=<URL>] [--previous <ARCHIVE>]... [--previous-package <FILE.nshpkg>]... [--base-url <URL>] [-o <DIR>]
 ```
 
 Writes `latest.json` (and `latest.json.sig` with `--key`) for the archives `nsh package` made on each platform and,
@@ -425,6 +425,9 @@ with `--package`, a signed package of the app's code (`nsh publish`'s), which it
 `notes.<TAG>.md`; it needs an untagged `--notes` too.
 `--previous <ARCHIVE>` takes the previous release's archive of a platform and writes a patch from it beside the
 manifest (`<archive>.from-<version>.patch`): apps running that version download it instead of the whole archive.
+`--previous-package <FILE.nshpkg>` (with `--package`, repeatable) takes an earlier package of the app and writes a
+patch from it beside the manifest (`<package>.from-<build>-<id>.nshpatch`): apps that have that package download it
+instead of the whole package ([OTA Updates](/docs/ota-updates#smaller-downloads)).
 `--base-url <URL>` writes the archives', patches' and notes' URLs under it instead of next to the manifest; on GitHub
 pass the release's own `https://github.com/<owner>/<repo>/releases/download/<tag>`, so that publishing a newer release
 does not move them (see [App Updates](/docs/app-updates#publish-a-release)).
