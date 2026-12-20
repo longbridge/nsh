@@ -7761,6 +7761,70 @@ test("a released SVG keeps its text while another source shows the same data: UR
   assert.equal(player.coloredSvgs.size, 0);
 });
 
+test("recoloring an already-loaded SVG keeps it visible while the new data URL decodes", () => {
+  const { player } = fakePlayer();
+  player.svgTexts = new Map();
+  player.coloredSvgs = new Map();
+  player.views = new Map();
+  const makeEl = () => {
+    const classes = new Set();
+    return {
+      style: {},
+      classList: {
+        add: (...names) => names.forEach((n) => classes.add(n)),
+        remove: (...names) => names.forEach((n) => classes.delete(n)),
+        toggle: (n, force) => {
+          const on = force === undefined ? !classes.has(n) : Boolean(force);
+          on ? classes.add(n) : classes.delete(n);
+          return on;
+        },
+        contains: (n) => classes.has(n),
+      },
+      removeAttribute(k) { if (k === "src") this.src = ""; },
+      src: "",
+      complete: false,
+      naturalWidth: 0,
+      naturalHeight: 0,
+    };
+  };
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg"><path fill="currentColor" d="M0 0h1"/></svg>';
+  const uri = inlineUrl(svg, "image/svg+xml");
+  player.svgTexts.set(uri, svg);
+
+  const el = makeEl();
+  const img = makeEl();
+  img.classList.add("nsh-hidden");
+  el._img = img;
+  el._loaded = false;
+  el._events = new Set();
+  player.views.set(1, el);
+  player.setImageSource = (target, _uri, src) => {
+    target.src = src;
+    target.complete = false;
+    target.naturalWidth = 0;
+  };
+
+  // First load stays hidden until decoded.
+  player.op_img([, 1, uri, "contain", null, 0, 0, "", "rgb(29, 27, 32)"]);
+  assert.equal(img.classList.contains("nsh-hidden"), true, "hidden on initial load");
+  img.complete = true;
+  img.naturalWidth = 24;
+  img.naturalHeight = 24;
+  player.imageLoaded(el, img);
+  assert.equal(img.classList.contains("nsh-hidden"), false, "visible once loaded");
+
+  // Recoloring the same SVG keeps it visible while the new colored URL decodes.
+  player.op_img([, 1, uri, "contain", null, 0, 0, "", "rgb(230, 224, 233)"]);
+  assert.equal(img.classList.contains("nsh-hidden"), false, "stays visible while recolored SVG decodes");
+  assert.match(img.src, /rgb\(230%2C%20224%2C%20233\)|rgb%28230%2C%20224%2C%20233%29/);
+
+  // Switching to a different SVG URI still hides until loaded.
+  const other = inlineUrl('<svg xmlns="http://www.w3.org/2000/svg"><circle fill="currentColor" r="4"/></svg>', "image/svg+xml");
+  player.svgTexts.set(other, '<svg xmlns="http://www.w3.org/2000/svg"><circle fill="currentColor" r="4"/></svg>');
+  player.op_img([, 1, other, "contain", null, 0, 0, "", "rgb(230, 224, 233)"]);
+  assert.equal(img.classList.contains("nsh-hidden"), true, "different SVG hides while loading");
+});
+
 test("an offscreen canvas without a context, or the encoder's range error, answers too large", async (t) => {
   fakeOffscreen(t, { noContext: 100 });
   const { player, answers } = renderingPlayer();
