@@ -941,28 +941,18 @@ pub(crate) fn sync_size_now(surface: &Rc<Surface>, hwnd: HWND) {
     sync_size(surface, hwnd);
 }
 
-/// Syncs the surface's client size and scale when the live HWND reports a
-/// different non-empty client rect or DPI scale (guards frame 1 and
-/// maximize/restore transitions against stale 1.0x scale or bounds).
-pub(crate) fn sync_size_if_stale(surface: &Rc<Surface>, hwnd: HWND) {
-    if hwnd.is_invalid() {
-        return;
-    }
+/// Whether `hwnd`'s live non-empty client pixel size differs from
+/// `surface.pixel_size()`, meaning `WM_SIZE` will immediately follow
+/// `WM_WINDOWPOSCHANGED` and report `window_state` after `sync_size`.
+fn client_size_differs(surface: &Surface, hwnd: HWND) -> bool {
     let mut rect = RECT::default();
-    // SAFETY: plain call with a local out value.
-    if unsafe { GetClientRect(hwnd, &mut rect) }.is_err() {
-        return;
-    }
-    let pixels = (
-        (rect.right - rect.left).max(0) as u32,
-        (rect.bottom - rect.top).max(0) as u32,
-    );
-    if pixels.0 == 0 || pixels.1 == 0 {
-        return;
-    }
-    let live_scale = dpi(hwnd) as f32 / 96.0;
-    if pixels != surface.pixel_size() || (live_scale - surface.scale()).abs() > f32::EPSILON {
-        surface.resized(pixels, live_scale);
+    // SAFETY: plain query with a local out value.
+    unsafe { GetClientRect(hwnd, &mut rect) }.is_ok() && {
+        let px = (
+            (rect.right - rect.left).max(0) as u32,
+            (rect.bottom - rect.top).max(0) as u32,
+        );
+        px != (0, 0) && px != surface.pixel_size()
     }
 }
 
@@ -1694,15 +1684,9 @@ fn handle(
         },
         None => None,
     };
-    let live_scale = dpi(hwnd) as f32 / 96.0;
     let scale = match data.window {
-        Some(_) => live_scale,
-        None => {
-            if (surface.scale() - live_scale).abs() > f32::EPSILON {
-                sync_size(surface, hwnd);
-            }
-            live_scale
-        }
+        Some(_) => dpi(hwnd) as f32 / 96.0,
+        None => surface.scale(),
     };
     let point = |l: LPARAM| (lo(l.0) as f32 / scale, hi(l.0) as f32 / scale);
     // Registered, so not a constant to match on.
@@ -2066,17 +2050,12 @@ fn handle(
         }
         WM_ACTIVATEAPP => crate::system::app_activated(surface, wparam.0 != 0),
         // Shown, hidden, minimized or restored (after `WS_VISIBLE` / `WS_MINIMIZE`
-        // have been committed, before default handling sends `WM_SIZE`). When
-        // the window is resizing (`SWP_NOSIZE` unset), `WM_SIZE` immediately
-        // follows and reports `window_state` after `sync_size` updates
-        // `environment.window` so both stay in sync.
+        // have been committed, before default handling sends `WM_SIZE`). Only
+        // defer reporting to `WM_SIZE` when the live non-empty client size
+        // actually changed so same-size `SetWindowPos` show/hide calls still
+        // report `window_state`.
         WM_WINDOWPOSCHANGED => {
-            // SAFETY: `lparam` points to the message's `WINDOWPOS`.
-            let sizing = unsafe {
-                let wp = lparam.0 as *const WINDOWPOS;
-                !wp.is_null() && ((*wp).flags & SWP_NOSIZE) == SET_WINDOW_POS_FLAGS(0)
-            };
-            if data.top_level && !sizing {
+            if data.top_level && !client_size_differs(surface, hwnd) {
                 crate::window_state::report_main(surface);
             }
             crate::system::lifecycle_changed(surface);
@@ -4469,7 +4448,7 @@ mod tests {
     }
 
     #[test]
-    fn sync_size_if_stale_repairs_mismatched_scale_and_pixels() {
+    fn client_size_differs_tracks_real_client_resizes() {
         struct DestroyOnDrop(HWND);
         impl Drop for DestroyOnDrop {
             fn drop(&mut self) {
@@ -4481,7 +4460,7 @@ mod tests {
         let surface = Surface::new(Default::default());
         let hwnd = create(
             &surface,
-            "NSH DPI sync regression test",
+            "NSH WM_WINDOWPOSCHANGED client size check",
             (400, 300),
             None,
             false,
@@ -4491,12 +4470,16 @@ mod tests {
         let expected_pixels = surface.pixel_size();
         let expected_scale = dpi(hwnd) as f32 / 96.0;
         assert!(expected_pixels.0 > 0 && expected_pixels.1 > 0);
+        // Same client size: `WM_WINDOWPOSCHANGED` still reports `window_state`.
+        assert!(!client_size_differs(&surface, hwnd));
 
-        // Simulate a stale 1.0x startup surface inside a high-DPI or resized HWND.
+        // Mismatched client size: `WM_WINDOWPOSCHANGED` defers to `WM_SIZE`.
         surface.resized((100, 80), 0.5);
-        assert_ne!(surface.pixel_size(), expected_pixels);
+        assert!(client_size_differs(&surface, hwnd));
 
-        sync_size_if_stale(&surface, hwnd);
+        // After syncing, pixel size and scale match again.
+        sync_size_now(&surface, hwnd);
+        assert!(!client_size_differs(&surface, hwnd));
         assert_eq!(surface.pixel_size(), expected_pixels);
         assert!((surface.scale() - expected_scale).abs() <= f32::EPSILON);
     }
