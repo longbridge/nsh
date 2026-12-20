@@ -142,6 +142,10 @@ layout and whenever the offset, scrollable content size, or viewport size change
 `scrollToPosition` animates by default. Set `animated: false` in its options to move immediately. A position in a
 long document can be revealed before its block has been laid out.
 
+When the editor's box gets shorter — the software keyboard lifted over the page, a window resized — with the caret
+in view, the editor scrolls to keep the caret in view, as a multiline `Input` does. A caret out of view (the reader
+scrolled elsewhere) is not brought back by a resize.
+
 ### Touch selection
 
 On iOS and Android the editor selects as the platform's own text views do. A long press selects the word under the

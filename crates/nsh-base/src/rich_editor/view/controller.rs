@@ -841,6 +841,42 @@ impl Rv {
                 rv.schedule_scroll(false);
             }
         });
+        // The viewport getting shorter (the software keyboard lifted over
+        // the page, a window resized) can leave the caret below what shows:
+        // bring it back into view, as a multiline `Input` does when its box
+        // shrinks. Only when the caret was in view before the shrink —
+        // someone reading elsewhere is not pulled back to the caret.
+        let rv = self.clone();
+        let last_viewport_height = Rc::new(Cell::new(Points::ZERO));
+        effect(move || {
+            let height = rv.viewport.get().height;
+            let before = last_viewport_height.replace(height);
+            if height <= Points::ZERO || height >= before || before <= Points::ZERO {
+                return;
+            }
+            if !rv.focused.get_untracked() {
+                return;
+            }
+            let state = rv.st.borrow().clone();
+            let top = rv.scroll_y.get_untracked();
+            let margin = rv.props.scroll_margin.get_untracked();
+            let Some(caret) = rv.scroll_target_rect(&state) else {
+                return;
+            };
+            if reveal_offset(
+                top,
+                before,
+                caret.origin.y,
+                caret.size.height,
+                margin.top,
+                margin.bottom,
+            )
+            .is_some()
+            {
+                return;
+            }
+            rv.request_scroll(ScrollTarget::Selection);
+        });
         let rv = self.clone();
         effect(move || {
             rv.focused.get();
