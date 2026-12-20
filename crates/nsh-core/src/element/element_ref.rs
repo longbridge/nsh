@@ -807,10 +807,12 @@ impl ElementRef {
     /// Passes a press on into the element: the innermost, topmost view in
     /// it under `press.page_position` (in its root view, as a pointer's)
     /// that hears presses gets `onPress`, its `position` in that view, with
-    /// the layout of the commit this call goes out with. Answers whether a
-    /// view took it. For a component whose own hit layer lies over content
-    /// the app renders (a table's cells): that content's pressable views
-    /// get the presses on them. The element's own `pointerEvents` do not
+    /// the layout of the commit this call goes out with; an input there
+    /// takes the focus with its caret at the press instead, as under a
+    /// pointer (where the platform can place it). Answers whether a view
+    /// took it. For a component whose own hit layer lies over content the
+    /// app renders (a table's cells): that content's pressable views and
+    /// inputs get the presses on them. The element's own `pointerEvents` do not
     /// count; press states stay the hit layer's, hovers are passed on with
     /// [`Self::hover_at`]. Await it in a task.
     pub fn press_at(&self, press: crate::PressEvent) -> Answer<bool> {
