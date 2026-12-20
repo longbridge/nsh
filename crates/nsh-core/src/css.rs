@@ -333,18 +333,21 @@ fn hsl(args: &str) -> Option<Color> {
 }
 
 /// `oklch(L C H)` (`polar`) or `oklab(L a b)`, to sRGB with clamped
-/// channels.
+/// channels. CSS Color 4 clamps `L` to `[0, 1]` and negative `oklch`
+/// chroma to `0` at parse time.
 fn oklab(args: &str, polar: bool) -> Option<Color> {
     let (c, alpha) = channels(args)?;
     let l = match c[0].strip_suffix('%') {
         Some(p) => number(p)? / 100.0,
         None => number(c[0])?,
-    };
+    }
+    .clamp(0.0, 1.0);
     let (a, b) = if polar {
         let chroma = match c[1].strip_suffix('%') {
             Some(p) => number(p)? / 100.0 * 0.4,
             None => number(c[1])?,
-        };
+        }
+        .max(0.0);
         let h = angle(c[2]).or_else(|| number(c[2]))?.to_radians();
         (chroma * h.cos(), chroma * h.sin())
     } else {
@@ -1556,6 +1559,38 @@ mod tests {
         assert_eq!(color("oklch(0.7 0.1 none)"), color("oklch(0.7 0.1 0)"));
         assert_eq!(color("oklch(0.7 0.1 NONE)"), color("oklch(0.7 0.1 0)"));
         assert!(color("oklch(0.7 0.1 none)").is_some());
+    }
+
+    /// CSS Color 4 §9.2–9.3: lightness `L` clamps to `[0, 1]` (`0%..=100%`)
+    /// in both `oklab()` and `oklch()`, and chroma `C` in `oklch()` clamps
+    /// negative values to `0` without capping positive chroma above `0.4`.
+    #[test]
+    fn oklab_and_oklch_clamp_lightness_and_negative_chroma() {
+        // Negative chroma in oklch() must clamp to 0 (achromatic grey), not
+        // flip to the complementary hue 180deg away.
+        let grey = color("oklch(0.7 0 30)").unwrap();
+        assert_eq!(color("oklch(0.7 -0.2 30)"), Some(grey));
+        assert_eq!(color("oklch(0.7 -50% 30)"), Some(grey));
+        assert_ne!(color("oklch(0.7 -0.2 30)"), color("oklch(0.7 0.2 210)"));
+
+        // Positive chroma in oklch() is unbounded above 0.4 / 100%.
+        assert_eq!(color("oklch(0.7 125% 150)"), color("oklch(0.7 0.5 150)"));
+        assert_ne!(color("oklch(0.7 0.5 150)"), color("oklch(0.7 0.4 150)"));
+
+        // Lightness > 1 / 100% clamps to 1 in both oklab() and oklch().
+        assert_eq!(color("oklab(2 0 0.4)"), color("oklab(1 0 0.4)"));
+        assert_eq!(color("oklab(150% 0 0.4)"), color("oklab(100% 0 0.4)"));
+        assert_eq!(color("oklch(1.5 0.3 90)"), color("oklch(1 0.3 90)"));
+        assert_eq!(color("oklch(200% 0.3 90)"), color("oklch(100% 0.3 90)"));
+
+        // Lightness < 0 / 0% clamps to 0 in both oklab() and oklch().
+        assert_eq!(color("oklab(-0.5 0 0.4)"), color("oklab(0 0 0.4)"));
+        assert_eq!(color("oklab(-20% 0 0.4)"), color("oklab(0% 0 0.4)"));
+        assert_eq!(color("oklch(-0.5 0.3 90)"), color("oklch(0 0.3 90)"));
+        assert_eq!(color("oklch(-50% 0.3 90)"), color("oklch(0% 0.3 90)"));
+
+        // Negative a/b axes in oklab() stay signed (blue-green quadrant).
+        assert_ne!(color("oklab(0.6 -0.15 -0.1)"), color("oklab(0.6 0 0)"));
     }
 
     /// CSS Color 4: `none` is a missing component, read as 0, in the
