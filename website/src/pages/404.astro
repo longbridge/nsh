@@ -18,8 +18,10 @@ import { url } from '../lib/site';
   </main>
   <SiteFooter lang="en" />
   <!-- GitHub Pages serves this one page for every missing path: a Chinese path
-       gets the Chinese nav, page and footer, swapped in before the first paint
-       and before the components' scripts run. -->
+       gets the Chinese nav, page and footer, swapped in before the components'
+       scripts run. The template's own copies of those scripts are dropped: the
+       English page's copies bind the Chinese nav, and a second binding would
+       toggle the menu twice per click. -->
   <template id="not-found-zh">
     <Nav lang="zh-CN" currentPath="/zh-CN/404" langHref={url('')} />
     <main class="not-found" id="main" lang="zh-CN">
@@ -36,6 +38,7 @@ import { url } from '../lib/site';
     if (/^\/(?:[^/]+\/)*zh-CN(?:\/|$)/.test(location.pathname)) {
       var zh = document.getElementById('not-found-zh');
       var parts = [document.querySelector('.site-nav'), document.getElementById('main'), document.querySelector('.site-footer')];
+      zh.content.querySelectorAll('script').forEach(function (s) { s.remove(); });
       parts[0].before(zh.content);
       for (var i = 0; i < parts.length; i++) parts[i].remove();
       document.documentElement.lang = 'zh-CN';

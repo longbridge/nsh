@@ -557,7 +557,7 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
 }
 
 @media (max-width: 340px) {
-  .site-nav__versions { display: none; }
+  .site-nav__versions:not(.site-nav__languages) { display: none; }
 }
 
 /* ====================================================================
