@@ -2340,6 +2340,9 @@ impl WebItem {
     /// other leaves the page transparent so the content below shows through
     /// where the page paints nothing (as on macOS, #116).
     fn paint_background(&self) {
+        if self.closed.get() || self.closing.get() {
+            return;
+        }
         let Some(controller) = self.controller.borrow().clone() else {
             return;
         };
@@ -2349,6 +2352,28 @@ impl WebItem {
             if let Ok(c) = controller.cast::<ICoreWebView2Controller2>() {
                 let _ = c.SetDefaultBackgroundColor(color);
             }
+        }
+    }
+
+    /// Updates the cached view background and returns the new WebView2 default
+    /// background color when it changed and the view is still open.
+    fn update_background(&self, color: Color) -> Option<COREWEBVIEW2_COLOR> {
+        if self.closed.get() || self.closing.get() {
+            return None;
+        }
+        let prev = self.background.replace(color);
+        let prev_bg = default_background(prev);
+        let next_bg = default_background(color);
+        ((prev_bg.A, prev_bg.R, prev_bg.G, prev_bg.B)
+            != (next_bg.A, next_bg.R, next_bg.G, next_bg.B))
+            .then_some(next_bg)
+    }
+
+    /// Applies a `ViewStyle.background_color` change to WebView2's default
+    /// background when the controller is live.
+    pub(crate) fn set_background(&self, color: Color) {
+        if self.update_background(color).is_some() {
+            self.paint_background();
         }
     }
 
@@ -5109,6 +5134,142 @@ mod tests {
         // SAFETY: destroys this test's own windows.
         let _ = unsafe { DestroyWindow(child) };
         let _ = unsafe { DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn view_style_background_change_updates_web_item_background() {
+        use nsh_core::{MountItem, ViewKind, ViewStyle};
+
+        let surface = Surface::new(Default::default());
+        {
+            let mut m = surface.mounter.borrow_mut();
+            m.apply(
+                &surface,
+                &MountItem::Create {
+                    id: 10,
+                    kind: ViewKind::WebView,
+                },
+            );
+            m.apply(
+                &surface,
+                &MountItem::Create {
+                    id: 11,
+                    kind: ViewKind::View,
+                },
+            );
+        }
+        let web = match surface.native.hosts.borrow().get(&10) {
+            Some(super::super::Host::Web(w)) => w.clone(),
+            _ => panic!("expected WebItem host for node 10"),
+        };
+        assert_eq!(web.background.get(), Color::TRANSPARENT);
+
+        let apply_bg = |id: NodeId, background_color: Color| {
+            surface.mounter.borrow_mut().apply(
+                &surface,
+                &MountItem::ViewStyle {
+                    id,
+                    style: Box::new(ViewStyle {
+                        background_color,
+                        ..Default::default()
+                    }),
+                },
+            );
+        };
+
+        let light = Color::rgba(255, 255, 255, 255);
+        let dark = Color::rgba(24, 24, 27, 255);
+        let translucent = Color::rgba(24, 24, 27, 128);
+
+        // Style changes update WebItem::background without requiring WebProps updates.
+        apply_bg(10, light);
+        assert_eq!(web.background.get(), light);
+
+        apply_bg(10, dark);
+        assert_eq!(web.background.get(), dark);
+
+        apply_bg(10, Color::TRANSPARENT);
+        assert_eq!(web.background.get(), Color::TRANSPARENT);
+
+        apply_bg(10, translucent);
+        assert_eq!(web.background.get(), translucent);
+
+        // Non-WebView background updates leave the web view untouched.
+        apply_bg(11, light);
+        assert_eq!(web.background.get(), translucent);
+
+        // Closing or closed web views ignore subsequent style updates.
+        web.closing.set(true);
+        apply_bg(10, light);
+        assert_eq!(web.background.get(), translucent);
+
+        web.closing.set(false);
+        web.closed.set(true);
+        apply_bg(10, dark);
+        assert_eq!(web.background.get(), translucent);
+    }
+
+    #[test]
+    fn background_update_transitions_and_noop() {
+        use nsh_core::ViewKind;
+
+        let surface = Surface::new(Default::default());
+        let view = NshView::new(20, ViewKind::WebView);
+        let web = WebItem::new(&surface, &view);
+        let rgba = |c: COREWEBVIEW2_COLOR| (c.A, c.R, c.G, c.B);
+
+        // Transparent -> translucent both map to transparent (0, 0, 0, 0): no-op.
+        let translucent = Color::rgba(255, 0, 0, 128);
+        assert!(web.update_background(translucent).is_none());
+        assert_eq!(web.background.get(), translucent);
+
+        // Translucent -> opaque color A transitions to color A.
+        let color_a = Color::rgba(250, 250, 250, 255);
+        assert_eq!(
+            web.update_background(color_a).map(rgba),
+            Some((255, 250, 250, 250))
+        );
+        assert_eq!(web.background.get(), color_a);
+
+        // Unchanged color A -> color A is a no-op.
+        assert!(web.update_background(color_a).is_none());
+        assert_eq!(web.background.get(), color_a);
+
+        // Opaque color A -> opaque color B transitions to color B.
+        let color_b = Color::rgba(18, 22, 30, 255);
+        assert_eq!(
+            web.update_background(color_b).map(rgba),
+            Some((255, 18, 22, 30))
+        );
+        assert_eq!(web.background.get(), color_b);
+
+        // Opaque color B -> transparent transitions to (0, 0, 0, 0).
+        assert_eq!(
+            web.update_background(Color::TRANSPARENT).map(rgba),
+            Some((0, 0, 0, 0))
+        );
+        assert_eq!(web.background.get(), Color::TRANSPARENT);
+
+        // Transparent -> opaque -> translucent transitions back to transparent.
+        assert_eq!(
+            web.update_background(color_a).map(rgba),
+            Some((255, 250, 250, 250))
+        );
+        assert_eq!(
+            web.update_background(translucent).map(rgba),
+            Some((0, 0, 0, 0))
+        );
+        assert_eq!(web.background.get(), translucent);
+
+        // Closing and closed guards suppress updates and keep cached state.
+        web.closing.set(true);
+        assert!(web.update_background(color_b).is_none());
+        assert_eq!(web.background.get(), translucent);
+
+        web.closing.set(false);
+        web.closed.set(true);
+        assert!(web.update_background(color_a).is_none());
+        assert_eq!(web.background.get(), translucent);
     }
 }
 
