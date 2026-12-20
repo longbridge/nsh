@@ -365,8 +365,9 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
   border-bottom: 1px solid var(--nav-line);
   background: var(--nav-bg);
   box-shadow: inset 0 1px 0 var(--highlight), var(--nav-shadow);
+  /* The standard property alone: the build writes Safari's prefix (`cssTarget`
+     in astro.config.mjs). */
   backdrop-filter: blur(18px) saturate(1.4);
-  -webkit-backdrop-filter: blur(18px) saturate(1.4);
 }
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
   .site-nav { background: var(--background); }
@@ -467,6 +468,8 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
 .site-nav__actions { display: flex; align-items: center; gap: 0.25rem; margin-inline-start: auto; }
 
 .site-nav__burger { display: none; }
+.site-nav__social { display: none; }
+.site-nav__languages-icon { display: none; }
 .site-nav__burger-close { display: none; }
 .site-nav__burger[aria-expanded="true"] .site-nav__burger-open { display: none; }
 .site-nav__burger[aria-expanded="true"] .site-nav__burger-close { display: block; }
@@ -532,7 +535,9 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
   .site-nav__inner { width: calc(100% - 2rem); }
   .site-nav__links { left: -1rem; right: -1rem; padding-inline: 1rem; }
   .site-nav__actions { gap: 0; }
-  .site-nav__actions > a:is([aria-label="GitHub"], [aria-label="X"]) { display: none; }
+  .site-nav__actions > a:is([aria-label="GitHub"], [aria-label="X"], [aria-label="Discord"]) { display: none; }
+  .site-nav__social { display: flex; flex-wrap: wrap; gap: 0.1rem; margin-top: 0.4rem; padding-top: 0.5rem; border-top: 1px solid var(--line); }
+  .site-nav__social .site-nav__link { color: var(--muted-foreground); font-size: 0.875rem; }
 }
 
 /* The name goes before the actions stop fitting, with room for a longer
@@ -543,6 +548,8 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
   .site-nav__projects-menu { position: fixed; top: 3.5rem; left: 1rem; right: 1rem; width: auto; }
   .site-nav__projects-menu a span { white-space: normal; }
   .site-nav__brand > span { display: none; }
+  .site-nav__languages summary .site-nav__languages-icon { display: block; width: 1rem; height: 1rem; }
+  .site-nav__languages-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 }
 
 @media (max-width: 380px) {
@@ -572,7 +579,6 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
   color: var(--foreground);
   box-shadow: var(--glass-edge), var(--shadow-dialog);
   backdrop-filter: blur(24px) saturate(1.4);
-  -webkit-backdrop-filter: blur(24px) saturate(1.4);
 }
 #search-modal::backdrop { background: rgb(6 7 8 / 60%); backdrop-filter: blur(6px); }
 #search-ui { flex: 1; min-height: 0; overflow-y: auto; padding: 0.5rem; }
@@ -734,7 +740,6 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
     border-bottom: 1px solid var(--line);
     background: color-mix(in srgb, var(--background) 88%, transparent);
     backdrop-filter: blur(18px);
-    -webkit-backdrop-filter: blur(18px);
   }
   .docs-sidebar[data-nav-ready] .docs-sidebar__toggle {
     display: flex;
