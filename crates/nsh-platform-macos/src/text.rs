@@ -23,8 +23,8 @@ use nsh_platform_apple::{
         ellipsis_reaching_past, ellipsis_token, ends_paragraph, fixed_line_tops, flush_factor,
         is_near_natural_line_height, line_ends_paragraph, line_underlines,
         measure_last_line_deficit, placed_line_ascent, reaches_past, run_visual_span,
-        slant_fallbacks, starts_rtl, strikethrough_key, stroke_decoration, stroke_underline, styled_face,
-        truncated_line_growth, underline_key,
+        slant_fallbacks, starts_rtl, strikethrough_key, stroke_decoration, stroke_underline,
+        styled_face, truncated_line_growth, underline_key,
     },
     generations::Generations,
 };
@@ -5505,7 +5505,10 @@ mod tests {
             let last = (0..rows[0].len()).rfind(|&x| inked(x)).expect("inked");
             let gaps = (first..=last).filter(|&x| !inked(x)).count();
             assert!(gaps > 0, "{size}: the line breaks at the descenders");
-            assert!(gaps < (last - first) / 2, "{size}: {gaps} of {first}..{last}");
+            assert!(
+                gaps < (last - first) / 2,
+                "{size}: {gaps} of {first}..{last}"
+            );
         }
     }
 
@@ -8976,8 +8979,10 @@ mod fit_content {
 
 #[cfg(test)]
 mod selection_layer_tests {
-    use std::rc::Rc;
-    use std::sync::{Arc, Mutex, MutexGuard};
+    use std::{
+        rc::Rc,
+        sync::{Arc, Mutex, MutexGuard},
+    };
 
     use nsh_core::{
         AttributedText, Bounds, Color, MountBatch, MountItem, Point, Points, ROOT_ID,

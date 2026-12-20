@@ -42,6 +42,7 @@ import BaseNavStack from "./base-nav-stack";
 import BaseNavStackChange from "./base-nav-stack-change";
 import BaseNumberInput from "./base-number-input";
 import BaseOtpInput from "./base-otp-input";
+import BaseShortcutInput from "./base-shortcut-input";
 import BasePagination from "./base-pagination";
 import BasePopups from "./base-popups";
 import BaseMenuChecked from "./base-menu-checked";
@@ -153,6 +154,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-nav-stack-change": BaseNavStackChange,
   "base-number-input": BaseNumberInput,
   "base-otp-input": BaseOtpInput,
+  "base-shortcut-input": BaseShortcutInput,
   "base-pagination": BasePagination,
   "base-popups": BasePopups,
   "base-menu-checked": BaseMenuChecked,

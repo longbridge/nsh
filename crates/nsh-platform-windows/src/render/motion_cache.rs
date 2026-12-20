@@ -449,17 +449,21 @@ fn subtree_bounds(
     }
     let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
     let mut area = if include_own_outset {
-        let o = crate::decor::outset(state).max(crate::shader::overflow(state)) + 1.0;
-        D2D_RECT_F {
-            left: -o,
-            top: -o,
-            right: w + o,
-            bottom: h + o,
-        }
+        crate::render::own_box(state)
     } else {
-        rect_f(0.0, 0.0, w, h)
+        let text = if state.clips() || crate::decor::masked(state) {
+            crate::text::TextOverflow::default()
+        } else {
+            crate::text::paint_overflow(state)
+        };
+        D2D_RECT_F {
+            left: -text.left,
+            top: -text.top,
+            right: w + text.right,
+            bottom: h + text.bottom,
+        }
     };
-    if state.clips() {
+    if state.clips() || crate::decor::masked(state) {
         return Some(area);
     }
     if state.has_unclipped_natives() {

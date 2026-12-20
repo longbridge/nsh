@@ -15,7 +15,7 @@ use nsh_core::{
     prelude::*,
 };
 use nsh_engine::EngineConfig;
-use nsh_testing::Headless;
+use nsh_testing::{DragOptions, Headless};
 
 #[component]
 fn DirectedAxes() -> impl IntoElement {
@@ -145,6 +145,75 @@ fn a_rust_plot_reports_the_row_under_the_pointer() {
     // The middle of the plot: the fourth of seven days.
     app.hover("label:Visitors per day").unwrap();
     app.wait_for("Day 3").unwrap();
+}
+
+/// `Week` on `os` and `idiom`.
+fn week_on(os: Os, idiom: Idiom) -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<Week>())
+    };
+    config.environment.os = os;
+    config.environment.idiom = idiom;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.first_render().unwrap();
+    app.wait_for("No day").unwrap();
+    app
+}
+
+#[test]
+fn a_finger_dragged_across_a_plot_scrubs_it_until_it_lifts() {
+    for os in [Os::Ios, Os::Android] {
+        let mut app = week_on(os, Idiom::Phone);
+        // From the middle (the fourth day) a finger moves 60 points right:
+        // the hover follows it to the fifth day, 50 points a day.
+        app.drag_and_hold(
+            "label:Visitors per day",
+            point(px(60.0), px(0.0)),
+            DragOptions::default(),
+        )
+        .unwrap();
+        app.wait_for("Day 4").unwrap();
+        // Back to the left: the second day.
+        app.drag_and_hold(
+            "label:Visitors per day",
+            point(px(-110.0), px(0.0)),
+            DragOptions::default(),
+        )
+        .unwrap();
+        app.wait_for("Day 1").unwrap();
+        // Lifting the finger ends the hover.
+        app.drop_held().unwrap();
+        app.wait_for("No day").unwrap();
+    }
+}
+
+#[test]
+fn a_finger_swiping_up_a_plot_does_not_scrub_it() {
+    // A vertical swipe fails the plot's pan: the scroll view around a plot
+    // keeps it.
+    let mut app = week_on(Os::Ios, Idiom::Phone);
+    app.drag_and_hold(
+        "label:Visitors per day",
+        point(px(0.0), px(-60.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("No day").unwrap();
+}
+
+#[test]
+fn a_mouse_drag_across_a_plot_does_not_hover() {
+    // The mouse hovers with no button down; its drags leave the hover
+    // where it was.
+    let mut app = week_on(Os::MacOs, Idiom::Desktop);
+    app.drag_and_hold(
+        "label:Visitors per day",
+        point(px(60.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("No day").unwrap();
 }
 
 /// A pie of three shares and the slice under the pointer.
