@@ -1790,7 +1790,7 @@ mod tests {
 
     fn opened_window_id(host: &Host, wanted: &str) -> u32 {
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         ops.into_iter()
             .find_map(|op| match op {
                 Op::Command {
@@ -1807,7 +1807,7 @@ mod tests {
 
     fn keymap_size(host: &Host) -> usize {
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         ops.into_iter()
             .rev()
             .find_map(|op| match op {
@@ -1947,7 +1947,7 @@ mod tests {
     /// The animations the modals of `host`'s ops were given.
     fn modal_animations(host: &Host) -> Vec<(u32, nsh_core::ScreenAnimation)> {
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         ops.into_iter()
             .filter_map(|op| match op {
                 Op::SetProp {

@@ -194,10 +194,14 @@ fn frame_margins(hwnd: HWND, rect: RECT) -> Option<Margins> {
 /// the normal mode is ([`crate::window::normal_margins`]), else what the
 /// system's frame leaves invisible. A window not shown yet has no frame
 /// in the compositor (its extended frame bounds are its whole rectangle),
-/// so its answer is not asked for.
+/// so its answer is not asked for; nor is a minimized window's, whose
+/// frame is its icon's (no bottom border), not its normal one.
 fn normal_margins(hwnd: HWND) -> Margins {
     let dpi = window::dpi(hwnd);
+    // SAFETY: a plain query.
+    let minimized = unsafe { IsIconic(hwnd) }.as_bool();
     if !zoomed(hwnd)
+        && !minimized
         && !window::is_full_screen(hwnd)
         && let Some(m) = window_rect(hwnd).and_then(|rect| frame_margins(hwnd, rect))
     {
