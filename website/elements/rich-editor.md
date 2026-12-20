@@ -313,6 +313,10 @@ It wraps URLs containing spaces, tabs or other ASCII control characters in angle
 It also preserves literal text in link and image URLs and titles. For example, it exports `&copy;` as
 `\&copy;` so importing the Markdown keeps all six characters.
 
+When you remove a link, its text stays unlinked across Markdown export and import.
+For example, RichEditor writes a plain `https://example.org` as `https\://example.org`.
+It also escapes the first dot in `www.example.org` and the `@` in plain email addresses.
+
 ## Commands
 
 A command is a value: `toggleMark("bold")` makes an object the app keeps, binds to keys and passes to the editor.

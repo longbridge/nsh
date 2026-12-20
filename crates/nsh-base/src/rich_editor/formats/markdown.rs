@@ -9,6 +9,7 @@
 //! The writer encodes CR and LF in destinations and titles as character
 //! references and encloses destinations with spaces or other ASCII
 //! controls in angle brackets.
+//! The writer escapes plain URLs and email addresses so they stay unlinked.
 //!
 //! Tables (the schema's types with table roles, `tables::table_role`)
 //! read from GFM pipe tables, the first row as header cells, and from
@@ -1071,7 +1072,8 @@ impl Writer<'_> {
                 if code {
                     code_span(text)
                 } else {
-                    escape(text, line_start)
+                    let linked = marks.iter().any(|m| m.ty.name() == n.link);
+                    escape(text, line_start, !linked)
                 }
             } else if child.ty().name() == n.hard_break {
                 "\\\n".to_string()
@@ -1086,7 +1088,7 @@ impl Writer<'_> {
                 };
                 format!(
                     "![{}]({})",
-                    escape(&attr("alt"), false),
+                    escape(&attr("alt"), false, false),
                     destination(&attr("src"), &attr("title"))
                 )
             } else {
@@ -1256,10 +1258,65 @@ fn destination(url: &str, title: &str) -> String {
     out
 }
 
+/// GFM recognizes bare URLs and email addresses even after the user
+/// removes a link. Escape a separator so the address stays plain text.
+fn autolink_separator(before: &str, rest: &[char]) -> bool {
+    match rest {
+        [':', '/', '/', domain @ ..] => {
+            let scheme = before
+                .rsplit(|c: char| !c.is_ascii_alphabetic())
+                .next()
+                .unwrap();
+            (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+                && domain
+                    .iter()
+                    .find(|&&c| !matches!(c, '.' | '-'))
+                    .is_some_and(|c| !c.is_whitespace() && !c.is_ascii_punctuation())
+        }
+        // A closing mark after `www.` is enough for GFM to link `www`.
+        ['.', ..] => before
+            .as_bytes()
+            .split_last_chunk::<3>()
+            .is_some_and(|(prefix, www)| {
+                www.eq_ignore_ascii_case(b"www")
+                    && matches!(
+                        prefix.last(),
+                        None | Some(b' ' | b'\t' | b'\n' | b'(' | b'*' | b'_' | b'[' | b']' | b'~')
+                    )
+            }),
+        ['@', domain @ ..] => {
+            // An underscore is already escaped, so it splits the email token.
+            let prefix = before.trim_end_matches(|c: char| {
+                c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')
+            });
+            if prefix.len() == before.len() || prefix.ends_with('/') {
+                return false;
+            }
+            // GFM needs a dot in the domain and a letter at its end.
+            let mut dot = false;
+            let mut letter = false;
+            for (i, &c) in domain.iter().enumerate() {
+                match c {
+                    '.' if domain.get(i + 1).is_some_and(char::is_ascii_alphanumeric) => dot = true,
+                    '/' if prefix
+                        .as_bytes()
+                        .last_chunk::<5>()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(b"xmpp:")) => {}
+                    '-' | 'a'..='z' | 'A'..='Z' | '0'..='9' => {}
+                    _ => break,
+                }
+                letter = c.is_ascii_alphabetic();
+            }
+            dot && letter
+        }
+        _ => false,
+    }
+}
+
 /// Escapes text so it reads back as the same text: the characters that
 /// open inline syntax everywhere, and what starts a block at a line's
 /// start (`#`, `>`, list markers, setext underlines).
-fn escape(text: &str, mut line_start: bool) -> String {
+fn escape(text: &str, mut line_start: bool, escape_autolinks: bool) -> String {
     let mut out = String::with_capacity(text.len());
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0;
@@ -1294,6 +1351,9 @@ fn escape(text: &str, mut line_start: bool) -> String {
                 out.push('\\')
             }
             '!' if chars.get(i + 1) == Some(&'[') => out.push('\\'),
+            ':' | '.' | '@' if escape_autolinks && autolink_separator(&out, &chars[i..]) => {
+                out.push('\\')
+            }
             _ => {}
         }
         out.push(c);
@@ -2167,6 +2227,38 @@ mod tests {
                 .unwrap();
             let back = f.parse(&schema, &f.serialize(&doc).unwrap()).unwrap();
             assert!(doc.eq(&back), "{start:?}");
+        }
+    }
+
+    #[test]
+    fn unlinked_urls_and_email_stay_text() {
+        for md in [
+            r"https\://example.org",
+            r"See (HTTP\://localhost:8080/a) and WWW\.example.org",
+            r"**www\.**",
+            r"Email **first.last+tag\@example.org** or visit www\.example.org.",
+            r"Contact dev\@host.1alpha or xmpp:user\@host/path.example",
+            r"See /user\_name\@domain.example",
+            r"联系 user\@example.org，或看 https\://example.org/a",
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out.trim_end(), md);
+        }
+    }
+
+    #[test]
+    fn autolink_escapes_leave_links_code_and_ordinary_punctuation_alone() {
+        for md in [
+            "[https://example.org](https://example.org)",
+            "[www.example.org](http://www.example.org)",
+            "[user@example.org](mailto:user@example.org)",
+            "`https://example.org www.example.org user@example.org`",
+            "![www.example.org](https://images.example.org/p.png)",
+            "Ask @alice.smith at 12:30 about v1.2, name@1.0 and name@localhost.",
+            r"Use a scheme (http://) or a local name like abc\_@example.org.",
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out.trim_end(), md);
         }
     }
 
