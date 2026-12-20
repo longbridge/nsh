@@ -4476,42 +4476,40 @@ impl NshView {
     /// taller or wider than the scroll view it is in draws its indicator,
     /// so its bar stays in view. Its own bounds when nothing clips it.
     pub(crate) fn visible_bounds(&self) -> Bounds<Points> {
-        let size = self.state().frame.size;
-        let full = Bounds::new(Point::default(), size);
+        let frame_size = self.state().frame.size;
+        let full = Bounds::new(Point::default(), frame_size);
         let (mut left, mut top) = (0.0f32, 0.0f32);
-        let (mut right, mut bottom) = (size.width.0, size.height.0);
-        let mut chain = vec![self.clone()];
-        while let Some(parent) = chain.last().and_then(NshView::parent_view) {
-            chain.push(parent);
-        }
-        for i in 1..chain.len() {
-            let parent = &chain[i];
-            if !parent.state().clips() {
-                continue;
-            }
-            let clip = parent.state().frame.size;
-            let mut min = (f32::MAX, f32::MAX);
-            let mut max = (f32::MIN, f32::MIN);
-            for (cx, cy) in [
-                (0.0, 0.0),
-                (clip.width.0, 0.0),
-                (0.0, clip.height.0),
-                (clip.width.0, clip.height.0),
-            ] {
-                let mut p = (cx, cy);
-                for j in (1..=i).rev() {
-                    let Some(next) = into_child_space(&chain[j], &chain[j - 1], p) else {
+        let (mut right, mut bottom) = (frame_size.width.0, frame_size.height.0);
+        // Maps `self`'s coordinates to `view`'s.
+        let mut m = Matrix::IDENTITY;
+        let mut view = self.clone();
+        while let Some(parent) = view.parent_view() {
+            m = m.mul(&child_to_parent(&parent, &view));
+            let clip = {
+                let p = parent.state();
+                p.clips().then_some(p.frame.size)
+            };
+            if let Some(clip) = clip {
+                let mut min = (f32::MAX, f32::MAX);
+                let mut max = (f32::MIN, f32::MIN);
+                for (cx, cy) in [
+                    (0.0, 0.0),
+                    (clip.width.0, 0.0),
+                    (0.0, clip.height.0),
+                    (clip.width.0, clip.height.0),
+                ] {
+                    let Some((x, y)) = crate::input::unproject(&m, (cx, cy)) else {
                         return full;
                     };
-                    p = next;
+                    min = (min.0.min(x), min.1.min(y));
+                    max = (max.0.max(x), max.1.max(y));
                 }
-                min = (min.0.min(p.0), min.1.min(p.1));
-                max = (max.0.max(p.0), max.1.max(p.1));
+                left = left.max(min.0);
+                top = top.max(min.1);
+                right = right.min(max.0);
+                bottom = bottom.min(max.1);
             }
-            left = left.max(min.0);
-            top = top.max(min.1);
-            right = right.min(max.0);
-            bottom = bottom.min(max.1);
+            view = parent;
         }
         Bounds::new(
             point(Points(left), Points(top)),
@@ -5818,23 +5816,40 @@ impl NshView {
     }
 }
 
-/// A point in `parent`'s coordinates in `child`'s, under live scroll
-/// offsets, zoom and the child's transform.
-fn into_child_space(parent: &NshView, child: &NshView, p: (f32, f32)) -> Option<(f32, f32)> {
+/// Row-vector matrix mapping `child`'s coordinates into `parent`'s under
+/// live scroll offsets, zoom, sticky layer shifts and `child`'s transform.
+fn child_to_parent(parent: &NshView, child: &NshView) -> Matrix {
+    let origin = child.layer_origin();
     let in_container = parent.container_view().is_some_and(|c| {
         child.is_leaf_layer() || unsafe { child.ns().superview() }.as_deref() == Some(&*c)
     });
-    let p = if in_container {
-        let ((ox, oy), z) = crate::input::container_offset(parent);
-        (p.0 / z + ox, p.1 / z + oy)
+    let ((ox, oy), z) = if in_container {
+        crate::input::container_offset(parent)
     } else {
-        p
+        ((0.0, 0.0), 1.0)
     };
-    let origin = child.layer_origin();
-    let d = (p.0 - origin.x as f32, p.1 - origin.y as f32);
+    let z = f64::from(z);
+    let place = Matrix([
+        z,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        z,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        (origin.x - f64::from(ox)) * z,
+        (origin.y - f64::from(oy)) * z,
+        0.0,
+        1.0,
+    ]);
     match child.state().transform() {
-        Some(m) => crate::input::unproject(&m, d),
-        None => Some(d),
+        Some(t) => t.mul(&place),
+        None => place,
     }
 }
 

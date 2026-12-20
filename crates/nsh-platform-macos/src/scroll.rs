@@ -66,7 +66,7 @@ use nsh_core::{
     scroll::{
         EdgeFade, ease_out, fading_edges, indicator_alpha, indicator_hold_left,
         indicator_span_within, projected, rate, reveal_focus_delta, snap_duration, thumb_place,
-        thumb_scroll, wheel_glide::Glide,
+        thumb_scroll, visible_bar_shift, visible_edges, wheel_glide::Glide,
     },
 };
 use objc2::{MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, rc::Retained};
@@ -1518,7 +1518,12 @@ fn shown_at(surface: &Rc<Surface>, view: &NshView, to: Offset) {
 }
 
 fn shown_at_with(surface: &Rc<Surface>, view: &NshView, to: Offset, wake: bool) {
-    let visible = view.visible_bounds();
+    let visible = view
+        .state()
+        .scroll
+        .as_ref()
+        .is_some_and(|s| s.indicator)
+        .then(|| view.visible_bounds());
     let (id, x, y, pulled) = {
         let mut state = view.state_mut();
         let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
@@ -1535,7 +1540,7 @@ fn shown_at_with(surface: &Rc<Surface>, view: &NshView, to: Offset, wake: bool) 
                 s.live.spin = 0.0;
             }
         }
-        if s.indicator && thumb(s, w, h, visible).is_some() {
+        if s.indicator && visible.and_then(|v| thumb(s, w, h, v)).is_some() {
             s.live.shown = now(surface);
             s.live.alpha = 1.0;
             s.live.dark = surface.environment.get().color_scheme == nsh_engine::ColorScheme::Dark;
@@ -1549,7 +1554,7 @@ fn shown_at_with(surface: &Rc<Surface>, view: &NshView, to: Offset, wake: bool) 
     crate::surface::quiet(|| {
         apply_offset(surface, view);
         pin_sticky(surface, view);
-        update_overlays(view);
+        update_overlays_with(view, visible);
         update_nested_bars(view);
         update_fade(view);
     });
@@ -2263,16 +2268,6 @@ fn overlay_layer(
     Some(layer)
 }
 
-/// The visible part's right and bottom edges in a view of `w` × `h`, or
-/// `None` when none of it is visible.
-fn visible_edges(w: f32, h: f32, visible: Bounds<Points>) -> Option<(f32, f32)> {
-    let left = visible.origin.x.0.max(0.0);
-    let top = visible.origin.y.0.max(0.0);
-    let right = (visible.origin.x.0 + visible.size.width.0).min(w);
-    let bottom = (visible.origin.y.0 + visible.size.height.0).min(h);
-    (right > left && bottom > top).then_some((right, bottom))
-}
-
 /// The indicator's frame in a `w` × `h` scroll view of which `visible` is
 /// in sight, and how far it can travel along its track. The bar runs
 /// along the visible part's bottom (a horizontal view) or right edge, so
@@ -2283,7 +2278,8 @@ fn thumb(s: &ScrollState, w: f32, h: f32, visible: Bounds<Points>) -> Option<(CG
     if s.behavior.zooms() {
         return None;
     }
-    let (right, bottom) = visible_edges(w, h, visible)?;
+    let (right, bottom) = visible_edges(Size::new(Points(w), Points(h)), visible)?;
+    let (right, bottom) = (right.0, bottom.0);
     let inset = s.behavior.content_inset.map(|v| v.0);
     let bar = s.behavior.scrollbar_inset.map(|v| v.0.max(0.0));
     // Along the axis, from where the offset counts (the right of a mirrored
@@ -2347,10 +2343,16 @@ pub(crate) fn update_nested_bars(view: &NshView) {
         return;
     }
     let surface = view.surface();
+    let layered_owner = view
+        .state()
+        .scroll
+        .as_ref()
+        .is_some_and(|s| s.live.commit_armed)
+        .then_some(view);
     visit_nested_scrolls(view, &mut |child| {
         update_overlays(child);
         if let Some(surface) = surface.as_ref() {
-            pin_sticky(surface.as_ref(), child);
+            pin_sticky_with(surface.as_ref(), child, layered_owner);
         }
     });
 }
@@ -2374,32 +2376,23 @@ fn visit_nested_scrolls(view: &NshView, f: &mut impl FnMut(&NshView)) {
     }
 }
 
-/// A built-in bar is laid out as large as its scroll view and pinned to
-/// that view's viewport. When ancestors clip the view, the bar's trailing
-/// edge moves to the visible part, as the platform indicator does.
-fn visible_bar_shift(view: &NshView, horizontal: bool, mut shift: (f32, f32)) -> (f32, f32) {
-    let visible = view.visible_bounds();
-    let size = view.state().frame.size;
-    if horizontal {
-        let top = visible.origin.y.0.max(0.0);
-        let bottom = (visible.origin.y.0 + visible.size.height.0).min(size.height.0);
-        if bottom > top {
-            shift.1 += bottom - size.height.0;
-        }
-    } else {
-        let left = visible.origin.x.0.max(0.0);
-        let right = (visible.origin.x.0 + visible.size.width.0).min(size.width.0);
-        if right > left {
-            shift.0 += right - size.width.0;
-        }
-    }
-    shift
-}
-
 /// Updates the indicator and the refresh spinner of `view` to its offset
 /// and its frame.
 pub(crate) fn update_overlays(view: &NshView) {
-    let visible = view.visible_bounds();
+    update_overlays_with(view, None);
+}
+
+fn update_overlays_with(view: &NshView, visible: Option<Bounds<Points>>) {
+    let needs_visible = view
+        .state()
+        .scroll
+        .as_ref()
+        .is_some_and(|s| s.indicator && s.live.alpha > 0.0);
+    let visible = if needs_visible {
+        Some(visible.unwrap_or_else(|| view.visible_bounds()))
+    } else {
+        None
+    };
     let mut state = view.state_mut();
     let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
     let refresh_listened = state.events.contains(EventKind::Refresh);
@@ -2413,11 +2406,7 @@ pub(crate) fn update_overlays(view: &NshView) {
         }
     }
     // The indicator.
-    let frame = if s.indicator && s.live.alpha > 0.0 {
-        thumb(s, w, h, visible).map(|(frame, _)| frame)
-    } else {
-        None
-    };
+    let frame = visible.and_then(|v| thumb(s, w, h, v).map(|(frame, _)| frame));
     match frame {
         Some(frame) => {
             if s.live.indicator.is_none() {
@@ -2581,7 +2570,11 @@ fn with_cell(surface: &Surface, view: &NshView, id: nsh_core::NodeId, f: impl Fn
 
 /// Translates the sticky cells to the offset.
 fn pin_sticky(surface: &Surface, view: &NshView) {
-    let (cells, origin, horizontal, layered, lifted) = {
+    pin_sticky_with(surface, view, None);
+}
+
+fn pin_sticky_with(surface: &Surface, view: &NshView, layer_owner: Option<&NshView>) {
+    let (cells, origin, horizontal, frame_size, layered, lifted) = {
         let state = view.state();
         let Some(s) = &state.scroll else { return };
         if s.sticky.is_empty() {
@@ -2602,38 +2595,44 @@ fn pin_sticky(surface: &Surface, view: &NshView) {
         let inset = s.behavior.content_inset;
         let origin = point(Points(s.x - inset.left.0), Points(s.y - inset.top.0));
         // The list is shared: this runs on every scroll frame.
-        (Rc::clone(&s.sticky), origin, s.horizontal, layered, lifted)
+        (
+            Rc::clone(&s.sticky),
+            origin,
+            s.horizontal,
+            state.frame.size,
+            layered,
+            lifted,
+        )
     };
+    let bar_shift = if cells.iter().any(|c| c.pinned) {
+        let d = visible_bar_shift(frame_size, view.visible_bounds(), horizontal);
+        (d.x.0, d.y.0)
+    } else {
+        (0.0, 0.0)
+    };
+    let layered_host = layer_owner.or_else(|| layered.then_some(view));
     // An animated offset is the graph's (pinned again with its frames,
     // `pin_animated_sticky`, when it is being written).
     let anim = surface.anim.try_borrow().ok();
     let mut shifted = Vec::new();
     for c in cells.iter() {
-        if c.pinned && lifted.contains(&c.cell) {
-            let shift = visible_bar_shift(view, horizontal, (0.0, 0.0));
-            with_cell(surface, view, c.cell, |cell| {
-                let changed = {
-                    let mut cs = cell.state_mut();
-                    std::mem::replace(&mut cs.shift, shift) != shift
-                };
-                if changed {
-                    cell.place();
-                }
-            });
-            continue;
-        }
-        let extra = c.offset.zip(anim.as_ref()).map_or(0.0, |(n, a)| a.value(n));
-        let shift2 = c.shift(origin, horizontal, Points(extra));
-        let mut shift = (shift2.x.0, shift2.y.0);
-        if c.pinned {
-            shift = visible_bar_shift(view, horizontal, shift);
-        }
+        let shift = if c.pinned && lifted.contains(&c.cell) {
+            bar_shift
+        } else {
+            let extra = c.offset.zip(anim.as_ref()).map_or(0.0, |(n, a)| a.value(n));
+            let shift2 = c.shift(origin, horizontal, Points(extra));
+            if c.pinned {
+                (shift2.x.0 + bar_shift.0, shift2.y.0 + bar_shift.1)
+            } else {
+                (shift2.x.0, shift2.y.0)
+            }
+        };
         with_cell(surface, view, c.cell, |cell| {
             let changed = {
                 let mut cs = cell.state_mut();
                 std::mem::replace(&mut cs.shift, shift) != shift
             };
-            if changed && layered {
+            if changed && layered_host.is_some() {
                 cell.shift_layer();
                 shifted.push(cell.clone());
             } else if changed {
@@ -2642,8 +2641,10 @@ fn pin_sticky(surface: &Surface, view: &NshView) {
         });
     }
     drop(anim);
-    if !shifted.is_empty() {
-        let mut state = view.state_mut();
+    if !shifted.is_empty()
+        && let Some(host) = layered_host
+    {
+        let mut state = host.state_mut();
         if let Some(s) = state.scroll.as_mut() {
             for cell in shifted {
                 if !s.live.shifted.0.contains(&cell) {
@@ -3675,7 +3676,6 @@ fn pulled_to_refresh(surface: &Surface, view: &NshView) -> bool {
 /// indicator: on the desktop it is a scroll bar, faded out or not with
 /// legacy scrollers, only while it shows with overlay ones.
 pub(crate) fn grabs_thumb(view: &NshView, x: f32, y: f32) -> bool {
-    let visible = view.visible_bounds();
     let state = view.state();
     let Some(s) = &state.scroll else {
         return false;
@@ -3691,10 +3691,12 @@ pub(crate) fn grabs_thumb(view: &NshView, x: f32, y: f32) -> bool {
     if s.live.alpha <= 0.0 && overlay_scrollers(view) {
         return false;
     }
+    let visible = view.visible_bounds();
     let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
-    let Some((right, bottom)) = visible_edges(w, h, visible) else {
+    let Some((right, bottom)) = visible_edges(state.frame.size, visible) else {
         return false;
     };
+    let (right, bottom) = (right.0, bottom.0);
     let Some((frame, _)) = thumb(s, w, h, visible) else {
         return false;
     };
@@ -3745,8 +3747,16 @@ pub(crate) fn hovered(surface: &Rc<Surface>, view: &NshView) {
     if overlay_scrollers(view) {
         return;
     }
+    let can_show = view
+        .state()
+        .scroll
+        .as_ref()
+        .is_some_and(|s| s.indicator && s.behavior.enabled);
+    if !can_show {
+        return;
+    }
+    let visible = view.visible_bounds();
     {
-        let visible = view.visible_bounds();
         let mut state = view.state_mut();
         let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
         let Some(s) = state.scroll.as_mut() else {
@@ -3762,15 +3772,15 @@ pub(crate) fn hovered(surface: &Rc<Surface>, view: &NshView) {
         s.live.alpha = 1.0;
         s.live.dark = surface.environment.get().color_scheme == nsh_engine::ColorScheme::Dark;
     }
-    update_overlays(view);
+    update_overlays_with(view, Some(visible));
     ensure_ticking(surface, view);
 }
 
 /// The mouse grabbed `view`'s indicator ([`grabs_thumb`]).
 pub(crate) fn thumb_begin(surface: &Rc<Surface>, view: &NshView) {
     interrupt(surface, view);
+    let visible = view.visible_bounds();
     {
-        let visible = view.visible_bounds();
         let mut state = view.state_mut();
         let Some(s) = state.scroll.as_ref() else {
             return;
@@ -3787,7 +3797,7 @@ pub(crate) fn thumb_begin(surface: &Rc<Surface>, view: &NshView) {
         s.live.alpha = 1.0;
         s.live.dark = surface.environment.get().color_scheme == nsh_engine::ColorScheme::Dark;
     }
-    update_overlays(view);
+    update_overlays_with(view, Some(visible));
     emit(surface, view, EventKind::ScrollDragStart);
 }
 

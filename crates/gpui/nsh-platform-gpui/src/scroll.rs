@@ -209,31 +209,37 @@ fn with_cell(surface: &Surface, view: &NshView, id: nsh_core::NodeId, f: impl Fn
 
 /// Translates the sticky cells to the offset.
 fn pin_sticky(surface: &Surface, view: &NshView) {
-    let (shifts, horizontal, pinned) = {
+    let bar_shift = {
         let state = view.state();
         let Some(s) = &state.scroll else { return };
         if s.sticky.is_empty() {
             return;
         }
-        // An animated offset is the graph's (pinned again with its frames,
-        // `pin_animated_sticky`, when it is being written).
-        let anim = surface.anim.try_borrow().ok();
-        let value = |n| anim.as_ref().map_or(0.0, |a| a.value(n));
-        let pinned: Vec<nsh_core::NodeId> = s
-            .sticky
-            .iter()
-            .filter(|c| c.pinned)
-            .map(|c| c.cell)
-            .collect();
-        let shifts: Vec<_> = s.sticky_shifts_with(value).collect();
-        (shifts, s.horizontal, pinned)
-    };
-    for (cell, shift) in shifts {
-        let mut shift = (shift.x.0, shift.y.0);
-        if pinned.contains(&cell) {
-            shift = visible_bar_shift(view, horizontal, shift);
+        if s.sticky.iter().any(|c| c.pinned) {
+            let frame_size = state.frame.size;
+            let horizontal = s.horizontal;
+            drop(state);
+            shared::visible_bar_shift(frame_size, view.visible_bounds(), horizontal)
+        } else {
+            Point::default()
         }
-        with_cell(surface, view, cell, |cell| {
+    };
+    let state = view.state();
+    let Some(s) = &state.scroll else { return };
+    // An animated offset is the graph's (pinned again with its frames,
+    // `pin_animated_sticky`, when it is being written).
+    let anim = surface.anim.try_borrow().ok();
+    let value = |n| anim.as_ref().map_or(0.0, |a| a.value(n));
+    let origin = s.origin();
+    for c in &s.sticky {
+        let extra = c.offset.map_or(0.0, &value);
+        let mut shift = c.shift(origin, s.horizontal, Points(extra));
+        if c.pinned {
+            shift.x += bar_shift.x;
+            shift.y += bar_shift.y;
+        }
+        let shift = (shift.x.0, shift.y.0);
+        with_cell(surface, view, c.cell, |cell| {
             let mut cs = cell.state_mut();
             if cs.shift != shift {
                 cs.shift = shift;
@@ -244,35 +250,33 @@ fn pin_sticky(surface: &Surface, view: &NshView) {
     }
 }
 
-/// Nested built-in bars follow a parent that scrolled: their visible part moved.
-fn pin_descendant_bars(surface: &Surface, view: &NshView) {
-    for child in view.child_views() {
-        if child.state().scroll.is_some() {
-            pin_sticky(surface, &child);
-        }
-        pin_descendant_bars(surface, &child);
+/// Nested built-in bars follow a parent that scrolled or resized: only
+/// branches holding a scroll view (`scroll_count`) are walked.
+pub(crate) fn pin_descendant_bars(surface: &Surface, view: &NshView) {
+    if view.scroll_count() <= u32::from(view.state().scroll.is_some()) {
+        return;
     }
+    visit_nested_scrolls(view, &mut |child| {
+        pin_sticky(surface, child);
+    });
 }
 
-/// A built-in bar is as large as its scroll view. When ancestors clip the
-/// view, the bar's trailing edge moves to the visible part.
-fn visible_bar_shift(view: &NshView, horizontal: bool, mut shift: (f32, f32)) -> (f32, f32) {
-    let visible = view.visible_bounds();
-    let size = view.state().frame.size;
-    if horizontal {
-        let top = visible.origin.y.0.max(0.0);
-        let bottom = (visible.origin.y.0 + visible.size.height.0).min(size.height.0);
-        if bottom > top {
-            shift.1 += bottom - size.height.0;
+fn visit_nested_scrolls(view: &NshView, f: &mut impl FnMut(&NshView)) {
+    view.with_children(|children| {
+        for child in children {
+            let nested = child.scroll_count();
+            if nested == 0 {
+                continue;
+            }
+            let itself = u32::from(child.state().scroll.is_some());
+            if itself != 0 {
+                f(child);
+            }
+            if nested > itself {
+                visit_nested_scrolls(child, f);
+            }
         }
-    } else {
-        let left = visible.origin.x.0.max(0.0);
-        let right = (visible.origin.x.0 + visible.size.width.0).min(size.width.0);
-        if right > left {
-            shift.0 += right - size.width.0;
-        }
-    }
-    shift
+    });
 }
 
 /// Pins again the sticky cells of the scroll views whose cells stick an
