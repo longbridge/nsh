@@ -37,7 +37,9 @@
 //! Pages talk to the app through `window.nsh`: the bridge script
 //! defines `window.nsh.postMessage(data)` (`onMessage`), and
 //! `postMessage()` dispatches a `message` event on the page's `window`.
-//! Top-level navigations stay within the app's `webview` capability.
+//! Top-level navigations stay within the app's `webview` capability; a
+//! `file://` source confines local file navigations to the loaded file's
+//! folder (`file_read_scope`).
 //! Events and their payloads are the iOS ones: `onLoadStart` and
 //! `onNavigationStateChange` when a navigation starts, `onLoad` and
 //! `onNavigationStateChange` when it completes, `onError` when it fails.
@@ -578,6 +580,10 @@ pub(crate) struct WebItem {
     /// reports that load in `NavigationStarting` as a `data:text/html` URI
     /// carrying this exact document.
     inline_html: RefCell<Option<Arc<str>>>,
+    /// The normalized folder path (`/c:/a/b/`) of the `file://` page the app
+    /// last loaded here: the only files this web view may open (its pages can
+    /// link to each other, never to a file outside it).
+    file: RefCell<Option<Vec<u8>>>,
     /// The document requests are watched (for `html`).
     serving: Cell<bool>,
     /// Serves the URL schemes of its first props (`url_scheme`).
@@ -639,6 +645,7 @@ impl WebItem {
             default_agent: RefCell::new(None),
             html: RefCell::new(None),
             inline_html: RefCell::new(None),
+            file: RefCell::new(None),
             serving: Cell::new(false),
             schemes: RefCell::new(None),
             at: Cell::new(None),
@@ -1902,6 +1909,7 @@ impl WebItem {
             .as_ref()
             .map(|p| (p.allow_origin.clone(), p.allow_navigation.clone()))
             .unwrap_or_default();
+        let file = self.file.borrow();
         let inline_html = allow_inline_html
             .then(|| self.inline_html.borrow().clone())
             .flatten();
@@ -1909,6 +1917,7 @@ impl WebItem {
             access.as_deref(),
             origin.as_ref(),
             hosts.as_ref(),
+            file.as_deref(),
             inline_html.as_deref(),
             url,
         )
@@ -1972,6 +1981,7 @@ impl WebItem {
             if !self.downloads_blank.replace(true) {
                 self.html.borrow_mut().take();
                 self.inline_html.borrow_mut().take();
+                self.file.borrow_mut().take();
                 // SAFETY: WebView2 calls on the live web view.
                 unsafe {
                     for id in self.scripts.borrow_mut().drain(..) {
@@ -2039,6 +2049,9 @@ impl WebItem {
             }
             let navigate = scripts_changed || old.as_ref().is_none_or(|o| o.source != p.source);
             if navigate {
+                // Only the file this load opens is the page's own: none for
+                // any other source.
+                *self.file.borrow_mut() = source_file_scope(&p.source);
                 let result = match &p.source {
                     WebSource::Uri(uri) => {
                         self.html.borrow_mut().take();
@@ -2247,17 +2260,20 @@ impl WebItem {
             .iter()
             .map(|(name, value)| format!("{name}: {value}\r\n"))
             .collect();
-        // SAFETY: WebView2 calls on the live environment and web view, on
-        // their thread.
-        unsafe {
-            let request = env2.CreateWebResourceRequest(
+        // SAFETY: WebView2 call on the live environment, on its thread.
+        let request = unsafe {
+            env2.CreateWebResourceRequest(
                 &HSTRING::from(load.src.as_str()),
                 w!("GET"),
                 None::<&windows::Win32::System::Com::IStream>,
                 &HSTRING::from(headers),
-            )?;
-            webview2.NavigateWithWebResourceRequest(&request)
-        }
+            )?
+        };
+        // Only the file this load opens is the page's own: none for any other
+        // source.
+        *self.file.borrow_mut() = file_read_scope(&load.src);
+        // SAFETY: WebView2 call on the live web view, on its thread.
+        unsafe { webview2.NavigateWithWebResourceRequest(&request) }
     }
 
     /// The view's background behind the page: an opaque one fills it, any
@@ -2484,6 +2500,7 @@ impl WebItem {
         self.html.borrow_mut().take();
         self.inline_html.borrow_mut().take();
         self.schemes.borrow_mut().take();
+        self.file.borrow_mut().take();
         self.webview.borrow_mut().take();
         self.queued.borrow_mut().clear();
         self.composition.borrow_mut().take();
@@ -3004,22 +3021,26 @@ impl WebItem {
     }
 }
 
-/// Whether a top-level navigation to `url` is allowed by the app's `webview`
-/// capability (`access`, `None` when unknown), the web view's `allowOrigin`
-/// (`origin`), and its `allowNavigation` (`hosts`, which only narrows).
-///
-/// `inline_html` is the raw HTML the app itself passed to WebView2's
-/// `NavigateToString` (never set for `NewWindowRequested` or URL sources):
-/// WebView2 reports that load in `NavigationStarting` as a `data:text/html`
-/// URI carrying that exact document, which is allowed only when web views are
-/// granted and the payload matches verbatim.
+/// Whether a top-level navigation to `url` is allowed: a local file in the
+/// folder of the `file://` page the app itself loaded there (`folder`, which
+/// the `webview` grant, made of web hosts, can't name), the app's own
+/// `NavigateToString` document (`inline_html`), or what the app's `webview`
+/// capability (`access`, `None` when unknown), `allowOrigin` (`origin`), and
+/// `allowNavigation` (`hosts`, which only narrows `http(s)` URLs) allow.
+/// Never a file outside `folder`.
 fn navigation_allowed(
     access: Option<&nsh_engine::Access>,
     origin: Option<&WebOrigin>,
     hosts: Option<&WebHosts>,
+    folder: Option<&[u8]>,
     inline_html: Option<&str>,
     url: &str,
 ) -> bool {
+    if is_file_url(url) {
+        return access.is_none_or(nsh_engine::Access::allows_webviews)
+            && folder
+                .is_some_and(|dir| local_file_path(url).is_some_and(|path| path.starts_with(dir)));
+    }
     if hosts.is_some_and(|h| !h.allows(url)) {
         return false;
     }
@@ -3147,6 +3168,130 @@ fn matches_percent_encoded(encoded: &str, raw: &[u8]) -> bool {
         }
     }
     raw.next().is_none()
+}
+
+fn is_file_url(url: &str) -> bool {
+    url.trim_start_matches(|c: char| c <= ' ')
+        .get(..5)
+        .is_some_and(|s| s.eq_ignore_ascii_case("file:"))
+}
+
+/// Normalized path of a local Windows `file://` URL (`/c:/dir/file`), without
+/// query or fragment, with `\` turned into `/`, repeated slashes after the
+/// drive root collapsed, and ASCII bytes lower-cased.
+///
+/// `None` for any non-`file://` URL, for a file on another host (anything other
+/// than empty or `localhost`), for paths without a Windows drive root
+/// (`/<letter>:/`), for paths with ASCII control characters (including NUL),
+/// and for paths with a `.` or `..` segment (written out or percent-encoded,
+/// separated by `/` or `\`).
+fn local_file_path(url: &str) -> Option<Vec<u8>> {
+    const SCHEME: &str = "file://";
+    if !url
+        .get(..SCHEME.len())
+        .is_some_and(|s| s.eq_ignore_ascii_case(SCHEME))
+    {
+        return None;
+    }
+    let rest = &url[SCHEME.len()..];
+    let sep = rest.find(['/', '\\'])?;
+    let host = &rest[..sep];
+    if !(host.is_empty() || host.eq_ignore_ascii_case("localhost")) {
+        return None;
+    }
+    let raw_path = &rest[sep..];
+    let raw_path = raw_path.split(['?', '#']).next().unwrap_or(raw_path);
+    let mut decoded = percent_decoded(raw_path);
+    if decoded.iter().any(|&b| b < 0x20) || has_dot_segment(&decoded) {
+        return None;
+    }
+    for b in &mut decoded {
+        if *b == b'\\' {
+            *b = b'/';
+        } else {
+            b.make_ascii_lowercase();
+        }
+    }
+    // Require a local Windows drive root (`/<drive>:/`), refusing UNC paths
+    // (`file:////server/share`, `file:///\\server\share`), device paths
+    // (`file:///\\?\C:\...`), bare `/` or `/C:`, and drive-relative paths.
+    if decoded.len() < 4
+        || decoded[0] != b'/'
+        || !decoded[1].is_ascii_alphabetic()
+        || decoded[2] != b':'
+        || decoded[3] != b'/'
+    {
+        return None;
+    }
+    // Collapse repeated slashes past `/<drive>:/` so `file:///C://a.pdf`
+    // cannot pass the drive-root check as a subfolder.
+    let mut write = 4;
+    for read in 4..decoded.len() {
+        let b = decoded[read];
+        if b == b'/' && decoded[write - 1] == b'/' {
+            continue;
+        }
+        decoded[write] = b;
+        write += 1;
+    }
+    decoded.truncate(write);
+    Some(decoded)
+}
+
+/// Whether a percent-decoded `path` has a dot/space-only segment (`.`, `..`,
+/// `%2e%2e`, `..%2f`, `..%5c`, `%5c..%5c`, `.. `, `.. .`, `. .`, etc., split on
+/// `/` and `\`), which Win32 path normalization strips or resolves to a parent
+/// or current directory.
+fn has_dot_segment(decoded: &[u8]) -> bool {
+    decoded
+        .split(|&b| b == b'/' || b == b'\\')
+        .any(|segment| !segment.is_empty() && segment.iter().all(|&b| b == b'.' || b == b' '))
+}
+
+/// The normalized folder path (`/c:/a/b/`) a `file://` page may read: the
+/// file's own folder and what is under it, nothing above. `None` for any other
+/// URL, for a file on another host, for a file directly at a drive root (whose
+/// folder is the whole drive, `file:///C:/a.pdf` and `file://localhost/C:/a.pdf`
+/// included), and for a path with a `.` or `..` segment.
+fn file_read_scope(uri: &str) -> Option<Vec<u8>> {
+    let path = local_file_path(uri)?;
+    let end = path.iter().rposition(|&b| b == b'/')? + 1;
+    // `/<drive>:/` is 4 bytes (the whole drive): require at least one folder
+    // segment under the drive root.
+    (end > 4).then(|| path[..end].to_vec())
+}
+
+/// The file folder scope for `source`: the folder of a local `file://` URI, and
+/// `None` for any other source (web URLs, inline HTML, empty).
+fn source_file_scope(source: &WebSource) -> Option<Vec<u8>> {
+    match source {
+        WebSource::Uri(uri) => file_read_scope(uri),
+        WebSource::Html { .. } | WebSource::None => None,
+    }
+}
+
+/// `s` with each `%XX` turned into its byte; a `%` not followed by two hex
+/// digits stays as it is.
+fn percent_decoded(s: &str) -> Vec<u8> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if bytes[i] == b'%'
+            && let (Some(h), Some(l)) = (
+                bytes.get(i + 1).copied().and_then(hex),
+                bytes.get(i + 2).copied().and_then(hex),
+            )
+        {
+            out.push((h * 16 + l) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
 }
 
 /// True when `a` and `b` name the same document (fragments aside; a URL
@@ -4002,13 +4147,22 @@ mod tests {
             None,
             None,
             None,
+            None,
             "https://anything.test/"
         ));
-        assert!(navigation_allowed(None, None, None, None, "about:blank"));
+        assert!(navigation_allowed(
+            None,
+            None,
+            None,
+            None,
+            None,
+            "about:blank"
+        ));
         assert!(navigation_allowed(
             None,
             None,
             Some(&hosts),
+            None,
             None,
             "http://127.0.0.1:8001/"
         ));
@@ -4016,6 +4170,7 @@ mod tests {
             None,
             None,
             Some(&hosts),
+            None,
             None,
             "http://127.0.0.1.evil.test/"
         ));
@@ -4026,10 +4181,12 @@ mod tests {
             None,
             None,
             None,
+            None,
             "https://example.com/a"
         ));
         assert!(!navigation_allowed(
             Some(&app),
+            None,
             None,
             None,
             None,
@@ -4040,12 +4197,14 @@ mod tests {
             None,
             None,
             None,
+            None,
             "about:blank"
         ));
         assert!(!navigation_allowed(
             Some(&app),
             None,
             Some(&hosts),
+            None,
             None,
             "https://example.com/a"
         ));
@@ -4054,12 +4213,14 @@ mod tests {
             None,
             Some(&empty_hosts),
             None,
+            None,
             "https://example.com/a"
         ));
         assert!(navigation_allowed(
             Some(&app),
             None,
             Some(&hosts),
+            None,
             None,
             "about:blank"
         ));
@@ -4072,12 +4233,14 @@ mod tests {
             Some(&origin),
             None,
             None,
+            None,
             "http://127.0.0.1:8001/page"
         ));
         assert!(!navigation_allowed(
             Some(&with_runtime),
             Some(&origin),
             Some(&empty_hosts),
+            None,
             None,
             "http://127.0.0.1:8001/page"
         ));
@@ -4093,11 +4256,11 @@ mod tests {
             "custom://host/path",
         ] {
             assert!(
-                !navigation_allowed(Some(&app), None, None, None, url),
+                !navigation_allowed(Some(&app), None, None, None, None, url),
                 "app grant must refuse {url}"
             );
             assert!(
-                !navigation_allowed(Some(&native), None, None, None, url),
+                !navigation_allowed(Some(&native), None, None, None, None, url),
                 "native policy must refuse {url}"
             );
         }
@@ -4108,6 +4271,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             "blob:https://example.com/uuid"
         ));
         assert!(!navigation_allowed(
@@ -4115,6 +4279,7 @@ mod tests {
             None,
             Some(&hosts),
             None,
+            None,
             "blob:https://example.com/uuid"
         ));
         assert!(!navigation_allowed(
@@ -4122,10 +4287,12 @@ mod tests {
             None,
             None,
             None,
+            None,
             "blob:https://other.test/uuid"
         ));
         assert!(!navigation_allowed(
             Some(&app),
+            None,
             None,
             None,
             None,
@@ -4138,6 +4305,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             "about:blank"
         ));
         assert!(!navigation_allowed(
@@ -4145,10 +4313,12 @@ mod tests {
             None,
             None,
             None,
+            None,
             "https://example.com/a"
         ));
         assert!(!navigation_allowed(
             Some(&none),
+            None,
             None,
             None,
             None,
@@ -4183,6 +4353,7 @@ mod tests {
                     Some(&inline_only),
                     None,
                     Some(&empty_hosts),
+                    None,
                     Some(html),
                     url
                 ),
@@ -4195,6 +4366,7 @@ mod tests {
             Some(&none),
             None,
             None,
+            None,
             Some(html),
             "data:text/html;charset=utf-8;base64,PHA+aGk8L3A+"
         ));
@@ -4203,6 +4375,7 @@ mod tests {
         // or a URL source), the exact same URI is refused.
         assert!(!navigation_allowed(
             Some(&inline_only),
+            None,
             None,
             None,
             None,
@@ -4223,7 +4396,7 @@ mod tests {
             "你好",
         ] {
             assert!(
-                !navigation_allowed(Some(&inline_only), None, None, Some(html), url),
+                !navigation_allowed(Some(&inline_only), None, None, None, Some(html), url),
                 "expected refusal: {url}"
             );
         }
@@ -4253,6 +4426,300 @@ mod tests {
             "data:text/html;charset=utf-8,%3Cp%3E%E4%BD%A0%E5%A5%BD%3C%2Fp%3E",
             "<p>你好</p>"
         ));
+    }
+
+    #[test]
+    fn a_file_url_reads_its_own_folder_and_nothing_wider() {
+        assert_eq!(
+            file_read_scope("file:///C:/Users/me/opened/Invoice%20May.pdf").as_deref(),
+            Some(b"/c:/users/me/opened/".as_slice())
+        );
+        assert_eq!(
+            file_read_scope("FILE:///C:/tmp/x/a.pdf#page=2").as_deref(),
+            Some(b"/c:/tmp/x/".as_slice())
+        );
+        assert_eq!(
+            file_read_scope("file://localhost/C:/tmp/x/a.pdf").as_deref(),
+            Some(b"/c:/tmp/x/".as_slice())
+        );
+        assert_eq!(
+            file_read_scope("file://LOCALHOST/c:/tmp/x/a.pdf").as_deref(),
+            Some(b"/c:/tmp/x/".as_slice())
+        );
+        assert_eq!(
+            file_read_scope("file:///C%3A/Users/me/opened/doc.html").as_deref(),
+            Some(b"/c:/users/me/opened/".as_slice()),
+            "percent-encoded drive colon normalizes to the same folder"
+        );
+        assert_eq!(
+            file_read_scope("file:///c%3a/Users/me/opened/doc.html").as_deref(),
+            Some(b"/c:/users/me/opened/".as_slice())
+        );
+        assert_eq!(
+            file_read_scope("file:///C:/tmp/x/a.pdf?/b/c").as_deref(),
+            Some(b"/c:/tmp/x/".as_slice()),
+            "a slash after the path is no folder"
+        );
+        assert_eq!(
+            file_read_scope("file:///C:/tmp/x/..a/b..pdf").as_deref(),
+            Some(b"/c:/tmp/x/..a/".as_slice()),
+            "dots in a name are a name"
+        );
+        assert_eq!(
+            file_read_scope("file:///C:/tmp/x/a%20.pdf").as_deref(),
+            Some(b"/c:/tmp/x/".as_slice())
+        );
+        assert_eq!(
+            file_read_scope(r"file:///C:\Users\me\opened\doc.html").as_deref(),
+            Some(b"/c:/users/me/opened/".as_slice())
+        );
+        assert_eq!(
+            file_read_scope("file:///C:/Users/me/报告/doc.html"),
+            file_read_scope("file:///C:/Users/me/%E6%8A%A5%E5%91%8A/doc.html"),
+            "raw and percent-encoded UTF-8 normalize to the same scope"
+        );
+        for uri in [
+            // Drive roots and bare roots.
+            "file:///C:/a.pdf",
+            "file:///c:/a.pdf",
+            "file://localhost/C:/a.pdf",
+            "file:///C:/",
+            "file:///C:",
+            "file:///C://a.pdf",
+            "file:///C:/%2f/a.pdf",
+            "file:///C:/%5c/a.pdf",
+            "file:///",
+            "file:///a.pdf",
+            "file:///tmp/x/a.pdf",
+            "file://localhost/a.pdf",
+            "file://localhost/",
+            "file://localhost",
+            // Remote / UNC / device paths.
+            "file://server/share/a.html",
+            "file://127.0.0.1/c$/a.html",
+            "file:////server/share/a.html",
+            r"file:///\\server\share\a.html",
+            "file:///%5c%5cserver%5cshare/a.html",
+            r"file:///\\?\C:\Users\me\opened\doc.html",
+            r"file:///\\.\C:\Users\me\opened\doc.html",
+            // Dot/space segments (raw, percent-encoded, forward and backslash).
+            "file:///C:/tmp/x/../../a.pdf",
+            "file:///C:/tmp/x/./a.pdf",
+            "file:///C:/tmp/x/%2e%2e/%2E%2E/a.pdf",
+            "file:///C:/tmp/x/.%2e/a.pdf",
+            "file:///C:/tmp/x/..%2f..%2fWindows/a.pdf",
+            "file:///C:/tmp/x/..%2F/a.pdf",
+            "file:///C:/tmp/x/..%5csecret.txt",
+            "file:///C:/tmp/x/..%5Csecret.txt",
+            "file:///C:/tmp/x/%5c..%5csecret.txt",
+            r"file:///C:/tmp/x\..\secret.txt",
+            "file:///C:/tmp/x/..",
+            "file:///C:/tmp/x/.",
+            "file:///C:/tmp/x/..%20/secret.txt",
+            "file:///C:/tmp/x/..%20./secret.txt",
+            "file:///C:/tmp/x/.%20./secret.txt",
+            "file://localhost/C:/tmp/../a.pdf",
+            "file:///C:/tmp/../a.pdf#page=2",
+            // Control characters and malformed / non-file URLs.
+            "file:///C:/tmp/x/a%00.pdf",
+            "file:C:/tmp/x/a.pdf",
+            "file:/C:/tmp/x/a.pdf",
+            "http://127.0.0.1:8790/file/raw/m1/a.pdf",
+            "https://example.com/a.pdf",
+            "about:blank",
+            r"C:\tmp\b.pdf",
+            "/tmp/b.pdf",
+            "",
+        ] {
+            assert_eq!(file_read_scope(uri), None, "{uri}");
+        }
+    }
+
+    #[test]
+    fn a_web_view_opens_only_files_in_the_folder_it_was_given() {
+        let dir = file_read_scope("file:///C:/Users/me/opened/doc.html").unwrap();
+        let native = nsh_engine::Access::all();
+        let go = |loaded: Option<&[u8]>, url: &str| {
+            navigation_allowed(Some(&native), None, None, loaded, None, url)
+        };
+        for url in [
+            "file:///C:/Users/me/opened/doc.html",
+            "file:///c:/Users/me/opened/doc.html",
+            "file:///C:/USERS/ME/OPENED/other.html",
+            "file:///C:/Users/me/opened/doc.html#page=2",
+            "FILE:///C:/Users/me/opened/doc.html",
+            "file://localhost/C:/Users/me/opened/doc.html",
+            "file:///C%3A/Users/me/opened/other.html",
+            "file:///C:/Users/me/opened/sub/c.html?x=1",
+            r"file:///C:/Users/me/opened\sub\c.html",
+            "file:///C:/Users/me/opened/",
+        ] {
+            assert!(go(Some(&dir), url), "same folder: {url}");
+        }
+        for url in [
+            "file:///C:/Users/me/secret.txt",
+            "file:///C:/Windows/win.ini",
+            "file://localhost/C:/Windows/win.ini",
+            "file:///D:/Users/me/opened/doc.html",
+            "file://server/C:/Users/me/opened/doc.html",
+            "file://127.0.0.1/c$/Users/me/opened/doc.html",
+            "file:////server/share/doc.html",
+            "file:///C:/Users/me/opened/../secret.txt",
+            "file:///C:/Users/me/opened/%2e%2e/secret.txt",
+            "file:///C:/Users/me/opened/..%5csecret.txt",
+            "file:///C:/Users/me/opened/%5c..%5csecret.txt",
+            r"file:///C:/Users/me/opened\..\secret.txt",
+            "file:///C:/Users/me/opened/..%20./secret.txt",
+            "file:///C:/Users/me/opened/.%20./secret.txt",
+            "file:///C:/Users/me/opened/sub/../../secret.txt",
+            "file:///C:/Users/me/opened2/doc.html",
+            "file:///C:/Users/me/opened",
+            "file:C:/Users/me/opened/doc.html",
+            " file:///C:/Users/me/opened/doc.html",
+        ] {
+            assert!(!go(Some(&dir), url), "outside the folder: {url}");
+        }
+        // A web view that loaded no file refuses every `file://` navigation,
+        // even when `access` is unrestricted or unknown.
+        assert!(!go(None, "file:///C:/Users/me/opened/doc.html"));
+        assert!(!navigation_allowed(
+            None,
+            None,
+            None,
+            None,
+            None,
+            "file:///C:/Users/me/opened/doc.html"
+        ));
+        assert!(
+            navigation_allowed(
+                None,
+                None,
+                None,
+                Some(&dir),
+                None,
+                "file:///C:/Users/me/opened/doc.html"
+            ),
+            "unknown access still honors its loaded folder"
+        );
+        assert!(
+            !navigation_allowed(
+                None,
+                None,
+                None,
+                Some(&dir),
+                None,
+                "file:///C:/Windows/win.ini"
+            ),
+            "unknown access still blocks files outside the folder"
+        );
+
+        // Non-file URLs follow the grant and `allowNavigation` as before.
+        assert!(go(Some(&dir), "https://example.com/a"));
+        assert!(go(None, "about:blank"));
+        let granted = nsh_core::access::Capabilities::from_json(
+            &serde_json::json!({ "webview": { "hosts": ["example.com"] } }),
+        )
+        .unwrap();
+        let app = nsh_engine::Access {
+            declared: granted,
+            granted: None,
+        };
+        assert!(!navigation_allowed(
+            Some(&app),
+            None,
+            None,
+            Some(&dir),
+            None,
+            "https://evil.example/a"
+        ));
+        assert!(
+            navigation_allowed(
+                Some(&app),
+                None,
+                None,
+                Some(&dir),
+                None,
+                "file:///C:/Users/me/opened/doc.html"
+            ),
+            "an app with webviews enabled may open files in the loaded folder"
+        );
+        assert!(!navigation_allowed(
+            Some(&app),
+            None,
+            None,
+            None,
+            None,
+            "file:///C:/Users/me/opened/doc.html"
+        ));
+        assert!(navigation_allowed(
+            Some(&app),
+            None,
+            None,
+            None,
+            None,
+            "https://example.com/a"
+        ));
+        // When `capabilities.webview` is not granted at all, `file://` is also
+        // refused even if a folder were present.
+        let denied = nsh_engine::Access {
+            declared: nsh_core::access::Capabilities::default(),
+            granted: None,
+        };
+        assert!(!navigation_allowed(
+            Some(&denied),
+            None,
+            None,
+            Some(&dir),
+            None,
+            "file:///C:/Users/me/opened/doc.html"
+        ));
+    }
+
+    #[test]
+    fn switching_source_clears_the_file_folder_scope() {
+        let mut scope = source_file_scope(&WebSource::Uri(
+            "file:///C:/Users/me/opened/doc.html".into(),
+        ));
+        assert_eq!(scope.as_deref(), Some(b"/c:/users/me/opened/".as_slice()));
+        let native = nsh_engine::Access::all();
+        assert!(navigation_allowed(
+            Some(&native),
+            None,
+            None,
+            scope.as_deref(),
+            None,
+            "file:///C:/Users/me/opened/other.html"
+        ));
+
+        // Loading an https URL clears the folder scope.
+        scope = source_file_scope(&WebSource::Uri("https://example.com/".into()));
+        assert_eq!(scope, None);
+        assert!(!navigation_allowed(
+            Some(&native),
+            None,
+            None,
+            scope.as_deref(),
+            None,
+            "file:///C:/Users/me/opened/other.html"
+        ));
+
+        // Inline HTML (with or without a `file://` base URL) and `None` grant
+        // no folder scope.
+        assert_eq!(
+            source_file_scope(&WebSource::Html {
+                html: "<p>hi</p>".into(),
+                base_url: None,
+            }),
+            None
+        );
+        assert_eq!(
+            source_file_scope(&WebSource::Html {
+                html: "<p>hi</p>".into(),
+                base_url: Some("file:///C:/Users/me/opened/doc.html".into()),
+            }),
+            None
+        );
+        assert_eq!(source_file_scope(&WebSource::None), None);
     }
 }
 
