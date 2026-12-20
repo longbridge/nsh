@@ -587,10 +587,13 @@ impl<M: TextEngine> Core<M> {
             for (host, event) in emits {
                 self.route_emit(host, event);
             }
-            let superseded = superseded_region_patches(&patches);
-            for (i, patch) in patches.into_iter().enumerate() {
+            let (superseded, followed) = superseded_region_patches(&patches);
+            for (i, mut patch) in patches.into_iter().enumerate() {
                 if superseded.contains(&i) {
                     continue;
+                }
+                if followed.contains(&i) {
+                    self.drop_gone_rows(&mut patch);
                 }
                 self.apply_patch(patch);
             }
@@ -599,6 +602,37 @@ impl<M: TextEngine> Core<M> {
             // this batch have reconciled and put their instances back.
             self.forget_released_hosts();
         }
+    }
+
+    /// Drops from a region's run that a later run of the same region
+    /// follows in this batch the rows it keeps that the core never showed.
+    /// An `Each` that ran three times before the commit (a row added, then
+    /// another, then both gone) queues a run that keeps the first row added:
+    /// the earlier run made it, but the row went in the last run, so what
+    /// it made was dropped unapplied ([`RegionElement::applies`]). The last
+    /// run no longer has the row; the one between would only miss it.
+    fn drop_gone_rows(&self, patch: &mut Patch) {
+        let Patch::Region {
+            region, elements, ..
+        } = patch
+        else {
+            return;
+        };
+        if !elements.iter().any(|e| matches!(e, RegionElement::Kept(_))) {
+            return;
+        }
+        let Some(state) = self.components.regions.get(region) else {
+            return;
+        };
+        let shown: rustc_hash::FxHashSet<&SharedString> = state
+            .children
+            .iter()
+            .filter_map(|c| c.key.as_ref())
+            .collect();
+        elements.retain(|e| match e {
+            RegionElement::Kept(key) => shown.contains(key),
+            RegionElement::Made { .. } => true,
+        });
     }
 
     fn apply_patch(&mut self, patch: Patch) {
@@ -1379,9 +1413,14 @@ pub(super) fn region_placeholder(region: u32) -> Expanded {
 /// again (a scroll view in a `dynamic` read twice in one turn went back to
 /// its start, #6188). One that still holds something applicable (an
 /// `each` row made then and kept by the later run) is applied as before.
-fn superseded_region_patches(patches: &[Patch]) -> rustc_hash::FxHashSet<usize> {
+/// Second, every region patch a later run of the same region follows,
+/// whose kept rows may be gone ([`Core::drop_gone_rows`]).
+fn superseded_region_patches(
+    patches: &[Patch],
+) -> (rustc_hash::FxHashSet<usize>, rustc_hash::FxHashSet<usize>) {
     let mut later = rustc_hash::FxHashSet::default();
     let mut skip = rustc_hash::FxHashSet::default();
+    let mut followed = rustc_hash::FxHashSet::default();
     for (i, patch) in patches.iter().enumerate().rev() {
         let Patch::Region {
             region, elements, ..
@@ -1389,7 +1428,11 @@ fn superseded_region_patches(patches: &[Patch]) -> rustc_hash::FxHashSet<usize> 
         else {
             continue;
         };
-        if !later.insert(*region)
+        let is_followed = !later.insert(*region);
+        if is_followed {
+            followed.insert(i);
+        }
+        if is_followed
             && !elements.is_empty()
             && elements
                 .iter()
@@ -1398,7 +1441,7 @@ fn superseded_region_patches(patches: &[Patch]) -> rustc_hash::FxHashSet<usize> 
             skip.insert(i);
         }
     }
-    skip
+    (skip, followed)
 }
 
 #[cfg(test)]

@@ -1002,6 +1002,12 @@ pub(super) enum NewChild {
     Kept(SharedString),
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Rows reported kept that the core did not find (tests).
+    pub(super) static KEPT_GONE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The keyed old elements of a parent by key ([`Core::match_children`]),
 /// indexed the first time one is looked up: a few elements are searched in
 /// order, many once, so a long keyed list moved or reversed is matched in
@@ -5507,7 +5513,11 @@ impl<M: TextEngine> Core<M> {
                         old[at].take()
                     }) {
                         Some(e) => out.push(e),
-                        None => log::error!("a kept row is gone"),
+                        None => {
+                            #[cfg(test)]
+                            KEPT_GONE.with(|n| n.set(n.get() + 1));
+                            log::error!("a kept row is gone");
+                        }
                     }
                     continue;
                 }

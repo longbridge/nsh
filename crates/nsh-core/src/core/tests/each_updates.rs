@@ -1332,3 +1332,24 @@ fn bench_each_mount() {
     SCROLLED.with(|s| s.set(false));
     HINTED.with(|h| h.set(false));
 }
+
+/// Three runs before a commit: a row added, another, then both gone (an
+/// editor's rows as typed text wraps and the app sets it back). The run
+/// between keeps the first row added, which the last run took away again:
+/// the core never showed it, and must not look for it (#7020).
+#[test]
+fn rows_added_and_gone_before_a_commit_are_not_looked_for() {
+    let (mut c, parent) = mounted(Shape::Text, &[(1, 0)]);
+    crate::core::components::KEPT_GONE.with(|n| n.set(0));
+    write(&mut c, &[(1, 0), (2, 0)]);
+    write(&mut c, &[(1, 0), (2, 0), (3, 0)]);
+    write(&mut c, &[(1, 0)]);
+    while c.commit().is_some() {}
+    assert_eq!(
+        crate::core::components::KEPT_GONE.with(Cell::get),
+        0,
+        "a kept row was looked for"
+    );
+    assert_eq!(shown(&c, parent), ["before", "0:1:0@0", "after"]);
+    assert_eq!(MADE.with(Cell::get) - GONE.with(Cell::get), 1);
+}
