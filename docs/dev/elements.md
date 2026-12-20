@@ -127,9 +127,24 @@ overwrite-capable rename. Android app storage can reject hard links even when th
 
 Automatic output remains under the app's `downloads/<id>/<sanitized filename>`. Pending decisions and arbitrary
 host destinations stay Rust-only; TSX observes `onDownload` with the widened source, terminal state and diagnostics.
-The adapters cover iOS, macOS, Linux and Windows. Android's download transport is a separate follow-up;
-its platform behavior is unchanged here. Browser and native adapter capabilities must be documented as observed,
-rather than inferred from shared method signatures.
+The adapters cover iOS, macOS, Linux, Windows and Android. Browser and native adapter capabilities must be
+documented as observed, rather than inferred from shared method signatures.
+
+Android's WebView hands a download to its `DownloadListener` as a URL, a user agent, a `Content-Disposition` and a MIME
+type, with the response already released, so `WebDownloads.java` offers it as `Request`: on `StartDownload` it makes
+one GET of that URL itself on a thread of its own, with the page's cookies (`CookieManager`, and the response's
+`Set-Cookie` back into it), the WebView's user agent, the referrer Chrome's default policy gives, and
+`Accept-Encoding: identity`, so the file is the bytes as served. It follows redirects only to what the web view may
+show. The listener does not say how the page asked, so the offer has no `method` and a form's POST download is
+fetched with a GET. The offer declares no `bytes`: the listener's length is the WebView's response's, maybe
+compressed, and the core holds a file to a declared size. A `data:` URL is decoded there, and a `blob:` URL, whose
+bytes only the page holds, is offered as `None`. Neither names a file, and the link's `download` attribute does not
+reach the listener: the name is the response's `Content-Disposition` one, else `download` with the type's extension.
+`StartDownload` is answered once the staging file exists; a running download's `CancelDownload` once its writer
+stopped. A transfer still reports its stop after its web view went (the cancel's answer, else `DownloadEnd` failed
+with `ERR_NSH_DOWNLOAD_TEARDOWN`), so the staging is cleaned. Commands reach `WebBox.downloadRequest` as Mounter's
+command 74, and the platform reports through `Native.downloadOffer`, `downloadProgress`, `downloadEnd` and
+`webViewReply`.
 
 WebKit destination callbacks are answered with no destination when a held transfer fails, before releasing the
 callback. A failed cancellation keeps its request registered with the detached cleanup sink: a later stop reply
