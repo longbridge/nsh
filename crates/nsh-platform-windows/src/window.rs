@@ -1488,6 +1488,8 @@ fn users_pointer(msg: u32) -> bool {
             | WM_XBUTTONUP
             | WM_MOUSEWHEEL
             | WM_MOUSEHWHEEL
+            | WM_POINTERENTER
+            | WM_POINTERLEAVE
             | WM_POINTERDOWN
             | WM_POINTERUPDATE
             | WM_POINTERUP
@@ -1802,6 +1804,9 @@ fn handle(
             crate::window_state::displays_changed(surface);
         }
         WM_MOUSEMOVE => {
+            if from_touch() {
+                return Some(LRESULT(0));
+            }
             if crate::chrome::press_moved(surface, hwnd, lparam) {
                 return Some(LRESULT(0));
             }
@@ -1957,8 +1962,13 @@ fn handle(
             );
             return Some(LRESULT(0));
         }
-        WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED => {
-            return touch_or_pen(surface, hwnd, scale, msg, wparam);
+        WM_POINTERENTER
+        | WM_POINTERLEAVE
+        | WM_POINTERDOWN
+        | WM_POINTERUPDATE
+        | WM_POINTERUP
+        | WM_POINTERCAPTURECHANGED => {
+            return touch_or_pen(surface, hwnd, scale, msg, wparam, None);
         }
         WM_SETCURSOR if lo(lparam.0) == HTCLIENT as i32 => {
             update_cursor(surface, hwnd, scale);
@@ -2292,82 +2302,383 @@ fn sys_close(hwnd: HWND, lparam: LPARAM) -> crate::shell::SysClose {
     }
 }
 
+/// Decoded Win32 `WM_POINTER*` action for touch or pen input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PointerStep {
+    kind: PointerKind,
+    button: u8,
+    buttons: u8,
+    touch: bool,
+    pen: bool,
+    clear_sample: bool,
+}
+
+/// The `POINTER_FLAG_*BUTTON` bits held in `flags`, numbered as
+/// [`PointerEvent::buttons`] numbers them (bit 0 left through bit 4 forward).
+fn pointer_buttons(flags: u32) -> u8 {
+    // POINTER_FLAG_FIRSTBUTTON..FIFTHBUTTON.
+    const BUTTON_FLAGS: [u32; 5] = [0x10, 0x20, 0x40, 0x80, 0x100];
+    (0..5)
+        .filter(|&b| flags & BUTTON_FLAGS[b] != 0)
+        .fold(0u8, |held, b| held | (1 << b))
+}
+
+/// Maps `POINTER_BUTTON_CHANGE_TYPE` (`1..=10`) to `(button_index, is_down)`.
+fn pointer_button_change(change: i32) -> Option<(u8, bool)> {
+    match change {
+        // POINTER_CHANGE_FIRSTBUTTON_DOWN..FIFTHBUTTON_UP.
+        1 => Some((0, true)),
+        2 => Some((0, false)),
+        3 => Some((1, true)),
+        4 => Some((1, false)),
+        5 => Some((2, true)),
+        6 => Some((2, false)),
+        7 => Some((3, true)),
+        8 => Some((3, false)),
+        9 => Some((4, true)),
+        10 => Some((4, false)),
+        _ => None,
+    }
+}
+
+fn first_button(buttons: u8) -> u8 {
+    (0..5u8).find(|&b| buttons & (1 << b) != 0).unwrap_or(0)
+}
+
+/// Decodes a `WM_POINTER*` message's Win32 pointer type, flags, button change
+/// and pen barrel state into a [`PointerStep`], or `None` to leave it to
+/// `DefWindowProcW` (`PT_MOUSE`, touch hover enter/leave, unknown types).
+fn pointer_step(
+    msg: u32,
+    pointer_type: u32,
+    flags: u32,
+    button_change: i32,
+    barrel: bool,
+) -> Option<PointerStep> {
+    // POINTER_INPUT_TYPE: PT_TOUCH (2), PT_PEN (3).
+    const PT_TOUCH: u32 = 2;
+    const PT_PEN: u32 = 3;
+    // POINTER_FLAGS: INRANGE, INCONTACT, CANCELED.
+    const INRANGE: u32 = 0x0000_0002;
+    const INCONTACT: u32 = 0x0000_0004;
+    const CANCELED: u32 = 0x0000_8000;
+
+    if pointer_type != PT_TOUCH && pointer_type != PT_PEN {
+        return None;
+    }
+    if pointer_type == PT_TOUCH {
+        return match msg {
+            WM_POINTERDOWN => Some(PointerStep {
+                kind: PointerKind::Down,
+                button: 0,
+                buttons: 0,
+                touch: true,
+                pen: false,
+                clear_sample: false,
+            }),
+            WM_POINTERUPDATE => Some(PointerStep {
+                kind: PointerKind::Move,
+                button: 0,
+                buttons: 0,
+                touch: true,
+                pen: false,
+                clear_sample: false,
+            }),
+            WM_POINTERUP => Some(PointerStep {
+                kind: if flags & CANCELED != 0 {
+                    PointerKind::Cancel
+                } else {
+                    PointerKind::Up
+                },
+                button: 0,
+                buttons: 0,
+                touch: true,
+                pen: false,
+                clear_sample: true,
+            }),
+            WM_POINTERCAPTURECHANGED => Some(PointerStep {
+                kind: PointerKind::Cancel,
+                button: 0,
+                buttons: 0,
+                touch: true,
+                pen: false,
+                clear_sample: true,
+            }),
+            // Touch does not hover.
+            _ => None,
+        };
+    }
+
+    // Pen (`PT_PEN`).
+    let mut held = pointer_buttons(flags);
+    // A pen contact that omits explicit button flags still holds a button:
+    // secondary when the barrel switch is held, otherwise primary.
+    if held == 0 && flags & INCONTACT != 0 {
+        held = if barrel { 1 << 1 } else { 1 };
+    }
+    let change = pointer_button_change(button_change);
+    match msg {
+        WM_POINTERENTER => Some(PointerStep {
+            kind: PointerKind::Move,
+            button: 0,
+            buttons: held,
+            touch: false,
+            pen: true,
+            clear_sample: false,
+        }),
+        WM_POINTERLEAVE => Some(PointerStep {
+            kind: PointerKind::Leave,
+            button: 0,
+            buttons: 0,
+            touch: false,
+            pen: true,
+            clear_sample: true,
+        }),
+        WM_POINTERCAPTURECHANGED => Some(PointerStep {
+            kind: PointerKind::Cancel,
+            button: 0,
+            buttons: 0,
+            touch: false,
+            pen: true,
+            clear_sample: true,
+        }),
+        WM_POINTERDOWN => {
+            if flags & CANCELED != 0 {
+                return Some(PointerStep {
+                    kind: PointerKind::Cancel,
+                    button: 0,
+                    buttons: 0,
+                    touch: false,
+                    pen: true,
+                    clear_sample: true,
+                });
+            }
+            let button = match change {
+                Some((b, true)) => b,
+                _ => first_button(held),
+            };
+            Some(PointerStep {
+                kind: PointerKind::Down,
+                button,
+                buttons: held | (1 << button),
+                touch: false,
+                pen: true,
+                clear_sample: false,
+            })
+        }
+        WM_POINTERUP => {
+            if flags & CANCELED != 0 {
+                return Some(PointerStep {
+                    kind: PointerKind::Cancel,
+                    button: 0,
+                    buttons: 0,
+                    touch: false,
+                    pen: true,
+                    clear_sample: true,
+                });
+            }
+            let button = match change {
+                Some((b, false)) => b,
+                _ => 0,
+            };
+            Some(PointerStep {
+                kind: PointerKind::Up,
+                button,
+                buttons: held & !(1 << button),
+                touch: false,
+                pen: true,
+                clear_sample: flags & INRANGE == 0,
+            })
+        }
+        WM_POINTERUPDATE => {
+            if flags & CANCELED != 0 {
+                return Some(PointerStep {
+                    kind: PointerKind::Cancel,
+                    button: 0,
+                    buttons: 0,
+                    touch: false,
+                    pen: true,
+                    clear_sample: true,
+                });
+            }
+            match change {
+                Some((button, true)) => Some(PointerStep {
+                    kind: PointerKind::Down,
+                    button,
+                    buttons: held | (1 << button),
+                    touch: false,
+                    pen: true,
+                    clear_sample: false,
+                }),
+                Some((button, false)) => Some(PointerStep {
+                    kind: PointerKind::Up,
+                    button,
+                    buttons: held & !(1 << button),
+                    touch: false,
+                    pen: true,
+                    clear_sample: false,
+                }),
+                None => Some(PointerStep {
+                    kind: PointerKind::Move,
+                    button: 0,
+                    buttons: held,
+                    touch: false,
+                    pen: true,
+                    clear_sample: false,
+                }),
+            }
+        }
+        _ => None,
+    }
+}
+
 /// A touch's or a pen's `WM_POINTER*` message: its point is in `hwnd`'s
 /// client area at `scale` (the window whose root view picks it: an
-/// overlay's popup passes its overlay's window, [`popup_message`]). The
-/// mouse's come as mouse messages: `None`.
+/// overlay's popup passes its overlay's window, [`popup_message`], with
+/// `popup` set to the popup's own `HWND`). The mouse's come as mouse
+/// messages: `None`.
 fn touch_or_pen(
     surface: &Rc<Surface>,
     hwnd: HWND,
     scale: f32,
     msg: u32,
     wparam: WPARAM,
+    popup: Option<HWND>,
 ) -> Option<LRESULT> {
+    // POINTER_FLAGS: INRANGE.
+    const INRANGE: u32 = 0x0000_0002;
     let id = (wparam.0 & 0xFFFF) as u32;
+    let pointer = id + 2;
     let mut info = POINTER_INFO::default();
     // SAFETY: a local out value; fails for ids that are gone.
     if unsafe { GetPointerInfo(id, &mut info) }.is_err() {
+        // If Windows already discarded the pointer frame before delivering
+        // capture loss or pen leave, still cancel/leave any known pointer.
+        if let Some(is_pen) = crate::input::known_pointer_is_pen(pointer) {
+            let kind = match msg {
+                WM_POINTERCAPTURECHANGED => Some(PointerKind::Cancel),
+                WM_POINTERLEAVE if is_pen => Some(PointerKind::Leave),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                crate::input::pointer(
+                    surface,
+                    PointerEvent {
+                        kind,
+                        x: -1.0,
+                        y: -1.0,
+                        button: 0,
+                        buttons: 0,
+                        pointer,
+                        touch: !is_pen,
+                        pen: is_pen,
+                        time: surface.clock(),
+                        modifiers: modifiers(),
+                        clicks: 0,
+                    },
+                );
+                crate::input::set_pen_sample(pointer, None);
+                return Some(LRESULT(0));
+            }
+        }
         return None;
     }
-    // PT_MOUSE (4) comes as mouse messages.
-    if info.pointerType.0 == 4 {
+    let pointer_type = info.pointerType.0 as u32;
+    // PT_MOUSE (4) comes as mouse messages; touch (2) ignores enter/leave.
+    if pointer_type != 2 && pointer_type != 3 {
         return None;
+    }
+    if pointer_type == 2 && matches!(msg, WM_POINTERENTER | WM_POINTERLEAVE) {
+        return None;
+    }
+    let is_pen = pointer_type == 3;
+    // Leaving an overlay popup directly back onto its owner window keeps
+    // hover on the shared root, matching `WM_MOUSELEAVE` in `popup_message`.
+    if is_pen
+        && msg == WM_POINTERLEAVE
+        && popup.is_some()
+        && info.pointerFlags.0 & INRANGE != 0
+        // SAFETY: plain query on screen coordinates.
+        && unsafe { WindowFromPoint(info.ptPixelLocation) } == hwnd
+    {
+        return Some(LRESULT(0));
     }
     let mut p = info.ptPixelLocation;
     // SAFETY: plain call.
     let _ = unsafe { ScreenToClient(hwnd, &mut p) };
-    let kind = match msg {
-        WM_POINTERDOWN => PointerKind::Down,
-        WM_POINTERUP => PointerKind::Up,
-        WM_POINTERCAPTURECHANGED => PointerKind::Cancel,
-        _ => PointerKind::Move,
-    };
     let time = surface.clock();
-    let sample = pen_sample(id, info.pointerType.0 == 3, hwnd, scale, time);
-    crate::input::set_pen_sample(id + 2, Some(sample));
+    let history = matches!(msg, WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP);
+    let sample = pen_sample(id, is_pen, hwnd, scale, time, history);
+    let barrel = sample.as_ref().is_some_and(|s| s.barrel);
+    let step = pointer_step(
+        msg,
+        pointer_type,
+        info.pointerFlags.0,
+        info.ButtonChangeType.0,
+        barrel,
+    )?;
+    if let Some(sample) = sample {
+        crate::input::set_pen_sample(pointer, Some(sample));
+    }
+    let (x, y) = (p.x as f32 / scale, p.y as f32 / scale);
+    if step.kind == PointerKind::Down
+        && step.pen
+        && popup.is_none()
+        && !crate::input::raw_at(surface, x, y)
+        && shell(hwnd).is_none_or(|s| s.attrs().focusable)
+    {
+        // SAFETY: plain call on this window.
+        let _ = unsafe { SetFocus(Some(hwnd)) };
+    }
+    let clicks = if step.kind == PointerKind::Down && step.pen {
+        data(hwnd).map_or(1, |d| {
+            count_clicks_in(&d.last_press, step.button, (p.x, p.y))
+        })
+    } else {
+        1
+    };
     crate::input::pointer(
         surface,
         PointerEvent {
-            kind,
-            x: p.x as f32 / scale,
-            y: p.y as f32 / scale,
-            button: 0,
-            buttons: 0,
-            pointer: id + 2,
-            touch: info.pointerType.0 == 2,
-            pen: info.pointerType.0 == 3,
+            kind: step.kind,
+            x,
+            y,
+            button: step.button,
+            buttons: step.buttons,
+            pointer,
+            touch: step.touch,
+            pen: step.pen,
             time,
             modifiers: modifiers(),
-            clicks: 1,
+            clicks,
         },
     );
-    if matches!(kind, PointerKind::Up | PointerKind::Cancel) {
-        crate::input::set_pen_sample(id + 2, None);
+    if step.clear_sample {
+        crate::input::set_pen_sample(pointer, None);
     }
     // Handled pointer messages never reach `DefWindowProc`, so a pen gets
     // no `WM_SETCURSOR`: the resize arrow it showed over the frame would
     // stay (#6362). Set the cursor of the view under the pen, as
     // `WM_SETCURSOR` does for the mouse, only over the client area (a
     // custom title bar's caption keeps the system's cursor).
-    if info.pointerType.0 == 3 && kind != PointerKind::Cancel {
-        let screen = info.ptPixelLocation;
-        // SAFETY: the window's own hit test, with plain values.
-        let hit = unsafe {
-            SendMessageW(
-                hwnd,
-                WM_NCHITTEST,
-                None,
-                Some(LPARAM(
-                    ((screen.y as u16 as isize) << 16) | screen.x as u16 as isize,
-                )),
-            )
+    if step.pen && !matches!(step.kind, PointerKind::Cancel | PointerKind::Leave) {
+        let over_client = popup.is_some() || {
+            let screen = info.ptPixelLocation;
+            // SAFETY: the window's own hit test, with plain values.
+            let hit = unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_NCHITTEST,
+                    None,
+                    Some(LPARAM(
+                        ((screen.y as u16 as isize) << 16) | screen.x as u16 as isize,
+                    )),
+                )
+            };
+            hit.0 as u32 == HTCLIENT
         };
-        if hit.0 as u32 == HTCLIENT {
-            set_cursor(crate::input::cursor(
-                surface,
-                p.x as f32 / scale,
-                p.y as f32 / scale,
-            ));
+        if over_client {
+            set_cursor(crate::input::cursor(surface, x, y));
         }
     }
     Some(LRESULT(0))
@@ -2375,10 +2686,19 @@ fn touch_or_pen(
 
 /// The pressure and tilt contact `id` reports (`pen`: a pen, else a
 /// finger), from `GetPointerPenInfo` / `GetPointerTouchInfo`; for a pen,
-/// also its eraser and barrel button and the samples merged into the
-/// message (`hwnd`'s points at `scale`, `time` being the message's
-/// [`crate::input::PointerEvent::time`]).
-fn pen_sample(id: u32, pen: bool, hwnd: HWND, scale: f32, time: f64) -> crate::input::PenSample {
+/// also its eraser and barrel button and (when `history` is set) the samples
+/// merged into the message (`hwnd`'s points at `scale`, `time` being the
+/// message's [`crate::input::PointerEvent::time`]). Returns `None` when the
+/// pointer info query fails so callers keep any last-known pen metadata
+/// during cancel/leave dispatch.
+fn pen_sample(
+    id: u32,
+    pen: bool,
+    hwnd: HWND,
+    scale: f32,
+    time: f64,
+    history: bool,
+) -> Option<crate::input::PenSample> {
     use windows::Win32::UI::Input::Pointer::{
         GetPointerPenInfo, GetPointerTouchInfo, POINTER_PEN_INFO, POINTER_TOUCH_INFO,
     };
@@ -2386,35 +2706,44 @@ fn pen_sample(id: u32, pen: bool, hwnd: HWND, scale: f32, time: f64) -> crate::i
     const BARREL: u32 = 0x1;
     const INVERTED: u32 = 0x2;
     const ERASER: u32 = 0x4;
-    let mut sample = crate::input::PenSample {
-        pen,
-        pressure: None,
-        tilt: (0.0, 0.0),
-        eraser: false,
-        barrel: false,
-        merged: Vec::new(),
-    };
     if pen {
         let mut info = POINTER_PEN_INFO::default();
         // SAFETY: a local out value.
-        if unsafe { GetPointerPenInfo(id, &mut info) }.is_ok() {
-            (sample.pressure, sample.tilt) = pen_values(&info);
-            sample.eraser = info.penFlags & (ERASER | INVERTED) != 0;
-            sample.barrel = info.penFlags & BARREL != 0;
-            sample.merged = pen_history(id, &info, hwnd, scale, time);
+        if unsafe { GetPointerPenInfo(id, &mut info) }.is_err() {
+            return None;
         }
+        let (pressure, tilt) = pen_values(&info);
+        Some(crate::input::PenSample {
+            pen: true,
+            pressure,
+            tilt,
+            eraser: info.penFlags & (ERASER | INVERTED) != 0,
+            barrel: info.penFlags & BARREL != 0,
+            merged: if history {
+                pen_history(id, &info, hwnd, scale, time)
+            } else {
+                Vec::new()
+            },
+        })
     } else {
         // TOUCH_MASK_PRESSURE.
         const TOUCH_PRESSURE: u32 = 0x4;
         let mut info = POINTER_TOUCH_INFO::default();
         // SAFETY: a local out value.
-        if unsafe { GetPointerTouchInfo(id, &mut info) }.is_ok()
-            && info.touchMask & TOUCH_PRESSURE != 0
-        {
-            sample.pressure = Some((info.pressure as f32 / 1024.0).clamp(0.0, 1.0));
+        if unsafe { GetPointerTouchInfo(id, &mut info) }.is_err() {
+            return None;
         }
+        let pressure = (info.touchMask & TOUCH_PRESSURE != 0)
+            .then(|| (info.pressure as f32 / 1024.0).clamp(0.0, 1.0));
+        Some(crate::input::PenSample {
+            pen: false,
+            pressure,
+            tilt: (0.0, 0.0),
+            eraser: false,
+            barrel: false,
+            merged: Vec::new(),
+        })
     }
-    sample
 }
 
 /// The pressure (0 to 1, when sensed) and tilt (degrees) of a pen sample.
@@ -2821,6 +3150,9 @@ pub(crate) fn popup_message(
     let captured = || unsafe { GetCapture() } == hwnd;
     match msg {
         WM_MOUSEMOVE => {
+            if from_touch() {
+                return Some(LRESULT(0));
+            }
             let mut track = TRACKMOUSEEVENT {
                 cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                 dwFlags: TME_LEAVE,
@@ -2940,9 +3272,12 @@ pub(crate) fn popup_message(
             Some(LRESULT(0))
         }
         // Touches and pens: at the same point of its window's client area.
-        WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED => {
-            touch_or_pen(surface, main, scale, msg, wparam)
-        }
+        WM_POINTERENTER
+        | WM_POINTERLEAVE
+        | WM_POINTERDOWN
+        | WM_POINTERUPDATE
+        | WM_POINTERUP
+        | WM_POINTERCAPTURECHANGED => touch_or_pen(surface, main, scale, msg, wparam, Some(hwnd)),
         // SAFETY: its window, of this thread, handles it as its own: a
         // wheel's position is on the screen.
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
@@ -4180,9 +4515,12 @@ mod tests {
             WM_XBUTTONUP,
             WM_MOUSEWHEEL,
             WM_MOUSEHWHEEL,
+            WM_POINTERENTER,
+            WM_POINTERLEAVE,
             WM_POINTERDOWN,
             WM_POINTERUPDATE,
             WM_POINTERUP,
+            WM_POINTERCAPTURECHANGED,
         ] {
             assert!(users_pointer(msg), "{msg:#x}");
         }
@@ -4416,5 +4754,271 @@ mod tests {
         app.stop();
         // SAFETY: destroys the test's own host window synchronously.
         unsafe { DestroyWindow(app.hwnd()).unwrap() };
+    }
+
+    #[test]
+    fn pointer_step_decodes_pen_hover_contact_barrel_and_cancel() {
+        const PT_TOUCH: u32 = 2;
+        const PT_PEN: u32 = 3;
+        const PT_MOUSE: u32 = 4;
+        const INRANGE: u32 = 0x0000_0002;
+        const INCONTACT: u32 = 0x0000_0004;
+        const FIRSTBUTTON: u32 = 0x0000_0010;
+        const SECONDBUTTON: u32 = 0x0000_0020;
+        const CANCELED: u32 = 0x0000_8000;
+        const CHANGE_NONE: i32 = 0;
+        const CHANGE_FIRST_DOWN: i32 = 1;
+        const CHANGE_FIRST_UP: i32 = 2;
+        const CHANGE_SECOND_DOWN: i32 = 3;
+        const CHANGE_SECOND_UP: i32 = 4;
+
+        // Pen hover enter, move and leave.
+        assert_eq!(
+            pointer_step(WM_POINTERENTER, PT_PEN, INRANGE, CHANGE_NONE, false),
+            Some(PointerStep {
+                kind: PointerKind::Move,
+                button: 0,
+                buttons: 0,
+                touch: false,
+                pen: true,
+                clear_sample: false,
+            })
+        );
+        // Holding barrel while hovering in the air must not press a button yet.
+        assert_eq!(
+            pointer_step(WM_POINTERUPDATE, PT_PEN, INRANGE, CHANGE_NONE, true),
+            Some(PointerStep {
+                kind: PointerKind::Move,
+                button: 0,
+                buttons: 0,
+                touch: false,
+                pen: true,
+                clear_sample: false,
+            })
+        );
+        assert_eq!(
+            pointer_step(WM_POINTERLEAVE, PT_PEN, 0, CHANGE_NONE, false),
+            Some(PointerStep {
+                kind: PointerKind::Leave,
+                button: 0,
+                buttons: 0,
+                touch: false,
+                pen: true,
+                clear_sample: true,
+            })
+        );
+
+        // Pen tip down, drag, up (still in hover range), and up (out of range).
+        assert_eq!(
+            pointer_step(
+                WM_POINTERDOWN,
+                PT_PEN,
+                INRANGE | INCONTACT | FIRSTBUTTON,
+                CHANGE_FIRST_DOWN,
+                false,
+            ),
+            Some(PointerStep {
+                kind: PointerKind::Down,
+                button: 0,
+                buttons: 0b01,
+                touch: false,
+                pen: true,
+                clear_sample: false,
+            })
+        );
+        assert_eq!(
+            pointer_step(
+                WM_POINTERUPDATE,
+                PT_PEN,
+                INRANGE | INCONTACT | FIRSTBUTTON,
+                CHANGE_NONE,
+                false,
+            ),
+            Some(PointerStep {
+                kind: PointerKind::Move,
+                button: 0,
+                buttons: 0b01,
+                touch: false,
+                pen: true,
+                clear_sample: false,
+            })
+        );
+        assert_eq!(
+            pointer_step(WM_POINTERUP, PT_PEN, INRANGE, CHANGE_FIRST_UP, false),
+            Some(PointerStep {
+                kind: PointerKind::Up,
+                button: 0,
+                buttons: 0,
+                touch: false,
+                pen: true,
+                clear_sample: false,
+            })
+        );
+        assert_eq!(
+            pointer_step(WM_POINTERUP, PT_PEN, 0, CHANGE_FIRST_UP, false),
+            Some(PointerStep {
+                kind: PointerKind::Up,
+                button: 0,
+                buttons: 0,
+                touch: false,
+                pen: true,
+                clear_sample: true,
+            })
+        );
+
+        // Barrel + tip secondary press / drag / release, plus hover barrel click.
+        assert_eq!(
+            pointer_step(
+                WM_POINTERDOWN,
+                PT_PEN,
+                INRANGE | INCONTACT | SECONDBUTTON,
+                CHANGE_SECOND_DOWN,
+                true,
+            ),
+            Some(PointerStep {
+                kind: PointerKind::Down,
+                button: 1,
+                buttons: 0b10,
+                touch: false,
+                pen: true,
+                clear_sample: false,
+            })
+        );
+        assert_eq!(
+            pointer_step(
+                WM_POINTERUPDATE,
+                PT_PEN,
+                INRANGE | INCONTACT | SECONDBUTTON,
+                CHANGE_NONE,
+                true,
+            ),
+            Some(PointerStep {
+                kind: PointerKind::Move,
+                button: 0,
+                buttons: 0b10,
+                touch: false,
+                pen: true,
+                clear_sample: false,
+            })
+        );
+        assert_eq!(
+            pointer_step(WM_POINTERUP, PT_PEN, INRANGE, CHANGE_SECOND_UP, true),
+            Some(PointerStep {
+                kind: PointerKind::Up,
+                button: 1,
+                buttons: 0,
+                touch: false,
+                pen: true,
+                clear_sample: false,
+            })
+        );
+        assert_eq!(
+            pointer_step(
+                WM_POINTERUPDATE,
+                PT_PEN,
+                INRANGE | SECONDBUTTON,
+                CHANGE_SECOND_DOWN,
+                true,
+            ),
+            Some(PointerStep {
+                kind: PointerKind::Down,
+                button: 1,
+                buttons: 0b10,
+                touch: false,
+                pen: true,
+                clear_sample: false,
+            })
+        );
+        assert_eq!(
+            pointer_step(WM_POINTERUPDATE, PT_PEN, INRANGE, CHANGE_SECOND_UP, false),
+            Some(PointerStep {
+                kind: PointerKind::Up,
+                button: 1,
+                buttons: 0,
+                touch: false,
+                pen: true,
+                clear_sample: false,
+            })
+        );
+
+        // Pen cancel via WM_POINTERCAPTURECHANGED or POINTER_FLAG_CANCELED.
+        assert_eq!(
+            pointer_step(
+                WM_POINTERCAPTURECHANGED,
+                PT_PEN,
+                INRANGE,
+                CHANGE_NONE,
+                false
+            ),
+            Some(PointerStep {
+                kind: PointerKind::Cancel,
+                button: 0,
+                buttons: 0,
+                touch: false,
+                pen: true,
+                clear_sample: true,
+            })
+        );
+        assert_eq!(
+            pointer_step(
+                WM_POINTERUP,
+                PT_PEN,
+                INRANGE | CANCELED,
+                CHANGE_FIRST_UP,
+                false,
+            ),
+            Some(PointerStep {
+                kind: PointerKind::Cancel,
+                button: 0,
+                buttons: 0,
+                touch: false,
+                pen: true,
+                clear_sample: true,
+            })
+        );
+
+        // Touch ignores enter/leave and keeps contact reporting untouched.
+        assert_eq!(
+            pointer_step(WM_POINTERENTER, PT_TOUCH, INRANGE, CHANGE_NONE, false),
+            None
+        );
+        assert_eq!(
+            pointer_step(WM_POINTERLEAVE, PT_TOUCH, 0, CHANGE_NONE, false),
+            None
+        );
+        assert_eq!(
+            pointer_step(
+                WM_POINTERDOWN,
+                PT_TOUCH,
+                INRANGE | INCONTACT | FIRSTBUTTON,
+                CHANGE_FIRST_DOWN,
+                false,
+            ),
+            Some(PointerStep {
+                kind: PointerKind::Down,
+                button: 0,
+                buttons: 0,
+                touch: true,
+                pen: false,
+                clear_sample: false,
+            })
+        );
+        assert_eq!(
+            pointer_step(WM_POINTERUP, PT_TOUCH, 0, CHANGE_FIRST_UP, false),
+            Some(PointerStep {
+                kind: PointerKind::Up,
+                button: 0,
+                buttons: 0,
+                touch: true,
+                pen: false,
+                clear_sample: true,
+            })
+        );
+
+        // Mouse is left to WM_MOUSE* messages.
+        assert_eq!(
+            pointer_step(WM_POINTERUPDATE, PT_MOUSE, INRANGE, CHANGE_NONE, false),
+            None
+        );
     }
 }
