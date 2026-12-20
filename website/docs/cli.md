@@ -576,7 +576,7 @@ listing) is made in Partner Center; later ones go through this command.
 nsh verify <PACKAGE> [--root <ROOT.pub>]... [--revocations <LIST>]
 ```
 
-Verifies a package as an app trusting the given roots would. Without `--root`, only the package's own signature is checked. It prints the package's SHA-256, which `nsh revoke --package` takes. For an extension package, it prints the host app and the API it is built for.
+Verifies a package as an app trusting the given roots would. Without `--root`, only the package's own signature is checked. It prints the package's SHA-256, which `nsh revoke --package` takes: its identity, the same whether its files are stored compressed or not, so not a checksum of a compressed file. For an extension package, it prints the host app and the API it is built for.
 
 ### nsh symbolicate
 
