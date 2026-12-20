@@ -123,6 +123,12 @@ const onRootPage = /^\/(zh-CN\/)?(apps|directory|releases)(\/|$)/.test(pagePath)
           {isZh ? '版本发布' : 'Releases'}
         </a>
       )}
+      {/* The bar has no room for these on a phone: the menu carries them there. */}
+      <div class="site-nav__social">
+        <a href={REPO_URL} class="site-nav__link" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href={X_URL} class="site-nav__link" target="_blank" rel="noopener noreferrer">X (Twitter)</a>
+        <a href={DISCORD_URL} class="site-nav__link" target="_blank" rel="noopener noreferrer">Discord</a>
+      </div>
     </nav>
 
     <div class="site-nav__actions">
@@ -159,7 +165,8 @@ const onRootPage = /^\/(zh-CN\/)?(apps|directory|releases)(\/|$)/.test(pagePath)
       {machineLocales.length > 0 ? (
         <details class="site-nav__versions site-nav__languages">
           <summary title={isZh ? '语言' : 'Language'}>
-            {currentLanguage}
+            <svg class="site-nav__languages-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 8 6 6M4 14l6-6 2-3M2 5h12M7 2h1M22 22l-5-10-5 10M14 18h6"/></svg>
+            <span class="site-nav__languages-label">{currentLanguage}</span>
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
           </summary>
           <div class="site-nav__versions-menu" aria-label={isZh ? '语言' : 'Languages'}>

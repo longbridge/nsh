@@ -238,11 +238,28 @@ pub(crate) fn listens(surface: &Surface, view: &NshView) -> bool {
     })
 }
 
+/// Whether `stroke` is Windows' window-close shortcut (`Alt+F4`), which
+/// `DefWindowProcW` turns into `WM_SYSCOMMAND(SC_CLOSE)`. Unlike `Ctrl+Q`
+/// and `F11` (which terminal and editor views may legitimately capture),
+/// `Alt+F4` is left to the system even under [`nsh_core::KeyCapture::All`].
+fn closes_window(stroke: &Keystroke) -> bool {
+    let m = stroke.modifiers;
+    stroke.key == nsh_core::keymap::Key::F(4) && m.alt && !m.ctrl && !m.cmd && !m.shift
+}
+
 /// Whether the focused `view` or one of its enabled keyboard ancestors
 /// captures the key of `stroke` (`capture_keys`;
 /// [`nsh_core::KeyCapture`]). Disabled views and the views outside the
 /// window capture nothing.
+///
+/// Windows' close shortcut (`Alt+F4`) is never captured, not even by
+/// [`nsh_core::KeyCapture::All`]: the view still hears it with
+/// `default_prevented: false`, and `DefWindowProcW` closes the window.
+/// `Ctrl+Q` and `F11` remain capturable for terminal and editor views.
 pub(crate) fn captures(surface: &Surface, view: &NshView, stroke: Option<&Keystroke>) -> bool {
+    if stroke.is_some_and(closes_window) {
+        return false;
+    }
     walk_keyboard(surface, view, |view| {
         let state = view.state();
         !state.props.accessibility.state.disabled && state.props.key_capture.captures_key(stroke)
