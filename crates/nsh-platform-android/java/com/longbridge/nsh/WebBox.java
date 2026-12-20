@@ -590,9 +590,13 @@ final class WebBox extends WidgetBox {
         }
     }
 
-    /** A doctype at the start of a document, which must stay first (quirks mode otherwise). */
-    private static final java.util.regex.Pattern DOCTYPE =
-            java.util.regex.Pattern.compile("^\\s*<!doctype[^>]*>", java.util.regex.Pattern.CASE_INSENSITIVE);
+    /**
+     * A doctype at the start of a document, after a byte order mark, spaces and comments, which nothing but those
+     * may come before (quirks mode otherwise).
+     */
+    private static final java.util.regex.Pattern DOCTYPE = java.util.regex.Pattern.compile(
+            "^\\uFEFF?(?:\\s|<!--.*?-->)*<!doctype[^>]*>",
+            java.util.regex.Pattern.CASE_INSENSITIVE | java.util.regex.Pattern.DOTALL);
     private static final java.util.regex.Pattern SCRIPT_END =
             java.util.regex.Pattern.compile("</script", java.util.regex.Pattern.CASE_INSENSITIVE);
 

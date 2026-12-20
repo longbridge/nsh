@@ -16,6 +16,7 @@ const pages: Record<string, { html: string; baseUrl?: string }> = {
   },
   bare: { html: `<html><head>${report("bare")}</head><body id="body">bare</body></html>` },
   spaced: { html: `\n  <!doctype html>${report("spaced")}<p id="body">spaced</p>` },
+  commented: { html: `\uFEFF<!-- a note\n --> <!DOCTYPE html>${report("commented")}<p id="body">commented</p>` },
 };
 
 const refs: Record<string, WebViewRef> = {};
