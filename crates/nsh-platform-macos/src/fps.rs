@@ -781,7 +781,9 @@ mod tests {
         assert!(readings(&snapshot).contains("HEAP 85 MB  640.0k obj  NODES 6.1k/2.1M\n"));
         let line = log_line(&snapshot, &Default::default());
         assert!(
-            line.ends_with("heap 85.0 MB objects 640000 nodes 6100 ids 2097152 gc 0/0.0 auto 0/0.0"),
+            line.ends_with(
+                "heap 85.0 MB objects 640000 nodes 6100 ids 2097152 gc 0/0.0 auto 0/0.0"
+            ),
             "{line}"
         );
     }

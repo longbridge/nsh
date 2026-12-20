@@ -62,13 +62,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{
-    geom::Mat4,
-    render::{DrawCx, rect_f},
-    surface::Surface,
-    view::{NshView, ViewState},
-    window::UiThread,
-};
 pub use nsh_core::image::loader::AssetBase;
 use nsh_core::{
     Command, EventKind, EventPayload, ImageData, ImageOptions, ImageSource, NodeId, ObjectPosition,
@@ -114,6 +107,14 @@ use windows::{
     core::Interface,
 };
 use windows_numerics::Matrix3x2;
+
+use crate::{
+    geom::Mat4,
+    render::{DrawCx, rect_f},
+    surface::Surface,
+    view::{NshView, ViewState},
+    window::UiThread,
+};
 
 /// The longest side of a decoded image, in pixels: larger images are
 /// scaled down as they decode (every Direct3D 10+ device draws bitmaps

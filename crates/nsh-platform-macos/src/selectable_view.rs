@@ -873,9 +873,11 @@ pub(crate) fn cursor_above(view: &NshView) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::rc::Rc;
-    use std::sync::{Arc, Mutex, MutexGuard};
-    use std::time::Instant;
+    use std::{
+        rc::Rc,
+        sync::{Arc, Mutex, MutexGuard},
+        time::Instant,
+    };
 
     use nsh_core::{
         AttributedText, Bounds, Color, MountBatch, MountItem, Point, Points, ROOT_ID,

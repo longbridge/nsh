@@ -561,10 +561,11 @@ fn reparenting_composing_multiline_commits_and_unfocuses(mtm: MainThreadMarker) 
         .expect("single text field");
     assert!(window.makeFirstResponder(Some(&tf)));
     until("single editor active", || tf.currentEditor().is_some());
-    channel.send("move-single", serde_json::Value::Null).unwrap();
+    channel
+        .send("move-single", serde_json::Value::Null)
+        .unwrap();
     until("reparent-single moved to slot-b", || {
-        view_with_id(&root, "slot-b")
-            .is_some_and(|b| view_with_id(&b, "reparent-single").is_some())
+        view_with_id(&root, "slot-b").is_some_and(|b| view_with_id(&b, "reparent-single").is_some())
     });
     pump(50);
     assert!(
@@ -584,20 +585,20 @@ fn reparenting_composing_multiline_commits_and_unfocuses(mtm: MainThreadMarker) 
         .expect("multiline text view");
     assert!(window.makeFirstResponder(Some(&tv)));
     until("area first responder", || {
-        window
-            .firstResponder()
-            .is_some_and(|r| std::ptr::eq(&*r as *const _ as *const (), &*tv as *const _ as *const ()))
+        window.firstResponder().is_some_and(|r| {
+            std::ptr::eq(&*r as *const _ as *const (), &*tv as *const _ as *const ())
+        })
     });
     channel.send("move-area", serde_json::Value::Null).unwrap();
     until("reparent-area moved to slot-b", || {
-        view_with_id(&root, "slot-b")
-            .is_some_and(|b| view_with_id(&b, "reparent-area").is_some())
+        view_with_id(&root, "slot-b").is_some_and(|b| view_with_id(&b, "reparent-area").is_some())
     });
     pump(50);
     assert!(
-        window
-            .firstResponder()
-            .is_some_and(|r| std::ptr::eq(&*r as *const _ as *const (), &*tv as *const _ as *const ())),
+        window.firstResponder().is_some_and(|r| std::ptr::eq(
+            &*r as *const _ as *const (),
+            &*tv as *const _ as *const ()
+        )),
         "focused multiline input must stay first responder across same-window reparent"
     );
     assert!(
@@ -616,10 +617,11 @@ fn reparenting_composing_multiline_commits_and_unfocuses(mtm: MainThreadMarker) 
     until("reparent-area composition started", || {
         log.lock().unwrap().iter().any(|e| e == "comp true かな")
     });
-    channel.send("move-area-back", serde_json::Value::Null).unwrap();
+    channel
+        .send("move-area-back", serde_json::Value::Null)
+        .unwrap();
     until("reparent-area moved back to slot-a", || {
-        view_with_id(&root, "slot-a")
-            .is_some_and(|a| view_with_id(&a, "reparent-area").is_some())
+        view_with_id(&root, "slot-a").is_some_and(|a| view_with_id(&a, "reparent-area").is_some())
     });
     pump(50);
     assert!(
@@ -627,9 +629,10 @@ fn reparenting_composing_multiline_commits_and_unfocuses(mtm: MainThreadMarker) 
         "same-window reparent must keep active IME composition intact"
     );
     assert!(
-        window
-            .firstResponder()
-            .is_some_and(|r| std::ptr::eq(&*r as *const _ as *const (), &*tv as *const _ as *const ())),
+        window.firstResponder().is_some_and(|r| std::ptr::eq(
+            &*r as *const _ as *const (),
+            &*tv as *const _ as *const ()
+        )),
         "same-window reparent must keep composing multiline input as first responder"
     );
     assert!(
@@ -637,7 +640,9 @@ fn reparenting_composing_multiline_commits_and_unfocuses(mtm: MainThreadMarker) 
         "same-window reparent must not blur a composing multiline input: {:?}",
         log.lock().unwrap()
     );
-    channel.send("detach-area", serde_json::Value::Null).unwrap();
+    channel
+        .send("detach-area", serde_json::Value::Null)
+        .unwrap();
     until("reparent-area detached", || {
         view_with_id(&root, "reparent-area").is_none()
     });
@@ -702,7 +707,13 @@ fn settled(name: &str) -> f32 {
     until(&format!("{name}'s composition end"), || {
         EVENTS.lock().unwrap().contains(&end)
     });
-    let after = EVENTS.lock().unwrap().iter().position(|e| *e == end).unwrap() + 1;
+    let after = EVENTS
+        .lock()
+        .unwrap()
+        .iter()
+        .position(|e| *e == end)
+        .unwrap()
+        + 1;
     until(&format!("{name}'s size after its composition"), || {
         !heights(name, after).is_empty()
     });
@@ -777,7 +788,10 @@ fn content_size_after_composition(mtm: MainThreadMarker) {
     // same text, at the size reported while it was composed.
     let two = compose_wrapping(&window, &root, "same");
     assert!(two > line, "the pinyin wraps: {two} > {line}");
-    assert_eq!(commit(&window, "womenmingtianqunali"), "womenmingtianqunali");
+    assert_eq!(
+        commit(&window, "womenmingtianqunali"),
+        "womenmingtianqunali"
+    );
     assert_eq!(settled("same"), two);
 
     // Committed as characters that take one line: measured as committed.
