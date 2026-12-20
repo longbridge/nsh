@@ -80,6 +80,7 @@ test('a scroll reports its current offset without reading layout after painting 
   let top = 80;
   const el = {
     _id: 3, _applied: 1, _pull: 2,
+    querySelectorAll: () => [],
     get scrollLeft() { actions.push('left'); return 5; },
     get scrollTop() { actions.push('top'); return top; },
   };
@@ -128,6 +129,28 @@ test('scrollbarInset keeps the bar clear of bars floating over the view', () => 
   h._behavior = { enabled: true, bar: [0, 30, 20, 10] };
   assert.equal(player.barThumb(h)[0], 12);
   assert.equal(player.barEdge(h), 180);
+});
+
+test('a nested horizontal bar sits on the visible part of its view', () => {
+  const outer = {
+    clientWidth: 300, clientHeight: 200,
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 300, bottom: 200 }),
+  };
+  const inner = {
+    _horizontal: true, clientWidth: 300, clientHeight: 1000,
+    parentElement: outer,
+    getBoundingClientRect: () => ({ left: 0, top: -80, right: 300, bottom: 920 }),
+  };
+  const style = { overflow: 'auto', overflowX: 'auto', overflowY: 'auto', zoom: '' };
+  const previous = globalThis.getComputedStyle;
+  globalThis.getComputedStyle = () => style;
+  try {
+    assert.deepEqual(player.barVisible(inner), { top: 80, left: 0, bottom: 280, right: 300 });
+    assert.equal(player.barEdge(inner), 280);
+  } finally {
+    if (previous) globalThis.getComputedStyle = previous;
+    else delete globalThis.getComputedStyle;
+  }
 });
 
 // Sticky list cells: the few DOM operations their tracks use.
@@ -200,7 +223,13 @@ globalThis.getSelection = () => ({ rangeCount: 0 });
 function list(horizontal = false) {
   const p = Object.create(Player.prototype);
   p.views = new Map();
-  const el = new Node({ _id: 0, _kind: 'scroll', _horizontal: horizontal, _spacer: new Node(), className: 'nsh-v nsh-scroll' });
+  const el = new Node({
+    _id: 0, _kind: 'scroll', _horizontal: horizontal, _spacer: new Node(), className: 'nsh-v nsh-scroll',
+    clientWidth: 300, clientHeight: 200,
+    getBoundingClientRect() {
+      return { left: 0, top: 0, right: this.clientWidth, bottom: this.clientHeight };
+    },
+  });
   el.append(el._spacer);
   p.views.set(0, el);
   for (const [id, at] of [[1, 0], [3, 40], [5, 500]]) {
@@ -530,6 +559,9 @@ function scroller() {
   const el = new Node({
     _id: 1, _kind: 'scroll', _events: new Set(), _applied: 0, parentNode: p.root,
     clientWidth: 300, clientHeight: 200, scrollWidth: 300, scrollHeight: 5000, scrollLeft: 0, scrollTop: 0,
+    getBoundingClientRect() {
+      return { left: 0, top: 0, right: this.clientWidth, bottom: this.clientHeight };
+    },
     scrollTo({ left, top }) {
       this.scrollLeft = Math.min(Math.max(left, 0), this.scrollWidth - this.clientWidth);
       this.scrollTop = Math.min(Math.max(top, 0), this.scrollHeight - this.clientHeight);

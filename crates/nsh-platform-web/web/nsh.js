@@ -7179,6 +7179,7 @@ class Player {
       s.bottom = "auto";
       s.width = `${f[2]}px`;
       s.height = `${f[3]}px`;
+      this.placeBuiltInBar(list);
       return;
     }
     // The last one's range ends past the content: it travels to its end
@@ -7269,10 +7270,65 @@ class Player {
     return el._behavior?.bar ?? [0, 0, 0, 0];
   }
 
+  /** The part of `el` the scroll views and clips around it leave in sight,
+   * in `el`'s coordinates: a horizontal view taller than the one it is in
+   * keeps its bar on that part's bottom. */
+  barVisible(el) {
+    const z = this.cssZoom(el);
+    const r = el.getBoundingClientRect();
+    let top = 0, left = 0, bottom = el.clientHeight, right = el.clientWidth;
+    for (let p = el.parentElement; p; p = p.parentElement) {
+      const st = getComputedStyle(p);
+      const clips = /(auto|scroll|hidden|clip)/.test(`${st.overflow}${st.overflowX}${st.overflowY}`);
+      if (!clips) continue;
+      const pr = p.getBoundingClientRect();
+      top = Math.max(top, (pr.top - r.top) / z);
+      left = Math.max(left, (pr.left - r.left) / z);
+      bottom = Math.min(bottom, (pr.bottom - r.top) / z);
+      right = Math.min(right, (pr.right - r.left) / z);
+    }
+    return { top, left, bottom, right };
+  }
+
   /** The edge `el`'s bar runs along (its right, or a horizontal view's bottom), moved in by its inset. */
   barEdge(el) {
     const [, right, bottom] = this.barInset(el);
-    return el._horizontal ? el.clientHeight - bottom : el.clientWidth - right;
+    const visible = this.barVisible(el);
+    return el._horizontal ? visible.bottom - bottom : visible.right - right;
+  }
+
+  /** Places `el`'s thumb on the visible part of the view. */
+  placeBar(el) {
+    const thumb = this.barShown(el) ? this.barThumb(el) : null;
+    if (!thumb || !el._bar) return;
+    const edge = this.barEdge(el) - BAR_THICK - BAR_MARGIN;
+    const [start, len] = thumb;
+    el._bar.firstChild.style.cssText = el._horizontal
+      ? `left:${start}px;top:${edge}px;width:${len}px;height:${BAR_THICK}px`
+      : `left:${edge}px;top:${start}px;width:${BAR_THICK}px;height:${len}px`;
+  }
+
+  /** Nested bars follow a parent that scrolled: their visible part moved. */
+  placeNestedBars(el) {
+    for (const child of el.querySelectorAll(".nsh-scroll")) {
+      if (child._bar && child._bar.firstChild?.style.display !== "none") this.placeBar(child);
+      this.placeBuiltInBar(child);
+    }
+  }
+
+  /** A built-in bar is as large as its scroll view. When ancestors clip
+   * the view, the bar's trailing edge moves to the visible part. */
+  placeBuiltInBar(el) {
+    const visible = this.barVisible(el);
+    const dx = el._horizontal ? 0 : visible.right - el.clientWidth;
+    const dy = el._horizontal ? visible.bottom - el.clientHeight : 0;
+    for (const track of el.children) {
+      if (!track._pinned) continue;
+      const cell = track._anchor?.firstElementChild;
+      if (!cell) continue;
+      if (dx || dy) cell.style.translate = `${dx}px ${dy}px`;
+      else if (cell.style.translate) cell.style.translate = "";
+    }
   }
 
   /** Shows `el`'s bar where its content is; it fades after `BAR_HOLD`
@@ -7284,17 +7340,13 @@ class Player {
       this.fadeBar(el);
       return;
     }
-    const edge = this.barEdge(el) - BAR_THICK - BAR_MARGIN;
     if (!el._bar) {
       el._bar = document.createElement("div");
       el._bar.className = "nsh-bar";
       el._bar.append(document.createElement("div"));
       el.insertBefore(el._bar, el.firstChild);
     }
-    const [start, len] = thumb;
-    el._bar.firstChild.style.cssText = el._horizontal
-      ? `left:${start}px;top:${edge}px;width:${len}px;height:${BAR_THICK}px`
-      : `left:${edge}px;top:${start}px;width:${BAR_THICK}px;height:${len}px`;
+    this.placeBar(el);
     clearTimeout(el._barTimer);
     if (!el._barHeld) el._barTimer = setTimeout(() => this.fadeBar(el), BAR_HOLD);
   }
@@ -7399,7 +7451,13 @@ class Player {
     this.call((w) => {
       // Reading an offset after positioning the thumb forces a layout on every scroll.
       const { scrollLeft, scrollTop } = el;
-      if (this.desktopUI) this.showBar(el);
+      if (this.desktopUI) {
+        this.showBar(el);
+        this.placeNestedBars(el);
+      } else {
+        this.placeBuiltInBar(el);
+        this.placeNestedBars(el);
+      }
       // Kept for the fading edges, which then never read layout.
       el._offset = [scrollLeft, scrollTop];
       this.fadeEdges(el);

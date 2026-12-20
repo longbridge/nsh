@@ -936,7 +936,10 @@ browsers' touches into what phones report:
 - **Scroll bars** in the desktop idiom are nsh's own, as on the desktop backends (`showBar`): the browser's are hidden
   (they would take 6 px from content the core laid out for the whole view), and a 4 px thumb in a sticky, zero-size
   `.nsh-bar` at the view's top left (it stays put as the content scrolls, in step with the compositor) shows while
-  the view scrolls or the mouse reaches its draggable thumb and fades 700 ms after.
+  the view scrolls or the mouse reaches its draggable thumb and fades 700 ms after. The thumb runs along the
+  part of the view the scroll views and clips around it leave in sight, so a horizontal scroll view taller than
+  the vertical one it is in (an `Editor`'s lines) keeps its bar at the bottom of the viewport. A built-in bar is
+  translated to that same visible part.
   Hovering content leaves its visibility and fade timer unchanged. Views along one axis with `scrollbar`, and
   horizontal ones always, have one. A mouse press within 12 px of the edge on the thumb, faded or not, drags it
   (`grabBar`: `onScrollDragStart` / `EndDrag`, snapping off while it is held, a snapping view then settles on the

@@ -95,6 +95,7 @@ impl ScrollHost for Host<'_> {
     fn moved(&self, offset: Point<Points>) {
         self.view.moved();
         pin_sticky(self.surface, self.view);
+        pin_descendant_bars(self.surface, self.view);
         let scrolled =
             self.surface
                 .anim
@@ -120,6 +121,7 @@ impl ScrollHost for Host<'_> {
     fn relayout(&self) {
         self.view.moved();
         pin_sticky(self.surface, self.view);
+        pin_descendant_bars(self.surface, self.view);
     }
 
     fn redraw(&self) {
@@ -207,17 +209,30 @@ fn with_cell(surface: &Surface, view: &NshView, id: nsh_core::NodeId, f: impl Fn
 
 /// Translates the sticky cells to the offset.
 fn pin_sticky(surface: &Surface, view: &NshView) {
-    let state = view.state();
-    let Some(s) = &state.scroll else { return };
-    if s.sticky.is_empty() {
-        return;
-    }
-    // An animated offset is the graph's (pinned again with its frames,
-    // `pin_animated_sticky`, when it is being written).
-    let anim = surface.anim.try_borrow().ok();
-    let value = |n| anim.as_ref().map_or(0.0, |a| a.value(n));
-    for (cell, shift) in s.sticky_shifts_with(value) {
-        let shift = (shift.x.0, shift.y.0);
+    let (shifts, horizontal, pinned) = {
+        let state = view.state();
+        let Some(s) = &state.scroll else { return };
+        if s.sticky.is_empty() {
+            return;
+        }
+        // An animated offset is the graph's (pinned again with its frames,
+        // `pin_animated_sticky`, when it is being written).
+        let anim = surface.anim.try_borrow().ok();
+        let value = |n| anim.as_ref().map_or(0.0, |a| a.value(n));
+        let pinned: Vec<nsh_core::NodeId> = s
+            .sticky
+            .iter()
+            .filter(|c| c.pinned)
+            .map(|c| c.cell)
+            .collect();
+        let shifts: Vec<_> = s.sticky_shifts_with(value).collect();
+        (shifts, s.horizontal, pinned)
+    };
+    for (cell, shift) in shifts {
+        let mut shift = (shift.x.0, shift.y.0);
+        if pinned.contains(&cell) {
+            shift = visible_bar_shift(view, horizontal, shift);
+        }
         with_cell(surface, view, cell, |cell| {
             let mut cs = cell.state_mut();
             if cs.shift != shift {
@@ -227,6 +242,37 @@ fn pin_sticky(surface: &Surface, view: &NshView) {
             }
         });
     }
+}
+
+/// Nested built-in bars follow a parent that scrolled: their visible part moved.
+fn pin_descendant_bars(surface: &Surface, view: &NshView) {
+    for child in view.child_views() {
+        if child.state().scroll.is_some() {
+            pin_sticky(surface, &child);
+        }
+        pin_descendant_bars(surface, &child);
+    }
+}
+
+/// A built-in bar is as large as its scroll view. When ancestors clip the
+/// view, the bar's trailing edge moves to the visible part.
+fn visible_bar_shift(view: &NshView, horizontal: bool, mut shift: (f32, f32)) -> (f32, f32) {
+    let visible = view.visible_bounds();
+    let size = view.state().frame.size;
+    if horizontal {
+        let top = visible.origin.y.0.max(0.0);
+        let bottom = (visible.origin.y.0 + visible.size.height.0).min(size.height.0);
+        if bottom > top {
+            shift.1 += bottom - size.height.0;
+        }
+    } else {
+        let left = visible.origin.x.0.max(0.0);
+        let right = (visible.origin.x.0 + visible.size.width.0).min(size.width.0);
+        if right > left {
+            shift.0 += right - size.width.0;
+        }
+    }
+    shift
 }
 
 /// Pins again the sticky cells of the scroll views whose cells stick an

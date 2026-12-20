@@ -43,7 +43,10 @@ use std::{
 
 use nsh_core::{
     Bounds, EventMask, Matrix, NodeId, PointerEvents, Points, ROOT_ID, ViewKind, ViewProps,
-    ViewStyle, animation::AnimValues, desktop::MenuRole,
+    ViewStyle,
+    animation::AnimValues,
+    desktop::MenuRole,
+    geometry::{Point, point},
 };
 use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
@@ -620,6 +623,9 @@ pub(crate) struct Ivars {
     /// Deferred drawing and placement marks in this subtree, including
     /// this view. Only their transforms can reveal deferred work.
     waiting: Cell<u32>,
+    /// Scroll views in this subtree, including this view. Nested bars
+    /// follow a parent that scrolled without walking the other children.
+    scrolls: Cell<u32>,
     /// The unquantized scale (its own and its ancestors' transforms and
     /// its scroll zoom) at which its content subtree was last drawn, or 0
     /// before it was. A translation never re-draws; a scale change
@@ -2990,6 +2996,7 @@ impl NshView {
             dropped_draw: Cell::new(false),
             rastered: Cell::new(false),
             waiting: Cell::new(0),
+            scrolls: Cell::new(u32::from(kind == ViewKind::Scroll)),
             sharpened: Cell::new(0.0),
             parent: RefCell::new(None),
             parent_id: Cell::new(None),
@@ -4259,6 +4266,11 @@ impl NshView {
                 if self.state().scroll.is_some() {
                     crate::scroll::update_overlays(self);
                 }
+                // Nested bars sit on the visible part of a taller view: a
+                // clipping ancestor that changed size moves that part.
+                if self.state().clips() {
+                    crate::scroll::update_nested_bars(self);
+                }
             }
         }
         self.set_layer_geometry();
@@ -4459,6 +4471,57 @@ impl NshView {
             .map(NshView)
     }
 
+    /// The part of this view (its coordinates, an axis-aligned box) that
+    /// the views clipping around it leave in sight: where a scroll view
+    /// taller or wider than the scroll view it is in draws its indicator,
+    /// so its bar stays in view. Its own bounds when nothing clips it.
+    pub(crate) fn visible_bounds(&self) -> Bounds<Points> {
+        let size = self.state().frame.size;
+        let full = Bounds::new(Point::default(), size);
+        let (mut left, mut top) = (0.0f32, 0.0f32);
+        let (mut right, mut bottom) = (size.width.0, size.height.0);
+        let mut chain = vec![self.clone()];
+        while let Some(parent) = chain.last().and_then(NshView::parent_view) {
+            chain.push(parent);
+        }
+        for i in 1..chain.len() {
+            let parent = &chain[i];
+            if !parent.state().clips() {
+                continue;
+            }
+            let clip = parent.state().frame.size;
+            let mut min = (f32::MAX, f32::MAX);
+            let mut max = (f32::MIN, f32::MIN);
+            for (cx, cy) in [
+                (0.0, 0.0),
+                (clip.width.0, 0.0),
+                (0.0, clip.height.0),
+                (clip.width.0, clip.height.0),
+            ] {
+                let mut p = (cx, cy);
+                for j in (1..=i).rev() {
+                    let Some(next) = into_child_space(&chain[j], &chain[j - 1], p) else {
+                        return full;
+                    };
+                    p = next;
+                }
+                min = (min.0.min(p.0), min.1.min(p.1));
+                max = (max.0.max(p.0), max.1.max(p.1));
+            }
+            left = left.max(min.0);
+            top = top.max(min.1);
+            right = right.min(max.0);
+            bottom = bottom.min(max.1);
+        }
+        Bounds::new(
+            point(Points(left), Points(top)),
+            nsh_core::geometry::size(
+                Points((right - left).max(0.0)),
+                Points((bottom - top).max(0.0)),
+            ),
+        )
+    }
+
     /// The view's parent [`NodeId`], if it is attached to one.
     pub(crate) fn parent_id(&self) -> Option<NodeId> {
         self.ivars().parent_id.get()
@@ -4620,6 +4683,7 @@ impl NshView {
         parent.raise_natives();
         let inputs = self.state().input_count;
         parent.track_inputs(inputs, true);
+        parent.track_scrolls(self.ivars().scrolls.get(), true);
         parent.adjust_waiting(self.ivars().waiting.get(), true);
         self.place();
         if inputs != 0 {
@@ -5302,6 +5366,7 @@ impl NshView {
         if let Some(old_parent) = self.parent_view() {
             old_parent.forget_order(self);
             old_parent.track_inputs(self.state().input_count, false);
+            old_parent.track_scrolls(self.ivars().scrolls.get(), false);
             old_parent.adjust_waiting(self.ivars().waiting.get(), false);
         }
         self.ivars().parent.borrow_mut().take();
@@ -5340,6 +5405,7 @@ impl NshView {
         }
         if let Some(parent) = self.parent_view() {
             parent.track_inputs(self.state().input_count, false);
+            parent.track_scrolls(self.ivars().scrolls.get(), false);
             parent.adjust_waiting(self.ivars().waiting.get(), false);
         }
         if self.state().input_count != 0 {
@@ -5364,6 +5430,27 @@ impl NshView {
                 s.input_count -= count;
             }
         }
+    }
+
+    /// Nested bars follow a parent that scrolled: keep how many scroll
+    /// views sit under each ancestor, as [`Self::track_inputs`] does.
+    fn track_scrolls(&self, count: u32, attached: bool) {
+        if count == 0 {
+            return;
+        }
+        for view in std::iter::successors(Some(self.clone()), NshView::parent_view) {
+            let scrolls = &view.ivars().scrolls;
+            scrolls.set(if attached {
+                scrolls.get() + count
+            } else {
+                scrolls.get() - count
+            });
+        }
+    }
+
+    /// Scroll views in this subtree, including this view.
+    pub(crate) fn scroll_count(&self) -> u32 {
+        self.ivars().scrolls.get()
     }
 
     /// Hosts `view` at `rect` (or moves it there).
@@ -5728,6 +5815,26 @@ impl NshView {
     pub(crate) fn as_object(&self) -> &AnyObject {
         let view: &NSView = self.ns();
         view.as_ref()
+    }
+}
+
+/// A point in `parent`'s coordinates in `child`'s, under live scroll
+/// offsets, zoom and the child's transform.
+fn into_child_space(parent: &NshView, child: &NshView, p: (f32, f32)) -> Option<(f32, f32)> {
+    let in_container = parent.container_view().is_some_and(|c| {
+        child.is_leaf_layer() || unsafe { child.ns().superview() }.as_deref() == Some(&*c)
+    });
+    let p = if in_container {
+        let ((ox, oy), z) = crate::input::container_offset(parent);
+        (p.0 / z + ox, p.1 / z + oy)
+    } else {
+        p
+    };
+    let origin = child.layer_origin();
+    let d = (p.0 - origin.x as f32, p.1 - origin.y as f32);
+    match child.state().transform() {
+        Some(m) => crate::input::unproject(&m, d),
+        None => Some(d),
     }
 }
 

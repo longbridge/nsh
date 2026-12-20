@@ -28,7 +28,7 @@ use nsh_core::{
     Bounds, EdgeInsets, EventMask, Filter, NodeId, PointerEvents, Points, TransformKind, ViewKind,
     ViewProps, ViewStyle,
     animation::AnimValues,
-    geometry::{AbsoluteLength, DefiniteLength, REM_SIZE},
+    geometry::{AbsoluteLength, DefiniteLength, Point, REM_SIZE, point, size},
 };
 use rustc_hash::FxHashMap;
 
@@ -935,7 +935,7 @@ mod imp {
             // What a picture of what is behind a view leaves out (above it).
             let above = crate::shader::past();
             if !above {
-                crate::scroll::draw_indicator(snapshot, &state);
+                crate::scroll::draw_indicator(snapshot, &obj, &state);
             }
             if let (Some(piecewise), Some(inner)) = (&piecewise, &inner) {
                 if let Some(node) = inner.clone().to_node() {
@@ -1495,6 +1495,50 @@ impl NshView {
     /// The view's parent view, if it is attached to one.
     pub(crate) fn parent_view(&self) -> Option<NshView> {
         self.parent().and_then(|p| p.downcast::<NshView>().ok())
+    }
+
+    /// The part of this view (its coordinates, an axis-aligned box) that
+    /// the views clipping around it leave in sight: where a scroll view
+    /// taller or wider than the scroll view it is in draws its indicator
+    /// ([`ScrollState::thumb_within`]), so its bar stays in view. Its own
+    /// bounds when nothing clips it.
+    pub(crate) fn visible_bounds(&self) -> Bounds<Points> {
+        let size = self.state().frame.size;
+        let full = Bounds::new(Point::default(), size);
+        let (mut left, mut top) = (0.0f32, 0.0f32);
+        let (mut right, mut bottom) = (size.width.0, size.height.0);
+        let mut view = self.clone();
+        while let Some(parent) = view.parent_view() {
+            if parent.state().clips() {
+                let clip = parent.state().frame.size;
+                let mut min = (f32::MAX, f32::MAX);
+                let mut max = (f32::MIN, f32::MIN);
+                for (cx, cy) in [
+                    (0.0, 0.0),
+                    (clip.width.0, 0.0),
+                    (0.0, clip.height.0),
+                    (clip.width.0, clip.height.0),
+                ] {
+                    let Some(p) = parent.compute_point(self, &graphene::Point::new(cx, cy)) else {
+                        return full;
+                    };
+                    min = (min.0.min(p.x()), min.1.min(p.y()));
+                    max = (max.0.max(p.x()), max.1.max(p.y()));
+                }
+                left = left.max(min.0);
+                top = top.max(min.1);
+                right = right.min(max.0);
+                bottom = bottom.min(max.1);
+            }
+            view = parent;
+        }
+        Bounds::new(
+            point(Points(left), Points(top)),
+            size(
+                Points((right - left).max(0.0)),
+                Points((bottom - top).max(0.0)),
+            ),
+        )
     }
 
     /// Its child views, bottom to top.

@@ -1560,7 +1560,9 @@ its own, a child of the view marked `decoration`: last among the children, so it
 appends goes before it; out of what counts as the view's children (`first:`, `last:`, `space-*`); a layout root of
 its own, sized to the view's frame after the views' and the lists' layout; and pinned over the viewport by a pinned
 sticky cell (`StickyCell::pinned`), which the platforms apply on the main thread in both axes as they pin sticky
-cells, so it never waits for the engine while the content scrolls. A view sends its sticky cells in one set (its list's rows, its
+cells, so it never waits for the engine while the content scrolls. When ancestors clip the view, the platforms
+shift that bar to the visible part (`visible_bounds`), so a horizontal view taller than the one it sits in keeps
+its bar on the viewport's bottom. A view sends its sticky cells in one set (its list's rows, its
 `position: sticky` views and its bar), the bar last: the platforms raise the cells in that order, so a list's sticky
 headers stay below the bar. The view's `ScrollConfig` turns the indicator off and says the bar
 `replaced` it. A new theme makes every bar

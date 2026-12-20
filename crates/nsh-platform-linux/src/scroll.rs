@@ -93,6 +93,7 @@ impl ScrollHost for Host<'_> {
         self.view.queue_allocate();
         self.view.queue_draw();
         pin_sticky(self.surface, self.view);
+        pin_descendant_bars(self.surface, self.view);
         let scrolled =
             self.surface
                 .anim
@@ -120,6 +121,7 @@ impl ScrollHost for Host<'_> {
         self.view.queue_allocate();
         self.view.queue_draw();
         pin_sticky(self.surface, self.view);
+        pin_descendant_bars(self.surface, self.view);
     }
 
     fn redraw(&self) {
@@ -213,17 +215,30 @@ fn with_cell(surface: &Surface, view: &NshView, id: nsh_core::NodeId, f: impl Fn
 
 /// Translates the sticky cells to the offset.
 fn pin_sticky(surface: &Surface, view: &NshView) {
-    let state = view.state();
-    let Some(s) = &state.scroll else { return };
-    if s.sticky.is_empty() {
-        return;
-    }
-    // An animated offset is the graph's (pinned again with its frames,
-    // `pin_animated_sticky`, when it is being written).
-    let anim = surface.anim.try_borrow().ok();
-    let value = |n| anim.as_ref().map_or(0.0, |a| a.value(n));
-    for (cell, shift) in s.sticky_shifts_with(value) {
-        let shift = (shift.x.0, shift.y.0);
+    let (shifts, horizontal, pinned) = {
+        let state = view.state();
+        let Some(s) = &state.scroll else { return };
+        if s.sticky.is_empty() {
+            return;
+        }
+        // An animated offset is the graph's (pinned again with its frames,
+        // `pin_animated_sticky`, when it is being written).
+        let anim = surface.anim.try_borrow().ok();
+        let value = |n| anim.as_ref().map_or(0.0, |a| a.value(n));
+        let pinned: Vec<NodeId> = s
+            .sticky
+            .iter()
+            .filter(|c| c.pinned)
+            .map(|c| c.cell)
+            .collect();
+        let shifts: Vec<_> = s.sticky_shifts_with(value).collect();
+        (shifts, s.horizontal, pinned)
+    };
+    for (cell, shift) in shifts {
+        let mut shift = (shift.x.0, shift.y.0);
+        if pinned.contains(&cell) {
+            shift = visible_bar_shift(view, horizontal, shift);
+        }
         with_cell(surface, view, cell, |cell| {
             let mut cs = cell.state_mut();
             if cs.shift != shift {
@@ -233,6 +248,37 @@ fn pin_sticky(surface: &Surface, view: &NshView) {
             }
         });
     }
+}
+
+/// Nested built-in bars follow a parent that scrolled: their visible part moved.
+fn pin_descendant_bars(surface: &Surface, view: &NshView) {
+    for child in view.child_views() {
+        if child.state().scroll.is_some() {
+            pin_sticky(surface, &child);
+        }
+        pin_descendant_bars(surface, &child);
+    }
+}
+
+/// A built-in bar is as large as its scroll view. When ancestors clip the
+/// view, the bar's trailing edge moves to the visible part.
+fn visible_bar_shift(view: &NshView, horizontal: bool, mut shift: (f32, f32)) -> (f32, f32) {
+    let visible = view.visible_bounds();
+    let size = view.state().frame.size;
+    if horizontal {
+        let top = visible.origin.y.0.max(0.0);
+        let bottom = (visible.origin.y.0 + visible.size.height.0).min(size.height.0);
+        if bottom > top {
+            shift.1 += bottom - size.height.0;
+        }
+    } else {
+        let left = visible.origin.x.0.max(0.0);
+        let right = (visible.origin.x.0 + visible.size.width.0).min(size.width.0);
+        if right > left {
+            shift.0 += right - size.width.0;
+        }
+    }
+    shift
 }
 
 /// Pins again the sticky cells of the scroll views whose cells stick an
@@ -447,10 +493,13 @@ pub(crate) fn drag_end(surface: &Rc<Surface>, view: &NshView, vx: f32, vy: f32) 
 /// indicator, faded out or not: on the desktop it is a scroll bar.
 pub(crate) fn grabs_thumb(view: &NshView, x: f32, y: f32) -> bool {
     let state = view.state();
-    state
-        .scroll
-        .as_ref()
-        .is_some_and(|s| s.grabs_thumb(state.frame.size, point(Points(x), Points(y))))
+    state.scroll.as_ref().is_some_and(|s| {
+        s.grabs_thumb_within(
+            state.frame.size,
+            view.visible_bounds(),
+            point(Points(x), Points(y)),
+        )
+    })
 }
 
 /// Reveal the indicator when the pointer reaches its draggable thumb.
@@ -564,8 +613,9 @@ pub(crate) fn push_fade(
 }
 
 /// Draws a scroll view's indicator, over its content (inside its clip),
-/// and the refresh spinner.
-pub(crate) fn draw_indicator(snapshot: &gtk::Snapshot, state: &ViewState) {
+/// and the refresh spinner. The indicator runs along what the views
+/// around `view` leave in sight of it ([`NshView::visible_bounds`]).
+pub(crate) fn draw_indicator(snapshot: &gtk::Snapshot, view: &NshView, state: &ViewState) {
     let Some(s) = &state.scroll else { return };
     let size = state.frame.size;
     if let Some((center, progress)) =
@@ -584,7 +634,7 @@ pub(crate) fn draw_indicator(snapshot: &gtk::Snapshot, state: &ViewState) {
     if !s.indicator || s.live.alpha <= 0.0 {
         return;
     }
-    let Some((thumb, _)) = s.thumb(size) else {
+    let Some((thumb, _)) = s.thumb_within(size, view.visible_bounds()) else {
         return;
     };
     let rect = graphene::Rect::new(
