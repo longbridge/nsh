@@ -1582,6 +1582,103 @@ fn unstyled_fixed_edge_mounts_no_separator_views_until_styled() {
     assert_eq!(app.screen().layout_nodes().len(), without_edge);
 }
 
+#[component]
+fn ShortFixedEdge() -> impl IntoElement {
+    let rows = signal(3u32);
+    let mut left = column("id");
+    left.fixed = nsh_base::data_table::ColumnFixed::Left;
+    left.width = Some(px(80.0));
+    let mut right = column("act");
+    right.fixed = nsh_base::data_table::ColumnFixed::Right;
+    right.width = Some(px(60.0));
+    let cols = vec![left, column("val"), right];
+    let data = move || {
+        let n = rows.get() as usize;
+        let ids: Vec<String> = (0..n).map(|i| format!("#{i}")).collect();
+        let vals: Vec<String> = (0..n).map(|i| format!("v{i}")).collect();
+        let acts: Vec<String> = (0..n).map(|_| "edit".to_owned()).collect();
+        DataTableRows::new(n)
+            .texts("id", ids)
+            .texts("val", vals)
+            .texts("act", acts)
+    };
+    let mut classes = nsh_base::DataTableClasses::default();
+    classes.fixed_edge = Some("bg-border".into());
+    view()
+        .size_full()
+        .child(
+            view()
+                .on_press(move || rows.set(0))
+                .child(text("Clear rows")),
+        )
+        .child(
+            data_table()
+                .test_id("short-fixed-edge")
+                .h(px(300.0))
+                .header_height(px(30.0))
+                .row_height(px(30.0))
+                .columns(cols)
+                .data(data)
+                .classes(classes),
+        )
+}
+
+#[test]
+fn fixed_edge_stops_at_the_last_row_and_has_zero_height_when_empty() {
+    let mut app = start::<ShortFixedEdge>();
+    let table_top = app
+        .screen()
+        .layout("id:short-fixed-edge")
+        .unwrap()
+        .unwrap()
+        .bounds
+        .origin
+        .y
+        .0;
+    let body_top = table_top + 30.0;
+    // 3 rows * 30pt = 90pt inside a 270pt body: every 1pt-wide separator node
+    // must stay within the 90pt rows band, never spanning the empty 180pt below.
+    let body_edges: Vec<f32> = app
+        .screen()
+        .layout_nodes()
+        .iter()
+        .filter(|n| {
+            n.bounds.origin.y.0 >= body_top - 0.5
+                && (n.bounds.size.width.0 - 1.0).abs() < 0.01
+                && n.bounds.size.height.0 > 30.0
+        })
+        .map(|n| n.bounds.size.height.0)
+        .collect();
+    assert_eq!(
+        body_edges.len(),
+        2,
+        "expected left and right body fixedEdge views, got {body_edges:?}"
+    );
+    for h in body_edges {
+        assert!(
+            (h - 90.0).abs() < 0.5,
+            "expected body fixedEdge height 90pt (3 rows * 30pt), got {h}"
+        );
+    }
+
+    app.press("text:Clear rows").unwrap();
+    let remaining: Vec<f32> = app
+        .screen()
+        .layout_nodes()
+        .iter()
+        .filter(|n| {
+            n.bounds.origin.y.0 >= body_top - 0.5
+                && (n.bounds.size.width.0 - 1.0).abs() < 0.01
+                && n.bounds.size.height.0 > 0.5
+        })
+        .map(|n| n.bounds.size.height.0)
+        .collect();
+    assert!(
+        remaining.is_empty(),
+        "expected no body fixedEdge views with positive height when table has 0 rows, got {remaining:?}"
+    );
+}
+
 /// A table with wide columns and `rows` rows, in a 600-point window.
 fn wide(rows: u32) -> nsh_base::DataTableElement {
     let mut columns = Vec::new();
