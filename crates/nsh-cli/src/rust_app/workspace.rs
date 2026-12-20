@@ -241,11 +241,12 @@ incremental = false
                 self.app_components(android, "nsh", "android"),
             ),
         )?;
-        self.follow_nsh_patches(ws);
-        self.unify_features(ws);
+        // The kit first: the steps below run Cargo on the workspace.
         if self.shared {
             kit::apply(ws);
         }
+        self.follow_nsh_patches(ws);
+        self.unify_features(ws);
         Ok(())
     }
 

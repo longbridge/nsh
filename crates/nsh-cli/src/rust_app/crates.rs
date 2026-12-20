@@ -1137,11 +1137,24 @@ pub(super) fn cargo_nshm(crates: &[AppCrate]) -> anyhow::Result<CargoModules> {
     let mut found: Vec<(String, String, AppCrate)> = Vec::new();
     for (i, c) in crates.iter().enumerate() {
         let manifest = c.dir.join("Cargo.toml");
-        let output = Command::new(cargo())
-            .args(["metadata", "--format-version", "1", "--manifest-path"])
-            .arg(&manifest)
-            .output()
-            .context("run cargo metadata (is Rust installed?)")?;
+        let metadata = |kit: Option<&Path>| {
+            let mut cmd = Command::new(cargo());
+            if let Some(kit) = kit {
+                cmd.arg("--config").arg(kit).arg("--offline");
+            }
+            cmd.args(["metadata", "--format-version", "1", "--manifest-path"])
+                .arg(&manifest)
+                .output()
+        };
+        // From the warm-build kit's sources first: no crates.io index fetch
+        // when they resolve the crate.
+        let output = match super::kit::source_config()
+            .and_then(|kit| metadata(Some(&kit)).ok())
+            .filter(|out| out.status.success())
+        {
+            Some(output) => output,
+            None => metadata(None).context("run cargo metadata (is Rust installed?)")?,
+        };
         if !output.status.success() {
             bail!(
                 "cargo cannot resolve the dependencies of {}:\n{}",

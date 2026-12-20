@@ -272,6 +272,25 @@ fn link_fixed(id: &str, dir: &Path) -> std::io::Result<PathBuf> {
     Ok(at)
 }
 
+/// A Cargo configuration reading crates.io packages from this nsh's kit,
+/// installing it first when it can be had, for commands outside the shared
+/// workspaces; none when making a kit or there is none.
+pub(super) fn source_config() -> Option<PathBuf> {
+    if off() || env::var_os("NSH_KIT_OUT").is_some_and(|v| !v.is_empty()) {
+        return None;
+    }
+    let home = nsh_bundler::nshm::home()?;
+    let kit = installed(&home)?;
+    let id = kit_id()?;
+    let at = link_fixed(&id, &kit).ok()?;
+    let file = home.join("kits").join(format!("{id}.toml"));
+    let text = config(&at.join("vendor"));
+    if fs::read_to_string(&file).ok().as_deref() != Some(text.as_str()) {
+        fs::write(&file, text).ok()?;
+    }
+    Some(file)
+}
+
 /// Points the shared workspace `ws` at this nsh's kit, installing it when
 /// it can be had; leaves `ws` reading crates.io when there is none or its
 /// sources do not resolve `ws`.
