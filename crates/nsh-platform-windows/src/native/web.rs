@@ -73,7 +73,11 @@
 //! Each deferral is completed exactly once. The end is reported to the core
 //! once the writer stopped (`DownloadEnd`); staging, publishing, timeouts
 //! and cleanup are the core's. Without a listener WebView2's own UI is left
-//! alone. A runtime that cannot report downloads runs only `about:blank`
+//! alone only when the download URL is allowed by the view's `webview`
+//! capability, `allowOrigin`, `allowNavigation`, and loaded `file://` folder
+//! scope (plus page-owned `data:` / `blob:` content while web views are
+//! granted); disallowed downloads are cancelled and hidden. A runtime that
+//! cannot report downloads runs only `about:blank`
 //! for a page whose downloads the app asked to hold (no file can reach a
 //! destination nobody chose), and it says why. A running transfer's
 //! terminal state is awaited by a watch that owns its native operation, a
@@ -1493,6 +1497,31 @@ impl WebItem {
             return;
         }
         if !self.wants_downloads() {
+            let url = {
+                // SAFETY: WebView2 getters on the live event and its operation;
+                // the URI string is freed by `take_pwstr`.
+                unsafe {
+                    args.DownloadOperation()
+                        .ok()
+                        .and_then(|operation| {
+                            let mut uri = PWSTR::null();
+                            operation.Uri(&mut uri).ok().map(|()| take_pwstr(uri))
+                        })
+                        .unwrap_or_default()
+                }
+            };
+            if !self.allows_default_download(&url) {
+                if url.is_empty() {
+                    log::warn!(target: "js", "web view download without a URL is not granted");
+                } else {
+                    log::warn!(target: "js", "web view download from {url} is not granted");
+                }
+                // SAFETY: WebView2 calls on the live event.
+                unsafe {
+                    let _ = args.SetCancel(true);
+                    let _ = args.SetHandled(true);
+                }
+            }
             return;
         }
         let operation = {
@@ -2008,6 +2037,30 @@ impl WebItem {
             hosts.as_ref(),
             file.as_deref(),
             inline_html.as_deref(),
+            url,
+        )
+    }
+
+    /// True when WebView2's own default download UI may download from `url`
+    /// (with the web view's `allowOrigin`, `allowNavigation`, and loaded
+    /// `file://` folder scope).
+    fn allows_default_download(&self, url: &str) -> bool {
+        let Some(surface) = self.surface.upgrade() else {
+            return false;
+        };
+        let access = surface.native.access.borrow().clone();
+        let (origin, hosts) = self
+            .props
+            .borrow()
+            .as_ref()
+            .map(|p| (p.allow_origin.clone(), p.allow_navigation.clone()))
+            .unwrap_or_default();
+        let file = self.file.borrow();
+        allows_default_download(
+            access.as_deref(),
+            origin.as_ref(),
+            hosts.as_ref(),
+            file.as_deref(),
             url,
         )
     }
@@ -3154,6 +3207,36 @@ fn navigation_allowed(
         return true;
     }
     access.allows_webview_with(url, origin)
+}
+
+/// Whether `url` names content of the page itself (`data:`, `blob:`), which
+/// a download takes from the page rather than from a host.
+fn is_page_content(url: &str) -> bool {
+    url.split_once(':').is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("data") || scheme.eq_ignore_ascii_case("blob")
+    })
+}
+
+/// Whether WebView2's own default download UI (when the app has no download
+/// listeners and `defer_downloads` is off) may download from `url`.
+///
+/// Page-owned `data:` and `blob:` downloads reach no host and stay allowed as
+/// long as web views are granted; every other URL must be non-empty and
+/// allowed by [`navigation_allowed`].
+fn allows_default_download(
+    access: Option<&nsh_engine::Access>,
+    origin: Option<&WebOrigin>,
+    hosts: Option<&WebHosts>,
+    folder: Option<&[u8]>,
+    url: &str,
+) -> bool {
+    if url.is_empty() {
+        return false;
+    }
+    if is_page_content(url) {
+        return access.is_none_or(nsh_engine::Access::allows_webviews);
+    }
+    navigation_allowed(access, origin, hosts, folder, None, url)
 }
 
 /// Whether `url` is the `data:` document WebView2 emits in `NavigationStarting`
@@ -5337,6 +5420,284 @@ mod tests {
             // SAFETY: destroys this test's own hidden host window.
             let _ = unsafe { DestroyWindow(app.hwnd()) };
         }
+    }
+
+    #[test]
+    fn allows_default_downloads_for_granted_hosts_origins_and_page_content() {
+        let access = |json: &str| nsh_engine::Access {
+            declared: nsh_engine::Capabilities::from_json(&serde_json::from_str(json).unwrap())
+                .unwrap(),
+            granted: None,
+        };
+        let app = access(r#"{ "webview": { "hosts": ["example.com"] } }"#);
+        let inline_only = access(r#"{ "webview": {} }"#);
+        let with_runtime = access(r#"{ "webview": { "runtimeOrigin": true } }"#);
+        let native = nsh_engine::Policy::default().access();
+        let none = access("{}");
+        let hosts = WebHosts::parse(&["127.0.0.1"]).unwrap();
+        let empty_hosts = WebHosts::default();
+        let origin = WebOrigin::parse("http://127.0.0.1:8001").unwrap();
+
+        // Unrestricted and unknown capabilities allow web hosts unless
+        // narrowed by `allowNavigation`.
+        assert!(allows_default_download(
+            None,
+            None,
+            None,
+            None,
+            "https://anything.test/archive.zip"
+        ));
+        assert!(allows_default_download(
+            Some(&native),
+            None,
+            None,
+            None,
+            "https://anything.test/archive.zip"
+        ));
+        assert!(allows_default_download(
+            Some(&native),
+            None,
+            Some(&hosts),
+            None,
+            "http://127.0.0.1:8001/file.bin"
+        ));
+        assert!(!allows_default_download(
+            Some(&native),
+            None,
+            Some(&hosts),
+            None,
+            "https://anything.test/archive.zip"
+        ));
+        assert!(!allows_default_download(
+            None,
+            None,
+            Some(&hosts),
+            None,
+            "http://127.0.0.1.evil.test/file.bin"
+        ));
+
+        // Restricted `webview.hosts` allows only matching hosts and is still
+        // narrowed by `allowNavigation`.
+        assert!(allows_default_download(
+            Some(&app),
+            None,
+            None,
+            None,
+            "https://example.com/report.pdf"
+        ));
+        assert!(!allows_default_download(
+            Some(&app),
+            None,
+            None,
+            None,
+            "https://other.test/payload.bin"
+        ));
+        assert!(!allows_default_download(
+            Some(&app),
+            None,
+            Some(&hosts),
+            None,
+            "https://example.com/report.pdf"
+        ));
+        assert!(!allows_default_download(
+            Some(&app),
+            None,
+            Some(&empty_hosts),
+            None,
+            "https://example.com/report.pdf"
+        ));
+
+        // `allowOrigin` works with `runtimeOrigin` and is still narrowed by
+        // `allowNavigation`.
+        assert!(allows_default_download(
+            Some(&with_runtime),
+            Some(&origin),
+            None,
+            None,
+            "http://127.0.0.1:8001/export.csv"
+        ));
+        assert!(allows_default_download(
+            Some(&with_runtime),
+            Some(&origin),
+            Some(&hosts),
+            None,
+            "http://127.0.0.1:8001/export.csv"
+        ));
+        assert!(!allows_default_download(
+            Some(&with_runtime),
+            Some(&origin),
+            None,
+            None,
+            "http://127.0.0.1:8002/export.csv"
+        ));
+        assert!(!allows_default_download(
+            Some(&with_runtime),
+            Some(&origin),
+            Some(&empty_hosts),
+            None,
+            "http://127.0.0.1:8001/export.csv"
+        ));
+        assert!(!allows_default_download(
+            Some(&app),
+            Some(&origin),
+            None,
+            None,
+            "http://127.0.0.1:8001/export.csv"
+        ));
+
+        // Page-owned `data:` and `blob:` downloads reach no host and stay
+        // allowed whenever web views are granted, even under empty
+        // `allowNavigation`, but are denied when web views are disabled.
+        for url in [
+            "data:text/plain,hello",
+            "DATA:application/pdf;base64,JVBERi0=",
+            "blob:https://example.com/uuid",
+            "BLOB:https://other.test/uuid",
+            "blob:null/uuid",
+        ] {
+            assert!(
+                allows_default_download(None, None, Some(&empty_hosts), None, url),
+                "unknown access should allow page content: {url}"
+            );
+            assert!(
+                allows_default_download(Some(&native), None, Some(&empty_hosts), None, url),
+                "unrestricted access should allow page content: {url}"
+            );
+            assert!(
+                allows_default_download(Some(&app), None, Some(&empty_hosts), None, url),
+                "host-restricted webview grant should allow page content: {url}"
+            );
+            assert!(
+                allows_default_download(Some(&inline_only), None, Some(&empty_hosts), None, url),
+                "inline-only webview grant should allow page content: {url}"
+            );
+            assert!(
+                !allows_default_download(Some(&none), None, None, None, url),
+                "disabled webviews must refuse page content: {url}"
+            );
+        }
+
+        // Non-web schemes and malformed `data:`/`blob:` prefixes are refused.
+        for url in [
+            " data:text/plain,hello",
+            " blob:https://example.com/uuid",
+            "javascript:alert(1)",
+            "custom://host/file",
+        ] {
+            assert!(
+                !allows_default_download(Some(&app), None, None, None, url),
+                "restricted grant must refuse {url}"
+            );
+            assert!(
+                !allows_default_download(Some(&native), None, None, None, url),
+                "unrestricted grant must refuse {url}"
+            );
+        }
+
+        // Disabled webviews refuse web hosts too.
+        assert!(!allows_default_download(
+            Some(&none),
+            None,
+            None,
+            None,
+            "https://example.com/report.pdf"
+        ));
+
+        // Empty URLs always fail closed, even when access is unrestricted or
+        // unknown.
+        assert!(!allows_default_download(None, None, None, None, ""));
+        assert!(!allows_default_download(
+            Some(&native),
+            None,
+            None,
+            None,
+            ""
+        ));
+        assert!(!allows_default_download(Some(&app), None, None, None, ""));
+        assert!(!allows_default_download(
+            Some(&with_runtime),
+            Some(&origin),
+            Some(&hosts),
+            None,
+            ""
+        ));
+        assert!(!allows_default_download(Some(&none), None, None, None, ""));
+    }
+
+    #[test]
+    fn allows_default_downloads_for_local_files_only_inside_loaded_folder() {
+        let dir = file_read_scope("file:///C:/Users/me/opened/doc.html").unwrap();
+        let native = nsh_engine::Access::all();
+        let app = nsh_engine::Access {
+            declared: nsh_engine::Capabilities::from_json(
+                &serde_json::json!({ "webview": { "hosts": ["example.com"] } }),
+            )
+            .unwrap(),
+            granted: None,
+        };
+        let denied = nsh_engine::Access {
+            declared: nsh_engine::Capabilities::default(),
+            granted: None,
+        };
+
+        for url in [
+            "file:///C:/Users/me/opened/report.pdf",
+            "file:///C:/Users/me/opened/sub/data.csv",
+            "file://localhost/C:/Users/me/opened/report.pdf",
+        ] {
+            assert!(
+                allows_default_download(None, None, None, Some(&dir), url),
+                "unknown access should allow in-folder file: {url}"
+            );
+            assert!(
+                allows_default_download(Some(&native), None, None, Some(&dir), url),
+                "unrestricted access should allow in-folder file: {url}"
+            );
+            assert!(
+                allows_default_download(Some(&app), None, None, Some(&dir), url),
+                "webview grant should allow in-folder file: {url}"
+            );
+            assert!(
+                !allows_default_download(Some(&native), None, None, None, url),
+                "missing folder scope must refuse file: {url}"
+            );
+            assert!(
+                !allows_default_download(None, None, None, None, url),
+                "unknown access without folder scope must refuse file: {url}"
+            );
+            assert!(
+                !allows_default_download(Some(&denied), None, None, Some(&dir), url),
+                "disabled webviews must refuse file: {url}"
+            );
+        }
+
+        for url in [
+            "file:///C:/Users/me/secret.txt",
+            "file:///C:/Windows/win.ini",
+            "file:///C:/Users/me/opened/../secret.txt",
+            "file://server/share/file.txt",
+        ] {
+            assert!(
+                !allows_default_download(None, None, None, Some(&dir), url),
+                "unknown access must refuse out-of-folder file: {url}"
+            );
+            assert!(
+                !allows_default_download(Some(&native), None, None, Some(&dir), url),
+                "unrestricted access must refuse out-of-folder file: {url}"
+            );
+            assert!(
+                !allows_default_download(Some(&app), None, None, Some(&dir), url),
+                "webview grant must refuse out-of-folder file: {url}"
+            );
+        }
+
+        assert!(!allows_default_download(
+            Some(&native),
+            None,
+            None,
+            Some(&dir),
+            ""
+        ));
     }
 }
 

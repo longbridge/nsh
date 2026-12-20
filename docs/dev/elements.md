@@ -111,9 +111,10 @@ app and for the page's own content, `data:` and `blob:`, which reaches no host) 
 nothing is staged or offered, the transfer is cancelled and the app hears `Failed` with `ERR_ACCESS_DENIED`. Backends
 therefore report the URL of the response actually downloaded, after redirects: the Apple transport (`response.URL`)
 and Linux (`offer_of`, the response's URI) do, and the Apple transport also refuses such a redirect before WebKit
-requests it. Windows reports `ICoreWebView2DownloadOperation::Uri`, not checked to be the URL after redirects, and a
-web view with neither download listener nor `defer_downloads` leaves its downloads to WebView2's own download UI, which
-the core never sees.
+requests it. Windows reports `ICoreWebView2DownloadOperation::Uri`, not checked to be the URL after redirects; a web view with
+neither download listener nor `defer_downloads` still checks that URL against `webview` capabilities, `allowOrigin`,
+`allowNavigation`, and its loaded `file://` folder scope (`allows_default_download`, allowing page-owned `data:` and
+`blob:` content while web views are granted) and cancels and hides WebView2's own download UI when refused.
 
 `DownloadDestination` is an absolute file path with an existing parent; overwrite is opt-in. The core allocates an
 owned private sibling staging directory with a nonexistent leaf, accommodating engines that create their output
