@@ -1331,20 +1331,31 @@ fn paints_one_shape(view: &NshView, state: &ViewState) -> bool {
         && view.with_children(<[NshView]>::is_empty)
 }
 
-/// Where a view paints itself (not its children), in its coordinates: its
-/// bounds, out by its shadows, outline and shader's overflow (an effect's
-/// frames reach beyond its box), and the items it hosts.
-fn own_area(state: &ViewState) -> D2D_RECT_F {
+/// Where `state`'s own box, decoration, shader overflow and unclipped text
+/// paint, in its coordinates (before hosted items or children).
+pub(super) fn own_box(state: &ViewState) -> D2D_RECT_F {
     let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
     // A point more for the antialiased edges.
     let o = crate::decor::outset(state).max(crate::shader::overflow(state)) + 1.0;
-    let mut area = D2D_RECT_F {
-        left: -o,
-        top: -o,
-        right: w + o,
-        // Underlines below the line's descent reach under the frame.
-        bottom: h + o + crate::text::underline_overflow(state),
+    let text = if state.clips() || crate::decor::masked(state) {
+        crate::text::TextOverflow::default()
+    } else {
+        crate::text::paint_overflow(state)
     };
+    D2D_RECT_F {
+        left: -(o + text.left),
+        top: -(o + text.top),
+        right: w + o + text.right,
+        bottom: h + o + text.bottom,
+    }
+}
+
+/// Where a view paints itself (not its children), in its coordinates: its
+/// bounds, out by its shadows, outline, shader's overflow (an effect's
+/// frames reach beyond its box), unclipped text overflow, and the items it
+/// hosts.
+fn own_area(state: &ViewState) -> D2D_RECT_F {
+    let mut area = own_box(state);
     for native in &state.natives {
         let r = native.rect;
         area = crate::view::union(
@@ -1387,15 +1398,7 @@ pub(crate) fn drawn_area(view: &NshView) -> Option<D2D_RECT_F> {
         return Some(area);
     }
     let state = view.state();
-    let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
-    // A point more for the antialiased edges.
-    let o = crate::decor::outset(&state).max(crate::shader::overflow(&state)) + 1.0;
-    let mut area = D2D_RECT_F {
-        left: -o,
-        top: -o,
-        right: w + o,
-        bottom: h + o + crate::text::underline_overflow(&state),
-    };
+    let mut area = own_box(&state);
     // A mask cuts what overflows the box, as a clip does.
     if state.clips() || crate::decor::masked(&state) {
         return Some(area);
@@ -1498,10 +1501,15 @@ pub(super) fn draw_content_inner(
         cx.push_clip_rounded(crate::geom::rect(0.0, 0.0, w, h), state.radii());
     } else if content {
         // The view's own content stays inside it, as a UIKit view's drawing
-        // stays in its backing store.
-        // Underlines below the line's descent may reach under it.
-        let below = crate::text::underline_overflow(&state);
-        cx.push_clip_rect(0.0, 0.0, w, h + below);
+        // stays in its backing store; text shadows and decorations may reach
+        // outside the box (`overflow: hidden` still cuts them above).
+        let extra = crate::text::paint_overflow(&state);
+        cx.push_clip_rect(
+            -extra.left,
+            -extra.top,
+            w + extra.left + extra.right,
+            h + extra.top + extra.bottom,
+        );
     }
     if content {
         crate::text::draw(cx, &state);
@@ -1636,23 +1644,38 @@ const MAX_PROJECTED: f32 = 8192.0;
 /// Draws `view` (with a projective `world` transform) into an offscreen
 /// bitmap, then maps the bitmap with Direct2D's perspective transform.
 fn draw_projected(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4, opacity: f32) {
-    let (w, h, overflow, outset) = {
+    let (w, h, overflow, outset, text) = {
         let s = view.state();
+        let text = if s.clips() || crate::decor::masked(&s) {
+            crate::text::TextOverflow::default()
+        } else {
+            crate::text::paint_overflow(&s)
+        };
         (
             s.frame.size.width.0,
             s.frame.size.height.0,
             s.overflow,
             crate::decor::outset(&s),
+            text,
         )
     };
     // What the subtree covers, in the view's coordinates, with the view's
-    // shadows and outline.
-    let area = overflow.unwrap_or(crate::geom::rect(0.0, 0.0, w, h));
+    // shadows, outline and unclipped text overflow.
+    let base = overflow.unwrap_or(crate::geom::rect(0.0, 0.0, w, h));
+    let mut bounds = D2D_RECT_F {
+        left: base.origin.x.0 - outset - text.left,
+        top: base.origin.y.0 - outset - text.top,
+        right: base.origin.x.0 + base.size.width.0 + outset + text.right,
+        bottom: base.origin.y.0 + base.size.height.0 + outset + text.bottom,
+    };
+    if let Some(drawn) = drawn_area(view) {
+        bounds = crate::view::union(&bounds, &drawn);
+    }
     let area = crate::geom::rect(
-        area.origin.x.0 - outset,
-        area.origin.y.0 - outset,
-        area.size.width.0 + 2.0 * outset,
-        area.size.height.0 + 2.0 * outset,
+        bounds.left,
+        bounds.top,
+        bounds.right - bounds.left,
+        bounds.bottom - bounds.top,
     );
     if area.size.width.0 <= 0.0 || area.size.height.0 <= 0.0 {
         return;
@@ -7530,5 +7553,469 @@ mod tests {
         compare_opaque(&back, &areas, "scroll frame 5 settle");
         assert_eq!(motion_cache_bytes_for_test(), 0);
         clear_motion_caches();
+    }
+
+    #[test]
+    fn text_shadow_expands_overflow_own_area_and_drawn_area() {
+        use nsh_core::{AttributedText, ResolvedTextStyle, TextEngine, TextShadow, TextSpan};
+
+        let engine = crate::text::DWriteTextEngine::new(crate::text::ui_family());
+        let label = "Shadow";
+        let make_text = |shadow: Option<TextShadow>, overflow_hidden: bool| {
+            let style = ResolvedTextStyle {
+                font_size: Points(20.0),
+                color: Color::BLACK,
+                ..Default::default()
+            };
+            let text = std::sync::Arc::new(AttributedText {
+                text: label.into(),
+                spans: vec![TextSpan {
+                    start: 0,
+                    end: label.encode_utf16().count() as u32,
+                    style,
+                }],
+                shadow,
+                ..Default::default()
+            });
+            let prepared = engine.prepare(&text);
+            let measured = engine.measure(&prepared, None);
+            let layout = engine.layout(&prepared, measured);
+            let tv = view(
+                None,
+                2,
+                ViewKind::Text,
+                rect(0.0, 0.0, measured.width.0, measured.height.0),
+            );
+            tv.state_mut().style.overflow_hidden = overflow_hidden;
+            crate::text::set(&tv, &text, &layout, Bounds::new(Point::default(), measured));
+            (tv, measured.width.0, measured.height.0)
+        };
+
+        let (plain, w, h) = make_text(None, false);
+        assert_eq!(
+            crate::text::paint_overflow(&plain.state()),
+            crate::text::TextOverflow::default()
+        );
+        let own = own_area(&plain.state());
+        assert_eq!(
+            (own.left, own.top, own.right, own.bottom),
+            (-1.0, -1.0, w + 1.0, h + 1.0)
+        );
+        assert_eq!(area(&plain), (-1.0, -1.0, w + 1.0, h + 1.0));
+
+        // Transparent shadows paint nothing and add no overflow.
+        let (transparent, _, _) = make_text(
+            Some(TextShadow {
+                color: Color::TRANSPARENT,
+                offset_x: Points(10.0),
+                offset_y: Points(10.0),
+                radius: Points(8.0),
+            }),
+            false,
+        );
+        assert_eq!(
+            crate::text::paint_overflow(&transparent.state()),
+            crate::text::TextOverflow::default()
+        );
+
+        // Unblurred shadow with positive offsets expands right and bottom only.
+        let (pos, w, h) = make_text(
+            Some(TextShadow {
+                color: Color::BLACK,
+                offset_x: Points(8.0),
+                offset_y: Points(6.0),
+                radius: Points::ZERO,
+            }),
+            false,
+        );
+        let over = crate::text::paint_overflow(&pos.state());
+        assert_eq!(over.left, 0.0);
+        assert_eq!(over.top, 0.0);
+        assert!(over.right >= 8.0, "right={}", over.right);
+        assert!(over.bottom >= 6.0, "bottom={}", over.bottom);
+        let own = own_area(&pos.state());
+        assert_eq!(
+            (own.left, own.top, own.right, own.bottom),
+            (-1.0, -1.0, w + 1.0 + over.right, h + 1.0 + over.bottom)
+        );
+        assert_eq!(
+            area(&pos),
+            (-1.0, -1.0, w + 1.0 + over.right, h + 1.0 + over.bottom)
+        );
+
+        // Unblurred shadow with negative offsets expands left and top only.
+        let (neg, w, h) = make_text(
+            Some(TextShadow {
+                color: Color::BLACK,
+                offset_x: Points(-7.0),
+                offset_y: Points(-5.0),
+                radius: Points::ZERO,
+            }),
+            false,
+        );
+        let over = crate::text::paint_overflow(&neg.state());
+        assert!(over.left >= 7.0, "left={}", over.left);
+        assert!(over.top >= 5.0, "top={}", over.top);
+        assert_eq!(over.right, 0.0);
+        assert_eq!(over.bottom, 0.0);
+        let own = own_area(&neg.state());
+        assert_eq!(
+            (own.left, own.top, own.right, own.bottom),
+            (-1.0 - over.left, -1.0 - over.top, w + 1.0, h + 1.0)
+        );
+        assert_eq!(
+            area(&neg),
+            (-1.0 - over.left, -1.0 - over.top, w + 1.0, h + 1.0)
+        );
+
+        // Blurred shadow with mixed offsets expands all four sides (`3 * sigma = 12`).
+        let blurred_spec = TextShadow {
+            color: Color::BLACK,
+            offset_x: Points(4.0),
+            offset_y: Points(-2.0),
+            radius: Points(8.0),
+        };
+        let (blurred, w, h) = make_text(Some(blurred_spec), false);
+        let over = crate::text::paint_overflow(&blurred.state());
+        assert!(over.left >= 8.0, "left={}", over.left);
+        assert!(over.top >= 14.0, "top={}", over.top);
+        assert!(over.right >= 16.0, "right={}", over.right);
+        assert!(over.bottom >= 10.0, "bottom={}", over.bottom);
+        let own = own_area(&blurred.state());
+        assert_eq!(
+            (own.left, own.top, own.right, own.bottom),
+            (
+                -1.0 - over.left,
+                -1.0 - over.top,
+                w + 1.0 + over.right,
+                h + 1.0 + over.bottom,
+            )
+        );
+        assert_eq!(
+            area(&blurred),
+            (
+                -1.0 - over.left,
+                -1.0 - over.top,
+                w + 1.0 + over.right,
+                h + 1.0 + over.bottom,
+            )
+        );
+
+        // An unclipped parent's `drawn_area` includes its child's text shadow.
+        let parent = view(None, 1, ViewKind::View, rect(0.0, 0.0, 20.0, 20.0));
+        blurred.state_mut().frame = rect(20.0, 30.0, w, h);
+        blurred.insert_before(&parent, None);
+        let p_area = area(&parent);
+        assert!(p_area.0 <= 20.0 - 1.0 - over.left);
+        assert!(p_area.1 <= 30.0 - 1.0 - over.top);
+        assert!(p_area.2 >= 20.0 + w + 1.0 + over.right);
+        assert!(p_area.3 >= 30.0 + h + 1.0 + over.bottom);
+
+        // `overflow: hidden` keeps `own_area` and `drawn_area` within the frame.
+        let (clipped, w, h) = make_text(Some(blurred_spec), true);
+        let own = own_area(&clipped.state());
+        assert_eq!(
+            (own.left, own.top, own.right, own.bottom),
+            (-1.0, -1.0, w + 1.0, h + 1.0)
+        );
+        assert_eq!(area(&clipped), (-1.0, -1.0, w + 1.0, h + 1.0));
+    }
+
+    #[test]
+    fn double_and_wavy_underlines_expand_overflow_past_solid() {
+        use nsh_core::{
+            AttributedText, DecorationStyle, ResolvedTextStyle, TextDecoration, TextEngine,
+            TextSpan,
+        };
+
+        let engine = crate::text::DWriteTextEngine::new(crate::text::ui_family());
+        let label = "Underline";
+        let make_underlined =
+            |deco_style: DecorationStyle, thickness: Option<Points>, offset: Option<Points>| {
+                let style = ResolvedTextStyle {
+                    font_size: Points(16.0),
+                    color: Color::BLACK,
+                    decoration: TextDecoration {
+                        underline: true,
+                        line_through: false,
+                    },
+                    decoration_style: deco_style,
+                    decoration_thickness: thickness,
+                    underline_offset: offset,
+                    ..Default::default()
+                };
+                let text = std::sync::Arc::new(AttributedText {
+                    text: label.into(),
+                    spans: vec![TextSpan {
+                        start: 0,
+                        end: label.encode_utf16().count() as u32,
+                        style,
+                    }],
+                    ..Default::default()
+                });
+                let prepared = engine.prepare(&text);
+                let measured = engine.measure(&prepared, None);
+                let layout = engine.layout(&prepared, measured);
+                let tv = view(
+                    None,
+                    2,
+                    ViewKind::Text,
+                    rect(0.0, 0.0, measured.width.0, measured.height.0),
+                );
+                crate::text::set(&tv, &text, &layout, Bounds::new(Point::default(), measured));
+                let over = crate::text::paint_overflow(&tv.state());
+                (tv, over)
+            };
+
+        for (thickness, offset) in [(None, None), (Some(Points(3.0)), Some(Points(4.0)))] {
+            let (solid, solid_over) = make_underlined(DecorationStyle::Solid, thickness, offset);
+            let (double, double_over) = make_underlined(DecorationStyle::Double, thickness, offset);
+            let (wavy, wavy_over) = make_underlined(DecorationStyle::Wavy, thickness, offset);
+
+            assert!(solid_over.bottom > 0.0);
+            assert!(
+                double_over.bottom > solid_over.bottom,
+                "double {} <= solid {}",
+                double_over.bottom,
+                solid_over.bottom
+            );
+            assert!(
+                wavy_over.bottom > double_over.bottom,
+                "wavy {} <= double {}",
+                wavy_over.bottom,
+                double_over.bottom
+            );
+            assert!(own_area(&double.state()).bottom > own_area(&solid.state()).bottom);
+            assert!(own_area(&wavy.state()).bottom > own_area(&double.state()).bottom);
+            assert!(area(&double).3 > area(&solid).3);
+            assert!(area(&wavy).3 > area(&double).3);
+        }
+
+        // A negative `underlineOffset` reaching above the top edge expands `top`.
+        let (above, above_over) = make_underlined(
+            DecorationStyle::Wavy,
+            Some(Points(2.0)),
+            Some(Points(-24.0)),
+        );
+        assert!(above_over.top > 0.0, "top={}", above_over.top);
+        assert!(own_area(&above.state()).top < -1.0);
+        assert!(area(&above).1 < -1.0);
+    }
+
+    #[test]
+    fn text_shadow_paints_outside_frame_unless_overflow_hidden() {
+        use nsh_core::{AttributedText, ResolvedTextStyle, TextEngine, TextShadow, TextSpan};
+
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        let size = (240u32, 140u32);
+        let engine = crate::text::DWriteTextEngine::new(crate::text::ui_family());
+        let label = "Shadow";
+        let white = Color::rgba(255, 255, 255, 255);
+        let red = Color::rgba(255, 0, 0, 255);
+        let is_red = |px: &[u8], x: u32, y: u32| {
+            let i = ((y * size.0 + x) * 4) as usize;
+            let (b, g, r) = (i32::from(px[i]), i32::from(px[i + 1]), i32::from(px[i + 2]));
+            r - g > 15 && r - b > 15
+        };
+
+        let render_case = |shadow: TextShadow, overflow_hidden: bool| {
+            let style = ResolvedTextStyle {
+                font_size: Points(20.0),
+                color: Color::BLACK,
+                ..Default::default()
+            };
+            let text = std::sync::Arc::new(AttributedText {
+                text: label.into(),
+                spans: vec![TextSpan {
+                    start: 0,
+                    end: label.encode_utf16().count() as u32,
+                    style,
+                }],
+                shadow: Some(shadow),
+                ..Default::default()
+            });
+            let prepared = engine.prepare(&text);
+            let measured = engine.measure(&prepared, None);
+            let layout = engine.layout(&prepared, measured);
+            let fx0 = 40u32;
+            let fy0 = 40u32;
+            let fw = measured.width.0.ceil() as u32;
+            let fh = measured.height.0.ceil() as u32;
+
+            let surface = Surface::new(Default::default());
+            surface.resized(size, 1.0);
+            surface.root.state_mut().style.background_color = white;
+            let tv = view(
+                Some(&surface.root),
+                2,
+                ViewKind::Text,
+                rect(fx0 as f32, fy0 as f32, fw as f32, fh as f32),
+            );
+            tv.state_mut().style.overflow_hidden = overflow_hidden;
+            crate::text::set(&tv, &text, &layout, Bounds::new(Point::default(), measured));
+            let into = opaque_target(&gfx, size);
+            draw_into(&surface, &gfx, &into, 1.0, false, None, None, None).unwrap();
+            (
+                read_opaque(&gfx, &into, size),
+                (fx0, fy0, fx0 + fw, fy0 + fh),
+            )
+        };
+
+        // Unblurred shadow shifted right and down paints outside right/bottom.
+        let pos_shadow = TextShadow {
+            color: red,
+            offset_x: Points(12.0),
+            offset_y: Points(10.0),
+            radius: Points::ZERO,
+        };
+        let (px, (fx0, fy0, fx1, fy1)) = render_case(pos_shadow, false);
+        let right_red = (fy0..size.1)
+            .flat_map(|y| (fx1 + 2..size.0).map(move |x| (x, y)))
+            .any(|(x, y)| is_red(&px, x, y));
+        let bottom_red = (fy1 + 2..size.1)
+            .flat_map(|y| (fx0..size.0).map(move |x| (x, y)))
+            .any(|(x, y)| is_red(&px, x, y));
+        assert!(right_red, "expected unblurred text shadow right of frame");
+        assert!(bottom_red, "expected unblurred text shadow below frame");
+
+        let (px_clipped, (fx0, fy0, fx1, fy1)) = render_case(pos_shadow, true);
+        let outside_red = (0..size.1)
+            .flat_map(|y| (0..size.0).map(move |x| (x, y)))
+            .any(|(x, y)| {
+                (x < fx0 || x >= fx1 || y < fy0 || y >= fy1) && is_red(&px_clipped, x, y)
+            });
+        assert!(
+            !outside_red,
+            "overflow: hidden must clip unblurred text shadow"
+        );
+
+        // Blurred shadow shifted left and up paints outside left/top.
+        let neg_blurred = TextShadow {
+            color: red,
+            offset_x: Points(-10.0),
+            offset_y: Points(-8.0),
+            radius: Points(8.0),
+        };
+        let (px, (fx0, fy0, fx1, fy1)) = render_case(neg_blurred, false);
+        let left_red = (0..fy1)
+            .flat_map(|y| (0..fx0 - 2).map(move |x| (x, y)))
+            .any(|(x, y)| is_red(&px, x, y));
+        let top_red = (0..fy0 - 2)
+            .flat_map(|y| (0..fx1).map(move |x| (x, y)))
+            .any(|(x, y)| is_red(&px, x, y));
+        assert!(left_red, "expected blurred text shadow left of frame");
+        assert!(top_red, "expected blurred text shadow above frame");
+
+        let (px_clipped, (fx0, fy0, fx1, fy1)) = render_case(neg_blurred, true);
+        let outside_red = (0..size.1)
+            .flat_map(|y| (0..size.0).map(move |x| (x, y)))
+            .any(|(x, y)| {
+                (x < fx0 || x >= fx1 || y < fy0 || y >= fy1) && is_red(&px_clipped, x, y)
+            });
+        assert!(
+            !outside_red,
+            "overflow: hidden must clip blurred text shadow"
+        );
+    }
+
+    #[test]
+    fn wavy_and_double_underline_paint_below_frame_unless_overflow_hidden() {
+        use nsh_core::{
+            AttributedText, DecorationStyle, ResolvedTextStyle, TextDecoration, TextEngine,
+            TextSpan,
+        };
+
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        let size = (220u32, 120u32);
+        let engine = crate::text::DWriteTextEngine::new(crate::text::ui_family());
+        let label = "Underline";
+        let white = Color::rgba(255, 255, 255, 255);
+        let red = Color::rgba(255, 0, 0, 255);
+        let is_red = |px: &[u8], x: u32, y: u32| {
+            let i = ((y * size.0 + x) * 4) as usize;
+            let (b, g, r) = (i32::from(px[i]), i32::from(px[i + 1]), i32::from(px[i + 2]));
+            r - g > 15 && r - b > 15
+        };
+
+        let render_underline = |deco_style: DecorationStyle, overflow_hidden: bool| {
+            let style = ResolvedTextStyle {
+                font_size: Points(16.0),
+                line_height: Points(16.0),
+                color: Color::BLACK,
+                decoration: TextDecoration {
+                    underline: true,
+                    line_through: false,
+                },
+                decoration_color: Some(red),
+                decoration_style: deco_style,
+                decoration_thickness: Some(Points(4.0)),
+                underline_offset: Some(Points(4.0)),
+                ..Default::default()
+            };
+            let text = std::sync::Arc::new(AttributedText {
+                text: label.into(),
+                spans: vec![TextSpan {
+                    start: 0,
+                    end: label.encode_utf16().count() as u32,
+                    style,
+                }],
+                ..Default::default()
+            });
+            let prepared = engine.prepare(&text);
+            let measured = engine.measure(&prepared, None);
+            let layout = engine.layout(&prepared, measured);
+            let fx0 = 24u32;
+            let fy0 = 32u32;
+            let fw = measured.width.0.ceil() as u32;
+            let fh = measured.height.0.ceil() as u32;
+
+            let surface = Surface::new(Default::default());
+            surface.resized(size, 1.0);
+            surface.root.state_mut().style.background_color = white;
+            let tv = view(
+                Some(&surface.root),
+                2,
+                ViewKind::Text,
+                rect(fx0 as f32, fy0 as f32, fw as f32, fh as f32),
+            );
+            tv.state_mut().style.overflow_hidden = overflow_hidden;
+            crate::text::set(&tv, &text, &layout, Bounds::new(Point::default(), measured));
+            let into = opaque_target(&gfx, size);
+            draw_into(&surface, &gfx, &into, 1.0, false, None, None, None).unwrap();
+            let px = read_opaque(&gfx, &into, size);
+            let max_red_y = (0..size.1)
+                .rev()
+                .find(|&y| (0..size.0).any(|x| is_red(&px, x, y)));
+            (max_red_y, fy0 + fh)
+        };
+
+        let (solid_max, fy1) = render_underline(DecorationStyle::Solid, false);
+        let (double_max, _) = render_underline(DecorationStyle::Double, false);
+        let (wavy_max, _) = render_underline(DecorationStyle::Wavy, false);
+
+        let solid_y = solid_max.expect("solid underline should draw");
+        let double_y = double_max.expect("double underline should draw");
+        let wavy_y = wavy_max.expect("wavy underline should draw");
+        assert!(solid_y >= fy1, "solid_y={solid_y} < fy1={fy1}");
+        assert!(
+            double_y > solid_y + 2,
+            "double underline clipped: double_y={double_y}, solid_y={solid_y}"
+        );
+        assert!(
+            wavy_y > solid_y + 4,
+            "wavy underline clipped: wavy_y={wavy_y}, solid_y={solid_y}"
+        );
+
+        for deco_style in [DecorationStyle::Double, DecorationStyle::Wavy] {
+            let (clipped_max, fy1) = render_underline(deco_style, true);
+            assert!(
+                clipped_max.is_none_or(|y| y < fy1),
+                "{deco_style:?} escaped overflow: hidden: max_y={clipped_max:?}, fy1={fy1}"
+            );
+        }
     }
 }

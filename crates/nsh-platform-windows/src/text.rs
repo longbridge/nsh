@@ -4818,42 +4818,163 @@ fn selection_tint(text: &AttributedText) -> Color {
     nsh_core::selection::highlight_color(base, nsh_core::geometry::percentage(0.3))
 }
 
-/// How far below the bottom of its frame a text's underlines may reach
-/// (points; 0 without underlines), at most: a font's underline, an
-/// `underlineOffset` or a thick `decorationThickness` can pass the line's
-/// descent, and its view widens the clip of its content by this much, as
-/// a browser draws decorations outside the box (`overflow: hidden` still
-/// cuts them). Counted from the baseline, more than it can pass the frame
-/// by.
-pub(crate) fn underline_overflow(state: &ViewState) -> f32 {
-    let Some(drawn) = &state.text else { return 0.0 };
-    let underlined = || {
-        drawn
-            .text
-            .spans
-            .iter()
-            .filter(|s| s.style.decoration.underline)
+/// How far a text view's decorations and `textShadow` may reach beyond each
+/// edge of its frame box (points, non-negative).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct TextOverflow {
+    pub(crate) left: f32,
+    pub(crate) top: f32,
+    pub(crate) right: f32,
+    pub(crate) bottom: f32,
+}
+
+/// How far a text view's decorations and `textShadow` may reach beyond each
+/// edge of its frame box (points; zero without either).
+///
+/// Underlines (`Double`, `Wavy`, thick or offset ones) and `textShadow` (blur
+/// radius and positive/negative offsets) can paint outside the layout box;
+/// unclipped text views widen their content clip, damage and layer bounds by
+/// this much (`overflow: hidden` still clips to the frame).
+pub(crate) fn paint_overflow(state: &ViewState) -> TextOverflow {
+    let Some(drawn) = &state.text else {
+        return TextOverflow::default();
     };
-    if underlined().next().is_none() {
-        return 0.0;
+    let shadow = drawn.text.shadow.filter(|s| !s.color.is_transparent());
+    let has_decoration = drawn.text.spans.iter().any(|s| {
+        !s.style.hidden
+            && s.start < s.end
+            && (s.style.decoration.underline || s.style.decoration.line_through)
+    });
+    if shadow.is_none() && !has_decoration {
+        return TextOverflow::default();
     }
     let Some(layout) = drawn.layout.downcast::<WinLayout>() else {
-        return 0.0;
+        return TextOverflow::default();
     };
-    // The font's line: its bottom below the baseline, a point more for the
-    // thickness rounded to pixels (more than it can pass the frame by).
-    let font = layout
-        .runs
-        .iter()
-        .map(|run| run.font.underline.1 - run.font.underline.0 + 1.0)
-        .fold(0.0, f32::max);
-    // An explicit `underlineOffset` or `decorationThickness` (as
-    // `Painter::decorate` draws them) may reach further.
-    underlined().fold(font, |most, s| {
-        let thickness = s.style.decoration_thickness.map_or(font, |t| t.0 + 1.0);
-        let offset = s.style.underline_offset.map_or(font, |o| o.0);
-        most.max(offset.max(0.0) + thickness)
-    })
+    if layout.runs.is_empty() {
+        return TextOverflow::default();
+    }
+
+    let mut out = TextOverflow::default();
+    if has_decoration {
+        let (ox, oy) = (drawn.content.origin.x.0, drawn.content.origin.y.0);
+        let w = state.frame.size.width.0;
+        let mut min_baseline = f32::INFINITY;
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_strike_pos = 0.0_f32;
+        let mut min_strike_pos = f32::INFINITY;
+        let mut max_strike_thickness = 0.0_f32;
+        for run in &layout.runs {
+            min_baseline = min_baseline.min(oy + run.baseline);
+            let left = ox + run.left();
+            min_x = min_x.min(left);
+            max_x = max_x.max(left + run.width());
+            max_strike_pos = max_strike_pos.max(run.font.strikethrough.0);
+            min_strike_pos = min_strike_pos.min(run.font.strikethrough.0);
+            max_strike_thickness = max_strike_thickness.max(run.font.strikethrough.1);
+        }
+
+        let mut add_line = |top_below_baseline: f32, raw_t: f32, deco_style: DecorationStyle| {
+            // `Painter::decorate` snaps thickness to whole device pixels (at
+            // least 1 px). Across all scales >= 1.0 (`px <= 1.0`),
+            // `pixels(raw_t) <= (raw_t + 0.5).max(1.0)`.
+            let t = (raw_t.max(0.0) + 0.5).max(1.0);
+            let (extra_above, extra_below, extra_horiz) = match deco_style {
+                DecorationStyle::Solid | DecorationStyle::Dashed => (0.0, 0.0, 0.0),
+                // Round dot caps (`t >= 3 * px`) reach `t / 2` past the line ends.
+                DecorationStyle::Dotted => (0.0, 0.0, t / 2.0),
+                // Two lines of thickness `t` at `top - t` and `top + t`.
+                DecorationStyle::Double => (t, t, 0.0),
+                // Wave centered at `top + t / 2` with
+                // `amplitude = pixels((t * 1.5).max(2 * px))` and round-capped
+                // stroke width `t`. Worst-case `px = 1.0` for scales >= 1.0.
+                DecorationStyle::Wavy => {
+                    let amplitude = (t * 1.5).max(2.0) + 0.5;
+                    (amplitude, amplitude, t / 2.0)
+                }
+            };
+            // +1 pt covers `snap_y` (up to 0.5 px) and stroke antialiasing.
+            let reach_below = (top_below_baseline + t + extra_below + 1.0).max(0.0);
+            out.bottom = out.bottom.max(reach_below);
+            let top_y = min_baseline + top_below_baseline - extra_above - 1.0;
+            if top_y < 0.0 {
+                out.top = out.top.max(-top_y);
+            }
+            if extra_horiz > 0.0 {
+                // Round caps plus `snap_x` (up to 0.5 px).
+                let cap = extra_horiz + 0.5;
+                if min_x - cap < 0.0 {
+                    out.left = out.left.max(cap - min_x);
+                }
+                if max_x + cap > w {
+                    out.right = out.right.max(max_x + cap - w);
+                }
+            }
+        };
+
+        for s in &drawn.text.spans {
+            if s.style.hidden || s.start >= s.end {
+                continue;
+            }
+            let d = s.style.decoration;
+            if d.underline {
+                let (auto_top, auto_thickness) = nsh_core::TextDecoration::auto_underline(
+                    s.style.font_size.0,
+                    s.style.decoration_thickness.map(|t| t.0),
+                );
+                let top_below = s.style.underline_offset.map_or(auto_top, |o| o.0);
+                let raw_t = s.style.decoration_thickness.map_or(auto_thickness, |t| t.0);
+                add_line(top_below, raw_t, s.style.decoration_style);
+            }
+            if d.line_through {
+                let raw_t = s
+                    .style
+                    .decoration_thickness
+                    .map_or(max_strike_thickness, |t| t.0);
+                add_line(-max_strike_pos, raw_t, s.style.decoration_style);
+                if min_strike_pos < max_strike_pos {
+                    add_line(-min_strike_pos, raw_t, s.style.decoration_style);
+                }
+            }
+        }
+    }
+
+    if let Some(shadow) = shadow {
+        // `draw_shadow` uses `CLSID_D2D1Shadow` with `sigma = radius / 2.0`,
+        // whose 3-sigma Gaussian kernel reaches `1.5 * radius` (matching
+        // `decor::outset`), plus 1 pt for linear-filter and snapping AA.
+        let blur = if shadow.radius.0 > 0.0 {
+            1.5 * shadow.radius.0 + 1.0
+        } else {
+            0.0
+        };
+        let dx = shadow.offset_x.0;
+        let dy = shadow.offset_y.0;
+        // Unblurred offset shadows can also snap up by up to 1 px at
+        // fractional DPI scales.
+        let unblurred_snap = if blur == 0.0 { 1.0 } else { 0.0 };
+        let side = |reach: f32| {
+            if reach > 0.0 {
+                reach + unblurred_snap
+            } else {
+                0.0
+            }
+        };
+        // Shadow paints both glyphs and decorations, so its reach stacks on
+        // top of any decoration overflow.
+        out.left += side(blur - dx);
+        out.top += side(blur - dy);
+        out.right += side(blur + dx);
+        out.bottom += side(blur + dy);
+    }
+
+    TextOverflow {
+        left: out.left.ceil(),
+        top: out.top.ceil(),
+        right: out.right.ceil(),
+        bottom: out.bottom.ceil(),
+    }
 }
 
 /// Draws a text view's text.
