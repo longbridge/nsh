@@ -541,7 +541,7 @@ expect(app.nativeProps("id:wifi")).toEqual({
 expect(app.spanStyle("id:title")).toMatchObject({ fontSize: 20, lineHeight: 28, fontFamily: "Inter" });
 ```
 
-`press` 的第二个可选参数是 `PressOptions`：`{ position?: { x: number; y: number }; button?: "primary" | "middle" | "back" | "forward" }`。`position` 是按压落在视图内的位置，以点为单位，从视图左上角算起；省略时按视图中心，与以前相同。它可以按到被其他视图盖不住的部分，比如对话框面板周围的背景层：
+`press` 的第二个可选参数是 `PressOptions`：`{ position?: { x: number; y: number }; button?: "primary" | "middle" | "back" | "forward" }`。`position` 是按压落在视图内的位置，以点为单位，从视图左上角算起；省略时按视图中心，与以前相同。它可以按到视图中没有被其他视图盖住的部分，比如对话框面板周围的背景层：
 
 ```tsx
 await app.press("id:backdrop", { position: { x: 12, y: 12 } });
