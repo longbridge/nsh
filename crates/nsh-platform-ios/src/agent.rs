@@ -8,6 +8,7 @@
 
 use std::{
     cell::RefCell,
+    ffi::CStr,
     rc::Weak,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -28,9 +29,9 @@ use objc2::{
     runtime::{AnyObject, ProtocolObject},
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect};
-use objc2_foundation::{NSObjectProtocol, NSString};
+use objc2_foundation::NSObjectProtocol;
 use objc2_ui_kit::{
-    UILabel, UIView, UIViewControllerTransitionCoordinator,
+    UILabel, UIView, UIViewControllerContextTransitioning, UIViewControllerTransitionCoordinator,
     UIViewControllerTransitionCoordinatorContext, UIWindow,
 };
 use rustc_hash::FxHashMap;
@@ -91,10 +92,12 @@ const RELEASE_TRANSITION: &str = "nsh.ios.releaseTransition";
 ///   makes does not open that menu).
 /// - `nsh.ios.holdTransition` (data: a fraction from 0 to 1) holds the
 ///   next push or pop of a stack in the window (the one running, if any)
-///   at that fraction of the way, until `nsh.ios.releaseTransition` lets
-///   it run on to its end: a transition UIKit runs by itself (the back
-///   button's pop) has no point a finger can hold it at, as it holds a
-///   back swipe, for a look at what moves along with it.
+///   at that fraction of the way, once its first frame showed, until
+///   `nsh.ios.releaseTransition` lets it run on to its end: a transition
+///   UIKit runs by itself (the back button's pop) has no point a finger
+///   can hold it at, as it holds a back swipe, for a look at what moves
+///   along with it. When none could be held, the release rejects with
+///   why.
 ///
 /// Not part of `nsh test`'s steps: only for a test session of an app that
 /// declares these calls (`capabilities.host`), as the platform's own tests
@@ -161,6 +164,8 @@ enum Hold {
     Waiting(f64),
     /// The animator of the one held, paused.
     Held(Retained<AnyObject>),
+    /// Why none could be held: `nsh.ios.releaseTransition` rejects with it.
+    Failed(String),
 }
 
 /// How long `nsh.ios.holdTransition` waits for a transition to start.
@@ -177,78 +182,115 @@ fn watch(window: MainThreadBound<Retained<UIWindow>>, since: Instant) {
         return;
     };
     if let Some(coordinator) = crate::navigation::navigation_transition(window.get(mtm)) {
-        let held = match transition_animator(&coordinator) {
-            Ok(animator) => {
-                // SAFETY: the animator answers to both (checked).
-                unsafe {
-                    let _: () = msg_send![&*animator, pauseAnimation];
-                    let _: () = msg_send![&*animator, setFractionComplete: fraction as CGFloat];
-                }
-                Some(Hold::Held(animator))
-            }
-            Err(e) => {
-                log::warn!("nsh.ios.holdTransition: {e}");
-                None
-            }
+        let animator = match transition_animator(&coordinator) {
+            Ok(animator) => animator,
+            Err(e) => return fail(e),
         };
-        HOLD.with(|h| *h.borrow_mut() = held);
+        // SAFETY: the animator answers to both (checked).
+        unsafe {
+            let _: () = msg_send![&*animator, pauseAnimation];
+            let _: () = msg_send![&*animator, setFractionComplete: fraction as CGFloat];
+        }
+        HOLD.with(|h| *h.borrow_mut() = Some(Hold::Held(animator)));
         return;
     }
     if since.elapsed() > TRANSITION_STARTS {
-        log::warn!(
-            "nsh.ios.holdTransition: no transition started in {} s",
+        return fail(format!(
+            "no transition started in {} s",
             TRANSITION_STARTS.as_secs()
-        );
-        HOLD.with(|h| *h.borrow_mut() = None);
-        return;
+        ));
     }
     let when = DispatchTime::NOW.time(FRAME.as_nanos() as i64 / 2);
     if DispatchQueue::main()
         .after(when, move || watch(window, since))
         .is_err()
     {
-        HOLD.with(|h| *h.borrow_mut() = None);
+        fail("the main queue takes no later look".into());
     }
+}
+
+/// Ends a hold that waits for a transition with `why`, for
+/// `nsh.ios.releaseTransition` to reject with.
+fn fail(why: String) {
+    log::warn!("nsh.ios.holdTransition: {why}");
+    HOLD.with(|h| *h.borrow_mut() = Some(Hold::Failed(why)));
 }
 
 /// The animator that runs the transition `coordinator` coordinates: what
 /// UIKit's animation of a push or pop answers for its context
-/// (`interruptibleAnimatorForTransition:`). The coordinator gives out
-/// neither the context nor that animation, so both are read from where it
-/// keeps them, by name: a test's hook, not the platform's.
+/// (`interruptibleAnimatorForTransition:`).
+///
+/// No public API gives out either: the coordinator is not the context,
+/// and `animateAlongsideTransition:` hands its blocks the coordinator
+/// again. So both are read from the instance variables UIKit keeps them
+/// in, checked by name and type, as found on the iOS 27.2 simulator: a
+/// test's hook, compiled into development hosts only. Where UIKit keeps
+/// them otherwise, this fails with what changed, and the test with it.
 fn transition_animator(
     coordinator: &ProtocolObject<dyn UIViewControllerTransitionCoordinator>,
 ) -> Result<Retained<AnyObject>, String> {
     if !coordinator.isInterruptible() {
         return Err("the transition is not interruptible".into());
     }
-    let coordinator: &AnyObject = coordinator.as_ref();
-    // Key-value coding throws for a key an object does not have: each is
-    // looked for first, as the instance variable it reads.
-    let field = |object: &AnyObject, key: &str| -> Result<Retained<AnyObject>, String> {
+    let changed = |what: String| format!("UIKit's transition internals changed: {what}");
+    // An object instance variable, read as such (no key-value coding,
+    // which a class may turn off).
+    let field = |object: &AnyObject, name: &CStr| -> Result<Retained<AnyObject>, String> {
         let class = object.class();
-        let ivar = std::ffi::CString::new(format!("_{key}")).map_err(|e| e.to_string())?;
-        if class.instance_variable(&ivar).is_none() {
-            return Err(format!("{} keeps no {key}", class.name().to_string_lossy()));
+        let of = || {
+            format!(
+                "{}.{}",
+                class.name().to_string_lossy(),
+                name.to_string_lossy()
+            )
+        };
+        let ivar = class
+            .instance_variable(name)
+            .ok_or_else(|| changed(format!("no {}", of())))?;
+        if !ivar.type_encoding().to_bytes().starts_with(b"@") {
+            return Err(changed(format!(
+                "{} is a {}, not an object",
+                of(),
+                ivar.type_encoding().to_string_lossy()
+            )));
         }
-        // SAFETY: `valueForKey:` of a key the object has, read on the main
-        // thread that owns it.
-        let value: Option<Retained<AnyObject>> =
-            unsafe { msg_send![object, valueForKey: &*NSString::from_str(key)] };
-        value.ok_or_else(|| format!("{} has no {key}", class.name().to_string_lossy()))
+        // SAFETY: an object instance variable of the object's class (or one
+        // it inherits), read on the main thread that owns the object, and
+        // retained before anything else runs there.
+        let value =
+            unsafe { Retained::retain(objc2::ffi::object_getIvar(object, ivar).cast_mut()) };
+        value.ok_or_else(|| changed(format!("{} is nil", of())))
     };
-    let context = field(coordinator, "_mainContext")?;
-    let animation = field(&context, "_animator")?;
+    let coordinator: &AnyObject = coordinator.as_ref();
+    let context = field(coordinator, c"__mainContext")?;
+    let contextual = <dyn UIViewControllerContextTransitioning as objc2::ProtocolType>::protocol()
+        .ok_or("UIViewControllerContextTransitioning is not registered")?;
+    // SAFETY: `conformsToProtocol:` is NSObject's.
+    if !unsafe { msg_send![&*context, conformsToProtocol: contextual] } {
+        return Err(changed(format!(
+            "{} is no UIViewControllerContextTransitioning",
+            context.class().name().to_string_lossy()
+        )));
+    }
+    let animation = field(&context, c"__animator")?;
     let asks = objc2::sel!(interruptibleAnimatorForTransition:);
     // SAFETY: `respondsToSelector:` is NSObject's.
     if !unsafe { msg_send![&*animation, respondsToSelector: asks] } {
-        return Err("the transition's animation has no animator to hold".into());
+        return Err(changed(format!(
+            "{} gives no interruptible animator",
+            animation.class().name().to_string_lossy()
+        )));
     }
     // SAFETY: a UIViewControllerAnimatedTransitioning method, given the
-    // context of the transition it animates.
+    // context of the transition it animates (checked).
     let animator: Option<Retained<AnyObject>> =
         unsafe { msg_send![&*animation, interruptibleAnimatorForTransition: &*context] };
-    let animator = animator.ok_or("the transition's animation has no animator to hold")?;
+    let animator = animator.ok_or_else(|| {
+        changed(format!(
+            "{} gives no interruptible animator",
+            animation.class().name().to_string_lossy()
+        ))
+    })?;
     // A UIViewImplicitlyAnimating (not always a UIViewPropertyAnimator).
     for asks in [
         objc2::sel!(state),
@@ -258,10 +300,10 @@ fn transition_animator(
     ] {
         // SAFETY: `respondsToSelector:` is NSObject's.
         if !unsafe { msg_send![&*animator, respondsToSelector: asks] } {
-            return Err(format!(
-                "the transition's animator ({}) cannot be paused",
+            return Err(changed(format!(
+                "{} cannot be paused",
                 animator.class().name().to_string_lossy()
-            ));
+            )));
         }
     }
     Ok(animator)
@@ -287,6 +329,7 @@ fn release_transition() -> Result<(), String> {
             Ok(())
         }
         Some(Hold::Waiting(_)) => Err("no transition started to hold".into()),
+        Some(Hold::Failed(why)) => Err(why),
         None => Err("no transition is held".into()),
     }
 }

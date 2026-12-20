@@ -334,6 +334,13 @@ test("the back button moves the hero too, and it lands once", async () => {
   expect(app.shows("text:dismissed:1")).toBe(true);
 }, 120_000);
 
+/** What the `held:` text of `Hero.tsx` reads once it no longer reads
+ * `held:<from>`: a hold or release that failed shows why. */
+async function held(app: App, from: string) {
+  await app.waitUntil(() => !app.shows(`text:held:${from}`));
+  return app.texts().find((t) => t.startsWith("held:"));
+}
+
 /** How much of row `y` of `picture` from `x0` to `x1` is light: white, or
  * gray as the page below shows under UIKit's shade. */
 function light(picture: Picture, y: number, x0: number, x1: number) {
@@ -351,7 +358,7 @@ test("halfway through the back button's pop, the hero is halfway to its source",
   // The pop runs by itself, with no point a finger holds it at: UIKit
   // holds it halfway from its first frame on, for the picture.
   await app.press("text:Hold the pop");
-  await app.waitFor("text:held:true");
+  expect(await held(app, "false")).toBe("held:true");
   let mid: Picture;
   try {
     await app.back();
@@ -359,6 +366,8 @@ test("halfway through the back button's pop, the hero is halfway to its source",
   } finally {
     await app.press("text:Let it go");
   }
+  // Held, then let go: or why not (UIKit keeps the transition otherwise).
+  expect(await held(app, "true")).toBe("held:false");
   // One picture of the photo, between its two ends, as far along as the
   // page is: the source stays hidden.
   const done = progress(mid.magenta, hero, source);

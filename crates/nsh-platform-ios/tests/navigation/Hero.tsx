@@ -42,8 +42,10 @@ function App() {
   const shrunk = signal(false);
   // Whether UIKit's next pop is held halfway, for a look at the heroes
   // moving along a pop the back button makes (`host.call`): it runs by
-  // itself, with no point a finger holds it at.
-  const held = signal(false);
+  // itself, with no point a finger holds it at. A call that fails shows
+  // why, for the test to tell.
+  const held = signal("false");
+  const failed = (e: Error) => held.set(`failed: ${e.message}`);
   let list: ScrollRef | undefined;
   const hear = (event: string) => log.update((l) => [...l, event]);
   return (
@@ -54,11 +56,11 @@ function App() {
         <Text>{`dismissed:${dismissed()}`}</Text>
         <Text>{`held:${held()}`}</Text>
         <View role="button"
-          onPress={() => void host.call("nsh.ios.holdTransition", 0.5).then(() => held.set(true))}>
+          onPress={() => void host.call("nsh.ios.holdTransition", 0.5).then(() => held.set("true"), failed)}>
           <Text>Hold the pop</Text>
         </View>
         <View role="button"
-          onPress={() => void host.call("nsh.ios.releaseTransition").then(() => held.set(false))}>
+          onPress={() => void host.call("nsh.ios.releaseTransition").then(() => held.set("false"), failed)}>
           <Text>Let it go</Text>
         </View>
       </View>
