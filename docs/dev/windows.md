@@ -509,11 +509,25 @@ translation on each axis. The bake snaps outwards in target pixels. Movement by 
 then reuse it without shifting the antialiased edge. Fades applied to the brush, larger shapes and
 transforms other than translation use the vector path. The size limit is 512 physical pixels per side.
 
-Large translated panels with simple shape children can record the children once and replay them
+Large translated continuous-corner panels with simple shape children can record the children once and replay them
 through disjoint pixel-aligned bands (`render::corner_clip`). The center uses a rectangle. The top,
 bottom and any fractional side pixels keep the geometric mask. Dense command lists, transforms,
-text and native content keep the whole clip. When partial damage stays inside the straight center,
-the damage clip already excludes the corners and a rectangle suffices.
+text and native content keep the whole clip. On opaque targets with no open translucent layer,
+`DrawCx::clip_rounded` applies the partial-damage fast path uniformly to both circular and continuous rounded clips
+of any size: whenever every damage rectangle stays clear of the four curved corners and any fractional straight edge,
+an axis-aligned clip matches the rounded geometry layer byte-for-byte without pushing a Direct2D layer.
+
+Drag-selection updates stay local to the changed lines and avoid repeated subtree walks (`selectable_view.rs`,
+`text.rs`, `mount.rs`). `Texts::of` collects text frames in one top-down `O(N)` pass accumulating `to_area: Mat4`
+(skipping `hidden`/`concealed` subtrees) and caches `Texts` across `PointerKind::Down` / `Move` / `Up` until
+invalidated by a geometry- or content-changing mount batch (`item_keeps_selection_geometry` keeps the cache on
+visual-only `ViewStyle` and non-selectable `ViewProps` updates), native scroll (`scroll::Host::{moved, relayout}`,
+`pin_sticky`), or animated/transitioned transforms and frames (`animation.rs`, `transition.rs`). Selection changes
+(`text::set_area_range` and standalone `text::select`) compute the symmetric difference of UTF-16 ranges and call
+`NshView::changed_rect` for only the changed highlight bands; `WinLayout::range_rects_clipped`,
+`background_rects_clipped`, and `Painter::paint_clipped` skip lines outside the range's `stop_range` or the current
+visible/damage vertical clip (`ink_y` plus conservative glyph/decoration overhang), and `DrawnText` caches
+`paint_overflow` and `decoration_reach`.
 
 Decoration bitmaps (fills, rings, blurred shadows and conic gradients) live in a 96 MiB LRU cache whose eviction knows the
 drawing pass: `render::draw_into` opens a frame (`decor::begin_frame`, nested offscreen passes share it, `Drop`
