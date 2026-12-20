@@ -35,8 +35,8 @@ final class Frozen extends View {
     private static final double MIN_SCALE = 0.25;
     /** The stills of one frame that hold a web view, whose software drawing takes a while however small. */
     private static final int MAX_WEB = 1;
-    /** The stills of one frame that read back texture views, each a wait for the GPU. */
-    private static final int MAX_TEXTURED = 2;
+    /** The texture views the stills of one frame read back, each a wait for the GPU however small. */
+    private static final int MAX_READ_BACKS = 2;
     /** The display's refresh rate (Hz) tests set; 0 reads the display's. */
     static float refreshRate;
 
@@ -58,12 +58,12 @@ final class Frozen extends View {
 
     /**
      * What the stills drawn in one frame may still take ({@link Mounter#stills}): pixels, each still counting at
-     * least {@link #floor} and the texture frames it reads back on top, and how many hold a web view or read back a
-     * texture view.
+     * least {@link #floor} and the texture frames it reads back on top, how many hold a web view, and how many texture
+     * views they read back.
      */
     static final class Budget {
         long pixels;
-        int web, textured;
+        int web, readBacks;
         final long floor;
 
         Budget(View view) {
@@ -77,8 +77,8 @@ final class Frozen extends View {
      * within what the frame's budget has left: the views that show most first, so a page-sized view deleted after
      * small ones still has its still. A view has none (null) when no part of it shows (hidden, out of the window,
      * clipped away by what holds it), the budget has too little left for it, the frame already drew its web view or
-     * texture views, it holds a surface the app's window does not draw ({@link SurfaceView}), its software drawing
-     * fails (a hardware bitmap in it), or the memory for it is short.
+     * has fewer read-backs left than the texture views it shows, it holds a surface the app's window does not draw
+     * ({@link SurfaceView}), its software drawing fails (a hardware bitmap in it), or the memory for it is short.
      */
     static Frozen[] of(View[] views, Mounter mounter) {
         Frozen[] stills = new Frozen[views.length];
@@ -149,7 +149,8 @@ final class Frozen extends View {
             placed.set(0, 0, tw, th);
             m.mapRect(placed);
             if (!placed.intersects(area.left, area.top, area.right, area.bottom)) continue;
-            if (read.isEmpty() && budget.textured >= MAX_TEXTURED) return null;
+            // All of them or none: a still missing some would show their places empty.
+            if (budget.readBacks + read.size() >= MAX_READ_BACKS) return null;
             read.add(t);
             places.add(m);
             frames += Math.min(areaPixels, (long) tw * th);
@@ -184,7 +185,7 @@ final class Frozen extends View {
         }
         budget.pixels -= spent;
         if (web) budget.web++;
-        if (!read.isEmpty()) budget.textured++;
+        budget.readBacks += read.size();
         try {
             Canvas c = new Canvas(still);
             c.scale(sx, sy);

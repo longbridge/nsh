@@ -69,6 +69,11 @@ public final class HeroFlightRegression extends Instrumentation {
     private static final int MOVED = 98, SCALED = 99, TURNED = 100, MOVER = 101, SCALER = 102, TURNER = 103;
     /** The heroes {@link #heroesFrozenInFlight} deletes: a web view, a component, and a box holding a component. */
     private static final int HERO_WEB = 104, HERO_COMPONENT = 105, HERO_HOLDER = 106, HERO_NESTED = 107;
+    /**
+     * The components {@link #wallInDeletedPage} deletes: a page-sized one showing {@link #WALL_SIDE} squared texture
+     * views, and a small one showing one.
+     */
+    private static final int WALL = 120, WALL_SIDE = 3, WALL_SMALL = 121;
     /** How a pop comes while its page's push still runs ({@link #poppedDuringPush}). */
     private static final int BY_BUTTON = 0, BY_APP_BACK = 1, BY_APP_ROUTES = 2, BY_GESTURE = 3;
     private static final int BLUE = 0xff1e88e5, YELLOW = 0xfffdd835, MAGENTA = 0xffd81b60, GREEN = 0xff43a047,
@@ -213,6 +218,8 @@ public final class HeroFlightRegression extends Instrumentation {
             passed.add("components moved, scaled and turned by what holds them deleted in a page that leaves");
             heroesFrozenInFlight();
             passed.add("a web view, a component and a component in a hero deleted while they fly");
+            wallInDeletedPage();
+            passed.add("a page-sized component with nine texture views deleted in a page that leaves");
             unseenInDeletedPage();
             passed.add("components out of sight deleted in a page that leaves");
             innerFlightInDeletedPage();
@@ -2604,6 +2611,114 @@ public final class HeroFlightRegression extends Instrumentation {
 
     private static boolean isCyan(int c) {
         return Color.red(c) < 60 && Color.green(c) > 200 && Color.blue(c) > 200;
+    }
+
+    /** A texture view filled blue once it has a surface ({@link #blue}), noting the size of each read-back. */
+    private android.view.TextureView readCounted(List<int[]> readBacks, CountDownLatch drawn) {
+        android.view.TextureView texture = new android.view.TextureView(host) {
+            @Override public Bitmap getBitmap(int width, int height) {
+                readBacks.add(new int[] {width, height});
+                return super.getBitmap(width, height);
+            }
+        };
+        texture.setSurfaceTextureListener(blue(drawn));
+        return texture;
+    }
+
+    /**
+     * The app deletes, in the page the finger drags back, a page-sized component showing nine texture views (a wall
+     * of video previews) and a small one showing one. Each texture view read back waits for the GPU, so a frame reads
+     * back at most two: the page-sized one, though it shows most, has no still rather than one with places left
+     * empty, and stops at once all the same; the small one has its still. Before, the frame counted the stills that
+     * read texture views back, not the texture views: the page-sized one read back its nine.
+     */
+    private void wallInDeletedPage() throws Exception {
+        routes(LIST, PAGE);
+        settled(PAGE);
+        Box pageRoot = host.screens[PAGE].root;
+        int[] ids = {WALL, WALL_SMALL};
+        int[] destroyed = new int[ids.length];
+        ComponentBox[] boxes = new ComponentBox[ids.length];
+        List<int[]> readBacks = new ArrayList<>();
+        CountDownLatch drawn = new CountDownLatch(WALL_SIDE * WALL_SIDE + 1);
+        onMain(() -> {
+            int w = pageRoot.getWidth(), h = pageRoot.getHeight(), s = w / 6;
+            FrameLayout wall = new FrameLayout(host);
+            for (int i = 0; i < WALL_SIDE * WALL_SIDE; i++) {
+                FrameLayout.LayoutParams at = new FrameLayout.LayoutParams(w / WALL_SIDE, h / WALL_SIDE);
+                at.leftMargin = i % WALL_SIDE * w / WALL_SIDE;
+                at.topMargin = i / WALL_SIDE * h / WALL_SIDE;
+                wall.addView(readCounted(readBacks, drawn), at);
+            }
+            FrameLayout small = new FrameLayout(host);
+            small.addView(readCounted(readBacks, drawn), new FrameLayout.LayoutParams(-1, -1));
+            View[] views = {wall, small};
+            int[][] frames = {{0, 0, w, h}, {s, s, s, s}};
+            for (int i = 0; i < ids.length; i++) {
+                ComponentBox box = new ComponentBox(host, host.mounter, ids[i]);
+                host.mounter.views.put(ids[i], box);
+                HostActivity.frame(box, frames[i][0], frames[i][1], frames[i][2], frames[i][3]);
+                pageRoot.addView(box);
+                box.attach(counted(views[i], destroyed, i));
+                boxes[i] = box;
+            }
+        });
+        List<Bitmap> stills = new ArrayList<>();
+        try {
+            require(drawn.await(10, TimeUnit.SECONDS), "the texture views draw");
+            sent();
+            onMain(() -> {
+                stacks().add(host.stack);
+                host.stack.backStarted();
+                host.stack.backProgressed(0.3f);
+            });
+            await(() -> host.stack.flight() != null && host.stack.flight().flying() > 0);
+            onMain(() -> {
+                host.stack.screens.remove((Integer) PAGE);
+                host.stack.popped.remove((Integer) PAGE);
+                host.stack.reconcile();
+                try {
+                    Frozen.refreshRate = 60;
+                    deleteBatch(ids);
+                } finally {
+                    Frozen.refreshRate = 0;
+                }
+                require(readBacks.size() <= 2, "the frame reads back at most two texture views (" + readBacks.size()
+                        + ")");
+                for (int i = 0; i < ids.length; i++) {
+                    require(destroyed[i] == 1, "component " + i + " hears at once that its element is gone ("
+                            + destroyed[i] + ")");
+                }
+                require(boxes[0].getChildCount() == 0, "the page-sized component with nine texture views has no still ("
+                        + boxes[0].getChildAt(0) + ")");
+                View shown = boxes[1].getChildAt(0);
+                require(shown instanceof Frozen, "the small component has a still (" + shown + ")");
+                stills.add(((Frozen) shown).still());
+                require(readBacks.size() == 1, "its texture view alone is read back (" + readBacks.size() + ")");
+            });
+            onMain(() -> require(host.stack.backInvoked(), "letting go ends the app's pop"));
+            settled(LIST);
+            await(() -> host.stack.flight() == null);
+            onMain(() -> {
+                for (int i = 0; i < ids.length; i++) {
+                    require(boxes[i].getParent() == null, "box " + i + " is let go once its page left");
+                    require(destroyed[i] == 1, "component " + i + " is told once (" + destroyed[i] + ")");
+                }
+            });
+            for (Bitmap still : stills) await(still::isRecycled);
+        } finally {
+            onMain(() -> {
+                stacks().remove(host.stack);
+                for (int i = 0; i < ids.length; i++) {
+                    host.mounter.views.remove(ids[i]);
+                    if (boxes[i] == null) continue;
+                    if (boxes[i].getParent() != null) pageRoot.removeView(boxes[i]);
+                    boxes[i].destroy();
+                }
+                host.mounter.views.put(PAGE, host.screens[PAGE]);
+            });
+        }
+        nothingSent("a page the app took out during the gesture");
     }
 
     /**
