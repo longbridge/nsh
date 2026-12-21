@@ -17,7 +17,10 @@
 //!   clipped and faded like its view by every frame, between what nsh draws
 //!   before it and what it draws after it, so nsh content over a page (a
 //!   dialog, a sheet, a menu) covers it. The window takes the input and
-//!   forwards to the page what nsh's hit testing gives it.
+//!   forwards to the page what nsh's hit testing gives it. In builds without
+//!   the `webview` feature, a web view logs a one-time warning and draws a
+//!   neutral placeholder (the core handles `onError`, `evaluate`, and web
+//!   view requests via `Environment::web_views: false`).
 //! - **Registered components**: [`crate::AppView::register_component`]
 //!   names a factory; the core creates a [`nsh_core::ViewKind::Native`] container,
 //!   names the component ([`MountItem::Component`]) and sends its props as
@@ -65,7 +68,7 @@ use std::{
 };
 
 use nsh_core::{
-    Bounds, Command, Cursor, EventKind, EventPayload, FocusDirection, NativeProps, NodeId,
+    Bounds, Color, Command, Cursor, EventKind, EventPayload, FocusDirection, NativeProps, NodeId,
     PayloadValue, Points, Size, geometry::Point,
 };
 use nsh_engine::{Access, EngineControl};
@@ -75,7 +78,13 @@ use windows::{
     Win32::{
         Foundation::{HWND, POINT, RECT},
         Graphics::{
+            Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
             DirectComposition::{IDCompositionDesktopDevice, IDCompositionVisual2},
+            DirectWrite::{
+                DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_WRAP, IDWriteTextFormat,
+            },
             Gdi::{
                 CombineRgn, CreateEllipticRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject,
                 HRGN, RGN_AND, RGN_DIFF, SetWindowRgn,
@@ -91,13 +100,14 @@ use windows::{
             },
         },
     },
-    core::Interface,
+    core::{HSTRING, Interface},
 };
 
 use crate::{
     compose::Composition,
+    gfx,
     image::AssetBase,
-    render::DrawCx,
+    render::{DrawCx, rect_f},
     surface::Surface,
     view::{Hosted, NshView},
 };
@@ -609,6 +619,8 @@ enum Host {
     Video(Rc<video::VideoItem>),
     #[cfg(feature = "webview")]
     Web(Rc<web::WebItem>),
+    #[cfg(not(feature = "webview"))]
+    Web(Rc<WebUnavailable>),
     Component(Rc<ComponentItem>),
 }
 
@@ -617,7 +629,6 @@ impl Host {
         match self {
             #[cfg(feature = "media")]
             Host::Video(v) => v.clone(),
-            #[cfg(feature = "webview")]
             Host::Web(w) => w.clone(),
             Host::Component(c) => c.clone(),
         }
@@ -626,7 +637,6 @@ impl Host {
     fn component(&self) -> Option<Rc<ComponentItem>> {
         match self {
             Host::Component(c) => Some(c.clone()),
-            #[cfg(any(feature = "webview", feature = "media"))]
             _ => None,
         }
     }
@@ -643,6 +653,8 @@ impl Drop for Host {
             Host::Video(v) => v.close(),
             #[cfg(feature = "webview")]
             Host::Web(w) => w.retire(),
+            #[cfg(not(feature = "webview"))]
+            Host::Web(_) => {}
             Host::Component(c) => c.close(),
         }
     }
@@ -663,6 +675,8 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
         nsh_core::ViewKind::Video => Host::Video(video::VideoItem::new(surface, id)),
         #[cfg(feature = "webview")]
         nsh_core::ViewKind::WebView => Host::Web(web::WebItem::new(surface, view)),
+        #[cfg(not(feature = "webview"))]
+        nsh_core::ViewKind::WebView => Host::Web(WebUnavailable::new()),
         _ => Host::Component(Rc::new(ComponentItem {
             surface: Rc::downgrade(surface),
             id,
@@ -800,6 +814,9 @@ pub(crate) fn props(surface: &Rc<Surface>, view: &NshView, props: &NativeProps) 
         }
         #[cfg(feature = "webview")]
         (Some(HostRef::Web(web)), NativeProps::WebView(p)) => web.set(surface, view, p),
+        // Nothing to configure on the placeholder.
+        #[cfg(not(feature = "webview"))]
+        (Some(HostRef::Web), NativeProps::WebView(_)) => {}
         _ => log::debug!("native: props for a view of another kind"),
     }
 }
@@ -876,6 +893,8 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
         (Some(HostRef::Video(video)), Command::Seek(seconds)) => video.seek(*seconds),
         #[cfg(feature = "webview")]
         (Some(HostRef::Web(web)), _) => web.command(command),
+        #[cfg(not(feature = "webview"))]
+        (Some(HostRef::Web), _) => {}
         (Some(HostRef::Component(item)), Command::Native { name, args }) => {
             item.with_component(|component| component.command(name, args));
         }
@@ -890,6 +909,8 @@ enum HostRef {
     Video(Rc<video::VideoItem>),
     #[cfg(feature = "webview")]
     Web(Rc<web::WebItem>),
+    #[cfg(not(feature = "webview"))]
+    Web,
     Component(Rc<ComponentItem>),
 }
 
@@ -900,6 +921,8 @@ impl Host {
             Host::Video(v) => HostRef::Video(v.clone()),
             #[cfg(feature = "webview")]
             Host::Web(w) => HostRef::Web(w.clone()),
+            #[cfg(not(feature = "webview"))]
+            Host::Web(_) => HostRef::Web,
             Host::Component(c) => HostRef::Component(c.clone()),
         }
     }
@@ -1849,6 +1872,91 @@ impl Emitter {
 #[cfg_attr(not(any(feature = "webview", feature = "media")), allow(dead_code))]
 fn error(message: String) -> EventPayload {
     EventPayload::Map(vec![("message", PayloadValue::Str(message))])
+}
+
+/// The placeholder's text format, made once per thread.
+fn placeholder_format() -> Option<IDWriteTextFormat> {
+    thread_local! {
+        static FORMAT: Option<IDWriteTextFormat> = {
+            // SAFETY: plain DirectWrite calls with valid strings.
+            unsafe {
+                gfx::dwrite()
+                    .CreateTextFormat(
+                        &HSTRING::from("Segoe UI"),
+                        None,
+                        DWRITE_FONT_WEIGHT_NORMAL,
+                        DWRITE_FONT_STYLE_NORMAL,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        14.0,
+                        &HSTRING::from(""),
+                    )
+                    .ok()
+                    .inspect(|f| {
+                        let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                        let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                        let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                    })
+            }
+        };
+    }
+    FORMAT.with(Clone::clone)
+}
+
+/// Draws a centered neutral gray placeholder message inside `size`.
+fn draw_placeholder(cx: &mut DrawCx<'_>, size: (f32, f32), text: &str) {
+    let Some(format) = placeholder_format() else {
+        return;
+    };
+    let text: Vec<u16> = text.encode_utf16().collect();
+    cx.push_clip_rect(0.0, 0.0, size.0, size.1);
+    // SAFETY: a Direct2D call between BeginDraw and EndDraw.
+    unsafe {
+        cx.dc.DrawText(
+            &text,
+            &format,
+            &rect_f(8.0, 0.0, (size.0 - 16.0).max(0.0), size.1),
+            cx.solid(Color::rgba(140, 140, 140, 255)),
+            D2D1_DRAW_TEXT_OPTIONS_NONE,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
+    }
+    cx.pop();
+}
+
+/// A web view in a runtime built without the `webview` feature: logs a
+/// one-time warning and draws a neutral placeholder. The core reports
+/// `onError` (`ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`) and rejects evaluations
+/// and requests via `Environment::web_views: false`.
+#[cfg(not(feature = "webview"))]
+struct WebUnavailable;
+
+#[cfg(not(feature = "webview"))]
+impl WebUnavailable {
+    fn new() -> Rc<Self> {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            log::warn!(
+                target: "js",
+                "WebView is not available: this runtime was built without the feature `webview`; it shows a placeholder"
+            );
+        });
+        Rc::new(Self)
+    }
+}
+
+#[cfg(not(feature = "webview"))]
+impl Hosted for WebUnavailable {
+    fn draw(&self, cx: &mut DrawCx<'_>, size: (f32, f32)) {
+        draw_placeholder(cx, size, "WebView is not available in this build");
+    }
+
+    fn hit(&self, _x: f32, _y: f32, _size: (f32, f32)) -> bool {
+        false
+    }
+
+    fn clips_to_bounds(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]
@@ -3259,5 +3367,126 @@ mod tests {
         assert_eq!(surface.whole_change(), whole_before);
         assert_eq!(surface.take_damage(), Some(vec![sentinel]));
         assert_eq!(secondary_damage.take_for(&win_root), Some(vec![sentinel]));
+    }
+
+    #[test]
+    fn draw_placeholder_paints_centered_text_without_panicking() {
+        struct Placeholder(&'static str);
+
+        impl Hosted for Placeholder {
+            fn draw(&self, cx: &mut DrawCx<'_>, size: (f32, f32)) {
+                draw_placeholder(cx, size, self.0);
+            }
+        }
+
+        assert!(placeholder_format().is_some());
+        let Ok(mut harness) = crate::render::TestFrameHarness::new((240, 80), 1.0) else {
+            return;
+        };
+        let empty = Surface::new(Default::default());
+        empty.resized((240, 80), 1.0);
+        harness.draw_whole(&empty).unwrap();
+        let blank = harness.read_all().unwrap();
+
+        let surface = Surface::new(Default::default());
+        surface.resized((240, 80), 1.0);
+        let view = NshView::new(2, nsh_core::ViewKind::View);
+        view.state_mut().frame = crate::geom::rect(0.0, 0.0, 240.0, 80.0);
+        let item: Rc<dyn Hosted> = Rc::new(Placeholder("WebView is not available in this build"));
+        view.set_native(&item, bounds(240.0, 80.0));
+        view.insert_before(&surface.root, None);
+        harness.draw_whole(&surface).unwrap();
+        let drawn = harness.read_all().unwrap();
+        assert_ne!(drawn, blank, "placeholder text must paint visible pixels");
+
+        // Narrow and empty boxes clamp the text layout rectangle without panicking.
+        for (w, h) in [(10.0, 10.0), (0.0, 0.0)] {
+            view.state_mut().frame = crate::geom::rect(0.0, 0.0, w, h);
+            view.set_native(&item, bounds(w, h));
+            harness.draw_whole(&surface).unwrap();
+        }
+    }
+
+    #[cfg(not(feature = "webview"))]
+    #[test]
+    fn webview_without_feature_hosts_placeholder_without_duplicate_error() {
+        use nsh_core::{EventMask, MountBatch, MountItem, ROOT_ID, ViewKind};
+
+        let surface = Surface::new(Default::default());
+        surface.resized((240, 80), 1.0);
+        surface.record_events();
+
+        let mut events = EventMask::default();
+        events.set(EventKind::Error, true);
+        surface.apply(&MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: 2,
+                    kind: ViewKind::WebView,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 2,
+                    frame: crate::geom::rect(0.0, 0.0, 240.0, 80.0),
+                },
+                MountItem::Events { id: 2, events },
+                MountItem::NativeProps {
+                    id: 2,
+                    props: NativeProps::WebView(Box::default()),
+                },
+            ],
+        });
+
+        {
+            let hosts = surface.native.hosts.borrow();
+            assert!(matches!(hosts.get(&2), Some(Host::Web(_))));
+            let item = hosts.get(&2).unwrap().item();
+            assert!(!item.hit(10.0, 10.0, (240.0, 80.0)));
+            assert!(item.clips_to_bounds());
+        }
+        assert!(component_item(&surface, 2).is_none());
+
+        // The core emits the unavailable Error event via `Environment::web_views: false`;
+        // the platform placeholder must not emit a duplicate Error.
+        assert!(surface.take_events().is_empty());
+
+        // Rendering draws the placeholder without panicking.
+        if let Ok(mut harness) = crate::render::TestFrameHarness::new((240, 80), 1.0) {
+            let empty = Surface::new(Default::default());
+            empty.resized((240, 80), 1.0);
+            harness.draw_whole(&empty).unwrap();
+            let blank = harness.read_all().unwrap();
+            harness.draw_whole(&surface).unwrap();
+            let drawn = harness.read_all().unwrap();
+            assert_ne!(
+                drawn, blank,
+                "WebView placeholder must paint visible pixels"
+            );
+        }
+
+        // Subsequent props and commands are safe no-ops on the placeholder.
+        surface.apply(&MountBatch {
+            items: vec![
+                MountItem::NativeProps {
+                    id: 2,
+                    props: NativeProps::WebView(Box::default()),
+                },
+                MountItem::Command {
+                    id: 2,
+                    command: Command::Reload,
+                },
+            ],
+        });
+        assert!(surface.take_events().is_empty());
+
+        // Deleting removes the placeholder host cleanly.
+        surface.apply(&MountBatch {
+            items: vec![MountItem::Delete { id: 2 }],
+        });
+        assert!(!surface.native.hosts.borrow().contains_key(&2));
     }
 }
