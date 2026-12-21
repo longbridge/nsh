@@ -78,7 +78,7 @@ fn decode_moz_url(bytes: &[u8]) -> Option<String> {
         .take_while(|&unit| unit != u16::from(b'\n') && unit != u16::from(b'\r') && unit != 0)
         .collect();
     let url = String::from_utf16(&first_line).ok()?;
-    nsh_core::platform::web_link(&url)
+    (url.len() <= nsh_core::open_url::MAX_URL_LEN).then_some(url)
 }
 
 #[derive(Default)]
@@ -380,12 +380,29 @@ fn split_value(value: &gtk::glib::Value) -> Dropped {
                 &mut dropped,
             );
         }
-    } else if let Ok(moz) = value.get::<&MozUrl>()
-        && let Some(link) = nsh_core::platform::web_link(&moz.0)
-    {
-        dropped.links.push(link);
+    } else if let Ok(moz) = value.get::<&MozUrl>() {
+        classify_moz_url(&moz.0, &mut dropped);
     }
     dropped
+}
+
+fn classify_moz_url(uri: &str, dropped: &mut Dropped) {
+    // Unlike a GFile, a browser's URL has no backing path to vouch for it.
+    // Require an absolute file: URL before resolving it (URL parsing alone
+    // would turn file:relative into an absolute path).
+    if uri
+        .get(..6)
+        .is_some_and(|s| s.eq_ignore_ascii_case("file:/"))
+    {
+        if let Some(path) = nsh_core::access::file_url_path(uri)
+            && path.is_absolute()
+            && !path.as_os_str().as_encoded_bytes().contains(&0)
+        {
+            dropped.uris.push(uri.to_owned());
+        }
+    } else if let Some(link) = nsh_core::platform::web_link(uri) {
+        dropped.links.push(link);
+    }
 }
 
 fn classify_file_entry(uri: String, has_absolute_path: bool, dropped: &mut Dropped) {
@@ -707,7 +724,7 @@ mod tests {
     }
 
     #[test]
-    fn decode_moz_url_handles_utf16_with_and_without_bom_title_and_rejects_other_schemes() {
+    fn decode_moz_url_reads_only_the_first_utf16_line_with_or_without_bom() {
         let utf16le =
             |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_le_bytes).collect() };
         let utf16be =
@@ -715,7 +732,7 @@ mod tests {
 
         assert_eq!(
             decode_moz_url(&utf16le("https://Example.COM/page?a=1\nExample Page")).as_deref(),
-            Some("https://example.com/page?a=1")
+            Some("https://Example.COM/page?a=1")
         );
 
         let mut with_le_bom = vec![0xFF, 0xFE];
@@ -737,17 +754,33 @@ mod tests {
             Some("https://example.com/nul")
         );
 
-        for rejected in [
-            "javascript:alert(1)\nBookmarklet",
-            "file:///tmp/a.txt\nLocal",
-            "ftp://example.com/a.zip\nArchive",
-        ] {
-            assert_eq!(decode_moz_url(&utf16le(rejected)), None, "{rejected}");
-        }
-
+        let too_long = format!("file:///{}", "a".repeat(nsh_core::open_url::MAX_URL_LEN));
+        assert_eq!(decode_moz_url(&utf16le(&too_long)), None);
         assert_eq!(decode_moz_url(&[]), None);
         assert_eq!(decode_moz_url(b"https://example.com"), None);
         assert_eq!(decode_moz_url(&[0x00, 0xD8]), None);
+    }
+
+    #[test]
+    fn browser_file_urls_must_name_local_absolute_paths() {
+        for uri in ["file:///tmp/a%20b.txt", "FILE://localhost/tmp/a.txt"] {
+            let mut dropped = Dropped::default();
+            classify_moz_url(uri, &mut dropped);
+            assert_eq!(dropped.uris, [uri]);
+            assert!(dropped.links.is_empty());
+        }
+        for uri in [
+            "file://remote/tmp/a.txt",
+            "file:relative.txt",
+            "file:///tmp/a%00b",
+            "/tmp/a.txt",
+            "javascript:alert(1)",
+            "ftp://localhost/a.zip",
+        ] {
+            let mut dropped = Dropped::default();
+            classify_moz_url(uri, &mut dropped);
+            assert!(dropped.is_empty(), "{uri}");
+        }
     }
 
     #[test]
@@ -885,6 +918,20 @@ mod tests {
                 Dropped {
                     uris: Vec::new(),
                     links: vec!["https://example.com/from-stream".into()],
+                }
+            );
+
+            let local = deserialize(
+                "file:///tmp/a%20b.txt\r\nLocal file"
+                    .encode_utf16()
+                    .flat_map(u16::to_le_bytes)
+                    .collect(),
+            );
+            assert_eq!(
+                split_value(&local),
+                Dropped {
+                    uris: vec!["file:///tmp/a%20b.txt".into()],
+                    links: Vec::new(),
                 }
             );
 

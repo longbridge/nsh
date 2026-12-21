@@ -249,7 +249,8 @@ upload what the app keeps. A drag that offers only text or links is no file drag
 of files over a text input inside the view goes to the view.
 
 Views with `onFileDrop` also receive web links dragged from a browser in `links` on both `onFileDragEnter` and
-`onFileDrop` (Rust: `FileDragEvent::links` and `FileDropEvent::links`). `uris` holds local `file:` URLs only. Only
+`onFileDrop` (Rust: `FileDragEvent::links` and `FileDropEvent::links`). `uris` holds local `file:` URLs only. On Linux,
+dragging a link to a local file from a browser also delivers its URL in `uris`. Only
 absolute `http:` and `https:` URLs with a host qualify as links. Native Shell ignores other schemes (`javascript:`,
 `data:`, `ftp:`), relative URLs and plain text. When a dragged item offers both a file (a local file, promised file or
 image data) and a URL, it arrives as that file only. Separate items in the same drag each arrive in their own field, in

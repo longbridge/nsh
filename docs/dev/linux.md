@@ -168,8 +168,8 @@ other `GFile`s with absolute local paths (including GVfs FUSE mounts) are delive
 file URLs in `uris`, preserving filename escaping, with the drop point in the window's
 coordinates (`pagePosition`, `EventPayload::FileDropAt`). Browser anchor drags that offer
 only `text/x-moz-url` (UTF-16 `url\ntitle`, as Chromium sends on X11 and Wayland) are
-decoded by the registered deserializer and classified through `web_link` into `links`;
-other schemes are dropped. Drags with links send `EventPayload::FileContents` on entry
+decoded by the registered deserializer. Local absolute `file:` URLs go to `uris` and
+`web_link` sends HTTP(S) URLs to `links`. Other schemes are dropped. Drags with links send `EventPayload::FileContents` on entry
 and drop (carrying any local `uris` beside `links`), while local-file-only drags keep
 `FileDrop` / `FileDropAt` and a preloaded drag with neither local files nor web links is
 refused. GTK takes no picture data or file promises, so an image dragged out of a browser
