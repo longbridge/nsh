@@ -325,6 +325,16 @@ pub(crate) fn root_view(surface: &Surface, id: NodeId) -> Option<NshView> {
     get(surface, id).map(|w| w.view.clone())
 }
 
+/// The root views of all open secondary windows of `surface`.
+pub(crate) fn roots(surface: &Surface) -> Vec<NshView> {
+    surface
+        .windows
+        .borrow()
+        .iter()
+        .map(|w| w.view.clone())
+        .collect()
+}
+
 /// The window `view` shows in: the dialog root of the window of the app's
 /// own its tree is in, else `ROOT_ID` (the main window's tree, or none).
 pub(crate) fn window_of(surface: &Surface, view: &NshView) -> NodeId {

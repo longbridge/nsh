@@ -390,6 +390,9 @@ fn preferred_languages(locale: Locale) -> Languages {
 /// (`active`), or another app's window was activated.
 pub(crate) fn app_activated(surface: &Surface, active: bool) {
     ACTIVE.with(|a| a.set(Some(active)));
+    if !active {
+        crate::input::app_deactivated(surface);
+    }
     lifecycle_changed(surface);
 }
 

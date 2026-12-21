@@ -1987,6 +1987,17 @@ fn hold_press(
     Some(LRESULT(0))
 }
 
+#[cfg(test)]
+pub(crate) fn set_window_press_for_test(surface: &Surface, view: crate::view::NshView) {
+    *surface.input.window_press.borrow_mut() = Some(WindowPress {
+        hwnd: HWND::default(),
+        pixels: (0, 0),
+        at: (0.0, 0.0),
+        screen: LPARAM(0),
+        view,
+    });
+}
+
 /// Takes window `hwnd`'s held press, if any.
 fn take_press(surface: &Surface, hwnd: HWND) -> Option<WindowPress> {
     let mut held = surface.input.window_press.borrow_mut();
