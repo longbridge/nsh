@@ -14,7 +14,8 @@
 //! A *session* lasts from a request until the list closes. It keeps where
 //! the query starts (`queryStart`): the query is the text from there to
 //! the caret, and typing on in that word refines it locally, without
-//! asking again unless the last answer was `incomplete`. It ends when the
+//! asking again unless the last answer was `incomplete` or included
+//! additional edits tied to that version of the text. It ends when the
 //! caret leaves the word (left of its start or across a character that is
 //! not a word's), an edit lands elsewhere, the selection grows, a
 //! character that is neither a word's nor a trigger is typed, the editor
@@ -42,7 +43,7 @@ use nsh_core::{
 };
 
 use super::{
-    EditorEvent, EditorPart, EditorPosition, EditorRange,
+    EditorEdit, EditorEvent, EditorPart, EditorPosition, EditorRange,
     buffer::{Bias, Change, map_offset},
     commands::Outcome,
     controller::Ed,
@@ -99,6 +100,11 @@ pub struct EditorCompletionItem {
     /// to the caret).
     #[prop(skip_none)]
     pub range: Option<EditorRange>,
+    /// Other replacements in the same document to apply once with the
+    /// completion, in the same undo step. All ranges must be valid and
+    /// disjoint in the text at the time of the request.
+    #[prop(skip_none)]
+    pub additional_text_edits: Option<Vec<EditorEdit>>,
 }
 
 impl EditorCompletionItem {
@@ -447,12 +453,20 @@ fn holds(st: &State, query_start: usize) -> bool {
 
 // State.
 
+/// Whether the answer can still be used while the query changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refresh {
+    /// Keep showing the partial list while asking for more.
+    Incomplete,
+    /// Discard replacements tied to the previous document version.
+    Edits,
+}
+
 /// The list the app's answer filled.
 #[derive(Debug)]
 struct Menu {
     items: Vec<EditorCompletionItem>,
-    /// The app's list is not all there is: typing on asks again.
-    incomplete: bool,
+    refresh: Option<Refresh>,
     /// Where the caret was when the request that produced this menu was sent.
     request_pos: EditorPosition,
     /// UTF-16 length of `request_pos.line` when that request was sent, used to
@@ -474,6 +488,7 @@ struct Session {
     /// Where the query starts.
     query_start: usize,
     trigger: EditorCompletionTrigger,
+    character: Option<String>,
     /// The buffer's version the session was last checked at.
     version: u64,
     /// The buffer's version when request `id` was issued.
@@ -699,6 +714,8 @@ pub(crate) struct Completion {
     rev: Signal<u64>,
     /// The list shows (a session with matches).
     open: Signal<bool>,
+    /// Escape can still cancel a list awaiting fresh document edits.
+    refreshing_edits: Signal<bool>,
     /// An inline completion shows.
     ghost: Signal<bool>,
     /// A snippet's placeholders are being walked.
@@ -717,6 +734,7 @@ impl Completion {
             inner: Rc::default(),
             rev: signal(0),
             open: signal(false),
+            refreshing_edits: signal(false),
             ghost: signal(false),
             snippet: signal(false),
             list_y: signal(px(0.0)),
@@ -744,6 +762,10 @@ impl Ed {
         let ed = self.clone();
         effect(move || {
             if !ed.completion.open.get() {
+                if ed.completion.refreshing_edits.get() {
+                    let e = ed.clone();
+                    on_key_with("escape", always(), move |_| e.hide_completions());
+                }
                 return;
             }
             let bind = |keys: &str, repeat: bool, f: Rc<dyn Fn(&Ed)>| {
@@ -839,7 +861,12 @@ impl Ed {
         }
         self.hide_inline_completion();
         enum Next {
-            Request(usize, EditorCompletionTrigger, Option<String>, bool),
+            Request(
+                usize,
+                EditorCompletionTrigger,
+                Option<String>,
+                Option<Refresh>,
+            ),
             Refine,
             Close,
             Nothing,
@@ -890,14 +917,16 @@ impl Ed {
                     start,
                     EditorCompletionTrigger::Character,
                     Some(character),
-                    false,
+                    None,
                 )
             } else if last.is_some_and(|c| st.language.is_word_char(c)) && primary.is_empty() {
                 match &inner.session {
                     Some(s) if holds(&st, s.query_start) => {
-                        match s.menu.as_ref().is_some_and(|m| m.incomplete) {
-                            true => Next::Request(s.query_start, s.trigger, None, true),
-                            false => Next::Refine,
+                        match s.menu.as_ref().and_then(|m| m.refresh) {
+                            Some(refresh) => {
+                                Next::Request(s.query_start, s.trigger, None, Some(refresh))
+                            }
+                            None => Next::Refine,
                         }
                     }
                     _ => {
@@ -912,7 +941,7 @@ impl Ed {
                                 word_start(&st, caret),
                                 EditorCompletionTrigger::Typing,
                                 None,
-                                false,
+                                None,
                             ),
                             false => Next::Close,
                         }
@@ -969,12 +998,14 @@ impl Ed {
             inner.session.as_ref().and_then(|s| {
                 s.menu
                     .as_ref()
-                    .filter(|m| m.incomplete)
-                    .map(|_| (s.query_start, s.trigger))
+                    .and_then(|m| m.refresh)
+                    .map(|refresh| (s.query_start, s.trigger, refresh))
             })
         };
         match again {
-            Some((start, trigger)) => self.request_completions(start, trigger, None, true),
+            Some((start, trigger, refresh)) => {
+                self.request_completions(start, trigger, None, Some(refresh))
+            }
             None => self.refine_completions(),
         }
     }
@@ -1043,14 +1074,14 @@ impl Ed {
     // Requests and answers.
 
     /// Asks for completions at the caret, the query from `query_start`.
-    /// `again`: the session's word asked about again (the last answer was
-    /// incomplete), keeping its list meanwhile.
+    /// `again`: the session's word asked about again. Keep a provisional
+    /// list only if its items can follow edits to the query.
     fn request_completions(
         &self,
         query_start: usize,
         trigger: EditorCompletionTrigger,
-        character: Option<String>,
-        again: bool,
+        mut character: Option<String>,
+        again: Option<Refresh>,
     ) {
         if self.read_only() {
             self.hide_completions();
@@ -1068,7 +1099,11 @@ impl Ed {
                 .position(st.buffer.line_end(st.buffer.line_of(caret)))
                 .column;
             match &mut inner.session {
-                Some(s) if again => {
+                Some(s) if again.is_some() => {
+                    if again == Some(Refresh::Edits) {
+                        s.menu = None;
+                        character = s.character.clone();
+                    }
                     s.id = id;
                     s.version = version;
                     s.requested_version = version;
@@ -1080,6 +1115,7 @@ impl Ed {
                         id,
                         query_start,
                         trigger,
+                        character: character.clone(),
                         version,
                         requested_version: version,
                         requested_caret,
@@ -1098,6 +1134,9 @@ impl Ed {
                 character,
             }
         };
+        self.completion
+            .refreshing_edits
+            .set(again == Some(Refresh::Edits));
         self.refine_completions();
         self.cx.emit(EditorEvent::CompletionRequest(event));
     }
@@ -1117,7 +1156,7 @@ impl Ed {
         self.hide_completions();
         self.hide_inline_completion();
         self.focus();
-        self.request_completions(start, EditorCompletionTrigger::Invoked, None, false);
+        self.request_completions(start, EditorCompletionTrigger::Invoked, None, None);
     }
 
     /// The app's answer to request `id`: the list shows, filtered by the
@@ -1159,16 +1198,29 @@ impl Ed {
         }
         if items.is_empty() {
             if incomplete && edited {
-                self.request_completions(query_start, trigger, None, true);
+                self.request_completions(query_start, trigger, None, Some(Refresh::Incomplete));
             } else {
                 self.hide_completions();
             }
             return;
         }
+        let has_edits = items.iter().any(|item| {
+            item.additional_text_edits
+                .as_ref()
+                .is_some_and(|edits| !edits.is_empty())
+        });
+        if has_edits && edited {
+            self.request_completions(query_start, trigger, None, Some(Refresh::Edits));
+            return;
+        }
         if let Some(s) = &mut self.completion.inner.borrow_mut().session {
             s.menu = Some(Menu {
                 items,
-                incomplete,
+                refresh: if has_edits {
+                    Some(Refresh::Edits)
+                } else {
+                    incomplete.then_some(Refresh::Incomplete)
+                },
                 request_pos,
                 request_line_utf16,
                 hits: Vec::new(),
@@ -1176,10 +1228,11 @@ impl Ed {
                 kinds: false,
             });
         }
+        self.completion.refreshing_edits.set(false);
         self.hide_inline_completion();
         self.refine_completions();
         if incomplete && edited {
-            self.request_completions(query_start, trigger, None, true);
+            self.request_completions(query_start, trigger, None, Some(Refresh::Incomplete));
         }
     }
 
@@ -1224,6 +1277,7 @@ impl Ed {
     pub(crate) fn hide_completions(&self) {
         let had = self.completion.inner.borrow_mut().session.take().is_some();
         if had {
+            self.completion.refreshing_edits.set(false);
             self.completion.open.set(false);
             self.completion.rev.update(|r| *r += 1);
         }
@@ -1300,19 +1354,20 @@ impl Ed {
             self.end_snippet();
             return;
         }
-        let found = {
+        let found = (|| {
             let st = self.st.borrow();
             let mut inner = self.completion.inner.borrow_mut();
-            let Some(s) = inner.session.take() else {
-                return;
-            };
-            let Some(menu) = s.menu else { return };
-            let Some(hit) = menu.hits.get(index.unwrap_or(menu.selected)) else {
-                return;
-            };
-            let item = menu.items[hit.index].clone();
+            let s = inner.session.take()?;
+            let mut menu = s.menu?;
+            let hit = menu.hits.get(index.unwrap_or(menu.selected))?;
+            let item = menu.items.swap_remove(hit.index);
+            let extra = item.additional_text_edits.as_deref().unwrap_or_default();
+            if !extra.is_empty() && s.requested_version != st.buffer.version() {
+                return None;
+            }
             let caret = st.primary_head();
             let range = match item.range {
+                Some(r) if !extra.is_empty() => checked_range(&st, r)?,
                 Some(mut r) => {
                     // An explicit replacement range was built for the text at
                     // request time: carry its end across edits typed in the
@@ -1339,12 +1394,16 @@ impl Ed {
                 .unwrap_or_else(|| item.label.clone());
             let snippet = (item.kind == Some(EditorCompletionKind::Snippet))
                 .then(|| snippet::Parsed::parse(text.as_ref()));
-            let edits = match &snippet {
+            let mut edits = match &snippet {
                 Some(parsed) => vec![(range.clone(), parsed.text.clone())],
-                None => completion_edits(&st, range.clone(), text.as_ref()),
+                None => completion_edits(&st, range.clone(), text.as_ref(), !extra.is_empty()),
             };
-            Some((item, range.start, edits, snippet))
-        };
+            let mut at = range.start;
+            if !extra.is_empty() {
+                at = add_completion_edits(&st, &mut edits, extra, at)?;
+            }
+            Some((item, at, edits, snippet))
+        })();
         self.completion.open.set(false);
         self.completion.rev.update(|r| *r += 1);
         let Some((item, at, edits, snippet)) = found else {
@@ -1477,7 +1536,7 @@ impl Ed {
 
     /// The ref's `edit`: the app's replacements, by position, as one undo
     /// step; overlapping ones after the first are dropped.
-    pub(crate) fn edit(&self, edits: &[super::EditorEdit]) {
+    pub(crate) fn edit(&self, edits: &[EditorEdit]) {
         let ranges = {
             let st = self.st.borrow();
             let mut ranges: Vec<(Range<usize>, String)> = edits
@@ -1662,10 +1721,53 @@ fn inline_due(ms: f64) -> Option<Instant> {
         .and_then(|delay| now().checked_add(delay))
 }
 
+/// The usual position conversion clamps out-of-bounds columns and split
+/// surrogate pairs. A completion with document edits must match exactly.
+fn checked_range(st: &State, range: EditorRange) -> Option<Range<usize>> {
+    let start = st.offset_of(range.start);
+    let end = st.offset_of(range.end);
+    (start <= end && st.position(start) == range.start && st.position(end) == range.end)
+        .then_some(start..end)
+}
+
+/// Validate the whole set, including replacements at secondary carets,
+/// before committing any of it. Snippet stops are relative to the start
+/// of the primary insertion in the resulting text.
+fn add_completion_edits(
+    st: &State,
+    edits: &mut Vec<(Range<usize>, String)>,
+    extra: &[EditorEdit],
+    start: usize,
+) -> Option<usize> {
+    for edit in extra {
+        edits.push((
+            checked_range(st, edit.range)?,
+            super::buffer::normalize(&edit.text).into_owned(),
+        ));
+    }
+    crate::sort::sort_by_key(edits, |(r, _)| (r.start, r.end));
+    let mut at = start;
+    for pair in edits.windows(2) {
+        let (left, right) = (&pair[0].0, &pair[1].0);
+        if right.start < left.end || right.start == left.start {
+            return None;
+        }
+    }
+    for (range, text) in edits.iter().take_while(|(r, _)| r.start < start) {
+        at = at - range.len() + text.len();
+    }
+    Some(at)
+}
+
 /// The edits accepting an item makes: `range` (around the primary caret)
 /// replaced with `text`, and the same at every other caret preceded by the
 /// same text as the primary one, within its line.
-fn completion_edits(st: &State, range: Range<usize>, text: &str) -> Vec<(Range<usize>, String)> {
+fn completion_edits(
+    st: &State,
+    range: Range<usize>,
+    text: &str,
+    match_suffix: bool,
+) -> Vec<(Range<usize>, String)> {
     let caret = st.primary_head();
     let mut edits = vec![(range.clone(), text.to_owned())];
     let (before, after) = (
@@ -1676,6 +1778,9 @@ fn completion_edits(st: &State, range: Range<usize>, text: &str) -> Vec<(Range<u
         return edits;
     }
     let prefix = st.buffer.slice(range.start..caret);
+    // A replacement extending past the caret must not consume unrelated
+    // characters (or part of one) at a secondary caret.
+    let suffix = (match_suffix && after != 0).then(|| st.buffer.slice(caret..range.end));
     let primary = st.selections.primary_index();
     for (i, s) in st.selections.all().iter().enumerate() {
         if i == primary || !s.is_empty() || s.head < before {
@@ -1688,6 +1793,9 @@ fn completion_edits(st: &State, range: Range<usize>, text: &str) -> Vec<(Range<u
             || end > st.buffer.line_end(line)
             || st.buffer.clip(start) != start
             || st.buffer.slice(start..s.head) != prefix
+            || suffix.as_ref().is_some_and(|expected| {
+                st.buffer.clip(end) != end || st.buffer.slice(s.head..end) != *expected
+            })
         {
             continue;
         }
@@ -2219,7 +2327,7 @@ mod tests {
             ],
             0,
         );
-        let edits = completion_edits(&st, 0..2, "foo");
+        let edits = completion_edits(&st, 0..2, "foo", false);
         assert_eq!(
             edits,
             vec![(0..2, "foo".to_string()), (3..5, "foo".to_string())]
