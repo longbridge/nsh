@@ -1886,7 +1886,30 @@ fn header_row(
             each(
                 list,
                 |def: &usize| *def,
-                move |def, _| title(titles_dt.clone(), def.get_untracked(), which, w, custom),
+                move |def, _| {
+                    let def = def.get_untracked();
+                    // The same definition index can name a different column
+                    // after a columns update. The title and its controls
+                    // capture these fields when built, not on every layout.
+                    let dt = titles_dt.clone();
+                    let identity = computed(move || {
+                        dt.layout_rev.get();
+                        dt.st.borrow().defs.get(def).map(|c| {
+                            (
+                                c.key.clone(),
+                                c.title.clone(),
+                                c.align,
+                                c.sortable,
+                                c.resizable,
+                            )
+                        })
+                    });
+                    let dt = titles_dt.clone();
+                    dynamic(move || {
+                        identity.get()?;
+                        Some(title(dt.clone(), def, which, w, custom))
+                    })
+                },
             )
         }))
 }

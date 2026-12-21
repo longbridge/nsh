@@ -2632,7 +2632,7 @@ fn shrinking_columns_during_column_resize_cancels_resize_and_tap() {
         4,
         vec![
             TouchAction::Down {
-                target: "id:resize:last".into(),
+                target: "id:resize:change".into(),
                 position: Some(point(px(0.0), px(10.0))),
             },
             TouchAction::Up,
@@ -2873,6 +2873,10 @@ fn changing_column_keys_reorders_within_zones_and_keeps_widths_and_hidden_places
     app.press_key("f9").unwrap();
     app.wait_for("id,c,a,b [100.0, 155.0, 100.0, 100.0]")
         .unwrap();
+    for key in ["id", "c", "a", "b"] {
+        app.screen().id(&format!("text:{key}")).unwrap();
+        app.screen().id(&format!("id:resize:{key}")).unwrap();
+    }
     assert!(app.shows("no move"));
 }
 
@@ -2905,6 +2909,8 @@ fn changing_a_title_keeps_the_dragged_column_order() {
     app.press_key("f8").unwrap();
     app.press_key("f9").unwrap();
     app.wait_for("ID,c,a [100.0, 100.0, 100.0, 100.0]").unwrap();
+    app.wait_for("text:ID").unwrap();
+    assert!(!app.shows("id"));
 }
 
 #[test]
