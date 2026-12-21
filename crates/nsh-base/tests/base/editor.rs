@@ -2596,7 +2596,18 @@ fn every_frame_of_a_text_given_with_folds_and_a_top_line_shows_both() {
         let mut app = Headless::start(config).expect("the engine starts");
         let (mut frames, mut shown) = (0, 0);
         let mut faults = Vec::new();
-        while app.next_batch(Duration::from_millis(500)).is_some() {
+        let started = std::time::Instant::now();
+        loop {
+            let Some(_) = app.next_batch(Duration::from_millis(500)) else {
+                if shown > 0 {
+                    break;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(10),
+                    "new value {new_value}, wrap {wrap}: the new text never showed"
+                );
+                continue;
+            };
             frames += 1;
             let (new_text, mut found) = first_frame_faults(app.screen());
             shown += usize::from(new_text);
@@ -2620,15 +2631,11 @@ fn every_frame_of_a_text_given_with_folds_and_a_top_line_shows_both() {
 
 /// The text of the row at the top of the view `editor`.
 fn top_row(app: &Headless) -> String {
-    let screen = app.screen();
-    let top = screen
-        .layout("id:editor")
-        .unwrap()
-        .expect("the editor")
-        .bounds
-        .origin
-        .y
-        .0;
+    top_row_of(app.screen()).expect("the editor")
+}
+
+fn top_row_of(screen: &Screen) -> Option<String> {
+    let top = screen.layout("id:editor").unwrap()?.bounds.origin.y.0;
     screen
         .layout_nodes()
         .iter()
@@ -2639,7 +2646,13 @@ fn top_row(app: &Headless) -> String {
         })
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(text, _)| text)
-        .unwrap_or_default()
+}
+
+fn wait_top_row(app: &mut Headless, row: &str) {
+    app.wait_until(&format!("the top row {row}"), Duration::from_secs(5), |s| {
+        top_row_of(s).as_deref() == Some(row)
+    })
+    .unwrap_or_else(|e| panic!("{e}; top row: {:?}", top_row_of(app.screen())));
 }
 
 fn fold_text(folds: &[EditorFoldRange]) -> String {
@@ -2896,12 +2909,10 @@ fn offset_now(app: &mut Headless) -> f32 {
 fn a_scroll_or_an_edit_lets_the_top_line_go() {
     for then in [0, 1, 2, 3, 4, 5, 7] {
         let mut app = start_sized::<Stays>(StaysProps { then }, 400.0, 500.0);
-        app.wait(Duration::from_millis(300)).unwrap();
-        assert_eq!(
-            top_row(&app).split(' ').nth(1),
-            Some("150"),
-            "then {then}: line 150 at the top"
-        );
+        app.wait_until("line 150 at the top", Duration::from_secs(5), |s| {
+            top_row_of(s).is_some_and(|row| row.split(' ').nth(1) == Some("150"))
+        })
+        .unwrap();
         let before = offset_now(&mut app);
         match then {
             1 => app.press("id:to-top").unwrap(),
@@ -2940,11 +2951,17 @@ fn a_scroll_or_an_edit_lets_the_top_line_go() {
 #[test]
 fn unfolding_a_fold_that_hides_the_requested_top_line_keeps_its_first_line_at_the_top() {
     let mut app = start_sized::<Stays>(StaysProps { then: 6 }, 400.0, 500.0);
-    app.wait(Duration::from_millis(300)).unwrap();
+    app.wait_until("line 22 at the top", Duration::from_secs(5), |s| {
+        top_row_of(s).is_some_and(|row| row.split(' ').nth(1) == Some("22"))
+    })
+    .unwrap();
     assert_eq!(top_row(&app).split(' ').nth(1), Some("22"));
     let before = offset_now(&mut app);
     app.press("id:unfold").unwrap();
-    app.wait(Duration::from_millis(300)).unwrap();
+    app.wait_until("line 23 shows", Duration::from_secs(5), |s| {
+        s.texts().iter().any(|t| t.starts_with("line 23 "))
+    })
+    .unwrap();
     assert_eq!(offset_now(&mut app), before);
     assert_eq!(top_row(&app).split(' ').nth(1), Some("22"));
     assert!(
@@ -3020,14 +3037,14 @@ fn Same(props: SameProps) -> impl IntoElement {
 #[test]
 fn a_new_text_restores_the_same_line_at_the_top_and_the_same_folds() {
     let mut app = start_sized::<Same>(SameProps { reveal: false }, 400.0, 400.0);
-    app.wait(Duration::from_millis(300)).unwrap();
+    wait_top_row(&mut app, "line 50");
     assert_eq!(top_row(&app), "line 50");
     assert!(app.screen().texts().iter().all(|t| t.trim() != "line 61"));
     app.press("id:to-top").unwrap();
-    app.wait(Duration::from_millis(100)).unwrap();
+    wait_top_row(&mut app, "line 0");
     assert_eq!(top_row(&app), "line 0");
     app.press("id:next").unwrap();
-    app.wait(Duration::from_millis(300)).unwrap();
+    wait_top_row(&mut app, "beta 50");
     assert_eq!(top_row(&app), "beta 50");
     assert!(
         app.screen()
@@ -3043,7 +3060,10 @@ fn a_new_text_restores_the_same_line_at_the_top_and_the_same_folds() {
 #[test]
 fn a_reveal_asked_after_the_top_line_wins() {
     let mut app = start_sized::<Same>(SameProps { reveal: true }, 400.0, 400.0);
-    app.wait(Duration::from_millis(300)).unwrap();
+    app.wait_until("line 250 shows", Duration::from_secs(5), |s| {
+        s.texts().iter().any(|t| t.trim() == "line 250")
+    })
+    .unwrap();
     assert!(
         app.screen().texts().iter().any(|t| t.trim() == "line 250"),
         "line 250 shows"
@@ -3197,7 +3217,7 @@ fn FileSwitch() -> impl IntoElement {
 #[test]
 fn a_file_switch_gives_the_new_text_its_own_folds_and_no_line_of_the_old_one() {
     let mut app = start_sized::<FileSwitch>((), 400.0, 600.0);
-    app.wait(Duration::from_millis(300)).unwrap();
+    wait_top_row(&mut app, "alpha 50");
     assert_eq!(top_row(&app), "alpha 50");
     // The reader scrolls to the top and unfolds.
     app.press("id:reader").unwrap();
@@ -3206,7 +3226,7 @@ fn a_file_switch_gives_the_new_text_its_own_folds_and_no_line_of_the_old_one() {
     // The new text has no line at the top: it stays at the top, with the
     // new folds; the old folds were not put on it first.
     app.press("id:swap").unwrap();
-    app.wait(Duration::from_millis(300)).unwrap();
+    wait_top_row(&mut app, "beta 0");
     assert_eq!(top_row(&app), "beta 0");
     assert!(
         app.screen()
@@ -3223,10 +3243,10 @@ fn a_file_switch_gives_the_new_text_its_own_folds_and_no_line_of_the_old_one() {
 #[test]
 fn a_new_text_without_a_requested_top_line_keeps_the_line_at_the_top() {
     let mut app = start_sized::<FileSwitch>((), 400.0, 600.0);
-    app.wait(Duration::from_millis(300)).unwrap();
+    wait_top_row(&mut app, "alpha 50");
     assert_eq!(top_row(&app), "alpha 50");
     app.press("id:swap").unwrap();
-    app.wait(Duration::from_millis(300)).unwrap();
+    wait_top_row(&mut app, "beta 50");
     assert_eq!(top_row(&app), "beta 50", "the scroll stayed");
 }
 
@@ -3581,7 +3601,18 @@ fn no_frame_of_a_file_switch_shows_the_new_text_at_the_old_top_line() {
     let mut app = start_sized::<FileSwitchFrames>((), 400.0, 400.0);
     let (mut frames, mut betas) = (0, 0);
     let mut faults = Vec::new();
-    while app.next_batch(Duration::from_millis(600)).is_some() {
+    let started = std::time::Instant::now();
+    loop {
+        let Some(_) = app.next_batch(Duration::from_millis(600)) else {
+            if betas > 0 {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "new text never showed at the old top line"
+            );
+            continue;
+        };
         frames += 1;
         let screen = app.screen();
         let editor = screen
