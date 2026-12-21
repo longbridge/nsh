@@ -25,7 +25,7 @@ group: platforms
 
 因此：
 
-- **Swift 或 Java/Kotlin 宿主加载 TSX。** 嵌入部分用 TSX 编写，用 `nsh build` 构建，把 bundle 加载进 `NshAppView` 或 `NshView`；签名包（`nsh publish`）可以不发版更新它。
+- **Swift 或 Java/Kotlin 宿主加载 TSX。** 嵌入部分用 TSX 编写，用 `nsh build` 构建，把 bundle 加载进 `NshAppView` 或 `NshView`；签名包（`nsh publish`）可以不发版更新它。预编译的 framework 和 AAR 不含你自己的代码，所以 TSX 用到 Rust nshm 模块的应用（TSX 与 Rust 混合项目）不能嵌入 Swift 或 Java/Kotlin 宿主。
 - **带 Rust 代码的宿主可以挂载 Rust 根组件**，即你的 crate 的根组件，不需要 JavaScript VM；同一个 `AppView` 也能加载 TSX bundle。
 - 桌面端的 `AppView` 都是 Rust API。用 Swift、C# 或 C++ 编写的桌面应用目前还没有对应的宿主视图。
 
@@ -131,7 +131,7 @@ fn show(container: &UIView) -> AppView {
    }
    ```
 
-布局参数决定区域。完整示例见 `examples/embed-android`；视图的全部方法见 [Android](./android.md#nshview)。AAR 运行 TSX；Rust 应用在 Android 上以 `nsh package --target android` 构建的 APK 发布。
+布局参数决定区域。完整示例见 `examples/embed-android`；视图的全部方法见 [Android](./android.md#nshview)。AAR 只运行 TSX，不能加载你自己的 Rust 代码或 Rust nshm 模块；Rust 应用或 TSX 与 Rust 混合的应用在 Android 上以 `nsh package --target android` 构建的 APK 发布。
 
 ## 桌面端
 
