@@ -5299,6 +5299,13 @@ style parent:parent:text:fig backgroundColor #110000ff
 expect No fruit
 expect Fetching fruit
 expect More: 1
+# Changing the key sequence moves both titles and cells without a drag event.
+tap id:reverse
+tap id:dump
+expect Order: Qty,Name / 1,apple moves: 0
+tap id:reverse
+tap id:dump
+expect Order: Name,Qty / apple,1 moves: 0
 covers [props] DataTable.groups
 covers [props] DataTable.renderHeaderCell
 covers [props] DataTable.fontSize

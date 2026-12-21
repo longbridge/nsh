@@ -111,15 +111,20 @@ and no longer grows. `autoFit` (`Dt::auto_fit`, run when the columns or the rows
 and sets the base without settling or reporting, once per column; `Columns::updated` carries the bases, the settled
 and the fitted columns over by key, as it does the widths the user dragged.
 
+## Updating columns
+
+`Columns::updated` matches widths by key. If the key sequence changed, it uses the new definition order within
+each fixed zone; otherwise it keeps the user's moves, including when titles or visibility change. `onColumnMove`
+reports visible positions but includes hidden keys in `order`. To reset or restore an order after a drag, the app
+keeps `columns` in sync with that event: passing the previous input sequence again does not move columns.
+
 ## Hidden columns
 
 `DataTableColumn.hidden` leaves a column out of the layout: no title, cells or width, so it cannot be pressed,
 selected, resized or moved, and dumps and copies leave it out. `Columns` keeps every definition in a model order
 (`all`, `columns.rs`) and shows the visible ones in display order, so a hidden column keeps its base width, settled
 state and place and comes back where it was when shown again; `columnWidths` still reports its width, by definition
-index, and `columnOrder()` reports the full model order, hidden columns included. Controlled `columnOrder` and
-`setColumnOrder(order)` reorder `all` within each fixed zone without remounting the table or losing widths and scroll
-offsets. Hidden columns are not counted in the table's width or the room that `grow` shares, so hiding one widens
+index. Hidden columns are not counted in the table's width or the room that `grow` shares, so hiding one widens
 those that grow. A selection whose column hides is cleared, and the table rejects a ref `select` that names a
 hidden column, logged as a `DataTable.select` warning. Group spans count the columns shown, so an app that hides a
 column inside a group adjusts that group's `span`.

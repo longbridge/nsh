@@ -271,15 +271,14 @@ title shows it. Because the app owns the order, sorting works the same over a mi
 
 A drag of a column's trailing edge resizes it within its `minWidth` and `maxWidth`, and `onColumnResize({ key, width })`
 reports every step. Pressing the edge twice in a row fits the column to its widest text and title. A drag of a title moves the column, and a line shows where it will drop; `onColumnMove` reports
-`{ key, from, to, order }`, `order` being the `key`s of all the columns in the order shown. Fixed columns stay among
+`{ key, from, to, order }`, with `order` containing every column's `key` in its current order, hidden columns included. Fixed columns stay among
 the ones fixed at their side. `resizableColumns` and `movableColumns` turn both off for the table, and a column's `resizable` and
 `movable` win over them.
 
-Pass `columnOrder` (an array of column `key`s) to control the column order from the app — for a column chooser, saved
-preferences, or a reset — without remounting the table or losing scroll offsets and resized widths. Fixed columns stay
-within their side, hidden columns keep their place in the order, unknown or repeated keys are ignored, and columns not
-listed follow in their `columns` order. The ref's `columnOrder()` reads the full order (hidden columns included) and
-`setColumnOrder(order)` updates it imperatively without `onColumnMove`.
+Changing the order of the keys in `columns` moves the columns within each fixed zone. Widths follow their keys.
+With the same key sequence, edits such as renaming or hiding a column keep the user's moves. To reset or restore
+an order after a drag, keep `columns` in sync by reordering its definitions to match `event.order` in `onColumnMove`;
+passing the same key sequence again does not reset the table.
 
 ## Filling the width
 
@@ -375,8 +374,6 @@ and logs a warning naming the method and the value; `fitColumn` rejects with a `
 | `visibleRows()`, `visibleColumns()` | The rows and the scrolling columns in view, as `{ start, end }` (`end` excluded). |
 | `columnWidths()` | The widths now, in the order of `columns`. |
 | `setColumnWidth(key, width)` | Sets a column's width, within its limits. |
-| `columnOrder()` | The `key`s of every column, hidden ones included, in their order now. |
-| `setColumnOrder(order)` | Sets the columns' order by `key` within each fixed zone, without `onColumnMove`. |
 | `fitColumn(key)` | Sets a column as wide as its widest text and its title need, among the rows in view and up to a thousand more around them. It returns the width. |
 | `dump(start?, end?)` | The texts of the rows given (default all those held) and of the titles, as shown: `{ headers, rows }`, for export. |
 | `copy()` | Puts the selection's text on the clipboard. Tabs separate columns and line breaks separate rows. |
@@ -445,7 +442,6 @@ parts provide the table's structure and alignment; their classes supply the appe
 | Prop | Rust | Type | Default | Description |
 |---|---|---|---|---|
 | `columns` | `.columns(..)` | `DataTableColumn[]` | `[]` | The columns, left to right. Those fixed at the left lead, those fixed at the right close. |
-| `columnOrder` | `.column_order(..)` | `string[]` | | The `key`s of the columns in the order to show them (fixed columns stay in their zones; unlisted columns follow in `columns` order). |
 | `data` | `.data(..)` | `Row[]` | `[]` | The rows: objects by column `key`, or arrays by position. |
 | `rowCount` | `.row_count(..)` | `number` | the rows held | How many rows there are in all. |
 | `dataStart` | `.data_start(..)` | `number` | `0` | The row of the first row of `data`. |
@@ -495,7 +491,7 @@ parts provide the table's structure and alignment; their classes supply the appe
 | `onContextMenu` | `.on_context_menu(\|event: &DataTableContextMenu\| ..)` | A context menu was asked for: `{ row?, column?, x, y }`, the point in the root view. |
 | `onSortChange` | `.on_sort_change(\|sort: &Option<DataTableSort>\| ..)` | A sort button was pressed: `{ sort }`, the next sort `{ key, direction }` or `null`. |
 | `onColumnResize` | `.on_column_resize(\|key: &SharedString, width: &Points\| ..)` | A column was resized (`{ key, width }`), at every step of a drag and once more when a fit sets it. |
-| `onColumnMove` | `.on_column_move(\|event: &DataTableColumnMove\| ..)` | A column was moved: `{ key, from, to, order }`. |
+| `onColumnMove` | `.on_column_move(\|event: &DataTableColumnMove\| ..)` | A column was moved: `{ key, from, to, order }`. `order` contains all column keys, hidden columns included. |
 | `onVisibleRowsChange` | `.on_visible_rows_change(\|range: &DataTableRange\| ..)` | The rows in view changed: `{ range }`, a `{ start, end }`. Fetch rows from here. |
 | `onVisibleColumnsChange` | `.on_visible_columns_change(\|range: &DataTableRange\| ..)` | The scrolling columns in view changed: `{ range }`. |
 | `onLoadMore` | `.on_load_more(\|\| ..)` | The rows in view came within `loadMoreThreshold` of the last while `hasMore` and not `loading`. |

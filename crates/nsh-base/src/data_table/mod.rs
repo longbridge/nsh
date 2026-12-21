@@ -368,9 +368,9 @@ pub struct DataTableColumnMove {
     pub key: SharedString,
     /// Where it was among the columns shown, from 0.
     pub from: u32,
-    /// Where it is now.
+    /// Where it is now among the columns shown, from 0.
     pub to: u32,
-    /// The `key`s of all the columns, in the order shown now.
+    /// The `key`s of all columns in their current order, including hidden ones.
     pub order: Vec<SharedString>,
 }
 
@@ -437,15 +437,10 @@ pub struct DataTableDump {
 #[derive(Clone, Copy, PartialEq, Props)]
 #[props(generic)]
 pub struct DataTableProps {
-    /// The columns, left to right. Fixed ones lead.
+    /// The columns, left to right within each fixed zone. Changing the key
+    /// sequence reorders them; other edits preserve the user's moves.
     #[prop(default)]
     pub columns: Prop<Vec<DataTableColumn>>,
-    /// The `key`s of the columns in the order to show them (fixed columns stay
-    /// in their zones, and hidden columns keep their place in this order).
-    /// Columns not listed follow in their `columns` order, and unknown or
-    /// repeated keys are ignored; when omitted, columns keep their `columns`
-    /// order and any moves the user makes.
-    pub column_order: Prop<Option<Vec<SharedString>>>,
     /// The rows: objects whose fields the columns' `key`s name, or arrays
     /// the columns index. Numbers, booleans and strings show as text.
     #[prop(default)]
@@ -685,18 +680,6 @@ impl DataTableApi {
     /// Sets the width of the column `key` (within its limits).
     pub fn set_column_width(&self, key: String, width: Points) {
         self.dt.set_column_width(&key, width, false);
-    }
-
-    /// The `key`s of every column, hidden ones included, in their order now.
-    pub fn column_order(&self) -> Vec<SharedString> {
-        self.dt.column_order()
-    }
-
-    /// Sets the columns' order by `key` (within each column's fixed zone),
-    /// without `onColumnMove`. Columns not listed follow in their `columns`
-    /// order, and unknown or repeated keys are ignored.
-    pub fn set_column_order(&self, order: Vec<SharedString>) {
-        self.dt.set_column_order(&order);
     }
 
     /// Sets the column `key` as wide as its widest text in the rows given

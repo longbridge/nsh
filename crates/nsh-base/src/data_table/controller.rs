@@ -266,18 +266,6 @@ fn spec_of(column: &DataTableColumn) -> Spec {
     }
 }
 
-/// Maps each definition index in `defs` to its first occurrence in `order`
-/// (`usize::MAX` when unlisted; unknown and duplicate keys are ignored).
-fn order_ranks(defs: &[DataTableColumn], order: &[SharedString]) -> Vec<usize> {
-    let mut first = FxHashMap::default();
-    for (at, key) in order.iter().enumerate() {
-        first.entry(key.as_str()).or_insert(at);
-    }
-    defs.iter()
-        .map(|def| first.get(def.key.as_str()).copied().unwrap_or(usize::MAX))
-        .collect()
-}
-
 impl Dt {
     pub(crate) fn new(props: DataTableProps, cx: Scope<DataTableEvent>) -> Dt {
         let classes = props.cell_classes;
@@ -339,7 +327,6 @@ impl Dt {
             cell_classes,
         };
         dt.sync_columns();
-        dt.sync_column_order();
         dt.sync_room();
         dt.sync_auto_fit();
         dt.sync_selection();
@@ -396,8 +383,8 @@ impl Dt {
 
     // Props to state.
 
-    /// The columns follow the app's `columns`: the widths a user dragged
-    /// and the order they moved to stay for the columns that stay.
+    /// Widths follow keys. A change in the app's key sequence replaces the
+    /// dragged order; edits to the same sequence leave it alone.
     fn sync_columns(&self) {
         let dt = self.clone();
         effect(move || {
@@ -414,12 +401,6 @@ impl Dt {
                         .collect();
                     let by_key = |new: usize| index.get(defs[new].key.as_str()).copied();
                     st.columns = st.columns.updated(specs, by_key);
-                    dt.props.column_order.with_untracked(|order| {
-                        if let Some(order) = order {
-                            let rank = order_ranks(&defs, order);
-                            st.columns.set_order(&rank);
-                        }
-                    });
                     // A selected column keeps being the column of its key.
                     let kept = |c: usize| {
                         old.get(c)
@@ -467,17 +448,6 @@ impl Dt {
                 dt.bump_data();
                 dt.auto_fit();
             });
-        });
-    }
-
-    /// The columns follow the app's `columnOrder` when it is set.
-    fn sync_column_order(&self) {
-        let dt = self.clone();
-        effect(move || {
-            let given = dt.props.column_order.get();
-            if let Some(order) = given {
-                untracked(|| dt.set_column_order(&order));
-            }
         });
     }
 
@@ -2225,29 +2195,6 @@ impl Dt {
             .collect()
     }
 
-    pub(crate) fn column_order(&self) -> Vec<SharedString> {
-        let st = self.st.borrow();
-        st.columns
-            .all()
-            .iter()
-            .filter_map(|&def| st.defs.get(def).map(|c| c.key.clone()))
-            .collect()
-    }
-
-    pub(crate) fn set_column_order(&self, order: &[SharedString]) {
-        let changed = {
-            let mut st = self.st.borrow_mut();
-            let rank = order_ranks(&st.defs, order);
-            st.columns.set_order(&rank)
-        };
-        if changed {
-            if self.column_drag.get_untracked().is_some() {
-                self.column_drag.set(None);
-            }
-            self.bump_layout();
-        }
-    }
-
     /// Fits the column `key` to its widest text and title; a `TypeError`
     /// for a key no column has.
     pub(crate) fn fit_column(&self, key: &str) -> Result<Points, JsError> {
@@ -2373,7 +2320,7 @@ impl Dt {
             }
             let order = st
                 .columns
-                .order()
+                .all()
                 .iter()
                 .map(|&d| st.defs[d].key.clone())
                 .collect();

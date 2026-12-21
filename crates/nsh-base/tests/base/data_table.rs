@@ -2632,142 +2632,115 @@ fn changing_columns_remaps_or_clears_context_menu_target() {
 }
 
 #[component]
-fn ControlledColumnOrder() -> impl IntoElement {
+fn ColumnOrder() -> impl IntoElement {
     let table = component_ref::<nsh_base::DataTable>();
-    let hide_b = signal(true);
-    let order = signal(Some(vec![
-        SharedString::from("c"),
-        SharedString::from("b"),
-        SharedString::from("a"),
-        SharedString::from("unknown"),
-        SharedString::from("c"),
-    ]));
-    let moves = signal(0_u32);
-    let report = signal(String::from("init"));
-
-    let columns = move || {
-        let mut id = column("id");
-        id.fixed = nsh_base::data_table::ColumnFixed::Left;
-        id.width = Some(px(60.0));
-        let mut a = column("a");
-        a.width = Some(px(80.0));
-        let mut b = column("b");
-        b.width = Some(px(90.0));
-        b.hidden = hide_b.get();
-        let mut c = column("c");
-        c.width = Some(px(100.0));
-        vec![id, a, b, c]
-    };
-    let rows = DataTableRows::new(1)
-        .texts("id", ["1"])
-        .texts("a", ["A"])
-        .texts("b", ["B"])
-        .texts("c", ["C"]);
-
-    let snapshot = move || {
-        if let Some(api) = table.api::<DataTableApi>() {
-            let all: Vec<String> = api
-                .column_order()
-                .into_iter()
-                .map(|s| s.to_string())
-                .collect();
-            let dump = api.dump(None, None);
-            let widths: Vec<f32> = api.column_widths().into_iter().map(|w| w.0).collect();
-            report.set(format!(
-                "All {:?} Shown {:?} Widths {:?} Moves {}",
-                all,
-                dump.headers,
-                widths,
-                moves.get()
-            ));
-        }
-    };
-
+    let mut id = column("id");
+    id.fixed = nsh_base::data_table::ColumnFixed::Left;
+    let mut b = column("b");
+    b.hidden = true;
+    let mut defs = vec![id, b, column("a"), column("c")];
+    for col in &mut defs {
+        col.width = Some(px(100.0));
+    }
+    let columns = signal(defs);
+    let snapshot = signal(String::new());
+    let moved = signal(String::from("no move"));
+    on_key("f5", move |_| {
+        table
+            .api::<DataTableApi>()
+            .unwrap()
+            .set_column_width("a".into(), px(155.0));
+    });
+    on_key("f6", move |_| columns.update(|cols| cols.reverse()));
+    on_key("f7", move |_| {
+        columns.update(|cols| {
+            cols.iter_mut()
+                .find(|c| c.key.as_str() == "b")
+                .unwrap()
+                .hidden = false;
+        })
+    });
+    on_key("f8", move |_| {
+        columns.update(|cols| cols[0].title = Some("ID".into()))
+    });
+    on_key("f9", move |_| {
+        let api = table.api::<DataTableApi>().unwrap();
+        let widths: Vec<_> = api.column_widths().iter().map(|w| w.0).collect();
+        snapshot.set(format!(
+            "{} {widths:?}",
+            api.dump(None, None).headers.join(",")
+        ));
+    });
     view()
         .child(
             data_table()
                 .component_ref(&table)
                 .h(px(120.0))
-                .columns(columns)
-                .column_order(move || order.get())
-                .data(rows)
-                .on_column_move(move |_: &nsh_base::DataTableColumnMove| {
-                    moves.set(moves.get() + 1)
+                .row_header(false)
+                .movable_columns(true)
+                .columns(move || columns.get())
+                .data(DataTableRows::new(1).texts("id", ["1"]))
+                .on_column_move(move |e: &DataTableColumnMove| {
+                    let keys: Vec<_> = e.order.iter().map(|k| k.as_str()).collect();
+                    moved.set(format!("{} {}->{} {}", e.key, e.from, e.to, keys.join(",")));
                 }),
         )
-        .child(
-            view()
-                .on_press(move || {
-                    if let Some(api) = table.api::<DataTableApi>() {
-                        api.set_column_width("a".into(), px(155.0));
-                    }
-                })
-                .child(text("Widen A")),
-        )
-        .child(
-            view()
-                .on_press(move || hide_b.set(false))
-                .child(text("Show B")),
-        )
-        .child(
-            view()
-                .on_press(move || {
-                    order.set(Some(vec![
-                        SharedString::from("a"),
-                        SharedString::from("c"),
-                        SharedString::from("b"),
-                    ]));
-                })
-                .child(text("Prop Order")),
-        )
-        .child(
-            view()
-                .on_press(move || {
-                    if let Some(api) = table.api::<DataTableApi>() {
-                        api.set_column_order(vec![
-                            SharedString::from("b"),
-                            SharedString::from("a"),
-                        ]);
-                    }
-                })
-                .child(text("Ref Order")),
-        )
-        .child(view().on_press(snapshot).child(text("Snapshot")))
-        .child(text(move || report.get()))
+        .child(text(move || snapshot.get()))
+        .child(text(move || moved.get()))
 }
 
 #[test]
-fn controlled_and_ref_column_order_reorders_without_losing_widths_or_hidden_places() {
-    let mut app = start::<ControlledColumnOrder>();
-    // Initial controlled order places Left-fixed `id` first, then `c`, hidden `b`, `a`.
-    app.press("text:Snapshot").unwrap();
-    app.wait_for(
-        "All [\"id\", \"c\", \"b\", \"a\"] Shown [\"id\", \"c\", \"a\"] Widths [60.0, 80.0, 90.0, 100.0] Moves 0",
-    )
-    .unwrap();
+fn changing_column_keys_reorders_within_zones_and_keeps_widths_and_hidden_places() {
+    let mut app = desktop(EngineConfig::new(
+        nsh_testing::windowed_root::<ColumnOrder>(),
+    ));
+    app.press_key("f5").unwrap();
+    app.press_key("f6").unwrap(); // c, a, hidden b, id (fixed left)
+    app.press_key("f9").unwrap();
+    app.wait_for("id,c,a [100.0, 155.0, 100.0, 100.0]").unwrap();
+    app.press_key("f7").unwrap();
+    app.press_key("f9").unwrap();
+    app.wait_for("id,c,a,b [100.0, 155.0, 100.0, 100.0]")
+        .unwrap();
+    assert!(app.shows("no move"));
+}
 
-    // User/app width change on `a` survives controlled reorders and unhide.
-    app.press("text:Widen A").unwrap();
-    app.press("text:Show B").unwrap();
-    app.press("text:Snapshot").unwrap();
-    app.wait_for(
-        "All [\"id\", \"c\", \"b\", \"a\"] Shown [\"id\", \"c\", \"b\", \"a\"] Widths [60.0, 155.0, 90.0, 100.0] Moves 0",
-    )
+fn drag_c_before_a(app: &mut Headless) {
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            TouchAction::Down {
+                target: "text:c".into(),
+                position: Some(point(px(20.0), px(10.0))),
+            },
+            TouchAction::Move {
+                position: point(px(0.0), px(10.0)),
+            },
+            TouchAction::Move {
+                position: point(px(-60.0), px(10.0)),
+            },
+            TouchAction::Up,
+        ],
+    )])
     .unwrap();
+}
 
-    // Reactive prop change reorders live without losing `a`'s 155pt width or emitting move.
-    app.press("text:Prop Order").unwrap();
-    app.press("text:Snapshot").unwrap();
-    app.wait_for(
-        "All [\"id\", \"a\", \"c\", \"b\"] Shown [\"id\", \"a\", \"c\", \"b\"] Widths [60.0, 155.0, 90.0, 100.0] Moves 0",
-    )
-    .unwrap();
+#[test]
+fn changing_a_title_keeps_the_dragged_column_order() {
+    let mut app = desktop(EngineConfig::new(
+        nsh_testing::windowed_root::<ColumnOrder>(),
+    ));
+    drag_c_before_a(&mut app);
+    app.press_key("f8").unwrap();
+    app.press_key("f9").unwrap();
+    app.wait_for("ID,c,a [100.0, 100.0, 100.0, 100.0]").unwrap();
+}
 
-    // Ref `set_column_order` places unlisted `c` after `b`, `a`, keeping Left `id` first.
-    app.press("text:Ref Order").unwrap();
-    app.press("text:Snapshot").unwrap();
-    app.wait_for(
-        "All [\"id\", \"b\", \"a\", \"c\"] Shown [\"id\", \"b\", \"a\", \"c\"] Widths [60.0, 155.0, 90.0, 100.0] Moves 0",
-    )
-    .unwrap();
+#[test]
+fn column_move_reports_hidden_keys_but_counts_visible_positions() {
+    let mut app = desktop(EngineConfig::new(
+        nsh_testing::windowed_root::<ColumnOrder>(),
+    ));
+    drag_c_before_a(&mut app);
+    app.wait_for("c 2->1 id,b,c,a").unwrap();
 }
