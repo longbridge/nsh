@@ -522,12 +522,19 @@ fn hit(view: &NshView, m: &Mat4, x: f32, y: f32) -> Option<NshView> {
 
 // --- Events ----------------------------------------------------------------
 
-/// Views came or went: the tree under the root is read again.
+/// Every UIA tree root of `surface` that receives `ChildrenInvalidated`:
+/// the main window, each app window, and each open popup overlay.
+fn structure_roots(surface: &Surface) -> Vec<NodeId> {
+    let mut roots = vec![ROOT_ID];
+    roots.extend(crate::app_window::ids(surface));
+    roots.extend(crate::popup::exposed_ids(surface));
+    roots
+}
+
+/// Views came or went: the tree under each root is read again.
 pub(super) fn structure_changed(surface: &Rc<Surface>) {
     clear_sibling_cache();
-    let mut windows = vec![ROOT_ID];
-    windows.extend(crate::app_window::ids(surface));
-    for window in windows {
+    for window in structure_roots(surface) {
         let root: IRawElementProviderSimple = Root {
             key: surface.key(),
             window,
@@ -2489,6 +2496,40 @@ mod tests {
         crate::access::clear_focus(surface, 7);
         crate::access::clear_focus(surface, 8);
         crate::text_input::destroyed(surface);
+        crate::app_window::close_all(surface);
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn structure_roots_include_open_popup_overlays() {
+        use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        // SAFETY: shows the host window without stealing focus so `popup::sync` opens popups.
+        unsafe {
+            let _ = ShowWindow(app.hwnd(), SW_SHOWNOACTIVATE);
+        }
+        let _ = crate::app_window::tests::open_test_window(surface, 7, None);
+
+        let overlay = NshView::new(42, ViewKind::View);
+        overlay.state_mut().frame = crate::geom::rect(10.0, 10.0, 80.0, 40.0);
+        overlay.state_mut().props.beyond_root = true;
+        overlay.insert_before(&surface.root, None);
+
+        crate::popup::sync(surface);
+        let roots = structure_roots(surface);
+        assert!(roots.contains(&ROOT_ID));
+        assert!(roots.contains(&7));
+        assert!(roots.contains(&42));
+
+        crate::popup::clear(surface, app.hwnd());
+        let roots_after = structure_roots(surface);
+        assert!(roots_after.contains(&ROOT_ID));
+        assert!(roots_after.contains(&7));
+        assert!(!roots_after.contains(&42));
+
         crate::app_window::close_all(surface);
         // SAFETY: test app host window.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
