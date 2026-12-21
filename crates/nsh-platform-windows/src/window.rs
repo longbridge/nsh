@@ -1982,15 +1982,15 @@ fn handle(
             // SAFETY: plain call; wheel positions are in screen pixels.
             let _ = unsafe { ScreenToClient(hwnd, &mut p) };
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32;
-            // One notch (120) scrolls three lines of 16 points, as the
-            // system's default; deltas that are not whole notches come from
-            // precision touchpads and high-resolution wheels.
-            let points = delta / 120.0 * lines_per_notch() * 16.0;
+            // One notch (120) scrolls `lines_per_notch()` lines vertically or
+            // `chars_per_notch()` characters horizontally, each 16 points (3 by
+            // default); deltas that are not whole notches come from precision
+            // touchpads and high-resolution wheels.
             let precise = (delta as i32) % 120 != 0;
             let (dx, dy) = if msg == WM_MOUSEHWHEEL {
-                (points, 0.0)
+                (delta / 120.0 * chars_per_notch() * 16.0, 0.0)
             } else {
-                (0.0, -points)
+                (0.0, -(delta / 120.0 * lines_per_notch() * 16.0))
             };
             crate::input::wheel(
                 surface,
@@ -2074,8 +2074,10 @@ fn handle(
         | WM_DWMCOLORIZATIONCOLORCHANGED
         | WM_TIMECHANGE => {
             crate::system::settings_changed(surface);
-            // The taskbar moved, or the work area changed.
+            // The taskbar moved, the work area changed, or wheel scroll
+            // settings changed (`SPI_SETWHEELSCROLLLINES` / `SPI_SETWHEELSCROLLCHARS`).
             if msg == WM_SETTINGCHANGE {
+                clear_wheel_settings();
                 crate::window_state::displays_changed(surface);
             }
         }
@@ -3132,32 +3134,77 @@ fn logical_keys(physical: usize, swapped: bool) -> usize {
     (physical & !(LEFT | RIGHT)) | left | right
 }
 
-/// Lines one wheel notch scrolls (the user's setting, 3 by default).
-pub(crate) fn lines_per_notch() -> f32 {
-    thread_local! {
-        static LINES: Cell<Option<f32>> = const { Cell::new(None) };
+thread_local! {
+    /// Cached vertical scroll lines per wheel notch (`SPI_GETWHEELSCROLLLINES`).
+    static WHEEL_LINES: Cell<Option<f32>> = const { Cell::new(None) };
+    /// Cached horizontal scroll characters per wheel notch (`SPI_GETWHEELSCROLLCHARS`).
+    static WHEEL_CHARS: Cell<Option<f32>> = const { Cell::new(None) };
+}
+
+/// Converts a raw `SPI_GETWHEELSCROLLLINES` or `SPI_GETWHEELSCROLLCHARS`
+/// value into the clamped step count per wheel notch.
+fn wheel_steps(raw: u32) -> f32 {
+    // "One screen at a time" (`u32::MAX`) scrolls a generous amount.
+    if raw == u32::MAX {
+        20.0
+    } else {
+        raw.clamp(1, 20) as f32
     }
-    if let Some(l) = LINES.with(Cell::get) {
-        return l;
-    }
-    let mut lines: u32 = 3;
-    // SAFETY: a u32 out value, as SPI_GETWHEELSCROLLLINES expects.
+}
+
+/// Queries a `u32` wheel-scroll setting (`SPI_GETWHEELSCROLLLINES` or
+/// `SPI_GETWHEELSCROLLCHARS`), defaulting to 3 when the query fails.
+fn query_wheel_steps(action: SYSTEM_PARAMETERS_INFO_ACTION) -> f32 {
+    let mut steps: u32 = 3;
+    // SAFETY: a u32 out value, as `SPI_GETWHEELSCROLLLINES` and
+    // `SPI_GETWHEELSCROLLCHARS` expect.
     let _ = unsafe {
         SystemParametersInfoW(
-            SPI_GETWHEELSCROLLLINES,
+            action,
             0,
-            Some(&mut lines as *mut u32 as *mut _),
+            Some(&mut steps as *mut u32 as *mut _),
             SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
         )
     };
-    // "One screen at a time" (u32::MAX) scrolls a generous amount.
-    let l = if lines == u32::MAX {
-        20.0
-    } else {
-        lines.clamp(1, 20) as f32
-    };
-    LINES.with(|c| c.set(Some(l)));
-    l
+    wheel_steps(steps)
+}
+
+/// Lines one vertical wheel notch scrolls (the user's setting, 3 by default).
+pub(crate) fn lines_per_notch() -> f32 {
+    if let Some(lines) = WHEEL_LINES.with(Cell::get) {
+        return lines;
+    }
+    let lines = query_wheel_steps(SPI_GETWHEELSCROLLLINES);
+    WHEEL_LINES.with(|c| c.set(Some(lines)));
+    lines
+}
+
+/// Characters one horizontal wheel notch scrolls (the user's setting, 3 by default).
+pub(crate) fn chars_per_notch() -> f32 {
+    if let Some(chars) = WHEEL_CHARS.with(Cell::get) {
+        return chars;
+    }
+    let chars = query_wheel_steps(SPI_GETWHEELSCROLLCHARS);
+    WHEEL_CHARS.with(|c| c.set(Some(chars)));
+    chars
+}
+
+/// Clears cached wheel-scroll settings so the next wheel event re-reads
+/// `SPI_GETWHEELSCROLLLINES` and `SPI_GETWHEELSCROLLCHARS`.
+pub(crate) fn clear_wheel_settings() {
+    WHEEL_LINES.with(|c| c.set(None));
+    WHEEL_CHARS.with(|c| c.set(None));
+}
+
+#[cfg(test)]
+pub(crate) fn set_wheel_settings_for_test(lines: Option<f32>, chars: Option<f32>) {
+    WHEEL_LINES.with(|c| c.set(lines));
+    WHEEL_CHARS.with(|c| c.set(chars));
+}
+
+#[cfg(test)]
+fn cached_wheel_settings_for_test() -> (Option<f32>, Option<f32>) {
+    (WHEEL_LINES.with(Cell::get), WHEEL_CHARS.with(Cell::get))
 }
 
 /// The popup window of an overlay shown beyond its window ([`crate::popup`]) and the window its
@@ -5212,5 +5259,158 @@ mod tests {
         assert!(!client_size_differs(&surface, hwnd));
         assert_eq!(surface.pixel_size(), expected_pixels);
         assert!((surface.scale() - expected_scale).abs() <= f32::EPSILON);
+    }
+
+    struct ResetWheelSettings;
+
+    impl Drop for ResetWheelSettings {
+        fn drop(&mut self) {
+            clear_wheel_settings();
+        }
+    }
+
+    #[test]
+    fn wheel_steps_clamps_raw_system_values() {
+        assert_eq!(wheel_steps(0), 1.0);
+        assert_eq!(wheel_steps(1), 1.0);
+        assert_eq!(wheel_steps(3), 3.0);
+        assert_eq!(wheel_steps(20), 20.0);
+        assert_eq!(wheel_steps(50), 20.0);
+        assert_eq!(wheel_steps(u32::MAX), 20.0);
+    }
+
+    #[test]
+    fn wm_settingchange_clears_cached_wheel_settings() {
+        struct DestroyOnDrop(HWND);
+        impl Drop for DestroyOnDrop {
+            fn drop(&mut self) {
+                // SAFETY: destroys the test's own window even on panic.
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        let _reset = ResetWheelSettings;
+        set_wheel_settings_for_test(Some(99.0), Some(77.0));
+        assert_eq!(lines_per_notch(), 99.0);
+        assert_eq!(chars_per_notch(), 77.0);
+        clear_wheel_settings();
+        assert_eq!(cached_wheel_settings_for_test(), (None, None));
+
+        let surface = Surface::new(Default::default());
+        let hwnd = create(
+            &surface,
+            "NSH WM_SETTINGCHANGE wheel cache",
+            (200, 160),
+            None,
+            false,
+        )
+        .unwrap();
+        let _guard = DestroyOnDrop(hwnd);
+
+        for wparam in [
+            WPARAM(SPI_SETWHEELSCROLLLINES.0 as usize),
+            WPARAM(SPI_SETWHEELSCROLLCHARS.0 as usize),
+            WPARAM(0),
+        ] {
+            set_wheel_settings_for_test(Some(99.0), Some(77.0));
+            assert_eq!(lines_per_notch(), 99.0);
+            assert_eq!(chars_per_notch(), 77.0);
+
+            // SAFETY: sends `WM_SETTINGCHANGE` directly to this test's own hidden window.
+            unsafe {
+                SendMessageW(hwnd, WM_SETTINGCHANGE, Some(wparam), Some(LPARAM(0)));
+            }
+            assert_eq!(cached_wheel_settings_for_test(), (None, None));
+
+            let lines = lines_per_notch();
+            let chars = chars_per_notch();
+            assert!((1.0..=20.0).contains(&lines));
+            assert!((1.0..=20.0).contains(&chars));
+            assert_eq!(lines, query_wheel_steps(SPI_GETWHEELSCROLLLINES));
+            assert_eq!(chars, query_wheel_steps(SPI_GETWHEELSCROLLCHARS));
+            assert_eq!(cached_wheel_settings_for_test(), (Some(lines), Some(chars)));
+        }
+    }
+
+    #[test]
+    fn wheel_messages_scale_vertical_by_lines_and_horizontal_by_chars() {
+        use windows::Win32::Graphics::Gdi::ClientToScreen;
+
+        struct DestroyOnDrop(HWND);
+        impl Drop for DestroyOnDrop {
+            fn drop(&mut self) {
+                // SAFETY: destroys the test's own window even on panic.
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        struct WheelRecorder(Rc<RefCell<Vec<crate::input::WheelEvent>>>);
+
+        impl crate::view::Hosted for WheelRecorder {
+            fn draw(&self, _: &mut crate::render::DrawCx<'_>, _: (f32, f32)) {}
+
+            fn raw(&self) -> bool {
+                true
+            }
+
+            fn hit(&self, _: f32, _: f32, _: (f32, f32)) -> bool {
+                true
+            }
+
+            fn wheel(&self, _: f32, _: f32, event: &crate::input::WheelEvent) -> bool {
+                self.0.borrow_mut().push(*event);
+                true
+            }
+        }
+
+        let _reset = ResetWheelSettings;
+        set_wheel_settings_for_test(Some(5.0), Some(2.0));
+
+        let surface = Surface::new(Default::default());
+        let hwnd = create(&surface, "NSH wheel scaling test", (200, 160), None, false).unwrap();
+        let _guard = DestroyOnDrop(hwnd);
+
+        let recorded = Rc::new(RefCell::new(Vec::new()));
+        let frame = crate::geom::rect(0.0, 0.0, 200.0, 160.0);
+        surface.root.state_mut().frame = frame;
+        surface.root.state_mut().natives.push(crate::view::Native {
+            rect: frame,
+            item: Rc::new(WheelRecorder(recorded.clone())),
+        });
+
+        let wheel_wparam = |delta: i16| WPARAM(usize::from(delta as u16) << 16);
+        let mut at = POINT { x: 10, y: 10 };
+        // SAFETY: wheel messages addressed directly to this test's own hidden window.
+        unsafe {
+            assert!(ClientToScreen(hwnd, &mut at).as_bool());
+            let lparam = LPARAM((u32::from(at.x as u16) | (u32::from(at.y as u16) << 16)) as isize);
+
+            SendMessageW(hwnd, WM_MOUSEWHEEL, Some(wheel_wparam(120)), Some(lparam));
+            SendMessageW(hwnd, WM_MOUSEWHEEL, Some(wheel_wparam(-60)), Some(lparam));
+            SendMessageW(hwnd, WM_MOUSEHWHEEL, Some(wheel_wparam(120)), Some(lparam));
+            SendMessageW(hwnd, WM_MOUSEHWHEEL, Some(wheel_wparam(-120)), Some(lparam));
+
+            // Changing settings via `WM_SETTINGCHANGE` invalidates both caches.
+            SendMessageW(
+                hwnd,
+                WM_SETTINGCHANGE,
+                Some(WPARAM(SPI_SETWHEELSCROLLCHARS.0 as usize)),
+                Some(LPARAM(0)),
+            );
+            assert_eq!(cached_wheel_settings_for_test(), (None, None));
+            set_wheel_settings_for_test(Some(4.0), Some(7.0));
+            SendMessageW(hwnd, WM_MOUSEWHEEL, Some(wheel_wparam(120)), Some(lparam));
+            SendMessageW(hwnd, WM_MOUSEHWHEEL, Some(wheel_wparam(120)), Some(lparam));
+        }
+
+        let summary = |e: &crate::input::WheelEvent| (e.dx, e.dy, e.precise);
+        let events = recorded.borrow();
+        assert_eq!(events.len(), 6);
+        assert_eq!(summary(&events[0]), (0.0, -80.0, false));
+        assert_eq!(summary(&events[1]), (0.0, 40.0, true));
+        assert_eq!(summary(&events[2]), (32.0, 0.0, false));
+        assert_eq!(summary(&events[3]), (-32.0, 0.0, false));
+        assert_eq!(summary(&events[4]), (0.0, -64.0, false));
+        assert_eq!(summary(&events[5]), (112.0, 0.0, false));
     }
 }

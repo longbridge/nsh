@@ -1391,24 +1391,25 @@ impl Hosted for ComponentItem {
     fn wheel(&self, x: f32, y: f32, event: &crate::input::WheelEvent) -> bool {
         // Not while its own code runs (it asked for something that scrolls).
         self.with_component(|component| {
-            let notch = crate::window::lines_per_notch() * 16.0;
-            component.wheel(&Wheel::new(x, y, event, notch))
+            let notch_x = crate::window::chars_per_notch() * 16.0;
+            let notch_y = crate::window::lines_per_notch() * 16.0;
+            component.wheel(&Wheel::new(x, y, event, notch_x, notch_y))
         })
         .unwrap_or(false)
     }
 }
 
 impl Wheel {
-    /// `event` at `(x, y)` (component coordinates), `notch` points to a
-    /// notch.
-    fn new(x: f32, y: f32, event: &crate::input::WheelEvent, notch: f32) -> Self {
+    /// `event` at `(x, y)` (component coordinates), `notch_x` points to a
+    /// horizontal notch and `notch_y` points to a vertical notch.
+    fn new(x: f32, y: f32, event: &crate::input::WheelEvent, notch_x: f32, notch_y: f32) -> Self {
         Wheel {
             x,
             y,
             dx: event.dx,
             dy: event.dy,
-            notches_x: event.dx / notch,
-            notches_y: event.dy / notch,
+            notches_x: event.dx / notch_x,
+            notches_y: event.dy / notch_y,
             precise: event.precise,
             shift: event.modifiers.shift,
             ctrl: event.modifiers.ctrl,
@@ -2053,7 +2054,7 @@ mod tests {
             },
             time: 0.0,
         };
-        let wheel = Wheel::new(12.0, 34.0, &event, 48.0);
+        let wheel = Wheel::new(12.0, 34.0, &event, 48.0, 48.0);
         assert_eq!((wheel.x, wheel.y), (12.0, 34.0));
         assert_eq!((wheel.dx, wheel.dy), (0.0, -48.0));
         assert_eq!((wheel.notches_x, wheel.notches_y), (0.0, -1.0));
@@ -2066,9 +2067,74 @@ mod tests {
             modifiers: Modifiers::default(),
             ..event
         };
-        let wheel = Wheel::new(0.0, 0.0, &event, 48.0);
+        let wheel = Wheel::new(0.0, 0.0, &event, 48.0, 48.0);
         assert_eq!((wheel.notches_x, wheel.notches_y), (0.25, 0.0));
         assert!(wheel.precise && !wheel.ctrl);
+        // Distinct horizontal (`SPI_GETWHEELSCROLLCHARS`) and vertical
+        // (`SPI_GETWHEELSCROLLLINES`) notch sizes round-trip independently.
+        let event = WheelEvent {
+            dx: 32.0,
+            dy: -80.0,
+            precise: false,
+            modifiers: Modifiers::default(),
+            ..event
+        };
+        let wheel = Wheel::new(0.0, 0.0, &event, 32.0, 80.0);
+        assert_eq!((wheel.notches_x, wheel.notches_y), (1.0, -1.0));
+    }
+
+    #[test]
+    fn hosted_wheel_round_trips_distinct_horizontal_and_vertical_notches() {
+        use crate::input::{Modifiers, WheelEvent};
+
+        struct ResetWheelSettings;
+        impl Drop for ResetWheelSettings {
+            fn drop(&mut self) {
+                crate::window::clear_wheel_settings();
+            }
+        }
+
+        #[derive(Default)]
+        struct Recorder(Rc<RefCell<Vec<Wheel>>>);
+
+        impl NativeComponent for Recorder {
+            fn set_prop(&mut self, _: &str, _: Option<&JsonValue>) {}
+
+            fn wheel(&mut self, event: &Wheel) -> bool {
+                self.0.borrow_mut().push(*event);
+                true
+            }
+        }
+
+        let _reset = ResetWheelSettings;
+        crate::window::set_wheel_settings_for_test(Some(5.0), Some(2.0));
+
+        let recorder = Recorder::default();
+        let seen = recorder.0.clone();
+        let component = item(Some(Box::new(recorder)));
+
+        let vertical = WheelEvent {
+            x: 10.0,
+            y: 20.0,
+            dx: 0.0,
+            dy: -80.0,
+            precise: false,
+            modifiers: Modifiers::default(),
+            time: 0.0,
+        };
+        let horizontal = WheelEvent {
+            dx: 32.0,
+            dy: 0.0,
+            ..vertical
+        };
+
+        assert!(Hosted::wheel(&component, 10.0, 20.0, &vertical));
+        assert!(Hosted::wheel(&component, 10.0, 20.0, &horizontal));
+
+        let events = seen.borrow();
+        assert_eq!(events.len(), 2);
+        assert_eq!((events[0].notches_x, events[0].notches_y), (0.0, -1.0));
+        assert_eq!((events[1].notches_x, events[1].notches_y), (1.0, 0.0));
     }
 
     #[test]
