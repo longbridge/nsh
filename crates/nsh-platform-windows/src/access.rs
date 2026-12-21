@@ -53,8 +53,8 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use nsh_core::{
     Accessibility, AccessibilityCurrent, AccessibilityRole as Role, AttributedText, Checked,
-    EventKind, EventMask, LiveRegion, MountBatch, MountItem, NodeId, ROOT_ID, ViewKind,
-    ViewStyle, desktop::WindowControl,
+    EventKind, EventMask, LiveRegion, MountBatch, MountItem, NodeId, ROOT_ID, ViewKind, ViewStyle,
+    desktop::WindowControl,
 };
 use rustc_hash::FxHashMap;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};

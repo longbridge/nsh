@@ -2714,7 +2714,7 @@ mod tests {
 
     #[test]
     fn structure_roots_include_open_popup_overlays() {
-        use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
+        use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow};
 
         let app = crate::app::AppView::new(None, Default::default()).unwrap();
         let surface = app.surface();
@@ -2735,6 +2735,13 @@ mod tests {
         assert!(roots.contains(&7));
         assert!(roots.contains(&42));
 
+        // `popup::clear` runs on the host's `WM_DESTROY`, once it no longer
+        // shows: hide it first so a batch run while the popup window goes
+        // (activation returning to the host) cannot open the popup again.
+        // SAFETY: hides the test's own host window.
+        unsafe {
+            let _ = ShowWindow(app.hwnd(), SW_HIDE);
+        }
         crate::popup::clear(surface, app.hwnd());
         let roots_after = structure_roots(surface);
         assert!(roots_after.contains(&ROOT_ID));
