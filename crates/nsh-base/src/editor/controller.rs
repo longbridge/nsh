@@ -121,6 +121,7 @@ struct Sink {
 pub(crate) struct Ed {
     pub(crate) st: Rc<RefCell<State>>,
     pub(crate) props: EditorProps,
+    applied_value: Rc<RefCell<Option<SharedString>>>,
     pub(crate) cx: Scope<EditorEvent>,
     /// The text or its layout changed: rows' content and positions.
     pub(crate) text_rev: Signal<u64>,
@@ -258,6 +259,7 @@ impl Ed {
             composing: signal(None),
             scroll_y: signal(px(0.0)),
             scroll_x: signal(px(0.0)),
+            applied_value: Rc::default(),
             viewport: signal(Size::default()),
             text_width: signal(px(0.0)),
             text_content_width: signal(px(0.0)),
@@ -306,10 +308,7 @@ impl Ed {
     fn follow_props(&self) {
         let ed = self.clone();
         effect(move || {
-            let value = ed.props.value.get();
-            if let Some(value) = value {
-                ed.take_value(&value);
-            }
+            ed.apply_value(ed.props.value.get());
         });
         let ed = self.clone();
         effect(move || {
@@ -503,6 +502,24 @@ impl Ed {
                 untracked(|| ed.composing.set(composing));
             }
         });
+    }
+
+    pub(crate) fn apply_pending_value(&self) {
+        self.apply_value(self.props.value.__get_pending());
+    }
+
+    fn apply_value(&self, value: Option<SharedString>) {
+        // Remember the binding, independent of edits made through the ref.
+        {
+            let mut applied = self.applied_value.borrow_mut();
+            if *applied == value {
+                return;
+            }
+            *applied = value.clone();
+        }
+        if let Some(value) = value {
+            self.take_value(&value);
+        }
     }
 
     /// The app's `value`: taken as an edit unless it is the text already
@@ -1625,14 +1642,10 @@ impl Ed {
     }
 
     fn folds_changed(&self) {
-        self.refresh_folds();
-        self.report_folds();
-    }
-
-    fn refresh_folds(&self) {
         self.bump_text();
         self.bump_selection();
         self.report_selections();
+        self.report_folds();
     }
 
     /// The folded ranges, nested ones included.
@@ -1647,30 +1660,12 @@ impl Ed {
 
     /// Replaces the folded ranges.
     pub(crate) fn set_folds(&self, ranges: &[EditorFoldRange]) {
-        let ranges: Vec<_> = ranges.iter().map(fold_range).collect();
-        let version = self.st.borrow().buffer.version();
-        let applied = self.st.borrow_mut().set_folds(ranges.clone());
-        if applied {
-            self.refresh_folds();
+        let ranges = ranges.iter().map(fold_range).collect();
+        let changed = self.st.borrow_mut().set_folds(ranges);
+        if changed {
+            self.folds_changed();
+            self.reveal_pending();
         }
-        let ed = self.clone();
-        // A value binding set in this turn reaches the buffer during render.
-        nsh_core::element::after_render(move || {
-            if ed.viewport.try_get().is_none() {
-                return;
-            }
-            let changed = {
-                let mut st = ed.st.borrow_mut();
-                st.buffer.version() != version && st.set_folds(ranges)
-            };
-            if changed {
-                ed.refresh_folds();
-            }
-            if applied || changed {
-                ed.reveal_pending();
-            }
-            ed.report_folds();
-        });
     }
 
     /// Tells the app the folded ranges when they changed (`onFoldChange`).
@@ -1847,13 +1842,12 @@ impl Ed {
                     }
                     ed.reveal_offset(offset, center);
                 }
-                Some(top @ Owed::Top { line, version, y }) => {
-                    // A newer top request schedules placement after binding its version.
-                    if y.is_some() || Some(top) == requested {
-                        ed.place_top(line, version);
-                    }
+                Some(top @ Owed::Top { line, version, y })
+                    if y.is_some() || Some(top) == requested =>
+                {
+                    ed.place_top(line, version);
                 }
-                None => {}
+                _ => {}
             }
         });
     }
@@ -1861,25 +1855,12 @@ impl Ed {
     /// Places the line once the viewport and rows have been laid out.
     pub(crate) fn reveal_line_at_top(&self, line: usize) {
         let version = self.st.borrow().buffer.version();
-        let request = Owed::Top {
+        self.owed.set(Some(Owed::Top {
             line,
             version,
             y: None,
-        };
-        self.owed.set(Some(request));
-        let ed = self.clone();
-        // Bind to a value delivered by this render even when layout is still pending.
-        nsh_core::element::after_render(move || {
-            if ed.viewport.try_get().is_some() && ed.owed.get() == Some(request) {
-                let version = ed.st.borrow().buffer.version();
-                ed.owed.set(Some(Owed::Top {
-                    line,
-                    version,
-                    y: None,
-                }));
-                ed.reveal_pending();
-            }
-        });
+        }));
+        self.reveal_pending();
         if !self.props.soft_wrap.get_untracked() && self.scroll_x.get_untracked().0 != 0.0 {
             self.scroll_x.set(px(0.0));
             self.hscroll.scroll_to(Point::new(px(0.0), px(0.0)), false);

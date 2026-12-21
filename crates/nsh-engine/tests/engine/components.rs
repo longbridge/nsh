@@ -295,15 +295,17 @@ fn editor_fold_calls_follow_handler_order() {
 import { Editor, type EditorRef } from "nsh/base";
 
 const shown = signal("waiting");
+const value = signal("old");
 let editor!: EditorRef;
 const describe = (ranges) => ranges.map(({ startLine, endLine }) => startLine + "-" + endLine).join(" ");
 mount(() => (
   <View>
-    <Editor ref={editor} defaultValue={"fn a() {\n    if x {\n        y();\n    }\n    z();\n}\nw\n"} />
+    <Editor ref={editor} value={value()} />
     <Text>{shown()}</Text>
   </View>
 ));
 setTimeout(async () => {
+    value.set("fn a() {\n    if x {\n        y();\n    }\n    z();\n}\nw\n");
     editor.setFolds([{ startLine: 5, endLine: 6 }]);
     const first = editor.folds();
     editor.foldLevel(2);

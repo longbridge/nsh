@@ -132,12 +132,13 @@ the bottom, the left less where the text area starts past the gutter (`layout::t
 the nearest way (a scroll down leaves the line at the bottom), and the line's y is not the app's to know, for wrapping
 and blocks change it until the layout settles. The scroll the editor still owes is one slot (`Ed::owed`: a reveal asked
 for before the first layout, or the line at the top), so the last request wins: a reveal overwrites the line, a
-reveal made once laid out and `setScrollOffset` clear it, and so does a new text, which lets go of a line owed to the text before it but moves nothing. The line holds the buffer version from the request, or the version rendered in the same update if it changes,
-and the y it last scrolled to, and `Ed::place_top` scrolls to its `State::top_line_y` (the
-first row's text past the blocks above it, clamped to the content) at each layout that reaches `reveal_pending`: the
-rows' box, the viewport and the content. The editor lets go of the line when the buffer's version changes, a scroll
-event moves the offset at least half a point away from the held position, or an interactive fold command changes
-the folds. The line is clamped to the content: a text that ends before the line could be at the top shows its last rows.
+reveal made once laid out and `setScrollOffset` clear it. A new text also clears it and leaves the scroll offset where
+it is. The ref applies a pending `value` before a method runs. The line holds the buffer version from the request and
+the y it last scrolled to. At each layout that reaches `reveal_pending`, `Ed::place_top` scrolls to the line’s
+`State::top_line_y` (the first row’s text past the blocks above it, clamped to the content). The editor releases the
+held line when the buffer’s version changes, an interactive fold command changes the folds, or a scroll event moves
+the offset at least half a point from the held position. This tolerance covers device-pixel rounding of programmatic
+offsets. A text that ends before the line could be at the top shows its last rows.
 
 A drag that selects (`drag_to`) never jumps to the caret: while the pointer is near or past the viewport's top or
 bottom edge (from 16 points inside), or past the text area's left or right edge without soft wrap, a 16 ms

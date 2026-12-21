@@ -2714,6 +2714,7 @@ struct StaysProps {
     /// text through the ref; 3: the app reveals a line already in view;
     /// 4: the app scrolls by half a point; 5: the reader scrolls by one
     /// point; 6: the reader unfolds a range that hides the requested line.
+    /// 7: the scroll offset drifts by 0.4 points.
     then: u32,
 }
 
@@ -2824,7 +2825,7 @@ fn offset_now(app: &mut Headless) -> f32 {
 /// until the reader scrolls or the app edits the text.
 #[test]
 fn a_scroll_or_an_edit_lets_the_top_line_go() {
-    for then in 0..6u32 {
+    for then in [0, 1, 2, 3, 4, 5, 7] {
         let mut app = start_sized::<Stays>(StaysProps { then }, 400.0, 500.0);
         app.wait(Duration::from_millis(300)).unwrap();
         assert_eq!(
@@ -2839,18 +2840,22 @@ fn a_scroll_or_an_edit_lets_the_top_line_go() {
             3 => app.press("id:reveal").unwrap(),
             4 => app.press("id:nudge").unwrap(),
             5 => app.scroll("id:editor", px(1.0)).unwrap(),
+            7 => app.wheel("id:editor", point(px(0.0), px(0.4))).unwrap(),
             _ => {}
         }
         let held = offset_now(&mut app);
         if then == 5 {
             assert_eq!(held, before + 1.0);
         }
+        if then == 7 {
+            assert!((held - before - 0.4).abs() < 0.01);
+        }
         app.press("id:narrow").unwrap();
         app.wait(Duration::from_millis(300)).unwrap();
         let after = offset_now(&mut app);
         match then {
             // The rows are taller now, and line 150 is still at the top.
-            0 => {
+            0 | 7 => {
                 assert_ne!(after, before, "the rows moved");
                 assert_eq!(top_row(&app).split(' ').nth(1), Some("150"));
             }
@@ -4287,4 +4292,51 @@ fn read_only_editor_ignores_pastes() {
     see(&mut app, r#"Value "fixed""#);
     see(&mut app, "Pasted -");
     see(&mut app, "Events []");
+}
+
+#[component]
+fn FoldThenEdit() -> impl IntoElement {
+    let ed = component_ref::<Editor>();
+    let reported = signal(Vec::<String>::new());
+    let result = signal(String::new());
+    view()
+        .child(
+            editor()
+                .component_ref(&ed)
+                .default_value("zero\none\ntwo\nthree\nfour\n")
+                .h(px(120.0))
+                .on_fold_change(move |folds: &Vec<EditorFoldRange>| {
+                    reported.update(|events| events.push(fold_text(folds)));
+                })
+                .on_change(move |_: &SharedString| {
+                    reported.update(|events| events.push("edit".into()));
+                }),
+        )
+        .child(
+            view()
+                .test_id("fold-edit")
+                .w(px(40.0))
+                .h(px(40.0))
+                .on_press(move || {
+                    let api = ed.api::<EditorApi>().expect("mounted editor");
+                    api.set_folds(vec![EditorFoldRange::new(1, 3)]);
+                    let start = EditorPosition::new(0, 0);
+                    api.edit(vec![nsh_base::editor::EditorEdit::new(
+                        nsh_base::editor::EditorRange::new(start, start),
+                        "new\n",
+                    )]);
+                    result.set(fold_text(&api.folds()));
+                }),
+        )
+        .child(text(move || {
+            format!("{} | {}", reported.get().join(" "), result.get())
+        }))
+}
+
+#[test]
+fn set_folds_reports_during_the_call_and_an_edit_moves_the_fold() {
+    let mut app = start_sized::<FoldThenEdit>((), 400.0, 400.0);
+    app.wait(Duration::from_millis(100)).unwrap();
+    app.press("id:fold-edit").unwrap();
+    see(&mut app, "1-3 edit 2-4 | 2-4");
 }
