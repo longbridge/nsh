@@ -7,7 +7,8 @@
 // Raw audio with `Microphone`: the button starts a capture of 16 kHz mono
 // 16-bit PCM (and stops the one recording); the frames counted, the bytes
 // an app would send to its transcription service, and the last frame's
-// level show as they come, then how the capture ended.
+// level show as they come, then how the capture ended. The bars draw the
+// loudest frame of each 100 ms over the last few seconds, newest on the right.
 //
 // The system's share sheet with `Share`: a link, a file of the app's data
 // directory and a line of text, each pointing the sheet at its button (an
@@ -60,17 +61,37 @@ function Dictation() {
   );
 }
 
+const BARS = Array.from({ length: 48 }, (_, i) => i);
+
 function Recording() {
   const state = signal("idle");
   const frames = signal(0);
   const bytes = signal(0);
   const level = signal(0);
+  const levels = signal<number[]>(BARS.map(() => 0));
   let capture: MicrophoneCapture | undefined;
+  let loudest = 0;
+  let pending = 0;
   return (
     <View style={{ gap: 12 }}>
       <Text>{`microphone: ${state()}`}</Text>
       <Text>{`frames: ${frames()}, bytes: ${bytes()}`}</Text>
       <Text>{`level: ${level().toFixed(2)}`}</Text>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 3, height: 48 }}>
+        <Each of={BARS}>
+          {(i: () => number) => (
+            <View
+              style={{
+                width: 4,
+                // Speech's RMS sits well under 0.3; the square root spreads it over the bar.
+                height: 2 + Math.round(Math.sqrt(levels()[i()]) * 46),
+                borderRadius: 2,
+                backgroundColor: "#2f6fed",
+              }}
+            />
+          )}
+        </Each>
+      </View>
       <View
         role="button"
         accessibilityLabel="Record"
@@ -88,6 +109,13 @@ function Recording() {
             frames.set(frames() + 1);
             bytes.set(bytes() + pcm.byteLength);
             level.set(rms);
+            loudest = Math.max(loudest, rms);
+            pending += 1;
+            if (pending * 20 >= 100) {
+              levels.set([...levels().slice(1), Math.min(1, loudest)]);
+              loudest = 0;
+              pending = 0;
+            }
           });
           capture.on("end", ({ error }) => state.set(error ? `ended ${error}` : "ended"));
         }}
