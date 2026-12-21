@@ -18,6 +18,7 @@ import BaseDialog from "./base-dialog";
 import BaseDialogBackdrop from "./base-dialog-backdrop";
 import BaseDataTable from "./base-data-table";
 import BaseDataTableActivate from "./base-data-table-activate";
+import BaseDataTableScroll from "./base-data-table-scroll";
 import BaseDataTableFitGrow from "./base-data-table-fit-grow";
 import BaseDiff from "./base-diff";
 import BaseDock from "./base-dock";
@@ -131,6 +132,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-dialog-backdrop": BaseDialogBackdrop,
   "base-data-table": BaseDataTable,
   "base-data-table-activate": BaseDataTableActivate,
+  "base-data-table-scroll": BaseDataTableScroll,
   "base-data-table-fit-grow": BaseDataTableFitGrow,
   "base-diff": BaseDiff,
   "base-dock": BaseDock,
