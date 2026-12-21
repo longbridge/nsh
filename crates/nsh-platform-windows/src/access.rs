@@ -72,6 +72,8 @@ pub(crate) struct Applied {
     text: Option<Arc<AttributedText>>,
     /// The document, its UTF-16 length, and selection an editor's keyboard sink stood for.
     editor: Option<(Arc<str>, u32, (u32, u32))>,
+    /// The alert text last resolved for this view (cleared when hidden or empty).
+    alert_said: Option<Box<str>>,
 }
 
 /// Whether `s` is an editor's keyboard sink ([`editor_text`]), without
@@ -639,15 +641,48 @@ fn spec_of(s: &ViewState) -> Spec {
     }
 }
 
-/// `view` or the nearest exposed alert around it.
-fn alert_around(view: &NshView) -> Option<NshView> {
-    let mut at = Some(view.clone());
+/// Whether `s` names itself through `accessibilityLabel` or its own text,
+/// rather than aggregating descendant content.
+fn has_own_name(s: &ViewState) -> bool {
+    s.props.accessibility.label.is_some() || s.text.is_some()
+}
+
+/// The exposed alert whose spoken text includes `view`: `view` itself when it
+/// is an alert, else the nearest unlabelled exposed alert around `view` whose
+/// `content_name` reaches `view`.
+fn alert_for(view: &NshView) -> Option<NshView> {
+    if view
+        .try_state()
+        .is_some_and(|s| part(&s) == Part::Element(Control::Alert))
+    {
+        return Some(view.clone());
+    }
+    // Only content views can contribute to an ancestor alert's `content_name`.
+    let is_content = view.try_state().is_some_and(|s| match part(&s) {
+        Part::Flat => true,
+        Part::Element(c) => c.is_content(),
+        Part::Hidden => false,
+    });
+    if !is_content {
+        return None;
+    }
+    let mut at = view.parent_view();
     while let Some(v) = at {
-        if v.try_state()
-            .is_some_and(|s| part(&s) == Part::Element(Control::Alert))
-        {
-            return Some(v);
+        let state = v.try_state()?;
+        match part(&state) {
+            Part::Element(Control::Alert) => {
+                let uses_content = !has_own_name(&state);
+                drop(state);
+                return uses_content.then_some(v);
+            }
+            Part::Hidden => return None,
+            // Controls are separate elements; `content_name` does not enter them.
+            Part::Element(c) if !c.is_content() => return None,
+            // An ancestor with its own label or text shadows its descendants in `content_name`.
+            _ if has_own_name(&state) => return None,
+            _ => {}
         }
+        drop(state);
         at = v.parent_view();
     }
     None
@@ -789,19 +824,32 @@ pub(crate) fn prepare(batch: &MountBatch) {
     });
 }
 
-/// `MountItem::Delete`: remembers what a deleted alert read so an alert
-/// rebuilt elsewhere in the same batch is not announced again.
+/// `MountItem::Delete`: remembers what a deleted alert last read so an alert
+/// rebuilt elsewhere in the same batch is not announced again, even if its
+/// children were deleted first.
 pub(crate) fn deleted(view: &NshView) {
-    let is_alert = PENDING.with_borrow(|p| p.listening)
-        && view
-            .try_state()
-            .is_some_and(|s| s.props.accessibility.role == Role::Alert);
-    if !is_alert {
+    if !PENDING.with_borrow(|p| p.listening) {
         return;
     }
-    if let Some((text, _)) = alert_text(view) {
+    if let Some(text) = deleted_alert_text(view) {
         PENDING.with_borrow_mut(|p| p.gone.push(text));
     }
+}
+
+/// The text a deleted alert last read: its recorded announcement when it has
+/// one (independent of child deletion order), else its current alert text.
+fn deleted_alert_text(view: &NshView) -> Option<String> {
+    let (is_alert, last_said) = {
+        let s = view.try_state()?;
+        (
+            part(&s) == Part::Element(Control::Alert),
+            s.access.alert_said.as_deref().map(str::to_owned),
+        )
+    };
+    if !is_alert {
+        return None;
+    }
+    last_said.or_else(|| alert_text(view).map(|(text, _)| text))
 }
 
 /// Resolves queued alerts after a batch finishes, deduplicating them and
@@ -822,11 +870,26 @@ fn resolve_alerts(
             .try_state()
             .is_some_and(|s| part(&s) == Part::Element(Control::Alert));
         if !is_alert || !matches!(exposed(alert), Ok(Some(ref e)) if e == alert) {
+            if let Some(mut s) = alert.try_state_mut() {
+                s.access.alert_said = None;
+            }
             continue;
         }
         let Some((text, live)) = alert_text(alert) else {
+            if let Some(mut s) = alert.try_state_mut() {
+                s.access.alert_said = None;
+            }
             continue;
         };
+        if alert
+            .try_state()
+            .is_some_and(|s| s.access.alert_said.as_deref() == Some(text.as_str()))
+        {
+            continue;
+        }
+        if let Some(mut s) = alert.try_state_mut() {
+            s.access.alert_said = Some(text.clone().into_boxed_str());
+        }
         if live != LiveRegion::None && worth_reading(&text, said, gone) {
             out.push((alert.clone(), text, live == LiveRegion::Assertive));
         }
@@ -903,6 +966,9 @@ fn update(surface: Option<&Rc<Surface>>, view: &NshView, out: &mut BatchEvents) 
         };
         s.access.editor = doc;
         let spec = spec_of(s);
+        if spec.part != Part::Element(Control::Alert) {
+            s.access.alert_said = None;
+        }
         let mut text_changed = false;
         let mut text_appeared = false;
         let mut text = None;
@@ -952,7 +1018,7 @@ fn update(surface: Option<&Rc<Surface>>, view: &NshView, out: &mut BatchEvents) 
         if spec.part == Part::Element(Control::Alert) {
             out.alerts.push(view.clone());
         } else if (text_appeared || spec.name.as_deref().is_some_and(|n| !n.trim().is_empty()))
-            && let Some(alert) = alert_around(view)
+            && let Some(alert) = alert_for(view)
         {
             out.alerts.push(alert);
         }
@@ -975,11 +1041,12 @@ fn update(surface: Option<&Rc<Surface>>, view: &NshView, out: &mut BatchEvents) 
     }
     let label_changed = old.name != spec.name;
     // An alert that appears or changes content is read whole after the
-    // batch finishes, using its label or aggregated child text.
+    // batch finishes, using its label or aggregated child text. Labelled
+    // alerts keep per-child live updates for descendant text or label changes.
     if spec.part == Part::Element(Control::Alert) && old.part != Part::Element(Control::Alert) {
         out.alerts.push(view.clone());
     } else if label_changed || text_changed {
-        if let Some(alert) = alert_around(view) {
+        if let Some(alert) = alert_for(view) {
             out.alerts.push(alert);
         } else {
             let live = live_region(view);
@@ -1925,6 +1992,148 @@ mod tests {
             &[],
             &["Connection lost".to_owned()],
         );
+        assert!(alerts.is_empty());
+    }
+
+    #[test]
+    fn labelled_alert_announces_changing_child_through_live_region_without_repeating_label() {
+        let root = view(0, ViewKind::View, Accessibility::default());
+        root.set_invalidate(Rc::new(|_| {}));
+
+        let alert = view(
+            2,
+            ViewKind::View,
+            Accessibility {
+                role: Role::Alert,
+                live_region: LiveRegion::Polite,
+                ..labelled("Upload failed")
+            },
+        );
+        let child = text(4, "Retrying in 5s");
+        alert.insert_before(&root, None);
+        child.insert_before(&alert, None);
+
+        let (alerts, events) = run_batch(&[alert.clone(), child.clone()], &[], &[]);
+        assert_eq!(
+            alerts,
+            vec![(alert.clone(), "Upload failed".to_owned(), false)]
+        );
+        assert!(events.live.is_empty());
+
+        set_text(&child, "Retrying in 4s");
+        let (alerts, events) = run_batch(std::slice::from_ref(&child), &[], &[]);
+        assert!(alerts.is_empty());
+        assert_eq!(
+            events.live,
+            vec![(
+                child.clone(),
+                Some(alert.clone()),
+                "Retrying in 4s".to_owned(),
+                false,
+            )]
+        );
+
+        set_text(&child, "Retrying in 3s");
+        let (alerts, events) = run_batch(std::slice::from_ref(&child), &[], &[]);
+        assert!(alerts.is_empty());
+        assert_eq!(
+            events.live,
+            vec![(
+                child,
+                Some(alert.clone()),
+                "Retrying in 3s".to_owned(),
+                false,
+            )]
+        );
+
+        alert.state_mut().props.accessibility.label = Some("Upload timed out".into());
+        let (alerts, events) = run_batch(std::slice::from_ref(&alert), &[], &[]);
+        assert_eq!(
+            alerts,
+            vec![(alert.clone(), "Upload timed out".to_owned(), false)]
+        );
+        assert!(events.live.is_empty());
+
+        alert.state_mut().props.accessibility.label = Some("  Upload timed out  ".into());
+        let (alerts, events) = run_batch(std::slice::from_ref(&alert), &[], &[]);
+        assert!(alerts.is_empty());
+        assert!(events.live.is_empty());
+    }
+
+    #[test]
+    fn unlabelled_alert_skips_unchanged_rerender_and_rereads_after_hiding_or_clearing() {
+        let root = view(0, ViewKind::View, Accessibility::default());
+        root.set_invalidate(Rc::new(|_| {}));
+
+        let alert = view(2, ViewKind::View, with_role(Role::Alert));
+        let first = text(4, "Upload");
+        let second = text(6, "failed");
+        alert.insert_before(&root, None);
+        first.insert_before(&alert, None);
+        second.insert_before(&alert, None);
+
+        let (alerts, events) = run_batch(&[alert.clone(), first.clone(), second.clone()], &[], &[]);
+        assert_eq!(
+            alerts,
+            vec![(alert.clone(), "Upload failed".to_owned(), true)]
+        );
+        assert!(events.live.is_empty());
+
+        // Re-rendering the children to the same combined trimmed text stays quiet.
+        set_text(&first, "Upload failed");
+        set_text(&second, "");
+        let (alerts, events) = run_batch(&[first.clone(), second.clone()], &[], &[]);
+        assert!(alerts.is_empty());
+        assert!(events.live.is_empty());
+
+        // Hiding clears the remembered text so showing it again re-announces.
+        alert.state_mut().style.hidden = true;
+        let (alerts, _) = run_batch(std::slice::from_ref(&alert), &[], &[]);
+        assert!(alerts.is_empty());
+
+        alert.state_mut().style.hidden = false;
+        let (alerts, _) = run_batch(std::slice::from_ref(&alert), &[], &[]);
+        assert_eq!(
+            alerts,
+            vec![(alert.clone(), "Upload failed".to_owned(), true)]
+        );
+
+        // Clearing the alert text resets it so the same text announces again later.
+        set_text(&first, "");
+        let (alerts, _) = run_batch(std::slice::from_ref(&first), &[], &[]);
+        assert!(alerts.is_empty());
+
+        set_text(&first, "Upload failed");
+        let (alerts, _) = run_batch(std::slice::from_ref(&first), &[], &[]);
+        assert_eq!(alerts, vec![(alert, "Upload failed".to_owned(), true)]);
+    }
+
+    #[test]
+    fn deleted_alert_keeps_last_announced_text_when_children_deleted_first() {
+        let root = view(0, ViewKind::View, Accessibility::default());
+        root.set_invalidate(Rc::new(|_| {}));
+
+        let alert = view(2, ViewKind::View, with_role(Role::Alert));
+        let message = text(4, "Connection lost");
+        alert.insert_before(&root, None);
+        message.insert_before(&alert, None);
+
+        let (alerts, _) = run_batch(&[alert.clone(), message.clone()], &[], &[]);
+        assert_eq!(
+            alerts,
+            vec![(alert.clone(), "Connection lost".to_owned(), true)]
+        );
+
+        message.unparent();
+        assert!(alert_text(&alert).is_none());
+        let gone = deleted_alert_text(&alert).expect("deleted alert text");
+        assert_eq!(gone, "Connection lost");
+
+        let moved = view(6, ViewKind::View, with_role(Role::Alert));
+        let moved_message = text(8, "Connection lost");
+        moved.insert_before(&root, None);
+        moved_message.insert_before(&moved, None);
+        let (alerts, _) = run_batch(&[moved, moved_message], &[], &[gone]);
         assert!(alerts.is_empty());
     }
 }
