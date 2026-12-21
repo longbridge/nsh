@@ -11,6 +11,8 @@ import { Select } from "nsh/base";
 function App() {
   const plays = signal(0);
   keymap.bind("space", () => plays.set(plays() + 1), { when: "notEditing", overFocused: "pointer", scope: "app" });
+  keymap.bind("enter", "player::Play");
+  keymap.onAction("player::Play", () => plays.set(plays() + 1), { when: "notEditing", overFocused: "pointer" });
   return (
     <View style={{ flex: 1, paddingTop: 64, paddingLeft: 20 }}>
       <Text>{`Plays: ${plays()}`}</Text>

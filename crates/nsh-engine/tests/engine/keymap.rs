@@ -316,3 +316,48 @@ fn js_bindings_made_after_a_rust_view_mounts_join_its_own() {
     press(&engine, &keymap, "escape", false);
     assert!(shows(&rx, "log escape 2"), "JS's Escape outlives the view");
 }
+
+#[test]
+fn action_keys_follow_the_newest_handlers_options() {
+    let (engine, rx) = start(
+        r#"import { keymap, mount, signal, Text } from "nsh";
+import { Window } from "nsh/desktop";
+import { Shortcut } from "test/ui";
+
+const log = signal("none");
+keymap.load([{ bindings: { down: ["demo::Next", { amount: 2 }] } }]);
+keymap.onAction("demo::Next", () => log.set("original"));
+const remove = keymap.onAction("demo::Next", e => log.set(`next ${e.args?.amount ?? e.keystroke}`),
+  { when: "always", repeat: true, overFocused: true });
+keymap.bind("up", "demo::Next");
+keymap.bind("mod+j", remove);
+for (const invalid of [{ when: "editing" }, { overFocused: "keyboard" }, false]) {
+  try { keymap.onAction("demo::Next", () => {}, invalid); }
+  catch (e) { if (e instanceof TypeError && e.message.includes("keymap.onAction")) continue; }
+  throw new Error("invalid action options accepted");
+}
+mount(() => <Window id="main"><Text>{log()}</Text><Shortcut keys="up" /></Window>);
+"#,
+    );
+    let keys = ["down", "up"].map(|text| Keystroke::parse(text, Os::MacOs).unwrap());
+    let active = table_of(&rx, 4);
+    for key in keys {
+        assert!(matches!(active.find(key, true, true), KeyMatch::Fire(_)));
+    }
+    press(&engine, &active, "down", true);
+    assert!(shows(&rx, "next 2"));
+    // The action takes Up from the view only while the override is active.
+    press(&engine, &active, "up", false);
+    assert!(shows(&rx, "next up"));
+
+    press(&engine, &active, "cmd+j", false);
+    let restored = table_of(&rx, 4);
+    for key in keys {
+        assert_eq!(restored.find(key, true, false), KeyMatch::None);
+        assert_eq!(restored.find(key, false, true), KeyMatch::Held);
+    }
+    press(&engine, &restored, "down", false);
+    assert!(shows(&rx, "original"));
+    press(&engine, &restored, "up", false);
+    assert!(shows(&rx, "up 1"));
+}

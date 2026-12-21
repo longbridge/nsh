@@ -23,6 +23,10 @@ absent SD
 key space
 expect Plays: 1
 absent SD
+# The same pointer override works for a named action.
+key enter
+expect Plays: 2
+absent SD
 covers [nsh] keymap
 # menu-bar
 tap id:case-menu-bar

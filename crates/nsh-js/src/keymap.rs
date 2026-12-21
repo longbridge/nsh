@@ -39,15 +39,26 @@ struct Binding {
     handler: V,
 }
 
-/// How a binding fires: `keymap.bind`'s options.
+/// How a shortcut fires, for both direct bindings and named actions.
 #[derive(Clone, Copy, Default)]
-struct Options {
+struct KeyOptions {
     when: When,
     repeat: bool,
+    over_focused: OverFocused,
+}
+
+impl KeyOptions {
+    fn binding(self, id: u32, key: Keystroke) -> KeyBinding {
+        KeyBinding::new(id, key, self.when, self.repeat).over_focused(self.over_focused)
+    }
+}
+
+/// `keymap.bind`'s options.
+#[derive(Clone, Copy, Default)]
+struct Options {
+    keys: KeyOptions,
     pass_through: bool,
     for_focus: bool,
-    /// What it takes from the focused control (`overFocused`).
-    over_focused: OverFocused,
     /// Where it fires; `None`: the current window, or every window in the
     /// app root.
     scope: Option<Scope>,
@@ -80,7 +91,12 @@ pub(crate) struct Keymap {
 struct ActionHandler {
     id: u32,
     name: String,
+    options: KeyOptions,
     handler: V,
+}
+
+fn latest<'a>(handlers: &'a [ActionHandler], name: &str) -> Option<&'a ActionHandler> {
+    handlers.iter().rfind(|h| h.name == name)
 }
 
 /// The first id of the bindings sent for actions (`keymap.bind`'s own ids
@@ -140,19 +156,17 @@ fn make(cx: Ctx) -> Raw {
     made.map_or(qjs::JS_EXCEPTION, V::take)
 }
 
-/// The options: `when` (`undefined`, `"always"` or `"notEditing"`),
-/// `repeat`, `passThrough`, `forFocus`, `overFocused` (a boolean or
-/// `"pointer"`) and `scope` (`"app"` or `"window"`).
-fn parse_options(cx: Ctx, options: Raw) -> R<Options> {
+fn key_options(cx: Ctx, options: Raw, method: &str) -> R<KeyOptions> {
     if js::is_nullish(options) {
-        return Ok(Options::default());
+        return Ok(KeyOptions::default());
     }
     if !js::is_object(options) {
-        return Err(type_error(cx, "keymap.bind: options must be an object"));
+        return Err(type_error(
+            cx,
+            &format!("keymap.{method}: options must be an object"),
+        ));
     }
     let repeat = js::to_bool(cx, js::get(cx, options, "repeat")?.raw());
-    let pass_through = js::to_bool(cx, js::get(cx, options, "passThrough")?.raw());
-    let for_focus = js::to_bool(cx, js::get(cx, options, "forFocus")?.raw());
     let over = js::get(cx, options, "overFocused")?;
     // SAFETY: an inline tag check.
     let over_focused = if !unsafe { qjs::JS_IsString(over.raw()) } {
@@ -168,12 +182,43 @@ fn parse_options(cx: Ctx, options: Raw) -> R<Options> {
                 return Err(type_error(
                     cx,
                     &format!(
-                        "keymap.bind: overFocused must be a boolean or \"pointer\", not {other:?}"
+                        "keymap.{method}: overFocused must be a boolean or \"pointer\", not {other:?}"
                     ),
                 ));
             }
         }
     };
+    let value = js::get(cx, options, "when")?;
+    let when = if value.is_undefined() {
+        When::Auto
+    } else {
+        match js::to_string(cx, value.raw())?.as_str() {
+            "always" => When::Always,
+            "notEditing" => When::NotEditing,
+            other => {
+                return Err(type_error(
+                    cx,
+                    &format!(
+                        "keymap.{method}: when must be \"always\" or \"notEditing\", not {other:?}"
+                    ),
+                ));
+            }
+        }
+    };
+    Ok(KeyOptions {
+        when,
+        repeat,
+        over_focused,
+    })
+}
+
+fn parse_options(cx: Ctx, options: Raw) -> R<Options> {
+    if js::is_nullish(options) {
+        return Ok(Options::default());
+    }
+    let keys = key_options(cx, options, "bind")?;
+    let pass_through = js::to_bool(cx, js::get(cx, options, "passThrough")?.raw());
+    let for_focus = js::to_bool(cx, js::get(cx, options, "forFocus")?.raw());
     let scope = js::get(cx, options, "scope")?;
     let scope = if scope.is_undefined() {
         None
@@ -189,33 +234,10 @@ fn parse_options(cx: Ctx, options: Raw) -> R<Options> {
             }
         })
     };
-    let value = js::get(cx, options, "when")?;
-    if value.is_undefined() {
-        return Ok(Options {
-            when: When::Auto,
-            repeat,
-            pass_through,
-            for_focus,
-            over_focused,
-            scope,
-        });
-    }
-    let when = match js::to_string(cx, value.raw())?.as_str() {
-        "always" => When::Always,
-        "notEditing" => When::NotEditing,
-        other => {
-            return Err(type_error(
-                cx,
-                &format!("keymap.bind: when must be \"always\" or \"notEditing\", not {other:?}"),
-            ));
-        }
-    };
     Ok(Options {
-        when,
-        repeat,
+        keys,
         pass_through,
         for_focus,
-        over_focused,
         scope,
     })
 }
@@ -388,7 +410,7 @@ native! {
 }
 
 native! {
-    /// `onAction(name, handler)`: runs `handler` when a key runs the action;
+    /// `onAction(name, handler, options?)`: runs `handler` when a key runs the action;
     /// returns a function that removes it.
     fn on_action(cx, _this, args) {
         let name = js::to_string(cx, args.get(0))?;
@@ -398,6 +420,7 @@ native! {
         if !js::is_function(cx, handler) {
             return Err(type_error(cx, "keymap.onAction: the handler is not a function"));
         }
+        let options = key_options(cx, args.get(2), "onAction")?;
         let k = keymap(cx);
         let id = k.next.get() + 1;
         k.next.set(id);
@@ -405,6 +428,7 @@ native! {
         k.handlers.borrow_mut().push(ActionHandler {
             id,
             name,
+            options,
             handler: V::dup(cx, handler),
         });
         if was_empty {
@@ -464,38 +488,42 @@ pub(crate) fn undo_with_owner(cx: Ctx, unbind: &V) {
     }
 }
 
+/// Send the keys for actions with a handler. Until elements carry key
+/// contexts, only root bindings resolve here.
+fn action_bindings(cx: Ctx, table: &mut Vec<KeyBinding>) {
+    let k = keymap(cx);
+    let mut keys = k.action_keys.borrow_mut();
+    keys.clear();
+    let handlers = k.handlers.borrow();
+    if handlers.is_empty() {
+        return;
+    }
+    with_actions(cx, |a| {
+        for key in a.keystrokes() {
+            let Some(action) = a.resolve(&key, &[]) else {
+                continue;
+            };
+            if let Some(handler) = latest(&handlers, action.name()) {
+                let id = ACTION_IDS + keys.len() as u32;
+                table.push(handler.options.binding(id, key));
+                keys.push(key);
+            }
+        }
+    });
+}
+
 /// Sends the table to the platform.
 fn send(cx: Ctx) -> R<()> {
-    // The keystrokes whose root action has a handler. Contexts come from
-    // the focus chain; until elements carry them, only root bindings (no
-    // context) fire here.
-    let k = keymap(cx);
-    let action_keys: Vec<nsh_core::keymap::Keystroke> = if k.handlers.borrow().is_empty() {
-        Vec::new()
-    } else {
-        let handlers = k.handlers.borrow();
-        with_actions(cx, |a| {
-            a.keystrokes()
-                .into_iter()
-                .filter(|key| {
-                    a.resolve(key, &[])
-                        .is_some_and(|action| handlers.iter().any(|h| h.name == action.name()))
-                })
-                .collect()
-        })
-    };
-    let mut table: Vec<KeyBinding> = action_keys
-        .iter()
-        .enumerate()
-        .map(|(i, key)| KeyBinding::new(ACTION_IDS + i as u32, *key, When::Auto, false))
-        .collect();
-    *k.action_keys.borrow_mut() = action_keys;
+    let mut table = Vec::new();
+    action_bindings(cx, &mut table);
     let bindings = keymap(cx).bindings.borrow();
     let views = bindings.iter().map(|b| {
-        let binding = KeyBinding::new(b.id, b.keystroke, b.options.when, b.options.repeat)
+        let binding = b
+            .options
+            .keys
+            .binding(b.id, b.keystroke)
             .passing_through(b.options.pass_through)
-            .focus_keys(b.options.for_focus)
-            .over_focused(b.options.over_focused);
+            .focus_keys(b.options.for_focus);
         match b.window {
             Some(window) => binding.in_window(window),
             None => binding,
@@ -552,13 +580,7 @@ fn run_action(cx: Ctx, index: u32) -> R<V> {
     let Some(action) = with_actions(cx, |a| a.resolve(&key, &[]).cloned()) else {
         return Ok(V::undefined());
     };
-    let handler = k
-        .handlers
-        .borrow()
-        .iter()
-        .rev()
-        .find(|h| h.name == action.name())
-        .map(|h| h.handler.clone_ref());
+    let handler = latest(&k.handlers.borrow(), action.name()).map(|h| h.handler.clone_ref());
     let Some(handler) = handler else {
         return Ok(V::undefined());
     };
@@ -682,6 +704,9 @@ export interface KeyBindingOptions {
   scope?: "app" | "window";
 }
 
+/** Controls every shortcut that runs an action handled by `keymap.onAction`. */
+export type ActionOptions = Pick<KeyBindingOptions, "when" | "repeat" | "overFocused">;
+
 /** The app's keyboard shortcuts: on the desktops, the web, and iOS and
  * Android with a hardware keyboard. A keystroke is modifiers and a key joined by
  * `+`, in any case (lowercase is the recommended style; a capital letter is
@@ -720,8 +745,10 @@ export interface Keymap {
   load(table: string | KeymapSection[]): void;
   /** Runs `handler` when a key runs the action `name`; returns a function
    * that removes it. A handler added while a component renders is removed
-   * with the component; the newest handler of an action runs. */
-  onAction(name: string, handler: (e: ActionEvent) => void): () => void;
+   * with the component. The newest handler and its options apply to all
+   * keys for this action. Removing it restores the previous handler and
+   * its options. */
+  onAction(name: string, handler: (e: ActionEvent) => void, options?: ActionOptions): () => void;
   /** The keystrokes that run the action `name` (at the root, as `onAction`
    * handles it), in the order they were bound, as `ActionEvent.keystroke`
    * writes them (`"cmd+shift+k"`): the platform's defaults, the tables

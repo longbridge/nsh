@@ -39,3 +39,24 @@ test("bind(keystroke, action) binds a named action that onAction handlers run (#
   remove();
   assert.throws(() => keymap.bind("mod+n", ""), TypeError);
 });
+
+test("all keys for an action use the newest handler's options until it is removed", () => {
+  let table, onKey;
+  const invoke = (op, args) => { if (op === 451) table = args[0]; else return args[0]; };
+  const keymap = createKeymap(invoke, { getOwner: () => null }, { rootProp(_, f) { onKey = f; } }, {}, () => {});
+  const seen = [];
+  keymap.bind("down", "demo::Next");
+  keymap.onAction("demo::Next", () => seen.push("first"), { when: "notEditing", overFocused: "pointer" });
+  const remove = keymap.onAction("demo::Next", () => seen.push("second"), { when: "always", repeat: true, overFocused: true });
+  keymap.bind("up", "demo::Next");
+  for (const options of [{ when: "editing" }, { overFocused: "keyboard" }, false]) {
+    assert.throws(() => keymap.onAction("demo::Next", () => {}, options), /keymap\.onAction/);
+  }
+  assert.deepEqual(table.map(row => row[0]), ["down", "up"]);
+  for (const row of table) assert.deepEqual(row.slice(2), ["always", true, false, false, true]);
+  onKey(table[0][1]);
+  remove();
+  for (const row of table) assert.deepEqual(row.slice(2), ["notEditing", false, false, false, "pointer"]);
+  onKey(table[1][1]);
+  assert.deepEqual(seen, ["second", "first"]);
+});

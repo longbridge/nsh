@@ -3273,8 +3273,10 @@ const keymap: {
   keystrokesFor(name: string): string[];
   bind(keystroke: string, action: string | null, options?: { context?: string }): void;
   load(table: string | KeymapSection[]): void;
-  onAction(name: string, handler: (e: ActionEvent) => void): () => void;
+  onAction(name: string, handler: (e: ActionEvent) => void, options?: ActionOptions): () => void;
 };
+
+type ActionOptions = Pick<KeyBindingOptions, "when" | "repeat" | "overFocused">;
 
 interface KeyBindingOptions {
   scope?: "window" | "app";
@@ -3308,7 +3310,7 @@ keymap.load([
   { bindings: { "mod+k": "workspace::Search" } },
   { context: "Editor", bindings: { "mod+shift+r": "editor::Rename", "mod+]": ["editor::Indent", { levels: 1 }] } },
 ]);
-keymap.onAction("workspace::Search", () => openSearch());
+keymap.onAction("workspace::Search", () => openSearch(), { when: "always" });
 keymap.onAction("editor::Indent", (e) => indent(e.args.levels));
 
 keymap.bind("mod+p", "workspace::Search");  // rebind
@@ -3320,8 +3322,10 @@ keymap.label(keymap.keystrokesFor("workspace::Search")[0]); // show an action's 
 |---|---|
 | `keymap.load(table)` | `ActionKeymap::load_json(json)` |
 | `keymap.bind(keystroke, action \| null, { context })` | `ActionKeymap::bind(keystroke, Some(Action::new(name)?) / None, context)` |
-| `keymap.onAction(name, handler)` | — (handlers on components come with the component migration) |
+| `keymap.onAction(name, handler, options?)` | — (handlers on components come with the component migration) |
 | `keymap.keystrokesFor(name)` | `ActionKeymap::keystrokes_for(name, &[])` |
+
+The `when`, `repeat` and `overFocused` options work as in `keymap.bind`, with the same defaults. Here you can open search even while typing. Every shortcut for an action uses the newest handler and its options. Removing that handler restores the previous one and its options.
 
 - **Defaults per platform.** The keymap starts with the platform's table (macOS, Windows, Linux; iOS follows macOS, Android follows Linux, a browser follows the OS it runs on). Redo, for example, is `cmd+shift+z` on macOS, `ctrl+y` on Windows (which also accepts `ctrl+shift+z`) and `ctrl+shift+z` on Linux. `ActionKeymap::defaults(os, apple_keyboard)` gives it in Rust. [`defaults.matrix`](https://github.com/longbridge/nsh/blob/main/crates/nsh-core/src/actions/defaults.matrix) lists every default action with its keys on the three platforms side by side.
 - **Built-in contexts.** The default tables cover every built-in component: `Editor` (and `Editor && completing`), `TextField`, `RichEditor`, `Slider`, `NumberInput`, `TimeField`, `Tabs`, `Select`, `Combobox`, `Listbox`, `Tree`, `DataTable`, `Calendar`, `EmojiPicker`, `Menu`, `MenuBar`, `CommandPalette`, and `Dialog`, `Popover`, `Sheet`, `Tooltip` (Escape is `overlay::Dismiss`, so it can be unbound per context). Each platform keeps its own conventions: macOS uses Command and arrow combinations (`cmd+left` for line start, `ctrl+cmd+e` for rename) and no function keys; Windows and Linux use `home`, `ctrl+home`, `f2` and `f12`.
