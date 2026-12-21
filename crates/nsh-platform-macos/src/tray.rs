@@ -96,8 +96,14 @@ define_class!(
     // app has updated it, just as for a secondary click.
     unsafe impl NSMenuDelegate for TrayTarget {
         #[unsafe(method(menuNeedsUpdate:))]
-        fn menuNeedsUpdate(&self, _menu: &NSMenu) {
-            request_menu(self.mtm());
+        fn menu_needs_update(&self, menu: &NSMenu) {
+            // A context menu from a replaced tray can outlive its button.
+            let current = ITEM.with_borrow(|item| {
+                item.as_ref().and_then(|i| i.context.as_deref()).is_some_and(|m| std::ptr::eq(m, menu))
+            });
+            if current {
+                request_menu(self.mtm());
+            }
         }
     }
 
