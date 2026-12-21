@@ -5429,7 +5429,9 @@ impl Mounter {
             return;
         };
         let c = &screen.config;
-        nav.setNavigationBarHidden_animated(!c.header_visible, animated);
+        if !(c.header_visible && animated && crate::navigation::show_bar_along_transition(nav)) {
+            nav.setNavigationBarHidden_animated(!c.header_visible, animated);
+        }
         crate::navigation::style_bar(&nav.navigationBar(), c);
     }
 
