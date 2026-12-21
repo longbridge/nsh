@@ -689,7 +689,8 @@ editor.run(insertMention(editor.suggestion("mention")!.range, "u1", "Joan"));
   `unsetLink()` removes the link around the selection.
   On the desktops and the web in the desktop idiom, the pointer resting on linked text shows the link's `title` and
   destination below the pointer, as [TextView's links](./text-view.md) do; pressing and typing in the link work as
-  before. Text an app's mark view renders shows what the app's element shows.
+  before. Text an app's mark view renders shows what the app's element shows. `link({ hint: false })` turns the hint
+  off for an app that shows its own link card; the app then shows where the link goes.
 - `characterCount(options?)`: `editor.characters(mode?)` counts the text's characters (`"textSize"`, UTF-16 units as
   JS's `length`) or the document's positions (`"nodeSize"`); `editor.words()` counts its words (Unicode word
   boundaries). With `limit`, changes that would go past it are refused and pasted content is trimmed to what fits;
