@@ -41,6 +41,40 @@ mod fixture {
         pub max: f64,
     }
 
+    /// Struct with field-level `#[prop(nullable)]`.
+    #[derive(Debug, Clone, PartialEq, JsObject)]
+    pub struct FieldNullableSpec {
+        #[prop(nullable)]
+        pub dataset_id: Option<u64>,
+        pub optional_note: Option<String>,
+    }
+
+    /// Struct with container-level `#[prop(nullable)]` and per-field overrides.
+    #[derive(Debug, Clone, PartialEq, JsObject)]
+    #[prop(nullable)]
+    pub struct ContainerNullableSpec {
+        pub password: Option<String>,
+        #[prop(skip_none)]
+        pub omitted_hint: Option<String>,
+        #[prop(default)]
+        pub defaulted_tag: Option<String>,
+        #[prop(default)]
+        pub continue_turn: bool,
+        pub host: String,
+    }
+
+    /// Tagged enum with container-level `#[prop(nullable)]` and per-field `skip_none`.
+    #[derive(Debug, Clone, PartialEq, JsObject)]
+    #[prop(tag = "type", nullable)]
+    pub enum NullableStreamEvent {
+        ToolResult {
+            output: Option<String>,
+            #[prop(skip_none)]
+            error: Option<String>,
+        },
+        Done,
+    }
+
     /// Props for [`Sample`].
     #[derive(Clone, PartialEq, Props)]
     pub struct SampleProps {
@@ -114,6 +148,21 @@ mod fixture {
         pub fn echo_change(change: SampleChange) -> SampleChange {
             change
         }
+
+        /// Echoes a field-nullable struct.
+        pub fn echo_field_nullable(value: FieldNullableSpec) -> FieldNullableSpec {
+            value
+        }
+
+        /// Echoes a container-nullable struct.
+        pub fn echo_container_nullable(value: ContainerNullableSpec) -> ContainerNullableSpec {
+            value
+        }
+
+        /// Echoes a nullable tagged enum.
+        pub fn echo_nullable_event(event: NullableStreamEvent) -> NullableStreamEvent {
+            event
+        }
     }
 
     /// A documented sample class.
@@ -135,7 +184,10 @@ mod fixture {
     }
 }
 
-use fixture::{RangeSpec, Sample, SampleChange, SampleClass, SampleModule, Tone};
+use fixture::{
+    ContainerNullableSpec, FieldNullableSpec, NullableStreamEvent, RangeSpec, Sample, SampleChange,
+    SampleClass, SampleModule, Tone,
+};
 use nsh_core::{
     animation::PRESETS,
     element::{DECLARATIONS, JsValue, PropKind, Registry, TsTypes, declarations},
@@ -239,6 +291,23 @@ fn spec_metadata_respects_declarations_while_preserving_runtime_shape() {
                 && dts.contains(r#"| { kind: "reset" }"#),
             "{dts}"
         );
+        assert!(
+            dts.contains("export interface FieldNullableSpec {")
+                && dts.contains("  datasetId: number | null;")
+                && dts.contains("  optionalNote?: string | null;")
+                && dts.contains("export interface ContainerNullableSpec {")
+                && dts.contains("  password: string | null;")
+                && dts.contains("  omittedHint?: string | null;")
+                && dts.contains("  defaultedTag?: string | null;")
+                && dts.contains("  continueTurn?: boolean;")
+                && dts.contains("  host: string;")
+                && dts.contains("export type NullableStreamEvent =")
+                && dts.contains(
+                    r#"| { type: "toolResult"; output: string | null; error?: string | null }"#
+                )
+                && dts.contains(r#"| { type: "done" }"#),
+            "{dts}"
+        );
         assert!(!nsh_core::js::host::declarations().is_empty());
         assert!(!nsh_core::js::style::declarations().is_empty());
         assert!(!nsh_core::js::animation::declarations().is_empty());
@@ -286,4 +355,55 @@ fn spec_metadata_respects_declarations_while_preserving_runtime_shape() {
         assert!(nsh_core::desktop::window::declarations().is_empty());
         assert!(PRESETS.iter().all(|p| p.doc.is_empty()));
     }
+}
+
+#[test]
+fn nullable_preserves_runtime_json_round_trip() {
+    let field_spec = FieldNullableSpec {
+        dataset_id: None,
+        optional_note: Some("ok".into()),
+    };
+    let json = nsh_core::element::to_json(&field_spec).unwrap();
+    assert!(json.get("datasetId").is_some_and(|v| v.is_null()), "{json}");
+    let decoded = nsh_core::element::from_json::<FieldNullableSpec>(&json).unwrap();
+    assert_eq!(decoded, field_spec);
+
+    // Missing keys still decode to None for ergonomic JS interop.
+    let from_empty = nsh_core::element::from_json::<FieldNullableSpec>(
+        &nsh_core::JsonValue::Object(Default::default()),
+    )
+    .unwrap();
+    assert_eq!(
+        from_empty,
+        FieldNullableSpec {
+            dataset_id: None,
+            optional_note: None,
+        }
+    );
+
+    let container_spec = ContainerNullableSpec {
+        password: None,
+        omitted_hint: None,
+        defaulted_tag: None,
+        continue_turn: false,
+        host: "localhost".into(),
+    };
+    let cjson = nsh_core::element::to_json(&container_spec).unwrap();
+    assert!(
+        cjson.get("password").is_some_and(|v| v.is_null()),
+        "{cjson}"
+    );
+    assert!(cjson.get("omittedHint").is_none(), "{cjson}");
+    let cdecoded = nsh_core::element::from_json::<ContainerNullableSpec>(&cjson).unwrap();
+    assert_eq!(cdecoded, container_spec);
+
+    let ev = NullableStreamEvent::ToolResult {
+        output: None,
+        error: None,
+    };
+    let ejson = nsh_core::element::to_json(&ev).unwrap();
+    assert!(ejson.get("output").is_some_and(|v| v.is_null()), "{ejson}");
+    assert!(ejson.get("error").is_none(), "{ejson}");
+    let edecoded = nsh_core::element::from_json::<NullableStreamEvent>(&ejson).unwrap();
+    assert_eq!(edecoded, ev);
 }
