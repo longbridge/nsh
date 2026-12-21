@@ -11,6 +11,7 @@
 //! character references and encloses destinations with spaces or other ASCII
 //! controls in angle brackets.
 //! The writer escapes plain URLs and email addresses so they stay unlinked.
+//! When bold and italic start together, the longer run opens first.
 //! Multiline headings use setext underlines where possible. A hard break
 //! at the end or in levels three to six reads back as a text newline.
 //! Adjacent lists of the same type use alternating markers so they
@@ -1076,6 +1077,16 @@ impl Writer<'_> {
                 .count();
             marks.retain(|m| !open[..keep].iter().any(|o| o.eq(m)));
             marks.splice(0..0, open[..keep].iter().cloned());
+            // Closing an enclosing link or strike can split a run of
+            // nested emphasis even though the next node continues it.
+            let reopen_emphasis = open
+                .get(keep)
+                .is_some_and(|m| m.ty.name() == n.link || m.ty.name() == n.strike)
+                && self.has_nested_emphasis(&open[keep + 1..])
+                && marks[keep..].iter().any(|m| {
+                    (m.ty.name() == n.strong || m.ty.name() == n.emphasis)
+                        && m.is_in_set(&open[keep..])
+                });
             // Close the open marks this child does not continue, from the
             // innermost, with trailing whitespace moved after them.
             if keep < open.len() {
@@ -1086,7 +1097,7 @@ impl Writer<'_> {
                 }
                 out.push_str(&ws);
             }
-            let content = if let Some(text) = child.text() {
+            let mut content = if let Some(text) = child.text() {
                 if code {
                     code_span(text)
                 } else {
@@ -1122,6 +1133,16 @@ impl Writer<'_> {
                 String::new()
             };
             if keep < marks.len() {
+                // Keep an internal space inside the reopened run. Only
+                // the first character has to touch the delimiter.
+                if reopen_emphasis && content.starts_with([' ', '\t']) {
+                    let space = if content.starts_with(' ') {
+                        "&#32;"
+                    } else {
+                        "&#9;"
+                    };
+                    content.replace_range(..1, space);
+                }
                 // Leading whitespace stays outside the delimiters, which
                 // must touch the text to open. When nothing follows the
                 // whitespace (or the node has no Markdown form), skip
@@ -1129,6 +1150,7 @@ impl Writer<'_> {
                 let trimmed = content.trim_start_matches([' ', '\t']);
                 out.push_str(&content[..content.len() - trimmed.len()]);
                 if !trimmed.is_empty() {
+                    self.nest_emphasis(&mut marks, keep, &block.children()[i + 1..], &out);
                     for mark in &marks[keep..] {
                         // A `!` before a link's `[` would make it an image.
                         // `escape` sees one text node at a time, so such a
@@ -1153,6 +1175,56 @@ impl Writer<'_> {
         }
         out.push_str(&ws);
         out
+    }
+
+    fn has_nested_emphasis(&self, marks: &[Mark]) -> bool {
+        marks.len() >= 2
+            && marks.iter().any(|m| m.ty.name() == self.names.strong)
+            && marks.iter().any(|m| m.ty.name() == self.names.emphasis)
+    }
+
+    /// When strong and emphasis start together, open the longer run
+    /// first. Closing both and reopening strong would write `*****`.
+    fn nest_emphasis(&self, marks: &mut [Mark], keep: usize, rest: &[Node], before: &str) {
+        if !self.has_nested_emphasis(&marks[keep..]) {
+            return;
+        }
+        // Keep the asterisks together inside links and strikethrough.
+        // Their brackets or tildes separate the runs when they end.
+        // After a word, `~~***` cannot open strikethrough.
+        let mut start = keep;
+        for name in [&self.names.link, &self.names.strike] {
+            let Some(i) = marks[start..].iter().position(|m| m.ty.name() == name) else {
+                continue;
+            };
+            if name == &self.names.strike && start == 0 && before.ends_with(char::is_alphanumeric) {
+                marks[i..].rotate_left(1);
+            } else {
+                marks[start..=start + i].rotate_right(1);
+                start += 1;
+            }
+        }
+        let (outer, pair) = marks.split_at_mut(start);
+        let [first, second, ..] = pair else {
+            return;
+        };
+        for node in rest {
+            let next = node.marks();
+            if !outer.iter().all(|m| m.is_in_set(next)) || !second.is_in_set(next) {
+                break;
+            }
+            if !first.is_in_set(next) {
+                // A new link already separates the closing and opening
+                // stars. Wrapping it could put a closing star in a word.
+                if !next
+                    .iter()
+                    .any(|m| m.ty.name() == self.names.link && !m.is_in_set(outer))
+                {
+                    pair.swap(0, 1);
+                }
+                break;
+            }
+        }
     }
 
     fn open(&self, mark: &Mark) -> String {
@@ -1890,6 +1962,57 @@ mod tests {
         assert_eq!(out, md);
         let para = doc.child(0);
         assert!(para.child(0).marks().iter().any(|m| m.ty.name() == "bold"));
+    }
+
+    #[test]
+    fn nested_emphasis_keeps_the_longer_mark_open() {
+        for (md, expected) in [
+            ("**_重要_：请保存**", "***重要*：请保存**"),
+            ("__*Note* to self__", "***Note* to self**"),
+            ("*__Note__: save*", "***Note**: save*"),
+            ("**_both_**", "***both***"),
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out.trim_end(), expected);
+        }
+    }
+
+    #[test]
+    fn nested_emphasis_spans_inline_nodes() {
+        for md in [
+            "[**_Note_: save**](/guide)",
+            "**_one [two](/guide) three_: save**",
+            "**_one ~~two~~ three_!**",
+            "**_one\\\ntwo_!**",
+        ] {
+            round_trip(md);
+        }
+    }
+
+    #[test]
+    fn nested_emphasis_respects_link_and_strike_boundaries() {
+        for md in [
+            "**_[first](/a) last_: save**",
+            "pre**_[Note](/a)\tanother_!**",
+            "pre[***Note***](/a)**next**",
+            "[***Note***](/a)[**ok**](/b)tail",
+            "~~***Note!***~~***next***",
+            "pre*__~~Note~~ another__!*",
+            "~~***Note***~~[**ok**](/b)tail",
+        ] {
+            round_trip(md);
+        }
+    }
+
+    #[test]
+    fn nested_emphasis_is_independent_of_schema_order() {
+        let mut spec = starter::schema_spec();
+        spec.marks.reverse();
+        let schema = Schema::new(spec).unwrap();
+        let f = MarkdownFormat::default();
+        let doc = f.parse(&schema, "*__Note__: save*").unwrap();
+        let out = f.serialize(&doc).unwrap();
+        assert!(doc.eq(&f.parse(&schema, &out).unwrap()), "{out:?}");
     }
 
     #[test]

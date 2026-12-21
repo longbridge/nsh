@@ -310,6 +310,9 @@ returns the document with its attribute defaults filled in. `nodes`, `marks` and
 maps to the starter schema's names (`paragraph`, `heading`, `blockquote`, `codeBlock`, `bulletList`,
 `orderedList`, `listItem`, `bold`, `italic`, `code`, `link`, `strike`).
 
+Bold and italic can start together and end at different points. After you export and reimport
+`**_Note_: save**` as Markdown, the whole phrase stays bold and only `Note` stays italic.
+
 RichEditor displays `[https://example.org](/guide "Guide")` as `https://example.org`.
 The link points to `/guide` and has the title `Guide`.
 URLs such as `https://example.org/file_name` stay intact in link text and image alt text

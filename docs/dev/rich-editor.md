@@ -37,6 +37,11 @@ are the schema's, written in Rust (`SchemaSpec`) or JSON (`SchemaSpec::from_json
 default one (what `Enter` creates, what fills required content). `starter` is a schema like any app's, not a part of
 the kernel; formats and commands take type names or types as parameters.
 
+When bold and italic start together, the Markdown writer opens the longer run first within the enclosing
+marks and keeps schema order for ties. Closing both and reopening bold would write `*****`, which can leave
+literal asterisks on import. If a link or strikethrough splits the run, a character reference keeps an
+internal space or tab inside the reopened emphasis.
+
 ## Steps and transactions
 
 Every change is a step: it applies to a document or fails, has a `StepMap` that maps positions across it, inverts
