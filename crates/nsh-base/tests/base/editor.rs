@@ -3138,3 +3138,72 @@ fn read_only_editor_ignores_pastes() {
     see(&mut app, "Pasted -");
     see(&mut app, "Events []");
 }
+
+#[test]
+fn offset_at_follows_an_ancestor_scroll_without_pointer_events() {
+    #[component]
+    fn ScrolledEditor() -> impl IntoElement {
+        let read = signal(String::from("-"));
+        let ed = component_ref::<Editor>();
+        let source = (0..20)
+            .map(|i| format!("line{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        view()
+            .w(px(300.0))
+            .h(px(400.0))
+            .child(
+                scroll()
+                    .test_id("scroll")
+                    .w(px(300.0))
+                    .h(px(200.0))
+                    .child(
+                        view()
+                            .w_full()
+                            .h(px(600.0))
+                            .flex_col()
+                            .child(view().w_full().h(px(100.0)))
+                            .child(
+                                view()
+                                    .test_id("editor")
+                                    .relative()
+                                    .w(px(300.0))
+                                    .h(px(200.0))
+                                    // The app's own view over the editor (a
+                                    // cell's shield): the editor's rows take
+                                    // no pointer, so no event refreshes the
+                                    // place and only the measure watch keeps
+                                    // the origin current.
+                                    .child(
+                                        editor()
+                                            .component_ref(&ed)
+                                            .default_value(source)
+                                            .size_full(),
+                                    )
+                                    .child(view().absolute().inset_0()),
+                            )
+                            .child(view().w_full().h(px(300.0))),
+                    ),
+            )
+            .child(text(move || format!("Api {}", read.get())))
+            .child(view().test_id("query").w(px(20.0)).h(px(20.0)).on_press(move || {
+                if let Some(api) = ed.api::<EditorApi>() {
+                    read.set(format!("{:?}", api.offset_at(point(px(0.0), px(145.0)))));
+                }
+            }))
+    }
+
+    let mut config = EngineConfig {
+        viewport: Size::new(px(300.0), px(400.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<ScrolledEditor>())
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    see(&mut app, "Api -");
+    app.press("id:query").unwrap();
+    see(&mut app, "Api Some(12)");
+    app.scroll("id:scroll", px(60.0)).unwrap();
+    app.press("id:query").unwrap();
+    see(&mut app, "Api Some(30)");
+}
