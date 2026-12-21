@@ -386,6 +386,8 @@ fn main() {
                 input_tab_stops::run();
             } else if std::env::var_os("NSH_COMPONENT_FOCUS_CHECK_ONLY").is_some() {
                 component_focus::run();
+            } else if std::env::var_os("NSH_NATIVE_LAYOUT_CHECK_ONLY").is_some() {
+                mount::native_layout();
             } else if std::env::var_os("NSH_DISABLED_REGION_TAB_CHECK_ONLY").is_some() {
                 disabled_region_tab::run();
             } else if std::env::var_os("NSH_RAISED_INPUT_TAB_CHECK_ONLY").is_some() {
@@ -568,6 +570,7 @@ fn main() {
                 input_hidden::run();
                 input_tab_stops::run();
                 component_focus::run();
+                mount::native_layout();
                 disabled_region_tab::run();
                 raised_input_tab::run();
                 input_clip::run();
