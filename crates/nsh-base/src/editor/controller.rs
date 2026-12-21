@@ -174,6 +174,9 @@ pub(crate) struct Ed {
     pub(crate) rows_left: Signal<Points>,
     /// The height of the vertical scroll view's content.
     pub(crate) content_height: Signal<Points>,
+    /// The height of the editor's box, its border included: what it holds
+    /// around the vertical scroll view.
+    pub(crate) box_height: Signal<Points>,
     /// Scrolling while a drag selects past the viewport's edge.
     autoscroll: Rc<RefCell<AutoScroll>>,
     /// The selection a touch made, its handles and their drag.
@@ -266,6 +269,7 @@ impl Ed {
             expansions: Rc::default(),
             rows_left: signal(px(0.0)),
             content_height: signal(px(0.0)),
+            box_height: signal(px(0.0)),
             autoscroll: Rc::default(),
             touch: super::touch::Touch::new(),
             rows_window: Default::default(),
