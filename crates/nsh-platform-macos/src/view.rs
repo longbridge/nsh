@@ -4659,14 +4659,16 @@ impl NshView {
 
     fn insert_view(&self, parent: &NshView, before: Option<&NshView>) {
         self.ensure_backed();
-        // The mounter places child views by frame alone. Once a window lays
-        // out with Auto Layout (e.g. a glass or backdrop view), AppKit gives
-        // subviews with autoresizing translation enabled constraints and
-        // anchors that nothing here reads; disable it right before entering
-        // the `NSView` hierarchy while keeping leaf views free of
-        // `_NSViewLayoutAux`. App windows re-enable it in `window::open_window`.
+        // Native components can size their subviews by autoresizing masks.
+        // Once a window uses Auto Layout (e.g. for glass), AppKit needs the
+        // holder's frame as constraints or it can resolve those sizes to zero.
+        // Ordinary views need no constraints. Set this only on insertion so
+        // layer-only leaves still avoid allocating `_NSViewLayoutAux`.
         self.ns()
-            .setTranslatesAutoresizingMaskIntoConstraints(false);
+            .setTranslatesAutoresizingMaskIntoConstraints(matches!(
+                self.kind(),
+                ViewKind::Native | ViewKind::WebView | ViewKind::Video
+            ));
         *self.ivars().parent.borrow_mut() = Some(objc2::rc::Weak::from_retained(&parent.0));
         self.ivars().parent_id.set(Some(parent.id()));
         let container = parent.container();
