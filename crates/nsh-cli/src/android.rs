@@ -400,8 +400,10 @@ pub(crate) struct Apk<'a> {
     pub(crate) schemes: &'a [String],
     /// The MIME types of the files the app opens (nsh.json `fileTypes`,
     /// their `mimeTypes`, each once): one `SEND` and one `SEND_MULTIPLE`
-    /// intent filter, so the app is in the share sheet for them, and the
-    /// accepted types `AppActivity` checks a share against. Empty: none.
+    /// intent filter, so the app is in the share sheet for them, one
+    /// `VIEW` filter of `content:` URIs, so it is in Open with for them,
+    /// and the accepted types `AppActivity` checks a share or an opened
+    /// file against. Empty: none.
     pub(crate) share_mime_types: &'a [String],
     /// Web links that open the app (nsh.json `links`): an intent filter
     /// Android verifies (App Links) for each, with its host and paths.
@@ -1436,9 +1438,12 @@ fn manifest_xml(
             )
         })
         .collect();
-    // Files shared to the app (the share sheet): the types its `fileTypes`
-    // name by MIME type. A filter's `data` are alternatives, so one filter
-    // serves them all.
+    // Files shared to the app (the share sheet) and opened with it (a file
+    // manager's, a mail app's or Downloads' Open with: `VIEW` of a
+    // `content:` URI): the types its `fileTypes` name by MIME type. A
+    // filter's `data` are alternatives, so one filter serves them all; the
+    // `content` scheme keeps `file:` paths, which Android forbids handing
+    // to other apps, out of `VIEW`.
     let shares: String = if apk.share_mime_types.is_empty() {
         String::new()
     } else {
@@ -1452,11 +1457,12 @@ fn manifest_xml(
                 )
             })
             .collect();
-        ["SEND", "SEND_MULTIPLE"]
+        let content = "\n                <data android:scheme=\"content\" />";
+        [("SEND", ""), ("SEND_MULTIPLE", ""), ("VIEW", content)]
             .iter()
-            .map(|action| {
+            .map(|(action, scheme)| {
                 format!(
-                    "\n            <intent-filter>\n                <action android:name=\"android.intent.action.{action}\" />\n                <category android:name=\"android.intent.category.DEFAULT\" />{data}\n            </intent-filter>"
+                    "\n            <intent-filter>\n                <action android:name=\"android.intent.action.{action}\" />\n                <category android:name=\"android.intent.category.DEFAULT\" />{scheme}{data}\n            </intent-filter>"
                 )
             })
             .collect()
@@ -3052,7 +3058,7 @@ mod tests {
     }
 
     #[test]
-    fn mime_types_of_file_types_open_the_share_sheet() {
+    fn mime_types_of_file_types_open_the_share_sheet_and_open_with() {
         let types = nsh_core::file_type::file_types_from_json(&serde_json::json!([
             { "name": "Images", "extensions": ["png"], "mimeTypes": ["image/png"] },
             { "name": "Documents", "extensions": ["pdf"], "mimeTypes": ["application/pdf", "image/png"] },
@@ -3074,7 +3080,21 @@ mod tests {
         assert_eq!(filters.len(), 2, "{manifest}");
         assert!(filters[0].contains(r#"android.intent.action.SEND" />"#));
         assert!(filters[1].contains(r#"android.intent.action.SEND_MULTIPLE" />"#));
-        for filter in &filters {
+        // Open with: `VIEW` of the same types, `content:` URIs only.
+        let views: Vec<&str> = manifest
+            .split("<intent-filter>")
+            .skip(1)
+            .map(|rest| rest.split("</intent-filter>").next().unwrap())
+            .filter(|filter| filter.contains("android.intent.action.VIEW"))
+            .collect();
+        assert_eq!(views.len(), 1, "{manifest}");
+        assert!(views[0].contains(r#"<data android:scheme="content" />"#));
+        assert!(
+            !views[0].contains("android:scheme=\"file\""),
+            "{}",
+            views[0]
+        );
+        for filter in filters.iter().chain(&views) {
             assert!(
                 filter.contains(r#"<category android:name="android.intent.category.DEFAULT" />"#)
             );
@@ -3103,6 +3123,7 @@ mod tests {
                 ..apk(false, false)
             });
             assert!(!none.contains("action.SEND"), "{none}");
+            assert!(!none.contains("action.VIEW"), "{none}");
             assert!(!none.contains("SHARE_MIME_TYPES"), "{none}");
             assert!(!none.contains("singleTask"), "{none}");
         }
