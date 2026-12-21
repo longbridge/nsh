@@ -381,6 +381,8 @@ struct PropAttr {
     lazy: bool,
     /// A `JsObject`'s `Option` field left out of the object when `None`.
     skip_none: bool,
+    /// A `JsObject` field's TypeScript type override (`#[prop(ts = "…")]`).
+    ts: Option<String>,
 }
 
 fn prop_attr(attrs: &[Attribute]) -> syn::Result<PropAttr> {
@@ -409,14 +411,65 @@ fn prop_attr(attrs: &[Attribute]) -> syn::Result<PropAttr> {
             } else if meta.path.is_ident("skip_none") {
                 out.skip_none = true;
                 Ok(())
+            } else if meta.path.is_ident("ts") {
+                if out.ts.is_some() {
+                    return Err(meta.error("duplicate `ts`"));
+                }
+                let lit: LitStr = meta.value()?.parse()?;
+                let val = lit.value();
+                if val.trim().is_empty() {
+                    return Err(syn::Error::new(lit.span(), "`ts` cannot be empty"));
+                }
+                out.ts = Some(val);
+                Ok(())
             } else {
                 Err(meta.error(
-                    "expected `default`, `default = …`, `rename = \"…\"`, `alias = \"…\"`, `lazy` or `skip_none`",
+                    "expected `default`, `default = …`, `rename = \"…\"`, `alias = \"…\"`, `lazy`, `skip_none` or `ts = \"…\"`",
                 ))
             }
         })?;
     }
     Ok(out)
+}
+
+/// TypeScript built-in / contextual type keywords that cannot be used as an
+/// exported `interface` or `type` alias name.
+const RESERVED_TS_TYPES: &[&str] = &[
+    "any",
+    "bigint",
+    "boolean",
+    "intrinsic",
+    "never",
+    "null",
+    "number",
+    "object",
+    "string",
+    "symbol",
+    "undefined",
+    "unknown",
+    "void",
+];
+
+fn validate_ts_type_name(lit: &LitStr) -> syn::Result<String> {
+    let value = lit.value();
+    if value.is_empty() {
+        return Err(syn::Error::new(lit.span(), "`rename` cannot be empty"));
+    }
+    let mut chars = value.chars();
+    let valid_ident = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+    if !valid_ident
+        || RESERVED_PARAMS.contains(&value.as_str())
+        || RESERVED_TS_TYPES.contains(&value.as_str())
+    {
+        return Err(syn::Error::new(
+            lit.span(),
+            format!("`rename = {value:?}` must be a valid TypeScript type identifier"),
+        ));
+    }
+    Ok(value)
 }
 
 /// Whether field `ident` is not the `Children` field found so far.
@@ -545,6 +598,12 @@ fn props(input: DeriveInput) -> syn::Result<TokenStream2> {
             });
         }
         let attr = prop_attr(&field.attrs)?;
+        if attr.ts.is_some() {
+            return Err(syn::Error::new(
+                field.span(),
+                "`ts` is not valid on a `Props` field",
+            ));
+        }
         let js = attr
             .rename
             .clone()
@@ -1007,7 +1066,8 @@ pub fn derive_host_props(input: TokenStream) -> TokenStream {
 /// `#[derive(PropEnum)]`: an enum of unit variants as a string union in JS,
 /// each variant in camel case (`SemiBold` is `"semiBold"`;
 /// `#[prop(rename = "…")]` sets it, `#[prop(alias = "…")]` adds names it
-/// is read from). It is a `JsValue` for components' props and a
+/// is read from). Container-level `#[prop(rename = "…")]` sets the exported
+/// TypeScript type name. It is a `JsValue` for components' props and a
 /// `HostValue` for host props.
 #[proc_macro_derive(PropEnum, attributes(prop))]
 pub fn derive_prop_enum(input: TokenStream) -> TokenStream {
@@ -1026,6 +1086,21 @@ fn prop_enum(input: DeriveInput) -> syn::Result<TokenStream2> {
         ));
     };
     let ui = quote!(::nsh_core::element);
+    let mut rename: Option<String> = None;
+    for attr in input.attrs.iter().filter(|a| a.path().is_ident("prop")) {
+        attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("rename") {
+                if rename.is_some() {
+                    return Err(meta.error("duplicate `rename` on a `PropEnum`"));
+                }
+                let lit: LitStr = meta.value()?.parse()?;
+                rename = Some(validate_ts_type_name(&lit)?);
+                Ok(())
+            } else {
+                Err(meta.error("expected `rename = \"…\"` on a `PropEnum`"))
+            }
+        })?;
+    }
     let mut names = Vec::new();
     let mut idents = Vec::new();
     // Every name a variant is read from (its own, then its aliases).
@@ -1040,6 +1115,12 @@ fn prop_enum(input: DeriveInput) -> syn::Result<TokenStream2> {
             ));
         }
         let attr = prop_attr(&v.attrs)?;
+        if attr.ts.is_some() {
+            return Err(syn::Error::new(
+                v.span(),
+                "`ts` is not valid on a `PropEnum` variant",
+            ));
+        }
         let own = attr.rename.unwrap_or_else(|| camel(&v.ident.to_string()));
         let mut all = vec![own.clone()];
         all.extend(attr.aliases);
@@ -1057,7 +1138,7 @@ fn prop_enum(input: DeriveInput) -> syn::Result<TokenStream2> {
         .collect::<Vec<_>>()
         .join(" | ");
     let expected = format!("one of {ts}");
-    let type_name = name.to_string();
+    let type_name = rename.unwrap_or_else(|| name.to_string());
     let doc = docs(&input.attrs);
     let declaration = if doc.is_empty() {
         format!("export type {type_name} = {ts};")
@@ -2001,17 +2082,20 @@ fn methods_impl(mut item: ItemImpl) -> syn::Result<TokenStream2> {
 /// has `#[prop(default)]` / `#[prop(default = expr)]`; missing, it takes its
 /// default. Doc comments document the fields. `#[prop(exact)]` on the struct
 /// refuses an object with other own enumerable keys (options where a typo
-/// must not pass unnoticed); `#[prop(skip_none)]` on an `Option` field
-/// leaves it out of the object when it is `None` (`"error" in exit` is
-/// false), instead of `null`.
+/// must not pass unnoticed); `#[prop(rename = "…")]` on the struct sets the
+/// exported TypeScript interface name; `#[prop(skip_none)]` on an `Option`
+/// field leaves it out of the object when it is `None` (`"error" in exit` is
+/// false), instead of `null`; `#[prop(ts = "…")]` on a field overrides only
+/// its emitted TypeScript type.
 ///
 /// On an enum, `#[prop(tag = "…")]` derives an internally tagged union for
-/// unit and named-field variants (`{ kind: "update"; id: number }`). Variant
+/// unit and named-field variants (`{ kind: "update"; id: number }`). Container
+/// `#[prop(rename = "…")]` sets the exported TypeScript type name. Variant
 /// tags default to camel case and support `#[prop(rename = "…")]` /
 /// `#[prop(alias = "…")]`; fields support `rename`, `default`, `skip_none`,
-/// and container-level `#[prop(exact)]` rejects unknown own enumerable keys
-/// per matched variant. Variant field doc comments are omitted in the compact
-/// single-line union arms.
+/// `ts`, and container-level `#[prop(exact)]` rejects unknown own enumerable
+/// keys per matched variant. Variant field doc comments are omitted in the
+/// compact single-line union arms.
 #[proc_macro_derive(JsObject, attributes(prop))]
 pub fn derive_js_object(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -2041,13 +2125,21 @@ fn js_object_struct(input: &DeriveInput, data: &syn::DataStruct) -> syn::Result<
     };
     let ui = quote!(::nsh_core::element);
     let mut exact = false;
+    let mut rename: Option<String> = None;
     for attr in input.attrs.iter().filter(|a| a.path().is_ident("prop")) {
         attr.parse_nested_meta(|meta| {
             if meta.path.is_ident("exact") {
                 exact = true;
                 Ok(())
+            } else if meta.path.is_ident("rename") {
+                if rename.is_some() {
+                    return Err(meta.error("duplicate `rename` on a `JsObject` struct"));
+                }
+                let lit: LitStr = meta.value()?.parse()?;
+                rename = Some(validate_ts_type_name(&lit)?);
+                Ok(())
             } else {
-                Err(meta.error("expected `exact` on a `JsObject` struct"))
+                Err(meta.error("expected `exact` or `rename = \"…\"` on a `JsObject` struct"))
             }
         })?;
     }
@@ -2083,9 +2175,15 @@ fn js_object_struct(input: &DeriveInput, data: &syn::DataStruct) -> syn::Result<
         } else {
             format!("/** {doc} */\n  ")
         };
-        ts.push(quote!(
-            ::std::format!("  {}{}{}: {};", #doc_ts, #js, #mark, <#ty as #ui::JsValue>::ts_type(types))
-        ));
+        if let Some(ref ts_override) = attr.ts {
+            ts.push(quote!(
+                ::std::format!("  {}{}{}: {};", #doc_ts, #js, #mark, #ts_override)
+            ));
+        } else {
+            ts.push(quote!(
+                ::std::format!("  {}{}{}: {};", #doc_ts, #js, #mark, <#ty as #ui::JsValue>::ts_type(types))
+            ));
+        }
         let missing = match (&attr.default, is_option) {
             (Some(Some(expr)), _) => quote!(#expr),
             (Some(None), _) | (None, true) => quote!(::core::default::Default::default()),
@@ -2203,7 +2301,7 @@ fn js_object_struct(input: &DeriveInput, data: &syn::DataStruct) -> syn::Result<
         }
     });
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
-    let type_name = name.to_string();
+    let type_name = rename.unwrap_or_else(|| name.to_string());
     let doc = docs(&input.attrs);
     let head = if doc.is_empty() {
         format!("export interface {type_name} {{")
@@ -2215,6 +2313,7 @@ fn js_object_struct(input: &DeriveInput, data: &syn::DataStruct) -> syn::Result<
             fn ts_type(types: &mut #ui::TsTypes) -> ::std::string::String {
                 if #ui::DECLARATIONS {
                     types.declare(#type_name, |types| {
+                        let _ = types;
                         let fields: ::std::vec::Vec<::std::string::String> = ::std::vec![#(#ts),*];
                         ::std::format!("{}\n{}\n}}", #head, fields.join("\n"))
                     })
@@ -2275,6 +2374,7 @@ fn js_object_enum(input: &DeriveInput, data: &syn::DataEnum) -> syn::Result<Toke
     let ui = quote!(::nsh_core::element);
     let mut tag: Option<String> = None;
     let mut exact = false;
+    let mut rename: Option<String> = None;
     for attr in input.attrs.iter().filter(|a| a.path().is_ident("prop")) {
         attr.parse_nested_meta(|meta| {
             if meta.path.is_ident("tag") {
@@ -2291,8 +2391,17 @@ fn js_object_enum(input: &DeriveInput, data: &syn::DataEnum) -> syn::Result<Toke
             } else if meta.path.is_ident("exact") {
                 exact = true;
                 Ok(())
+            } else if meta.path.is_ident("rename") {
+                if rename.is_some() {
+                    return Err(meta.error("duplicate `rename` on a `JsObject` enum"));
+                }
+                let lit: LitStr = meta.value()?.parse()?;
+                rename = Some(validate_ts_type_name(&lit)?);
+                Ok(())
             } else {
-                Err(meta.error("expected `tag = \"…\"` or `exact` on a `JsObject` enum"))
+                Err(meta.error(
+                    "expected `tag = \"…\"`, `exact` or `rename = \"…\"` on a `JsObject` enum",
+                ))
             }
         })?;
     }
@@ -2319,7 +2428,7 @@ fn js_object_enum(input: &DeriveInput, data: &syn::DataEnum) -> syn::Result<Toke
     for variant in &data.variants {
         let v_ident = &variant.ident;
         let v_attr = prop_attr(&variant.attrs)?;
-        if v_attr.default.is_some() || v_attr.lazy || v_attr.skip_none {
+        if v_attr.default.is_some() || v_attr.lazy || v_attr.skip_none || v_attr.ts.is_some() {
             return Err(syn::Error::new(
                 variant.span(),
                 "only `rename = \"…\"` and `alias = \"…\"` are valid on a `JsObject` enum variant",
@@ -2437,9 +2546,15 @@ fn js_object_enum(input: &DeriveInput, data: &syn::DataEnum) -> syn::Result<Toke
                     let optional = is_option || f_attr.default.is_some();
                     let mark = if optional { "?" } else { "" };
                     let field_ts_key = ts_prop_key(&js);
-                    field_ts.push(quote! {
-                        ::std::format!("{}{}: {}", #field_ts_key, #mark, <#ty as #ui::JsValue>::ts_type(types))
-                    });
+                    if let Some(ref ts_override) = f_attr.ts {
+                        field_ts.push(quote! {
+                            ::std::format!("{}{}: {}", #field_ts_key, #mark, #ts_override)
+                        });
+                    } else {
+                        field_ts.push(quote! {
+                            ::std::format!("{}{}: {}", #field_ts_key, #mark, <#ty as #ui::JsValue>::ts_type(types))
+                        });
+                    }
                     field_keys.push(js.clone());
                     let local = format_ident!("__field{i}");
                     let missing = match (&f_attr.default, is_option) {
@@ -2529,7 +2644,7 @@ fn js_object_enum(input: &DeriveInput, data: &syn::DataEnum) -> syn::Result<Toke
             .collect::<Vec<_>>()
             .join(" | ")
     );
-    let type_name = name.to_string();
+    let type_name = rename.unwrap_or_else(|| name.to_string());
     let doc = docs(&input.attrs);
     let head = if doc.is_empty() {
         format!("export type {type_name} =")
@@ -3578,6 +3693,97 @@ mod tests {
             )
             .contains("duplicate tag `x`"),
             "duplicate alias on same variant should be rejected"
+        );
+    }
+
+    fn prop_enum_err(code: &str) -> String {
+        let input: super::DeriveInput = syn::parse_str(code).expect("valid Rust syntax");
+        super::prop_enum(input)
+            .expect_err("expected compile error")
+            .to_string()
+    }
+
+    #[test]
+    fn container_rename_and_field_ts_reject_invalid_configurations() {
+        // Container rename on JsObject struct
+        assert!(
+            js_object_err(r#"#[prop(rename = "")] struct S { a: u32 }"#)
+                .contains("`rename` cannot be empty")
+        );
+        assert!(
+            js_object_err(r#"#[prop(rename = "123Bad")] struct S { a: u32 }"#)
+                .contains("valid TypeScript type identifier")
+        );
+        assert!(
+            js_object_err(r#"#[prop(rename = "foo-bar")] struct S { a: u32 }"#)
+                .contains("valid TypeScript type identifier")
+        );
+        assert!(
+            js_object_err(r#"#[prop(rename = "string")] struct S { a: u32 }"#)
+                .contains("valid TypeScript type identifier")
+        );
+        assert!(
+            js_object_err(r#"#[prop(rename = "class")] struct S { a: u32 }"#)
+                .contains("valid TypeScript type identifier")
+        );
+        assert!(
+            js_object_err(r#"#[prop(rename = "A", rename = "B")] struct S { a: u32 }"#)
+                .contains("duplicate `rename`")
+        );
+
+        // Container rename on JsObject enum
+        assert!(
+            js_object_err(r#"#[prop(tag = "kind", rename = "")] enum E { A }"#)
+                .contains("`rename` cannot be empty")
+        );
+        assert!(
+            js_object_err(r#"#[prop(tag = "kind", rename = "number")] enum E { A }"#)
+                .contains("valid TypeScript type identifier")
+        );
+        assert!(
+            js_object_err(r#"#[prop(tag = "kind", rename = "A", rename = "B")] enum E { A }"#)
+                .contains("duplicate `rename`")
+        );
+
+        // Container rename & disallowed variant ts on PropEnum
+        assert!(
+            prop_enum_err(r#"#[prop(rename = "")] enum E { A }"#)
+                .contains("`rename` cannot be empty")
+        );
+        assert!(
+            prop_enum_err(r#"#[prop(rename = "unknown")] enum E { A }"#)
+                .contains("valid TypeScript type identifier")
+        );
+        assert!(
+            prop_enum_err(r#"#[prop(rename = "A", rename = "B")] enum E { A }"#)
+                .contains("duplicate `rename`")
+        );
+        assert!(prop_enum_err(r#"#[prop(exact)] enum E { A }"#).contains("expected `rename ="));
+        assert!(
+            prop_enum_err(r#"enum E { #[prop(ts = "string")] A }"#)
+                .contains("`ts` is not valid on a `PropEnum` variant")
+        );
+
+        // Field ts override validation on JsObject struct & enum
+        assert!(
+            js_object_err(r#"struct S { #[prop(ts = "")] a: String }"#)
+                .contains("`ts` cannot be empty")
+        );
+        assert!(
+            js_object_err(r#"struct S { #[prop(ts = "   ")] a: String }"#)
+                .contains("`ts` cannot be empty")
+        );
+        assert!(
+            js_object_err(r#"struct S { #[prop(ts = "string", ts = "number")] a: String }"#)
+                .contains("duplicate `ts`")
+        );
+        assert!(
+            js_object_err(r#"#[prop(tag = "kind")] enum E { #[prop(ts = "string")] A }"#)
+                .contains("only `rename")
+        );
+        assert!(
+            js_object_err(r#"#[prop(tag = "kind")] enum E { A { #[prop(ts = "")] x: String } }"#)
+                .contains("`ts` cannot be empty")
         );
     }
 }
