@@ -285,8 +285,10 @@ pub(crate) enum Cursor {
 enum Key {
     /// The mouse (or touchpad clicks).
     Mouse,
-    /// A finger or a pen, by its pointer id; behaves like a finger.
+    /// A finger, by its pointer id.
     Touch(u32),
+    /// A pen, by its pointer id.
+    Pen(u32),
 }
 
 /// The pointer input state of a surface.
@@ -340,10 +342,13 @@ pub(crate) struct Input {
     gestures: RefCell<FxHashMap<NodeId, (NshView, GestureValues)>>,
     /// The JS responder blocks native scrolling and pans.
     js_block: Cell<bool>,
-    /// Where the mouse last was, with the root id of the window it was in:
-    /// keyboard scrolling and modifier-only `onMouseMove` updates only apply
-    /// when the receiving window matches that root.
+    /// Where the mouse or pen last was, with the root id of the window it was
+    /// in: keyboard scrolling and modifier-only `onMouseMove` updates only
+    /// apply when the receiving window matches that root.
     last: Cell<Option<(NodeId, f32, f32)>>,
+    /// The pen state of the last mouse-style pointer event at [`Self::last`],
+    /// `None` when the mouse moved last (used for modifier-only `onMouseMove`).
+    last_pen: Cell<Option<PenPointer>>,
     /// A view's `cursor` changed in the batch being applied.
     cursor_changed: Cell<bool>,
     /// A key with Alt was taken: Alt's release must not open the window
@@ -485,12 +490,20 @@ pub(crate) struct MergedSample {
     pub(crate) time: f64,
 }
 
+/// The pen state carried by a mouse-style event (`onMouseEnter` /
+/// `onMouseMove` / `onMouseLeave` / `onMouseUp`), `None` for the mouse.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PenPointer {
+    pressure: Option<f32>,
+    tilt: (f32, f32),
+}
+
 thread_local! {
     static PEN_SAMPLES: RefCell<Vec<(u32, PenSample)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Keeps what contact `pointer` ([`PointerEvent::pointer`]) reported,
-/// `None` once it lifted.
+/// `None` once it left range or was cancelled.
 pub(crate) fn set_pen_sample(pointer: u32, sample: Option<PenSample>) {
     PEN_SAMPLES.with_borrow_mut(|samples| {
         samples.retain(|(id, _)| *id != pointer);
@@ -500,6 +513,18 @@ pub(crate) fn set_pen_sample(pointer: u32, sample: Option<PenSample>) {
     });
 }
 
+/// Returns whether a previously seen `pointer` ([`PointerEvent::pointer`])
+/// is a pen (`Some(true)`) or a finger (`Some(false)`), or `None` if no
+/// sample is cached for it.
+pub(crate) fn known_pointer_is_pen(pointer: u32) -> Option<bool> {
+    PEN_SAMPLES.with_borrow(|samples| {
+        samples
+            .iter()
+            .find(|(id, _)| *id == pointer)
+            .map(|(_, s)| s.pen)
+    })
+}
+
 fn pen_sample(pointer: u32) -> Option<PenSample> {
     PEN_SAMPLES.with_borrow(|samples| {
         samples
@@ -507,6 +532,36 @@ fn pen_sample(pointer: u32) -> Option<PenSample> {
             .find(|(id, _)| *id == pointer)
             .map(|(_, s)| s.clone())
     })
+}
+
+/// The pen metadata of `pointer` for a mouse-style event of `kind`.
+/// Release, leave and cancel always report zero pressure while keeping tilt.
+fn pen_pointer(pointer: u32, kind: PointerKind) -> PenPointer {
+    let sample = pen_sample(pointer);
+    PenPointer {
+        pressure: if matches!(
+            kind,
+            PointerKind::Up | PointerKind::Leave | PointerKind::Cancel
+        ) {
+            Some(0.0)
+        } else {
+            sample.as_ref().and_then(|s| s.pressure)
+        },
+        tilt: sample.as_ref().map_or((0.0, 0.0), |s| s.tilt),
+    }
+}
+
+/// `event` with the pen's `pointerType`, pressure and tilt when a pen drove it.
+fn with_pen(event: nsh_core::MouseEvent, pen: Option<PenPointer>) -> nsh_core::MouseEvent {
+    match pen {
+        Some(pen) => event.with_pointer(
+            nsh_core::PointerType::Pen,
+            pen.pressure.unwrap_or(event.pressure),
+            pen.tilt.0,
+            pen.tilt.1,
+        ),
+        None => event,
+    }
 }
 
 /// A pointer that is down.
@@ -618,6 +673,7 @@ pub(crate) fn reset(surface: &Surface) {
     input.gestures.borrow_mut().clear();
     input.js_block.set(false);
     input.last.set(None);
+    input.last_pen.set(None);
 }
 
 /// `TrackStates`.
@@ -698,6 +754,7 @@ pub(crate) fn removed(surface: &Rc<Surface>, view: &NshView) {
     }
     if input.last.get().is_some_and(|(w, _, _)| w == view.id()) {
         input.last.set(None);
+        input.last_pen.set(None);
     }
     crate::text_input::removed(surface, view);
 }
@@ -939,10 +996,10 @@ fn clear_removed_captures(surface: &Rc<Surface>, view: &NshView) {
                     buttons: input.mouse_buttons.get(),
                     pointer: match key {
                         Key::Mouse => 1,
-                        Key::Touch(id) => id,
+                        Key::Touch(id) | Key::Pen(id) => id,
                     },
                     touch: matches!(key, Key::Touch(_)),
-                    pen: false,
+                    pen: matches!(key, Key::Pen(_)),
                     time: surface.clock(),
                     modifiers: Modifiers::default(),
                     clicks: 0,
@@ -1372,6 +1429,16 @@ pub(crate) fn show_context_menu(surface: &Rc<Surface>, view: &NshView) -> bool {
 /// listener's menu acts on that view's selection: [`menu_area`]).
 /// Returns `true` when a view or edit menu handled the click.
 pub(crate) fn context_menu(surface: &Rc<Surface>, x: f32, y: f32, modifiers: Modifiers) -> bool {
+    context_menu_for(surface, x, y, modifiers, nsh_core::PointerType::Mouse)
+}
+
+fn context_menu_for(
+    surface: &Rc<Surface>,
+    x: f32,
+    y: f32,
+    modifiers: Modifiers,
+    pointer_type: nsh_core::PointerType,
+) -> bool {
     let Some(hit) = pick(&surface.input_root(), x, y, true) else {
         return false;
     };
@@ -1420,7 +1487,7 @@ pub(crate) fn context_menu(surface: &Rc<Surface>, x: f32, y: f32, modifiers: Mod
                     point(Points(lx), Points(ly)),
                     point(Points(x), Points(y)),
                     modifiers.core(),
-                    Some(nsh_core::PointerType::Mouse),
+                    Some(pointer_type),
                 );
                 surface.event(
                     link.node,
@@ -1440,7 +1507,7 @@ pub(crate) fn context_menu(surface: &Rc<Surface>, x: f32, y: f32, modifiers: Mod
                 point(Points(location_x), Points(location_y)),
                 point(Points(x), Points(y)),
                 modifiers.core(),
-                Some(nsh_core::PointerType::Mouse),
+                Some(pointer_type),
             );
             let id = v.state().id;
             surface.event(id, EventKind::ContextMenu, EventPayload::ContextMenu(event));
@@ -1449,12 +1516,8 @@ pub(crate) fn context_menu(surface: &Rc<Surface>, x: f32, y: f32, modifiers: Mod
         Some(nsh_core::input::ContextMenuTarget::Dismiss(i)) => {
             // Outside the open overlays: it only closes them.
             let at = point(Points(x), Points(y));
-            let event = nsh_core::ContextMenuEvent::new(
-                at,
-                at,
-                modifiers.core(),
-                Some(nsh_core::PointerType::Mouse),
-            );
+            let event =
+                nsh_core::ContextMenuEvent::new(at, at, modifiers.core(), Some(pointer_type));
             let id = views[i].state().id;
             surface.event(id, EventKind::ContextMenu, EventPayload::ContextMenu(event));
             true
@@ -1486,24 +1549,35 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
         surface.chrome.context_area.take();
         surface.control(|c| c.set_input_modality(InputModality::Pointer));
     }
-    let key = if event.touch || event.pen {
+    let key = if event.pen {
+        Key::Pen(event.pointer)
+    } else if event.touch {
         Key::Touch(event.pointer)
     } else {
         Key::Mouse
     };
+    let hovers = !matches!(key, Key::Touch(_));
+    let pen = event.pen.then(|| pen_pointer(event.pointer, event.kind));
     let root = surface.input_root();
     let root_id = root.id();
-    let mouse_move = key == Key::Mouse && event.kind == PointerKind::Move;
+    let hover_move = hovers && event.kind == PointerKind::Move;
     let button = pressed_button(event.buttons);
-    if key == Key::Mouse
-        && (event.kind != PointerKind::Leave
-            || surface
-                .input
-                .last
-                .get()
-                .is_some_and(|(w, _, _)| w == root_id))
+    let same_root = surface
+        .input
+        .last
+        .get()
+        .is_some_and(|(w, _, _)| w == root_id);
+    if hovers
+        && match event.kind {
+            PointerKind::Leave => same_root,
+            PointerKind::Cancel => surface.input.last.get().is_none() || same_root,
+            _ => true,
+        }
     {
         surface.input.mouse_buttons.set(event.buttons);
+        if !matches!(event.kind, PointerKind::Leave | PointerKind::Cancel) {
+            surface.input.last_pen.set(pen);
+        }
     }
     if raw_pointer(surface, key, &event) {
         if event.kind == PointerKind::Cancel {
@@ -1511,39 +1585,47 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
                 .input
                 .aux_clicks
                 .borrow_mut()
-                .cancel_pointer(&surface.input_root().id(), &key);
+                .cancel_pointer(&root_id, &key);
+            if event.pen {
+                leave(surface, &root, event.x, event.y, event.modifiers, pen);
+            }
         } else if event.kind == PointerKind::Down
             && let Some(aux) =
                 released_button(event.button).and_then(AuxClickButton::from_mouse_button)
         {
-            surface.input.aux_clicks.borrow_mut().cancel_button(
-                &surface.input_root().id(),
-                &key,
-                aux,
-            );
+            surface
+                .input
+                .aux_clicks
+                .borrow_mut()
+                .cancel_button(&root_id, &key, aux);
         }
         // A captured drag still moves over the views around it.
-        if mouse_move {
+        if hover_move {
             surface.input.aux_clicks.borrow_mut().move_pointer(
-                &surface.input_root().id(),
+                &root_id,
                 &key,
                 point(Points(event.x), Points(event.y)),
             );
-            mouse_moved(surface, event.x, event.y, event.modifiers, button);
+            mouse_moved(surface, event.x, event.y, event.modifiers, button, pen);
         }
         return;
     }
     let (x, y) = (event.x, event.y);
     let time = event.time * 1000.0;
-    let mouse = key == Key::Mouse;
     match event.kind {
         PointerKind::Down => {
-            if mouse && event.button == 1 {
-                if !context_menu(surface, x, y, event.modifiers) {
+            if hovers && event.button == 1 {
+                surface.input.last.set(Some((root_id, x, y)));
+                let pointer_type = if event.pen {
+                    nsh_core::PointerType::Pen
+                } else {
+                    nsh_core::PointerType::Mouse
+                };
+                if !context_menu_for(surface, x, y, event.modifiers, pointer_type) {
                     aux_click_down(surface, key, x, y, AuxClickButton::Right);
                 } else {
                     surface.input.aux_clicks.borrow_mut().cancel_button(
-                        &surface.input_root().id(),
+                        &root_id,
                         &key,
                         AuxClickButton::Right,
                     );
@@ -1553,17 +1635,17 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
             // Any press elsewhere clears a text selection.
             crate::text::window_pressed(surface, x, y);
             crate::selectable_view::window_pressed(surface, x, y);
-            if mouse {
+            if hovers {
                 surface.input.last.set(Some((root_id, x, y)));
                 match event.button {
                     0 => {}
-                    // The mouse's back button goes back, as in browsers.
+                    // The mouse's or stylus's back button goes back, as in browsers.
                     3 => {
                         if !crate::navigation::go_back(surface) {
                             aux_click_down(surface, key, x, y, AuxClickButton::Back);
                         } else {
                             surface.input.aux_clicks.borrow_mut().cancel_button(
-                                &surface.input_root().id(),
+                                &root_id,
                                 &key,
                                 AuxClickButton::Back,
                             );
@@ -1583,25 +1665,25 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
             down(surface, key, x, y, time, event.clicks, event.modifiers);
         }
         PointerKind::Move => {
-            if mouse {
+            if hovers {
                 surface.input.last.set(Some((root_id, x, y)));
                 surface.input.aux_clicks.borrow_mut().move_pointer(
-                    &surface.input_root().id(),
+                    &root_id,
                     &key,
                     point(Points(x), Points(y)),
                 );
-                // The move that brings the mouse over a view enters it
+                // The move that brings the pointer over a view enters it
                 // first, as in the DOM.
-                hover(surface, x, y, event.modifiers, button);
-                mouse_moved(surface, x, y, event.modifiers, button);
+                hover(surface, key, x, y, event.modifiers, button, pen);
+                mouse_moved(surface, x, y, event.modifiers, button, pen);
             }
             motion(surface, key, x, y, time);
         }
         PointerKind::Up => {
-            if mouse {
+            if hovers {
                 surface.input.last.set(Some((root_id, x, y)));
                 if let Some(released) = released_button(event.button) {
-                    mouse_up(surface, x, y, event.modifiers, released);
+                    mouse_up(surface, x, y, event.modifiers, released, pen);
                     if let Some(aux) = AuxClickButton::from_mouse_button(released) {
                         aux_click_up(surface, key, x, y, event.modifiers, aux);
                     }
@@ -1613,59 +1695,79 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
             up(surface, key, Some((x, y)), time, false);
         }
         // Where a cancel happens means nothing: the pointer stays where it
-        // last was.
+        // last was. A pen losing capture (`WM_POINTERCAPTURECHANGED`) may
+        // never see a matching `WM_POINTERLEAVE`, so its hover clears here.
         PointerKind::Cancel => {
             surface
                 .input
                 .aux_clicks
                 .borrow_mut()
-                .cancel_pointer(&surface.input_root().id(), &key);
+                .cancel_pointer(&root_id, &key);
             up(surface, key, None, time, true);
+            if event.pen {
+                leave(surface, &root, x, y, event.modifiers, pen);
+            }
         }
         PointerKind::Leave => {
-            // Leaving the window has no position of its own: the views
-            // hear where the mouse last was. A late leave from another
-            // window (after the cursor already moved into a different
-            // `<Window>`) must not clear the new window's hover or `last`.
-            let at = match surface.input.last.get() {
-                Some((w, lx, ly)) if w == root_id => {
-                    surface.input.last.set(None);
-                    (lx, ly)
-                }
-                _ => (x, y),
-            };
-            let remaining_hovered: Option<Vec<NshView>> = {
-                let hovered = surface.input.hovered.borrow();
-                hovered.iter().any(|v| holds(&root, v)).then(|| {
-                    hovered
-                        .iter()
-                        .filter(|v| !holds(&root, v))
-                        .cloned()
-                        .collect()
-                })
-            };
-            if let Some(remaining) = remaining_hovered {
-                set_hovered(surface, remaining, at, event.modifiers, None);
-            }
-            if surface
-                .input
-                .link_hovered
-                .borrow()
-                .as_ref()
-                .is_some_and(|(v, _)| holds(&root, v))
-            {
-                hover_link(surface, None, at, event.modifiers, None);
-            }
-            if surface
-                .input
-                .hover_item
-                .borrow()
-                .as_ref()
-                .is_some_and(|item| holds(&root, item.view()))
-            {
-                set_hover_item(surface, None, (x, y), event.modifiers);
-            }
+            leave(surface, &root, x, y, event.modifiers, pen);
         }
+    }
+}
+
+/// Clears hover, link hover, hosted-item hover and the remembered pointer
+/// position for `root` when the mouse or pen leaves it (or a pen loses
+/// capture).
+fn leave(
+    surface: &Rc<Surface>,
+    root: &NshView,
+    x: f32,
+    y: f32,
+    modifiers: Modifiers,
+    pen: Option<PenPointer>,
+) {
+    let root_id = root.id();
+    // Leaving the window has no position of its own: the views
+    // hear where the pointer last was. A late leave from another
+    // window (after the cursor already moved into a different
+    // `<Window>`) must not clear the new window's hover or `last`.
+    let at = match surface.input.last.get() {
+        Some((w, lx, ly)) if w == root_id => {
+            surface.input.last.set(None);
+            surface.input.last_pen.set(None);
+            (lx, ly)
+        }
+        _ => (x, y),
+    };
+    let remaining_hovered: Option<Vec<NshView>> = {
+        let hovered = surface.input.hovered.borrow();
+        hovered.iter().any(|v| holds(root, v)).then(|| {
+            hovered
+                .iter()
+                .filter(|v| !holds(root, v))
+                .cloned()
+                .collect()
+        })
+    };
+    if let Some(remaining) = remaining_hovered {
+        set_hovered(surface, remaining, at, modifiers, None, pen);
+    }
+    if surface
+        .input
+        .link_hovered
+        .borrow()
+        .as_ref()
+        .is_some_and(|(v, _)| holds(root, v))
+    {
+        hover_link(surface, None, at, modifiers, None, pen);
+    }
+    if surface
+        .input
+        .hover_item
+        .borrow()
+        .as_ref()
+        .is_some_and(|item| holds(root, item.view()))
+    {
+        set_hover_item(surface, None, (x, y), modifiers);
     }
 }
 
@@ -2451,7 +2553,7 @@ fn down(
     for v in &p.pressed {
         set_state(surface, v, PRESSED, true);
     }
-    if touch && start_two_finger(surface, &mut p) {
+    if matches!(key, Key::Touch(_)) && start_two_finger(surface, &mut p) {
         put(surface, p);
         return;
     }
@@ -2675,7 +2777,7 @@ fn report(surface: &Surface, phase: TouchPhase, changed: &Pointer, activated: Op
                 let is_changed = std::ptr::eq(p, changed);
                 let (lx, ly) = local(&p.target, p.x, p.y);
                 let sample = match p.key {
-                    Key::Touch(id) => pen_sample(id),
+                    Key::Touch(id) | Key::Pen(id) => pen_sample(id),
                     Key::Mouse => None,
                 };
                 let sample = sample.as_ref();
@@ -2693,7 +2795,9 @@ fn report(surface: &Surface, phase: TouchPhase, changed: &Pointer, activated: Op
                     changed: is_changed,
                     pointer_type: match (p.key, sample.map(|s| s.pen)) {
                         (Key::Mouse, _) => nsh_core::PointerType::Mouse,
-                        (Key::Touch(_), Some(true)) => nsh_core::PointerType::Pen,
+                        (Key::Pen(_), _) | (Key::Touch(_), Some(true)) => {
+                            nsh_core::PointerType::Pen
+                        }
                         (Key::Touch(_), _) => nsh_core::PointerType::Touch,
                     },
                     pressure: match sample.and_then(|s| s.pressure) {
@@ -3092,7 +3196,7 @@ fn transform_end(surface: &Rc<Surface>, t: &Transform) {
 fn start_two_finger(surface: &Rc<Surface>, p: &mut Pointer) -> bool {
     let other = {
         let pointers = surface.input.pointers.borrow();
-        let mut touches = pointers.iter().filter(|o| o.touch);
+        let mut touches = pointers.iter().filter(|o| matches!(o.key, Key::Touch(_)));
         match (touches.next(), touches.next()) {
             (Some(o), None) => o.key,
             _ => return false,
@@ -3235,12 +3339,20 @@ fn zoom_factor(dy: f32) -> f32 {
 
 // --- Hover --------------------------------------------------------------------------
 
-/// The mouse moved to `(x, y)` with `button` held: updates `HOVERED` along
-/// the views under it and the hosted item under it.
-fn hover(surface: &Rc<Surface>, x: f32, y: f32, modifiers: Modifiers, button: Option<MouseButton>) {
+/// The mouse or pen moved to `(x, y)` with `button` held: updates `HOVERED`
+/// along the views under it and the hosted item under it.
+fn hover(
+    surface: &Rc<Surface>,
+    key: Key,
+    x: f32,
+    y: f32,
+    modifiers: Modifiers,
+    button: Option<MouseButton>,
+    pen: Option<PenPointer>,
+) {
     let input = &surface.input;
     let tracking = !input.hover_tracked.borrow().is_empty() || !input.hovered.borrow().is_empty();
-    let pressed = input.pointers.borrow().iter().any(|p| p.key == Key::Mouse);
+    let pressed = input.pointers.borrow().iter().any(|p| p.key == key);
     let hit = pick(&surface.input_root(), x, y, true);
     // Reveal only the scroll thumb under the pointer, including in nested scroll views.
     if let Some(hit) = &hit {
@@ -3257,22 +3369,22 @@ fn hover(surface: &Rc<Surface>, x: f32, y: f32, modifiers: Modifiers, button: Op
             Some(hit) => chain(&hit.view).into_iter().filter(hoverable).collect(),
             None => Vec::new(),
         };
-        set_hovered(surface, views, (x, y), modifiers, button);
+        set_hovered(surface, views, (x, y), modifiers, button, pen);
     }
-    // The same pick says which link of a text the mouse is over.
+    // The same pick says which link of a text the pointer is over.
     let link = hit
         .as_ref()
         .filter(|h| h.item.is_none())
         .and_then(|h| link_under(&h.view, x, y).map(|l| (h.view.clone(), l)));
-    hover_link(surface, link, (x, y), modifiers, button);
-    // While the mouse is down, its moves go to what it pressed.
+    hover_link(surface, link, (x, y), modifiers, button, pen);
+    // While this pointer is down, its moves go to what it pressed.
     if !pressed {
         let item = hit.and_then(|h| h.item.map(|n| Item::Hosted(h.view, n)));
         set_hover_item(surface, item, (x, y), modifiers);
     }
 }
 
-/// The views under the mouse at `at` (root coordinates) are `views`
+/// The views under the pointer at `at` (root coordinates) are `views`
 /// (innermost first): those it left hear so from the inside out, then
 /// those it came over from the outside in, as with the DOM's
 /// `pointerleave` / `pointerenter`.
@@ -3282,16 +3394,33 @@ fn set_hovered(
     at: (f32, f32),
     modifiers: Modifiers,
     button: Option<MouseButton>,
+    pen: Option<PenPointer>,
 ) {
     let old = std::mem::replace(&mut *surface.input.hovered.borrow_mut(), views.clone());
     let (left, entered) = input::hover_changes(&old, &views);
     for v in left {
         set_state(surface, v, HOVERED, false);
-        hover_event(surface, v, EventKind::MouseLeave, at, modifiers, button);
+        hover_event(
+            surface,
+            v,
+            EventKind::MouseLeave,
+            at,
+            modifiers,
+            button,
+            pen,
+        );
     }
     for v in entered {
         set_state(surface, v, HOVERED, true);
-        hover_event(surface, v, EventKind::MouseEnter, at, modifiers, button);
+        hover_event(
+            surface,
+            v,
+            EventKind::MouseEnter,
+            at,
+            modifiers,
+            button,
+            pen,
+        );
     }
 }
 
@@ -3312,8 +3441,8 @@ fn link_under(view: &NshView, x: f32, y: f32) -> Option<nsh_core::TextLink> {
     crate::text::char_at(&s, lx, ly).and_then(|i| text.text.link_at(i).copied())
 }
 
-/// The mouse at `at` (root coordinates) is over `link` of a text view
-/// (none: no link): a link listening hears `onMouseEnter` when the mouse
+/// The pointer at `at` (root coordinates) is over `link` of a text view
+/// (none: no link): a link listening hears `onMouseEnter` when the pointer
 /// comes over its characters and `onMouseLeave` when it leaves them, as a
 /// view does (the core shows a link's hint, its URL, by them).
 fn hover_link(
@@ -3322,6 +3451,7 @@ fn hover_link(
     at: (f32, f32),
     modifiers: Modifiers,
     button: Option<MouseButton>,
+    pen: Option<PenPointer>,
 ) {
     let input = &surface.input;
     let same = input.link_hovered.borrow().as_ref().map(|(_, l)| l.node)
@@ -3348,13 +3478,17 @@ fn hover_link(
         if let Some((view, l)) = hovered
             && listens(&l)
         {
-            surface.event(l.node, kind, mouse_payload(&view, at, modifiers, button));
+            surface.event(
+                l.node,
+                kind,
+                mouse_payload(&view, at, modifiers, button, pen),
+            );
         }
     }
 }
 
 /// `onMouseEnter` / `onMouseLeave` of `view`, if it listens, with the
-/// mouse at `at` (root coordinates).
+/// pointer at `at` (root coordinates).
 fn hover_event(
     surface: &Surface,
     view: &NshView,
@@ -3362,19 +3496,20 @@ fn hover_event(
     at: (f32, f32),
     modifiers: Modifiers,
     button: Option<MouseButton>,
+    pen: Option<PenPointer>,
 ) {
     let (id, listens) = {
         let s = view.state();
         (s.id, s.events.contains(kind))
     };
     if listens {
-        surface.event(id, kind, mouse_payload(view, at, modifiers, button));
+        surface.event(id, kind, mouse_payload(view, at, modifiers, button, pen));
     }
 }
 
-/// `onMouseMove` of the views under the mouse at `(x, y)` (root
+/// `onMouseMove` of the views under the pointer at `(x, y)` (root
 /// coordinates) and the views they are inside, inside out, each with the
-/// mouse in it, `button` held (a drag) or none. Real mouse motion and
+/// pointer in it, `button` held (a drag) or none. Real pointer motion and
 /// modifier changes only: content re-picking must not synthesize moves.
 fn mouse_moved(
     surface: &Surface,
@@ -3382,6 +3517,7 @@ fn mouse_moved(
     y: f32,
     modifiers: Modifiers,
     button: Option<MouseButton>,
+    pen: Option<PenPointer>,
 ) {
     if surface.input.mouse_tracked.borrow().is_empty() {
         return;
@@ -3397,16 +3533,23 @@ fn mouse_moved(
             }
             state.id
         };
-        let payload = mouse_payload(&view, (x, y), modifiers, button);
+        let payload = mouse_payload(&view, (x, y), modifiers, button, pen);
         surface.event(id, EventKind::MouseMove, payload);
     }
 }
 
-/// `onMouseUp` of the views under the mouse at `(x, y)` (root coordinates)
-/// and the views they are inside, inside out, each with the mouse in it and
+/// `onMouseUp` of the views under the pointer at `(x, y)` (root coordinates)
+/// and the views they are inside, inside out, each with the pointer in it and
 /// the button that was released. A real release only: a cancelled press is
 /// not one.
-fn mouse_up(surface: &Surface, x: f32, y: f32, modifiers: Modifiers, button: MouseButton) {
+fn mouse_up(
+    surface: &Surface,
+    x: f32,
+    y: f32,
+    modifiers: Modifiers,
+    button: MouseButton,
+    pen: Option<PenPointer>,
+) {
     let Some(hit) = pick(&surface.input_root(), x, y, true) else {
         return;
     };
@@ -3419,13 +3562,16 @@ fn mouse_up(surface: &Surface, x: f32, y: f32, modifiers: Modifiers, button: Mou
             state.id
         };
         let (location_x, location_y) = local(&view, x, y);
-        let payload = EventPayload::Mouse(nsh_core::MouseEvent::released(
-            point(Points(location_x), Points(location_y)),
-            point(Points(x), Points(y)),
-            modifiers.core(),
-            button,
-        ));
-        surface.event(id, EventKind::MouseUp, payload);
+        let event = with_pen(
+            nsh_core::MouseEvent::released(
+                point(Points(location_x), Points(location_y)),
+                point(Points(x), Points(y)),
+                modifiers.core(),
+                button,
+            ),
+            pen,
+        );
+        surface.event(id, EventKind::MouseUp, EventPayload::Mouse(event));
     }
 }
 
@@ -3515,7 +3661,7 @@ pub(crate) fn released_button(button: u8) -> Option<MouseButton> {
     }
 }
 
-/// The mouse at `(x, y)` (root coordinates) over `view`, as its
+/// The pointer at `(x, y)` (root coordinates) over `view`, as its
 /// `onMouseEnter` / `onMouseMove` / `onMouseLeave` hear it: the position
 /// in the view (its transforms undone) and in the root view.
 fn mouse_payload(
@@ -3523,13 +3669,17 @@ fn mouse_payload(
     (x, y): (f32, f32),
     modifiers: Modifiers,
     button: Option<MouseButton>,
+    pen: Option<PenPointer>,
 ) -> EventPayload {
     let (location_x, location_y) = local(view, x, y);
-    EventPayload::Mouse(nsh_core::MouseEvent::new(
-        point(Points(location_x), Points(location_y)),
-        point(Points(x), Points(y)),
-        modifiers.core(),
-        button,
+    EventPayload::Mouse(with_pen(
+        nsh_core::MouseEvent::new(
+            point(Points(location_x), Points(location_y)),
+            point(Points(x), Points(y)),
+            modifiers.core(),
+            button,
+        ),
+        pen,
     ))
 }
 
@@ -3564,12 +3714,17 @@ fn last_in(surface: &Surface, root: NodeId) -> Option<(f32, f32)> {
 /// they would on the next move.
 fn modifiers_changed(surface: &Surface, modifiers: Modifiers) {
     let input = &surface.input;
-    if input.mouse_buttons.get() != 0 || input.pointers.borrow().iter().any(|p| p.key == Key::Mouse)
+    if input.mouse_buttons.get() != 0
+        || input
+            .pointers
+            .borrow()
+            .iter()
+            .any(|p| matches!(p.key, Key::Mouse | Key::Pen(_)))
     {
         return;
     }
     if let Some((x, y)) = last_in(surface, surface.input_root().id()) {
-        mouse_moved(surface, x, y, modifiers, None);
+        mouse_moved(surface, x, y, modifiers, None, input.last_pen.get());
     }
 }
 
@@ -4244,6 +4399,7 @@ mod tests {
             (1.0, 1.0),
             Modifiers::default(),
             None,
+            None,
         );
         assert!(views.iter().all(hovered));
         apply(MountItem::Remove { id: 4 });
@@ -4563,7 +4719,7 @@ mod tests {
             ..Modifiers::default()
         };
         let EventPayload::Mouse(e) =
-            mouse_payload(&c, (20.0, 30.0), modifiers, Some(MouseButton::Left))
+            mouse_payload(&c, (20.0, 30.0), modifiers, Some(MouseButton::Left), None)
         else {
             panic!("not a mouse event");
         };
@@ -6170,5 +6326,984 @@ mod tests {
             matches!(zoom_owner_after, Some((82, scale)) if scale > 1.0),
             "Ctrl+wheel zoom latch must move to window 8's view: {zoom_owner_after:?}"
         );
+    }
+
+    #[test]
+    fn pen_hover_enter_move_and_leave_deliver_hovered_state_and_pen_metadata() {
+        let surface = Surface::new(nsh_core::platform::Environment::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 200.0);
+        let first = view(
+            &surface.root,
+            2,
+            ViewKind::View,
+            rect(0.0, 0.0, 100.0, 100.0),
+        );
+        let second = view(
+            &surface.root,
+            3,
+            ViewKind::View,
+            rect(120.0, 0.0, 100.0, 100.0),
+        );
+        for v in [&first, &second] {
+            track_states(&surface, v, HOVERED);
+            {
+                let mut state = v.state_mut();
+                state.events.set(EventKind::MouseEnter, true);
+                state.events.set(EventKind::MouseMove, true);
+                state.events.set(EventKind::MouseLeave, true);
+            }
+            update_hover_tracking(&surface, v);
+        }
+        surface.record_events();
+
+        let pen_id = 11;
+        set_pen_sample(
+            pen_id,
+            Some(PenSample {
+                pen: true,
+                pressure: Some(0.0),
+                tilt: (12.0, -8.0),
+                eraser: false,
+                barrel: false,
+                merged: Vec::new(),
+            }),
+        );
+        pointer(
+            &surface,
+            PointerEvent {
+                kind: PointerKind::Move,
+                x: 40.0,
+                y: 50.0,
+                button: 0,
+                buttons: 0,
+                pointer: pen_id,
+                touch: false,
+                pen: true,
+                time: 1.0,
+                modifiers: Modifiers::default(),
+                clicks: 1,
+            },
+        );
+        assert_ne!(first.state().states & HOVERED, 0);
+        assert_eq!(second.state().states & HOVERED, 0);
+        let entered = surface.take_events();
+        assert_eq!(entered.len(), 2);
+        assert_eq!(entered[0].0, 2);
+        assert_eq!(entered[0].1, EventKind::MouseEnter);
+        let EventPayload::Mouse(enter_ev) = &entered[0].2 else {
+            panic!("expected MouseEnter payload");
+        };
+        assert_eq!(enter_ev.pointer_type, nsh_core::PointerType::Pen);
+        assert_eq!(enter_ev.pressed_button, None);
+        assert_eq!(enter_ev.pressure, 0.0);
+        assert_eq!((enter_ev.tilt_x, enter_ev.tilt_y), (12.0, -8.0));
+        assert_eq!(entered[1].0, 2);
+        assert_eq!(entered[1].1, EventKind::MouseMove);
+        let EventPayload::Mouse(move_ev) = &entered[1].2 else {
+            panic!("expected MouseMove payload");
+        };
+        assert_eq!(move_ev.pointer_type, nsh_core::PointerType::Pen);
+        assert_eq!(move_ev.pressed_button, None);
+        assert_eq!(move_ev.pressure, 0.0);
+        assert_eq!((move_ev.tilt_x, move_ev.tilt_y), (12.0, -8.0));
+
+        // Moving across to `second` leaves `first` and enters `second` with updated pen tilt.
+        set_pen_sample(
+            pen_id,
+            Some(PenSample {
+                pen: true,
+                pressure: Some(0.0),
+                tilt: (-6.0, 14.0),
+                eraser: true,
+                barrel: false,
+                merged: Vec::new(),
+            }),
+        );
+        pointer(
+            &surface,
+            PointerEvent {
+                kind: PointerKind::Move,
+                x: 150.0,
+                y: 50.0,
+                button: 0,
+                buttons: 0,
+                pointer: pen_id,
+                touch: false,
+                pen: true,
+                time: 1.1,
+                modifiers: Modifiers::default(),
+                clicks: 1,
+            },
+        );
+        assert_eq!(first.state().states & HOVERED, 0);
+        assert_ne!(second.state().states & HOVERED, 0);
+        let moved = surface.take_events();
+        assert_eq!(
+            moved
+                .iter()
+                .map(|(id, kind, _)| (*id, *kind))
+                .collect::<Vec<_>>(),
+            vec![
+                (2, EventKind::MouseLeave),
+                (3, EventKind::MouseEnter),
+                (3, EventKind::MouseMove),
+            ]
+        );
+        for (_, _, payload) in &moved {
+            let EventPayload::Mouse(ev) = payload else {
+                panic!("expected Mouse payload");
+            };
+            assert_eq!(ev.pointer_type, nsh_core::PointerType::Pen);
+            assert_eq!(ev.pressed_button, None);
+            assert_eq!(ev.pressure, 0.0);
+            assert_eq!((ev.tilt_x, ev.tilt_y), (-6.0, 14.0));
+        }
+
+        // Pressing a modifier key while the pen hovers still re-emits MouseMove with pen metadata.
+        let ctrl_key = KeyEvent {
+            vk: windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL.0,
+            scan: 0,
+            extended: false,
+            sys: false,
+            translated: false,
+            time: None,
+            down: true,
+            repeat: false,
+            modifiers: Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        };
+        let _ = key(&surface, ctrl_key);
+        let mod_events = surface.take_events();
+        assert_eq!(mod_events.len(), 1);
+        assert_eq!(
+            (mod_events[0].0, mod_events[0].1),
+            (3, EventKind::MouseMove)
+        );
+        let EventPayload::Mouse(mod_ev) = &mod_events[0].2 else {
+            panic!("expected MouseMove payload");
+        };
+        assert_eq!(mod_ev.pointer_type, nsh_core::PointerType::Pen);
+        assert!(mod_ev.modifiers.ctrl);
+        assert_eq!((mod_ev.tilt_x, mod_ev.tilt_y), (-6.0, 14.0));
+
+        // Pen leaving proximity clears HOVERED and emits MouseLeave with PointerType::Pen.
+        pointer(
+            &surface,
+            PointerEvent {
+                kind: PointerKind::Leave,
+                x: 150.0,
+                y: 50.0,
+                button: 0,
+                buttons: 0,
+                pointer: pen_id,
+                touch: false,
+                pen: true,
+                time: 1.2,
+                modifiers: Modifiers::default(),
+                clicks: 0,
+            },
+        );
+        set_pen_sample(pen_id, None);
+        assert_eq!(second.state().states & HOVERED, 0);
+        assert!(surface.input.last.get().is_none());
+        assert!(surface.input.last_pen.get().is_none());
+        let left = surface.take_events();
+        assert_eq!(left.len(), 1);
+        assert_eq!((left[0].0, left[0].1), (3, EventKind::MouseLeave));
+        let EventPayload::Mouse(leave_ev) = &left[0].2 else {
+            panic!("expected MouseLeave payload");
+        };
+        assert_eq!(leave_ev.pointer_type, nsh_core::PointerType::Pen);
+        assert_eq!(leave_ev.pressure, 0.0);
+        assert_eq!((leave_ev.tilt_x, leave_ev.tilt_y), (-6.0, 14.0));
+
+        // A subsequent mouse move must report PointerType::Mouse (no leaked pen metadata).
+        pointer(
+            &surface,
+            PointerEvent {
+                kind: PointerKind::Move,
+                x: 40.0,
+                y: 50.0,
+                button: 0,
+                buttons: 0,
+                pointer: 1,
+                touch: false,
+                pen: false,
+                time: 1.3,
+                modifiers: Modifiers::default(),
+                clicks: 1,
+            },
+        );
+        let mouse_events = surface.take_events();
+        assert_eq!(mouse_events.len(), 2);
+        for (_, _, payload) in &mouse_events {
+            let EventPayload::Mouse(ev) = payload else {
+                panic!("expected Mouse payload");
+            };
+            assert_eq!(ev.pointer_type, nsh_core::PointerType::Mouse);
+            assert_eq!((ev.tilt_x, ev.tilt_y), (0.0, 0.0));
+        }
+        reset(&surface);
+    }
+
+    #[test]
+    fn pen_tip_down_drag_and_up_deliver_mouse_and_touch_pen_metadata_and_keep_hover() {
+        let surface = Surface::new(nsh_core::platform::Environment::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 200.0);
+        let target = view(
+            &surface.root,
+            2,
+            ViewKind::View,
+            rect(0.0, 0.0, 200.0, 200.0),
+        );
+        track_states(&surface, &target, HOVERED | PRESSED);
+        {
+            let mut state = target.state_mut();
+            state.events.set(EventKind::MouseEnter, true);
+            state.events.set(EventKind::MouseMove, true);
+            state.events.set(EventKind::MouseLeave, true);
+            state.events.set(EventKind::MouseUp, true);
+            state.events.set(EventKind::PressDown, true);
+            state.events.set(EventKind::PressUp, true);
+            state.events.set(EventKind::Press, true);
+            state.events.set(EventKind::Touch, true);
+        }
+        update_hover_tracking(&surface, &target);
+        surface.record_events();
+
+        let pen_id = 12;
+        set_pen_sample(
+            pen_id,
+            Some(PenSample {
+                pen: true,
+                pressure: Some(0.0),
+                tilt: (5.0, -4.0),
+                eraser: false,
+                barrel: false,
+                merged: Vec::new(),
+            }),
+        );
+        // Hover enter.
+        pointer(
+            &surface,
+            PointerEvent {
+                kind: PointerKind::Move,
+                x: 50.0,
+                y: 50.0,
+                button: 0,
+                buttons: 0,
+                pointer: pen_id,
+                touch: false,
+                pen: true,
+                time: 1.0,
+                modifiers: Modifiers::default(),
+                clicks: 1,
+            },
+        );
+        assert_ne!(target.state().states & HOVERED, 0);
+        let _ = surface.take_events();
+
+        // Tip down with pressure, tilt and eraser flag.
+        set_pen_sample(
+            pen_id,
+            Some(PenSample {
+                pen: true,
+                pressure: Some(0.6),
+                tilt: (10.0, 20.0),
+                eraser: true,
+                barrel: false,
+                merged: Vec::new(),
+            }),
+        );
+        pointer(
+            &surface,
+            PointerEvent {
+                kind: PointerKind::Down,
+                x: 50.0,
+                y: 50.0,
+                button: 0,
+                buttons: 0b01,
+                pointer: pen_id,
+                touch: false,
+                pen: true,
+                time: 1.1,
+                modifiers: Modifiers::default(),
+                clicks: 1,
+            },
+        );
+        assert_ne!(target.state().states & PRESSED, 0);
+        assert_ne!(target.state().states & HOVERED, 0);
+        let down_events = surface.take_events();
+        let down_touch = down_events
+            .iter()
+            .find_map(|(_, _, p)| match p {
+                EventPayload::Touch(t) => Some(t),
+                _ => None,
+            })
+            .expect("expected TouchPhase::Start");
+        assert_eq!(down_touch.phase, TouchPhase::Start);
+        let pt = &down_touch.points[0];
+        assert_eq!(pt.pointer_type, nsh_core::PointerType::Pen);
+        assert_eq!(pt.pressure, 0.6);
+        assert_eq!((pt.tilt_x, pt.tilt_y), (10.0, 20.0));
+        assert!(pt.eraser);
+        assert!(!pt.barrel);
+        assert!(
+            down_events
+                .iter()
+                .any(|(id, kind, _)| *id == 2 && *kind == EventKind::PressDown)
+        );
+
+        // Drag within press slop with updated pressure, tilt and barrel flag.
+        set_pen_sample(
+            pen_id,
+            Some(PenSample {
+                pen: true,
+                pressure: Some(0.8),
+                tilt: (14.0, 22.0),
+                eraser: true,
+                barrel: true,
+                merged: Vec::new(),
+            }),
+        );
+        pointer(
+            &surface,
+            PointerEvent {
+                kind: PointerKind::Move,
+                x: 54.0,
+                y: 52.0,
+                button: 0,
+                buttons: 0b01,
+                pointer: pen_id,
+                touch: false,
+                pen: true,
+                time: 1.2,
+                modifiers: Modifiers::default(),
+                clicks: 1,
+            },
+        );
+        let drag_events = surface.take_events();
+        let drag_mouse = drag_events
+            .iter()
+            .find_map(|(id, kind, p)| match (*id, *kind, p) {
+                (2, EventKind::MouseMove, EventPayload::Mouse(ev)) => Some(*ev),
+                _ => None,
+            })
+            .expect("expected MouseMove during pen drag");
+        assert_eq!(drag_mouse.pointer_type, nsh_core::PointerType::Pen);
+        assert_eq!(drag_mouse.pressed_button, Some(MouseButton::Left));
+        assert_eq!(drag_mouse.pressure, 0.8);
+        assert_eq!((drag_mouse.tilt_x, drag_mouse.tilt_y), (14.0, 22.0));
+        let drag_touch = drag_events
+            .iter()
+            .find_map(|(_, _, p)| match p {
+                EventPayload::Touch(t) => Some(t),
+                _ => None,
+            })
+            .expect("expected TouchPhase::Move");
+        assert_eq!(drag_touch.phase, TouchPhase::Move);
+        assert_eq!(
+            drag_touch.points[0].pointer_type,
+            nsh_core::PointerType::Pen
+        );
+        assert_eq!(drag_touch.points[0].pressure, 0.8);
+        assert!(drag_touch.points[0].eraser);
+        assert!(drag_touch.points[0].barrel);
+
+        // Tip up: emits MouseUp(Left, Pen, pressure=0), TouchPhase::End(Pen, pressure=0),
+        // PressUp + Press, clears PRESSED, and keeps HOVERED cleanly.
+        pointer(
+            &surface,
+            PointerEvent {
+                kind: PointerKind::Up,
+                x: 54.0,
+                y: 52.0,
+                button: 0,
+                buttons: 0,
+                pointer: pen_id,
+                touch: false,
+                pen: true,
+                time: 1.3,
+                modifiers: Modifiers::default(),
+                clicks: 1,
+            },
+        );
+        assert_eq!(target.state().states & PRESSED, 0);
+        assert_ne!(target.state().states & HOVERED, 0);
+        assert_eq!(surface.input.mouse_buttons.get(), 0);
+        let up_events = surface.take_events();
+        let up_mouse = up_events
+            .iter()
+            .find_map(|(id, kind, p)| match (*id, *kind, p) {
+                (2, EventKind::MouseUp, EventPayload::Mouse(ev)) => Some(*ev),
+                _ => None,
+            })
+            .expect("expected MouseUp on pen lift");
+        assert_eq!(up_mouse.pointer_type, nsh_core::PointerType::Pen);
+        assert_eq!(up_mouse.button, Some(MouseButton::Left));
+        assert_eq!(up_mouse.pressed_button, None);
+        assert_eq!(up_mouse.pressure, 0.0);
+        assert_eq!((up_mouse.tilt_x, up_mouse.tilt_y), (14.0, 22.0));
+        let up_touch = up_events
+            .iter()
+            .find_map(|(_, _, p)| match p {
+                EventPayload::Touch(t) => Some(t),
+                _ => None,
+            })
+            .expect("expected TouchPhase::End");
+        assert_eq!(up_touch.phase, TouchPhase::End);
+        assert_eq!(up_touch.points[0].pointer_type, nsh_core::PointerType::Pen);
+        assert_eq!(up_touch.points[0].pressure, 0.0);
+        assert!(
+            up_events
+                .iter()
+                .any(|(id, kind, _)| *id == 2 && *kind == EventKind::PressUp)
+        );
+        assert!(
+            up_events
+                .iter()
+                .any(|(id, kind, _)| *id == 2 && *kind == EventKind::Press)
+        );
+
+        // Post-release hover move reports pressedButton == None and keeps HOVERED.
+        set_pen_sample(
+            pen_id,
+            Some(PenSample {
+                pen: true,
+                pressure: Some(0.0),
+                tilt: (6.0, 4.0),
+                eraser: false,
+                barrel: false,
+                merged: Vec::new(),
+            }),
+        );
+        pointer(
+            &surface,
+            PointerEvent {
+                kind: PointerKind::Move,
+                x: 60.0,
+                y: 52.0,
+                button: 0,
+                buttons: 0,
+                pointer: pen_id,
+                touch: false,
+                pen: true,
+                time: 1.4,
+                modifiers: Modifiers::default(),
+                clicks: 1,
+            },
+        );
+        let post_move = surface.take_events();
+        assert_eq!(post_move.len(), 1);
+        let EventPayload::Mouse(hover_ev) = &post_move[0].2 else {
+            panic!("expected MouseMove payload");
+        };
+        assert_eq!(hover_ev.pointer_type, nsh_core::PointerType::Pen);
+        assert_eq!(hover_ev.pressed_button, None);
+        assert_eq!(hover_ev.pressure, 0.0);
+        assert_ne!(target.state().states & HOVERED, 0);
+
+        set_pen_sample(pen_id, None);
+        reset(&surface);
+    }
+
+    #[test]
+    fn pen_cancel_clears_active_press_responder_buttons_and_hover() {
+        let surface = Surface::new(nsh_core::platform::Environment::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 200.0);
+        let target = view(
+            &surface.root,
+            2,
+            ViewKind::View,
+            rect(0.0, 0.0, 200.0, 200.0),
+        );
+        track_states(&surface, &target, HOVERED | PRESSED);
+        {
+            let mut state = target.state_mut();
+            state.events.set(EventKind::MouseEnter, true);
+            state.events.set(EventKind::MouseLeave, true);
+            state.events.set(EventKind::MouseMove, true);
+            state.events.set(EventKind::PressDown, true);
+            state.events.set(EventKind::PressUp, true);
+            state.events.set(EventKind::Press, true);
+            state.events.set(EventKind::Touch, true);
+            state.events.set(EventKind::AuxClick, true);
+        }
+        update_hover_tracking(&surface, &target);
+        surface.record_events();
+
+        let pen_id = 13;
+        set_pen_sample(
+            pen_id,
+            Some(PenSample {
+                pen: true,
+                pressure: Some(0.5),
+                tilt: (8.0, -3.0),
+                eraser: false,
+                barrel: false,
+                merged: Vec::new(),
+            }),
+        );
+        // Hover -> tip down -> chorded barrel down.
+        pointer(
+            &surface,
+            PointerEvent {
+                kind: PointerKind::Move,
+                x: 40.0,
+                y: 40.0,
+                button: 0,
+                buttons: 0,
+                pointer: pen_id,
+                touch: false,
+                pen: true,
+                time: 1.0,
+                modifiers: Modifiers::default(),
+                clicks: 1,
+            },
+        );
+        pointer(
+            &surface,
+            PointerEvent {
+                kind: PointerKind::Down,
+                x: 40.0,
+                y: 40.0,
+                button: 0,
+                buttons: 0b01,
+                pointer: pen_id,
+                touch: false,
+                pen: true,
+                time: 1.1,
+                modifiers: Modifiers::default(),
+                clicks: 1,
+            },
+        );
+        pointer(
+            &surface,
+            PointerEvent {
+                kind: PointerKind::Down,
+                x: 40.0,
+                y: 40.0,
+                button: 1,
+                buttons: 0b11,
+                pointer: pen_id,
+                touch: false,
+                pen: true,
+                time: 1.2,
+                modifiers: Modifiers::default(),
+                clicks: 1,
+            },
+        );
+        assert_ne!(target.state().states & HOVERED, 0);
+        assert_ne!(target.state().states & PRESSED, 0);
+        assert_eq!(surface.input.mouse_buttons.get(), 0b11);
+        let _ = surface.take_events();
+
+        // Capture lost (`WM_POINTERCAPTURECHANGED`).
+        pointer(
+            &surface,
+            PointerEvent {
+                kind: PointerKind::Cancel,
+                x: 40.0,
+                y: 40.0,
+                button: 0,
+                buttons: 0,
+                pointer: pen_id,
+                touch: false,
+                pen: true,
+                time: 1.3,
+                modifiers: Modifiers::default(),
+                clicks: 0,
+            },
+        );
+        let cancel_events = surface.take_events();
+        assert_eq!(target.state().states & PRESSED, 0);
+        assert_eq!(target.state().states & HOVERED, 0);
+        assert_eq!(surface.input.mouse_buttons.get(), 0);
+        assert!(surface.input.pointers.borrow().is_empty());
+        assert!(surface.input.hovered.borrow().is_empty());
+        assert!(surface.input.last.get().is_none());
+        assert!(surface.input.last_pen.get().is_none());
+
+        let cancel_touch = cancel_events
+            .iter()
+            .find_map(|(_, _, p)| match p {
+                EventPayload::Touch(t) => Some(t),
+                _ => None,
+            })
+            .expect("expected TouchPhase::Cancel");
+        assert_eq!(cancel_touch.phase, TouchPhase::Cancel);
+        assert_eq!(
+            cancel_touch.points[0].pointer_type,
+            nsh_core::PointerType::Pen
+        );
+        assert_eq!(cancel_touch.points[0].pressure, 0.0);
+        assert!(
+            cancel_events
+                .iter()
+                .any(|(id, kind, _)| *id == 2 && *kind == EventKind::PressUp)
+        );
+        assert!(
+            !cancel_events
+                .iter()
+                .any(|(_, kind, _)| *kind == EventKind::Press)
+        );
+        let leave_ev = cancel_events
+            .iter()
+            .find_map(|(id, kind, p)| match (*id, *kind, p) {
+                (2, EventKind::MouseLeave, EventPayload::Mouse(ev)) => Some(*ev),
+                _ => None,
+            })
+            .expect("expected MouseLeave on pen cancel");
+        assert_eq!(leave_ev.pointer_type, nsh_core::PointerType::Pen);
+        assert_eq!(leave_ev.pressure, 0.0);
+
+        // A trailing WM_POINTERLEAVE after cancel must not emit a duplicate MouseLeave.
+        pointer(
+            &surface,
+            PointerEvent {
+                kind: PointerKind::Leave,
+                x: 40.0,
+                y: 40.0,
+                button: 0,
+                buttons: 0,
+                pointer: pen_id,
+                touch: false,
+                pen: true,
+                time: 1.4,
+                modifiers: Modifiers::default(),
+                clicks: 0,
+            },
+        );
+        assert!(surface.take_events().is_empty());
+
+        // A later secondary release must not emit a stale AuxClick from before cancel.
+        pointer(
+            &surface,
+            PointerEvent {
+                kind: PointerKind::Up,
+                x: 40.0,
+                y: 40.0,
+                button: 1,
+                buttons: 0,
+                pointer: pen_id,
+                touch: false,
+                pen: true,
+                time: 1.5,
+                modifiers: Modifiers::default(),
+                clicks: 1,
+            },
+        );
+        assert!(
+            !surface
+                .take_events()
+                .iter()
+                .any(|(_, kind, _)| *kind == EventKind::AuxClick)
+        );
+
+        set_pen_sample(pen_id, None);
+        reset(&surface);
+    }
+
+    #[test]
+    fn pen_barrel_button_delivers_context_menu_and_aux_click_without_breaking_touch_or_mouse() {
+        let surface = Surface::new(nsh_core::platform::Environment::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 200.0);
+        let menu_view = view(
+            &surface.root,
+            2,
+            ViewKind::View,
+            rect(0.0, 0.0, 100.0, 100.0),
+        );
+        let aux_view = view(
+            &surface.root,
+            3,
+            ViewKind::View,
+            rect(120.0, 0.0, 100.0, 100.0),
+        );
+        let touch_view = view(
+            &surface.root,
+            4,
+            ViewKind::View,
+            rect(240.0, 0.0, 100.0, 100.0),
+        );
+        for v in [&menu_view, &aux_view, &touch_view] {
+            track_states(&surface, v, HOVERED | PRESSED);
+            {
+                let mut state = v.state_mut();
+                state.events.set(EventKind::MouseEnter, true);
+                state.events.set(EventKind::MouseMove, true);
+                state.events.set(EventKind::MouseLeave, true);
+                state.events.set(EventKind::MouseUp, true);
+                state.events.set(EventKind::PressDown, true);
+                state.events.set(EventKind::PressUp, true);
+                state.events.set(EventKind::Press, true);
+                state.events.set(EventKind::Touch, true);
+                state.events.set(EventKind::AuxClick, true);
+            }
+            update_hover_tracking(&surface, v);
+        }
+        menu_view
+            .state_mut()
+            .events
+            .set(EventKind::ContextMenu, true);
+        surface.record_events();
+
+        let pen_id = 14;
+        set_pen_sample(
+            pen_id,
+            Some(PenSample {
+                pen: true,
+                pressure: Some(0.45),
+                tilt: (-9.0, 7.0),
+                eraser: false,
+                barrel: true,
+                merged: Vec::new(),
+            }),
+        );
+
+        // 1. Barrel secondary press on a view listening to `onContextMenu` delivers
+        //    `ContextMenuEvent` with `PointerType::Pen` and suppresses `AuxClick`.
+        pointer(
+            &surface,
+            PointerEvent {
+                kind: PointerKind::Down,
+                x: 40.0,
+                y: 40.0,
+                button: 1,
+                buttons: 0b10,
+                pointer: pen_id,
+                touch: false,
+                pen: true,
+                time: 1.0,
+                modifiers: Modifiers::default(),
+                clicks: 1,
+            },
+        );
+        let ctx_events = surface.take_events();
+        assert_eq!(ctx_events.len(), 1);
+        assert_eq!(
+            (ctx_events[0].0, ctx_events[0].1),
+            (2, EventKind::ContextMenu)
+        );
+        let EventPayload::ContextMenu(ctx) = &ctx_events[0].2 else {
+            panic!("expected ContextMenu payload");
+        };
+        assert_eq!(ctx.pointer_type, Some(nsh_core::PointerType::Pen));
+        assert!(surface.input.pointers.borrow().is_empty());
+
+        pointer(
+            &surface,
+            PointerEvent {
+                kind: PointerKind::Up,
+                x: 40.0,
+                y: 40.0,
+                button: 1,
+                buttons: 0,
+                pointer: pen_id,
+                touch: false,
+                pen: true,
+                time: 1.1,
+                modifiers: Modifiers::default(),
+                clicks: 1,
+            },
+        );
+        let ctx_up = surface.take_events();
+        assert_eq!(ctx_up.len(), 1);
+        assert_eq!((ctx_up[0].0, ctx_up[0].1), (2, EventKind::MouseUp));
+        let EventPayload::Mouse(up_ev) = &ctx_up[0].2 else {
+            panic!("expected MouseUp payload");
+        };
+        assert_eq!(up_ev.pointer_type, nsh_core::PointerType::Pen);
+        assert_eq!(up_ev.button, Some(MouseButton::Right));
+        assert_eq!(up_ev.pressure, 0.0);
+
+        // 2. Barrel secondary press on a view without `onContextMenu` delivers
+        //    `MouseMove(Right, Pen)`, `MouseUp(Right, Pen)` and `AuxClick(Right)`.
+        pointer(
+            &surface,
+            PointerEvent {
+                kind: PointerKind::Down,
+                x: 150.0,
+                y: 40.0,
+                button: 1,
+                buttons: 0b10,
+                pointer: pen_id,
+                touch: false,
+                pen: true,
+                time: 2.0,
+                modifiers: Modifiers::default(),
+                clicks: 1,
+            },
+        );
+        pointer(
+            &surface,
+            PointerEvent {
+                kind: PointerKind::Move,
+                x: 152.0,
+                y: 42.0,
+                button: 0,
+                buttons: 0b10,
+                pointer: pen_id,
+                touch: false,
+                pen: true,
+                time: 2.1,
+                modifiers: Modifiers::default(),
+                clicks: 1,
+            },
+        );
+        let barrel_drag = surface.take_events();
+        let drag_ev = barrel_drag
+            .iter()
+            .find_map(|(id, kind, p)| match (*id, *kind, p) {
+                (3, EventKind::MouseMove, EventPayload::Mouse(ev)) => Some(*ev),
+                _ => None,
+            })
+            .expect("expected MouseMove during barrel press");
+        assert_eq!(drag_ev.pointer_type, nsh_core::PointerType::Pen);
+        assert_eq!(drag_ev.pressed_button, Some(MouseButton::Right));
+        assert_eq!(drag_ev.pressure, 0.45);
+
+        pointer(
+            &surface,
+            PointerEvent {
+                kind: PointerKind::Up,
+                x: 152.0,
+                y: 42.0,
+                button: 1,
+                buttons: 0,
+                pointer: pen_id,
+                touch: false,
+                pen: true,
+                time: 2.2,
+                modifiers: Modifiers::default(),
+                clicks: 1,
+            },
+        );
+        let aux_up = surface.take_events();
+        assert_eq!(
+            aux_up
+                .iter()
+                .map(|(id, kind, _)| (*id, *kind))
+                .collect::<Vec<_>>(),
+            vec![(3, EventKind::MouseUp), (3, EventKind::AuxClick)]
+        );
+        let EventPayload::AuxClick(aux) = &aux_up[1].2 else {
+            panic!("expected AuxClick payload");
+        };
+        assert_eq!(aux.button, AuxClickButton::Right);
+
+        // 3. `PT_TOUCH` non-regression: finger touches report Touch + Press with
+        //    `PointerType::Touch` and never hover or emit mouse events.
+        let touch_id = 15;
+        let last_before_touch = surface.input.last.get();
+        pointer(
+            &surface,
+            PointerEvent {
+                kind: PointerKind::Down,
+                x: 260.0,
+                y: 40.0,
+                button: 0,
+                buttons: 0,
+                pointer: touch_id,
+                touch: true,
+                pen: false,
+                time: 3.0,
+                modifiers: Modifiers::default(),
+                clicks: 1,
+            },
+        );
+        pointer(
+            &surface,
+            PointerEvent {
+                kind: PointerKind::Move,
+                x: 263.0,
+                y: 42.0,
+                button: 0,
+                buttons: 0,
+                pointer: touch_id,
+                touch: true,
+                pen: false,
+                time: 3.1,
+                modifiers: Modifiers::default(),
+                clicks: 1,
+            },
+        );
+        pointer(
+            &surface,
+            PointerEvent {
+                kind: PointerKind::Up,
+                x: 263.0,
+                y: 42.0,
+                button: 0,
+                buttons: 0,
+                pointer: touch_id,
+                touch: true,
+                pen: false,
+                time: 3.2,
+                modifiers: Modifiers::default(),
+                clicks: 1,
+            },
+        );
+        assert_eq!(touch_view.state().states & HOVERED, 0);
+        assert_eq!(surface.input.last.get(), last_before_touch);
+        let touch_events = surface.take_events();
+        assert!(!touch_events.iter().any(|(_, kind, _)| matches!(
+            kind,
+            EventKind::MouseEnter
+                | EventKind::MouseMove
+                | EventKind::MouseLeave
+                | EventKind::MouseUp
+                | EventKind::ContextMenu
+                | EventKind::AuxClick
+        )));
+        let touch_types: Vec<_> = touch_events
+            .iter()
+            .filter_map(|(_, _, p)| match p {
+                EventPayload::Touch(t) => Some(t.points[0].pointer_type),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            touch_types,
+            vec![
+                nsh_core::PointerType::Touch,
+                nsh_core::PointerType::Touch,
+                nsh_core::PointerType::Touch,
+            ]
+        );
+        assert!(
+            touch_events
+                .iter()
+                .any(|(id, kind, _)| *id == 4 && *kind == EventKind::Press)
+        );
+
+        // 4. `PT_MOUSE` non-regression: mouse right-click reports `PointerType::Mouse`.
+        pointer(
+            &surface,
+            PointerEvent {
+                kind: PointerKind::Down,
+                x: 40.0,
+                y: 40.0,
+                button: 1,
+                buttons: 0b10,
+                pointer: 1,
+                touch: false,
+                pen: false,
+                time: 4.0,
+                modifiers: Modifiers::default(),
+                clicks: 1,
+            },
+        );
+        let mouse_ctx = surface.take_events();
+        assert_eq!(mouse_ctx.len(), 1);
+        let EventPayload::ContextMenu(ev) = &mouse_ctx[0].2 else {
+            panic!("expected ContextMenu payload");
+        };
+        assert_eq!(ev.pointer_type, Some(nsh_core::PointerType::Mouse));
+
+        set_pen_sample(pen_id, None);
+        reset(&surface);
     }
 }

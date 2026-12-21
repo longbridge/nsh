@@ -435,9 +435,9 @@ pub(crate) fn run(
             command.arg("--").args(&app_args);
             run_local(&session, &mut command, "the Linux host")
         }
-        // In place too: the AppKit host makes itself a regular app (menu
-        // bar, Dock icon) without an app bundle around it, or the menu bar
-        // app `nsh.json` `macos.activationPolicy` says, from the start.
+        // In place when crates ship no macOS assets; wrapped in
+        // `<work>/macos/NshDev.app` when crates register macOS assets so
+        // native code finds `Contents/Resources/nsh/assets/` via `NSBundle`.
         Target::Macos => {
             // The menu bar and the window show the app's name; `--name`
             // overrides it (a host run for one of the app's windows can
@@ -446,10 +446,16 @@ pub(crate) fn run(
             let config = crate::package::read_config_or_default_on_parse_error(&entry)?;
             let (app_name, id) = crate::package::name_and_id(&entry, &config);
             let name = window.name.unwrap_or(&app_name);
-            let host = match &sign {
-                Some(identity) => signed_host(&host, &work.join("signed"), identity, &id)?,
-                None => host,
-            };
+            let macos_assets = crate::build::crate_assets_for(nsh_core::platform::Os::MacOs);
+            let host = prepare_macos_dev_host(
+                &work,
+                &work.join("signed"),
+                host,
+                name,
+                &id,
+                sign.as_deref(),
+                &macos_assets,
+            )?;
             let mut command = Command::new(&host);
             command.env("NSH_DEV_APP_DIR", work.parent().expect("source directory"));
             command
@@ -698,7 +704,7 @@ fn run_rust_app(
         if dir.exists() {
             fs::remove_dir_all(dir)?;
         }
-        for asset in &built.assets {
+        for asset in built.assets_for(Some(target.os())) {
             let dest = dir.join("assets").join(&asset.path);
             fs::create_dir_all(dest.parent().context("asset dir")?)?;
             fs::copy(&asset.source, &dest).with_context(|| format!("copy {}", asset.path))?;
@@ -736,9 +742,25 @@ fn run_rust_app(
     match target {
         Target::Linux | Target::Macos | Target::Windows => {
             let runner = crate::runtime::file(target.platform(), false)?;
-            let runner = match sign {
-                Some(identity) => signed_host(&runner, &work.join("signed"), identity, &id)?,
-                None => runner,
+            let runner = if target == Target::Macos {
+                let macos_assets: Vec<_> = built
+                    .assets_for(Some(nsh_core::platform::Os::MacOs))
+                    .cloned()
+                    .collect();
+                prepare_macos_dev_host(
+                    &run,
+                    &work.join("signed"),
+                    runner,
+                    &name,
+                    &id,
+                    sign,
+                    &macos_assets,
+                )?
+            } else {
+                match sign {
+                    Some(identity) => signed_host(&runner, &work.join("signed"), identity, &id)?,
+                    None => runner,
+                }
             };
             let dir = run.join("run/nsh");
             resources(&dir)?;
@@ -1560,11 +1582,147 @@ fn package_catalyst(
     Ok(app)
 }
 
+/// Wraps the macOS development host in `<work>/macos/NshDev.app` when crates
+/// ship macOS assets so `NSBundle` finds `Contents/Resources/nsh/assets/`;
+/// otherwise cleans any prior bundle and runs the host in place (or signed).
+fn prepare_macos_dev_host(
+    work: &Path,
+    signed_dir: &Path,
+    host: PathBuf,
+    name: &str,
+    id: &str,
+    sign: Option<&str>,
+    assets: &[crate::build::Asset],
+) -> anyhow::Result<PathBuf> {
+    if !assets.is_empty() {
+        return Ok(package_macos_dev(work, &host, name, id, sign, assets)?.1);
+    }
+    let rel_app = Path::new("macos").join(format!("{APP_NAME}.app"));
+    ensure_no_symlinks(work, &rel_app.join("Contents/Resources/nsh/assets"))?;
+    let app = work.join(&rel_app);
+    for ext in ["binary", "signing"] {
+        let _ = fs::remove_file(app.with_extension(ext));
+    }
+    if app.symlink_metadata().is_ok() {
+        remove_tree_no_symlinks(&app)?;
+    }
+    match sign {
+        Some(identity) => signed_host(&host, signed_dir, identity, id),
+        None => Ok(host),
+    }
+}
+
+/// Creates (or refreshes) `<work>/macos/NshDev.app` with registered crate
+/// assets in `Contents/Resources/nsh/assets/`, signed before launch. Uses
+/// [`BUNDLE_ID`] when ad-hoc signed and `id` when `--sign` sets an identity.
+fn package_macos_dev(
+    work: &Path,
+    host: &Path,
+    name: &str,
+    id: &str,
+    sign: Option<&str>,
+    assets: &[crate::build::Asset],
+) -> anyhow::Result<(PathBuf, PathBuf)> {
+    package_macos_dev_with(work, host, name, id, sign, assets, |app, sign, id| {
+        let Some(identity) = sign else {
+            return crate::package::codesign(app, "-", None);
+        };
+        let step = ui::Step::start(format!("signing the development host as {identity}"));
+        let out = Command::new("codesign")
+            .args(dev_host_codesign_args(app, identity, id))
+            .stdout(Stdio::null())
+            .output()
+            .context("run codesign")?;
+        if !out.status.success() {
+            bail!(
+                "codesign failed for {}: {}",
+                app.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        step.finish();
+        Ok(())
+    })
+}
+
+fn package_macos_dev_with(
+    work: &Path,
+    host: &Path,
+    name: &str,
+    id: &str,
+    sign: Option<&str>,
+    assets: &[crate::build::Asset],
+    sign_app: impl FnOnce(&Path, Option<&str>, &str) -> anyhow::Result<()>,
+) -> anyhow::Result<(PathBuf, PathBuf)> {
+    let exe_name = host
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("the host's file name")?;
+    let rel_app = Path::new("macos").join(format!("{APP_NAME}.app"));
+    ensure_no_symlinks(work, &rel_app.join("Contents/MacOS"))?;
+    ensure_no_symlinks(work, &rel_app.join("Contents/Resources"))?;
+    let app = work.join(&rel_app);
+    let contents = app.join("Contents");
+    fs::create_dir_all(contents.join("MacOS"))?;
+    fs::create_dir_all(contents.join("Resources"))?;
+    let unsign = || match fs::remove_dir_all(contents.join("_CodeSignature")) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
+        _ => Ok(()),
+    };
+    let bundle_id = sign.map_or(BUNDLE_ID, |_| id);
+    let dict: plist::Dictionary = [
+        ("CFBundleExecutable", exe_name),
+        ("CFBundleIdentifier", bundle_id),
+        ("CFBundleName", name),
+        ("CFBundlePackageType", "APPL"),
+        ("CFBundleShortVersionString", "0.1.0"),
+        ("CFBundleVersion", "1"),
+    ]
+    .into_iter()
+    .chain(
+        crate::package::WEB_MEDIA_USAGE_DESCRIPTIONS
+            .iter()
+            .map(|(_, k, v)| (*k, *v)),
+    )
+    .map(|(k, v)| (k.to_owned(), plist::Value::String(v.to_owned())))
+    .collect();
+    let mut info = Vec::new();
+    plist::Value::Dictionary(dict).to_writer_xml(&mut info)?;
+    let plist_path = contents.join("Info.plist");
+    let info_changed = fs::read(&plist_path).ok().as_deref() != Some(info.as_slice());
+    if info_changed {
+        unsign()?;
+        fs::write(&plist_path, &info)?;
+    }
+    let exe = contents.join("MacOS").join(exe_name);
+    let installed = install_binary(host, &exe, &app.with_extension("binary"))?;
+    if installed {
+        unsign()?;
+    }
+    let rel_assets = rel_app.join("Contents/Resources/nsh/assets");
+    let assets_changed = sync_dev_host_assets(work, &rel_assets, assets, unsign)?;
+    let stamp_file = app.with_extension("signing");
+    let stamp = format!("{}\n{bundle_id}", sign.unwrap_or("-"));
+    let sign_changed = fs::read_to_string(&stamp_file).ok().as_deref() != Some(stamp.as_str());
+    if installed
+        || info_changed
+        || assets_changed
+        || sign_changed
+        || !contents.join("_CodeSignature").exists()
+    {
+        let _ = fs::remove_file(&stamp_file);
+        unsign()?;
+        sign_app(&app, sign, bundle_id)?;
+        fs::write(&stamp_file, &stamp)?;
+    }
+    Ok((app, exe))
+}
+
 /// Creates (or refreshes) `<work>/ios/NshDev.app`, a flat iOS app bundle,
 /// signed ad hoc (the simulator requires a signature), with the
 /// `ios.infoPlist` keys and languages of the app whose `nsh.json` is
-/// `config`, as [`package_catalyst`], and its `ios.entitlements` and
-/// `ios.extensions`.
+/// `config`, as [`package_catalyst`], its `ios.entitlements`,
+/// `ios.extensions` and registered crate assets (`nsh/assets/`).
 pub(crate) fn package_ios(
     work: &Path,
     host: &Path,
@@ -1575,6 +1733,7 @@ pub(crate) fn package_ios(
         crate::module_meta::Platform::Ios,
     );
     let embedded_entitlements = crate::rust_app::current().is_some();
+    let assets = crate::build::crate_assets_for(nsh_core::platform::Os::Ios);
     package_ios_with(
         work,
         "ios",
@@ -1584,25 +1743,16 @@ pub(crate) fn package_ios(
         &meta,
         embedded_entitlements,
         &plist::Dictionary::new(),
+        &assets,
         |app, extensions, entitlements_file| {
             // The app's signature seals its extensions': they
             // are signed first.
             crate::app_extensions::sign_ad_hoc(extensions, &work.join("ios"))?;
-            let mut codesign = Command::new("codesign");
-            codesign.args(["--force", "--sign", "-", "--timestamp=none"]);
-            if entitlements_file.exists() {
-                codesign.arg("--entitlements").arg(entitlements_file);
-            }
-            let status = codesign
-                .arg(app)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .context("run codesign")?;
-            if !status.success() {
-                bail!("codesign failed for {}", app.display());
-            }
-            Ok(())
+            crate::package::codesign(
+                app,
+                "-",
+                entitlements_file.exists().then_some(entitlements_file),
+            )
         },
     )
 }
@@ -1623,13 +1773,20 @@ pub(crate) fn package_ios_with(
     meta: &crate::module_meta::ModuleMeta,
     embedded_entitlements: bool,
     keys: &plist::Dictionary,
+    assets: &[crate::build::Asset],
     sign: impl FnOnce(&Path, &[crate::app_extensions::Embedded], &Path) -> anyhow::Result<()>,
 ) -> anyhow::Result<PathBuf> {
-    let app = work.join(dir).join(format!("{APP_NAME}.app"));
+    let rel_app = Path::new(dir).join(format!("{APP_NAME}.app"));
+    ensure_no_symlinks(work, &rel_app)?;
+    let app = work.join(&rel_app);
     fs::create_dir_all(&app)?;
-    // The signature seals the Info.plist and the other languages' strings
-    // too: one changed (nsh.json or the app's crates declare other keys, the
-    // app translates them anew) is signed again, as a new binary is.
+    // The signature seals the Info.plist, localized strings and registered
+    // crate assets: invalidate it before the first change so a failure in
+    // between is always signed again.
+    let unsign = || match fs::remove_dir_all(app.join("_CodeSignature")) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
+        _ => Ok(()),
+    };
     let plist = app.join("Info.plist");
     let strings = dev_host_strings(config, meta)?;
     let localized = localized_files(&strings);
@@ -1637,6 +1794,7 @@ pub(crate) fn package_ios_with(
     let (info, icon_changed) = as_the_app(info, config, id, keys, &app, &work.join(dir))?;
     let info_changed = fs::read_to_string(&plist).ok().as_deref() != Some(info.as_str());
     if info_changed {
+        unsign()?;
         fs::write(&plist, &info)?;
     }
     let strings_changed = crate::apple::write_localized_info(&app, &localized)?;
@@ -1645,15 +1803,10 @@ pub(crate) fn package_ios_with(
         &app.join("nsh-ios-host"),
         &app.with_extension("binary"),
     )?;
-    // Unsigned from the first change until `sign` succeeds, so that a failure
-    // in between is signed again.
-    let unsign = || match fs::remove_dir_all(app.join("_CodeSignature")) {
-        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
-        _ => Ok(()),
-    };
-    if installed || info_changed || icon_changed || strings_changed {
+    if installed || icon_changed || strings_changed {
         unsign()?;
     }
+    let assets_changed = sync_dev_host_assets(work, &rel_app.join("nsh/assets"), assets, unsign)?;
     let (extensions, extensions_changed) = dev_host_extensions(config, &app, &info)?;
     // When the simulator host was built through `RustApp`, it already embeds
     // the unified simulated entitlements in Mach-O `__TEXT,__entitlements`.
@@ -1682,6 +1835,7 @@ pub(crate) fn package_ios_with(
         || info_changed
         || icon_changed
         || strings_changed
+        || assets_changed
         || extensions_changed
         || entitlements_changed
         || !app.join("_CodeSignature").exists()
@@ -1690,6 +1844,178 @@ pub(crate) fn package_ios_with(
         sign(&app, &extensions, &entitlements_file)?;
     }
     Ok(app)
+}
+
+/// Synchronizes registered crate `assets` into `<base>/<rel_assets>`, checking
+/// every segment under `base` for symlinks, comparing real file bytes to skip
+/// unchanged runs, and calling `before_mutate` before the first write or delete.
+fn sync_dev_host_assets(
+    base: &Path,
+    rel_assets: &Path,
+    assets: &[crate::build::Asset],
+    before_mutate: impl FnOnce() -> std::io::Result<()>,
+) -> anyhow::Result<bool> {
+    ensure_no_symlinks(base, rel_assets)?;
+    let assets_dir = base.join(rel_assets);
+    let mut expected = std::collections::BTreeMap::new();
+    for asset in assets {
+        let rel = relative_asset_path(&asset.path)?;
+        if expected
+            .insert(rel.clone(), asset.source.as_path())
+            .is_some()
+        {
+            bail!(
+                "duplicate asset path in development host: {}",
+                rel.display()
+            );
+        }
+    }
+    if expected.is_empty() {
+        if assets_dir.symlink_metadata().is_err() {
+            return Ok(false);
+        }
+        before_mutate()?;
+        remove_tree_no_symlinks(&assets_dir)?;
+        if let Some(parent) = assets_dir.parent() {
+            let _ = fs::remove_dir(parent);
+        }
+        return Ok(true);
+    }
+    if dev_host_assets_equal(&assets_dir, &expected)? {
+        return Ok(false);
+    }
+    before_mutate()?;
+    if assets_dir.symlink_metadata().is_ok() {
+        remove_tree_no_symlinks(&assets_dir)?;
+    }
+    let copy = (|| -> anyhow::Result<()> {
+        fs::create_dir_all(&assets_dir)?;
+        for (rel, source) in &expected {
+            let dest = assets_dir.join(rel);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut reader = fs::File::open(source)
+                .with_context(|| format!("open asset {} ({})", rel.display(), source.display()))?;
+            let mut writer = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&dest)
+                .with_context(|| format!("create asset {}", dest.display()))?;
+            std::io::copy(&mut reader, &mut writer)
+                .with_context(|| format!("copy asset {}", rel.display()))?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = copy {
+        let _ = remove_tree_no_symlinks(&assets_dir);
+        return Err(err);
+    }
+    Ok(true)
+}
+
+fn ensure_no_symlinks(base: &Path, rel: &Path) -> anyhow::Result<()> {
+    let mut cur = base.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                bail!(
+                    "refusing symlink in development host path: {}",
+                    cur.display()
+                );
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => return Err(err).with_context(|| format!("read {}", cur.display())),
+        }
+    }
+    Ok(())
+}
+
+fn relative_asset_path(path: &str) -> anyhow::Result<PathBuf> {
+    let mut rel = PathBuf::new();
+    for seg in path.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains('\\') {
+            bail!("invalid asset path for development host: {path:?}");
+        }
+        rel.push(seg);
+    }
+    if rel.as_os_str().is_empty()
+        || rel
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        bail!("invalid asset path for development host: {path:?}");
+    }
+    Ok(rel)
+}
+
+fn dev_host_assets_equal(
+    root: &Path,
+    expected: &std::collections::BTreeMap<PathBuf, &Path>,
+) -> anyhow::Result<bool> {
+    if !root
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_dir())
+    {
+        return Ok(false);
+    }
+    let (mut stack, mut found) = (vec![root.to_path_buf()], 0usize);
+    while let Some(dir) = stack.pop() {
+        let mut saw_any = false;
+        for entry in fs::read_dir(&dir)? {
+            saw_any = true;
+            let path = entry?.path();
+            let ty = fs::symlink_metadata(&path)?.file_type();
+            if ty.is_dir() {
+                stack.push(path);
+            } else if ty.is_file() {
+                let Some(src) = path.strip_prefix(root).ok().and_then(|r| expected.get(r)) else {
+                    return Ok(false);
+                };
+                if !files_equal(src, &path)? {
+                    return Ok(false);
+                }
+                found += 1;
+            } else {
+                return Ok(false);
+            }
+        }
+        if !saw_any && dir != root {
+            return Ok(false);
+        }
+    }
+    Ok(found == expected.len())
+}
+
+fn files_equal(a: &Path, b: &Path) -> anyhow::Result<bool> {
+    use std::io::Read as _;
+    let (mut fa, mut fb) = (fs::File::open(a)?, fs::File::open(b)?);
+    if fa.metadata()?.len() != fb.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut ba, mut bb) = ([0u8; 64 * 1024], [0u8; 64 * 1024]);
+    loop {
+        let n = fa.read(&mut ba)?;
+        if n == 0 {
+            return Ok(fb.read(&mut bb)? == 0);
+        }
+        if fb.read_exact(&mut bb[..n]).is_err() || ba[..n] != bb[..n] {
+            return Ok(false);
+        }
+    }
+}
+
+fn remove_tree_no_symlinks(path: &Path) -> anyhow::Result<()> {
+    let meta = fs::symlink_metadata(path).with_context(|| format!("read {}", path.display()))?;
+    if !meta.file_type().is_dir() {
+        return fs::remove_file(path).with_context(|| format!("remove {}", path.display()));
+    }
+    for entry in fs::read_dir(path).with_context(|| format!("read {}", path.display()))? {
+        remove_tree_no_symlinks(&entry?.path())?;
+    }
+    fs::remove_dir(path).with_context(|| format!("remove {}", path.display()))
 }
 
 /// The development host's `Info.plist` (`info`) as the app's (`config`), so
@@ -3457,6 +3783,7 @@ mod tests {
                 &meta,
                 false,
                 &plist::Dictionary::new(),
+                &[],
                 |app, _, _| {
                     signs.set(signs.get() + 1);
                     std::fs::create_dir_all(app.join("_CodeSignature"))?;
@@ -3533,6 +3860,7 @@ mod tests {
                 &meta,
                 false,
                 &plist::Dictionary::new(),
+                &[],
                 |app, _, _| {
                     signs.set(signs.get() + 1);
                     // As codesign: the signature goes in the binary too.
@@ -3654,6 +3982,7 @@ mod tests {
             &meta,
             false,
             &plist::Dictionary::new(),
+            &[],
             |app, _, ent| {
                 saw_entitlements.set(ent.exists());
                 std::fs::create_dir_all(app.join("_CodeSignature"))?;
@@ -3676,6 +4005,7 @@ mod tests {
             &meta,
             true,
             &plist::Dictionary::new(),
+            &[],
             |app, _, ent| {
                 saw_entitlements_after.set(ent.exists());
                 std::fs::create_dir_all(app.join("_CodeSignature"))?;
@@ -3882,5 +4212,235 @@ mod tests {
         );
         assert_ne!(enabled, unset);
         assert_ne!(enabled, disabled);
+    }
+
+    #[test]
+    fn dev_host_assets_sync_before_codesign_and_clean_stale() {
+        let dir = std::env::temp_dir().join(format!("nsh-dev-assets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (ios_host, mac_host) = (dir.join("nsh-ios-host"), dir.join("nsh-macos-host"));
+        std::fs::write(&ios_host, "ios").unwrap();
+        std::fs::write(&mac_host, "mac").unwrap();
+        let (src_a, src_b) = (dir.join("probe.txt"), dir.join("nested.dat"));
+        std::fs::write(&src_a, "v1").unwrap();
+        std::fs::write(&src_b, "extra").unwrap();
+        let work = dir.join("work");
+        let asset = |p: &str, s: &std::path::Path| crate::build::Asset {
+            path: p.to_owned(),
+            source: s.to_path_buf(),
+            targets: Vec::new(),
+        };
+        let both = [
+            asset("@demo/probe.txt", &src_a),
+            asset("@demo/sub/nested.dat", &src_b),
+        ];
+
+        // iOS: staged before sign, skips unchanged, re-copies same-length edit,
+        // invalidates `_CodeSignature` before mid-copy failure, cleans stale files.
+        let (ios_signs, saw_ios) = (std::cell::Cell::new(0usize), std::cell::RefCell::new(None));
+        let pack_ios = |assets: &[crate::build::Asset]| {
+            super::package_ios_with(
+                &work,
+                "ios",
+                &ios_host,
+                &Default::default(),
+                super::BUNDLE_ID,
+                &Default::default(),
+                false,
+                &Default::default(),
+                assets,
+                |app, _, _| {
+                    ios_signs.set(ios_signs.get() + 1);
+                    *saw_ios.borrow_mut() =
+                        std::fs::read_to_string(app.join("nsh/assets/@demo/probe.txt")).ok();
+                    std::fs::create_dir_all(app.join("_CodeSignature"))?;
+                    Ok(())
+                },
+            )
+        };
+        let ios_app = pack_ios(&both).unwrap();
+        assert_eq!(
+            (ios_signs.get(), saw_ios.borrow().as_deref()),
+            (1, Some("v1"))
+        );
+        pack_ios(&both).unwrap();
+        assert_eq!(ios_signs.get(), 1);
+        std::fs::write(&src_a, "v2").unwrap();
+        pack_ios(&both).unwrap();
+        assert_eq!(
+            (ios_signs.get(), saw_ios.borrow().as_deref()),
+            (2, Some("v2"))
+        );
+        assert!(pack_ios(&[asset("@demo/missing.txt", &dir.join("missing"))]).is_err());
+        assert!(!ios_app.join("_CodeSignature").exists());
+        pack_ios(&[asset("@demo/probe.txt", &src_a)]).unwrap();
+        assert_eq!(ios_signs.get(), 3);
+        assert!(!ios_app.join("nsh/assets/@demo/sub").exists());
+        pack_ios(&[]).unwrap();
+        assert!((ios_signs.get() == 4) && !ios_app.join("nsh").exists());
+
+        // macOS: BUNDLE_ID ad-hoc, app id with --sign, cleans bundle when last asset is removed.
+        let (mac_signs, saw_mac) = (std::cell::Cell::new(0usize), std::cell::RefCell::new(None));
+        let pack_mac = |sign: Option<&str>, assets: &[crate::build::Asset]| {
+            super::package_macos_dev_with(
+                &work,
+                &mac_host,
+                "Demo",
+                "com.example.demo",
+                sign,
+                assets,
+                |app, _, _| {
+                    mac_signs.set(mac_signs.get() + 1);
+                    *saw_mac.borrow_mut() = std::fs::read_to_string(
+                        app.join("Contents/Resources/nsh/assets/@demo/probe.txt"),
+                    )
+                    .ok();
+                    std::fs::create_dir_all(app.join("Contents/_CodeSignature"))?;
+                    Ok(())
+                },
+            )
+            .unwrap()
+        };
+        let (mac_app, _) = pack_mac(None, &both);
+        let plist_id = || {
+            plist::Value::from_file(mac_app.join("Contents/Info.plist"))
+                .unwrap()
+                .into_dictionary()
+                .unwrap()["CFBundleIdentifier"]
+                .as_string()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(
+            (
+                mac_signs.get(),
+                saw_mac.borrow().as_deref(),
+                plist_id().as_str()
+            ),
+            (1, Some("v2"), super::BUNDLE_ID)
+        );
+        pack_mac(None, &both);
+        assert_eq!(mac_signs.get(), 1);
+        pack_mac(Some("Apple Development: Test"), &both);
+        assert_eq!(
+            (mac_signs.get(), plist_id().as_str()),
+            (2, "com.example.demo")
+        );
+        let fallback = super::prepare_macos_dev_host(
+            &work,
+            &work.join("signed"),
+            mac_host.clone(),
+            "Demo",
+            "com.example.demo",
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(fallback, mac_host);
+        assert!(!mac_app.exists() && !mac_app.with_extension("signing").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sync_dev_host_assets_rejects_invalid_paths_and_symlinks() {
+        let dir = std::env::temp_dir().join(format!("nsh-assets-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("file.txt");
+        std::fs::write(&src, "x").unwrap();
+        let (work, rel) = (
+            dir.join("work"),
+            std::path::Path::new("ios/NshDev.app/nsh/assets"),
+        );
+        for bad in ["", "/abs.txt", "../escape.txt", "@pkg/../a.txt", "a\\b.txt"] {
+            let a = crate::build::Asset {
+                path: bad.into(),
+                source: src.clone(),
+                targets: Vec::new(),
+            };
+            assert!(super::sync_dev_host_assets(&work, rel, &[a], || Ok(())).is_err());
+        }
+        #[cfg(unix)]
+        {
+            let outside = dir.join("outside");
+            std::fs::create_dir_all(outside.join("assets")).unwrap();
+            let sentinel = outside.join("assets/keep.txt");
+            std::fs::write(&sentinel, "do not delete").unwrap();
+            std::fs::create_dir_all(work.join("ios/NshDev.app")).unwrap();
+            std::os::unix::fs::symlink(&outside, work.join("ios/NshDev.app/nsh")).unwrap();
+            assert!(super::sync_dev_host_assets(&work, rel, &[], || Ok(())).is_err());
+            let a = crate::build::Asset {
+                path: "@demo/file.txt".into(),
+                source: src,
+                targets: Vec::new(),
+            };
+            assert!(super::sync_dev_host_assets(&work, rel, &[a], || Ok(())).is_err());
+            std::fs::create_dir_all(work.join("macos")).unwrap();
+            std::os::unix::fs::symlink(&outside, work.join("macos/NshDev.app")).unwrap();
+            assert!(
+                super::prepare_macos_dev_host(
+                    &work,
+                    &work.join("s"),
+                    dir.join("h"),
+                    "D",
+                    "com.e.d",
+                    None,
+                    &[]
+                )
+                .is_err()
+            );
+            assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "do not delete");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn dev_host_bundles_pass_codesign_verify_with_registered_assets() {
+        let dir = std::env::temp_dir().join(format!("nsh-dev-codesign-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (ios_host, mac_host, src) = (
+            dir.join("nsh-ios-host"),
+            dir.join("nsh-macos-host"),
+            dir.join("probe.txt"),
+        );
+        std::fs::copy("/usr/bin/true", &ios_host).unwrap();
+        std::fs::copy("/usr/bin/true", &mac_host).unwrap();
+        let asset = crate::build::Asset {
+            path: "@demo/probe.txt".into(),
+            source: src.clone(),
+            targets: Vec::new(),
+        };
+        let work = dir.join("work");
+        for content in ["sealed v1", "sealed v2"] {
+            std::fs::write(&src, content).unwrap();
+            let ios_app = super::package_ios_with(
+                &work,
+                "ios",
+                &ios_host,
+                &Default::default(),
+                super::BUNDLE_ID,
+                &Default::default(),
+                false,
+                &Default::default(),
+                std::slice::from_ref(&asset),
+                |app, _, _| crate::package::codesign(app, "-", None),
+            )
+            .unwrap();
+            crate::package::codesign_verify(&ios_app).unwrap();
+            let (mac_app, _) = super::package_macos_dev(
+                &work,
+                &mac_host,
+                "Demo",
+                "com.example.demo",
+                None,
+                std::slice::from_ref(&asset),
+            )
+            .unwrap();
+            crate::package::codesign_verify(&mac_app).unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

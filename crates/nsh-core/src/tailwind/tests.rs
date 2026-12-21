@@ -2402,6 +2402,60 @@ fn font_tokens_are_tailwinds_sans_and_mono() {
     );
 }
 
+#[test]
+fn font_number_and_generic_name_hints_disambiguate_weight_and_family() {
+    let mut theme = Theme::default();
+    let mut tokens = crate::element::Tokens::default();
+    tokens.set_number("heading-weight", 650.0);
+    theme.set_tokens(&tokens);
+
+    for class in [
+        "font-[number:650]",
+        "font-(number:--heading-weight)",
+        "font-[number:var(--heading-weight)]",
+    ] {
+        let parsed = parse(&theme, class);
+        assert!(
+            parsed.unknown().is_empty(),
+            "{class}: {:?}",
+            parsed.unknown()
+        );
+        let style = styled_in(&theme, class);
+        assert_eq!(style.text.font_weight, Some(650), "{class}");
+        assert_eq!(style.text.font_family, None, "{class}");
+    }
+
+    let style = styled_in(&theme, "font-[number:700]");
+    assert_eq!(style.text.font_weight, Some(700));
+    assert_eq!(style.text.font_family, None);
+
+    // Invalid `number:` hints and empty family hints are rejected rather than
+    // silently applied as a literal `fontFamily`.
+    for bad in [
+        "font-[number:bold]",
+        "font-[number:-100]",
+        "font-[number:]",
+        "font-[family-name:]",
+        "font-[generic-name:]",
+    ] {
+        let parsed = parse(&theme, bad);
+        assert_eq!(parsed.unknown(), &[Box::from(bad)], "{bad}");
+        assert!(parsed.is_empty(), "{bad}");
+    }
+
+    // `generic-name:` sets `fontFamily` without leaking the hint prefix.
+    let style = styled_in(&theme, "font-[generic-name:monospace]");
+    assert_eq!(style.text.font_family, Some(FontFamily::new("monospace")));
+    assert_eq!(style.text.font_weight, None);
+
+    // Bare arbitrary numbers and family names continue to work.
+    assert_eq!(styled_in(&theme, "font-[700]").text.font_weight, Some(700));
+    assert_eq!(
+        styled_in(&theme, "font-['Inter']").text.font_family,
+        Some(FontFamily::new("Inter"))
+    );
+}
+
 /// `rounded-<step>` and `text-<step>` read the numbers `radius-<step>` and
 /// `text-<step>` when the tokens have them, as Tailwind 4's `--radius-*`
 /// and `--text-*`; without them they are the theme's steps, and do not
