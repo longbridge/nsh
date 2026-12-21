@@ -615,7 +615,7 @@ Application.on("openFiles", ({ paths }) => {
 | --- | --- |
 | `name` | What the system calls the kind of file (`"Video"`). Required. |
 | `extensions` | The extensions, without the dot (`["mp4", "mov"]`). |
-| `mimeTypes` | The MIME types (`["video/mp4"]`): Linux lists the app for them, and Android lists it in the share sheet (wildcards such as `image/*` work there). |
+| `mimeTypes` | The MIME types (`["video/mp4"]`): Linux lists the app for them, and Android lists it in the share sheet and Open with (wildcards such as `image/*` work there). |
 | `contentTypes` | Uniform Type Identifiers (`["public.movie"]`): iOS lists the app for them. |
 | `role` | `"viewer"` (the default) or `"editor"`. |
 
@@ -629,12 +629,12 @@ NSH takes opened files only for an app that declares file types.
 | iOS, Mac Catalyst | `CFBundleDocumentTypes` in `Info.plist` (by `contentTypes`); the system hands the app a copy of the file |
 | Windows | The app, under `HKEY_CURRENT_USER\\Software\\Classes`, each time it starts: a ProgID per type, listed in each extension's `OpenWithProgids`; an [MSIX](../docs/packaging.md#msix) package's manifest (`windows.fileTypeAssociation`). A second launch with files hands them to the running app |
 | Linux | `MimeType` of the desktop entry, with `Exec … %U`; the app runs once and a second launch hands its files to the running app |
-| Android | The share sheet: `SEND` and `SEND_MULTIPLE` intent filters for the `mimeTypes`; a type with only `extensions` is not listed. `AppActivity` copies each shared stream into the app's cache and hands the app the copy's path |
+| Android | The share sheet and Open with (a file manager, a mail app's attachments, Downloads): `SEND` and `SEND_MULTIPLE` intent filters and a `VIEW` filter of `content:` URIs for the `mimeTypes`; a type with only `extensions` is not listed. `AppActivity` copies each shared or opened stream into the app's cache and hands the app the copy's path |
 | Web | Not declared; `fileTypes` is left out of its packages |
 
-On Android the app receives the files other apps share to it (Share, Send to), when a type names `mimeTypes`: only
-`content://` streams of those types are taken, at most 16 files and 256 MiB each (512 MiB per share), and a running app
-keeps its activity (`singleTask`). The paths point to temporary cache copies, which Android can evict.
+On Android the app receives the files other apps share to it (Share, Send to) or open with it (Open with), when a type
+names `mimeTypes`: only `content://` streams of those types are taken, at most 16 files and 256 MiB each (512 MiB per
+share), and a running app keeps its activity (`singleTask`). The paths point to temporary cache copies, which Android can evict.
 NSH also removes copies older than one week when it receives another share.
 
 With [`singleInstance`](#single-instance) a second launch also reports `secondInstance`, with its arguments as given.

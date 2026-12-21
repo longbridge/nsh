@@ -331,6 +331,9 @@ RichEditor can underline level-one and level-two headings with `===` or `---` to
 It uses `&#13;` and `&#10;` where a literal line ending would split the heading or trim spaces.
 A hard break at the end of a heading or anywhere in levels three to six reads back as a newline in the text.
 
+Adjacent lists stay separate when you export and reimport Markdown. Each ordered list keeps its starting number.
+For example, RichEditor can start one list with `1.` and the next with `5)`.
+
 ## Commands
 
 A command is a value: `toggleMark("bold")` makes an object the app keeps, binds to keys and passes to the editor.

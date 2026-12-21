@@ -289,6 +289,11 @@ component module like GPUI Kit's `gpui_component::table::ColumnFixed`, and follo
 `ColumnFixed::None` represents the unfixed state that GPUI Kit stores as `Option::None`.
 Left-fixed columns lead the order and right-fixed columns close it.
 
+`DataTable.scrollOffset()` follows `Editor` and `DiffView`. `scrollToOffset` follows
+`List` and takes a point for the two axes, with the same optional animation flag as
+`scrollToRow` and `scrollToColumn`. `onScroll` uses the existing scroll event fields;
+visible row and column ranges alone cannot report motion within a cell.
+
 `DataTable`'s column `hidden` is NSH's addition: GPUI Kit's `gpui_component::table::ColumnFixed` and
 gpui-component's `TableDelegate` have no column visibility. It names the state, as `StatusBar`'s `hidden` does,
 rather than a `visible` flag, and defaults false.

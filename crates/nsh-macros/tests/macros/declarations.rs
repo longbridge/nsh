@@ -41,6 +41,66 @@ mod fixture {
         pub max: f64,
     }
 
+    /// Renamed visual tone.
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PropEnum)]
+    #[prop(rename = "PublicTone")]
+    pub enum InternalTone {
+        #[default]
+        Warm,
+        Cool,
+    }
+
+    /// Renamed snapshot with field TS overrides.
+    #[derive(Debug, Clone, PartialEq, JsObject)]
+    #[prop(rename = "AppDataStore")]
+    pub struct StoreSnapshot {
+        #[prop(ts = "\"table\" | \"view\" | \"query\"")]
+        pub kind: String,
+        pub tone: InternalTone,
+        #[prop(ts = "Record<string, unknown>")]
+        pub meta: nsh_core::JsonValue,
+    }
+
+    /// Struct where every field overrides its TS type (verifies no unused `types` warning).
+    #[derive(Debug, Clone, PartialEq, JsObject)]
+    pub struct AllOverridden {
+        #[prop(ts = "\"machine\" | \"master\"")]
+        pub mode: String,
+    }
+
+    /// Renamed tagged enum with field TS override.
+    #[derive(Debug, Clone, PartialEq, JsObject)]
+    #[prop(tag = "type", rename = "StreamEvent")]
+    pub enum InternalStreamEvent {
+        ToolStart {
+            call_id: String,
+            #[prop(ts = "Record<string, unknown>")]
+            arguments: nsh_core::JsonValue,
+        },
+        Done,
+    }
+
+    /// Struct with field-level `#[prop(nullable)]`.
+    #[derive(Debug, Clone, PartialEq, JsObject)]
+    pub struct FieldNullableSpec {
+        #[prop(nullable)]
+        pub dataset_id: Option<u64>,
+        pub optional_note: Option<String>,
+    }
+
+    /// Tagged enum with field-level `#[prop(nullable)]` and `skip_none`.
+    #[derive(Debug, Clone, PartialEq, JsObject)]
+    #[prop(tag = "type")]
+    pub enum NullableStreamEvent {
+        ToolResult {
+            #[prop(nullable)]
+            output: Option<String>,
+            #[prop(skip_none)]
+            error: Option<String>,
+        },
+        Done,
+    }
+
     /// Props for [`Sample`].
     #[derive(Clone, PartialEq, Props)]
     pub struct SampleProps {
@@ -114,6 +174,31 @@ mod fixture {
         pub fn echo_change(change: SampleChange) -> SampleChange {
             change
         }
+
+        /// Echoes a renamed store snapshot.
+        pub fn echo_store(store: StoreSnapshot) -> StoreSnapshot {
+            store
+        }
+
+        /// Echoes a renamed stream event.
+        pub fn echo_event(event: InternalStreamEvent) -> InternalStreamEvent {
+            event
+        }
+
+        /// Echoes an all-overridden struct.
+        pub fn echo_override(value: AllOverridden) -> AllOverridden {
+            value
+        }
+
+        /// Echoes a field-nullable struct.
+        pub fn echo_field_nullable(value: FieldNullableSpec) -> FieldNullableSpec {
+            value
+        }
+
+        /// Echoes a nullable tagged enum.
+        pub fn echo_nullable_event(event: NullableStreamEvent) -> NullableStreamEvent {
+            event
+        }
     }
 
     /// A documented sample class.
@@ -135,7 +220,10 @@ mod fixture {
     }
 }
 
-use fixture::{RangeSpec, Sample, SampleChange, SampleClass, SampleModule, Tone};
+use fixture::{
+    AllOverridden, FieldNullableSpec, InternalStreamEvent, InternalTone, NullableStreamEvent,
+    RangeSpec, Sample, SampleChange, SampleClass, SampleModule, StoreSnapshot, Tone,
+};
 use nsh_core::{
     animation::PRESETS,
     element::{DECLARATIONS, JsValue, PropKind, Registry, TsTypes, declarations},
@@ -210,6 +298,10 @@ fn spec_metadata_respects_declarations_while_preserving_runtime_shape() {
     let tone_ts = Tone::ts_type(&mut types);
     let range_ts = RangeSpec::ts_type(&mut types);
     let change_ts = SampleChange::ts_type(&mut types);
+    let internal_tone_ts = InternalTone::ts_type(&mut types);
+    let store_ts = StoreSnapshot::ts_type(&mut types);
+    let event_ts = InternalStreamEvent::ts_type(&mut types);
+    let override_ts = AllOverridden::ts_type(&mut types);
 
     let mut host_types = TsTypes::default();
     let mut host_specs = Vec::new();
@@ -231,12 +323,41 @@ fn spec_metadata_respects_declarations_while_preserving_runtime_shape() {
         assert_eq!(tone_ts, "Tone");
         assert_eq!(range_ts, "RangeSpec");
         assert_eq!(change_ts, "SampleChange");
+        assert_eq!(internal_tone_ts, "PublicTone");
+        assert_eq!(store_ts, "AppDataStore");
+        assert_eq!(event_ts, "StreamEvent");
+        assert_eq!(override_ts, "AllOverridden");
         assert!(!host_specs.is_empty());
         let dts = declarations(&registry, &[]);
         assert!(
             dts.contains("export type SampleChange =")
                 && dts.contains(r#"| { kind: "update"; id: number }"#)
                 && dts.contains(r#"| { kind: "reset" }"#),
+            "{dts}"
+        );
+        assert!(
+            dts.contains(r#"export type PublicTone = "warm" | "cool";"#)
+                && !dts.contains("InternalTone")
+                && dts.contains("export interface AppDataStore {")
+                && !dts.contains("StoreSnapshot")
+                && dts.contains(r#"kind: "table" | "view" | "query";"#)
+                && dts.contains("tone: PublicTone;")
+                && dts.contains("meta: Record<string, unknown>;")
+                && dts.contains("export interface AllOverridden {")
+                && dts.contains(r#"mode: "machine" | "master";"#)
+                && dts.contains("export type StreamEvent =")
+                && !dts.contains("InternalStreamEvent")
+                && dts.contains(
+                    r#"| { type: "toolStart"; callId: string; arguments: Record<string, unknown> }"#
+                )
+                && dts.contains("export interface FieldNullableSpec {")
+                && dts.contains("  datasetId: number | null;")
+                && dts.contains("  optionalNote?: string | null;")
+                && dts.contains("export type NullableStreamEvent =")
+                && dts.contains(
+                    r#"| { type: "toolResult"; output: string | null; error?: string | null }"#
+                )
+                && dts.contains(r#"| { type: "done" }"#),
             "{dts}"
         );
         assert!(!nsh_core::js::host::declarations().is_empty());
@@ -270,6 +391,10 @@ fn spec_metadata_respects_declarations_while_preserving_runtime_shape() {
         assert!(tone_ts.is_empty());
         assert!(range_ts.is_empty());
         assert!(change_ts.is_empty());
+        assert!(internal_tone_ts.is_empty());
+        assert!(store_ts.is_empty());
+        assert!(event_ts.is_empty());
+        assert!(override_ts.is_empty());
         let sample = SampleChange::Update { id: 42 };
         let round_trip = nsh_core::element::from_json::<SampleChange>(
             &nsh_core::element::to_json(&sample).unwrap(),
@@ -286,4 +411,59 @@ fn spec_metadata_respects_declarations_while_preserving_runtime_shape() {
         assert!(nsh_core::desktop::window::declarations().is_empty());
         assert!(PRESETS.iter().all(|p| p.doc.is_empty()));
     }
+}
+
+#[test]
+fn container_rename_and_field_ts_preserve_runtime_round_trip() {
+    let store = StoreSnapshot {
+        kind: "table".into(),
+        tone: InternalTone::Cool,
+        meta: nsh_core::JsonValue::Object(Default::default()),
+    };
+    let json = nsh_core::element::to_json(&store).unwrap();
+    let decoded = nsh_core::element::from_json::<StoreSnapshot>(&json).unwrap();
+    assert_eq!(decoded, store);
+
+    let event = InternalStreamEvent::ToolStart {
+        call_id: "call_1".into(),
+        arguments: nsh_core::JsonValue::Object(Default::default()),
+    };
+    let event_json = nsh_core::element::to_json(&event).unwrap();
+    let decoded_event = nsh_core::element::from_json::<InternalStreamEvent>(&event_json).unwrap();
+    assert_eq!(decoded_event, event);
+}
+
+#[test]
+fn nullable_preserves_runtime_json_round_trip() {
+    let field_spec = FieldNullableSpec {
+        dataset_id: None,
+        optional_note: Some("ok".into()),
+    };
+    let json = nsh_core::element::to_json(&field_spec).unwrap();
+    assert!(json.get("datasetId").is_some_and(|v| v.is_null()), "{json}");
+    let decoded = nsh_core::element::from_json::<FieldNullableSpec>(&json).unwrap();
+    assert_eq!(decoded, field_spec);
+
+    // Missing keys still decode to None for ergonomic JS interop.
+    let from_empty = nsh_core::element::from_json::<FieldNullableSpec>(
+        &nsh_core::JsonValue::Object(Default::default()),
+    )
+    .unwrap();
+    assert_eq!(
+        from_empty,
+        FieldNullableSpec {
+            dataset_id: None,
+            optional_note: None,
+        }
+    );
+
+    let ev = NullableStreamEvent::ToolResult {
+        output: None,
+        error: None,
+    };
+    let ejson = nsh_core::element::to_json(&ev).unwrap();
+    assert!(ejson.get("output").is_some_and(|v| v.is_null()), "{ejson}");
+    assert!(ejson.get("error").is_none(), "{ejson}");
+    let edecoded = nsh_core::element::from_json::<NullableStreamEvent>(&ejson).unwrap();
+    assert_eq!(edecoded, ev);
 }
