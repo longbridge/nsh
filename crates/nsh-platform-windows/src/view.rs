@@ -1398,6 +1398,27 @@ impl NshView {
         self.changed();
     }
 
+    /// Moves `item` to the end of `self`'s hosted items (topmost in draw
+    /// order and first in hit testing) without clearing its placement.
+    #[cfg(feature = "dev")]
+    pub(crate) fn raise_native(&self, item: &Rc<dyn Hosted>) {
+        let moved = {
+            let mut s = self.state_mut();
+            let last = s.natives.len().saturating_sub(1);
+            match s.natives.iter().position(|n| Rc::ptr_eq(&n.item, item)) {
+                Some(i) if i < last => {
+                    let native = s.natives.remove(i);
+                    s.natives.push(native);
+                    true
+                }
+                _ => false,
+            }
+        };
+        if moved {
+            self.changed();
+        }
+    }
+
     /// Stops hosting `item`.
     pub(crate) fn remove_native(&self, item: &Rc<dyn Hosted>) {
         self.state_mut()
