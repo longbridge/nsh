@@ -2619,9 +2619,12 @@ impl Mounter {
                 },
                 Native::Scroll(scroll),
             ) => {
-                if crate::zoom::zoom_view(scroll).is_some() {
+                if let Some(zoom) = crate::zoom::zoom_view(scroll) {
                     let center = center.map(|c| (c.x.0, c.y.0));
-                    crate::zoom::zoom_to(scroll, scale, center, animated);
+                    let shared = self.shared.clone();
+                    crate::zoom::zoom_to(scroll, &zoom, scale, center, animated, move |scale| {
+                        Self::end_zoom(shared, id, scale)
+                    });
                 }
             }
             (Command::StatusBar(config), native) if id == nsh_core::ROOT_ID => {
@@ -4192,6 +4195,10 @@ impl Mounter {
         true
     }
 
+    /// A zoom of scroll view `id` ended at `scale` (a pinch, UIKit's zoom
+    /// animation or a zoom command's, [`Self::end_zoom`]): the texts and
+    /// canvases in it draw again at that resolution, and its inline images
+    /// decode again at their zoomed size.
     pub(crate) fn zoom_ended(&mut self, id: NodeId, scale: CGFloat) {
         if let Some(zoom) = self.slot(id).and_then(Slot::zoom_view) {
             crate::zoom::sharpen(&zoom, scale, |child| {
@@ -4201,6 +4208,18 @@ impl Mounter {
             });
             self.start_image_loads();
         }
+    }
+
+    /// Ends the zoom a zoom command set ([`crate::zoom::zoom_to`]), which
+    /// UIKit does not report, on the main queue's next turn: one without
+    /// animation ends while its batch is still being applied.
+    fn end_zoom(shared: SharedMounter, id: NodeId, scale: CGFloat) {
+        DispatchQueue::main().exec_async(move || {
+            let mtm = MainThreadMarker::new().expect("main queue");
+            if let Some(m) = shared.get(mtm).borrow_mut().as_mut() {
+                m.zoom_ended(id, scale);
+            }
+        });
     }
 
     /// Starts loads queued during the batch, now that frames are known so

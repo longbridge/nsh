@@ -1307,7 +1307,9 @@ const COMMIT_MS: u64 = 140;
 /// input whose pad is hosted above transforms outside this view (it does
 /// not ride this view's layer), and a zoomable view, whose zoom is the
 /// bounds' size. Inputs at rest ride the transform like any other view:
-/// they are drawn whole, so revealing one draws nothing new.
+/// a field AppKit sees as clipped away still has its text drawn (its
+/// `visibleRect` counts it as shown, nsh#7123), so revealing one draws
+/// nothing new.
 fn apply_offset(surface: &Rc<Surface>, view: &NshView) {
     let origin = bounds_origin(view);
     // Every offset, inset, zoom and mirroring change comes through here:

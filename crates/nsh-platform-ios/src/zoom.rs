@@ -86,30 +86,101 @@ pub(crate) fn layout(scroll: &UIScrollView, zoom: &UIView, size: CGSize, center:
     scroll.setContentSize(scaled);
 }
 
-/// Zooms `scroll` to `scale` around the content point `center` (unzoomed
-/// points), or around the middle of what is visible.
+/// How long an animated [`zoom_to`] takes: about as long as UIKit's own
+/// `zoomToRect:animated:`, whose zoom ended 0.32 s after the call (iOS
+/// 26.5 simulator), so apps' zooms keep their pace.
+const ZOOM_DURATION: f64 = 0.3;
+
+/// Zooms `scroll` (zoom view `zoom`) to `scale` around the content point
+/// `center` (unzoomed points), or around the middle of what is visible: the
+/// point goes to the middle of the viewport as far as the zoomed content's
+/// edges let it. Along an axis where the zoomed content fits the viewport,
+/// the offset rests at the start, where [`layout`] centers the content.
+/// UIKit's `zoomToRect` clamps the offset along such an axis to the
+/// content's end less the viewport instead, a negative offset, which moved
+/// centered content off its place by the centering margin again.
+///
+/// `ended` gets the scale once the zoom is over, at once or when the
+/// animation ends: UIKit reports the end of a zoom
+/// (`scrollViewDidEndZooming:withView:atScale:`) only after a pinch or its
+/// own zoom animation, and a scale set directly is neither.
 pub(crate) fn zoom_to(
     scroll: &UIScrollView,
+    zoom: &UIView,
     scale: f32,
     center: Option<(f32, f32)>,
     animated: bool,
+    ended: impl FnOnce(CGFloat) + 'static,
 ) {
     let scale = (scale as CGFloat).clamp(scroll.minimumZoomScale(), scroll.maximumZoomScale());
-    let s = scroll.zoomScale();
     let bounds = scroll.bounds();
     let (cx, cy) = match center {
         Some((x, y)) => (x as CGFloat, y as CGFloat),
-        None => (
-            (bounds.origin.x + bounds.size.width / 2.0) / s,
-            (bounds.origin.y + bounds.size.height / 2.0) / s,
-        ),
+        None => {
+            // Through the zoom view's scale and its centering offset.
+            let middle = CGPoint::new(
+                bounds.origin.x + bounds.size.width / 2.0,
+                bounds.origin.y + bounds.size.height / 2.0,
+            );
+            let p = zoom.convertPoint_fromView(middle, Some(scroll));
+            (p.x, p.y)
+        }
     };
-    let size = CGSize::new(bounds.size.width / scale, bounds.size.height / scale);
-    let rect = CGRect::new(
-        CGPoint::new(cx - size.width / 2.0, cy - size.height / 2.0),
-        size,
+    let content = zoom.bounds().size;
+    let inset = scroll.adjustedContentInset();
+    let offset =
+        |c: CGFloat, content: CGFloat, viewport: CGFloat, lead: CGFloat, trail: CGFloat| {
+            let start = -lead;
+            let end = (content * scale + trail - viewport).max(start);
+            (c * scale - viewport / 2.0).clamp(start, end)
+        };
+    let to = CGPoint::new(
+        offset(
+            cx,
+            content.width,
+            bounds.size.width,
+            inset.left,
+            inset.right,
+        ),
+        offset(
+            cy,
+            content.height,
+            bounds.size.height,
+            inset.top,
+            inset.bottom,
+        ),
     );
-    scroll.zoomToRect_animated(rect, animated);
+    let scroll: Retained<UIScrollView> = scroll.into();
+    let mtm = scroll.mtm();
+    // The scale first: zooming lays the zoom view out again (centering it)
+    // and moves the offset, which then goes where it belongs.
+    let apply = {
+        let scroll = scroll.clone();
+        move || {
+            scroll.setZoomScale(scale);
+            scroll.setContentOffset(to);
+        }
+    };
+    if animated {
+        let animations = block2::RcBlock::new(apply);
+        // Also when cut short: the scale is set by then, and a pinch that
+        // cut it reports its own end. Once, though a block is `Fn`.
+        let ended = std::cell::Cell::new(Some(ended));
+        let completion = block2::RcBlock::new(move |_finished: objc2::runtime::Bool| {
+            if let Some(ended) = ended.take() {
+                ended(scroll.zoomScale());
+            }
+        });
+        UIView::animateWithDuration_animations_completion(
+            ZOOM_DURATION,
+            &animations,
+            Some(&completion),
+            mtm,
+        );
+    } else {
+        apply();
+        ended(scroll.zoomScale());
+    }
 }
 
 /// The effective zoom of an image in the native view hierarchy. Avoid

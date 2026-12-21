@@ -511,7 +511,8 @@ function SlashMenu(props: { shift: number; items: Block[]; index: number; onPick
           when={props.items.length > 0}
           else={<Text style={{ padding: 10, fontSize: 13, color: colors.muted }}>No blocks match</Text>}
         >
-          <Scroll ref={props.scroll} onScroll={(e) => props.onScroll(e.offset.y)} style={{ maxHeight: MENU_HEIGHT }}>
+          {/* A tap on a block picks it while the keyboard is up: it does not only put the keyboard away. */}
+          <Scroll ref={props.scroll} onScroll={(e) => props.onScroll(e.offset.y)} keyboardShouldPersistTaps="handled" style={{ maxHeight: MENU_HEIGHT }}>
             <Each of={props.items}>
               {(block, i) => (
                 // The pointer moves the highlight, as the arrows do: one row is lit, not a hovered one and a chosen one.
@@ -1224,7 +1225,8 @@ export function BlockEditorDemo() {
         />
         <If when={!pointer}>
           <View testID="block-bar" role="toolbar" accessibilityLabel="Block" style={{ borderTopWidth: 1, borderColor: colors.line }}>
-            <Scroll horizontal>
+            {/* The bar acts on the caret's block while the keyboard is up: a tap is the button's, not the keyboard's. */}
+            <Scroll horizontal keyboardShouldPersistTaps="handled">
               <View style={{ flexDirection: "row", alignItems: "center", gap: 2, paddingHorizontal: 8, paddingVertical: 6 }}>
                 <Each of={TOUCH_ACTIONS}>
                   {(action) => (

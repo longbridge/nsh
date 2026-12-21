@@ -53,7 +53,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 use anyhow::{Context as _, bail};
@@ -893,7 +892,7 @@ fn pin_own_crates_to(app: &App, built: &str) -> anyhow::Result<Vec<String>> {
             ));
             continue;
         }
-        let output = Command::new(rust_app::cargo())
+        let output = rust_app::cargo_command()
             .args(["update", "-p", "nsh-core", "--precise", built])
             .current_dir(dir)
             .output()
@@ -1137,7 +1136,7 @@ pub(crate) fn platform_program(cwd: &Path, name: &str) -> anyhow::Result<Option<
         "Building",
         format!("platform {name} ({} v{})", r.locked.name, r.locked.version),
     );
-    let ok = Command::new(rust_app::cargo())
+    let ok = rust_app::cargo_command()
         .args([
             "build",
             "--release",
@@ -1266,7 +1265,7 @@ mod tests {
         fs::write(build.join("Cargo.toml"), platform).unwrap();
         fs::write(build.join("src/main.rs"), "fn main() {}").unwrap();
         let metadata = || {
-            Command::new(rust_app::cargo())
+            rust_app::cargo_command()
                 .args([
                     "metadata",
                     "--no-deps",
