@@ -1308,8 +1308,10 @@ fn HugeWebTable() -> impl IntoElement {
                 .header_height(px(34.0))
                 .row_count(Some(2_000_000))
                 .columns(vec![column("name")])
-                .on_scroll(move |event: &nsh_base::DataTableScrollEvent| {
-                    let nsh_base::DataTableScrollEvent::Scroll(at, content, size) = event;
+                .on_scroll(move |event: &nsh_base::DataTableEvent| {
+                    let nsh_base::DataTableEvent::Scroll(at, content, size) = event else {
+                        return;
+                    };
                     assert_eq!(content.height, px(68_000_000.0));
                     assert_eq!(size.height, px(672.0));
                     offset.set(at.y);

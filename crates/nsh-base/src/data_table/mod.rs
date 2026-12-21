@@ -575,20 +575,8 @@ pub struct DataTableProps {
     pub styles: Prop<DataTableStyles>,
 }
 
-/// Scroll notifications are separate so existing matches on [`DataTableEvent`]
-/// remain exhaustive.
-#[derive(Debug, Clone, Copy, PartialEq, Event)]
-pub enum DataTableScrollEvent {
-    /// The scrolling body after layout and whenever its offset, content
-    /// size or viewport changes. All three are in logical points, excluding
-    /// headers and fixed columns, even when the scroll bars are scaled.
-    #[args(offset, content_size, size)]
-    Scroll(Point<Points>, Size<Points>, Size<Points>),
-}
-
 /// The events of a [`DataTable`].
 #[derive(Debug, Clone, PartialEq, Event)]
-#[event_extension(DataTableScrollEvent)]
 pub enum DataTableEvent {
     /// The user changed the selection (a press, a key): what is selected,
     /// `null` for nothing.
@@ -642,6 +630,11 @@ pub enum DataTableEvent {
     /// `hasMore` and not `loading`: load more (once for each number of
     /// rows).
     LoadMore,
+    /// The scrolling body after layout and whenever its offset, content
+    /// size or viewport changes. All three are in logical points, excluding
+    /// headers and fixed columns, even when the scroll bars are scaled.
+    #[args(offset, content_size, size)]
+    Scroll(Point<Points>, Size<Points>, Size<Points>),
 }
 
 /// The methods of a [`DataTable`]'s ref.

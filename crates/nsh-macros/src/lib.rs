@@ -1138,13 +1138,7 @@ fn prop_enum(input: DeriveInput) -> syn::Result<TokenStream2> {
 /// derive makes a hidden macro of the enum's name, which the component's
 /// `#[component]` expands, so the enum and the component are of one
 /// crate.)
-///
-/// `#[event_extension(MoreEvents)]` includes a second derived enum's
-/// listeners and JS declarations without adding variants to an enum that
-/// Rust callers already match exhaustively. Use a crate-qualified path
-/// when the component is in another module. Emit the additional events
-/// with `Scope::emit_extension`.
-#[proc_macro_derive(Event, attributes(args, event_extension))]
+#[proc_macro_derive(Event, attributes(args))]
 pub fn derive_event(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     event(input)
@@ -1164,19 +1158,6 @@ fn event(input: DeriveInput) -> syn::Result<TokenStream2> {
     let mut specs = Vec::new();
     let mut name_arms = Vec::new();
     let mut data_arms = Vec::new();
-    let extensions = input
-        .attrs
-        .iter()
-        .filter(|attr| attr.path().is_ident("event_extension"))
-        .map(|attr| attr.parse_args::<syn::Path>())
-        .collect::<syn::Result<Vec<_>>>()?;
-    if !extensions.is_empty() && !input.generics.params.is_empty() {
-        return Err(syn::Error::new(
-            input.generics.span(),
-            "event extensions require a non-generic enum",
-        ));
-    }
-    let mutable = (!extensions.is_empty()).then(|| quote!(mut));
     // The listener methods: (variant docs, method, data type, pick arm).
     let mut listeners = Vec::new();
     for v in &data.variants {
@@ -1423,7 +1404,6 @@ fn event(input: DeriveInput) -> syn::Result<TokenStream2> {
                     impl $element {
                         #(#methods)*
                     }
-                    #(#extensions! { [$($vis)*] $element, #extensions })*
                 };
             },
             quote!(#(#impls)*),
@@ -1434,14 +1414,10 @@ fn event(input: DeriveInput) -> syn::Result<TokenStream2> {
     Ok(quote! {
         #listeners
 
-        #(impl #ui::__private::EventExtension<#name> for #extensions {})*
-
         impl #impl_generics #ui::Event for #name #ty_generics #where_clause {
             fn spec(types: &mut #ui::TsTypes) -> ::std::vec::Vec<#ui::EventSpec> {
                 let _ = &types;
-                let #mutable events = ::std::vec![#(#specs),*];
-                #(events.extend(<#extensions as #ui::Event>::spec(types));)*
-                events
+                ::std::vec![#(#specs),*]
             }
 
             fn name(&self) -> &'static str {

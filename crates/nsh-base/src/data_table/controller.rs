@@ -923,9 +923,7 @@ impl Dt {
                         Size::new(px(g.x.viewport as f32), px(g.y.viewport as f32)),
                     );
                     if reported.replace(Some(now)) != Some(now) {
-                        dt.cx.emit_extension(super::DataTableScrollEvent::Scroll(
-                            now.0, now.1, now.2,
-                        ));
+                        dt.cx.emit(DataTableEvent::Scroll(now.0, now.1, now.2));
                     }
                 }
                 if rows_changed {

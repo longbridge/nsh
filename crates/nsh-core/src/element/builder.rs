@@ -3739,15 +3739,11 @@ impl<C: Component> ComponentElement<C> {
     /// `#[component]`'s constructor makes has a listener method per event
     /// instead (`.on_press(..)`: [`ComponentBuilder`]); this stays for
     /// components implemented by hand.
-    pub fn on_event<M>(self, listener: impl IntoListener<C::Event, M>) -> Self {
-        self.on_typed_event(listener)
-    }
-
-    fn on_typed_event<E: Event, M>(mut self, listener: impl IntoListener<E, M>) -> Self {
+    pub fn on_event<M>(mut self, listener: impl IntoListener<C::Event, M>) -> Self {
         let listener = listener.into_listener();
         if let ElKind::Component(c) = &mut self.node.kind {
             c.on_event.push(listener.wrap(|inner, event: &dyn Any| {
-                if let Some(event) = event.downcast_ref::<E>() {
+                if let Some(event) = event.downcast_ref::<C::Event>() {
                     inner(event);
                 }
             }));
@@ -3759,13 +3755,13 @@ impl<C: Component> ComponentElement<C> {
     /// method of one event (`on_press`) that `#[derive(Event)]` generates
     /// calls it.
     #[doc(hidden)]
-    pub fn __on_variant<E: super::__private::EventExtension<C::Event>, T: ?Sized + 'static, M>(
+    pub fn __on_variant<T: ?Sized + 'static, M>(
         self,
-        pick: fn(&E) -> Option<&T>,
+        pick: fn(&C::Event) -> Option<&T>,
         listener: impl IntoListener<T, M>,
     ) -> Self {
         let listener = listener.into_listener();
-        self.on_typed_event(listener.wrap(move |inner, event: &E| {
+        self.on_event(listener.wrap(move |inner, event: &C::Event| {
             if let Some(data) = pick(event) {
                 inner(data);
             }

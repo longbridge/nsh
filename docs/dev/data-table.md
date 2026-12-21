@@ -65,9 +65,6 @@ and the scrolling columns' origins move by whole device pixels (`region`, `on_pi
 scrolling columns are *slots* (`Slots`, `view.rs`): views made once and reused for the items the window brings into
 reach, so no view is made or dropped while scrolling, however far, and the cost of a scroll is the cells that change.
 
-Rust's `.on_scroll()` receives `DataTableScrollEvent` separately so an exhaustive
-match on `DataTableEvent` keeps compiling. Both event families share the table's
-host and the generated TSX declarations.
 `onScroll` and `scrollOffset()` use the body's logical offsets (`Geo.cx`, `Geo.cy`).
 `Dt::report` reads the same geometry for visible ranges, content and viewport sizes,
 and reports changes even within a single row or column. The sizes cover the scrolling

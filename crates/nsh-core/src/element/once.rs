@@ -61,11 +61,6 @@ impl<E: Event> Scope<E> {
     /// Sends `event` to the app (its `on<Event>` handler), or to the
     /// component whose view has this one.
     pub fn emit(&self, event: E) {
-        self.emit_extension(event);
-    }
-
-    /// Sends an event declared by `#[event_extension(...)]` on this scope's event enum.
-    pub fn emit_extension(&self, event: impl super::__private::EventExtension<E>) {
         super::reactive::emit(self.host, Box::new(event));
     }
 

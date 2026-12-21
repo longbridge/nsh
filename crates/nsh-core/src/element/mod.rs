@@ -297,11 +297,6 @@ pub mod __private {
         type Item = T;
     }
 
-    /// An additional event family declared by the primary event enum.
-    pub trait EventExtension<E: super::Event>: super::Event {}
-
-    impl<E: super::Event> EventExtension<E> for E {}
-
     /// The data of an event enum's variant `I` as its listener hears it:
     /// `#[derive(Event)]` implements it, for the listener methods a
     /// `#[component]` makes on its element.

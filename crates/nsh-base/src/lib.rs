@@ -178,9 +178,8 @@ pub use crate::{
         DataTableCellPosition, DataTableCellRange, DataTableClasses, DataTableColumn,
         DataTableColumnGroup, DataTableColumnMove, DataTableColumnPress, DataTableContextMenu,
         DataTableDump, DataTableElement, DataTableEvent, DataTableHeaderCell, DataTablePart,
-        DataTablePress, DataTableProps, DataTableRange, DataTableRows, DataTableScrollEvent,
-        DataTableSelection, DataTableSort, DataTableSortDirection, DataTableStyles,
-        DataTableTarget, data_table,
+        DataTablePress, DataTableProps, DataTableRange, DataTableRows, DataTableSelection,
+        DataTableSort, DataTableSortDirection, DataTableStyles, DataTableTarget, data_table,
     },
     date_picker::{
         DatePicker, DatePickerElement, DatePickerEvent, DatePickerProps, DatePickerValue,
