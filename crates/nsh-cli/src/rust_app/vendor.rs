@@ -4,7 +4,7 @@
 //! (`.nsh/rust`, with the GPUI and terminal hosts' own) and runs
 //! `cargo vendor` over it and the app's crates into `<app>/.nsh/vendor`,
 //! with the source replacement Cargo prints for it (`config.toml`).
-//! A build with `--offline` or `CARGO_NET_OFFLINE=true` then runs every
+//! A build with `--offline` then runs every
 //! Cargo it starts offline, and with that replacement when the app has
 //! one: the crates come from the vendored directory, never the network.
 
@@ -27,13 +27,6 @@ const CONFIG: &str = "config.toml";
 /// Whether this command builds offline, and the vendored sources'
 /// configuration it gives Cargo (`None`: none, Cargo's caches only).
 static OFFLINE: OnceLock<Option<PathBuf>> = OnceLock::new();
-
-/// Whether the builds are offline: `--offline`, or Cargo's own
-/// `CARGO_NET_OFFLINE`.
-pub(crate) fn offline_requested(flag: bool) -> bool {
-    flag || std::env::var("CARGO_NET_OFFLINE")
-        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
-}
 
 /// Has every Cargo this command starts run offline, with the vendored
 /// sources of the app in `app_dir` when it has them (`nsh vendor`). Once
@@ -199,11 +192,6 @@ mod tests {
             pointed
         );
         assert_eq!(toml_string(r#"C:\a "b""#), r#""C:\\a \"b\"""#);
-    }
-
-    #[test]
-    fn offline_is_the_flag_or_cargo_net_offline() {
-        assert!(offline_requested(true));
     }
 
     #[test]

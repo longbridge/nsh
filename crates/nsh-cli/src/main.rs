@@ -138,8 +138,7 @@ struct Cli {
     )]
     verbose: bool,
     /// Build with no network: every Cargo runs offline, taking the app's
-    /// crates from what `nsh vendor` wrote (else Cargo's caches). Also
-    /// `CARGO_NET_OFFLINE=true`.
+    /// crates from what `nsh vendor` wrote (else Cargo's caches).
     #[arg(long, global = true)]
     offline: bool,
     #[command(subcommand)]
@@ -580,7 +579,7 @@ enum Command {
     },
     /// Download the crates the app's Rust builds take from crates.io and
     /// Git into `<app>/.nsh/vendor`, so later builds work with no network
-    /// (`--offline` or `CARGO_NET_OFFLINE=true`), as `cargo vendor` does.
+    /// (`--offline`), as `cargo vendor` does.
     Vendor {
         /// The app's directory.
         #[arg(default_value = ".")]
@@ -1141,7 +1140,7 @@ fn main() -> ExitCode {
         check::collect();
     }
     let mut command = cli.command;
-    if rust_app::offline_requested(cli.offline) {
+    if cli.offline {
         let entry = command
             .entry_mut()
             .map(|e| e.clone())

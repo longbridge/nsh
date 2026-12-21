@@ -373,7 +373,7 @@ nsh remove <NAME>...
 
 ## nsh vendor
 
-Downloads the crates an app's Rust builds take from crates.io and Git into `.nsh/vendor` in the app's directory, as `cargo vendor` does. Later builds then need no network: pass `--offline` to any command, or set `CARGO_NET_OFFLINE=true`.
+Downloads the crates an app's Rust builds take from crates.io and Git into `.nsh/vendor` in the app's directory, as `cargo vendor` does. Later builds then need no network: pass `--offline` to any command.
 
 ```sh
 nsh vendor [DIR]
@@ -625,7 +625,6 @@ Signs a revocation list: release keys and packages that must not load any more.
 |---|---|---|
 | `ANDROID_HOME`, `ANDROID_SDK_ROOT` | Android targets | The Android SDK. Fallback: `~/Library/Android/sdk`. |
 | `ANDROID_SERIAL` | Android targets | The device or emulator to use, by its serial, as adb reads it, when `--device` names none. |
-| `CARGO_NET_OFFLINE` | apps with Rust crates | `true`: as `--offline`, every Cargo runs offline and takes the crates from [`nsh vendor`](#nsh-vendor). |
 | `CARGO_TARGET_DIR` | apps with Rust crates | Where the app's runners build. Default: the app's `target/`. |
 | `NSH_KEYSTORE_PASSWORD` | `package --target android` | The keystore password. |
 | `NSH_RUNTIME` | `run`, `package` | A runtime directory to use instead of the one next to the CLI. |

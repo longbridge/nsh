@@ -366,7 +366,7 @@ nsh remove <NAME>...
 
 ## nsh vendor
 
-把应用的 Rust 构建从 crates.io 和 Git 获取的 crate 下载到应用目录下的 `.nsh/vendor`，和 `cargo vendor` 一样。之后的构建不再需要网络：给任意命令加 `--offline`，或设置 `CARGO_NET_OFFLINE=true`。
+把应用的 Rust 构建从 crates.io 和 Git 获取的 crate 下载到应用目录下的 `.nsh/vendor`，和 `cargo vendor` 一样。之后的构建不再需要网络：给任意命令加 `--offline`。
 
 ```sh
 nsh vendor [DIR]
@@ -583,7 +583,6 @@ nsh revoke --root <ROOT.secret> [--extend <LIST>] [--sequence <N>] [--key <ID>].
 |---|---|---|
 | `ANDROID_HOME`、`ANDROID_SDK_ROOT` | Android 目标 | Android SDK 位置。后备路径：`~/Library/Android/sdk`。 |
 | `ANDROID_SERIAL` | Android 目标 | `--device` 没有指定时要使用的设备或模拟器的序列号，与 adb 读取它的方式相同。 |
-| `CARGO_NET_OFFLINE` | 带 Rust crate 的应用 | `true`：同 `--offline`，所有 Cargo 都离线运行，从 [`nsh vendor`](#nsh-vendor) 取 crate。 |
 | `CARGO_TARGET_DIR` | 带 Rust crate 的应用 | 应用运行器的构建目录。默认为应用的 `target/`。 |
 | `NSH_KEYSTORE_PASSWORD` | `package --target android` | keystore 密码。 |
 | `NSH_RUNTIME` | `run`、`package` | 用来替代 CLI 旁边运行时的运行时目录。 |

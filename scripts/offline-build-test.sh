@@ -12,5 +12,5 @@ trap 'rm -rf "$home"' EXIT
 cd "$example"
 "$nsh" vendor
 unshare -rn env CARGO_HOME="$home" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
-  CARGO_NET_OFFLINE=true "$nsh" build
+  "$nsh" build --offline
 echo "offline build of $example passed"
