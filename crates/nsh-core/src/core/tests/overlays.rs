@@ -2501,6 +2501,99 @@ fn only_the_innermost_tooltip_shows() {
     assert!(shown(&c).is_empty());
 }
 
+/// A hovered anchor that `display: none` hides gives the word back to the
+/// anchor around it, as leaving it does: a platform tells a hidden view
+/// under the pointer nothing (#7164).
+#[test]
+fn a_hidden_inner_tooltip_gives_the_word_back_to_the_one_around_it() {
+    use StyleValue::Number;
+    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let mut c = core_on(crate::platform::Os::MacOs);
+    add(
+        &mut c,
+        2,
+        Tag::View,
+        ROOT_ID,
+        &[
+            ("marginTop", Number(100.0)),
+            ("width", Number(300.0)),
+            ("height", Number(40.0)),
+        ],
+    );
+    // The wrapper that hides, and the anchor in it.
+    add(
+        &mut c,
+        4,
+        Tag::View,
+        2,
+        &[("width", Number(80.0)), ("height", Number(40.0))],
+    );
+    add(
+        &mut c,
+        6,
+        Tag::View,
+        4,
+        &[("width", Number(20.0)), ("height", Number(20.0))],
+    );
+    give_tooltip(&mut c, 2, 10, "Outer");
+    c.commit();
+    give_tooltip(&mut c, 6, 14, "Inner");
+    c.commit();
+    let rest = |c: &mut Core<FakeEngine>| {
+        clock.advance_to(crate::time::now() + std::time::Duration::from_millis(600));
+        c.run_component_tasks();
+        c.commit()
+    };
+    // Up and in a host view: shown, not only asked to show.
+    let shown = |c: &Core<FakeEngine>| -> Vec<String> {
+        [(2, "Outer"), (6, "Inner")]
+            .iter()
+            .filter(|(on, _)| {
+                c.overlay_state
+                    .tooltips
+                    .get(on)
+                    .and_then(|t| c.key(t.overlay).ok())
+                    .and_then(|k| c.overlay(k))
+                    .is_some_and(|s| s.hint_shown() && s.host.is_some())
+            })
+            .map(|(_, t)| t.to_string())
+            .collect()
+    };
+    let mouse = EventPayload::Mouse(crate::MouseEvent::default());
+    c.component_event(2, EventKind::MouseEnter, &mouse);
+    c.component_event(6, EventKind::MouseEnter, &mouse);
+    rest(&mut c);
+    assert_eq!(shown(&c), ["Inner"]);
+    // The wrapper hides under the pointer; the anchor in it hears no leave.
+    apply(
+        &mut c,
+        vec![style_op(4, &[("display", StyleValue::Str("none"))])],
+    );
+    c.commit();
+    // Within the grace period of the inner one it showed: at once.
+    assert_eq!(
+        shown(&c),
+        ["Outer"],
+        "the hidden anchor no longer keeps the outer one's tooltip down"
+    );
+    // Shown again, it takes the word only once the pointer comes to it again.
+    apply(
+        &mut c,
+        vec![style_op(4, &[("display", StyleValue::Str("flex"))])],
+    );
+    c.commit();
+    rest(&mut c);
+    assert_eq!(shown(&c), ["Outer"]);
+    c.component_event(6, EventKind::MouseEnter, &mouse);
+    rest(&mut c);
+    assert_eq!(shown(&c), ["Inner"]);
+    c.component_event(6, EventKind::MouseLeave, &mouse);
+    c.component_event(2, EventKind::MouseLeave, &mouse);
+    c.commit();
+    assert!(shown(&c).is_empty());
+}
+
 #[test]
 fn a_tooltip_binds_no_key_and_leaves_escape_as_it_is_without_one() {
     use crate::{keymap::KeyMatch, platform::InputModality, tailwind::state::FOCUSED};

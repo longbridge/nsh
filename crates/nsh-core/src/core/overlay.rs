@@ -307,6 +307,9 @@ pub(super) struct Overlays {
     /// tooltip gives way to its child's, and comes back when the pointer
     /// leaves the child).
     pub(super) hovered_anchors: Vec<Key>,
+    /// A view turned `display: none` while an anchor is hovered: the next
+    /// sync looks for hovered anchors it hid.
+    pub(super) anchor_hidden: bool,
     /// Elements whose tooltip content has not yet been checked for hint
     /// overlay adoption ([`Core::adopt_hint_tooltips`]).
     pub(super) unadopted_tooltips: Vec<NodeId>,
@@ -1013,6 +1016,8 @@ impl<M: TextEngine> Core<M> {
             self.overlay_state.hints_dirty = false;
             return;
         }
+        // Before the hosts: the hints this hides and shows go with them.
+        self.unhover_hidden_anchors();
         if !self.overlay_state.hosts_dirty {
             self.sync_queued_overlays();
         }
@@ -1808,41 +1813,67 @@ impl<M: TextEngine> Core<M> {
                     }
                 }
             }
-            _ => {
-                // Drop `anchor` and any stale keys before walking ancestry.
-                let still: Vec<Key> = self
-                    .overlay_state
-                    .hovered_anchors
-                    .iter()
-                    .copied()
-                    .filter(|&a| a != anchor && !self.hints_of(a).is_empty())
-                    .collect();
-                self.overlay_state.hovered_anchors = still;
-                for key in hints {
-                    self.unhint_moving_on(key);
-                }
-                // Back on the innermost remaining hovered ancestor around it
-                // (with no other hovered descendant anchor of its own): its
-                // hint waits again.
-                let back = self
-                    .overlay_state
-                    .hovered_anchors
-                    .iter()
-                    .copied()
-                    .find(|&a| {
-                        self.is_ancestor(a, anchor)
-                            && !self
-                                .overlay_state
-                                .hovered_anchors
-                                .iter()
-                                .any(|&d| d != a && self.is_ancestor(a, d))
-                    });
-                if let Some(a) = back {
-                    for key in self.hints_of(a) {
-                        self.hint_wait(key);
-                    }
-                }
+            _ => self.hover_left(anchor, hints),
+        }
+    }
+
+    /// The pointer left anchor `anchor`, or `display: none` hid it under
+    /// the pointer: its `hints` hide, and the innermost hovered anchor
+    /// still around it waits to show its own again.
+    fn hover_left(&mut self, anchor: Key, hints: Vec<Key>) {
+        // Drop `anchor` and any stale keys before walking ancestry.
+        let still: Vec<Key> = self
+            .overlay_state
+            .hovered_anchors
+            .iter()
+            .copied()
+            .filter(|&a| a != anchor && !self.hints_of(a).is_empty())
+            .collect();
+        self.overlay_state.hovered_anchors = still;
+        for key in hints {
+            self.unhint_moving_on(key);
+        }
+        // Back on the innermost remaining hovered ancestor around it
+        // (with no other hovered descendant anchor of its own): its
+        // hint waits again.
+        let back = self
+            .overlay_state
+            .hovered_anchors
+            .iter()
+            .copied()
+            .find(|&a| {
+                self.is_ancestor(a, anchor)
+                    && !self
+                        .overlay_state
+                        .hovered_anchors
+                        .iter()
+                        .any(|&d| d != a && self.is_ancestor(a, d))
+            });
+        if let Some(a) = back {
+            for key in self.hints_of(a) {
+                self.hint_wait(key);
             }
+        }
+    }
+
+    /// The hovered anchors that `display: none` hid since the last pass
+    /// are left as the pointer leaving them would leave them: a platform
+    /// tells a view it hides under the pointer nothing, and one kept
+    /// hovered would keep the hint of the anchor around it down (#7164).
+    fn unhover_hidden_anchors(&mut self) {
+        if !std::mem::take(&mut self.overlay_state.anchor_hidden) {
+            return;
+        }
+        let hidden: Vec<Key> = self
+            .overlay_state
+            .hovered_anchors
+            .iter()
+            .copied()
+            .filter(|&a| !self.hints_of(a).is_empty() && !self.displayed_in_tree(a))
+            .collect();
+        for anchor in hidden {
+            let hints = self.hints_of(anchor);
+            self.hover_left(anchor, hints);
         }
     }
 

@@ -438,6 +438,9 @@ impl<M: TextEngine> Core<M> {
             .layout
             .is_some_and(|l| self.layout.displays_none(l));
         if hid_before != hid_after {
+            // A hovered anchor in it hears no leave (#7164).
+            self.overlay_state.anchor_hidden |=
+                hid_after && !self.overlay_state.hovered_anchors.is_empty();
             if self.nodes[key as usize].subtree_overlays > 0 {
                 self.queue_overlays_in(key, true);
             }
