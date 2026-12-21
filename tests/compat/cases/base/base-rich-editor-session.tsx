@@ -70,6 +70,11 @@ function App() {
     step("Schema", () => `${tiny.nodes.join(",")} ${tiny.marks.length} ${tiny.topNode}`);
     step("Parse", () => `${tiny.parse("a\nb").content?.length} ${schema.parseMarkdown("# H").content?.[0].type}`);
     step("References", () => schema.serialize(schema.parseMarkdown("[Guide][doc]\n\n[doc]: /guide")).trim());
+    step("Nested emphasis", () => {
+      const md = schema.serialize(schema.parseMarkdown("**_Note_: save**"));
+      const runs = schema.parseMarkdown(md).content?.[0].content;
+      return runs?.map((run) => `${run.text}[${run.marks?.map((mark) => mark.type).sort().join(",")}]`).join("") ?? "";
+    });
     step("Link label", () => {
       const label = schema.parseMarkdown('[https://example.org](/guide "Guide")').content?.[0].content?.[0];
       const attrs = label?.marks?.[0].attrs;
