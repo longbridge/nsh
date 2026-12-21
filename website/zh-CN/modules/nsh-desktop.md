@@ -214,6 +214,7 @@ let Some(doc) = open_window(
 | 外观 | `transparent` | 背景透明：只显示应用的视图。 |
 | | `backdrop` | 内容背后的系统材质：`"none"`、`"window"`、`"sidebar"`、`"popover"` 或 `"hud"`。各平台映射到自己的材质（macOS 的视觉效果材质，Windows 11 22H2 的 Mica 和 Acrylic）；更早的 Windows 和 Linux 上，窗口保留自身的背景。 |
 | | `shadow` | 窗口周围的系统阴影。 |
+| | `capture` | 它出现在屏幕截图和录屏中（`true`，默认）。`false` 让它不出现在截图、录屏和屏幕共享里，适合 HUD 或显示隐私内容的窗口：macOS 上是 `NSWindowSharingNone`，Windows 10 2004 及更高版本上是 `WDA_EXCLUDEFROMCAPTURE`。其他平台和更早的 Windows 上，窗口仍会出现在截图中。 |
 | 任务栏 | `progress` | `{ value?, state? }` 或 `null`：任务栏按钮或 Dock 图标上的进度；`value` 从 0 到 1，`state` 为 `"normal"`、`"indeterminate"`、`"paused"` 或 `"error"`。 |
 
 做截图选区时，可以设置 `level: "screenSaver"`，并在 [`capabilities.windows.levels`](../docs/sandbox-and-capabilities.md#windows) 中列出 `"screenSaver"`。

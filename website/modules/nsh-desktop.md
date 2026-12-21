@@ -214,6 +214,7 @@ Each platform shows a kind as its own windows of that role: an `NSPanel` on macO
 | Look | `transparent` | Its background is transparent: the app's views are all it shows. |
 | | `backdrop` | The system's material behind its content: `"none"`, `"window"`, `"sidebar"`, `"popover"` or `"hud"`. Each platform maps them to its own (macOS's visual effect materials, Windows 11 22H2's Mica and Acrylic); on earlier Windows and on Linux, the window keeps its own background. |
 | | `shadow` | The system's shadow around it. |
+| | `capture` | It shows in screen captures and recordings (`true`, the default). `false` leaves it out of screenshots, recordings and screen sharing, for a HUD or a window with private content: macOS's `NSWindowSharingNone`, Windows 10 2004 and later's `WDA_EXCLUDEFROMCAPTURE`. Elsewhere, and on earlier Windows, the window still shows in captures. |
 | Taskbar | `progress` | `{ value?, state? }` or `null`: progress on its taskbar button or the Dock's icon; `value` from 0 to 1, `state` `"normal"`, `"indeterminate"`, `"paused"` or `"error"`. |
 
 For screenshot selection, set `level: "screenSaver"` and list `"screenSaver"` in

@@ -219,6 +219,8 @@ mod window_blur;
 #[cfg(target_os = "macos")]
 mod window_bounds_animation;
 #[cfg(target_os = "macos")]
+mod window_capture;
+#[cfg(target_os = "macos")]
 mod window_dialog;
 #[cfg(target_os = "macos")]
 mod window_escape;
@@ -514,6 +516,8 @@ fn main() {
                 tooltip_hover::run();
             } else if std::env::var_os("NSH_WINDOW_BACKDROP_CHECK_ONLY").is_some() {
                 window_backdrop::run();
+            } else if std::env::var_os("NSH_WINDOW_CAPTURE_CHECK_ONLY").is_some() {
+                window_capture::run();
             } else {
                 quit_requests::run();
                 app_appearance::run();
@@ -553,6 +557,7 @@ fn main() {
                 tray_menu_update::run();
                 window_blur::run();
                 window_backdrop::run();
+                window_capture::run();
                 window_frames::run();
                 window_layout::run();
                 window_mode_layout::run();

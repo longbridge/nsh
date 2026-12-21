@@ -760,6 +760,10 @@ windows. The `taskbar` attribute (and `AppOptions::skip_taskbar`) calls
 `ITaskbarList::DeleteTab` / `AddTab`; the taskbar adds a tab again whenever a
 window is shown, so the choice is kept in the window's `Shell` and applied again
 whenever the window is shown.
+The `capture` attribute calls `SetWindowDisplayAffinity` with
+`WDA_EXCLUDEFROMCAPTURE` (`false`) or `WDA_NONE`; a window opening with the
+default makes no call. Before Windows 10 2004 the call fails, which is logged at
+debug level, and the window stays in captures.
 
 ### Windows
 
