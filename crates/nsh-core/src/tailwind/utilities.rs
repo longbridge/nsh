@@ -2564,8 +2564,16 @@ static PREFIXES: &[(&str, Handler)] = &[
             });
         }
         let a = arbitrary(v)?;
-        if let Some(family) = arbitrary_hinted(&a, "family-name") {
+        if let Some(family) =
+            arbitrary_hinted(&a, "family-name").or_else(|| arbitrary_hinted(&a, "generic-name"))
+        {
+            if family.trim().is_empty() {
+                return None;
+            }
             return one(sets(K::FontFamily, unquote_single_family(family)));
+        }
+        if let Some(weight) = arbitrary_hinted(&a, "number") {
+            return one(setn(K::FontWeight, arbitrary_num(weight)?));
         }
         match arbitrary_num(&a) {
             Some(w) => one(setn(K::FontWeight, w)),

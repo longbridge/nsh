@@ -515,6 +515,7 @@ let editor!: EditorRef;
 - `onHoverEnd()`：鼠标离开了单词或编辑器，或者它下面的文本改变或滚动了。
 - `onTextPress(event)`：一个字符被点击，在编辑器放好光标之后：`{ position, offset, range, pagePosition, modifiers, clicks }`。
 - `caretBounds()` 和 `rangeBounds(range)`：光标和一个范围的位置 `{ bounds, pageBounds }`（在编辑器中和在根视图中）：应用的弹出层在那里打开。
+- `offsetAt(point)`：文本中最接近 `point` 的字符偏移（根视图坐标，同 `onTextPress` 的 `pagePosition`）：不点击也能放好光标——离该点最近的字符边界，文本左侧的空白取所在行行首，行末之后取行尾。它跟随编辑器周围的滚动与移动；编辑器布局之前为 `null`。
 
 ```tsx
 const hover = signal<EditorHoverEvent | null>(null);
@@ -641,6 +642,7 @@ const scrolled = signal(false);
 | `canUndo()`、`canRedo()` | `Promise<boolean>`：是否有可以撤销或重做的编辑。 |
 | `caretBounds()` | `Promise<EditorBounds \| null>`：主光标的框 `{ bounds, pageBounds }`，在编辑器中（已计入它的滚动）和在根视图中；编辑器布局之前为 `null`。 |
 | `rangeBounds(range)` | `Promise<EditorBounds[]>`：`range` 的框，它覆盖的每一行一个。 |
+| `offsetAt(point)` | `Promise<number \| null>`：文本中最接近 `point`（根视图坐标，同 `onTextPress` 的 `pagePosition`）的 UTF-16 偏移：离该点最近的字符边界，文本左侧的空白取所在行行首，行末之后取行尾；编辑器布局之前为 `null`。 |
 | `scrollOffset()`、`setScrollOffset(offset)` | `Promise<Point>`：文本滚动了多远；把它滚动到 `{ x, y }`。 |
 | `visibleRange()` | `Promise<EditorRange>`：视口显示的文本，从第一行的开头到最后一行的结尾。 |
 | `selectedText()` | `Promise<string>`：主选区的文本。 |

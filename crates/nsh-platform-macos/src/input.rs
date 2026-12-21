@@ -788,13 +788,12 @@ fn set_cursor_at(surface: &Surface, root: &NshView, x: f32, y: f32, always: bool
         else {
             return;
         };
-        // A pressed style can close the hand before the pointer moves. An
-        // explicit cursor on a child still wins over the pressed ancestor.
-        let pressed_hand = pointer
-            .pressed
-            .iter()
-            .any(|view| view.state().style().cursor == Cursor::Grabbing)
-            && cursor_at(&pointer.target) == Cursor::Grabbing;
+        // The pressed view can close the hand before the pointer moves:
+        // with a pressed style, or from its own press handler (a terminal
+        // pane dragged with a modifier held). An explicit cursor on a child
+        // still wins over the ancestor. The press keeps the pointer wherever
+        // it goes, so the pressed view's cursor counts, not the pick's.
+        let pressed_hand = cursor_at(&pointer.target) == Cursor::Grabbing;
         // A native pan can close the hand once it starts (its view switches
         // to the closed hand from `onPanStart`). The pan keeps the pointer
         // wherever it goes, so its view's cursor counts, not the pick's.
@@ -2406,7 +2405,7 @@ fn trace_hit(leaf: &NshView, x: f32, y: f32) -> (Vec<NshView>, Vec<bool>, Option
 /// The point of a view's plane (z = 0) that row-vector transform `m`
 /// shows at `p`, perspective included; `None` when `m` flattens the view
 /// to a line.
-fn unproject(m: &nsh_core::Matrix, p: (f32, f32)) -> Option<(f32, f32)> {
+pub(crate) fn unproject(m: &nsh_core::Matrix, p: (f32, f32)) -> Option<(f32, f32)> {
     let m = &m.0;
     // [x y 1] · H = [X Y W] maps the plane to the screen.
     let h = [
@@ -4131,12 +4130,23 @@ pub(crate) fn report_hosted(surface: &Rc<Surface>, root: Option<NshView>, event:
 }
 
 fn window_root_for(surface: &Surface, window: &NSWindow) -> Option<Option<NshView>> {
-    if surface.root.ns().window().as_deref() == Some(window) {
+    // The panel of an anchored overlay ([`crate::popup`]) is its root
+    // view's, as for [`root_in`]: a press on a hosted input there (a field
+    // in a popover) is that root's, or the field would get the focus
+    // without its views hearing the press.
+    let owner = crate::popup::root_of_window(window);
+    if owner.as_ref().map_or_else(
+        || surface.root.ns().window().as_deref() == Some(window),
+        |owner| *owner == surface.root,
+    ) {
         return Some(None);
     }
     crate::window::roots(surface)
         .into_iter()
-        .find(|r| r.ns().window().as_deref() == Some(window))
+        .find(|r| match &owner {
+            Some(owner) => r == owner,
+            None => r.ns().window().as_deref() == Some(window),
+        })
         .map(Some)
 }
 

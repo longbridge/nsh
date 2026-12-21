@@ -1729,7 +1729,7 @@ For a pan the platform recognizes, `TouchClaim::on_pan(PanActivation::horizontal
 
 ## Clipboard
 
-The clipboard API reads and writes the system clipboard: text everywhere (`UIPasteboard` on iOS, `ClipboardManager` on Android, `NSPasteboard`, GDK and the Win32 clipboard on desktops, `navigator.clipboard` on the web), images on iOS, the desktops and the web, and the files copied in a file manager on the desktops and Mac Catalyst. Rust code calls the functions of `nsh_core::prelude` (`set_clipboard_text`, `clipboard_text`, ...); TSX imports `Clipboard` from `nsh`.
+The clipboard API reads and writes the system clipboard: text everywhere (`UIPasteboard` on iOS, `ClipboardManager` on Android, `NSPasteboard`, GDK and the Win32 clipboard on desktops, `navigator.clipboard` on the web), images on iOS, Android, the desktops and the web, and the files copied in a file manager on the desktops and Mac Catalyst (on Android, the files an app put on the clipboard). Rust code calls the functions of `nsh_core::prelude` (`set_clipboard_text`, `clipboard_text`, ...); TSX imports `Clipboard` from `nsh`.
 
 ```tsx tabs
 import { Clipboard } from "nsh";
@@ -1778,9 +1778,9 @@ interface ClipboardImage {
 
 The Rust reads return answers to await in a task (`spawn`, or an `async` module function); `ClipboardImage` is `nsh_core::element::ClipboardImage`, with `url` and `size` (a `Size<DevicePixels>`).
 
-Images go through the clipboard on iOS, the desktops and the web. On Android the clipboard carries text: `writeImage` and
-`readImage` reject with an `Error` whose `code` is `"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"`, and `hasImage` resolves
-`false`. In Rust, `set_clipboard_image` leaves the clipboard as it is there and `clipboard_image` answers `None`.
+Images go through the clipboard on iOS, Android, the desktops and the web. Android's clipboard holds an image as a
+`content:` URI: `writeImage` keeps the image in the app's cache and puts the app's URI of it on the clipboard, and
+`readImage` reads the first image the clip's URIs hold, as long as the app that put it there still serves it.
 
 The user can also copy from a [selectable text](../elements/text.md) themselves; the clipboard API is for copying from code, such as a Copy button.
 
@@ -2010,7 +2010,7 @@ hasImage(): Promise<boolean>;
 ```
 
 Resolves with whether the clipboard holds an image, without reading it: no paste notice on iOS. Rust:
-`clipboard_has_image()`. On Android it resolves `false`.
+`clipboard_has_image()`.
 
 ### Clipboard.writeImage
 
@@ -2019,11 +2019,12 @@ writeImage(src: string): Promise<void>;
 ```
 
 Puts the image of `src`, a base64 `data:` URL or the `url` `readImage` gave, on the clipboard, replacing what it holds.
-Rust: `set_clipboard_image(src)`. On Windows it takes a PNG, the format browsers, Office and the Snipping Tool read. On
+Rust: `set_clipboard_image(src)`. On Windows the image goes on the clipboard as PNG and a bitmap (`CF_DIB`), which
+browsers, Office, the Snipping Tool and legacy Win32 apps read; non-PNG images are converted to PNG. On
 the web the image goes on the clipboard as a PNG, the image format browsers write; an image of another format also goes
 on as it is, as HTML (`<img>`, in a paste's `html`) and, in Chromium browsers, as the original `readImage` returns, so a
-GIF keeps its frames. On Android it rejects with
-`"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"`.
+GIF keeps its frames. On Android the image goes on the clipboard as a `content:` URI the app serves from its cache, and
+the next `writeImage` replaces it there: an image written earlier no longer pastes.
 
 ```tsx tabs
 await Clipboard.writeImage(image.url);
@@ -2041,7 +2042,8 @@ readFiles(): Promise<string[]>;
 
 Resolves with the `file:` URLs of the files and folders copied in a file manager (Finder, Explorer, Files), in their
 order, or `[]`: the same URLs a [file drop](../elements/view.md#desktop-file-drops) gives. Rust: `clipboard_files()`.
-Parse a URL to get its path.
+Parse a URL to get its path. On Android they are the files an app put on the clipboard as `content:` URIs (the image
+`writeImage` put there among them), copied into the app's cache.
 
 ```tsx tabs
 const files = await Clipboard.readFiles();

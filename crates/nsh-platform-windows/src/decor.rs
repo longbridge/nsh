@@ -261,11 +261,16 @@ pub(crate) fn draw_layered(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4) {
             let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
             let area = state.overflow.unwrap_or(rect(0.0, 0.0, w, h));
             let o = layer::filters_outset(filters);
+            let text = if state.clips() || masked(&state) {
+                crate::text::TextOverflow::default()
+            } else {
+                crate::text::paint_overflow(&state)
+            };
             let bounds = world.bounds(
-                area.origin.x.0 - o,
-                area.origin.y.0 - o,
-                area.size.width.0 + 2.0 * o,
-                area.size.height.0 + 2.0 * o,
+                area.origin.x.0 - o - text.left,
+                area.origin.y.0 - o - text.top,
+                area.size.width.0 + 2.0 * o + text.left + text.right,
+                area.size.height.0 + 2.0 * o + text.top + text.bottom,
             );
             if let Some((x, y, bw, bh)) = bounds
                 && let Some((back, bx, by)) = layer::backdrop(cx, x, y, bw, bh)

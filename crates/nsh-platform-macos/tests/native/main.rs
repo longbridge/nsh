@@ -85,6 +85,8 @@ mod input_press;
 #[cfg(target_os = "macos")]
 mod input_restyle;
 #[cfg(target_os = "macos")]
+mod input_scroll_into_view;
+#[cfg(target_os = "macos")]
 mod input_smoothing;
 #[cfg(target_os = "macos")]
 mod input_tab_stops;
@@ -120,6 +122,8 @@ mod multi_view;
 mod navigation_unmount;
 #[cfg(target_os = "macos")]
 mod nested_bounce;
+#[cfg(target_os = "macos")]
+mod nested_indicator;
 #[cfg(target_os = "macos")]
 mod nested_run_loop;
 #[cfg(target_os = "macos")]
@@ -452,6 +456,8 @@ fn main() {
                 web_url_scheme_component::run();
             } else if std::env::var_os("NSH_WEB_BACKGROUND_CHECK_ONLY").is_some() {
                 web_background::run();
+            } else if std::env::var_os("NSH_INPUT_SCROLL_INTO_VIEW_CHECK_ONLY").is_some() {
+                input_scroll_into_view::run();
             } else if std::env::var_os("NSH_INPUT_LAYER_SCROLL_CHECK_ONLY").is_some() {
                 input_layer_scroll::run();
             } else if std::env::var_os("NSH_INPUT_WHEEL_CHAIN_CHECK_ONLY").is_some() {
@@ -490,6 +496,8 @@ fn main() {
                 window_hover::run();
             } else if std::env::var_os("NSH_NESTED_BOUNCE_CHECK_ONLY").is_some() {
                 nested_bounce::run();
+            } else if std::env::var_os("NSH_NESTED_INDICATOR_CHECK_ONLY").is_some() {
+                nested_indicator::run();
             } else if std::env::var_os("NSH_PRESS_MOMENTUM_CHECK_ONLY").is_some() {
                 press_momentum::run();
             } else if std::env::var_os("NSH_MOMENTUM_BOUNCE_CHECK_ONLY").is_some() {
@@ -618,6 +626,7 @@ fn main() {
                 selection_autoscroll::run();
                 selection_keys::run();
                 nested_bounce::run();
+                nested_indicator::run();
                 nested_run_loop::run();
                 backdrop_text::run();
                 // Last: they leave the app an accessory, never activated.

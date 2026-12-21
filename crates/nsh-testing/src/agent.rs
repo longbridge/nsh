@@ -1890,9 +1890,14 @@ pub trait Native: Send + Sync {
     fn mouse(&self) -> bool {
         false
     }
+    /// A mouse can be plugged in here although fingers scroll and drag
+    /// (Android, whose tablets and Chromebooks take one): [`Native::hover`]
+    /// moves it. The desktops and the web answer as [`Native::mouse`].
+    fn plugs_mouse(&self) -> bool {
+        self.mouse()
+    }
     /// Moves the mouse to `at`, without a button: what is under it is
-    /// hovered. Only asked when the platform has a mouse
-    /// ([`Native::mouse`]).
+    /// hovered. Only asked when a mouse can be here ([`Native::plugs_mouse`]).
     fn hover(&self, at: Point<Points>) -> Result<(), String> {
         let _ = at;
         Err("this platform has no mouse".into())
@@ -1909,7 +1914,8 @@ pub trait Native: Send + Sync {
         ))
     }
     /// The mouse's secondary button pressed and released at `at` (a
-    /// context menu). Only asked when the platform has a mouse.
+    /// context menu). Only asked when a mouse can be here
+    /// ([`Native::plugs_mouse`]).
     fn right_click(&self, at: Point<Points>) -> Result<(), String> {
         let _ = at;
         Err("this platform has no mouse".into())
@@ -2715,7 +2721,9 @@ impl Agent {
             }
             TestStep::Scene { query } => self.scene_query(query),
             // A step a newer nsh-dev added: this host does not know it yet.
-            step => Err(format!("this host does not support the step {step:?}; update nsh")),
+            step => Err(format!(
+                "this host does not support the step {step:?}; update nsh"
+            )),
         }
     }
 
@@ -3509,10 +3517,10 @@ impl Agent {
     }
 
     fn right_click(&self, selector: &str) -> Result<(), String> {
-        if !self.native.mouse() {
+        if !self.native.plugs_mouse() {
             return Err(
                 "this platform has no mouse to right-click with: run the test headless \
-                        as a desktop (`platform`), or on a desktop or the web"
+                        as a desktop (`platform`), or on a desktop, Android or the web"
                     .into(),
             );
         }
@@ -3569,10 +3577,10 @@ impl Agent {
     }
 
     fn hover(&self, selector: &str) -> Result<(), String> {
-        if !self.native.mouse() {
+        if !self.native.plugs_mouse() {
             return Err(
                 "this platform has no mouse to hover with: run the test headless as a \
-                        desktop (`platform`), or on a desktop or the web"
+                        desktop (`platform`), or on a desktop, Android or the web"
                     .into(),
             );
         }

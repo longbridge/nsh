@@ -179,7 +179,7 @@ crate, imported from `nsh-extra` in TSX and called as `nsh_extra::<module>` in R
 | Feature | TSX | What it does |
 |---|---|---|
 | `camera` | `Camera` | Takes a photo with the system's camera on iOS and Android |
-| `location` | `Location` | Reads the device's position once the user allows it, on macOS, iOS and the web |
+| `location` | `Location` | Reads the device's position once the user allows it, on macOS, iOS, Android and the web |
 | `photos` | `Photos` | Reads the user's recent photos on iOS, once the user allows it |
 | `push` | `Push` | Receives remote notifications from any push service on iOS, and on Android through the service's binding |
 | `share` | `Share` | Hands text, a link or local files to the system's share sheet on iOS, Android, macOS and the web |
@@ -213,7 +213,8 @@ the camera's usage description on iOS (an app sets its own wording with `ios.inf
 ### Location
 
 `Location` reads the device's position once the user allows it: once with `current`, or each time it changes with
-`watch`, shaped as the browser's `navigator.geolocation`. macOS and iOS read it with CoreLocation, the web with the
+`watch`, shaped as the browser's `navigator.geolocation`. macOS and iOS read it with CoreLocation, Android with the
+system's `LocationManager` (its fused provider from Android 12, with no Google Play services needed), the web with the
 browser's `navigator.geolocation`; the system or the browser asks the user the first time the app reads it. Only while
 the app is in use: there is no background location.
 
@@ -237,24 +238,28 @@ if (await Location.available()) {
 }
 ```
 
-- `available()` resolves `true` on macOS and iOS apps packaged with the feature, and in browsers with
-  `navigator.geolocation`; `false` on Android, Windows, Linux, in a terminal, in headless runs, and in an Apple app
-  run as a bare binary (`nsh run --target macos`), whose missing `Info.plist` the system never asks for.
+- `available()` resolves `true` on macOS, iOS and Android apps built with the feature (`nsh run` included on Android),
+  and in browsers with `navigator.geolocation`; `false` on Windows, Linux, in a terminal, in headless runs, and in an
+  Apple app run as a bare binary (`nsh run --target macos`), whose missing `Info.plist` the system never asks for.
 - `authorization()` resolves with what the user allows now, without asking: `"notDetermined"`, `"whenInUse"`,
   `"always"`, `"denied"` or `"restricted"`. The web knows only `"whenInUse"` (granted), `"denied"` and
   `"notDetermined"` (it will ask). `requestAuthorization()` asks the user and resolves with the answer; reading asks by
-  itself, so ask first only to choose the moment.
+  itself, so ask first only to choose the moment. On Android the user may allow a precise or an approximate position
+  (Android 12 and later), and either is `"whenInUse"`; after a first refusal Android lets the app ask once more, so
+  `authorization()` reads `"notDetermined"` until the user refuses again, then `"denied"`.
 - `current({ accuracy, timeout })` resolves with a `Position` (`coords.latitude`, `longitude`, `accuracy` in metres,
   `altitude`, `altitudeAccuracy`, `heading`, `speed`, each `null` when the device does not know it, and `timestamp`
-  in milliseconds since the epoch). `accuracy` is `"best"`, `"high"`, `"balanced"` (the default) or `"low"`.
+  in milliseconds since the epoch). `altitude` is above sea level: on Android it is the sea level altitude a fix
+  carries from Android 14, and `null` without one (a fix's own altitude is above the WGS84 ellipsoid instead). A position read within the last ten seconds comes at once. `accuracy` is `"best"`, `"high"`, `"balanced"` (the default) or `"low"`.
 - `watch(listener, onError?, { accuracy, distanceFilter })` calls `listener` with each new position and returns a
   function that stops it. `onError` gets the failure that ends the watch.
 - A read fails with an `Error` whose `code` is `"EACCES"` (the user does not allow it), `"ETIMEDOUT"` (nothing came
   within `timeout`), `"ERR_POSITION_UNAVAILABLE"` (the device found no position) or
   `"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"` (no position here); options out of range throw a `RangeError`.
 
-The feature adds `NSLocationWhenInUseUsageDescription` to the app's `Info.plist` on iOS and macOS, and the location
-entitlement of a sandboxed macOS app. Rust code uses `nsh_extra::location`: `available()`, `authorization().await`,
+The feature adds `NSLocationWhenInUseUsageDescription` to the app's `Info.plist` on iOS and macOS, the location
+entitlement of a sandboxed macOS app, and the `ACCESS_FINE_LOCATION` and `ACCESS_COARSE_LOCATION` permissions to the
+Android manifest. Rust code uses `nsh_extra::location`: `available()`, `authorization().await`,
 `request_authorization().await`, `current(LocationRequest).await`, and `watch(LocationRequest)`, whose `next().await`
 gives each position (dropping it stops it).
 
@@ -936,7 +941,7 @@ libraries = ["android/libs/scanner-glue.jar"]
 | `macos.infoPlist` | Keys of the macOS app's `Info.plist`, as `nsh.json`'s `macos.infoPlist` |
 | `macos.infoPlistStrings` | The text of those keys in other languages, as `ios.infoPlistStrings` |
 | `macos.entitlements` | The macOS app's entitlements |
-| `android.permissions` | `<uses-permission>` elements, named as in `nsh.json` (`CAMERA` is `android.permission.CAMERA`) |
+| `android.permissions` | `<uses-permission>` elements, named as in `nsh.json` (`CAMERA` is `android.permission.CAMERA`), either a string or `{ name, maxSdkVersion?, usesPermissionFlags? }` (for example `{ name = "BLUETOOTH_SCAN", usesPermissionFlags = "neverForLocation" }`) |
 | `android.queries` | `<intent>`, `<package>` and `<provider>` elements of the manifest's `<queries>` |
 | `android.application` | `<service>`, `<receiver>`, `<provider>`, `<activity>` and `<meta-data>` elements of `<application>`; `${applicationId}` is the app's package, other placeholders the app's `android.manifestPlaceholders` |
 | `android.libraries` | Java libraries, jar, Android library (`.aar`) and dex files relative to the crate's `Cargo.toml`, packaged as `nsh.json`'s `android.libraries` are ([Java code](./packaging.md#java-code)) |
@@ -954,11 +959,7 @@ the app's, set in its `nsh.json`. The version of an Android library two crates c
 the app lists in its own `android.libraries`. When two libraries define a resource of one name, a library the app
 lists wins, then the crate whose name sorts first ([Java code](./packaging.md#java-code)).
 
-The app's own `nsh.json` wins: a key it sets keeps its value, and arrays (such as `UIBackgroundModes`) are joined. When
-two crates set one key to different values (two usage descriptions of the camera), the app chooses by setting the key
-in `ios.infoPlist`, `ios.entitlements`, `macos.infoPlist` or `macos.entitlements`; until it does, packaging for that
-platform stops with an error naming both crates. Keys NSH sets itself (the bundle's identifier, version and the like)
-are not the crates'.
+The app's own `nsh.json` wins: a key it sets keeps its value, arrays (such as `UIBackgroundModes`) are joined, and any permission it lists in `android.permissions` keeps its own attributes (overriding crates and AAR libraries, except permissions NSH declares unconditionally for its own built-in features). Across crates and AAR libraries, the wider `maxSdkVersion` wins (leaving it out covers all API levels). When two crates set one key to different values (two usage descriptions of the camera, or different `usesPermissionFlags` for the same Android permission across crates or AAR libraries, including setting `"neverForLocation"` vs leaving it out), the app chooses by setting the key in `ios.infoPlist`, `ios.entitlements`, `macos.infoPlist`, `macos.entitlements` or `android.permissions`; until it does, Android builds (both packaging and `nsh run --target android`) or packaging for the affected Apple platform stop with an error naming both sources. Keys NSH sets itself (the bundle's identifier, version and the like) are not the crates'.
 
 A crate translates the keys the crates set in `ios.infoPlist` (`macos.infoPlist` in `macos.infoPlistStrings`), as
 they word them; a translation of a key no crate sets with the app's features (one of a feature that is off) is left out

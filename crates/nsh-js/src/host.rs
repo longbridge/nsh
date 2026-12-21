@@ -44,6 +44,9 @@ type ExitHandler = Rc<dyn Fn(i32)>;
 #[derive(Default)]
 pub(crate) struct Shared {
     pub(crate) ops: RefCell<Vec<Op>>,
+    /// Where in `ops` each run of one component's props begins and ends:
+    /// the ops one element update wrote together, as only the writer knows.
+    pub(crate) prop_runs: RefCell<nsh_core::PropRuns>,
     /// Native nodes collected since the last [`Host::take_ops`] (their
     /// finalizers queue here: the op queue may be borrowed meanwhile).
     pub(crate) releases: RefCell<Vec<NodeId>>,
@@ -672,6 +675,79 @@ impl Host {
         });
     }
 
+    /// Sets the engine-internal handler for runtime extension events
+    /// (`Extensions.install`, `Extensions.uninstall`, activation, and restore).
+    #[doc(hidden)]
+    pub fn set_extension_runtime_handler(
+        &self,
+        handler: Rc<dyn Fn(crate::runtime_extensions::Event)>,
+    ) {
+        self.cx.with(|cx| {
+            // SAFETY: the context's state, for this call.
+            unsafe { &(*crate::state::state(cx.as_raw().as_ptr())).extensions }
+                .set_runtime_handler(handler)
+        });
+    }
+
+    /// Picks the next chunk specifier for extension `id` in this VM.
+    #[doc(hidden)]
+    pub fn next_extension_chunk(&self, id: &str) -> (String, bool) {
+        self.cx.with(|cx| {
+            let raw = cx.as_raw().as_ptr();
+            // SAFETY: the context's state, for this call.
+            unsafe { &(*crate::state::state(raw)).extensions }.next_chunk(raw, id)
+        })
+    }
+
+    /// Settles a pending runtime `Extensions.install` request and runs the
+    /// resulting microtasks.
+    #[doc(hidden)]
+    pub fn complete_extension_install(
+        &self,
+        request_id: u64,
+        result: Result<(nsh_core::runtime::ExtensionInfo, String), (String, Option<&'static str>)>,
+    ) {
+        self.guarded(Phase::Call, || {
+            self.cx.with(|cx| {
+                let raw = cx.as_raw().as_ptr();
+                // SAFETY: the context's state, for this call.
+                unsafe { &(*crate::state::state(raw)).extensions }
+                    .complete_install(raw, request_id, result);
+            });
+            self.run_jobs();
+        });
+    }
+
+    /// Settles a pending runtime `Extensions.uninstall` request and runs the
+    /// resulting microtasks.
+    #[doc(hidden)]
+    pub fn complete_extension_uninstall(
+        &self,
+        request_id: u64,
+        id: &str,
+        result: Result<(), (String, Option<&'static str>)>,
+    ) {
+        self.guarded(Phase::Call, || {
+            self.cx.with(|cx| {
+                let raw = cx.as_raw().as_ptr();
+                // SAFETY: the context's state, for this call.
+                unsafe { &(*crate::state::state(raw)).extensions }
+                    .complete_uninstall(raw, request_id, id, result);
+            });
+            self.run_jobs();
+        });
+    }
+
+    /// Updates the reported state of extension `id` in `Extensions.list()`.
+    #[doc(hidden)]
+    pub fn set_extension_state(&self, id: &str, state: nsh_core::runtime::ExtensionState) {
+        self.cx.with(|cx| {
+            // SAFETY: the context's state, for this call.
+            unsafe { &(*crate::state::state(cx.as_raw().as_ptr())).extensions }
+                .set_state(id, state);
+        });
+    }
+
     /// Moves the ids of the chunks the app imports and the VM does not have
     /// (since the last call) into `out`: the host loads each and hands it
     /// over with [`Host::add_chunk_source`] or [`Host::chunk_failed`].
@@ -896,8 +972,16 @@ impl Host {
         });
     }
 
-    /// Moves the ops committed by JS since the last call into `out`.
-    pub fn take_ops(&self, out: &mut Vec<Op>) {
+    /// Takes the ops committed by JS since the last call, with the runs of
+    /// props that one element update wrote.
+    pub fn take_ops(&self) -> nsh_core::TakenOps {
+        let mut taken = nsh_core::TakenOps::default();
+        self.shared.prop_runs.borrow_mut().take(0, &mut taken.runs);
+        self.move_ops(&mut taken.ops);
+        taken
+    }
+
+    fn move_ops(&self, out: &mut Vec<Op>) {
         let mut ops = self.shared.ops.borrow_mut();
         if out.is_empty() {
             std::mem::swap(out, &mut ops);
@@ -1237,7 +1321,7 @@ impl Host {
     #[cfg(test)]
     pub(crate) fn run_posted_without_core(&self) {
         let mut ops = Vec::new();
-        self.take_ops(&mut ops);
+        ops.extend(self.take_ops().ops);
         self.apply_posts(&mut ops);
         self.run_posted();
     }
@@ -2434,7 +2518,7 @@ mod tests {
         .unwrap();
         assert!(host.has_pending_ops());
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         assert!(!host.has_pending_ops());
         let mut children = Vec::new();
         let mut texts = std::collections::HashMap::new();
@@ -2741,7 +2825,7 @@ insert(root, cond(() => shown(), () => component(Ticker, {{}})));"#
 
     fn ops(host: &Host) -> Vec<Op> {
         let mut out = Vec::new();
-        host.take_ops(&mut out);
+        out.extend(host.take_ops().ops);
         out
     }
 
@@ -2980,6 +3064,90 @@ const report = (v) => text(String(v));
         assert_eq!(Rc::strong_count(&captured), 1);
         assert!(host.shared.system_exit_handler.borrow().is_none());
         host.stop("idempotent stop".into());
+    }
+
+    /// Two props of one component, which a getter reads.
+    #[derive(Default)]
+    struct Duo;
+
+    #[derive(Clone, PartialEq, nsh_core::prelude::Props)]
+    struct DuoProps {
+        #[prop(default)]
+        a: nsh_core::element::Prop<u32>,
+        #[prop(default)]
+        b: nsh_core::element::Prop<u32>,
+    }
+
+    impl nsh_core::prelude::Component for Duo {
+        type Props = DuoProps;
+        type Event = nsh_core::prelude::NoEvent;
+
+        fn view(
+            props: DuoProps,
+            _: nsh_core::prelude::Scope<nsh_core::prelude::NoEvent>,
+        ) -> impl nsh_core::prelude::IntoElement {
+            nsh_core::prelude::text(move || format!("{} {}", props.a.get(), props.b.get()))
+        }
+    }
+
+    /// A host callback that takes the ops while a component's props are being
+    /// written (a getter of the first prop calls `process.exit`, whose
+    /// handler takes them) leaves no run that ends before it starts: the
+    /// run is the ops queued after the take.
+    #[test]
+    fn a_take_in_the_middle_of_a_props_run_leaves_the_ops_after_it_as_the_run() {
+        let mut registry = nsh_core::element::Registry::ui_set("test/duo");
+        registry.register::<Duo>();
+        let host = Rc::new(
+            Host::with_options(HostOptions {
+                ui_sets: vec![registry],
+                ..HostOptions::default()
+            })
+            .unwrap(),
+        );
+        let mut declared = nsh_core::access::Capabilities::default();
+        declared.process.exit = true;
+        host.set_system_access(
+            nsh_core::access::Access {
+                declared,
+                granted: None,
+            },
+            None,
+        );
+        let taken = Rc::new(RefCell::new((Vec::new(), Vec::new())));
+        let (watching, into) = (Rc::downgrade(&host), taken.clone());
+        host.set_exit_handler(Rc::new(move |_| {
+            let taken = watching.upgrade().unwrap().take_ops();
+            let (ops, runs) = &mut *into.borrow_mut();
+            ops.extend(taken.ops);
+            runs.extend(taken.runs);
+        }));
+        host.eval_source(
+            r#"
+            import { mount } from "nsh";
+            import { exit } from "process";
+            import { Duo } from "test/duo";
+            mount(() => Duo({ get a() { exit(0); return 1; }, get b() { return 2; } }));
+        "#,
+        )
+        .unwrap();
+        assert!(
+            !taken.borrow().0.is_empty(),
+            "the handler took the ops queued so far"
+        );
+        let nsh_core::TakenOps { ops, runs } = host.take_ops();
+        assert_eq!(
+            runs.iter().map(|r| (r.start, r.end)).collect::<Vec<_>>(),
+            [(0, 2)],
+            "the two props queued after the take: {ops:?}"
+        );
+        assert!(ops[..2].iter().all(|op| matches!(
+            op,
+            Op::SetProp {
+                prop: nsh_core::Prop::RustProp(..),
+                ..
+            }
+        )));
     }
 
     #[test]
@@ -5494,7 +5662,7 @@ source.set(2);"#,
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let id = ops
             .iter()
             .find_map(|o| match *o {
@@ -5609,7 +5777,7 @@ source.set(2);"#,
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let id = ops
             .iter()
             .find_map(|o| match *o {
@@ -5657,7 +5825,7 @@ source.set(2);"#,
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let id = ops
             .iter()
             .find_map(|o| match *o {
@@ -5804,7 +5972,7 @@ source.set(2);"#,
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let id = ops
             .iter()
             .find_map(|o| match *o {

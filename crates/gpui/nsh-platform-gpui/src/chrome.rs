@@ -741,16 +741,7 @@ pub(crate) fn shortcut(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     let Some(pressed) = pressed(event) else {
         return false;
     };
-    let editing = crate::text_input::focused(surface).is_some();
-    let found = {
-        let menu = c.menu.borrow();
-        menu.as_deref().and_then(|items| {
-            MenuItem::find_shortcut(items, &pressed)
-                .filter(|a| PLATFORM == Platform::Mac || !mac_only(a.role))
-                .map(|a| (a.id, a.role, !editing || a.fires_while_editing()))
-        })
-    };
-    if let Some((id, role, fires)) = found {
+    if let Some((id, role, fires)) = menu_shortcut(surface, &pressed) {
         if !fires {
             return false;
         }
@@ -769,6 +760,36 @@ pub(crate) fn shortcut(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
         return true;
     }
     menus::mnemonic(surface, &pressed)
+}
+
+/// A key down nothing in the window took, for an application menu item
+/// that leaves it to the focused field ([`shortcut`]): true on macOS, where
+/// the window keeps it. AppKit offers the key equivalents a window leaves
+/// to the native menu bar, whose item would be chosen anyway; a click on
+/// the item still chooses it. Only strokes with Control or Command are key
+/// equivalents: any other key the window leaves reaches the field as typed
+/// text, and so do the keys of an input method's composition.
+pub(crate) fn kept_from_menu_bar(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
+    PLATFORM == Platform::Mac
+        && surface.chrome.standalone.get()
+        && (event.modifiers.ctrl || event.modifiers.meta)
+        && !crate::text_input::composing(surface)
+        && pressed(event)
+            .and_then(|pressed| menu_shortcut(surface, &pressed))
+            .is_some_and(|(_, _, fires)| !fires)
+}
+
+/// The application menu's item whose shortcut is `pressed`, and whether
+/// the shortcut chooses it now: not while a field has the focus unless
+/// its `when` says so.
+fn menu_shortcut(surface: &Surface, pressed: &Shortcut) -> Option<(u32, Option<MenuRole>, bool)> {
+    let editing = crate::text_input::focused(surface).is_some();
+    let menu = surface.chrome.menu.borrow();
+    menu.as_deref().and_then(|items| {
+        MenuItem::find_shortcut(items, pressed)
+            .filter(|a| PLATFORM == Platform::Mac || !mac_only(a.role))
+            .map(|a| (a.id, a.role, !editing || a.fires_while_editing()))
+    })
 }
 
 // --- The window -------------------------------------------------------------------------
@@ -1541,8 +1562,20 @@ struct MenuCommand {
     index: usize,
 }
 
+/// The action of the native menus' item `index` (macOS), as a click on it
+/// sends it.
+#[cfg(all(test, feature = "shot", target_os = "macos"))]
+pub(crate) fn native_menu_action(surface: &Surface, index: usize) -> Box<dyn gpui::Action> {
+    Box::new(MenuCommand {
+        surface: surface.key(),
+        index,
+    })
+}
+
 /// The context no element has: the native menus' key bindings only show
-/// their shortcuts (nsh matches them in [`shortcut`]).
+/// their shortcuts (nsh matches them in [`shortcut`]). AppKit still gives
+/// the items the key equivalents the window leaves: the window keeps those
+/// that a focused field keeps from their item ([`kept_from_menu_bar`]).
 const MENU_SHORTCUT_CONTEXT: &str = "nsh_menu_shortcut";
 
 /// The standalone app's menu on macOS until the app sets one.
@@ -1972,6 +2005,145 @@ mod tests {
             ..Shortcut::key(Key::Char('w'))
         };
         assert_eq!(reserved(Platform::Linux, &ctrl_w), None);
+    }
+
+    /// A menu item's shortcut that a focused field keeps from the item
+    /// (`when: "notEditing"`, or `"auto"` for a key the field uses) and
+    /// nothing in the window takes: on macOS the window keeps the key when
+    /// it holds Control or Command, as AppKit would offer it to the native
+    /// menu bar, which would choose the item. Other keys reach the field as
+    /// typed text.
+    #[test]
+    fn a_menu_shortcut_left_to_a_focused_field_is_kept_from_the_menu_bar() {
+        use nsh_core::{ViewKind, keymap::When};
+
+        let surface = Surface::new(Default::default());
+        surface.root.set_invalidate(Rc::new(|| {}));
+        surface.chrome.standalone.set(true);
+        let item = |id, shortcut, when| {
+            MenuItem::Action(nsh_core::desktop::MenuAction {
+                id,
+                label: String::new(),
+                shortcut: Some(shortcut),
+                enabled: true,
+                checked: None,
+                role: None,
+                when,
+                icon: None,
+                symbol: None,
+                destructive: false,
+                subtitle: None,
+            })
+        };
+        let key = |c| Shortcut::key(Key::Char(c));
+        *surface.chrome.menu.borrow_mut() = Some(
+            vec![MenuItem::Submenu {
+                label: "Code".into(),
+                enabled: true,
+                items: vec![
+                    item(
+                        1,
+                        Shortcut {
+                            ctrl: true,
+                            ..key('t')
+                        },
+                        When::NotEditing,
+                    ),
+                    item(
+                        2,
+                        Shortcut {
+                            ctrl: true,
+                            ..key('g')
+                        },
+                        When::Always,
+                    ),
+                    item(
+                        3,
+                        Shortcut {
+                            meta: true,
+                            ..key('j')
+                        },
+                        When::NotEditing,
+                    ),
+                    item(
+                        4,
+                        Shortcut {
+                            shift: true,
+                            ..key('k')
+                        },
+                        When::Auto,
+                    ),
+                    item(
+                        5,
+                        Shortcut {
+                            alt: true,
+                            ..key('l')
+                        },
+                        When::NotEditing,
+                    ),
+                ],
+                icon: None,
+                symbol: None,
+                inline: false,
+            }]
+            .into(),
+        );
+        let press = |vk, modifiers| KeyEvent {
+            vk,
+            down: true,
+            repeat: false,
+            modifiers,
+        };
+        let ctrl = |vk| {
+            press(
+                vk,
+                Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            )
+        };
+        let (t, g) = (ctrl(0x54), ctrl(0x47));
+        let cmd_j = press(
+            0x4A,
+            Modifiers {
+                meta: true,
+                ..Default::default()
+            },
+        );
+        let shift_k = press(
+            0x4B,
+            Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        );
+        let alt_l = press(
+            0x4C,
+            Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+        );
+        let mac = PLATFORM == Platform::Mac;
+
+        // Nothing is editing: the shortcut chooses the item ([`shortcut`]).
+        assert!(!kept_from_menu_bar(&surface, &t));
+        let field = crate::view::NshView::new(4, ViewKind::Input);
+        field.insert_before(&surface.root, None);
+        crate::text_input::focus_for_test(&surface, &field);
+        assert_eq!(kept_from_menu_bar(&surface, &t), mac);
+        assert_eq!(kept_from_menu_bar(&surface, &cmd_j), mac);
+        // Keys that type: the field gets them as text.
+        assert!(!kept_from_menu_bar(&surface, &shift_k));
+        assert!(!kept_from_menu_bar(&surface, &alt_l));
+        // `when: "always"` chooses it over the field.
+        assert!(!kept_from_menu_bar(&surface, &g));
+        // Keys no item has.
+        assert!(!kept_from_menu_bar(&surface, &ctrl(0x4B)));
+        // An embedded surface's host owns the menu bar.
+        surface.chrome.standalone.set(false);
+        assert!(!kept_from_menu_bar(&surface, &t));
     }
 
     #[test]

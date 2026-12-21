@@ -888,6 +888,8 @@ pub(crate) fn encode(
                     Command::LayoutAnimation(_)
                     | Command::SetStatusBar(_)
                     | Command::CancelPress
+                    // The caret stays where the focus before it put it.
+                    | Command::SetSelectionAt(_)
                     | Command::ScrollToIndex { .. }
                     | Command::Reveal(_)
                     | Command::Measure { .. }
@@ -903,12 +905,35 @@ pub(crate) fn encode(
                     // the core rejects the calls first.
                     | Command::HostCall { .. }
                     | Command::HostPost { .. }
-                    // No desktop web view controls (`Environment::webview_requests`):
-                    // the core answers these first.
-                    | Command::WebViewRequest(_)
                     // No eyedropper (`Environment::screen_color`): the core
                     // answers no color first.
                     | Command::PickScreenColor { .. } => e.int(-1),
+                    // `WebBox.downloadRequest` (`WebDownloads.java`): the
+                    // request's id, the operation (0 start, 1 cancel, 2 one
+                    // this runtime does not know, answered as unsupported), the
+                    // download and the staging file.
+                    Command::WebViewRequest(request) => {
+                        use nsh_core::webview::WebViewOperation;
+                        e.int(74);
+                        e.string(request.id.to_string());
+                        match &request.operation {
+                            WebViewOperation::StartDownload { id, staging } => {
+                                e.int(0);
+                                e.string(id.clone());
+                                e.string(staging.to_string_lossy().into_owned());
+                            }
+                            WebViewOperation::CancelDownload { id } => {
+                                e.int(1);
+                                e.string(id.clone());
+                                e.string(String::new());
+                            }
+                            _ => {
+                                e.int(2);
+                                e.string(String::new());
+                                e.string(String::new());
+                            }
+                        }
+                    }
                     // `InputBox.insertText`: the text, in place of the
                     // selection as the user's edit (the input's line rules,
                     // `maxLength` and undo history apply there).
@@ -1551,6 +1576,7 @@ fn native_props(e: &mut Encoded, p: &NativeProps) {
             // One pattern per line, which `Native.allowsWebview` reads back.
             let hosts = w.allow_navigation.as_ref().map(ToString::to_string);
             e.opt_string(hosts.as_deref());
+            e.bool(w.defer_downloads);
         }
         NativeProps::Video(v) => {
             e.int(4);

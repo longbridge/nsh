@@ -652,6 +652,10 @@ let editor!: EditorRef;
   pagePosition, modifiers, clicks }`.
 - `caretBounds()` and `rangeBounds(range)`: where the caret and a range are, `{ bounds, pageBounds }` (in the editor
   and in the root view): a popup of the app's opens there.
+- `offsetAt(point)`: the offset in the text nearest `point`, in the root view's coordinates (as
+  `onTextPress`'s `pagePosition`): a caret placement without a press — the boundary nearest the
+  point, the start of its row left of the text, the end past a line's end. It follows scrolling
+  and moving the views around the editor; `null` before the editor is laid out.
 
 ```tsx
 const hover = signal<EditorHoverEvent | null>(null);
@@ -801,6 +805,7 @@ last one called wins, and `setScrollOffset` drops a waiting one.
 | `canUndo()`, `canRedo()` | `Promise<boolean>`: whether there is an edit to take back, or to do again. |
 | `caretBounds()` | `Promise<EditorBounds \| null>`: the primary caret's box, `{ bounds, pageBounds }`, in the editor (its scrolling applied) and in the root view; `null` before the editor is laid out. |
 | `rangeBounds(range)` | `Promise<EditorBounds[]>`: the boxes of `range`, one per row it covers. |
+| `offsetAt(point)` | `Promise<number \| null>`: the UTF-16 offset in the text nearest `point`, in the root view's coordinates (as `onTextPress`'s `pagePosition`): the boundary nearest the point, the start of its row left of the text, the end past a line's end; `null` before the editor is laid out. |
 | `scrollOffset()`, `setScrollOffset(offset)` | `Promise<Point>`: how far the text is scrolled; scrolls it to `{ x, y }`. |
 | `visibleRange()` | `Promise<EditorRange>`: the text the viewport shows, from its first row's start to its last row's end. |
 | `selectedText()` | `Promise<string>`: the primary selection's text. |

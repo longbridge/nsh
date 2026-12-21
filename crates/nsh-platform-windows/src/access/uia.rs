@@ -437,9 +437,15 @@ fn intersect(a: Area, b: Area) -> Area {
     (x, y, (r - x).max(0.0), (bottom - y).max(0.0))
 }
 
-/// The view's bounds in root points, and whether any of it shows (inside
-/// the window and the views that clip it).
-fn placement(view: &NshView) -> Option<(Area, bool)> {
+/// View coordinates to root points, with the clip applied by the window
+/// and ancestors. Text providers also need the actual visible portion.
+struct Placement {
+    to_root: Mat4,
+    bounds: Area,
+    visible: Option<Area>,
+}
+
+fn placement(view: &NshView) -> Option<Placement> {
     let mut chain = vec![view.clone()];
     while let Some(p) = chain.last().and_then(NshView::parent_view) {
         chain.push(p);
@@ -473,7 +479,11 @@ fn placement(view: &NshView) -> Option<(Area, bool)> {
     let s = view.try_state()?;
     let bounds = m.bounds(0.0, 0.0, s.frame.size.width.0, s.frame.size.height.0)?;
     let shown = intersect(bounds, clip);
-    Some((bounds, shown.2 > 0.0 && shown.3 > 0.0 && s.opacity() > 0.0))
+    Some(Placement {
+        to_root: m,
+        bounds,
+        visible: (shown.2 > 0.0 && shown.3 > 0.0 && s.opacity() > 0.0).then_some(shown),
+    })
 }
 
 /// The client area's origin on the screen (pixels).
@@ -512,12 +522,19 @@ fn hit(view: &NshView, m: &Mat4, x: f32, y: f32) -> Option<NshView> {
 
 // --- Events ----------------------------------------------------------------
 
-/// Views came or went: the tree under the root is read again.
+/// Every UIA tree root of `surface` that receives `ChildrenInvalidated`:
+/// the main window, each app window, and each open popup overlay.
+fn structure_roots(surface: &Surface) -> Vec<NodeId> {
+    let mut roots = vec![ROOT_ID];
+    roots.extend(crate::app_window::ids(surface));
+    roots.extend(crate::popup::exposed_ids(surface));
+    roots
+}
+
+/// Views came or went: the tree under each root is read again.
 pub(super) fn structure_changed(surface: &Rc<Surface>) {
     clear_sibling_cache();
-    let mut windows = vec![ROOT_ID];
-    windows.extend(crate::app_window::ids(surface));
-    for window in windows {
+    for window in structure_roots(surface) {
         let root: IRawElementProviderSimple = Root {
             key: surface.key(),
             window,
@@ -557,6 +574,124 @@ fn expand_state(e: Option<bool>) -> ExpandCollapseState {
     }
 }
 
+fn diff_properties(old: &Exposed, new: &Exposed, mut emit: impl FnMut(UIA_PROPERTY_ID, Var, Var)) {
+    if old.help != new.help {
+        emit(
+            UIA_HelpTextPropertyId,
+            Var::opt_str(old.help.as_deref()),
+            Var::opt_str(new.help.as_deref()),
+        );
+    }
+    if old.description != new.description {
+        emit(
+            UIA_FullDescriptionPropertyId,
+            Var::opt_str(old.description.as_deref()),
+            Var::opt_str(new.description.as_deref()),
+        );
+    }
+    if old.enabled != new.enabled {
+        emit(
+            UIA_IsEnabledPropertyId,
+            Var::bool(old.enabled),
+            Var::bool(new.enabled),
+        );
+    }
+    if old.checked != new.checked {
+        emit(
+            UIA_ToggleToggleStatePropertyId,
+            Var::i32(toggle_state(old.checked).0),
+            Var::i32(toggle_state(new.checked).0),
+        );
+    }
+    if old.expanded != new.expanded {
+        emit(
+            UIA_ExpandCollapseExpandCollapseStatePropertyId,
+            Var::i32(expand_state(old.expanded).0),
+            Var::i32(expand_state(new.expanded).0),
+        );
+    }
+    if old.selected != new.selected {
+        emit(
+            UIA_SelectionItemIsSelectedPropertyId,
+            Var::bool(old.selected),
+            Var::bool(new.selected),
+        );
+    }
+    if old.busy != new.busy {
+        emit(
+            UIA_ItemStatusPropertyId,
+            Var::str(if old.busy { "busy" } else { "" }),
+            Var::str(if new.busy { "busy" } else { "" }),
+        );
+    }
+    if old.invalid != new.invalid {
+        emit(
+            UIA_IsDataValidForFormPropertyId,
+            Var::bool(!old.invalid),
+            Var::bool(!new.invalid),
+        );
+    }
+    if old.current != new.current || old.invalid != new.invalid {
+        emit(
+            UIA_AriaPropertiesPropertyId,
+            Var::opt_str(aria_properties_from(old.current, old.invalid).as_deref()),
+            Var::opt_str(aria_properties_from(new.current, new.invalid).as_deref()),
+        );
+    }
+    if old.level != new.level && old.control == new.control {
+        match new.control {
+            Some(Control::Heading) => {
+                let old_id = heading_level_id(old.level);
+                let new_id = heading_level_id(new.level);
+                if old_id != new_id {
+                    emit(
+                        UIA_HeadingLevelPropertyId,
+                        Var::i32(old_id),
+                        Var::i32(new_id),
+                    );
+                }
+            }
+            Some(Control::TreeItem) => {
+                emit(
+                    UIA_LevelPropertyId,
+                    tree_level_var(old.level),
+                    tree_level_var(new.level),
+                );
+            }
+            _ => {}
+        }
+    }
+    if old.range != new.range
+        && let Some((new_min, new_max, new_now)) = new.range
+    {
+        let (old_min, old_max, old_now) = match old.range {
+            Some((min, max, now)) => (Some(min), Some(max), Some(now)),
+            None => (None, None, None),
+        };
+        if old_min != Some(new_min) {
+            emit(
+                UIA_RangeValueMinimumPropertyId,
+                old_min.map_or_else(Var::empty, Var::f64),
+                Var::f64(new_min),
+            );
+        }
+        if old_max != Some(new_max) {
+            emit(
+                UIA_RangeValueMaximumPropertyId,
+                old_max.map_or_else(Var::empty, Var::f64),
+                Var::f64(new_max),
+            );
+        }
+        if old_now != Some(new_now) {
+            emit(
+                UIA_RangeValueValuePropertyId,
+                old_now.map_or_else(Var::empty, Var::f64),
+                Var::f64(new_now),
+            );
+        }
+    }
+}
+
 /// The element `view` exposes other states than before.
 pub(super) fn changed(surface: &Rc<Surface>, view: &NshView, old: &Exposed, new: &Exposed) {
     let p = simple(surface.key(), Some(view));
@@ -570,84 +705,12 @@ pub(super) fn changed(surface: &Rc<Surface>, view: &NshView, old: &Exposed, new:
             Var::opt_str(name.as_deref()),
         );
     }
-    if old.help != new.help {
-        property_changed(
-            &p,
-            UIA_HelpTextPropertyId,
-            Var::opt_str(old.help.as_deref()),
-            Var::opt_str(new.help.as_deref()),
-        );
-    }
-    if old.description != new.description {
-        property_changed(
-            &p,
-            UIA_FullDescriptionPropertyId,
-            Var::opt_str(old.description.as_deref()),
-            Var::opt_str(new.description.as_deref()),
-        );
-    }
-    if old.enabled != new.enabled {
-        property_changed(
-            &p,
-            UIA_IsEnabledPropertyId,
-            Var::bool(old.enabled),
-            Var::bool(new.enabled),
-        );
-    }
-    if old.checked != new.checked {
-        property_changed(
-            &p,
-            UIA_ToggleToggleStatePropertyId,
-            Var::i32(toggle_state(old.checked).0),
-            Var::i32(toggle_state(new.checked).0),
-        );
-    }
-    if old.expanded != new.expanded {
-        property_changed(
-            &p,
-            UIA_ExpandCollapseExpandCollapseStatePropertyId,
-            Var::i32(expand_state(old.expanded).0),
-            Var::i32(expand_state(new.expanded).0),
-        );
-    }
-    if old.selected != new.selected {
-        property_changed(
-            &p,
-            UIA_SelectionItemIsSelectedPropertyId,
-            Var::bool(old.selected),
-            Var::bool(new.selected),
-        );
-        if new.selected {
-            // SAFETY: plain call.
-            let _ =
-                unsafe { UiaRaiseAutomationEvent(&p, UIA_SelectionItem_ElementSelectedEventId) };
-        }
-    }
-    if old.busy != new.busy {
-        property_changed(
-            &p,
-            UIA_ItemStatusPropertyId,
-            Var::str(if old.busy { "busy" } else { "" }),
-            Var::str(if new.busy { "busy" } else { "" }),
-        );
-    }
-    if old.invalid != new.invalid {
-        property_changed(
-            &p,
-            UIA_IsDataValidForFormPropertyId,
-            Var::bool(!old.invalid),
-            Var::bool(!new.invalid),
-        );
-    }
-    if old.now != new.now
-        && let Some(now) = new.now
-    {
-        property_changed(
-            &p,
-            UIA_RangeValueValuePropertyId,
-            old.now.map_or_else(Var::empty, |v| Var::f64(v as f64)),
-            Var::f64(now as f64),
-        );
+    diff_properties(old, new, |id, old_val, new_val| {
+        property_changed(&p, id, old_val, new_val);
+    });
+    if old.selected != new.selected && new.selected {
+        // SAFETY: plain call.
+        let _ = unsafe { UiaRaiseAutomationEvent(&p, UIA_SelectionItem_ElementSelectedEventId) };
     }
     if old.controls != new.controls
         && let Ok(val) = controller_for(surface.key(), &new.controls)
@@ -667,11 +730,23 @@ fn controller_for(key: u64, controls: &[NodeId]) -> Result<Var> {
     Var::providers(&providers)
 }
 
+fn heading_level_id(level: Option<u32>) -> i32 {
+    // `HeadingLevel1` to `HeadingLevel9`; level 1 without one.
+    HeadingLevel1.0 + level.unwrap_or(1).clamp(1, 9) as i32 - 1
+}
+
+fn tree_level_var(level: Option<u32>) -> Var {
+    match level {
+        Some(level) => Var::i32(level.min(i32::MAX as u32) as i32),
+        None => Var::empty(),
+    }
+}
+
 /// ARIA's `aria-current` and `aria-invalid` as browsers expose them
 /// (`AriaProperties`: `name=value` pairs split by `;`); `None` without
 /// either.
-fn aria_properties(s: &nsh_core::AccessibilityState) -> Option<String> {
-    let current = s.current.map(|current| match current {
+fn aria_properties_from(current: Option<AccessibilityCurrent>, invalid: bool) -> Option<String> {
+    let current = current.map(|current| match current {
         AccessibilityCurrent::True => "current=true",
         AccessibilityCurrent::Page => "current=page",
         AccessibilityCurrent::Step => "current=step",
@@ -681,9 +756,13 @@ fn aria_properties(s: &nsh_core::AccessibilityState) -> Option<String> {
     });
     let parts: Vec<&str> = current
         .into_iter()
-        .chain(s.invalid.then_some("invalid=true"))
+        .chain(invalid.then_some("invalid=true"))
         .collect();
     (!parts.is_empty()).then(|| parts.join(";"))
+}
+
+fn aria_properties(s: &nsh_core::AccessibilityState) -> Option<String> {
+    aria_properties_from(s.current, s.invalid)
 }
 
 /// The name of `view` (an element that groups its content) changed with
@@ -1126,6 +1205,13 @@ fn supports_pattern(s: &ViewState, pattern: UIA_PATTERN_ID) -> bool {
     }
 }
 
+/// Whether `s` can receive keyboard focus in UI Automation, honoring
+/// explicit `focusable` overrides and disabled state.
+fn is_keyboard_focusable(s: &ViewState, control: Control) -> bool {
+    s.props
+        .focus_stop(control.focusable() || s.events.contains(nsh_core::EventKind::Press))
+}
+
 impl IRawElementProviderSimple_Impl for Element_Impl {
     fn ProviderOptions(&self) -> Result<ProviderOptions> {
         Ok(ProviderOptions_ServerSideProvider | ProviderOptions_UseComThreading)
@@ -1184,9 +1270,9 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
                 Var::opt_str(view.state().props.accessibility.description.as_deref())
             }
             UIA_IsEnabledPropertyId => Var::bool(!view.state().props.accessibility.state.disabled),
-            UIA_IsKeyboardFocusablePropertyId => Var::bool(
-                control.focusable() || view.state().events.contains(nsh_core::EventKind::Press),
-            ),
+            UIA_IsKeyboardFocusablePropertyId => {
+                Var::bool(is_keyboard_focusable(&view.state(), control))
+            }
             UIA_HasKeyboardFocusPropertyId => {
                 let window = window_of(&t.surface, view);
                 let focused = crate::keyboard::focused_in(&t.surface, window)
@@ -1194,7 +1280,7 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
                 Var::bool(focused.is_some_and(|f| f == *view))
             }
             UIA_IsOffscreenPropertyId => {
-                Var::bool(!placement(view).is_some_and(|(_, shown)| shown))
+                Var::bool(placement(view).and_then(|p| p.visible).is_none())
             }
             UIA_IsPasswordPropertyId => Var::bool(
                 crate::text_input::accessible_flags(view).is_some_and(|(_, password)| password),
@@ -1210,15 +1296,10 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
                 nsh_core::LiveRegion::Assertive => Var::i32(Assertive.0),
             },
             UIA_HeadingLevelPropertyId if control == Control::Heading => {
-                // `HeadingLevel1` to `HeadingLevel9`; level 1 without one.
-                let level = view.state().props.accessibility.level.unwrap_or(1);
-                Var::i32(HeadingLevel1.0 + level.clamp(1, 9) as i32 - 1)
+                Var::i32(heading_level_id(view.state().props.accessibility.level))
             }
             UIA_LevelPropertyId if control == Control::TreeItem => {
-                match view.state().props.accessibility.level {
-                    Some(level) => Var::i32(level.min(i32::MAX as u32) as i32),
-                    None => Var::empty(),
-                }
+                tree_level_var(view.state().props.accessibility.level)
             }
             UIA_LandmarkTypePropertyId => match control {
                 Control::Navigation => Var::i32(UIA_NavigationLandmarkTypeId.0),
@@ -1345,7 +1426,11 @@ impl IRawElementProviderFragment_Impl for Element_Impl {
         } else {
             t.view.clone()
         };
-        let Some(((x, y, w, h), _)) = placement(&framed) else {
+        let Some(Placement {
+            bounds: (x, y, w, h),
+            ..
+        }) = placement(&framed)
+        else {
             return Ok(UiaRect::default());
         };
         let id = window_of(&t.surface, &t.view);
@@ -2469,6 +2554,282 @@ mod tests {
         crate::access::clear_focus(surface, 8);
         crate::text_input::destroyed(surface);
         crate::app_window::close_all(surface);
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum VarVal {
+        Empty,
+        I32(i32),
+        F64(f64),
+        Bool(bool),
+        Str(String),
+    }
+
+    fn read_var(v: &Var) -> VarVal {
+        // SAFETY: reads initialized VARIANT fields matching `vt`.
+        unsafe {
+            let inner = &*v.0.Anonymous.Anonymous;
+            match inner.vt {
+                x if x == windows::Win32::System::Variant::VT_EMPTY => VarVal::Empty,
+                VT_I4 => VarVal::I32(inner.Anonymous.lVal),
+                VT_R8 => VarVal::F64(inner.Anonymous.dblVal),
+                VT_BOOL => VarVal::Bool(inner.Anonymous.boolVal.as_bool()),
+                VT_BSTR => VarVal::Str(inner.Anonymous.bstrVal.to_string()),
+                other => panic!("unexpected vt: {other:?}"),
+            }
+        }
+    }
+
+    fn collect_diff(old: &Exposed, new: &Exposed) -> Vec<(UIA_PROPERTY_ID, VarVal, VarVal)> {
+        let mut out = Vec::new();
+        diff_properties(old, new, |id, old_v, new_v| {
+            out.push((id, read_var(&old_v), read_var(&new_v)));
+        });
+        out
+    }
+
+    fn base_exposed(control: Control) -> Exposed {
+        Exposed {
+            control: Some(control),
+            name: None,
+            help: None,
+            description: None,
+            enabled: true,
+            selected: false,
+            checked: None,
+            expanded: None,
+            busy: false,
+            invalid: false,
+            current: None,
+            level: None,
+            range: None,
+            controls: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn diff_properties_reports_level_current_invalid_and_range_bounds() {
+        // Heading: None and Some(1) share HeadingLevel1; 1 -> 3 emits HeadingLevel3.
+        let mut h_old = base_exposed(Control::Heading);
+        let mut h_new = h_old.clone();
+        h_new.level = Some(1);
+        assert!(collect_diff(&h_old, &h_new).is_empty());
+
+        h_old.level = Some(1);
+        h_new.level = Some(3);
+        assert_eq!(
+            collect_diff(&h_old, &h_new),
+            vec![(
+                UIA_HeadingLevelPropertyId,
+                VarVal::I32(HeadingLevel1.0),
+                VarVal::I32(HeadingLevel3.0),
+            )]
+        );
+
+        // TreeItem: level updates and clearing back to None.
+        let mut t_old = base_exposed(Control::TreeItem);
+        t_old.level = Some(1);
+        let mut t_new = t_old.clone();
+        t_new.level = Some(2);
+        assert_eq!(
+            collect_diff(&t_old, &t_new),
+            vec![(UIA_LevelPropertyId, VarVal::I32(1), VarVal::I32(2))]
+        );
+        t_old.level = Some(2);
+        t_new.level = None;
+        assert_eq!(
+            collect_diff(&t_old, &t_new),
+            vec![(UIA_LevelPropertyId, VarVal::I32(2), VarVal::Empty)]
+        );
+
+        // current alone updates AriaProperties.
+        let c_old = base_exposed(Control::Hyperlink);
+        let mut c_new = c_old.clone();
+        c_new.current = Some(AccessibilityCurrent::Page);
+        assert_eq!(
+            collect_diff(&c_old, &c_new),
+            vec![(
+                UIA_AriaPropertiesPropertyId,
+                VarVal::Empty,
+                VarVal::Str("current=page".to_owned()),
+            )]
+        );
+
+        // invalid updates both IsDataValidForForm and AriaProperties (preserving current).
+        let mut i_old = base_exposed(Control::Edit);
+        i_old.current = Some(AccessibilityCurrent::Step);
+        let mut i_new = i_old.clone();
+        i_new.invalid = true;
+        assert_eq!(
+            collect_diff(&i_old, &i_new),
+            vec![
+                (
+                    UIA_IsDataValidForFormPropertyId,
+                    VarVal::Bool(true),
+                    VarVal::Bool(false),
+                ),
+                (
+                    UIA_AriaPropertiesPropertyId,
+                    VarVal::Str("current=step".to_owned()),
+                    VarVal::Str("current=step;invalid=true".to_owned()),
+                ),
+            ]
+        );
+
+        // Range: changing bounds emits only min/max; changing value emits only value.
+        let mut r_old = base_exposed(Control::Slider);
+        r_old.range = Some((0.0, 100.0, 50.0));
+        let mut r_new = r_old.clone();
+        r_new.range = Some((10.0, 200.0, 50.0));
+        assert_eq!(
+            collect_diff(&r_old, &r_new),
+            vec![
+                (
+                    UIA_RangeValueMinimumPropertyId,
+                    VarVal::F64(0.0),
+                    VarVal::F64(10.0),
+                ),
+                (
+                    UIA_RangeValueMaximumPropertyId,
+                    VarVal::F64(100.0),
+                    VarVal::F64(200.0),
+                ),
+            ]
+        );
+
+        r_old.range = Some((10.0, 200.0, 50.0));
+        r_new.range = Some((10.0, 200.0, 75.0));
+        assert_eq!(
+            collect_diff(&r_old, &r_new),
+            vec![(
+                UIA_RangeValueValuePropertyId,
+                VarVal::F64(50.0),
+                VarVal::F64(75.0),
+            )]
+        );
+    }
+
+    #[test]
+    fn structure_roots_include_open_popup_overlays() {
+        use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        // SAFETY: shows the host window without stealing focus so `popup::sync` opens popups.
+        unsafe {
+            let _ = ShowWindow(app.hwnd(), SW_SHOWNOACTIVATE);
+        }
+        let _ = crate::app_window::tests::open_test_window(surface, 7, None);
+
+        let overlay = NshView::new(42, ViewKind::View);
+        overlay.state_mut().frame = crate::geom::rect(10.0, 10.0, 80.0, 40.0);
+        overlay.state_mut().props.beyond_root = true;
+        overlay.insert_before(&surface.root, None);
+
+        crate::popup::sync(surface);
+        let roots = structure_roots(surface);
+        assert!(roots.contains(&ROOT_ID));
+        assert!(roots.contains(&7));
+        assert!(roots.contains(&42));
+
+        crate::popup::clear(surface, app.hwnd());
+        let roots_after = structure_roots(surface);
+        assert!(roots_after.contains(&ROOT_ID));
+        assert!(roots_after.contains(&7));
+        assert!(!roots_after.contains(&42));
+
+        crate::app_window::close_all(surface);
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn is_keyboard_focusable_respects_disabled_and_focusable_prop() {
+        use nsh_core::{
+            Accessibility, AccessibilityRole as Role, AccessibilityState, EventKind, EventMask,
+            MountItem, ViewProps,
+        };
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+
+        let mount = |id: NodeId,
+                     kind: ViewKind,
+                     role: Role,
+                     focusable: Option<bool>,
+                     disabled: bool,
+                     pressable: bool| {
+            let mut m = surface.mounter.borrow_mut();
+            let props = ViewProps {
+                focusable,
+                accessibility: Accessibility {
+                    role,
+                    state: AccessibilityState {
+                        disabled,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut events = EventMask::default();
+            if pressable {
+                events.set(EventKind::Press, true);
+            }
+            for item in [
+                MountItem::Create { id, kind },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: id,
+                    before: None,
+                },
+                MountItem::ViewProps {
+                    id,
+                    props: Box::new(props),
+                },
+                MountItem::Events { id, events },
+            ] {
+                m.apply(surface, &item);
+            }
+        };
+
+        mount(10, ViewKind::View, Role::Button, None, false, false);
+        mount(11, ViewKind::View, Role::Button, None, true, true);
+        mount(12, ViewKind::View, Role::Button, Some(false), false, true);
+        mount(13, ViewKind::View, Role::Region, Some(true), false, false);
+        mount(14, ViewKind::View, Role::Region, Some(true), true, false);
+        mount(15, ViewKind::Input, Role::None, None, false, false);
+        mount(16, ViewKind::Input, Role::None, None, true, false);
+        mount(17, ViewKind::Input, Role::None, Some(false), false, false);
+        mount(18, ViewKind::Text, Role::None, None, false, false);
+
+        let query = |id: NodeId| -> bool {
+            let view = surface.view(id).unwrap();
+            let provider = simple(surface.key(), Some(&view));
+            // SAFETY: GetPropertyValue initializes an owned VARIANT.
+            unsafe {
+                let p = Var(provider
+                    .GetPropertyValue(UIA_IsKeyboardFocusablePropertyId)
+                    .unwrap());
+                let inner = &*p.0.Anonymous.Anonymous;
+                assert_eq!(inner.vt, VT_BOOL);
+                inner.Anonymous.boolVal.as_bool()
+            }
+        };
+
+        assert!(query(10), "enabled button");
+        assert!(!query(11), "disabled pressable button");
+        assert!(!query(12), "button with focusable=false");
+        assert!(query(13), "region with focusable=true");
+        assert!(!query(14), "disabled region with focusable=true");
+        assert!(query(15), "enabled input");
+        assert!(!query(16), "disabled input");
+        assert!(!query(17), "input with focusable=false");
+        assert!(!query(18), "plain text");
+
+        crate::text_input::destroyed(surface);
         // SAFETY: test app host window.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
     }

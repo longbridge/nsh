@@ -142,6 +142,10 @@ layout and whenever the offset, scrollable content size, or viewport size change
 `scrollToPosition` animates by default. Set `animated: false` in its options to move immediately. A position in a
 long document can be revealed before its block has been laid out.
 
+When the editor's box gets shorter — the software keyboard lifted over the page, a window resized — with the caret
+in view, the editor scrolls to keep the caret in view, as a multiline `Input` does. A caret out of view (the reader
+scrolled elsewhere) is not brought back by a resize.
+
 ### Touch selection
 
 On iOS and Android the editor selects as the platform's own text views do. A long press selects the word under the
@@ -223,7 +227,9 @@ and removes it with `command("unsetLink")` after the same `extendMarkRange`.
 `contentLayer` is the app's own layer over the document, inside the box that scrolls: what it holds moves with
 the text in the same frame. Place its children in the content box's points, where `editor.nodeRect(pos)` (the box
 of the block starting at `pos`) and `editor.coordsAtPos(pos)` answer: a handle in a block's margin, a marker beside
-a node. The layer itself takes no press; its children do.
+a node. The layer itself takes no press; its children do. Where a position falls on a soft line break,
+`editor.coordsAtPos(pos, -1)` gives the end of the line before and `editor.coordsAtPos(pos)` the start of the line
+after, as ProseMirror's `side` argument does.
 
 ```tsx
 const box = editor.nodeRect(blockStart);
@@ -305,10 +311,13 @@ maps to the starter schema's names (`paragraph`, `heading`, `blockquote`, `codeB
 `orderedList`, `listItem`, `bold`, `italic`, `code`, `link`, `strike`).
 
 RichEditor displays `[https://example.org](/guide "Guide")` as `https://example.org`.
-The link points to `/guide` and has the title `Guide`. Reference links and images can use a
-definition anywhere in the document. Export writes their destinations and optional titles inline.
-RichEditor writes carriage returns and line feeds in URLs and titles as `&#13;` and `&#10;`.
-This keeps blank lines in a title from splitting the link or image into separate paragraphs on import.
+The link points to `/guide` and has the title `Guide`.
+URLs such as `https://example.org/file_name` stay intact in link text and image alt text
+across Markdown export and import.
+Reference links and images can use a definition anywhere in the document.
+Export writes their destinations and optional titles inline.
+RichEditor writes carriage returns and line feeds in link text, image alt text, URLs and titles
+as `&#13;` and `&#10;`. This keeps blank lines from splitting a link or image into separate paragraphs on import.
 It wraps URLs containing spaces, tabs or other ASCII control characters in angle brackets.
 It also preserves literal text in link and image URLs and titles. For example, it exports `&copy;` as
 `\&copy;` so importing the Markdown keeps all six characters.
@@ -316,6 +325,14 @@ It also preserves literal text in link and image URLs and titles. For example, i
 When you remove a link, its text stays unlinked across Markdown export and import.
 For example, RichEditor writes a plain `https://example.org` as `https\://example.org`.
 It also escapes the first dot in `www.example.org` and the `@` in plain email addresses.
+
+Multiline headings stay together when you export and reimport Markdown.
+RichEditor can underline level-one and level-two headings with `===` or `---` to keep hard breaks between lines.
+It uses `&#13;` and `&#10;` where a literal line ending would split the heading or trim spaces.
+A hard break at the end of a heading or anywhere in levels three to six reads back as a newline in the text.
+
+Adjacent lists stay separate when you export and reimport Markdown. Each ordered list keeps its starting number.
+For example, RichEditor can start one list with `1.` and the next with `5)`.
 
 ## Commands
 

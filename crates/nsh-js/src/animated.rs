@@ -2827,7 +2827,7 @@ mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let starts: Vec<u32> = ops
             .iter()
             .filter_map(|o| match o {
@@ -2848,7 +2848,7 @@ mod tests {
         ]);
         host.eval_script("report.js", "report()").unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let log = ops.iter().find_map(|o| match o {
             Op::CreateText { text, .. } => Some(text.clone()),
             _ => None,
@@ -2863,7 +2863,7 @@ mod tests {
 
     fn animation_ops(host: &Host) -> Vec<nsh_core::animation::AnimationOp> {
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         ops.into_iter()
             .filter_map(|o| match o {
                 Op::Animation(op) => Some(op),
@@ -2875,7 +2875,7 @@ mod tests {
     fn report(host: &Host) -> Option<String> {
         host.eval_script("report.js", "report()").unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         ops.iter().find_map(|o| match o {
             Op::CreateText { text, .. } => Some(text.to_string()),
             _ => None,
@@ -3624,7 +3624,7 @@ mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         for name in ["sets", "offsets", "flattens"] {
             let script = format!("{name}({N})");
             let mut best = Duration::MAX;
@@ -3633,7 +3633,7 @@ mod tests {
                 let t = Instant::now();
                 host.eval_script("bench.js", &script).unwrap();
                 best = best.min(t.elapsed());
-                host.take_ops(&mut ops);
+                ops.extend(host.take_ops().ops);
                 assert!(ops.len() >= N, "{}", ops.len());
             }
             eprintln!(

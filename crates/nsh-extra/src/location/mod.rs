@@ -17,11 +17,12 @@
 //! # Platforms
 //!
 //! Each platform is one file of this directory: `apple.rs` (macOS and iOS:
-//! CoreLocation's `CLLocationManager`) and `web.rs` (the browser's
-//! `navigator.geolocation`, through wasm-bindgen). The file follows the
-//! target OS, so GPUI on macOS reads CoreLocation too. Everywhere else
-//! (Android, Windows, Linux, the terminal host on every OS, headless runs)
-//! no platform reports a position yet: [`available`] is false and every
+//! CoreLocation's `CLLocationManager`), `android.rs` (Android's
+//! `LocationManager`, its fused provider from Android 12) and `web.rs` (the
+//! browser's `navigator.geolocation`, through wasm-bindgen). The file
+//! follows the target OS, so GPUI on macOS reads CoreLocation too.
+//! Everywhere else (Windows, Linux, the terminal host on every OS, headless
+//! runs) no platform reports a position yet: [`available`] is false and every
 //! read fails with [`LocationError::UNAVAILABLE`]
 //! (`ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`). A platform's file gives four
 //! functions, which this module calls:
@@ -49,9 +50,14 @@
 //! adds them from this crate's `[package.metadata.nsh.features.location]`
 //! when the feature is on. An Apple app without the description (a bare
 //! development binary) is not asked by the system, so [`available`] is
-//! false there. On the web the browser asks the user itself, and only on a
+//! false there. On Android the manifest needs `ACCESS_FINE_LOCATION` and
+//! `ACCESS_COARSE_LOCATION`, which `nsh` adds the same way; Android never
+//! grants what it does not declare, so [`available`] is false without them.
+//! On the web the browser asks the user itself, and only on a
 //! secure page (`https:` or `localhost`).
 
+#[cfg(target_os = "android")]
+mod android;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod apple;
 // Its error mapping is tested on every target.
@@ -75,9 +81,16 @@ use nsh_core::{
     prelude::*,
 };
 
+#[cfg(target_os = "android")]
+use self::android as platform;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use self::apple as platform;
-#[cfg(not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))]
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "android",
+    target_arch = "wasm32"
+)))]
 use self::none as platform;
 #[cfg(target_arch = "wasm32")]
 use self::web as platform;
@@ -164,6 +177,16 @@ impl LocationRequest {
 #[cfg(any(target_os = "macos", target_os = "ios", test))]
 fn deadline(now: std::time::Instant, timeout: Option<Duration>) -> Option<std::time::Instant> {
     now.checked_add(timeout?)
+}
+
+/// A read's timeout in whole milliseconds (rounded up), for a timer that
+/// adds it to the uptime (Android's `Handler`); `None` without one, or when
+/// the sum would overflow, which no read outlasts.
+#[cfg(any(target_os = "android", test))]
+fn timer_millis(timeout: Option<Duration>) -> Option<i64> {
+    let ms = timeout?.as_nanos().div_ceil(1_000_000);
+    // Room for the uptime the timer adds.
+    i64::try_from(ms).ok().filter(|ms| *ms <= i64::MAX / 2)
 }
 
 /// A position the device reported.
@@ -254,8 +277,12 @@ impl LocationError {
         }
     }
 
-    // Only CoreLocation reports these itself; the browser gives its own.
-    #[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))]
+    // Only CoreLocation and Android report these themselves; the browser
+    // gives its own.
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "ios", target_os = "android")),
+        allow(dead_code)
+    )]
     fn denied() -> Self {
         Self::new(
             Self::DENIED,
@@ -266,12 +293,16 @@ impl LocationError {
     fn unavailable() -> Self {
         Self::new(
             Self::UNAVAILABLE,
-            "this platform reports no location (macOS, iOS and the web do)",
+            "this platform reports no location (macOS, iOS, Android and the web do)",
         )
     }
 
-    // Only CoreLocation reports these itself; the browser gives its own.
-    #[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))]
+    // Only CoreLocation and Android report these themselves; the browser
+    // gives its own.
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "ios", target_os = "android")),
+        allow(dead_code)
+    )]
     fn timed_out() -> Self {
         Self::new(Self::TIMED_OUT, "no position came in time")
     }
@@ -328,7 +359,12 @@ impl Sink {
 
     /// Reports `position`; `false` once the read ended.
     #[cfg_attr(
-        not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")),
+        not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "android",
+            target_arch = "wasm32"
+        )),
         allow(dead_code)
     )]
     pub(crate) fn position(&self, position: Position) -> bool {
@@ -365,9 +401,10 @@ fn in_terminal() -> bool {
 }
 
 /// Whether the device's position can be read here: macOS and iOS apps whose
-/// `Info.plist` carries the location's usage description (a packaged app
-/// with the feature on), and browsers with `navigator.geolocation`. Not
-/// Android, Windows, Linux, the terminal host or headless runs. Whether the
+/// `Info.plist` carries the location's usage description and Android apps
+/// whose manifest declares the location permissions (a packaged app with
+/// the feature on), and browsers with `navigator.geolocation`. Not Windows,
+/// Linux, the terminal host or headless runs. Whether the
 /// user allows it is asked when the app reads it.
 pub fn available() -> bool {
     !in_terminal() && platform::available()
@@ -499,9 +536,13 @@ impl Drop for Watch {
     }
 }
 
-/// Where no platform reports a position: Android, Windows, Linux and
-/// headless runs.
-#[cfg(not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))]
+/// Where no platform reports a position: Windows, Linux and headless runs.
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "android",
+    target_arch = "wasm32"
+)))]
 mod none {
     use super::{Authorization, LocationError, LocationRequest, Sink};
 
@@ -582,10 +623,11 @@ mod js {
 
     #[module]
     impl Location {
-        /// Resolves with whether the device's position can be read here: macOS
-        /// and iOS apps packaged with the `location` feature (whose `Info.plist`
-        /// explains why the app asks), and browsers with `navigator.geolocation`;
-        /// `false` on Android, Windows, Linux and in a terminal, where reads
+        /// Resolves with whether the device's position can be read here: macOS,
+        /// iOS and Android apps packaged with the `location` feature (whose
+        /// `Info.plist` explains why the app asks, whose manifest declares the
+        /// permissions), and browsers with `navigator.geolocation`; `false` on
+        /// Windows, Linux and in a terminal, where reads
         /// reject with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`. Whether the user
         /// allows it is asked when the app reads it.
         pub(crate) async fn available() -> bool {

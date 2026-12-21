@@ -1530,6 +1530,45 @@ macro_rules! define_field {
             impl $name {
                 $($extra)*
 
+                /// AppKit draws a field's text (its content layer) only
+                /// while the field has a visible part. A scroll view moves
+                /// its content by its layer's transform and puts its bounds
+                /// right once it rests (`scroll::apply_offset`), so a field
+                /// outside the viewport at the last bounds commit would show
+                /// blank as a scroll brings it in, until that commit
+                /// (nsh#7123). A field wholly clipped away and not edited
+                /// counts as shown whole, so its text is drawn ahead, as
+                /// the rest of the content made near the viewport is.
+                /// Visibility is NSH's (hidden views and culling), not this.
+                #[unsafe(method(visibleRect))]
+                fn visible_rect(&self) -> NSRect {
+                    // SAFETY: NSView's own method.
+                    let visible: NSRect = unsafe { msg_send![super(self), visibleRect] };
+                    if visible.size.width > 0.0 && visible.size.height > 0.0 {
+                        return visible;
+                    }
+                    let bounds = self.bounds();
+                    if self.currentEditor().is_some()
+                        || bounds.size.width <= 0.0
+                        || bounds.size.height <= 0.0
+                    {
+                        return visible;
+                    }
+                    bounds
+                }
+
+                /// A field clipped away whole keeps no cursor rectangle,
+                /// whatever [`Self::visible_rect`] says to have it drawn.
+                #[unsafe(method(resetCursorRects))]
+                fn reset_cursor_rects(&self) {
+                    // SAFETY: NSView's own method.
+                    let visible: NSRect = unsafe { msg_send![super(self), visibleRect] };
+                    if visible.size.width > 0.0 && visible.size.height > 0.0 {
+                        // SAFETY: NSView's own method.
+                        let _: () = unsafe { msg_send![super(self), resetCursorRects] };
+                    }
+                }
+
                 // A combo box's field is the combo box, as WebKit's is: the
                 // element VoiceOver is on while the list is open, named and
                 // expanded as the input, its selected child the input's
@@ -6224,6 +6263,35 @@ pub(crate) fn set_selection(view: &NshView, start: u32, end: u32) {
         // A field only has a selection while it is edited.
         input.pending_selection.set(Some((start, end)));
     }
+    input.cx.caret_later();
+}
+
+/// Puts `view`'s caret where a click at `at` (its coordinates) puts it
+/// (`Command::SetSelectionAt`, after the focus a press passed on to the
+/// input gave it): nothing while it is not edited.
+pub(crate) fn set_selection_at(view: &NshView, at: Point<Points>) {
+    let Some(input) = view.state().input.clone() else {
+        return;
+    };
+    let Some(editor) = input.editor.borrow().editing() else {
+        return;
+    };
+    let Some(text) = editor.downcast_ref::<NSTextView>() else {
+        return;
+    };
+    // `selectTextOnFocus`: the focus just selected all of it, as a click's
+    // does.
+    let all = text.selectedRange();
+    if input.config.borrow().select_text_on_focus
+        && all.length > 0
+        && all.location == 0
+        && all.length == text.string().length()
+    {
+        return;
+    }
+    let p = text.convertPoint_fromView(NSPoint::new(at.x.0.into(), at.y.0.into()), Some(view.ns()));
+    let index = text.characterIndexForInsertionAtPoint(p);
+    text.setSelectedRange(NSRange::new(index, 0));
     input.cx.caret_later();
 }
 

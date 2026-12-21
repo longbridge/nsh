@@ -98,15 +98,10 @@ impl AppCrate {
         &self.dir
     }
 
-    /// The Cargo features the app turns on.
-    pub(crate) fn features(&self) -> &[String] {
-        &self.features
-    }
-
     /// `cargo <subcommand>` for this crate, run in its directory: its own
     /// workspace and target directory, as `cargo` there would use.
     pub(crate) fn cargo(&self, subcommand: &str) -> Command {
-        let mut cmd = Command::new(cargo());
+        let mut cmd = cargo_command();
         cmd.arg(subcommand)
             .arg("--manifest-path")
             .arg(self.dir.join("Cargo.toml"))
@@ -1137,7 +1132,7 @@ pub(super) fn cargo_nshm(crates: &[AppCrate]) -> anyhow::Result<CargoModules> {
     let mut found: Vec<(String, String, AppCrate)> = Vec::new();
     for (i, c) in crates.iter().enumerate() {
         let manifest = c.dir.join("Cargo.toml");
-        let output = Command::new(cargo())
+        let output = cargo_command()
             .args(["metadata", "--format-version", "1", "--manifest-path"])
             .arg(&manifest)
             .output()
@@ -1232,7 +1227,7 @@ pub(super) fn workspace_stale_nsh_core(workspace: &Path, triple: Option<&str>) -
         Some(triple) => triple.to_owned(),
         None => host_triple()?,
     };
-    let output = Command::new(cargo())
+    let output = cargo_command()
         .args([
             "metadata",
             "--format-version",
@@ -1810,7 +1805,7 @@ pub(crate) const NSH_CRATES: &[&str] = &[
 /// metadata --no-deps` gives them (`name`, `req`, `path` for one by path).
 pub(super) fn nsh_dependencies(c: &AppCrate) -> anyhow::Result<Vec<serde_json::Value>> {
     let manifest = c.dir.join("Cargo.toml");
-    let output = Command::new(cargo())
+    let output = cargo_command()
         .args([
             "metadata",
             "--no-deps",
@@ -1872,7 +1867,7 @@ pub(super) fn nsh_dependencies(c: &AppCrate) -> anyhow::Result<Vec<serde_json::V
     if git || patched {
         // --no-deps reports declarations, not the locked Git checkout or
         // registry dependencies redirected by the app's [patch] tables.
-        let output = Command::new(cargo())
+        let output = cargo_command()
             .args(["metadata", "--format-version", "1", "--manifest-path"])
             .arg(&manifest)
             .output()
@@ -2015,7 +2010,7 @@ pub(super) fn resolve_git_dependencies(
 /// it, with its inherited values resolved.
 pub(super) fn package_metadata(dir: &Path) -> anyhow::Result<serde_json::Value> {
     let manifest = dir.join("Cargo.toml");
-    let output = Command::new(cargo())
+    let output = cargo_command()
         .args([
             "metadata",
             "--no-deps",
