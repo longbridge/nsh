@@ -5061,8 +5061,6 @@ expect Top: 90 Folds: 70-80
 tap id:stale
 tap id:measure
 expect Top: 90 Folds: 70-80
-covers [methods] Editor.setFolds
-covers [methods] Editor.revealLineAtTop
 
 # base-editor-props
 tap id:case-base-editor-props
