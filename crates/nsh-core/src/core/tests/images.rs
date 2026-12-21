@@ -1441,6 +1441,18 @@ fn drawn_header_sits_inside_screen_borders() {
     assert_eq!(body.page.x.0, header.page.x.0);
     assert_eq!(body.frame.size.width.0, header.frame.size.width.0);
     assert_eq!(body.page.y.0, header.page.y.0 + header.frame.size.height.0);
+
+    for ratio in [1.25, 1.5, 1.75, 2.0, 1.0] {
+        at_ratio(&mut c, ratio);
+        drop(c.commit());
+        let header = c.measure(4).unwrap();
+        let body = c.measure(8).unwrap();
+        let close =
+            |a: Points, b: Points| assert!((a.0 - b.0).abs() < 0.001, "{ratio}: {a:?} != {b:?}");
+        close(header.page.x, body.page.x);
+        close(header.frame.size.width, body.frame.size.width);
+        close(header.page.y + header.frame.size.height, body.page.y);
+    }
 }
 
 /// A recorded `fillStyle`/`strokeStyle` of `currentColor` is the canvas
