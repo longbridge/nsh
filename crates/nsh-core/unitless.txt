@@ -544,6 +544,8 @@ element::tokens::Tokens::number ->                                    # a design
 element::tokens::Tokens::numbers ->                                   # a design token: a generic number (a radius, a size, a ratio)
 element::tokens::Tokens::set_number(value)                            # a design token: a generic number (a radius, a size, a ratio)
 element::tokens::Token::Number.0                                      # a design token: a generic number (a radius, a size, a ratio)
+element::tokens::number::TokenNumber.value                            # a design token: a generic number (a radius, a size, a ratio)
+element::tokens::number::TokenNumber::new(value)                      # a design token: a generic number (a radius, a size, a ratio)
 element::virtual_list::List::load_more_at_start_threshold(viewports)  # in viewport lengths (a ratio)
 element::virtual_list::List::load_more_threshold(viewports)  # in viewport lengths (a ratio)
 animation::animator::Animator::value ->                          # a generic animated value (any prop: opacity, a color channel, a length)
