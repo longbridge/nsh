@@ -6843,6 +6843,157 @@ test("an earlier load's entry is handed to the app as a link and becomes its fir
   }
 });
 
+/**
+ * A tab's history the page's loads share: `load()` starts a player on the
+ * current entry, as a reload or a page come back to from another document
+ * does (the entries stay, each with the state a load wrote). `app.depth`
+ * is the depth of the pages the app shows; an address the app sets goes on
+ * the entry `syncHistory` leaves current.
+ */
+function reloadingTab(t) {
+  const saved = { history: globalThis.history, location: globalThis.location, document: globalThis.document, window: globalThis.window, navigation: globalThis.navigation };
+  t.after(() => Object.assign(globalThis, saved));
+  const tab = { entries: [{ state: null, url: "https://a.test/" }], at: 0, steps: [] };
+  globalThis.location = { get href() { return tab.entries[tab.at].url; }, origin: "https://a.test" };
+  globalThis.document = { baseURI: "https://a.test/" };
+  globalThis.navigation = undefined;
+  const url = (u) => (u == null ? tab.entries[tab.at].url : new URL(u, "https://a.test/").href);
+  globalThis.history = {
+    get state() { return tab.entries[tab.at].state; },
+    get length() { return tab.entries.length; },
+    pushState(state, _, u) {
+      const entry = { state: structuredClone(state), url: url(u) };
+      tab.entries.length = ++tab.at;
+      tab.entries.push(entry);
+    },
+    replaceState(state, _, u) { tab.entries[tab.at] = { state: structuredClone(state), url: url(u) }; },
+    go(n) { tab.steps.push(n); },
+  };
+  const app = { depth: 0, told: [] };
+  let player;
+  const load = () => {
+    globalThis.window = new EventTarget();
+    app.depth = 0;
+    player = Object.create(Player.prototype);
+    Object.assign(player, {
+      history: true, pageUrl: null, backDepth: () => app.depth, syncHistorySoon() {},
+      tellAddress(how) { this.shownUrl = location.href; app.told.push(how); },
+      back: () => app.depth > 0 && (app.depth--, true),
+      // The answer to a back that popped pages is another test's matter.
+      awaitPopAnswer() {},
+      showError(m) { throw Error(m); },
+    });
+    player.installHistory();
+    return player;
+  };
+  // The app shows `depth` pages, at the address `u`.
+  const show = (depth, u) => {
+    app.depth = depth;
+    player.pageUrl = u == null ? null : url(u);
+    player.syncHistory();
+  };
+  // The user's back or forward to entry `index`.
+  const traverse = (index) => {
+    tab.at = index;
+    player.popState({ state: history.state });
+  };
+  // A step of the player's own lands.
+  const land = () => {
+    tab.at += tab.steps.shift();
+    player.popState({ state: history.state });
+  };
+  const urls = () => tab.entries.map((e) => e.url.slice("https://a.test".length));
+  return { tab, app, load, show, traverse, land, urls };
+}
+
+test("a reload on a pushed page keeps the entries after it", (t) => {
+  const { tab, app, load, show, traverse, land, urls } = reloadingTab(t);
+  load();
+  show(1, "/a");
+  show(2, "/b");
+  traverse(1);
+  assert.equal(app.depth, 1);
+  assert.deepEqual(urls(), ["/", "/a", "/b"]);
+  // The reload starts the app again at `/a`, whose page it pushes over its
+  // root: the entry it reloaded on is that page's, and `/b` stays ahead.
+  load();
+  show(1, "/a");
+  assert.deepEqual(urls(), ["/", "/a", "/b"]);
+  assert.equal(tab.at, 1);
+  assert.equal(history.state.nsh, 1);
+  assert.equal(tab.entries[2].state.nshSession, history.state.nshSession);
+  // Forward reaches `/b` again, as a link the app opens.
+  app.told.length = 0;
+  traverse(2);
+  assert.deepEqual(app.told, [true]);
+  show(2);
+  assert.deepEqual(urls(), ["/", "/a", "/b"]);
+  // The app's own backs go to the entries under it, the earlier load's.
+  show(1);
+  assert.deepEqual(tab.steps, [-1]);
+  land();
+  show(0);
+  assert.deepEqual(tab.steps, [-1]);
+  land();
+  assert.equal(tab.at, 0);
+  assert.deepEqual(urls(), ["/", "/a", "/b"]);
+  // A page the user opens from there is a new navigation: it drops them.
+  show(1, "/c");
+  assert.deepEqual(urls(), ["/", "/c"]);
+});
+
+test("a page come back to through an earlier load's entries keeps the entries after them", (t) => {
+  const { tab, app, load, show, traverse, urls } = reloadingTab(t);
+  load();
+  show(1, "/a");
+  show(2, "/b");
+  // The user goes back to the first entry, leaves the page and comes back
+  // to it: a new load on that entry, whose app shows its root.
+  traverse(1);
+  traverse(0);
+  load();
+  show(0);
+  // Forward is to an earlier load's entry, which the app opens, and the
+  // page it pushes for it takes that entry.
+  app.told.length = 0;
+  traverse(1);
+  assert.deepEqual(app.told, [true]);
+  show(1);
+  assert.deepEqual(urls(), ["/", "/a", "/b"]);
+  traverse(2);
+  assert.deepEqual(app.told, [true, true]);
+  show(2);
+  assert.deepEqual(urls(), ["/", "/a", "/b"]);
+  assert.equal(tab.at, 2);
+});
+
+test("a reload whose app shows only its root keeps the entry as its first", (t) => {
+  const { tab, app, load, show, traverse, urls } = reloadingTab(t);
+  load();
+  show(1, "/a");
+  show(2, "/b");
+  traverse(1);
+  // A wide layout shows the page of `/a` beside its root: no page is pushed.
+  const earlier = history.state.nshSession;
+  load();
+  show(0);
+  assert.equal(history.state.nsh, 0);
+  assert.notEqual(history.state.nshSession, earlier);
+  // The entries after it are an earlier load's, which the app opens.
+  app.told.length = 0;
+  traverse(2);
+  assert.deepEqual(app.told, [true]);
+  assert.equal(history.state.nsh, 0);
+  assert.deepEqual(urls(), ["/", "/a", "/b"]);
+  // A press before the app pushes its pages is the user's navigation.
+  traverse(1);
+  load();
+  window.dispatchEvent(new Event("pointerdown"));
+  show(1, "/a");
+  assert.deepEqual(urls(), ["/", "/a", "/a"]);
+  assert.equal(tab.at, 2);
+});
+
 test("a forward the app shows goes on from the entry the browser is at", () => {
   const calls = [];
   const saved = { history: globalThis.history, location: globalThis.location };
@@ -6979,7 +7130,7 @@ test("the app's own back stops at the page's first entry when the browser droppe
   assert.deepEqual(calls.filter(([kind]) => kind === "go" || kind === "left"), [["go", -1]]);
   // The entry it lands on takes the place of the app's first.
   assert.equal(at(), 2);
-  assert.deepEqual(entries()[at()].state, { nsh: 0, nshSession: player.historySession, nshIndex: 0 });
+  assert.deepEqual(entries()[at()].state, { nsh: 0, nshSession: player.historySession, nshIndex: 0, nshDepths: [] });
   assert.equal(player.historyIndex, 0);
   assert.equal(player.historyDepth, 0);
 });
@@ -6997,7 +7148,7 @@ test("the app's own back stays put when the browser kept only the current entry 
   // No traversal (`history.go(0)` would reload the page).
   assert.deepEqual(calls.filter(([kind]) => kind === "go" || kind === "left"), []);
   assert.equal(at(), 1);
-  assert.deepEqual(entries()[at()].state, { nsh: 0, nshSession: player.historySession, nshIndex: 0 });
+  assert.deepEqual(entries()[at()].state, { nsh: 0, nshSession: player.historySession, nshIndex: 0, nshDepths: [] });
   assert.equal(player.historyIndex, 0);
   assert.equal(player.ignoredPops, 0);
 });

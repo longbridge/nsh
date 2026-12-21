@@ -726,6 +726,17 @@ function newHistorySession() {
   return `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
 }
 
+/** The entries an earlier load of the page wrote, as its state on the
+ * current entry `state` tells them (`historyState`): the session, the
+ * entry's place and depth, and the depths of those under it; `null` for
+ * an entry no load of the player wrote. */
+function earlierEntries(state) {
+  const { nsh: depth, nshSession: session, nshIndex: index, nshDepths: depths } = state ?? {};
+  if (typeof session !== "string" || !Number.isInteger(depth) || depth < 0 || !Number.isInteger(index)) return null;
+  if (!Array.isArray(depths) || depths.length !== index || !depths.every((d) => Number.isInteger(d) && d >= 0)) return null;
+  return { session, index, depth, depths };
+}
+
 /** The schemes of a navigation that replaces the document; others
  * (`mailto:`, `tel:`) go to another app. */
 const LEAVING_SCHEMES = /^(?:https?|blob|data|file|about):$/;
@@ -9106,16 +9117,27 @@ class Player {
   // and per presented modal, so that the browser's back button goes back
   // in the app. Entries the app takes away itself are gone back over
   // (`history.go`), their `popstate` ignored. Each entry has its depth
-  // (`nsh`) and its place among this load's entries (`nshIndex`): an
-  // address the user typed is an entry at the depth it was typed at, and
-  // a back or forward between entries of one depth moves the app's
-  // address (`change`).
+  // (`nsh`), its place among this load's entries (`nshIndex`) and the
+  // depths of the entries under it (`nshDepths`): an address the user
+  // typed is an entry at the depth it was typed at, and a back or forward
+  // between entries of one depth moves the app's address (`change`).
 
   installHistory() {
     this.historyDepth = 0;
     this.ignoredPops = 0;
+    // A reload, or a page come back to from another document, starts on an
+    // entry an earlier load wrote, with the entries after it kept: the
+    // pages the app first shows over its start take those entries over
+    // (`takeEarlierEntries`) rather than pushing ones that drop them.
+    this.earlierEntries = earlierEntries(history.state);
+    // A press or key of the user's is a navigation of its own: its pages
+    // get new entries, as the browser drops the forward ones for them.
+    for (const type of ["pointerdown", "keydown"]) {
+      window.addEventListener(type, () => (this.earlierEntries = null), { capture: true, once: true });
+    }
     // Entries are this page load's: those of an earlier load (a reload
-    // keeps them, with their depths) are foreign, below this one's.
+    // keeps them, with their depths) are foreign, below this one's, until
+    // its first pages take them over.
     this.historySession = newHistorySession();
     // The current entry's place, and the depth of each entry up to the
     // newest (what a back of the app's own goes back over), and the address
@@ -9287,12 +9309,40 @@ class Player {
    * code wrote on it (a host page's or the app's `pushState`), which an
    * entry rewritten in place keeps. */
   historyState(depth, index = this.historyIndex, kept = history.state) {
-    return { ...(kept ?? {}), nsh: depth, nshSession: this.historySession, nshIndex: index };
+    return { ...(kept ?? {}), nsh: depth, nshSession: this.historySession, nshIndex: index, nshDepths: this.historyDepths.slice(0, index) };
+  }
+
+  /**
+   * The entries of an earlier load (`earlierEntries`) the run started on,
+   * once the pages it shows as it starts go deeper than its first entry
+   * (`depth`): its session goes on from that entry, which becomes the
+   * entry of those pages, so the forward entries after it stay (a push
+   * would drop them) and the entries under it are where its backs go.
+   * Pages deeper than the earlier load's are pushed after it. Returns the
+   * depth the entries now have. An app whose first pages are its root only
+   * (a wide layout) keeps the entry as its first, in a session of its own.
+   */
+  takeEarlierEntries(depth, earlier) {
+    const have = this.historyDepth;
+    if (!earlier || have || this.historyIndex || this.historyDepths.length !== 1 || this.ignoredPops) return have;
+    const at = Math.min(depth, earlier.depth);
+    this.historySession = earlier.session;
+    this.historyIndex = earlier.index;
+    this.historyDepths = [...earlier.depths, at];
+    // The addresses under it are learned as the user lands on them.
+    this.historyUrls = Array(earlier.index);
+    this.historyUrls.push(location.href);
+    if (this.historyBase != null) this.historyBase -= earlier.index;
+    history.replaceState(this.historyState(at), "");
+    this.historyDepth = at;
+    return at;
   }
 
   /** A new run starts at the app's first entry. */
   resetHistory() {
     if (!this.history) return;
+    // A later run starts afresh (the first one starts where the load did).
+    if (this.app) this.earlierEntries = null;
     this.pageUrl = null;
     this.pageUrlPush = false;
     this.pageUrlDepth = null;
@@ -9576,10 +9626,14 @@ class Player {
 
   syncHistory() {
     const depth = this.backDepth();
-    const have = this.historyDepth;
+    let have = this.historyDepth;
     // Entries pushed now would go after the entry a waiting step leaves
     // (`stepHistory`): they are written once its traversal lands.
     if (this.owedTo != null && depth > have) return;
+    // The first pages shown on an earlier load's entry take its entries.
+    const earlierLoad = this.earlierEntries;
+    this.earlierEntries = null;
+    if (depth > have) have = this.takeEarlierEntries(depth, earlierLoad);
     const held = depth > have && this.heldIndex === this.historyIndex && this.holdsBack();
     const earlier = this.writeEarlierUrls(depth, have, held);
     if (held) this.liftHeldEntry();
@@ -9717,6 +9771,7 @@ class Player {
     // A move of the user's: an answer the app owed for the one before is
     // not waited for any more.
     this.endPopAnswer();
+    this.earlierEntries = null;
     const have = this.historyDepth;
     if (e.state?.nshSession !== this.historySession) {
       if (e.state?.nsh == null && location.href !== this.shownUrl && !this.beforeFirstEntry()) {
@@ -9751,6 +9806,8 @@ class Player {
       history.replaceState(this.historyState(0), "");
       this.historyBase = navigationIndex();
       this.firstUrl = location.href;
+      // The pages the app opens for it take the earlier load's entries.
+      this.earlierEntries = earlierEntries(e.state);
       this.tellAddress(true);
       return;
     }
