@@ -165,16 +165,7 @@ use webview2_com::{
 use windows::{
     Win32::{
         Foundation::{HWND, POINT, RECT},
-        Graphics::{
-            Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
-            DirectComposition::IDCompositionVisual2,
-            DirectWrite::{
-                DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_WRAP, IDWriteTextFormat,
-            },
-            Gdi::ScreenToClient,
-        },
+        Graphics::{DirectComposition::IDCompositionVisual2, Gdi::ScreenToClient},
         System::Com::CoCreateGuid,
         UI::{
             Input::{
@@ -190,12 +181,11 @@ use windows::{
     core::{BOOL, HRESULT, HSTRING, IUnknown, Interface, PCWSTR, PWSTR, w},
 };
 
-use super::{Emitter, error};
+use super::{Emitter, draw_placeholder, error};
 use crate::{
     compose::{Placement, Portal},
-    gfx,
     input::{Modifiers, PointerKind, WheelEvent},
-    render::{DrawCx, rect_f},
+    render::DrawCx,
     surface::Surface,
     view::{Hosted, ItemPointer, NshView},
 };
@@ -3412,25 +3402,7 @@ impl Hosted for WebItem {
         if !self.failed.get() {
             return;
         }
-        let Some(format) = placeholder_format() else {
-            return;
-        };
-        let text: Vec<u16> = "WebView is not available on this system"
-            .encode_utf16()
-            .collect();
-        cx.push_clip_rect(0.0, 0.0, size.0, size.1);
-        // SAFETY: a Direct2D call between BeginDraw and EndDraw.
-        unsafe {
-            cx.dc.DrawText(
-                &text,
-                &format,
-                &rect_f(8.0, 0.0, (size.0 - 16.0).max(0.0), size.1),
-                cx.solid(Color::rgba(140, 140, 140, 255)),
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
-        }
-        cx.pop();
+        draw_placeholder(cx, size, "WebView is not available on this system");
     }
 
     fn hit(&self, x: f32, y: f32, size: (f32, f32)) -> bool {
@@ -4272,34 +4244,6 @@ fn start_environment(folder: &str) {
             f(None);
         }
     }
-}
-
-/// The placeholder's text format, made once per thread.
-fn placeholder_format() -> Option<IDWriteTextFormat> {
-    thread_local! {
-        static FORMAT: Option<IDWriteTextFormat> = {
-            // SAFETY: plain DirectWrite calls with valid strings.
-            unsafe {
-                gfx::dwrite()
-                    .CreateTextFormat(
-                        &HSTRING::from("Segoe UI"),
-                        None,
-                        DWRITE_FONT_WEIGHT_NORMAL,
-                        DWRITE_FONT_STYLE_NORMAL,
-                        DWRITE_FONT_STRETCH_NORMAL,
-                        14.0,
-                        &HSTRING::from(""),
-                    )
-                    .ok()
-                    .inspect(|f| {
-                        let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                        let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                        let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-                    })
-            }
-        };
-    }
-    FORMAT.with(Clone::clone)
 }
 
 /// Answers request `request` of `node` (an internal reply event, not a
