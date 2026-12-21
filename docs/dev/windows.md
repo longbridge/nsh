@@ -801,6 +801,13 @@ a `<Window id="main" backdrop>` arrives after the window is made, and only a win
 being made can drop its redirection bitmap. Until a backdrop comes it draws its opaque
 background (`Surface::transparent`).
 
+On those same Windows builds, `app_window::open` also uses DirectComposition for
+normal `<Window>` roots. These are the windows users see when the host stays
+hidden. NVIDIA Overlay can mistake an animated window using an opaque HWND swap
+chain for a game. A premultiplied composition swap chain avoids that detection
+on affected systems. Without a backdrop or transparency, `app_window::background`
+still clears to the opaque theme color and the system backdrop stays off.
+
 ## Local file drops
 
 Views listening to `onFileDrop` register an OLE `IDropTarget` for their surface
