@@ -2299,3 +2299,74 @@ fn date_to_locale_methods_follow_ecma402_required_defaults_and_styles() {
         r#"["1/15/2026, 17",true,"2026","2026, 17:05:09",true,true,"17","2026","17",true,"TypeError","TypeError","TypeError","TypeError","TypeError","TypeError","TypeError","TypeError","1/15/26","5:05 PM","1/15/26","5:05 PM","Invalid Date","Invalid Date"]"#
     );
 }
+
+#[test]
+fn remove_event_listener_ignores_nullish_protects_handlers_and_rejects_primitives() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const log = [];
+
+        // 1. removeEventListener with undefined must not remove `onabort`.
+        const ac1 = new AbortController();
+        ac1.signal.onabort = () => log.push("onabort-1");
+        ac1.signal.removeEventListener("abort", undefined);
+        ac1.abort();
+
+        // 2. Omitting callback must not permanently break reassigned `onabort`.
+        const ac2 = new AbortController();
+        ac2.signal.onabort = () => log.push("stale");
+        ac2.signal.removeEventListener("abort");
+        ac2.signal.onabort = () => log.push("onabort-2");
+        ac2.abort();
+
+        // 3. Passing null is also a no-op and preserves `onabort`.
+        const ac3 = new AbortController();
+        ac3.signal.onabort = () => log.push("onabort-3");
+        ac3.signal.removeEventListener("abort", null);
+        ac3.abort();
+
+        // 4. Setting `onabort = null` still removes the handler attribute.
+        const ac4 = new AbortController();
+        ac4.signal.onabort = () => log.push("removed");
+        ac4.signal.onabort = null;
+        ac4.abort();
+
+        // 5. Non-nullish primitive callbacks and non-EventTarget receivers throw TypeError.
+        const err = (f) => {
+            try {
+                f();
+                return "ok";
+            } catch (e) {
+                return e.name;
+            }
+        };
+        const t = new EventTarget();
+        const errors = [
+            err(() => t.removeEventListener("x", 123)),
+            err(() => t.removeEventListener("x", "fn")),
+            err(() => t.removeEventListener("x", true)),
+            err(() => t.removeEventListener("x", Symbol("s"))),
+            err(() => EventTarget.prototype.removeEventListener.call({}, "x", null)),
+        ];
+
+        // 6. Normal function and EventListenerObject removal keeps working.
+        const fn = () => log.push("fn");
+        const obj = { handleEvent() { log.push("obj"); } };
+        t.addEventListener("ping", fn);
+        t.addEventListener("ping", obj, { capture: true });
+        t.removeEventListener("ping", fn);
+        t.removeEventListener("ping", obj, false);
+        t.dispatchEvent(new Event("ping"));
+        t.removeEventListener("ping", obj, true);
+        t.dispatchEvent(new Event("ping"));
+
+        globalThis.out = { log, errors };
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"{"log":["onabort-1","onabort-2","onabort-3","obj"],"errors":["TypeError","TypeError","TypeError","TypeError","TypeError"]}"#
+    );
+}

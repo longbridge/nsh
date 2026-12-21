@@ -776,6 +776,13 @@ pub(crate) fn passes_key(
     nsh_core::keyboard::input_passes_key(stroke, multiline, composing)
 }
 
+/// Whether an input method is composing text in the focused field.
+pub(crate) fn composing(surface: &Surface) -> bool {
+    focused(surface)
+        .and_then(|view| input_of(&view))
+        .is_some_and(|input| input.composing())
+}
+
 /// The field that has the keyboard focus.
 pub(crate) fn focused(surface: &Surface) -> Option<NshView> {
     let view = FOCUS.with(|f| f.borrow().get(&surface.key()).and_then(|f| f.view.clone()))?;

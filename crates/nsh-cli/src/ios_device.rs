@@ -451,6 +451,7 @@ pub(crate) fn package(
                 .join("_CodeSignature"),
         );
     }
+    let assets = crate::build::crate_assets_for(nsh_core::platform::Os::Ios);
     let app = crate::run::package_ios_with(
         work,
         "ios-device",
@@ -460,7 +461,7 @@ pub(crate) fn package(
         &meta,
         false,
         &keys,
-        &crate::run::dev_host_assets(crate::run::Target::Ios),
+        &assets,
         |app, extensions, _| {
             let step = ui::Step::start("signing the development host for the device");
             crate::app_extensions::sign_device(extensions, identity, &profiles, &dir)?;
