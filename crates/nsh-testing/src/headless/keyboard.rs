@@ -975,6 +975,9 @@ impl Headless {
 
     /// Backspace in input `id`: its last character goes.
     fn backspace(&mut self, id: nsh_core::NodeId) {
+        if self.screen.input(id).is_none_or(|i| !i.config.editable) {
+            return;
+        }
         self.key_press(id, "Backspace");
         let Some(input) = self.screen.input_mut(id) else {
             return;
