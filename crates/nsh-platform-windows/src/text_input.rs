@@ -143,8 +143,8 @@ use windows::{
                 },
             },
             WindowsAndMessaging::{
-                DefWindowProcW, GetCaretBlinkTime, KillTimer, SetTimer, WM_CHAR, WM_CLEAR, WM_COPY,
-                WM_CUT, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT,
+                DefWindowProcW, GetCaretBlinkTime, KillTimer, SetTimer, WM_CHAR, WM_CLEAR,
+                WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT,
                 WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
                 WM_LBUTTONUP, WM_MOUSEMOVE, WS_VSCROLL,
             },
@@ -177,6 +177,40 @@ const ES_AUTOHSCROLL: u32 = 0x0080;
 const MK_LBUTTON: usize = 0x0001;
 const MK_SHIFT: usize = 0x0004;
 const MK_CONTROL: usize = 0x0008;
+
+/// Maximum positive window-pixel origin (and single-line origin magnitude,
+/// single-line client extent, and `Editor::line_metrics` probe size) handed to
+/// RichEdit (`32_000 px`). Keeps single-line coordinates within signed 16-bit
+/// Win32 bounds, stays safely below `msftedit.dll`'s single-line (`CDisplaySL`)
+/// coordinate ceiling (~220k px at 96 DPI), and keeps `line_metrics`'s
+/// HIMETRIC-to-twips conversion (`px * 2540 / dpi * 1440`) well below `i32::MAX`.
+const RICHEDIT_SAFE_ORIGIN: i32 = 32_000;
+
+/// Maximum multiline client extent (and negative origin magnitude) in pixels
+/// handed to RichEdit (`740_000 px`). For multiline inputs, clamping `origin`
+/// to `[-740_000, +32_000]` and `extent` to `[0, 740_000]` keeps every edge
+/// inside `[-740_000, +772_000]` (`772_000 * 1440 = 1_111_680_000 < i32::MAX`
+/// and `772_000 * 2540 = 1_960_880_000 < i32::MAX`), while leaving `origin`
+/// unclamped (`ClientTransform::Identity`) for any visible scroll position
+/// across the full `740,000 px` multiline extent so the visible viewport stays
+/// near RichEdit client `(0, 0)` (well within `pointer()`'s 16-bit `LPARAM`
+/// range, `EM_POSFROMCHAR`, `caret_rect_on`, and IME `TxClientToScreen` /
+/// `TxScreenToClient`).
+const RICHEDIT_MULTILINE_MAX_EXTENT: i32 = 740_000;
+
+/// Allowed window-pixel origin range `(min, max)` for RichEdit's client
+/// rectangle.
+///
+/// Single-line inputs stay within `[-RICHEDIT_SAFE_ORIGIN, +RICHEDIT_SAFE_ORIGIN]`.
+/// Multiline inputs allow negative origins down to `-RICHEDIT_MULTILINE_MAX_EXTENT`
+/// so scrolled tall inputs keep their visible viewport aligned with client `(0, 0)`.
+const fn richedit_origin_bounds(multiline: bool) -> (i32, i32) {
+    if multiline {
+        (-RICHEDIT_MULTILINE_MAX_EXTENT, RICHEDIT_SAFE_ORIGIN)
+    } else {
+        (-RICHEDIT_SAFE_ORIGIN, RICHEDIT_SAFE_ORIGIN)
+    }
+}
 
 /// The text input `view` holds now (`None`: it is no input).
 #[cfg(any(feature = "dev", test))]
@@ -850,32 +884,68 @@ impl InputState {
     }
 
     /// RichEdit's client rectangle: the content box in the window's client
-    /// pixels (one line centered).
+    /// pixels (one line centered), clamped to RichEdit's 32-bit twips-safe
+    /// coordinate envelope so extreme off-screen scroll offsets can never
+    /// trigger `SafeIntException` inside `msftedit.dll`.
     fn client(&self) -> RECT {
+        let multiline = self.multiline();
+        let (origin_min, origin_max) = richedit_origin_bounds(multiline);
+        let extent_limit = if multiline {
+            RICHEDIT_MULTILINE_MAX_EXTENT
+        } else {
+            RICHEDIT_SAFE_ORIGIN
+        };
+        let extent_limit_f32 = extent_limit as f32;
         let (ox, oy) = self.origin.get();
-        let s = self.scale.get().max(0.01);
+        let ox = ox.clamp(origin_min, origin_max);
+        let oy = oy.clamp(origin_min, origin_max);
+        let s = self.scale.get();
+        let s = if s.is_finite() { s.max(0.01) } else { 1.0 };
         let (w, h) = self.size.get();
-        let height = (h * s).round() as i32;
-        let (top, extent) = if self.multiline() {
+        let rw = if w.is_finite() {
+            (w * s).round().clamp(0.0, extent_limit_f32) as i32
+        } else {
+            0
+        };
+        let height = if h.is_finite() {
+            (h * s).round().clamp(0.0, extent_limit_f32) as i32
+        } else {
+            0
+        };
+        let (top, extent) = if multiline {
             (oy, height)
         } else {
             let font = self.font_line();
             let center = (h - font.height) / 2.0;
-            let top = oy + (center * s).round() as i32;
-            if let Some(native) = self.native_line.get().last() {
+            let center_px = if (center * s).is_finite() {
+                (center * s).round() as i64
+            } else {
+                0
+            };
+            let mut top = i64::from(oy).saturating_add(center_px);
+            let extent = if let Some(native) = self.native_line.get().last() {
                 // RichEdit may enlarge the line ascent after a password mode change.
                 // Align the actual baseline to the same centered font box as the placeholder.
-                let baseline = (font.baseline * s).round() as i32;
-                (top + baseline - native.ascent, height.max(native.height))
+                let baseline = if (font.baseline * s).is_finite() {
+                    (font.baseline * s).round() as i64
+                } else {
+                    0
+                };
+                top = top
+                    .saturating_add(baseline)
+                    .saturating_sub(i64::from(native.ascent));
+                height.max(native.height.clamp(0, extent_limit))
             } else {
-                (top, height)
-            }
+                height
+            };
+            let top = top.clamp(i64::from(origin_min), i64::from(origin_max)) as i32;
+            (top, extent.clamp(0, extent_limit))
         };
         RECT {
             left: ox,
             top,
-            right: ox + (w * s).round() as i32,
-            bottom: top + extent,
+            right: ox.saturating_add(rw),
+            bottom: top.saturating_add(extent),
         }
     }
 
@@ -914,13 +984,17 @@ impl InputState {
                 .translate(content.origin.x.0, content.origin.y.0)
                 .then(&m)
         });
+        let multiline = input_of(view).as_deref().is_some_and(Self::multiline);
+        let (origin_min, origin_max) = richedit_origin_bounds(multiline);
+        let origin_min = origin_min as f32;
+        let origin_max = origin_max as f32;
         let origin = content_to_window
             .and_then(|m| m.map(0.0, 0.0))
             .filter(|(x, y)| x.is_finite() && y.is_finite())
             .map_or((0, 0), |(x, y)| {
                 (
-                    (x * window_scale).round() as i32,
-                    (y * window_scale).round() as i32,
+                    (x * window_scale).round().clamp(origin_min, origin_max) as i32,
+                    (y * window_scale).round().clamp(origin_min, origin_max) as i32,
                 )
             });
         let transform = richedit::ClientTransform::from_matrix_scales(
@@ -978,8 +1052,19 @@ impl InputState {
             && self.composing.get().is_none()
             && !e.is_composing()
         {
-            let s = self.scale.get().max(0.01);
-            let (width, height) = ((w * s).round() as i32, (h * s).round() as i32);
+            let s = self.scale.get();
+            let s = if s.is_finite() { s.max(0.01) } else { 1.0 };
+            let limit = RICHEDIT_SAFE_ORIGIN as f32;
+            let width = if w.is_finite() {
+                (w * s).round().clamp(0.0, limit) as i32
+            } else {
+                0
+            };
+            let height = if h.is_finite() {
+                (h * s).round().clamp(0.0, limit) as i32
+            } else {
+                0
+            };
             if width > 0 && height > 0 {
                 match e.line_metrics(width, height) {
                     Ok(line) if line.height > 0 => self.native_line.set(NativeLine::Fresh(line)),
@@ -1230,6 +1315,35 @@ impl InputState {
         };
         let highlight = self.highlight(color);
         self.invalidate_native_line();
+        // If a tall multiline field is switching to single-line, shrink an
+        // oversized client rectangle before notifying RichEdit of the bit/format
+        // change so single-line layout (`CDisplaySL`) never observes a huge
+        // multiline extent.
+        let shrink_client = if !config.multiline {
+            let old = e.props().client;
+            let oversized = old.right.saturating_sub(old.left) > RICHEDIT_SAFE_ORIGIN
+                || old.bottom.saturating_sub(old.top) > RICHEDIT_SAFE_ORIGIN
+                || old.left.abs() > RICHEDIT_SAFE_ORIGIN
+                || old.top.abs() > RICHEDIT_SAFE_ORIGIN;
+            if oversized {
+                let next = self.client();
+                if old != RECT::default() {
+                    e.shift_caret(next.left - old.left, next.top - old.top);
+                }
+                Some(next)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut notify = TXTBIT_CHARFORMATCHANGE
+            | TXTBIT_PARAFORMATCHANGE
+            | TXTBIT_MAXLENGTHCHANGE
+            | TXTBIT_SCROLLBARCHANGE;
+        if shrink_client.is_some() {
+            notify |= TXTBIT_CLIENTRECTCHANGE | TXTBIT_EXTENTCHANGE;
+        }
         e.update(
             |p| {
                 let cf = &mut p.char_format;
@@ -1294,14 +1408,14 @@ impl InputState {
                 pf.bLineSpacingRule = 4;
                 pf.dyLineSpacing = (line * s * twips).round() as i32;
                 p.bits = bits;
+                if let Some(client) = shrink_client {
+                    p.client = client;
+                }
                 p.max_length = limit;
                 p.scroll = scroll_flags(&config);
                 p.highlight = highlight;
             },
-            TXTBIT_CHARFORMATCHANGE
-                | TXTBIT_PARAFORMATCHANGE
-                | TXTBIT_MAXLENGTHCHANGE
-                | TXTBIT_SCROLLBARCHANGE,
+            notify,
         );
         if self.use_gdi.get() == resolved.gdi_custom {
             self.font_generation.set(generation);
@@ -1444,8 +1558,8 @@ impl InputState {
         let (ox, oy) = self.origin.get();
         let s = self.scale.get().max(0.01);
         (
-            (caret.x - ox) as f32 / s,
-            (caret.y - oy) as f32 / s,
+            caret.x.saturating_sub(ox) as f32 / s,
+            caret.y.saturating_sub(oy) as f32 / s,
             caret.width as f32 / s,
             caret.height as f32 / s,
         )
@@ -3534,9 +3648,16 @@ pub(crate) fn pointer(surface: &Rc<Surface>, view: &NshView, event: &ItemPointer
     input.follow(view);
     let content = content_rect(view, &input);
     let (ox, oy) = input.origin.get();
-    let s = input.scale.get().max(0.01);
-    let x = ox + ((event.x - content.origin.x.0) * s).round() as i32;
-    let y = oy + ((event.y - content.origin.y.0) * s).round() as i32;
+    let s = input.scale.get();
+    let s = if s.is_finite() { s.max(0.01) } else { 1.0 };
+    let dx = (event.x - content.origin.x.0) * s;
+    let dy = (event.y - content.origin.y.0) * s;
+    let x = i64::from(ox)
+        .saturating_add(if dx.is_finite() { dx.round() as i64 } else { 0 })
+        .clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i32;
+    let y = i64::from(oy)
+        .saturating_add(if dy.is_finite() { dy.round() as i64 } else { 0 })
+        .clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i32;
     let mut keys = 0;
     if event.modifiers.shift {
         keys |= MK_SHIFT;
@@ -3732,24 +3853,14 @@ pub(crate) fn open_edit_menu(
     crate::chrome::popup_edit_menu(surface, items, at);
 }
 
-/// A right click on field `view`, or the Menu key or Shift+F10 in it: it
-/// takes the focus (keeping its selection) and shows Windows' edit menu,
-/// each item RichEdit's own command, at `at` (in screen pixels) or at the
-/// pointer.
-pub(crate) fn context_menu(
-    surface: &Rc<Surface>,
+fn context_menu_items(
+    surface: &Surface,
     view: &NshView,
-    at: Option<windows::Win32::Foundation::POINT>,
-) {
+    input: &InputState,
+) -> Vec<crate::chrome::LocalItem> {
     use nsh_core::desktop::MenuRole;
 
     use crate::chrome::{Action, LocalItem};
-    let Some(input) = input_of(view) else {
-        return;
-    };
-    if focused(surface).as_ref() != Some(view) {
-        set_focus(surface, Some(view));
-    }
     let (editable, secure) = {
         let c = input.config.borrow();
         (c.editable, c.secure)
@@ -3765,6 +3876,22 @@ pub(crate) fn context_menu(
             if let Some(input) = input_of(&view) {
                 input.send(msg, wparam, lparam);
                 process(s, &view, &input);
+            }
+        })
+    };
+    let copy_action: Action = {
+        let view = view.clone();
+        Rc::new(move |s: &Rc<Surface>| {
+            if let Some(input) = input_of(&view) {
+                copy(s, &view, &input);
+            }
+        })
+    };
+    let cut_action: Action = {
+        let view = view.clone();
+        Rc::new(move |s: &Rc<Surface>| {
+            if let Some(input) = input_of(&view) {
+                cut(s, &view, &input);
             }
         })
     };
@@ -3784,59 +3911,71 @@ pub(crate) fn context_menu(
             enabled,
             action,
         };
+    vec![
+        item(
+            Some(MenuRole::Undo),
+            "",
+            editable && can_undo,
+            command(EM_UNDO, 0, 0),
+        ),
+        LocalItem::Separator,
+        item(
+            Some(MenuRole::Cut),
+            "",
+            editable && !input.is_composing() && selected && !secure,
+            cut_action,
+        ),
+        item(Some(MenuRole::Copy), "", selected && !secure, copy_action),
+        item(
+            Some(MenuRole::Paste),
+            "",
+            can_paste(input)
+                && crate::system::clipboard_has_paste_payload(
+                    view.state().events.contains(EventKind::Paste),
+                ),
+            paste_action,
+        ),
+        item(
+            None,
+            delete.as_deref().unwrap_or("Delete"),
+            editable && selected,
+            command(WM_CLEAR, 0, 0),
+        ),
+        LocalItem::Separator,
+        item(
+            Some(MenuRole::SelectAll),
+            "",
+            len > 0 && !(start == 0 && end >= len),
+            {
+                let view = view.clone();
+                Rc::new(move |s: &Rc<Surface>| {
+                    if let Some(input) = input_of(&view) {
+                        input.select_all();
+                        process(s, &view, &input);
+                    }
+                })
+            },
+        ),
+    ]
+}
+
+/// A right click on field `view`, or the Menu key or Shift+F10 in it: it
+/// takes the focus (keeping its selection) and shows Windows' edit menu at
+/// `at` (in screen pixels) or at the pointer.
+pub(crate) fn context_menu(
+    surface: &Rc<Surface>,
+    view: &NshView,
+    at: Option<windows::Win32::Foundation::POINT>,
+) {
+    let Some(input) = input_of(view) else {
+        return;
+    };
+    if focused(surface).as_ref() != Some(view) {
+        set_focus(surface, Some(view));
+    }
     crate::chrome::popup_actions_at(
         surface,
-        vec![
-            item(
-                Some(MenuRole::Undo),
-                "",
-                editable && can_undo,
-                command(EM_UNDO, 0, 0),
-            ),
-            LocalItem::Separator,
-            item(
-                Some(MenuRole::Cut),
-                "",
-                editable && selected && !secure,
-                command(WM_CUT, 0, 0),
-            ),
-            item(
-                Some(MenuRole::Copy),
-                "",
-                selected && !secure,
-                command(WM_COPY, 0, 0),
-            ),
-            item(
-                Some(MenuRole::Paste),
-                "",
-                can_paste(&input)
-                    && crate::system::clipboard_has_paste_payload(
-                        view.state().events.contains(EventKind::Paste),
-                    ),
-                paste_action,
-            ),
-            item(
-                None,
-                delete.as_deref().unwrap_or("Delete"),
-                editable && selected,
-                command(WM_CLEAR, 0, 0),
-            ),
-            LocalItem::Separator,
-            item(
-                Some(MenuRole::SelectAll),
-                "",
-                len > 0 && !(start == 0 && end >= len),
-                {
-                    let view = view.clone();
-                    Rc::new(move |s: &Rc<Surface>| {
-                        if let Some(input) = input_of(&view) {
-                            input.select_all();
-                            process(s, &view, &input);
-                        }
-                    })
-                },
-            ),
-        ],
+        context_menu_items(surface, view, &input),
         at,
         // At a corner of the field (the keyboard's menu): a right-to-left
         // layout's is its bottom-end one, which the menu opens leftwards from.
@@ -3949,16 +4088,22 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
             forward(&input)
         }
         _ if vk == VK_BACK.0 || vk == VK_DELETE.0 => {
+            if vk == VK_DELETE.0 && m.shift && !m.ctrl && m.alt {
+                return false;
+            }
             if !editable {
+                return true;
+            }
+            if vk == VK_DELETE.0 && m.shift && !m.ctrl {
+                cut(surface, &view, &input);
                 return true;
             }
             let empty = input.units().is_empty();
             send_key(&input, vk, m);
             // Backspace in an empty field deletes nothing but is still a
-            // key press; Shift+Delete cuts, which is no key press.
+            // key press.
             let changed = process(surface, &view, &input);
-            let cut = vk == VK_DELETE.0 && m.shift && !m.ctrl;
-            if (changed || (vk == VK_BACK.0 && empty)) && !cut {
+            if changed || (vk == VK_BACK.0 && empty) {
                 key_press(surface, &view, "Backspace");
             }
             true
@@ -4004,17 +4149,32 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
             // `selectable_view::key`: a chat's composer keeps the focus
             // while the messages above it are selected. What the field
             // selects itself still copies first.
-            0x43 if copy_is_elsewhere(surface, &input) => false,
+            0x43 if !m.shift && copy_is_elsewhere(surface, &input) => false,
             _ if vk == VK_INSERT.0 && !m.shift && copy_is_elsewhere(surface, &input) => false,
-            // Select all, copy, cut, undo: RichEdit's (a password copies
-            // and cuts nothing).
+            // Select all: plain selection without rich text's trailing
+            // paragraph mark (never forward Ctrl+Shift+A).
             0x41 if !m.shift => {
                 input.select_all();
                 process(surface, &view, &input);
                 true
             }
-            0x41 | 0x43 | 0x58 => forward(&input),
-            _ if vk == VK_INSERT.0 && !m.shift => forward(&input),
+            // Copy and cut go through our own Win32 clipboard helpers rather
+            // than RichEdit's OLE WM_COPY/WM_CUT path, which can raise an
+            // uncaught C++ exception inside msftedit.dll on windowless hosts.
+            // Also guard `!m.shift` so Ctrl+Shift+C/X never hit RichEdit's
+            // formatting shortcuts.
+            0x43 if !m.shift => {
+                copy(surface, &view, &input);
+                true
+            }
+            _ if vk == VK_INSERT.0 && !m.shift => {
+                copy(surface, &view, &input);
+                true
+            }
+            0x58 if !m.shift => {
+                cut(surface, &view, &input);
+                true
+            }
             0x56 => {
                 if can_paste(&input) {
                     paste(surface, &view, &input);
@@ -4044,6 +4204,68 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
             true
         }
         _ => false,
+    }
+}
+
+/// The top-level window that should own clipboard data copied or cut from
+/// `view` (its own `<Window>` when hosted in a secondary window, otherwise the
+/// surface's main window).
+fn clipboard_owner(surface: &Surface, view: &NshView) -> HWND {
+    let shown = crate::app_window::hwnd_showing(surface, view);
+    if shown.is_invalid() {
+        surface.hwnd()
+    } else {
+        shown
+    }
+}
+
+/// The field's selected plain text, or `None` when nothing is selected or the
+/// field is a password input (passwords copy and cut nothing).
+fn selected_text(input: &InputState) -> Option<String> {
+    if input.config.borrow().secure {
+        return None;
+    }
+    let (a, b) = input.selection();
+    let start = a.min(b) as usize;
+    let end = a.max(b) as usize;
+    if start >= end {
+        return None;
+    }
+    let units = input.units();
+    let start = start.min(units.len());
+    let end = end.min(units.len());
+    (start < end).then(|| String::from_utf16_lossy(&units[start..end]))
+}
+
+fn write_clipboard_text(owner: HWND, text: &str) -> bool {
+    #[cfg(test)]
+    if let Some(written) = tests::try_write_test_clipboard(owner, text) {
+        return written;
+    }
+    crate::system::set_clipboard_text(owner, text)
+}
+
+/// Copies the field's selection onto the system clipboard directly via Win32
+/// (`OpenClipboard` / `SetClipboardData`), avoiding RichEdit's OLE `WM_COPY`.
+fn copy(surface: &Surface, view: &NshView, input: &InputState) {
+    if let Some(text) = selected_text(input) {
+        write_clipboard_text(clipboard_owner(surface, view), &text);
+    }
+}
+
+/// Cuts the field's selection onto the system clipboard directly via Win32 and
+/// removes it via `EM_REPLACESEL` (preserving RichEdit's undo stack). Nothing
+/// happens in a read-only field, during an IME composition, or if the
+/// clipboard cannot be written.
+fn cut(surface: &Surface, view: &NshView, input: &InputState) {
+    if !input.config.borrow().editable || input.is_composing() {
+        return;
+    }
+    if let Some(text) = selected_text(input)
+        && write_clipboard_text(clipboard_owner(surface, view), &text)
+    {
+        replace_selection(input, "");
+        process(surface, view, input);
     }
 }
 
@@ -8407,6 +8629,369 @@ mod tests {
         destroyed(&surface);
     }
 
+    #[derive(Default)]
+    struct TestClipboardState {
+        writable: bool,
+        last_owner: Option<HWND>,
+        text: Option<String>,
+        writes: usize,
+    }
+
+    thread_local! {
+        static TEST_CLIPBOARD: RefCell<Option<Rc<RefCell<TestClipboardState>>>> =
+            const { RefCell::new(None) };
+    }
+
+    pub(super) fn try_write_test_clipboard(owner: HWND, text: &str) -> Option<bool> {
+        let sink = TEST_CLIPBOARD.with(|slot| slot.borrow().clone())?;
+        let mut s = sink.borrow_mut();
+        s.last_owner = Some(owner);
+        s.writes += 1;
+        if s.writable {
+            s.text = Some(text.to_owned());
+            Some(true)
+        } else {
+            Some(false)
+        }
+    }
+
+    struct TestClipboard {
+        state: Rc<RefCell<TestClipboardState>>,
+    }
+
+    impl TestClipboard {
+        fn install() -> Self {
+            let state = Rc::new(RefCell::new(TestClipboardState {
+                writable: true,
+                ..Default::default()
+            }));
+            TEST_CLIPBOARD.with(|slot| *slot.borrow_mut() = Some(state.clone()));
+            Self { state }
+        }
+
+        fn set_writable(&self, writable: bool) {
+            self.state.borrow_mut().writable = writable;
+        }
+
+        fn last_owner(&self) -> Option<HWND> {
+            self.state.borrow().last_owner
+        }
+
+        fn text(&self) -> Option<String> {
+            self.state.borrow().text.clone()
+        }
+
+        fn writes(&self) -> usize {
+            self.state.borrow().writes
+        }
+    }
+
+    impl Drop for TestClipboard {
+        fn drop(&mut self) {
+            TEST_CLIPBOARD.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    /// Regression for Windows windowless RichEdit OLE clipboard crashes:
+    /// copy and cut bypass RichEdit's OLE `WM_COPY`/`WM_CUT` path via Win32
+    /// clipboard helpers on a non-OLE thread, `Ctrl+Shift+A/C/X` and
+    /// `Alt+Shift+Delete` are never forwarded into RichEdit, cut preserves
+    /// undo, refuses data loss on clipboard write failure, and respects IME
+    /// composition, and password inputs copy and cut nothing.
+    #[test]
+    fn copy_cut_and_ctrl_shift_c_are_safe_without_richedit_ole() {
+        use nsh_core::desktop::MenuRole;
+
+        use crate::chrome::LocalItem;
+
+        struct HiddenWindowGuard {
+            surface: Rc<Surface>,
+            hwnd: HWND,
+        }
+        impl Drop for HiddenWindowGuard {
+            fn drop(&mut self) {
+                set_focus(&self.surface, None);
+                destroyed(&self.surface);
+                // SAFETY: destroys this test's own hidden window.
+                let _ =
+                    unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.hwnd) };
+            }
+        }
+
+        let key_event = |vk: u16, modifiers: Modifiers| KeyEvent {
+            vk,
+            down: true,
+            repeat: false,
+            modifiers,
+            scan: 0,
+            extended: vk == VK_DELETE.0 || vk == VK_INSERT.0,
+            sys: false,
+            translated: false,
+            time: None,
+        };
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let alt_shift = Modifiers {
+            alt: true,
+            shift: true,
+            ..Default::default()
+        };
+
+        let clip = TestClipboard::install();
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        let hwnd = crate::window::create(&surface, "NSH clipboard test", (200, 100), None, false)
+            .expect("hidden test window");
+        let _guard = HiddenWindowGuard {
+            surface: surface.clone(),
+            hwnd,
+        };
+
+        let view = NshView::new(99, nsh_core::ViewKind::Input);
+        view.insert_before(&surface.root, None);
+        view.state_mut().events.set(EventKind::KeyPress, true);
+        create(&surface, &view);
+        config(&surface, &view, &InputConfig::default());
+        set_focus(&surface, Some(&view));
+        let input = input_of(&view).expect("input");
+        let formula = "=VLOOKUP(A2,Sheet2!$A$1:$D$500,3,FALSE)";
+        input.with_editor(|e| e.set_text(formula));
+        input.select_all();
+        process(&surface, &view, &input);
+        surface.take_events();
+        assert_eq!(selected_text(&input).as_deref(), Some(formula));
+
+        let menu_item = |role: MenuRole| {
+            context_menu_items(&surface, &view, &input)
+                .into_iter()
+                .find_map(|item| match item {
+                    LocalItem::Item {
+                        role: Some(r),
+                        enabled,
+                        action,
+                        ..
+                    } if r == role => Some((enabled, action)),
+                    _ => None,
+                })
+                .expect("context menu item")
+        };
+
+        // Ctrl+Shift+A/C/X and Alt+Shift+Delete must never be forwarded into RichEdit.
+        for vk in [0x41_u16, 0x43, 0x58] {
+            assert!(
+                !key(&surface, &key_event(vk, ctrl_shift)),
+                "Ctrl+Shift+{vk:#X} must not be forwarded into RichEdit"
+            );
+            assert_eq!(input.text(), formula);
+            assert_eq!(clip.writes(), 0);
+        }
+        assert!(
+            !key(&surface, &key_event(VK_DELETE.0, alt_shift)),
+            "Alt+Shift+Delete must not fall through to RichEdit"
+        );
+        assert_eq!(input.text(), formula);
+        assert_eq!(clip.writes(), 0);
+
+        // Plain Alt+Backspace (classic Edit undo) and Alt+Delete remain handled
+        // by RichEdit without touching the clipboard.
+        assert!(
+            key(&surface, &key_event(VK_BACK.0, alt)),
+            "Alt+Backspace must remain handled"
+        );
+        assert!(
+            key(&surface, &key_event(VK_DELETE.0, alt)),
+            "Alt+Delete must remain handled"
+        );
+        assert_eq!(clip.writes(), 0);
+        input.with_editor(|e| e.set_text(formula));
+        input.select_all();
+        process(&surface, &view, &input);
+        surface.take_events();
+
+        // Ctrl+C, Ctrl+Insert, and context menu Copy write selected plain text with hwnd owner.
+        assert!(
+            key(&surface, &key_event(0x43, ctrl)),
+            "Ctrl+C should copy via native helper"
+        );
+        assert_eq!(clip.last_owner(), Some(hwnd));
+        assert_eq!(clip.text().as_deref(), Some(formula));
+        assert_eq!(clip.writes(), 1);
+        assert_eq!(input.text(), formula);
+
+        assert!(
+            key(&surface, &key_event(VK_INSERT.0, ctrl)),
+            "Ctrl+Insert should copy via native helper"
+        );
+        assert_eq!(clip.last_owner(), Some(hwnd));
+        assert_eq!(clip.text().as_deref(), Some(formula));
+        assert_eq!(clip.writes(), 2);
+
+        let (copy_enabled, copy_action) = menu_item(MenuRole::Copy);
+        assert!(copy_enabled);
+        copy_action(&surface);
+        assert_eq!(clip.last_owner(), Some(hwnd));
+        assert_eq!(clip.text().as_deref(), Some(formula));
+        assert_eq!(clip.writes(), 3);
+
+        // Ctrl+X cuts via Win32 clipboard + EM_REPLACESEL, emits ChangeText,
+        // and preserves RichEdit's undo stack (Ctrl+Z restores the cut text).
+        surface.take_events();
+        assert!(
+            key(&surface, &key_event(0x58, ctrl)),
+            "Ctrl+X should cut via native helper"
+        );
+        assert_eq!(input.text(), "");
+        assert_eq!(clip.last_owner(), Some(hwnd));
+        assert_eq!(clip.text().as_deref(), Some(formula));
+        assert_eq!(clip.writes(), 4);
+        let cut_events = surface.take_events();
+        assert!(
+            cut_events.iter().any(|(ev_id, kind, payload)| {
+                *ev_id == 99
+                    && *kind == EventKind::ChangeText
+                    && matches!(payload, EventPayload::Text { text, .. } if text.is_empty())
+            }),
+            "Ctrl+X must emit ChangeText with the emptied text: {cut_events:?}"
+        );
+        assert!(
+            key(&surface, &key_event(0x5A, ctrl)),
+            "Ctrl+Z should undo the cut"
+        );
+        assert_eq!(input.text(), formula);
+
+        // Shift+Delete cuts selected text, emits ChangeText without KeyPress("Backspace"),
+        // and preserves undo.
+        input.send(EM_SETSEL, 1, 8);
+        process(&surface, &view, &input);
+        surface.take_events();
+        assert!(
+            key(&surface, &key_event(VK_DELETE.0, shift)),
+            "Shift+Delete should cut via native helper"
+        );
+        assert_eq!(clip.last_owner(), Some(hwnd));
+        assert_eq!(clip.text().as_deref(), Some("VLOOKUP"));
+        assert_eq!(input.text(), "=(A2,Sheet2!$A$1:$D$500,3,FALSE)");
+        let shift_del_events = surface.take_events();
+        assert!(
+            shift_del_events.iter().any(|(ev_id, kind, payload)| {
+                *ev_id == 99
+                    && *kind == EventKind::ChangeText
+                    && matches!(payload, EventPayload::Text { text, .. } if text == "=(A2,Sheet2!$A$1:$D$500,3,FALSE)")
+            }),
+            "Shift+Delete must emit ChangeText: {shift_del_events:?}"
+        );
+        assert!(
+            !shift_del_events
+                .iter()
+                .any(|(_, kind, _)| *kind == EventKind::KeyPress),
+            "Shift+Delete cut must not emit KeyPress(\"Backspace\"): {shift_del_events:?}"
+        );
+        assert!(key(&surface, &key_event(0x5A, ctrl)));
+        assert_eq!(input.text(), formula);
+
+        // Context menu Cut writes the selection, deletes it, emits ChangeText, and preserves undo.
+        input.send(EM_SETSEL, 1, 8);
+        process(&surface, &view, &input);
+        surface.take_events();
+        let (cut_enabled, cut_action) = menu_item(MenuRole::Cut);
+        assert!(cut_enabled);
+        cut_action(&surface);
+        assert_eq!(clip.last_owner(), Some(hwnd));
+        assert_eq!(clip.text().as_deref(), Some("VLOOKUP"));
+        assert_eq!(input.text(), "=(A2,Sheet2!$A$1:$D$500,3,FALSE)");
+        let menu_cut_events = surface.take_events();
+        assert!(
+            menu_cut_events.iter().any(|(ev_id, kind, payload)| {
+                *ev_id == 99
+                    && *kind == EventKind::ChangeText
+                    && matches!(payload, EventPayload::Text { text, .. } if text == "=(A2,Sheet2!$A$1:$D$500,3,FALSE)")
+            }),
+            "Context menu Cut must emit ChangeText: {menu_cut_events:?}"
+        );
+        assert!(key(&surface, &key_event(0x5A, ctrl)));
+        assert_eq!(input.text(), formula);
+
+        // When the clipboard cannot be written (OpenClipboard locked), cut must not delete text.
+        input.select_all();
+        process(&surface, &view, &input);
+        surface.take_events();
+        clip.set_writable(false);
+        let before_failed_writes = clip.writes();
+        assert!(key(&surface, &key_event(0x58, ctrl)));
+        assert!(key(&surface, &key_event(VK_DELETE.0, shift)));
+        assert_eq!(clip.writes(), before_failed_writes + 2);
+        assert_eq!(input.text(), formula);
+        assert!(surface.take_events().is_empty());
+        clip.set_writable(true);
+
+        // Active IME composition blocks cut (Ctrl+X, Shift+Delete, and context menu Cut).
+        input.with_editor(|e| e.set_text("abc"));
+        input.send(EM_SETSEL, 3, 3);
+        process(&surface, &view, &input);
+        let before_ime_writes = clip.writes();
+        let _ = ime(
+            &surface,
+            hwnd,
+            WM_IME_STARTCOMPOSITION,
+            WPARAM(0),
+            LPARAM(0),
+        );
+        assert!(input.is_composing());
+        // Select text while composing so cut is blocked solely by `is_composing()`.
+        input.select_all();
+        assert_eq!(selected_text(&input).as_deref(), Some("abc"));
+        assert!(key(&surface, &key_event(0x58, ctrl)));
+        assert!(key(&surface, &key_event(VK_DELETE.0, shift)));
+        let (cut_enabled_ime, cut_action_ime) = menu_item(MenuRole::Cut);
+        assert!(!cut_enabled_ime);
+        cut_action_ime(&surface);
+        assert_eq!(input.text(), "abc");
+        assert_eq!(clip.writes(), before_ime_writes);
+        let _ = ime(&surface, hwnd, WM_IME_ENDCOMPOSITION, WPARAM(0), LPARAM(0));
+        assert!(!input.is_composing());
+
+        // Password fields copy and cut nothing and disable Copy and Cut menu items.
+        config(
+            &surface,
+            &view,
+            &InputConfig {
+                secure: true,
+                ..Default::default()
+            },
+        );
+        input.with_editor(|e| e.set_text("secret"));
+        input.select_all();
+        process(&surface, &view, &input);
+        assert_eq!(selected_text(&input), None);
+        let (copy_enabled_sec, copy_action_sec) = menu_item(MenuRole::Copy);
+        let (cut_enabled_sec, cut_action_sec) = menu_item(MenuRole::Cut);
+        assert!(!copy_enabled_sec);
+        assert!(!cut_enabled_sec);
+        let before_sec_writes = clip.writes();
+        copy_action_sec(&surface);
+        cut_action_sec(&surface);
+        assert!(key(&surface, &key_event(0x43, ctrl)));
+        assert!(key(&surface, &key_event(0x58, ctrl)));
+        assert!(key(&surface, &key_event(VK_DELETE.0, shift)));
+        assert_eq!(clip.writes(), before_sec_writes);
+        assert_eq!(input.text(), "secret");
+    }
+
     fn delete_key_event(vk: u16, modifiers: Modifiers) -> crate::input::KeyEvent {
         crate::input::KeyEvent {
             vk,
@@ -8496,29 +9081,7 @@ mod tests {
     /// the caret is at the end, and not on a `Shift+Delete` cut).
     #[test]
     fn delete_in_non_empty_input_reports_backspace_only_when_deleting() {
-        struct OleGuard {
-            initialized: bool,
-            prev_clipboard: Option<String>,
-        }
-        impl Drop for OleGuard {
-            fn drop(&mut self) {
-                if let Some(prev) = self.prev_clipboard.as_deref() {
-                    crate::system::set_clipboard_text(HWND::default(), prev);
-                }
-                if self.initialized {
-                    // SAFETY: pairs the successful `OleInitialize` on this thread
-                    // after the test's surface and RichEdit have been dropped.
-                    unsafe { windows::Win32::System::Ole::OleUninitialize() };
-                }
-            }
-        }
-        let prev_clipboard = crate::system::clipboard_text();
-        // SAFETY: paired with `OleUninitialize` in `OleGuard::drop` on this thread.
-        let initialized = unsafe { windows::Win32::System::Ole::OleInitialize(None) }.is_ok();
-        let _ole = OleGuard {
-            initialized,
-            prev_clipboard,
-        };
+        let clip = TestClipboard::install();
 
         let surface = Surface::new(Default::default());
         surface.record_events();
@@ -8564,11 +9127,350 @@ mod tests {
         };
         assert!(key(&surface, &delete_key_event(VK_DELETE.0, shift)));
         assert_eq!(input.text(), "c");
+        assert_eq!(clip.text().as_deref(), Some("b"));
         assert!(
             recorded_key_presses(&surface).is_empty(),
             "Shift+Delete cut must not emit KeyPress(\"Backspace\")"
         );
 
+        destroyed(&surface);
+    }
+
+    #[test]
+    fn extreme_scroll_offset_clamps_richedit_client_rect_and_survives_focus_and_blur() {
+        let twips_safe = |px: i32| i64::from(px).abs() * 1440 < i64::from(i32::MAX);
+        let assert_rect_twips_safe = |rc: RECT, ctx: &str| {
+            assert!(
+                twips_safe(rc.left)
+                    && twips_safe(rc.top)
+                    && twips_safe(rc.right)
+                    && twips_safe(rc.bottom)
+                    && rc.right >= rc.left
+                    && rc.bottom >= rc.top
+                    && twips_safe(rc.right - rc.left)
+                    && twips_safe(rc.bottom - rc.top),
+                "{ctx}: client rect {rc:?} violates 32-bit twips-safety invariant"
+            );
+        };
+
+        let surface = Surface::new(Default::default());
+        surface.resized((1280, 801), 1.0);
+        let (view, input, mut cfg) = make_input_with_family(&surface, 510, "Segoe UI", "");
+        view.insert_before(&surface.root, None);
+
+        // Simulate an input inside a large virtualized canvas or data grid
+        // scrolled millions of points off-screen in either direction.
+        for offset_y in [25_165_800.0_f32, -25_165_800.0_f32] {
+            view.state_mut().frame = Bounds::new(
+                Point::new(Points(71.0), Points(offset_y)),
+                Size::new(Points(64.0), Points(24.0)),
+            );
+            for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+                let content = content_rect(&view, &input);
+                let ((ox, oy), _) = InputState::geometry_of_scales(&view, content, scale, scale);
+                assert!(
+                    twips_safe(ox) && twips_safe(oy),
+                    "origin ({ox}, {oy}) at offset {offset_y} scale {scale} must stay twips-safe"
+                );
+            }
+            // Real Win32 RichEdit focus -> follow -> client -> blur cycle must
+            // never throw or crash.
+            focus(&view);
+            input.follow(&view);
+            let rc = input.client();
+            assert_rect_twips_safe(rc, "extreme scroll offset");
+            blur(&view);
+        }
+
+        // Huge finite and non-finite dimensions clamp cleanly for both
+        // multiline and single-line inputs (including `line_metrics`).
+        for multiline in [true, false] {
+            cfg.multiline = multiline;
+            config(&surface, &view, &cfg);
+            view.state_mut().frame = Bounds::new(
+                Point::new(Points(71.0), Points(25_165_800.0)),
+                Size::new(Points(1_000_000.0), Points(1_000_000.0)),
+            );
+            content(
+                &view,
+                Bounds::new(
+                    Point::default(),
+                    Size::new(Points(1_000_000.0), Points(1_000_000.0)),
+                ),
+            );
+            focus(&view);
+            input.follow(&view);
+            let rc_huge = input.client();
+            assert_rect_twips_safe(rc_huge, "huge finite dimensions");
+            assert!(
+                rc_huge.right > rc_huge.left && rc_huge.bottom > rc_huge.top,
+                "clamped huge client rect {rc_huge:?} should retain positive extent"
+            );
+            blur(&view);
+
+            input.origin.set((i32::MAX, i32::MIN));
+            input.set_size((f32::INFINITY, f32::NAN));
+            let rc_nonfinite = input.client();
+            assert_rect_twips_safe(rc_nonfinite, "non-finite dimensions");
+            assert_eq!(rc_nonfinite.right, rc_nonfinite.left);
+            if multiline {
+                assert_eq!(rc_nonfinite.bottom, rc_nonfinite.top);
+            } else {
+                // Single-line inputs with huge height and `NativeLine` metrics
+                // (including pathological ascent/height values) must keep `top`
+                // and `bottom` within 32-bit twips-safe bounds.
+                for (origin, size, native) in [
+                    (
+                        (71, RICHEDIT_SAFE_ORIGIN),
+                        (200.0_f32, 1_000_000.0_f32),
+                        richedit::LineMetrics {
+                            height: 24,
+                            ascent: 18,
+                        },
+                    ),
+                    (
+                        (71, RICHEDIT_SAFE_ORIGIN),
+                        (200.0_f32, 1_000_000.0_f32),
+                        richedit::LineMetrics {
+                            height: i32::MAX,
+                            ascent: i32::MIN,
+                        },
+                    ),
+                    (
+                        (71, -RICHEDIT_SAFE_ORIGIN),
+                        (200.0_f32, 1_000_000.0_f32),
+                        richedit::LineMetrics {
+                            height: -100,
+                            ascent: i32::MAX,
+                        },
+                    ),
+                ] {
+                    input.origin.set(origin);
+                    input.set_size(size);
+                    input.native_line.set(NativeLine::Fresh(native));
+                    let rc_single = input.client();
+                    assert_rect_twips_safe(rc_single, "single-line huge height with NativeLine");
+                }
+            }
+        }
+
+        destroyed(&surface);
+    }
+
+    #[test]
+    fn tall_scrolled_multiline_input_keeps_visible_band_inside_client() {
+        let twips_and_himetric_safe = |px: i32| {
+            let mag = i64::from(px).abs();
+            mag * 1440 < i64::from(i32::MAX) && mag * 2540 < i64::from(i32::MAX)
+        };
+        let assert_rect_safe = |rc: RECT, ctx: &str| {
+            assert!(
+                twips_and_himetric_safe(rc.left)
+                    && twips_and_himetric_safe(rc.top)
+                    && twips_and_himetric_safe(rc.right)
+                    && twips_and_himetric_safe(rc.bottom)
+                    && rc.right >= rc.left
+                    && rc.bottom >= rc.top
+                    && twips_and_himetric_safe(rc.right - rc.left)
+                    && twips_and_himetric_safe(rc.bottom - rc.top),
+                "{ctx}: client rect {rc:?} must satisfy twips and HIMETRIC safety invariants"
+            );
+        };
+
+        let surface = Surface::new(Default::default());
+        surface.resized((1280, 800), 1.0);
+
+        let text = (0..8_000)
+            .map(|i| format!("line {i:04}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let end_utf16 = text.encode_utf16().count() as u32;
+
+        let parent = NshView::new(511, nsh_core::ViewKind::View);
+        parent.state_mut().frame = Bounds::new(
+            Point::new(Points(0.0), Points(-100_000.0)),
+            Size::new(Points(1280.0), Points(200_000.0)),
+        );
+        parent.insert_before(&surface.root, None);
+
+        let (view, input, mut cfg) = make_input_with_family(&surface, 512, "Segoe UI", &text);
+        cfg.multiline = true;
+        config(&surface, &view, &cfg);
+        view.state_mut().frame = Bounds::new(
+            Point::new(Points(40.0), Points(0.0)),
+            Size::new(Points(600.0), Points(200_000.0)),
+        );
+        content(
+            &view,
+            Bounds::new(
+                Point::default(),
+                Size::new(Points(600.0), Points(200_000.0)),
+            ),
+        );
+        view.insert_before(&parent, None);
+
+        focus(&view);
+        input.follow(&view);
+
+        // Unclamped origin keeps ClientTransform::Identity and aligns the
+        // visible window viewport [0..800] directly with view-local [100_000..100_800].
+        assert_eq!(input.origin.get(), (40, -100_000));
+        assert_eq!(
+            editor(&input).client_transform(),
+            richedit::ClientTransform::Identity
+        );
+        let rc = input.client();
+        assert_eq!(rc.left, 40);
+        assert_eq!(rc.top, -100_000);
+        assert_eq!(rc.right, 640);
+        assert_eq!(rc.bottom, 100_000);
+        assert_eq!(0 - rc.top, 100_000);
+        assert_eq!(rc.bottom - rc.top, 200_000);
+        assert!(
+            rc.top <= 0 && rc.bottom >= 800,
+            "visible window band [0..800] must stay strictly inside client rect: {rc:?}"
+        );
+        assert_rect_safe(rc, "200k multiline scrolled to -100k");
+
+        // Reset any internal vertical scroll so view-local y = 100_020 maps
+        // directly to the document line ~100,020 px from line 0.
+        let zero_scroll = windows::Win32::Foundation::POINT::default();
+        input.send(EM_SETSCROLLPOS, 0, &zero_scroll as *const _ as isize);
+
+        // Confirm the document itself actually spans well past 100,000 px.
+        let doc_end_y = editor(&input).position(end_utf16).y - rc.top;
+        assert!(
+            doc_end_y > 110_000,
+            "8,000-line document should span past 110,000 px, got {doc_end_y}"
+        );
+
+        // Click at view-local (20, 100_020) -> window/client (60, 20): must
+        // hit the exact visible line at window y ~= +20, not clamp to i16::MAX.
+        let click_at = |x: f32, y: f32| {
+            let down = ItemPointer {
+                kind: PointerKind::Down,
+                x,
+                y,
+                clicks: 1,
+                modifiers: Modifiers::default(),
+                button: 0,
+                pointer: 1,
+                touch: false,
+                pen: false,
+            };
+            let up = ItemPointer {
+                kind: PointerKind::Up,
+                ..down
+            };
+            assert!(pointer(&surface, &view, &down));
+            assert!(pointer(&surface, &view, &up));
+        };
+        click_at(20.0, 100_020.0);
+
+        let (sel_start, sel_end) = input.selection();
+        assert_eq!(sel_start, sel_end);
+        assert!(
+            sel_start > 0,
+            "click at view-local y = 100_020 must land inside the scrolled document, got {sel_start}"
+        );
+        let char_pos = editor(&input).position(sel_start);
+        let expected_char = editor(&input)
+            .character_at(60, 20)
+            .expect("EM_CHARFROMPOS at visible client point (60, 20)");
+        let sel_line = editor(&input)
+            .line_at(sel_start)
+            .expect("EM_EXLINEFROMCHAR for clicked caret");
+        let expected_line = editor(&input)
+            .line_at(expected_char)
+            .expect("EM_EXLINEFROMCHAR for EM_CHARFROMPOS");
+        assert!(
+            sel_line > 1_000,
+            "click at view-local y = 100_020 should land thousands of lines down, got line {sel_line}"
+        );
+        assert_eq!(
+            sel_line, expected_line,
+            "pointer click line {sel_line} should match EM_CHARFROMPOS(60, 20) line {expected_line}"
+        );
+        assert!(
+            (char_pos.y - 20).abs() <= 40,
+            "click caret client y {} should match visible click y = 20 (expected_char={expected_char}, sel={sel_start})",
+            char_pos.y
+        );
+        let cb = caret_bounds(&view, &input);
+        assert!(
+            (cb.origin.y.0 - 100_020.0).abs() <= 40.0,
+            "caret_bounds y {} should match view-local click y = 100_020",
+            cb.origin.y.0
+        );
+        assert_eq!(
+            editor(&input).client_transform().client_to_window(char_pos),
+            Some(char_pos),
+            "IME TxClientToScreen should map client caret directly to window y ~= +20"
+        );
+
+        // Synthetic off-screen pointer coordinates still clamp cleanly for 16-bit LPARAM.
+        click_at(20.0, -100_000.0);
+        click_at(20.0, 1_000_000.0);
+
+        // Switching from multiline at y = -100,000 to single-line shrinks
+        // client() cleanly back into +-RICHEDIT_SAFE_ORIGIN without throwing.
+        cfg.multiline = false;
+        config(&surface, &view, &cfg);
+        input.follow(&view);
+        assert_eq!(input.origin.get(), (40, -RICHEDIT_SAFE_ORIGIN));
+        let rc_single_100k = input.client();
+        assert!(rc_single_100k.top.abs() <= RICHEDIT_SAFE_ORIGIN);
+        assert!(rc_single_100k.bottom - rc_single_100k.top <= RICHEDIT_SAFE_ORIGIN);
+        assert_rect_safe(rc_single_100k, "single-line after multiline at -100k");
+
+        // Switch back to multiline and scroll a 740,000 px-tall input all the
+        // way to y = -700,000: origin stays unclamped, visible band stays in
+        // client [0..800], all edges stay twips- and HIMETRIC-safe, and clicks
+        // at view-local y = 700_020 succeed.
+        cfg.multiline = true;
+        config(&surface, &view, &cfg);
+        parent.state_mut().frame = Bounds::new(
+            Point::new(Points(0.0), Points(-700_000.0)),
+            Size::new(Points(1280.0), Points(740_000.0)),
+        );
+        view.state_mut().frame.size.height = Points(740_000.0);
+        content(
+            &view,
+            Bounds::new(
+                Point::default(),
+                Size::new(Points(600.0), Points(740_000.0)),
+            ),
+        );
+        input.follow(&view);
+
+        assert_eq!(input.origin.get(), (40, -700_000));
+        assert_eq!(
+            editor(&input).client_transform(),
+            richedit::ClientTransform::Identity
+        );
+        let rc_740k = input.client();
+        assert_eq!(rc_740k.top, -700_000);
+        assert_eq!(rc_740k.bottom, 40_000);
+        assert_eq!(rc_740k.bottom - rc_740k.top, 740_000);
+        assert!(
+            rc_740k.top <= 0 && rc_740k.bottom >= 800,
+            "visible window band [0..800] must stay inside 740k client rect: {rc_740k:?}"
+        );
+        assert_rect_safe(rc_740k, "740k multiline scrolled to -700k");
+        click_at(20.0, 700_020.0);
+
+        // Toggling multiline -> single-line from -700,000 triggers
+        // apply_formats_to's shrink_client + single-line origin clamp cleanly.
+        cfg.multiline = false;
+        config(&surface, &view, &cfg);
+        input.follow(&view);
+        assert_eq!(input.origin.get(), (40, -RICHEDIT_SAFE_ORIGIN));
+        let rc_single_700k = input.client();
+        assert!(rc_single_700k.top.abs() <= RICHEDIT_SAFE_ORIGIN);
+        assert!(rc_single_700k.bottom - rc_single_700k.top <= RICHEDIT_SAFE_ORIGIN);
+        assert_rect_safe(rc_single_700k, "single-line after multiline at -700k");
+
+        blur(&view);
         destroyed(&surface);
     }
 }

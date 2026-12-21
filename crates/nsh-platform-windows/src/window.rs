@@ -937,6 +937,26 @@ pub(crate) fn dpi(hwnd: HWND) -> u32 {
 }
 
 /// Tells the surface the window's client size and scale.
+pub(crate) fn sync_size_now(surface: &Rc<Surface>, hwnd: HWND) {
+    sync_size(surface, hwnd);
+}
+
+/// Whether `hwnd`'s live non-empty client pixel size differs from
+/// `surface.pixel_size()`, meaning `WM_SIZE` will immediately follow
+/// `WM_WINDOWPOSCHANGED` and report `window_state` after `sync_size`.
+fn client_size_differs(surface: &Surface, hwnd: HWND) -> bool {
+    let mut rect = RECT::default();
+    // SAFETY: plain query with a local out value.
+    unsafe { GetClientRect(hwnd, &mut rect) }.is_ok() && {
+        let px = (
+            (rect.right - rect.left).max(0) as u32,
+            (rect.bottom - rect.top).max(0) as u32,
+        );
+        px != (0, 0) && px != surface.pixel_size()
+    }
+}
+
+/// Tells the surface the window's client size and scale.
 fn sync_size(surface: &Rc<Surface>, hwnd: HWND) {
     let mut rect = RECT::default();
     // SAFETY: plain call with a local out value.
@@ -1758,6 +1778,11 @@ fn handle(
         }
         WM_ERASEBKGND => return Some(LRESULT(1)),
         WM_SIZE => {
+            // Any held title-bar drag press or uncaptured mouse button cannot
+            // survive a maximize/restore or external resize; clear them so
+            // subsequent clicks never stall behind stale state.
+            crate::chrome::press_lost(surface, hwnd);
+            clear_uncaptured_buttons(surface, hwnd, data);
             let minimized = wparam.0 == SIZE_MINIMIZED as usize;
             let paintable = !minimized && is_paintable(hwnd);
             // Filled first: the frame below waits for the layout, and DWM
@@ -1768,6 +1793,9 @@ fn handle(
                 fill_background(surface, hwnd);
             }
             sync_size(surface, hwnd);
+            if data.top_level && data.window.is_none() {
+                crate::window_state::report_main(surface);
+            }
             // The frame's material follows the zoom state.
             crate::shell::zoom_changed(hwnd);
             if minimized {
@@ -1870,6 +1898,11 @@ fn handle(
             }
             let button = button_of(msg, wparam);
             if data.buttons.get() == 0 {
+                // Receiving a client button press proves no modal size/move
+                // loop or title-bar drag press is active; clear any stale
+                // state so the release is never swallowed.
+                data.shell.sizing.set(false);
+                crate::chrome::press_lost(surface, hwnd);
                 // SAFETY: plain call on this window.
                 unsafe { SetCapture(hwnd) };
             }
@@ -2037,9 +2070,12 @@ fn handle(
         }
         WM_ACTIVATEAPP => crate::system::app_activated(surface, wparam.0 != 0),
         // Shown, hidden, minimized or restored (after `WS_VISIBLE` / `WS_MINIMIZE`
-        // have been committed, before default handling sends `WM_SIZE`).
+        // have been committed, before default handling sends `WM_SIZE`). Only
+        // defer reporting to `WM_SIZE` when the live non-empty client size
+        // actually changed so same-size `SetWindowPos` show/hide calls still
+        // report `window_state`.
         WM_WINDOWPOSCHANGED => {
-            if data.top_level {
+            if data.top_level && !client_size_differs(surface, hwnd) {
                 crate::window_state::report_main(surface);
             }
             crate::system::lifecycle_changed(surface);
@@ -2193,7 +2229,12 @@ fn window_api(
         }
         WM_EXITSIZEMOVE => {
             shell.sizing.set(false);
+            crate::chrome::press_lost(surface, hwnd);
+            clear_uncaptured_buttons(surface, hwnd, data);
             crate::chrome::hold_ended(hwnd);
+            if data.window.is_none() {
+                sync_size(surface, hwnd);
+            }
             match data.window {
                 Some(id) => crate::app_window::state_changed(surface, id),
                 None => crate::window_state::report_main(surface),
@@ -2937,6 +2978,24 @@ fn mouse_event(
         time: surface.clock(),
         modifiers: modifiers(),
         clicks,
+    }
+}
+
+/// Clears any held mouse-button mask when `hwnd` no longer owns Win32
+/// mouse capture (for example after a modal resize/move loop or a
+/// maximize/restore transition swallowed the button release), sending a
+/// `PointerKind::Cancel` so the surface's pointer state recovers cleanly.
+fn clear_uncaptured_buttons(surface: &Rc<Surface>, hwnd: HWND, data: &WindowData) {
+    if data.buttons.get() != 0 {
+        // SAFETY: plain query on this thread.
+        let captured = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() };
+        if captured != hwnd {
+            data.buttons.set(0);
+            crate::input::pointer(
+                surface,
+                mouse_event(PointerKind::Cancel, -1.0, -1.0, 0, 0, 0, surface),
+            );
+        }
     }
 }
 
@@ -4498,6 +4557,64 @@ mod tests {
     }
 
     #[test]
+    fn shrink_and_client_click_clear_stale_buttons_and_sizing() {
+        struct DestroyOnDrop(HWND);
+        impl Drop for DestroyOnDrop {
+            fn drop(&mut self) {
+                // SAFETY: destroys the test's own window even on panic.
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        let surface = Surface::new(Default::default());
+        let hwnd = create(
+            &surface,
+            "NSH shrink mouse recovery test",
+            (500, 400),
+            None,
+            false,
+        )
+        .unwrap();
+        let _guard = DestroyOnDrop(hwnd);
+        let d = data(hwnd).expect("window data");
+
+        // WM_EXITSIZEMOVE clears stale sizing and uncaptured held buttons.
+        d.shell.sizing.set(true);
+        d.buttons.set(0b1);
+        // SAFETY: sending messages to the test's own live window.
+        unsafe {
+            SendMessageW(hwnd, WM_EXITSIZEMOVE, None, None);
+        }
+        assert!(!d.shell.sizing.get());
+        assert_eq!(d.buttons.get(), 0);
+
+        // WM_SIZE clears stale uncaptured held buttons (e.g. maximize/restore).
+        d.buttons.set(0b1);
+        let size_lparam = LPARAM((400isize << 16) | 500isize);
+        // SAFETY: sending messages to the test's own live window.
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_SIZE,
+                Some(WPARAM(SIZE_RESTORED as usize)),
+                Some(size_lparam),
+            );
+        }
+        assert_eq!(d.buttons.get(), 0);
+
+        // Even if sizing got stuck again, a client press clears it so clicks succeed.
+        d.shell.sizing.set(true);
+        let click_lparam = LPARAM((50isize << 16) | 50isize);
+        // SAFETY: sending messages to the test's own live window.
+        unsafe {
+            SendMessageW(hwnd, WM_LBUTTONDOWN, Some(WPARAM(0x1)), Some(click_lparam));
+            SendMessageW(hwnd, WM_LBUTTONUP, Some(WPARAM(0)), Some(click_lparam));
+        }
+        assert!(!d.shell.sizing.get());
+        assert_eq!(d.buttons.get(), 0);
+    }
+
+    #[test]
     fn the_users_pointer_is_its_moves_buttons_wheels_and_touches() {
         // What the system sends a window under the resting pointer when the
         // windows above it change, with no motion.
@@ -5020,5 +5137,42 @@ mod tests {
             pointer_step(WM_POINTERUPDATE, PT_MOUSE, INRANGE, CHANGE_NONE, false),
             None
         );
+    }
+
+    #[test]
+    fn client_size_differs_tracks_real_client_resizes() {
+        struct DestroyOnDrop(HWND);
+        impl Drop for DestroyOnDrop {
+            fn drop(&mut self) {
+                // SAFETY: destroys the test's own window even on panic.
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        let surface = Surface::new(Default::default());
+        let hwnd = create(
+            &surface,
+            "NSH WM_WINDOWPOSCHANGED client size check",
+            (400, 300),
+            None,
+            false,
+        )
+        .unwrap();
+        let _guard = DestroyOnDrop(hwnd);
+        let expected_pixels = surface.pixel_size();
+        let expected_scale = dpi(hwnd) as f32 / 96.0;
+        assert!(expected_pixels.0 > 0 && expected_pixels.1 > 0);
+        // Same client size: `WM_WINDOWPOSCHANGED` still reports `window_state`.
+        assert!(!client_size_differs(&surface, hwnd));
+
+        // Mismatched client size: `WM_WINDOWPOSCHANGED` defers to `WM_SIZE`.
+        surface.resized((100, 80), 0.5);
+        assert!(client_size_differs(&surface, hwnd));
+
+        // After syncing, pixel size and scale match again.
+        sync_size_now(&surface, hwnd);
+        assert!(!client_size_differs(&surface, hwnd));
+        assert_eq!(surface.pixel_size(), expected_pixels);
+        assert!((surface.scale() - expected_scale).abs() <= f32::EPSILON);
     }
 }

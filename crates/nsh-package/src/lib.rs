@@ -130,7 +130,7 @@ pub use crate::{
     keys::{PublicKey, SecretKey},
     package::{
         ApiVersion, App, Contents, Extension, FileKind, Header, PackageReceipt, VerifiedPackage,
-        build, build_format_2, compress, decompress, identity, resign, source_map,
+        build, build_format_2, compress, decompress, identity, raw_size, resign, source_map,
         verify_signature,
     },
     trust::{Certificate, Revocations, TrustStore, certify, revoke},

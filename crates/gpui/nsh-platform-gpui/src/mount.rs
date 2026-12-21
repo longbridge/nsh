@@ -262,6 +262,9 @@ impl Mounter {
                 }
                 let old = std::mem::replace(&mut view.state_mut().frame, *frame);
                 view.moved();
+                if old.size != frame.size && view.state().clips() {
+                    crate::scroll::pin_descendant_bars(surface, view);
+                }
                 crate::transition::frame_changed(
                     surface,
                     view,

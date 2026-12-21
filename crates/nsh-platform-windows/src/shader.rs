@@ -3545,4 +3545,205 @@ mod tests {
             );
         }
     }
+
+    /// Real Direct2D/WARP verification that `take_backdrop` succeeds on a
+    /// default opaque window back buffer (`D2D1_ALPHA_MODE_IGNORE`,
+    /// `D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW`) for
+    /// untransformed (pure-translation) shader views, transformed views, and
+    /// same-size transitions between the two paths that reuse `Readback`.
+    #[test]
+    fn take_backdrop_reads_untransformed_and_transformed_views_on_opaque_target() {
+        let Ok(gfx) = crate::gfx::get() else {
+            return;
+        };
+        let surface = Surface::new(Default::default());
+        if !surface.wait_for_shader_renderer() {
+            return;
+        }
+        let backdrop_shader =
+            Shader::compile("fn shade(uv: vec2f) -> vec4f { return sample_backdrop(uv); }")
+                .expect("valid shader");
+        let make_layer = |o: f32| {
+            let mut l = ShaderLayer::new(backdrop_shader.clone(), &[], &mut Vec::new());
+            l.role = ShaderRole::Fill;
+            Arc::new(l.with_overflow(Points(o)))
+        };
+
+        const RED: [u8; 4] = [0, 0, 255, 255];
+        const GREEN: [u8; 4] = [0, 255, 0, 255];
+        const BLUE: [u8; 4] = [255, 0, 0, 255];
+        const YELLOW: [u8; 4] = [0, 255, 255, 255];
+        const CLEAR: [u8; 4] = [0, 0, 0, 0];
+
+        let quads = [
+            (
+                2u32,
+                crate::geom::rect(0.0, 0.0, 120.0, 120.0),
+                nsh_core::Color(0xff0000ff),
+            ),
+            (
+                3u32,
+                crate::geom::rect(120.0, 0.0, 120.0, 120.0),
+                nsh_core::Color(0x00ff00ff),
+            ),
+            (
+                4u32,
+                crate::geom::rect(0.0, 120.0, 120.0, 120.0),
+                nsh_core::Color(0x0000ffff),
+            ),
+            (
+                5u32,
+                crate::geom::rect(120.0, 120.0, 120.0, 120.0),
+                nsh_core::Color(0xffff00ff),
+            ),
+        ];
+        for (id, frame, color) in quads {
+            let v = NshView::new(id, ViewKind::View);
+            {
+                let mut s = v.state_mut();
+                s.frame = frame;
+                s.style.background_color = color;
+            }
+            v.insert_before(&surface.root, None);
+        }
+
+        let reader = NshView::new(11, ViewKind::View);
+        reader.insert_before(&surface.root, None);
+
+        let sample = |buf: &[u8], (w, h): (u32, u32), (u, v): (f32, f32)| -> [u8; 4] {
+            let x = ((u * w as f32).floor() as u32).min(w - 1);
+            let y = ((v * h as f32).floor() as u32).min(h - 1);
+            let at = ((y * w + x) * 4) as usize;
+            [buf[at], buf[at + 1], buf[at + 2], buf[at + 3]]
+        };
+        let assert_px = |got: [u8; 4], want: [u8; 4], label: &str| {
+            assert!(
+                got.iter()
+                    .zip(want.iter())
+                    .all(|(a, b)| a.abs_diff(*b) <= 2),
+                "{label}: got BGRA {got:?}, expected {want:?}"
+            );
+        };
+
+        for scale in [1.0f32, 1.5] {
+            let win_px = (
+                (240.0 * scale).round() as u32,
+                (240.0 * scale).round() as u32,
+            );
+            surface.resized(win_px, scale);
+            let props = crate::gfx::target_properties(scale, false);
+            // SAFETY: COM call on the live context with valid opaque target properties.
+            let target = unsafe {
+                gfx.dc.CreateBitmap(
+                    D2D_SIZE_U {
+                        width: win_px.0,
+                        height: win_px.1,
+                    },
+                    None,
+                    0,
+                    &props,
+                )
+            }
+            .expect("opaque target");
+
+            let capture_case = |frame: nsh_core::Bounds<Points>,
+                                reader_t: nsh_core::Transform,
+                                o: f32|
+             -> (Vec<u8>, (u32, u32)) {
+                {
+                    let mut s = reader.state_mut();
+                    s.frame = frame;
+                    s.style.transform = reader_t;
+                }
+                set(&surface, &reader, Some(make_layer(o)));
+                set_capture();
+                crate::render::draw_into_for_test(&surface, &gfx, &target, scale).expect("draw");
+                let mut captured = take_capture();
+                assert_eq!(
+                    captured.len(),
+                    1,
+                    "opaque target backdrop captures once at scale {scale}"
+                );
+                let px = pixels_of(frame.size, o, scale).expect("pixels");
+                (captured.pop().unwrap(), px)
+            };
+
+            // 1. Untransformed (pure translation) reads directly from the opaque
+            //    `D2D1_ALPHA_MODE_IGNORE` target and produces opaque BGRA pixels.
+            let (buf, px) = capture_case(
+                crate::geom::rect(80.0, 80.0, 80.0, 80.0),
+                nsh_core::Transform::IDENTITY,
+                0.0,
+            );
+            assert_px(sample(&buf, px, (0.25, 0.25)), RED, "opaque identity TL");
+            assert_px(sample(&buf, px, (0.75, 0.25)), GREEN, "opaque identity TR");
+            assert_px(sample(&buf, px, (0.25, 0.75)), BLUE, "opaque identity BL");
+            assert_px(sample(&buf, px, (0.75, 0.75)), YELLOW, "opaque identity BR");
+
+            // 2. Transformed (rotate 90 deg CW) at the exact same pixel size
+            //    switches `backdrop.readback` to its premultiplied resample target.
+            let mut rot90 = nsh_core::Transform::IDENTITY;
+            rot90.push(nsh_core::TransformKind::Rotate, 90.0);
+            let (buf, px) = capture_case(crate::geom::rect(80.0, 80.0, 80.0, 80.0), rot90, 0.0);
+            assert_px(sample(&buf, px, (0.25, 0.25)), GREEN, "opaque rot90 TL");
+            assert_px(sample(&buf, px, (0.75, 0.25)), YELLOW, "opaque rot90 TR");
+            assert_px(sample(&buf, px, (0.25, 0.75)), RED, "opaque rot90 BL");
+            assert_px(sample(&buf, px, (0.75, 0.75)), BLUE, "opaque rot90 BR");
+
+            // 3. Returning to untransformed at the exact same pixel size switches
+            //    `backdrop.readback` back from premultiplied to `IGNORE`.
+            let (buf, px) = capture_case(
+                crate::geom::rect(80.0, 80.0, 80.0, 80.0),
+                nsh_core::Transform::IDENTITY,
+                0.0,
+            );
+            assert_px(
+                sample(&buf, px, (0.25, 0.25)),
+                RED,
+                "opaque identity reuse TL",
+            );
+            assert_px(
+                sample(&buf, px, (0.75, 0.25)),
+                GREEN,
+                "opaque identity reuse TR",
+            );
+            assert_px(
+                sample(&buf, px, (0.25, 0.75)),
+                BLUE,
+                "opaque identity reuse BL",
+            );
+            assert_px(
+                sample(&buf, px, (0.75, 0.75)),
+                YELLOW,
+                "opaque identity reuse BR",
+            );
+
+            // 4. Scaled view on the same opaque target.
+            let mut scale2 = nsh_core::Transform::IDENTITY;
+            scale2.push(nsh_core::TransformKind::Scale, 2.0);
+            let (buf, px) = capture_case(crate::geom::rect(90.0, 90.0, 60.0, 60.0), scale2, 0.0);
+            assert_px(sample(&buf, px, (0.25, 0.25)), RED, "opaque scale(2) TL");
+            assert_px(sample(&buf, px, (0.75, 0.25)), GREEN, "opaque scale(2) TR");
+            assert_px(sample(&buf, px, (0.25, 0.75)), BLUE, "opaque scale(2) BL");
+            assert_px(sample(&buf, px, (0.75, 0.75)), YELLOW, "opaque scale(2) BR");
+
+            // 5. Partially off-window untransformed view keeps out-of-window
+            //    pixels transparent and in-window pixels opaque.
+            let (buf, px) = capture_case(
+                crate::geom::rect(-20.0, -20.0, 80.0, 80.0),
+                nsh_core::Transform::IDENTITY,
+                0.0,
+            );
+            assert_px(
+                sample(&buf, px, (0.1, 0.1)),
+                CLEAR,
+                "opaque partial offscreen outside",
+            );
+            assert_px(
+                sample(&buf, px, (0.75, 0.75)),
+                RED,
+                "opaque partial offscreen inside",
+            );
+        }
+    }
 }

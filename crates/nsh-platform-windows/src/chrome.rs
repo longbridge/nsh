@@ -378,12 +378,13 @@ fn frame_thickness(hwnd: HWND) -> i32 {
     }
 }
 
-/// Pixels per point of window `hwnd`: the surface's for its own window, the
-/// monitor's for one of the app's own.
+/// Pixels per point of window `hwnd`: live HWND DPI when valid, else the
+/// surface's scale (unit tests without an HWND).
 pub(crate) fn scale_of(surface: &Surface, hwnd: HWND) -> f32 {
-    match crate::window::app_window_root(hwnd) {
-        Some(_) => crate::window::dpi(hwnd) as f32 / 96.0,
-        None => surface.scale(),
+    if !hwnd.is_invalid() {
+        crate::window::dpi(hwnd) as f32 / 96.0
+    } else {
+        surface.scale()
     }
 }
 
@@ -1865,7 +1866,13 @@ pub(crate) fn nc_mouse(
                         // SAFETY: a plain call.
                         let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
                     }
-                    HTMAXBUTTON if attrs.can_maximize() => toggle_maximize(hwnd),
+                    HTMAXBUTTON if attrs.can_maximize() => {
+                        // Maximizing or restoring moves the caption buttons
+                        // out from under the cursor without delivering a
+                        // non-client leave first; drop hover immediately.
+                        set_hover(surface, hwnd, 0);
+                        toggle_maximize(hwnd);
+                    }
                     HTCLOSE if attrs.closable => {
                         shell.close_caption.set(true);
                         // SAFETY: posting to a live window.

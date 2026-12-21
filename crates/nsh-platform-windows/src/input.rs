@@ -4598,6 +4598,96 @@ mod tests {
     }
 
     #[test]
+    fn a_built_in_bar_follows_its_scroll_views_resize_after_its_clips() {
+        use nsh_core::{MountItem, StickyCell};
+
+        let surface = Surface::new(nsh_core::platform::Environment::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 300.0);
+        let apply = |items: Vec<MountItem>| {
+            let mut mounter = surface.mounter.borrow_mut();
+            mounter.begin_batch();
+            for item in &items {
+                mounter.apply(&surface, item);
+            }
+            mounter.end_batch(&surface);
+        };
+        let frame = |id, x, w, h| MountItem::Frame {
+            id,
+            frame: rect(x, 0.0, w, h),
+        };
+        // View 2 clips scroll view 4, which holds content 6 and its built-in
+        // bar 8: a cell as large as 4, pinned, with the track 10 that takes
+        // presses along its right edge.
+        let mut items = Vec::new();
+        for (id, kind, parent) in [
+            (2, ViewKind::View, ROOT_ID),
+            (4, ViewKind::Scroll, 2),
+            (6, ViewKind::View, 4),
+            (8, ViewKind::View, 4),
+            (10, ViewKind::View, 8),
+        ] {
+            items.push(MountItem::Create { id, kind });
+            items.push(MountItem::Insert {
+                parent,
+                child: id,
+                before: None,
+            });
+        }
+        items.extend([
+            frame(2, 0.0, 400.0, 300.0),
+            frame(4, 0.0, 400.0, 300.0),
+            frame(6, 0.0, 400.0, 1000.0),
+            frame(8, 0.0, 400.0, 300.0),
+            frame(10, 384.0, 16.0, 300.0),
+            MountItem::ScrollContent {
+                id: 4,
+                size: nsh_core::geometry::size(Points(400.0), Points(1000.0)),
+            },
+        ]);
+        let mut bar = StickyCell::default();
+        bar.cell = 8;
+        bar.pinned = true;
+        items.push(MountItem::StickyCells {
+            id: 4,
+            cells: vec![bar],
+        });
+        apply(items);
+        surface.view(2).unwrap().state_mut().style.overflow_hidden = true;
+        let bar = surface.view(8).unwrap();
+        bar.state_mut().props.pointer_events = PointerEvents::BoxNone;
+        let shifted = |x: f32| {
+            let shift = bar.state().shift;
+            assert!((shift.0 - x).abs() < 1e-3 && shift.1 == 0.0, "{shift:?}");
+        };
+        assert_eq!(at(&surface.root, 390.0, 100.0), Some(10));
+        assert_eq!(at(&surface.root, 190.0, 100.0), Some(6));
+
+        // Narrower: the core sends the clip's frame before the scroll
+        // view's, so the bar is first pinned against the new clip with the
+        // old, wider scroll view (100 to the left). The scroll view's own
+        // resize puts it back on its right edge.
+        apply(vec![
+            frame(2, 0.0, 300.0, 300.0),
+            frame(4, 0.0, 300.0, 300.0),
+            frame(6, 0.0, 300.0, 1000.0),
+            frame(8, 0.0, 300.0, 300.0),
+            frame(10, 284.0, 16.0, 300.0),
+        ]);
+        shifted(0.0);
+        assert_eq!(at(&surface.root, 190.0, 100.0), Some(6));
+        assert_eq!(at(&surface.root, 290.0, 100.0), Some(10));
+
+        // An ancestor that only moves takes the scroll view partly out of
+        // the clip: the batch pins the bar again on the part still in sight.
+        apply(vec![frame(4, 100.0, 300.0, 300.0)]);
+        shifted(-100.0);
+        assert_eq!(at(&surface.root, 290.0, 100.0), Some(10));
+        apply(vec![frame(4, 0.0, 300.0, 300.0)]);
+        shifted(0.0);
+        assert_eq!(at(&surface.root, 190.0, 100.0), Some(6));
+    }
+
+    #[test]
     fn local_points_go_through_the_chain() {
         let root = root();
         let s = view(&root, 2, ViewKind::Scroll, rect(10.0, 10.0, 200.0, 200.0));

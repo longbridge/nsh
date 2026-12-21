@@ -119,7 +119,11 @@ final class Mounter {
         if (fullScreenWeb != null) return;
         int style = Math.max(barStyle, 0);
         boolean night = night();
-        if (ownsSystemBars) DevActivity.systemBars(SystemUi.activity(context), night);
+        if (ownsSystemBars) {
+            android.app.Activity activity = SystemUi.activity(context);
+            DevActivity.windowBackground(activity, night);
+            DevActivity.systemBars(activity, night);
+        }
         if (barStyle >= 0 || ownsSystemBars) SystemUi.statusBar(context, style, barHidden, night);
         for (ModalHost m : shownModals) m.systemBars(style, barHidden, night);
     }
@@ -3750,6 +3754,19 @@ final class Mounter {
                 if (v instanceof WebBox) ((WebBox) v).command(kind, text);
                 break;
             }
+            case 74: {
+                // `Command::WebViewRequest`: the request's id, the operation (0 start, 1 cancel), the download, the
+                // staging file.
+                String request = (String) objects[b.getInt()];
+                int operation = b.getInt();
+                String download = (String) objects[b.getInt()], staging = (String) objects[b.getInt()];
+                if (v instanceof WebBox) {
+                    ((WebBox) v).downloadRequest(request, operation, download, staging);
+                } else if (handle() != 0) {
+                    Native.webViewReply(handle(), id, request, "the web view is gone");
+                }
+                break;
+            }
             case 46: {
                 String url = (String) objects[b.getInt()];
                 int count = b.getInt();
@@ -4158,9 +4175,10 @@ final class Mounter {
                 boolean scroll = b.getInt() != 0, js = b.getInt() != 0, incognito = b.getInt() != 0;
                 boolean zoomable = b.getInt() != 0;
                 String allowOrigin = optString(b, objects), allowNavigation = optString(b, objects);
+                boolean deferDownloads = b.getInt() != 0;
                 if (v instanceof WebBox) {
                     ((WebBox) v).configure(source, injected, before, ua, scroll, js, incognito, zoomable, allowOrigin,
-                            allowNavigation);
+                            allowNavigation, deferDownloads);
                 }
                 break;
             }
@@ -4351,6 +4369,67 @@ final class Mounter {
         if (tapScroll == s) tapScroll = null;
     }
 
+    // --- A mouse's secondary button: context menus ---------------------------
+
+    /** The down time of the gesture whose secondary button opened a context menu; -1 for none. */
+    private long contextClick = -1;
+
+    /**
+     * At a root (the surface, a modal), before it dispatches {@code e}: a mouse's secondary button pressed over a
+     * view that listens to {@code onContextMenu}, or over a view inside one, tells it, and nothing else hears that
+     * gesture (no press, no touch), as Android's own views open their context menu
+     * ({@code View.performButtonActionOnTouchDown}) and the desktops and iPadOS do. A text field or a web view on
+     * the way keeps the click for its own menu, and where no view listens the gesture goes on as before. Returns
+     * whether {@code e} is that gesture's.
+     */
+    boolean contextClick(View root, android.view.MotionEvent e) {
+        int action = e.getActionMasked();
+        if (action == android.view.MotionEvent.ACTION_DOWN) {
+            contextClick = -1;
+            int buttons = e.getButtonState();
+            if (e.getToolType(0) != android.view.MotionEvent.TOOL_TYPE_MOUSE
+                    || (buttons & android.view.MotionEvent.BUTTON_SECONDARY) == 0
+                    || (buttons & android.view.MotionEvent.BUTTON_PRIMARY) != 0) {
+                return false;
+            }
+            for (View v = TouchTracker.deepest(root, e.getX(), e.getY()); v != null; ) {
+                if (v instanceof InputBox || v instanceof android.widget.EditText || v instanceof WebBox) return false;
+                if (v instanceof Node) {
+                    int id = ((Node) v).nodeId();
+                    if (wants(id, Native.CONTEXT_MENU) && keyEnabled(id)) {
+                        contextMenu(id, v, root, e);
+                        contextClick = e.getDownTime();
+                        return true;
+                    }
+                }
+                if (v == root) break;
+                ViewParent p = v.getParent();
+                v = p instanceof View ? (View) p : null;
+            }
+            return false;
+        }
+        if (contextClick != e.getDownTime()) return false;
+        if (action == android.view.MotionEvent.ACTION_UP || action == android.view.MotionEvent.ACTION_CANCEL) {
+            contextClick = -1;
+        }
+        return true;
+    }
+
+    /** {@code onContextMenu} of {@code id} ({@code v}), at {@code e}'s point of {@code root}, a mouse's. */
+    private void contextMenu(int id, View v, View root, android.view.MotionEvent e) {
+        long handle = handle();
+        if (handle == 0) return;
+        // As a hover's: in the view, and in the surface or the window of the modal the view is in.
+        View page = v.getRootView() == host.getRootView() ? host : v.getRootView();
+        int[] at = new int[2], pageAt = new int[2], rootAt = new int[2];
+        v.getLocationOnScreen(at);
+        page.getLocationOnScreen(pageAt);
+        root.getLocationOnScreen(rootAt);
+        float x = e.getX() + rootAt[0], y = e.getY() + rootAt[1], d = density;
+        Native.mouse(handle, id, Native.CONTEXT_MENU, (x - at[0]) / d, (y - at[1]) / d,
+                (x - pageAt[0]) / d, (y - pageAt[1]) / d, modifiers(e.getMetaState()), TouchTracker.pointerKind(e, 0));
+    }
+
     /**
      * At a root (the surface, a modal), before it dispatches {@code e}: a tap that only dismisses the keyboard
      * reaches the views and JS responders as a cancel, so nothing inside (a responder, a web view) acts on it.
@@ -4376,6 +4455,11 @@ final class Mounter {
     boolean wants(int id, int kind) {
         if (kind >= 64) return (eventsHigh.get(id) & (1L << (kind - 64))) != 0;
         return (events.get(id) & (1L << kind)) != 0;
+    }
+
+    /** Whether {@code id} takes a drop of text ({@code TextDrop}): it listens and is enabled. */
+    boolean takesTextDrops(int id) {
+        return wants(id, Native.TEXT_DROP) && keyEnabled(id);
     }
 
     /** Whether {@code id} is a file drop destination: it listens to `onFileDrop` and is enabled. */
@@ -5144,6 +5228,13 @@ final class Mounter {
         long handle = handle();
         if (handle == 0) return;
         Native.fileDrop(handle, id, kind, uris, x / density, y / density);
+    }
+
+    /** A drop of {@code text} (and {@code html}) on {@code id} ({@link FileDrops}); its point in the surface's pixels. */
+    void textDrop(int id, String text, String html, float x, float y) {
+        long handle = handle();
+        if (handle == 0) return;
+        Native.textDrop(handle, id, text, html, x / density, y / density);
     }
 
     /**

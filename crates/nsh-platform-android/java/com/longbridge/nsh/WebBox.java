@@ -62,6 +62,13 @@ final class WebBox extends WidgetBox {
     /** Source kind (0 none, 1 uri, 2 html) and fields; null before the first load. */
     private Object[] source;
     private String injected, injectedBefore, userAgent;
+    /**
+     * The {@code html} source's document carries {@code injectedBefore} as its first script ({@link #withBefore}):
+     * pending until its load starts, then the URL Android reports for it, whose loads (a reload, the history) run
+     * the script themselves. {@code onPageStarted} runs it for every other document.
+     */
+    private boolean inlinePending;
+    private String inlineUrl;
     /** {@code allowOrigin}: the one origin besides the app's hosts (null: none). */
     private String allowOrigin;
     /** {@code allowNavigation}: the hosts this view may show, one per line (null: not narrowed). */
@@ -75,6 +82,10 @@ final class WebBox extends WidgetBox {
     // The last props, to set up a WebView made after a renderer ended.
     private boolean javaScriptEnabled, incognito, zoomable;
     private boolean disposed, processGone;
+    /** Rust's {@code defer_downloads}: the app takes downloads without a listener of its own. */
+    private boolean deferDownloads;
+    /** The downloads of this view's pages ({@code onDownload}). */
+    private final WebDownloads downloads;
     /** Deleted while its page still shows leaving ({@link #freeze}): the still shown in place of the web view. */
     private Frozen frozen;
     /** The page's full screen: what covers the window, and how the page hears it end. Null outside it. */
@@ -104,7 +115,30 @@ final class WebBox extends WidgetBox {
     private WebBox(Context context, Mounter mounter, int id, WebView web) {
         super(context, mounter, id, web);
         this.web = web;
+        downloads = new WebDownloads(mounter, id, new WebDownloads.Delegate() {
+            @Override
+            public boolean offersDownloads() {
+                return deferDownloads || mounter.wants(id, Native.DOWNLOAD) || mounter.wants(id, Native.DOWNLOAD_PENDING);
+            }
+
+            @Override
+            public String pageUrl() {
+                return disposed || processGone ? null : WebBox.this.web.getUrl();
+            }
+
+            @Override
+            public boolean allows(String url) {
+                return mounter.allowsWebview(url, allowOrigin, allowNavigation);
+            }
+        });
         attach(web);
+    }
+
+    /** The core's request {@code request} for download {@code download}: 0 start into {@code staging}, 1 cancel. */
+    void downloadRequest(String request, int operation, String download, String staging) {
+        if (operation == 0) downloads.start(request, download, staging);
+        else if (operation == 1) downloads.cancel(request, download);
+        else Native.webViewReply(mounter.handle(), id, request, "unsupported web view operation");
     }
 
     private void attach(WebView web) {
@@ -117,6 +151,7 @@ final class WebBox extends WidgetBox {
         web.addJavascriptInterface(new Drags(), "nshDrags");
         web.setWebViewClient(new Client());
         web.setWebChromeClient(new Chrome());
+        web.setDownloadListener(downloads);
         web.setOnTouchListener((v, e) -> {
             int action = e.getActionMasked();
             if (action == MotionEvent.ACTION_DOWN) {
@@ -255,7 +290,11 @@ final class WebBox extends WidgetBox {
             if (disposed || processGone) return true;
             if (!request.isForMainFrame()) return false;
             String url = request.getUrl().toString();
-            if (mounter.allowsWebview(url, allowOrigin, allowNavigation)) return false;
+            if (mounter.allowsWebview(url, allowOrigin, allowNavigation)) {
+                // A link to the inline document's own URL (its base URL) loads a document of the network, not it.
+                if (url.equals(inlineUrl)) inlineUrl = null;
+                return false;
+            }
             android.util.Log.w("nsh", "web view navigation to " + url + " is not granted");
             mounter.eventMap(id, Native.ERROR, new String[] {"message", "code", "url"},
                     new Object[] {"navigation to " + url + " is not granted", "ERR_ACCESS_DENIED", url});
@@ -267,7 +306,12 @@ final class WebBox extends WidgetBox {
             if (disposed || processGone) return;
             cancelEvaluations("ERR_NSH_WEBVIEW_ABORTED", "The document navigated");
             applyNoScroll(view);
-            if (injectedBefore != null) view.evaluateJavascript(injectedBefore, null);
+            boolean inline = inlinePending || (inlineUrl != null && inlineUrl.equals(url));
+            if (inlinePending) {
+                inlinePending = false;
+                inlineUrl = url;
+            }
+            if (injectedBefore != null && !inline) view.evaluateJavascript(injectedBefore, null);
             state(Native.LOAD_START, url, true);
         }
 
@@ -504,8 +548,9 @@ final class WebBox extends WidgetBox {
     @SuppressWarnings("deprecation") // setSaveFormData: still honored before Android 8.
     void configure(Object[] source, String injected, String injectedBefore, String userAgent,
             boolean scrollable, boolean javaScriptEnabled, boolean incognito, boolean zoomable,
-            String allowOrigin, String allowNavigation) {
+            String allowOrigin, String allowNavigation, boolean deferDownloads) {
         if (disposed) return;
+        this.deferDownloads = deferDownloads;
         boolean revived = processGone;
         if (processGone && !revive()) return;
         if (!javaScriptEnabled) cancelEvaluations("ERR_NSH_WEBVIEW_SCRIPT", "JavaScript is disabled");
@@ -560,10 +605,42 @@ final class WebBox extends WidgetBox {
 
     private void loadSource() {
         switch ((int) source[0]) {
-            case 1: web.loadUrl((String) source[1]); break;
-            case 2: web.loadDataWithBaseURL((String) source[2], (String) source[1], "text/html", "UTF-8", null); break;
+            case 1:
+                inlinePending = false;
+                inlineUrl = null;
+                web.loadUrl((String) source[1]);
+                break;
+            case 2:
+                String html = (String) source[1];
+                inlinePending = injectedBefore != null;
+                inlineUrl = null;
+                if (inlinePending) html = withBefore(html, injectedBefore);
+                web.loadDataWithBaseURL((String) source[2], html, "text/html", "UTF-8", null);
+                break;
             default: break;
         }
+    }
+
+    /**
+     * A doctype at the start of a document, after a byte order mark, spaces and comments, which nothing but those
+     * may come before (quirks mode otherwise).
+     */
+    private static final java.util.regex.Pattern DOCTYPE = java.util.regex.Pattern.compile(
+            "^\\uFEFF?(?:\\s|<!--.*?-->)*<!doctype[^>]*>",
+            java.util.regex.Pattern.CASE_INSENSITIVE | java.util.regex.Pattern.DOTALL);
+    private static final java.util.regex.Pattern SCRIPT_END =
+            java.util.regex.Pattern.compile("</script", java.util.regex.Pattern.CASE_INSENSITIVE);
+
+    /**
+     * {@code html} with {@code script} as its first script, after its doctype, as the web backend writes it: Android
+     * has no script that runs as a document starts, and {@code evaluateJavascript} in {@code onPageStarted} runs
+     * after the document's first scripts.
+     */
+    static String withBefore(String html, String script) {
+        java.util.regex.Matcher doctype = DOCTYPE.matcher(html);
+        int at = doctype.find() ? doctype.end() : 0;
+        String tag = "<script>" + SCRIPT_END.matcher(script).replaceAll("<\\\\/script") + "</script>";
+        return html.substring(0, at) + tag + html.substring(at);
     }
 
     /**
@@ -779,6 +856,7 @@ final class WebBox extends WidgetBox {
         leaveFullScreen();
         cancelEvaluations("ERR_NSH_WEBVIEW_ABORTED", "The web view was disposed");
         disposed = true;
+        downloads.dispose();
         evaluationHandler.removeCallbacksAndMessages(null);
         if (!processGone) {
             web.stopLoading();

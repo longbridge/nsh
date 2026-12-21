@@ -584,6 +584,21 @@ pub fn decompress(bytes: &[u8]) -> Result<Vec<u8>, Error> {
     ))
 }
 
+/// The size of a package's raw encoding, the one [`decompress`] returns
+/// and [`identity`] is the SHA-256 of, read from its container and header
+/// only: nothing is decompressed and its signature is not checked. For a
+/// compressed package it is the size its signer declared, which
+/// [`decompress`] holds the payload to once the signature checks out; a
+/// package that is not compressed is its file's size.
+pub fn raw_size(bytes: &[u8]) -> Result<u64, Error> {
+    let package = Stored::read(bytes)?;
+    if !package.compressed() {
+        return Ok(bytes.len() as u64);
+    }
+    let files = package.declared_size()? as u64;
+    Ok((PREFIX + package.header_json.len() + SIGNATURE) as u64 + files)
+}
+
 /// A package with its files' bytes compressed: what [`build`] writes, from
 /// either encoding. The signature, header and identity stay; a compressed
 /// package is returned as it is. Its own signature is checked first (as
@@ -1614,6 +1629,31 @@ mod tests {
             assert_eq!(package.source, "1");
             assert_eq!(package.ignored, ["file `bundle.nshc`"]);
         }
+    }
+
+    /// A package's raw size is read from its container and header, whatever
+    /// its files are: one of a newer runtime's kind included.
+    #[test]
+    fn the_raw_size_is_read_from_the_header() {
+        let (key, cert, _) = signer();
+        let with_bytecode = Contents {
+            bytecode: Some((vec![1, 2, 3], "v".into())),
+            ..contents("com.example.demo")
+        };
+        for format in [FORMAT_1, FORMAT_2] {
+            let raw = newer_in(format, &with_bytecode, &key, &cert, |header, _| {
+                header["files"][1]["kind"] = "newerKind".into();
+            });
+            let mut encodings = vec![raw.clone()];
+            if format == FORMAT_2 {
+                encodings.push(compress(&raw).unwrap());
+            }
+            for bytes in encodings {
+                assert_eq!(raw_size(&bytes).unwrap(), raw.len() as u64);
+                assert_eq!(decompress(&bytes).unwrap(), raw);
+            }
+        }
+        assert!(raw_size(b"NSHP not a package").is_err());
     }
 
     /// Assets are written under one directory: two that land on the same

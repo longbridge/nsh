@@ -95,6 +95,48 @@ pub(crate) struct Mounter {
     /// Whether [`Self::apply`] is currently inside a batch ending with
     /// [`Self::end_batch`]; standalone calls detach immediately.
     in_batch: bool,
+    /// Whether the current batch mutated text content, tree topology, or
+    /// selectable-view geometry.
+    selection_dirty: bool,
+    /// Whether the current batch moved, sized, transformed, clipped or
+    /// inserted views: the built-in bars are pinned again once it is
+    /// applied ([`crate::scroll::pin_bars`]).
+    bars_moved: bool,
+}
+
+/// Items known never to alter text content, tree topology, or view geometry.
+/// Everything else — including any future `MountItem` variant — marks the
+/// active area selection dirty so cached hit-test geometry cannot go stale.
+/// `ViewStyle`, `ViewProps`, and `Frame` are checked inline in `Mounter::apply`
+/// so opacity/color/a11y-only updates preserve the drag cache.
+fn item_keeps_selection_geometry(item: &MountItem) -> bool {
+    matches!(
+        item,
+        MountItem::TrackStates { .. }
+            | MountItem::ProjectStates { .. }
+            | MountItem::Events { .. }
+            | MountItem::Image { .. }
+            | MountItem::Refreshing { .. }
+            | MountItem::Canvas { .. }
+            | MountItem::Shader { .. }
+            | MountItem::GpuView { .. }
+            | MountItem::ShaderTransition { .. }
+            | MountItem::NavShader { .. }
+            | MountItem::ShaderInput { .. }
+            | MountItem::Appearance { .. }
+            | MountItem::Keymap(_)
+            | MountItem::AccessibilityLabel { .. }
+            | MountItem::LayoutAnimation(_)
+            | MountItem::Animation(_)
+            | MountItem::AnimationBindings { .. }
+            | MountItem::Gestures { .. }
+            | MountItem::InputValue { .. }
+            | MountItem::ComponentPropSlots { .. }
+            | MountItem::ComponentProps { .. }
+            | MountItem::ViewStyle { .. }
+            | MountItem::ViewProps { .. }
+            | MountItem::Frame { .. }
+    )
 }
 
 impl Mounter {
@@ -111,6 +153,8 @@ impl Mounter {
             dirty_sticky: FxHashSet::default(),
             pending_unparents: DetachBatch::new(),
             in_batch: false,
+            selection_dirty: false,
+            bars_moved: false,
         }
     }
 
@@ -118,6 +162,15 @@ impl Mounter {
     /// non-removal item or [`Self::end_batch`].
     pub(crate) fn begin_batch(&mut self) {
         self.in_batch = true;
+        self.selection_dirty = false;
+    }
+
+    fn mark_selection_dirty(&mut self, surface: &Surface) {
+        if self.in_batch {
+            self.selection_dirty = true;
+        } else {
+            crate::selectable_view::invalidate_cache(surface.key());
+        }
     }
 
     pub(crate) fn flush_unparents(&mut self) {
@@ -128,6 +181,7 @@ impl Mounter {
     /// Removes every view but the root.
     pub(crate) fn clear(&mut self) {
         self.in_batch = false;
+        self.selection_dirty = false;
         self.flush_unparents();
         let root_children = self.root.child_views();
         self.root.unparent_children(&root_children);
@@ -147,6 +201,7 @@ impl Mounter {
         self.layout_animation = None;
         self.frame_content = None;
         self.dirty_sticky.clear();
+        self.bars_moved = false;
     }
 
     /// The batch is applied.
@@ -160,10 +215,22 @@ impl Mounter {
                 }
             }
         }
+        if std::mem::take(&mut self.bars_moved) {
+            // Every frame of the batch is in place now: a bar pinned while a
+            // clipping ancestor already had its new frame and its own view
+            // still had its old one is pinned again.
+            let roots = std::iter::once(self.root.clone()).chain(
+                crate::app_window::ids(surface)
+                    .into_iter()
+                    .filter_map(|id| self.views.get(id)),
+            );
+            crate::scroll::pin_bars(surface, roots);
+        }
         self.layout_animation = None;
         self.frame_content = None;
         self.stale_values.clear();
-        crate::selectable_view::end_batch(surface);
+        let selection_dirty = std::mem::replace(&mut self.selection_dirty, false);
+        crate::selectable_view::end_batch(surface, selection_dirty);
         crate::navigation::end_batch(surface);
         crate::system::end_batch(surface);
         // Overlays shown, moved or gone: their popup windows follow.
@@ -183,17 +250,8 @@ impl Mounter {
             .flush_before(item, |_, parent, children| {
                 parent.unparent_children(&children)
             });
-        if matches!(
-            item,
-            MountItem::Text { .. }
-                | MountItem::Insert { .. }
-                | MountItem::Remove { .. }
-                | MountItem::Delete { .. }
-                | MountItem::ViewProps { .. }
-                | MountItem::Frame { .. }
-                | MountItem::ViewStyle { .. }
-        ) {
-            crate::selectable_view::tree_changed();
+        if !item_keeps_selection_geometry(item) {
+            self.mark_selection_dirty(surface);
         }
         match item {
             MountItem::Create { id, kind } => {
@@ -224,6 +282,11 @@ impl Mounter {
                 let (Some(parent), Some(child)) = (&self.get(parent_id), &self.get(*child)) else {
                     return;
                 };
+                // Its scroll views are in sight where their new ancestors
+                // leave them.
+                if child.scroll_count() > 0 {
+                    self.bars_moved = true;
+                }
                 match child.kind() {
                     ViewKind::Modal => return crate::navigation::present(surface, child),
                     ViewKind::HeaderItem => {
@@ -301,6 +364,8 @@ impl Mounter {
                 if target.unwrap_or(view.state().frame) == *frame {
                     return;
                 }
+                self.mark_selection_dirty(surface);
+                self.bars_moved = true;
                 let old = std::mem::replace(&mut view.state_mut().frame, *frame);
                 let same_size = old.size == frame.size;
                 if same_size {
@@ -337,6 +402,18 @@ impl Mounter {
             MountItem::ViewStyle { id, style } => {
                 let Some(view) = &self.get(*id) else { return };
                 let old = std::mem::replace(&mut view.state_mut().style, style.clone());
+                if old.hidden != style.hidden
+                    || old.transform != style.transform
+                    || old.transform_origin != style.transform_origin
+                {
+                    self.mark_selection_dirty(surface);
+                }
+                if old.transform != style.transform
+                    || old.transform_origin != style.transform_origin
+                    || old.overflow_hidden != style.overflow_hidden
+                {
+                    self.bars_moved = true;
+                }
                 crate::input::style_changed(view);
                 if old.cursor != style.cursor {
                     crate::input::cursor_changed(surface);
@@ -376,6 +453,7 @@ impl Mounter {
                     crate::input::events_changed(surface, view);
                     crate::file_drop::events_changed(surface, view);
                     crate::access::events_changed(view);
+                    crate::native::events_changed(surface, view);
                 }
             }
             MountItem::Image {
@@ -486,6 +564,11 @@ impl Mounter {
             MountItem::ViewProps { id, props } => {
                 let Some(view) = &self.get(*id) else { return };
                 let mut old = std::mem::replace(&mut view.state_mut().props, props.clone());
+                if old.selectable_view != props.selectable_view
+                    || old.continues_text != props.continues_text
+                {
+                    self.mark_selection_dirty(surface);
+                }
                 crate::input::props_changed(surface, view);
                 crate::access::props_changed(view);
 

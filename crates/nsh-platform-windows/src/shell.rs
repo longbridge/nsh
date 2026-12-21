@@ -750,12 +750,7 @@ pub(crate) fn sync(surface: &Surface, hwnd: HWND, before: Option<Attrs>, after: 
         }
     }
     let backdrop = system_backdrop(after.backdrop);
-    if changed(&|b| {
-        system_backdrop(b.backdrop) != backdrop
-            || b.shadow != after.shadow
-            || b.frameless() != after.frameless()
-    }) && (before.is_some() || backdrop != Backdrop::None || after.frameless())
-    {
+    if material_changed(before.as_ref(), &after) {
         set_material(hwnd, &after);
         // The background a composed window clears to follows its backdrop
         // ([`crate::surface::Surface::transparent`]).
@@ -929,6 +924,18 @@ fn set_tab(hwnd: HWND, show: bool) {
 fn bare_when_zoomed(attrs: &Attrs) -> bool {
     attrs.frameless()
         || (attrs.hidden_title_bar() && system_backdrop(attrs.backdrop) != Backdrop::None)
+}
+
+/// Whether [`set_material`] runs: at open always, so a window with no
+/// backdrop gets `DWMSBT_NONE` rather than the system's `AUTO`, which
+/// tints a native title bar with the wallpaper (#7085); later only when
+/// the backdrop, shadow or frame changed.
+fn material_changed(before: Option<&Attrs>, after: &Attrs) -> bool {
+    before.is_none_or(|b| {
+        system_backdrop(b.backdrop) != system_backdrop(after.backdrop)
+            || b.shadow != after.shadow
+            || b.frameless() != after.frameless()
+    })
 }
 
 /// The system backdrop (Windows 11 22H2's Mica and Acrylic; nothing
@@ -1422,6 +1429,20 @@ mod tests {
             WS_POPUP.0 | WS_SYSMENU.0 | WS_VISIBLE.0 | WS_MAXIMIZE.0 | WS_DISABLED.0
         );
         assert_eq!(ex, WS_EX_TOOLWINDOW.0 | WS_EX_NOREDIRECTIONBITMAP.0);
+    }
+
+    #[test]
+    fn the_material_is_applied_at_open_even_with_no_backdrop() {
+        let attrs = Attrs::of_kind(WindowKind::Normal);
+        assert_eq!(attrs.backdrop, Backdrop::None);
+        assert!(material_changed(None, &attrs), "#7085: DWMSBT_NONE at open");
+        assert!(!material_changed(Some(&attrs), &attrs));
+        let mut mica = attrs;
+        mica.backdrop = Backdrop::Window;
+        assert_eq!(
+            material_changed(Some(&attrs), &mica),
+            system_backdrop(Backdrop::Window) != Backdrop::None
+        );
     }
 
     #[test]
