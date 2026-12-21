@@ -373,6 +373,7 @@ objc2-ui-kit = { version = "0.3.2", default-features = false, features = [
   "objc2-core-graphics",
   "objc2-quartz-core",
   "NSAttributedString",
+  "NSParagraphStyle",
   "UIBarAppearance",
   "UIBehavioralStyle",
   "UIBarButtonItem",
