@@ -70,7 +70,6 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    process::Command,
     sync::{Arc, Mutex},
 };
 
@@ -228,7 +227,7 @@ impl ModuleMeta {
         manifest: &Path,
         triples: &[&str],
     ) -> anyhow::Result<(Self, Vec<String>)> {
-        let mut cmd = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+        let mut cmd = crate::rust_app::cargo_command();
         cmd.args(["metadata", "--format-version", "1", "--manifest-path"])
             .arg(manifest);
         for triple in triples {

@@ -137,6 +137,11 @@ struct Cli {
         value_parser = clap::builder::BoolishValueParser::new()
     )]
     verbose: bool,
+    /// Build with no network: every Cargo runs offline, taking the app's
+    /// crates from what `nsh vendor` wrote (else Cargo's caches). Also
+    /// `CARGO_NET_OFFLINE=true`.
+    #[arg(long, global = true)]
+    offline: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -572,6 +577,14 @@ enum Command {
         /// already.
         #[arg(long, value_delimiter = ',')]
         features: Vec<String>,
+    },
+    /// Download the crates the app's Rust builds take from crates.io and
+    /// Git into `<app>/.nsh/vendor`, so later builds work with no network
+    /// (`--offline` or `CARGO_NET_OFFLINE=true`), as `cargo vendor` does.
+    Vendor {
+        /// The app's directory.
+        #[arg(default_value = ".")]
+        dir: PathBuf,
     },
     /// Build, for `nsh run` on this machine, the app whose Rust is
     /// installed nshm only (what `nsh add` and `nsh upgrade` start in the
@@ -1086,6 +1099,7 @@ impl Command {
             | Command::Compat { .. }
             | Command::Add { .. }
             | Command::Prebuild { .. }
+            | Command::Vendor { .. }
             | Command::Remove { .. }
             | Command::UpdateManifest { .. }
             | Command::Certify { .. }
@@ -1126,7 +1140,19 @@ fn main() -> ExitCode {
     if json_check {
         check::collect();
     }
-    let result = run(cli.command);
+    let mut command = cli.command;
+    if rust_app::offline_requested(cli.offline) {
+        let entry = command
+            .entry_mut()
+            .map(|e| e.clone())
+            .unwrap_or_else(|| ".".into());
+        let entry = entry::resolve(&entry).unwrap_or(entry);
+        if let Err(e) = rust_app::go_offline(&nsh_bundler::app_dir::app_dir_of(&entry)) {
+            ui::report(&e);
+            return ExitCode::FAILURE;
+        }
+    }
+    let result = run(command);
     // What a thread still holds (a test that timed out) is not dropped.
     headless::stop_all();
     if json_check {
@@ -1880,6 +1906,13 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             nshm::Added::parse(source, path, tag, rev, features)?,
         ),
         Command::Prebuild { dir } => rust_app::prebuild_shared(&dir),
+        Command::Vendor { dir } => match rust_app::of(&entry::resolve(&dir)?, false, None)? {
+            Some(app) => app.vendor().map(drop),
+            None => {
+                ui::done("the app has no Rust crates: nothing to vendor");
+                Ok(())
+            }
+        },
         Command::Remove { names } => nshm::remove(&std::env::current_dir()?, &names),
         Command::Update { names } => nshm::update(&std::env::current_dir()?, &names),
         Command::Component { action } => match action {

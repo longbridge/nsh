@@ -8,10 +8,7 @@
 //! `nsh-base` than the patched one. Updating just those packages lets Cargo
 //! pick the patches again; nothing else in the lock moves.
 
-use std::{
-    path::Path,
-    process::{Command, Stdio},
-};
+use std::{path::Path, process::Stdio};
 
 /// The packages named in `names` that `lock` takes from a registry, as
 /// `name@version` (what `cargo update -p` takes).
@@ -53,7 +50,7 @@ pub(crate) fn follow_patches(ws: &Path, names: &[&str], version: &str) {
     if stale.is_empty() {
         return;
     }
-    let mut cmd = Command::new(crate::rust_app::cargo());
+    let mut cmd = crate::rust_app::cargo_command();
     cmd.arg("update")
         .arg("--manifest-path")
         .arg(ws.join("Cargo.toml"));

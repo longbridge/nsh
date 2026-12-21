@@ -371,6 +371,17 @@ Removes nshm from the app: from `nsh.json` `"dependencies"`, `nsh.lock` and the 
 nsh remove <NAME>...
 ```
 
+## nsh vendor
+
+Downloads the crates an app's Rust builds take from crates.io and Git into `.nsh/vendor` in the app's directory, as `cargo vendor` does. Later builds then need no network: pass `--offline` to any command, or set `CARGO_NET_OFFLINE=true`.
+
+```sh
+nsh vendor [DIR]
+nsh build --offline
+```
+
+Run it with a network once, and again after changing the app's crates, its nshm or the nsh version. Keep `.nsh/vendor` with the app's source for a build sandbox with no network (Nix, a distribution's package build, air-gapped CI): it works from wherever the app is checked out. Rust nshm installed with `nsh add` must be in `~/.nsh/nshms` before an offline build. A TSX app with no Rust crates has nothing to vendor.
+
 ## nsh component
 
 Adds, removes or lists the runtimes installed next to an installed `nsh`: those of the platforms other than the one it runs on (`android`, `android-symbols`, `ios`, `web`, `gpui`, `tui`), and on Windows, Apple silicon Macs and Linux the linker `nsh package` uses (`windows-linker`, `macos-linker`, `linux-linker`). A command that needs one adds it itself the first time ([Installation](./installation.md#components)).
@@ -614,6 +625,7 @@ Signs a revocation list: release keys and packages that must not load any more.
 |---|---|---|
 | `ANDROID_HOME`, `ANDROID_SDK_ROOT` | Android targets | The Android SDK. Fallback: `~/Library/Android/sdk`. |
 | `ANDROID_SERIAL` | Android targets | The device or emulator to use, by its serial, as adb reads it, when `--device` names none. |
+| `CARGO_NET_OFFLINE` | apps with Rust crates | `true`: as `--offline`, every Cargo runs offline and takes the crates from [`nsh vendor`](#nsh-vendor). |
 | `CARGO_TARGET_DIR` | apps with Rust crates | Where the app's runners build. Default: the app's `target/`. |
 | `NSH_KEYSTORE_PASSWORD` | `package --target android` | The keystore password. |
 | `NSH_RUNTIME` | `run`, `package` | A runtime directory to use instead of the one next to the CLI. |
