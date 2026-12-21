@@ -98,6 +98,10 @@ pub(crate) struct Mounter {
     /// Whether the current batch mutated text content, tree topology, or
     /// selectable-view geometry.
     selection_dirty: bool,
+    /// Whether the current batch moved, sized, transformed, clipped or
+    /// inserted views: the built-in bars are pinned again once it is
+    /// applied ([`crate::scroll::pin_bars`]).
+    bars_moved: bool,
 }
 
 /// Items known never to alter text content, tree topology, or view geometry.
@@ -150,6 +154,7 @@ impl Mounter {
             pending_unparents: DetachBatch::new(),
             in_batch: false,
             selection_dirty: false,
+            bars_moved: false,
         }
     }
 
@@ -196,6 +201,7 @@ impl Mounter {
         self.layout_animation = None;
         self.frame_content = None;
         self.dirty_sticky.clear();
+        self.bars_moved = false;
     }
 
     /// The batch is applied.
@@ -208,6 +214,17 @@ impl Mounter {
                     crate::scroll::front_sticky(&view);
                 }
             }
+        }
+        if std::mem::take(&mut self.bars_moved) {
+            // Every frame of the batch is in place now: a bar pinned while a
+            // clipping ancestor already had its new frame and its own view
+            // still had its old one is pinned again.
+            let roots = std::iter::once(self.root.clone()).chain(
+                crate::app_window::ids(surface)
+                    .into_iter()
+                    .filter_map(|id| self.views.get(id)),
+            );
+            crate::scroll::pin_bars(surface, roots);
         }
         self.layout_animation = None;
         self.frame_content = None;
@@ -265,6 +282,11 @@ impl Mounter {
                 let (Some(parent), Some(child)) = (&self.get(parent_id), &self.get(*child)) else {
                     return;
                 };
+                // Its scroll views are in sight where their new ancestors
+                // leave them.
+                if child.scroll_count() > 0 {
+                    self.bars_moved = true;
+                }
                 match child.kind() {
                     ViewKind::Modal => return crate::navigation::present(surface, child),
                     ViewKind::HeaderItem => {
@@ -343,6 +365,7 @@ impl Mounter {
                     return;
                 }
                 self.mark_selection_dirty(surface);
+                self.bars_moved = true;
                 let old = std::mem::replace(&mut view.state_mut().frame, *frame);
                 let same_size = old.size == frame.size;
                 if same_size {
@@ -384,6 +407,12 @@ impl Mounter {
                     || old.transform_origin != style.transform_origin
                 {
                     self.mark_selection_dirty(surface);
+                }
+                if old.transform != style.transform
+                    || old.transform_origin != style.transform_origin
+                    || old.overflow_hidden != style.overflow_hidden
+                {
+                    self.bars_moved = true;
                 }
                 crate::input::style_changed(view);
                 if old.cursor != style.cursor {
