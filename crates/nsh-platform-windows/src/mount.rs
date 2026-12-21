@@ -348,6 +348,7 @@ impl Mounter {
                     self.content_changed = true;
                     crate::input::removed(surface, &view);
                     crate::navigation::removing(surface, &view);
+                    crate::access::deleted(&view);
                     crate::native::deleted(surface, &view);
                     crate::shader::deleted(surface, &view);
                     crate::gpu_view::deleted(surface, &view);
