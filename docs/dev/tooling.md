@@ -419,7 +419,8 @@ and more than one fails the step; a press whose match, or a view between it and 
 (`Screen::auto_focus`, as the platforms focus it once it is on screen). Each step sends what a platform would, to the
 views that report it:
 
-- `press`: the match or its nearest pressable ancestor gets `PressIn`, `PressOut`, `Press`, at the match's center
+- `press`: the match or its nearest pressable ancestor gets `PressIn`, `PressOut`, `Press`, at the match's center,
+  `PressOut` and `Press` after the finger lifted (touch `End`), as the platforms report a tap
   (a press of a text inside a pressable view lands on the text, as a finger does); with `app.press`'s `position` it
   is that point in the view the selector names, in points from its top left corner, checked against what draws over
   it there as the center is (`Screen::covering`, `Native::covered`); headless, the press and what covers it go by
@@ -428,7 +429,7 @@ views that report it:
   (`clicks` 2 is a double press), as the platforms count them; `TestStep::PressAt` carries a point to a real host,
   `Headless::press_with` places it headless;
 - `long_press`: the match or its nearest ancestor hearing long presses or presses gets `PressIn`, then after its
-  `delayLongPress` (500 ms) `LongPress` and `PressOut`, at the match's center as `press` does. The finger either
+  `delayLongPress` (500 ms) `LongPress`, and `PressOut` once the finger lifted, at the match's center as `press` does. The finger either
   step sends to the views listening to touches (`Headless::send_touch`) counts its `timestamp` from when it went down,
   on the app's clock: a press lifts at once, a long press its delay later;
 - `clear`: the input takes the focus, gets a `KeyPress` of `Backspace` and an edit to nothing;
