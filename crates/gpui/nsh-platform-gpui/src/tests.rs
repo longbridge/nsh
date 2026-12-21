@@ -2150,6 +2150,7 @@ function App() {
       submenu: [
         { label: "Refactor", shortcut: "ctrl+t", when: "notEditing", onSelect: chose("refactor") },
         { label: "Next", shortcut: "ctrl+g", onSelect: chose("next") },
+        { label: "Kill", shortcut: "shift+k", when: "auto", onSelect: chose("kill") },
       ],
     },
   ]);
@@ -2191,6 +2192,10 @@ fn native_menu_items_leave_a_focused_field_their_shortcuts_but_not_clicks(cx: &m
     view.update(cx, |view, _| view.load(App::Js(Bundle::source(code))));
     cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
     wait_for(&view, cx, "find");
+    // `when: "auto"` leaves the field Shift+K, which types: the window does
+    // not keep it from the field's input handler.
+    cx.simulate_keystrokes("end shift-k");
+    wait_for(&view, cx, "findK");
     let mac = cfg!(target_os = "macos");
     // The field uses no Ctrl+T: on macOS the window keeps it from the
     // menu bar; elsewhere the menu bar is nsh's and the key goes on.
@@ -2200,18 +2205,19 @@ fn native_menu_items_leave_a_focused_field_their_shortcuts_but_not_clicks(cx: &m
         "Ctrl+T went on to the menu bar"
     );
     cx.run_until_parked();
-    assert_eq!(field_text(&view, cx).as_deref(), Some("find"));
+    assert_eq!(field_text(&view, cx).as_deref(), Some("findK"));
     // `when: "always"`: the item takes its shortcut while editing.
     assert!(key_kept(cx, "ctrl-g"), "Ctrl+G did not choose Next");
-    wait_for(&view, cx, "find next");
-    if mac {
+    wait_for(&view, cx, "findK next");
+    #[cfg(target_os = "macos")]
+    {
         // A click on the native item (its action, no key in flight) chooses
         // it while the field has the focus.
         let refactor = view.read_with(cx, |view, _| {
             crate::chrome::native_menu_action(view.surface(), 0)
         });
         cx.update(|window, cx| window.dispatch_action(refactor, cx));
-        wait_for(&view, cx, "find next refactor");
+        wait_for(&view, cx, "findK next refactor");
     }
 }
 

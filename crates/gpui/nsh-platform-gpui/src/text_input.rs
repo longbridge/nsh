@@ -777,6 +777,13 @@ pub(crate) fn passes_key(
 }
 
 /// The field that has the keyboard focus.
+/// Whether an input method is composing text in the focused field.
+pub(crate) fn composing(surface: &Surface) -> bool {
+    focused(surface)
+        .and_then(|view| input_of(&view))
+        .is_some_and(|input| input.composing())
+}
+
 pub(crate) fn focused(surface: &Surface) -> Option<NshView> {
     let view = FOCUS.with(|f| f.borrow().get(&surface.key()).and_then(|f| f.view.clone()))?;
     // A field the app removed loses the focus quietly (its node is gone).
