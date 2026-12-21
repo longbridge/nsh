@@ -5853,6 +5853,17 @@
 //#endregion
 //#region ../nsh-platform-web/web/browser/keymap.js
 	const ACTION_IDS = 4026531840;
+	function keyOptions(method, options) {
+		if (options != null && typeof options !== "object") throw new TypeError(`keymap.${method}: options must be an object`);
+		const when = options?.when, over = options?.overFocused;
+		if (when !== void 0 && when !== "always" && when !== "notEditing") throw new TypeError(`keymap.${method}: when must be always or notEditing`);
+		if (typeof over === "string" && over !== "pointer") throw new TypeError(`keymap.${method}: overFocused must be a boolean or pointer`);
+		return {
+			when,
+			repeat: !!options?.repeat,
+			overFocused: over === "pointer" ? over : !!over
+		};
+	}
 	function createKeymap(invoke, reactive, dom, platform, wake, hot) {
 		let next = 1, entries = [], nextHandler = 1, actionKeys = [];
 		const actions = /* @__PURE__ */ new Map(), handlers = [];
@@ -5865,17 +5876,26 @@
 				throw new TypeError(error.message);
 			}
 		};
+		const latest = (name) => {
+			for (let i = handlers.length - 1; i >= 0; i--) if (handlers[i].name === name) return handlers[i];
+		};
 		const send = (list) => {
-			const keys = [...actions.values()].filter((b) => b.context == null && b.name != null && handlers.some((h) => h.name === b.name)).map((b) => b.text);
-			const table = keys.map((text, i) => [
-				text,
-				ACTION_IDS + i,
-				void 0,
-				false,
-				false,
-				false,
-				false
-			]);
+			const keys = [], table = [];
+			for (const { text, name, context } of actions.values()) {
+				if (context != null || name == null) continue;
+				const handler = latest(name);
+				if (!handler) continue;
+				table.push([
+					text,
+					ACTION_IDS + keys.length,
+					handler.when,
+					handler.repeat,
+					false,
+					false,
+					handler.overFocused
+				]);
+				keys.push(text);
+			}
 			const result = call(451, [[...table, ...list.map((e) => [
 				e.text,
 				e.id,
@@ -5896,7 +5916,7 @@
 			if (id >= ACTION_IDS) {
 				const keystroke = actionKeys[id - ACTION_IDS];
 				const action = [...actions.values()].find((b) => b.context == null && b.text === keystroke)?.name;
-				const handler = [...handlers].reverse().find((h) => h.name === action);
+				const handler = latest(action);
 				if (handler) handler.handler({
 					action,
 					args: void 0,
@@ -5942,10 +5962,8 @@
 					if (first == null) throw new TypeError("keymap.bind: expected a keystroke or object of handlers");
 					pairs = [[String(first), handler]];
 				}
-				if (options != null && typeof options !== "object") throw new TypeError("keymap.bind: options must be an object");
-				const when = options?.when, repeat = !!options?.repeat, passThrough = !!options?.passThrough, forFocus = !!options?.forFocus, overFocused = options?.overFocused === "pointer" ? "pointer" : !!options?.overFocused;
-				if (when !== void 0 && when !== "always" && when !== "notEditing") throw new TypeError("keymap.bind: when must be always or notEditing");
-				if (typeof options?.overFocused === "string" && overFocused !== "pointer") throw new TypeError("keymap.bind: overFocused must be a boolean or pointer");
+				const { when, repeat, overFocused } = keyOptions("bind", options);
+				const passThrough = !!options?.passThrough, forFocus = !!options?.forFocus;
 				const added = pairs.map(([text, handler]) => {
 					if (typeof handler !== "function") throw new TypeError(`keymap.bind: the handler of ${JSON.stringify(text)} is not a function`);
 					if (next >= 4294967295) throw new RangeError("shortcut IDs exhausted");
@@ -5975,16 +5993,22 @@
 				undo(unbind);
 				return unbind;
 			},
-			onAction(name, handler) {
+			onAction(name, handler, options = void 0) {
 				if (typeof name !== "string" || name === "") throw new TypeError("keymap.onAction: expected an action name");
 				if (typeof handler !== "function") throw new TypeError("keymap.onAction: the handler is not a function");
 				const entry = {
 					id: nextHandler++,
 					name,
-					handler
+					handler,
+					...keyOptions("onAction", options)
 				};
 				handlers.push(entry);
-				send(entries);
+				try {
+					send(entries);
+				} catch (error) {
+					handlers.pop();
+					throw error;
+				}
 				let removed = false;
 				const remove = () => {
 					if (removed) return;

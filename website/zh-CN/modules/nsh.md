@@ -3126,15 +3126,15 @@ interface KeyBindingOptions {
 import { keymap } from "nsh";
 
 keymap.load([
-  { bindings: { "mod+k": "workspace::Search" } },
+  { bindings: { "alt+k": "workspace::Search" } },
   { context: "Editor", bindings: { "mod+shift+r": "editor::Rename", "mod+]": ["editor::Indent", { levels: 1 }] } },
 ]);
 keymap.onAction("workspace::Search", () => openSearch(), { when: "always" });
 keymap.onAction("editor::Indent", (e) => indent(e.args.levels));
 
-keymap.bind("mod+p", "workspace::Search");  // 改绑
+keymap.bind("mod+p", "workspace::Search");  // 再加一个快捷键
 keymap.bind("mod+shift+r", null, { context: "Editor" }); // 解绑
-keymap.label(keymap.keystrokesFor("workspace::Search")[0]); // 显示动作的按键，例如 "⌘P"
+keymap.label(keymap.keystrokesFor("workspace::Search")[0]); // 显示第一个快捷键
 ```
 
 | TS | Rust（`nsh_core::actions`） |

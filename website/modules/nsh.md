@@ -3307,15 +3307,15 @@ An **action** is a named command, `namespace::Name` (`editor::Rename`, `menu::Se
 import { keymap } from "nsh";
 
 keymap.load([
-  { bindings: { "mod+k": "workspace::Search" } },
+  { bindings: { "alt+k": "workspace::Search" } },
   { context: "Editor", bindings: { "mod+shift+r": "editor::Rename", "mod+]": ["editor::Indent", { levels: 1 }] } },
 ]);
 keymap.onAction("workspace::Search", () => openSearch(), { when: "always" });
 keymap.onAction("editor::Indent", (e) => indent(e.args.levels));
 
-keymap.bind("mod+p", "workspace::Search");  // rebind
+keymap.bind("mod+p", "workspace::Search");  // add a second shortcut
 keymap.bind("mod+shift+r", null, { context: "Editor" }); // unbind
-keymap.label(keymap.keystrokesFor("workspace::Search")[0]); // show an action's key, e.g. "⌘P"
+keymap.label(keymap.keystrokesFor("workspace::Search")[0]); // show the first shortcut
 ```
 
 | TS | Rust (`nsh_core::actions`) |
