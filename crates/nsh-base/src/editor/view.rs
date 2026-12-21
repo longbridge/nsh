@@ -89,7 +89,10 @@ pub(crate) fn render(ed: Ed) -> impl IntoElement {
     };
     view()
         .element_ref(&ed.hooks.outer)
-        .on_layout(move |_: &Bounds<Points>| place_ed.measure_place())
+        .on_layout(move |b: &Bounds<Points>| {
+            place_ed.box_height.set(b.size.height);
+            place_ed.measure_place();
+        })
         .relative()
         .overflow_hidden()
         .h(move || match grow_height(&grow_ed) {
@@ -750,27 +753,31 @@ pub(crate) fn rows_content_height(st: &super::state::State) -> Points {
 }
 
 /// The height of the rows' box: every row, and a screen more past the end
-/// when the text scrolls beyond its last line.
+/// when the text scrolls beyond its last line. An editor growing with its
+/// text has no room past it, but its box holds `minRows` rows before the
+/// text fills them: the rows' box covers them, so that a press there,
+/// under the last row, reaches the rows and focuses the editor.
 fn rows_height(ed: &Ed) -> Points {
     ed.text_rev.get();
-    let (content, lh) = {
+    let (min, max) = (ed.props.min_rows.get(), ed.props.max_rows.get());
+    let (content, lh, least) = {
         let st = ed.st.borrow();
-        (rows_content_height(&st), st.line_height())
+        // The rows of an empty text, within the bounds: `minRows` of them.
+        let least = super::layout::grow_height(0, min, max, |rows| st.display.slot_top(rows));
+        (rows_content_height(&st), st.line_height(), least)
     };
-    // An editor growing with its text has no room past it.
-    let grows = ed.props.min_rows.get().is_some() || ed.props.max_rows.get().is_some();
-    let beyond = if grows {
-        px(0.0)
-    } else {
-        let beyond = ed.props.scroll_beyond_last_line.get();
-        beyond.room(ed.viewport.get().height, lh)
-    };
-    content.max(lh) + beyond
+    let content = content.max(lh);
+    if let Some(least) = least {
+        return content.max(least);
+    }
+    let beyond = ed.props.scroll_beyond_last_line.get();
+    content + beyond.room(ed.viewport.get().height, lh)
 }
 
 /// The height of an editor growing with its text (`minRows` /
-/// `maxRows`): its rows within their bounds, and the room its parts' padding
-/// takes around them; `None` when the app sizes it.
+/// `maxRows`): its rows within their bounds, and the room its parts'
+/// padding and its own border take around them; `None` when the app sizes
+/// it.
 fn grow_height(ed: &Ed) -> Option<Points> {
     let (min, max) = (ed.props.min_rows.get(), ed.props.max_rows.get());
     if min.is_none() && max.is_none() {
@@ -783,10 +790,13 @@ fn grow_height(ed: &Ed) -> Option<Points> {
             st.display.slot_top(rows)
         })?
     };
-    // What the content holds besides the rows (the parts' padding), as
-    // last laid out.
+    // What the content holds besides the rows (the parts' padding), and
+    // what the box holds besides the vertical scroll view (its border), as
+    // last laid out: without the border, rows that fill the box would
+    // scroll by its width.
     let padding = (ed.content_height.get() - rows_height(ed)).max(px(0.0));
-    Some(rows_h + padding)
+    let frame = (ed.box_height.get() - ed.viewport.get().height).max(px(0.0));
+    Some(rows_h + padding + frame)
 }
 
 /// The text area: the rows' box, in a horizontal scroll view unless lines

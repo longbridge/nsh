@@ -2118,6 +2118,75 @@ fn a_moved_block_keeps_its_content() {
     see(&mut app, "Renders 2");
 }
 
+/// An editor growing from `minRows` is that many rows tall before its text
+/// fills them, its border around them: the rows' box that takes the
+/// pointer covers them all, so a press under the last row of text focuses
+/// the editor and puts the caret on that row, as a press beside its text
+/// does; and the rows fit in the editor's scroll view, which has nothing
+/// to scroll.
+#[test]
+fn a_press_under_the_text_of_a_min_rows_editor_focuses_it() {
+    #[component]
+    fn Grown() -> impl IntoElement {
+        let focused = signal(0u32);
+        let selections = signal(String::from("-"));
+        view()
+            .child(
+                view().test_id("editor").w(px(600.0)).child(
+                    editor()
+                        .default_value("alpha")
+                        .line_height(px(20.0))
+                        .min_rows(12)
+                        .max_rows(24)
+                        .line_numbers(false)
+                        .soft_wrap(true)
+                        .border_1()
+                        .on_focus(move || focused.update(|n| *n += 1))
+                        .on_selection_change(move |all: &Vec<EditorSelection>| {
+                            selections.set(selections_text(all))
+                        }),
+                ),
+            )
+            .child(text(move || format!("Focused {}", focused.get())))
+            .child(text(move || format!("Sel {}", selections.get())))
+    }
+
+    let mut app = start_component::<Grown>("alpha");
+    let bounds = |app: &Headless, id: NodeId| {
+        app.screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|n| n.id == id)
+            .expect("laid out")
+            .bounds
+    };
+    let editor = app.screen().layout("id:editor").unwrap();
+    let editor = editor.expect("id:editor").bounds;
+    assert_eq!(editor.size.height.0, 242.0);
+    // The view a press on the text goes to is as tall as the editor's rows,
+    // and so is the scroll view they are in.
+    let rows = app.screen().press_target("text:alpha").unwrap().unwrap();
+    let rows = bounds(&app, rows);
+    assert_eq!(rows.size.height.0, 240.0, "{rows:?}");
+    assert_eq!(rows.origin.y.0, editor.origin.y.0 + 1.0);
+    let scroll = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| n.kind == nsh_core::ViewKind::Scroll)
+        .expect("the editor's scroll view");
+    assert_eq!(scroll.bounds.size.height.0, 240.0);
+    // Under the text, near the editor's bottom: focused, the caret at the
+    // end of the row above.
+    let alpha = app.screen().layout("text:alpha").unwrap();
+    let alpha = alpha.expect("text:alpha").bounds;
+    let below = editor.origin.y.0 + 232.0 - alpha.origin.y.0;
+    app.press_at("text:alpha", point(px(300.0), px(below)))
+        .unwrap();
+    see(&mut app, "Focused 1");
+    see(&mut app, "Sel 0:5");
+}
+
 /// A text color as a Rust app types it (`StyleRefinement`), not as
 /// declarations.
 fn typed_color(color: u32) -> nsh_core::element::Style {
