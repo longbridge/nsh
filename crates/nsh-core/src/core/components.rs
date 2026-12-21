@@ -5560,6 +5560,9 @@ impl<M: TextEngine> Core<M> {
                     self.forget_nested(parent, node);
                 }
             }
+            if placeholder.is_none() && self.contains_children(&o) {
+                inst.children_at = Placement::None;
+            }
             self.release_expanded(o);
         }
         (out, placeholder)
@@ -6176,6 +6179,20 @@ impl<M: TextEngine> Core<M> {
                 e.filled_placement = inst.fill_placements;
                 fill.at = at;
             }
+        }
+    }
+
+    /// Whether `e` or any of its descendants (including nested regions) holds
+    /// the view's `Part::Children` placeholder.
+    pub(super) fn contains_children(&self, e: &Expanded) -> bool {
+        match e.part {
+            Part::Children => true,
+            Part::Region(region) => self
+                .components
+                .regions
+                .get(&region)
+                .is_some_and(|s| s.children.iter().any(|c| self.contains_children(c))),
+            _ => e.children.iter().any(|c| self.contains_children(c)),
         }
     }
 
