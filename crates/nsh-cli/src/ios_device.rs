@@ -460,6 +460,7 @@ pub(crate) fn package(
         &meta,
         false,
         &keys,
+        &crate::run::dev_host_assets(crate::run::Target::Ios),
         |app, extensions, _| {
             let step = ui::Step::start("signing the development host for the device");
             crate::app_extensions::sign_device(extensions, identity, &profiles, &dir)?;

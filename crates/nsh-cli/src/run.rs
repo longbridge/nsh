@@ -1557,6 +1557,11 @@ fn package_catalyst(
         &macos.join("nsh-ios-host"),
         &app.with_extension("binary"),
     )?;
+    install_assets(
+        &dev_host_assets(Target::Catalyst),
+        &contents.join("Resources/nsh/assets"),
+        &app.with_extension("assets"),
+    )?;
     Ok(app)
 }
 
@@ -1584,6 +1589,7 @@ pub(crate) fn package_ios(
         &meta,
         embedded_entitlements,
         &plist::Dictionary::new(),
+        &dev_host_assets(Target::Ios),
         |app, extensions, entitlements_file| {
             // The app's signature seals its extensions': they
             // are signed first.
@@ -1608,8 +1614,8 @@ pub(crate) fn package_ios(
 }
 
 /// [`package_ios`] in `<work>/<dir>`, as bundle `id`, with the `Info.plist`
-/// keys `keys` on top (a device's: [`crate::ios_device::package`]), signed
-/// by `sign`.
+/// keys `keys` on top (a device's: [`crate::ios_device::package`]) and
+/// `assets` in `nsh/assets/` ([`dev_host_assets`]), signed by `sign`.
 #[allow(
     clippy::too_many_arguments,
     reason = "the simulator's and the device's differences"
@@ -1623,6 +1629,7 @@ pub(crate) fn package_ios_with(
     meta: &crate::module_meta::ModuleMeta,
     embedded_entitlements: bool,
     keys: &plist::Dictionary,
+    assets: &[crate::build::Asset],
     sign: impl FnOnce(&Path, &[crate::app_extensions::Embedded], &Path) -> anyhow::Result<()>,
 ) -> anyhow::Result<PathBuf> {
     let app = work.join(dir).join(format!("{APP_NAME}.app"));
@@ -1654,6 +1661,20 @@ pub(crate) fn package_ios_with(
     if installed || info_changed || icon_changed || strings_changed {
         unsign()?;
     }
+    // The signature seals them too: the old one goes before they change.
+    let assets_changed = assets_differ(
+        assets,
+        &app.join("nsh/assets"),
+        &app.with_extension("assets"),
+    )?;
+    if assets_changed {
+        unsign()?;
+        install_assets(
+            assets,
+            &app.join("nsh/assets"),
+            &app.with_extension("assets"),
+        )?;
+    }
     let (extensions, extensions_changed) = dev_host_extensions(config, &app, &info)?;
     // When the simulator host was built through `RustApp`, it already embeds
     // the unified simulated entitlements in Mach-O `__TEXT,__entitlements`.
@@ -1684,6 +1705,7 @@ pub(crate) fn package_ios_with(
         || strings_changed
         || extensions_changed
         || entitlements_changed
+        || assets_changed
         || !app.join("_CodeSignature").exists()
     {
         unsign()?;
@@ -1872,6 +1894,77 @@ fn install_binary(host: &Path, dest: &Path, record: &Path) -> anyhow::Result<boo
     fs::copy(host, &tmp).with_context(|| format!("copy {}", host.display()))?;
     fs::rename(&tmp, dest)?;
     fs::write(record, build).with_context(|| format!("write {}", record.display()))?;
+    Ok(true)
+}
+
+/// The files the app's crates register (`Registry::assets`) for `target`,
+/// which native code reads from the app's `nsh/assets/` as in a package:
+/// the development host serves the app's own assets from the dev server,
+/// but its bundle has to hold these.
+pub(crate) fn dev_host_assets(target: Target) -> Vec<crate::build::Asset> {
+    let os = target.os();
+    crate::build::crate_assets()
+        .filter(|asset| asset.targets.is_empty() || asset.targets.contains(&os))
+        .collect()
+}
+
+/// What `record` keeps of the `assets` copied into a directory: each one's
+/// path and its source's [`build_stamp`].
+fn assets_stamp(assets: &[crate::build::Asset]) -> anyhow::Result<String> {
+    let mut stamp = String::new();
+    for asset in assets {
+        let source = build_stamp(&asset.source)?;
+        stamp.push_str(&format!(
+            "{}\n{}\n{source}",
+            asset.path,
+            asset.source.display()
+        ));
+    }
+    Ok(stamp)
+}
+
+/// Whether `dir` does not hold `assets` as [`install_assets`] last copied
+/// them (`record`).
+fn assets_differ(
+    assets: &[crate::build::Asset],
+    dir: &Path,
+    record: &Path,
+) -> anyhow::Result<bool> {
+    if assets.is_empty() {
+        return Ok(dir.exists());
+    }
+    let stamp = assets_stamp(assets)?;
+    Ok(!dir.is_dir() || fs::read_to_string(record).ok().as_deref() != Some(stamp.as_str()))
+}
+
+/// Makes `dir` hold exactly `assets` (at their paths), unless `record`
+/// says it already does; none: no `dir`. Returns whether it changed.
+fn install_assets(
+    assets: &[crate::build::Asset],
+    dir: &Path,
+    record: &Path,
+) -> anyhow::Result<bool> {
+    if !assets_differ(assets, dir, record)? {
+        return Ok(false);
+    }
+    // Nothing is known of a copy this does not finish.
+    let _ = fs::remove_file(record);
+    match fs::remove_dir_all(dir) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+            return Err(err).with_context(|| format!("remove {}", dir.display()));
+        }
+        _ => {}
+    }
+    if assets.is_empty() {
+        return Ok(true);
+    }
+    for asset in assets {
+        let dest = dir.join(&asset.path);
+        fs::create_dir_all(dest.parent().context("asset dir")?)?;
+        fs::copy(&asset.source, &dest).with_context(|| format!("copy {}", asset.path))?;
+    }
+    fs::write(record, assets_stamp(assets)?)
+        .with_context(|| format!("write {}", record.display()))?;
     Ok(true)
 }
 
@@ -3457,6 +3550,7 @@ mod tests {
                 &meta,
                 false,
                 &plist::Dictionary::new(),
+                &[],
                 |app, _, _| {
                     signs.set(signs.get() + 1);
                     std::fs::create_dir_all(app.join("_CodeSignature"))?;
@@ -3533,6 +3627,7 @@ mod tests {
                 &meta,
                 false,
                 &plist::Dictionary::new(),
+                &[],
                 |app, _, _| {
                     signs.set(signs.get() + 1);
                     // As codesign: the signature goes in the binary too.
@@ -3621,6 +3716,125 @@ mod tests {
     }
 
     #[test]
+    fn package_ios_copies_registered_assets_and_signs_them() {
+        let dir =
+            std::env::temp_dir().join(format!("nsh-package-ios-assets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let host = dir.join("nsh-ios-host");
+        std::fs::write(&host, "host").unwrap();
+        let rootfs = dir.join("rootfs.tar.gz");
+        std::fs::write(&rootfs, "rootfs v1").unwrap();
+        let license = dir.join("LICENSE");
+        std::fs::write(&license, "license").unwrap();
+        let asset = |path: &str, source: &std::path::Path| crate::build::Asset {
+            path: path.to_owned(),
+            source: source.to_owned(),
+            targets: Vec::new(),
+        };
+        let work = dir.join("work");
+        let meta = crate::module_meta::ModuleMeta::default();
+        let config = crate::package::AppConfig::default();
+        let signs = std::cell::Cell::new(0usize);
+        let package = |assets: &[crate::build::Asset]| {
+            super::package_ios_with(
+                &work,
+                "ios",
+                &host,
+                &config,
+                super::BUNDLE_ID,
+                &meta,
+                false,
+                &plist::Dictionary::new(),
+                assets,
+                |app, _, _| {
+                    // Signed after the assets are in place: they are sealed.
+                    assert!(app.join("nsh/assets").exists() || assets.is_empty());
+                    signs.set(signs.get() + 1);
+                    std::fs::create_dir_all(app.join("_CodeSignature"))?;
+                    Ok(())
+                },
+            )
+            .unwrap()
+        };
+
+        let both = [
+            asset("@acme/shell/rootfs.tar.gz", &rootfs),
+            asset("@acme/shell/licenses/LICENSE", &license),
+        ];
+        let app = package(&both);
+        assert_eq!(signs.get(), 1);
+        let assets = app.join("nsh/assets/@acme/shell");
+        assert_eq!(
+            std::fs::read_to_string(assets.join("rootfs.tar.gz")).unwrap(),
+            "rootfs v1"
+        );
+        assert_eq!(
+            std::fs::read_to_string(assets.join("licenses/LICENSE")).unwrap(),
+            "license"
+        );
+
+        // Unchanged files are neither copied nor signed again.
+        package(&both);
+        assert_eq!(signs.get(), 1);
+
+        // A changed file is copied and the bundle signed again.
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        std::fs::write(&rootfs, "rootfs v2, larger").unwrap();
+        package(&both);
+        assert_eq!(signs.get(), 2);
+        assert_eq!(
+            std::fs::read_to_string(assets.join("rootfs.tar.gz")).unwrap(),
+            "rootfs v2, larger"
+        );
+
+        // A file no crate registers any more leaves the bundle.
+        package(&both[..1]);
+        assert_eq!(signs.get(), 3);
+        assert!(!assets.join("licenses").exists());
+
+        // No assets: no `nsh/assets` at all.
+        package(&[]);
+        assert_eq!(signs.get(), 4);
+        assert!(!app.join("nsh/assets").exists());
+        package(&[]);
+        assert_eq!(signs.get(), 4);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn install_assets_copies_again_what_was_removed() {
+        let dir = std::env::temp_dir().join(format!(
+            "nsh-package-catalyst-assets-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let font = dir.join("Font.ttf");
+        std::fs::write(&font, "font").unwrap();
+        let assets = [crate::build::Asset {
+            path: "@acme/kit/Font.ttf".to_owned(),
+            source: font.clone(),
+            targets: Vec::new(),
+        }];
+        let app = dir.join("NshDev.app");
+        let target = app.join("Contents/Resources/nsh/assets");
+        let record = app.with_extension("assets");
+        assert!(super::install_assets(&assets, &target, &record).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(target.join("@acme/kit/Font.ttf")).unwrap(),
+            "font"
+        );
+        assert!(!super::install_assets(&assets, &target, &record).unwrap());
+        // Removed by hand: copied again.
+        std::fs::remove_dir_all(&target).unwrap();
+        assert!(super::install_assets(&assets, &target, &record).unwrap());
+        assert!(target.join("@acme/kit/Font.ttf").is_file());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn package_ios_omits_codesign_entitlements_when_embedded_in_binary() {
         let dir = std::env::temp_dir().join(format!(
             "nsh-package-ios-embedded-ent-{}",
@@ -3654,6 +3868,7 @@ mod tests {
             &meta,
             false,
             &plist::Dictionary::new(),
+            &[],
             |app, _, ent| {
                 saw_entitlements.set(ent.exists());
                 std::fs::create_dir_all(app.join("_CodeSignature"))?;
@@ -3676,6 +3891,7 @@ mod tests {
             &meta,
             true,
             &plist::Dictionary::new(),
+            &[],
             |app, _, ent| {
                 saw_entitlements_after.set(ent.exists());
                 std::fs::create_dir_all(app.join("_CodeSignature"))?;
