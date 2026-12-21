@@ -85,6 +85,8 @@ mod input_press;
 #[cfg(target_os = "macos")]
 mod input_restyle;
 #[cfg(target_os = "macos")]
+mod input_scroll_into_view;
+#[cfg(target_os = "macos")]
 mod input_smoothing;
 #[cfg(target_os = "macos")]
 mod input_tab_stops;
@@ -456,6 +458,8 @@ fn main() {
                 web_url_scheme_component::run();
             } else if std::env::var_os("NSH_WEB_BACKGROUND_CHECK_ONLY").is_some() {
                 web_background::run();
+            } else if std::env::var_os("NSH_INPUT_SCROLL_INTO_VIEW_CHECK_ONLY").is_some() {
+                input_scroll_into_view::run();
             } else if std::env::var_os("NSH_INPUT_LAYER_SCROLL_CHECK_ONLY").is_some() {
                 input_layer_scroll::run();
             } else if std::env::var_os("NSH_INPUT_WHEEL_CHAIN_CHECK_ONLY").is_some() {

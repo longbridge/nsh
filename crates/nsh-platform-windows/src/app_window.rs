@@ -325,6 +325,16 @@ pub(crate) fn root_view(surface: &Surface, id: NodeId) -> Option<NshView> {
     get(surface, id).map(|w| w.view.clone())
 }
 
+/// The root views of all open secondary windows of `surface`.
+pub(crate) fn roots(surface: &Surface) -> Vec<NshView> {
+    surface
+        .windows
+        .borrow()
+        .iter()
+        .map(|w| w.view.clone())
+        .collect()
+}
+
 /// The window `view` shows in: the dialog root of the window of the app's
 /// own its tree is in, else `ROOT_ID` (the main window's tree, or none).
 pub(crate) fn window_of(surface: &Surface, view: &NshView) -> NodeId {
@@ -1667,8 +1677,9 @@ fn destroy(surface: &Surface, window: &AppWindow) {
     // The dialogs it showed go with it, answered as dismissed.
     crate::system::window_closing(surface, window.id);
     // Its views keep their trees, but the window that showed them is gone:
-    // no view of it holds the keyboard focus any more.
+    // no view of it holds the keyboard focus or pointer hover any more.
     crate::keyboard::forget_window(surface, window.id);
+    crate::input::window_closed(surface, &window.view);
     window.view.clear_invalidate();
     // What it hosts does not go with its native window: web views close,
     // components' windows go back to the main window, hidden.

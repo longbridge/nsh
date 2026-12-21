@@ -903,6 +903,77 @@ pub(crate) struct NavIvars {
     settles_in: Cell<f64>,
 }
 
+/// Shows the hidden bar of `nav` for the page an animated transition
+/// brings in, where UIKit keeps the bar at rest; `false` when it does not
+/// apply (the bar shows already, or no animated transition runs), for the
+/// caller to show the bar UIKit's way.
+///
+/// UIKit's animated `setNavigationBarHidden(false, animated: true)` slides
+/// the bar in at the top of the stack's view, but a stack that does not
+/// start under the status bar keeps its bar lower at rest: 16 points down
+/// in an iPhone page sheet with a grabber, 10 in an iPad stack below the
+/// status bar. The page that arrives gets the safe area of the bar where it
+/// slides in, so the page's content, and the bar with it, dropped by those
+/// points as the transition ended (`didShow` lays the page out again for
+/// that). Shown without
+/// animation, UIKit puts the bar at its place at once; it slides in here
+/// along the transition, from the side the page comes in from, as UIKit's
+/// own does.
+pub(crate) fn show_bar_along_transition(nav: &UINavigationController) -> bool {
+    if !nav.isNavigationBarHidden() {
+        return false;
+    }
+    let Some(coordinator) = nav.transitionCoordinator() else {
+        return false;
+    };
+    let Some(view) = nav.viewIfLoaded() else {
+        return false;
+    };
+    if !coordinator.isAnimated() || view.window().is_none() {
+        return false;
+    }
+    // A push keeps the page that leaves on the stack.
+    // SAFETY: UIKit's immutable key.
+    let push =
+        unsafe { coordinator.viewControllerForKey(UITransitionContextFromViewControllerKey) }
+            .is_some_and(|from| {
+                nav.viewControllers()
+                    .iter()
+                    .any(|c| std::ptr::eq::<UIViewController>(&*c, &*from))
+            });
+    let rtl =
+        view.effectiveUserInterfaceLayoutDirection() == UIUserInterfaceLayoutDirection::RightToLeft;
+    nav.setNavigationBarHidden_animated(false, false);
+    // Laid out now, before the transition's animation starts: a pass while
+    // it runs puts the bar at the top again.
+    view.layoutIfNeeded();
+    let bar = nav.navigationBar();
+    let width = bar.bounds().size.width;
+    // A push comes in from the trailing edge, a pop from the leading one.
+    let dx = if push != rtl { width } else { -width };
+    let rest = CATransform3D::new_translation(0.0, 0.0, 0.0);
+    bar.layer()
+        .setTransform(CATransform3D::new_translation(dx, 0.0, 0.0));
+    let sliding = bar.clone();
+    let along = RcBlock::new(
+        move |_: NonNull<ProtocolObject<dyn UIViewControllerTransitionCoordinatorContext>>| {
+            sliding.layer().setTransform(rest);
+        },
+    );
+    // A cancelled transition runs the slide back; the page that stays then
+    // hides the bar again (`willShow` comes for it once more).
+    let settling = bar.clone();
+    let done = RcBlock::new(
+        move |_: NonNull<ProtocolObject<dyn UIViewControllerTransitionCoordinatorContext>>| {
+            settling.layer().setTransform(rest);
+        },
+    );
+    if !coordinator.animateAlongsideTransition_completion(Some(&along), Some(&done)) {
+        bar.layer().setTransform(rest);
+    }
+    true
+}
+
 /// iOS 26's full-screen content pop gesture recognizer, when present.
 fn content_back_swipe(nav: &UINavigationController) -> Option<Retained<UIGestureRecognizer>> {
     nav.respondsToSelector(objc2::sel!(interactiveContentPopGestureRecognizer))

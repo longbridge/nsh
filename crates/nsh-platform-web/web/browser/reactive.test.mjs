@@ -1556,6 +1556,30 @@ test("a listener whose owner went runs unowned, as QuickJS runs it", { skip: !pa
   close();
 });
 
+test("a listener runs unowned while its view's owner lives, as QuickJS runs it", { skip: !path }, async () => {
+  const { api, values, dom, close } = await fixture();
+  const count = api.signal(1);
+  let node, dispose, doubled, owner = "not called";
+  api.root(stop => {
+    dispose = stop;
+    node = dom.rt.element("view");
+    // A press that closes the view it belongs to (a page switch), then
+    // makes state that outlives it.
+    dom.rt.prop(node, "onPress", () => {
+      owner = api.getOwner();
+      dispose();
+      doubled = api.computed(() => count() * 2);
+      api.cleanup(() => assert.fail("a listener's cleanup has no owner to run with"));
+    });
+  });
+  dom.event(values.nodeIds.get(node), "onPress", 1);
+  assert.equal(owner, null);
+  assert.equal(doubled(), 2);
+  count.set(5);
+  assert.equal(doubled(), 10);
+  close();
+});
+
 test("an on* prop NSH does not know is skipped, as QuickJS skips it", { skip: !path }, async () => {
   const { api, dom, close } = await fixture();
   api.root(() => {

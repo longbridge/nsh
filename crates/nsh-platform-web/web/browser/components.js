@@ -81,10 +81,10 @@ export function createComponents(invoke, values, reactive, dom) {
     component(id, name, value) {
       const current = state(id);
       if (!current) return;
-      reactive.batch(() => reactive.runWithOwner(current.owner, () => reactive.untracked(() => reactive.protect(() => {
+      reactive.batch(() => reactive.listen(current.owner, () => {
         const fn = current.props[handler(name)];
         if (typeof fn === "function") return fn(value);
-      }))));
+      }));
     },
     children(id, wanted) { state(id)?.lazy.set(wanted); },
     // `func`: a function the component holds itself, called once per key

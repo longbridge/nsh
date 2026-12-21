@@ -368,9 +368,9 @@ pub struct DataTableColumnMove {
     pub key: SharedString,
     /// Where it was among the columns shown, from 0.
     pub from: u32,
-    /// Where it is now.
+    /// Where it is now among the columns shown, from 0.
     pub to: u32,
-    /// The `key`s of all the columns, in the order shown now.
+    /// The `key`s of all columns in their current order, including hidden ones.
     pub order: Vec<SharedString>,
 }
 
@@ -437,7 +437,8 @@ pub struct DataTableDump {
 #[derive(Clone, Copy, PartialEq, Props)]
 #[props(generic)]
 pub struct DataTableProps {
-    /// The columns, left to right. Fixed ones lead.
+    /// The columns, left to right within each fixed zone. Changing the key
+    /// sequence reorders them; other edits preserve the user's moves.
     #[prop(default)]
     pub columns: Prop<Vec<DataTableColumn>>,
     /// The rows: objects whose fields the columns' `key`s name, or arrays
@@ -630,6 +631,11 @@ pub enum DataTableEvent {
     /// `hasMore` and not `loading`: load more (once for each number of
     /// rows).
     LoadMore,
+    /// The scrolling body after layout and whenever its offset, content
+    /// size or viewport changes. All three are in logical points, excluding
+    /// headers and fixed columns, even when the scroll bars are scaled.
+    #[args(offset, content_size, size)]
+    Scroll(Point<Points>, Size<Points>, Size<Points>),
 }
 
 /// The methods of a [`DataTable`]'s ref.
@@ -639,6 +645,16 @@ pub struct DataTableApi {
 
 #[methods]
 impl DataTableApi {
+    /// The scrolling body's current offset in logical points.
+    pub fn scroll_offset(&self) -> Point<Points> {
+        untracked(|| self.dt.geo().scroll_offset())
+    }
+
+    /// Scrolls to a logical offset in points, clamped to the body's range.
+    pub fn scroll_to_offset(&self, offset: Point<Points>, animated: Option<bool>) {
+        self.dt.scroll_to_offset(offset, animated.unwrap_or(false));
+    }
+
     /// Scrolls row `row` into view.
     pub fn scroll_to_row(&self, row: u32, animated: Option<bool>) {
         self.dt

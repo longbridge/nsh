@@ -323,7 +323,7 @@ pub(crate) fn package(
         app["base"] = base.as_str().into();
     }
     let html = page(&PageParts {
-        name,
+        name: page_title(config, name),
         appearance,
         base: base.as_deref(),
         icons: &icons,
@@ -2706,6 +2706,18 @@ fn page(parts: &PageParts<'_>) -> String {
         .replace("{{app}}", &app)
 }
 
+/// The page's initial `<title>`: `nsh.json` `window.title` when set and
+/// non-empty, otherwise the app's display name (`name`).
+fn page_title<'a>(config: &'a AppConfig, name: &'a str) -> &'a str {
+    config
+        .window
+        .as_ref()
+        .and_then(|window| window.get("title"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|title| !title.is_empty())
+        .unwrap_or(name)
+}
+
 /// The page's styles ([`PAGE_STYLE`]) with its colors until the app draws
 /// (and on its error screen).
 fn page_style(appearance: Appearance) -> String {
@@ -5044,6 +5056,18 @@ mod tests {
         assert!(html.contains(
             "<meta http-equiv=\"Content-Security-Policy\" content=\"connect-src 'self' api.example.com:*\">"
         ));
+    }
+
+    #[test]
+    fn page_title_prefers_window_title_and_falls_back_to_name() {
+        let mut config = AppConfig::default();
+        assert_eq!(page_title(&config, "GameQA"), "GameQA");
+
+        config.window = Some(serde_json::json!({ "title": "" }));
+        assert_eq!(page_title(&config, "GameQA"), "GameQA");
+
+        config.window = Some(serde_json::json!({ "title": "GameQA Workbench" }));
+        assert_eq!(page_title(&config, "GameQA"), "GameQA Workbench");
     }
 
     #[test]

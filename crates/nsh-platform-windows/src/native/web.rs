@@ -3385,9 +3385,26 @@ fn button_event(button: u8, down: bool, clicks: u32) -> (COREWEBVIEW2_MOUSE_EVEN
     (kind, data)
 }
 
-/// The wheel delta (120 a notch) of a scroll by `points`.
-fn wheel_delta(points: f32) -> i32 {
-    (points / (crate::window::lines_per_notch() * 16.0) * 120.0).round() as i32
+/// The wheel delta (120 a notch) of a scroll by `points` when one notch
+/// scrolls `steps_per_notch` steps of 16 points.
+fn wheel_delta(points: f32, steps_per_notch: f32) -> i32 {
+    (points / (steps_per_notch * 16.0) * 120.0).round() as i32
+}
+
+/// The vertical and horizontal WebView2 mouse wheel events for `event`.
+fn wheel_messages(event: &WheelEvent) -> [(COREWEBVIEW2_MOUSE_EVENT_KIND, Option<i32>); 2] {
+    // Positive deltas scroll up and right, as `WM_MOUSEWHEEL` and
+    // `WM_MOUSEHWHEEL`.
+    [
+        (
+            COREWEBVIEW2_MOUSE_EVENT_KIND_WHEEL,
+            (event.dy != 0.0).then(|| wheel_delta(-event.dy, crate::window::lines_per_notch())),
+        ),
+        (
+            COREWEBVIEW2_MOUSE_EVENT_KIND_HORIZONTAL_WHEEL,
+            (event.dx != 0.0).then(|| wheel_delta(event.dx, crate::window::chars_per_notch())),
+        ),
+    ]
 }
 
 impl Hosted for WebItem {
@@ -3591,25 +3608,10 @@ impl Hosted for WebItem {
             x: (x * s).round() as i32,
             y: (y * s).round() as i32,
         };
-        // Positive deltas scroll up and right, as `WM_MOUSEWHEEL` and
-        // `WM_MOUSEHWHEEL`.
-        if event.dy != 0.0 {
-            let delta = wheel_delta(-event.dy);
-            self.send_mouse(
-                COREWEBVIEW2_MOUSE_EVENT_KIND_WHEEL,
-                delta as u32,
-                point,
-                event.modifiers,
-            );
-        }
-        if event.dx != 0.0 {
-            let delta = wheel_delta(event.dx);
-            self.send_mouse(
-                COREWEBVIEW2_MOUSE_EVENT_KIND_HORIZONTAL_WHEEL,
-                delta as u32,
-                point,
-                event.modifiers,
-            );
+        for (kind, delta) in wheel_messages(event) {
+            if let Some(delta) = delta {
+                self.send_mouse(kind, delta as u32, point, event.modifiers);
+            }
         }
         true
     }
@@ -7504,6 +7506,68 @@ mod tests {
         );
         assert!(scripts.reset().1.is_empty());
         assert_eq!(scroll.reset().1, None);
+    }
+
+    #[test]
+    fn wheel_delta_round_trips_distinct_vertical_and_horizontal_settings() {
+        struct ResetWheelSettings;
+        impl Drop for ResetWheelSettings {
+            fn drop(&mut self) {
+                crate::window::clear_wheel_settings();
+            }
+        }
+
+        assert_eq!(wheel_delta(5.0 * 16.0, 5.0), 120);
+        assert_eq!(wheel_delta(-5.0 * 16.0, 5.0), -120);
+        assert_eq!(wheel_delta(2.0 * 16.0, 2.0), 120);
+        assert_eq!(wheel_delta(2.0 * 16.0 * 0.25, 2.0), 30);
+
+        let _reset = ResetWheelSettings;
+        crate::window::set_wheel_settings_for_test(Some(5.0), Some(2.0));
+
+        let vertical = WheelEvent {
+            x: 0.0,
+            y: 0.0,
+            dx: 0.0,
+            dy: -80.0,
+            precise: false,
+            modifiers: Modifiers::default(),
+            time: 0.0,
+        };
+        assert_eq!(
+            wheel_messages(&vertical),
+            [
+                (COREWEBVIEW2_MOUSE_EVENT_KIND_WHEEL, Some(120)),
+                (COREWEBVIEW2_MOUSE_EVENT_KIND_HORIZONTAL_WHEEL, None),
+            ]
+        );
+
+        let horizontal = WheelEvent {
+            dx: 32.0,
+            dy: 0.0,
+            ..vertical
+        };
+        assert_eq!(
+            wheel_messages(&horizontal),
+            [
+                (COREWEBVIEW2_MOUSE_EVENT_KIND_WHEEL, None),
+                (COREWEBVIEW2_MOUSE_EVENT_KIND_HORIZONTAL_WHEEL, Some(120)),
+            ]
+        );
+
+        let both = WheelEvent {
+            dx: -16.0,
+            dy: 40.0,
+            precise: true,
+            ..vertical
+        };
+        assert_eq!(
+            wheel_messages(&both),
+            [
+                (COREWEBVIEW2_MOUSE_EVENT_KIND_WHEEL, Some(-60)),
+                (COREWEBVIEW2_MOUSE_EVENT_KIND_HORIZONTAL_WHEEL, Some(-60)),
+            ]
+        );
     }
 }
 

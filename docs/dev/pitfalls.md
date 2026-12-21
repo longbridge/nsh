@@ -112,7 +112,9 @@ Things that were found the hard way. Read the section of the area you change bef
   (`UIRefreshControl` at the bottom, scroll indicators), which would shift indices.
 - **Platforms clamp scroll offsets to the content**: UIKit clamps `contentOffset` when `contentSize` shrinks, Android's
   ScrollView clamps `scrollBy` to the child's current size. The core grows the content before a `ScrollBy` and scrolls
-  before shrinking it; Android sizes the content view at once in `setContentSize` (not at the next layout pass). What
+  before shrinking it; when a list's viewport and content grow together, the content goes before the frame, scroll or
+  not (an inverted list whose header grows with its viewport keeps its offset), as a frame grown over the old content
+  clamps the offset to it. Android sizes the content view at once in `setContentSize` (not at the next layout pass). What
   a `scrollBy` or `scrollTo` (a command, an initial `contentOffset`) could not reach yet is owed on Android and paid as
   the content grows (`ScrollBox.payOwed`), until the user scrolls: a pager's pages arriving after its offset.
 - **Scroll reports can predate the core's own scrolls**: each report carries how many `ScrollBy` / list `ScrollTo` the view
@@ -1148,6 +1150,20 @@ Things that were found the hard way. Read the section of the area you change bef
   bar view and buttons) onto the main queue so placement runs after `_updateButtonPositions` exits `ignoreRentry:`, and
   places synchronously on `NSWindowDidResizeNotification` (which fires after `_updateButtonPositions` returns and before
   AppKit displays the resized frame) so live-resize frames stay aligned without flicker.
+
+- **AppKit's title bar view recomputes where it shows the traffic lights' hover marks only when it resizes** (macOS
+  26.6). The view the buttons are in (`NSTitlebarView`) shows their × – + marks while the pointer is in one tracking
+  area around the three, made from their frames in its `updateTrackingAreas`, which AppKit calls when that view's
+  geometry changes (a window resize, a new container height), not when a button moves inside it. Buttons moved alone
+  with `setFrameOrigin:` left the area at AppKit's place: with only a `controlsOffset` (the container keeps the
+  system's height) or a bar lower than the container, the pointer over the buttons showed no marks until the window
+  resized, so a window that was never resized never showed them; with a taller `height`, the container growing in the
+  same turn happened to recompute the area. `chrome::TrafficLights` has the view compute it again after each placement
+  that moves a button and after giving the buttons back (`track_hover`), since an area left at the app's place would
+  be wrong the other way. The theme frame (`NSThemeFrame`) keeps a group area of its own at AppKit's place, made again
+  there at each of AppKit's layouts; only the private `_updateMouseTracking` moves it. With the pointer at AppKit's
+  place the moved buttons show their marks, and a pointer crossing that place on its way onto them can leave them
+  without (straight down from the bar's top onto buttons at (19, 19)), with or without a `height`.
 
 - **`contentLayoutRect` lags the frame while a window resizes**: read in the resize (the root view's new size), it is
   still laid out for the old frame, so the frame's height minus its top is the bar plus the change in height (a

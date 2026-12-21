@@ -10,6 +10,7 @@
 
 use nsh_core::{
     keymap::Keystroke,
+    platform::Os,
     prelude::{apple_keys, os},
 };
 
@@ -60,8 +61,10 @@ struct Mods {
 
 /// Every keystroke the view binds on this platform.
 pub(crate) fn key_table() -> Vec<KeySpec> {
-    let apple = apple_keys();
-    let os = os();
+    key_table_for(os(), apple_keys())
+}
+
+fn key_table_for(os: Os, apple: bool) -> Vec<KeySpec> {
     let mut out = Vec::with_capacity(1024);
     let combos: Vec<Mods> = (0..if apple { 16 } else { 8 })
         .map(|bits: u32| Mods {
@@ -90,6 +93,10 @@ pub(crate) fn key_table() -> Vec<KeySpec> {
     }
     for c in CHARS.chars() {
         for m in combos.iter().filter(|m| m.ctrl || m.cmd) {
+            // Leave Control-Command-Q to macOS's Lock Screen command.
+            if os == Os::MacOs && c == 'q' && m.ctrl && m.cmd && !m.alt && !m.shift {
+                continue;
+            }
             let s = c.to_string();
             let plain_mod = !m.shift && !m.alt && (if apple { m.cmd && !m.ctrl } else { m.ctrl });
             // Pastes are the native input's (an event with the text).
@@ -210,4 +217,31 @@ pub(crate) fn movement(e: &KeyEvent) -> Option<Move> {
         _ => return None,
     };
     Some(Move { unit, dir, extend })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leaves_lock_screen_to_macos() {
+        let keys = key_table_for(Os::MacOs, true);
+        let has = |key: &str| keys.iter().any(|s| s.keystroke == key);
+
+        assert!(!has("cmd+ctrl+q"));
+        assert!(!has("cmd+q"));
+
+        assert!(has("ctrl+q"));
+        assert!(has("cmd+shift+q"));
+        assert!(has("cmd+alt+q"));
+        assert!(has("cmd+ctrl+shift+q"));
+        assert!(has("cmd+ctrl+alt+q"));
+        assert!(has("cmd+w"));
+    }
+
+    #[test]
+    fn keeps_the_existing_ios_key_table() {
+        let keys = key_table_for(Os::Ios, true);
+        assert!(keys.iter().any(|s| s.keystroke == "cmd+ctrl+q"));
+    }
 }

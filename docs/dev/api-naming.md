@@ -289,6 +289,11 @@ component module like GPUI Kit's `gpui_component::table::ColumnFixed`, and follo
 `ColumnFixed::None` represents the unfixed state that GPUI Kit stores as `Option::None`.
 Left-fixed columns lead the order and right-fixed columns close it.
 
+`DataTable.scrollOffset()` follows `Editor` and `DiffView`. `scrollToOffset` follows
+`List` and takes a point for the two axes, with the same optional animation flag as
+`scrollToRow` and `scrollToColumn`. `onScroll` uses the existing scroll event fields;
+visible row and column ranges alone cannot report motion within a cell.
+
 `DataTable`'s column `hidden` is NSH's addition: GPUI Kit's `gpui_component::table::ColumnFixed` and
 gpui-component's `TableDelegate` have no column visibility. It names the state, as `StatusBar`'s `hidden` does,
 rather than a `visible` flag, and defaults false.
@@ -1048,6 +1053,8 @@ and `Input`'s React Native names follow the rules as well.
 | `placeholder` (`t!("DatePicker.placeholder")`), `appearance`, `Sizable::with_size`, the calendar icon (`IconName::Calendar`) | the app's `trigger` | `time/date_picker.rs:617`, `:641`, `:556`, `:779` | The trigger is the app's element: its text, look, size and icon |
 | (none: `gpui-component`'s popup holds only the presets, the calendar and the time) | slots `header` and `footer`, the popup's (or sheet's) first and last children | `gpui-component` `Command::header` / `footer`, `Combobox::footer`; NSH `Command`'s `header` / `footer`, `Combobox`'s `footer`; shadcn/ui `DialogHeader` / `DialogFooter`, `SheetHeader` / `SheetFooter` | NSH addition for pickers that commit on Apply (typed start and end fields above, Cancel / Apply below) without rebuilding the popup; the slots' elements are the app's, styled by their own classes, so they take no part of their own. `headerClass` stays the calendar's header (`Calendar`'s part, passed on since v0.4.0): a released name is not moved, and the slot needs no class |
 | `DatePickerState::select_date` closing the popup on a complete date (no option) | no prop: a pick asks to close with `onOpenChange({ open: false, reason: "select" })`, after `onChange`; an app that controls `open` and does not follow it keeps the popup open | shadcn/ui's date picker (a controlled `Popover` the app closes in the calendar's `onSelect`); `gpui-component`'s `DatePicker` has no such option | Not added: the controlled `open` and its reasons already let the app keep the popup open for Apply, so a `closeOnSelect` flag would be a second way to say it. The selected day pressed again (with a time, on the desktops) asks with `"select"` too |
+| **Editor's completion** (`nsh/base`) | | | |
+| Monaco and LSP `CompletionItem.additionalTextEdits` | `EditorCompletionItem.additionalTextEdits?: (EditorEdit)[] \| null` | `Editor.edit` | The same optional field as Monaco and LSP. It reuses the editor's `{ range, text }` for replacements in one undo step. `onCompletionAccept` runs after insertion. |
 | **Editor's decorations** (`nsh/base`) | | | |
 | `GutterDecoration`, `GutterDecorationCollection`, `EditorState::create_gutter_decorations_collection` | `EditorDecoration.gutter: EditorGutterMark { placement?, class?, style? }` | `input/editor/decorations.rs` (#3704); Monaco `IModelDecorationOptions` | Not followed: a mark of the decorations the app already passes, as Monaco puts both on one decoration, so a range has one place and the editor one list. "Mark": it is a part of a decoration, not one. A collection's `set` / `append` / `clear` / `dispose` are the prop's new value |
 | An empty range as a line boundary (`GutterDecoration` keeps empty ranges) | `placement: "lines" \| "before"` (default `lines`: an empty range covers its line) | `input/editor/decorations.rs` | Not followed: on one decoration an empty range already means its line (`lineClass`, breakpoints); the boundary is asked for, never inferred from the range |

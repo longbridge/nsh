@@ -404,7 +404,8 @@ pub(crate) fn run(
     match target {
         Target::Catalyst => {
             let config = crate::package::read_config(entry)?;
-            let app = package_catalyst(&work, &host, &config)?;
+            let assets = crate::build::crate_assets_for(nsh_core::platform::Os::Ios);
+            let app = package_catalyst(&work, &host, &config, &assets)?;
             let exe = app.join("Contents/MacOS/nsh-ios-host");
             // Its own output (AppKit's notes) is kept for when it fails.
             let mut command = Command::new(&exe);
@@ -782,7 +783,8 @@ fn run_rust_app(
         }
         Target::Catalyst => {
             let runner = crate::runtime::file(Platform::MacCatalyst, false)?;
-            let bundle = package_catalyst(&run.join("catalyst"), &runner, &config)?;
+            // Its assets go next to the runner (`resources`).
+            let bundle = package_catalyst(&run.join("catalyst"), &runner, &config, &[])?;
             let macos = bundle.join("Contents/MacOS");
             // The iOS runner looks next to itself.
             resources(&macos.join("nsh"))?;
@@ -1265,7 +1267,7 @@ fn android_host_manifest(
 ) -> anyhow::Result<crate::package::AndroidConfig> {
     let mut android = app.cloned().unwrap_or_default();
     android.permissions = android.permissions()?;
-    meta.apply_android(&mut android);
+    meta.apply_android(&mut android)?;
     Ok(android)
 }
 
@@ -1288,8 +1290,21 @@ fn android_host_version(
     if let Some(icon) = app.and_then(|app| app.icon) {
         version.push_str(&format!("\nicon {}", android_icon_version(icon)));
     }
+    if !android.permissions.is_empty() {
+        let permissions: Vec<String> = android.permissions.iter().map(|p| p.stamp()).collect();
+        version.push_str(&format!("\npermissions {permissions:?}"));
+    }
+    // When libraries are present, app vs crate provenance changes how AAR
+    // `<uses-permission>` entries merge (app wins; crates widen/clash).
+    if !android.libraries.is_empty() && !android.crate_permission_owners.is_empty() {
+        let owners: Vec<&str> = android
+            .crate_permission_owners
+            .keys()
+            .map(String::as_str)
+            .collect();
+        version.push_str(&format!("\ncratePermissions {owners:?}"));
+    }
     for (section, entries) in [
-        ("permissions", &android.permissions),
         ("queries", &android.queries),
         ("application", &android.application),
     ] {
@@ -1414,10 +1429,7 @@ pub(crate) fn install_android_host(
     // What the app's crates declare for the manifest (the apps they start,
     // their components) and the Java libraries they list: part of the
     // build, as the runtime is.
-    let meta = crate::module_meta::for_dev_host(
-        "aarch64-linux-android",
-        crate::module_meta::Platform::Android,
-    );
+    let meta = crate::module_meta::for_android_dev_host("aarch64-linux-android");
     let manifest = android_host_manifest(app.map(|app| app.android), &meta)?;
     // The platform the host compiles against: the app's, when newer, which
     // its libraries may need (`minCompileSdk`).
@@ -1463,6 +1475,7 @@ pub(crate) fn install_android_host(
                 library_cache: &work.join("android/libraries"),
                 manifest_placeholders: placeholders,
                 permissions: &manifest.permissions,
+                permission_owners: Some(&manifest.crate_permission_owners),
                 queries: &manifest.queries,
                 application: &manifest.application,
                 schemes,
@@ -1553,11 +1566,13 @@ fn runtime_version(runtime: &Path, abis: &[String]) -> anyhow::Result<String> {
 
 /// Creates (or refreshes) `<work>/NshDev.app` around the host binary, with
 /// the `ios.infoPlist` keys and languages of the app whose `nsh.json` is
-/// `config` (`locales`, `ios.infoPlistStrings`).
+/// `config` (`locales`, `ios.infoPlistStrings`), and `assets` in
+/// `Contents/Resources/nsh/assets/`.
 fn package_catalyst(
     work: &Path,
     host: &Path,
     config: &crate::package::AppConfig,
+    assets: &[crate::build::Asset],
 ) -> anyhow::Result<PathBuf> {
     let app = work.join(format!("{APP_NAME}.app"));
     let contents = app.join("Contents");
@@ -1579,6 +1594,10 @@ fn package_catalyst(
         &macos.join("nsh-ios-host"),
         &app.with_extension("binary"),
     )?;
+    // Registered crate assets, where `NSBundle` finds them as in a package
+    // (`Contents/Resources/nsh/assets/`). The bundle is not signed.
+    let rel_assets = Path::new(&format!("{APP_NAME}.app")).join("Contents/Resources/nsh/assets");
+    sync_dev_host_assets(work, &rel_assets, assets, || Ok(()))?;
     Ok(app)
 }
 
@@ -4053,8 +4072,8 @@ mod tests {
         assert_eq!(
             merged.permissions,
             [
-                "android.permission.WAKE_LOCK",
-                "android.permission.FOREGROUND_SERVICE"
+                crate::package::AndroidPermission::new("android.permission.WAKE_LOCK"),
+                crate::package::AndroidPermission::new("android.permission.FOREGROUND_SERVICE"),
             ]
         );
         assert_eq!(merged.queries, app.queries);
@@ -4064,6 +4083,104 @@ mod tests {
         assert_eq!(shared.application, meta.android_application);
         app.permissions.push("bad permission".into());
         assert!(super::android_host_manifest(Some(&app), &meta).is_err());
+
+        // Structured permission attributes participate in the dev host stamp
+        // so changing `maxSdkVersion` or `usesPermissionFlags` rebuilds the APK.
+        let mut attr_meta = ModuleMeta::default();
+        attr_meta
+            .android_permissions
+            .push(crate::package::AndroidPermission {
+                name: "android.permission.BLUETOOTH_SCAN".into(),
+                max_sdk_version: None,
+                uses_permission_flags: Some("neverForLocation".into()),
+            });
+        let stamp_attr = |app: &AndroidConfig| {
+            let merged = super::android_host_manifest(Some(app), &attr_meta).unwrap();
+            super::android_host_version("runtime".into(), &merged, None)
+        };
+        let mut attr_app = AndroidConfig::default();
+        let crate_only = stamp_attr(&attr_app);
+        attr_app
+            .permissions
+            .push(crate::package::AndroidPermission {
+                name: "BLUETOOTH_SCAN".into(),
+                max_sdk_version: None,
+                uses_permission_flags: Some("neverForLocation".into()),
+            });
+        assert_eq!(crate_only, stamp_attr(&attr_app));
+        attr_app.permissions[0].max_sdk_version = Some(34);
+        let with_max_sdk = stamp_attr(&attr_app);
+        assert_ne!(crate_only, with_max_sdk);
+        attr_app.permissions[0].uses_permission_flags = None;
+        let without_flags = stamp_attr(&attr_app);
+        assert_ne!(with_max_sdk, without_flags);
+
+        // Development host enforces the same crate clash / app-override rules
+        // as Android packaging.
+        let clash_json = serde_json::json!({
+            "packages": [
+                {
+                    "id": "ble-a 0.1.0",
+                    "name": "ble-a",
+                    "manifest_path": "/ble-a/Cargo.toml",
+                    "metadata": { "nsh": { "android": { "permissions": [
+                        { "name": "BLUETOOTH_SCAN", "usesPermissionFlags": "neverForLocation" }
+                    ] } } }
+                },
+                {
+                    "id": "ble-b 0.1.0",
+                    "name": "ble-b",
+                    "manifest_path": "/ble-b/Cargo.toml",
+                    "metadata": { "nsh": { "android": { "permissions": ["BLUETOOTH_SCAN"] } } }
+                }
+            ],
+            "resolve": { "nodes": [
+                { "id": "ble-a 0.1.0", "features": [] },
+                { "id": "ble-b 0.1.0", "features": [] }
+            ] }
+        });
+        let (clash_meta, _) = ModuleMeta::from_metadata(&clash_json).unwrap();
+        let err = super::android_host_manifest(Some(&AndroidConfig::default()), &clash_meta)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ble-a") && err.contains("ble-b"), "{err}");
+        assert!(super::android_host_manifest(None, &clash_meta).is_err());
+
+        let mut override_app = AndroidConfig::default();
+        override_app.permissions.push("BLUETOOTH_SCAN".into());
+        let settled = super::android_host_manifest(Some(&override_app), &clash_meta).unwrap();
+        assert_eq!(
+            settled.permissions,
+            [crate::package::AndroidPermission::new(
+                "android.permission.BLUETOOTH_SCAN"
+            )]
+        );
+        assert!(
+            !settled
+                .crate_permission_owners
+                .contains_key("android.permission.BLUETOOTH_SCAN")
+        );
+
+        // When libraries are present, moving a permission from crate-only to an
+        // explicit app declaration changes provenance and updates the stamp.
+        let mut with_lib_crate_only = AndroidConfig::default();
+        with_lib_crate_only.libraries.push(crate::android::Library {
+            path: std::path::PathBuf::from("vendor.aar"),
+            listed: "nsh.json".into(),
+            owner: None,
+        });
+        let mut with_lib_app_override = with_lib_crate_only.clone();
+        with_lib_app_override
+            .permissions
+            .push(crate::package::AndroidPermission {
+                name: "BLUETOOTH_SCAN".into(),
+                max_sdk_version: None,
+                uses_permission_flags: Some("neverForLocation".into()),
+            });
+        assert_ne!(
+            stamp_attr(&with_lib_crate_only),
+            stamp_attr(&with_lib_app_override)
+        );
     }
 
     #[test]
@@ -4212,6 +4329,47 @@ mod tests {
         );
         assert_ne!(enabled, unset);
         assert_ne!(enabled, disabled);
+    }
+
+    #[test]
+    fn catalyst_dev_host_holds_registered_assets() {
+        let dir = std::env::temp_dir().join(format!("nsh-catalyst-assets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let host = dir.join("nsh-ios-host");
+        std::fs::write(&host, "host").unwrap();
+        let (probe, nested) = (dir.join("probe.txt"), dir.join("nested.dat"));
+        std::fs::write(&probe, "v1").unwrap();
+        std::fs::write(&nested, "extra").unwrap();
+        let asset = |path: &str, source: &std::path::Path| crate::build::Asset {
+            path: path.to_owned(),
+            source: source.to_path_buf(),
+            targets: Vec::new(),
+        };
+        let work = dir.join("catalyst");
+        let pack = |assets: &[crate::build::Asset]| {
+            super::package_catalyst(&work, &host, &Default::default(), assets).unwrap()
+        };
+        let read = |app: &std::path::Path, path: &str| {
+            std::fs::read_to_string(app.join("Contents/Resources/nsh/assets").join(path)).ok()
+        };
+
+        let app = pack(&[
+            asset("@demo/probe.txt", &probe),
+            asset("@demo/sub/nested.dat", &nested),
+        ]);
+        assert_eq!(read(&app, "@demo/probe.txt").as_deref(), Some("v1"));
+        assert_eq!(read(&app, "@demo/sub/nested.dat").as_deref(), Some("extra"));
+
+        // A changed source is copied again; one no longer registered goes.
+        std::fs::write(&probe, "v2").unwrap();
+        let app = pack(&[asset("@demo/probe.txt", &probe)]);
+        assert_eq!(read(&app, "@demo/probe.txt").as_deref(), Some("v2"));
+        assert_eq!(read(&app, "@demo/sub/nested.dat"), None);
+
+        let app = pack(&[]);
+        assert!(!app.join("Contents/Resources/nsh/assets").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

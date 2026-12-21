@@ -1614,6 +1614,30 @@ fn page_lists_sticky_rows_stick_to_the_pages_viewport() {
 }
 
 #[test]
+fn paced_cells_stay_below_a_page_lists_sticky_header() {
+    let mut c = core();
+    // The page is 400 pt tall. All 80 rows fit, but the last ones
+    // exceed the turn's view budget and mount after the header pins.
+    page(&mut c, 0.0, &[80]);
+    for prop in [
+        Prop::EstimatedItemSize(px(5.0)),
+        Prop::StickyIndices(vec![0]),
+    ] {
+        c.apply(Op::SetProp { id: 4, prop }).unwrap();
+    }
+    c.commit();
+    let (mut next_id, mut cells) = (100, rustc_hash::FxHashMap::default());
+    render_lists_binds(&mut c, &mut next_id, &mut cells, 5.0);
+    assert!(c.has_paced_mounts());
+
+    let mut stacked = Vec::new();
+    stack_children(&mut stacked, 4, c.commit().as_ref());
+    let header = cells[&4][bound_slot(&c, 4, 0) as usize];
+    assert_eq!(stacked.len(), 80);
+    assert_eq!(stacked.last(), Some(&header));
+}
+
+#[test]
 fn page_lists_stick_below_an_animated_offset() {
     let mut c = core();
     page(&mut c, 100.0, &[20]);

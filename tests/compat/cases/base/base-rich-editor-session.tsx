@@ -70,6 +70,11 @@ function App() {
     step("Schema", () => `${tiny.nodes.join(",")} ${tiny.marks.length} ${tiny.topNode}`);
     step("Parse", () => `${tiny.parse("a\nb").content?.length} ${schema.parseMarkdown("# H").content?.[0].type}`);
     step("References", () => schema.serialize(schema.parseMarkdown("[Guide][doc]\n\n[doc]: /guide")).trim());
+    step("Nested emphasis", () => {
+      const md = schema.serialize(schema.parseMarkdown("**_Note_: save**"));
+      const runs = schema.parseMarkdown(md).content?.[0].content;
+      return runs?.map((run) => `${run.text}[${run.marks?.map((mark) => mark.type).sort().join(",")}]`).join("") ?? "";
+    });
     step("Link label", () => {
       const label = schema.parseMarkdown('[https://example.org](/guide "Guide")').content?.[0].content?.[0];
       const attrs = label?.marks?.[0].attrs;
@@ -124,6 +129,23 @@ function App() {
       const blocks = schema.parseMarkdown(md).content;
       const title = blocks?.[0];
       return `${blocks?.length} ${title?.type} ${title?.attrs?.level} ${title?.content?.[0]?.text === "First\nsecond"}`;
+    });
+    step("List item blocks", () => {
+      const md = schema.serialize(schema.parseMarkdown("- # Title\n- > Quote\n- ~~~js\n  x\n  ~~~\n- - Nested"));
+      const blocks = schema.parseMarkdown(md).content;
+      const items = blocks?.[0]?.content;
+      return `${blocks?.length} ${items?.map((item) => item.content?.[1]?.type).join(" ")}`;
+    });
+    step("Adjacent lists", () => {
+      const md = schema.serialize(schema.parseMarkdown("1. First\n\n5) Next"));
+      const lists = schema.parseMarkdown(md).content;
+      return `${lists?.length} ${lists?.[0]?.attrs?.start} ${lists?.[1]?.attrs?.start}`;
+    });
+    step("Code language", () => {
+      const md = schema.serialize(schema.parseMarkdown("~~~a`b\nhello\n~~~\n\n# After"));
+      const blocks = schema.parseMarkdown(md).content;
+      const code = blocks?.[0];
+      return `${code?.type} ${code?.attrs?.language} ${code?.content?.[0]?.text} ${blocks?.[1]?.type}`;
     });
     step("Serialize", () => tiny.serialize(tiny.parse("a\nb"), "text").replace("\n", "|"));
     step("Check", () => schema.check({ type: "doc", content: [{ type: "heading", content: [{ type: "text", text: "x" }] }] }).content?.[0].attrs?.level as unknown as string);
