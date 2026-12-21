@@ -334,6 +334,9 @@ A hard break at the end of a heading or anywhere in levels three to six reads ba
 Adjacent lists stay separate when you export and reimport Markdown. Each ordered list keeps its starting number.
 For example, RichEditor can start one list with `1.` and the next with `5)`.
 
+RichEditor writes backticks in a code block's language as `&#96;` in Markdown.
+When you import it again, the block keeps its language and the following text stays outside the block.
+
 ## Commands
 
 A command is a value: `toggleMark("bold")` makes an object the app keeps, binds to keys and passes to the editor.

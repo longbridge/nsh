@@ -29,6 +29,9 @@ what is ported. A module ported from one names its source in its module doc; kee
 Blank lines can separate items in one Markdown list. The writer alternates `.` and `)` between adjacent ordered lists
 and `-` and `+` between adjacent bullet or task lists of the same type. Each container starts its own sequence.
 
+The Markdown writer uses backtick fences for code blocks. When a language contains a backtick, the writer uses
+character references to keep the language in one token without changing the fence or the code.
+
 ## Documents defined by the schema
 
 The kernel knows no node or mark by name. A document's types, their content (`"paragraph+"`, `"inline*"`,
