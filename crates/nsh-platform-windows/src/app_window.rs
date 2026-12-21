@@ -1308,6 +1308,13 @@ fn release_children(surface: &Surface, owner: HWND, report: bool) {
     }
 }
 
+/// Whether app window `id` closes on Escape (`closeOnEscape`).
+pub(crate) fn closes_on_escape(surface: &Surface, id: NodeId) -> bool {
+    get(surface, id)
+        .and_then(|w| crate::window::shell(w.hwnd))
+        .is_some_and(|s| s.attrs().close_on_escape)
+}
+
 /// Escape in a window with `closeOnEscape` closes it (the keys the app
 /// binds come first). True when it did.
 pub(crate) fn escape(surface: &Surface, event: &KeyEvent) -> bool {
@@ -1317,10 +1324,7 @@ pub(crate) fn escape(surface: &Surface, event: &KeyEvent) -> bool {
         return false;
     }
     let id = surface.input_root().id();
-    let Some(window) = get(surface, id) else {
-        return false;
-    };
-    if !crate::window::shell(window.hwnd).is_some_and(|s| s.attrs().close_on_escape) {
+    if !closes_on_escape(surface, id) {
         return false;
     }
     closed(surface, id, WindowCloseCause::Escape);
@@ -1437,6 +1441,17 @@ pub(crate) fn main_content(surface: &Surface) -> Option<NshView> {
 #[cfg(feature = "dev")]
 pub(crate) fn state(surface: &Surface, id: NodeId) -> Option<WindowState> {
     crate::window_state::state(get(surface, id)?.hwnd)
+}
+
+/// Whether any non-hidden, non-closed app window is still waiting to show its
+/// first frame (the test agent).
+#[cfg(feature = "dev")]
+pub(crate) fn opening(surface: &Surface) -> bool {
+    surface.windows.try_borrow().is_ok_and(|windows| {
+        windows
+            .iter()
+            .any(|w| !w.is_opened() && !w.hidden.get() && !w.closed.get())
+    })
 }
 
 // --- Messages ---------------------------------------------------------------------------
@@ -2406,6 +2421,17 @@ pub(crate) mod tests {
             let _ = DestroyWindow(hwnd);
         }
         let _ = std::fs::remove_file(path);
+    }
+
+    #[cfg(feature = "dev")]
+    pub(crate) fn set_test_show_state(surface: &Surface, id: NodeId, state: u8) {
+        if let Some(window) = get(surface, id) {
+            window.show_state.set(match state {
+                0 => ShowState::Waiting { focus: false },
+                1 => ShowState::Opening { focus: false },
+                _ => ShowState::Opened,
+            });
+        }
     }
 
     pub(crate) fn open_test_window(
