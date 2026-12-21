@@ -101,6 +101,19 @@ export function createReactive(invoke, live, values) {
   const root = fn => call(105, handle => fn(() => { if (handle && live()) call(106, handle); }));
   const getOwner = () => call(110);
   const runWithOwner = (owner, fn) => call(111, owner, fn);
+  // Calls a listener as QuickJS calls it: under no owner and with no
+  // listener, so what it makes outlives the view or subscription it was
+  // added on (a press switching the page that holds its button), while a
+  // failure goes to the error boundary of `owner`, the owner it was added
+  // under, as `catch_listener_failure` sends it.
+  const listen = (owner, fn) => {
+    try { return runWithOwner(null, fn); }
+    catch (error) {
+      const boundary = owner == null ? undefined : runWithOwner(owner, () => call(112, boundaryKey, undefined));
+      if (!boundary) throw error;
+      if (!caught.has(boundary)) caught.set(boundary, error);
+    }
+  };
   const memoize = value => typeof value === "function" ? computed(() => memoize(value())) : Array.isArray(value) ? value.map(memoize) : value;
   const context = defaultValue => {
     const key = {}, fallback = { value: defaultValue };
@@ -200,5 +213,7 @@ export function createReactive(invoke, live, values) {
     getOwner, runWithOwner, renderEffect, ErrorBoundary, protect, linkedSignal, Loading };
   // For `resource`, not an app export.
   Object.defineProperty(api, "holdLoading", { value: holdLoading });
+  // For the runtime's listeners, not an app export.
+  Object.defineProperty(api, "listen", { value: listen });
   return api;
 }
