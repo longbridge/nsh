@@ -2896,6 +2896,7 @@ fn js_object_enum(input: &DeriveInput, data: &syn::DataEnum) -> syn::Result<Toke
         }
     })
 }
+
 /// Whether `ty` is `System`: the VM a call comes from, filled in by the
 /// call rather than passed by JS.
 fn system_param(ty: &Type) -> bool {
