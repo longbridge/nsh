@@ -853,6 +853,13 @@ impl Surface {
         self.now.get()
     }
 
+    /// Monotonic wall-clock time since the surface was made (milliseconds),
+    /// unaffected by manual test-clock pauses (for wall-clock timers such as
+    /// hover repick debouncing).
+    pub(crate) fn real_now_ms(&self) -> f64 {
+        self.epoch.elapsed().as_secs_f64() * 1000.0
+    }
+
     /// True while a display frame runs, false while a deadline steps
     /// without one: what a frame callback starting an animation's clock
     /// counts as its first frame (`transition::Live::step_frame`).
@@ -1961,7 +1968,7 @@ impl Surface {
     /// Writes the animated values to the views and reports finished
     /// animations.
     pub(crate) fn write_animations(&self) {
-        let (geom_changed, finished, mut moved) = {
+        let (geom_changed, finished, mut moved, repick) = {
             let mut anim = self.anim.borrow_mut();
             let geom_changed = anim.write(&self.mounter.borrow());
             let mut moved = Vec::new();
@@ -1969,7 +1976,10 @@ impl Surface {
                 |id| crate::native::has_component(self, id) || crate::gpu_view::has(self, id),
                 |id, name, value| moved.push((id, std::sync::Arc::<str>::from(name), value)),
             );
-            (geom_changed, std::mem::take(&mut anim.finished), moved)
+            let finished = std::mem::take(&mut anim.finished);
+            let instant = anim.take_instant_moved();
+            let driver = !finished.is_empty() && anim.take_moved();
+            (geom_changed, finished, moved, instant || driver)
         };
         if geom_changed {
             crate::selectable_view::invalidate_cache(self.key());
@@ -1982,6 +1992,14 @@ impl Surface {
         // No surface state borrowed while the app's components run.
         crate::native::component_animated(self, moved);
         crate::scroll::pin_animated_sticky(self);
+        if geom_changed {
+            // An animated transform moves the scroll views in it within the
+            // views clipping them.
+            crate::scroll::pin_all_bars(self);
+        }
+        if repick {
+            crate::input::content_moved(self, None);
+        }
         if !finished.is_empty() {
             if !self.anim.borrow().animating() {
                 crate::render::drop_anim_motion_caches(self.key());
@@ -2181,18 +2199,13 @@ impl Surface {
     #[cfg(test)]
     pub(crate) fn step_frame_clients_at(self: &Rc<Self>, now: f64) {
         self.now.set(now);
-        let mut clients = std::mem::take(&mut *self.frame_clients.borrow_mut());
-        clients.retain_mut(|(f, deadline)| {
-            *deadline = match f(self, now) {
-                Next::Done => return false,
-                Next::Frame => None,
-                Next::At(at) => Some(at),
-            };
-            true
-        });
-        let mut added = std::mem::take(&mut *self.frame_clients.borrow_mut());
-        clients.append(&mut added);
-        *self.frame_clients.borrow_mut() = clients;
+        self.step_frame_clients(now);
+    }
+
+    /// Applies `batch` directly on the main thread, for unit tests.
+    #[cfg(test)]
+    pub(crate) fn apply_for_test(self: &Rc<Self>, batch: &MountBatch) {
+        self.apply(batch);
     }
 
     /// When the next thing that changes the app's state comes due without
@@ -2334,7 +2347,21 @@ impl Surface {
             self.control(|c| c.frame());
         }
         self.capped_frames.set((0, 0.0));
+        self.step_frame_clients(now);
+        if let (Some(started), Some(fps)) = (started, self.fps()) {
+            fps.ticked(started.elapsed(), moved);
+            if fps.refresh_due() {
+                self.invalidate_fps_panel(fps.shown.get());
+            }
+        }
+    }
+
+    /// Runs every frame client once at `now`, keeping the ones not done.
+    fn step_frame_clients(self: &Rc<Self>, now: f64) {
         let mut clients = std::mem::take(&mut *self.frame_clients.borrow_mut());
+        // Before the ones done are dropped: a transition's last frame moves
+        // views too.
+        let stepped = !clients.is_empty();
         clients.retain_mut(|(f, deadline)| {
             *deadline = match f(self, now) {
                 Next::Done => return false,
@@ -2347,11 +2374,11 @@ impl Surface {
         let mut added = std::mem::take(&mut *self.frame_clients.borrow_mut());
         clients.append(&mut added);
         *self.frame_clients.borrow_mut() = clients;
-        if let (Some(started), Some(fps)) = (started, self.fps()) {
-            fps.ticked(started.elapsed(), moved);
-            if fps.refresh_due() {
-                self.invalidate_fps_panel(fps.shown.get());
-            }
+        if stepped {
+            // Navigation and layout transitions move views by their shift
+            // and frame, and scroll glides move nested scroll views: the
+            // bars follow where those ended this frame.
+            crate::scroll::pin_all_bars(self);
         }
     }
 }

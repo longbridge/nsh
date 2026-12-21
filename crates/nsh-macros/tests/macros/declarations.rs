@@ -80,6 +80,27 @@ mod fixture {
         Done,
     }
 
+    /// Struct with field-level `#[prop(nullable)]`.
+    #[derive(Debug, Clone, PartialEq, JsObject)]
+    pub struct FieldNullableSpec {
+        #[prop(nullable)]
+        pub dataset_id: Option<u64>,
+        pub optional_note: Option<String>,
+    }
+
+    /// Tagged enum with field-level `#[prop(nullable)]` and `skip_none`.
+    #[derive(Debug, Clone, PartialEq, JsObject)]
+    #[prop(tag = "type")]
+    pub enum NullableStreamEvent {
+        ToolResult {
+            #[prop(nullable)]
+            output: Option<String>,
+            #[prop(skip_none)]
+            error: Option<String>,
+        },
+        Done,
+    }
+
     /// Props for [`Sample`].
     #[derive(Clone, PartialEq, Props)]
     pub struct SampleProps {
@@ -168,6 +189,16 @@ mod fixture {
         pub fn echo_override(value: AllOverridden) -> AllOverridden {
             value
         }
+
+        /// Echoes a field-nullable struct.
+        pub fn echo_field_nullable(value: FieldNullableSpec) -> FieldNullableSpec {
+            value
+        }
+
+        /// Echoes a nullable tagged enum.
+        pub fn echo_nullable_event(event: NullableStreamEvent) -> NullableStreamEvent {
+            event
+        }
     }
 
     /// A documented sample class.
@@ -190,8 +221,8 @@ mod fixture {
 }
 
 use fixture::{
-    AllOverridden, InternalStreamEvent, InternalTone, RangeSpec, Sample, SampleChange, SampleClass,
-    SampleModule, StoreSnapshot, Tone,
+    AllOverridden, FieldNullableSpec, InternalStreamEvent, InternalTone, NullableStreamEvent,
+    RangeSpec, Sample, SampleChange, SampleClass, SampleModule, StoreSnapshot, Tone,
 };
 use nsh_core::{
     animation::PRESETS,
@@ -319,6 +350,13 @@ fn spec_metadata_respects_declarations_while_preserving_runtime_shape() {
                 && dts.contains(
                     r#"| { type: "toolStart"; callId: string; arguments: Record<string, unknown> }"#
                 )
+                && dts.contains("export interface FieldNullableSpec {")
+                && dts.contains("  datasetId: number | null;")
+                && dts.contains("  optionalNote?: string | null;")
+                && dts.contains("export type NullableStreamEvent =")
+                && dts.contains(
+                    r#"| { type: "toolResult"; output: string | null; error?: string | null }"#
+                )
                 && dts.contains(r#"| { type: "done" }"#),
             "{dts}"
         );
@@ -393,4 +431,39 @@ fn container_rename_and_field_ts_preserve_runtime_round_trip() {
     let event_json = nsh_core::element::to_json(&event).unwrap();
     let decoded_event = nsh_core::element::from_json::<InternalStreamEvent>(&event_json).unwrap();
     assert_eq!(decoded_event, event);
+}
+
+#[test]
+fn nullable_preserves_runtime_json_round_trip() {
+    let field_spec = FieldNullableSpec {
+        dataset_id: None,
+        optional_note: Some("ok".into()),
+    };
+    let json = nsh_core::element::to_json(&field_spec).unwrap();
+    assert!(json.get("datasetId").is_some_and(|v| v.is_null()), "{json}");
+    let decoded = nsh_core::element::from_json::<FieldNullableSpec>(&json).unwrap();
+    assert_eq!(decoded, field_spec);
+
+    // Missing keys still decode to None for ergonomic JS interop.
+    let from_empty = nsh_core::element::from_json::<FieldNullableSpec>(
+        &nsh_core::JsonValue::Object(Default::default()),
+    )
+    .unwrap();
+    assert_eq!(
+        from_empty,
+        FieldNullableSpec {
+            dataset_id: None,
+            optional_note: None,
+        }
+    );
+
+    let ev = NullableStreamEvent::ToolResult {
+        output: None,
+        error: None,
+    };
+    let ejson = nsh_core::element::to_json(&ev).unwrap();
+    assert!(ejson.get("output").is_some_and(|v| v.is_null()), "{ejson}");
+    assert!(ejson.get("error").is_none(), "{ejson}");
+    let edecoded = nsh_core::element::from_json::<NullableStreamEvent>(&ejson).unwrap();
+    assert_eq!(edecoded, ev);
 }

@@ -93,6 +93,7 @@ impl ScrollHost for Host<'_> {
         pin_sticky(self.surface, self.view);
         pin_descendant_bars(self.surface, self.view);
         crate::selectable_view::invalidate_cache(self.surface.key());
+        crate::input::content_moved(self.surface, Some(self.view));
         crate::text_input::focused_scrolled(self.surface);
         let scrolled =
             self.surface
@@ -121,6 +122,7 @@ impl ScrollHost for Host<'_> {
         pin_sticky(self.surface, self.view);
         pin_descendant_bars(self.surface, self.view);
         crate::selectable_view::invalidate_cache(self.surface.key());
+        crate::input::content_moved(self.surface, None);
     }
 
     fn redraw(&self) {
@@ -279,6 +281,55 @@ fn visit_nested_scrolls(view: &NshView, f: &mut impl FnMut(&NshView)) {
     });
 }
 
+/// Whether scroll view `view` pins a built-in bar (a cell kept on the part
+/// of the view in sight, [`StickyCell::pinned`]).
+fn has_bar(view: &NshView) -> bool {
+    view.state()
+        .scroll
+        .as_ref()
+        .is_some_and(|s| s.sticky.iter().any(|c| c.pinned))
+}
+
+/// Pins every built-in bar in the trees of `roots` again. Where a scroll
+/// view is in sight also follows its ancestors' frames, shifts and
+/// transforms, which move it without a call to its own host: the batch
+/// that changed them, an animation frame or a navigation or layout
+/// transition's frame calls this once it is done. Only branches holding a
+/// scroll view are walked (`scroll_count`).
+pub(crate) fn pin_bars(surface: &Surface, roots: impl IntoIterator<Item = NshView>) {
+    for root in roots {
+        if root.scroll_count() == 0 {
+            continue;
+        }
+        if has_bar(&root) {
+            pin_sticky(surface, &root);
+        }
+        visit_nested_scrolls(&root, &mut |view| {
+            if has_bar(view) {
+                pin_sticky(surface, view);
+            }
+        });
+    }
+}
+
+/// [`pin_bars`] for the surface's root and its windows' roots, outside a
+/// batch.
+pub(crate) fn pin_all_bars(surface: &Surface) {
+    let roots: Vec<NshView> = {
+        let Ok(mounter) = surface.mounter.try_borrow() else {
+            return;
+        };
+        std::iter::once(mounter.root.clone())
+            .chain(
+                crate::app_window::ids(surface)
+                    .into_iter()
+                    .filter_map(|id| mounter.views.get(id)),
+            )
+            .collect()
+    };
+    pin_bars(surface, roots);
+}
+
 /// Pins again the sticky cells of the scroll views whose cells stick an
 /// animated value further in, after the graph's values were written.
 pub(crate) fn pin_animated_sticky(surface: &Surface) {
@@ -363,6 +414,11 @@ pub(crate) fn content(surface: &Rc<Surface>, view: &NshView, size: Size<Points>)
 /// The scroll view's frame changed size (nothing for other views).
 pub(crate) fn resized(surface: &Rc<Surface>, view: &NshView) {
     shared::resized(&Host::new(surface, view));
+    // Its own bar sits on its visible part, which its size changes too (the
+    // shared logic only pins it again when the offset moves).
+    if has_bar(view) {
+        pin_sticky(surface, view);
+    }
     // Nested bars sit on the visible part of a taller view: a clipping
     // ancestor that changed size moves that part.
     if view.state().clips() {

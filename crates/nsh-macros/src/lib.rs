@@ -381,6 +381,8 @@ struct PropAttr {
     lazy: bool,
     /// A `JsObject`'s `Option` field left out of the object when `None`.
     skip_none: bool,
+    /// A `JsObject`'s `Option` field emitted as required-but-nullable (`field: T | null`).
+    nullable: bool,
     /// A `JsObject` field's TypeScript type override (`#[prop(ts = "…")]`).
     ts: Option<String>,
 }
@@ -411,6 +413,9 @@ fn prop_attr(attrs: &[Attribute]) -> syn::Result<PropAttr> {
             } else if meta.path.is_ident("skip_none") {
                 out.skip_none = true;
                 Ok(())
+            } else if meta.path.is_ident("nullable") {
+                out.nullable = true;
+                Ok(())
             } else if meta.path.is_ident("ts") {
                 if out.ts.is_some() {
                     return Err(meta.error("duplicate `ts`"));
@@ -424,7 +429,7 @@ fn prop_attr(attrs: &[Attribute]) -> syn::Result<PropAttr> {
                 Ok(())
             } else {
                 Err(meta.error(
-                    "expected `default`, `default = …`, `rename = \"…\"`, `alias = \"…\"`, `lazy`, `skip_none` or `ts = \"…\"`",
+                    "expected `default`, `default = …`, `rename = \"…\"`, `alias = \"…\"`, `lazy`, `skip_none`, `nullable` or `ts = \"…\"`",
                 ))
             }
         })?;
@@ -598,6 +603,12 @@ fn props(input: DeriveInput) -> syn::Result<TokenStream2> {
             });
         }
         let attr = prop_attr(&field.attrs)?;
+        if attr.nullable {
+            return Err(syn::Error::new(
+                field.span(),
+                "`nullable` is not valid on a `Props` field",
+            ));
+        }
         if attr.ts.is_some() {
             return Err(syn::Error::new(
                 field.span(),
@@ -1115,6 +1126,12 @@ fn prop_enum(input: DeriveInput) -> syn::Result<TokenStream2> {
             ));
         }
         let attr = prop_attr(&v.attrs)?;
+        if attr.nullable {
+            return Err(syn::Error::new(
+                v.span(),
+                "`nullable` is not valid on a `PropEnum` variant",
+            ));
+        }
         if attr.ts.is_some() {
             return Err(syn::Error::new(
                 v.span(),
@@ -2085,17 +2102,19 @@ fn methods_impl(mut item: ItemImpl) -> syn::Result<TokenStream2> {
 /// must not pass unnoticed); `#[prop(rename = "…")]` on the struct sets the
 /// exported TypeScript interface name; `#[prop(skip_none)]` on an `Option`
 /// field leaves it out of the object when it is `None` (`"error" in exit` is
-/// false), instead of `null`; `#[prop(ts = "…")]` on a field overrides only
-/// its emitted TypeScript type.
+/// false), instead of `null`; `#[prop(nullable)]` on an `Option` field emits
+/// a required nullable TypeScript property (`field: T | null`) instead of an
+/// optional one (`field?: T | null`); `#[prop(ts = "…")]` on a field overrides
+/// only its emitted TypeScript type.
 ///
 /// On an enum, `#[prop(tag = "…")]` derives an internally tagged union for
 /// unit and named-field variants (`{ kind: "update"; id: number }`). Container
 /// `#[prop(rename = "…")]` sets the exported TypeScript type name. Variant
 /// tags default to camel case and support `#[prop(rename = "…")]` /
 /// `#[prop(alias = "…")]`; fields support `rename`, `default`, `skip_none`,
-/// `ts`, and container-level `#[prop(exact)]` rejects unknown own enumerable
-/// keys per matched variant. Variant field doc comments are omitted in the
-/// compact single-line union arms.
+/// `nullable`, `ts`, and container-level `#[prop(exact)]` rejects unknown own
+/// enumerable keys per matched variant. Variant field doc comments are omitted
+/// in the compact single-line union arms.
 #[proc_macro_derive(JsObject, attributes(prop))]
 pub fn derive_js_object(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -2113,6 +2132,33 @@ fn js_object(input: DeriveInput) -> syn::Result<TokenStream2> {
             "`JsObject` is derived for structs or tagged enums",
         )),
     }
+}
+
+fn js_object_field_optional(
+    span: proc_macro2::Span,
+    is_option: bool,
+    attr: &PropAttr,
+) -> syn::Result<bool> {
+    if attr.nullable && !is_option {
+        return Err(syn::Error::new(span, "`nullable` is for an `Option` field"));
+    }
+    if attr.nullable && attr.skip_none {
+        return Err(syn::Error::new(
+            span,
+            "`nullable` cannot be combined with `skip_none`",
+        ));
+    }
+    if attr.nullable && attr.default.is_some() {
+        return Err(syn::Error::new(
+            span,
+            "`nullable` cannot be combined with `default`",
+        ));
+    }
+    Ok(if is_option {
+        !attr.nullable
+    } else {
+        attr.default.is_some()
+    })
 }
 
 fn js_object_struct(input: &DeriveInput, data: &syn::DataStruct) -> syn::Result<TokenStream2> {
@@ -2168,7 +2214,7 @@ fn js_object_struct(input: &DeriveInput, data: &syn::DataStruct) -> syn::Result<
         let doc = docs(&field.attrs);
         keys.push(js.clone());
         let is_option = matches!(last_segment(ty), Some((id, _)) if id == "Option");
-        let optional = is_option || attr.default.is_some();
+        let optional = js_object_field_optional(field.span(), is_option, &attr)?;
         let mark = if optional { "?" } else { "" };
         let doc_ts = if doc.is_empty() {
             String::new()
@@ -2428,7 +2474,12 @@ fn js_object_enum(input: &DeriveInput, data: &syn::DataEnum) -> syn::Result<Toke
     for variant in &data.variants {
         let v_ident = &variant.ident;
         let v_attr = prop_attr(&variant.attrs)?;
-        if v_attr.default.is_some() || v_attr.lazy || v_attr.skip_none || v_attr.ts.is_some() {
+        if v_attr.default.is_some()
+            || v_attr.lazy
+            || v_attr.skip_none
+            || v_attr.nullable
+            || v_attr.ts.is_some()
+        {
             return Err(syn::Error::new(
                 variant.span(),
                 "only `rename = \"…\"` and `alias = \"…\"` are valid on a `JsObject` enum variant",
@@ -2543,7 +2594,7 @@ fn js_object_enum(input: &DeriveInput, data: &syn::DataEnum) -> syn::Result<Toke
                             "`skip_none` is for an `Option` field",
                         ));
                     }
-                    let optional = is_option || f_attr.default.is_some();
+                    let optional = js_object_field_optional(field.span(), is_option, &f_attr)?;
                     let mark = if optional { "?" } else { "" };
                     let field_ts_key = ts_prop_key(&js);
                     if let Some(ref ts_override) = f_attr.ts {
@@ -3784,6 +3835,69 @@ mod tests {
         assert!(
             js_object_err(r#"#[prop(tag = "kind")] enum E { A { #[prop(ts = "")] x: String } }"#)
                 .contains("`ts` cannot be empty")
+        );
+    }
+
+    #[test]
+    fn nullable_rejects_invalid_configurations() {
+        assert!(
+            js_object_err("struct S { #[prop(nullable)] x: u32 }")
+                .contains("`nullable` is for an `Option` field")
+        );
+        assert!(
+            js_object_err("struct S { #[prop(nullable, skip_none)] x: Option<u32> }")
+                .contains("`nullable` cannot be combined with `skip_none`")
+        );
+        assert!(
+            js_object_err("struct S { #[prop(nullable, default)] x: Option<u32> }")
+                .contains("`nullable` cannot be combined with `default`")
+        );
+        assert!(
+            js_object_err(r#"#[prop(tag = "kind")] enum E { #[prop(nullable)] A }"#)
+                .contains("only `rename")
+        );
+        assert!(
+            js_object_err(r#"#[prop(tag = "kind")] enum E { A { #[prop(nullable)] x: u32 } }"#)
+                .contains("`nullable` is for an `Option` field")
+        );
+        assert!(
+            js_object_err(
+                r#"#[prop(tag = "kind")] enum E { A { #[prop(nullable, skip_none)] x: Option<u32> } }"#
+            )
+            .contains("`nullable` cannot be combined with `skip_none`")
+        );
+        assert!(
+            js_object_err(
+                r#"#[prop(tag = "kind")] enum E { A { #[prop(nullable, default)] x: Option<u32> } }"#
+            )
+            .contains("`nullable` cannot be combined with `default`")
+        );
+        let prop_enum_input: super::DeriveInput =
+            syn::parse_str("enum E { #[prop(nullable)] A }").expect("valid Rust syntax");
+        assert!(
+            super::prop_enum(prop_enum_input)
+                .expect_err("expected compile error")
+                .to_string()
+                .contains("`nullable` is not valid on a `PropEnum` variant")
+        );
+        // Container-level `#[prop(nullable)]` is rejected on structs and enums.
+        assert!(
+            super::js_object(syn::parse_quote! {
+                #[prop(nullable)]
+                struct S { a: Option<String> }
+            })
+            .expect_err("expected compile error")
+            .to_string()
+            .contains("expected `exact` or `rename = \"…\"` on a `JsObject` struct")
+        );
+        assert!(
+            super::js_object(syn::parse_quote! {
+                #[prop(tag = "kind", nullable)]
+                enum E { A { a: Option<String> } }
+            })
+            .expect_err("expected compile error")
+            .to_string()
+            .contains("expected `tag = \"…\"`, `exact` or `rename = \"…\"` on a `JsObject` enum")
         );
     }
 }
