@@ -355,7 +355,43 @@ pub(super) fn run() {
             ));
         }
     }
-    println!("input scroll into view: largest layer shift {shift:.0}, {seen} sightings");
+    // 3. A field edited, scrolled away while edited (its bounds move live)
+    //    and left while out of view still has its text drawn.
+    let url = field_in(&view_with_id(&root, "url").unwrap());
+    window.makeFirstResponder(Some(&url));
+    until("the field's focus", || url.currentEditor().is_some());
+    pump(200);
+    let mut t = objc2_foundation::NSProcessInfo::processInfo().systemUptime();
+    let mut send = |dy: i32, phase: i64| {
+        t += 0.016;
+        window.sendEvent(&wheel(dy, phase, t));
+        pump(16);
+    };
+    send(0, 1);
+    for _ in 0..16 {
+        send(-40, 2);
+    }
+    send(0, 4);
+    pump(300);
+    let away = drawn(&window, &view_with_id(&root, "url").unwrap())
+        .origin
+        .y;
+    window.makeFirstResponder(None);
+    pump(300);
+    if url.currentEditor().is_some() {
+        failures.push("the field kept its editor after the focus left".into());
+    } else if away < SIZE.1 && away > -32.0 {
+        failures.push(format!(
+            "the edited field did not scroll away (y {away:.0})"
+        ));
+    } else if !text_drawn(&url) {
+        failures.push(format!(
+            "the field left while out of view (y {away:.0}) has no text drawn"
+        ));
+    }
+    println!(
+        "input scroll into view: largest layer shift {shift:.0}, {seen} sightings, edited field left at y {away:.0}"
+    );
     if shift < 1.0 {
         failures.push("the scroll never rode the layer transform".into());
     }
