@@ -1530,6 +1530,45 @@ macro_rules! define_field {
             impl $name {
                 $($extra)*
 
+                /// AppKit draws a field's text (its content layer) only
+                /// while the field has a visible part. A scroll view moves
+                /// its content by its layer's transform and puts its bounds
+                /// right once it rests (`scroll::apply_offset`), so a field
+                /// outside the viewport at the last bounds commit would show
+                /// blank as a scroll brings it in, until that commit
+                /// (nsh#7123). A field wholly clipped away and not edited
+                /// counts as shown whole, so its text is drawn ahead, as
+                /// the rest of the content made near the viewport is.
+                /// Visibility is NSH's (hidden views and culling), not this.
+                #[unsafe(method(visibleRect))]
+                fn visible_rect(&self) -> NSRect {
+                    // SAFETY: NSView's own method.
+                    let visible: NSRect = unsafe { msg_send![super(self), visibleRect] };
+                    if visible.size.width > 0.0 && visible.size.height > 0.0 {
+                        return visible;
+                    }
+                    let bounds = self.bounds();
+                    if self.currentEditor().is_some()
+                        || bounds.size.width <= 0.0
+                        || bounds.size.height <= 0.0
+                    {
+                        return visible;
+                    }
+                    bounds
+                }
+
+                /// A field clipped away whole keeps no cursor rectangle,
+                /// whatever [`Self::visible_rect`] says to have it drawn.
+                #[unsafe(method(resetCursorRects))]
+                fn reset_cursor_rects(&self) {
+                    // SAFETY: NSView's own method.
+                    let visible: NSRect = unsafe { msg_send![super(self), visibleRect] };
+                    if visible.size.width > 0.0 && visible.size.height > 0.0 {
+                        // SAFETY: NSView's own method.
+                        let _: () = unsafe { msg_send![super(self), resetCursorRects] };
+                    }
+                }
+
                 // A combo box's field is the combo box, as WebKit's is: the
                 // element VoiceOver is on while the list is open, named and
                 // expanded as the input, its selected child the input's

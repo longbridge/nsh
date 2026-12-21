@@ -675,6 +675,15 @@ impl EditorApi {
         self.ed.range_bounds(range)
     }
 
+    /// The offset in the text nearest to `point`, in the root view's
+    /// coordinates (as `onTextPress`'s `pagePosition`): the boundary
+    /// nearest the point, the start of its row left of the text and the
+    /// end past a line's end (`null` before the editor is laid out). It
+    /// follows scrolling and moving the views around the editor.
+    pub fn offset_at(&self, point: Point<Points>) -> Option<u32> {
+        self.ed.offset_at(point)
+    }
+
     /// How far the text is scrolled, down and to the right.
     pub fn scroll_offset(&self) -> Point<Points> {
         self.ed.scroll_offset()

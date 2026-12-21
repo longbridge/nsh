@@ -522,12 +522,19 @@ fn hit(view: &NshView, m: &Mat4, x: f32, y: f32) -> Option<NshView> {
 
 // --- Events ----------------------------------------------------------------
 
-/// Views came or went: the tree under the root is read again.
+/// Every UIA tree root of `surface` that receives `ChildrenInvalidated`:
+/// the main window, each app window, and each open popup overlay.
+fn structure_roots(surface: &Surface) -> Vec<NodeId> {
+    let mut roots = vec![ROOT_ID];
+    roots.extend(crate::app_window::ids(surface));
+    roots.extend(crate::popup::exposed_ids(surface));
+    roots
+}
+
+/// Views came or went: the tree under each root is read again.
 pub(super) fn structure_changed(surface: &Rc<Surface>) {
     clear_sibling_cache();
-    let mut windows = vec![ROOT_ID];
-    windows.extend(crate::app_window::ids(surface));
-    for window in windows {
+    for window in structure_roots(surface) {
         let root: IRawElementProviderSimple = Root {
             key: surface.key(),
             window,
@@ -1137,6 +1144,13 @@ fn supports_pattern(s: &ViewState, pattern: UIA_PATTERN_ID) -> bool {
     }
 }
 
+/// Whether `s` can receive keyboard focus in UI Automation, honoring
+/// explicit `focusable` overrides and disabled state.
+fn is_keyboard_focusable(s: &ViewState, control: Control) -> bool {
+    s.props
+        .focus_stop(control.focusable() || s.events.contains(nsh_core::EventKind::Press))
+}
+
 impl IRawElementProviderSimple_Impl for Element_Impl {
     fn ProviderOptions(&self) -> Result<ProviderOptions> {
         Ok(ProviderOptions_ServerSideProvider | ProviderOptions_UseComThreading)
@@ -1195,9 +1209,9 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
                 Var::opt_str(view.state().props.accessibility.description.as_deref())
             }
             UIA_IsEnabledPropertyId => Var::bool(!view.state().props.accessibility.state.disabled),
-            UIA_IsKeyboardFocusablePropertyId => Var::bool(
-                control.focusable() || view.state().events.contains(nsh_core::EventKind::Press),
-            ),
+            UIA_IsKeyboardFocusablePropertyId => {
+                Var::bool(is_keyboard_focusable(&view.state(), control))
+            }
             UIA_HasKeyboardFocusPropertyId => {
                 let window = window_of(&t.surface, view);
                 let focused = crate::keyboard::focused_in(&t.surface, window)
@@ -2484,6 +2498,129 @@ mod tests {
         crate::access::clear_focus(surface, 8);
         crate::text_input::destroyed(surface);
         crate::app_window::close_all(surface);
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn structure_roots_include_open_popup_overlays() {
+        use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        // SAFETY: shows the host window without stealing focus so `popup::sync` opens popups.
+        unsafe {
+            let _ = ShowWindow(app.hwnd(), SW_SHOWNOACTIVATE);
+        }
+        let _ = crate::app_window::tests::open_test_window(surface, 7, None);
+
+        let overlay = NshView::new(42, ViewKind::View);
+        overlay.state_mut().frame = crate::geom::rect(10.0, 10.0, 80.0, 40.0);
+        overlay.state_mut().props.beyond_root = true;
+        overlay.insert_before(&surface.root, None);
+
+        crate::popup::sync(surface);
+        let roots = structure_roots(surface);
+        assert!(roots.contains(&ROOT_ID));
+        assert!(roots.contains(&7));
+        assert!(roots.contains(&42));
+
+        crate::popup::clear(surface, app.hwnd());
+        let roots_after = structure_roots(surface);
+        assert!(roots_after.contains(&ROOT_ID));
+        assert!(roots_after.contains(&7));
+        assert!(!roots_after.contains(&42));
+
+        crate::app_window::close_all(surface);
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn is_keyboard_focusable_respects_disabled_and_focusable_prop() {
+        use nsh_core::{
+            Accessibility, AccessibilityRole as Role, AccessibilityState, EventKind, EventMask,
+            MountItem, ViewProps,
+        };
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+
+        let mount = |id: NodeId,
+                     kind: ViewKind,
+                     role: Role,
+                     focusable: Option<bool>,
+                     disabled: bool,
+                     pressable: bool| {
+            let mut m = surface.mounter.borrow_mut();
+            let props = ViewProps {
+                focusable,
+                accessibility: Accessibility {
+                    role,
+                    state: AccessibilityState {
+                        disabled,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut events = EventMask::default();
+            if pressable {
+                events.set(EventKind::Press, true);
+            }
+            for item in [
+                MountItem::Create { id, kind },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: id,
+                    before: None,
+                },
+                MountItem::ViewProps {
+                    id,
+                    props: Box::new(props),
+                },
+                MountItem::Events { id, events },
+            ] {
+                m.apply(surface, &item);
+            }
+        };
+
+        mount(10, ViewKind::View, Role::Button, None, false, false);
+        mount(11, ViewKind::View, Role::Button, None, true, true);
+        mount(12, ViewKind::View, Role::Button, Some(false), false, true);
+        mount(13, ViewKind::View, Role::Region, Some(true), false, false);
+        mount(14, ViewKind::View, Role::Region, Some(true), true, false);
+        mount(15, ViewKind::Input, Role::None, None, false, false);
+        mount(16, ViewKind::Input, Role::None, None, true, false);
+        mount(17, ViewKind::Input, Role::None, Some(false), false, false);
+        mount(18, ViewKind::Text, Role::None, None, false, false);
+
+        let query = |id: NodeId| -> bool {
+            let view = surface.view(id).unwrap();
+            let provider = simple(surface.key(), Some(&view));
+            // SAFETY: GetPropertyValue initializes an owned VARIANT.
+            unsafe {
+                let p = Var(provider
+                    .GetPropertyValue(UIA_IsKeyboardFocusablePropertyId)
+                    .unwrap());
+                let inner = &*p.0.Anonymous.Anonymous;
+                assert_eq!(inner.vt, VT_BOOL);
+                inner.Anonymous.boolVal.as_bool()
+            }
+        };
+
+        assert!(query(10), "enabled button");
+        assert!(!query(11), "disabled pressable button");
+        assert!(!query(12), "button with focusable=false");
+        assert!(query(13), "region with focusable=true");
+        assert!(!query(14), "disabled region with focusable=true");
+        assert!(query(15), "enabled input");
+        assert!(!query(16), "disabled input");
+        assert!(!query(17), "input with focusable=false");
+        assert!(!query(18), "plain text");
+
+        crate::text_input::destroyed(surface);
         // SAFETY: test app host window.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
     }
