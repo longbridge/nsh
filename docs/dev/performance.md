@@ -4,6 +4,50 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Windows drag-selection caching, delta damage, line culling, and rounded-interior partial clips (`nsh-platform-windows`
+`{selectable_view,text,mount,scroll,transition,animation,surface,render,render/corner_clip}.rs`, 2026-12-20, Windows 11
+x86_64, release, against `6e0bae860`):
+
+- **Drag hit-test cache and top-down `O(N)` collection (`selectable_view.rs`, `mount.rs`, `scroll.rs`, `transition.rs`,
+  `animation.rs`, `surface.rs`)**: `Texts::of` previously walked the subtree twice per `PointerKind::Move` (`drag` and
+  `report`), calling `view.to_root()` per text node (`O(N · depth)`) and four 3×3 `area.unproject()` inversions per
+  node. `Texts::of` now accumulates `to_area: Mat4` top-down in `O(N)` (fast-pathing pure translations and skipping
+  `hidden`/`concealed` subtrees) and caches `Texts` across a drag gesture (`Down` → `Move` → `Up` report), skipping
+  `report()` on unchanged moves and `Texts::of` on empty non-dragging `end_batch`. `mount.rs` uses a conservative
+  deny-list (`item_keeps_selection_geometry`, refining `ViewStyle`, `ViewProps`, and `Frame` inline), and native scroll
+  / animation / transition geometry mutations call `selectable_view::invalidate_cache`. `Current::apply` replaces
+  `O(K²)` `highlighted.contains` with a pointer-id `FxHashSet` when `old * new > 64`.
+- **Incremental selection delta damage, vertical line culling, and cached overflow (`text.rs`)**: `text::set_area_range`
+  and `text::select` compute the symmetric difference of `(old, new)` UTF-16 ranges and invalidate only the changed
+  highlight bands via `NshView::changed_rect`. `Line` records `stop_range`, `ink_y`, and `max_em` during `lay_out`;
+  `range_rects_clipped`, `background_rects_clipped`, and `Painter::paint_clipped` skip lines outside the range or
+  current visible/damage vertical bounds (with conservative glyph and decoration overhang padding), and `DrawnText`
+  caches `paint_overflow` and `decoration_reach`.
+- **Partial-damage interior rect clip for rounded containers (`render.rs`, `render/corner_clip.rs`)**: on opaque targets
+  with no open translucent layer, `DrawCx::clip_rounded` reuses `push_clip_rect` for both circular and continuous
+  rounded clips of any size when every partial-frame damage rect stays clear of the four curved corners and any
+  fractional straight edges, avoiding a Direct2D `PushLayer` copy on interior drag repaints.
+
+`cargo test --release -p nsh-platform-windows --lib bench_area_drag_selection -- --ignored --nocapture --test-threads=1`
+(three alternating rounds of saved baseline and optimized release binaries on an opaque `D2D1_ALPHA_MODE_IGNORE`
+Direct2D target simulating two-buffer `SwapChain::to_draw` partial frames with GPU readback sync; 60 drag steps per
+scenario, min–max and median speedup):
+
+| Scenario (60 drag steps) | Before total (min–max) | After total (min–max) | Speedup (median) | `collect_walks` | `lines_drawn` | `rounded_layers` | `avg_dmg` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `rows=200` (400×600 scrolled list) | 9.28–10.62 ms | 3.86–4.30 ms | 2.53× | 124 → 1 | 309 → 302 | 0 → 0 | 12.8% → 9.7% |
+| `rows=500` (400×600 scrolled list) | 17.40–18.38 ms | 4.91–5.11 ms | 3.68× | 124 → 1 | 309 → 302 | 0 → 0 | 12.8% → 9.7% |
+| `code_1000_rounded` (800×600, 1000-line `Text` in `rounded-xl` card) | 259.84–266.10 ms | 6.53–6.98 ms | 38.4× | 124 → 1 | 61,061 → 302 | 61 → 0 | 85.0% → 6.6% |
+| `diff_120_chrome` (800×600, 360 `Text` nodes in `rounded-xl` card) | 17.14–19.39 ms | 6.74–6.96 ms | 2.68× | 124 → 1 | 164 → 164 | 58 → 0 | 7.3% → 4.4% |
+
+`partial_drag_selection_matches_whole_frame_pixels_inside_rounded_card` (1.0× and 1.5× DPI) and
+`partial_drag_with_backgrounds_decorations_and_shadows_matches_whole_frame` verify byte-for-byte Direct2D equivalence
+against fresh whole frames; `native_scroll_invalidates_cached_drag_hit_test_geometry`,
+`non_geometry_mount_batch_preserves_drag_cache_and_geometry_batch_invalidates_it`,
+`top_down_collect_matches_root_unproject_under_transforms_and_skips_hidden`,
+`selection_delta_computes_exact_symmetric_difference`, and `range_rects_stop_range_matches_full_scan_on_edge_cases` pin
+cache invalidation, transform equivalence, and range-skip correctness.
+
 List cell geometry during rebinding (`nsh-core` `core/lists.rs`, 2026-12-19, AMD Ryzen AI 9 H 365, Linux under WSL,
 release against `eb7429f7a`). `Core::update_list` rounds a cell's size once per update and uses the same content
 coordinate for the overscan bounds and placement. No geometry is reused across updates.

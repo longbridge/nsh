@@ -355,6 +355,17 @@ impl<'a> DrawCx<'a> {
         })
     }
 
+    /// Visible window-space bounds for content culling (`None` outside a
+    /// bounded window pass, such as offscreen filter recording).
+    pub(crate) fn visible_window_bounds(&self) -> Option<D2D_RECT_F> {
+        self.visible()
+    }
+
+    /// Partial-frame damage rectangles in window DIPs (`None` on whole frames).
+    pub(crate) fn damage_rects(&self) -> Option<&[D2D_RECT_F]> {
+        self.damage.as_deref()
+    }
+
     /// What the clips pushed so far leave visible, in DIPs of the target
     /// (and of the passes around it).
     fn clip_bounds(&self) -> D2D_RECT_F {
@@ -757,9 +768,72 @@ impl<'a> DrawCx<'a> {
         self.clip_rounded(rect, radii, false);
     }
 
+    /// True when every partial-frame damage rectangle meeting `rect` stays
+    /// away from the curved corners (and any fractional straight edges) so an
+    /// axis-aligned clip matches a rounded geometry layer pixel-for-pixel.
+    fn damage_inside_rounded_interior(&self, rect: Bounds<Points>, radii: CornerRadii) -> bool {
+        #[cfg(test)]
+        if crate::decor::probe::WHOLE.get() {
+            return false;
+        }
+        if !self.opaque_target || self.translucent_layers > 0 {
+            return false;
+        }
+        let Some(damage) = &self.damage else {
+            return false;
+        };
+        if !self.transform.is_pure_translation() {
+            return false;
+        }
+        let (w, h) = (rect.size.width.0, rect.size.height.0);
+        if w <= 0.0 || h <= 0.0 {
+            return false;
+        }
+        let scale = self.scale.max(1.0);
+        let px = 1.0 / scale;
+        let x = self.transform.m[3][0] + rect.origin.x.0;
+        let y = self.transform.m[3][1] + rect.origin.y.0;
+        let full = rect_f(x, y, w, h);
+
+        let fitted = radii.fit(rect.size);
+        let smooth = if fitted.continuous {
+            1.0 + nsh_core::shape::SMOOTHING as f32
+        } else {
+            1.0
+        };
+        let [tl, tr, br, bl] = fitted.to_array().map(|r| r.0 * smooth);
+
+        let whole_px = |v: f32| (v * scale - (v * scale).round()).abs() < 1e-4;
+        let whole_left = whole_px(x);
+        let whole_right = whole_px(x + w);
+        let whole_top = whole_px(y);
+        let whole_bottom = whole_px(y + h);
+
+        for a in damage {
+            let Some(d) = intersection(a, &full) else {
+                continue;
+            };
+            if (!whole_left && d.left < x + px)
+                || (!whole_right && d.right > x + w - px)
+                || (!whole_top && d.top < y + px)
+                || (!whole_bottom && d.bottom > y + h - px)
+            {
+                return false;
+            }
+            if (tl > 0.0 && d.left < x + tl + px && d.top < y + tl + px)
+                || (tr > 0.0 && d.right > x + w - tr - px && d.top < y + tr + px)
+                || (br > 0.0 && d.right > x + w - br - px && d.bottom > y + h - br - px)
+                || (bl > 0.0 && d.left < x + bl + px && d.bottom > y + h - bl - px)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     /// [`Self::push_clip_rounded`], `text` as in [`Self::push_clip_shapes`].
     fn clip_rounded(&mut self, rect: Bounds<Points>, radii: CornerRadii, text: bool) {
-        if radii.is_zero() {
+        if radii.is_zero() || self.damage_inside_rounded_interior(rect, radii) {
             return self.push_clip_rect(
                 rect.origin.x.0,
                 rect.origin.y.0,
@@ -774,8 +848,16 @@ impl<'a> DrawCx<'a> {
             rect.size.height.0,
         );
         match self.rounded_geometry(rect, radii) {
-            Some(g) if text => self.push_clip_geometry(&g, bounds),
-            Some(g) => self.push_clip_shapes(&g, bounds),
+            Some(g) if text => {
+                #[cfg(test)]
+                ROUNDED_LAYERS.with(|n| n.set(n.get() + 1));
+                self.push_clip_geometry(&g, bounds);
+            }
+            Some(g) => {
+                #[cfg(test)]
+                ROUNDED_LAYERS.with(|n| n.set(n.get() + 1));
+                self.push_clip_shapes(&g, bounds);
+            }
             None => self.push_clip_rect(
                 rect.origin.x.0,
                 rect.origin.y.0,
@@ -1028,6 +1110,21 @@ fn build_rounded_geometry(
 }
 
 #[cfg(test)]
+thread_local! {
+    static ROUNDED_LAYERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn rounded_layers_count() -> usize {
+    ROUNDED_LAYERS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_rounded_layers_count() {
+    ROUNDED_LAYERS.with(|n| n.set(0));
+}
+
+#[cfg(test)]
 pub(crate) fn draw_into_for_test(
     surface: &Rc<Surface>,
     gfx: &Gfx,
@@ -1035,6 +1132,175 @@ pub(crate) fn draw_into_for_test(
     scale: f32,
 ) -> windows::core::Result<()> {
     draw_into(surface, gfx, target, scale, false, None, None, None).map(|_| ())
+}
+
+/// Offscreen target and double-buffered partial-frame stepper for benchmarks
+/// and pixel-equivalence tests outside `render::tests`.
+#[cfg(test)]
+pub(crate) struct TestFrameHarness {
+    gfx: Rc<Gfx>,
+    target: ID2D1Bitmap1,
+    size: (u32, u32),
+    scale: f32,
+    last_changed: Option<Vec<RECT>>,
+}
+
+#[cfg(test)]
+impl TestFrameHarness {
+    pub(crate) fn new(size: (u32, u32), scale: f32) -> windows::core::Result<Self> {
+        let gfx = gfx::get()?;
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: 96.0 * scale,
+            dpiY: 96.0 * scale,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+            colorContext: std::mem::ManuallyDrop::new(None),
+        };
+        let d2d_size = D2D_SIZE_U {
+            width: size.0,
+            height: size.1,
+        };
+        // SAFETY: COM call on the live context with matching opaque swap-chain format.
+        let target = unsafe { gfx.dc.CreateBitmap(d2d_size, None, 0, &props)? };
+        Ok(Self {
+            gfx,
+            target,
+            size,
+            scale,
+            last_changed: None,
+        })
+    }
+
+    /// Draws the initial whole frame and drains initial damage.
+    pub(crate) fn draw_whole(&mut self, surface: &Rc<Surface>) -> windows::core::Result<()> {
+        let _ = surface.take_damage();
+        draw_into(
+            surface,
+            &self.gfx,
+            &self.target,
+            self.scale,
+            false,
+            None,
+            None,
+            None,
+        )?;
+        self.last_changed = Some(Vec::new());
+        Ok(())
+    }
+
+    /// Draws one partial frame matching `render::frame`'s two-buffer
+    /// `SwapChain::to_draw` dirty-rect union; returns `(drawn_pixels, whole)`.
+    /// Mirrors Win32 `WM_PAINT`: skips drawing when no damage was queued.
+    pub(crate) fn draw_partial(
+        &mut self,
+        surface: &Rc<Surface>,
+    ) -> windows::core::Result<(u64, bool)> {
+        if !surface.has_damage() {
+            return Ok((0, false));
+        }
+        let damage = surface.take_damage();
+        let changed = damage.map(|rects| merged(pixel_rects(&rects, self.scale, self.size)));
+        if changed.as_ref().is_some_and(Vec::is_empty) && self.last_changed.is_some() {
+            return Ok((0, false));
+        }
+        let changed = changed.filter(|rects| !rects.is_empty());
+        let redraw = match (&changed, &self.last_changed) {
+            (Some(cur), Some(prev)) => {
+                let mut combined = Vec::with_capacity(cur.len() + prev.len());
+                combined.extend_from_slice(cur);
+                combined.extend_from_slice(prev);
+                Some(merged(combined))
+            }
+            _ => None,
+        };
+        let areas = redraw.as_deref().map(|rects| dip_rects(rects, self.scale));
+        let drawn_px: u64 = match &redraw {
+            Some(rects) => rects
+                .iter()
+                .map(|r| {
+                    u64::from((r.right - r.left).max(0) as u32)
+                        * u64::from((r.bottom - r.top).max(0) as u32)
+                })
+                .sum(),
+            None => u64::from(self.size.0) * u64::from(self.size.1),
+        };
+        let whole = areas.is_none();
+        draw_into(
+            surface,
+            &self.gfx,
+            &self.target,
+            self.scale,
+            false,
+            None,
+            areas.as_deref(),
+            None,
+        )?;
+        self.last_changed = changed.or_else(|| Some(Vec::new()));
+        Ok((drawn_px, whole))
+    }
+
+    /// Reads back a 1x1 pixel to wait for queued GPU drawing commands.
+    pub(crate) fn flush_gpu(&self) -> windows::core::Result<u8> {
+        let px = self.read_rect((1, 1))?;
+        Ok(px.first().copied().unwrap_or(0))
+    }
+
+    /// Reads back the whole target bitmap for exact pixel comparisons.
+    pub(crate) fn read_all(&self) -> windows::core::Result<Vec<u8>> {
+        self.read_rect(self.size)
+    }
+
+    fn read_rect(&self, extent: (u32, u32)) -> windows::core::Result<Vec<u8>> {
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            colorContext: std::mem::ManuallyDrop::new(None),
+        };
+        let rect = D2D_RECT_U {
+            left: 0,
+            top: 0,
+            right: extent.0,
+            bottom: extent.1,
+        };
+        // SAFETY: COM calls on live bitmaps; mapped memory is copied before `Unmap`.
+        unsafe {
+            let cpu = self.gfx.dc.CreateBitmap(
+                D2D_SIZE_U {
+                    width: extent.0,
+                    height: extent.1,
+                },
+                None,
+                0,
+                &props,
+            )?;
+            cpu.CopyFromBitmap(
+                Some(&D2D_POINT_2U { x: 0, y: 0 }),
+                &self.target,
+                Some(&rect),
+            )?;
+            let mapped = cpu.Map(D2D1_MAP_OPTIONS_READ)?;
+            let row_bytes = (extent.0 as usize) * 4;
+            let mut out = vec![0u8; row_bytes * (extent.1 as usize)];
+            for row in 0..extent.1 as usize {
+                let src = mapped.bits.add(row * mapped.pitch as usize);
+                std::ptr::copy_nonoverlapping(
+                    src,
+                    out.as_mut_ptr().add(row * row_bytes),
+                    row_bytes,
+                );
+            }
+            cpu.Unmap()?;
+            Ok(out)
+        }
+    }
 }
 
 /// The rounded rectangle `rect` with corner radii clockwise from the top
