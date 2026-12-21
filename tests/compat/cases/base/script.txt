@@ -5340,6 +5340,7 @@ covers [props] DataTable.hasMore
 tap id:case-base-data-table-rows
 # Rows and titles of the app's heights, cells in its font.
 expect apple
+expect red pear
 frame parent:parent:text:apple 0 0 120 40
 frame parent:parent:text:fig 0 40 120 40
 frame parent:text:Name 0 0 120 50

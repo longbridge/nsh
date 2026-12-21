@@ -116,6 +116,8 @@ keeps its rows and shows them again as they were. A width set by a drag, `setCol
 and no longer grows. `autoFit` (`Dt::auto_fit`, run when the columns or the rows change) measures as `fitColumn` does
 and sets the base without settling or reporting, once per column; `Columns::updated` carries the bases, the settled
 and the fitted columns over by key, as it does the widths the user dragged.
+Native cells and column fits fold runs of mandatory line breaks (`TextLineBreak::is_mandatory`) into spaces.
+`copy`, `dump` and `renderCell` read the original text.
 
 ## Updating columns
 
