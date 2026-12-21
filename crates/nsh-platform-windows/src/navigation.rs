@@ -1672,7 +1672,7 @@ pub(crate) fn key_pressed(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
 
 /// Whether `field` is inside the newest modal presented in the window the
 /// input is in (not in a popup over it).
-fn focus_in_modal(surface: &Surface, field: &NshView) -> bool {
+pub(crate) fn focus_in_modal(surface: &Surface, field: &NshView) -> bool {
     let window = Nav::input_window(surface).map(|w| w.id());
     surface.nav.try_borrow().is_ok_and(|nav| {
         nav.newest(window)

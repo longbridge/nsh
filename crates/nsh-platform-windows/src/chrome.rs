@@ -300,12 +300,22 @@ pub(crate) fn choose_open_menu(surface: &Surface, path: &[String]) -> Result<(),
 /// Closes the app's open context menu with nothing chosen.
 #[cfg(feature = "dev")]
 pub(crate) fn close_open_menu(surface: &Surface) -> Result<(), String> {
-    if surface.chrome.tracked_popup.borrow().is_none() {
-        return Err("no context menu is open".into());
+    if surface.chrome.tracked_popup.borrow().is_some() {
+        // SAFETY: ends the menu this thread tracks.
+        let _ = unsafe { EndMenu() };
+        return Ok(());
     }
-    // SAFETY: ends the menu this thread tracks.
-    let _ = unsafe { EndMenu() };
-    Ok(())
+    let queued_edit_menu = surface
+        .chrome
+        .popup
+        .borrow()
+        .as_ref()
+        .is_some_and(|p| p.edit_menu);
+    if queued_edit_menu {
+        close_edit_menu(surface);
+        return Ok(());
+    }
+    Err("no context menu is open".into())
 }
 
 fn top_level(hwnd: HWND) -> bool {
@@ -684,6 +694,17 @@ pub(crate) fn close_edit_menu(surface: &Surface) {
         // SAFETY: ends the menu this thread tracks, the input's.
         let _ = unsafe { EndMenu() };
     }
+}
+
+/// Whether an input's edit menu (`Command::OpenEditMenu`) is open or waiting
+/// to open (`nsh_testing::agent::Native::system_menu_open`).
+#[cfg(feature = "dev")]
+pub(crate) fn edit_menu_open(surface: &Surface) -> bool {
+    let c = &surface.chrome;
+    c.tracking_edit_menu.get()
+        || c.popup
+            .try_borrow()
+            .is_ok_and(|p| p.as_ref().is_some_and(|p| p.edit_menu))
 }
 
 fn popup_local(
@@ -2999,7 +3020,7 @@ pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
             let _ = SetForegroundWindow(hwnd);
         }
         #[cfg(feature = "dev")]
-        if actions.is_empty() {
+        if actions.is_empty() || edit_menu {
             *surface.chrome.tracked_popup.borrow_mut() = Some(items.clone());
         }
         surface.chrome.tracking_app_popup.set(awaited);
@@ -3040,7 +3061,10 @@ pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
     {
         surface.chrome.tracked_popup.borrow_mut().take();
         if let Some((id, role)) = surface.chrome.test_choice.take() {
-            choose(surface, hwnd, id, role, area.as_ref());
+            match actions.get((id as usize).wrapping_sub(1)) {
+                Some(action) => action(surface),
+                None => choose(surface, hwnd, id, role, area.as_ref()),
+            }
         }
     }
     if let Some(entry) = entries.get(chosen.wrapping_sub(1)).copied() {
@@ -4559,6 +4583,16 @@ mod tests {
             assert!(queued.edit_menu);
             assert_eq!(queued.at, PopupAnchor::Screen(expected));
             assert_eq!(popup_screen_point(&surface, app_hwnd, queued.at), expected);
+        }
+        #[cfg(feature = "dev")]
+        {
+            assert!(edit_menu_open(&surface));
+            close_edit_menu(&surface);
+            assert!(!edit_menu_open(&surface));
+            surface.chrome.tracking_edit_menu.set(true);
+            assert!(edit_menu_open(&surface));
+            surface.chrome.tracking_edit_menu.set(false);
+            assert!(!edit_menu_open(&surface));
         }
 
         app.stop();
