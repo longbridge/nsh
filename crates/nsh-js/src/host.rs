@@ -675,6 +675,79 @@ impl Host {
         });
     }
 
+    /// Sets the engine-internal handler for runtime extension events
+    /// (`Extensions.install`, `Extensions.uninstall`, activation, and restore).
+    #[doc(hidden)]
+    pub fn set_extension_runtime_handler(
+        &self,
+        handler: Rc<dyn Fn(crate::runtime_extensions::Event)>,
+    ) {
+        self.cx.with(|cx| {
+            // SAFETY: the context's state, for this call.
+            unsafe { &(*crate::state::state(cx.as_raw().as_ptr())).extensions }
+                .set_runtime_handler(handler)
+        });
+    }
+
+    /// Picks the next chunk specifier for extension `id` in this VM.
+    #[doc(hidden)]
+    pub fn next_extension_chunk(&self, id: &str) -> (String, bool) {
+        self.cx.with(|cx| {
+            let raw = cx.as_raw().as_ptr();
+            // SAFETY: the context's state, for this call.
+            unsafe { &(*crate::state::state(raw)).extensions }.next_chunk(raw, id)
+        })
+    }
+
+    /// Settles a pending runtime `Extensions.install` request and runs the
+    /// resulting microtasks.
+    #[doc(hidden)]
+    pub fn complete_extension_install(
+        &self,
+        request_id: u64,
+        result: Result<(nsh_core::runtime::ExtensionInfo, String), (String, Option<&'static str>)>,
+    ) {
+        self.guarded(Phase::Call, || {
+            self.cx.with(|cx| {
+                let raw = cx.as_raw().as_ptr();
+                // SAFETY: the context's state, for this call.
+                unsafe { &(*crate::state::state(raw)).extensions }
+                    .complete_install(raw, request_id, result);
+            });
+            self.run_jobs();
+        });
+    }
+
+    /// Settles a pending runtime `Extensions.uninstall` request and runs the
+    /// resulting microtasks.
+    #[doc(hidden)]
+    pub fn complete_extension_uninstall(
+        &self,
+        request_id: u64,
+        id: &str,
+        result: Result<(), (String, Option<&'static str>)>,
+    ) {
+        self.guarded(Phase::Call, || {
+            self.cx.with(|cx| {
+                let raw = cx.as_raw().as_ptr();
+                // SAFETY: the context's state, for this call.
+                unsafe { &(*crate::state::state(raw)).extensions }
+                    .complete_uninstall(raw, request_id, id, result);
+            });
+            self.run_jobs();
+        });
+    }
+
+    /// Updates the reported state of extension `id` in `Extensions.list()`.
+    #[doc(hidden)]
+    pub fn set_extension_state(&self, id: &str, state: nsh_core::runtime::ExtensionState) {
+        self.cx.with(|cx| {
+            // SAFETY: the context's state, for this call.
+            unsafe { &(*crate::state::state(cx.as_raw().as_ptr())).extensions }
+                .set_state(id, state);
+        });
+    }
+
     /// Moves the ids of the chunks the app imports and the VM does not have
     /// (since the last call) into `out`: the host loads each and hands it
     /// over with [`Host::add_chunk_source`] or [`Host::chunk_failed`].
