@@ -5424,6 +5424,7 @@ expect Destination controls: true true
 expect Title blank lines: true true
 expect Label blank lines: /doc true /map.png true
 expect Literal entities: /&copy; /&#35;.png &amp;
+expect Paragraph indentation: 4 true
 expect Code span: [ a ]
 expect Heading hashes: Issue ###
 expect Multiline heading: 1 heading 2 true
