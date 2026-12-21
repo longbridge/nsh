@@ -53,7 +53,8 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use nsh_core::{
     Accessibility, AccessibilityCurrent, AccessibilityRole as Role, AttributedText, Checked,
-    EventKind, EventMask, LiveRegion, MountBatch, MountItem, NodeId, ViewKind, ViewStyle,
+    EventKind, EventMask, LiveRegion, MountBatch, MountItem, NodeId, ROOT_ID, ViewKind,
+    ViewStyle, desktop::WindowControl,
 };
 use rustc_hash::FxHashMap;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -412,7 +413,11 @@ pub(crate) fn part(s: &ViewState) -> Part {
     if s.concealed || s.style.hidden || a.hidden {
         return Part::Hidden;
     }
-    match control_for(a, s.kind, is_pressable(s.events)) {
+    match control_for(
+        a,
+        s.kind,
+        is_pressable(s.events) || s.props.window_control.is_some(),
+    ) {
         Some(c) => Part::Element(c),
         None => Part::Flat,
     }
@@ -1324,10 +1329,26 @@ pub(crate) fn activate(surface: &Surface, view: &NshView) -> bool {
     action_or_press(surface, view, "activate", true)
 }
 
+/// Carries out the owning window's caption control action for a
+/// `windowControl` view, taking the same route as a pointer press.
+fn activate_window_control(surface: &Surface, view: &NshView, control: WindowControl) -> bool {
+    let window = crate::app_window::window_of(surface, view);
+    let hwnd = if window == ROOT_ID {
+        surface.hwnd()
+    } else {
+        let Some(hwnd) = crate::app_window::hwnd_of(surface, window) else {
+            return false;
+        };
+        hwnd
+    };
+    crate::chrome::window_control(surface, hwnd, control)
+}
+
 /// Sends the accessibility action `name` if the view declares it, else
-/// (with `press`) a press if it has press handlers.
+/// (with `press`) activates its `windowControl` or sends a press if it has
+/// press handlers.
 fn action_or_press(surface: &Surface, view: &NshView, name: &str, press: bool) -> bool {
-    let (id, has_action, pressable) = {
+    let (id, has_action, pressable, disabled, window_control) = {
         let s = view.state();
         (
             s.id,
@@ -1337,6 +1358,8 @@ fn action_or_press(surface: &Surface, view: &NshView, name: &str, press: bool) -
                 .iter()
                 .any(|a| &*a.name == name),
             s.events.contains(EventKind::Press),
+            s.props.accessibility.state.disabled,
+            s.props.window_control,
         )
     };
     if has_action {
@@ -1349,6 +1372,11 @@ fn action_or_press(surface: &Surface, view: &NshView, name: &str, press: bool) -
             )]),
         );
         true
+    } else if press
+        && !disabled
+        && let Some(control) = window_control
+    {
+        activate_window_control(surface, view, control)
     } else if press && pressable {
         surface.event(id, EventKind::Press, nsh_core::EventPayload::None);
         true
@@ -1863,6 +1891,116 @@ mod tests {
         };
         assert_eq!(toggled(&toggle), Some(Checked::True));
         assert_eq!(toggled(&with_role(Role::Button)), None);
+    }
+
+    #[test]
+    fn window_control_exposes_button_without_press_listener() {
+        let close = view(2, ViewKind::View, Accessibility::default());
+        close.state_mut().props.window_control = Some(WindowControl::Close);
+        assert_eq!(part(&close.state()), Part::Element(Control::Button));
+
+        close.state_mut().props.accessibility.accessible = Some(false);
+        assert_eq!(part(&close.state()), Part::Flat);
+
+        close.state_mut().props.accessibility.accessible = None;
+        close.state_mut().style.hidden = true;
+        assert_eq!(part(&close.state()), Part::Hidden);
+
+        close.state_mut().style.hidden = false;
+        close.state_mut().props.accessibility.role = Role::Link;
+        assert_eq!(part(&close.state()), Part::Element(Control::Hyperlink));
+    }
+
+    #[test]
+    fn activate_window_control_close_reports_close_button_reason_and_respects_guards() {
+        use nsh_core::desktop::CloseReason;
+        use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW, WM_CLOSE};
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let hwnd = crate::app_window::tests::open_test_window(surface, 7, None);
+        let root = crate::app_window::root_view(surface, 7).unwrap();
+        let shell = crate::window::shell(hwnd).unwrap();
+
+        let control = view(20, ViewKind::View, Accessibility::default());
+        control.state_mut().props.window_control = Some(WindowControl::Close);
+        control.insert_before(&root, None);
+
+        assert!(activate(surface, &control));
+        let mut msg = MSG::default();
+        // SAFETY: reads queued WM_CLOSE on the test window owned by this thread.
+        let got =
+            unsafe { PeekMessageW(&mut msg, Some(hwnd), WM_CLOSE, WM_CLOSE, PM_REMOVE) }.as_bool();
+        assert!(got);
+        assert_eq!(shell.take_close_reason(), CloseReason::CloseButton);
+
+        control.state_mut().props.accessibility.state.disabled = true;
+        assert!(!activate(surface, &control));
+        // SAFETY: verifies no extra WM_CLOSE was posted for a disabled control.
+        let got_disabled =
+            unsafe { PeekMessageW(&mut msg, Some(hwnd), WM_CLOSE, WM_CLOSE, PM_REMOVE) }.as_bool();
+        assert!(!got_disabled);
+        assert!(!shell.close_caption.get());
+
+        control.state_mut().props.accessibility.state.disabled = false;
+        let mut attrs = shell.attrs();
+        attrs.closable = false;
+        shell.set(attrs);
+        assert!(!activate(surface, &control));
+        // SAFETY: verifies no WM_CLOSE was posted when closable is false.
+        let got_blocked =
+            unsafe { PeekMessageW(&mut msg, Some(hwnd), WM_CLOSE, WM_CLOSE, PM_REMOVE) }.as_bool();
+        assert!(!got_blocked);
+        assert!(!shell.close_caption.get());
+
+        crate::app_window::close_all(surface);
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn activate_window_control_maximize_honors_full_screen_and_attributes() {
+        use windows::Win32::UI::WindowsAndMessaging::IsZoomed;
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let hwnd = crate::app_window::tests::open_test_window(surface, 7, None);
+        let root = crate::app_window::root_view(surface, 7).unwrap();
+        let shell = crate::window::shell(hwnd).unwrap();
+
+        let control = view(20, ViewKind::View, Accessibility::default());
+        control.state_mut().props.window_control = Some(WindowControl::Maximize);
+        control.insert_before(&root, None);
+
+        let mut attrs = shell.attrs();
+        attrs.maximizable = false;
+        shell.set(attrs);
+        assert!(!activate(surface, &control));
+        // SAFETY: plain query on a live window handle.
+        assert!(!unsafe { IsZoomed(hwnd) }.as_bool());
+
+        attrs.maximizable = true;
+        shell.set(attrs);
+        crate::window::set_full_screen(hwnd, true);
+        assert!(crate::window::is_full_screen(hwnd));
+        assert!(!activate(surface, &control));
+        assert!(crate::window::is_full_screen(hwnd));
+        // SAFETY: plain query on a live window handle.
+        assert!(!unsafe { IsZoomed(hwnd) }.as_bool());
+
+        crate::window::set_full_screen(hwnd, false);
+        control.state_mut().props.window_control = Some(WindowControl::Minimize);
+        attrs.minimizable = false;
+        shell.set(attrs);
+        assert!(!activate(surface, &control));
+
+        attrs.minimizable = true;
+        shell.set(attrs);
+        assert!(activate(surface, &control));
+
+        crate::app_window::close_all(surface);
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
     }
 
     fn set_text(v: &NshView, s: &str) {

@@ -1187,6 +1187,7 @@ fn supports_pattern(s: &ViewState, pattern: UIA_PATTERN_ID) -> bool {
             // LegacyIAccessible bridge can invoke every enabled item.
             (toggled_as(a, Some(control)).is_none() || control == Control::MenuItem)
                 && (s.events.contains(nsh_core::EventKind::Press)
+                    || s.props.window_control.is_some()
                     || a.actions.iter().any(|x| &*x.name == "activate"))
         }
         UIA_TogglePatternId => toggled_as(a, Some(control)).is_some(),
@@ -2832,5 +2833,15 @@ mod tests {
         crate::text_input::destroyed(surface);
         // SAFETY: test app host window.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn window_control_without_press_exposes_invoke_pattern() {
+        let view = NshView::new(40, ViewKind::View);
+        view.state_mut().props.window_control = Some(nsh_core::desktop::WindowControl::Close);
+        assert!(supports_pattern(&view.state(), UIA_InvokePatternId));
+
+        view.state_mut().props.window_control = None;
+        assert!(!supports_pattern(&view.state(), UIA_InvokePatternId));
     }
 }
