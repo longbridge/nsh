@@ -2754,3 +2754,43 @@ fn changing_columns_remaps_or_clears_context_menu_target() {
     app.press_key("f9").unwrap();
     app.wait_for("Mode 3 target Some(Some(0),None)").unwrap();
 }
+
+#[component]
+fn MultilineCells() -> impl IntoElement {
+    let table = component_ref::<nsh_base::DataTable>();
+    let dumped = signal(String::new());
+    let rows = DataTableRows::new(1)
+        .texts("note", ["line one\r\nline two\nline three"])
+        .texts("tag", ["ok"]);
+    view()
+        .child(
+            data_table()
+                .component_ref(&table)
+                .h(px(120.0))
+                .cell_selectable(true)
+                .columns(vec![column("note"), column("tag")])
+                .data(rows),
+        )
+        .child(
+            view()
+                .on_press(move || {
+                    if let Some(api) = table.api::<DataTableApi>() {
+                        let dump = api.dump(None, None);
+                        dumped.set(format!("Dumped {:?}", dump.rows));
+                    }
+                })
+                .child(text("Dump")),
+        )
+        .child(text(move || dumped.get()))
+}
+
+#[test]
+fn native_cells_flatten_line_breaks_for_display_while_preserving_raw_data() {
+    let mut app = start::<MultilineCells>();
+    // Rendered native cell flattens line breaks to spaces so line 2+ stays visible.
+    app.wait_for("line one line two line three").unwrap();
+    // dump() keeps the raw multiline string intact.
+    app.press("text:Dump").unwrap();
+    app.wait_for("Dumped [[\"line one\\r\\nline two\\nline three\", \"ok\"]]")
+        .unwrap();
+}
