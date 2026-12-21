@@ -103,6 +103,7 @@ use windows::{
             DirectWrite::{
                 DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_WEIGHT, DWRITE_LINE_METRICS, DWRITE_LINE_SPACING_METHOD_UNIFORM,
+                DWRITE_READING_DIRECTION_LEFT_TO_RIGHT, DWRITE_READING_DIRECTION_RIGHT_TO_LEFT,
                 DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
                 DWRITE_TEXT_ALIGNMENT_JUSTIFIED, DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
@@ -764,6 +765,14 @@ impl InputState {
             // SAFETY: COM call on the new format with a live fallback object.
             let _ = unsafe { format1.SetFontFallback(fallback) };
         }
+        // SAFETY: a COM call on the new format.
+        let _ = unsafe {
+            format.SetReadingDirection(if config.rtl {
+                DWRITE_READING_DIRECTION_RIGHT_TO_LEFT
+            } else {
+                DWRITE_READING_DIRECTION_LEFT_TO_RIGHT
+            })
+        };
         if config.multiline && s.line_height.0 > 0.0 {
             // SAFETY: a COM call on the new format.
             let _ = unsafe {
@@ -2160,12 +2169,25 @@ fn xalign(config: &InputConfig) -> f32 {
 }
 
 fn dwrite_align(config: &InputConfig) -> DWRITE_TEXT_ALIGNMENT {
+    // DirectWrite's leading and trailing edges follow the reading direction,
+    // so swap them under RTL to keep physical left/right alignment intact.
+    let (left, right) = if config.rtl {
+        (
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        )
+    } else {
+        (
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
+        )
+    };
     match config.align {
         TextAlign::Justify => DWRITE_TEXT_ALIGNMENT_JUSTIFIED,
         _ => match xalign(config) {
-            a if a > 0.75 => DWRITE_TEXT_ALIGNMENT_TRAILING,
+            a if a > 0.75 => right,
             a if a > 0.25 => DWRITE_TEXT_ALIGNMENT_CENTER,
-            _ => DWRITE_TEXT_ALIGNMENT_LEADING,
+            _ => left,
         },
     }
 }
@@ -3252,6 +3274,7 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
             old.style != config.style
                 || old.multiline != config.multiline
                 || old.locale != config.locale
+                || old.rtl != config.rtl
                 || input.font_generation.get() != crate::text::font_generation(),
             old.editable != config.editable || old.secure != config.secure,
             old.secure != config.secure,
@@ -5453,14 +5476,166 @@ mod tests {
     fn alignment() {
         let mut c = InputConfig::default();
         assert_eq!(xalign(&c), 0.0);
+        assert_eq!(dwrite_align(&c), DWRITE_TEXT_ALIGNMENT_LEADING);
+        c.align = TextAlign::Right;
+        assert_eq!(dwrite_align(&c), DWRITE_TEXT_ALIGNMENT_TRAILING);
+
+        c.align = TextAlign::Auto;
         c.rtl = true;
         assert_eq!(xalign(&c), 1.0);
+        // Under RTL reading direction, leading is physical right and trailing is physical left.
+        assert_eq!(dwrite_align(&c), DWRITE_TEXT_ALIGNMENT_LEADING);
+        c.align = TextAlign::Right;
+        assert_eq!(dwrite_align(&c), DWRITE_TEXT_ALIGNMENT_LEADING);
+        c.align = TextAlign::Left;
+        assert_eq!(xalign(&c), 0.0);
         assert_eq!(dwrite_align(&c), DWRITE_TEXT_ALIGNMENT_TRAILING);
         c.align = TextAlign::Center;
         assert_eq!(xalign(&c), 0.5);
         assert_eq!(dwrite_align(&c), DWRITE_TEXT_ALIGNMENT_CENTER);
         c.align = TextAlign::Justify;
         assert_eq!(dwrite_align(&c), DWRITE_TEXT_ALIGNMENT_JUSTIFIED);
+    }
+
+    #[test]
+    fn placeholder_applies_rtl_reading_direction_and_alignment() {
+        use windows::Win32::Graphics::DirectWrite::DWRITE_HIT_TEST_METRICS;
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let view = NshView::new(950, nsh_core::ViewKind::View);
+        view.insert_before(&surface.root, None);
+        view.state_mut().frame = crate::geom::rect(0.0, 0.0, 240.0, 40.0);
+
+        let mut cfg = InputConfig {
+            placeholder: "Search...".into(),
+            rtl: true,
+            ..Default::default()
+        };
+        create(surface, &view);
+        config(surface, &view, &cfg);
+        content(
+            &view,
+            Bounds::new(Point::default(), Size::new(Points(240.0), Points(40.0))),
+        );
+        let input = input_of(&view).expect("input state");
+
+        let (layout, _) = input.placeholder_layout().expect("rtl placeholder layout");
+        // SAFETY: COM calls on a live DirectWrite layout with valid out parameters.
+        unsafe {
+            assert_eq!(
+                layout.GetReadingDirection(),
+                DWRITE_READING_DIRECTION_RIGHT_TO_LEFT
+            );
+            assert_eq!(layout.GetTextAlignment(), DWRITE_TEXT_ALIGNMENT_LEADING);
+
+            // Physical alignment: Auto in RTL stays flush right inside the 240 pt box.
+            let m = metrics(&layout);
+            assert!(
+                m.left > 100.0 && (m.left + m.width - 240.0).abs() < 2.0,
+                "RTL Auto placeholder should align to the right edge: left={} width={}",
+                m.left,
+                m.width
+            );
+
+            // BiDi base direction: trailing "..." resolves to the visual left of "Search".
+            let (mut x_s, mut y_s, mut hm_s) = (0.0f32, 0.0f32, DWRITE_HIT_TEST_METRICS::default());
+            let (mut x_dot, mut y_dot, mut hm_dot) =
+                (0.0f32, 0.0f32, DWRITE_HIT_TEST_METRICS::default());
+            layout
+                .HitTestTextPosition(0, false, &mut x_s, &mut y_s, &mut hm_s)
+                .unwrap();
+            layout
+                .HitTestTextPosition(6, false, &mut x_dot, &mut y_dot, &mut hm_dot)
+                .unwrap();
+            assert!(
+                hm_dot.left + hm_dot.width <= hm_s.left + 0.5,
+                "trailing punctuation in RTL placeholder should appear to the left of text: dot={hm_dot:?}, text={hm_s:?}"
+            );
+        }
+
+        // Explicit TextAlign::Left under RTL stays physically on the left while preserving RTL direction.
+        cfg.align = TextAlign::Left;
+        config(surface, &view, &cfg);
+        let (left_layout, _) = input.placeholder_layout().expect("rtl left placeholder");
+        // SAFETY: COM calls on a live DirectWrite layout.
+        unsafe {
+            assert_eq!(
+                left_layout.GetReadingDirection(),
+                DWRITE_READING_DIRECTION_RIGHT_TO_LEFT
+            );
+            assert_eq!(
+                left_layout.GetTextAlignment(),
+                DWRITE_TEXT_ALIGNMENT_TRAILING
+            );
+            let m = metrics(&left_layout);
+            assert!(
+                m.left.abs() < 2.0,
+                "RTL Left placeholder should align to the physical left edge: left={}",
+                m.left
+            );
+        }
+
+        // Overflowing single-line RTL placeholder keeps the start of the RTL text on the right
+        // and trims at the visual left edge.
+        cfg.align = TextAlign::Auto;
+        cfg.placeholder = "مرحبا بكم في هذا الحقل النصي الطويل جدا".into();
+        config(surface, &view, &cfg);
+        content(
+            &view,
+            Bounds::new(Point::default(), Size::new(Points(90.0), Points(40.0))),
+        );
+        let (trimmed, _) = input.placeholder_layout().expect("trimmed rtl placeholder");
+        // SAFETY: COM calls on a live DirectWrite layout.
+        unsafe {
+            assert_eq!(
+                trimmed.GetReadingDirection(),
+                DWRITE_READING_DIRECTION_RIGHT_TO_LEFT
+            );
+            let mut x_start = 0.0f32;
+            let mut y_start = 0.0f32;
+            let mut hm_start = DWRITE_HIT_TEST_METRICS::default();
+            trimmed
+                .HitTestTextPosition(0, false, &mut x_start, &mut y_start, &mut hm_start)
+                .unwrap();
+            assert!(
+                hm_start.left > 45.0,
+                "start of overflowing RTL placeholder should remain on the right half: hm_start={hm_start:?}"
+            );
+        }
+
+        // Toggling RTL off rebuilds the cached format and flips reading direction back to LTR.
+        cfg.rtl = false;
+        cfg.placeholder = "Search...".into();
+        config(surface, &view, &cfg);
+        content(
+            &view,
+            Bounds::new(Point::default(), Size::new(Points(240.0), Points(40.0))),
+        );
+        let (ltr_layout, _) = input.placeholder_layout().expect("ltr placeholder layout");
+        // SAFETY: COM calls on a live DirectWrite layout with valid out parameters.
+        unsafe {
+            assert_eq!(
+                ltr_layout.GetReadingDirection(),
+                DWRITE_READING_DIRECTION_LEFT_TO_RIGHT
+            );
+            assert_eq!(ltr_layout.GetTextAlignment(), DWRITE_TEXT_ALIGNMENT_LEADING);
+            let (mut x_s, mut y_s, mut hm_s) = (0.0f32, 0.0f32, DWRITE_HIT_TEST_METRICS::default());
+            let (mut x_dot, mut y_dot, mut hm_dot) =
+                (0.0f32, 0.0f32, DWRITE_HIT_TEST_METRICS::default());
+            ltr_layout
+                .HitTestTextPosition(0, false, &mut x_s, &mut y_s, &mut hm_s)
+                .unwrap();
+            ltr_layout
+                .HitTestTextPosition(6, false, &mut x_dot, &mut y_dot, &mut hm_dot)
+                .unwrap();
+            assert!(
+                hm_dot.left >= hm_s.left + hm_s.width - 0.5,
+                "trailing punctuation in LTR placeholder should appear to the right of text: dot={hm_dot:?}, text={hm_s:?}"
+            );
+        }
+
+        destroyed(surface);
     }
 
     /// Replaces the 8-byte family name `"Pacifico"` inside a copy of the
