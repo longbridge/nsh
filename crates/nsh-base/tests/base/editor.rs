@@ -13,8 +13,8 @@ use std::{
 };
 
 use nsh_base::editor::{
-    Editor, EditorApi, EditorCommand, EditorEvent, EditorFoldRange, EditorPosition,
-    EditorScrollPosition, EditorSearch, EditorSearchResult, EditorSelection, editor,
+    Editor, EditorApi, EditorCommand, EditorEvent, EditorFoldRange, EditorPosition, EditorSearch,
+    EditorSearchResult, EditorSelection, editor,
 };
 use nsh_core::{
     AccessibilityValue, MountItem, NodeId, PayloadValue, PointerEvents, Size,
@@ -2417,22 +2417,29 @@ struct FirstFrameProps {
 #[component]
 fn FirstFrame(props: FirstFrameProps) -> impl IntoElement {
     let wrap = props.wrap;
-    let value = signal(numbered_lines("alpha", ""));
-    let folds = signal(None::<Vec<EditorFoldRange>>);
-    let position = signal(None::<EditorScrollPosition>);
-    let shown = signal(props.new_value);
+    let value = signal(String::from("alpha 0"));
+    let ed = component_ref::<Editor>();
+    let new_value = props.new_value;
+    let shown = signal(new_value);
     let filler = " w".repeat(25);
     let next = numbered_lines("beta", if wrap { &filler } else { "" });
     set_timeout(Duration::from_millis(200), move || {
-        batch(|| {
-            value.set(next);
-            folds.set(Some(vec![
-                EditorFoldRange::new(100, 120),
-                EditorFoldRange::new(155, 160),
-            ]));
-            position.set(Some(EditorScrollPosition::new(150)));
-            shown.set(true);
-        })
+        value.set(next);
+        shown.set(true);
+        let restore = move || {
+            if let Some(api) = ed.api::<EditorApi>() {
+                api.set_folds(vec![
+                    EditorFoldRange::new(100, 120),
+                    EditorFoldRange::new(155, 160),
+                ]);
+                api.reveal_line_at_top(150);
+            }
+        };
+        if new_value {
+            restore();
+        } else {
+            nsh_core::element::after_render(restore);
+        }
     });
     view()
         .test_id("editor")
@@ -2441,9 +2448,8 @@ fn FirstFrame(props: FirstFrameProps) -> impl IntoElement {
         .child(dynamic(move || {
             shown.get().then(|| {
                 editor()
+                    .component_ref(&ed)
                     .value(move || SharedString::from(value.get()))
-                    .folds(move || folds.get())
-                    .scroll_position(move || position.get())
                     .line_height(px(20.0))
                     .soft_wrap(wrap)
                     .read_only(true)
@@ -2579,7 +2585,7 @@ fn fold_text(folds: &[EditorFoldRange]) -> String {
 
 #[derive(Clone, PartialEq, Props)]
 struct FoldsAgainProps {
-    /// The app passes the folds `onFoldChange` reports back as `folds`.
+    /// The app saves the folds reported by `onFoldChange` for the next text.
     echo: bool,
 }
 
@@ -2589,7 +2595,7 @@ struct FoldsAgainProps {
 fn FoldsAgain(props: FoldsAgainProps) -> impl IntoElement {
     let echo = props.echo;
     let value = signal(numbered_lines("one", ""));
-    let folds = signal(Some(vec![EditorFoldRange::new(10, 20)]));
+    let folds = signal(vec![EditorFoldRange::new(10, 20)]);
     let reported = signal(String::from("-"));
     let changes = signal(0u32);
     let read = signal(String::from("-"));
@@ -2605,13 +2611,17 @@ fn FoldsAgain(props: FoldsAgainProps) -> impl IntoElement {
                 }
             })
     };
+    nsh_core::element::after_render(move || {
+        if let Some(api) = ed.api::<EditorApi>() {
+            api.set_folds(folds.get());
+        }
+    });
     view()
         .child(
             view().test_id("editor").w(px(400.0)).h(px(300.0)).child(
                 editor()
                     .component_ref(&ed)
                     .value(move || SharedString::from(value.get()))
-                    .folds(move || folds.get())
                     .fold_ranges(Some(vec![
                         EditorFoldRange::new(0, 5),
                         EditorFoldRange::new(10, 20),
@@ -2621,7 +2631,7 @@ fn FoldsAgain(props: FoldsAgainProps) -> impl IntoElement {
                         reported.set(fold_text(all));
                         changes.update(|n| *n += 1);
                         if echo {
-                            folds.set(Some(all.clone()));
+                            folds.set(all.clone());
                         }
                     })
                     .size_full(),
@@ -2640,7 +2650,13 @@ fn FoldsAgain(props: FoldsAgainProps) -> impl IntoElement {
                 .test_id("next")
                 .w(px(20.0))
                 .h(px(20.0))
-                .on_press(move || value.set(numbered_lines("two", ""))),
+                .on_press(move || {
+                    let saved = folds.get();
+                    value.set(numbered_lines("two", ""));
+                    if let Some(api) = ed.api::<EditorApi>() {
+                        api.set_folds(saved);
+                    }
+                }),
         )
 }
 
@@ -2658,11 +2674,9 @@ where
 }
 
 /// The reader's folds stay and are reported; a new text folds what the
-/// app's `folds` say again, though the list is the one it was; passing
-/// the report back as `folds` changes nothing.
+/// app saved: either its initial ranges or the reader’s latest ranges.
 #[test]
 fn the_readers_folds_are_reported_and_a_new_value_folds_the_apps_again() {
-    let mut changes = Vec::new();
     for echo in [false, true] {
         let mut app = start_sized::<FoldsAgain>(FoldsAgainProps { echo }, 400.0, 600.0);
         app.wait(Duration::from_millis(300)).unwrap();
@@ -2687,17 +2701,8 @@ fn the_readers_folds_are_reported_and_a_new_value_folds_the_apps_again() {
                 .any(|t| t.trim().starts_with("two 0")),
             "echo {echo}: the new text shows"
         );
-        changes.push(
-            app.screen()
-                .texts()
-                .iter()
-                .find_map(|t| t.trim().strip_prefix("Changes ")?.parse::<u32>().ok()),
-        );
+        see(&mut app, "Changes 4");
     }
-    // None at mount (the app gave the folds), 1 for the reader's fold; the
-    // echo adds none, a new text that folds as before adds none, one that
-    // unfolds the reader's adds one.
-    assert_eq!(changes, [Some(2), Some(1)], "the reports of each");
 }
 
 #[derive(Clone, PartialEq, Props)]
@@ -2729,6 +2734,11 @@ fn Stays(props: StaysProps) -> impl IntoElement {
                 }
             })
     };
+    nsh_core::element::after_render(move || {
+        if let Some(api) = ed.api::<EditorApi>() {
+            api.reveal_line_at_top(150);
+        }
+    });
     view()
         .child(
             view()
@@ -2739,7 +2749,6 @@ fn Stays(props: StaysProps) -> impl IntoElement {
                     editor()
                         .component_ref(&ed)
                         .default_value(lines)
-                        .scroll_position(Some(EditorScrollPosition::new(150)))
                         .soft_wrap(true)
                         .size_full(),
                 ),
@@ -2850,26 +2859,27 @@ struct SameProps {
 
 /// An editor 400 × 300 of `line N` lines with line 50 at the top and
 /// lines 60 to 70 folded, whose text the app can replace (`beta N`) with
-/// the same `folds` and `scrollPosition`.
+/// the same `folds` and `revealLineAtTop`.
 #[component]
 fn Same(props: SameProps) -> impl IntoElement {
     let value = signal(numbered_lines("line", ""));
     let ed = component_ref::<Editor>();
-    if props.reveal {
-        nsh_core::element::after_render(move || {
-            if let Some(api) = ed.api::<EditorApi>() {
-                api.reveal_position(nsh_base::EditorPosition::new(250, 0), true);
+    let reveal = props.reveal;
+    nsh_core::element::after_render(move || {
+        if let Some(api) = ed.api::<EditorApi>() {
+            api.set_folds(vec![EditorFoldRange::new(60, 70)]);
+            api.reveal_line_at_top(50);
+            if reveal {
+                api.reveal_position(EditorPosition::new(250, 0), true);
             }
-        });
-    }
+        }
+    });
     view()
         .child(
             view().test_id("editor").w(px(400.0)).h(px(300.0)).child(
                 editor()
                     .component_ref(&ed)
                     .value(move || SharedString::from(value.get()))
-                    .folds(Some(vec![EditorFoldRange::new(60, 70)]))
-                    .scroll_position(Some(EditorScrollPosition::new(50)))
                     .read_only(true)
                     .size_full(),
             ),
@@ -2891,14 +2901,20 @@ fn Same(props: SameProps) -> impl IntoElement {
                 .test_id("next")
                 .w(px(20.0))
                 .h(px(20.0))
-                .on_press(move || value.set(numbered_lines("beta", ""))),
+                .on_press(move || {
+                    value.set(numbered_lines("beta", ""));
+                    if let Some(api) = ed.api::<EditorApi>() {
+                        api.set_folds(vec![EditorFoldRange::new(60, 70)]);
+                        api.reveal_line_at_top(50);
+                    }
+                }),
         )
 }
 
 /// A new text goes to the line at the top and the folds the app gave,
 /// though both are what they were and the reader moved away from them.
 #[test]
-fn a_new_text_with_the_same_props_goes_back_to_the_top_line_and_the_folds() {
+fn a_new_text_with_the_same_view_state_goes_back_to_the_top_line_and_the_folds() {
     let mut app = start_sized::<Same>(SameProps { reveal: false }, 400.0, 400.0);
     app.wait(Duration::from_millis(300)).unwrap();
     assert_eq!(top_row(&app), "line 50");
@@ -2921,7 +2937,7 @@ fn a_new_text_with_the_same_props_goes_back_to_the_top_line_and_the_folds() {
 /// A reveal the app asks for after the editor is rendered is the last
 /// request: it wins over the line at the top.
 #[test]
-fn a_reveal_asked_after_the_scroll_position_wins() {
+fn a_reveal_asked_after_the_top_line_wins() {
     let mut app = start_sized::<Same>(SameProps { reveal: true }, 400.0, 400.0);
     app.wait(Duration::from_millis(300)).unwrap();
     assert!(
@@ -2943,13 +2959,17 @@ fn FoldingOff() -> impl IntoElement {
     let changes = signal(0u32);
     let read = signal(String::from("-"));
     let ed = component_ref::<Editor>();
+    nsh_core::element::after_render(move || {
+        if let Some(api) = ed.api::<EditorApi>() {
+            api.set_folds(vec![EditorFoldRange::new(10, 20)]);
+        }
+    });
     view()
         .child(
             view().test_id("editor").w(px(400.0)).h(px(300.0)).child(
                 editor()
                     .component_ref(&ed)
                     .value(move || SharedString::from(value.get()))
-                    .folds(Some(vec![EditorFoldRange::new(10, 20)]))
                     .folding(move || folding.get())
                     .line_height(px(20.0))
                     .read_only(true)
@@ -2978,6 +2998,9 @@ fn FoldingOff() -> impl IntoElement {
                 .on_press(move || {
                     value.set(numbered_lines("beta", ""));
                     folding.set(true);
+                    if let Some(api) = ed.api::<EditorApi>() {
+                        api.set_folds(vec![EditorFoldRange::new(10, 20)]);
+                    }
                 }),
         )
 }
@@ -3012,18 +3035,20 @@ fn folds_given_with_folding_off_wait_for_folding_and_a_new_text() {
 #[component]
 fn FileSwitch() -> impl IntoElement {
     let value = signal(numbered_lines("alpha", ""));
-    let folds = signal(Some(vec![EditorFoldRange::new(10, 20)]));
-    let position = signal(Some(EditorScrollPosition::new(50)));
     let reported = signal(String::new());
     let ed = component_ref::<Editor>();
+    nsh_core::element::after_render(move || {
+        if let Some(api) = ed.api::<EditorApi>() {
+            api.set_folds(vec![EditorFoldRange::new(10, 20)]);
+            api.reveal_line_at_top(50);
+        }
+    });
     view()
         .child(
             view().test_id("editor").w(px(400.0)).h(px(300.0)).child(
                 editor()
                     .component_ref(&ed)
                     .value(move || SharedString::from(value.get()))
-                    .folds(move || folds.get())
-                    .scroll_position(move || position.get())
                     .line_height(px(20.0))
                     .read_only(true)
                     .on_fold_change(move |all: &Vec<EditorFoldRange>| {
@@ -3057,24 +3082,22 @@ fn FileSwitch() -> impl IntoElement {
                 .h(px(20.0))
                 .on_press(move || {
                     value.set(numbered_lines("beta", ""));
-                    position.set(None);
-                    folds.set(Some(vec![EditorFoldRange::new(30, 40)]));
+                    if let Some(api) = ed.api::<EditorApi>() {
+                        api.set_folds(vec![EditorFoldRange::new(30, 40)]);
+                    }
                 }),
         )
 }
 
-/// The props of one update reach the editor together: the line at the
-/// top and the folds of the text before the switch reach neither the new
-/// text nor the app's `onFoldChange`.
+/// Restoring folds on the new text keeps the current scroll.
 #[test]
 fn a_file_switch_gives_the_new_text_its_own_folds_and_no_line_of_the_old_one() {
     let mut app = start_sized::<FileSwitch>((), 400.0, 600.0);
     app.wait(Duration::from_millis(300)).unwrap();
     assert_eq!(top_row(&app), "alpha 50");
-    // The reader scrolls to the top and unfolds; the app gave the folds, so
-    // it heard of none at mount.
+    // The reader scrolls to the top and unfolds.
     app.press("id:reader").unwrap();
-    see(&mut app, "Reported none");
+    see(&mut app, "Reported 10-20 | none");
     assert_eq!(top_row(&app), "alpha 0");
     // The new text has no line at the top: it stays at the top, with the
     // new folds; the old folds were not put on it first.
@@ -3088,12 +3111,11 @@ fn a_file_switch_gives_the_new_text_its_own_folds_and_no_line_of_the_old_one() {
             .any(|t| t.trim().starts_with("beta 30"))
     );
     assert!(app.screen().texts().iter().all(|t| t.trim() != "beta 31"));
-    see(&mut app, "Reported none | 30-40");
+    see(&mut app, "Reported 10-20 | none | 30-40");
 }
 
 /// A new text given without a line at the top keeps the scroll the editor is
-/// at, as a new `value` does without the props (an app that opens a file with
-/// no position saved gives line 0): the old file's line 50 stays at the top.
+/// at. The old file’s line 50 stays at the top.
 #[test]
 fn a_new_text_without_a_scroll_position_keeps_the_scroll_it_is_at() {
     let mut app = start_sized::<FileSwitch>((), 400.0, 600.0);
@@ -3113,12 +3135,18 @@ fn a_block_moved_across_the_top_line_keeps_it_at_the_top() {
     #[component]
     fn Held() -> impl IntoElement {
         let block = signal(EditorBlock::above("lid", 20, px(40.0)));
+        let ed = component_ref::<Editor>();
+        nsh_core::element::after_render(move || {
+            if let Some(api) = ed.api::<EditorApi>() {
+                api.reveal_line_at_top(50);
+            }
+        });
         view()
             .child(
                 view().test_id("editor").w(px(400.0)).h(px(300.0)).child(
                     editor()
+                        .component_ref(&ed)
                         .default_value(numbered_lines("line", ""))
-                        .scroll_position(Some(EditorScrollPosition::new(50)))
                         .line_height(px(20.0))
                         .blocks(move || vec![block.get()])
                         .size_full(),
@@ -3146,26 +3174,26 @@ fn a_block_moved_across_the_top_line_keeps_it_at_the_top() {
 }
 
 /// An editor 400 × 300 with folds the app gave, that the app hears typing
-/// from and passes back only on `echo`, and whose folds and line at the top
-/// it changes on their own meanwhile (which does nothing).
+/// from and passes back on `echo`.
 #[component]
 fn TypedThenView() -> impl IntoElement {
     let value = signal(numbered_lines("alpha", ""));
-    let folds = signal(Some(vec![EditorFoldRange::new(5, 8)]));
-    let position = signal(None::<EditorScrollPosition>);
     let last = signal(String::new());
     let read = signal(String::new());
     let ed = component_ref::<Editor>();
     let press =
         move |id: &str, f: Box<dyn Fn()>| view().test_id(id).w(px(20.0)).h(px(20.0)).on_press(f);
+    nsh_core::element::after_render(move || {
+        if let Some(api) = ed.api::<EditorApi>() {
+            api.set_folds(vec![EditorFoldRange::new(5, 8)]);
+        }
+    });
     view()
         .child(
             view().test_id("editor").w(px(400.0)).h(px(300.0)).child(
                 editor()
                     .component_ref(&ed)
                     .value(move || SharedString::from(value.get()))
-                    .folds(move || folds.get())
-                    .scroll_position(move || position.get())
                     .line_height(px(20.0))
                     .on_change(move |text: &SharedString| last.set(text.to_string()))
                     .size_full(),
@@ -3181,40 +3209,17 @@ fn TypedThenView() -> impl IntoElement {
                 }
             }),
         ))
-        .child(press(
-            "set-folds",
-            Box::new(move || folds.set(Some(vec![EditorFoldRange::new(10, 12)]))),
-        ))
-        .child(press(
-            "set-position",
-            Box::new(move || position.set(Some(EditorScrollPosition::new(3)))),
-        ))
         .child(press("echo", Box::new(move || value.set(last.get()))))
 }
 
-/// A text typed and not passed back yet survives the app changing only its
-/// folds or its line at the top, which do nothing: only a new text takes
-/// those. The echo of what was typed is no new text.
+/// Echoing the typed value preserves its folds and scroll.
 #[test]
-fn a_change_of_only_the_folds_or_the_top_line_and_the_echo_of_typing_apply_nothing() {
+fn echoing_typed_text_preserves_its_folds_and_scroll() {
     let mut app = start_sized::<TypedThenView>((), 400.0, 600.0);
     app.wait(Duration::from_millis(300)).unwrap();
     app.type_text("id:editor", "x").unwrap();
     app.press("id:read").unwrap();
     see(&mut app, "Read \"xalpha 0\" 5-8");
-    // The folds and the line at the top changed on their own: the text
-    // typed, its folds and its place stay.
-    app.press("id:set-folds").unwrap();
-    app.wait(Duration::from_millis(100)).unwrap();
-    app.press("id:read").unwrap();
-    see(&mut app, "Read \"xalpha 0\" 5-8");
-    app.press("id:set-position").unwrap();
-    app.wait(Duration::from_millis(100)).unwrap();
-    app.press("id:read").unwrap();
-    see(&mut app, "Read \"xalpha 0\" 5-8");
-    assert_eq!(top_row(&app), "xalpha 0");
-    // The echo is the text it already is: neither the folds nor the line at
-    // the top apply with it.
     app.press("id:echo").unwrap();
     app.wait(Duration::from_millis(100)).unwrap();
     app.press("id:read").unwrap();
@@ -3230,8 +3235,14 @@ fn a_change_of_only_the_folds_or_the_top_line_and_the_echo_of_typing_apply_nothi
 fn SwapAndReveal() -> impl IntoElement {
     let value = signal(numbered_lines("alpha", ""));
     let ed = component_ref::<Editor>();
+    nsh_core::element::after_render(move || {
+        if let Some(api) = ed.api::<EditorApi>() {
+            api.reveal_line_at_top(50);
+        }
+    });
     let reveal = move || {
         if let Some(api) = ed.api::<EditorApi>() {
+            api.reveal_line_at_top(50);
             api.reveal_position(EditorPosition::new(250, 0), true);
         }
     };
@@ -3241,7 +3252,6 @@ fn SwapAndReveal() -> impl IntoElement {
                 editor()
                     .component_ref(&ed)
                     .value(move || SharedString::from(value.get()))
-                    .scroll_position(Some(EditorScrollPosition::new(50)))
                     .line_height(px(20.0))
                     .read_only(true)
                     .size_full(),
@@ -3360,16 +3370,19 @@ fn a_new_text_without_folds_keeps_the_folds_before_its_change() {
 #[component]
 fn FoldsReported() -> impl IntoElement {
     let value = signal(numbered_lines("alpha", ""));
-    let folds = signal(Some(vec![EditorFoldRange::new(10, 20)]));
     let reported = signal(String::new());
     let ed = component_ref::<Editor>();
+    nsh_core::element::after_render(move || {
+        if let Some(api) = ed.api::<EditorApi>() {
+            api.set_folds(vec![EditorFoldRange::new(10, 20)]);
+        }
+    });
     view()
         .child(
             view().test_id("editor").w(px(400.0)).h(px(300.0)).child(
                 editor()
                     .component_ref(&ed)
                     .value(move || SharedString::from(value.get()))
-                    .folds(move || folds.get())
                     .fold_ranges(Some(vec![EditorFoldRange::new(10, 20)]))
                     .read_only(true)
                     .on_fold_change(move |all: &Vec<EditorFoldRange>| {
@@ -3391,7 +3404,9 @@ fn FoldsReported() -> impl IntoElement {
                 .h(px(20.0))
                 .on_press(move || {
                     value.set(numbered_lines("beta", ""));
-                    folds.set(Some(Vec::new()));
+                    if let Some(api) = ed.api::<EditorApi>() {
+                        api.set_folds(Vec::new());
+                    }
                 }),
         )
         .child(
@@ -3415,9 +3430,9 @@ fn the_reader_folding_what_a_new_text_unfolded_is_reported() {
     let mut app = start_sized::<FoldsReported>((), 400.0, 600.0);
     app.wait(Duration::from_millis(300)).unwrap();
     app.press("id:next").unwrap();
-    see(&mut app, "Reported none");
+    see(&mut app, "Reported 10-20 | none");
     app.press("id:fold").unwrap();
-    see(&mut app, "Reported none | 10-20");
+    see(&mut app, "Reported 10-20 | none | 10-20");
 }
 
 /// An editor 400 × 400 that shows `alpha N` lines with folds and line 50 at
@@ -3427,27 +3442,28 @@ fn the_reader_folding_what_a_new_text_unfolded_is_reported() {
 #[component]
 fn FileSwitchFrames() -> impl IntoElement {
     let value = signal(numbered_lines("alpha", ""));
-    let folds = signal(Some(vec![EditorFoldRange::new(10, 20)]));
-    let position = signal(Some(EditorScrollPosition::new(50)));
     let ed = component_ref::<Editor>();
+    nsh_core::element::after_render(move || {
+        if let Some(api) = ed.api::<EditorApi>() {
+            api.set_folds(vec![EditorFoldRange::new(10, 20)]);
+            api.reveal_line_at_top(50);
+        }
+    });
     set_timeout(Duration::from_millis(200), move || {
         if let Some(api) = ed.api::<EditorApi>() {
             api.set_scroll_offset(point(px(0.0), px(0.0)));
         }
     });
     set_timeout(Duration::from_millis(400), move || {
-        batch(|| {
-            value.set(numbered_lines("beta", ""));
-            folds.set(Some(vec![EditorFoldRange::new(30, 40)]));
-            position.set(None);
-        })
+        value.set(numbered_lines("beta", ""));
+        if let Some(api) = ed.api::<EditorApi>() {
+            api.set_folds(vec![EditorFoldRange::new(30, 40)]);
+        }
     });
     view().test_id("editor").w(px(400.0)).h(px(400.0)).child(
         editor()
             .component_ref(&ed)
             .value(move || SharedString::from(value.get()))
-            .folds(move || folds.get())
-            .scroll_position(move || position.get())
             .line_height(px(20.0))
             .read_only(true)
             .size_full(),
@@ -3539,13 +3555,12 @@ fn Swap() -> impl IntoElement {
     )
 }
 
-/// What a swap of the text costs an editor that takes no `folds` or
-/// `scrollPosition`: from the app's change of `value` to the batch that
+/// What a swap of the text costs without view restoration: from the app's change of `value` to the batch that
 /// shows the new rows (one sample), 30 samples, the first 3 dropped. Run
 /// with `--ignored --nocapture`, once per build, interleaved with the
 /// build it is compared to.
 #[test]
-#[ignore = "timing, for the folds and scrollPosition props"]
+#[ignore = "timing, for the editor view state"]
 fn bench_value_switch_without_view_state() {
     let mut config = EngineConfig {
         viewport: Size::new(px(600.0), px(400.0)),
@@ -3592,7 +3607,7 @@ fn bench_value_switch_without_view_state() {
 static MOUNTED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// An editor of 2000 lines (`plain N`) that the app mounts and takes down
-/// every 150 ms. It is given neither `folds` nor `scrollPosition`.
+/// every 150 ms. It is given no view restoration.
 #[component]
 fn Mounting() -> impl IntoElement {
     let shown = signal(false);
@@ -3626,13 +3641,12 @@ fn Mounting() -> impl IntoElement {
         }))
 }
 
-/// What an editor that is given neither `folds` nor `scrollPosition` costs
-/// at mount: from the app's mount to the batch that shows the first row
+/// What an editor without view restoration costs at mount: from the app's mount to the batch that shows the first row
 /// (one sample; 30 samples, the first 3 dropped). Run with
 /// `--ignored --nocapture`, once per build, interleaved with the build it
 /// is compared to.
 #[test]
-#[ignore = "timing, for the folds and scrollPosition props"]
+#[ignore = "timing, for editor view restoration"]
 fn bench_mount_without_view_state() {
     let mut config = EngineConfig {
         viewport: Size::new(px(600.0), px(400.0)),
@@ -3673,7 +3687,7 @@ fn bench_mount_without_view_state() {
 /// settled editor of 2000 lines (one sample; 60 characters, the first 10
 /// dropped). Run as the mount's.
 #[test]
-#[ignore = "timing, for the folds and scrollPosition props"]
+#[ignore = "timing, for editor view restoration"]
 fn bench_typing_without_view_state() {
     let text = (0..2000)
         .map(|i| format!("plain {i}"))

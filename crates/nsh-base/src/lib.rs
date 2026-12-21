@@ -308,9 +308,9 @@ pub use crate::{
         EditorDiagnosticSeverity, EditorDiagnosticTag, EditorElement, EditorEvent, EditorFoldRange,
         EditorGutterMark, EditorGutterPlacement, EditorHoverEvent, EditorLocation,
         EditorOverviewRulerLane, EditorOverviewRulerMark, EditorPart, EditorPosition, EditorProps,
-        EditorRange, EditorRect, EditorReplaceAll, EditorScrollBeyond, EditorScrollPosition,
-        EditorSearch, EditorSearchResult, EditorSelection, EditorStyles, EditorTextPressEvent,
-        EditorToken, editor,
+        EditorRange, EditorRect, EditorReplaceAll, EditorScrollBeyond, EditorSearch,
+        EditorSearchResult, EditorSelection, EditorStyles, EditorTextPressEvent, EditorToken,
+        editor,
     },
 };
 

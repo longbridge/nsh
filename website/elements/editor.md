@@ -530,28 +530,7 @@ every block at nesting level `n`, and `foldSelection` (or `foldRange(range)`) fo
 `onFoldChange` reports the folded ranges after every change, and `folds()` / `setFolds(ranges)` read and restore
 them, to keep them with the file.
 
-To open a text as it was left, pass `folds` with it: the folded ranges, in the shape `onFoldChange` reports. They
-apply at mount and with each new `value` (one that is not the echo of `onChange`), in the frame that shows the text, so
-a file opens folded and never shows unfolded first. Between those the reader folds freely, and a change of `folds` alone
-does nothing (`setFolds` folds a mounted text). Give `folds` in the same update as the text they belong to: a new
-`value` applies the list again, and the ranges are normalized as `setFolds`'s are (an end past the last line is clamped).
-A text given without `folds` keeps the folds the editor has, as it does without the prop: give `[]` for a file with none saved, as the example below does.
-
-```tsx
-const ranges = signal<EditorFoldRange[]>([]);
-const folded = new Map<string, EditorFoldRange[]>();
-
-<Editor
-  ref={editor}
-  value={file().text}
-  language={file().name}
-  foldRanges={ranges()} // from the language server's textDocument/foldingRange
-  folds={folded.get(file().name) ?? []} // as the reader left them; none: opens unfolded
-  onFoldChange={({ folds }) => folded.set(file().name, folds)}
-  class="flex-1"
-/>
-<Button onPress={() => editor.foldLevel(2)}><Text>Fold the methods</Text></Button>
-```
+Call `setFolds(ranges)` right after setting `value` to restore folds in the new text’s first frame. Pass an empty array to clear the folds.
 
 ## Breakpoints and context menus
 
@@ -731,15 +710,14 @@ app sizes it, and `scrollBeyondLastLine` lets the text scroll on past its last l
 default), not at all (`false`) or a number of rows. As the caret moves, `cursorSurroundingLines` rows stay in view
 around it. Dragging a selection past the editor's edges scrolls on, faster the farther out the pointer goes.
 
-`scrollPosition={{ line }}` puts a line at the top (from 0), for a text that opens where it was left. It applies at
-mount and with each new `value` (one that is not the echo of `onChange`), in the frame that shows the text, and a change
-of `scrollPosition` alone does nothing. The line stays at the top while the rows wrap, fonts load and blocks lay out, until the reader or the app
-scrolls or the text is edited. A line a fold hides puts its fold at the top; `folds` apply first, so give both with the
-text they belong to. A text given without `scrollPosition` stays where the editor is scrolled, as it does without the prop: give `{ line: 0 }` for a file with no position saved, as the example below does. The line is at the top only as far as the content scrolls: when the text ends before it could
-(a short text, or the last lines with `scrollBeyondLastLine={false}`), the last rows fill the editor instead.
+`revealLineAtTop(line)` puts the zero-based line at the top. A hidden line puts the first line of its fold at the top. The editor clamps the position to the scroll range. The line stays at the top as layout settles, until the text changes or the reader or app scrolls.
 
 ```tsx
-<Editor value={file().text} folds={file().folds ?? []} scrollPosition={{ line: file().line ?? 0 }} class="flex-1" />
+function openFile(file: { text: string; folds?: EditorFoldRange[]; line?: number }) {
+  value.set(file.text);
+  editor.setFolds(file.folds ?? []);
+  editor.revealLineAtTop(file.line ?? 0);
+}
 ```
 
 In a container with rounded corners, or under bars floating over the editor, `scrollbarInset` keeps the scroll bars
@@ -817,6 +795,7 @@ last one called wins, and `setScrollOffset` drops a waiting one.
 | `folds()` | `Promise<EditorFoldRange[]>`: the folded ranges, nested ones included. |
 | `setFolds(folds)` | Folds exactly `folds`. |
 | `scrollToLine(line)` | Scrolls line `line` into view, unfolding what hides it. |
+| `revealLineAtTop(line)` | Places line `line` at the top. |
 | `canUndo()`, `canRedo()` | `Promise<boolean>`: whether there is an edit to take back, or to do again. |
 | `caretBounds()` | `Promise<EditorBounds \| null>`: the primary caret's box, `{ bounds, pageBounds }`, in the editor (its scrolling applied) and in the root view; `null` before the editor is laid out. |
 | `rangeBounds(range)` | `Promise<EditorBounds[]>`: the boxes of `range`, one per row it covers. |
@@ -958,14 +937,12 @@ with the user's text size (`fontScale()`), and the rows grow with it.
 | `hardTabs` | `.hard_tabs(..)` | `boolean` | the language's | Indents with tabs. |
 | `folding` | `.folding(..)` | `boolean` | `true` | Indented lines fold with the gutter's markers. |
 | `foldRanges` | `.fold_ranges(..)` | `EditorFoldRange[]` | by indentation | Where folds start, the app's ([Folding](#folding)). |
-| `folds` | `.folds(..)` | `EditorFoldRange[]` | | The folded ranges, applied with the text ([Folding](#folding)). |
 | `highlighting` | `.highlighting(..)` | `boolean` | `true` | The built-in syntax highlighting ([Your own highlighting](#your-own-highlighting)). |
 | `autoClose` | `.auto_close(..)` | `boolean` | `true` | Brackets and quotes close as they are typed. |
 | `autoIndent` | `.auto_indent(..)` | `boolean` | `true` | A new line keeps the indentation and indents after an opening bracket. |
 | `activeLine` | `.active_line(..)` | `boolean` | `true` | The rows of the lines with a caret are highlighted. |
 | `indentGuides` | `.indent_guides(..)` | `boolean` | `true` | The guides of indentation. |
 | `scrollBeyondLastLine` | `.scroll_beyond_last_line(..)` | `boolean \| number` | `true` | The text scrolls on past its last line: up to a screen (`true`), not at all (`false`) or that many rows. |
-| `scrollPosition` | `.scroll_position(EditorScrollPosition::new(..))` | `{ line: number }` | | The line at the top, applied with the text ([Size and scrolling](#size-and-scrolling)). |
 | `scrollbarInset` | `.scrollbar_inset(EdgeInsets { .. })` | `Partial<Edges>` | | Keeps the scroll bars this far from the editor's edges ([Size and scrolling](#size-and-scrolling)). |
 | `fontFamily` | `.font_family(..)` | `string` | the theme's `font-mono` | The font the text is drawn and measured in. |
 | `fontSize` | `.font_size(..)` | `number` | `13` | The font size, in points. |

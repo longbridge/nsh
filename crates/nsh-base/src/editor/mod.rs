@@ -50,7 +50,7 @@ pub use data::{
     EditorDiagnosticCodeDescription, EditorDiagnosticRelatedInformation, EditorDiagnosticSeverity,
     EditorDiagnosticTag, EditorEdit, EditorFoldRange, EditorGutterMark, EditorGutterPlacement,
     EditorLocation, EditorOverviewRulerLane, EditorOverviewRulerMark, EditorPosition, EditorRange,
-    EditorScrollPosition, EditorSearch, EditorSearchResult, EditorSelection, EditorToken,
+    EditorSearch, EditorSearchResult, EditorSelection, EditorToken,
 };
 pub use definition::{EditorCodeActionRequest, EditorDefinitionRequest, EditorDefinitionTrigger};
 pub use highlighter::{
@@ -204,30 +204,6 @@ pub struct EditorProps {
     /// ranges), instead of by indentation; carried through edits until the
     /// app sets new ones. An empty list: nothing folds.
     pub fold_ranges: Prop<Option<Vec<EditorFoldRange>>>,
-    /// The folded ranges (`onFoldChange` reports them in this shape):
-    /// applied at mount and with each new `value` the app sets (not the
-    /// echo of `onChange`), so a text opens folded as it was left. A change
-    /// of this prop alone does nothing (`setFolds` on the ref folds a mounted
-    /// text), and the reader folds and unfolds freely in between
-    /// (`onFoldChange` reports it). Give them in the same update as the
-    /// text they belong to. Ranges are normalized as `setFolds`'s are (an
-    /// end past the last line is clamped, an empty or crossing range
-    /// dropped). A new text given without them (`None`) keeps the folds the
-    /// editor has, as a new `value` does without the prop: an app that
-    /// switches files gives `Some(vec![])` for a file with none saved.
-    pub folds: Prop<Option<Vec<EditorFoldRange>>>,
-    /// The line at the top: applied at mount and with each new `value` the
-    /// app sets (not the echo of `onChange`), in the frame that shows the
-    /// text; a change of this prop alone does nothing. It stays at the top
-    /// while the editor lays out (wrapping, fonts, blocks) until the reader
-    /// or the app scrolls or the text is edited. Give it in the same update
-    /// as the text. Folds apply first, so a line a fold hides puts that fold
-    /// at the top. The line is clamped to what the content can scroll to: a
-    /// text that ends before it could be at the top shows its last rows. A
-    /// new text given without it (`None`) keeps the scroll the editor is at,
-    /// as a new `value` does without the prop: an app that switches files
-    /// gives line 0 for a file with no position saved.
-    pub scroll_position: Prop<Option<EditorScrollPosition>>,
     /// The built-in syntax highlighting (default true). Off, the language
     /// still decides comments, brackets and indentation, and the app's
     /// decorations (their `token`s) color the text alone.
@@ -673,6 +649,16 @@ impl EditorApi {
     pub fn scroll_to_line(&self, line: u32) {
         if self.has_line("scrollToLine", line) {
             self.ed.scroll_to_line(line as usize);
+        }
+    }
+
+    /// Puts line `line` (from 0) at the top after layout. A hidden line
+    /// puts the start of its fold at the top. Clamped to the scroll range.
+    /// Call after setting `value` and restoring folds in the same update
+    /// to place the new text before its first frame.
+    pub fn reveal_line_at_top(&self, line: u32) {
+        if self.has_line("revealLineAtTop", line) {
+            self.ed.reveal_line_at_top(line as usize);
         }
     }
 

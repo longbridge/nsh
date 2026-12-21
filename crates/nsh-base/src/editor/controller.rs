@@ -79,7 +79,7 @@ enum Owed {
         position: EditorPosition,
         center: bool,
     },
-    /// The line `scrollPosition` gave, at the top of the viewport: placed
+    /// A line requested at the top of the viewport: placed
     /// again at each layout until the reader or the app scrolls, or the text
     /// is edited (`Ed::place_top`).
     Top {
@@ -166,7 +166,7 @@ pub(crate) struct Ed {
     highlighting: Rc<Cell<bool>>,
     /// A reveal the ref asked for before the first layout, made once the
     /// editor has a size (`scroll_into_view` can't scroll a viewport of no
-    /// height), or the line `scrollPosition` gave, kept at the top while the
+    /// height), or a line requested at the top, kept at the top while the
     /// layout settles.
     owed: Rc<Cell<Option<Owed>>>,
     /// The rows' box has been laid out (`rows_top` holds its place).
@@ -288,13 +288,6 @@ impl Ed {
             definition: super::definition::Definition::new(),
             owner: Owner::current(),
         };
-        // The folds and the line at the top the app gave at mount: the editor
-        // is made with them, and the app hears of no fold it gave.
-        {
-            let mut st = ed.st.borrow_mut();
-            ed.take_view(&mut st);
-            st.reported_folds = st.folded().to_vec();
-        }
         ed.follow_props();
         ed.follow_composition();
         ed.follow_hooks();
@@ -372,9 +365,16 @@ impl Ed {
         });
         let ed = self.clone();
         effect(move || {
-            let _ = ed.props.folding.get();
-            let changed = ed.sync_folding(&mut ed.st.borrow_mut());
-            if changed {
+            let folding = ed.props.folding.get();
+            let mut st = ed.st.borrow_mut();
+            if st.folding != folding {
+                st.folding = folding;
+                // Also forgets where folds could start while it was off.
+                st.clear_folds();
+                if !folding {
+                    st.relayout();
+                }
+                drop(st);
                 ed.bump_text();
                 ed.report_folds();
             }
@@ -505,61 +505,10 @@ impl Ed {
         });
     }
 
-    /// Brings the state's `folding` to the prop's: switching it off
-    /// unfolds everything. Whether it changed. Run again, it does nothing.
-    fn sync_folding(&self, st: &mut State) -> bool {
-        let folding = self.props.folding.get_untracked();
-        if st.folding == folding {
-            return false;
-        }
-        st.folding = folding;
-        // Also forgets where folds could start while it was off.
-        st.clear_folds();
-        if !folding {
-            st.relayout();
-        }
-        true
-    }
-
-    /// The folds and the line at the top the app gave with its text (at
-    /// mount, and with each new `value`): the folds replace the editor's,
-    /// the line is owed to the layout (`place_top`). Whether it gave either;
-    /// an editor given neither pays for two reads.
-    fn take_view(&self, st: &mut State) -> bool {
-        let folds = self.props.folds.with_untracked(|folds| {
-            folds
-                .as_ref()
-                .map(|folds| folds.iter().map(fold_range).collect::<Vec<_>>())
-        });
-        let line = self
-            .props
-            .scroll_position
-            .with_untracked(|position| position.map(|p| p.line as usize));
-        // A line owed to the text before this one is not this text's.
-        if matches!(self.owed.get(), Some(Owed::Top { .. })) {
-            self.owed.set(None);
-        }
-        let given = folds.is_some() || line.is_some();
-        if let Some(folds) = folds {
-            // Folding switched on in the same update is on before they apply.
-            self.sync_folding(st);
-            st.set_folds(folds);
-        }
-        if let Some(line) = line {
-            self.owed.set(Some(Owed::Top {
-                line,
-                version: st.buffer.version(),
-                y: None,
-            }));
-        }
-        given
-    }
-
     /// The app's `value`: taken as an edit unless it is the text already
-    /// (the app passing back what `onChange` reported). A text that is not
-    /// that takes the folds and the line at the top the app gave with it.
+    /// (the app passing back what `onChange` reported).
     fn take_value(&self, value: &str) {
-        let (changes, viewed) = {
+        let changes = {
             let mut st = self.st.borrow_mut();
             let version = st.buffer.version();
             if st
@@ -587,15 +536,10 @@ impl Ed {
             st.changed(&changes);
             st.reported = Some((st.buffer.version(), value.to_owned().into()));
             st.reported_pending = false;
-            let viewed = self.take_view(&mut st);
-            (changes, viewed)
+            changes
         };
-        if !changes.is_empty() || viewed {
-            // Reports the folds the text ended with, once.
+        if !changes.is_empty() {
             untracked(|| self.after_text_replaced(false));
-        }
-        if viewed {
-            untracked(|| self.show_top());
         }
     }
 
@@ -1883,13 +1827,13 @@ impl Ed {
         });
     }
 
-    /// A new text came with a line at the top: the rows start at the left
-    /// (without soft wrap the previous text may have been scrolled across),
-    /// and the line is placed as soon as the layout can.
-    fn show_top(&self) {
-        if !matches!(self.owed.get(), Some(Owed::Top { .. })) {
-            return;
-        }
+    /// Places the line once the viewport and rows have been laid out.
+    pub(crate) fn reveal_line_at_top(&self, line: usize) {
+        self.owed.set(Some(Owed::Top {
+            line,
+            version: self.st.borrow().buffer.version(),
+            y: None,
+        }));
         if !self.props.soft_wrap.get_untracked() && self.scroll_x.get_untracked().0 != 0.0 {
             self.scroll_x.set(px(0.0));
             self.hscroll.scroll_to(Point::new(px(0.0), px(0.0)), false);
@@ -1897,7 +1841,7 @@ impl Ed {
         self.reveal_pending();
     }
 
-    /// Scrolls the line `scrollPosition` gave to the top: again at each
+    /// Scrolls the requested line to the top: again at each
     /// layout (wrapping, fonts and blocks move it) until the reader or the
     /// app scrolls somewhere else, or the text is edited. The line is
     /// clamped to the content.
