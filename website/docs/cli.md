@@ -375,6 +375,17 @@ Removes nshm from the app: from `nsh.json` `"dependencies"`, `nsh.lock` and the 
 nsh remove <NAME>...
 ```
 
+## nsh vendor
+
+Downloads the crates an app's Rust builds take from crates.io and Git into `.nsh/vendor` in the app's directory, as `cargo vendor` does. Later builds then need no network: pass `--offline` to any command.
+
+```sh
+nsh vendor [DIR]
+nsh build --offline
+```
+
+Run it with a network once, and again after changing the app's crates, its nshm or the nsh version. Keep `.nsh/vendor` with the app's source for a build sandbox with no network (Nix, a distribution's package build, air-gapped CI): it works from wherever the app is checked out. Rust nshm installed with `nsh add` must be in `~/.nsh/nshms` before an offline build. A TSX app with no Rust crates has nothing to vendor.
+
 ## nsh component
 
 Adds, removes or lists the runtimes installed next to an installed `nsh`: those of the platforms other than the one it runs on (`android`, `android-symbols`, `ios`, `web`, `gpui`, `tui`), and on Windows, Apple silicon Macs and Linux the linker `nsh package` uses (`windows-linker`, `macos-linker`, `linux-linker`). A command that needs one adds it itself the first time ([Installation](./installation.md#components)).

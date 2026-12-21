@@ -108,7 +108,7 @@ impl RustApp {
             artifact: &artifact,
             what,
         };
-        self.build_with(Command::new(cargo()), &build)
+        self.build_with(cargo_command(), &build)
     }
 
     /// The generated iOS binary kind and directory of `package` in `workspace`,
@@ -951,7 +951,7 @@ pub(super) fn put_back(aside: &[(PathBuf, PathBuf)]) {
 
 /// The target directory Cargo reports for the workspace at `workspace`.
 pub(crate) fn cargo_target_directory(workspace: &Path) -> Option<PathBuf> {
-    let out = Command::new(cargo())
+    let out = cargo_command()
         .args([
             "metadata",
             "--format-version",
