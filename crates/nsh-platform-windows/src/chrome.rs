@@ -742,6 +742,13 @@ fn popup_local(
     );
 }
 
+/// A second activation while the menu loads its icons or tracks cannot
+/// open another menu, so it must not run another before-open handler.
+pub(crate) fn tray_menu_active(surface: &Surface) -> bool {
+    let c = &surface.chrome;
+    c.tray_menu.borrow().is_some() || c.popup.borrow().as_ref().is_some_and(|p| p.tray)
+}
+
 /// Shows the tray icon's menu at `at` (in screen pixels): its items are
 /// reported as the app's context menus' are.
 pub(crate) fn popup_tray(surface: &Surface, items: Arc<[MenuItem]>, at: POINT) {
@@ -837,10 +844,15 @@ pub(crate) fn tray_changed(surface: &Surface, items: &Arc<[MenuItem]>) {
     }
 }
 
-/// The app removed its tray icon: its open menu closes with nothing
+/// The app removed its tray icon: its waiting or open menu closes with nothing
 /// chosen, as its items are no longer the app's.
 pub(crate) fn tray_removed(surface: &Surface) {
-    if surface.chrome.tray_menu.borrow().is_some() {
+    let c = &surface.chrome;
+    if c.popup.borrow().as_ref().is_some_and(|p| p.tray) {
+        c.popup.take();
+        drop(c.popup_icons.take());
+    }
+    if c.tray_menu.borrow().is_some() {
         // SAFETY: ends the menu this thread tracks, the tray's.
         let _ = unsafe { EndMenu() };
     }
@@ -4484,6 +4496,73 @@ mod tests {
         assert!(!step.after_hold);
     }
 
+    #[nsh_core::prelude::component]
+    fn RefreshTray() -> impl nsh_core::prelude::IntoElement {
+        use nsh_core::element::desktop::{MenuItem, set_tray, tray};
+
+        set_tray(tray().menu([MenuItem::new("Old")]).on_menu_will_open(|| {
+            let opened = std::cell::Cell::new(false);
+            set_tray(
+                tray()
+                    .menu([MenuItem::new("Updated")])
+                    .on_menu_will_open(move || {
+                        if opened.replace(true) {
+                            set_tray(None);
+                        }
+                    }),
+            );
+        }));
+        nsh_core::prelude::view()
+    }
+
+    #[test]
+    fn tray_popup_waits_for_the_apps_update() {
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        surface.start(nsh_engine::EngineConfig::new(
+            nsh_core::element::Root::new::<RefreshTray>(|| ()),
+        ));
+        let drain = || {
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            surface.control(|c| c.flush(move |_| tx.send(()).unwrap()));
+            rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            surface.drain();
+        };
+        let activate = |x| {
+            crate::tray::message(
+                &surface,
+                app.hwnd(),
+                WPARAM(x),
+                LPARAM(WM_CONTEXTMENU as isize),
+            );
+        };
+        drain();
+        activate(42);
+        activate(99);
+        assert!(surface.chrome.popup.borrow().is_none());
+        drain();
+        // Inspect what WM_NSH_MENU will show without entering its modal loop.
+        let popup = surface.chrome.popup.take().expect("tray popup queued");
+        assert_eq!(popup.at, PopupAnchor::Screen(POINT { x: 42, y: 0 }));
+        assert!(matches!(&popup.items[0], MenuItem::Action(a) if a.label == "Updated"));
+
+        // Without another SetTray, the current menu still opens.
+        activate(42);
+        drain();
+        let unchanged = surface.chrome.popup.take().expect("tray popup queued");
+        assert_eq!(unchanged.items, popup.items);
+
+        // Removing the icon in the next handler cancels that opening.
+        activate(42);
+        drain();
+        assert!(surface.chrome.popup.borrow().is_none());
+        app.stop();
+        // SAFETY: the window belongs to this test thread.
+        unsafe {
+            let _ = DestroyWindow(app.hwnd());
+        }
+    }
+
     #[test]
     fn tray_popup_keeps_raw_screen_anchor_across_monitors_and_dpi() {
         use nsh_core::desktop::{MenuAction, MenuItem, Tray};
@@ -4544,6 +4623,7 @@ mod tests {
         }
 
         crate::tray::set(&surface, None);
+        assert!(surface.chrome.popup.borrow().is_none());
         app.stop();
         // SAFETY: both windows belong to this test thread.
         unsafe {
