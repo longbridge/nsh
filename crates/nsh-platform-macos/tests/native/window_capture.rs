@@ -5,11 +5,21 @@
 //! `capture: false` is left out from its first frame, and `WindowRef.set`
 //! turns it back and forth.
 //!
+//! The check reads `kCGWindowSharingState`, the state WindowServer keeps
+//! and other processes act on, not the `NSWindow.sharingType` getter: on
+//! macOS 27.2, for an app started by LaunchServices or launchd, the getter
+//! stays at `.none` once the window has left the default, and WindowServer
+//! refuses to go back to "none" after the window was put back in captures.
+//! A window opening with `capture: false`, and a single `true` after it,
+//! work everywhere; the last `false` is reported, not failed, when macOS
+//! refuses it.
+//!
 //! With `NSH_WINDOW_CAPTURE_HOLD_MS` set, the check keeps the window on the
 //! screen that long at each step and prints its window number, to look at
 //! with `screencapture -l <number>` from outside.
 
 use std::{
+    ffi::c_void,
     sync::atomic::{AtomicU8, Ordering::SeqCst},
     time::{Duration, Instant},
 };
@@ -17,13 +27,24 @@ use std::{
 use nsh_core::{desktop::WindowAttributes, element::desktop, prelude::*};
 use nsh_platform_macos::{
     self as platform,
-    objc2::{MainThreadMarker, MainThreadOnly, rc::Retained},
+    objc2::{MainThreadMarker, MainThreadOnly, rc::Retained, runtime::AnyObject},
     objc2_app_kit::{
         NSApplication, NSBackingStoreType, NSEventMask, NSWindow, NSWindowSharingType,
         NSWindowStyleMask,
     },
-    objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSSize, NSString},
+    objc2_foundation::{
+        NSArray, NSDate, NSDefaultRunLoopMode, NSDictionary, NSNumber, NSPoint, NSRect, NSSize,
+        NSString,
+    },
 };
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> *mut c_void;
+}
+
+/// `kCGWindowListOptionIncludingWindow`.
+const INCLUDING_WINDOW: u32 = 1 << 3;
 
 const TITLE: &str = "NSH window capture";
 
@@ -99,12 +120,35 @@ fn hold(window: &NSWindow, step: &str) {
         .and_then(|v| v.parse().ok())
     {
         println!(
-            "window_capture: {step}: window number {}, sharing type {}",
+            "window_capture: {step}: window number {}, sharing type {}, WindowServer {}",
             window.windowNumber(),
-            window.sharingType().0
+            window.sharingType().0,
+            server_sharing(window)
         );
         pump(ms);
     }
+}
+
+/// The window's `kCGWindowSharingState` in WindowServer: 0 is none (out of
+/// captures), 1 read-only, 2 read-write.
+fn server_sharing(window: &NSWindow) -> i64 {
+    let number = window.windowNumber() as u32;
+    // SAFETY: a "Copy" call returns a +1 CFArray of CFDictionary, toll-free
+    // bridged to `NSArray<NSDictionary>`.
+    let list: Retained<NSArray<NSDictionary<NSString, AnyObject>>> = unsafe {
+        let raw = CGWindowListCopyWindowInfo(INCLUDING_WINDOW, number);
+        Retained::from_raw(raw.cast()).expect("WindowServer listed no windows")
+    };
+    let info = list
+        .firstObject()
+        .expect("WindowServer does not know the window");
+    let state = info
+        .objectForKey(&NSString::from_str("kCGWindowSharingState"))
+        .expect("the window has no sharing state");
+    state
+        .downcast::<NSNumber>()
+        .expect("the sharing state is a number")
+        .integerValue() as i64
 }
 
 fn apply_step(step: u8) {
@@ -134,9 +178,13 @@ pub(super) fn run() {
     // SAFETY: retained until `host.close()` below.
     unsafe { host.setReleasedWhenClosed(false) };
     host.setTitle(&NSString::from_str("NSH window capture host"));
-    let mut options = platform::AppOptions::default();
-    options.size = (200, 120);
-    let surface = platform::AppView::new(mtm, options);
+    let surface = platform::AppView::new(
+        mtm,
+        platform::AppOptions {
+            size: (200, 120),
+            ..Default::default()
+        },
+    );
     host.setContentView(Some(&surface.view()));
     surface.load(platform::App::Rust(platform::Root::of::<CaptureApp>()));
 
@@ -151,24 +199,38 @@ pub(super) fn run() {
         NSWindowSharingType::None,
         "a window opening with `capture: false` is in captures"
     );
+    assert_eq!(
+        server_sharing(&window),
+        0,
+        "WindowServer has a window opening with `capture: false` in captures"
+    );
     // The host never asked: it keeps the default.
     assert_eq!(host.sharingType(), NSWindowSharingType::ReadOnly);
     hold(&window, "opened with capture: false");
 
     apply_step(1);
     assert_eq!(
-        window.sharingType(),
-        NSWindowSharingType::ReadOnly,
+        server_sharing(&window),
+        1,
         "`capture: true` did not put the window back in captures"
     );
+    // The getter reading `.none` here is the mark of the macOS behaviour
+    // in the module docs; only then may the last step stay in captures.
+    let stale_getter = window.sharingType() != NSWindowSharingType::ReadOnly;
     hold(&window, "capture: true");
 
     apply_step(2);
-    assert_eq!(
-        window.sharingType(),
-        NSWindowSharingType::None,
-        "`capture: false` did not leave the window out of captures"
-    );
+    match server_sharing(&window) {
+        0 => {}
+        // macOS 27.2 refuses to take a window out of captures again after
+        // it was put back (see the module docs); the website says so.
+        1 if stale_getter => println!(
+            "window_capture: macOS kept the window in captures after `capture: false` \
+             followed `capture: true` (getter {})",
+            window.sharingType().0
+        ),
+        state => panic!("`capture: false` left the window at sharing state {state}"),
+    }
     hold(&window, "capture: false");
 
     surface.stop();
