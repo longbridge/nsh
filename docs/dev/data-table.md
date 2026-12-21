@@ -124,6 +124,10 @@ each fixed zone; otherwise it keeps the user's moves, including when titles or v
 reports visible positions but includes hidden keys in `order`. To reset or restore an order after a drag, the app
 keeps `columns` in sync with that event: passing the previous input sequence again does not move columns.
 
+The header window lists definition indexes, not column identities. A retained index can point at a different
+key. Its title and controls are rebuilt when the key, title, alignment, sortability or resize setting changes,
+not for width changes alone.
+
 ## Hidden columns
 
 `DataTableColumn.hidden` leaves a column out of the layout: no title, cells or width, so it cannot be pressed,

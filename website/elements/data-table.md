@@ -275,7 +275,7 @@ reports every step. Pressing the edge twice in a row fits the column to its wide
 the ones fixed at their side. `resizableColumns` and `movableColumns` turn both off for the table, and a column's `resizable` and
 `movable` win over them.
 
-Changing the order of the keys in `columns` moves the columns within each fixed zone. Widths follow their keys.
+Changing the order of the keys in `columns` moves the columns within each fixed zone. Widths, titles, sort buttons and resize handles follow their keys.
 With the same key sequence, edits such as renaming or hiding a column keep the user's moves. To reset or restore
 an order after a drag, keep `columns` in sync by reordering its definitions to match `event.order` in `onColumnMove`;
 passing the same key sequence again does not reset the table.

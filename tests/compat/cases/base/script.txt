@@ -5273,6 +5273,13 @@ tap id:sort:name
 expect Sorted: name descending
 tap id:sort:name
 expect Sorted: cleared
+# Same definition indexes, new keys: the title and sort button move together.
+tap id:swap-columns
+absent Name
+tap text:Fruit
+expect Column: 1 1
+tap id:sort:name
+expect Sorted: name ascending
 covers [events] DataTable.onRowPress
 covers [events] DataTable.onColumnPress
 covers [props] DataTable.cellClasses
