@@ -95,6 +95,9 @@ The second command requires Python Playwright and its browser binaries. The webs
 1.62.0; install that version in a virtual environment and run `python -m playwright install chromium firefox
 webkit` (`--with-deps` also installs the engines' system dependencies on Linux).
 
+`nsh test --target web` and `nsh package --target web` run from a checkout build the published runtime to the
+same file, so rebuild with `--features browser-tests` after either before running these checks.
+
 The default is Chromium's complete suite; `--chrome PATH` overrides only its executable. To run the lifecycle
 checks on each of the other engines with the same Wasm artifact:
 

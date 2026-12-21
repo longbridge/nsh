@@ -121,6 +121,23 @@ cargo test --manifest-path crates/gpui/Cargo.toml
 cargo +nightly fmt --manifest-path crates/gpui/Cargo.toml --all
 ```
 
+Builds for `wasm32-unknown-unknown` (the web runtime, `nsh test --target web` from a
+checkout) compile zstd's C code and need a clang that targets wasm32 and an `llvm-ar`.
+A distribution's clang (Linux, CI) has the target; Apple's clang does not. Set them for
+the shell before building, on any host (`docs/dev/web.md`):
+
+```sh
+if ! echo 'int x;' | "${CC_wasm32_unknown_unknown:-clang}" --target=wasm32-unknown-unknown -x c -c - -o /dev/null 2>/dev/null; then
+  llvm="$(brew --prefix llvm)/bin" # or the Android NDK's toolchains/llvm/prebuilt/*/bin
+  export CC_wasm32_unknown_unknown="$llvm/clang" AR_wasm32_unknown_unknown="$llvm/llvm-ar"
+fi
+export AR_wasm32_unknown_unknown="${AR_wasm32_unknown_unknown:-llvm-ar}"
+```
+
+`nsh test --target web` and `nsh package --target web` from a checkout write the published
+runtime to `target/wasm32-unknown-unknown/web/nsh_platform_web.wasm`, the file the
+browser-host checks read: rebuild it with `--features browser-tests` before running them.
+
 - Runtime/engine/core changes: build `cargo build -p nsh-cli`, then run
   `./target/debug/nsh test examples/counter/App.tsx --trace`; inspect mount counts and
   timings. Anything apps use also needs `cargo xtask compat` and matching compat cases.
