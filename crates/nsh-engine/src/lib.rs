@@ -6740,7 +6740,7 @@ fn handle<M: TextEngine>(
             let event = Message::Event(nsh_core::ROOT_ID, EventKind::Menu, payload, None);
             let running = handle(script, state, event);
             state.core.queue_main_thread_task(ready);
-            running
+            return running;
         }
         Message::Event(id, event, mut payload, _lifetime) => {
             state.events_handled += 1;
