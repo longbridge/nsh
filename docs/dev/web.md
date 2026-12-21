@@ -1100,11 +1100,8 @@ browsers' touches into what phones report:
   their way are told apart. A page that intercepts its own cross-document navigation keeps them waiting until the next
   press. Without the Navigation API the steps go at once.
   Entries carry the page load's id (`nshSession`): a reload keeps the earlier load's entries,
-  which going back passes over (`history.back()` again) as if the app had been left from its first page. When the
-  page loads on one of them (a reload, a return from another document) or the app opens one, and the pages it then
-  shows go deeper than its root, they take that entry over and the earlier load's session goes on
-  (`takeEarlierEntries`, from the depths each entry keeps of those under it, `nshDepths`), so the forward entries
-  stay, as a browser keeps them; an app that shows only its root keeps the entry as its first. In an
+  which going back passes over (`history.back()` again) as if the app had been left from its first page. A reload, or a
+  return to the site from another document, keeps the browser's forward history. In an
   iframe (the website's demos) the app pushes nothing: each entry would be one of the embedding page's history.
   Only shown stacks count, for the entries and for what going back acts on (`stackShown`: in the tree, visible, and
   laid out with a size, since `display: none`, a tab not selected, is laid out by the core at zero size, which
