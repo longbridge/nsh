@@ -336,7 +336,8 @@ fn effects(e: &Effects, s: f32) -> Effects {
 fn view_style(style: &mut ViewStyle, s: f32, ratio: f32) {
     style.border_radius *= s;
     style.corner_radius = style.corner_radius.map(|r| r.map(|r| r * s));
-    style.borders.widths = style.borders.widths.map(|w| line(*w, s, ratio));
+    // Already snapped in app points at the effective pixel ratio.
+    style.borders.widths = style.borders.widths.map(|w| *w * s);
     style.transform = transform(&style.transform, s);
     style.elevation *= s;
     style.transform_origin.x = definite(style.transform_origin.x, s);
