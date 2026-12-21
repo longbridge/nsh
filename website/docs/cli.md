@@ -231,10 +231,12 @@ In TSX and JSX, `nsh check` runs the runtime WGSL compiler on static [Shader](..
 | `nsh-tsconfig` | `nsh` | warning | `tsconfig.json` does not extend `./.nsh/tsconfig.json`. |
 | `nsh-nshm-requirement` | `nsh` | warning | `nsh.json` accepts versions of a Rust nshm older than the one that first offered what the app uses of it, by the nshm's [API record](./nshm.md#recording-its-api). |
 | `nsh-nshm-untagged` | `nsh` | warning | A Git nshm is locked at a commit other than the tag of its version, which hosts cannot tell apart. |
-| `nsh-warning` | `nsh` | warning | Another warning, such as a key of `nsh.json` that NSH ignores. |
+| `nsh-unknown-key` | `nsh` | warning | The `nsh.json` parser ignored a key it doesn't recognize. |
+| `nsh-invalid-value` | `nsh` | warning | The `nsh.json` parser ignored a value it couldn't read. |
+| `nsh-warning` | `nsh` | warning | Other warnings, including manifest warnings without a field path. |
 | `nsh-error` | `nsh` | error | What stopped the check, with the details below it (Cargo's errors for a crate that does not compile). |
 
-When the `nsh.json` parser ignores a field, `nsh-warning` includes `"file": "nsh.json"` and the field's `path`, such as `web.connect[1]`. The `kind` is `unknown-key` for a key NSH doesn't recognize or `invalid-value` for a value it can't read. Other warnings can omit these fields.
+Both `nsh-unknown-key` and `nsh-invalid-value` include `"file": "nsh.json"` and the field's `path`, such as `web.connect[1]`. If your tool filters on `nsh-warning`, include these two codes as well.
 
 Codes and fields stay stable across releases; new codes and fields may be added.
 

@@ -83,9 +83,9 @@ stops the check, a manifest `read_config` refuses or a crate Cargo cannot build,
 stdout (`nsh-error`, with `ui::with_details`: Cargo's output). While collecting, `ui::warn` keeps its lines
 (`ui::capture_warnings`) instead of printing them. They become `nsh-warning`.
 `package::warn_ignored` reports ignored manifest entries once per file through `check::warn_manifest`.
-They keep `nsh-warning` and the terminal message. For fields identified by `serde_ignored` (`unknown-key`) or
-`serde_path_to_error` (`invalid-value`), the report adds `file` (`nsh.json`), `path` and `kind` from the parser.
-Warnings from text alone omit these fields.
+Keys reported by `serde_ignored` get `nsh-unknown-key`. Values rejected by `serde_path_to_error` get
+`nsh-invalid-value`. Both include `file` (`nsh.json`) and the parser's `path`. Validators that supply only
+text keep `nsh-warning` without `file` or `path`. All three use the same messages as the terminal.
 
 The source checks report through `check::warning`, which builds a diagnostic with its own code and
 position in a report and prints the same line otherwise. `nsh_bundler::internal::check_jsx` parses each TSX/JSX file once for

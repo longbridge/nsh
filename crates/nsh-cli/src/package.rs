@@ -1758,7 +1758,7 @@ pub(crate) fn bundle_languages(
 
 struct IgnoredField {
     path: String,
-    kind: &'static str,
+    code: &'static str,
     message: String,
 }
 
@@ -1789,7 +1789,7 @@ fn parse_config_with_warnings(text: &str) -> anyhow::Result<(AppConfig, Vec<Igno
                 unknown.push(IgnoredField {
                     message: format!("unknown key `{name}`"),
                     path: name,
-                    kind: "unknown-key",
+                    code: "nsh-unknown-key",
                 });
             }),
         );
@@ -1807,7 +1807,7 @@ fn parse_config_with_warnings(text: &str) -> anyhow::Result<(AppConfig, Vec<Igno
                 ignored.push(IgnoredField {
                     message: format!("{path}: {}", e.into_inner()),
                     path,
-                    kind: "invalid-value",
+                    code: "nsh-invalid-value",
                 });
             }
         }
@@ -1884,7 +1884,7 @@ fn warn_ignored(path: &Path, fields: Vec<IgnoredField>, ignored: &[String]) {
         );
     };
     for field in fields {
-        warn(&field.message, Some((field.path, field.kind)));
+        warn(&field.message, Some((field.path, field.code)));
     }
     for what in ignored {
         warn(what, None);

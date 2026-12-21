@@ -457,11 +457,9 @@ pub(crate) struct Diagnostic {
     /// The file, relative to the app's directory.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) file: Option<String>,
-    /// The field in `nsh.json` and why the parser ignored it.
+    /// The field the `nsh.json` parser ignored, such as `web.connect[1]`.
     #[serde(skip_serializing_if = "Option::is_none")]
     path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    kind: Option<&'static str>,
     /// 1-based line and column in [`Self::file`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) line: Option<usize>,
@@ -478,7 +476,6 @@ impl Diagnostic {
             source,
             file: None,
             path: None,
-            kind: None,
             line: None,
             column: None,
             message: String::new(),
@@ -548,12 +545,13 @@ fn set_root(dir: &Path) {
 
 /// What `nsh.json` left out, with the field when the parser supplied it.
 pub(crate) fn warn_manifest(text: String, field: Option<(String, &'static str)>) {
-    let mut diagnostic = Diagnostic::warning("nsh-warning", "nsh");
-    if let Some((path, kind)) = field {
-        diagnostic.file = Some("nsh.json".into());
-        diagnostic.path = Some(path);
-        diagnostic.kind = Some(kind);
-    }
+    let diagnostic = match field {
+        Some((path, code)) => Diagnostic {
+            path: Some(path),
+            ..Diagnostic::warning(code, "nsh").at("nsh.json", None)
+        },
+        None => Diagnostic::warning("nsh-warning", "nsh"),
+    };
     warning(diagnostic, text);
 }
 
