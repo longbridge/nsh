@@ -2052,6 +2052,34 @@ fn js_object(input: DeriveInput) -> syn::Result<TokenStream2> {
     }
 }
 
+fn js_object_field_optional(
+    span: proc_macro2::Span,
+    is_option: bool,
+    attr: &PropAttr,
+    nullable_fields: bool,
+) -> syn::Result<bool> {
+    if attr.nullable && !is_option {
+        return Err(syn::Error::new(span, "`nullable` is for an `Option` field"));
+    }
+    if attr.nullable && attr.skip_none {
+        return Err(syn::Error::new(
+            span,
+            "`nullable` cannot be combined with `skip_none`",
+        ));
+    }
+    if attr.nullable && attr.default.is_some() {
+        return Err(syn::Error::new(
+            span,
+            "`nullable` cannot be combined with `default`",
+        ));
+    }
+    Ok(if is_option {
+        !(attr.nullable || (nullable_fields && !attr.skip_none && attr.default.is_none()))
+    } else {
+        attr.default.is_some()
+    })
+}
+
 fn js_object_struct(input: &DeriveInput, data: &syn::DataStruct) -> syn::Result<TokenStream2> {
     let name = &input.ident;
     let Fields::Named(fields) = &data.fields else {
@@ -2101,29 +2129,7 @@ fn js_object_struct(input: &DeriveInput, data: &syn::DataStruct) -> syn::Result<
         let doc = docs(&field.attrs);
         keys.push(js.clone());
         let is_option = matches!(last_segment(ty), Some((id, _)) if id == "Option");
-        if attr.nullable && !is_option {
-            return Err(syn::Error::new(
-                field.span(),
-                "`nullable` is for an `Option` field",
-            ));
-        }
-        if attr.nullable && attr.skip_none {
-            return Err(syn::Error::new(
-                field.span(),
-                "`nullable` cannot be combined with `skip_none`",
-            ));
-        }
-        if attr.nullable && attr.default.is_some() {
-            return Err(syn::Error::new(
-                field.span(),
-                "`nullable` cannot be combined with `default`",
-            ));
-        }
-        let optional = if is_option {
-            !(attr.nullable || (nullable_fields && !attr.skip_none && attr.default.is_none()))
-        } else {
-            attr.default.is_some()
-        };
+        let optional = js_object_field_optional(field.span(), is_option, &attr, nullable_fields)?;
         let mark = if optional { "?" } else { "" };
         let doc_ts = if doc.is_empty() {
             String::new()
@@ -2486,30 +2492,12 @@ fn js_object_enum(input: &DeriveInput, data: &syn::DataEnum) -> syn::Result<Toke
                             "`skip_none` is for an `Option` field",
                         ));
                     }
-                    if f_attr.nullable && !is_option {
-                        return Err(syn::Error::new(
-                            field.span(),
-                            "`nullable` is for an `Option` field",
-                        ));
-                    }
-                    if f_attr.nullable && f_attr.skip_none {
-                        return Err(syn::Error::new(
-                            field.span(),
-                            "`nullable` cannot be combined with `skip_none`",
-                        ));
-                    }
-                    if f_attr.nullable && f_attr.default.is_some() {
-                        return Err(syn::Error::new(
-                            field.span(),
-                            "`nullable` cannot be combined with `default`",
-                        ));
-                    }
-                    let optional = if is_option {
-                        !(f_attr.nullable
-                            || (nullable_fields && !f_attr.skip_none && f_attr.default.is_none()))
-                    } else {
-                        f_attr.default.is_some()
-                    };
+                    let optional = js_object_field_optional(
+                        field.span(),
+                        is_option,
+                        &f_attr,
+                        nullable_fields,
+                    )?;
                     let mark = if optional { "?" } else { "" };
                     let field_ts_key = ts_prop_key(&js);
                     field_ts.push(quote! {
