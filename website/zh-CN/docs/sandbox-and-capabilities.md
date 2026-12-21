@@ -127,6 +127,7 @@ release 构建（所有并非从开发服务器加载的代码）在加载时会
     "picker": true,
     "share": true,
     "speech": true,
+    "microphone": true,
     "notifications": true,
     "mediaSession": true,
     "audio": true,
@@ -253,6 +254,10 @@ blob（`blob:null/…`），都不允许。所有平台的检查方式相同。
 
 `"speech": true` 允许应用识别用户说的话（`nsh-extra` 的 [`Speech`](./nshm.md#speech)）：使用麦克风和系统的语音识别器，转写文本交给应用。系统仍会向用户请求一次权限。
 
+### `microphone`
+
+`"microphone": true` 允许应用采集麦克风的原始音频（`nsh-extra` 的 [`Microphone`](./nshm.md#microphone)）：PCM 帧交给应用，应用可以按它的网络授权把它们发到任何地方。系统仍会向用户请求一次权限。
+
 ### `audio`
 
 `"audio": true` 允许应用出声（[`Sound` 和 `AudioPlayer`](../modules/nsh.md#sound)）。远程音源还需要 `network` 授权其主机。
@@ -337,6 +342,7 @@ if (host.available()) {
 | 分享 | `Share.available()` resolve 为 `false`，`Share.show` 不显示任何内容，以 `ERR_ACCESS_DENIED` 被 reject，`permission` 为 `"share"`，`resource` 为 `""`。 |
 | 声音 | `Sound.load` reject、`new AudioPlayer` 抛出 `ERR_ACCESS_DENIED`，`permission` 为 `"audio"`，`resource` 为音源；不读取也不播放任何内容。 |
 | 语音 | `Speech.start` 抛出 `ERR_ACCESS_DENIED`，`permission` 为 `"speech"`，`resource` 为 `""`；麦克风不会打开。 |
+| 麦克风 | `Microphone.start` 抛出 `ERR_ACCESS_DENIED`，`permission` 为 `"microphone"`，`resource` 为 `""`；麦克风不会打开。 |
 | 通知 | `Notifications` 的函数 reject 或抛出 `ERR_ACCESS_DENIED`，`permission` 为 `"notifications"`，`resource` 为 `""`；不会显示任何东西。 |
 | 媒体会话 | 写入 `MediaSession.metadata`、`MediaSession.playbackState` 或调用 `MediaSession.setActionHandler` 会抛出 `ERR_ACCESS_DENIED`，`permission` 为 `"mediaSession"`，`resource` 为 `""`；读取 `metadata` 和 `playbackState` 仍返回 `null` / `"none"`，且不会向系统发布任何内容。 |
 | 相册 | `nsh-extra` 的 `Photos` 除 `access()` 外的函数 reject 或抛出 `ERR_ACCESS_DENIED`，`permission` 为 `"picker"`，`resource` 为 `""`；不读取相册，也不询问用户。 |

@@ -180,6 +180,7 @@ crate, imported from `nsh-extra` in TSX and called as `nsh_extra::<module>` in R
 |---|---|---|
 | `camera` | `Camera` | Takes a photo with the system's camera on iOS and Android |
 | `location` | `Location` | Reads the device's position once the user allows it, on macOS, iOS, Android and the web |
+| `microphone` | `Microphone` | Hands the app the microphone's raw audio as PCM frames with their level, on macOS, iOS, Android, Windows and the web |
 | `photos` | `Photos` | Reads the user's recent photos on iOS, once the user allows it |
 | `push` | `Push` | Receives remote notifications from any push service on iOS, and on Android through the service's binding |
 | `share` | `Share` | Hands text, a link or local files to the system's share sheet on iOS, Android, macOS and the web |
@@ -262,6 +263,158 @@ entitlement of a sandboxed macOS app, and the `ACCESS_FINE_LOCATION` and `ACCESS
 Android manifest. Rust code uses `nsh_extra::location`: `available()`, `authorization().await`,
 `request_authorization().await`, `current(LocationRequest).await`, and `watch(LocationRequest)`, whose `next().await`
 gives each position (dropping it stops it).
+
+### Microphone
+
+`Microphone` hands the app the microphone's raw audio as it records: PCM frames, each with its level. It is for an
+app that streams what the user says to its own transcription service, records a voice message, or draws a live input
+level meter; `Speech` turns the microphone into text and never hands out audio. macOS and iOS record with an
+`AVAudioEngine` input tap (on iOS through the shared `AVAudioSession`), Android with `AudioRecord` (the
+`VOICE_RECOGNITION` source, tuned for speech), Windows with WASAPI's shared-mode capture client on the default capture
+device, the web with `getUserMedia` into an `AudioWorklet`; the system or the browser asks the user for the microphone
+once. Whatever the device records (its rate, its channels, floats or integers), frames come in the format the app
+asked for: the module mixes the channels, resamples to the requested rate with a band-limited (windowed sinc) filter
+and cuts frames of the requested length. Linux has no capture, nor have terminal apps (the TUI host, on every OS); an
+app embedded with GPUI captures with the platform on macOS and Windows. Check `Microphone.available()` before showing
+a record button: where nothing captures, a capture ends at once with `"unavailable"`.
+
+```sh
+nsh add nsh-extra --features microphone
+```
+
+```ts
+const Microphone: {
+  available(): Promise<boolean>;
+  start(options?: MicrophoneOptions): MicrophoneCapture;
+};
+
+interface MicrophoneOptions {
+  /** Samples per second of each channel, 8000 to 48000; 16000 when left out. */
+  sampleRate?: number;
+  /** 1 (mono, when left out) or 2 (stereo, interleaved). */
+  channels?: number;
+  /** "i16" (signed 16-bit, when left out) or "f32" (floats in -1 to 1), little-endian. */
+  format?: "i16" | "f32";
+  /** The length of a frame in milliseconds, 10 to 1000; 20 when left out. */
+  frameMs?: number;
+}
+
+interface MicrophoneCapture {
+  on(event: "start", listener: () => void): () => void;
+  on(event: "frame", listener: (frame: MicrophoneFrame) => void): () => void;
+  on(event: "end", listener: (end: MicrophoneEnd) => void): () => void;
+  readonly ended: boolean;
+  stop(): void;
+  abort(): void;
+}
+
+interface MicrophoneFrame {
+  /** The samples, interleaved, little-endian, in the format asked for. */
+  pcm: Uint8Array;
+  /** The root mean square of the samples, 0 (silence) to 1 (full scale). */
+  level: number;
+}
+interface MicrophoneEnd { error?: MicrophoneErrorCode }
+
+type MicrophoneErrorCode = "not-allowed" | "audio-capture" | "unavailable" | "failed";
+```
+
+```tsx
+import { signal } from "nsh";
+import { Microphone, type MicrophoneCapture } from "nsh-extra";
+
+const level = signal(0);
+let capture: MicrophoneCapture | null = null;
+
+function toggle(socket: WebSocket) {
+  if (capture && !capture.ended) {
+    capture.stop();
+    return;
+  }
+  // 16 kHz mono 16-bit PCM in 20 ms frames, what speech services take.
+  capture = Microphone.start();
+  capture.on("frame", ({ pcm, level: rms }) => {
+    socket.send(pcm);
+    level.set(rms);
+  });
+  capture.on("end", ({ error }) => {
+    if (error) console.warn("recording ended:", error);
+  });
+}
+```
+
+- `start` returns the capture at once. It reports, in this order: `start` when the microphone is on, `frame` for each
+  frame (`pcm` holds exactly `sampleRate * frameMs / 1000` samples per channel), and one `end`, after which nothing
+  comes. `stop()` turns the microphone off and reports what was recorded of the last frame as a shorter `frame`, then
+  `end`. `abort()` ends the capture at once, without an error, and drops that. One capture runs at a time, as there
+  is one microphone: starting another ends the one running. A new capture of the same app in the same view ends it as
+  `abort()` does, without an error; one that another app or view of the process starts (an embedding app's other
+  `AppView`) ends it with `"audio-capture"`, as the microphone was taken from it.
+- `end` carries `error` when the capture failed: `"not-allowed"` (the user, the system or the app's capabilities do
+  not allow the microphone, or the app is in the background), `"audio-capture"` (the microphone could not be used, or
+  stopped being usable: none is there, another app holds it, an interruption, a change of audio device),
+  `"unavailable"` (nothing captures here, or not now) and `"failed"`.
+- A meter usually shows the level in decibels: `20 * Math.log10(level)`.
+- `start` throws a `TypeError` for options of the wrong types and a `RangeError` for a `sampleRate`, `channels` or
+  `frameMs` out of range.
+- `available()` is `true` on macOS, iOS, Android and Windows devices with a microphone, in browsers with
+  `getUserMedia` and `AudioWorklet` in a secure context, and wherever the app gave the module a capture of its own. It
+  is `false` on Linux and in terminal apps.
+- An app that does not take its frames (its thread busy) loses the oldest past 10 seconds of queued audio, so a
+  stalled app does not grow without bound.
+- On iOS, an interruption (a call, another app's audio) or a change of audio device ends the capture with
+  `"audio-capture"`; on macOS, a change of the input device does too.
+- On the web the page needs a secure context (HTTPS, or `localhost` while developing), and a page that embeds the app
+  in an iframe allows the microphone (`allow="microphone"`). Browsers start audio only after a user gesture, so start
+  a capture from a press.
+- An app that declares `"capabilities"` grants `Microphone` with
+  [`"microphone": true`](./sandbox-and-capabilities.md#microphone). Without it `start` throws an `Error` whose `code`
+  is `"ERR_ACCESS_DENIED"`, `permission` `"microphone"`.
+
+The feature adds what the packaged app needs: the microphone's usage description on iOS and macOS (an app sets its
+own wording with `ios.infoPlist` / `macos.infoPlist`), the audio input entitlement on macOS, and on Android the
+`RECORD_AUDIO` permission, asked when a capture starts. A Windows app needs nothing declared: the user's microphone
+privacy setting decides (Settings > Privacy & security > Microphone; while it is off, a capture ends with
+`"not-allowed"`). On the web the module calls the browser through wasm-bindgen, so `nsh` builds the app's web runtime
+with the `wasm-bindgen` CLI ([browser APIs from Rust](./web.md#browser-apis-from-rust)); the site itself needs no
+declaration.
+
+Rust code uses `nsh_extra::microphone`: `available().await`, and `capture(CaptureRequest)`, a capture whose
+`next().await` gives each `CaptureEvent` (`stop()`, `abort()`; dropping it aborts). An app that captures its own way
+(an embedding app's audio stack) gives the module a `MicrophoneBackend` with `set_backend`: every capture then
+reaches it instead of the platform's; its `CaptureSink::writer` converts whatever it records to the request.
+
+```rust
+use nsh_extra::microphone::{self, CaptureEvent, CaptureRequest};
+
+async fn record(mut send: impl FnMut(&[u8])) {
+    let mut capture = microphone::capture(CaptureRequest::default());
+    while let Some(event) = capture.next().await {
+        match event {
+            CaptureEvent::Frame { pcm, .. } => send(&pcm),
+            CaptureEvent::End { .. } => break,
+            _ => {}
+        }
+    }
+}
+```
+
+In `nsh test` (and `nsh_testing::Headless`), captures run on the module's fake microphone, named
+`"nsh-extra/microphone"`: a capture starts recording at once, as if the user allowed the microphone, and the test
+records for the user through the fake with [`app.fake`](./testing-and-trace.md) (`Headless::call_fake` in Rust):
+
+| Method | `args` | What it does, and its answer |
+|---|---|---|
+| `record` | `[samples]` or `[samples, sampleRate, channels]` | Records `samples`, interleaved floats in -1 to 1, at the capture's own rate and channels, or at a device's, which the module converts as it converts a real microphone's: the running capture reports each whole frame. Resolves with `null`; rejects with `no microphone capture records` when none runs. |
+| `end` | `[]` or `[error]` | Ends the running capture: with `error` (one of the codes above), or as when the app stops it: what was recorded of the last frame, then `end`. Resolves with `null`; rejects when no capture runs or `error` is no code. |
+| `requests` | `[]` | Resolves with the captures the app started, in order: `[{ sampleRate, channels, format, frameMs }]`. |
+
+```tsx
+await app.press("label:Record");
+await app.fake("nsh-extra/microphone", "record", [Array(320).fill(0.5)]);
+await app.waitFor("text:frames: 1");
+await app.fake("nsh-extra/microphone", "end");
+```
 
 ### Photos
 

@@ -27,6 +27,7 @@ pub const HOST_PARTS: &[&str] = &[
     "crypto",
     "extra-camera",
     "extra-location",
+    "extra-microphone",
     "extra-photos",
     "extra-push",
     "extra-share",

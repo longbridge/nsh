@@ -211,6 +211,7 @@ Declared in `nsh.json`, enforced natively, in development too. They bound TSX, a
     "clipboard": true,
     "picker": true,
     "speech": true,
+    "microphone": true,
     "notifications": true,
     "host": ["getUserInfo", "bridge.*"],
     "openUrl": { "schemes": ["https", "mailto"] }

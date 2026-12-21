@@ -60,9 +60,9 @@
 //! user's home directory. An app without `"capabilities"` (a standalone
 //! app, its developer's own) retains unrestricted HTTP, web views, the
 //! status bar, the clipboard, the picker, the share sheet, speech
-//! recognition, opening URLs, the application and the home directory; raw sockets, processes, the
-//! filesystem and the host's functions always require an explicit
-//! declaration.
+//! recognition, the microphone, opening URLs, the application and the home
+//! directory; raw sockets, processes, the filesystem and the host's
+//! functions always require an explicit declaration.
 
 //! A `network.http` rule names a `host` (a pattern, as in `hosts`); every
 //! other key narrows it and is optional: `methods` (any when left out),
@@ -743,6 +743,10 @@ pub struct Capabilities {
     /// microphone listens while a session runs, and the transcript reaches
     /// the app.
     pub speech: bool,
+    /// The app may capture the microphone's audio (`Microphone` of
+    /// `nsh-extra`): the microphone records while a capture runs, and its
+    /// raw audio reaches the app.
+    pub microphone: bool,
     /// The app may show notifications and set its badge (`Notifications` of
     /// `nsh`). The user's permission is the system's, on top of this.
     pub notifications: bool,
@@ -1374,6 +1378,7 @@ impl Capabilities {
             picker: true,
             share: true,
             speech: true,
+            microphone: true,
             notifications: true,
             audio: true,
             media_session: true,
@@ -1435,6 +1440,7 @@ impl Capabilities {
             picker,
             share,
             speech,
+            microphone,
             notifications,
             audio,
             media_session,
@@ -1480,6 +1486,7 @@ impl Capabilities {
         flag("picker", *picker, outer.picker)?;
         flag("share", *share, outer.share)?;
         flag("speech", *speech, outer.speech)?;
+        flag("microphone", *microphone, outer.microphone)?;
         flag("notifications", *notifications, outer.notifications)?;
         flag("audio", *audio, outer.audio)?;
         flag("mediaSession", *media_session, outer.media_session)?;
@@ -1554,7 +1561,7 @@ impl Capabilities {
     /// `dropped`: lenient, recording what unknown keys dropped; `None`:
     /// strict.
     fn parse(value: &Value, mut dropped: Option<&mut Vec<String>>) -> Result<Self, String> {
-        const KNOWN: [&str; 18] = [
+        const KNOWN: [&str; 19] = [
             "windows",
             "network",
             "webview",
@@ -1563,6 +1570,7 @@ impl Capabilities {
             "picker",
             "share",
             "speech",
+            "microphone",
             "notifications",
             "audio",
             "mediaSession",
@@ -1719,6 +1727,11 @@ impl Capabilities {
             caps.speech = speech
                 .as_bool()
                 .ok_or("capabilities.speech must be a boolean")?;
+        }
+        if let Some(microphone) = obj.get("microphone") {
+            caps.microphone = microphone
+                .as_bool()
+                .ok_or("capabilities.microphone must be a boolean")?;
         }
         if let Some(notifications) = obj.get("notifications") {
             caps.notifications = notifications
@@ -2001,6 +2014,9 @@ impl Capabilities {
         }
         if self.speech {
             obj.insert("speech".into(), true.into());
+        }
+        if self.microphone {
+            obj.insert("microphone".into(), true.into());
         }
         if self.notifications {
             obj.insert("notifications".into(), true.into());
@@ -2942,6 +2958,12 @@ impl Access {
         self.each(|c| c.speech)
     }
 
+    /// Whether the app may capture the microphone's audio (`Microphone` of
+    /// `nsh-extra`, which checks it).
+    pub fn allows_microphone(&self) -> bool {
+        self.each(|c| c.microphone)
+    }
+
     /// Whether the app may show notifications and set its badge
     /// (`Notifications` of `nsh`).
     pub fn allows_notifications(&self) -> bool {
@@ -3793,6 +3815,7 @@ mod tests {
         assert!(!access.allows_picker());
         assert!(!access.allows_share());
         assert!(!access.allows_speech());
+        assert!(!access.allows_microphone());
         assert!(!access.allows_audio());
         assert!(!access.allows_application());
         assert!(!access.allows_home_dir());
@@ -4354,7 +4377,7 @@ mod tests {
     fn the_embedder_grants_at_most() {
         let a = Access {
             declared: caps(
-                r#"{ "network": { "hosts": ["a.com", "b.com"] }, "statusBar": true, "clipboard": true, "picker": true, "speech": true, "audio": true }"#,
+                r#"{ "network": { "hosts": ["a.com", "b.com"] }, "statusBar": true, "clipboard": true, "picker": true, "speech": true, "microphone": true, "audio": true }"#,
             ),
             granted: Some(caps(
                 r#"{ "network": { "hosts": ["b.com"] }, "clipboard": true }"#,
@@ -4364,6 +4387,7 @@ mod tests {
         assert!(!a.allows_http("GET", "https://a.com/"));
         assert!(!a.allows_picker());
         assert!(!a.allows_speech());
+        assert!(!a.allows_microphone());
         assert!(!a.allows_audio());
         assert!(a.allows_http("GET", "https://b.com/"));
         assert!(!a.allows_status_bar());

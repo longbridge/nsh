@@ -1,4 +1,6 @@
-//! The audio session and notifications owned by one iOS speech request.
+//! The shared audio session and its notifications while an iOS module
+//! records the microphone (`speech`, `microphone`): one recording at a time,
+//! the session restored when it ends.
 
 use std::ptr::{self, NonNull};
 
@@ -11,8 +13,6 @@ use objc2::{
 use objc2_foundation::{
     NSNotification, NSNotificationCenter, NSNumber, NSObjectProtocol, NSString,
 };
-
-use super::SpeechError;
 
 #[link(name = "AVFAudio", kind = "framework")]
 unsafe extern "C" {
@@ -116,9 +116,10 @@ impl AudioSession {
         Observers::new(&self.session, engine, interrupted)
     }
 
-    /// Activates recording on the main thread after microphone permission.
-    pub(crate) fn record() -> Result<Self, SpeechError> {
-        let class = AnyClass::get(c"AVAudioSession").ok_or(SpeechError::AudioCapture)?;
+    /// Activates recording on the main thread after microphone permission;
+    /// `None` when the microphone cannot record now.
+    pub(crate) fn record() -> Option<Self> {
+        let class = AnyClass::get(c"AVAudioSession")?;
         // SAFETY: documented AVAudioSession getters on the main thread.
         let (session, category, mode, options) = unsafe {
             let session: Retained<AnyObject> = msg_send![class, sharedInstance];
@@ -133,7 +134,7 @@ impl AudioSession {
             &NSString::from_str("AVAudioSessionModeMeasurement"),
             0,
         ) {
-            return Err(SpeechError::AudioCapture);
+            return None;
         }
         // The record category silences playback even when inactive. From
         // here on, restore the category even if activation fails.
@@ -145,10 +146,10 @@ impl AudioSession {
             active: false,
         };
         if !recording.activate(true) {
-            return Err(SpeechError::AudioCapture);
+            return None;
         }
         recording.active = true;
-        Ok(recording)
+        Some(recording)
     }
 
     fn configure(
@@ -176,10 +177,10 @@ impl AudioSession {
 impl Drop for AudioSession {
     fn drop(&mut self) {
         if self.active && !self.activate(false) {
-            log::warn!("speech: could not deactivate the audio session");
+            log::warn!("audio session: could not deactivate the audio session");
         }
         if !Self::configure(&self.session, &self.category, &self.mode, self.options) {
-            log::warn!("speech: could not restore the audio session");
+            log::warn!("audio session: could not restore the audio session");
         }
     }
 }

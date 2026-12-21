@@ -28,9 +28,8 @@ use objc2::{
 use objc2_foundation::NSString;
 
 use super::{Begin, SpeechControl, SpeechError, SpeechRequest, SpeechSink};
-
 #[cfg(target_os = "ios")]
-mod ios;
+use crate::ios_audio as ios;
 
 /// The usage descriptions the system requires before it asks the user.
 const USAGE_KEYS: [&str; 2] = [
@@ -286,7 +285,7 @@ fn open(id: u64, request: &SpeechRequest) -> Result<Audio, SpeechError> {
         }
 
         #[cfg(target_os = "ios")]
-        let session = ios::AudioSession::record()?;
+        let session = ios::AudioSession::record().ok_or(SpeechError::AudioCapture)?;
         let engine: Retained<AnyObject> = msg_send![engine_class, new];
         #[cfg(target_os = "ios")]
         let observers = session.observe(&engine, move || {

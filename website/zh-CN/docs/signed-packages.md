@@ -151,7 +151,7 @@ nsh publish App.tsx --key keys/release.secret --cert keys/release.cert --min-run
   会给出提示。默认仍取 bundle 编译时用的版本。没有记录的 nshm 照旧列出，并附一条提示。
 - `parts` 列出 bundle 导入了其模块的部件：`Editor` 对应 `editor`，`DiffView` 对应 `diff`，以及 `rich-editor`、`plot`、
   `term`、`emoji-picker`，`zlib` 和 `crypto` 模块，还有 `nsh-extra` 的每个模块对应的 `extra-<module>`（`Camera` 对应
-  `extra-camera`，`Speech` 对应 `extra-speech`）。
+  `extra-camera`，`Microphone` 对应 `extra-microphone`，`Speech` 对应 `extra-speech`）。
 
 两项都只根据 bundle 写明的导入得出：用计算出的名字加载的模块（`import(name)`），或整体导入的 `nsh/base`、`nsh-extra`
 （`import * as`），不会加进任何一项，`nsh publish` 会警告包的需求没有覆盖它们。宿主缺少这类模块需要的东西时，会在加载

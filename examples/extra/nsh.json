@@ -2,9 +2,10 @@
   "name": "Extra",
   "id": "com.longbridge.nsh.extra",
   "dependencies": {
-    "nsh-extra": { "path": "../../crates/nsh-extra", "features": ["share", "speech"] }
+    "nsh-extra": { "path": "../../crates/nsh-extra", "features": ["microphone", "share", "speech"] }
   },
   "capabilities": {
+    "microphone": true,
     "speech": true,
     "windows": true,
     "application": true,

@@ -174,6 +174,7 @@ nshm（TSX nshm 在每个 target 上都是 bundle 的一部分），也只用于
 |---|---|---|
 | `camera` | `Camera` | 在 iOS 和 Android 上用系统相机拍一张照片 |
 | `location` | `Location` | 在用户允许后读取设备位置，支持 macOS、iOS、Android 和 Web |
+| `microphone` | `Microphone` | 在 macOS、iOS、Android、Windows 和 Web 上把麦克风的原始音频以带电平的 PCM 帧交给应用 |
 | `photos` | `Photos` | 在用户允许后读取 iOS 上用户最近的照片 |
 | `push` | `Push` | 在 iOS 上接收任意推送服务发来的远程通知，在 Android 上通过该服务的绑定接收 |
 | `share` | `Share` | 在 iOS、Android、macOS 和 Web 上把文本、链接或本地文件交给系统的分享面板 |
@@ -230,6 +231,119 @@ if (await Location.available()) {
 - 读取失败时得到一个 `Error`，其 `code` 为 `"EACCES"`（用户不允许）、`"ETIMEDOUT"`（`timeout` 内没有结果）、`"ERR_POSITION_UNAVAILABLE"`（设备找不到位置）或 `"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"`（这里读不到位置）；选项超出范围时抛出 `RangeError`。
 
 该 feature 会在 iOS 和 macOS 应用的 `Info.plist` 中加入 `NSLocationWhenInUseUsageDescription`，为沙盒化的 macOS 应用加入定位 entitlement，并在 Android 清单中加入 `ACCESS_FINE_LOCATION` 和 `ACCESS_COARSE_LOCATION` 权限。Rust 代码使用 `nsh_extra::location`：`available()`、`authorization().await`、`request_authorization().await`、`current(LocationRequest).await`，以及 `watch(LocationRequest)`，它的 `next().await` 给出每个位置（丢弃即停止）。
+
+### Microphone
+
+`Microphone` 把麦克风录到的原始音频交给应用：一帧帧 PCM，每帧带有它的电平。它适合把用户说的话流式发给自己的转写服务、录制语音消息，或者画实时的输入电平；`Speech` 把麦克风变成文字，从不交出音频。macOS 和 iOS 用 `AVAudioEngine` 的输入 tap 录音（iOS 上经过共享的 `AVAudioSession`），Android 用 `AudioRecord`（`VOICE_RECOGNITION` 音源，针对语音调校），Windows 用 WASAPI 在默认录音设备上的共享模式采集客户端，Web 用 `getUserMedia` 接入 `AudioWorklet`；系统或浏览器会向用户请求一次麦克风权限。不管设备录的是什么（它的采样率、声道数、浮点或整数），帧都按应用要求的格式到达：模块混合声道，用带限（加窗 sinc）滤波重采样到要求的采样率，再切成要求的长度。Linux 上没有采集，终端应用（TUI 宿主，在任何操作系统上）也没有；用 GPUI 嵌入的应用在 macOS 和 Windows 上用平台的采集。显示录音按钮前先检查 `Microphone.available()`：没有采集的地方，采集会立即以 `"unavailable"` 结束。
+
+```sh
+nsh add nsh-extra --features microphone
+```
+
+```ts
+const Microphone: {
+  available(): Promise<boolean>;
+  start(options?: MicrophoneOptions): MicrophoneCapture;
+};
+
+interface MicrophoneOptions {
+  /** 每个声道每秒的采样数，8000 到 48000；省略时为 16000。 */
+  sampleRate?: number;
+  /** 1（单声道，省略时）或 2（立体声，交错排列）。 */
+  channels?: number;
+  /** "i16"（有符号 16 位，省略时）或 "f32"（-1 到 1 的浮点数），小端序。 */
+  format?: "i16" | "f32";
+  /** 一帧的长度，单位毫秒，10 到 1000；省略时为 20。 */
+  frameMs?: number;
+}
+
+interface MicrophoneCapture {
+  on(event: "start", listener: () => void): () => void;
+  on(event: "frame", listener: (frame: MicrophoneFrame) => void): () => void;
+  on(event: "end", listener: (end: MicrophoneEnd) => void): () => void;
+  readonly ended: boolean;
+  stop(): void;
+  abort(): void;
+}
+
+interface MicrophoneFrame {
+  /** 采样，交错排列，小端序，格式与要求的一致。 */
+  pcm: Uint8Array;
+  /** 采样的均方根，0（静音）到 1（满幅）。 */
+  level: number;
+}
+interface MicrophoneEnd { error?: MicrophoneErrorCode }
+
+type MicrophoneErrorCode = "not-allowed" | "audio-capture" | "unavailable" | "failed";
+```
+
+```tsx
+import { signal } from "nsh";
+import { Microphone, type MicrophoneCapture } from "nsh-extra";
+
+const level = signal(0);
+let capture: MicrophoneCapture | null = null;
+
+function toggle(socket: WebSocket) {
+  if (capture && !capture.ended) {
+    capture.stop();
+    return;
+  }
+  // 16 kHz 单声道 16 位 PCM，每帧 20 ms，语音服务通常要的格式。
+  capture = Microphone.start();
+  capture.on("frame", ({ pcm, level: rms }) => {
+    socket.send(pcm);
+    level.set(rms);
+  });
+  capture.on("end", ({ error }) => {
+    if (error) console.warn("recording ended:", error);
+  });
+}
+```
+
+- `start` 立即返回采集。采集按顺序报告：麦克风打开时 `start`；每一帧一次 `frame`（`pcm` 每个声道正好有 `sampleRate * frameMs / 1000` 个采样）；最后一次 `end`，之后不再有事件。`stop()` 关闭麦克风，把最后一帧已录到的部分作为一个较短的 `frame` 报告，然后 `end`。`abort()` 立即结束采集，不带错误，并丢弃这部分。麦克风只有一个，所以同一时间只运行一个采集：开始新采集会结束正在运行的采集。同一个应用在同一个视图里开始的新采集像 `abort()` 一样结束它，不带错误；进程里另一个应用或视图（嵌入应用的另一个 `AppView`）开始的采集以 `"audio-capture"` 结束它，因为麦克风被拿走了。
+- 采集失败时 `end` 带有 `error`：`"not-allowed"`（用户、系统或应用的 capabilities 不允许使用麦克风，或应用在后台）、`"audio-capture"`（无法使用麦克风，或中途不能再用：没有麦克风、被其他应用占用、录音被打断、音频设备变化）、`"unavailable"`（这里没有采集，或暂时不可用）和 `"failed"`。
+- 电平表通常以分贝显示电平：`20 * Math.log10(level)`。
+- 选项类型不对时 `start` 抛出 `TypeError`，`sampleRate`、`channels` 或 `frameMs` 超出范围时抛出 `RangeError`。
+- 有麦克风的 macOS、iOS、Android 和 Windows 设备上、安全上下文中支持 `getUserMedia` 和 `AudioWorklet` 的浏览器里，以及应用给模块设置了自己的采集的地方，`available()` 为 `true`。Linux 上和终端应用里为 `false`。
+- 应用不取走帧（它的线程忙）时，排队的音频超过 10 秒后最早的帧会被丢弃，卡住的应用不会让内存无限增长。
+- 在 iOS 上，录音被打断（来电、其他应用的音频）或音频设备变化时，采集以 `"audio-capture"` 结束；在 macOS 上，输入设备变化时也一样。
+- 在 Web 上，页面需要安全上下文（HTTPS，开发时也可以是 `localhost`）；用 iframe 嵌入应用的页面需要允许麦克风（`allow="microphone"`）。浏览器只在用户手势之后才启动音频，所以要在按下时开始采集。
+- 声明了 `"capabilities"` 的应用用 [`"microphone": true`](./sandbox-and-capabilities.md#microphone) 授予 `Microphone`。没有授予时 `start` 抛出一个 `Error`，其 `code` 为 `"ERR_ACCESS_DENIED"`，`permission` 为 `"microphone"`。
+
+开启这个 feature 后，打包的应用会带上它需要的条目：iOS 和 macOS 上的麦克风用途说明（应用可以在 `ios.infoPlist` / `macos.infoPlist` 里写自己的文案），macOS 上的音频输入 entitlement，Android 上的 `RECORD_AUDIO` 权限（采集开始时请求）。Windows 应用不需要声明任何东西：由用户的麦克风隐私设置决定（“设置 > 隐私和安全性 > 麦克风”；关闭时采集以 `"not-allowed"` 结束）。在 Web 上，模块通过 wasm-bindgen 调用浏览器，所以 `nsh` 会用 `wasm-bindgen` CLI 构建应用的 Web 运行时（[在 Rust 中使用浏览器 API](./web.md#在-rust-中使用浏览器-api)）；站点本身不需要任何声明。
+
+Rust 代码使用 `nsh_extra::microphone`：`available().await`，以及 `capture(CaptureRequest)` 返回的采集，它的 `next().await` 给出每个 `CaptureEvent`（`stop()`、`abort()`；丢弃它即中止）。用自己的方式采集的应用（比如嵌入 NSH 的应用自己的音频栈）用 `set_backend` 给模块一个 `MicrophoneBackend`：之后每个采集都交给它，而不是平台的采集；它的 `CaptureSink::writer` 把它录到的任何格式转换成请求的格式。
+
+```rust
+use nsh_extra::microphone::{self, CaptureEvent, CaptureRequest};
+
+async fn record(mut send: impl FnMut(&[u8])) {
+    let mut capture = microphone::capture(CaptureRequest::default());
+    while let Some(event) = capture.next().await {
+        match event {
+            CaptureEvent::Frame { pcm, .. } => send(&pcm),
+            CaptureEvent::End { .. } => break,
+            _ => {}
+        }
+    }
+}
+```
+
+在 `nsh test`（以及 `nsh_testing::Headless`）中，采集运行在模块的模拟麦克风上，它的名称是 `"nsh-extra/microphone"`：采集立即开始录音，就像用户允许了麦克风；测试通过 [`app.fake`](./testing-and-trace.md)（Rust 中是 `Headless::call_fake`）调用这个模拟麦克风，代替用户录音：
+
+| 方法 | `args` | 作用和回答 |
+|---|---|---|
+| `record` | `[samples]` 或 `[samples, sampleRate, channels]` | 录下 `samples`（-1 到 1 的交错浮点数），采样率和声道数与采集要求的相同，或者是某个设备的，模块会像转换真实麦克风那样转换：正在运行的采集报告每个完整的帧。resolve 为 `null`；没有采集运行时以 `no microphone capture records` 拒绝。 |
+| `end` | `[]` 或 `[error]` | 结束正在运行的采集：带 `error`（上面的错误码之一）时采集失败，否则像应用停下时一样：先报告最后一帧已录到的部分，然后 `end`。resolve 为 `null`；没有采集运行或 `error` 不是错误码时拒绝。 |
+| `requests` | `[]` | resolve 为应用开始的采集，按顺序：`[{ sampleRate, channels, format, frameMs }]`。 |
+
+```tsx
+await app.press("label:Record");
+await app.fake("nsh-extra/microphone", "record", [Array(320).fill(0.5)]);
+await app.waitFor("text:frames: 1");
+await app.fake("nsh-extra/microphone", "end");
+```
 
 ### Photos
 

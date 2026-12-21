@@ -70,7 +70,10 @@ trusted: every limit and check is enforced in Rust, never in JS.
   access; denied, `Share.show` rejects; each shared file also needs `fs.read`), `speech`
   (`nsh-extra`'s `Speech`: the microphone and the system's speech recognizer, whose transcript reaches the app; checked
   in its JS face's `start` (`speech/mod.rs` `granted`) and in its Rust `recognize` against the engine's access; denied,
-  `Speech.start` throws and a Rust session ends with `not-allowed`), `audio` (`nsh`'s `Sound` and `AudioPlayer`: making sound; denied, `Sound.load` rejects and
+  `Speech.start` throws and a Rust session ends with `not-allowed`), `microphone` (`nsh-extra`'s `Microphone`: the
+  microphone's raw PCM, which reaches the app; checked in its JS face's `start` (`microphone/mod.rs` `granted`) and in
+  its Rust `capture` against the engine's access; denied, `Microphone.start` throws and a Rust capture ends with
+  `not-allowed`), `audio` (`nsh`'s `Sound` and `AudioPlayer`: making sound; denied, `Sound.load` rejects and
   `new AudioPlayer` throws; a remote source also needs `network`), `notifications` (`nsh`'s `Notifications`: showing
   system notifications and the badge; denied, each function rejects or throws. Also `nsh-extra`'s `Push`, checked in
   each call of its JS face but `available` (`push/mod.rs` `granted`): its token, its hub of deliveries, the
@@ -92,7 +95,7 @@ trusted: every limit and check is enforced in Rust, never in JS.
   is no capability: an app's storage holds only its own data, and the host decides where it is kept. Everything not listed is denied. `nsh.json`, bundles' `capabilities.json`, packages and embedders' grants are all
   read with `from_json_lenient` (the bundler warns of what it dropped, `nsh_engine::parse_capabilities` logs it), as a newer NSH may have written them: an unknown capability is not granted, an unknown key inside one drops that
   capability or `http` grant (it may be a restriction), so unknown keys never widen access; an app without the key
-  retains unrestricted network, webview, status bar, clipboard, picker, share, speech, audio, URL opening, window and home directory access. Process execution, filesystem access,
+  retains unrestricted network, webview, status bar, clipboard, picker, share, speech, microphone, audio, URL opening, window and home directory access. Process execution, filesystem access,
   trusted web view input and the host's functions always require explicit declarations, including standalone apps. The embedding app
   may grant less (`NshAppView.grantCapabilities` / `NshView.setGrantedCapabilities`, the same JSON): a request must be
   allowed by both (`Access`). The declaration travels with the bundle (`capabilities.json` next to it, written by

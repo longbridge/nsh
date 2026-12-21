@@ -87,7 +87,10 @@ them does), tweens, spatial audio, graphs; "Decisions" says why.
 ## Non-goals
 
 - Text to speech (the reverse of `Speech`): a later `Speech.speak`, not this.
-- Recording, audio input, effects, mixing graphs, spatial audio, MIDI.
+- Recording and audio input: `nsh-extra`'s `Microphone` hands an app the
+  microphone's raw PCM, a module only some apps install (its permissions and
+  store declarations are theirs), not part of `nsh`.
+- Effects, mixing graphs, spatial audio, MIDI.
 - Lock-screen / "Now Playing" controls, background playback, remote commands.
   `AudioPlayer` pauses when the app leaves the foreground on mobile; apps that
   need more wait for a later design (the shape below leaves room: a `session`

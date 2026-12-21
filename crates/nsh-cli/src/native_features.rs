@@ -243,6 +243,8 @@ pub(crate) const EXTRA_SPECIFIER: &str = "nsh-extra";
 pub(crate) const EXTRA_EXPORTS: &[(&str, &str)] = &[
     ("Camera", "camera"),
     ("Location", "location"),
+    ("Microphone", "microphone"),
+    ("MicrophoneCapture", "microphone"),
     ("Photos", "photos"),
     ("PhotosPicker", "photos"),
     ("Push", "push"),

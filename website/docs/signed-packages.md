@@ -169,7 +169,7 @@ minimum runtime still applies).
   was compiled against. An nshm without a record is listed as before, with a note.
 - `parts` lists the parts whose modules the bundle imports: `editor` for an `Editor`, `diff` for a `DiffView`,
   `rich-editor`, `plot`, `term`, `emoji-picker`, the `zlib` and `crypto` modules, and `extra-<module>` for each module
-  of `nsh-extra` (`extra-camera` for `Camera`, `extra-speech` for `Speech`).
+  of `nsh-extra` (`extra-camera` for `Camera`, `extra-microphone` for `Microphone`, `extra-speech` for `Speech`).
 
 Both come from the imports the bundle names: a module loaded by a computed name (`import(name)`), or `nsh/base` or
 `nsh-extra` taken whole (`import * as`), adds nothing, and `nsh publish` warns that the package's needs do not cover it. A host that

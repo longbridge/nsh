@@ -4,6 +4,11 @@
 // Dictation with `Speech`: the button starts a session (and stops the one
 // listening); the transcript shows as it grows, then how the session ended.
 //
+// Raw audio with `Microphone`: the button starts a capture of 16 kHz mono
+// 16-bit PCM (and stops the one recording); the frames counted, the bytes
+// an app would send to its transcription service, and the last frame's
+// level show as they come, then how the capture ended.
+//
 // The system's share sheet with `Share`: a link, a file of the app's data
 // directory and a line of text, each pointing the sheet at its button (an
 // iPad's popover, macOS' menu); how the share ended shows below.
@@ -11,7 +16,14 @@ import fs from "fs/promises";
 import process from "process";
 import { mount, signal, Text, View, type ViewRef } from "nsh";
 import { Window } from "nsh/desktop";
-import { Share, type ShareResult, Speech, type SpeechSession } from "nsh-extra";
+import {
+  Microphone,
+  type MicrophoneCapture,
+  Share,
+  type ShareResult,
+  Speech,
+  type SpeechSession,
+} from "nsh-extra";
 
 function Dictation() {
   const state = signal("idle");
@@ -43,6 +55,44 @@ function Dictation() {
       </View>
       <View role="button" accessibilityLabel="Cancel" onPress={() => session?.abort()}>
         <Text>Cancel</Text>
+      </View>
+    </View>
+  );
+}
+
+function Recording() {
+  const state = signal("idle");
+  const frames = signal(0);
+  const bytes = signal(0);
+  const level = signal(0);
+  let capture: MicrophoneCapture | undefined;
+  return (
+    <View style={{ gap: 12 }}>
+      <Text>{`microphone: ${state()}`}</Text>
+      <Text>{`frames: ${frames()}, bytes: ${bytes()}`}</Text>
+      <Text>{`level: ${level().toFixed(2)}`}</Text>
+      <View
+        role="button"
+        accessibilityLabel="Record"
+        onPress={() => {
+          if (capture && !capture.ended) {
+            capture.stop();
+            return;
+          }
+          frames.set(0);
+          bytes.set(0);
+          capture = Microphone.start({ sampleRate: 16000, channels: 1, format: "i16", frameMs: 20 });
+          state.set("starting");
+          capture.on("start", () => state.set("recording"));
+          capture.on("frame", ({ pcm, level: rms }) => {
+            frames.set(frames() + 1);
+            bytes.set(bytes() + pcm.byteLength);
+            level.set(rms);
+          });
+          capture.on("end", ({ error }) => state.set(error ? `ended ${error}` : "ended"));
+        }}
+      >
+        <Text>Record</Text>
       </View>
     </View>
   );
@@ -114,6 +164,7 @@ function Main() {
   return (
     <View style={{ flex: 1, gap: 32, padding: 24, paddingTop: 80 }}>
       <Dictation />
+      <Recording />
       <Sharing />
     </View>
   );

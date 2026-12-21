@@ -135,7 +135,7 @@ and the renames decided so far).
 - Something only mobile platforms have (iOS, Android or both): `nsh/mobile`; only the desktops: `nsh/desktop`; or a prop in `ios={{…}}` / `android={{…}}` /
   `desktop={{…}}`.
 - A system feature only some apps use, which would add permissions, store declarations or size to every app (the
-  camera, the photo library, push notifications, the share sheet, speech recognition): a module of `nsh-extra` (`crates/nsh-extra`, an nshm apps install with `nsh add
+  camera, the photo library, push notifications, the share sheet, speech recognition, the microphone's raw audio): a module of `nsh-extra` (`crates/nsh-extra`, an nshm apps install with `nsh add
   nsh-extra --features <name>`), one Cargo feature per module, its TS namespace the name in PascalCase, what the
   packaged app needs declared under the feature in `[package.metadata.nsh]`. It is built on the platform crates'
   public extension points (iOS: `presenting_controller`, `native_view`, `prepare_image`, the application delegate's
@@ -149,7 +149,7 @@ and the renames decided so far).
   generic hooks, never the feature itself. The native views and windows they give are for anchoring and presenting
   system UI only: a module never changes, re-parents, restyles or removes a view NSH owns. A module whose state or system calls are the process's checks the calling
   VM's capability in each function of its JS face (`sys: System`, as `Push` checks `notifications`, `Photos`
-  `picker` and `Speech` `speech`), and its Rust API checks the engine's (`nsh_core::element::access()`): the Cargo
+  `picker`, `Speech` `speech` and `Microphone` `microphone`), and its Rust API checks the engine's (`nsh_core::element::access()`): the Cargo
   feature says what the app links, not which of its VMs may use it. A module that would reach a device in tests
   registers a fake (`Registry::fake`, `nsh_core::fake`) that `nsh test` installs and a test drives through
   `app.fake(name, method, args?)`, as `Speech` does.

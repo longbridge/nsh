@@ -26,6 +26,7 @@
 //! |---|---|---|---|
 //! | `camera` | [`camera`] | `Camera` | Photos taken with the system's camera (iOS, Android) |
 //! | `location` | [`location`] | `Location` | The device's position, read once or watched, once the user allows it (macOS, iOS, Android, the web) |
+//! | `microphone` | [`microphone`] | `Microphone` | The microphone's raw audio as PCM frames with their level, in the format the app asks for (macOS, iOS, Android, Windows, the web) |
 //! | `photos` | [`photos`] | `Photos`, `PhotosPicker` | The user's recent photos, read once the user allows it, and the system's photo picker embedded in the layout (iOS) |
 //! | `push` | [`push`] | `Push` | Remote notifications with any push service (iOS; Android through the service's binding) |
 //! | `share` | [`share`] | `Share` | The system's share sheet: text, a link or local files the user sends to another app (iOS, Android, macOS, the web) |
@@ -40,12 +41,19 @@
 //! of `Cargo.toml`, which `nsh` merges into the app's when the feature is
 //! on.
 
-#[cfg(all(target_os = "android", any(feature = "location", feature = "speech")))]
+#[cfg(all(
+    target_os = "android",
+    any(feature = "location", feature = "microphone", feature = "speech")
+))]
 mod android;
 #[cfg(feature = "camera")]
 pub mod camera;
+#[cfg(all(target_os = "ios", any(feature = "microphone", feature = "speech")))]
+mod ios_audio;
 #[cfg(feature = "location")]
 pub mod location;
+#[cfg(feature = "microphone")]
+pub mod microphone;
 #[cfg(feature = "photos")]
 pub mod photos;
 #[cfg(feature = "push")]
@@ -70,6 +78,14 @@ fn native(registry: &mut Registry) {
     registry
         .module::<location::Location>()
         .provides("extra-location");
+    #[cfg(feature = "microphone")]
+    registry
+        .module::<microphone::Microphone>()
+        .fake(
+            microphone::fake::NAME,
+            std::sync::Arc::new(microphone::FakeMicrophone::default()),
+        )
+        .provides("extra-microphone");
     #[cfg(feature = "photos")]
     {
         registry.module::<photos::Photos>();
@@ -123,6 +139,18 @@ pub mod parts {
         registry
             .module::<super::location::Location>()
             .provides("extra-location");
+    }
+
+    #[cfg(feature = "microphone")]
+    pub fn microphone(registry: &mut Registry) {
+        use super::microphone;
+        registry
+            .module::<microphone::Microphone>()
+            .fake(
+                microphone::fake::NAME,
+                std::sync::Arc::new(microphone::FakeMicrophone::default()),
+            )
+            .provides("extra-microphone");
     }
 
     #[cfg(feature = "photos")]
@@ -190,6 +218,8 @@ mod tests {
             ("extra-camera", super::parts::camera),
             #[cfg(feature = "location")]
             ("extra-location", super::parts::location),
+            #[cfg(feature = "microphone")]
+            ("extra-microphone", super::parts::microphone),
             #[cfg(feature = "photos")]
             ("extra-photos", super::parts::photos),
             #[cfg(feature = "push")]

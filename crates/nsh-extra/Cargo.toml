@@ -1,6 +1,6 @@
 [package]
 name = "nsh-extra"
-description = "NSH's official modules apps install with `nsh add` (an nshm), one Cargo feature each: `camera` takes photos with the system's camera, `location` reads the device's position, `photos` reads the user's recent photos, `push` receives remote notifications, `share` shows the system's share sheet, `speech` recognizes what the user says."
+description = "NSH's official modules apps install with `nsh add` (an nshm), one Cargo feature each: `camera` takes photos with the system's camera, `location` reads the device's position, `microphone` captures the microphone's raw audio, `photos` reads the user's recent photos, `push` receives remote notifications, `share` shows the system's share sheet, `speech` recognizes what the user says."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -26,6 +26,20 @@ location = [
   "dep:objc2",
   "dep:objc2-foundation",
   "dep:objc2-core-location",
+  "dep:wasm-bindgen",
+  "dep:js-sys",
+  "dep:web-sys",
+]
+# `Microphone`: the microphone's raw audio as PCM frames with their level
+# (macOS, iOS, Android, Windows, the web).
+microphone = [
+  "dep:tokio",
+  "dep:block2",
+  "dep:dispatch2",
+  "dep:objc2",
+  "dep:objc2-foundation",
+  "dep:libc",
+  "dep:windows",
   "dep:wasm-bindgen",
   "dep:js-sys",
   "dep:web-sys",
@@ -99,7 +113,8 @@ objc2-core-location = { workspace = true, optional = true }
 nsh-platform-android.workspace = true
 ndk-context.workspace = true
 
-# Speech's recognizer on Windows: WinRT's dictation.
+# Speech's recognizer on Windows: WinRT's dictation. Microphone's capture:
+# WASAPI's capture client.
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { workspace = true, optional = true, features = [
   "Foundation",
@@ -107,16 +122,43 @@ windows = { workspace = true, optional = true, features = [
   "Globalization",
   "Media_Devices",
   "Media_SpeechRecognition",
+  "Win32_Foundation",
+  "Win32_Media_Audio",
+  "Win32_Media_KernelStreaming",
+  "Win32_Media_Multimedia",
+  "Win32_Security",
+  "Win32_System_Com",
+  "Win32_System_Threading",
 ] }
 
 # Speech's recognizer on the web: the browser's Web Speech API; Location's
-# `navigator.geolocation`.
+# `navigator.geolocation`; Microphone's `getUserMedia` into an `AudioWorklet`.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = { workspace = true, optional = true }
 js-sys = { workspace = true, optional = true }
 web-sys = { workspace = true, optional = true, features = [
+  "AudioContext",
+  "AudioContextOptions",
+  "AudioNode",
+  "AudioWorklet",
+  "AudioWorkletNode",
+  "AudioWorkletNodeOptions",
+  "BaseAudioContext",
+  "Blob",
+  "BlobPropertyBag",
   "Event",
   "EventTarget",
+  "MediaDevices",
+  "MediaStream",
+  "MediaStreamAudioSourceNode",
+  "MediaStreamConstraints",
+  "MediaStreamTrack",
+  "MessageEvent",
+  "MessagePort",
+  "Navigator",
+  "Url",
+  "Window",
+  "Worklet",
   "Geolocation",
   "PermissionDescriptor",
   "PermissionName",
@@ -213,3 +255,18 @@ NSSpeechRecognitionUsageDescription = "The app turns what you say into text."
 [package.metadata.nsh.features.speech.android]
 permissions = ["android.permission.RECORD_AUDIO"]
 queries = ['<intent><action android:name="android.speech.RecognitionService"/></intent>']
+
+# Capturing the microphone needs the user's permission, which the system
+# asks with this text; without it the system would end the app for asking.
+# The same text as `speech`'s: one crate must not set a key two ways.
+[package.metadata.nsh.features.microphone.ios.infoPlist]
+NSMicrophoneUsageDescription = "The app listens to what you say."
+
+[package.metadata.nsh.features.microphone.macos.infoPlist]
+NSMicrophoneUsageDescription = "The app listens to what you say."
+# A sandboxed or hardened app records audio only with this entitlement.
+[package.metadata.nsh.features.microphone.macos.entitlements]
+"com.apple.security.device.audio-input" = true
+# The microphone's permission, asked when a capture starts.
+[package.metadata.nsh.features.microphone.android]
+permissions = ["android.permission.RECORD_AUDIO"]

@@ -143,6 +143,7 @@ An app declares what it may reach outside its VM in `nsh.json`:
     "picker": true,
     "share": true,
     "speech": true,
+    "microphone": true,
     "notifications": true,
     "mediaSession": true,
     "audio": true,
@@ -286,6 +287,12 @@ where the content goes. A shared file must also be readable under `fs.read`.
 `"speech": true` lets the app recognize what the user says (`nsh-extra`'s [`Speech`](./nshm.md#speech)): the
 microphone and the system's speech recognizer, whose transcript reaches the app. The system still asks the user once.
 
+### `microphone`
+
+`"microphone": true` lets the app capture the microphone's raw audio (`nsh-extra`'s
+[`Microphone`](./nshm.md#microphone)): PCM frames reach the app, which may send them anywhere its network grants allow.
+The system still asks the user once.
+
 ### `audio`
 
 `"audio": true` lets the app make sound ([`Sound` and `AudioPlayer`](../modules/nsh.md#sound)). A remote source also
@@ -395,6 +402,7 @@ if (host.available()) {
 | Picker & FileDialog | `Picker.pickImages`, `Picker.pickFiles`, and `nsh/desktop`'s `FileDialog` methods show nothing and reject with `ERR_ACCESS_DENIED`, `permission` `"picker"` and `resource` `""`. |
 | Share | `Share.available()` resolves `false` and `Share.show` shows nothing and rejects with `ERR_ACCESS_DENIED`, `permission` `"share"` and `resource` `""`. |
 | Speech | `Speech.start` throws `ERR_ACCESS_DENIED`, `permission` `"speech"` and `resource` `""`; the microphone stays off. |
+| Microphone | `Microphone.start` throws `ERR_ACCESS_DENIED`, `permission` `"microphone"` and `resource` `""`; the microphone stays off. |
 | Sound | `Sound.load` rejects and `new AudioPlayer` throws `ERR_ACCESS_DENIED`, `permission` `"audio"` and `resource` the source; nothing is read or played. |
 | Notifications | Each function of `Notifications` rejects or throws `ERR_ACCESS_DENIED`, `permission` `"notifications"` and `resource` `""`; nothing shows. |
 | MediaSession | Setting `MediaSession.metadata` or `MediaSession.playbackState` or calling `MediaSession.setActionHandler` throws `ERR_ACCESS_DENIED`, `permission` `"mediaSession"` and `resource` `""`; reading `metadata` or `playbackState` still returns `null` / `"none"`, and nothing is published to the system. |
