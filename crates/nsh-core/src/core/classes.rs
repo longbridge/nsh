@@ -1094,6 +1094,7 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn mounted_view_style(&self, key: Key) -> Box<ViewStyle> {
         let node = &self.nodes[key as usize];
         let mut style = node.mounted_view_style();
+        style.borders.widths = self.used_borders(style.borders.widths);
         if !node.is_overlay()
             && node
                 .layout
@@ -2697,6 +2698,7 @@ impl<M: TextEngine> Core<M> {
             } = style;
             let has_logical = !logical.is_empty();
             let sticky = super::prepare_layout(&mut layout, &mut view, &logical, &mut pending, rtl);
+            self.prepare_borders(&mut layout, &view);
             // An input clips whatever it sets; inputs never reach here.
             super::clip_overflow(&mut layout, view.overflow_hidden);
             let layout = self.layout.share(layout);
@@ -3316,7 +3318,7 @@ impl<M: TextEngine> Core<M> {
             .layout
             .map(|l| self.layout.style(l).padding)
             .or_else(|| node.rare().base_layout.as_deref().map(|s| s.padding));
-        let w = view.borders.widths;
+        let w = self.used_borders(view.borders.widths);
         let side = |border: Points, pick: fn(&taffy::Rect<taffy::LengthPercentage>) -> taffy::LengthPercentage| {
             border.0 + padding.as_ref().map_or(0.0, |p| len(pick(p)))
         };

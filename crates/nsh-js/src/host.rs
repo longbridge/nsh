@@ -675,6 +675,79 @@ impl Host {
         });
     }
 
+    /// Sets the engine-internal handler for runtime extension events
+    /// (`Extensions.install`, `Extensions.uninstall`, activation, and restore).
+    #[doc(hidden)]
+    pub fn set_extension_runtime_handler(
+        &self,
+        handler: Rc<dyn Fn(crate::runtime_extensions::Event)>,
+    ) {
+        self.cx.with(|cx| {
+            // SAFETY: the context's state, for this call.
+            unsafe { &(*crate::state::state(cx.as_raw().as_ptr())).extensions }
+                .set_runtime_handler(handler)
+        });
+    }
+
+    /// Picks the next chunk specifier for extension `id` in this VM.
+    #[doc(hidden)]
+    pub fn next_extension_chunk(&self, id: &str) -> (String, bool) {
+        self.cx.with(|cx| {
+            let raw = cx.as_raw().as_ptr();
+            // SAFETY: the context's state, for this call.
+            unsafe { &(*crate::state::state(raw)).extensions }.next_chunk(raw, id)
+        })
+    }
+
+    /// Settles a pending runtime `Extensions.install` request and runs the
+    /// resulting microtasks.
+    #[doc(hidden)]
+    pub fn complete_extension_install(
+        &self,
+        request_id: u64,
+        result: Result<(nsh_core::runtime::ExtensionInfo, String), (String, Option<&'static str>)>,
+    ) {
+        self.guarded(Phase::Call, || {
+            self.cx.with(|cx| {
+                let raw = cx.as_raw().as_ptr();
+                // SAFETY: the context's state, for this call.
+                unsafe { &(*crate::state::state(raw)).extensions }
+                    .complete_install(raw, request_id, result);
+            });
+            self.run_jobs();
+        });
+    }
+
+    /// Settles a pending runtime `Extensions.uninstall` request and runs the
+    /// resulting microtasks.
+    #[doc(hidden)]
+    pub fn complete_extension_uninstall(
+        &self,
+        request_id: u64,
+        id: &str,
+        result: Result<(), (String, Option<&'static str>)>,
+    ) {
+        self.guarded(Phase::Call, || {
+            self.cx.with(|cx| {
+                let raw = cx.as_raw().as_ptr();
+                // SAFETY: the context's state, for this call.
+                unsafe { &(*crate::state::state(raw)).extensions }
+                    .complete_uninstall(raw, request_id, id, result);
+            });
+            self.run_jobs();
+        });
+    }
+
+    /// Updates the reported state of extension `id` in `Extensions.list()`.
+    #[doc(hidden)]
+    pub fn set_extension_state(&self, id: &str, state: nsh_core::runtime::ExtensionState) {
+        self.cx.with(|cx| {
+            // SAFETY: the context's state, for this call.
+            unsafe { &(*crate::state::state(cx.as_raw().as_ptr())).extensions }
+                .set_state(id, state);
+        });
+    }
+
     /// Moves the ids of the chunks the app imports and the VM does not have
     /// (since the last call) into `out`: the host loads each and hands it
     /// over with [`Host::add_chunk_source`] or [`Host::chunk_failed`].
@@ -3521,6 +3594,13 @@ const report = (v) => text(String(v));
     /// `Asia/Singapore` (+07:30 at epoch 0), `JST-9`, and
     /// `CET-1CEST,M3.5.0,M10.5.0/3`, whose summer instant shows a zone
     /// named by one offset.
+    ///
+    /// The fixed-offset environment zones simulate other machines only
+    /// where this machine's zone is named or observes no daylight saving:
+    /// where neither the C library nor the platform names it (a bare host
+    /// on Windows), `resolvedOptions()` reports the current offset, local
+    /// time only in the half of the year it was taken from. The named-zone
+    /// iteration runs everywhere; it is what real hosts' platforms report.
     #[test]
     fn names_the_zone_it_formats_local_time_in() {
         let host = Host::new().unwrap();
@@ -3539,13 +3619,35 @@ const report = (v) => text(String(v));
             report(differ.length === 0 ? "agrees" : `${{zone}}: ${{differ.map((t) => named.format(t) + " vs " + local.format(t))}}`);
             "#
         );
-        for zone in ["UTC", "+08:00", "Asia/Tokyo"] {
+        // This machine's zone as the default environment reports it, and
+        // whether it observes daylight saving, by the engine's local times.
+        host.eval_source(&format!(
+            r#"{REPORT}
+            report(new Intl.DateTimeFormat().resolvedOptions().timeZone);
+            report(new Date(2026, 0, 15).getTimezoneOffset() !== new Date(2026, 6, 15).getTimezoneOffset());
+            "#
+        ))
+        .unwrap();
+        let probe = reported(&host);
+        let named = probe[0]
+            .chars()
+            .next()
+            .is_some_and(|c| c != '+' && c != '-');
+        let observes_dst = probe[1] == "true";
+        let mut zones = Vec::new();
+        if named || !observes_dst {
+            zones.extend(["UTC", "+08:00"]);
+        }
+        zones.push("Asia/Tokyo");
+        let mut expected = Vec::new();
+        for zone in zones {
             let mut env = Environment::default();
             env.locale_settings.time_zone = nsh_core::platform::TimeZone::parse(zone).unwrap();
             host.set_environment(&env);
             host.eval_source(&script).unwrap();
+            expected.push("agrees");
         }
-        assert_eq!(reported(&host), ["agrees", "agrees", "agrees"]);
+        assert_eq!(reported(&host), expected);
     }
 
     /// `Intl` and the `toLocaleString`s format natively, in the device's
@@ -4469,6 +4571,81 @@ const report = (v) => text(String(v));
         .unwrap();
         let reported = reported(&host);
         println!("dst-dates: {}", reported.join(""));
+    }
+
+    /// On Windows a local `Date` uses the offset in force at its own instant,
+    /// not today's (ECMA-262 `UTC(t)`; the `_WIN32` offset lookup ignored its
+    /// instant, #6489). Expected offsets come from
+    /// `SystemTimeToTzSpecificLocalTime` for the machine's zone, so this
+    /// catches the bug only where the zone observes daylight time; Windows
+    /// reads the system zone, so unlike the Unix test above there is no
+    /// per-process zone to iterate.
+    #[cfg(all(windows, not(target_arch = "wasm32")))]
+    #[test]
+    fn local_dates_use_offset_at_their_instant_on_windows() {
+        #[repr(C)]
+        #[derive(Default)]
+        struct SystemTime {
+            year: u16,
+            month: u16,
+            day_of_week: u16,
+            day: u16,
+            hour: u16,
+            minute: u16,
+            second: u16,
+            milliseconds: u16,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SystemTimeToTzSpecificLocalTime(
+                zone: *const core::ffi::c_void,
+                utc: *const SystemTime,
+                local: *mut SystemTime,
+            ) -> i32;
+        }
+        // Minutes from local time to UTC at the 15th of `month` in `year`,
+        // 16:00 UTC, as JS `getTimezoneOffset` returns it.
+        fn expected_offset(year: u16, month: u16) -> i64 {
+            let utc = SystemTime {
+                year,
+                month,
+                day: 15,
+                hour: 16,
+                ..Default::default()
+            };
+            let mut local = SystemTime::default();
+            // SAFETY: `utc` and `local` are valid `SYSTEMTIME` values, and a
+            // null zone selects the machine's time zone.
+            assert_ne!(
+                unsafe { SystemTimeToTzSpecificLocalTime(core::ptr::null(), &utc, &mut local) },
+                0
+            );
+            (15 - local.day as i64) * 1440 + 16 * 60
+                - (local.hour as i64 * 60 + local.minute as i64)
+        }
+
+        let mut script = String::from(REPORT);
+        let mut expected = Vec::new();
+        // Both halves of 2026, plus March 2006: US daylight time then began
+        // on the first Sunday of April, not the second Sunday of March, so
+        // the year's own rules decide it.
+        for (year, month) in [(2026, 1), (2026, 4), (2026, 7), (2026, 10), (2006, 3)] {
+            let offset = expected_offset(year, month);
+            let local_minutes = 16 * 60 - offset;
+            let (hour, minute) = (local_minutes.div_euclid(60), local_minutes.rem_euclid(60));
+            let js_month = month - 1;
+            script.push_str(&format!(
+                "report(new Date(Date.UTC({year}, {js_month}, 15, 16)).getTimezoneOffset());\n"
+            ));
+            script.push_str(&format!(
+                "report(new Date({year}, {js_month}, 15, {hour}, {minute}).toISOString());\n"
+            ));
+            expected.push(offset.to_string());
+            expected.push(format!("{year}-{month:02}-15T16:00:00.000Z"));
+        }
+        let host = Host::new().unwrap();
+        host.eval_source(&script).unwrap();
+        assert_eq!(reported(&host), expected);
     }
 
     #[test]

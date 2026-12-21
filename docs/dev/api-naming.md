@@ -289,6 +289,11 @@ component module like GPUI Kit's `gpui_component::table::ColumnFixed`, and follo
 `ColumnFixed::None` represents the unfixed state that GPUI Kit stores as `Option::None`.
 Left-fixed columns lead the order and right-fixed columns close it.
 
+`DataTable.scrollOffset()` follows `Editor` and `DiffView`. `scrollToOffset` follows
+`List` and takes a point for the two axes, with the same optional animation flag as
+`scrollToRow` and `scrollToColumn`. `onScroll` uses the existing scroll event fields;
+visible row and column ranges alone cannot report motion within a cell.
+
 `DataTable`'s column `hidden` is NSH's addition: GPUI Kit's `gpui_component::table::ColumnFixed` and
 gpui-component's `TableDelegate` have no column visibility. It names the state, as `StatusBar`'s `hidden` does,
 rather than a `visible` flag, and defaults false.
@@ -1051,6 +1056,8 @@ and `Input`'s React Native names follow the rules as well.
 | **Editor ref methods** (`nsh/base`) | | | |
 | Monaco `revealLine` | `scrollToLine(line)` (Rust `scroll_to_line`) | Scrolls a zero-based buffer line into view | Unfolds the folds that hide the line |
 | Monaco `revealRangeAtTop` / `revealLineNearTop` | `revealLineAtTop(line)` (Rust `reveal_line_at_top`) | Places a buffer line at the top | Lines start at 0 as in `scrollToLine`. The editor holds the line at the top while layout settles. A hidden line resolves to the start of its fold. |
+| **Editor's completion** (`nsh/base`) | | | |
+| Monaco and LSP `CompletionItem.additionalTextEdits` | `EditorCompletionItem.additionalTextEdits?: (EditorEdit)[] \| null` | `Editor.edit` | The same optional field as Monaco and LSP. It reuses the editor's `{ range, text }` for replacements in one undo step. `onCompletionAccept` runs after insertion. |
 | **Editor's decorations** (`nsh/base`) | | | |
 | `GutterDecoration`, `GutterDecorationCollection`, `EditorState::create_gutter_decorations_collection` | `EditorDecoration.gutter: EditorGutterMark { placement?, class?, style? }` | `input/editor/decorations.rs` (#3704); Monaco `IModelDecorationOptions` | Not followed: a mark of the decorations the app already passes, as Monaco puts both on one decoration, so a range has one place and the editor one list. "Mark": it is a part of a decoration, not one. A collection's `set` / `append` / `clear` / `dispose` are the prop's new value |
 | An empty range as a line boundary (`GutterDecoration` keeps empty ranges) | `placement: "lines" \| "before"` (default `lines`: an empty range covers its line) | `input/editor/decorations.rs` | Not followed: on one decoration an empty range already means its line (`lineClass`, breakpoints); the boundary is asked for, never inferred from the range |

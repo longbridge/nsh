@@ -507,7 +507,7 @@ impl Mounter {
         match item {
             MountItem::Create { id, kind } => {
                 let view = NshView::mounted(surface.mtm, *id, *kind);
-                // `insert_view` disables autoresizing mask translation right
+                // `insert_view` sets autoresizing mask translation right
                 // before attaching a view to an `NSView` hierarchy. Setting it
                 // here eagerly allocates AppKit's ~448-byte `_NSViewLayoutAux`
                 // on every leaf `View` and `Text` even though leaves live only

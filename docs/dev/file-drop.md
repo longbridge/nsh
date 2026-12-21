@@ -17,6 +17,15 @@ URLs there, and the drop copies each item into the app's temporary directory
 and reports those copies' `file:` URLs. Neither platform delivers web links yet
 (`links` is empty).
 
+Both also deliver a drag of text (`EventKind::TextDrop`, Rust components only:
+`RichEditor` inserts it where it was let go). A text input keeps the text drags
+that reach it. Elsewhere the closest view around the drop that listens and is
+enabled gets the text, and its HTML when the drag has some. On Android the
+surface's drag listener (`FileDrops.java`) takes a text drag that no input took:
+the drag of another app in split screen or a freeform window, or the app's own
+selected text, which `TextView` drags when held. It reads only the text the drag
+carries (an item's text, or its HTML as text), never a content URI.
+
 The web backend hands over contents instead of paths, and also delivers web
 links from `text/uri-list` when a drop carries no `Files`. A browser gives a
 page only each item's kind and MIME type while a drag hovers (names, contents

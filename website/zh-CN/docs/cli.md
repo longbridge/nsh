@@ -230,8 +230,12 @@ nsh check [ENTRY] [--tsc <TSC>] [--format <FORMAT>] [-- <TSC ARGS>...]
 | `nsh-tsconfig` | `nsh` | warning | `tsconfig.json` 没有继承 `./.nsh/tsconfig.json`。 |
 | `nsh-nshm-requirement` | `nsh` | warning | 按 nshm 的 [API 记录](./nshm.md#recording-its-api)，`nsh.json` 接受的某个 Rust nshm 版本早于首次提供应用所用内容的版本。 |
 | `nsh-nshm-untagged` | `nsh` | warning | 来自 Git 的 nshm 锁定在其版本标签以外的提交上，宿主无法区分二者。 |
-| `nsh-warning` | `nsh` | warning | 其他警告，例如 NSH 忽略的 `nsh.json` 键。 |
+| `nsh-unknown-key` | `nsh` | warning | 解析 `nsh.json` 时，NSH 忽略了无法识别的键。 |
+| `nsh-invalid-value` | `nsh` | warning | 解析 `nsh.json` 时，NSH 忽略了格式不正确的值。 |
+| `nsh-warning` | `nsh` | warning | 其他警告，包括没有字段路径的清单警告。 |
 | `nsh-error` | `nsh` | error | 中止检查的错误，下面附有详情（crate 编译失败时是 Cargo 的错误）。 |
+
+`nsh-unknown-key` 和 `nsh-invalid-value` 都包含 `"file": "nsh.json"` 和字段路径 `path`，例如 `web.connect[1]`。如果你的工具只匹配 `nsh-warning`，请把这两个代码也加入筛选条件。
 
 代码和字段在各版本间保持稳定；以后可能增加新的代码和字段。
 
@@ -364,6 +368,17 @@ nsh update [NAME]...
 nsh remove <NAME>...
 ```
 
+## nsh vendor
+
+把应用的 Rust 构建从 crates.io 和 Git 获取的 crate 下载到应用目录下的 `.nsh/vendor`，和 `cargo vendor` 一样。之后的构建不再需要网络：给任意命令加 `--offline`。
+
+```sh
+nsh vendor [DIR]
+nsh build --offline
+```
+
+联网时运行一次；修改应用的 crate、nshm 或 nsh 版本后再运行一次。没有网络的构建沙箱（Nix、发行版打包、离线 CI）里，把 `.nsh/vendor` 和应用源码放在一起即可，应用放在哪个目录都能用。用 `nsh add` 安装的 Rust nshm 需要在离线构建前已经在 `~/.nsh/nshms` 里。没有 Rust crate 的 TSX 应用不需要 vendor。
+
 ## nsh component
 
 添加、删除或列出已安装 `nsh` 旁边的运行时：它所在平台之外的那些（`android`、`android-symbols`、`ios`、`web`、`gpui`、`tui`），以及 Windows、Apple 芯片 Mac 和 Linux 上 `nsh package` 用的链接器（`windows-linker`、`macos-linker`、`linux-linker`）。需要某个运行时的命令第一次运行时会自己添加它（[安装](./installation.md#组件)）。
@@ -407,12 +422,13 @@ nsh keygen <NAME>
 ### nsh update-manifest
 
 ```sh
-nsh update-manifest [<ARCHIVE>...] [--package <FILE.nshpkg>] [--entry <DIR>] [--key <FILE>] [--notes <FILE>] [--notes <TAG>=<FILE>]... [--link ios=<URL>] [--link android=<URL>] [--previous <ARCHIVE>]... [--base-url <URL>] [-o <DIR>]
+nsh update-manifest [<ARCHIVE>...] [--package <FILE.nshpkg>] [--entry <DIR>] [--key <FILE>] [--notes <FILE>] [--notes <TAG>=<FILE>]... [--link ios=<URL>] [--link android=<URL>] [--previous <ARCHIVE>]... [--previous-package <FILE.nshpkg>]... [--base-url <URL>] [-o <DIR>]
 ```
 
 根据各平台 `nsh package` 产出的压缩包写出 `latest.json`（加 `--key` 时还有 `latest.json.sig`）；加 `--package` 时还写入应用代码的签名包（`nsh publish` 产出），写入前会按应用 id 和 `updater.packages.roots` 校验它，详见 [OTA 更新](/zh-CN/docs/ota-updates)。一个版本可以只有包。[扩展包](./extensions.md#更新)也用同样的方式描述，在扩展自己的目录里运行。
 `--notes <TAG>=<FILE>` 加入另一种语言（BCP 47 标签）的更新说明，写在清单旁边的 `notes.<TAG>.md`；需要同时给不带标签的 `--notes`。
 `--previous <ARCHIVE>` 传入上一版本某平台的压缩包，在清单旁写出从它到新版本的补丁（`<压缩包>.from-<版本>.patch`）；运行那个版本的应用会下载补丁，而不是整个压缩包。
+`--previous-package <FILE.nshpkg>`（需同时给 `--package`，可重复）传入应用更早的包，在清单旁写出从它到新包的补丁（`<包>.from-<构建号>-<标识>.nshpatch`）；装有那个包的应用会下载补丁，而不是整个包（见 [OTA 更新](/zh-CN/docs/ota-updates#smaller-downloads)）。
 `--base-url <URL>` 让压缩包、补丁和多语言说明的地址写成它下面的绝对地址，而不是清单旁的相对地址；在 GitHub 上传这个 Release 自己的 `https://github.com/<owner>/<repo>/releases/download/<tag>`，这样发布新版本后地址不会跟着移动（见[应用更新](/zh-CN/docs/app-updates#publish-a-release)）。
 
 ### nsh certify

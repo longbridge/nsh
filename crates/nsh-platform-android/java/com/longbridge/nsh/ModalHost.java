@@ -704,6 +704,7 @@ final class ModalHost {
 
         @Override
         public boolean dispatchTouchEvent(android.view.MotionEvent e) {
+            if (mounter.contextClick(this, e)) return true;
             android.view.MotionEvent t = mounter.keyboardTap(e);
             boolean tracking = touches.onTouch(t);
             boolean handled = super.dispatchTouchEvent(t) || tracking || mounter.holdsGlass();

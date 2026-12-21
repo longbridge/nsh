@@ -42,6 +42,21 @@ fn a_timeout_beyond_the_clock_never_comes() {
 }
 
 #[test]
+fn a_timer_holds_the_timeout_in_whole_milliseconds() {
+    assert_eq!(super::timer_millis(None), None);
+    assert_eq!(
+        super::timer_millis(Some(Duration::from_millis(1500))),
+        Some(1500)
+    );
+    // Less than a millisecond is one, not a timer that fires at once.
+    assert_eq!(super::timer_millis(Some(Duration::from_nanos(1))), Some(1));
+    // An uptime plus these overflows Android's `Handler`.
+    for timeout in [Duration::from_secs(u64::MAX), Duration::MAX] {
+        assert_eq!(super::timer_millis(Some(timeout)), None);
+    }
+}
+
+#[test]
 fn options_become_the_request() {
     let current = CurrentOptions {
         accuracy: Some(LocationAccuracy::High),

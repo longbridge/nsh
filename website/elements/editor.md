@@ -598,7 +598,7 @@ it near the bottom of the window):
   trigger `"invoked"`.
 - The app answers with `presentCompletions(event.id, items)`. Each item is a language server's `CompletionItem` shape:
   `label`, and optionally `kind` (`"function"`, `"variable"`, `"class"`, ...), `detail`, `documentation`,
-  `insertText`, `filterText`, `sortText` and `range`. The answer to the latest request shows; an earlier one, or one
+  `insertText`, `filterText`, `sortText`, `range` and `additionalTextEdits`. The answer to the latest request shows; an earlier one, or one
   for a word the caret has left, is set aside.
 - Typing on filters the list in place: the query matches each item's `filterText` (else its label) as letters in
   order, in any case, words starting with the query first, then the closest matches, then by `sortText`. The matched
@@ -610,6 +610,12 @@ it near the bottom of the window):
 - Accepting replaces the item's `range` (else the query) with its `insertText` (else its label), as one step undo
   takes back, at the caret and at every other caret with the same text before it, and reports
   `onCompletionAccept({ item })`.
+- To add an import with a completion, put the replacements in `additionalTextEdits`. Each entry has the same
+  `{ range, text }` shape as `edit`. Use positions in the document at request time. The editor applies the extra
+  edits once across all carets. One Undo restores the original text and selections. All ranges must be valid,
+  disjoint and start at different positions. Otherwise the editor dismisses the item without changing the text
+  or firing `onCompletionAccept`. Typing filters these items in place. The editor shifts the ranges to follow what
+  you type and cancels acceptance if you edit inside an extra replacement.
 - An item of kind `"snippet"` inserts an LSP snippet at the primary caret: `$n` and `${n}` are empty placeholders,
   `${n:default}` a placeholder with text, `${n|one,two|}` a choice (the first text), `${VAR:default}` a variable (`$VAR` and
   `${VAR}` insert nothing), `$0` the final stop, and `\$`, `\}` and `\\` escapes. A nested placeholder inserts its
@@ -655,6 +661,10 @@ let editor!: EditorRef;
   pagePosition, modifiers, clicks }`.
 - `caretBounds()` and `rangeBounds(range)`: where the caret and a range are, `{ bounds, pageBounds }` (in the editor
   and in the root view): a popup of the app's opens there.
+- `offsetAt(point)`: the offset in the text nearest `point`, in the root view's coordinates (as
+  `onTextPress`'s `pagePosition`): a caret placement without a press — the boundary nearest the
+  point, the start of its row left of the text, the end past a line's end. It follows scrolling
+  and moving the views around the editor; `null` before the editor is laid out.
 
 ```tsx
 const hover = signal<EditorHoverEvent | null>(null);
@@ -817,6 +827,7 @@ last one called wins, and `setScrollOffset` drops a waiting one.
 | `canUndo()`, `canRedo()` | `Promise<boolean>`: whether there is an edit to take back, or to do again. |
 | `caretBounds()` | `Promise<EditorBounds \| null>`: the primary caret's box, `{ bounds, pageBounds }`, in the editor (its scrolling applied) and in the root view; `null` before the editor is laid out. |
 | `rangeBounds(range)` | `Promise<EditorBounds[]>`: the boxes of `range`, one per row it covers. |
+| `offsetAt(point)` | `Promise<number \| null>`: the UTF-16 offset in the text nearest `point`, in the root view's coordinates (as `onTextPress`'s `pagePosition`): the boundary nearest the point, the start of its row left of the text, the end past a line's end; `null` before the editor is laid out. |
 | `scrollOffset()`, `setScrollOffset(offset)` | `Promise<Point>`: how far the text is scrolled; scrolls it to `{ x, y }`. |
 | `visibleRange()` | `Promise<EditorRange>`: the text the viewport shows, from its first row's start to its last row's end. |
 | `selectedText()` | `Promise<string>`: the primary selection's text. |

@@ -65,6 +65,12 @@ and the scrolling columns' origins move by whole device pixels (`region`, `on_pi
 scrolling columns are *slots* (`Slots`, `view.rs`): views made once and reused for the items the window brings into
 reach, so no view is made or dropped while scrolling, however far, and the cost of a scroll is the cells that change.
 
+`onScroll` and `scrollOffset()` use the body's logical offsets (`Geo.cx`, `Geo.cy`).
+`Dt::report` reads the same geometry for visible ranges, content and viewport sizes,
+and reports changes even within a single row or column. The sizes cover the scrolling
+columns between the fixed ones and the rows below the titles. `scrollToOffset` maps
+both coordinates through the same axes as `scrollToRow` and `scrollToColumn`.
+
 ## Huge tables
 
 Platforms keep scroll offsets and content sizes in 32-bit floats, so ten million rows cannot be a scroll view's
@@ -110,6 +116,13 @@ keeps its rows and shows them again as they were. A width set by a drag, `setCol
 and no longer grows. `autoFit` (`Dt::auto_fit`, run when the columns or the rows change) measures as `fitColumn` does
 and sets the base without settling or reporting, once per column; `Columns::updated` carries the bases, the settled
 and the fitted columns over by key, as it does the widths the user dragged.
+
+## Updating columns
+
+`Columns::updated` matches widths by key. If the key sequence changed, it uses the new definition order within
+each fixed zone; otherwise it keeps the user's moves, including when titles or visibility change. `onColumnMove`
+reports visible positions but includes hidden keys in `order`. To reset or restore an order after a drag, the app
+keeps `columns` in sync with that event: passing the previous input sequence again does not move columns.
 
 ## Hidden columns
 
@@ -201,4 +214,3 @@ methods the ref's. Deliberate differences:
   no column visibility.
 - A fit measures the cells' texts natively; `fitPadding` adds what the app's drawing adds to them (gpui-component
   asks its delegate to measure).
-

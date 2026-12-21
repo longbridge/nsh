@@ -688,6 +688,15 @@ impl EditorApi {
         self.ed().range_bounds(range)
     }
 
+    /// The offset in the text nearest to `point`, in the root view's
+    /// coordinates (as `onTextPress`'s `pagePosition`): the boundary
+    /// nearest the point, the start of its row left of the text and the
+    /// end past a line's end (`null` before the editor is laid out). It
+    /// follows scrolling and moving the views around the editor.
+    pub fn offset_at(&self, point: Point<Points>) -> Option<u32> {
+        self.ed.offset_at(point)
+    }
+
     /// How far the text is scrolled, down and to the right.
     pub fn scroll_offset(&self) -> Point<Points> {
         self.ed().scroll_offset()
@@ -792,10 +801,9 @@ impl EditorApi {
         self.ed().show_completions();
     }
 
-    /// Answers completion request `id` with `items`: the list shows them,
-    /// filtered by what has been typed since; `incomplete`, typing on asks
-    /// again. Dropped when stale (a request since, the caret left the
-    /// word); no items close the list.
+    /// Answers completion request `id` with `items`. Typing filters the list
+    /// in place. An incomplete list asks again on edits to the query.
+    /// Stale answers are dropped. An empty answer closes the list.
     pub fn present_completions(
         &self,
         id: u32,

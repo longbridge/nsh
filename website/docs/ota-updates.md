@@ -233,6 +233,23 @@ gh release create v1.2.1 dist/com.example.notes-13.nshpkg dist/latest.json dist/
 or next to each other on your host, the package first and the manifest and its signature last, so that no app finds a
 manifest whose package is not there yet. On GitHub, a release marked as a draft or prerelease is not offered.
 
+### Smaller downloads
+
+Pass earlier packages with `--previous-package` and `nsh update-manifest` writes a patch from each to the new package
+beside the manifest (`<package>.from-<build>-<id>.nshpatch`) and lists it in the entry's `deltas`; upload them with the
+package. An app that has one of those packages installed downloads the patch, rebuilds the new package from the one
+it has, checks it against the signed manifest and verifies it as it verifies any download. When the patch does not
+apply, or the app has none of those packages (a fresh install still running the code it was built with), it downloads
+the whole package. A patch that saves little, or between packages too large for a device to patch, is not written.
+
+```sh
+nsh update-manifest --package dist/com.example.notes-13.nshpkg \
+  --previous-package previous/com.example.notes-12.nshpkg --previous-package previous/com.example.notes-11.nshpkg \
+  --notes CHANGES.md --key keys/update.secret -o dist
+```
+
+Apps on older runtimes ignore `deltas` and download the whole package.
+
 ### From GitHub Actions
 
 Raise `version` and `build` in `nsh.json`, commit, and push a tag such as `v1.2.1`:

@@ -204,6 +204,19 @@ impl<M: TextEngine> Core<M> {
             if let Some(size) = content {
                 self.set_scroll_content(key, size);
             }
+            // And its behavior, before any zoom it is made for: the
+            // platforms make it zoomable from its zoom limits and drop a
+            // zoom to a view that does not zoom. Marked, it would go out
+            // with the next round's flush, after this round's commands.
+            if flags & dirty::SCROLL_BEHAVIOR != 0
+                && let Some(scroll) = &self.nodes[key as usize].scroll
+            {
+                self.mount.push(MountItem::ScrollBehavior {
+                    id,
+                    behavior: Box::new(scroll.behavior.clone()),
+                });
+                flags &= !dirty::SCROLL_BEHAVIOR;
+            }
             if kind == Kind::Canvas
                 && self.nodes[key as usize]
                     .rare()

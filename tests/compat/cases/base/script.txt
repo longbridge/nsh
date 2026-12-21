@@ -4940,8 +4940,9 @@ expect Accepted: println
 type label:Complete .
 expect Requested: 2 - character
 tap text:private
-expect Completed: println.private
-expect Accepted: private
+# additionalTextEdits apply to the text before the completion.
+expect Completed: use io; println.private
+expect Accepted: private with use io;
 # A pause in typing asks for an inline completion, shown at the caret.
 type label:Complete (
 expect Inlined: 1
@@ -5123,6 +5124,22 @@ expect ReportPaste: insert:ok html 0 files 0 tooLarge 0 uris 0
 expect ReportValue: okinit
 covers [events] onPaste
 covers [props] pasteBehavior
+
+# base-editor-offset
+tap id:case-base-editor-offset
+# The point is over the third row before the scroll and the sixth after
+# the ancestor scrolls the editor up by 60 points, with the app's own
+# view over the editor (a cell's shield) taking its presses.
+expect Offset: none
+tap id:query
+expect Offset: 12
+scroll id:scroll 0 60
+tap id:query
+expect Offset: 30
+scroll id:scroll 0 0
+tap id:query
+expect Offset: 12
+covers [nsh/base] Editor
 
 # base-diff
 tap id:case-base-diff
@@ -5324,6 +5341,13 @@ style parent:parent:text:fig backgroundColor #110000ff
 expect No fruit
 expect Fetching fruit
 expect More: 1
+# Changing the key sequence moves both titles and cells without a drag event.
+tap id:reverse
+tap id:dump
+expect Order: Qty,Name / 1,apple moves: 0
+tap id:reverse
+tap id:dump
+expect Order: Name,Qty / apple,1 moves: 0
 covers [props] DataTable.groups
 covers [props] DataTable.renderHeaderCell
 covers [props] DataTable.fontSize
@@ -5385,6 +5409,23 @@ key enter
 expect Activated: 1
 covers [events] DataTable.onRowActivate
 
+# base-data-table-scroll
+# Both axes exceed the native scroll limit. The ref and the event use
+# logical points even when the native scroll views use scaled offsets.
+tap id:case-base-data-table-scroll
+expect Body 0,0 4000000x4000000 in 300x160
+tap id:partial
+expect Body 17,9 4000000x4000000 in 300x160
+tap id:read
+expect Read 17,9
+tap id:resize
+expect Body 17,9 3500000x4000000 in 300x160
+tap id:edge
+expect Body 0,3999840 3500000x4000000 in 300x160
+tap id:read
+expect Read 0,3999840
+covers [events] onScroll
+
 # base-data-table-fit-grow
 tap id:case-base-data-table-fit-grow
 # The name column fits its text once the rows come; the qty column grows
@@ -5399,6 +5440,7 @@ tap text:RunSession
 expect Schema: doc,paragraph,text 0 doc
 expect Parse: 2 heading
 expect References: [Guide](/guide)
+expect Nested emphasis: Note[bold,italic]: save[bold]
 expect Link label: https://example.org /guide Guide
 expect URL labels: true /doc true /map.png
 expect Destinations: docs\#intro My Docs\#1.png
@@ -5407,8 +5449,13 @@ expect Destination controls: true true
 expect Title blank lines: true true
 expect Label blank lines: /doc true /map.png true
 expect Literal entities: /&copy; /&#35;.png &amp;
+expect Paragraph indentation: 4 true
 expect Code span: [ a ]
 expect Heading hashes: Issue ###
+expect Multiline heading: 1 heading 2 true
+expect List item blocks: 1 heading blockquote codeBlock bulletList
+expect Adjacent lists: 2 1 5
+expect Code language: codeBlock a`b hello heading
 expect Serialize: a|b
 expect Check: 1
 expect Plugin: watch true

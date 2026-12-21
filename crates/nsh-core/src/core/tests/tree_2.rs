@@ -1978,6 +1978,13 @@ fn parent_corners_follow_the_parent_inside_its_border_and_padding() {
     // `rounded-3xl` is 24 points, `border` 1.
     assert_eq!(radii(&view_style_of(&batch, 3).unwrap()), [23.0; 4]);
     assert_eq!(radii(&view_style_of(&batch, 4).unwrap()), [23.0; 4]);
+    // The mounted radii track the used border even without a style edit.
+    at_ratio(&mut c, 1.25);
+    let batch = c.commit().unwrap();
+    for id in [3, 4] {
+        assert_eq!(radii(&view_style_of(&batch, id).unwrap()), [24.0 - 0.8; 4]);
+    }
+    at_ratio(&mut c, 1.0);
     // Padding moves the inner edge in further.
     c.apply(class_op(2, "rounded-3xl border p-2")).unwrap();
     let batch = c.commit().unwrap();

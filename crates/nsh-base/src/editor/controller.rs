@@ -190,6 +190,9 @@ pub(crate) struct Ed {
     pub(crate) rows_left: Signal<Points>,
     /// The height of the vertical scroll view's content.
     pub(crate) content_height: Signal<Points>,
+    /// The height of the editor's box, its border included: what it holds
+    /// around the vertical scroll view.
+    pub(crate) box_height: Signal<Points>,
     /// Scrolling while a drag selects past the viewport's edge.
     autoscroll: Rc<RefCell<AutoScroll>>,
     /// The selection a touch made, its handles and their drag.
@@ -283,6 +286,7 @@ impl Ed {
             expansions: Rc::default(),
             rows_left: signal(px(0.0)),
             content_height: signal(px(0.0)),
+            box_height: signal(px(0.0)),
             autoscroll: Rc::default(),
             touch: super::touch::Touch::new(),
             rows_window: Default::default(),
@@ -717,6 +721,7 @@ impl Ed {
                 self.completion_moved();
             }
             Outcome::Edited(changes) => {
+                self.record_completion_changes(&changes);
                 {
                     let mut st = self.st.borrow_mut();
                     st.changed(&changes);
@@ -950,6 +955,7 @@ impl Ed {
             return;
         }
         if let Outcome::Edited(changes) = outcome {
+            self.record_completion_changes(&changes);
             {
                 let mut st = self.st.borrow_mut();
                 st.changed(&changes);
@@ -1608,8 +1614,8 @@ impl Ed {
                 return 0;
             };
             let st = &mut *st;
-            let ranges =
-                search::replace_all(&st.buffer, &st.matches, &search, &mut st.compiled, with);
+            let matches = st.matches_to_replace();
+            let ranges = search::replace_all(&st.buffer, &matches, &search, &mut st.compiled, with);
             if ranges.is_empty() {
                 return 0;
             }

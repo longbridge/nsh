@@ -427,11 +427,35 @@ final class Native {
     static native void press(long handle, int id, int kind, float x, float y, float pageX, float pageY,
             int modifiers, int clicks);
 
+    /** {@code text} (and {@code html}, empty when none) dropped on view {@code id} at ({@code x}, {@code y}) of the surface (dp). */
+    static native void textDrop(long handle, int id, String text, String html, float x, float y);
+
     /**
      * An event with an object payload ({@code Double}, {@code Boolean} or
      * {@code String} values), or a single value when {@code keys} is null.
      */
     static native void eventMap(long handle, int id, int kind, String[] keys, Object[] values);
+
+    /**
+     * Web view {@code id}'s page started download {@code download} ({@code DownloadOffer}): its URL, the file name
+     * the page suggests, its type (null: unknown), and where its bytes come from ({@code "request"}: a request NSH
+     * makes; {@code "none"}: the page holds them).
+     */
+    static native void downloadOffer(long handle, int id, String download, String url, String filename, String mimeType,
+            String source);
+
+    /** Download {@code download} of web view {@code id} received {@code received} bytes ({@code DownloadProgress}). */
+    static native void downloadProgress(long handle, int id, String download, long received);
+
+    /**
+     * Download {@code download} of web view {@code id} stopped writing ({@code DownloadEnd}): {@code finished} with
+     * {@code bytes}, or failed with {@code code} (null: none) and {@code message}.
+     */
+    static native void downloadEnd(long handle, int id, String download, boolean finished, long bytes, String code,
+            String message);
+
+    /** The core's web view request {@code request} (its id) was carried out: {@code error} null, or why not. */
+    static native void webViewReply(long handle, int id, String request, String error);
 
     /**
      * `onPaste`: the pasted text, the images opened ({@link Picker.Handles}: read here into native memory, at most

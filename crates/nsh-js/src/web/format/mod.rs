@@ -893,7 +893,9 @@ enum Defaults {
 /// formats as local time does. The system's as the C library computing
 /// them reads it ([`system_zone`]); where that is out of its sight
 /// (Windows, Android), the platform's report of the same setting
-/// ([`reported_zone_name`]); `None` for a zone without a name.
+/// ([`reported_zone_name`]); `None` for a zone without a name, where
+/// `resolvedOptions()` reports the current offset instead, local time
+/// only in the half of the year it was taken from.
 fn local_zone_name(cx: Ctx) -> R<Option<String>> {
     match system_zone() {
         SystemZone::Named(name) => Ok(Some(name)),

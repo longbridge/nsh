@@ -1601,6 +1601,130 @@ fn rows_arriving_as_the_viewport_grows_keep_the_list_at_its_end() {
     );
 }
 
+/// List 2's scroll view as a platform keeps it: the offset clamped to the
+/// content and the viewport whenever one of them changes (see "Platforms
+/// clamp scroll offsets to the content" in `docs/dev/pitfalls.md`).
+#[derive(Default)]
+struct ClampingScroll {
+    viewport: f32,
+    content: f32,
+    offset: f32,
+}
+
+impl ClampingScroll {
+    fn apply(&mut self, batch: &MountBatch) {
+        for item in &batch.items {
+            match item {
+                MountItem::Frame { id: 2, frame } => self.viewport = frame.size.height.0,
+                MountItem::ScrollContent { id: 2, size } => self.content = size.height.0,
+                MountItem::ScrollBy { id: 2, dy, .. } => self.offset += dy.0,
+                MountItem::Command {
+                    id: 2,
+                    command: Command::ScrollTo { y, .. },
+                } => self.offset = y.0,
+                _ => continue,
+            }
+            self.offset = self
+                .offset
+                .clamp(0.0, (self.content - self.viewport).max(0.0));
+        }
+    }
+}
+
+/// An inverted list at its end whose viewport and header grow by as much
+/// in one commit (a chat's bottom panel taking the software keyboard's
+/// place: the list grows under the panel, and the header that keeps its
+/// newest rows clear of it grows with it) keeps its distance from the end
+/// without a scroll. The platform must still learn the grown content before
+/// the grown frame, or the frame's growth clamps the offset to the old
+/// content and the newest rows end up under the panel, with no scroll for
+/// the core to send them back with.
+#[test]
+fn an_inverted_list_whose_viewport_and_header_grow_together_stays_at_its_end() {
+    // Twelve rows: the old content (12 × 50 + 60) is shorter than the grown
+    // viewport, the offset clamps to 0. Forty: it clamps by the growth.
+    for rows in [12, 40] {
+        let mut c = core();
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::List,
+                },
+                style_op(2, &[("height", StyleValue::Number(300.0))]),
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::EstimatedItemSize(px(50.0)),
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Inverted(true),
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Count(rows),
+                },
+                Op::Create {
+                    id: 3,
+                    tag: Tag::Cell,
+                },
+                Op::SetProp {
+                    id: 3,
+                    prop: Prop::Slot(CellSlot::Header),
+                },
+                style_op(3, &[("height", StyleValue::Number(60.0))]),
+                Op::Insert {
+                    parent: 2,
+                    child: 3,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        let mut native = ClampingScroll::default();
+        let (mut next_id, mut cells) = (100, Vec::new());
+        native.apply(&c.commit().expect("the list"));
+        while render_binds(&mut c, &mut next_id, &mut cells, 50.0) > 0 {
+            if let Some(batch) = c.commit() {
+                native.apply(&batch);
+            }
+        }
+        let content = rows as f32 * 50.0 + 60.0;
+        assert_eq!(
+            native.offset,
+            content - 300.0,
+            "{rows} rows: opens at its end"
+        );
+
+        apply(
+            &mut c,
+            vec![
+                style_op(2, &[("height", StyleValue::Number(600.0))]),
+                style_op(3, &[("height", StyleValue::Number(360.0))]),
+            ],
+        );
+        let batch = c.commit().expect("a batch");
+        assert!(
+            !batch
+                .items
+                .iter()
+                .any(|i| matches!(i, MountItem::ScrollBy { id: 2, .. })),
+            "{rows} rows: the end did not move, nothing scrolls"
+        );
+        native.apply(&batch);
+        assert_eq!(
+            native.offset,
+            content + 300.0 - 600.0,
+            "{rows} rows: the grown content reaches the platform before the grown frame"
+        );
+    }
+}
+
 #[test]
 fn follow_end_keeps_its_place_while_the_last_row_reveals() {
     // #2218: a scroll to the new end lands at once while the row slides

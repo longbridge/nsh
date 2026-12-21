@@ -184,6 +184,13 @@ pub(crate) trait Hosted {
     fn clips_to_bounds(&self) -> bool {
         false
     }
+
+    /// True for surface-level system or dev overlays hosted on a root view
+    /// (alerts, dev error/reload overlays) that stay interactive even if the
+    /// host view sets `pointerEvents: "box-only"`.
+    fn bypasses_box_only(&self) -> bool {
+        false
+    }
 }
 
 /// An item a view hosts at `rect` (view coordinates).
@@ -499,6 +506,9 @@ struct Node {
     /// Fast-path flag: true only while this node has an entry in the
     /// thread-local motion cache.
     has_motion_cache: Cell<bool>,
+    /// Scroll views in this subtree, including this view. Nested bars
+    /// follow a parent that scrolled without walking the other children.
+    scrolls: Cell<u32>,
 }
 
 thread_local! {
@@ -615,6 +625,7 @@ impl NshView {
             cached_painted: Cell::new(None),
             anim_translating: Cell::new(0),
             has_motion_cache: Cell::new(false),
+            scrolls: Cell::new(u32::from(kind == ViewKind::Scroll)),
         }))
     }
 
@@ -1120,6 +1131,7 @@ impl NshView {
             let prev_parent = self.0.parent.replace(Weak::new()).upgrade();
             if let Some(prev_parent) = prev_parent {
                 prev_parent.children.borrow_mut().retain(|c| c != self);
+                NshView(prev_parent).track_scrolls(self.scroll_count(), false);
             }
             self.forget_painted();
             self.0.queued_in.set(None);
@@ -1135,6 +1147,7 @@ impl NshView {
             .unwrap_or(children.len());
         children.insert(at, self.clone());
         drop(children);
+        parent.track_scrolls(self.scroll_count(), true);
         // Its records count in its new parent's.
         if self.0.painted_below.get() {
             parent.mark_painted_below();
@@ -1226,6 +1239,7 @@ impl NshView {
         let parent = self.0.parent.replace(Weak::new()).upgrade();
         if let Some(parent) = parent {
             parent.children.borrow_mut().retain(|c| c != self);
+            NshView(parent).track_scrolls(self.scroll_count(), false);
         }
     }
 
@@ -1290,7 +1304,9 @@ impl NshView {
         }
         let invalidate = node.invalidate.borrow().clone();
         let old_root_id = invalidate.is_some().then(|| node.state.borrow().id);
+        let mut removed_scrolls = 0u32;
         for child in &attached {
+            removed_scrolls += child.scroll_count();
             child.0.changes.set(stamp);
             child.0.content_changes.set(stamp);
             child.forget_painted();
@@ -1303,6 +1319,7 @@ impl NshView {
             crate::render::clear_subtree_motion_caches(child);
             child.0.parent.replace(Weak::new());
         }
+        self.track_scrolls(removed_scrolls, false);
         if let Some(f) = invalidate {
             if has_natives {
                 f(InvalidateTarget::All);
@@ -1328,6 +1345,31 @@ impl NshView {
         }
         self.0.parent.replace(Weak::new());
         self.0.children.borrow_mut().clear();
+        self.0
+            .scrolls
+            .set(u32::from(self.kind() == ViewKind::Scroll));
+    }
+
+    fn track_scrolls(&self, count: u32, attached: bool) {
+        if count == 0 {
+            return;
+        }
+        let mut cur = Some(self.0.clone());
+        while let Some(node) = cur {
+            let current = node.scrolls.get();
+            debug_assert!(attached || current >= count);
+            node.scrolls.set(if attached {
+                current + count
+            } else {
+                current.saturating_sub(count)
+            });
+            cur = node.parent.borrow().upgrade();
+        }
+    }
+
+    /// Scroll views in this subtree, including this view.
+    pub(crate) fn scroll_count(&self) -> u32 {
+        self.0.scrolls.get()
     }
 
     fn subtree_has_natives(&self) -> bool {
@@ -1425,6 +1467,9 @@ impl NshView {
         let mut m = Mat4::new();
         let mut view = self.clone();
         while let Some(parent) = view.parent_view() {
+            if view.state().props.beyond_root {
+                break;
+            }
             {
                 let s = view.state();
                 let local = parent.state().child_matrix(&s);

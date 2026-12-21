@@ -255,6 +255,16 @@ variables, `$0` and the escapes `\$`, `\}`, `\\`; a nested placeholder, a choice
 text (a variable without one nothing). The first stop is selected, Tab and Shift+Tab walk the stops by number (all
 the placeholders of a number selected and edited together), `$0` or else the text's end is last, and Tab past it,
 Escape, the focus going or an edit outside the placeholders ends the walk (`SnippetSession`).
+
+`additionalTextEdits` uses the same `EditorEdit` values as the ref's `edit`. Typing filters these items
+locally too. The session keeps a shared snapshot of the request text and the changes since it. A provisional
+list keeps its own snapshot until the new answer arrives. On acceptance the editor checks the chosen item's
+UTF-16 positions against that snapshot and maps the ranges through the changes at all carets. A change through
+an extra edit, an invalid range, an overlap or a shared start cancels the whole acceptance, including
+`onCompletionAccept`. The editor applies the extra edits once alongside
+the primary and matching secondary replacements in `replace_in_one_step`. Snippet stops account for the byte length
+of earlier replacements after line ending normalization.
+
 The list is an overlay (`<Overlay>`, which never takes the focus) anchored to a 1 point view at the query's start on
 the caret's row, in the rows' box, so the core places it below (above without room) and follows the scrolling; it
 makes only the rows in view of its own scroll view (ten at most show), sized to the widest label and detail in the

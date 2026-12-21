@@ -142,6 +142,10 @@ layout and whenever the offset, scrollable content size, or viewport size change
 `scrollToPosition` animates by default. Set `animated: false` in its options to move immediately. A position in a
 long document can be revealed before its block has been laid out.
 
+When the editor's box gets shorter — the software keyboard lifted over the page, a window resized — with the caret
+in view, the editor scrolls to keep the caret in view, as a multiline `Input` does. A caret out of view (the reader
+scrolled elsewhere) is not brought back by a resize.
+
 ### Touch selection
 
 On iOS and Android the editor selects as the platform's own text views do. A long press selects the word under the
@@ -306,6 +310,9 @@ returns the document with its attribute defaults filled in. `nodes`, `marks` and
 maps to the starter schema's names (`paragraph`, `heading`, `blockquote`, `codeBlock`, `bulletList`,
 `orderedList`, `listItem`, `bold`, `italic`, `code`, `link`, `strike`).
 
+Bold and italic can start together and end at different points. After you export and reimport
+`**_Note_: save**` as Markdown, the whole phrase stays bold and only `Note` stays italic.
+
 RichEditor displays `[https://example.org](/guide "Guide")` as `https://example.org`.
 The link points to `/guide` and has the title `Guide`.
 URLs such as `https://example.org/file_name` stay intact in link text and image alt text
@@ -321,6 +328,23 @@ It also preserves literal text in link and image URLs and titles. For example, i
 When you remove a link, its text stays unlinked across Markdown export and import.
 For example, RichEditor writes a plain `https://example.org` as `https\://example.org`.
 It also escapes the first dot in `www.example.org` and the `@` in plain email addresses.
+
+Paragraphs keep their leading spaces and tabs when you export and reimport Markdown.
+For example, RichEditor writes a space followed by `# Plan` as `&#32;# Plan` so the line stays a paragraph.
+
+Multiline headings stay together when you export and reimport Markdown.
+RichEditor can underline level-one and level-two headings with `===` or `---` to keep hard breaks between lines.
+It uses `&#13;` and `&#10;` where a literal line ending would split the heading or trim spaces.
+A hard break at the end of a heading or anywhere in levels three to six reads back as a newline in the text.
+
+If a list item starts with a heading, quote, code block or nested list, that block stays inside the item
+when you export and reimport Markdown.
+
+Adjacent lists stay separate when you export and reimport Markdown. Each ordered list keeps its starting number.
+For example, RichEditor can start one list with `1.` and the next with `5)`.
+
+RichEditor writes backticks in a code block's language as `&#96;` in Markdown.
+When you import it again, the block keeps its language and the following text stays outside the block.
 
 ## Commands
 
@@ -677,7 +701,8 @@ editor.run(insertMention(editor.suggestion("mention")!.range, "u1", "Joan"));
   `unsetLink()` removes the link around the selection.
   On the desktops and the web in the desktop idiom, the pointer resting on linked text shows the link's `title` and
   destination below the pointer, as [TextView's links](./text-view.md) do; pressing and typing in the link work as
-  before. Text an app's mark view renders shows what the app's element shows.
+  before. Text an app's mark view renders shows what the app's element shows. `link({ hint: false })` turns the hint
+  off for an app that shows its own link card; the app then shows where the link goes.
 - `characterCount(options?)`: `editor.characters(mode?)` counts the text's characters (`"textSize"`, UTF-16 units as
   JS's `length`) or the document's positions (`"nodeSize"`); `editor.words()` counts its words (Unicode word
   boundaries). With `limit`, changes that would go past it are refused and pasted content is trimmed to what fits;

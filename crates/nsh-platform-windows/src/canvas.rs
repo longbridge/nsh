@@ -2434,12 +2434,18 @@ impl<'a> Replay<'a> {
                     dc.SetTransform(&r.state.transform.then(&place).d2d());
                     // Gradients run in user space.
                     if let Some(Brush::Plain(brush)) = r.brush(&dc, &paint, alpha, &to_layout)? {
-                        dc.DrawTextLayout(
-                            Vector2 { X: 0.0, Y: 0.0 },
-                            &layout,
-                            &brush,
-                            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-                        );
+                        let draw = || {
+                            dc.DrawTextLayout(
+                                Vector2 { X: 0.0, Y: 0.0 },
+                                &layout,
+                                &brush,
+                                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                            )
+                        };
+                        match r.color(&paint) {
+                            Some(c) => crate::text::with_text_color(&dc, &color_f(c), draw),
+                            None => draw(),
+                        }
                     }
                 }
                 Ok(())

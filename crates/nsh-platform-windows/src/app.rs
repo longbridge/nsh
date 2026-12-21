@@ -890,6 +890,20 @@ fn run_on_this_thread(source: AppSource, options: AppOptions) -> std::process::E
         view.surface.environment.set(env);
     }
     crate::linking::launch(view.surface());
+    // Place and size the main window (including hidden-title-bar frame and
+    // restored monitor placement/DPI) BEFORE starting the engine so frame 1
+    // lays out at the window's real logical size and DPI rather than the
+    // default 1200x800 size.
+    view.place_main_window(&launch, kept);
+    // A main window that will show maximized or full screen (its kept
+    // placement or nsh.json mode, held while it is hidden, or the process's
+    // start-up show state: a shortcut set to "Run: Maximized", `start /max`)
+    // is shown now, cloaked, so that it is already at that size when the
+    // engine starts.
+    if !held && launch.visible_at_launch() {
+        pre_show_large_main(view.surface(), view.hwnd());
+    }
+    crate::window::sync_size_now(view.surface(), view.hwnd());
     match source {
         AppSource::Rust(root) => view.load(App::Rust(root)),
         AppSource::Bundle(bundle) => {
@@ -915,7 +929,6 @@ fn run_on_this_thread(source: AppSource, options: AppOptions) -> std::process::E
     crate::system::environment_applied(view.surface());
     crate::linking::attach(view.surface());
     install_shortcuts(&view);
-    view.place_main_window(&launch, kept);
     // The host never shows: the app opens the windows it declares.
     if !held && launch.visible_at_launch() {
         view.show();
@@ -947,6 +960,51 @@ fn run_on_this_thread(source: AppSource, options: AppOptions) -> std::process::E
     }
 }
 
+/// Whether the process was started asking its first window to show
+/// maximized (`STARTUPINFO.wShowWindow`: a shortcut set to "Run: Maximized",
+/// `start /max`), which Windows applies to the first `ShowWindow`.
+fn started_maximized() -> bool {
+    use windows::Win32::{
+        System::Threading::{GetStartupInfoW, STARTF_USESHOWWINDOW, STARTUPINFOW},
+        UI::WindowsAndMessaging::SW_SHOWMAXIMIZED,
+    };
+    if crate::headless::is_enabled() {
+        return false;
+    }
+    let mut info = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: a query filling a local struct.
+    unsafe { GetStartupInfoW(&mut info) };
+    info.dwFlags.contains(STARTF_USESHOWWINDOW) && i32::from(info.wShowWindow) == SW_SHOWMAXIMIZED.0
+}
+
+/// Shows hidden main window `hwnd`, cloaked, when it will show larger than
+/// its normal size (maximized or full screen: held while hidden, or the
+/// start-up show state), so the engine starts at the size the window shows
+/// in ([`run_on_this_thread`]). [`show_main`] later paints and uncloaks it.
+fn pre_show_large_main(surface: &Rc<Surface>, hwnd: HWND) {
+    if !crate::window_state::top_level(hwnd) {
+        return;
+    }
+    match crate::window::held_mode(hwnd) {
+        Some(WindowMode::Maximized | WindowMode::FullScreen) => {}
+        // Asked for maximized at start-up and for no mode of its own: held
+        // maximized, so it maximizes whatever the show below does with the
+        // start-up state (Windows applies it only to some first shows; a
+        // background app's `SW_SHOWNOACTIVATE` never takes it).
+        None if started_maximized() => {
+            crate::window::hold_mode(hwnd, Some(WindowMode::Maximized));
+        }
+        _ => return,
+    }
+    crate::window::set_cloaked(hwnd, true);
+    crate::window::fill_background(surface, hwnd);
+    crate::window::show_as_it_is(hwnd);
+    crate::window_state::enter_held_mode(hwnd);
+}
+
 /// Shows `surface`'s top-level window `hwnd`, in the mode nsh.json
 /// `window` opens it in. DWM composites it only once its background is
 /// drawn: it otherwise shows and animates the default light client surface,
@@ -955,13 +1013,14 @@ pub(crate) fn show_main(surface: &Rc<Surface>, hwnd: HWND) {
     surface.main_unshown.set(false);
     crate::window::set_cloaked(hwnd, true);
     crate::window::fill_background(surface, hwnd);
-    surface.paint();
     crate::window::show_as_it_is(hwnd);
+    crate::window_state::enter_held_mode(hwnd);
+    crate::window::sync_size_now(surface, hwnd);
+    surface.paint();
     crate::window::set_cloaked(hwnd, false);
     // The show's own messages worked the state out while the window was
     // still cloaked, and uncloaking sends the window none.
     crate::system::lifecycle_changed(surface);
-    crate::window_state::enter_held_mode(hwnd);
 }
 
 /// The content size of `hwnd` in points.
@@ -1309,6 +1368,91 @@ mod tests {
         assert!(!unregistering(
             args(&["-ToastActivated", "--nsh-unregister=1"]).into_iter()
         ));
+    }
+
+    #[test]
+    fn a_main_window_in_the_normal_mode_waits_hidden_for_its_show() {
+        use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+        struct DestroyOnDrop(HWND);
+        impl Drop for DestroyOnDrop {
+            fn drop(&mut self) {
+                // SAFETY: destroys the test's own window even on panic.
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+        if started_maximized() {
+            return;
+        }
+        let view = AppView::new(
+            None,
+            AppOptions {
+                size: (640, 400),
+                skip_taskbar: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let _guard = DestroyOnDrop(view.hwnd());
+        pre_show_large_main(view.surface(), view.hwnd());
+        // SAFETY: plain query on the test's own window.
+        assert!(!unsafe { IsWindowVisible(view.hwnd()) }.as_bool());
+    }
+
+    #[test]
+    fn a_maximized_main_window_pre_shows_cloaked_and_syncs_size() {
+        use windows::Win32::{
+            Graphics::Dwm::{DWM_CLOAKED_APP, DWMWA_CLOAKED, DwmGetWindowAttribute},
+            UI::WindowsAndMessaging::{IsWindowVisible, IsZoomed},
+        };
+        struct DestroyOnDrop(HWND);
+        impl Drop for DestroyOnDrop {
+            fn drop(&mut self) {
+                // SAFETY: destroys the test's own window even on panic.
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+        let view = AppView::new(
+            None,
+            AppOptions {
+                size: (320, 240),
+                skip_taskbar: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let _guard = DestroyOnDrop(view.hwnd());
+        // SAFETY: plain query on the test's own window.
+        assert!(!unsafe { IsWindowVisible(view.hwnd()) }.as_bool());
+        let initial_pixels = view.surface().pixel_size();
+        crate::window::hold_mode(view.hwnd(), Some(WindowMode::Maximized));
+        // `pre_show_large_main` cloaks before any `ShowWindow`, preventing a
+        // visible desktop flash while maximizing to measure its real size.
+        pre_show_large_main(view.surface(), view.hwnd());
+        crate::window::sync_size_now(view.surface(), view.hwnd());
+
+        let mut cloaked = 0u32;
+        // SAFETY: queries DWM cloak state into a local `u32` on the test's own window.
+        unsafe {
+            DwmGetWindowAttribute(
+                view.hwnd(),
+                DWMWA_CLOAKED,
+                (&raw mut cloaked).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        }
+        .unwrap();
+        assert_eq!(cloaked & DWM_CLOAKED_APP, DWM_CLOAKED_APP);
+        // SAFETY: plain queries on the test's own window.
+        unsafe {
+            assert!(IsWindowVisible(view.hwnd()).as_bool());
+            assert!(IsZoomed(view.hwnd()).as_bool());
+        }
+        assert!(crate::window::held_mode(view.hwnd()).is_none());
+        let synced_pixels = view.surface().pixel_size();
+        assert!(
+            synced_pixels.0 > initial_pixels.0 && synced_pixels.1 > initial_pixels.1,
+            "expected maximized pixel size {synced_pixels:?} to exceed initial {initial_pixels:?}"
+        );
     }
 
     #[test]

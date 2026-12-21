@@ -50,8 +50,8 @@ use std::{
 use nsh_core::{
     Color, EventKind, EventPayload, ImageSource, PayloadValue, ROOT_ID,
     desktop::{
-        DesktopCommand, Key, MenuAction, MenuItem, MenuLabels, MenuRole, Shortcut, WindowKind,
-        WindowRequest, menu_icon,
+        DesktopCommand, Key, MenuAction, MenuItem, MenuLabels, MenuRole, Shortcut, WindowControl,
+        WindowKind, WindowRequest, menu_icon,
     },
     geometry::{Edges, Points},
 };
@@ -378,12 +378,13 @@ fn frame_thickness(hwnd: HWND) -> i32 {
     }
 }
 
-/// Pixels per point of window `hwnd`: the surface's for its own window, the
-/// monitor's for one of the app's own.
+/// Pixels per point of window `hwnd`: live HWND DPI when valid, else the
+/// surface's scale (unit tests without an HWND).
 pub(crate) fn scale_of(surface: &Surface, hwnd: HWND) -> f32 {
-    match crate::window::app_window_root(hwnd) {
-        Some(_) => crate::window::dpi(hwnd) as f32 / 96.0,
-        None => surface.scale(),
+    if !hwnd.is_invalid() {
+        crate::window::dpi(hwnd) as f32 / 96.0
+    } else {
+        surface.scale()
     }
 }
 
@@ -921,6 +922,44 @@ fn toggle_maximize(hwnd: HWND) {
     };
     // SAFETY: a plain call.
     let _ = unsafe { ShowWindow(hwnd, show) };
+}
+
+/// Carries out a window caption control action (`windowControl` view or
+/// hidden title-bar button) on `hwnd`, honoring the window's attributes and
+/// full-screen state. Returns `false` when the window has no shell or refuses
+/// the action.
+pub(crate) fn window_control(surface: &Surface, hwnd: HWND, control: WindowControl) -> bool {
+    let Some(shell) = crate::window::shell(hwnd) else {
+        return false;
+    };
+    let attrs = shell.attrs();
+    match control {
+        WindowControl::Minimize if attrs.minimizable => {
+            set_hover(surface, hwnd, 0);
+            // SAFETY: a plain call.
+            let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+            true
+        }
+        WindowControl::Maximize if attrs.can_maximize() && !crate::window::is_full_screen(hwnd) => {
+            // Maximizing or restoring moves the caption buttons out from under
+            // the cursor without delivering a non-client leave first; drop
+            // hover immediately.
+            set_hover(surface, hwnd, 0);
+            toggle_maximize(hwnd);
+            true
+        }
+        WindowControl::Close if attrs.closable => {
+            // SAFETY: posting to a live window so closing does not re-enter
+            // caller dispatch (including UIA Invoke).
+            if unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok() {
+                shell.close_caption.set(true);
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
 }
 
 /// Window `hwnd` entered or left full screen: the menu bar and the title
@@ -1737,6 +1776,15 @@ fn is_button(code: u32) -> bool {
     matches!(code, HTMINBUTTON | HTMAXBUTTON | HTCLOSE)
 }
 
+fn button_control(code: u32) -> Option<WindowControl> {
+    match code {
+        HTMINBUTTON => Some(WindowControl::Minimize),
+        HTMAXBUTTON => Some(WindowControl::Maximize),
+        HTCLOSE => Some(WindowControl::Close),
+        _ => None,
+    }
+}
+
 fn set_hover(surface: &Surface, hwnd: HWND, code: u32) {
     if let Some(shell) = crate::window::shell(hwnd)
         && shell.hover.replace(code) != code
@@ -1857,22 +1905,10 @@ pub(crate) fn nc_mouse(
         }
         WM_NCRBUTTONUP => nc_context_menu_up(surface, hwnd),
         WM_NCLBUTTONUP if is_button(code) => {
-            if shell.pressed.replace(0) == code {
-                let attrs = shell.attrs();
-                match code {
-                    HTMINBUTTON if attrs.minimizable => {
-                        set_hover(surface, hwnd, 0);
-                        // SAFETY: a plain call.
-                        let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
-                    }
-                    HTMAXBUTTON if attrs.can_maximize() => toggle_maximize(hwnd),
-                    HTCLOSE if attrs.closable => {
-                        shell.close_caption.set(true);
-                        // SAFETY: posting to a live window.
-                        let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-                    }
-                    _ => {}
-                }
+            if shell.pressed.replace(0) == code
+                && let Some(control) = button_control(code)
+            {
+                let _ = window_control(surface, hwnd, control);
             }
             crate::window::invalidate(hwnd);
             surface.invalidate();
@@ -1949,6 +1985,17 @@ fn hold_press(
         view,
     });
     Some(LRESULT(0))
+}
+
+#[cfg(test)]
+pub(crate) fn set_window_press_for_test(surface: &Surface, view: crate::view::NshView) {
+    *surface.input.window_press.borrow_mut() = Some(WindowPress {
+        hwnd: HWND::default(),
+        pixels: (0, 0),
+        at: (0.0, 0.0),
+        screen: LPARAM(0),
+        view,
+    });
 }
 
 /// Takes window `hwnd`'s held press, if any.

@@ -761,6 +761,9 @@ extern "system" fn Java_com_longbridge_nsh_Native_create(
             // bitmaps with the on-screen canvas's painter.
             canvas_render: true,
             web_evaluate: true,
+            // A web view's downloads (`WebDownloads.java`): the core's
+            // `StartDownload` and `CancelDownload`.
+            webview_requests: true,
             // wgpu on Vulkan or GLES, in builds with it, until it finds no
             // GPU.
             shaders: nsh_engine::shader::LINKED,
@@ -1798,7 +1801,8 @@ fn pointer_type(kind: jint) -> nsh_core::PointerType {
 }
 
 /// A mouse event of view `id` (see `Native.mouse`): `onMouseEnter`,
-/// `onMouseMove` or `onMouseLeave`.
+/// `onMouseMove` or `onMouseLeave`, or the `onContextMenu` of its secondary
+/// button.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 extern "system" fn Java_com_longbridge_nsh_Native_mouse(
@@ -1819,7 +1823,10 @@ extern "system" fn Java_com_longbridge_nsh_Native_mouse(
     let Some(kind) = encode::kind_from(kind).filter(|k| {
         matches!(
             k,
-            EventKind::MouseEnter | EventKind::MouseMove | EventKind::MouseLeave
+            EventKind::MouseEnter
+                | EventKind::MouseMove
+                | EventKind::MouseLeave
+                | EventKind::ContextMenu
         )
     }) else {
         return;
@@ -1831,16 +1838,27 @@ extern "system" fn Java_com_longbridge_nsh_Native_mouse(
         cmd: modifiers & 8 != 0,
         alt_graph: false,
     };
-    // Android's hover events only come with no button down.
-    let event = nsh_core::MouseEvent::new(
-        point(px(x), px(y)),
-        point(px(page_x), px(page_y)),
-        modifiers,
-        None,
-    )
-    .with_pointer(pointer_type(pointer), 0.0, 0.0, 0.0);
+    let (position, page) = (point(px(x), px(y)), point(px(page_x), px(page_y)));
+    let payload = if kind == EventKind::ContextMenu {
+        EventPayload::ContextMenu(nsh_core::ContextMenuEvent::new(
+            position,
+            page,
+            modifiers,
+            Some(pointer_type(pointer)),
+        ))
+    } else {
+        // Android's hover events only come with no button down.
+        EventPayload::Mouse(
+            nsh_core::MouseEvent::new(position, page, modifiers, None).with_pointer(
+                pointer_type(pointer),
+                0.0,
+                0.0,
+                0.0,
+            ),
+        )
+    };
     if let Some(control) = host.control() {
-        control.dispatch_event(id as NodeId, kind, EventPayload::Mouse(event));
+        control.dispatch_event(id as NodeId, kind, payload);
     }
 }
 
@@ -2076,6 +2094,38 @@ extern "system" fn Java_com_longbridge_nsh_Native_paste(
             id as NodeId,
             EventKind::Paste,
             EventPayload::Paste(Box::new(paste)),
+        );
+    }
+}
+
+/// Text dropped on view `id` (see `Native.textDrop`).
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_textDrop(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    id: jint,
+    text: JString<'_>,
+    html: JString<'_>,
+    x: jfloat,
+    y: jfloat,
+) {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let text: String = env.get_string(&text).map(Into::into).unwrap_or_default();
+    let html: String = env.get_string(&html).map(Into::into).unwrap_or_default();
+    if text.is_empty() && html.is_empty() {
+        return;
+    }
+    if let Some(control) = host.control() {
+        control.dispatch_event(
+            id as NodeId,
+            EventKind::TextDrop,
+            EventPayload::TextDrop(Box::new(nsh_core::TextDrop::new(
+                text,
+                html,
+                point(px(x), px(y)),
+            ))),
         );
     }
 }
@@ -2329,6 +2379,163 @@ fn intern_event_key(key: &str) -> Option<&'static str> {
             .flat_map(|&(node, offset)| [node, offset])
             .find(|&field| field == other)?,
     })
+}
+
+/// A Java string, or `None` for null.
+fn java_string(env: &mut JNIEnv<'_>, s: &JString<'_>) -> Option<String> {
+    if s.is_null() {
+        return None;
+    }
+    env.get_string(s).ok().map(String::from)
+}
+
+/// Web view `id`'s page started a download (see `Native.downloadOffer`).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+extern "system" fn Java_com_longbridge_nsh_Native_downloadOffer(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    id: jint,
+    download: JString<'_>,
+    url: JString<'_>,
+    filename: JString<'_>,
+    mime_type: JString<'_>,
+    source: JString<'_>,
+) {
+    use nsh_core::webview::{self, DownloadOffer, WebDownloadSource};
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let (Some(download), Some(url)) = (
+        java_string(&mut env, &download),
+        java_string(&mut env, &url),
+    ) else {
+        return;
+    };
+    let source = match java_string(&mut env, &source).as_deref() {
+        Some("request") => WebDownloadSource::Request,
+        _ => WebDownloadSource::None,
+    };
+    let offer = DownloadOffer {
+        id: download,
+        url,
+        filename: java_string(&mut env, &filename).unwrap_or_default(),
+        mime_type: java_string(&mut env, &mime_type),
+        // Not the WebView's length: maybe a compressed one, and the core
+        // holds the file to a declared size.
+        bytes: None,
+        // The listener does not say how the page asked.
+        method: None,
+        source,
+    };
+    if let Some(control) = host.control() {
+        control.dispatch_event(
+            id as NodeId,
+            EventKind::DownloadOffer,
+            webview::download_offer(&offer),
+        );
+    }
+}
+
+/// A download of web view `id` received bytes (see `Native.downloadProgress`).
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_downloadProgress(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    id: jint,
+    download: JString<'_>,
+    received: jlong,
+) {
+    use nsh_core::webview::{self, DownloadProgress};
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let Some(download) = java_string(&mut env, &download) else {
+        return;
+    };
+    let progress = DownloadProgress {
+        id: download,
+        received: received.max(0) as u64,
+    };
+    if let Some(control) = host.control() {
+        control.dispatch_event(
+            id as NodeId,
+            EventKind::DownloadProgress,
+            webview::download_progress(&progress),
+        );
+    }
+}
+
+/// A download of web view `id` stopped writing (see `Native.downloadEnd`).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+extern "system" fn Java_com_longbridge_nsh_Native_downloadEnd(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    id: jint,
+    download: JString<'_>,
+    finished: jboolean,
+    bytes: jlong,
+    code: JString<'_>,
+    message: JString<'_>,
+) {
+    use nsh_core::webview::{self, DownloadEnd, DownloadOutcome};
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let Some(download) = java_string(&mut env, &download) else {
+        return;
+    };
+    let outcome = if finished != 0 {
+        DownloadOutcome::Finished {
+            bytes: bytes.max(0) as u64,
+        }
+    } else {
+        DownloadOutcome::Failed {
+            code: java_string(&mut env, &code),
+            message: java_string(&mut env, &message).unwrap_or_default(),
+        }
+    };
+    let end = DownloadEnd {
+        id: download,
+        outcome,
+    };
+    if let Some(control) = host.control() {
+        control.dispatch_event(
+            id as NodeId,
+            EventKind::DownloadEnd,
+            webview::download_end(&end),
+        );
+    }
+}
+
+/// The core's web view request was carried out (see `Native.webViewReply`).
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_webViewReply(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    id: jint,
+    request: JString<'_>,
+    error: JString<'_>,
+) {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    // The id the core gave, written in decimal (`encode.rs`).
+    let Some(request) = java_string(&mut env, &request).and_then(|r| r.parse::<u64>().ok()) else {
+        return;
+    };
+    let result = match java_string(&mut env, &error) {
+        Some(error) => Err(error),
+        None => Ok(nsh_core::JsonValue::Null),
+    };
+    if let Some(control) = host.control() {
+        control.dispatch_event(
+            id as NodeId,
+            EventKind::WebViewReply,
+            nsh_core::webview::reply(request, result),
+        );
+    }
 }
 
 #[unsafe(no_mangle)]

@@ -922,24 +922,34 @@ fn edge(dt: Dt, props: DataTableProps, which: Region, in_row: bool) -> impl Into
     let shown = move || dt.has_fixed(which) && part_styled(props, DataTablePart::FixedEdge);
     when(shown, move || {
         let dt = left_dt.clone();
-        part(
-            view()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .w(px(1.0))
-                .left(move || {
-                    let g = dt.geo();
-                    Length::from(px(match (which, in_row) {
-                        (Region::End, true) => 0.0,
-                        (Region::End, false) => dt.region_left(Region::End),
-                        (_, true) => g.fixed - 1.0,
-                        (_, false) => g.lead + g.fixed - 1.0,
-                    }))
-                }),
-            props,
-            DataTablePart::FixedEdge,
-        )
+        let top_dt = dt.clone();
+        let height_dt = dt.clone();
+        let el = view().absolute().w(px(1.0)).left(move || {
+            let g = dt.geo();
+            Length::from(px(match (which, in_row) {
+                (Region::End, true) => 0.0,
+                (Region::End, false) => dt.region_left(Region::End),
+                (_, true) => g.fixed - 1.0,
+                (_, false) => g.lead + g.fixed - 1.0,
+            }))
+        });
+        let el = if in_row {
+            el.top_0().bottom_0()
+        } else {
+            // Keep the body's edge to the rows' vertical span so it stops at
+            // the last row instead of running across empty space below it.
+            el.top(move || {
+                let g = top_dt.geo();
+                on_pixel((-g.cy).max(0.0))
+            })
+            .h(move || {
+                let g = height_dt.geo();
+                let top = (-g.cy).max(0.0);
+                let bottom = (g.y.total - g.cy).clamp(0.0, g.y.viewport);
+                Length::from(px((bottom - top).max(0.0) as f32))
+            })
+        };
+        part(el, props, DataTablePart::FixedEdge)
     })
 }
 
@@ -1605,7 +1615,7 @@ fn cell(
         let text_dt = dt;
         let line_dt = text_dt.clone();
         let label = text(move || match (row.get(), def.get()) {
-            (Some(row), Some(def)) => text_dt.cell_text(row, def),
+            (Some(row), Some(def)) => text_dt.display_cell_text(row, def),
             _ => SharedString::default(),
         })
         .number_of_lines(1)
