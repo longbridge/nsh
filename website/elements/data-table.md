@@ -87,6 +87,7 @@ booleans and strings show as text. Rust gives the rows a field at a time, each o
 | `fixed` | Where it stays while the other columns scroll under it: `true` or `"left"` at the left, leading the others; `"right"` at the right, after them (right after the scrolling columns while they fit, at the table's right edge once they overflow it). Fixed columns keep their order. |
 | `resizable`, `movable` | Whether a drag of its edge resizes it and a drag of its title moves it. Default the table's `resizableColumns` and `movableColumns`. |
 | `selectable` | Whether presses and keys can select the column or its cells. A column of buttons or checkboxes sets `false`. Default `true`. |
+| `render` | Whether its cells use the table's `renderCell`. Set `false` to keep native text. Omitted or `true` uses the renderer when present. |
 | `hidden` | Leaves the column out: no title, cells or width, and no part in selection. Its width and place stay, so showing it again restores them (`columnWidths()` still reports its width); group spans count the columns shown. Default `false`. |
 | `cellClass` | Classes of the column's cells, after the `cell` part's: paddings or alignment of one column. |
 | `headerClass` | Classes of the column's title, after the `headerCell` part's. |
@@ -338,20 +339,23 @@ the `group-hover:` classes of the row under the pointer. `renderHeaderCell` draw
 
 ```tsx
 <DataTable
-  columns={columns}
+  columns={columns.map((column) => ({ ...column, render: column.key === "status" }))}
   data={rows()}
-  renderCell={(cell) =>
-    cell.key === "status" ? (
-      <View class={cell.text === "open" ? "rounded bg-green-500/20 px-2" : "rounded bg-muted px-2"}>
-        <Text class="text-xs">{cell.text}</Text>
-      </View>
-    ) : (
-      <Text class="px-2 text-sm">{cell.text}</Text>
-    )
-  }
+  renderCell={(cell) => (
+    <View class="rounded bg-muted px-2">
+      <Text class="text-xs">{cell.text}</Text>
+    </View>
+  )}
   class="flex-1"
 />
 ```
+
+Set a column's `render` to `false` to keep its native text without calling `renderCell`.
+The example draws only `status` through the renderer. Other columns keep their text alignment, font and sign classes.
+Omitting `render`, or setting it to `true`, preserves the existing table-wide renderer behavior.
+Without `renderCell`, all columns show native text. The flag follows the column through moves, hiding and scrolling.
+In Rust, set `column.render = Some(false)` on a `DataTableColumn` made from its default.
+Fitting, copying and `dump()` continue to use the supplied cell text, not the renderer's content.
 
 A view with `onPress` in a cell (a copy button) gets the presses on it, and the table then neither selects the row nor
 reports `onRowPress`; a press elsewhere in the cell selects as usual. Such a view gets `onPress`, without hover or

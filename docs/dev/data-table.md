@@ -20,6 +20,22 @@ supplies padding, colors, borders and state feedback through `classes` and `styl
 | `controller.rs` | `Dt` and `State`: props and the ref's work, revisions bindings subscribe to, presses, keys, resizing, moving, fitting, copying |
 | `view.rs` | The view, in layers (below) |
 
+## Choosing cell content
+
+`DataTableColumn.render` false keeps the column's native text even when the table has `renderCell`.
+Omitted or true uses that renderer; without one, every column stays native. `renderHeaderCell` is unchanged.
+In `view.rs`, `cell` follows the recycled slot's current definition index and `layout_rev` with one boolean memo.
+Its `when` selects `cell_content`'s existing custom or native path. Changing that boolean disposes the old content
+and its custom-cell registration. Ordinary row reuse retains the current content path and renderer key.
+Hidden columns and changes in display order use the same definition mapping as layout and input.
+
+Native cells get no renderer holder, render key or `CustomCells` registration, and never call JavaScript.
+Tables without `renderCell` bypass the new memo and branch entirely. Custom rows still share the existing row hash
+once per row and region, not once per cell. Column flags are read by index, without a key search or allocation.
+Text alignment, font inheritance, sign classes, fitting, copying and dumps remain on their existing native paths.
+`tests/base/data_table.rs` covers mixed content, input, flag changes, hidden/reordered columns and row/column reuse;
+`tests/compat/cases/base/base-data-table-render.tsx` checks the generated TSX API and runtime behavior.
+
 ## Layers
 
 The table is a body, a hit layer over it and a header (`view.rs`), from the bottom:

@@ -298,6 +298,13 @@ visible row and column ranges alone cannot report motion within a cell.
 gpui-component's `TableDelegate` have no column visibility. It names the state, as `StatusBar`'s `hidden` does,
 rather than a `visible` flag, and defaults false.
 
+`DataTableColumn.render?: boolean` (Rust `render: Option<bool>`) chooses whether that column uses the table's
+`renderCell`: false keeps native text, omitted or true uses the renderer when present. It extends column data with
+one flag and reuses `renderCell`'s vocabulary and callback, instead of adding another renderer or a mode type.
+GPUI Kit's table delegate renders every cell; AG Grid's `colDef.cellRenderer` and MUI Data Grid's `GridColDef.renderCell`
+choose custom content per column. NSH keeps its existing shared renderer and its default behavior, while allowing
+plain columns to bypass it. A renderer returning text or no content cannot recover the table's native text path.
+
 `panActivation`'s `direction` and `edge` have no counterpart in `gpui-kit` or react-native-gesture-handler (which
 says a direction with a one-sided `activeOffsetX` range). `edge` and its `left` / `right` / `top` / `bottom` are
 UIKit's `UIScreenEdgePanGestureRecognizer.edges` and AndroidX `ViewDragHelper`'s `EDGE_*`; `direction` and its

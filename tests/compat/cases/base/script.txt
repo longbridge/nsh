@@ -5287,6 +5287,47 @@ covers [props] DataTable.renderCell
 covers [events] DataTable.onSortChange
 covers [events] DataTable.onVisibleRowsChange
 
+# base-data-table-render
+tap id:case-base-data-table-render
+expect Custom action:0 go0 old
+expect fruit0
+style text:fruit0 fontFamily Menlo
+style text:fruit0 fontSize 18
+style text:fruit0 textAlign right
+absent Custom name:0 fruit0 old
+tap id:custom-action-0
+expect Pressed: action:0
+expect Selected: none
+tap text:fruit0
+expect Selected: 0:1
+tap id:toggle-render
+expect Custom name:0 fruit0 old
+tap id:toggle-render
+expect fruit0
+absent Custom name:0 fruit0 old
+tap id:reverse
+tap id:dump
+expect Dump: Name,Action / fruit0,go0
+tap id:toggle-hidden
+absent Custom action:0 go0 old
+expect fruit0
+tap id:toggle-hidden
+expect Custom action:0 go0 old
+tap id:update
+expect Custom action:0 go0 new
+expect fruit0
+tap id:jump
+expect Custom action:80 go80 new
+expect fruit80
+absent Custom name:80 fruit80 new
+tap id:custom-action-80
+expect Pressed: action:80
+tap id:top
+expect Custom action:0 go0 new
+expect fruit0
+covers [props] DataTable.columns
+covers [props] DataTable.renderCell
+
 # base-data-table-props
 tap id:case-base-data-table-props
 # Group labels above the titles, the titles drawn by the app.

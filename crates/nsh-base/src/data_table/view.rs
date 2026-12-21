@@ -1449,9 +1449,45 @@ fn next_cell_key() -> u64 {
     })
 }
 
-/// A cell of `row`: drawn by `renderCell` when it is given the hash of the
-/// row's fields (`body_row`), else its text.
+/// A recycled slot follows its current column's choice of content. Tables
+/// without a renderer keep the native path without this extra binding.
 fn cell(
+    dt: Dt,
+    row: Memo<Option<usize>>,
+    def: Memo<Option<usize>>,
+    which: Region,
+    w: Windows,
+    row_hash: Option<Memo<u64>>,
+) -> impl IntoElement {
+    let Some(row_hash) = row_hash else {
+        return cell_content(dt, row, def, which, w, None).into_element();
+    };
+    let custom = {
+        let dt = dt.clone();
+        computed(move || {
+            dt.layout_rev.get();
+            def.get().is_some_and(|def| {
+                dt.st
+                    .borrow()
+                    .defs
+                    .get(def)
+                    .is_some_and(|column| column.render.unwrap_or(true))
+            })
+        })
+    };
+    let native_dt = dt.clone();
+    when(
+        move || custom.get(),
+        move || cell_content(dt.clone(), row, def, which, w, Some(row_hash)),
+    )
+    .otherwise(move || cell_content(native_dt.clone(), row, def, which, w, None))
+    .into_element()
+}
+
+/// A cell of `row`: drawn by `renderCell` when it is given the hash of the
+/// row's fields (`body_row`), else its native text. Only the custom path
+/// registers a view for forwarded presses and hovers.
+fn cell_content(
     dt: Dt,
     row: Memo<Option<usize>>,
     def: Memo<Option<usize>>,
