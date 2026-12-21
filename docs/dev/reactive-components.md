@@ -278,7 +278,16 @@ bindings, and pushes `Op`s into a queue the core applies, exactly as JS's ops ar
    and applies the ops it queued.
 2. Events for its nodes go to the closures registered for them (the core's routing of odd ids stays); a closure writes
    signals; the graph runs the dependent bindings in one batch; their ops are applied before the commit.
-3. A prop from JS writes the prop's signal in the same way.
+3. A prop from JS writes the prop's signal in the same way. The adjacent Rust-prop ops of one node within one sync run are
+   written in one batch (`Core::apply_run`): the effects they queue run in one pass at the end, each once, with the props
+   of that batch set. A getter that creates another component between two writes splits the batch. The JS host, and the browser's (`web/browser/components.js`, ops 210 and 211), mark where an
+   update's props begin and end, so the props of two updates are never one batch, and two writes of one prop, one per
+   update, each reach the component. A prop that fails keeps its old value, and the others still apply. An effect
+   that writes a signal another effect reads runs that reader in the round after the effects the run queued, not before
+   the next prop is set, so the order of the events a component emits from such effects can differ from one prop at a
+   time. A call of the component's methods ends the run, so it acts on what the props before it wrote. A method called in
+   a `batch(fn)` of the app's own promises nothing about the writes before it: set what the method must act on as a
+   prop of the component.
 4. Releasing the host disposes the component's owner: its bindings, its tasks and timers, its back listeners and its
    child components.
 

@@ -65,6 +65,11 @@ final class StackBox extends FrameLayout implements Node {
     /** The screens currently shown, bottom to top. */
     private final List<ScreenBox> shown = new ArrayList<>();
     private Animator transition;
+    /**
+     * The page the push {@link #transition} runs brings, and the one it covers, while it is a push: a pop of that page
+     * turns it back ({@link #turnsBack}).
+     */
+    private ScreenBox pushUpper, pushLower;
     /** The page transition through a shader playing, if any. */
     private NavTransition navTransition;
     /** A page change through a shader waiting for its screens' layout, and the screens it leaves. */
@@ -158,13 +163,15 @@ final class StackBox extends FrameLayout implements Node {
             dragEnded = gestureUpper;
             abandonGesture();
         }
+        // A pop of the page a push still brings turns that push back from where it got, without a jump.
+        float from = !pushing && turnsBack(newTop, oldTop) ? placed : 0;
         if (transition != null) transition.cancel();
         if (oldTop == newTop || oldTop == null || newTop == null) {
             settle(leaving);
             syncBottomBar(false);
             return;
         }
-        if (shaderAnimate(pushing ? oldTop : newTop, pushing ? newTop : oldTop, pushing, leaving,
+        if (from == 0 && shaderAnimate(pushing ? oldTop : newTop, pushing ? newTop : oldTop, pushing, leaving,
                 false)) {
             syncBottomBar(true);
             return;
@@ -176,7 +183,7 @@ final class StackBox extends FrameLayout implements Node {
             syncBottomBar(false);
             return;
         }
-        animate(pushing ? oldTop : newTop, pushing ? newTop : oldTop, pushing, animation == 1, 0, leaving, false);
+        animate(pushing ? oldTop : newTop, pushing ? newTop : oldTop, pushing, animation == 1, from, leaving, false);
         syncBottomBar(true);
     }
 
@@ -289,6 +296,7 @@ final class StackBox extends FrameLayout implements Node {
         }
         depthCue(null, 0);
         transition = null;
+        pushUpper = pushLower = null;
         mounter.updateBack();
     }
 
@@ -361,7 +369,15 @@ final class StackBox extends FrameLayout implements Node {
         });
         place(lower, upper, push ? 1 : progress, w, fade);
         transition = a;
+        pushUpper = push ? upper : null;
+        pushLower = push ? lower : null;
         a.start();
+    }
+
+    /** Whether a push still running brings {@code upper} over {@code lower}: a pop of it turns that push back. */
+    private boolean turnsBack(ScreenBox lower, ScreenBox upper) {
+        return pushUpper != null && pushUpper == upper && pushLower == lower && transition != null
+                && transition.isRunning();
     }
 
     /**
@@ -600,7 +616,7 @@ final class StackBox extends FrameLayout implements Node {
         // As in `animate`: the screens follow the finger as layers.
         slideLayer(lower);
         slideLayer(upper);
-        startFlight(upper, lower);
+        startFlight(upper, lower, 0);
         place(lower, upper, 0, getWidth(), upper.animation == 1);
         tell(upper, Native.TRANSITION_START, true);
     }
@@ -724,22 +740,24 @@ final class StackBox extends FrameLayout implements Node {
     protected void onDetachedFromWindow() {
         if (backProgress >= 0) backCancelled();
         if (backCancel != null) backCancel.end();
-        if (flight != null && transition != null) transition.end();
+        // As in `pop()`: `end()` on an animator not running starts and ends it again.
+        if (flight != null && transition != null && transition.isRunning()) transition.end();
         if (flight != null) flightEnded(flight.page);
         mounter.dropKept();
         super.onDetachedFromWindow();
     }
 
     /**
-     * Starts the flight of `upper`'s heroes into `lower`, ending one still running first. None flies before
+     * Starts the flight of `upper`'s heroes into `lower`, from where they are, with the pop `from` of the way already
+     * (a pop that turns the push back), ending one still running first. None flies before
      * Android 10 (render nodes are not public) or for a page that leaves through its `transitionShader`, which
      * takes the place of its animation: there the core moves the sources once the app takes the page out, as for
      * a pop the app makes.
      */
-    private void startFlight(ScreenBox upper, ScreenBox lower) {
+    private void startFlight(ScreenBox upper, ScreenBox lower, float from) {
         if (flight != null) flightEnded(flight.page);
         flight = android.os.Build.VERSION.SDK_INT >= 29 && !NavTransition.wanted(mounter, upper.id)
-                ? HeroFlight.start(this, upper, lower)
+                ? HeroFlight.start(this, upper, lower, from)
                 : null;
     }
 
@@ -763,7 +781,10 @@ final class StackBox extends FrameLayout implements Node {
         mounter.dropKept();
     }
 
-    /** The back button (or a completed back gesture): pops the top screen. */
+    /**
+     * The back button (or a completed back gesture): pops the top screen. A push or pop still running ends first, so
+     * one animator moves the pages: a push of the top screen turns back from where it got, any other lands.
+     */
     void pop() {
         if (backCancel != null) backCancel.end();
         if (!canPop()) return;
@@ -773,8 +794,15 @@ final class StackBox extends FrameLayout implements Node {
         ScreenBox lower = shown.get(shown.size() - 2);
         mounter.hideKeyboardIn(upper);
         boolean gesture = backProgress >= 0 && upper == gestureUpper;
-        // From where the gesture left the pages: a fade's alpha, a slide's offset.
-        float progress = gesture ? placed : 0;
+        boolean turning = !gesture && turnsBack(lower, upper);
+        // From where the gesture or the push left the pages: a fade's alpha, a slide's offset.
+        float progress = gesture || turning ? placed : 0;
+        // One that ended or was cancelled is left alone: `end()` on an animator not running starts and ends it again.
+        if (transition != null && transition.isRunning()) {
+            // The push stops where it got; another transition settles where it was going (a page it took off goes).
+            if (turning) transition.cancel();
+            else transition.end();
+        }
         ScreenBox dragged = gestureUpper;
         backProgress = -1;
         gestureUpper = gestureLower = null;
@@ -788,7 +816,7 @@ final class StackBox extends FrameLayout implements Node {
         List<ScreenBox> leaving = new ArrayList<>();
         leaving.add(upper);
         // The back button and the toolbar's arrow fly the heroes too.
-        if (!gesture) startFlight(upper, lower);
+        if (!gesture) startFlight(upper, lower, progress);
         else if (flight != null && flight.page != upper) flightEnded(flight.page);
         HeroFlight heroes = flight;
         if (heroes != null) heroes.returning = true;

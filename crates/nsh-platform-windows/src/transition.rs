@@ -300,7 +300,7 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
     let starting_out = view.state().live.as_ref().is_some_and(|l| l.leaving());
     let inherited = starting_out && ancestor_dying(view);
 
-    let (step, deadline, pure_move) = {
+    let (step, deadline, pure_move, geom_changed) = {
         let mut s = view.state_mut();
         let s = &mut *s;
         let Some(mut live) = s.live.take() else {
@@ -309,6 +309,8 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
         if inherited {
             live.leave_with_ancestor();
         }
+        let old_frame = s.frame;
+        let old_transform = s.transform();
         let was_pure = live.pure_translation(&s.style).is_some();
         // Finishing clears `ticking`: being done drops the frame client.
         let step = if surface.display_frame() {
@@ -321,9 +323,14 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
         if !live.idle() {
             s.live = Some(live);
         }
+        let geom_changed = step.removed || s.frame != old_frame || s.transform() != old_transform;
         let pure_move = was_pure && still_pure && !step.resized && !step.removed;
-        (step, deadline, pure_move)
+        (step, deadline, pure_move, geom_changed)
     };
+
+    if geom_changed {
+        crate::selectable_view::invalidate_cache(surface.key());
+    }
 
     if step.removed {
         if view.has_motion_cache() {

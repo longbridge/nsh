@@ -2363,7 +2363,8 @@ fn a_tooltip_shows_at_once_after_the_pointer_left_one_it_showed() {
     wait(&mut c, 1);
     assert!(tooltip_shown(&c, 2));
     // The pointer comes to a tool inside another whose tooltip it shows
-    // (it left none): at once.
+    // (it left none): at once, and the outer one's gives way to it (only
+    // the innermost hovered tooltip shows).
     let inner = 20;
     add(
         &mut c,
@@ -2380,7 +2381,124 @@ fn a_tooltip_shows_at_once_after_the_pointer_left_one_it_showed() {
         tooltip_shown(&c, inner),
         "while one the pointer showed is up"
     );
-    assert!(tooltip_shown(&c, 2));
+    assert!(!tooltip_shown(&c, 2), "the innermost alone shows");
+}
+
+/// A row with a tooltip and an item in it with its own: only the innermost
+/// shows. The row's waits while the pointer is on the item, and comes back
+/// when the pointer returns to the row.
+#[test]
+fn only_the_innermost_tooltip_shows() {
+    use StyleValue::Number;
+    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let mut c = core_on(crate::platform::Os::Linux);
+    add(
+        &mut c,
+        2,
+        Tag::View,
+        ROOT_ID,
+        &[
+            ("marginTop", Number(100.0)),
+            ("width", Number(300.0)),
+            ("height", Number(40.0)),
+        ],
+    );
+    add(
+        &mut c,
+        4,
+        Tag::View,
+        2,
+        &[("width", Number(80.0)), ("height", Number(40.0))],
+    );
+    add(
+        &mut c,
+        6,
+        Tag::View,
+        4,
+        &[("width", Number(20.0)), ("height", Number(20.0))],
+    );
+    // One at a time: the core's own ids for a tooltip's overlay come per commit.
+    give_tooltip(&mut c, 2, 10, "The row");
+    c.commit();
+    give_tooltip(&mut c, 4, 14, "The tab");
+    c.commit();
+    give_tooltip(&mut c, 6, 18, "The close");
+    c.commit();
+    assert_eq!(c.overlay_state.tooltips.len(), 3);
+    let rest = |c: &mut Core<FakeEngine>| {
+        clock.advance_to(crate::time::now() + std::time::Duration::from_millis(600));
+        c.run_component_tasks();
+        c.commit()
+    };
+    // Which tooltip is up: its hint overlay's own state (the element's `tooltip`, `CoreTooltip`).
+    let shown = |c: &Core<FakeEngine>| -> Vec<String> {
+        [(2, "The row"), (4, "The tab"), (6, "The close")]
+            .iter()
+            .filter(|(on, _)| {
+                c.overlay_state
+                    .tooltips
+                    .get(on)
+                    .and_then(|t| c.key(t.overlay).ok())
+                    .and_then(|k| c.overlay(k))
+                    .is_some_and(|s| s.hint_shown())
+            })
+            .map(|(_, t)| t.to_string())
+            .collect()
+    };
+    let mouse = EventPayload::Mouse(crate::MouseEvent::default());
+    // The pointer comes over the row, then onto the tab inside it.
+    c.component_event(2, EventKind::MouseEnter, &mouse);
+    c.component_event(4, EventKind::MouseEnter, &mouse);
+    rest(&mut c);
+    assert_eq!(
+        shown(&c),
+        ["The tab"],
+        "the tab's alone, never the row's with it"
+    );
+    // Back onto the row (the tab left; the row never did): the row's comes once the pointer rests.
+    c.component_event(4, EventKind::MouseLeave, &mouse);
+    rest(&mut c);
+    assert_eq!(shown(&c), ["The row"]);
+    // Leaving the row hides its tooltip.
+    c.component_event(2, EventKind::MouseLeave, &mouse);
+    c.commit();
+    assert!(shown(&c).is_empty());
+    // Out-of-order MouseEnter across three levels (4, then 2, then 6):
+    // hovered_anchors records [4, 2, 6], yet leaving 6 must still return to
+    // the topological innermost ancestor (4), then leaving 4 returns to 2.
+    c.component_event(4, EventKind::MouseEnter, &mouse);
+    c.component_event(2, EventKind::MouseEnter, &mouse);
+    rest(&mut c);
+    assert_eq!(
+        shown(&c),
+        ["The tab"],
+        "outer MouseEnter does not show over an already-hovered inner tooltip"
+    );
+    c.component_event(6, EventKind::MouseEnter, &mouse);
+    rest(&mut c);
+    assert_eq!(
+        shown(&c),
+        ["The close"],
+        "innermost child wins over both outer ancestors"
+    );
+    c.component_event(6, EventKind::MouseLeave, &mouse);
+    rest(&mut c);
+    assert_eq!(
+        shown(&c),
+        ["The tab"],
+        "leaving the innermost returns to the middle ancestor regardless of enter order"
+    );
+    c.component_event(4, EventKind::MouseLeave, &mouse);
+    rest(&mut c);
+    assert_eq!(
+        shown(&c),
+        ["The row"],
+        "leaving the middle ancestor returns to the outermost"
+    );
+    c.component_event(2, EventKind::MouseLeave, &mouse);
+    c.commit();
+    assert!(shown(&c).is_empty());
 }
 
 #[test]

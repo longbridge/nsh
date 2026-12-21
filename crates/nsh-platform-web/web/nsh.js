@@ -1776,6 +1776,8 @@ class Player {
     this.mouseTracked = new Set();
     /** Views listening to `onWheel`; wheels look for none without. */
     this.wheelTracked = new Set();
+    /** Live scroll views, so nested bars update without querying the DOM. */
+    this.scrolls = new Set();
     // Shader views (`op_sh`), drawn on one WebGL 2 context (`shaderGl`).
     this.shaderViews = new Set();
     // Of the views' own style rules (`op_css`).
@@ -2882,6 +2884,7 @@ class Player {
     this.views.clear();
     this.mouseTracked.clear();
     this.wheelTracked.clear();
+    this.scrolls?.clear();
     this.relating = null;
     root._id = ROOT_ID;
     root._kind = "root";
@@ -3869,6 +3872,7 @@ class Player {
     el._events = new Set();
     el._animation = {};
     el._frame = null;
+    el._clips = kind === "scroll" || kind === "stack" || kind === "image";
     el.className = kind === "scroll" ? "nsh-v nsh-scroll" : "nsh-v";
     if (kind === "image") {
       const img = document.createElement("img");
@@ -3884,6 +3888,7 @@ class Player {
       el.classList.add("nsh-clip");
     }
     if (kind === "scroll") {
+      (this.scrolls ??= new Set()).add(el);
       el._spacer = document.createElement("div");
       el._spacer.className = "nsh-spacer";
       el.append(el._spacer);
@@ -4083,6 +4088,7 @@ class Player {
     this.views.delete(id);
     this.mouseTracked.delete(id);
     this.wheelTracked.delete(id);
+    if (el._kind === "scroll") this.scrolls?.delete(el);
     if (el._shader) this.dropShader(el);
     this.dropGpu(el, id);
     this.dropComponent(el);
@@ -4153,6 +4159,7 @@ class Player {
       if (el._links) this.linkStops(el);
     }
     this.placeFrame(el);
+    if (resized && el._clips) this.placeNestedBars(el);
     this.readingChanged(el.parentNode);
     if (resized && el._corners) this.placeCorners(el);
     if (from && from.some((v, i) => v !== el._frame[i])) {
@@ -4259,6 +4266,8 @@ class Player {
       const backdrop = CLASSES.rules.get(el._class)?.style.backdropFilter;
       el.classList.toggle("nsh-backdrop", !!backdrop && backdrop !== "none");
     }
+    const overflow = CLASSES.rules.get(el._class)?.style.overflow;
+    el._clips = !!(overflow && overflow !== "visible") || el._kind === "scroll" || el._kind === "stack" || el._kind === "image";
     if (border) {
       if (!el._border) el._border = document.createElement("div");
       el._border.className = `nsh-border ${this.styleClass(border)}`;
@@ -4268,8 +4277,7 @@ class Player {
       // its child views (a label on an outlined field covers it), over its
       // own fills (a shader, text runs); a clipping one (a rounded card with
       // a full-bleed image) has it over its children, as a layer border.
-      const overflow = CLASSES.rules.get(el._class)?.style.overflow;
-      el._borderOver = !!(overflow && overflow !== "visible") || el.classList.contains("nsh-scroll") || el.classList.contains("nsh-clip");
+      el._borderOver = el._clips || el.classList.contains("nsh-clip");
       let next = null;
       if (!el._borderOver) {
         next = el.firstChild;
@@ -7061,9 +7069,14 @@ class Player {
       tracks.delete(cellId);
       this.unstick(cell);
     }
+    let hasPinned = false;
     for (const [cellId, range] of ranges) {
       const cell = this.view(cellId);
       if (!cell) continue;
+      if (range[2]) {
+        hasPinned = true;
+        el._hasPinned = true;
+      }
       if (!cell._track) {
         // A frame update earlier in this batch may have started an animation
         // in content coordinates. Sticky positioning uses insets in the track.
@@ -7111,6 +7124,7 @@ class Player {
       cell._stickyOffset = undefined;
       this.placeTrack(cell);
     }
+    el._hasPinned = hasPinned;
   }
 
   /** `cell` leaves its track for its place among the list's cells. */
@@ -7179,6 +7193,7 @@ class Player {
       s.bottom = "auto";
       s.width = `${f[2]}px`;
       s.height = `${f[3]}px`;
+      this.placeBuiltInBar(list);
       return;
     }
     // The last one's range ends past the content: it travels to its end
@@ -7269,32 +7284,149 @@ class Player {
     return el._behavior?.bar ?? [0, 0, 0, 0];
   }
 
-  /** The edge `el`'s bar runs along (its right, or a horizontal view's bottom), moved in by its inset. */
-  barEdge(el) {
+  /** Whether `p` clips its descendants (without calling `getComputedStyle`
+   * on NSH views, whose clip state is tracked on `op_c` / `op_s`). */
+  isClipping(p) {
+    if (p._id !== undefined) return !!p._clips;
+    if (p.classList?.contains("nsh-layer") || p.classList?.contains("nsh-track")) return false;
+    if (typeof getComputedStyle !== "function") return false;
+    const st = getComputedStyle(p);
+    return /(auto|scroll|hidden|clip)/.test(`${st.overflow}${st.overflowX}${st.overflowY}`);
+  }
+
+  /** The part of `el` the scroll views and clips around it leave in sight,
+   * in `el`'s coordinates: a horizontal view taller than the one it is in
+   * keeps its bar on that part's bottom. Returns `null` when no ancestor
+   * clips `el` (avoiding layout reads on unnested scroll views). */
+  barVisible(el) {
+    let clippers = null;
+    for (let p = el.parentElement; p; p = p.parentElement) {
+      if (this.isClipping(p)) (clippers ??= []).push(p);
+      if (p === this.root) break;
+    }
+    if (!clippers) return null;
+    const z = this.cssZoom(el);
+    const r = el.getBoundingClientRect();
+    let top = 0, left = 0, bottom = el.clientHeight, right = el.clientWidth;
+    for (const p of clippers) {
+      const pr = p.getBoundingClientRect();
+      top = Math.max(top, (pr.top - r.top) / z);
+      left = Math.max(left, (pr.left - r.left) / z);
+      bottom = Math.min(bottom, (pr.bottom - r.top) / z);
+      right = Math.min(right, (pr.right - r.left) / z);
+    }
+    return { top, left, bottom, right };
+  }
+
+  /** The edge `el`'s bar runs along (its right, or a horizontal view's bottom),
+   * moved in by its inset, or `null` when nothing of `el` is visible. */
+  barEdge(el, visible = this.barVisible(el)) {
     const [, right, bottom] = this.barInset(el);
-    return el._horizontal ? el.clientHeight - bottom : el.clientWidth - right;
+    if (!visible) return el._horizontal ? el.clientHeight - bottom : el.clientWidth - right;
+    if (visible.bottom <= visible.top || visible.right <= visible.left) return null;
+    return el._horizontal ? visible.bottom - bottom : visible.right - right;
+  }
+
+  /** Writes `el`'s thumb style from already-read `thumb` and `edge`. */
+  applyBar(el, thumb, edge) {
+    if (!el._bar) return;
+    if (!thumb || edge === null) {
+      el._bar.firstChild.style.display = "none";
+      return;
+    }
+    const pos = edge - BAR_THICK - BAR_MARGIN;
+    const [start, len] = thumb;
+    el._bar.firstChild.style.cssText = el._horizontal
+      ? `left:${start}px;top:${pos}px;width:${len}px;height:${BAR_THICK}px`
+      : `left:${pos}px;top:${start}px;width:${BAR_THICK}px;height:${len}px`;
+  }
+
+  /** Translation that shifts a built-in bar (as large as `el`) to its visible
+   * trailing edge, or `[0, 0]` when unclipped or completely out of sight. */
+  builtInBarShift(el, visible) {
+    if (!visible || visible.bottom <= visible.top || visible.right <= visible.left) return [0, 0];
+    return [
+      el._horizontal ? 0 : visible.right - el.clientWidth,
+      el._horizontal ? visible.bottom - el.clientHeight : 0,
+    ];
+  }
+
+  /** Applies `[dx, dy]` to `el`'s pinned built-in bars without reading layout. */
+  applyBuiltInBar(el, dx, dy) {
+    for (const track of el.children) {
+      if (!track._pinned) continue;
+      const cell = track._anchor?.firstElementChild;
+      if (!cell) continue;
+      if (dx || dy) cell.style.translate = `${dx}px ${dy}px`;
+      else if (cell.style.translate) cell.style.translate = "";
+    }
+  }
+
+  /** Reads layout for nested scroll views under `el` before any DOM writes,
+   * walking only live scroll views (`this.scrolls`), never the DOM subtree. */
+  readNestedBars(el) {
+    if (!this.scrolls || this.scrolls.size <= 1) return null;
+    let updates = null;
+    for (const child of this.scrolls) {
+      if (child === el || !child.isConnected || !el.contains(child)) continue;
+      const hasOverlay = !!(child._bar && child._bar.firstChild?.style.display !== "none");
+      const hasBuiltIn = !!child._hasPinned;
+      if (!hasOverlay && !hasBuiltIn) continue;
+      const visible = this.barVisible(child);
+      const thumb = hasOverlay && this.barShown(child) ? this.barThumb(child) : null;
+      const edge = thumb ? this.barEdge(child, visible) : null;
+      const [dx, dy] = hasBuiltIn ? this.builtInBarShift(child, visible) : [0, 0];
+      (updates ??= []).push({ child, hasOverlay, thumb, edge, hasBuiltIn, dx, dy });
+    }
+    return updates;
+  }
+
+  /** Writes the nested bar updates gathered by `readNestedBars`. */
+  applyNestedBars(updates) {
+    for (const u of updates) {
+      if (u.hasOverlay) this.applyBar(u.child, u.thumb, u.edge);
+      if (u.hasBuiltIn) this.applyBuiltInBar(u.child, u.dx, u.dy);
+    }
+  }
+
+  /** Nested bars follow a parent that scrolled or resized: their visible part moved. */
+  placeNestedBars(el) {
+    const updates = this.readNestedBars(el);
+    if (updates) this.applyNestedBars(updates);
+  }
+
+  /** A built-in bar is as large as its scroll view. When ancestors clip
+   * the view, the bar's trailing edge moves to the visible part. */
+  placeBuiltInBar(el) {
+    if (el._hasPinned === false) return;
+    if (el._hasPinned === undefined) {
+      let any = false;
+      for (const track of el.children) {
+        if (track._pinned) { any = true; break; }
+      }
+      if (!any) return;
+    }
+    const [dx, dy] = this.builtInBarShift(el, this.barVisible(el));
+    this.applyBuiltInBar(el, dx, dy);
   }
 
   /** Shows `el`'s bar where its content is; it fades after `BAR_HOLD`
    * unless the mouse holds it. */
   showBar(el) {
     const thumb = this.barShown(el) ? this.barThumb(el) : null;
-    if (!thumb) {
+    const edge = thumb ? this.barEdge(el) : null;
+    if (!thumb || edge === null) {
       clearTimeout(el._barTimer);
       this.fadeBar(el);
       return;
     }
-    const edge = this.barEdge(el) - BAR_THICK - BAR_MARGIN;
     if (!el._bar) {
       el._bar = document.createElement("div");
       el._bar.className = "nsh-bar";
       el._bar.append(document.createElement("div"));
       el.insertBefore(el._bar, el.firstChild);
     }
-    const [start, len] = thumb;
-    el._bar.firstChild.style.cssText = el._horizontal
-      ? `left:${start}px;top:${edge}px;width:${len}px;height:${BAR_THICK}px`
-      : `left:${edge}px;top:${start}px;width:${BAR_THICK}px;height:${len}px`;
+    this.applyBar(el, thumb, edge);
     clearTimeout(el._barTimer);
     if (!el._barHeld) el._barTimer = setTimeout(() => this.fadeBar(el), BAR_HOLD);
   }
@@ -7323,6 +7455,7 @@ class Player {
     const [x, y] = [(e.clientX - r.left) / z, (e.clientY - r.top) / z];
     const [along, across] = el._horizontal ? [x, y] : [y, x];
     const edge = this.barEdge(el);
+    if (edge === null) return false;
     return across >= edge - BAR_GRAB && across <= edge && along >= thumb[0] - 4 && along <= thumb[0] + thumb[1] + 4;
   }
 
@@ -7399,7 +7532,9 @@ class Player {
     this.call((w) => {
       // Reading an offset after positioning the thumb forces a layout on every scroll.
       const { scrollLeft, scrollTop } = el;
+      const nested = this.readNestedBars(el);
       if (this.desktopUI) this.showBar(el);
+      if (nested) this.applyNestedBars(nested);
       // Kept for the fading edges, which then never read layout.
       el._offset = [scrollLeft, scrollTop];
       this.fadeEdges(el);

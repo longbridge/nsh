@@ -138,6 +138,74 @@ final class TestAgent {
         });
     }
 
+    /** The window the mouse hovers ({@link #hover}), null before it moved. */
+    private static View hovered;
+
+    /**
+     * The mouse moved to {@code x}, {@code y} in the window, with no button down: a mouse's hover
+     * events, as a tablet's or a Chromebook's mouse sends them. Into a window it was not over: an
+     * exit from the one it left, then an enter; within one: a move.
+     */
+    static void hover(NshView host, float x, float y) {
+        onMain(() -> {
+            View window = target(host);
+            if (window != hovered) {
+                if (hovered != null) hoverEvent(hovered, MotionEvent.ACTION_HOVER_EXIT, x, y);
+                hovered = window;
+                hoverEvent(window, MotionEvent.ACTION_HOVER_ENTER, x, y);
+            }
+            hoverEvent(window, MotionEvent.ACTION_HOVER_MOVE, x, y);
+            return null;
+        });
+    }
+
+    /**
+     * The mouse's secondary button pressed and released at {@code x}, {@code y} in the window, as a mouse reports
+     * it: the press ends a hover (an exit), the button comes with the down, and the mouse hovers again after the
+     * up.
+     */
+    static void rightClick(NshView host, float x, float y) {
+        onMain(() -> {
+            View window = target(host);
+            if (hovered == window) hoverEvent(window, MotionEvent.ACTION_HOVER_EXIT, x, y);
+            long down = SystemClock.uptimeMillis();
+            MotionEvent e = mouseEvent(down, MotionEvent.ACTION_DOWN, x, y, MotionEvent.BUTTON_SECONDARY);
+            window.dispatchTouchEvent(e);
+            e.recycle();
+            e = mouseEvent(down, MotionEvent.ACTION_UP, x, y, 0);
+            window.dispatchTouchEvent(e);
+            e.recycle();
+            hovered = window;
+            hoverEvent(window, MotionEvent.ACTION_HOVER_ENTER, x, y);
+            hoverEvent(window, MotionEvent.ACTION_HOVER_MOVE, x, y);
+            return null;
+        });
+    }
+
+    private static void hoverEvent(View window, int action, float x, float y) {
+        MotionEvent e = mouseEvent(SystemClock.uptimeMillis(), action, x, y, 0);
+        window.dispatchGenericMotionEvent(e);
+        e.recycle();
+    }
+
+    /**
+     * A mouse's {@code action} at {@code x}, {@code y} with {@code buttons} down ({@code MotionEvent.BUTTON_*}), of
+     * the gesture that went down at {@code down}.
+     */
+    private static MotionEvent mouseEvent(long down, int action, float x, float y, int buttons) {
+        MotionEvent.PointerProperties pointer = new MotionEvent.PointerProperties();
+        // The first pointer's id: the default, -1, is none, which a VelocityTracker refuses.
+        pointer.id = 0;
+        pointer.toolType = MotionEvent.TOOL_TYPE_MOUSE;
+        MotionEvent.PointerCoords at = new MotionEvent.PointerCoords();
+        at.x = x;
+        at.y = y;
+        at.pressure = buttons != 0 ? 1 : 0;
+        return MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, 1, new MotionEvent.PointerProperties[] {pointer},
+                new MotionEvent.PointerCoords[] {at}, 0, buttons, 1, 1, 0, 0,
+                android.view.InputDevice.SOURCE_MOUSE, 0);
+    }
+
     /**
      * A finger's drag along ({@code xs}, {@code ys}): down at the first
      * point, a move to each next one a frame ({@code frameMs}) apart, up at

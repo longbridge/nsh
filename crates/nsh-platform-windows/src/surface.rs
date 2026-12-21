@@ -425,6 +425,12 @@ pub(crate) struct Surface {
     js_frame: Cell<bool>,
     /// The performance monitor, while it measures ([`crate::fps`]).
     fps: RefCell<Option<Rc<crate::fps::Fps>>>,
+    /// How the performance monitor shows (`setFpsMode`), now and whenever
+    /// it shows later.
+    fps_mode: Cell<nsh_core::FpsMode>,
+    /// The left button went down on the monitor's panel: its release is
+    /// the panel's too.
+    fps_pressed: Cell<bool>,
     /// Paces animation frames while something animates.
     ticker: RefCell<Option<crate::window::Ticker>>,
     /// Extra frame clients (transitions, glides, spinners): called on every
@@ -569,6 +575,8 @@ impl Surface {
             pixels: Cell::new((0, 0)),
             swap: RefCell::new(None),
             fps: RefCell::new(None),
+            fps_pressed: Cell::new(false),
+            fps_mode: Cell::new(nsh_engine::perf::mode_by_env().unwrap_or_default()),
             target_scale: Cell::new(0.0),
             invalid: Cell::new(false),
             painting: Cell::new(false),
@@ -768,12 +776,26 @@ impl Surface {
 
     /// The surface with `key`, if it is alive.
     pub(crate) fn by_key(key: u64) -> Option<Rc<Surface>> {
-        SURFACES.with(|s| s.borrow().get(&key).and_then(Weak::upgrade))
+        SURFACES
+            .try_with(|s| s.try_borrow().ok()?.get(&key).and_then(Weak::upgrade))
+            .ok()
+            .flatten()
     }
 
     /// The live surfaces of this thread.
     pub(crate) fn all() -> Vec<Rc<Surface>> {
-        SURFACES.with(|s| s.borrow().values().filter_map(Weak::upgrade).collect())
+        // `try_with` / `try_borrow`: a system event hook (`presence::cloak_event`)
+        // or late callback may call in while the thread is ending (after its
+        // surfaces thread-local was destroyed) or while `SURFACES` is mutably
+        // borrowed; a panic across an `extern "system"` callback aborts the
+        // process.
+        SURFACES
+            .try_with(|s| {
+                s.try_borrow()
+                    .map(|map| map.values().filter_map(Weak::upgrade).collect())
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default()
     }
 
     /// The UI thread it lives on ([`crate::window::UiThread::invoke`] runs closures there).
@@ -918,14 +940,92 @@ impl Surface {
         let fps = Rc::new(crate::fps::Fps::new());
         self.control(|c| c.set_perf_monitor(Some(fps.monitor.clone())));
         *self.fps.borrow_mut() = Some(fps);
+        self.invalidate_fps_panel(None);
         self.uncap();
         self.ensure_ticking();
     }
 
-    /// Stops measuring ([`Surface::enable_fps`]).
+    /// Stops measuring ([`Surface::enable_fps`]), taking its panel off.
     pub(crate) fn disable_fps(&self) {
-        if self.fps.take().is_some() {
+        if let Some(fps) = self.fps.take() {
             self.control(|c| c.set_perf_monitor(None));
+            self.invalidate_fps_panel(fps.shown.get());
+        }
+    }
+
+    /// How the performance monitor's panel shows (`setFpsMode`).
+    pub(crate) fn set_fps_mode(&self, mode: nsh_core::FpsMode) {
+        if self.fps_mode.replace(mode) != mode {
+            let shown = self.fps().and_then(|f| f.shown.get());
+            self.invalidate_fps_panel(shown);
+        }
+    }
+
+    /// The window the monitor's panel shows in: the main window while it
+    /// shows, else the first window of the app's own (with the app's
+    /// `<Window>`s the main window stays hidden).
+    fn fps_panel_window(&self) -> Option<NodeId> {
+        if crate::window::is_paintable(self.hwnd()) {
+            return None;
+        }
+        crate::app_window::ids(self).first().copied()
+    }
+
+    /// The width (DIPs) of the window the panel shows in.
+    fn fps_panel_width(&self, window: Option<NodeId>) -> f32 {
+        match window.and_then(|id| crate::app_window::root_view(self, id)) {
+            Some(root) => root.state().frame.size.width.0,
+            None => self.size().0,
+        }
+    }
+
+    /// Draws the monitor's panel last in a frame of `window` (`None`: the
+    /// main window), `width` DIPs wide, when the panel shows there
+    /// ([`crate::fps::draw`]).
+    pub(crate) fn draw_fps_panel(&self, gfx: &crate::gfx::Gfx, window: Option<NodeId>, width: f32) {
+        if let Some(fps) = self.fps()
+            && self.fps_mode.get() != nsh_core::FpsMode::Hidden
+            && window == self.fps_panel_window()
+        {
+            crate::fps::draw(gfx, &fps, self.fps_mode.get(), width);
+        }
+    }
+
+    /// A press at DIP point `(x, y)` of `window` (`None`: the main
+    /// window): on the monitor's panel it collapses or expands it and is
+    /// taken (`true`).
+    pub(crate) fn press_fps_panel(&self, window: Option<NodeId>, x: f32, y: f32) -> bool {
+        let Some(rect) = self.fps().and_then(|f| f.shown.get()) else {
+            return false;
+        };
+        if window != self.fps_panel_window() || !crate::fps::contains(rect, x, y) {
+            return false;
+        }
+        self.set_fps_mode(crate::fps::toggled(self.fps_mode.get()));
+        self.fps_pressed.set(true);
+        true
+    }
+
+    /// The left button's release: `true` when its press was on the
+    /// monitor's panel ([`Surface::press_fps_panel`]), so not the app's.
+    pub(crate) fn release_fps_panel(&self) -> bool {
+        self.fps_pressed.replace(false)
+    }
+
+    /// Asks for the monitor's panel to be drawn again: where it was
+    /// (`shown`) and where it shows now.
+    fn invalidate_fps_panel(&self, shown: Option<crate::view::WindowRect>) {
+        let window = self.fps_panel_window();
+        let now = self.fps.borrow().as_ref().and_then(|_| {
+            crate::fps::panel_rect(self.fps_mode.get(), self.fps_panel_width(window))
+        });
+        for rect in [shown, now].into_iter().flatten() {
+            match window.and_then(|id| crate::app_window::hwnd_of(self, id)) {
+                Some(hwnd) => {
+                    crate::app_window::invalidate_area(self, hwnd, rect);
+                }
+                None => self.invalidate_area(rect),
+            }
         }
     }
 
@@ -1496,6 +1596,12 @@ impl Surface {
             .unwrap_or_else(|| self.root.clone())
     }
 
+    /// True when the main window has pending damage waiting for a paint.
+    #[cfg(test)]
+    pub(crate) fn has_damage(&self) -> bool {
+        self.damage.has_pending()
+    }
+
     /// What changed since the last frame, in the window's DIPs: where the
     /// changed views were painted and where they draw now. `None`: the
     /// whole window (asked for, or a change whose area is not known).
@@ -1756,7 +1862,11 @@ impl Surface {
                     f();
                 }
             }
-            Message::Resized(..) => self.resize_late.set(false),
+            Message::Resized(..) => {
+                if self.resize_late.replace(false) {
+                    self.invalidate();
+                }
+            }
             // A module's main-thread function: this surface is current
             // while it runs (`crate::element_bounds`, `crate::presenting_window`).
             Message::Run(task) => crate::presenting::run_for(Rc::downgrade(self), || task.run()),
@@ -1764,7 +1874,7 @@ impl Surface {
         false
     }
 
-    fn apply(self: &Rc<Self>, batch: &MountBatch) {
+    pub(crate) fn apply(self: &Rc<Self>, batch: &MountBatch) {
         let now = self.clock();
         let was_suppressed = self.anim.borrow().animating() && !self.anim_wants_frames();
         let has_anim_ops = batch
@@ -1851,16 +1961,19 @@ impl Surface {
     /// Writes the animated values to the views and reports finished
     /// animations.
     pub(crate) fn write_animations(&self) {
-        let (finished, mut moved) = {
+        let (geom_changed, finished, mut moved) = {
             let mut anim = self.anim.borrow_mut();
-            anim.write(&self.mounter.borrow());
+            let geom_changed = anim.write(&self.mounter.borrow());
             let mut moved = Vec::new();
             anim.write_components(
                 |id| crate::native::has_component(self, id) || crate::gpu_view::has(self, id),
                 |id, name, value| moved.push((id, std::sync::Arc::<str>::from(name), value)),
             );
-            (std::mem::take(&mut anim.finished), moved)
+            (geom_changed, std::mem::take(&mut anim.finished), moved)
         };
+        if geom_changed {
+            crate::selectable_view::invalidate_cache(self.key());
+        }
         // Shader views whose uniforms moved start rendering now that the
         // graph is not borrowed.
         crate::shader::start_pending();
@@ -2236,6 +2349,9 @@ impl Surface {
         *self.frame_clients.borrow_mut() = clients;
         if let (Some(started), Some(fps)) = (started, self.fps()) {
             fps.ticked(started.elapsed(), moved);
+            if fps.refresh_due() {
+                self.invalidate_fps_panel(fps.shown.get());
+            }
         }
     }
 }
@@ -2429,6 +2545,15 @@ impl Damage {
     /// overwrite it before this window redraws.
     pub(crate) fn invalidate_detached_rect(&self, rect: crate::view::WindowRect) {
         self.area(rect);
+    }
+
+    /// True when any whole-window, view, view-rect, or area damage is queued.
+    #[cfg(test)]
+    pub(crate) fn has_pending(&self) -> bool {
+        self.full.get()
+            || !self.dirty.borrow().is_empty()
+            || !self.partial.borrow().is_empty()
+            || !self.areas.borrow().is_empty()
     }
 
     /// What changed, in the window's DIPs: where the changed views were
@@ -5230,5 +5355,89 @@ mod tests {
         })
         .join()
         .expect("isolated surface image trim thread panicked");
+    }
+
+    #[test]
+    fn surface_lookup_returns_empty_during_tls_teardown_and_reentrant_borrow() {
+        // 1. Real TLS teardown order: register one probe before `SURFACES` is
+        //    initialized and one after so that regardless of LIFO/FIFO TLS
+        //    destructor order, at least one probe drops after `SURFACES` has
+        //    already been destroyed.
+        struct TlsExitProbe {
+            key: u64,
+            saw_destroyed_tls: Arc<AtomicBool>,
+        }
+
+        impl Drop for TlsExitProbe {
+            fn drop(&mut self) {
+                if SURFACES.try_with(|_| ()).is_err() {
+                    assert!(Surface::all().is_empty());
+                    assert!(Surface::by_key(self.key).is_none());
+                    self.saw_destroyed_tls.store(true, Ordering::Release);
+                }
+            }
+        }
+
+        thread_local! {
+            static BEFORE_PROBE: RefCell<Option<TlsExitProbe>> = const { RefCell::new(None) };
+            static AFTER_PROBE: RefCell<Option<TlsExitProbe>> = const { RefCell::new(None) };
+        }
+
+        let saw_destroyed_tls = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&saw_destroyed_tls);
+        std::thread::spawn(move || {
+            BEFORE_PROBE.with(|slot| {
+                *slot.borrow_mut() = Some(TlsExitProbe {
+                    key: 0,
+                    saw_destroyed_tls: Arc::clone(&flag),
+                });
+            });
+
+            let surface = Surface::new(Environment::default());
+            let key = surface.key();
+            assert_eq!(Surface::all().len(), 1);
+            assert!(Surface::by_key(key).is_some());
+
+            BEFORE_PROBE.with(|slot| {
+                if let Some(probe) = slot.borrow_mut().as_mut() {
+                    probe.key = key;
+                }
+            });
+            AFTER_PROBE.with(|slot| {
+                *slot.borrow_mut() = Some(TlsExitProbe {
+                    key,
+                    saw_destroyed_tls: flag,
+                });
+            });
+
+            drop(surface);
+        })
+        .join()
+        .expect("TLS teardown thread panicked");
+
+        assert!(
+            saw_destroyed_tls.load(Ordering::Acquire),
+            "at least one TLS exit probe must run after SURFACES is destroyed"
+        );
+
+        // 2. Re-entrant mutable borrow of `SURFACES` while a surface is live.
+        std::thread::spawn(|| {
+            let surface = Surface::new(Environment::default());
+            let key = surface.key();
+            assert_eq!(Surface::all().len(), 1);
+            assert!(Surface::by_key(key).is_some());
+
+            SURFACES.with(|s| {
+                let _guard = s.borrow_mut();
+                assert!(Surface::all().is_empty());
+                assert!(Surface::by_key(key).is_none());
+            });
+
+            assert_eq!(Surface::all().len(), 1);
+            assert!(Surface::by_key(key).is_some());
+            drop(surface);
+        })
+        .join()
+        .expect("re-entrant borrow thread panicked");
     }
 }

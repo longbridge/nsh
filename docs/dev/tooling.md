@@ -1379,19 +1379,8 @@ fetched through `nshm::fetch::Fetch`, compared by `nsh_js::surface`); its tests 
 
 Builds that link nothing of the app's own (`rust_app.rs`):
 
-- An app with no `"rust"` whose Rust nshm are all ones the prebuilt macOS development host serves (`runtime_nshm.rs`:
-  nsh's own `nsh-extra`, and `nsh-icon` from crates.io at the major version the host links) builds nothing for
-  `nsh run` / `nsh dev --target macos`: the distribution's host is built with its `nshm` feature (`nsh-extra` with
-  every module, `nsh-icon`'s `<Icon>`), and `nsh` asks it for their sets (`nsh-macos-host --describe-nshm`), keeping
-  only the `nsh-extra` modules of the features the app turns on. `nsh package --target macos` on Apple silicon takes
-  the same path when the prebuilt release runner has them as parts: `nsh-macos-app`'s `nshm` feature reaches each
-  `nsh-extra` module through a gate (`nsh_part_extra_<module>`) and `nsh-icon` through `nsh_part_icon`, the link kit
-  relinks the runner with only the modules the app turns on (and `<Icon>` when it has `nsh-icon` or an icon set), and
-  the kit's `nshm.json` (`nsh-extra`'s `[package.metadata.nsh]`, written by `cargo xtask dist`) gives the
-  `Info.plist` keys and entitlements of those features, merged as Cargo's metadata would be. A host or runner of
-  another nsh version, a fork of either nshm, any other Rust nshm, the other targets and `--arch x86_64|universal` take
-  the builds below. A CLI run from a checkout builds its own host (with `nshm`) unless `NSH_RUNTIME` points at a
-  prebuilt one.
+- No Rust nshm is served by the prebuilt hosts or runners: `nsh-extra`, `nsh-icon` and any other Rust nshm build
+  like a third-party one, below. The prebuilt hosts link `nsh/base` only.
 - A target whose Rust comes entirely from installed nshm (no `"rust"`, a released or nightly nsh) builds in a workspace shared by every app with
   the same nshm, `~/.nsh/builds/<fingerprint>` (`shared_workspace`: this nsh, the nshm with their features, `unify`, the
   Apple minimums). Its dev profile is a release build (`opt-level = 3`, no debug assertions or overflow checks,

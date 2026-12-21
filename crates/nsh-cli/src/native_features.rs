@@ -235,6 +235,22 @@ fn choose_by(
     out
 }
 
+/// The specifier apps import `nsh-extra`'s modules from, its package's
+/// name.
+pub(crate) const EXTRA_SPECIFIER: &str = "nsh-extra";
+
+/// Each export of `nsh-extra` and the feature that makes it.
+pub(crate) const EXTRA_EXPORTS: &[(&str, &str)] = &[
+    ("Camera", "camera"),
+    ("Location", "location"),
+    ("Photos", "photos"),
+    ("PhotosPicker", "photos"),
+    ("Push", "push"),
+    ("Share", "share"),
+    ("Speech", "speech"),
+    ("SpeechSession", "speech"),
+];
+
 /// The gate a bundle links a part a host reports by
 /// (`nsh_engine::HOST_PARTS`): `nsh_std_<module>` for a standard module,
 /// `nsh_part_<part>` for `nsh/base`'s parts and `nsh-extra`'s modules
@@ -273,10 +289,8 @@ pub(crate) fn imported_parts(uses: &nsh_bundler::NativeUse) -> Vec<&'static str>
         .copied()
         .filter(|part| gates.contains(&gate_of(part)))
         .collect();
-    if let Some(nsh_bundler::Imported::Names(names)) =
-        uses.imports.get(crate::runtime_nshm::EXTRA_SPECIFIER)
-    {
-        for (export, module) in crate::runtime_nshm::EXTRA_EXPORTS {
+    if let Some(nsh_bundler::Imported::Names(names)) = uses.imports.get(EXTRA_SPECIFIER) {
+        for (export, module) in EXTRA_EXPORTS {
             let part = nsh_engine::HOST_PARTS
                 .iter()
                 .find(|p| p.strip_prefix("extra-") == Some(*module));

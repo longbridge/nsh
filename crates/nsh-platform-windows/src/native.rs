@@ -465,15 +465,25 @@ impl ComponentContext {
         });
     }
 
-    /// What the component draws changed: the window draws again (from any
-    /// thread).
+    /// What the component draws changed: its view draws again, only where
+    /// it is (from any thread).
     pub fn redraw(&self) {
-        let key = self.surface;
+        let (key, id) = (self.surface, self.id);
         self.ui.invoke(move || {
             if let Some(surface) = Surface::by_key(key) {
-                surface.invalidate();
+                redraw_view(&surface, id);
             }
         });
+    }
+}
+
+/// Draws again what the view of component `id` draws: its area alone in
+/// whichever window hosts it ([`NshView::redraw`]). Does nothing once the
+/// view has been unmounted (`MountItem::Delete` already damaged its old
+/// area).
+pub(crate) fn redraw_view(surface: &Surface, id: NodeId) {
+    if let Some(view) = surface.view(id) {
+        view.redraw();
     }
 }
 
@@ -704,6 +714,54 @@ pub(crate) fn appearance_changed(surface: &Surface) {
     let _ = surface;
 }
 
+/// The native window `hwnd` moved on screen (`WM_WINDOWPOSCHANGED` without
+/// `SWP_NOMOVE`, or an embedded surface's host root window moved): every live
+/// web view hosted in `hwnd` notifies its WebView2 controller so pop-ups
+/// (select menus, tooltips) and IME candidates follow the window.
+pub(crate) fn window_moved(surface: &Surface, hwnd: HWND) {
+    #[cfg(feature = "webview")]
+    {
+        let Ok(hosts) = surface.native.hosts.try_borrow() else {
+            return;
+        };
+        let webs: Vec<_> = hosts
+            .values()
+            .filter_map(|host| match host {
+                Host::Web(w) if w.hwnd() == Some(hwnd) => Some(w.clone()),
+                _ => None,
+            })
+            .collect();
+        drop(hosts);
+        for web in webs {
+            web.notify_parent_window_position_changed(hwnd);
+        }
+    }
+    #[cfg(not(feature = "webview"))]
+    let _ = (surface, hwnd);
+}
+
+/// The node of `view` changed its background color: a web view updates its
+/// default background (`WebItem::set_background`).
+pub(crate) fn style_changed(surface: &Surface, view: &NshView) {
+    #[cfg(feature = "webview")]
+    {
+        if view.kind() != nsh_core::ViewKind::WebView {
+            return;
+        }
+        let Ok(hosts) = surface.native.hosts.try_borrow() else {
+            return;
+        };
+        let Some(Host::Web(web)) = hosts.get(&view.id()) else {
+            return;
+        };
+        let web = web.clone();
+        drop(hosts);
+        web.set_background(view.state().style.background_color);
+    }
+    #[cfg(not(feature = "webview"))]
+    let _ = (surface, view);
+}
+
 /// The view's frame changed: its item fills it again.
 pub(crate) fn resized(view: &NshView) {
     let mut s = view.state_mut();
@@ -711,6 +769,19 @@ pub(crate) fn resized(view: &NshView) {
     for native in &mut s.natives {
         native.rect = rect;
     }
+}
+
+/// `Events`: notifies a web view when its event mask changes so its
+/// download-unavailable guard follows `onDownload` / `onDownloadPending`.
+pub(crate) fn events_changed(surface: &Surface, view: &NshView) {
+    #[cfg(feature = "webview")]
+    if view.kind() == nsh_core::ViewKind::WebView
+        && let Some(web) = web_item(surface, view.id())
+    {
+        web.events_changed();
+    }
+    #[cfg(not(feature = "webview"))]
+    let _ = (surface, view);
 }
 
 /// `NativeProps`.
@@ -1172,6 +1243,14 @@ impl Hosted for ComponentItem {
             component.draw(cx.dc, size);
             cx.pop();
         });
+    }
+
+    fn clips_to_bounds(&self) -> bool {
+        // A Direct2D-only component draws clipped to its rectangle
+        // (`push_clip_rect` in `draw`); one with a child HWND or a
+        // DirectComposition visual (`composes`) needs placement updates
+        // (`window_placed` / `placed`) even when clipped or off-screen.
+        self.window.get().is_none() && !self.composes.get()
     }
 
     fn hit(&self, x: f32, y: f32, size: (f32, f32)) -> bool {
@@ -2985,5 +3064,134 @@ mod tests {
 
         // SAFETY: destroying the test app host window.
         let _ = unsafe { DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn component_clips_to_bounds_and_redraws_in_its_own_window() {
+        struct Plain;
+        impl NativeComponent for Plain {
+            fn set_prop(&mut self, _: &str, _: Option<&JsonValue>) {}
+        }
+
+        struct Composed;
+        impl NativeComponent for Composed {
+            fn set_prop(&mut self, _: &str, _: Option<&JsonValue>) {}
+            fn composed(&self) -> bool {
+                true
+            }
+        }
+
+        // Plain Direct2D components clip to bounds; composed visuals and child
+        // HWNDs do not so culling never skips their placement updates.
+        let plain = item(Some(Box::new(Plain)));
+        assert!(plain.clips_to_bounds());
+
+        let composed_component = Composed;
+        let composed = item(Some(Box::new(composed_component)));
+        composed.composes.set(Composed.composed());
+        assert!(!composed.clips_to_bounds());
+
+        let windowed = item(Some(Box::new(Plain)));
+        windowed.window.set(Some(HWND(1 as _)));
+        assert!(!windowed.clips_to_bounds());
+
+        // `redraw_view` on a component inside a secondary `<Window>` root
+        // damages only that view's area in its hosting window and leaves the
+        // main window clean.
+        let surface = Surface::new(Default::default());
+        surface.resized((400, 300), 1.0);
+        surface.apply(&nsh_core::MountBatch {
+            items: vec![
+                nsh_core::MountItem::Create {
+                    id: 10,
+                    kind: nsh_core::ViewKind::Modal,
+                },
+                nsh_core::MountItem::Create {
+                    id: 20,
+                    kind: nsh_core::ViewKind::Native,
+                },
+                nsh_core::MountItem::Insert {
+                    parent: 10,
+                    child: 20,
+                    before: None,
+                },
+                nsh_core::MountItem::Frame {
+                    id: 10,
+                    frame: crate::geom::rect(0.0, 0.0, 300.0, 200.0),
+                },
+                nsh_core::MountItem::Frame {
+                    id: 20,
+                    frame: crate::geom::rect(15.0, 25.0, 80.0, 40.0),
+                },
+            ],
+        });
+        let win_root = surface.view(10).expect("secondary window root");
+        let secondary_damage = Rc::new(crate::surface::Damage::new_full(10));
+        {
+            let d = secondary_damage.clone();
+            win_root.set_invalidate(Rc::new(move |target| match target {
+                crate::view::InvalidateTarget::All => d.whole(),
+                crate::view::InvalidateTarget::View(v) => d.view(v),
+                crate::view::InvalidateTarget::ViewRect(v, r) => d.view_rect(v, r),
+                crate::view::InvalidateTarget::DetachedRect(r) => d.invalidate_detached_rect(r),
+            }));
+        }
+        let _ = surface.take_damage();
+        let _ = secondary_damage.take_for(&win_root);
+        let sentinel = crate::view::WindowRect {
+            left: 1.0,
+            top: 2.0,
+            right: 3.0,
+            bottom: 4.0,
+        };
+        let whole_before = surface.whole_change();
+
+        // Plain component in the secondary window damages only its area there
+        // and leaves the main window's damage untouched.
+        surface.invalidate_area(sentinel);
+        redraw_view(&surface, 20);
+        assert_eq!(surface.whole_change(), whole_before);
+        assert_eq!(
+            surface.take_damage(),
+            Some(vec![sentinel]),
+            "main window must stay clean when a secondary-window component redraws"
+        );
+        let damage = secondary_damage
+            .take_for(&win_root)
+            .expect("secondary window must get bounded view damage, not whole-window");
+        assert!(!damage.is_empty());
+        for d in &damage {
+            assert!(
+                d.left >= 13.0 && d.top >= 23.0 && d.right <= 97.0 && d.bottom <= 67.0,
+                "{damage:?}"
+            );
+        }
+
+        // A composed component in the secondary window falls back to whole
+        // secondary-window damage while keeping the main window untouched.
+        let comp = component_item(&surface, 20).expect("hosted component item");
+        comp.composes.set(true);
+        assert!(!comp.clips_to_bounds());
+        surface.invalidate_area(sentinel);
+        redraw_view(&surface, 20);
+        assert_eq!(surface.whole_change(), whole_before);
+        assert_eq!(
+            surface.take_damage(),
+            Some(vec![sentinel]),
+            "main window must stay clean for composed secondary-window component"
+        );
+        assert!(
+            secondary_damage.take_for(&win_root).is_none(),
+            "composed component must not report a bounded drawn_area"
+        );
+
+        // An unmounted node id is a no-op on both windows (neither invalidates
+        // whole nor adds any damage rect).
+        surface.invalidate_area(sentinel);
+        secondary_damage.area(sentinel);
+        redraw_view(&surface, 999);
+        assert_eq!(surface.whole_change(), whole_before);
+        assert_eq!(surface.take_damage(), Some(vec![sentinel]));
+        assert_eq!(secondary_damage.take_for(&win_root), Some(vec![sentinel]));
     }
 }

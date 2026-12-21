@@ -16,9 +16,12 @@
 //! `SendMouseInput`, touch and pen contacts through `SendPointerInput`. The
 //! page's cursor comes back through `CursorChanged`. A click on the page
 //! gives it the keyboard focus (`MoveFocus`: WebView2 then takes keys and
-//! the IME itself), which blurs nsh's text fields; a click on nsh content
-//! gives it back to the window, and Tab out of the page
-//! (`MoveFocusRequested`) too. The page is rasterized at the window's
+//! the IME itself), which syncs with `crate::keyboard` (blurring nsh's fields
+//! and custom views and reporting `Focus` / `Blur` and `focus:` state);
+//! `Hosted::focus` / `Hosted::blur` let Tab, Shift+Tab, `ref.focus()` and
+//! `ref.blur()` enter and leave the page, a click on nsh content returns
+//! focus to the window, and Tab out of the page (`MoveFocusRequested`) hands
+//! off to the next or previous stop. The page is rasterized at the window's
 //! scale (`RasterizationScale`); its bounds are where its view is in the
 //! window's pixels, which WebView2 places pop-ups (select menus) and the
 //! IME's candidates from.
@@ -54,7 +57,7 @@
 //!   (`super::web_scheme`).
 //! - `scrollable={false}`: the wheel goes to the scroll views around the
 //!   web view instead of the page, and a style keeps the page's viewport
-//!   from scrolling (`overflow: hidden` on its root element) while scripts
+//!   from scrolling (`overflow: hidden` on `html` and `body`) while scripts
 //!   still may, as a `UIScrollView` with scrolling disabled.
 //! - `desktop={{ allowsBackForwardNavigationGestures }}`: WebView2's swipe navigation
 //!   (`IsSwipeNavigationEnabled`, touch swipes).
@@ -73,7 +76,11 @@
 //! Each deferral is completed exactly once. The end is reported to the core
 //! once the writer stopped (`DownloadEnd`); staging, publishing, timeouts
 //! and cleanup are the core's. Without a listener WebView2's own UI is left
-//! alone. A runtime that cannot report downloads runs only `about:blank`
+//! alone only when the download URL is allowed by the view's `webview`
+//! capability, `allowOrigin`, `allowNavigation`, and loaded `file://` folder
+//! scope (plus page-owned `data:` / `blob:` content while web views are
+//! granted); disallowed downloads are cancelled and hidden. A runtime that
+//! cannot report downloads runs only `about:blank`
 //! for a page whose downloads the app asked to hold (no file can reach a
 //! destination nobody chose), and it says why. A running transfer's
 //! terminal state is awaited by a watch that owns its native operation, a
@@ -99,8 +106,8 @@ use std::{
 };
 
 use nsh_core::{
-    Color, Command, EventKind, EventPayload, JsonValue, NodeId, PayloadValue, ROOT_ID, WebProps,
-    WebSource,
+    Color, Command, EventKind, EventPayload, FocusDirection, JsonValue, NodeId, PayloadValue,
+    ROOT_ID, WebProps, WebSource,
     access::{WebHosts, WebMedia, WebOrigin},
     webview::{
         self, DownloadEnd, DownloadOffer, DownloadOutcome, WebDownloadSource, WebViewOperation,
@@ -133,13 +140,14 @@ use webview2_com::{
         COREWEBVIEW2_MOUSE_EVENT_KIND_RIGHT_BUTTON_UP, COREWEBVIEW2_MOUSE_EVENT_KIND_WHEEL,
         COREWEBVIEW2_MOUSE_EVENT_KIND_X_BUTTON_DOUBLE_CLICK,
         COREWEBVIEW2_MOUSE_EVENT_KIND_X_BUTTON_DOWN, COREWEBVIEW2_MOUSE_EVENT_KIND_X_BUTTON_UP,
-        COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
-        COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_CAMERA,
-        COREWEBVIEW2_PERMISSION_KIND_MICROPHONE, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
-        COREWEBVIEW2_PERMISSION_STATE_DENY, COREWEBVIEW2_POINTER_EVENT_KIND,
-        COREWEBVIEW2_PREFERRED_COLOR_SCHEME, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
-        COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT, COREWEBVIEW2_PROCESS_FAILED_KIND,
-        COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+        COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS, COREWEBVIEW2_MOVE_FOCUS_REASON,
+        COREWEBVIEW2_MOVE_FOCUS_REASON_NEXT, COREWEBVIEW2_MOVE_FOCUS_REASON_PREVIOUS,
+        COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PERMISSION_KIND,
+        COREWEBVIEW2_PERMISSION_KIND_CAMERA, COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
+        COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_PERMISSION_STATE_DENY,
+        COREWEBVIEW2_POINTER_EVENT_KIND, COREWEBVIEW2_PREFERRED_COLOR_SCHEME,
+        COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
+        COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
         COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED, COREWEBVIEW2_WEB_ERROR_STATUS,
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT, ICoreWebView2, ICoreWebView2_2,
         ICoreWebView2_4, ICoreWebView2_13, ICoreWebView2CompositionController,
@@ -523,6 +531,81 @@ impl DownloadWatch {
     }
 }
 
+/// Tracks asynchronously registered document script ids across replacements.
+///
+/// Each replacement or clear advances `generation` and drains every registered
+/// id so a completion handler from an earlier generation knows its script is
+/// obsolete and must be removed from WebView2 instead of kept.
+#[derive(Default)]
+struct ScriptSlots {
+    generation: u64,
+    ids: Vec<String>,
+}
+
+impl ScriptSlots {
+    /// Current registration generation.
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Clears stored ids and advances the generation, returning the new
+    /// generation and every previously registered id to remove from WebView2.
+    fn reset(&mut self) -> (u64, Vec<String>) {
+        self.generation = self.generation.wrapping_add(1);
+        (self.generation, std::mem::take(&mut self.ids))
+    }
+
+    /// Records `id` when it belongs to the current generation and the page is
+    /// still accepting document scripts; otherwise returns `Some(id)` so the
+    /// caller removes the superseded script from WebView2 immediately.
+    fn finish(&mut self, generation: u64, active: bool, id: String) -> Option<String> {
+        if active && generation == self.generation {
+            self.ids.push(id);
+            None
+        } else {
+            Some(id)
+        }
+    }
+}
+
+/// Tracks a single asynchronously registered document script id (such as the
+/// non-scrollable viewport style) across toggles and clears.
+#[derive(Default)]
+struct ScriptSlot {
+    generation: u64,
+    id: Option<String>,
+}
+
+impl ScriptSlot {
+    /// Current registration generation.
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Clears any stored id and advances the generation, returning the new
+    /// generation and any previously registered id to remove from WebView2.
+    fn reset(&mut self) -> (u64, Option<String>) {
+        self.generation = self.generation.wrapping_add(1);
+        (self.generation, self.id.take())
+    }
+
+    /// Records `id` when it belongs to the current generation and the page is
+    /// still accepting document scripts; otherwise returns `Some(id)` so the
+    /// caller removes the superseded script from WebView2 immediately.
+    fn finish(&mut self, generation: u64, active: bool, id: String) -> Option<String> {
+        if active && generation == self.generation {
+            self.id.replace(id)
+        } else {
+            Some(id)
+        }
+    }
+}
+
+fn remove_script(webview: &ICoreWebView2, id: &str) {
+    // SAFETY: WebView2 call on the live web view, on its thread.
+    let _ = unsafe { webview.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(id)) };
+}
+
 /// A web view: its visuals and, once made, its controller.
 pub(crate) struct WebItem {
     emitter: Emitter,
@@ -571,9 +654,9 @@ pub(crate) struct WebItem {
     /// Commands that came before the controller.
     queued: RefCell<Vec<Command>>,
     /// The ids of the app's document scripts (removed when they change).
-    scripts: Rc<RefCell<Vec<String>>>,
+    scripts: RefCell<ScriptSlots>,
     /// The id of the document script that keeps the page from scrolling.
-    scroll_script: Rc<RefCell<Option<String>>>,
+    scroll_script: RefCell<ScriptSlot>,
     /// The engine's own user agent (restored when the app's is removed).
     default_agent: RefCell<Option<String>>,
     /// The HTML served at its base URL (`baseUrl`).
@@ -604,6 +687,9 @@ pub(crate) struct WebItem {
     hovered: Cell<bool>,
     /// The page has the keyboard focus.
     focused: Cell<bool>,
+    /// A `Hosted::focus` direction waiting for the controller to become ready
+    /// and visible.
+    pending_focus: Cell<Option<FocusDirection>>,
     /// Mouse buttons held on the page (bits by button).
     buttons: Cell<u8>,
     /// Downloads waiting for the core's answer, by their id (their event
@@ -642,8 +728,8 @@ impl WebItem {
             props: RefCell::new(None),
             applied: RefCell::new(None),
             queued: RefCell::new(Vec::new()),
-            scripts: Rc::default(),
-            scroll_script: Rc::default(),
+            scripts: RefCell::default(),
+            scroll_script: RefCell::default(),
             default_agent: RefCell::new(None),
             html: RefCell::new(None),
             inline_html: RefCell::new(None),
@@ -657,6 +743,7 @@ impl WebItem {
             cursor: Cell::new(0),
             hovered: Cell::new(false),
             focused: Cell::new(false),
+            pending_focus: Cell::new(None),
             buttons: Cell::new(0),
             downloads: RefCell::default(),
             active_downloads: RefCell::default(),
@@ -724,8 +811,14 @@ impl WebItem {
         if self.closed.get() || self.closing.get() {
             return false;
         }
+        self.pending_focus.set(None);
         if self.focused.get() {
             self.focus_window();
+            if self.is_active()
+                && let Some(view) = self.view(surface)
+            {
+                crate::keyboard::blur(surface, &view);
+            }
         }
         if let Some(portal) = &*self.portal.borrow() {
             portal.hidden();
@@ -1169,6 +1262,7 @@ impl WebItem {
             }
             self.command(command);
         }
+        self.apply_pending_focus();
     }
 
     /// Reports the web view's navigations and messages.
@@ -1493,6 +1587,31 @@ impl WebItem {
             return;
         }
         if !self.wants_downloads() {
+            let url = {
+                // SAFETY: WebView2 getters on the live event and its operation;
+                // the URI string is freed by `take_pwstr`.
+                unsafe {
+                    args.DownloadOperation()
+                        .ok()
+                        .and_then(|operation| {
+                            let mut uri = PWSTR::null();
+                            operation.Uri(&mut uri).ok().map(|()| take_pwstr(uri))
+                        })
+                        .unwrap_or_default()
+                }
+            };
+            if !self.allows_default_download(&url) {
+                if url.is_empty() {
+                    log::warn!(target: "js", "web view download without a URL is not granted");
+                } else {
+                    log::warn!(target: "js", "web view download from {url} is not granted");
+                }
+                // SAFETY: WebView2 calls on the live event.
+                unsafe {
+                    let _ = args.SetCancel(true);
+                    let _ = args.SetHandled(true);
+                }
+            }
             return;
         }
         let operation = {
@@ -1888,9 +2007,12 @@ impl WebItem {
         let weak = Rc::downgrade(self);
         let tab_out = MoveFocusRequestedEventHandler::create(Box::new(move |_, args| {
             if let (Some(item), Some(args)) = (weak.upgrade(), args) {
-                item.on_move_focus_requested();
+                let mut reason = COREWEBVIEW2_MOVE_FOCUS_REASON_NEXT;
+                // SAFETY: a WebView2 getter on the event's live object.
+                let _ = unsafe { args.Reason(&mut reason) };
                 // SAFETY: a WebView2 call on the event's live object.
                 let _ = unsafe { args.SetHandled(true) };
+                item.on_move_focus_requested(reason);
             }
             Ok(())
         }));
@@ -1924,16 +2046,28 @@ impl WebItem {
             return;
         }
         self.focused.set(true);
+        self.pending_focus.set(None);
         // The page has the keyboard: nsh's fields give it up, as a
         // text field resigns when a web view becomes first
         // responder.
-        if let Some(surface) = self.surface.upgrade() {
-            crate::text_input::blur_all(&surface);
-            // A custom view of the page's window gives it its keys
-            // too.
-            if let Some((window, _)) = self.host.get() {
-                crate::keyboard::blur_window(&surface, window);
+        let Some(surface) = self.surface.upgrade() else {
+            return;
+        };
+        crate::text_input::blur_all(&surface);
+        if let Some(view) = self.view(&surface) {
+            let window = crate::app_window::window_of(&surface, &view);
+            let _root = crate::app_window::enter(&surface, window);
+            if crate::keyboard::child_focused(&surface, &view) {
+                return;
             }
+        }
+        // A custom view of the page's window still gives up its keys when the
+        // web view is not a focus stop (e.g. `focusable={false}` or no area).
+        if let Some(window) = self.host.get().map(|(window, _)| window).or_else(|| {
+            self.view(&surface)
+                .map(|v| crate::app_window::window_of(&surface, &v))
+        }) {
+            crate::keyboard::blur_window(&surface, window);
         }
     }
 
@@ -1945,19 +2079,69 @@ impl WebItem {
     /// `focus_window()` and steal keyboard focus back.
     fn on_lost_focus(&self) {
         self.focused.set(false);
+        self.pending_focus.set(None);
+        let Some(surface) = self.surface.upgrade() else {
+            return;
+        };
+        let Some(view) = self.view(&surface) else {
+            return;
+        };
+        if self.is_active() {
+            crate::keyboard::blur(&surface, &view);
+        } else {
+            let _ = crate::keyboard::take_focused_hosted(&surface, &view);
+        }
     }
 
-    /// Returns keyboard focus to the host window when Tab leaves an active page.
-    fn on_move_focus_requested(&self) {
+    /// Handles WebView2 asking to move focus out of an active page (Tab /
+    /// Shift+Tab at the page's ends): gives keyboard focus back to the host
+    /// window and posts Tab hand-off on the UI thread so WebView2 finishes
+    /// unwinding `MoveFocusRequested` before any target web view calls
+    /// `MoveFocus`.
+    fn on_move_focus_requested(&self, reason: COREWEBVIEW2_MOVE_FOCUS_REASON) {
         if !self.is_active() {
             return;
         }
+        let back = reason == COREWEBVIEW2_MOVE_FOCUS_REASON_PREVIOUS;
+        self.pending_focus.set(None);
         self.focus_window();
+        let Some(surface) = self.surface.upgrade() else {
+            return;
+        };
+        if let Some(view) = self.view(&surface) {
+            crate::keyboard::blur(&surface, &view);
+        }
+        let key = surface.key();
+        let id = self.id;
+        surface.ui_thread().invoke(move || {
+            if let Some(surface) = Surface::by_key(key)
+                && let Some(item) = super::web_item(&surface, id)
+                && item.is_active()
+                && let Some(view) = item.view(&surface)
+            {
+                item.hand_off_focus(&surface, &view, back);
+            }
+        });
+    }
+
+    /// Moves focus to the next (or previous) Tab stop after `view` in its
+    /// window, unless a dialog opened or another control already took focus.
+    fn hand_off_focus(&self, surface: &Rc<Surface>, view: &NshView, back: bool) {
+        let window = crate::app_window::window_of(surface, view);
+        if crate::system::dialog_shown_in(surface, window)
+            || crate::keyboard::focused_in(surface, window).is_some()
+            || crate::text_input::focused_in(surface, window).is_some()
+        {
+            return;
+        }
+        let _root = crate::app_window::enter(surface, window);
+        crate::input::tab_from(surface, Some(view), back);
     }
 
     /// Gives the keyboard back to the window it is in.
     fn focus_window(&self) {
         let Some(hwnd) = self.hwnd() else {
+            self.focused.set(false);
             return;
         };
         // SAFETY: plain calls on this thread's window.
@@ -2012,6 +2196,30 @@ impl WebItem {
         )
     }
 
+    /// True when WebView2's own default download UI may download from `url`
+    /// (with the web view's `allowOrigin`, `allowNavigation`, and loaded
+    /// `file://` folder scope).
+    fn allows_default_download(&self, url: &str) -> bool {
+        let Some(surface) = self.surface.upgrade() else {
+            return false;
+        };
+        let access = surface.native.access.borrow().clone();
+        let (origin, hosts) = self
+            .props
+            .borrow()
+            .as_ref()
+            .map(|p| (p.allow_origin.clone(), p.allow_navigation.clone()))
+            .unwrap_or_default();
+        let file = self.file.borrow();
+        allows_default_download(
+            access.as_deref(),
+            origin.as_ref(),
+            hosts.as_ref(),
+            file.as_deref(),
+            url,
+        )
+    }
+
     /// Whether the page may capture `media` (`webview.media`): never
     /// without a declaration.
     fn allows_media(&self, media: WebMedia) -> bool {
@@ -2050,8 +2258,116 @@ impl WebItem {
         if self.webview.borrow().is_some() {
             self.paint_background();
             self.apply(p);
+        } else if !p.javascript_enabled {
+            self.fail_queued_evaluations();
         }
         self.invalidate();
+    }
+
+    /// Fails queued `Evaluate` commands when scripts are disabled before the
+    /// controller is ready; any request already followed by `CancelEvaluate`
+    /// in the queue is dropped without replying.
+    fn fail_queued_evaluations(&self) {
+        let pending = take_queued_evaluations(&mut self.queued.borrow_mut());
+        for request in pending {
+            self.evaluations.reject_scripts_disabled(request);
+        }
+    }
+
+    /// Whether the page is still open and allowed to keep newly registered
+    /// document scripts.
+    fn scripts_active(&self) -> bool {
+        !self.closed.get() && !self.closing.get() && !self.downloads_blank.get()
+    }
+
+    /// Removes a superseded document script id from the live web view, if it
+    /// is still open.
+    fn remove_stale_script(&self, id: Option<String>) {
+        let Some(id) = id else {
+            return;
+        };
+        // Bind outside `if let` so the `Ref` drops before the COM call.
+        let webview = self.webview.borrow().clone();
+        if let Some(webview) = webview {
+            remove_script(&webview, &id);
+        }
+    }
+
+    /// Clears tracked document scripts, advances their generations so any
+    /// in-flight registrations are discarded on completion, and removes already
+    /// registered scripts from `webview` when one is live.
+    fn clear_scripts(&self, webview: Option<&ICoreWebView2>) {
+        let (_, stale_scripts) = self.scripts.borrow_mut().reset();
+        let (_, stale_scroll) = self.scroll_script.borrow_mut().reset();
+        if let Some(webview) = webview {
+            for id in stale_scripts {
+                remove_script(webview, &id);
+            }
+            if let Some(id) = stale_scroll {
+                remove_script(webview, &id);
+            }
+        }
+    }
+
+    /// Guards a live page when the app wants downloads held on a runtime that
+    /// cannot report them. Returns `true` when blocked so the caller does not
+    /// load or run page content.
+    fn guard_unavailable_downloads(&self, webview: Option<&ICoreWebView2>) -> bool {
+        if self.wants_downloads() && !self.downloads_supported.get() {
+            // A page could download behind the app's back: nothing of it
+            // may run. `about:blank` is the only document allowed, and the
+            // app's document scripts are removed so the blank page cannot
+            // start anything either.
+            if !self.downloads_blank.replace(true) {
+                self.html.borrow_mut().take();
+                self.inline_html.borrow_mut().take();
+                self.file.borrow_mut().take();
+                self.clear_scripts(webview);
+                // Removing them is not what the props say: a later apply
+                // that can run must put them back.
+                *self.applied.borrow_mut() = None;
+                if let Some(webview) = webview {
+                    // SAFETY: WebView2 call on the live web view.
+                    unsafe {
+                        let _ = webview.Navigate(w!("about:blank"));
+                    }
+                }
+            }
+            self.downloads_unavailable_error();
+            return true;
+        }
+        false
+    }
+
+    /// Re-evaluates the download-unavailable guard when this view's event
+    /// listeners change on a live web view.
+    pub(crate) fn events_changed(&self) {
+        if self.closed.get() || self.closing.get() {
+            return;
+        }
+        let Some(webview) = self.webview.borrow().clone() else {
+            return;
+        };
+        self.apply_download_listener_change(Some(&webview));
+    }
+
+    /// Applies a transition in download-listener state on a live web view:
+    /// blanks the page when downloads become wanted on an unsupported runtime,
+    /// and restores the applied props once downloads are no longer held.
+    fn apply_download_listener_change(&self, webview: Option<&ICoreWebView2>) {
+        let unavailable = self.wants_downloads() && !self.downloads_supported.get();
+        if unavailable == self.downloads_blank.get() {
+            return;
+        }
+        if unavailable {
+            self.guard_unavailable_downloads(webview);
+        } else if let Some(props) = self.props.borrow().clone()
+            && webview.is_some()
+        {
+            self.apply(&props);
+        } else {
+            self.downloads_blank.set(false);
+        }
     }
 
     /// Applies `p` to the web view (it is ready).
@@ -2062,30 +2378,10 @@ impl WebItem {
         let Some(webview) = self.webview.borrow().clone() else {
             return;
         };
-        if p.defer_downloads && !self.downloads_supported.get() {
-            // A page could download behind the app's back: nothing of it
-            // may run. `about:blank` is the only document allowed, and the
-            // app's document scripts are removed so the blank page cannot
-            // start anything either.
-            if !self.downloads_blank.replace(true) {
-                self.html.borrow_mut().take();
-                self.inline_html.borrow_mut().take();
-                self.file.borrow_mut().take();
-                // SAFETY: WebView2 calls on the live web view.
-                unsafe {
-                    for id in self.scripts.borrow_mut().drain(..) {
-                        let _ = webview.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(id));
-                    }
-                    if let Some(id) = self.scroll_script.borrow_mut().take() {
-                        let _ = webview.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(id));
-                    }
-                    let _ = webview.Navigate(w!("about:blank"));
-                }
-                // Removing them is not what the props say: a later apply
-                // that can run must put them back.
-                *self.applied.borrow_mut() = None;
-            }
-            self.downloads_unavailable_error();
+        if !p.javascript_enabled {
+            self.evaluations.scripts_disabled();
+        }
+        if self.guard_unavailable_downloads(Some(&webview)) {
             return;
         }
         self.downloads_blank.set(false);
@@ -2112,25 +2408,35 @@ impl WebItem {
                 }
             }
             if scripts_changed {
-                for id in self.scripts.borrow_mut().drain(..) {
-                    let _ = webview.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(id));
+                let (generation, stale) = self.scripts.borrow_mut().reset();
+                for id in stale {
+                    remove_script(&webview, &id);
                 }
-                let scripts = [
-                    p.injected_js_before.as_deref().map(before_content),
-                    p.injected_js.as_deref().map(after_content),
-                ];
-                for script in scripts.into_iter().flatten() {
-                    let ids = Rc::downgrade(&self.scripts);
-                    let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(
-                        Box::new(move |result, id| {
-                            if let (Ok(()), Some(ids)) = (result, ids.upgrade()) {
-                                ids.borrow_mut().push(id);
-                            }
-                            Ok(())
-                        }),
-                    );
-                    let _ = webview
-                        .AddScriptToExecuteOnDocumentCreated(&HSTRING::from(script), &handler);
+                if self.scripts_active() && self.scripts.borrow().generation() == generation {
+                    let scripts = [
+                        p.injected_js_before.as_deref().map(before_content),
+                        p.injected_js.as_deref().map(after_content),
+                    ];
+                    for script in scripts.into_iter().flatten() {
+                        let me = self.me.borrow().clone();
+                        let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(
+                            Box::new(move |result, id| {
+                                if result.is_ok()
+                                    && let Some(item) = me.upgrade()
+                                {
+                                    let stale = item.scripts.borrow_mut().finish(
+                                        generation,
+                                        item.scripts_active(),
+                                        id,
+                                    );
+                                    item.remove_stale_script(stale);
+                                }
+                                Ok(())
+                            }),
+                        );
+                        let _ = webview
+                            .AddScriptToExecuteOnDocumentCreated(&HSTRING::from(script), &handler);
+                    }
                 }
             }
             if old.as_ref().is_none_or(|o| o.scrollable) != p.scrollable {
@@ -2177,10 +2483,7 @@ impl WebItem {
                         }
                     }
                 };
-                if let Err(err) = result {
-                    let message = err.message();
-                    self.emitter.emit(EventKind::Error, || error(message));
-                }
+                self.emit_navigation_result(result);
             }
         }
     }
@@ -2189,27 +2492,41 @@ impl WebItem {
     /// put in the page now and in every page loaded later).
     fn set_scrolls(&self, webview: &ICoreWebView2, enabled: bool) {
         let none = None::<&ICoreWebView2ExecuteScriptCompletedHandler>;
-        // SAFETY: WebView2 calls on the live web view, on its thread.
-        unsafe {
-            if let Some(id) = self.scroll_script.borrow_mut().take() {
-                let _ = webview.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(id));
-            }
-            if !enabled {
-                let slot = Rc::downgrade(&self.scroll_script);
-                let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(
-                    Box::new(move |result, id| {
-                        if let (Ok(()), Some(slot)) = (result, slot.upgrade()) {
-                            *slot.borrow_mut() = Some(id);
-                        }
-                        Ok(())
-                    }),
-                );
-                let _ = webview.AddScriptToExecuteOnDocumentCreated(
+        let (generation, stale) = self.scroll_script.borrow_mut().reset();
+        if let Some(id) = stale {
+            remove_script(webview, &id);
+        }
+        if !enabled
+            && self.scripts_active()
+            && self.scroll_script.borrow().generation() == generation
+        {
+            let me = self.me.borrow().clone();
+            let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
+                move |result, id| {
+                    if result.is_ok()
+                        && let Some(item) = me.upgrade()
+                    {
+                        let stale = item.scroll_script.borrow_mut().finish(
+                            generation,
+                            item.scripts_active(),
+                            id,
+                        );
+                        item.remove_stale_script(stale);
+                    }
+                    Ok(())
+                },
+            ));
+            // SAFETY: WebView2 call on the live web view, on its thread.
+            let _ = unsafe {
+                webview.AddScriptToExecuteOnDocumentCreated(
                     &HSTRING::from(scroll_style(false)),
                     &handler,
-                );
-            }
-            let _ = webview.ExecuteScript(&HSTRING::from(scroll_style(enabled)), none);
+                )
+            };
+        }
+        if self.scripts_active() {
+            // SAFETY: WebView2 call on the live web view, on its thread.
+            let _ = unsafe { webview.ExecuteScript(&HSTRING::from(scroll_style(enabled)), none) };
         }
     }
 
@@ -2285,11 +2602,21 @@ impl WebItem {
             return;
         }
         let Some(webview) = self.webview.borrow().clone() else {
-            if !self.failed.get() {
+            if self.failed.get() {
+                if let Command::Evaluate { request, .. } = command {
+                    self.evaluations
+                        .abort(*request, "the web view is not available");
+                }
+            } else if let Command::Evaluate { request, .. } = command
+                && self
+                    .props
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| !p.javascript_enabled)
+            {
+                self.evaluations.reject_scripts_disabled(*request);
+            } else {
                 self.queued.borrow_mut().push(command.clone());
-            } else if let Command::Evaluate { request, .. } = command {
-                self.evaluations
-                    .abort(*request, "the web view is not available");
             }
             return;
         };
@@ -2311,6 +2638,10 @@ impl WebItem {
                 self.send_input(&webview, input);
                 return;
             }
+            Command::Load(load) => {
+                self.emit_navigation_result(self.load(&webview, load));
+                return;
+            }
             _ => {}
         }
         let none = None::<&ICoreWebView2ExecuteScriptCompletedHandler>;
@@ -2325,10 +2656,40 @@ impl WebItem {
                 Command::PostMessage(data) => {
                     webview.ExecuteScript(&HSTRING::from(post_message(data)), none)
                 }
-                Command::Load(load) => self.load(&webview, load),
                 _ => Ok(()),
             }
         };
+    }
+
+    /// Emits `EventKind::Error` with `err.message()` when a WebView2
+    /// navigation (`apply` or `Command::Load`) fails.
+    fn emit_navigation_result(&self, result: windows::core::Result<()>) {
+        if let Err(err) = result {
+            let message = err.message();
+            self.emitter.emit(EventKind::Error, || error(message));
+        }
+    }
+
+    /// Switches the active document source state to `src` while running
+    /// `navigate`, restoring the prior state if `navigate` fails before the
+    /// view starts closing.
+    fn navigate_uri(
+        &self,
+        src: &str,
+        navigate: impl FnOnce() -> windows::core::Result<()>,
+    ) -> windows::core::Result<()> {
+        let prev_html = self.html.borrow_mut().take();
+        let prev_inline_html = self.inline_html.borrow_mut().take();
+        // Only the file this load opens is the page's own: none for any other
+        // source.
+        let prev_file = self.file.replace(file_read_scope(src));
+        let result = navigate();
+        if result.is_err() && !self.closed.get() && !self.closing.get() {
+            *self.html.borrow_mut() = prev_html;
+            *self.inline_html.borrow_mut() = prev_inline_html;
+            *self.file.borrow_mut() = prev_file;
+        }
+        result
     }
 
     /// `load()`: a navigation whose own request carries the app's headers
@@ -2345,8 +2706,6 @@ impl WebItem {
             });
             return Ok(());
         };
-        self.html.borrow_mut().take();
-        self.inline_html.borrow_mut().take();
         // `Name: value` lines; `WebLoad` has no CR or LF in them.
         let headers: String = load
             .headers
@@ -2362,17 +2721,19 @@ impl WebItem {
                 &HSTRING::from(headers),
             )?
         };
-        // Only the file this load opens is the page's own: none for any other
-        // source.
-        *self.file.borrow_mut() = file_read_scope(&load.src);
-        // SAFETY: WebView2 call on the live web view, on its thread.
-        unsafe { webview2.NavigateWithWebResourceRequest(&request) }
+        self.navigate_uri(&load.src, || {
+            // SAFETY: WebView2 call on the live web view, on its thread.
+            unsafe { webview2.NavigateWithWebResourceRequest(&request) }
+        })
     }
 
     /// The view's background behind the page: an opaque one fills it, any
     /// other leaves the page transparent so the content below shows through
     /// where the page paints nothing (as on macOS, #116).
     fn paint_background(&self) {
+        if self.closed.get() || self.closing.get() {
+            return;
+        }
         let Some(controller) = self.controller.borrow().clone() else {
             return;
         };
@@ -2382,6 +2743,28 @@ impl WebItem {
             if let Ok(c) = controller.cast::<ICoreWebView2Controller2>() {
                 let _ = c.SetDefaultBackgroundColor(color);
             }
+        }
+    }
+
+    /// Updates the cached view background and returns the new WebView2 default
+    /// background color when it changed and the view is still open.
+    fn update_background(&self, color: Color) -> Option<COREWEBVIEW2_COLOR> {
+        if self.closed.get() || self.closing.get() {
+            return None;
+        }
+        let prev = self.background.replace(color);
+        let prev_bg = default_background(prev);
+        let next_bg = default_background(color);
+        ((prev_bg.A, prev_bg.R, prev_bg.G, prev_bg.B)
+            != (next_bg.A, next_bg.R, next_bg.G, next_bg.B))
+            .then_some(next_bg)
+    }
+
+    /// Applies a `ViewStyle.background_color` change to WebView2's default
+    /// background when the controller is live.
+    pub(crate) fn set_background(&self, color: Color) {
+        if self.update_background(color).is_some() {
+            self.paint_background();
         }
     }
 
@@ -2409,41 +2792,73 @@ impl WebItem {
         }
     }
 
+    /// Tells WebView2 that its host window `hwnd` moved on screen so pop-ups
+    /// (select menus, tooltips) and IME candidates follow the window.
+    pub(crate) fn notify_parent_window_position_changed(&self, hwnd: HWND) {
+        if self.closed.get() || self.closing.get() || self.hwnd() != Some(hwnd) {
+            return;
+        }
+        let Some(controller) = self.controller.borrow().clone() else {
+            return;
+        };
+        // SAFETY: WebView2 call on the live controller, on its thread, with no
+        // borrows held across the COM boundary.
+        let _ = unsafe { controller.NotifyParentWindowPositionChanged() };
+    }
+
     /// Gives the controller the bounds, visibility and scale of where the
     /// last frame put the page.
     fn place(&self) {
         let Some(controller) = self.controller.borrow().clone() else {
             return;
         };
-        let at = self.at.get();
-        let bounds = at.map(|p| p.bounds());
+        let bounds = self.at.get().map(|p| p.bounds());
         let before = self.bounds.replace(bounds);
-        if before == bounds {
+        let prev_raster = self.raster.get();
+        let scale = if bounds.is_some() {
+            self.scale()
+        } else {
+            prev_raster
+        };
+        let update = plan_place(before, bounds, prev_raster, scale);
+        if update.is_noop() {
             return;
+        }
+        if let Some(scale) = update.set_scale {
+            self.raster.set(scale);
         }
         // SAFETY: WebView2 calls on the live controller, on its thread.
         unsafe {
-            if let Some(b) = bounds {
-                let scale = self.scale();
-                if self.raster.replace(scale) != scale
-                    && let Ok(c) = controller.cast::<ICoreWebView2Controller3>()
-                {
-                    let _ = c.SetRasterizationScale(scale as f64);
-                }
+            if let Some(scale) = update.set_scale
+                && let Ok(c) = controller.cast::<ICoreWebView2Controller3>()
+            {
+                let _ = c.SetRasterizationScale(scale as f64);
+            }
+            if let Some(b) = update.set_bounds {
                 let _ = controller.SetBounds(b);
-                if before.is_none() {
-                    let _ = controller.SetIsVisible(true);
-                } else {
-                    // Pop-ups (select menus, tooltips) follow the page.
-                    let _ = controller.NotifyParentWindowPositionChanged();
-                }
-            } else {
-                let _ = controller.SetIsVisible(false);
+            }
+            if let Some(visible) = update.set_visible {
+                let _ = controller.SetIsVisible(visible);
+            }
+            if update.notify_position {
+                // Pop-ups (select menus, tooltips) follow the page.
+                let _ = controller.NotifyParentWindowPositionChanged();
             }
         }
-        if bounds.is_none() && self.focused.get() {
-            // A hidden page keeps no keyboard focus.
-            self.focus_window();
+        if update.release_focus {
+            self.pending_focus.set(None);
+            if self.focused.get() {
+                // A hidden page keeps no keyboard focus.
+                self.focus_window();
+                if self.is_active()
+                    && let Some(surface) = self.surface.upgrade()
+                    && let Some(view) = self.view(&surface)
+                {
+                    crate::keyboard::blur(&surface, &view);
+                }
+            }
+        } else if update.set_bounds.is_some() {
+            self.apply_pending_focus();
         }
     }
 
@@ -2451,6 +2866,12 @@ impl WebItem {
     /// (now, unless a removal animation keeps it on screen).
     pub(crate) fn retire(&self) {
         self.retired.set(true);
+        self.pending_focus.set(None);
+        if let Some(surface) = self.surface.upgrade()
+            && let Some(view) = self.view(&surface)
+        {
+            let _ = crate::keyboard::take_focused_hosted(&surface, &view);
+        }
         if self.at.get().is_none() {
             self.close();
         }
@@ -2468,6 +2889,8 @@ impl WebItem {
             return;
         }
         self.rebind_retry.set((HWND::default(), 0));
+        let webview = self.webview.borrow().clone();
+        self.clear_scripts(webview.as_ref());
         let pending = std::mem::take(&mut *self.downloads.borrow_mut());
         for held in pending.values() {
             if let Err(error) = held.cancel() {
@@ -2499,6 +2922,8 @@ impl WebItem {
             return;
         }
         self.rebind_retry.set((HWND::default(), 0));
+        let webview = self.webview.borrow().clone();
+        self.clear_scripts(webview.as_ref());
         let pending = std::mem::take(&mut *self.downloads.borrow_mut());
         for held in pending.values() {
             if let Err(error) = held.cancel() {
@@ -2587,6 +3012,12 @@ impl WebItem {
         self.evaluations.dispose();
         self.active_downloads.borrow_mut().clear();
         self.downloads.borrow_mut().clear();
+        self.pending_focus.set(None);
+        if let Some(surface) = self.surface.upgrade()
+            && let Some(view) = self.view(&surface)
+        {
+            let _ = crate::keyboard::take_focused_hosted(&surface, &view);
+        }
         if self.focused.get() {
             self.focus_window();
         }
@@ -2598,7 +3029,10 @@ impl WebItem {
         self.inline_html.borrow_mut().take();
         self.schemes.borrow_mut().take();
         self.file.borrow_mut().take();
-        self.webview.borrow_mut().take();
+        {
+            let webview = self.webview.borrow_mut().take();
+            self.clear_scripts(webview.as_ref());
+        }
         self.queued.borrow_mut().clear();
         self.composition.borrow_mut().take();
         let controller = self.controller.borrow_mut().take();
@@ -2853,6 +3287,77 @@ impl Drop for WebItem {
     }
 }
 
+/// WebView2 controller updates needed to reconcile cached bounds and
+/// rasterization scale with the latest placement.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PlaceUpdate {
+    /// New rasterization scale for `SetRasterizationScale`, if changed.
+    set_scale: Option<f32>,
+    /// New bounds for `SetBounds`, if bounds changed while visible.
+    set_bounds: Option<RECT>,
+    /// New visibility for `SetIsVisible`, if shown/hidden state changed.
+    set_visible: Option<bool>,
+    /// Whether to call `NotifyParentWindowPositionChanged` after updating bounds.
+    notify_position: bool,
+    /// Whether the page just hid and should return keyboard focus to its window.
+    release_focus: bool,
+}
+
+impl PlaceUpdate {
+    fn is_noop(&self) -> bool {
+        self.set_scale.is_none()
+            && self.set_bounds.is_none()
+            && self.set_visible.is_none()
+            && !self.notify_position
+            && !self.release_focus
+    }
+}
+
+/// Computes which controller updates [`WebItem::place`] must apply.
+///
+/// When `bounds` is `Some` and equals `before`, a DPI change that leaves the
+/// device-pixel rectangle unchanged still updates `RasterizationScale` without
+/// re-applying bounds or visibility.
+fn plan_place(
+    before: Option<RECT>,
+    bounds: Option<RECT>,
+    prev_raster: f32,
+    scale: f32,
+) -> PlaceUpdate {
+    match bounds {
+        Some(b) => {
+            let set_scale = (prev_raster != scale).then_some(scale);
+            if before == Some(b) {
+                PlaceUpdate {
+                    set_scale,
+                    set_bounds: None,
+                    set_visible: None,
+                    notify_position: false,
+                    release_focus: false,
+                }
+            } else {
+                PlaceUpdate {
+                    set_scale,
+                    set_bounds: Some(b),
+                    set_visible: before.is_none().then_some(true),
+                    notify_position: before.is_some(),
+                    release_focus: false,
+                }
+            }
+        }
+        None => {
+            let hiding = before.is_some();
+            PlaceUpdate {
+                set_scale: None,
+                set_bounds: None,
+                set_visible: hiding.then_some(false),
+                notify_position: false,
+                release_focus: hiding,
+            }
+        }
+    }
+}
+
 /// The mouse event of `button` going down (with its click count) or up.
 fn button_event(button: u8, down: bool, clicks: u32) -> (COREWEBVIEW2_MOUSE_EVENT_KIND, u32) {
     // Windows sends a double click as the second press of a pair.
@@ -2976,6 +3481,14 @@ impl Hosted for WebItem {
             }
         }
         self.at.set(at.copied());
+        if at.is_none()
+            && self.pending_focus.take().is_some()
+            && self.is_active()
+            && let Some(surface) = self.surface.upgrade()
+            && let Some(view) = self.view(&surface)
+        {
+            crate::keyboard::blur(&surface, &view);
+        }
         if let Some(portal) = &*self.portal.borrow() {
             match at {
                 Some(p) => portal.place(p),
@@ -3105,19 +3618,82 @@ impl Hosted for WebItem {
         let c = self.cursor.get();
         (c != 0 && self.composed()).then_some(crate::input::Cursor::Native(c))
     }
+
+    fn focus(&self, direction: FocusDirection) -> bool {
+        if !self.is_active() {
+            return false;
+        }
+        if self.controller.borrow().is_none() {
+            if !self.failed.get() {
+                self.pending_focus.set(Some(direction));
+            }
+            return false;
+        }
+        self.move_focus(direction)
+    }
+
+    fn blur(&self) {
+        self.pending_focus.set(None);
+        if self.focused.get() {
+            self.focus_window();
+        }
+    }
+}
+
+/// Maps NSH's focus direction to WebView2's `MoveFocus` reason.
+fn move_focus_reason(direction: FocusDirection) -> COREWEBVIEW2_MOVE_FOCUS_REASON {
+    match direction {
+        FocusDirection::Forward => COREWEBVIEW2_MOVE_FOCUS_REASON_NEXT,
+        FocusDirection::Backward => COREWEBVIEW2_MOVE_FOCUS_REASON_PREVIOUS,
+        _ => COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
+    }
 }
 
 impl WebItem {
-    /// Gives the page the keyboard focus (a click on it).
-    fn take_focus(&self) {
+    /// Moves WebView2 keyboard focus into an active page in `direction`.
+    fn move_focus(&self, direction: FocusDirection) -> bool {
         if !self.is_active() {
-            return;
+            return false;
         }
         let controller = self.controller.borrow().clone();
-        if let Some(controller) = controller {
-            // SAFETY: a WebView2 call on the live controller.
-            let _ = unsafe { controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) };
+        let Some(controller) = controller else {
+            return false;
+        };
+        self.pending_focus.set(None);
+        // SAFETY: a WebView2 call on the live controller.
+        unsafe { controller.MoveFocus(move_focus_reason(direction)) }.is_ok()
+    }
+
+    /// Completes a deferred `Hosted::focus` once the controller is ready and
+    /// visible, if this view still owns its window's NSH keyboard focus.
+    fn apply_pending_focus(&self) {
+        let Some(direction) = self.pending_focus.get() else {
+            return;
+        };
+        if !self.is_active() || self.at.get().is_none() || self.controller.borrow().is_none() {
+            return;
         }
+        let Some(surface) = self.surface.upgrade() else {
+            self.pending_focus.set(None);
+            return;
+        };
+        let Some(view) = self.view(&surface) else {
+            self.pending_focus.set(None);
+            return;
+        };
+        let window = crate::app_window::window_of(&surface, &view);
+        if crate::system::dialog_shown_in(&surface, window)
+            || crate::keyboard::focused_in(&surface, window).as_ref() != Some(&view)
+        {
+            self.pending_focus.set(None);
+            return;
+        }
+        let _ = self.move_focus(direction);
+    }
+
+    /// Gives the page the keyboard focus (a click on it).
+    fn take_focus(&self) {
+        let _ = self.move_focus(FocusDirection::Programmatic);
     }
 }
 
@@ -3154,6 +3730,36 @@ fn navigation_allowed(
         return true;
     }
     access.allows_webview_with(url, origin)
+}
+
+/// Whether `url` names content of the page itself (`data:`, `blob:`), which
+/// a download takes from the page rather than from a host.
+fn is_page_content(url: &str) -> bool {
+    url.split_once(':').is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("data") || scheme.eq_ignore_ascii_case("blob")
+    })
+}
+
+/// Whether WebView2's own default download UI (when the app has no download
+/// listeners and `defer_downloads` is off) may download from `url`.
+///
+/// Page-owned `data:` and `blob:` downloads reach no host and stay allowed as
+/// long as web views are granted; every other URL must be non-empty and
+/// allowed by [`navigation_allowed`].
+fn allows_default_download(
+    access: Option<&nsh_engine::Access>,
+    origin: Option<&WebOrigin>,
+    hosts: Option<&WebHosts>,
+    folder: Option<&[u8]>,
+    url: &str,
+) -> bool {
+    if url.is_empty() {
+        return false;
+    }
+    if is_page_content(url) {
+        return access.is_none_or(nsh_engine::Access::allows_webviews);
+    }
+    navigation_allowed(access, origin, hosts, folder, None, url)
 }
 
 /// Whether `url` is the `data:` document WebView2 emits in `NavigationStarting`
@@ -3419,14 +4025,14 @@ fn same_document(a: &str, b: &str) -> bool {
 }
 
 /// The script that lets the page's viewport scroll, or keeps it from
-/// scrolling (a style on its root element; scripts still scroll it).
+/// scrolling (a style on `html` and `body`; scripts still scroll it).
 fn scroll_style(enabled: bool) -> String {
     format!(
         "(function () {{ var on = {enabled}; var id = 'nsh-no-scroll'; \
          function apply() {{ var s = document.getElementById(id); \
          if (on) {{ if (s) s.remove(); return; }} \
          if (!s && document.documentElement) {{ s = document.createElement('style'); s.id = id; \
-         s.textContent = 'html {{ overflow: hidden !important; }}'; document.documentElement.appendChild(s); }} }} \
+         s.textContent = 'html, body {{ overflow: hidden !important; }}'; document.documentElement.appendChild(s); }} }} \
          if (document.documentElement) apply(); else document.addEventListener('readystatechange', apply, {{ once: true }}); }})();"
     )
 }
@@ -4075,6 +4681,23 @@ mod tests {
         assert!(scroll_style(false).contains("var on = false"));
         assert!(scroll_style(true).contains("var on = true"));
         assert!(scroll_style(false).contains("overflow: hidden !important"));
+    }
+
+    #[test]
+    fn scroll_style_disabled_locks_html_and_body_overflow() {
+        let script = scroll_style(false);
+        assert!(script.contains("var on = false;"));
+        assert!(script.contains("var id = 'nsh-no-scroll';"));
+        assert!(script.contains("html, body { overflow: hidden !important; }"));
+    }
+
+    #[test]
+    fn scroll_style_enabled_removes_no_scroll_style_element() {
+        let script = scroll_style(true);
+        assert!(script.contains("var on = true;"));
+        assert!(script.contains("var id = 'nsh-no-scroll';"));
+        assert!(script.contains("var s = document.getElementById(id);"));
+        assert!(script.contains("if (on) { if (s) s.remove(); return; }"));
     }
 
     #[test]
@@ -4973,7 +5596,7 @@ mod tests {
             assert!(!web.focused.get());
 
             web.focused.set(true);
-            web.on_move_focus_requested();
+            web.on_move_focus_requested(COREWEBVIEW2_MOVE_FOCUS_REASON_NEXT);
             assert!(!web.focused.get());
 
             // SAFETY: destroys this test's own hidden host window.
@@ -5045,7 +5668,7 @@ mod tests {
             );
 
             web.focused.set(true);
-            web.on_move_focus_requested();
+            web.on_move_focus_requested(COREWEBVIEW2_MOVE_FOCUS_REASON_NEXT);
             assert!(
                 web.focused.get(),
                 "{label}: inactive controller must not call focus_window"
@@ -5142,6 +5765,859 @@ mod tests {
         // SAFETY: destroys this test's own windows.
         let _ = unsafe { DestroyWindow(child) };
         let _ = unsafe { DestroyWindow(app.hwnd()) };
+    }
+
+    fn pump_thread_messages() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+        };
+        let mut msg = MSG::default();
+        // SAFETY: dispatching messages taken from this thread's queue.
+        unsafe {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    fn make_child_edit(parent: HWND) -> HWND {
+        use windows::{
+            Win32::UI::WindowsAndMessaging::{CreateWindowExW, WINDOW_EX_STYLE, WS_CHILD},
+            core::w,
+        };
+        // SAFETY: temporary child window owned by this test's hidden host window.
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("EDIT"),
+                w!(""),
+                WS_CHILD,
+                0,
+                0,
+                40,
+                20,
+                Some(parent),
+                None,
+                None,
+                None,
+            )
+            .expect("child edit")
+        }
+    }
+
+    #[test]
+    fn got_and_lost_focus_sync_keyboard_state_and_events() {
+        use nsh_core::{InputConfig, MountItem, ViewKind, ViewProps, tailwind::state};
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let app = crate::app::AppView::new(None, Default::default()).expect("app view");
+        let surface = app.surface().clone();
+        surface.record_events();
+        surface.root.state_mut().frame = crate::geom::rect(0.0, 0.0, 300.0, 200.0);
+        for item in [
+            MountItem::Create {
+                id: 2,
+                kind: ViewKind::Input,
+            },
+            MountItem::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            MountItem::Frame {
+                id: 2,
+                frame: crate::geom::rect(0.0, 0.0, 100.0, 30.0),
+            },
+            MountItem::Input {
+                id: 2,
+                config: Box::new(InputConfig::default()),
+            },
+            MountItem::Create {
+                id: 3,
+                kind: ViewKind::WebView,
+            },
+            MountItem::Insert {
+                parent: ROOT_ID,
+                child: 3,
+                before: None,
+            },
+            MountItem::Frame {
+                id: 3,
+                frame: crate::geom::rect(0.0, 40.0, 100.0, 50.0),
+            },
+            MountItem::Create {
+                id: 4,
+                kind: ViewKind::View,
+            },
+            MountItem::Insert {
+                parent: ROOT_ID,
+                child: 4,
+                before: None,
+            },
+            MountItem::Frame {
+                id: 4,
+                frame: crate::geom::rect(0.0, 100.0, 100.0, 30.0),
+            },
+        ] {
+            surface.mounter.borrow_mut().apply(&surface, &item);
+        }
+        let field = surface.view(2).expect("input view");
+        let web_view = surface.view(3).expect("web view");
+        let custom = surface.view(4).expect("custom view");
+        for view in [&field, &web_view, &custom] {
+            let mut s = view.state_mut();
+            s.tracked |= state::FOCUSED;
+            s.events.set(EventKind::Focus, true);
+            s.events.set(EventKind::Blur, true);
+        }
+        custom.state_mut().events.set(EventKind::Press, true);
+        let web = crate::native::web_item(&surface, 3).expect("web item");
+        web.host.set(Some((ROOT_ID, app.hwnd())));
+
+        // Focusing the web view via `GotFocus` blurs the previously focused
+        // custom view, records the web view in `keyboard`, sets `FOCUSED`, and
+        // emits `Focus` once.
+        assert!(crate::keyboard::focus_control(&surface, &custom));
+        let _ = surface.take_events();
+        web.on_got_focus();
+        assert!(web.focused.get());
+        assert_eq!(
+            crate::keyboard::focused_in(&surface, ROOT_ID).as_ref(),
+            Some(&web_view)
+        );
+        assert_ne!(web_view.state().states & state::FOCUSED, 0);
+        assert_eq!(custom.state().states & state::FOCUSED, 0);
+        let events: Vec<_> = surface
+            .take_events()
+            .into_iter()
+            .map(|(id, kind, _)| (id, kind))
+            .collect();
+        assert_eq!(events, [(4, EventKind::Blur), (3, EventKind::Focus)]);
+
+        // A repeated `GotFocus` while already focused emits no duplicate event.
+        web.on_got_focus();
+        assert!(surface.take_events().is_empty());
+
+        // Clicking into the web view while a text input is focused blurs the
+        // input and focuses the web view.
+        crate::text_input::focus(&field);
+        assert_eq!(crate::text_input::focused(&surface).as_ref(), Some(&field));
+        let _ = surface.take_events();
+        web.on_got_focus();
+        assert!(crate::text_input::focused(&surface).is_none());
+        assert_eq!(
+            crate::keyboard::focused_in(&surface, ROOT_ID).as_ref(),
+            Some(&web_view)
+        );
+        let events: Vec<_> = surface
+            .take_events()
+            .into_iter()
+            .map(|(id, kind, _)| (id, kind))
+            .collect();
+        assert_eq!(events, [(2, EventKind::Blur), (3, EventKind::Focus)]);
+
+        // `LostFocus` clears `focused`, clears `keyboard` focus and `FOCUSED`,
+        // emits `Blur` once, and never steals Win32 focus back from the target
+        // control.
+        let child = make_child_edit(app.hwnd());
+        // SAFETY: focusing this test thread's own child window.
+        unsafe {
+            let _ = SetFocus(Some(child));
+            assert_eq!(GetFocus(), child);
+        }
+        web.on_lost_focus();
+        assert!(!web.focused.get());
+        assert!(crate::keyboard::focused_in(&surface, ROOT_ID).is_none());
+        assert_eq!(web_view.state().states & state::FOCUSED, 0);
+        // SAFETY: plain focus query on this thread.
+        assert_eq!(unsafe { GetFocus() }, child);
+        let events: Vec<_> = surface
+            .take_events()
+            .into_iter()
+            .map(|(id, kind, _)| (id, kind))
+            .collect();
+        assert_eq!(events, [(3, EventKind::Blur)]);
+
+        // A second `LostFocus` is a no-op with no duplicate `Blur`.
+        web.on_lost_focus();
+        assert!(surface.take_events().is_empty());
+
+        // `focusable={false}` opts the web view out of `keyboard` focus while
+        // still blurring any previously focused NSH view on `GotFocus`.
+        let props = ViewProps {
+            focusable: Some(false),
+            ..ViewProps::default()
+        };
+        surface.mounter.borrow_mut().apply(
+            &surface,
+            &MountItem::ViewProps {
+                id: 3,
+                props: Box::new(props),
+            },
+        );
+        assert!(!crate::keyboard::is_stop(&web_view));
+        assert!(crate::keyboard::focus_control(&surface, &custom));
+        let _ = surface.take_events();
+        web.on_got_focus();
+        assert!(web.focused.get());
+        assert!(crate::keyboard::focused_in(&surface, ROOT_ID).is_none());
+        let events: Vec<_> = surface
+            .take_events()
+            .into_iter()
+            .map(|(id, kind, _)| (id, kind))
+            .collect();
+        assert_eq!(events, [(4, EventKind::Blur)]);
+
+        // SAFETY: destroys this test's own windows.
+        let _ = unsafe { DestroyWindow(child) };
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn hosted_focus_and_blur_integrate_with_keyboard_and_close() {
+        use nsh_core::{MountItem, ViewKind, tailwind::state};
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        assert_eq!(
+            move_focus_reason(FocusDirection::Forward),
+            COREWEBVIEW2_MOVE_FOCUS_REASON_NEXT
+        );
+        assert_eq!(
+            move_focus_reason(FocusDirection::Backward),
+            COREWEBVIEW2_MOVE_FOCUS_REASON_PREVIOUS
+        );
+        assert_eq!(
+            move_focus_reason(FocusDirection::Programmatic),
+            COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC
+        );
+
+        let app = crate::app::AppView::new(None, Default::default()).expect("app view");
+        let surface = app.surface().clone();
+        surface.record_events();
+        surface.root.state_mut().frame = crate::geom::rect(0.0, 0.0, 300.0, 200.0);
+        for item in [
+            MountItem::Create {
+                id: 2,
+                kind: ViewKind::View,
+            },
+            MountItem::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            MountItem::Frame {
+                id: 2,
+                frame: crate::geom::rect(0.0, 0.0, 100.0, 30.0),
+            },
+            MountItem::Create {
+                id: 3,
+                kind: ViewKind::WebView,
+            },
+            MountItem::Insert {
+                parent: ROOT_ID,
+                child: 3,
+                before: None,
+            },
+            MountItem::Frame {
+                id: 3,
+                frame: crate::geom::rect(0.0, 40.0, 100.0, 50.0),
+            },
+            MountItem::Create {
+                id: 4,
+                kind: ViewKind::View,
+            },
+            MountItem::Insert {
+                parent: ROOT_ID,
+                child: 4,
+                before: None,
+            },
+            MountItem::Frame {
+                id: 4,
+                frame: crate::geom::rect(0.0, 100.0, 100.0, 30.0),
+            },
+        ] {
+            surface.mounter.borrow_mut().apply(&surface, &item);
+        }
+        let before = surface.view(2).expect("before view");
+        let web_view = surface.view(3).expect("web view");
+        let after = surface.view(4).expect("after view");
+        before.state_mut().events.set(EventKind::Press, true);
+        after.state_mut().events.set(EventKind::Press, true);
+        {
+            let mut s = web_view.state_mut();
+            s.tracked |= state::FOCUSED;
+            s.events.set(EventKind::Focus, true);
+            s.events.set(EventKind::Blur, true);
+        }
+        let web = crate::native::web_item(&surface, 3).expect("web item");
+        web.host.set(Some((ROOT_ID, app.hwnd())));
+
+        // `ref.focus()` (`keyboard::focus_control`) focuses the web view once
+        // and calls `Hosted::focus(Programmatic)`.
+        assert!(crate::keyboard::focus_control(&surface, &web_view));
+        assert_eq!(
+            crate::keyboard::focused_in(&surface, ROOT_ID).as_ref(),
+            Some(&web_view)
+        );
+        assert_ne!(web_view.state().states & state::FOCUSED, 0);
+        assert_eq!(web.pending_focus.get(), Some(FocusDirection::Programmatic));
+        let events: Vec<_> = surface
+            .take_events()
+            .into_iter()
+            .map(|(id, kind, _)| (id, kind))
+            .collect();
+        assert_eq!(events, [(3, EventKind::Focus)]);
+
+        // WebView2's `GotFocus` after `Hosted::focus` must neither blur the
+        // web view nor emit a duplicate `Focus`.
+        web.on_got_focus();
+        assert!(web.focused.get());
+        assert_eq!(web.pending_focus.get(), None);
+        assert_eq!(
+            crate::keyboard::focused_in(&surface, ROOT_ID).as_ref(),
+            Some(&web_view)
+        );
+        assert!(surface.take_events().is_empty());
+
+        // `ref.blur()` (`keyboard::blur`) calls `Hosted::blur()`, returning
+        // Win32 focus from WebView2's child window to the host window and
+        // emitting `Blur` once.
+        let child = make_child_edit(app.hwnd());
+        // SAFETY: focusing this test thread's own child window.
+        unsafe {
+            let _ = SetFocus(Some(child));
+            assert_eq!(GetFocus(), child);
+        }
+        crate::keyboard::blur(&surface, &web_view);
+        assert!(!web.focused.get());
+        assert!(crate::keyboard::focused_in(&surface, ROOT_ID).is_none());
+        assert_eq!(web_view.state().states & state::FOCUSED, 0);
+        // SAFETY: plain focus query on this thread.
+        assert_eq!(unsafe { GetFocus() }, app.hwnd());
+        let events: Vec<_> = surface
+            .take_events()
+            .into_iter()
+            .map(|(id, kind, _)| (id, kind))
+            .collect();
+        assert_eq!(events, [(3, EventKind::Blur)]);
+
+        // A delayed `LostFocus` after `Hosted::blur` emits no duplicate `Blur`.
+        web.on_lost_focus();
+        assert!(surface.take_events().is_empty());
+
+        // When `web.focused` is false (another child window holds Win32 focus),
+        // `Hosted::blur` must not steal focus away from that child window.
+        assert!(crate::keyboard::focus_control(&surface, &web_view));
+        assert!(!web.focused.get());
+        // SAFETY: focusing this test thread's own child window.
+        unsafe {
+            let _ = SetFocus(Some(child));
+            assert_eq!(GetFocus(), child);
+        }
+        crate::keyboard::blur(&surface, &web_view);
+        // SAFETY: plain focus query on this thread.
+        assert_eq!(unsafe { GetFocus() }, child);
+        let _ = surface.take_events();
+
+        // Tab and Shift+Tab enter the web view with `Forward` and `Backward`.
+        assert!(crate::keyboard::focus_control(&surface, &before));
+        assert!(crate::input::tab_from(&surface, None, false));
+        assert_eq!(
+            crate::keyboard::focused_in(&surface, ROOT_ID).as_ref(),
+            Some(&web_view)
+        );
+        assert_eq!(web.pending_focus.get(), Some(FocusDirection::Forward));
+
+        assert!(crate::keyboard::focus_control(&surface, &after));
+        assert!(crate::input::tab_from(&surface, None, true));
+        assert_eq!(
+            crate::keyboard::focused_in(&surface, ROOT_ID).as_ref(),
+            Some(&web_view)
+        );
+        assert_eq!(web.pending_focus.get(), Some(FocusDirection::Backward));
+
+        // Closing a focused web view clears `keyboard` focus without emitting
+        // a JS `Blur`, clears `pending_focus`, and returns Win32 focus.
+        web.focused.set(true);
+        // SAFETY: focusing this test thread's own child window.
+        unsafe {
+            let _ = SetFocus(Some(child));
+            assert_eq!(GetFocus(), child);
+        }
+        let _ = surface.take_events();
+        web.close();
+        assert!(web.closed.get());
+        assert!(!web.focused.get());
+        assert_eq!(web.pending_focus.get(), None);
+        assert!(crate::keyboard::focused_in(&surface, ROOT_ID).is_none());
+        // SAFETY: plain focus query on this thread.
+        assert_eq!(unsafe { GetFocus() }, app.hwnd());
+        assert!(surface.take_events().is_empty());
+
+        // SAFETY: destroys this test's own windows.
+        let _ = unsafe { DestroyWindow(child) };
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn move_focus_requested_hands_off_forward_backward_and_wrap_around() {
+        use nsh_core::{InputConfig, MountItem, ViewKind, tailwind::state};
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        // 1. Forward (`Next`) and backward (`Previous`) hand-off to siblings.
+        {
+            let app = crate::app::AppView::new(None, Default::default()).expect("app view");
+            let surface = app.surface().clone();
+            surface.record_events();
+            surface.root.state_mut().frame = crate::geom::rect(0.0, 0.0, 300.0, 240.0);
+            for item in [
+                MountItem::Create {
+                    id: 2,
+                    kind: ViewKind::Input,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 2,
+                    frame: crate::geom::rect(0.0, 0.0, 100.0, 30.0),
+                },
+                MountItem::Input {
+                    id: 2,
+                    config: Box::new(InputConfig::default()),
+                },
+                MountItem::Create {
+                    id: 3,
+                    kind: ViewKind::WebView,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 3,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 3,
+                    frame: crate::geom::rect(0.0, 40.0, 100.0, 50.0),
+                },
+                MountItem::Create {
+                    id: 4,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 4,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 4,
+                    frame: crate::geom::rect(0.0, 100.0, 100.0, 30.0),
+                },
+                MountItem::Create {
+                    id: 5,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 5,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 5,
+                    frame: crate::geom::rect(0.0, 140.0, 100.0, 30.0),
+                },
+            ] {
+                surface.mounter.borrow_mut().apply(&surface, &item);
+            }
+            let before = surface.view(2).expect("before input");
+            let web_view = surface.view(3).expect("web view");
+            let after = surface.view(4).expect("after view");
+            let extra = surface.view(5).expect("extra view");
+            after.state_mut().events.set(EventKind::Press, true);
+            extra.state_mut().events.set(EventKind::Press, true);
+            for view in [&web_view, &after, &extra] {
+                let mut s = view.state_mut();
+                s.tracked |= state::FOCUSED;
+                s.events.set(EventKind::Focus, true);
+                s.events.set(EventKind::Blur, true);
+            }
+            let web = crate::native::web_item(&surface, 3).expect("web item");
+            web.host.set(Some((ROOT_ID, app.hwnd())));
+
+            // Forward Tab out of the web view moves focus to `after`.
+            web.on_got_focus();
+            let _ = surface.take_events();
+            web.on_move_focus_requested(COREWEBVIEW2_MOVE_FOCUS_REASON_NEXT);
+            assert!(!web.focused.get());
+            assert!(crate::keyboard::focused_in(&surface, ROOT_ID).is_none());
+            pump_thread_messages();
+            assert_eq!(
+                crate::keyboard::focused_in(&surface, ROOT_ID).as_ref(),
+                Some(&after)
+            );
+            assert_ne!(after.state().states & state::FOCUSED, 0);
+            let events: Vec<_> = surface
+                .take_events()
+                .into_iter()
+                .map(|(id, kind, _)| (id, kind))
+                .collect();
+            assert_eq!(events, [(3, EventKind::Blur), (4, EventKind::Focus)]);
+
+            // Backward Shift+Tab out of the web view moves focus to `before`
+            // (a text input).
+            web.on_got_focus();
+            let _ = surface.take_events();
+            web.on_move_focus_requested(COREWEBVIEW2_MOVE_FOCUS_REASON_PREVIOUS);
+            pump_thread_messages();
+            assert_eq!(
+                crate::text_input::focused_in(&surface, ROOT_ID).as_ref(),
+                Some(&before)
+            );
+            assert!(crate::keyboard::focused_in(&surface, ROOT_ID).is_none());
+
+            // If another view takes focus before the posted hand-off runs,
+            // `hand_off_focus` leaves that new focus untouched.
+            web.on_got_focus();
+            web.on_move_focus_requested(COREWEBVIEW2_MOVE_FOCUS_REASON_NEXT);
+            assert!(crate::keyboard::focus_control(&surface, &extra));
+            pump_thread_messages();
+            assert_eq!(
+                crate::keyboard::focused_in(&surface, ROOT_ID).as_ref(),
+                Some(&extra)
+            );
+
+            // Inactive web view ignores `MoveFocusRequested` completely.
+            web.retired.set(true);
+            web.focused.set(true);
+            web.on_move_focus_requested(COREWEBVIEW2_MOVE_FOCUS_REASON_NEXT);
+            pump_thread_messages();
+            assert!(web.focused.get());
+            assert_eq!(
+                crate::keyboard::focused_in(&surface, ROOT_ID).as_ref(),
+                Some(&extra)
+            );
+
+            // SAFETY: destroys this test's own hidden host window.
+            let _ = unsafe { DestroyWindow(app.hwnd()) };
+        }
+
+        // 2. Wrap-around when the web view is the only Tab stop in its window.
+        {
+            let app = crate::app::AppView::new(None, Default::default()).expect("wrap app");
+            let surface = app.surface().clone();
+            surface.root.state_mut().frame = crate::geom::rect(0.0, 0.0, 200.0, 100.0);
+            for item in [
+                MountItem::Create {
+                    id: 2,
+                    kind: ViewKind::WebView,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 2,
+                    frame: crate::geom::rect(0.0, 0.0, 200.0, 100.0),
+                },
+            ] {
+                surface.mounter.borrow_mut().apply(&surface, &item);
+            }
+            let web_view = surface.view(2).expect("solo web view");
+            let web = crate::native::web_item(&surface, 2).expect("solo web item");
+            web.host.set(Some((ROOT_ID, app.hwnd())));
+
+            web.on_got_focus();
+            web.on_move_focus_requested(COREWEBVIEW2_MOVE_FOCUS_REASON_PREVIOUS);
+            pump_thread_messages();
+            assert_eq!(
+                crate::keyboard::focused_in(&surface, ROOT_ID).as_ref(),
+                Some(&web_view)
+            );
+            assert_eq!(web.pending_focus.get(), Some(FocusDirection::Backward));
+
+            // SAFETY: destroys this test's own hidden host window.
+            let _ = unsafe { DestroyWindow(app.hwnd()) };
+        }
+    }
+
+    #[test]
+    fn view_style_background_change_updates_web_item_background() {
+        use nsh_core::{MountItem, ViewKind, ViewStyle};
+
+        let surface = Surface::new(Default::default());
+        {
+            let mut m = surface.mounter.borrow_mut();
+            m.apply(
+                &surface,
+                &MountItem::Create {
+                    id: 10,
+                    kind: ViewKind::WebView,
+                },
+            );
+            m.apply(
+                &surface,
+                &MountItem::Create {
+                    id: 11,
+                    kind: ViewKind::View,
+                },
+            );
+        }
+        let web = match surface.native.hosts.borrow().get(&10) {
+            Some(super::super::Host::Web(w)) => w.clone(),
+            _ => panic!("expected WebItem host for node 10"),
+        };
+        assert_eq!(web.background.get(), Color::TRANSPARENT);
+
+        let apply_bg = |id: NodeId, background_color: Color| {
+            surface.mounter.borrow_mut().apply(
+                &surface,
+                &MountItem::ViewStyle {
+                    id,
+                    style: Box::new(ViewStyle {
+                        background_color,
+                        ..Default::default()
+                    }),
+                },
+            );
+        };
+
+        let light = Color::rgba(255, 255, 255, 255);
+        let dark = Color::rgba(24, 24, 27, 255);
+        let translucent = Color::rgba(24, 24, 27, 128);
+
+        // Style changes update WebItem::background without requiring WebProps updates.
+        apply_bg(10, light);
+        assert_eq!(web.background.get(), light);
+
+        apply_bg(10, dark);
+        assert_eq!(web.background.get(), dark);
+
+        apply_bg(10, Color::TRANSPARENT);
+        assert_eq!(web.background.get(), Color::TRANSPARENT);
+
+        apply_bg(10, translucent);
+        assert_eq!(web.background.get(), translucent);
+
+        // Non-WebView background updates leave the web view untouched.
+        apply_bg(11, light);
+        assert_eq!(web.background.get(), translucent);
+
+        // Closing or closed web views ignore subsequent style updates.
+        web.closing.set(true);
+        apply_bg(10, light);
+        assert_eq!(web.background.get(), translucent);
+
+        web.closing.set(false);
+        web.closed.set(true);
+        apply_bg(10, dark);
+        assert_eq!(web.background.get(), translucent);
+    }
+
+    #[test]
+    fn background_update_transitions_and_noop() {
+        use nsh_core::ViewKind;
+
+        let surface = Surface::new(Default::default());
+        let view = NshView::new(20, ViewKind::WebView);
+        let web = WebItem::new(&surface, &view);
+        let rgba = |c: COREWEBVIEW2_COLOR| (c.A, c.R, c.G, c.B);
+
+        // Transparent -> translucent both map to transparent (0, 0, 0, 0): no-op.
+        let translucent = Color::rgba(255, 0, 0, 128);
+        assert!(web.update_background(translucent).is_none());
+        assert_eq!(web.background.get(), translucent);
+
+        // Translucent -> opaque color A transitions to color A.
+        let color_a = Color::rgba(250, 250, 250, 255);
+        assert_eq!(
+            web.update_background(color_a).map(rgba),
+            Some((255, 250, 250, 250))
+        );
+        assert_eq!(web.background.get(), color_a);
+
+        // Unchanged color A -> color A is a no-op.
+        assert!(web.update_background(color_a).is_none());
+        assert_eq!(web.background.get(), color_a);
+
+        // Opaque color A -> opaque color B transitions to color B.
+        let color_b = Color::rgba(18, 22, 30, 255);
+        assert_eq!(
+            web.update_background(color_b).map(rgba),
+            Some((255, 18, 22, 30))
+        );
+        assert_eq!(web.background.get(), color_b);
+
+        // Opaque color B -> transparent transitions to (0, 0, 0, 0).
+        assert_eq!(
+            web.update_background(Color::TRANSPARENT).map(rgba),
+            Some((0, 0, 0, 0))
+        );
+        assert_eq!(web.background.get(), Color::TRANSPARENT);
+
+        // Transparent -> opaque -> translucent transitions back to transparent.
+        assert_eq!(
+            web.update_background(color_a).map(rgba),
+            Some((255, 250, 250, 250))
+        );
+        assert_eq!(
+            web.update_background(translucent).map(rgba),
+            Some((0, 0, 0, 0))
+        );
+        assert_eq!(web.background.get(), translucent);
+
+        // Closing and closed guards suppress updates and keep cached state.
+        web.closing.set(true);
+        assert!(web.update_background(color_b).is_none());
+        assert_eq!(web.background.get(), translucent);
+
+        web.closing.set(false);
+        web.closed.set(true);
+        assert!(web.update_background(color_a).is_none());
+        assert_eq!(web.background.get(), translucent);
+    }
+
+    #[test]
+    fn place_updates_rasterization_scale_when_bounds_stay_equal() {
+        let rect = RECT {
+            left: 0,
+            top: 0,
+            right: 400,
+            bottom: 300,
+        };
+        let same = plan_place(Some(rect), Some(rect), 1.0, 1.0);
+        assert!(same.is_noop());
+
+        // DPI changed from 100% to 200% while the device-pixel bounds stayed
+        // identical: update only `RasterizationScale`, not bounds/visibility.
+        let dpi_changed = plan_place(Some(rect), Some(rect), 1.0, 2.0);
+        assert!(!dpi_changed.is_noop());
+        assert_eq!(
+            dpi_changed,
+            PlaceUpdate {
+                set_scale: Some(2.0),
+                set_bounds: None,
+                set_visible: None,
+                notify_position: false,
+                release_focus: false,
+            }
+        );
+    }
+
+    #[test]
+    fn place_handles_visibility_and_bounds_transitions() {
+        let r1 = RECT {
+            left: 0,
+            top: 0,
+            right: 400,
+            bottom: 300,
+        };
+        let r2 = RECT {
+            left: 20,
+            top: 40,
+            right: 420,
+            bottom: 340,
+        };
+
+        // Hidden before and still hidden: no-op even if scale differs.
+        assert!(plan_place(None, None, 1.0, 2.0).is_noop());
+
+        // Hidden -> visible: set scale (when changed), bounds and visible, without move notify.
+        assert_eq!(
+            plan_place(None, Some(r1), 0.0, 1.5),
+            PlaceUpdate {
+                set_scale: Some(1.5),
+                set_bounds: Some(r1),
+                set_visible: Some(true),
+                notify_position: false,
+                release_focus: false,
+            }
+        );
+        assert_eq!(
+            plan_place(None, Some(r1), 1.5, 1.5),
+            PlaceUpdate {
+                set_scale: None,
+                set_bounds: Some(r1),
+                set_visible: Some(true),
+                notify_position: false,
+                release_focus: false,
+            }
+        );
+
+        // Visible -> moved/resized at same scale: update bounds and notify position.
+        assert_eq!(
+            plan_place(Some(r1), Some(r2), 1.5, 1.5),
+            PlaceUpdate {
+                set_scale: None,
+                set_bounds: Some(r2),
+                set_visible: None,
+                notify_position: true,
+                release_focus: false,
+            }
+        );
+
+        // Visible -> moved/resized at new scale: update scale, bounds and notify position.
+        assert_eq!(
+            plan_place(Some(r1), Some(r2), 1.5, 2.0),
+            PlaceUpdate {
+                set_scale: Some(2.0),
+                set_bounds: Some(r2),
+                set_visible: None,
+                notify_position: true,
+                release_focus: false,
+            }
+        );
+
+        // Visible -> hidden: hide and release focus without updating scale.
+        assert_eq!(
+            plan_place(Some(r1), None, 1.5, 2.0),
+            PlaceUpdate {
+                set_scale: None,
+                set_bounds: None,
+                set_visible: Some(false),
+                notify_position: false,
+                release_focus: true,
+            }
+        );
+    }
+
+    #[test]
+    fn window_pos_moved_checks_swp_nomove_flag() {
+        use windows::Win32::{
+            Foundation::LPARAM,
+            UI::WindowsAndMessaging::{
+                SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+                WINDOWPOS,
+            },
+        };
+
+        assert!(crate::window::window_pos_moved(SET_WINDOW_POS_FLAGS(0)));
+        assert!(crate::window::window_pos_moved(SWP_NOSIZE | SWP_NOZORDER));
+        assert!(!crate::window::window_pos_moved(SWP_NOMOVE));
+        assert!(!crate::window::window_pos_moved(
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+        ));
+
+        // Null `lparam` is safely ignored.
+        assert!(!crate::window::lparam_window_moved(LPARAM(0)));
+
+        let moved = WINDOWPOS {
+            flags: SWP_NOSIZE | SWP_NOZORDER,
+            ..Default::default()
+        };
+        assert!(crate::window::lparam_window_moved(LPARAM(
+            std::ptr::from_ref(&moved) as isize
+        )));
+
+        let unmoved = WINDOWPOS {
+            flags: SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            ..Default::default()
+        };
+        assert!(!crate::window::lparam_window_moved(LPARAM(
+            std::ptr::from_ref(&unmoved) as isize
+        )));
     }
 
     #[test]
@@ -5321,6 +6797,714 @@ mod tests {
             let _ = unsafe { DestroyWindow(app.hwnd()) };
         }
     }
+
+    fn test_web_item() -> (Rc<Surface>, Rc<WebItem>) {
+        use nsh_core::{MountItem, ViewKind};
+
+        let surface = Surface::new(nsh_core::platform::Environment::default());
+        surface.record_events();
+        surface.mounter.borrow_mut().apply(
+            &surface,
+            &MountItem::Create {
+                id: 2,
+                kind: ViewKind::WebView,
+            },
+        );
+        let item = crate::native::web_item(&surface, 2).expect("mounted web view");
+        (surface, item)
+    }
+
+    fn set_events(surface: &Rc<Surface>, kinds: &[EventKind]) {
+        use nsh_core::{EventMask, MountItem};
+
+        let mut events = EventMask::default();
+        for &kind in kinds {
+            events.set(kind, true);
+        }
+        surface
+            .mounter
+            .borrow_mut()
+            .apply(surface, &MountItem::Events { id: 2, events });
+    }
+
+    fn seed_loaded_state(item: &WebItem, props: WebProps) {
+        *item.props.borrow_mut() = Some(props.clone());
+        *item.applied.borrow_mut() = Some(props);
+        *item.html.borrow_mut() = Some(("https://example.com/".to_owned(), Arc::from("<p>hi</p>")));
+        *item.inline_html.borrow_mut() = Some(Arc::from("<p>inline</p>"));
+        *item.file.borrow_mut() = Some(b"/c:/users/me/opened/".to_vec());
+        let mut scripts = item.scripts.borrow_mut();
+        let generation = scripts.generation();
+        assert_eq!(
+            scripts.finish(generation, true, "script-1".to_owned()),
+            None
+        );
+        let mut scroll = item.scroll_script.borrow_mut();
+        let generation = scroll.generation();
+        assert_eq!(scroll.finish(generation, true, "scroll-1".to_owned()), None);
+    }
+
+    fn assert_blanked_state(item: &WebItem) {
+        assert!(item.downloads_blank.get());
+        assert!(item.applied.borrow().is_none());
+        assert!(item.html.borrow().is_none());
+        assert!(item.inline_html.borrow().is_none());
+        assert!(item.file.borrow().is_none());
+        assert!(item.scripts.borrow().ids.is_empty());
+        assert!(item.scroll_script.borrow().id.is_none());
+    }
+
+    fn assert_unavailable_error(surface: &Surface) {
+        let events = surface.take_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, 2);
+        assert_eq!(events[0].1, EventKind::Error);
+        assert_eq!(
+            events[0].2,
+            EventPayload::Map(vec![
+                (
+                    "message",
+                    PayloadValue::Str(
+                        "this WebView2 runtime cannot hold downloads for the app".to_owned(),
+                    ),
+                ),
+                (
+                    "code",
+                    PayloadValue::Str(nsh_core::element::codes::UNAVAILABLE.into()),
+                ),
+            ])
+        );
+    }
+
+    #[test]
+    fn downloads_guard_triggers_for_defer_downloads_and_download_listeners() {
+        // 1. `defer_downloads == true` without listeners trips the guard when
+        //    WebView2 cannot report downloads.
+        let (surface, item) = test_web_item();
+        set_events(&surface, &[EventKind::Error]);
+        let defer_props = WebProps {
+            defer_downloads: true,
+            ..WebProps::default()
+        };
+        seed_loaded_state(&item, defer_props);
+        assert!(item.wants_downloads());
+        assert!(item.guard_unavailable_downloads(None));
+        assert_blanked_state(&item);
+        assert_unavailable_error(&surface);
+
+        // 2. `EventKind::Download` with `defer_downloads == false` also trips
+        //    the guard.
+        let (surface, item) = test_web_item();
+        set_events(&surface, &[EventKind::Error, EventKind::Download]);
+        seed_loaded_state(&item, WebProps::default());
+        assert!(item.wants_downloads());
+        assert!(item.guard_unavailable_downloads(None));
+        assert_blanked_state(&item);
+        assert_unavailable_error(&surface);
+
+        // 3. `EventKind::DownloadPending` with `defer_downloads == false` also
+        //    trips the guard.
+        let (surface, item) = test_web_item();
+        set_events(&surface, &[EventKind::Error, EventKind::DownloadPending]);
+        seed_loaded_state(&item, WebProps::default());
+        assert!(item.wants_downloads());
+        assert!(item.guard_unavailable_downloads(None));
+        assert_blanked_state(&item);
+        assert_unavailable_error(&surface);
+
+        // 4. Without `defer_downloads` or download listeners, the guard does
+        //    not trip even when `downloads_supported` is false.
+        let (surface, item) = test_web_item();
+        set_events(&surface, &[EventKind::Error]);
+        seed_loaded_state(&item, WebProps::default());
+        assert!(!item.wants_downloads());
+        assert!(!item.guard_unavailable_downloads(None));
+        assert!(!item.downloads_blank.get());
+        assert!(item.applied.borrow().is_some());
+        assert!(item.html.borrow().is_some());
+        assert!(item.inline_html.borrow().is_some());
+        assert!(item.file.borrow().is_some());
+        assert_eq!(item.scripts.borrow().ids.len(), 1);
+        assert!(item.scroll_script.borrow().id.is_some());
+        assert!(surface.take_events().is_empty());
+
+        // 5. When the runtime supports downloads, the guard never trips even
+        //    with both `defer_downloads` and download listeners enabled.
+        let (surface, item) = test_web_item();
+        item.downloads_supported.set(true);
+        set_events(
+            &surface,
+            &[
+                EventKind::Error,
+                EventKind::Download,
+                EventKind::DownloadPending,
+            ],
+        );
+        let defer_props = WebProps {
+            defer_downloads: true,
+            ..WebProps::default()
+        };
+        seed_loaded_state(&item, defer_props);
+        assert!(item.wants_downloads());
+        assert!(!item.guard_unavailable_downloads(None));
+        assert!(!item.downloads_blank.get());
+        assert!(item.applied.borrow().is_some());
+        assert!(surface.take_events().is_empty());
+    }
+
+    #[test]
+    fn download_listener_changes_blank_and_unblank_when_unsupported() {
+        let (surface, item) = test_web_item();
+        set_events(&surface, &[EventKind::Error]);
+        seed_loaded_state(&item, WebProps::default());
+
+        // Unrelated event changes leave a non-downloading page untouched.
+        set_events(&surface, &[EventKind::Error, EventKind::Load]);
+        item.apply_download_listener_change(None);
+        assert!(!item.downloads_blank.get());
+        assert!(item.applied.borrow().is_some());
+        assert!(surface.take_events().is_empty());
+
+        // Attaching `Download` on an unsupported runtime blanks the page and
+        // reports the error once.
+        set_events(&surface, &[EventKind::Error, EventKind::Download]);
+        item.apply_download_listener_change(None);
+        assert_blanked_state(&item);
+        assert_unavailable_error(&surface);
+
+        // Changing unrelated listeners while still holding downloads does not
+        // emit a duplicate error.
+        set_events(
+            &surface,
+            &[EventKind::Error, EventKind::Download, EventKind::Load],
+        );
+        item.apply_download_listener_change(None);
+        assert!(item.downloads_blank.get());
+        assert!(surface.take_events().is_empty());
+
+        // Switching to `DownloadPending` keeps the page blanked without
+        // emitting a duplicate error.
+        set_events(&surface, &[EventKind::Error, EventKind::DownloadPending]);
+        item.apply_download_listener_change(None);
+        assert!(item.downloads_blank.get());
+        assert!(surface.take_events().is_empty());
+
+        // Removing all download listeners clears the blank state.
+        set_events(&surface, &[EventKind::Error]);
+        item.apply_download_listener_change(None);
+        assert!(!item.downloads_blank.get());
+        assert!(surface.take_events().is_empty());
+    }
+
+    #[test]
+    fn allows_default_downloads_for_granted_hosts_origins_and_page_content() {
+        let access = |json: &str| nsh_engine::Access {
+            declared: nsh_engine::Capabilities::from_json(&serde_json::from_str(json).unwrap())
+                .unwrap(),
+            granted: None,
+        };
+        let app = access(r#"{ "webview": { "hosts": ["example.com"] } }"#);
+        let inline_only = access(r#"{ "webview": {} }"#);
+        let with_runtime = access(r#"{ "webview": { "runtimeOrigin": true } }"#);
+        let native = nsh_engine::Policy::default().access();
+        let none = access("{}");
+        let hosts = WebHosts::parse(&["127.0.0.1"]).unwrap();
+        let empty_hosts = WebHosts::default();
+        let origin = WebOrigin::parse("http://127.0.0.1:8001").unwrap();
+
+        // Unrestricted and unknown capabilities allow web hosts unless
+        // narrowed by `allowNavigation`.
+        assert!(allows_default_download(
+            None,
+            None,
+            None,
+            None,
+            "https://anything.test/archive.zip"
+        ));
+        assert!(allows_default_download(
+            Some(&native),
+            None,
+            None,
+            None,
+            "https://anything.test/archive.zip"
+        ));
+        assert!(allows_default_download(
+            Some(&native),
+            None,
+            Some(&hosts),
+            None,
+            "http://127.0.0.1:8001/file.bin"
+        ));
+        assert!(!allows_default_download(
+            Some(&native),
+            None,
+            Some(&hosts),
+            None,
+            "https://anything.test/archive.zip"
+        ));
+        assert!(!allows_default_download(
+            None,
+            None,
+            Some(&hosts),
+            None,
+            "http://127.0.0.1.evil.test/file.bin"
+        ));
+
+        // Restricted `webview.hosts` allows only matching hosts and is still
+        // narrowed by `allowNavigation`.
+        assert!(allows_default_download(
+            Some(&app),
+            None,
+            None,
+            None,
+            "https://example.com/report.pdf"
+        ));
+        assert!(!allows_default_download(
+            Some(&app),
+            None,
+            None,
+            None,
+            "https://other.test/payload.bin"
+        ));
+        assert!(!allows_default_download(
+            Some(&app),
+            None,
+            Some(&hosts),
+            None,
+            "https://example.com/report.pdf"
+        ));
+        assert!(!allows_default_download(
+            Some(&app),
+            None,
+            Some(&empty_hosts),
+            None,
+            "https://example.com/report.pdf"
+        ));
+
+        // `allowOrigin` works with `runtimeOrigin` and is still narrowed by
+        // `allowNavigation`.
+        assert!(allows_default_download(
+            Some(&with_runtime),
+            Some(&origin),
+            None,
+            None,
+            "http://127.0.0.1:8001/export.csv"
+        ));
+        assert!(allows_default_download(
+            Some(&with_runtime),
+            Some(&origin),
+            Some(&hosts),
+            None,
+            "http://127.0.0.1:8001/export.csv"
+        ));
+        assert!(!allows_default_download(
+            Some(&with_runtime),
+            Some(&origin),
+            None,
+            None,
+            "http://127.0.0.1:8002/export.csv"
+        ));
+        assert!(!allows_default_download(
+            Some(&with_runtime),
+            Some(&origin),
+            Some(&empty_hosts),
+            None,
+            "http://127.0.0.1:8001/export.csv"
+        ));
+        assert!(!allows_default_download(
+            Some(&app),
+            Some(&origin),
+            None,
+            None,
+            "http://127.0.0.1:8001/export.csv"
+        ));
+
+        // Page-owned `data:` and `blob:` downloads reach no host and stay
+        // allowed whenever web views are granted, even under empty
+        // `allowNavigation`, but are denied when web views are disabled.
+        for url in [
+            "data:text/plain,hello",
+            "DATA:application/pdf;base64,JVBERi0=",
+            "blob:https://example.com/uuid",
+            "BLOB:https://other.test/uuid",
+            "blob:null/uuid",
+        ] {
+            assert!(
+                allows_default_download(None, None, Some(&empty_hosts), None, url),
+                "unknown access should allow page content: {url}"
+            );
+            assert!(
+                allows_default_download(Some(&native), None, Some(&empty_hosts), None, url),
+                "unrestricted access should allow page content: {url}"
+            );
+            assert!(
+                allows_default_download(Some(&app), None, Some(&empty_hosts), None, url),
+                "host-restricted webview grant should allow page content: {url}"
+            );
+            assert!(
+                allows_default_download(Some(&inline_only), None, Some(&empty_hosts), None, url),
+                "inline-only webview grant should allow page content: {url}"
+            );
+            assert!(
+                !allows_default_download(Some(&none), None, None, None, url),
+                "disabled webviews must refuse page content: {url}"
+            );
+        }
+
+        // Non-web schemes and malformed `data:`/`blob:` prefixes are refused.
+        for url in [
+            " data:text/plain,hello",
+            " blob:https://example.com/uuid",
+            "javascript:alert(1)",
+            "custom://host/file",
+        ] {
+            assert!(
+                !allows_default_download(Some(&app), None, None, None, url),
+                "restricted grant must refuse {url}"
+            );
+            assert!(
+                !allows_default_download(Some(&native), None, None, None, url),
+                "unrestricted grant must refuse {url}"
+            );
+        }
+
+        // Disabled webviews refuse web hosts too.
+        assert!(!allows_default_download(
+            Some(&none),
+            None,
+            None,
+            None,
+            "https://example.com/report.pdf"
+        ));
+
+        // Empty URLs always fail closed, even when access is unrestricted or
+        // unknown.
+        assert!(!allows_default_download(None, None, None, None, ""));
+        assert!(!allows_default_download(
+            Some(&native),
+            None,
+            None,
+            None,
+            ""
+        ));
+        assert!(!allows_default_download(Some(&app), None, None, None, ""));
+        assert!(!allows_default_download(
+            Some(&with_runtime),
+            Some(&origin),
+            Some(&hosts),
+            None,
+            ""
+        ));
+        assert!(!allows_default_download(Some(&none), None, None, None, ""));
+    }
+
+    #[test]
+    fn allows_default_downloads_for_local_files_only_inside_loaded_folder() {
+        let dir = file_read_scope("file:///C:/Users/me/opened/doc.html").unwrap();
+        let native = nsh_engine::Access::all();
+        let app = nsh_engine::Access {
+            declared: nsh_engine::Capabilities::from_json(
+                &serde_json::json!({ "webview": { "hosts": ["example.com"] } }),
+            )
+            .unwrap(),
+            granted: None,
+        };
+        let denied = nsh_engine::Access {
+            declared: nsh_engine::Capabilities::default(),
+            granted: None,
+        };
+
+        for url in [
+            "file:///C:/Users/me/opened/report.pdf",
+            "file:///C:/Users/me/opened/sub/data.csv",
+            "file://localhost/C:/Users/me/opened/report.pdf",
+        ] {
+            assert!(
+                allows_default_download(None, None, None, Some(&dir), url),
+                "unknown access should allow in-folder file: {url}"
+            );
+            assert!(
+                allows_default_download(Some(&native), None, None, Some(&dir), url),
+                "unrestricted access should allow in-folder file: {url}"
+            );
+            assert!(
+                allows_default_download(Some(&app), None, None, Some(&dir), url),
+                "webview grant should allow in-folder file: {url}"
+            );
+            assert!(
+                !allows_default_download(Some(&native), None, None, None, url),
+                "missing folder scope must refuse file: {url}"
+            );
+            assert!(
+                !allows_default_download(None, None, None, None, url),
+                "unknown access without folder scope must refuse file: {url}"
+            );
+            assert!(
+                !allows_default_download(Some(&denied), None, None, Some(&dir), url),
+                "disabled webviews must refuse file: {url}"
+            );
+        }
+
+        for url in [
+            "file:///C:/Users/me/secret.txt",
+            "file:///C:/Windows/win.ini",
+            "file:///C:/Users/me/opened/../secret.txt",
+            "file://server/share/file.txt",
+        ] {
+            assert!(
+                !allows_default_download(None, None, None, Some(&dir), url),
+                "unknown access must refuse out-of-folder file: {url}"
+            );
+            assert!(
+                !allows_default_download(Some(&native), None, None, Some(&dir), url),
+                "unrestricted access must refuse out-of-folder file: {url}"
+            );
+            assert!(
+                !allows_default_download(Some(&app), None, None, Some(&dir), url),
+                "webview grant must refuse out-of-folder file: {url}"
+            );
+        }
+
+        assert!(!allows_default_download(
+            Some(&native),
+            None,
+            None,
+            Some(&dir),
+            ""
+        ));
+    }
+
+    #[test]
+    fn navigation_failure_emits_error_event() {
+        use windows::Win32::Foundation::E_INVALIDARG;
+
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        surface.mounter.borrow_mut().apply(
+            &surface,
+            &nsh_core::MountItem::Create {
+                id: 7,
+                kind: nsh_core::ViewKind::WebView,
+            },
+        );
+        let web = super::super::web_item(&surface, 7).expect("web item");
+
+        // Without an `onError` listener, failures emit nothing.
+        let err = windows::core::Error::new(E_INVALIDARG, "invalid load URL");
+        web.emit_navigation_result(Err(err));
+        assert!(surface.take_events().is_empty());
+
+        // With an `onError` listener, `Ok(())` stays silent while `Err` emits
+        // `EventKind::Error` with `err.message()`.
+        surface
+            .view(7)
+            .expect("web view")
+            .state_mut()
+            .events
+            .set(EventKind::Error, true);
+        web.emit_navigation_result(Ok(()));
+        assert!(surface.take_events().is_empty());
+
+        let err = windows::core::Error::new(E_INVALIDARG, "invalid load URL");
+        let expected = err.message();
+        web.emit_navigation_result(Err(err));
+        assert_eq!(
+            surface.take_events(),
+            vec![(7, EventKind::Error, error(expected))]
+        );
+    }
+
+    #[test]
+    fn load_uri_updates_source_state_and_restores_on_failure() {
+        use windows::Win32::Foundation::E_INVALIDARG;
+
+        let surface = Surface::new(Default::default());
+        surface.mounter.borrow_mut().apply(
+            &surface,
+            &nsh_core::MountItem::Create {
+                id: 8,
+                kind: nsh_core::ViewKind::WebView,
+            },
+        );
+        let web = super::super::web_item(&surface, 8).expect("web item");
+
+        *web.html.borrow_mut() = Some(("https://base.example/".into(), "<p>base</p>".into()));
+        *web.inline_html.borrow_mut() = Some("<p>inline</p>".into());
+        *web.file.borrow_mut() = file_read_scope("file:///C:/Users/me/opened/doc.html");
+
+        // Loading a web URI clears stale HTML and file scope before the
+        // navigation runs and keeps them cleared on success.
+        let result = web.navigate_uri("https://next.example/", || {
+            assert!(web.html.borrow().is_none());
+            assert!(web.inline_html.borrow().is_none());
+            assert!(web.file.borrow().is_none());
+            Ok(())
+        });
+        assert!(result.is_ok());
+        assert!(web.html.borrow().is_none());
+        assert!(web.inline_html.borrow().is_none());
+        assert!(web.file.borrow().is_none());
+
+        // Loading a local `file://` URI updates the folder scope on success.
+        let result = web.navigate_uri("file:///C:/Users/me/other/page.html", || {
+            assert_eq!(
+                web.file.borrow().as_deref(),
+                Some(b"/c:/users/me/other/".as_slice())
+            );
+            Ok(())
+        });
+        assert!(result.is_ok());
+        assert_eq!(
+            web.file.borrow().as_deref(),
+            Some(b"/c:/users/me/other/".as_slice())
+        );
+
+        // A failed navigation restores prior source state so a rejected
+        // `file://` load does not leak a folder scope to the current page.
+        *web.html.borrow_mut() = Some(("https://base.example/".into(), "<p>base</p>".into()));
+        *web.inline_html.borrow_mut() = Some("<p>inline</p>".into());
+        *web.file.borrow_mut() = None;
+        let result = web.navigate_uri("file:///C:/Users/me/secret/doc.html", || {
+            Err(windows::core::Error::new(E_INVALIDARG, "rejected"))
+        });
+        assert!(result.is_err());
+        assert_eq!(
+            web.html.borrow().as_ref(),
+            Some(&("https://base.example/".to_owned(), Arc::from("<p>base</p>")))
+        );
+        assert_eq!(web.inline_html.borrow().as_deref(), Some("<p>inline</p>"));
+        assert!(web.file.borrow().is_none());
+
+        // If the view started closing during the navigation call, failure does
+        // not restore stale state onto the closing item.
+        let result = web.navigate_uri("https://next.example/", || {
+            web.closing.set(true);
+            Err(windows::core::Error::new(E_INVALIDARG, "closing"))
+        });
+        assert!(result.is_err());
+        assert!(web.html.borrow().is_none());
+        assert!(web.inline_html.borrow().is_none());
+        assert!(web.file.borrow().is_none());
+    }
+
+    #[test]
+    fn queued_evaluations_drop_cancelled_requests_and_preserve_other_commands() {
+        let mut queued = vec![
+            Command::Reload,
+            Command::Evaluate {
+                request: 1,
+                script: "1 + 1".into(),
+            },
+            Command::PostMessage("hello".into()),
+            Command::CancelEvaluate { request: 1 },
+            Command::Evaluate {
+                request: 2,
+                script: "2 + 2".into(),
+            },
+            Command::Evaluate {
+                request: 3,
+                script: "3 + 3".into(),
+            },
+        ];
+
+        let pending = take_queued_evaluations(&mut queued);
+        assert_eq!(pending, vec![2, 3]);
+        assert_eq!(queued.len(), 2);
+        assert!(matches!(queued[0], Command::Reload));
+        assert!(matches!(&queued[1], Command::PostMessage(msg) if msg == "hello"));
+    }
+
+    #[test]
+    fn script_slots_accept_current_generation_and_reject_stale_ones() {
+        let mut slots = ScriptSlots::default();
+        let (gen1, drained) = slots.reset();
+        assert!(drained.is_empty());
+        assert_eq!(slots.finish(gen1, true, "s1-before".into()), None);
+        assert_eq!(slots.finish(gen1, true, "s1-after".into()), None);
+
+        let (gen2, drained) = slots.reset();
+        assert_ne!(gen1, gen2);
+        assert_eq!(drained, vec!["s1-before", "s1-after"]);
+
+        // Superseded registrations from `gen1` are signaled for immediate removal.
+        assert_eq!(
+            slots.finish(gen1, true, "s1-late".into()),
+            Some("s1-late".into())
+        );
+
+        // Current generation registrations are stored and unaffected by older completions.
+        assert_eq!(slots.finish(gen2, true, "s2".into()), None);
+        assert_eq!(
+            slots.finish(gen1, true, "s1-straggler".into()),
+            Some("s1-straggler".into())
+        );
+
+        let (_, drained) = slots.reset();
+        assert_eq!(drained, vec!["s2"]);
+    }
+
+    #[test]
+    fn scroll_script_slot_rejects_stale_registration_after_rapid_toggle() {
+        let mut slot = ScriptSlot::default();
+        // Rapid `scrollable: false -> true` before the first async registration finishes.
+        let (gen_off, drained) = slot.reset();
+        assert_eq!(drained, None);
+        let (gen_on, drained) = slot.reset();
+        assert_ne!(gen_off, gen_on);
+        assert_eq!(drained, None);
+        assert_eq!(
+            slot.finish(gen_off, true, "scroll-1".into()),
+            Some("scroll-1".into())
+        );
+        assert_eq!(slot.reset().1, None);
+
+        // Rapid `scrollable: false -> true -> false` with out-of-order completion.
+        let (gen_a, _) = slot.reset();
+        let _ = slot.reset();
+        let (gen_b, _) = slot.reset();
+        assert_eq!(slot.finish(gen_b, true, "scroll-b".into()), None);
+        assert_eq!(
+            slot.finish(gen_a, true, "scroll-a".into()),
+            Some("scroll-a".into())
+        );
+        assert_eq!(slot.reset().1.as_deref(), Some("scroll-b"));
+    }
+
+    #[test]
+    fn script_registrations_are_rejected_after_blank_or_close() {
+        let mut scripts = ScriptSlots::default();
+        let mut scroll = ScriptSlot::default();
+        let (scripts_gen, _) = scripts.reset();
+        let (scroll_gen, _) = scroll.reset();
+
+        // Clearing on `downloads_blank` or `close` invalidates in-flight callbacks.
+        assert!(scripts.reset().1.is_empty());
+        assert_eq!(scroll.reset().1, None);
+        assert_eq!(
+            scripts.finish(scripts_gen, false, "doc-1".into()),
+            Some("doc-1".into())
+        );
+        assert_eq!(
+            scroll.finish(scroll_gen, false, "scroll-1".into()),
+            Some("scroll-1".into())
+        );
+        assert!(scripts.reset().1.is_empty());
+        assert_eq!(scroll.reset().1, None);
+
+        // Even a matching generation is rejected once the page is closing or blank.
+        let (scripts_gen, _) = scripts.reset();
+        let (scroll_gen, _) = scroll.reset();
+        assert_eq!(
+            scripts.finish(scripts_gen, false, "doc-2".into()),
+            Some("doc-2".into())
+        );
+        assert_eq!(
+            scroll.finish(scroll_gen, false, "scroll-2".into()),
+            Some("scroll-2".into())
+        );
+        assert!(scripts.reset().1.is_empty());
+        assert_eq!(scroll.reset().1, None);
+    }
 }
 
 /// The termination message when a WebView2 `ProcessFailed` event ended the
@@ -5337,6 +7521,27 @@ fn process_failed_message(kind: COREWEBVIEW2_PROCESS_FAILED_KIND) -> Option<&'st
         }
         _ => None,
     }
+}
+
+/// Removes queued `Evaluate` and `CancelEvaluate` commands and returns the
+/// request ids that were still pending (not cancelled by a later
+/// `CancelEvaluate` in the same queue), in submission order.
+fn take_queued_evaluations(queued: &mut Vec<Command>) -> Vec<u32> {
+    let mut pending = Vec::new();
+    queued.retain(|cmd| match cmd {
+        Command::Evaluate { request, .. } => {
+            if !pending.contains(request) {
+                pending.push(*request);
+            }
+            false
+        }
+        Command::CancelEvaluate { request } => {
+            pending.retain(|id| id != request);
+            false
+        }
+        _ => true,
+    });
+    pending
 }
 
 /// WebView2's default background for a view background: it takes only alpha

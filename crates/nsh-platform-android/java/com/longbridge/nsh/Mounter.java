@@ -945,6 +945,9 @@ final class Mounter {
         staleValues.clear();
         if (!unsizedImages.isEmpty()) loadUnsizedImages();
         finishNavigation();
+        // After the stacks changed: a page this batch takes out of one at once takes its views down with it, and
+        // they need no still.
+        if (!freezing.isEmpty()) freezeDeleted();
         // Commands run before the navigation: a page's `focus()` in the
         // batch that pushes it finds the page placed only now, so it is
         // focused before the frame draws.
@@ -1074,8 +1077,8 @@ final class Mounter {
      * The app stopped (the view was destroyed, or another app replaced it):
      * its native components hear {@link NshComponent#destroy} now, since no
      * {@code DELETE} follows for them. Those already deleted are not told
-     * again, except the ones still shown in a page that leaves, which hear
-     * it now ({@link #dropKept}).
+     * again: one still shown in a page that leaves heard it as it was
+     * deleted ({@link #delete}).
      */
     void destroyComponents() {
         Notifications.forget(this);
@@ -1383,6 +1386,48 @@ final class Mounter {
      * drawing as they were, until it is gone ({@link #dropKept}).
      */
     private final java.util.ArrayList<View> keptDeleted = new java.util.ArrayList<>();
+    /**
+     * The web views and components this batch deleted in a page that still shows leaving: they stop as it ends
+     * ({@link #freezeDeleted}), the stills of the batch shared out at once.
+     */
+    private final java.util.ArrayList<Box> freezing = new java.util.ArrayList<>();
+    /**
+     * What the stills drawn in this frame may still take ({@link Frozen#of}), or null before the first: they are
+     * drawn on the main thread, so a frame deleting many draws a few only. The next frame starts afresh.
+     */
+    private Frozen.Budget stills;
+
+    /** The budget of this frame's stills, starting it with the first. */
+    Frozen.Budget stills(View view) {
+        if (stills == null) {
+            stills = new Frozen.Budget(view);
+            android.view.Choreographer.getInstance().postFrameCallback(frame -> stills = null);
+        }
+        return stills;
+    }
+
+    /**
+     * Stops the web views and components the batch deleted in a page that still shows leaving, each with a still of
+     * what it showed in its place, as the frame's budget allows, or none. Still within the batch: none plays on.
+     */
+    private void freezeDeleted() {
+        Box[] going = freezing.toArray(new Box[0]);
+        freezing.clear();
+        View[] shown = new View[going.length];
+        for (int i = 0; i < going.length; i++) {
+            shown[i] = going[i] instanceof WebBox ? ((WebBox) going[i]).stillOf() : ((ComponentBox) going[i]).stillOf();
+        }
+        Frozen[] still = Frozen.of(shown, this);
+        for (int i = 0; i < going.length; i++) {
+            if (going[i] instanceof WebBox) ((WebBox) going[i]).freeze(still[i]);
+            else ((ComponentBox) going[i]).freeze(still[i]);
+        }
+        // One flying as a hero was recorded holding the view that went: the flight shows it as it is now.
+        for (int i = stacks.size() - 1; i >= 0; i--) {
+            HeroFlight flight = stacks.get(i).flight();
+            if (flight != null) flight.redraw(going);
+        }
+    }
 
     /** A deleted view stops drawing what it held and leaves its parent. */
     private void takeDown(View v) {
@@ -1430,6 +1475,8 @@ final class Mounter {
 
     /** The app stopped: the views it deleted while their page still showed leaving go now, with the others'. */
     private void dropAllKept() {
+        // A batch the app's stop cut short leaves them unfrozen: they go with the others.
+        freezing.clear();
         if (keptDeleted.isEmpty()) return;
         java.util.ArrayList<View> going = new java.util.ArrayList<>(keptDeleted);
         keptDeleted.clear();
@@ -1479,7 +1526,11 @@ final class Mounter {
         if (v instanceof ScrollBox) ((ScrollBox) v).forgetSticky();
         if (v != null && v.getParent() != null && inKeptPage(v)) {
             keptDeleted.add(v);
+            // It still shows, but the app is done with it: media stop and nothing more reaches the app.
             if (v instanceof VideoBox) ((VideoBox) v).silence();
+            // A web view or a component stops as the batch ends, a still of what it showed in its place until the
+            // page is gone.
+            if (v instanceof WebBox || v instanceof ComponentBox) freezing.add((Box) v);
         } else {
             takeDown(v);
         }
@@ -1993,37 +2044,103 @@ final class Mounter {
             int action = e.getActionMasked();
             int kind;
             if (action == android.view.MotionEvent.ACTION_HOVER_ENTER) {
-                reportState(id, STATE_HOVERED, true);
                 kind = Native.MOUSE_ENTER;
             } else if (action == android.view.MotionEvent.ACTION_HOVER_EXIT) {
-                reportState(id, STATE_HOVERED, false);
                 kind = Native.MOUSE_LEAVE;
             } else if (action == android.view.MotionEvent.ACTION_HOVER_MOVE) {
                 kind = Native.MOUSE_MOVE;
             } else {
                 return false;
             }
-            if (wants(id, kind)) mouse(id, kind, view, e);
+            hovered(id, kind, view, e);
             // The movement that brings the pointer in is a move too, as on
             // the desktops and in the DOM.
-            if (kind == Native.MOUSE_ENTER && wants(id, Native.MOUSE_MOVE)) mouse(id, Native.MOUSE_MOVE, view, e);
+            if (kind == Native.MOUSE_ENTER) hovered(id, Native.MOUSE_MOVE, view, e);
             return false;
         });
     }
 
-    /** Mouse event `kind`: where the pointer is in `v` and in its root view (dp). */
-    private void mouse(int id, int kind, View v, android.view.MotionEvent e) {
+    /**
+     * A mouse's enter, move or leave of view {@code id} ({@code Native.MOUSE_*}): its {@code hover:} state and its
+     * event, in the order the desktops and the DOM tell them once the box dispatching them is done
+     * ({@link #hoverBegin}), else now.
+     */
+    private void hovered(int id, int kind, View v, android.view.MotionEvent e) {
+        boolean event = wants(id, kind);
+        if (kind == Native.MOUSE_MOVE && !event) return;
+        Hover call = new Hover();
+        call.id = id;
+        call.kind = kind;
+        call.event = event;
+        // Where the pointer is only for an event: the hover: state needs none.
+        if (event) {
+            // The surface, or the window of the modal the view is in.
+            View root = v.getRootView() == host.getRootView() ? host : v.getRootView();
+            int[] at = new int[2], rootAt = new int[2];
+            v.getLocationOnScreen(at);
+            root.getLocationOnScreen(rootAt);
+            float d = density;
+            call.x = e.getX() / d;
+            call.y = e.getY() / d;
+            call.pageX = (e.getX() + at[0] - rootAt[0]) / d;
+            call.pageY = (e.getY() + at[1] - rootAt[1]) / d;
+            call.modifiers = modifiers(e.getMetaState());
+            call.pointer = TouchTracker.pointerKind(e, 0);
+        }
+        if (hoverDispatch == 0) {
+            send(call);
+            return;
+        }
+        for (ViewParent p = v.getParent(); p != null; p = p.getParent()) call.depth++;
+        hovers.add(call);
+    }
+
+    /** A mouse's enter, move or leave of a view ({@link #hovered}). */
+    private static final class Hover {
+        int id, kind, depth, modifiers, pointer;
+        boolean event;
+        float x, y, pageX, pageY;
+    }
+
+    /**
+     * The hover calls of the dispatch under way, {@code hoverDispatch} boxes deep. Android tells a view the mouse
+     * enters before its parents ({@code ViewGroup.dispatchHoverEvent} sends a group's children the enter first),
+     * and the views it enters before those it leaves; the desktops and the DOM tell the leaves first, innermost
+     * first, then the enters, outermost first, then the moves.
+     */
+    private int hoverDispatch;
+    private final java.util.ArrayList<Hover> hovers = new java.util.ArrayList<>();
+
+    /** A box starts dispatching a hover event: its views' calls wait for {@link #hoverEnd}. */
+    void hoverBegin() {
+        hoverDispatch++;
+    }
+
+    /** A box's hover dispatch ended: the outermost one's sends what it gathered, in order. */
+    void hoverEnd() {
+        if (--hoverDispatch > 0 || hovers.isEmpty()) return;
+        java.util.ArrayList<Hover> calls = new java.util.ArrayList<>(hovers);
+        hovers.clear();
+        // Stable: calls of one view keep their order.
+        java.util.Collections.sort(calls, (a, b) -> {
+            int byKind = Integer.compare(rank(a.kind), rank(b.kind));
+            if (byKind != 0) return byKind;
+            return a.kind == Native.MOUSE_ENTER ? Integer.compare(a.depth, b.depth) : Integer.compare(b.depth, a.depth);
+        });
+        for (Hover call : calls) send(call);
+    }
+
+    /** Leaves, then enters, then moves. */
+    private static int rank(int kind) {
+        return kind == Native.MOUSE_LEAVE ? 0 : kind == Native.MOUSE_ENTER ? 1 : 2;
+    }
+
+    private void send(Hover call) {
+        if (call.kind == Native.MOUSE_ENTER) reportState(call.id, STATE_HOVERED, true);
+        if (call.kind == Native.MOUSE_LEAVE) reportState(call.id, STATE_HOVERED, false);
         long handle = handle();
-        if (handle == 0) return;
-        // The surface, or the window of the modal the view is in.
-        View root = v.getRootView() == host.getRootView() ? host : v.getRootView();
-        int[] at = new int[2], rootAt = new int[2];
-        v.getLocationOnScreen(at);
-        root.getLocationOnScreen(rootAt);
-        float d = density;
-        Native.mouse(handle, id, kind, e.getX() / d, e.getY() / d,
-                (e.getX() + at[0] - rootAt[0]) / d, (e.getY() + at[1] - rootAt[1]) / d,
-                modifiers(e.getMetaState()), TouchTracker.pointerKind(e, 0));
+        if (!call.event || handle == 0) return;
+        Native.mouse(handle, call.id, call.kind, call.x, call.y, call.pageX, call.pageY, call.modifiers, call.pointer);
     }
 
     /**
@@ -3633,6 +3750,19 @@ final class Mounter {
                 if (v instanceof WebBox) ((WebBox) v).command(kind, text);
                 break;
             }
+            case 74: {
+                // `Command::WebViewRequest`: the request's id, the operation (0 start, 1 cancel), the download, the
+                // staging file.
+                String request = (String) objects[b.getInt()];
+                int operation = b.getInt();
+                String download = (String) objects[b.getInt()], staging = (String) objects[b.getInt()];
+                if (v instanceof WebBox) {
+                    ((WebBox) v).downloadRequest(request, operation, download, staging);
+                } else if (handle() != 0) {
+                    Native.webViewReply(handle(), id, request, "the web view is gone");
+                }
+                break;
+            }
             case 46: {
                 String url = (String) objects[b.getInt()];
                 int count = b.getInt();
@@ -4041,9 +4171,10 @@ final class Mounter {
                 boolean scroll = b.getInt() != 0, js = b.getInt() != 0, incognito = b.getInt() != 0;
                 boolean zoomable = b.getInt() != 0;
                 String allowOrigin = optString(b, objects), allowNavigation = optString(b, objects);
+                boolean deferDownloads = b.getInt() != 0;
                 if (v instanceof WebBox) {
                     ((WebBox) v).configure(source, injected, before, ua, scroll, js, incognito, zoomable, allowOrigin,
-                            allowNavigation);
+                            allowNavigation, deferDownloads);
                 }
                 break;
             }
@@ -4234,6 +4365,67 @@ final class Mounter {
         if (tapScroll == s) tapScroll = null;
     }
 
+    // --- A mouse's secondary button: context menus ---------------------------
+
+    /** The down time of the gesture whose secondary button opened a context menu; -1 for none. */
+    private long contextClick = -1;
+
+    /**
+     * At a root (the surface, a modal), before it dispatches {@code e}: a mouse's secondary button pressed over a
+     * view that listens to {@code onContextMenu}, or over a view inside one, tells it, and nothing else hears that
+     * gesture (no press, no touch), as Android's own views open their context menu
+     * ({@code View.performButtonActionOnTouchDown}) and the desktops and iPadOS do. A text field or a web view on
+     * the way keeps the click for its own menu, and where no view listens the gesture goes on as before. Returns
+     * whether {@code e} is that gesture's.
+     */
+    boolean contextClick(View root, android.view.MotionEvent e) {
+        int action = e.getActionMasked();
+        if (action == android.view.MotionEvent.ACTION_DOWN) {
+            contextClick = -1;
+            int buttons = e.getButtonState();
+            if (e.getToolType(0) != android.view.MotionEvent.TOOL_TYPE_MOUSE
+                    || (buttons & android.view.MotionEvent.BUTTON_SECONDARY) == 0
+                    || (buttons & android.view.MotionEvent.BUTTON_PRIMARY) != 0) {
+                return false;
+            }
+            for (View v = TouchTracker.deepest(root, e.getX(), e.getY()); v != null; ) {
+                if (v instanceof InputBox || v instanceof android.widget.EditText || v instanceof WebBox) return false;
+                if (v instanceof Node) {
+                    int id = ((Node) v).nodeId();
+                    if (wants(id, Native.CONTEXT_MENU) && keyEnabled(id)) {
+                        contextMenu(id, v, root, e);
+                        contextClick = e.getDownTime();
+                        return true;
+                    }
+                }
+                if (v == root) break;
+                ViewParent p = v.getParent();
+                v = p instanceof View ? (View) p : null;
+            }
+            return false;
+        }
+        if (contextClick != e.getDownTime()) return false;
+        if (action == android.view.MotionEvent.ACTION_UP || action == android.view.MotionEvent.ACTION_CANCEL) {
+            contextClick = -1;
+        }
+        return true;
+    }
+
+    /** {@code onContextMenu} of {@code id} ({@code v}), at {@code e}'s point of {@code root}, a mouse's. */
+    private void contextMenu(int id, View v, View root, android.view.MotionEvent e) {
+        long handle = handle();
+        if (handle == 0) return;
+        // As a hover's: in the view, and in the surface or the window of the modal the view is in.
+        View page = v.getRootView() == host.getRootView() ? host : v.getRootView();
+        int[] at = new int[2], pageAt = new int[2], rootAt = new int[2];
+        v.getLocationOnScreen(at);
+        page.getLocationOnScreen(pageAt);
+        root.getLocationOnScreen(rootAt);
+        float x = e.getX() + rootAt[0], y = e.getY() + rootAt[1], d = density;
+        Native.mouse(handle, id, Native.CONTEXT_MENU, (x - at[0]) / d, (y - at[1]) / d,
+                (x - pageAt[0]) / d, (y - pageAt[1]) / d, modifiers(e.getMetaState()), TouchTracker.pointerKind(e, 0));
+    }
+
     /**
      * At a root (the surface, a modal), before it dispatches {@code e}: a tap that only dismisses the keyboard
      * reaches the views and JS responders as a cancel, so nothing inside (a responder, a web view) acts on it.
@@ -4259,6 +4451,11 @@ final class Mounter {
     boolean wants(int id, int kind) {
         if (kind >= 64) return (eventsHigh.get(id) & (1L << (kind - 64))) != 0;
         return (events.get(id) & (1L << kind)) != 0;
+    }
+
+    /** Whether {@code id} takes a drop of text ({@code TextDrop}): it listens and is enabled. */
+    boolean takesTextDrops(int id) {
+        return wants(id, Native.TEXT_DROP) && keyEnabled(id);
     }
 
     /** Whether {@code id} is a file drop destination: it listens to `onFileDrop` and is enabled. */
@@ -5027,6 +5224,13 @@ final class Mounter {
         long handle = handle();
         if (handle == 0) return;
         Native.fileDrop(handle, id, kind, uris, x / density, y / density);
+    }
+
+    /** A drop of {@code text} (and {@code html}) on {@code id} ({@link FileDrops}); its point in the surface's pixels. */
+    void textDrop(int id, String text, String html, float x, float y) {
+        long handle = handle();
+        if (handle == 0) return;
+        Native.textDrop(handle, id, text, html, x / density, y / density);
     }
 
     /**

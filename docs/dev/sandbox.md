@@ -114,6 +114,9 @@ trusted: every limit and check is enforced in Rust, never in JS.
   not checked. On iOS and macOS the
   `WKDownloadDelegate` also cancels a redirect the grant does not allow before it is requested
   (`download:willPerformHTTPRedirection:newRequest:decisionHandler:` in `nsh-platform-apple` `web_download.rs`).
+  Android offers the URL the WebView's `DownloadListener` reports (after the WebView's redirects), and the request NSH
+  makes for it (`WebDownloads.java`) follows a redirect only to a URL `Native.allowsWebview` grants; another fails
+  `ERR_ACCESS_DENIED` before it is requested.
 - What a refusal does: every call JS makes fails with `JsError::access_denied` (`ERR_ACCESS_DENIED`, `permission` the
   capability's key, `resource` what was asked for, `""` when the capability has none), which its promise rejects with.
   The modules check in the call, on the `System` the call gets, so the error is typed and nothing is queued:

@@ -39,7 +39,6 @@ mod requires;
 mod run;
 mod runner_link;
 mod runtime;
-mod runtime_nshm;
 mod rust_app;
 mod self_update;
 mod sign;
@@ -649,6 +648,11 @@ enum Command {
         /// that version download instead of the whole archive.
         #[arg(long)]
         previous: Vec<PathBuf>,
+        /// An earlier signed package of the app (repeatable, with
+        /// `--package`): writes a patch from it beside the manifest, which
+        /// apps that have that package download instead of the whole one.
+        #[arg(long, requires = "package")]
+        previous_package: Vec<PathBuf>,
         /// Prefix of the archives' URLs (default: next to the manifest).
         /// On GitHub, the release's own `releases/download/<tag>`, so a
         /// newer release cannot move them.
@@ -1094,6 +1098,8 @@ impl Command {
 
 /// Runs the command line; errors are printed.
 fn main() -> ExitCode {
+    #[cfg(unix)]
+    raise_open_file_limit();
     // `--target` naming a platform outside NSH: its executable runs the
     // command (`platforms.rs`).
     let args: Vec<_> = std::env::args_os().collect();
@@ -1138,6 +1144,66 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Raises the soft limit on open files to the hard one, as far as the
+/// system lets one process go. Bundling opens an app's modules in parallel
+/// (thousands of them behind an icon package's barrel file), and the soft
+/// limit a shell hands down can be as low as 256 (on macOS, for anything
+/// started from a GUI terminal): with enough files open at once the bundle
+/// fails with "Too many open files". The processes the command starts
+/// inherit the raised limit. Where it cannot be raised, the command runs
+/// with the limit it was given.
+#[cfg(unix)]
+fn raise_open_file_limit() {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `getrlimit` only writes the limits into `limit`.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return;
+    }
+    let target = match max_files_per_process() {
+        Some(max) => limit.rlim_max.min(max),
+        None => limit.rlim_max,
+    };
+    if target > limit.rlim_cur {
+        limit.rlim_cur = target;
+        // SAFETY: `limit` is a valid `rlimit` whose soft limit is at most
+        // its hard one.
+        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+    }
+}
+
+/// What one process may open on macOS (`kern.maxfilesperproc`): its hard
+/// limit is unlimited by default, and `setrlimit` refuses a soft limit above
+/// this.
+#[cfg(target_os = "macos")]
+fn max_files_per_process() -> Option<libc::rlim_t> {
+    let mut max: libc::c_int = 0;
+    let mut size = std::mem::size_of::<libc::c_int>();
+    // SAFETY: the name is NUL-terminated, and `max` and `size` describe a
+    // buffer of one `c_int`, the type of this value.
+    let read = unsafe {
+        libc::sysctlbyname(
+            c"kern.maxfilesperproc".as_ptr(),
+            (&raw mut max).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if read != 0 {
+        return None;
+    }
+    libc::rlim_t::try_from(max).ok().filter(|&max| max > 0)
+}
+
+/// Elsewhere the hard limit is what one process may open.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn max_files_per_process() -> Option<libc::rlim_t> {
+    None
 }
 
 /// Warns when the executable is older than the checkout it was built from:
@@ -1481,25 +1547,6 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
         Command::Package(args) => args.target.asset_target(),
         _ => None,
     };
-    // A TSX app whose Rust nshm the development host serves runs on it
-    // as is, with no Rust to build, and packages for macOS on Apple
-    // silicon by relinking the prebuilt runner that has them as parts
-    // (`runtime_nshm`).
-    let on_host = match &command {
-        Command::Run { .. } | Command::Dev { .. } => {
-            target == Some(nsh_core::platform::Os::MacOs) && runtime_nshm::available()
-        }
-        Command::Package(args) => {
-            args.target == package::PackageTarget::Macos
-                && args.arch.is_none_or(|a| a == package::Arch::Arm64)
-                && runtime_nshm::runner_serves().is_some()
-        }
-        _ => false,
-    };
-    let served = match command.entry_mut() {
-        Some(entry) if on_host => runtime_nshm::app_nshm(entry, target)?,
-        _ => None,
-    };
     // An extension's native modules are its host's: the crates of the app
     // `--app` names describe them.
     let host = match &command {
@@ -1510,13 +1557,9 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
         } => Some(entry::resolve(dir).with_context(|| format!("--app {}", dir.display()))?),
         _ => None,
     };
-    let app = match (served, command.entry_mut()) {
-        (Some(sets), _) => {
-            set_app_sets(sets, Vec::new());
-            None
-        }
-        (None, Some(entry)) => rust_app::of(host.as_deref().unwrap_or(entry), unify, target)?,
-        (None, None) => None,
+    let app = match command.entry_mut() {
+        Some(entry) => rust_app::of(host.as_deref().unwrap_or(entry), unify, target)?,
+        None => None,
     };
     // `.nsh/types` declare the app's modules as every target has them: a
     // command that leaves some out keeps the ones written before.
@@ -1862,6 +1905,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             notes,
             links,
             previous,
+            previous_package,
             base_url,
             out,
         } => updater::manifest(updater::ManifestOptions {
@@ -1872,6 +1916,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             notes: &notes,
             links: &links,
             previous: &previous,
+            previous_packages: &previous_package,
             base_url: base_url.as_deref(),
             out: &out,
         }),

@@ -88,21 +88,27 @@ pub(crate) fn reset(surface: &Surface) {
     surface.keyboard.pending_activation.borrow_mut().clear();
 }
 
-/// Whether Tab stops at `view`: it takes presses or is `focusable`, it has
-/// an area and the pointer could reach it. A text field is a stop of its
-/// own ([`crate::text_input`]) and not one of these.
+/// Whether Tab stops at `view`: it takes presses, is a web view, or is
+/// `focusable`, it has an area and the pointer could reach it. A text field
+/// is a stop of its own ([`crate::text_input`]) and not one of these.
 pub(crate) fn is_stop(view: &NshView) -> bool {
     {
         let state = view.state();
-        if state.kind == ViewKind::Input
-            || !state
-                .props
-                .focus_stop(state.events.contains(EventKind::Press))
-        {
+        let default_stop =
+            state.kind == ViewKind::WebView || state.events.contains(EventKind::Press);
+        if state.kind == ViewKind::Input || !state.props.focus_stop(default_stop) {
             return false;
         }
     }
     has_area(view) && targetable(view)
+}
+
+/// Whether `view`'s hosted items participate in keyboard focus: any
+/// explicitly `focusable` view (native components), or a web view that has
+/// not opted out with `focusable={false}`.
+fn hosts_focus(state: &crate::view::ViewState) -> bool {
+    state.props.focusable == Some(true)
+        || (state.kind == ViewKind::WebView && state.props.focusable != Some(false))
 }
 
 /// Whether `view` has an area. `display: none` lays out each view it holds
@@ -576,9 +582,11 @@ enum Activation {
 }
 
 /// A hosted child already owns the keys. Record the stop for Tab and
-/// accessibility without moving focus out of the child and back.
-fn child_focused(surface: &std::rc::Rc<Surface>, view: &NshView) {
-    if view.state().props.focusable == Some(true)
+/// accessibility without moving focus out of the child and back. Returns
+/// `true` when `view` is an eligible hosted focus stop and now holds (or
+/// already held) the window's NSH focus.
+pub(crate) fn child_focused(surface: &std::rc::Rc<Surface>, view: &NshView) -> bool {
+    if hosts_focus(&view.state())
         && is_stop(view)
         && !crate::system::dialog_shown_in(surface, window_of(surface, view))
     {
@@ -589,6 +597,9 @@ fn child_focused(surface: &std::rc::Rc<Surface>, view: &NshView) {
             FocusDirection::Programmatic,
             Activation::AlreadyFocused,
         );
+        true
+    } else {
+        false
     }
 }
 
@@ -778,7 +789,7 @@ pub(crate) fn forget_window(surface: &Surface, window: NodeId) {
 }
 
 /// Removes `view` from keyboard focus without emitting a JS blur event,
-/// returning whether it was a `focusable` view whose hosted component
+/// returning whether its hosted item participates in keyboard focus and
 /// should be blurred.
 pub(crate) fn take_focused_hosted(surface: &Surface, view: &NshView) -> bool {
     let removed = {
@@ -795,7 +806,7 @@ pub(crate) fn take_focused_hosted(surface: &Surface, view: &NshView) -> bool {
             focus.remove(&window)
         })
     };
-    removed.is_some_and(|v| v.state().props.focusable == Some(true))
+    removed.is_some_and(|v| hosts_focus(&v.state()))
 }
 
 /// Whether `view` is `ancestor` or inside it.
@@ -811,12 +822,12 @@ fn within(view: &NshView, ancestor: &NshView) -> bool {
 }
 
 /// The items `view` hosts that hear the keyboard focus, copied out so their
-/// callbacks may change it: only on a view the app made `focusable`, so a
-/// component on a view that is a stop because it takes presses is left as
-/// it was.
+/// callbacks may change it: only on views whose hosted items participate in
+/// keyboard focus ([`hosts_focus`]), so a component on a view that is a stop
+/// solely because it takes presses is left as it was.
 fn hosted(view: &NshView) -> Vec<std::rc::Rc<dyn crate::view::Hosted>> {
     let state = view.state();
-    if state.props.focusable != Some(true) {
+    if !hosts_focus(&state) {
         return Vec::new();
     }
     state.natives.iter().map(|n| n.item.clone()).collect()
