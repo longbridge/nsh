@@ -117,9 +117,8 @@ pub(crate) fn render(ed: Ed) -> impl IntoElement {
                 .keyboard_taps(KeyboardTaps::Always)
                 .scrollbar_inset(move || super::layout::bar_inset(props.scrollbar_inset.get()))
                 .on_scroll(move |e: &ScrollEvent| {
-                    vscroll_ed.scroll_y.set(e.offset.y);
+                    vscroll_ed.on_scroll(e.offset.y);
                     vscroll_ed.viewport.set(e.size);
-                    vscroll_ed.reveal_pending();
                     // Lines scrolled into view far past the parse are guessed.
                     vscroll_ed.schedule_highlight();
                 })

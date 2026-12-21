@@ -424,7 +424,22 @@ fn note() -> impl IntoElement {
 
 折叠可以嵌套：折叠一个块时，块内的折叠保持折叠，所以展开这个块时它们仍是原来的样子。`foldRecursive` 折叠一个块和其中的每个块，`unfoldRecursive` 把它们全部展开，`foldLevel(n)` 折叠嵌套层级为 `n` 的每个块，`foldSelection`（或 `foldRange(range)`）折叠任意的行，不论折叠从哪里开始。`onFoldChange` 在每次改变后报告已折叠的范围，`folds()` / `setFolds(ranges)` 读取并恢复它们，以便与文件一起保存。
 
-在设置 `value` 后立即调用 `setFolds(ranges)`，即可在新文本的首帧恢复折叠。传入空数组可清除折叠。
+```tsx
+const ranges = signal<EditorFoldRange[]>([]);
+const folded = new Map<string, EditorFoldRange[]>();
+
+<Editor
+  ref={editor}
+  value={file().text}
+  language={file().name}
+  foldRanges={ranges()} // 来自语言服务器的 textDocument/foldingRange
+  onFoldChange={({ folds }) => folded.set(file().name, folds)}
+  class="flex-1"
+/>
+<Button onPress={() => editor.foldLevel(2)}><Text>折叠方法</Text></Button>
+```
+
+在设置 `value` 后立即调用 `setFolds(ranges)`，即可在新文本的首帧恢复折叠。传入空数组可清除折叠。调用 `revealLineAtTop(line)` 可恢复顶部行。
 
 <a id="breakpoints-and-context-menus"></a>
 
@@ -562,7 +577,7 @@ let editor!: EditorRef;
 
 设置 `minRows` 和 / 或 `maxRows` 时，编辑器随文本增高：它和文本的行一样高，至少 `minRows` 行，到 `maxRows` 行起文本滚动，就像消息输入框或笔记本的单元格。否则由应用决定它的尺寸，`scrollBeyondLastLine` 让文本滚动到最后一行之后：最多一屏（`true`，默认）、完全不（`false`）或若干行。光标移动时，它上下各保留 `cursorSurroundingLines` 行在视野内。拖动选择越过编辑器的边缘时会继续滚动，指针越远滚得越快。
 
-`revealLineAtTop(line)` 将指定行（从 0 开始）放在顶部。若该行被折叠隐藏，则显示折叠的首行。滚动位置受内容范围限制。
+`revealLineAtTop(line)` 将指定行（从 0 开始）放在顶部。若该行被折叠隐藏，则显示折叠的首行。滚动位置受内容范围限制。布局调整期间，该行会保持在顶部，直到文本改变，或读者或应用滚动编辑器。
 
 ```tsx
 function openFile(file: { text: string; folds?: EditorFoldRange[]; line?: number }) {

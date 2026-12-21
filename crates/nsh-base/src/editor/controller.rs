@@ -85,7 +85,7 @@ enum Owed {
     Top {
         line: usize,
         /// The text it was given with: an edit lets it go.
-        version: u64,
+        version: Option<u64>,
         /// Where it last scrolled to: a scroll elsewhere lets it go.
         y: Option<Points>,
     },
@@ -1613,23 +1613,22 @@ impl Ed {
     }
 
     pub(crate) fn fold_all(&self, fold: bool) {
-        self.st.borrow_mut().fold_all(fold);
+        self.fold_with(|st| st.fold_all(fold));
+    }
+
+    /// Runs a fold command, releasing a held top line if the folds change.
+    pub(crate) fn fold_with(&self, f: impl FnOnce(&mut State) -> bool) {
+        if f(&mut self.st.borrow_mut()) {
+            self.drop_top_line();
+            self.folds_changed();
+        }
+    }
+
+    fn folds_changed(&self) {
         self.bump_text();
         self.bump_selection();
         self.report_selections();
         self.report_folds();
-    }
-
-    /// Runs `f`, a change of the folds, and tells the view and the app
-    /// when it changed them.
-    pub(crate) fn fold_with(&self, f: impl FnOnce(&mut State) -> bool) {
-        let changed = f(&mut self.st.borrow_mut());
-        if changed {
-            self.bump_text();
-            self.bump_selection();
-            self.report_selections();
-            self.report_folds();
-        }
     }
 
     /// The folded ranges, nested ones included.
@@ -1645,7 +1644,17 @@ impl Ed {
     /// Replaces the folded ranges.
     pub(crate) fn set_folds(&self, ranges: &[EditorFoldRange]) {
         let ranges = ranges.iter().map(fold_range).collect();
-        self.fold_with(|st| st.set_folds(ranges));
+        let ed = self.clone();
+        // A value binding set in this turn reaches the buffer during render.
+        nsh_core::element::after_render(move || {
+            if ed.viewport.try_get().is_none() {
+                return;
+            }
+            if ed.st.borrow_mut().set_folds(ranges) {
+                ed.folds_changed();
+                ed.reveal_pending();
+            }
+        });
     }
 
     /// Tells the app the folded ranges when they changed (`onFoldChange`).
@@ -1821,7 +1830,7 @@ impl Ed {
                     }
                     ed.reveal_offset(offset, center);
                 }
-                Some(Owed::Top { line, version, y }) => ed.place_top(line, version, y),
+                Some(Owed::Top { line, version, .. }) => ed.place_top(line, version),
                 None => {}
             }
         });
@@ -1831,7 +1840,7 @@ impl Ed {
     pub(crate) fn reveal_line_at_top(&self, line: usize) {
         self.owed.set(Some(Owed::Top {
             line,
-            version: self.st.borrow().buffer.version(),
+            version: None,
             y: None,
         }));
         if !self.props.soft_wrap.get_untracked() && self.scroll_x.get_untracked().0 != 0.0 {
@@ -1845,11 +1854,18 @@ impl Ed {
     /// layout (wrapping, fonts and blocks move it) until the reader or the
     /// app scrolls somewhere else, or the text is edited. The line is
     /// clamped to the content.
-    fn place_top(&self, line: usize, version: u64, y: Option<Points>) {
+    fn place_top(&self, line: usize, version: Option<u64>) {
         let scrolled = self.scroll_y.get_untracked();
         let st = self.st.borrow();
-        if st.buffer.version() != version || y.is_some_and(|y| (scrolled - y).abs() >= px(1.0)) {
-            self.owed.set(None);
+        let current_version = st.buffer.version();
+        if version.is_some_and(|version| version != current_version) {
+            self.drop_owed();
+            return;
+        }
+        let count = st.buffer.line_count();
+        if line >= count {
+            log::warn!("Editor.revealLineAtTop: line {line} out of range (the text has {count})");
+            self.drop_owed();
             return;
         }
         let viewport = self.viewport.get_untracked().height;
@@ -1859,13 +1875,26 @@ impl Ed {
         drop(st);
         self.owed.set(Some(Owed::Top {
             line,
-            version,
+            version: Some(current_version),
             y: Some(target),
         }));
         if target != scrolled {
             self.scroll_y.set(target);
             self.vscroll.scroll_to(Point::new(px(0.0), target), false);
             self.schedule_highlight();
+        }
+    }
+
+    pub(crate) fn on_scroll(&self, y: Points) {
+        if matches!(self.owed.get(), Some(Owed::Top { y: Some(held), .. }) if y != held) {
+            self.drop_owed();
+        }
+        self.scroll_y.set(y);
+    }
+
+    fn drop_top_line(&self) {
+        if matches!(self.owed.get(), Some(Owed::Top { .. })) {
+            self.drop_owed();
         }
     }
 

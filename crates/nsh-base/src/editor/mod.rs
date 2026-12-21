@@ -657,9 +657,7 @@ impl EditorApi {
     /// Call after setting `value` and restoring folds in the same update
     /// to place the new text before its first frame.
     pub fn reveal_line_at_top(&self, line: u32) {
-        if self.has_line("revealLineAtTop", line) {
-            self.ed.reveal_line_at_top(line as usize);
-        }
+        self.ed.reveal_line_at_top(line as usize);
     }
 
     /// Whether there is an edit to take back.

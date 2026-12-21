@@ -530,7 +530,23 @@ every block at nesting level `n`, and `foldSelection` (or `foldRange(range)`) fo
 `onFoldChange` reports the folded ranges after every change, and `folds()` / `setFolds(ranges)` read and restore
 them, to keep them with the file.
 
-Call `setFolds(ranges)` right after setting `value` to restore folds in the new text’s first frame. Pass an empty array to clear the folds.
+```tsx
+const ranges = signal<EditorFoldRange[]>([]);
+const folded = new Map<string, EditorFoldRange[]>();
+
+<Editor
+  ref={editor}
+  value={file().text}
+  language={file().name}
+  foldRanges={ranges()} // from the language server's textDocument/foldingRange
+  onFoldChange={({ folds }) => folded.set(file().name, folds)}
+  class="flex-1"
+/>
+<Button onPress={() => editor.foldLevel(2)}><Text>Fold the methods</Text></Button>
+```
+
+Call `setFolds(ranges)` right after setting `value` to restore folds in the new text’s first frame.
+Pass an empty array to clear the folds. Call `revealLineAtTop(line)` to restore the top line.
 
 ## Breakpoints and context menus
 
@@ -710,7 +726,9 @@ app sizes it, and `scrollBeyondLastLine` lets the text scroll on past its last l
 default), not at all (`false`) or a number of rows. As the caret moves, `cursorSurroundingLines` rows stay in view
 around it. Dragging a selection past the editor's edges scrolls on, faster the farther out the pointer goes.
 
-`revealLineAtTop(line)` puts the zero-based line at the top. A hidden line puts the first line of its fold at the top. The editor clamps the position to the scroll range. The line stays at the top as layout settles, until the text changes or the reader or app scrolls.
+`revealLineAtTop(line)` puts the zero-based line at the top. A hidden line puts the first line of its fold at the
+top. The editor clamps the position to the scroll range. The line stays at the top as layout settles, until the text
+changes or the reader or app scrolls.
 
 ```tsx
 function openFile(file: { text: string; folds?: EditorFoldRange[]; line?: number }) {

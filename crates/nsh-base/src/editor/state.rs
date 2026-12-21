@@ -929,13 +929,16 @@ impl State {
 
     /// Folds every fold that can start (`true`), nested ones too, or
     /// unfolds everything.
-    pub(crate) fn fold_all(&mut self, fold: bool) {
+    pub(crate) fn fold_all(&mut self, fold: bool) -> bool {
         if fold {
             let ranges = self.fold_candidates().to_vec();
-            self.add_folds(ranges);
-        } else if !self.folded.is_empty() {
+            self.add_folds(ranges)
+        } else if self.folded.is_empty() {
+            false
+        } else {
             self.folded.clear();
             self.sync_folds();
+            true
         }
     }
 

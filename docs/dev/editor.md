@@ -70,8 +70,7 @@ user-facing page is `website/elements/editor.md`; how each module works inside i
   what differs (the common prefix and suffix stay, so carets and folds away from the change stay put); the value
   `onChange` just reported is recognized and costs nothing. `defaultValue` is the first text of an uncontrolled
   editor. After setting `value`, restore the view with the ref’s `setFolds` and `revealLineAtTop` in the same turn.
-  A press handler flushes its prop writes on ref access. When using an explicit batch outside a handler, call the
-  methods after the batch returns, so the value binding has run.
+  The editor applies the folds and resolves the line after the value binding runs, before it sends the frame.
 - **The language** (`language.rs`, static data) is found by name, alias, extension or file name, case-insensitive
   (`"rust"`, `"rs"`, `"main.rs"`, `"tsx"`, `"Dockerfile"`), among the engine's registered languages first
   (`languages.rs`, see "Highlighting"); anything else is plain text. It decides the comment
@@ -136,9 +135,9 @@ for before the first layout, or the line at the top), so the last request wins: 
 reveal made once laid out and `setScrollOffset` clear it, and so does a new text, which lets go of a line owed to the text before it but moves nothing. The line holds its
 version of the buffer and the y it last scrolled to, and `Ed::place_top` scrolls to its `State::top_line_y` (the
 first row's text past the blocks above it, clamped to the content) at each layout that reaches `reveal_pending`: the
-rows' box, the viewport, the content and each scroll event. It lets go when the buffer's version differs (an edit) or
-the scroll offset differs from the y last set by a point or more (the reader scrolled, which also reports a scroll
-event). The line is clamped to the content: a text that ends before the line could be at the top shows its last rows.
+rows' box, the viewport and the content. The editor lets go of the line when the buffer's version changes, a scroll
+event moves the offset away from the held position, or a fold command changes the folds. The line is clamped to the
+content: a text that ends before the line could be at the top shows its last rows.
 
 A drag that selects (`drag_to`) never jumps to the caret: while the pointer is near or past the viewport's top or
 bottom edge (from 16 points inside), or past the text area's left or right edge without soft wrap, a 16 ms
@@ -496,7 +495,7 @@ folds at nesting level `n`, `foldAll` every fold (nested ones too), `foldSelecti
 crossing a folded one's end is refused). Folding moves carets inside the fold to the end of its first line; a caret
 moving into a fold (a move, a search match, `scrollToLine`) unfolds every fold hiding it. The folds are reported with
 `onFoldChange` after each change and read and set with `folds()` / `setFolds()`, as the selections are: the editor owns
-them, the app restores them (`setFolds()` on a mounted text, `folds` with a text). `folding={false}` removes the markers
+them and the app restores them with `setFolds()` after setting `value`. `folding={false}` removes the markers
 and the folds.
 
 ## Parts and their defaults

@@ -2709,8 +2709,8 @@ fn the_readers_folds_are_reported_and_a_new_value_folds_the_apps_again() {
 struct StaysProps {
     /// 0: wait; 1: the reader scrolls to the top; 2: the app edits the
     /// text through the ref; 3: the app reveals a line already in view;
-    /// 4: the app scrolls by half a point; 5: the reader's scroll moves
-    /// the content 2 points.
+    /// 4: the app scrolls by half a point; 5: the reader scrolls by half
+    /// a point; 6: the reader unfolds a range that hides the requested line.
     then: u32,
 }
 
@@ -2721,6 +2721,7 @@ fn Stays(props: StaysProps) -> impl IntoElement {
     let width = signal(400.0f32);
     let offset = signal(String::from("-"));
     let ed = component_ref::<Editor>();
+    let restore_fold = props.then == 6;
     let filler = " w".repeat(40);
     let lines = numbered_lines("line", &filler);
     let button = move |id: &str, f: Box<dyn Fn(&EditorApi)>| {
@@ -2736,7 +2737,12 @@ fn Stays(props: StaysProps) -> impl IntoElement {
     };
     nsh_core::element::after_render(move || {
         if let Some(api) = ed.api::<EditorApi>() {
-            api.reveal_line_at_top(150);
+            if restore_fold {
+                api.reveal_line_at_top(23);
+                api.set_folds(vec![EditorFoldRange::new(22, 30)]);
+            } else {
+                api.reveal_line_at_top(150);
+            }
         }
     });
     view()
@@ -2770,6 +2776,7 @@ fn Stays(props: StaysProps) -> impl IntoElement {
             "nudge",
             Box::new(|a| a.set_scroll_offset(point(px(0.0), a.scroll_offset().y + px(0.5)))),
         ))
+        .child(button("unfold", Box::new(|a| a.unfold(22))))
         .child(button(
             "edit",
             Box::new(|a| {
@@ -2828,10 +2835,13 @@ fn a_scroll_or_an_edit_lets_the_top_line_go() {
             2 => app.press("id:edit").unwrap(),
             3 => app.press("id:reveal").unwrap(),
             4 => app.press("id:nudge").unwrap(),
-            5 => app.scroll("id:editor", px(2.0)).unwrap(),
+            5 => app.scroll("id:editor", px(0.5)).unwrap(),
             _ => {}
         }
         let held = offset_now(&mut app);
+        if then == 5 {
+            assert_eq!(held, before + 0.5);
+        }
         app.press("id:narrow").unwrap();
         app.wait(Duration::from_millis(300)).unwrap();
         let after = offset_now(&mut app);
@@ -2849,6 +2859,24 @@ fn a_scroll_or_an_edit_lets_the_top_line_go() {
             ),
         }
     }
+}
+
+#[test]
+fn unfolding_a_fold_that_hides_the_requested_top_line_keeps_its_first_line_at_the_top() {
+    let mut app = start_sized::<Stays>(StaysProps { then: 6 }, 400.0, 500.0);
+    app.wait(Duration::from_millis(300)).unwrap();
+    assert_eq!(top_row(&app).split(' ').nth(1), Some("22"));
+    let before = offset_now(&mut app);
+    app.press("id:unfold").unwrap();
+    app.wait(Duration::from_millis(300)).unwrap();
+    assert_eq!(offset_now(&mut app), before);
+    assert_eq!(top_row(&app).split(' ').nth(1), Some("22"));
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|t| t.starts_with("line 23 "))
+    );
 }
 
 #[derive(Clone, PartialEq, Props)]
@@ -2914,7 +2942,7 @@ fn Same(props: SameProps) -> impl IntoElement {
 /// A new text goes to the line at the top and the folds the app gave,
 /// though both are what they were and the reader moved away from them.
 #[test]
-fn a_new_text_with_the_same_view_state_goes_back_to_the_top_line_and_the_folds() {
+fn a_new_text_restores_the_same_line_at_the_top_and_the_same_folds() {
     let mut app = start_sized::<Same>(SameProps { reveal: false }, 400.0, 400.0);
     app.wait(Duration::from_millis(300)).unwrap();
     assert_eq!(top_row(&app), "line 50");
@@ -3117,7 +3145,7 @@ fn a_file_switch_gives_the_new_text_its_own_folds_and_no_line_of_the_old_one() {
 /// A new text given without a line at the top keeps the scroll the editor is
 /// at. The old file’s line 50 stays at the top.
 #[test]
-fn a_new_text_without_a_scroll_position_keeps_the_scroll_it_is_at() {
+fn a_new_text_without_a_requested_top_line_keeps_the_line_at_the_top() {
     let mut app = start_sized::<FileSwitch>((), 400.0, 600.0);
     app.wait(Duration::from_millis(300)).unwrap();
     assert_eq!(top_row(&app), "alpha 50");
@@ -3284,7 +3312,7 @@ fn SwapAndReveal() -> impl IntoElement {
 /// A reveal the app asks for in the update that gives the new text, after
 /// the text, is the last request: it wins over the line at the top.
 #[test]
-fn a_reveal_asked_with_a_new_text_wins_over_its_scroll_position() {
+fn a_reveal_asked_with_a_new_text_wins_over_the_line_at_the_top() {
     for press in ["id:after-render", "id:in-handler"] {
         let mut app = start_sized::<SwapAndReveal>((), 400.0, 400.0);
         app.wait(Duration::from_millis(300)).unwrap();
@@ -3509,209 +3537,6 @@ fn no_frame_of_a_file_switch_shows_the_new_text_at_the_old_top_line() {
     assert!(
         faults.is_empty(),
         "{betas} frames show the new text: {faults:?}"
-    );
-}
-
-/// Nanoseconds since `BENCH_BASE` of the last swap of text in `Swap`.
-static SWAPPED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static BENCH_BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-
-/// A read-only editor 600 × 400 of one of two texts of 5000 lines
-/// (`alpha N`, `beta N`) that the app swaps every 150 ms.
-#[component]
-fn Swap() -> impl IntoElement {
-    let which = signal(false);
-    let alpha = SharedString::from(
-        (0..5000)
-            .map(|i| format!("alpha {i}"))
-            .collect::<Vec<_>>()
-            .join("\n"),
-    );
-    let beta = SharedString::from(
-        (0..5000)
-            .map(|i| format!("beta {i}"))
-            .collect::<Vec<_>>()
-            .join("\n"),
-    );
-    let base = *BENCH_BASE.get_or_init(std::time::Instant::now);
-    set_interval(Duration::from_millis(150), move || {
-        SWAPPED_AT.store(
-            base.elapsed().as_nanos() as u64,
-            std::sync::atomic::Ordering::SeqCst,
-        );
-        which.update(|w| *w = !*w);
-    });
-    view().test_id("editor").w(px(600.0)).h(px(400.0)).child(
-        editor()
-            .value(move || {
-                if which.get() {
-                    beta.clone()
-                } else {
-                    alpha.clone()
-                }
-            })
-            .read_only(true)
-            .size_full(),
-    )
-}
-
-/// What a swap of the text costs without view restoration: from the app's change of `value` to the batch that
-/// shows the new rows (one sample), 30 samples, the first 3 dropped. Run
-/// with `--ignored --nocapture`, once per build, interleaved with the
-/// build it is compared to.
-#[test]
-#[ignore = "timing, for the editor view state"]
-fn bench_value_switch_without_view_state() {
-    let mut config = EngineConfig {
-        viewport: Size::new(px(600.0), px(400.0)),
-        ..EngineConfig::new(nsh_testing::windowed_root::<Swap>())
-    };
-    config.environment.os = Os::Linux;
-    config.environment.idiom = Idiom::Desktop;
-    let mut app = Headless::start(config).expect("the engine starts");
-    let base = *BENCH_BASE.get_or_init(std::time::Instant::now);
-    let mut micros = Vec::new();
-    let mut counted = 0;
-    while micros.len() < 33 {
-        let Some(_) = app.next_batch(Duration::from_secs(2)) else {
-            panic!("the editor stopped drawing after {} samples", micros.len());
-        };
-        let at = base.elapsed().as_nanos() as u64;
-        let swapped = SWAPPED_AT.load(std::sync::atomic::Ordering::SeqCst);
-        if swapped == 0 || swapped == counted {
-            continue;
-        }
-        let name = if micros.len() % 2 == 0 {
-            "beta 0"
-        } else {
-            "alpha 0"
-        };
-        if app.screen().texts().iter().any(|t| t.trim() == name) {
-            micros.push(at.saturating_sub(swapped) / 1000);
-            counted = swapped;
-        }
-    }
-    let mut kept: Vec<u64> = micros[3..].to_vec();
-    kept.sort_unstable();
-    eprintln!(
-        "BENCH switch samples {} median {} us min {} us max {} us",
-        kept.len(),
-        kept[kept.len() / 2],
-        kept[0],
-        kept[kept.len() - 1]
-    );
-}
-
-/// Nanoseconds since `BENCH_BASE` of the last mount of the editor in
-/// `Mounting`.
-static MOUNTED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// An editor of 2000 lines (`plain N`) that the app mounts and takes down
-/// every 150 ms. It is given no view restoration.
-#[component]
-fn Mounting() -> impl IntoElement {
-    let shown = signal(false);
-    let text = SharedString::from(
-        (0..2000)
-            .map(|i| format!("plain {i}"))
-            .collect::<Vec<_>>()
-            .join("\n"),
-    );
-    let base = *BENCH_BASE.get_or_init(std::time::Instant::now);
-    set_interval(Duration::from_millis(150), move || {
-        if !shown.get_untracked() {
-            MOUNTED_AT.store(
-                base.elapsed().as_nanos() as u64,
-                std::sync::atomic::Ordering::SeqCst,
-            );
-        }
-        shown.update(|s| *s = !*s);
-    });
-    view()
-        .test_id("editor")
-        .w(px(600.0))
-        .h(px(400.0))
-        .child(dynamic(move || {
-            shown.get().then(|| {
-                editor()
-                    .default_value(text.clone())
-                    .read_only(true)
-                    .size_full()
-            })
-        }))
-}
-
-/// What an editor without view restoration costs at mount: from the app's mount to the batch that shows the first row
-/// (one sample; 30 samples, the first 3 dropped). Run with
-/// `--ignored --nocapture`, once per build, interleaved with the build it
-/// is compared to.
-#[test]
-#[ignore = "timing, for editor view restoration"]
-fn bench_mount_without_view_state() {
-    let mut config = EngineConfig {
-        viewport: Size::new(px(600.0), px(400.0)),
-        ..EngineConfig::new(nsh_testing::windowed_root::<Mounting>())
-    };
-    config.environment.os = Os::Linux;
-    config.environment.idiom = Idiom::Desktop;
-    let mut app = Headless::start(config).expect("the engine starts");
-    let base = *BENCH_BASE.get_or_init(std::time::Instant::now);
-    let mut micros = Vec::new();
-    let mut counted = 0;
-    while micros.len() < 33 {
-        let Some(_) = app.next_batch(Duration::from_secs(2)) else {
-            panic!("the editor stopped drawing after {} samples", micros.len());
-        };
-        let at = base.elapsed().as_nanos() as u64;
-        let mounted = MOUNTED_AT.load(std::sync::atomic::Ordering::SeqCst);
-        if mounted == 0 || mounted == counted {
-            continue;
-        }
-        if app.screen().texts().iter().any(|t| t.trim() == "plain 0") {
-            micros.push(at.saturating_sub(mounted) / 1000);
-            counted = mounted;
-        }
-    }
-    let mut kept: Vec<u64> = micros[3..].to_vec();
-    kept.sort_unstable();
-    eprintln!(
-        "BENCH mount samples {} median {} us min {} us max {} us",
-        kept.len(),
-        kept[kept.len() / 2],
-        kept[0],
-        kept[kept.len() - 1]
-    );
-}
-
-/// What it costs while typing: the time of one typed character to the
-/// settled editor of 2000 lines (one sample; 60 characters, the first 10
-/// dropped). Run as the mount's.
-#[test]
-#[ignore = "timing, for editor view restoration"]
-fn bench_typing_without_view_state() {
-    let text = (0..2000)
-        .map(|i| format!("plain {i}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let mut app = start(HarnessProps {
-        text,
-        ..Default::default()
-    });
-    focus(&mut app);
-    let mut micros = Vec::new();
-    for _ in 0..60 {
-        let at = std::time::Instant::now();
-        app.type_text("id:editor", "x").unwrap();
-        micros.push(at.elapsed().as_micros() as u64);
-    }
-    let mut kept: Vec<u64> = micros[10..].to_vec();
-    kept.sort_unstable();
-    eprintln!(
-        "BENCH typing samples {} median {} us min {} us max {} us",
-        kept.len(),
-        kept[kept.len() / 2],
-        kept[0],
-        kept[kept.len() - 1]
     );
 }
 
