@@ -851,7 +851,8 @@ it shows changes (an `Entity` the element shows redraws by itself when notified)
 component's `Window` and `App`, so a component can wrap an existing view `Entity` and update it there. A component that
 takes the keyboard returns its `focus_handle()` to join the Tab order; a display-only one returns `false` from
 `takes_pointer()` so the NSH content above it keeps the mouse. `emit`, `set_size` and `redraw` work from any thread.
-Register before the view loads; a registry belongs to one `AppView`.
+Register the component before the app creates its elements: `register_component` applies only to elements created
+after the call. Each `AppView` has its own registry.
 
 ## Registering from the app's crate
 
