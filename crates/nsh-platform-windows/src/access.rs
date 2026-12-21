@@ -52,8 +52,8 @@ mod uia;
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use nsh_core::{
-    Accessibility, AccessibilityRole as Role, AttributedText, Checked, EventKind, EventMask,
-    LiveRegion, MountBatch, MountItem, NodeId, ViewKind, ViewStyle,
+    Accessibility, AccessibilityCurrent, AccessibilityRole as Role, AttributedText, Checked,
+    EventKind, EventMask, LiveRegion, MountBatch, MountItem, NodeId, ViewKind, ViewStyle,
 };
 use rustc_hash::FxHashMap;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -306,8 +306,10 @@ struct Spec {
     expanded: Option<bool>,
     busy: bool,
     invalid: bool,
-    /// The current value of a range.
-    now: Option<f32>,
+    current: Option<AccessibilityCurrent>,
+    level: Option<u32>,
+    /// The minimum, maximum and current value of a range.
+    range: Option<(f64, f64, f64)>,
     /// Controlled elements (`accessibilityControls`).
     controls: Vec<NodeId>,
     live: LiveRegion,
@@ -624,7 +626,9 @@ fn spec_of(s: &ViewState) -> Spec {
         expanded: a.state.expanded,
         busy: a.state.busy,
         invalid: a.state.invalid,
-        now: a.value.as_ref().and_then(|v| v.now),
+        current: a.state.current,
+        level: a.level,
+        range: control.and_then(|c| range_of(a, c)),
         controls: a.controls.clone(),
         live: a.live_region,
     }
@@ -853,6 +857,8 @@ fn update(surface: &Rc<Surface>, view: &NshView) -> bool {
 /// The states of a spec UIA raises changes for.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Exposed {
+    /// The exposed control type.
+    pub(crate) control: Option<Control>,
     /// The name.
     pub(crate) name: Option<Arc<str>>,
     /// The help text.
@@ -871,14 +877,22 @@ pub(crate) struct Exposed {
     pub(crate) busy: bool,
     /// The content does not pass the app's checks.
     pub(crate) invalid: bool,
-    /// A range's value.
-    pub(crate) now: Option<f32>,
+    /// The element's `aria-current` state.
+    pub(crate) current: Option<AccessibilityCurrent>,
+    /// Heading or tree item level.
+    pub(crate) level: Option<u32>,
+    /// A range's minimum, maximum and current value.
+    pub(crate) range: Option<(f64, f64, f64)>,
     /// Controlled elements (`accessibilityControls`).
     pub(crate) controls: Vec<NodeId>,
 }
 
 fn exposed_of(s: &Spec) -> Exposed {
     Exposed {
+        control: match s.part {
+            Part::Element(c) => Some(c),
+            _ => None,
+        },
         name: s.name.clone(),
         help: s.help.clone(),
         description: s.description.clone(),
@@ -888,7 +902,9 @@ fn exposed_of(s: &Spec) -> Exposed {
         expanded: s.expanded,
         busy: s.busy,
         invalid: s.invalid,
-        now: s.now,
+        current: s.current,
+        level: s.level,
+        range: s.range,
         controls: s.controls.clone(),
     }
 }
@@ -1624,5 +1640,68 @@ mod tests {
         };
         assert_eq!(toggled(&toggle), Some(Checked::True));
         assert_eq!(toggled(&with_role(Role::Button)), None);
+    }
+
+    #[test]
+    fn spec_tracks_level_current_and_range_bounds() {
+        let heading = view(
+            2,
+            ViewKind::View,
+            Accessibility {
+                role: Role::Header,
+                level: Some(1),
+                ..Default::default()
+            },
+        );
+        let a = spec_of(&heading.state());
+        heading.state_mut().props.accessibility.level = Some(3);
+        let b = spec_of(&heading.state());
+        assert_ne!(a, b);
+        assert_eq!(a.level, Some(1));
+        assert_eq!(b.level, Some(3));
+
+        let nav = view(
+            4,
+            ViewKind::View,
+            Accessibility {
+                role: Role::Link,
+                state: AccessibilityState {
+                    current: None,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let a = spec_of(&nav.state());
+        nav.state_mut().props.accessibility.state.current = Some(AccessibilityCurrent::Page);
+        let b = spec_of(&nav.state());
+        assert_ne!(a, b);
+        assert_eq!(b.current, Some(AccessibilityCurrent::Page));
+
+        let slider = view(
+            6,
+            ViewKind::View,
+            Accessibility {
+                role: Role::Adjustable,
+                value: Some(AccessibilityValue {
+                    min: Some(0.0),
+                    max: Some(100.0),
+                    now: Some(50.0),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let a = spec_of(&slider.state());
+        slider.state_mut().props.accessibility.value = Some(AccessibilityValue {
+            min: Some(10.0),
+            max: Some(200.0),
+            now: Some(50.0),
+            ..Default::default()
+        });
+        let b = spec_of(&slider.state());
+        assert_ne!(a, b);
+        assert_eq!(a.range, Some((0.0, 100.0, 50.0)));
+        assert_eq!(b.range, Some((10.0, 200.0, 50.0)));
     }
 }
