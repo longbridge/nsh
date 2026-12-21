@@ -73,6 +73,8 @@ mod input_baseline;
 #[cfg(target_os = "macos")]
 mod input_clip;
 #[cfg(target_os = "macos")]
+mod input_far_scroll;
+#[cfg(target_os = "macos")]
 mod input_focus;
 #[cfg(target_os = "macos")]
 mod input_hidden;
@@ -454,6 +456,8 @@ fn main() {
                 web_url_scheme_component::run();
             } else if std::env::var_os("NSH_WEB_BACKGROUND_CHECK_ONLY").is_some() {
                 web_background::run();
+            } else if std::env::var_os("NSH_INPUT_FAR_SCROLL_CHECK_ONLY").is_some() {
+                input_far_scroll::run();
             } else if std::env::var_os("NSH_INPUT_LAYER_SCROLL_CHECK_ONLY").is_some() {
                 input_layer_scroll::run();
             } else if std::env::var_os("NSH_INPUT_WHEEL_CHAIN_CHECK_ONLY").is_some() {

@@ -11,8 +11,9 @@
 //! `sublayerTransform` while it moves; the container's bounds origin (as
 //! `NSClipView` scrolls) takes it once the view and the display link rest
 //! ([`commit_due`]), as `setBoundsOrigin:` walks the whole subtree. Inputs
-//! at rest ride the transform too (fields draw whole, and a text area lays
-//! out what its own scroll view shows, not only what the window does).
+//! at rest ride the transform too (a field tells AppKit all of it is
+//! visible, so it is drawn whole, and a text area lays out what its own
+//! scroll view shows, not only what the window does).
 //! Scroll views around an input being edited (or a pad hosted above
 //! transforms), and zoomable ones, instead update the bounds each frame:
 //! the caret and the input method's window follow AppKit's geometry, and a
@@ -1307,7 +1308,9 @@ const COMMIT_MS: u64 = 140;
 /// input whose pad is hosted above transforms outside this view (it does
 /// not ride this view's layer), and a zoomable view, whose zoom is the
 /// bounds' size. Inputs at rest ride the transform like any other view:
-/// they are drawn whole, so revealing one draws nothing new.
+/// they are drawn whole (`text_input`'s fields report all of themselves
+/// as visible: AppKit draws only a view's visible rectangle, which follows
+/// the bounds), so revealing one draws nothing new.
 fn apply_offset(surface: &Rc<Surface>, view: &NshView) {
     let origin = bounds_origin(view);
     // Every offset, inset, zoom and mirroring change comes through here:

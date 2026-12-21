@@ -79,8 +79,8 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAccessibilityConfirmAction, NSApplication, NSBorderType, NSCell, NSColor, NSControl,
-    NSControlTextEditingDelegate, NSDragOperation, NSDraggingInfo, NSEvent, NSEventModifierFlags,
-    NSEventPhase, NSEventType, NSFocusRingType, NSFont, NSFontAttributeName,
+    NSControlTextEditingDelegate, NSCursor, NSDragOperation, NSDraggingInfo, NSEvent,
+    NSEventModifierFlags, NSEventPhase, NSEventType, NSFocusRingType, NSFont, NSFontAttributeName,
     NSForegroundColorAttributeName, NSGestureRecognizer, NSGestureRecognizerState,
     NSGraphicsContext, NSKernAttributeName, NSLineBreakMode, NSMutableParagraphStyle,
     NSParagraphStyle, NSParagraphStyleAttributeName, NSPasteboard, NSResponder, NSScrollElasticity,
@@ -1665,6 +1665,42 @@ macro_rules! define_field {
                         cx.focus_changed(true);
                     }
                     ok
+                }
+
+                /// All of it, in a window. AppKit draws a layer-backed
+                /// view's content only within its visible rectangle, and
+                /// drops what it drew once that is empty; but a scroll view
+                /// moves its idle inputs by a layer transform, which AppKit's
+                /// geometry does not see until the scroll rests
+                /// (`crate::scroll::apply_offset`). A field scrolled into
+                /// view that way showed no text until then (nsh#7123).
+                /// Drawn whole, a field shows wherever the transform takes
+                /// it; one line costs little, and culling makes fields only
+                /// near the viewport.
+                #[unsafe(method(visibleRect))]
+                fn visible_rect(&self) -> NSRect {
+                    if self.window().is_some() {
+                        self.bounds()
+                    } else {
+                        // SAFETY: NSView's own.
+                        unsafe { msg_send![super(self), visibleRect] }
+                    }
+                }
+
+                /// The I-beam only where AppKit sees the field: its visible
+                /// rectangle ([`Self::visible_rect`]) is all of it, which
+                /// would put the cursor over whatever shows where a field
+                /// scrolled out of its viewport is.
+                #[unsafe(method(resetCursorRects))]
+                fn reset_cursor_rects(&self) {
+                    // SAFETY: NSView's own visible rectangle.
+                    let shown: NSRect = unsafe { msg_send![super(self), visibleRect] };
+                    if shown.size.width <= 0.0 || shown.size.height <= 0.0 {
+                        return;
+                    }
+                    if self.isEnabled() && (self.isEditable() || self.isSelectable()) {
+                        self.addCursorRect_cursor(shown, &NSCursor::IBeamCursor());
+                    }
                 }
 
                 /// A single line has nothing to scroll by the wheel: the

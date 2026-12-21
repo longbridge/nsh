@@ -1210,6 +1210,9 @@ Things that were found the hard way. Read the section of the area you change bef
   `scroll::commit_ancestors` before a conversion); clip and pick by NSH's own placed frames and
   `scroll::bounds_origin`. A view's logical frame (`ViewState::frame`) misses its sticky shift and RTL mirroring:
   clip spaces are the placed frames (`ns().frame()`).
+- AppKit draws a layer-backed view's content only within its `visibleRect`, and drops it once that is empty: a view
+  a layer transform brings into view shows nothing until the bounds commit. Text fields answer `visibleRect` with
+  their whole bounds while in a window, so they are drawn whole (`text_input.rs`).
 - In `define_class!` methods, an early `return` of a `bool` or `Option<Retained<_>>` does not compile (the macro wraps
   the return type): write the body as one expression.
 - VoiceOver reads views, not layers: `visibility: hidden` hides only the view's layer (an `NSView`'s own `hidden` is
