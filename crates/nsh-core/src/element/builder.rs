@@ -1211,6 +1211,19 @@ pub trait Element: IntoElement + Sized {
         self
     }
 
+    /// Whether the system's own selection menu shows for this selectable
+    /// view ([`Self::selectable`]; TSX `systemSelectionMenu`): the
+    /// system's menu on each platform, with the app's [`Self::selection_menu`]
+    /// items after it. Set `false` for an app that draws its own bar of
+    /// actions over the selection (from [`Interactive::on_text_selection_change`]'s
+    /// `page_bounds`): the highlight, the handles, copying and the selection
+    /// events stay, and no system menu opens. Default true. The web keeps
+    /// the browser's own menu.
+    fn system_selection_menu(mut self, shows: impl IntoReactive<bool>) -> Self {
+        super::host::bind_prop(self.node(), shows, Prop::SystemSelectionMenu);
+        self
+    }
+
     /// Marks a text as the continuation of the text before it in document
     /// order: a long line a component draws as several texts, one per
     /// wrapped part (`DiffView`'s soft wrap). In a selectable view

@@ -585,6 +585,10 @@ pub struct ViewProps {
     /// selection's menu takes the items of the outermost selectable view
     /// around it ([`crate::desktop::MenuItem::selection_menu`]).
     pub selection_menu: Arc<[crate::desktop::MenuItem]>,
+    /// The system's own selection menu is hidden for this selectable view
+    /// (`systemSelectionMenu={false}`): the highlight, the handles, copying
+    /// and the selection events stay, and the app draws its own actions.
+    pub hide_system_selection_menu: bool,
     /// The text continues the text before it in document order, as a long
     /// line's next wrapped part (`Element::continues_text`): in a
     /// selectable view a copy joins the two with nothing between them,

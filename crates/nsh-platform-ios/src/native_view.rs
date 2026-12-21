@@ -1462,6 +1462,12 @@ impl NshView {
         self.ivars().props.borrow().selection_menu.clone()
     }
 
+    /// Whether the view hides the system's selection menu
+    /// (`systemSelectionMenu={false}`).
+    pub(crate) fn hides_system_selection_menu(&self) -> bool {
+        self.ivars().props.borrow().hide_system_selection_menu
+    }
+
     /// The view is a text that continues the one before it
     /// (`ViewProps::continues_text`: a wrapped line's later part).
     pub(crate) fn continues_text(&self) -> bool {

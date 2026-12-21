@@ -4564,6 +4564,17 @@ pub enum Prop {
     /// shows the browser's menu alone. Empty is unset.
     #[prop(js = "selectionMenu", on = VIEW, with = crate::js::host_values::selection_menu, reset = Prop::SelectionMenu(Vec::new()), ts = "import(\"nsh/desktop\").MenuItem[]")]
     SelectionMenu(Vec<crate::desktop::MenuItem>),
+    /// `systemSelectionMenu` of a selectable view: whether the system's own
+    /// selection menu shows (default true): the desktops' secondary-click
+    /// menu, iOS's edit menu and Android's floating text actions, with Copy,
+    /// Select All, Share and the installed text actions. Set `false` for an
+    /// app that draws its own bar of actions over the selection from
+    /// `onSelectionChange`'s `pageBounds`: the highlight, the handles,
+    /// copying, `clearSelection()` and `selectAll()` stay, and the
+    /// `selectionMenu` items are left out (they belong to the system menu).
+    /// The web keeps the browser's own menu.
+    #[prop(js = "systemSelectionMenu", on = VIEW, default = true, ts = "boolean")]
+    SystemSelectionMenu(bool),
     /// The text continues the text before it in document order (a long
     /// line's next wrapped part): a selection's copy joins the two with
     /// nothing between them, and a double or triple click selects across

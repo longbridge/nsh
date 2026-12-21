@@ -6970,3 +6970,44 @@ fn an_elements_accessibility_value_follows_its_signals() {
     let batch = c.commit().unwrap();
     assert_eq!(value(&batch).map(|(_, v)| v), Some(Some(range(Some(0.0)))));
 }
+
+/// A selectable view's `systemSelectionMenu={false}` reaches its view
+/// props as `hide_system_selection_menu`; without it the system menu stays.
+#[test]
+fn system_selection_menu_reaches_the_view_and_defaults_to_shown() {
+    #[derive(Default)]
+    struct Area;
+    #[derive(Clone, PartialEq, Props)]
+    struct AreaProps {
+        hide: Option<bool>,
+    }
+    impl Component for Area {
+        type Props = AreaProps;
+        type Event = NoEvent;
+        fn view(props: AreaProps, _: Scope<NoEvent>) -> impl IntoElement {
+            let view = view().selectable(true);
+            match props.hide {
+                Some(hide) => view.system_selection_menu(!hide).child(text("Some words")),
+                None => view.child(text("Some words")),
+            }
+        }
+    }
+    let hidden = |batch: &MountBatch| -> Vec<bool> {
+        batch
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                MountItem::ViewProps { props, .. } if props.selectable_view => {
+                    Some(props.hide_system_selection_menu)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    for (hide, expected) in [(Some(true), true), (Some(false), false), (None, false)] {
+        let mut c = core();
+        c.mount_root(&Root::new::<Area>(move || AreaProps { hide }));
+        assert_eq!(hidden(&c.commit().unwrap()), vec![expected]);
+    }
+}

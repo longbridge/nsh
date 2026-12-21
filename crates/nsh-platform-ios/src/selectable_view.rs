@@ -1721,6 +1721,16 @@ impl AreaResponder {
         if !self.ivars().touch.get() {
             return;
         }
+        if self
+            .superview()
+            .is_some_and(|area| {
+                area.downcast_ref::<NshView>()
+                    .is_some_and(NshView::hides_system_selection_menu)
+            })
+        {
+            self.hide_menu();
+            return;
+        }
         let Some(rect) = self.selection_rect() else {
             return;
         };

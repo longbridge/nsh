@@ -267,6 +267,11 @@
   `PROCESS_TEXT` actions (`encode.rs` `selection_menu`, `SelectableView.addAppItems`), with their icons
   (`loadIcons`: AOSP's toolbar shows no app's icon; ColorOS's shows every item's in the overflow and leaves a gap for
   an item without one). The web shows the browser's menu alone: the browser's renderer drops the prop.
+- **System selection menu**: `systemSelectionMenu` on a selectable view (`ViewProps::hide_system_selection_menu`,
+  default true) hides the system's own menu on the phones: iOS's `show_menu` does not present the edit menu, and
+  Android's `SelectableView.showToolbar` skips the floating `ActionMode` (its `setSystemMenu` finishes one that is
+  open without clearing the selection). The highlight, the handles, `clearSelection()`, `selectAll()`, copying and
+  `onSelectionChange` stay, and the `selectionMenu` items are not shown.
 - **Color changes**: a text whose spans change only their colors (text, decoration and background) or which of them
   are hidden keeps its typesetting, measurements and layout where the platform draws colors from the text it mounts
   (`TextEngine::draws_colors_from_text`: macOS, Windows, Linux and GPUI, which also read `hidden` there): only the new

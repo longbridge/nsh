@@ -2528,6 +2528,8 @@ final class Mounter {
             String icon = string(objects, b.getInt());
             selectionMenu[i] = new SelectableView.MenuEntry(itemId, enabled, label, icon);
         }
+        // `systemSelectionMenu={false}`: no system floating toolbar over the selection.
+        boolean hideSystemMenu = b.getInt() != 0;
         // `captureKeys` (`encode.rs` `key_capture`): mode, then for keys
         // the count and each canonical key id and modifiers.
         int captureMode = b.getInt();
@@ -2569,6 +2571,7 @@ final class Mounter {
         if (area != null) {
             area.menu = selectionMenu;
             area.setDocument(selectionDocument);
+            area.setSystemMenu(!hideSystemMenu);
         }
         Feedback f = feedback.get(id);
         if (f == null) feedback.put(id, f = new Feedback());

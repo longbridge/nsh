@@ -83,6 +83,8 @@ final class SelectableView implements SelectionHandle.Owner {
     /** A dragged handle passed the other: each marks the other end until the finger lifts. */
     private boolean swapped;
     android.view.ActionMode mode;
+    /** Whether the system's floating toolbar shows (`systemSelectionMenu`). */
+    private boolean systemMenu = true;
     /** The app's items of the menu (`selectionMenu`), after the system's. */
     MenuEntry[] menu = new MenuEntry[0];
     /** The loaded icons of {@link #menu}, by URI. */
@@ -134,6 +136,20 @@ final class SelectableView implements SelectionHandle.Owner {
         this.mounter = mounter;
         this.view = view;
         this.id = id;
+    }
+
+    /** Shows or hides the system's floating toolbar (`systemSelectionMenu`). */
+    void setSystemMenu(boolean show) {
+        if (systemMenu == show) return;
+        systemMenu = show;
+        if (!show) hideToolbar();
+    }
+
+    /** Closes the system's floating toolbar without clearing the selection. */
+    private void hideToolbar() {
+        android.view.ActionMode m = mode;
+        mode = null;
+        if (m != null) m.finish();
     }
 
     /** Before each frame while there is a selection: the handles, the toolbar and the reported box follow the text. */
@@ -873,6 +889,10 @@ final class SelectableView implements SelectionHandle.Owner {
 
     private void showToolbar() {
         if (handle == 0 || empty()) return;
+        if (!systemMenu) {
+            hideToolbar();
+            return;
+        }
         if (mode != null) {
             mode.invalidateContentRect();
             mode.hide(0);
