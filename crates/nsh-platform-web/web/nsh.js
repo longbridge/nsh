@@ -8532,8 +8532,12 @@ class Player {
       // reuses it, so that a table the field's own events change (a submit
       // that rebinds Return) does not match the same key again.
       const found = this.shortcut(e, true);
-      this.fieldKey = { event: e, found };
-      const taken = consumedShortcut(found);
+      // So is a letter a binding of typed characters takes while the field
+      // edits (a menu the pointer opened over it): matched here too, so the
+      // field reports no key press for it.
+      const typed = found === -1 ? this.typedMatch(e, true, false) : null;
+      this.fieldKey = { event: e, found, typed };
+      const taken = consumedShortcut(found) || (!!typed && consumedShortcut(typed.found));
       if (el._events.has("onKeyPress") && !taken) {
         const key = e.key === "Backspace" || e.key === "Enter" || e.key === "Escape" || e.key?.length === 1 ? e.key : null;
         if (key) this.event(el._id, "onKeyPress", { key });
@@ -12951,21 +12955,34 @@ class Player {
 
   /**
    * Matches the text `e` types (`typedText`) against the app's bindings of
-   * typed characters (`Keymap::find_typed`) and reports the one that fires
-   * with the text: true when the key is consumed (fired, or a held key's
-   * repeat). Never while an input method composes.
+   * typed characters (`Keymap::find_typed`): the text and `nsh_key_typed`'s
+   * answer (the binding, -1 for none, -2 for a held key's repeat), or null
+   * when the key types no text a binding takes. Never while an input method
+   * composes.
    */
-  typedKey(e, editing, control) {
-    if (!this.wasm.nsh_key_typed || !(this.wasm.nsh_key_takes_typed?.() > 0)) return false;
+  typedMatch(e, editing, control) {
+    if (!this.wasm?.nsh_key_typed || !(this.wasm.nsh_key_takes_typed?.() > 0)) return null;
     const text = typedText(e);
-    if (!text) return false;
+    if (!text) return null;
     const altGraph = typeof e.getModifierState === "function" && e.getModifierState("AltGraph");
     const mods = (e.ctrlKey ? 1 : 0) | (e.altKey ? 2 : 0) | (e.shiftKey ? 4 : 0) | (e.metaKey ? 8 : 0) | (altGraph ? 16 : 0);
     const focus = (editing ? 1 : 0) | (control ? 2 : 0);
     const found = this.withStrings([text], (p, l) =>
       this.wasm.nsh_key_typed(p, l, mods, focus, e.repeat ? 1 : 0, APPLE ? 1 : 0));
+    return { text, found };
+  }
+
+  /**
+   * Reports the binding of typed characters `e` fires (`typedMatch`, or
+   * `match`, the one a field's own handler made of it) with the text: true
+   * when the key is consumed (fired, or a held key's repeat).
+   */
+  typedKey(e, editing, control, match) {
+    const typed = match === undefined ? this.typedMatch(e, editing, control) : match;
+    if (!typed) return false;
+    const { text, found } = typed;
     if (found >= 0) this.call((w) => this.withStrings([text], (p, l) => w.nsh_key_typed_command(found, p, l)));
-    return found >= 0 || found === -2;
+    return consumedShortcut(found);
   }
 
   keyDown(e) {
@@ -13008,7 +13025,7 @@ class Player {
     }
     // A key no binding took that types text goes to the bindings of typed
     // characters (a list's typeahead), with the text in its case.
-    if (found === -1 && this.typedKey(e, editing, control)) {
+    if (found === -1 && this.typedKey(e, editing, control, fieldKey ? fieldKey.typed : undefined)) {
       e.preventDefault();
       e.stopPropagation();
       return;

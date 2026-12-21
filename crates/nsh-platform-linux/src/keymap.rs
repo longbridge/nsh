@@ -355,8 +355,9 @@ pub(crate) fn raw(surface: &Surface, event: &gtk::gdk::Event, repeat: bool) -> R
 /// their triggers matches, a passing one's either): its text is the
 /// character of the event's keyval (Shift's capital, a French layout's
 /// `é`, a Russian one's `ж`). An input method composes only in a text
-/// input, whose focus is editing: no binding takes typed text there.
-/// Reports the binding it fires; whether one took the key.
+/// input, whose focus is editing: while it composes, the key is the input
+/// method's, even for a binding that fires in text. Reports the binding
+/// it fires; whether one took the key.
 pub(crate) fn typed(surface: &Surface, event: &gtk::gdk::Event, repeat: bool) -> bool {
     let keymap = surface.keymap.keymap.borrow().clone();
     let Some(keymap) = keymap.filter(|k| k.takes_typed()) else {
@@ -380,11 +381,17 @@ pub(crate) fn typed(surface: &Surface, event: &gtk::gdk::Event, repeat: bool) ->
     if bound {
         return false;
     }
+    let focused = root.root().and_then(|r| r.focus());
+    let composing = focused
+        .as_ref()
+        .and_then(|focus| focus.ancestor(NshView::static_type()))
+        .and_downcast::<NshView>()
+        .is_some_and(|view| crate::text_input::is_composing(&view));
+    if composing {
+        return false;
+    }
     let mut focus = KeyFocus::default();
-    focus.editing = root
-        .root()
-        .and_then(|r| r.focus())
-        .is_some_and(|focus| !focus.is::<NshView>());
+    focus.editing = focused.is_some_and(|focus| !focus.is::<NshView>());
     let modifiers = typed_modifiers(key.modifier_state(), key.consumed_modifiers());
     match keymap.find_typed(root.id(), &text, modifiers, focus, repeat, false) {
         KeyMatch::Fire(id) => {

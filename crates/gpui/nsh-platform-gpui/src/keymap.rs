@@ -146,9 +146,12 @@ pub(crate) fn key_stroke(
         return found.consumed();
     }
     // No binding took the key: the characters it types, for a binding of
-    // typed characters (a list's typeahead). While a field edits (and so
-    // while an input method composes) the core takes none.
-    let Some((text, modifiers)) = typed.filter(|_| table.takes_typed()) else {
+    // typed characters (a list's typeahead). While a field edits, only one
+    // that fires in text takes them (a menu the pointer opened over the
+    // field); while an input method composes, the key is its own.
+    let Some((text, modifiers)) =
+        typed.filter(|_| table.takes_typed() && !crate::text_input::composing(surface))
+    else {
         return false;
     };
     let apple = cfg!(target_os = "macos");

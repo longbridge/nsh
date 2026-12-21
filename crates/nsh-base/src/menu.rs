@@ -1857,18 +1857,20 @@ fn surface(
     let motion = SheetMotion::new(move || sheet && open.get(), || Placement::Bottom);
     // The sheet's panel, as `presence.popup()` is the popup.
     let panel_ref = element_ref();
+    // Whether the keyboard focus is in the popup or sheet: a field of the
+    // menu's own (a filter) keeps its arrows and letters; one outside it
+    // (the field the pointer left editing) does not.
+    let inside = signal(false);
+    {
+        let surface_ref = if sheet { panel_ref } else { presence.popup() };
+        surface_ref.on_focus_in(move || inside.set(true));
+        surface_ref.on_focus_out(move || inside.set(false));
+    }
     // A menu opened with no item focused (by the pointer, a tap) takes the
     // arrows, Home and End as well: a popup's, and a sheet's with a
     // hardware keyboard (an iPhone's, an Android tablet's), whose keys
     // act on the level it shows, as a select's sheet takes them.
     {
-        // Whether the keyboard focus is in the popup or sheet: a field of
-        // the menu's own (a filter) keeps its arrows; one outside it (the
-        // field the pointer left editing) does not.
-        let surface_ref = if sheet { panel_ref } else { presence.popup() };
-        let inside = signal(false);
-        surface_ref.on_focus_in(move || inside.set(true));
-        surface_ref.on_focus_out(move || inside.set(false));
         items.bind_entry_keys(
             move || {
                 open.get()
@@ -1884,8 +1886,9 @@ fn surface(
     }
     if !sheet {
         // Letters and digits move the focus by typeahead in the level the
-        // keys are in, as the desktops' menus do; a text field in the menu
-        // keeps them. Each opening starts again.
+        // keys are in, as the desktops' menus do, even while a field
+        // outside the menu keeps editing (as the arrows enter it); a text
+        // field in the menu keeps them. Each opening starts again.
         let typeahead = items.typeahead.clone();
         effect(move || {
             if open.get() {
@@ -1893,8 +1896,15 @@ fn surface(
             }
         });
         let typing = items.clone();
-        listbox::bind_typeahead(
+        listbox::bind_typeahead_when(
             move || presence.mounted() && open.get(),
+            move || {
+                if inside.get() {
+                    When::NotEditing
+                } else {
+                    When::Always
+                }
+            },
             Rc::new(move |c| typing.type_ahead(c)),
         );
     }
