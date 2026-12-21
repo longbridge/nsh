@@ -169,6 +169,21 @@ public final class DevActivity extends Activity {
         systemBars(activity, night == android.content.res.Configuration.UI_MODE_NIGHT_YES);
     }
 
+    /**
+     * A color window background as dark as the {@code dark} content: the system reads it, not the app's
+     * appearance, to force light navigation bars (dark buttons) on Android 15+ ({@link ScreenTheme#windowBackground}).
+     */
+    static void windowBackground(Activity activity, boolean dark) {
+        if (activity == null) return;
+        android.view.Window window = activity.getWindow();
+        // Only a color background forces the bars; a launch screen color that already matches stays.
+        android.graphics.drawable.Drawable background = window.getDecorView().getBackground();
+        if (!(background instanceof android.graphics.drawable.ColorDrawable)) return;
+        int color = ((android.graphics.drawable.ColorDrawable) background).getColor();
+        int wanted = ScreenTheme.windowBackground(color, dark);
+        if (wanted != color) window.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(wanted));
+    }
+
     /** Light system bar icons over {@code dark} content, dark ones over light. */
     static void systemBars(Activity activity, boolean dark) {
         if (activity == null) return;
