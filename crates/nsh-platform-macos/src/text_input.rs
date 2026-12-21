@@ -385,6 +385,14 @@ struct Lift {
     alpha: f32,
 }
 
+/// AppKit can reveal the next line before the input has its new height.
+#[derive(Clone, Copy)]
+enum InsertionScroll {
+    Native,
+    Fitting(CGFloat),
+    Deferred,
+}
+
 /// The native side of an input view ([`crate::view::ViewState::input`]).
 pub(crate) struct InputState {
     editor: RefCell<Editor>,
@@ -453,6 +461,7 @@ pub(crate) struct InputState {
     pending_placeholder: Cell<bool>,
     /// A user edit was allowed and is not reported yet.
     editing: Cell<bool>,
+    insertion_scroll: Cell<InsertionScroll>,
     /// A field is taking the focus.
     focusing: Cell<bool>,
     /// `config` is restyling a field. A new placeholder makes AppKit end
@@ -2118,6 +2127,50 @@ define_text_view!(
     unsafe impl NSObjectProtocol for TextArea {}
 
     impl TextArea {
+        /// Scope the deferral to AppKit's insertion. A scroll requested by
+        /// navigation or selection outside this call still takes effect at once.
+        #[unsafe(method(insertText:replacementRange:))]
+        fn insert_text(&self, string: &AnyObject, replacement: NSRange) {
+            let fitting = if let Some(input) = self.ivars().get().and_then(Ctx::user_edit)
+                && matches!(input.insertion_scroll.get(), InsertionScroll::Native)
+                && !self.hasMarkedText()
+                && let Some(height) = self.enclosingScrollView().map(|s| s.contentSize().height)
+                && self.frame().size.height <= height
+            {
+                input.insertion_scroll.set(InsertionScroll::Fitting(height));
+                Some(input)
+            } else {
+                None
+            };
+            // SAFETY: NSTextInputClient's method, with the arguments AppKit supplied.
+            let _: () = unsafe {
+                msg_send![super(self), insertText: string, replacementRange: replacement]
+            };
+            if let Some(input) = fitting
+                && let InsertionScroll::Deferred =
+                    input.insertion_scroll.replace(InsertionScroll::Native)
+                && let Some((surface, view, _)) = input.cx.get()
+            {
+                surface.reveal_after_edit(view.id(), input.count.get());
+            }
+        }
+
+        #[unsafe(method(scrollRectToVisible:))]
+        fn scroll_rect_to_visible(&self, rect: NSRect) -> bool {
+            if let Some(input) = self.ivars().get().and_then(|cx| cx.input.upgrade()) {
+                match input.insertion_scroll.get() {
+                    InsertionScroll::Fitting(height) if rect.origin.y + rect.size.height > height => {
+                        input.insertion_scroll.set(InsertionScroll::Deferred);
+                        return false;
+                    }
+                    InsertionScroll::Deferred => return false,
+                    _ => {}
+                }
+            }
+            // SAFETY: NSView's own method, with the rectangle it was given.
+            unsafe { msg_send![super(self), scrollRectToVisible: rect] }
+        }
+
         /// TextKit 2 lays out and draws only the lines in its viewport,
         /// which follows the visible rectangle; a scroll view moving its
         /// layer rather than its bounds (`crate::scroll`) leaves that
@@ -4177,6 +4230,7 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
             pending_locale: Cell::new(false),
             pending_placeholder: Cell::new(false),
             editing: Cell::new(false),
+            insertion_scroll: Cell::new(InsertionScroll::Native),
             focusing: Cell::new(false),
             restyling: Cell::new(false),
             rehosting: Cell::new(false),
@@ -5977,6 +6031,22 @@ pub(crate) fn animated(view: &NshView) {
             }
         }
         Editor::Area { view, .. } => view.setTextColor(Some(&color)),
+    }
+}
+
+/// A growing input already reveals its selection in `place`. A constrained
+/// one may have received no new frame at all.
+pub(crate) fn reveal_after_edit(view: &NshView, count: u32) {
+    let Some(input) = view.state().input.clone() else {
+        return;
+    };
+    let editor = input.editor.borrow();
+    if input.count.get() == count
+        && let Editor::Area { scroller, view, .. } = &*editor
+        && view.frame().size.height > scroller.contentSize().height
+        && editor.focused()
+    {
+        reveal_caret_later(view);
     }
 }
 

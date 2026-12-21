@@ -82,6 +82,8 @@ enum Message {
     /// A function the app runs on the main thread
     /// ([`MountSink::run_on_main_thread`]), after the batches before it.
     Run(MainThreadTask),
+    /// A multiline edit's layout has arrived, even if the box stayed the same size.
+    RevealCaret(NodeId, u32),
 }
 
 /// A batch with `rasters` is about to wait behind `queued`: the batches
@@ -136,12 +138,17 @@ fn find(key: u64) -> Option<Rc<Surface>> {
     SURFACES.with(|s| s.borrow().get(&key).and_then(Weak::upgrade))
 }
 
-/// Forwards batches from the engine thread to the main thread.
-struct Sink {
+/// The engine's ordered path to the main thread, shared with flush callbacks.
+struct Delivery {
     key: u64,
     tx: Sender<Message>,
     /// A wake-up is on its way: no need for another.
-    pending: Arc<AtomicBool>,
+    pending: AtomicBool,
+}
+
+/// Forwards batches from the engine thread to the main thread.
+struct Sink {
+    delivery: Arc<Delivery>,
     /// A performance monitor measures: batches carry when they were sent.
     perf: Arc<AtomicBool>,
     /// The directory `import()` chunks load from ([`AppOptions::chunks`]).
@@ -158,7 +165,7 @@ struct Sink {
     raster_scrolls: Arc<Mutex<FxHashMap<NodeId, (f32, f32)>>>,
 }
 
-impl Sink {
+impl Delivery {
     fn send(&self, message: Message) {
         let _ = self.tx.send(message);
         if !self.pending.swap(true, Ordering::AcqRel) {
@@ -186,38 +193,38 @@ impl MountSink for Sink {
             crate::text::prerender(&batch, scale, &mut state)
         };
         let sent = self.perf.load(Ordering::Relaxed).then(Instant::now);
-        self.send(Message::Batch(batch, sent, rasters));
+        self.delivery.send(Message::Batch(batch, sent, rasters));
     }
 
     fn report_error(&self, message: &str) {
-        self.send(Message::Error(message.to_owned()));
+        self.delivery.send(Message::Error(message.to_owned()));
     }
 
     fn request_frame(&self) {
-        self.send(Message::Frame);
+        self.delivery.send(Message::Frame);
     }
 
     fn hot_update_failed(&self) {
-        self.send(Message::HotUpdateFailed);
+        self.delivery.send(Message::HotUpdateFailed);
     }
 
     fn run_on_main_thread(&self, task: MainThreadTask) {
-        self.send(Message::Run(task));
+        self.delivery.send(Message::Run(task));
     }
 
     fn resized(&self, size: Size<Points>) {
-        self.send(Message::Resized(ROOT_ID, size));
+        self.delivery.send(Message::Resized(ROOT_ID, size));
     }
 
     fn root_resized(&self, id: NodeId, size: Size<Points>) {
-        self.send(Message::Resized(id, size));
+        self.delivery.send(Message::Resized(id, size));
     }
 
     fn load_chunk(&self, id: &str) -> bool {
         if self.chunks.is_none() {
             return false;
         }
-        self.send(Message::LoadChunk(id.to_owned()));
+        self.delivery.send(Message::LoadChunk(id.to_owned()));
         true
     }
 }
@@ -289,7 +296,7 @@ pub(crate) struct Surface {
     engine: RefCell<Option<Engine>>,
     control: RefCell<Option<EngineControl>>,
     rx: RefCell<Option<Receiver<Message>>>,
-    pending: RefCell<Arc<AtomicBool>>,
+    delivery: RefCell<Option<Arc<Delivery>>>,
     /// The environment the engine was last told about.
     pub(crate) environment: Cell<Environment>,
     /// The app's appearance (`nsh.json`, `setColorScheme`): the color
@@ -515,7 +522,7 @@ impl Surface {
             engine: RefCell::new(None),
             control: RefCell::new(None),
             rx: RefCell::new(None),
-            pending: RefCell::new(Arc::new(AtomicBool::new(false))),
+            delivery: RefCell::new(None),
             environment: Cell::new(environment),
             appearance: Cell::default(),
             host_dark: Cell::new(None),
@@ -644,15 +651,17 @@ impl Surface {
             model.set_up_engine(&mut config);
         }
         let (tx, rx) = crossbeam_channel::unbounded();
-        let pending = Arc::new(AtomicBool::new(false));
+        let delivery = Arc::new(Delivery {
+            key: self.key,
+            tx,
+            pending: AtomicBool::new(false),
+        });
         self.raster_scrolls
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .clear();
         let sink = Sink {
-            key: self.key,
-            tx,
-            pending: pending.clone(),
+            delivery: delivery.clone(),
             perf: self.perf_on.clone(),
             chunks: self.chunks.borrow().clone(),
             raster_scale: self.raster_scale.clone(),
@@ -660,7 +669,7 @@ impl Surface {
             raster_scrolls: self.raster_scrolls.clone(),
         };
         *self.rx.borrow_mut() = Some(rx);
-        *self.pending.borrow_mut() = pending;
+        *self.delivery.borrow_mut() = Some(delivery);
         // The embedding app's theme overrides are in the first frame.
         let tokens = self.host_tokens.borrow().clone();
         // The displays are there as the app first renders.
@@ -723,6 +732,7 @@ impl Surface {
         self.control.borrow_mut().take();
         self.engine.borrow_mut().take();
         self.rx.borrow_mut().take();
+        self.delivery.borrow_mut().take();
         self.mounter.borrow_mut().clear();
         self.native.clear();
         crate::system::clear(self);
@@ -775,6 +785,14 @@ impl Surface {
     /// Sends an event to JS.
     pub(crate) fn event(&self, id: NodeId, kind: EventKind, payload: EventPayload) {
         self.control(|c| c.dispatch_event(id, kind, payload));
+    }
+
+    /// A fixed-height input gets no new frame. Follow the edit's batches
+    /// through the same channel so the reveal waits behind them during animations too.
+    pub(crate) fn reveal_after_edit(&self, id: NodeId, count: u32) {
+        if let Some(delivery) = self.delivery.borrow().clone() {
+            self.control(|c| c.flush(move |_| delivery.send(Message::RevealCaret(id, count))));
+        }
     }
 
     /// Shows fatal app errors with `f` (development hosts).
@@ -965,7 +983,9 @@ impl Surface {
         }
         let monitor = self.perf.borrow().clone();
         let start = monitor.as_ref().map(|_| Instant::now());
-        self.pending.borrow().store(false, Ordering::Release);
+        if let Some(delivery) = &*self.delivery.borrow() {
+            delivery.pending.store(false, Ordering::Release);
+        }
         let Some(rx) = self.rx.borrow().clone() else {
             return;
         };
@@ -1055,6 +1075,12 @@ impl Surface {
             // A module's main-thread function: this surface is current
             // while it runs (`crate::native_view`, `crate::presenting_view`).
             Message::Run(task) => crate::presenting::run_for(Rc::downgrade(self), || task.run()),
+            Message::RevealCaret(id, count) => {
+                let view = self.mounter.borrow().views.get(&id).cloned();
+                if let Some(view) = view {
+                    crate::text_input::reveal_after_edit(&view, count);
+                }
+            }
             Message::LoadChunk(id) => {
                 // The chunk's file name is its id: `is_chunk_name`
                 // (nsh-js) restricted it to a plain `<stem>.js`, so this
