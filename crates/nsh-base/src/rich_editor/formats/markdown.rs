@@ -3,6 +3,8 @@
 //! writes: escaped text, marks opened and closed around runs, whitespace
 //! moved outside delimiters, fences longer than the code's backtick runs.
 //! Backticks in a code block's language are written as character references.
+//! A character reference keeps the first space or tab on a paragraph
+//! line from turning its indentation into block syntax.
 //! A URL in a link label keeps the enclosing link's destination and title.
 //! URLs in link text and image alt text keep their literal punctuation.
 //! A reference link or image uses the first matching definition in the
@@ -238,7 +240,7 @@ impl DocFormat for MarkdownFormat {
     fn is_lossless_for(&self, schema: &Schema) -> bool {
         // Underlines, custom nodes and attributes beyond those mapped have
         // no Markdown syntax; a schema without any of them still loses
-        // empty paragraphs and leading whitespace, which Markdown
+        // empty paragraphs and trailing whitespace, which Markdown
         // collapses, so no schema is lossless.
         let _ = schema;
         false
@@ -1094,6 +1096,19 @@ impl Writer<'_> {
                 if code {
                     code_span(text)
                 } else {
+                    // Keep the reference outside any opening marks, like
+                    // the spaces below. Leave a blank line alone.
+                    let (text, line_start) = if line_start
+                        && heading_level.is_none()
+                        && let Some(reference) = text.chars().next().and_then(indent_reference)
+                        && (i + 1 < block.child_count()
+                            || !text.trim_start_matches([' ', '\t']).is_empty())
+                    {
+                        out.push_str(reference);
+                        (&text[1..], false)
+                    } else {
+                        (text, line_start)
+                    };
                     let linked = marks.iter().any(|m| m.ty.name() == n.link);
                     // A heading run that must stay on one line needs the
                     // same line ending references as a link label.
@@ -1280,6 +1295,16 @@ fn starts_character_reference(rest: &str) -> bool {
 
 const LINE_FEED_REFERENCE: &str = "&#10;";
 
+/// A reference at the start of a paragraph line keeps its indentation
+/// from starting a code block or exposing a block marker.
+fn indent_reference(c: char) -> Option<&'static str> {
+    match c {
+        ' ' => Some("&#32;"),
+        '\t' => Some("&#9;"),
+        _ => None,
+    }
+}
+
 /// Literal line endings can split a label or title into blocks and are
 /// forbidden in destinations.
 fn line_ending_reference(c: char) -> Option<&'static str> {
@@ -1402,6 +1427,16 @@ fn escape(text: &str, mut line_start: bool, in_label: bool) -> String {
     while i < chars.len() {
         let c = chars[i];
         if line_start {
+            // The writer handles the initial indentation before opening
+            // marks. A soft break can start another line within this node.
+            if i > 0
+                && let Some(reference) = indent_reference(c)
+            {
+                out.push_str(reference);
+                line_start = false;
+                i += 1;
+                continue;
+            }
             match c {
                 '#' | '>' | '-' | '+' | '=' => out.push('\\'),
                 d if d.is_ascii_digit() => {
@@ -2194,6 +2229,57 @@ mod tests {
     }
 
     #[test]
+    fn paragraph_indentation_does_not_start_a_block() {
+        for md in [
+            "&#32;# Title",
+            "&#32; - item",
+            "&#32;  1. item",
+            "&#32;> quote",
+            "&#32;---",
+            "&#32;   plain text",
+            "&#9;code",
+        ] {
+            let (doc, out) = round_trip(md);
+            assert_eq!(doc.child(0).ty().name(), "paragraph");
+            assert_eq!(out.trim_end(), md);
+        }
+    }
+
+    #[test]
+    fn paragraph_indentation_survives_breaks_and_containers() {
+        for md in [
+            "first\n&#32;# second",
+            "first\\\n&#32;- second",
+            "first\\\n&#9;second",
+            "> &#32;# Title",
+            "- &#32;   **bold**",
+            "3. &#9;[label](/doc)",
+            "&#32;   ![map](/map.png)",
+        ] {
+            round_trip(md);
+        }
+    }
+
+    #[test]
+    fn paragraph_indentation_in_copied_inline_content() {
+        let schema = starter::schema();
+        let f = MarkdownFormat::default();
+        let text = "  # Plan";
+        let fragment = Fragment::from(vec![schema.text(text, Vec::new())]);
+        let md = f.serialize_fragment(&fragment);
+        let blocks = f.parse_fragment(&schema, &md).unwrap();
+        assert_eq!(blocks.child(0).ty().name(), "paragraph");
+        assert_eq!(blocks.child(0).text_content(), text);
+    }
+
+    #[test]
+    fn paragraph_indentation_leaves_code_literal() {
+        for md in ["`first\n    second`\n", "```rs\n    code\n```\n"] {
+            assert_eq!(round_trip(md).1, md);
+        }
+    }
+
+    #[test]
     fn whitespace_moves_outside_marks() {
         let schema = starter::schema();
         let bold = schema.mark("bold", None).unwrap();
@@ -2284,7 +2370,7 @@ mod tests {
                     schema.text("hi", vec![bold.clone()]),
                 ]
             ),
-            "   **hi**\n"
+            "&#32;  **hi**\n"
         );
         assert_eq!(
             serialize_para(
@@ -2294,7 +2380,7 @@ mod tests {
                     schema.text(" hi", vec![bold.clone(), italic.clone()]),
                 ]
             ),
-            "   ***hi***\n"
+            "&#32;  ***hi***\n"
         );
         assert_eq!(
             serialize_para(
@@ -2304,7 +2390,7 @@ mod tests {
                     schema.text(" hi", vec![bold.clone()]),
                 ]
             ),
-            "    **hi**\n"
+            "&#32;   **hi**\n"
         );
         assert_eq!(
             serialize_para(
@@ -2314,7 +2400,7 @@ mod tests {
                     schema.text("hi", vec![italic.clone()]),
                 ]
             ),
-            "   *hi*\n"
+            "&#32;  *hi*\n"
         );
 
         // 3. An already-open mark keeps spanning a whitespace-only node (and moves

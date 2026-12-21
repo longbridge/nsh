@@ -32,6 +32,10 @@ and `-` and `+` between adjacent bullet or task lists of the same type. Each con
 The Markdown writer uses backtick fences for code blocks. When a language contains a backtick, the writer uses
 character references to keep the language in one token without changing the fence or the code.
 
+At the start of a paragraph line, the writer encodes the first space or tab as `&#32;` or `&#9;`.
+The reference prevents Markdown from consuming the indentation or starting a new block. The same rule
+applies after soft and hard breaks and to inline content copied as Markdown. Code keeps its literal text.
+
 ## Documents defined by the schema
 
 The kernel knows no node or mark by name. A document's types, their content (`"paragraph+"`, `"inline*"`,
