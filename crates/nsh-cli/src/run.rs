@@ -404,7 +404,8 @@ pub(crate) fn run(
     match target {
         Target::Catalyst => {
             let config = crate::package::read_config(entry)?;
-            let app = package_catalyst(&work, &host, &config)?;
+            let assets = crate::build::crate_assets_for(nsh_core::platform::Os::Ios);
+            let app = package_catalyst(&work, &host, &config, &assets)?;
             let exe = app.join("Contents/MacOS/nsh-ios-host");
             // Its own output (AppKit's notes) is kept for when it fails.
             let mut command = Command::new(&exe);
@@ -782,7 +783,8 @@ fn run_rust_app(
         }
         Target::Catalyst => {
             let runner = crate::runtime::file(Platform::MacCatalyst, false)?;
-            let bundle = package_catalyst(&run.join("catalyst"), &runner, &config)?;
+            // Its assets go next to the runner (`resources`).
+            let bundle = package_catalyst(&run.join("catalyst"), &runner, &config, &[])?;
             let macos = bundle.join("Contents/MacOS");
             // The iOS runner looks next to itself.
             resources(&macos.join("nsh"))?;
@@ -1564,11 +1566,13 @@ fn runtime_version(runtime: &Path, abis: &[String]) -> anyhow::Result<String> {
 
 /// Creates (or refreshes) `<work>/NshDev.app` around the host binary, with
 /// the `ios.infoPlist` keys and languages of the app whose `nsh.json` is
-/// `config` (`locales`, `ios.infoPlistStrings`).
+/// `config` (`locales`, `ios.infoPlistStrings`), and `assets` in
+/// `Contents/Resources/nsh/assets/`.
 fn package_catalyst(
     work: &Path,
     host: &Path,
     config: &crate::package::AppConfig,
+    assets: &[crate::build::Asset],
 ) -> anyhow::Result<PathBuf> {
     let app = work.join(format!("{APP_NAME}.app"));
     let contents = app.join("Contents");
@@ -1590,6 +1594,10 @@ fn package_catalyst(
         &macos.join("nsh-ios-host"),
         &app.with_extension("binary"),
     )?;
+    // Registered crate assets, where `NSBundle` finds them as in a package
+    // (`Contents/Resources/nsh/assets/`). The bundle is not signed.
+    let rel_assets = Path::new(&format!("{APP_NAME}.app")).join("Contents/Resources/nsh/assets");
+    sync_dev_host_assets(work, &rel_assets, assets, || Ok(()))?;
     Ok(app)
 }
 
@@ -4321,6 +4329,47 @@ mod tests {
         );
         assert_ne!(enabled, unset);
         assert_ne!(enabled, disabled);
+    }
+
+    #[test]
+    fn catalyst_dev_host_holds_registered_assets() {
+        let dir = std::env::temp_dir().join(format!("nsh-catalyst-assets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let host = dir.join("nsh-ios-host");
+        std::fs::write(&host, "host").unwrap();
+        let (probe, nested) = (dir.join("probe.txt"), dir.join("nested.dat"));
+        std::fs::write(&probe, "v1").unwrap();
+        std::fs::write(&nested, "extra").unwrap();
+        let asset = |path: &str, source: &std::path::Path| crate::build::Asset {
+            path: path.to_owned(),
+            source: source.to_path_buf(),
+            targets: Vec::new(),
+        };
+        let work = dir.join("catalyst");
+        let pack = |assets: &[crate::build::Asset]| {
+            super::package_catalyst(&work, &host, &Default::default(), assets).unwrap()
+        };
+        let read = |app: &std::path::Path, path: &str| {
+            std::fs::read_to_string(app.join("Contents/Resources/nsh/assets").join(path)).ok()
+        };
+
+        let app = pack(&[
+            asset("@demo/probe.txt", &probe),
+            asset("@demo/sub/nested.dat", &nested),
+        ]);
+        assert_eq!(read(&app, "@demo/probe.txt").as_deref(), Some("v1"));
+        assert_eq!(read(&app, "@demo/sub/nested.dat").as_deref(), Some("extra"));
+
+        // A changed source is copied again; one no longer registered goes.
+        std::fs::write(&probe, "v2").unwrap();
+        let app = pack(&[asset("@demo/probe.txt", &probe)]);
+        assert_eq!(read(&app, "@demo/probe.txt").as_deref(), Some("v2"));
+        assert_eq!(read(&app, "@demo/sub/nested.dat"), None);
+
+        let app = pack(&[]);
+        assert!(!app.join("Contents/Resources/nsh/assets").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
