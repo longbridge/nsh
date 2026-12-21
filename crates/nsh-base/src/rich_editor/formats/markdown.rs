@@ -15,6 +15,7 @@
 //! at the end or in levels three to six reads back as a text newline.
 //! Adjacent lists of the same type use alternating markers so they
 //! read back as separate lists with their own starting numbers.
+//! A list item's first block can start just below its marker.
 //!
 //! Tables (the schema's types with table roles, `tables::table_role`)
 //! read from GFM pipe tables, the first row as header cells, and from
@@ -878,10 +879,14 @@ impl Writer<'_> {
         if fragment.child_count() > 0 && fragment.child(0).is_inline() {
             return self.inline(fragment, None);
         }
+        self.block_nodes(fragment.children())
+    }
+
+    fn block_nodes(&self, nodes: &[Node]) -> String {
         let mut parts = Vec::new();
         // Blank lines can separate items of one loose list. Only a
         // change of marker separates adjacent lists of the same type.
-        for run in fragment.children().chunk_by(|a, b| a.ty() == b.ty()) {
+        for run in nodes.chunk_by(|a, b| a.ty() == b.ty()) {
             for (i, node) in run.iter().enumerate() {
                 parts.push(self.block(node, i % 2 == 1));
             }
@@ -1032,10 +1037,24 @@ impl Writer<'_> {
             } else {
                 marker
             };
-            let body = self.blocks(node.child(i));
             let mut item = String::new();
-            for (j, line) in body.split('\n').enumerate() {
-                if j == 0 {
+            let blocks = child.content().children();
+            // The starter schema fills in a paragraph before a leading
+            // block. A blank line after a bare marker ends the item, so
+            // put the block on the very next line, indented as usual.
+            let body = if let [first, next, ..] = blocks
+                && child.ty().name() == self.names.list_item
+                && first.ty().name() == self.names.paragraph
+                && first.child_count() == 0
+                && next.ty().name() != self.names.paragraph
+            {
+                item.push_str(marker.trim_end());
+                self.block_nodes(&blocks[1..])
+            } else {
+                self.blocks(child)
+            };
+            for line in body.split('\n') {
+                if item.is_empty() {
                     item.push_str(&marker);
                 } else {
                     item.push('\n');
@@ -1587,6 +1606,40 @@ mod tests {
         assert_eq!(out, "- a\n\n- b\n\n  - nested\n\n3. three\n4. four\n");
         assert_eq!(doc.child(0).ty().name(), "bulletList");
         assert_eq!(doc.child(1).attrs().get("start"), Some(&Value::from(3)));
+    }
+
+    #[test]
+    fn list_items_keep_their_first_block() {
+        for (md, kind) in [
+            ("- # Heading\n- next\n", "heading"),
+            ("- > quote\n- next\n", "blockquote"),
+            ("- ```rs\n  let x = 1;\n  ```\n- next\n", "codeBlock"),
+            ("- - nested\n- next\n", "bulletList"),
+            ("- 3. nested\n- next\n", "orderedList"),
+            ("- ***\n- next\n", "horizontalRule"),
+        ] {
+            let (doc, _) = round_trip(md);
+            let list = doc.child(0);
+            assert_eq!(list.child_count(), 2);
+            assert_eq!(list.child(0).child(1).ty().name(), kind);
+        }
+    }
+
+    #[test]
+    fn ordered_list_items_indent_the_first_block_to_the_marker_width() {
+        let md = "9. > quote\n10. # Heading\n\n    More\n\n11. next\n";
+        let (doc, out) = round_trip(md);
+        assert_eq!(doc.child(0).attrs().get("start"), Some(&Value::from(9)));
+        assert_eq!(
+            out,
+            "9.\n   > quote\n\n10.\n    # Heading\n\n    More\n\n11. next\n"
+        );
+    }
+
+    #[test]
+    fn nested_list_items_keep_their_first_block() {
+        let md = "-\n  -\n    # Heading\n\n  - next\n\n- last\n";
+        assert_eq!(round_trip(md).1, md);
     }
 
     #[test]
