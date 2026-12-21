@@ -724,7 +724,11 @@ measured and are not used: they bring back that latency (48 ms) for the same fra
   the input and its clipping ancestors, without testing other windows for
   occlusion. A secure field exposes no text. An editor's keyboard sink exposes
   the editor document and selection, without geometry for the document.
-  Alerts drawn by NSH are outside the tree. Live regions raise UIA notifications.
+  Alerts drawn by NSH (`AlertDialog` / action sheets in `system.rs`) are exposed
+  as modal `alert dialog` / `dialog` pane elements (`UIA_IsDialogPropertyId`)
+  with their title, message and invokable action buttons, hiding occluded views
+  of their window while shown and moving UIA focus with keyboard navigation.
+  Live regions raise UIA notifications.
 - **No desktop equivalent**: the status bar, input accessory views, `keyboardShouldPersistTaps` (there is no software
   keyboard); the safe area and the keyboard height are 0.
 - **Window chrome**: the menu bar is not shown while the title bar is hidden (its shortcuts work; apps open its menus

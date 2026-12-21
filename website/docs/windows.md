@@ -271,7 +271,6 @@ Different, or not supported:
 - **Text inputs**: keyboard types and autofill do not apply (there is no software keyboard); Tab moves between text
   fields. A right click opens the edit menu (Undo, Cut, Copy, Paste, Delete, Select All), as on selectable text (Copy,
   Select All).
-- **Accessibility** (UI Automation): alert dialogs and toasts are not exposed.
 - **Input accessory views** and the **status bar** (no desktop equivalent).
 
 ## See also
