@@ -7,8 +7,8 @@
 //! - **Opening** ([`open`]): the root view leaves the main window's tree and
 //!   is the root of a tree of its own, whose changes ask its window to draw
 //!   ([`NshView::set_invalidate`]), and which [`crate::render::window_frame`]
-//!   draws whole into the window's own swap chain (composed, see-through,
-//!   for a transparent window or one with a system backdrop). The window's
+//!   draws whole into the window's own swap chain. A composed window stays
+//!   opaque unless it requests transparency or a system backdrop. The window's
 //!   kind picks its native class of window ([`crate::shell::styles`]): an
 //!   owned window for dialogs, a tool window for panels, popups and
 //!   overlays; a modal dialog disables its owner while it shows. It opens
@@ -95,11 +95,10 @@ pub(crate) struct AppWindow {
     /// Its owner, which it stays above (and disables while it is modal).
     owner: Option<HWND>,
     modal: bool,
-    /// What shows it, see-through where the app draws nothing (transparent
-    /// windows, system backdrops, click-through windows).
+    /// What shows it when composed. [`background`] picks the clear color.
     composition: Option<Rc<Composition>>,
     /// The composition of its web views and composed components while it
-    /// has some (each holds it): the see-through one, else one over its
+    /// has some (each holds it): the window's own, else one over its
     /// swap chain.
     web: RefCell<Weak<Composition>>,
     /// The hosted items and the composed items (web views) its last frame
@@ -513,7 +512,13 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         attrs
     };
     let owner = open.parent.and_then(|parent| window_hwnd(surface, parent));
-    let composed = resolved.transparent
+    // Match the host in `run_app` for normal windows. NVIDIA Overlay can
+    // mistake an animated HWND swap chain for a game. A composed window
+    // uses premultiplied alpha even when `background` clears it opaque.
+    let compose_normal = options.kind == WindowKind::Normal
+        && crate::shell::system_backdrop(Backdrop::Window) != Backdrop::None;
+    let composed = compose_normal
+        || resolved.transparent
         || crate::shell::system_backdrop(resolved.backdrop) != Backdrop::None
         || resolved.click_through
         || resolved.box_none;
@@ -2462,6 +2467,32 @@ pub(crate) mod tests {
         }
         win.damage.whole();
         paint(surface, &win);
+    }
+
+    #[test]
+    fn normal_window_keeps_an_opaque_background_on_a_composition_swap_chain() {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED,
+        };
+
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        open_test_window(surface, 7, None);
+        paint_test_window(surface, 7, (160, 90));
+        let window = get(surface, 7).unwrap();
+        let expected = if crate::shell::system_backdrop(Backdrop::Window) != Backdrop::None {
+            DXGI_ALPHA_MODE_PREMULTIPLIED
+        } else {
+            DXGI_ALPHA_MODE_IGNORE
+        };
+        assert_eq!(
+            window.swap.borrow().as_ref().unwrap().alpha_mode(),
+            expected
+        );
+        assert_eq!(background(surface, 7).0 & 0xff, 0xff);
     }
 
     /// A window opened with no backdrop tells DWM so (`DWMSBT_NONE`), not
