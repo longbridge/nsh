@@ -14,6 +14,9 @@
 //! description the system shows when it asks (see below). What the app may
 //! read after that is the user's answer.
 //!
+//! A host can provide its own location service with [`set_backend`].
+//! Each read stays with the service that started it until it ends.
+//!
 //! # Platforms
 //!
 //! Each platform is one file of this directory: `apple.rs` (macOS and iOS:
@@ -21,10 +24,9 @@
 //! `LocationManager`, its fused provider from Android 12) and `web.rs` (the
 //! browser's `navigator.geolocation`, through wasm-bindgen). The file
 //! follows the target OS, so GPUI on macOS reads CoreLocation too.
-//! Everywhere else (Windows, Linux, the terminal host on every OS, headless
-//! runs) no platform reports a position yet: [`available`] is false and every
-//! read fails with [`LocationError::UNAVAILABLE`]
-//! (`ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`). A platform's file gives four
+//! On Windows, Linux, the terminal host and in headless runs, the default
+//! [`available`] is false and reads fail with [`LocationError::UNAVAILABLE`]
+//! (`ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`). A platform's file gives five
 //! functions, which this module calls:
 //!
 //! ```ignore
@@ -67,9 +69,10 @@ mod web;
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
+    pin::Pin,
     rc::Rc,
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, RwLock,
         atomic::{AtomicU64, Ordering},
     },
     task::{Poll, Waker},
@@ -81,6 +84,7 @@ use nsh_core::{
     prelude::*,
 };
 
+use self::LocationSink as Sink;
 #[cfg(target_os = "android")]
 use self::android as platform;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -322,9 +326,10 @@ impl std::error::Error for LocationError {}
 
 // --- Reads --------------------------------------------------------------------
 
-/// What a platform reports into a read, from any thread.
+/// Receives positions or a terminal error from a [`LocationBackend`] on any thread.
 #[derive(Clone)]
-pub(crate) struct Sink {
+#[non_exhaustive]
+pub struct LocationSink {
     channel: Arc<Mutex<Channel>>,
 }
 
@@ -336,7 +341,7 @@ struct Channel {
     ended: bool,
 }
 
-impl Sink {
+impl LocationSink {
     fn channel(&self) -> MutexGuard<'_, Channel> {
         self.channel.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -358,26 +363,17 @@ impl Sink {
     }
 
     /// Reports `position`; `false` once the read ended.
-    #[cfg_attr(
-        not(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "android",
-            target_arch = "wasm32"
-        )),
-        allow(dead_code)
-    )]
-    pub(crate) fn position(&self, position: Position) -> bool {
+    pub fn position(&self, position: Position) -> bool {
         self.push(Ok(position))
     }
 
     /// Ends the read with `error`; `false` once it ended.
-    pub(crate) fn fail(&self, error: LocationError) -> bool {
+    pub fn fail(&self, error: LocationError) -> bool {
         self.push(Err(error))
     }
 
     /// Whether the read ended: nothing more is taken.
-    pub(crate) fn is_ended(&self) -> bool {
+    pub fn is_ended(&self) -> bool {
         self.channel().ended
     }
 
@@ -400,23 +396,74 @@ fn in_terminal() -> bool {
         && nsh_core::element::idiom() == nsh_core::platform::Idiom::Terminal
 }
 
-/// Whether the device's position can be read here: macOS and iOS apps whose
-/// `Info.plist` carries the location's usage description and Android apps
-/// whose manifest declares the location permissions (a packaged app with
-/// the feature on), and browsers with `navigator.geolocation`. Not Windows,
-/// Linux, the terminal host or headless runs. Whether the
-/// user allows it is asked when the app reads it.
+/// The user's permission as reported by a [`LocationBackend`].
+pub type AuthorizationFuture = Pin<Box<dyn Future<Output = Authorization> + Send>>;
+
+/// Supplies the host's location service for [`current`] and [`watch`].
+pub trait LocationBackend: Send + Sync {
+    /// Whether this host can read positions, without prompting the user.
+    fn available(&self) -> bool;
+
+    /// Reads the current permission without asking the user.
+    fn authorization(&self) -> AuthorizationFuture;
+
+    /// Asks for permission if needed and returns the user's answer.
+    fn request_authorization(&self) -> AuthorizationFuture;
+
+    /// Starts a read without blocking. Ask for permission if needed.
+    /// For `once`, report one fix or fail by the requested timeout.
+    /// For a watch, the module applies the distance filter.
+    fn start(&self, id: u64, request: LocationRequest, once: bool, sink: LocationSink);
+
+    /// Releases the read started with `id`. Called once when the read is
+    /// stopped or dropped, even after a fix or error. Its sink is already closed.
+    fn stop(&self, id: u64);
+}
+
+static BACKEND: RwLock<Option<Arc<dyn LocationBackend>>> = RwLock::new(None);
+
+/// Sets the location service for subsequent reads across the process.
+/// Pass `None` to restore the platform service. Existing watches keep their backend.
+pub fn set_backend(backend: Option<Arc<dyn LocationBackend>>) {
+    // A host may call back into the module from its destructor.
+    let old = std::mem::replace(
+        &mut *BACKEND.write().unwrap_or_else(|e| e.into_inner()),
+        backend,
+    );
+    drop(old);
+}
+
+enum Source {
+    Platform,
+    Host(Arc<dyn LocationBackend>),
+}
+
+// Check availability on the same service that will handle the request.
+fn source() -> Option<Source> {
+    let backend = BACKEND.read().unwrap_or_else(|e| e.into_inner()).clone();
+    match backend {
+        Some(host) => host.available().then_some(Source::Host(host)),
+        None if in_terminal() => None,
+        None => platform::available().then_some(Source::Platform),
+    }
+}
+
+/// Whether a [`LocationBackend`] or the platform can read the device's position.
+/// By default this requires a location usage description on Apple platforms,
+/// location permissions in the Android manifest or `navigator.geolocation`
+/// in a browser. The user is asked for permission when the app reads it.
 pub fn available() -> bool {
-    !in_terminal() && platform::available()
+    source().is_some()
 }
 
 /// What the user lets the app read now, without asking.
 /// [`Authorization::NotDetermined`] where no platform reports a position.
 pub async fn authorization() -> Authorization {
-    if !available() {
-        return Authorization::NotDetermined;
+    match source() {
+        Some(Source::Host(host)) => host.authorization().await,
+        Some(Source::Platform) => platform::authorization().await,
+        None => Authorization::NotDetermined,
     }
-    platform::authorization().await
 }
 
 /// Asks the user to let the app read the device's location while it is in
@@ -424,10 +471,11 @@ pub async fn authorization() -> Authorization {
 /// (only the system's settings change it). Fails with
 /// [`LocationError::UNAVAILABLE`] where no platform reports a position.
 pub async fn request_authorization() -> Result<Authorization, LocationError> {
-    if !available() {
-        return Err(LocationError::unavailable());
+    match source() {
+        Some(Source::Host(host)) => Ok(host.request_authorization().await),
+        Some(Source::Platform) => Ok(platform::request_authorization().await),
+        None => Err(LocationError::unavailable()),
     }
-    Ok(platform::request_authorization().await)
 }
 
 /// Reads the device's position once, asking the user first when nobody has.
@@ -455,6 +503,7 @@ pub fn watch(request: LocationRequest) -> Watch {
 #[must_use = "a dropped watch stops"]
 pub struct Watch {
     id: u64,
+    source: Option<Source>,
     sink: Sink,
     distance_filter: Option<f64>,
     last: Option<Position>,
@@ -477,14 +526,17 @@ impl Watch {
         };
         let watch = Self {
             id,
+            source: source(),
             sink: sink.clone(),
             distance_filter: request.distance_filter.filter(|_| !once),
             last: None,
         };
-        if available() {
-            platform::start(id, request, once, sink);
-        } else {
-            sink.fail(LocationError::unavailable());
+        match &watch.source {
+            Some(Source::Host(host)) => host.start(id, request, once, sink),
+            Some(Source::Platform) => platform::start(id, request, once, sink),
+            None => {
+                sink.fail(LocationError::unavailable());
+            }
         }
         watch
     }
@@ -523,9 +575,16 @@ impl Watch {
 
     /// Stops reading: nothing more comes.
     pub fn stop(&mut self) {
-        if !self.sink.is_ended() {
-            self.sink.end();
-            platform::stop(self.id);
+        match self.source.take() {
+            Some(Source::Host(host)) => {
+                self.sink.end();
+                host.stop(self.id);
+            }
+            Some(Source::Platform) if !self.sink.is_ended() => {
+                self.sink.end();
+                platform::stop(self.id);
+            }
+            _ => {}
         }
     }
 }

@@ -328,6 +328,11 @@
 - **The host's own recognizer** (`nsh-extra`'s `speech::SpeechBackend`): an embedding app that recognizes speech
   its own way gives the module its recognizer with `nsh_extra::speech::set_backend`, process-wide; the apps'
   `Speech` sessions then reach it instead of the platform's recognizer, after the module's capability check.
+- **The host's share sheet.** `nsh_extra::share::set_backend` installs a process-wide `ShareBackend`. The module
+  checks grants and content before calling the host. Its `ShareReply` accepts one answer and ignores late callbacks.
+- **The host's location service.** `nsh_extra::location::set_backend` installs a process-wide `LocationBackend`.
+  The host handles authorization and reports fixes or errors through a `LocationSink`. Each watch keeps its original
+  backend until stopped. Both setters take `None` to restore the platform default.
 - **The host's locale and text size** (`nsh_core::platform::HostEnvironment`): an embedding app that lets its users
   pick a language or a text size of its own gives them to its views in place of the system's: Rust `AppView::set_locale(Option<Locale>)`
   / `set_font_scale(Option<f32>)` (GPUI, AppKit, GTK, Win32; GPUI's take `cx`), Swift `NshAppView.locale` / `fontScale`
