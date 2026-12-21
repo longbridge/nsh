@@ -315,7 +315,14 @@ export function createDom(invoke, values, reactive, live, wake) {
       if (name === "onTouch" && touches) return touches.dispatch(payload);
       const target = values.nodes.get(id)?.deref();
       const handler = target && handlers.get(target)?.get(name);
-      if (handler) reactive.batch(() => reactive.runWithOwner(owners.get(target), () => reactive.untracked(() => reactive.protect(() => handler(payload)))));
+      // Unowned, as native hosts run listeners: what a listener makes (a
+      // computed) outlives the view that reported the event, even when the
+      // listener closes that view (#7160). A failure still reaches the
+      // view's error boundary.
+      if (handler) reactive.batch(() => reactive.runWithOwner(null, () => reactive.untracked(() => {
+        try { return handler(payload); }
+        catch (error) { return reactive.runWithOwner(owners.get(target), () => reactive.protect(() => { throw error; })); }
+      })));
     },
     dispose() { const stop = dispose; dispose = null; stop?.(); },
   };

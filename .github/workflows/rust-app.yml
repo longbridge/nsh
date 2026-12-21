@@ -342,6 +342,8 @@ jobs:
           # One Escape in a dialog's field closes the dialog.
           ./target/debug/nsh test crates/nsh-platform-web/tests/dialog-escape --target web
           ./target/debug/nsh test crates/nsh-platform-web/tests/sheet-viewport --target web
+          # A computed a listener makes outlives the listener's view (#7160).
+          ./target/debug/nsh test crates/nsh-platform-web/tests/listener-owner --target web
           # A drag on a list's index in a sheet does not drag the sheet.
           ./target/debug/nsh test crates/nsh-platform-web/tests/sheet-index --target web
           # Apps with Rust crates, in their hosts' runtime: a TSX app and a

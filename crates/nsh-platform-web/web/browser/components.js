@@ -81,10 +81,14 @@ export function createComponents(invoke, values, reactive, dom) {
     component(id, name, value) {
       const current = state(id);
       if (!current) return;
-      reactive.batch(() => reactive.runWithOwner(current.owner, () => reactive.untracked(() => reactive.protect(() => {
-        const fn = current.props[handler(name)];
-        if (typeof fn === "function") return fn(value);
-      }))));
+      // Unowned, as `dom.js`'s listeners and native hosts (#7160); a
+      // failure still reaches the component's error boundary.
+      const fn = current.props[handler(name)];
+      if (typeof fn !== "function") return;
+      reactive.batch(() => reactive.runWithOwner(null, () => reactive.untracked(() => {
+        try { return fn(value); }
+        catch (error) { return reactive.runWithOwner(current.owner, () => reactive.protect(() => { throw error; })); }
+      })));
     },
     children(id, wanted) { state(id)?.lazy.set(wanted); },
     // `func`: a function the component holds itself, called once per key

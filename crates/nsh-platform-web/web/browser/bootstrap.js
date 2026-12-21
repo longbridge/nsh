@@ -4239,7 +4239,15 @@
 				if (name === "onTouch" && touches) return touches.dispatch(payload);
 				const target = values.nodes.get(id)?.deref();
 				const handler = target && handlers.get(target)?.get(name);
-				if (handler) reactive.batch(() => reactive.runWithOwner(owners.get(target), () => reactive.untracked(() => reactive.protect(() => handler(payload)))));
+				if (handler) reactive.batch(() => reactive.runWithOwner(null, () => reactive.untracked(() => {
+					try {
+						return handler(payload);
+					} catch (error) {
+						return reactive.runWithOwner(owners.get(target), () => reactive.protect(() => {
+							throw error;
+						}));
+					}
+				})));
 			},
 			dispose() {
 				const stop = dispose;
@@ -4369,10 +4377,17 @@
 			component(id, name, value) {
 				const current = state(id);
 				if (!current) return;
-				reactive.batch(() => reactive.runWithOwner(current.owner, () => reactive.untracked(() => reactive.protect(() => {
-					const fn = current.props[handler(name)];
-					if (typeof fn === "function") return fn(value);
-				}))));
+				const fn = current.props[handler(name)];
+				if (typeof fn !== "function") return;
+				reactive.batch(() => reactive.runWithOwner(null, () => reactive.untracked(() => {
+					try {
+						return fn(value);
+					} catch (error) {
+						return reactive.runWithOwner(current.owner, () => reactive.protect(() => {
+							throw error;
+						}));
+					}
+				})));
 			},
 			children(id, wanted) {
 				state(id)?.lazy.set(wanted);
@@ -4473,7 +4488,15 @@
 		const handler = (id, name) => handlers.get(node(id))?.get(name);
 		const run = (id, name, ...args) => {
 			const fn = handler(id, name);
-			if (fn) return reactive.runWithOwner(owners.get(node(id)), () => reactive.protect(() => fn(...args)));
+			if (fn) return reactive.runWithOwner(null, () => {
+				try {
+					return fn(...args);
+				} catch (error) {
+					return reactive.runWithOwner(owners.get(node(id)), () => reactive.protect(() => {
+						throw error;
+					}));
+				}
+			});
 		};
 		const command = (id, name, value) => call(314, [
 			id,
